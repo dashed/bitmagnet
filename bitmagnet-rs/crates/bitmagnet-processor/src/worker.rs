@@ -118,7 +118,7 @@
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use bitmagnet_blocking::{blocked, BlockError, BlockStep};
 use bitmagnet_queue::worker::{
@@ -130,6 +130,7 @@ use bitmagnet_queue::{
     PROCESS_TORRENT,
 };
 use prometheus::{Gauge, HistogramVec, IntCounter, IntCounterVec};
+use tokio::time::Instant;
 
 use crate::liveness::{WorkerLiveness, WorkerPhase};
 use crate::persist::blocking_cause;

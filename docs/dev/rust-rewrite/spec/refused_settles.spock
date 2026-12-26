@@ -6,7 +6,8 @@
 // When PostgreSQL refuses the settle, the claim rolls back. So the job waits as before, with no try
 // counted, and comes first again. A worker that takes it again at once never gets to the others.
 //
-// A poll is one step here, and all time is counted in polls.
+// A poll is one step here, and all time is counted in polls. The tests at the end steer the real
+// worker through that, on PostgreSQL (drive-refused-settles.sh, tests/refused_drive.rs).
 
 type Job;
 
@@ -27,11 +28,14 @@ struct State {
     settled: Set<Job>,
     // The jobs that the worker leaves alone, and for how many polls from now.
     alone: Map<Job, 1..=POLLS_ALONE>,
+    // The job that the last poll tried to settle, if there was one. A refused settle leaves nothing
+    // else behind.
+    tried: Set<Job>,
 }
 
 impl State {
     action init() -> State {
-        State { refused: REFUSED, waiting: {}, settled: {}, alone: {}, }
+        State { refused: REFUSED, waiting: {}, settled: {}, alone: {}, tried: {}, }
     }
 
     // The claim takes a job that is refused first, if there is one. That is the worst order.
@@ -73,12 +77,17 @@ impl State {
         let after = Self {
             ..self,
             alone: self.later(),
+            tried: {},
         };
         if first == {} {
             after
         } else {
             let j = one_of(first);
-            if j in self.refused { after.is_refused(j) } else { after.settles(j) }
+            let tries = Self {
+                ..after,
+                tried: {j},
+            };
+            if j in self.refused { tries.is_refused(j) } else { tries.settles(j) }
         }
     }
 
@@ -113,6 +122,15 @@ impl State {
                 self.enqueue(j)
             },
             self.repair(),
+            self.polls(),
+        }
+    }
+
+    action next_without_a_repair(self) -> State {
+        any {
+            any j: Job {
+                self.enqueue(j)
+            },
             self.polls(),
         }
     }
@@ -191,4 +209,70 @@ model known_limit_more_than_the_polls {
     ..others_get_done;
     const POLLS_ALONE = 1;
     expect = property(State::whoever_can_be_settled_is);
+}
+
+// The tests below steer the real worker through these.
+model driven {
+    ..others_get_done;
+    properties = [];
+    fairness = [];
+}
+
+model driven_before_the_repair {
+    ..driven;
+    next = State::next_without_a_repair;
+}
+
+model driven_with_one_place {
+    ..driven;
+    const PLACES = 1;
+}
+
+test process_torrent_worker {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-refused-settles.sh";
+    // How many jobs the worker can leave alone.
+    args = ["2"];
+    // The driver can't give `alone`, which only the worker knows. It shows in what the worker tries.
+    coverage = partial;
+    seeds = 40;
+    steps = 20;
+    strategy = random;
+}
+
+// Most runs of the test above repair the cause early.
+test before_the_repair {
+    ..process_torrent_worker;
+    model = driven_before_the_repair;
+    seeds = 10;
+}
+
+test with_one_place {
+    ..process_torrent_worker;
+    model = driven_with_one_place;
+    args = ["1"];
+    seeds = 20;
+}
+
+// Broken on purpose, so the tests must fail. A worker that takes the job again at once:
+test bug_forgets_it_at_once {
+    ..process_torrent_worker;
+    args = ["2", "forgets-at-once"];
+    expect = diverges;
+}
+
+// One that never takes it again:
+test bug_leaves_it_alone_for_ever {
+    ..process_torrent_worker;
+    args = ["2", "for-ever"];
+    expect = diverges;
+}
+
+// One that ends the job although nobody has done it:
+test bug_gives_it_up {
+    ..process_torrent_worker;
+    args = ["2", "gives-up"];
+    expect = diverges;
 }
