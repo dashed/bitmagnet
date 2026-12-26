@@ -7,6 +7,7 @@ import { questionOptions } from "./questions";
 import type { Change, Changes, Question, Questions } from "./types";
 
 export const ClientContext = createContext<Client | null>(null);
+export const TrialContext = createContext(false);
 
 function useClient(): Client {
   const client = useContext(ClientContext);
@@ -111,6 +112,9 @@ export function useChange<C extends Change>(change: C, { onDone, onError, onUnkn
 
   return { error, isPending, reset, send: mutate };
 }
+
+/** Whether this browser has its own choice of the API, for a trial. */
+export const useIsTrial = () => useContext(TrialContext);
 
 /** Why only a new page can go on, or `null` as long as this one can. */
 export function useEndOfPage(): EndOfPage | null {

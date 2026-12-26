@@ -31,3 +31,26 @@ it.each([
   expect(screen.getByText(why)).toBeTruthy();
   expect(screen.getByRole("button", { name: "Reload" })).toBeTruthy();
 });
+
+it.each([
+  ["nothing", null, 0],
+  ["an API for a trial", "graphql", 1],
+])("says so if this browser has chosen %s", async (_, trial, signs) => {
+  if (trial) {
+    window.localStorage.setItem("bitmagnet-api", trial);
+  }
+
+  vi.stubGlobal("fetch", () => new Promise(() => undefined));
+  const router = createAppRouter({
+    history: createMemoryHistory({ initialEntries: ["/app/dashboard"] }),
+  });
+  await router.load();
+  render(
+    <AppProviders>
+      <RouterProvider router={router} />
+    </AppProviders>,
+  );
+
+  expect(await screen.findByRole("banner")).toBeTruthy();
+  expect(screen.queryAllByText("API trial")).toHaveLength(signs);
+});

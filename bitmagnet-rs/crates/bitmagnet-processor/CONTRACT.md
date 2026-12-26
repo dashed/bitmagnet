@@ -1512,19 +1512,13 @@ instead of failing every later call for the life of the process. Calls
 inside the backoff fail with the latched error, so their torrents take Go's
 retry path. A 401 and a disabled client still latch.
 
-**Redaction.** Under sole every stored error (`Fail` and `FailNow`) has the
-value of each `api_key` query parameter replaced by `REDACTED`, with Go's
-M2c pattern `([?&]api_key=)[^&#"\s]*`. The Rust client never renders a
-request URL, so this is a backstop. A panic in the job's handler is caught
-by the worker rather than by the queue, which stores what it catches as it
-is. It takes Go's retry path with the queue's text, `job handler panicked:
-<message>`, redacted under every admission, beside Go too: Go has no such
-text, so there is no parity to keep, and a job failed at max retries logs
-its stored error at error, which reaches the log store. Beside Go any other
-error is stored as before. What a panic prints is redacted too, under
-every admission: the binary's first act is to install a panic hook
-(`install_redacting_panic_hook`) that prints Rust's default report with
-each `api_key` value redacted, since its stderr goes to the log store.
+**What an error shows.** An error of a job shows a URL without its query, and without a user and a
+password: `https://u:p@h/3/x?a=1` becomes `https://…@h/3/x?…`. The queue does that to every error that it stores, under every admission,
+and also takes out what PostgreSQL can't store (`ErrorText` in `bitmagnet-queue`). The worker adds
+nothing to it. A panic in the job's handler is such an error too: it takes Go's retry path with
+`job handler panicked: <message>`. What a panic prints shows its URLs in the same way, since the
+binary's first act is to install a panic hook for it (`install_redacting_panic_hook`). The records
+below are older and show `REDACTED` there.
 
 **Metrics.** `bitmagnet_process_torrent_worker_jobs_total` is unchanged: a
 job failed at once is `outcome="failed"`, and a split job and each job split
