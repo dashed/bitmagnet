@@ -25,7 +25,7 @@ edits = [
 ]
 caught_by = [
   { program = "save_pg", test = "blocked::what_is_blocked_while_its_batch_waits_is_left_out", message = "left: Commits right: Rests" },
-  { program = "blocked_while_saving", driver = "real_saves_and_deletions", ends = "diverges", at = "writes" },
+  { program = "blocked_while_saving", driver = "real_deletions_after_a_save", ends = "refused_enabled", at = "writes" },
 ]
 
 [[bugs]]
@@ -58,7 +58,7 @@ edits = [
         let none =""" },
 ]
 caught_by = [
-  { program = "blocked_while_saving", driver = "real_saves_and_deletions", ends = "diverges", at = "begins" },
+  { program = "blocked_while_saving", driver = "real_deletions_after_a_save", ends = "refused_enabled", at = "writes" },
 ]
 
 [[bugs]]
@@ -74,7 +74,7 @@ edits = [
 ]
 caught_by = [
   { program = "save_pg", test = "blocked::a_deletion_finds_what_was_not_committed_when_it_came", message = "deletion has no advisory" },
-  { program = "blocked_while_saving", driver = "real_saves_and_deletions", ends = "diverges", at = "writes" },
+  { program = "blocked_while_saving", driver = "real_deletions_after_a_save", ends = "refused_enabled", at = "locks_filter" },
 ]
 
 [[bugs]]
@@ -96,7 +96,7 @@ edits = [
 caught_by = [
   { program = "save_pg", test = "blocked::a_deletion_finds_what_was_not_committed_when_it_came", message = "left: 1 right: 2" },
   { program = "save_pg", test = "blocked::a_deletion_that_gives_up_has_done_nothing", message = "left: 1 right: 2" },
-  { program = "blocked_while_saving", driver = "real_saves_and_deletions", ends = "diverges", at = "looks_again" },
+  { program = "blocked_while_saving", driver = "real_deletions_after_a_save", ends = "diverges", at = "looks_again" },
 ]
 
 [[bugs]]
@@ -107,7 +107,7 @@ edits = [
 ]
 caught_by = [
   { program = "save_pg", test = "blocked::a_deletion_that_gives_up_has_done_nothing", message = "left: 1 right: 2" },
-  { program = "blocked_while_saving", driver = "real_saves_and_deletions", ends = "diverges", at = "looks_again" },
+  { program = "blocked_while_saving", driver = "real_deletions_after_a_save", ends = "diverges", at = "looks_again" },
 ]
 
 [[bugs]]

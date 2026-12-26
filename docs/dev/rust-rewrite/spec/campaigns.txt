@@ -197,6 +197,7 @@ model torrent_two_names::bug_skips_everything                          invariant
 
 model blocked_while_saving::ours                                        ok
 model blocked_while_saving::driven                                      ok
+model blocked_while_saving::driven_after_a_save                         ok
 model blocked_while_saving::torrents_are_saved                          invariant State::nothing_is_ever_saved
 model blocked_while_saving::deletions_start_anew                        invariant State::no_deletion_starts_anew
 model blocked_while_saving::two_rounds_are_enough                       ok
@@ -1056,10 +1057,11 @@ driver torrent_two_names::bug_real_rust_crawler_blocks_although_there_is_a_row w
 driver torrent_two_names::bug_real_rust_crawler_refuses_everything             works  refused_enabled at State::starts_again
 
 driver blocked_while_saving::real_saves_and_deletions                works  ok in 200 runs, 13 of 13 actions
-driver blocked_while_saving::bug_real_save_takes_no_lock             works  diverges
-driver blocked_while_saving::bug_real_save_does_not_ask              works  diverges
-driver blocked_while_saving::bug_real_deletion_does_not_look_again   works  diverges
-driver blocked_while_saving::bug_real_ones_refuse_everything         works  refused_enabled at State::takes
+driver blocked_while_saving::real_deletions_after_a_save             works  ok in 200 runs, 12 of 12 actions
+driver blocked_while_saving::bug_real_save_takes_no_lock             works  diverges at State::locks_filter in saves
+driver blocked_while_saving::bug_real_save_does_not_ask              works  diverges at State::asks in saves
+driver blocked_while_saving::bug_real_deletion_does_not_look_again   works  diverges at State::looks_again in deletions
+driver blocked_while_saving::bug_real_ones_refuse_everything         works  refused_enabled at State::deletes
 
 driver crawler_stages::real_crawler                                     works  ok in 60 runs, 11 of 13 actions
     never State::move_on, State::time_passes: only models take one move at a time, and a batch of one waits for no timer

@@ -83,7 +83,8 @@ type Save =
     | Deletes
     // The others of the batch are saved with it.
     | Saved
-    // What it has written is rolled back, and the others go again without this one.
+    // What it has written is rolled back, and the others go again without this one. They do so too if a try
+    // without a reply has saved them already.
     | LeftOut { has_saved_others: Bool }
 
 type Scraping =
@@ -472,26 +473,58 @@ impl State {
         self
     }
 
+    action save_step(self) -> State {
+        any c: Crawler {
+            self.takes(c),
+            self.begins(c),
+            self.writes(c),
+            self.locks_filter(c),
+            self.asks(c),
+            any is_heard: Bool {
+                self.commits(c, is_heard)
+            },
+            self.saves_the_others(c),
+        }
+    }
+
+    action save_is_cut_off(self) -> State {
+        any c: Crawler {
+            self.fails(c)
+        }
+    }
+
+    action deletion_step(self) -> State {
+        any d: Deletion {
+            self.deletes(d),
+            self.takes_filter(d),
+            self.looks_again(d),
+            self.reports(d),
+        }
+    }
+
     // What our crawlers and deletions do.
     action our_step(self) -> State {
+        any { self.save_step(), self.save_is_cut_off(), self.deletion_step(), self.rests(), }
+    }
+
+    fn a_deletion_has_begun(self) -> Bool {
+        exists d: Deletion {
+            self.deletions[d] != NotYet || self.anew[d] > 0
+        }
+    }
+
+    // The first deletion begins only once a save has written the torrent, and only replies get lost. If all may
+    // begin at once, the deletions are nearly always done before a save asks, and in 200 runs hardly one saves
+    // the torrent.
+    action our_step_after_a_save(self) -> State {
         any {
-            any c: Crawler {
-                self.takes(c),
-                self.begins(c),
-                self.writes(c),
-                self.locks_filter(c),
-                self.asks(c),
-                any is_heard: Bool {
-                    self.commits(c, is_heard)
-                },
-                self.fails(c),
-                self.saves_the_others(c),
-            },
-            any d: Deletion {
-                self.deletes(d),
-                self.takes_filter(d),
-                self.looks_again(d),
-                self.reports(d),
+            self.save_step(),
+            {
+                require self.a_deletion_has_begun()
+                || exists c: Crawler {
+                    self.save_has_row(c) || self.saves[c] == Saved
+                };
+                self.deletion_step()
             },
             self.rests(),
         }
@@ -613,6 +646,11 @@ model ours {
 model driven {
     ..ours;
     next = State::our_step;
+}
+
+model driven_after_a_save {
+    ..ours;
+    next = State::our_step_after_a_save;
 }
 
 // The model reaches what it is about.
@@ -779,6 +817,14 @@ test real_saves_and_deletions {
     disabled_every = 8;
 }
 
+// It tries no step that the model refuses: the model holds the deletions back only to keep to this order, and the real
+// ones are right to begin.
+test real_deletions_after_a_save {
+    ..real_saves_and_deletions;
+    model = driven_after_a_save;
+    disabled_every = 0;
+}
+
 test bug_real_save_takes_no_lock {
     ..real_saves_and_deletions;
     args = ["the-save-takes-no-lock"];
@@ -792,7 +838,7 @@ test bug_real_save_does_not_ask {
 }
 
 test bug_real_deletion_does_not_look_again {
-    ..real_saves_and_deletions;
+    ..real_deletions_after_a_save;
     args = ["the-deletion-does-not-look-again"];
     expect = diverges;
 }

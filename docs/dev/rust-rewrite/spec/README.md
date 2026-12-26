@@ -816,9 +816,14 @@ has changed while it waited. And a save can't delete again what it has written, 
 torrent and wait for the save.
 
 `drive-blocked-while-saving.sh` has two real saves and two real deletions take each step on PostgreSQL. A
-proxy holds each of them before its next statement. Four `bug_` tests must fail: a save without the lock,
-one that doesn't ask, a deletion that doesn't look again, and programs that refuse everything. The proxy
-makes the first three out of the right programs, as it changes what the server gets.
+proxy holds each of them before its next statement. There are two tests of 200 runs, since one order hides
+half of it. If everybody may begin at once, the deletions are nearly always done before a save asks, and
+hardly a run saves the torrent. In `real_deletions_after_a_save` they begin once a save has written it, and
+only replies get lost. Then in most runs a save commits, and in many a deletion begins anew.
+
+Four `bug_` tests must fail: a save without the lock, one that doesn't ask, a deletion that doesn't look
+again, and programs that refuse everything. The proxy makes the first three out of the right programs, as it
+changes what the server gets.
 
 **What it costs:** a batch with a blocked torrent is written twice. That also happens if the filter only
 takes one for blocked, which is so for about 1 of 1,000 hashes.

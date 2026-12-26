@@ -474,6 +474,8 @@ struct Save {
     tries: Arc<AtomicUsize>,
     /// The other torrent of its batch.
     other: Id20,
+    /// A try has saved its batch, and the reply was lost.
+    unheard: bool,
 }
 
 impl Save {
@@ -644,6 +646,7 @@ impl Drive {
             program: program.await?,
             tries,
             other,
+            unheard: false,
         })
     }
 
@@ -678,6 +681,7 @@ impl Drive {
                     return Ok(false);
                 }
                 self.faults += 1;
+                save.unheard = true;
                 save.program.goes_on_with(Fate::ReplyLost).await?;
             }
             "fails" => {
@@ -755,8 +759,13 @@ impl Drive {
         for name in CRAWLERS {
             let state = match self.saves.get(name) {
                 Some(save) => {
-                    let has_saved_others = torrents.contains_key(&hex(save.other));
-                    self.state_of(name, save, has_saved_others).await?
+                    let has_ended = save.program.end().is_some();
+                    let is_there = torrents.contains_key(&hex(save.other));
+                    ensure!(
+                        is_there == (has_ended || save.unheard),
+                        "the other torrent of {name} is there: {is_there}"
+                    );
+                    self.state_of(name, save).await?
                 }
                 None => json!("Idle"),
             };
@@ -794,19 +803,19 @@ impl Drive {
         }))
     }
 
-    async fn state_of(&self, name: &str, save: &Save, has_saved_others: bool) -> Result<Value> {
-        let left_out = json!({ "LeftOut": { "has_saved_others": has_saved_others } });
+    /// `state` has seen that the other torrent of the batch is there if this has ended.
+    async fn state_of(&self, name: &str, save: &Save) -> Result<Value> {
+        let left_out = |has_ended| json!({ "LeftOut": { "has_saved_others": has_ended } });
         if let Some(without) = save.program.end() {
             if without.is_empty() {
-                ensure!(has_saved_others, "{name} has not saved all of its batch");
                 return Ok(json!("Saved"));
             }
             let is_right = without[..] == [self.torrent()];
             ensure!(is_right, "{name} leaves out {without:?}");
-            return Ok(left_out);
+            return Ok(left_out(true));
         }
         if save.has_left_out() {
-            return Ok(left_out);
+            return Ok(left_out(false));
         }
         if save.waits() {
             return Ok(json!("Waits"));
