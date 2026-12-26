@@ -20,12 +20,15 @@ members = [
     "crates/bitmagnet-api",
     "crates/bitmagnet-graphql",
     "crates/bitmagnet-batch-plan",
+    "crates/bitmagnet-job-plan",
     "crates/bitmagnet-queue",
     "crates/bitmagnet-release",
     # Property tests against the running Go code; see its lib.rs.
     "crates/bitmagnet-live-parity",
     # Test support: committed rows, checked against the Spock models; see its lib.rs.
     "crates/bitmagnet-commit-trace",
+    # Test support: generated campaigns whose end is evidence; see its lib.rs.
+    "crates/bitmagnet-campaign",
     "crates/bitmagnet-classifier",
     "crates/bitmagnet-processor",
     # B′-0 seam placeholders. Registered up-front (with stub `lib.rs`es) so the

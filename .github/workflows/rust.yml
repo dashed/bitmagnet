@@ -171,12 +171,20 @@ jobs:
   assurance:
     name: assurance matrix
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
       # Whoever changes the line of a planted bug changes its list too. This doesn't say whether it is still caught.
       - run: ../docs/dev/rust-rewrite/spec/planted_bugs.py fit
       - run: ../docs/dev/rust-rewrite/spec/assurance.py check
       - run: ../docs/dev/rust-rewrite/spec/assurance.py controls
+      # Only warns, as no change is to blame for it. planted-nightly.yml fails.
+      - name: Say which lists of planted bugs have had no good run in 14 days
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ../docs/dev/rust-rewrite/spec/planted_runs.py late
 
   test:
     name: test
@@ -1269,7 +1277,7 @@ jobs:
       - name: Run the Go blocking manager's PostgreSQL tests
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
-        run: go test -tags integration -count=1 -run FailedDeletion ./internal/blocking
+        run: go test -tags integration -count=1 -run 'FailedDeletion|AFlushWithoutAConnection|LostCommit|FlushesWait' ./internal/blocking
       - name: Run the Go queue's PostgreSQL tests, and drive the real programs through their Spock models
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
@@ -2067,7 +2075,7 @@ jobs:
     name: whole crawlers on a made-up DHT
     runs-on: ubuntu-latest
     # A test that hangs would hold it for 6 hours.
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
       # The tests only copy it. It exists in the enclosed network and nowhere else.

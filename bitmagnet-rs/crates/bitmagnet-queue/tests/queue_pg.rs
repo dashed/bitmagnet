@@ -27,6 +27,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Mutex};
 
+#[path = "queue_pg/errors.rs"]
+mod errors;
 #[path = "queue_pg/rights.rs"]
 mod rights;
 

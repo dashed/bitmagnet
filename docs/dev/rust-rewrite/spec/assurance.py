@@ -22,7 +22,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 import evidence
-from campaigns import split
+from campaigns import entries
 from evidence import CRATES, ROOT, SPEC, built_from
 
 RULES = ROOT / "bitmagnet-rs" / ".semguard" / "rules"
@@ -50,12 +50,8 @@ TEXTS = ("id", "part", "promise", "priority", "missing", "change", "technique", 
 def campaigns():
     """Each line of campaigns.txt, and whether it holds, was refused, or says neither."""
     lines = {}
-    for line in (SPEC / "campaigns.txt").read_text().splitlines():
-        line = line.partition(" #")[0].rstrip()
-        # An indented line says more about the one above it.
-        if line and not line.startswith(("#", "[", " ")):
-            campaign, ended, _ = split(line)
-            lines[campaign] = evidence.judged(campaign, ended)
+    for _, campaign, ended, _ in entries((SPEC / "campaigns.txt").read_text()):
+        lines[campaign] = evidence.judged(campaign, ended)
     return lines
 
 
@@ -402,7 +398,11 @@ def page(guarantees, abstractions, spare, lines):
                 "tasks, and what PostgreSQL does stay at level 3: they are checked by running the real code, "
                 "and no proof covers them. So a guarantee at level 5 also names what it leaves to them.", "",
                 "CI can't tell whether a theorem or a model says what the promise means. So each proof "
-                "that counts for L5 has a sentence here, for a reader to compare.", "", "## Overview", "",
+                "that counts for L5 has a sentence here, for a reader to compare.", "",
+                "**A check counts only as long as it notices planted bugs.** The bugs for the proofs are planted "
+                "again when the code or the proofs change. Each list in [`planted`](spec/planted) runs in its turn "
+                f"on the main line, about once a week, and [these runs]({NIGHTLY}) are red if one has had no good run "
+                "in 14 days.", "", "## Overview", "",
                 "| Part | Guarantee | Now | Target | Priority |", "| --- | --- | --- | --- | --- |")
     for guarantee in guarantees:
         yield (f"| {guarantee['part']} | [{guarantee['promise']}](#{guarantee['id']}) | "
@@ -457,6 +457,7 @@ def page(guarantees, abstractions, spare, lines):
     yield ""
 
 
+NIGHTLY = "https://github.com/dashed/bitmagnet/actions/workflows/planted-nightly.yml"
 DECODER = "harness bitmagnet_dht::inbound::proofs::a_look_ahead_is_the_next_byte"
 LOOKS = "The decoder looks at the next byte"
 # What must give no level, although somebody could take it for a result.
@@ -464,7 +465,7 @@ SAY_NOTHING = {
     "model a::known_limit_b": "invariant State::rule",
     "model a::b": "ok in only 63 states",
     "driver a::known_limit_b": "diverges at State::step in field",
-    "driver a::b": "refused_enabled before its first step",
+    "driver a::b": "error: `refused_enabled` with 0 of 7 actions",
     "driver a::c": "diverges at State::init in field",
     "driver a::d": "ok in 0 runs",
     "driver a::e": "ok in 30 runs, 0 of 7 actions",
