@@ -130,6 +130,7 @@ model ensure_job::bug_no_fixed_order                                      invari
 model metadata_admission::metadata_admission                              ok
 model metadata_admission::metadata_admission_and_its_end                  ok
 model metadata_admission::driven                                          ok in only 1 states
+model metadata_admission::driven_one_by_one                               ok in only 1 states
 model metadata_admission::bug_refuses_everything                          invariant State::what_comes_gets_what_it_deserves
 model metadata_admission::bug_overlooks_a_short_name                      invariant State::only_what_keeps_all_rules_is_saved
 model metadata_admission::bug_overlooks_a_wrong_text                      invariant State::only_what_keeps_all_rules_is_saved
@@ -1090,6 +1091,7 @@ driver metadata_exchange::bug_metadata_exchange_overlooks_a_rejection           
 driver metadata_exchange::bug_metadata_exchange_refuses_everything                works  refused_enabled at State::greets
 
 driver metadata_admission::real_lookups                              works  ok in 150 runs, 6 of 6 actions
+driver metadata_admission::real_lookups_one_by_one                   works  ok in 150 runs, 6 of 6 actions
 driver metadata_admission::real_lookups_to_every_corner              works  ok in 60 runs, 6 of 6 actions
 driver metadata_admission::bug_real_lookups_ask_on_after_a_refusal   works  diverges
 driver metadata_admission::bug_real_lookups_block_what_cant_be_saved works  diverges

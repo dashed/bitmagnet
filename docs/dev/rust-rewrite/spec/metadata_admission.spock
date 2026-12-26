@@ -64,6 +64,8 @@ const UNWANTED: Set<Defect> = {ShortName, TooSmall, NoText};
 const ODD: Set<Defect> = {HashOfTheOtherVersion, TooLarge};
 const UNREADABLE: Set<Defect> = {NoDictionary, UnknownVersion, OurMistake};
 const DEFECTS: Set<Defect>;
+// What can be wrong with the metadata that the real crawler gets.
+const DRIVEN: Set<Set<Defect>>;
 
 // What a lookup is counted as.
 type Outcome =
@@ -116,6 +118,8 @@ struct State {
     // How many turns there had been when the time for the hash was up.
     in_time: Option<Nat>,
     was_cut_short: Bool,
+    // Only the real crawler can break this one: its counters fit together, and it asks the peer whose turn it is.
+    adds_up: Bool,
 }
 
 // What cannot be both.
@@ -172,6 +176,7 @@ fn nobody_has_looked_for_it(defects: Set<Defect>, is_just_allowed: Bool) -> Stat
         had: [],
         in_time: None,
         was_cut_short: false,
+        adds_up: true,
     }
 }
 
@@ -410,7 +415,7 @@ impl State {
 
     action next_driven(self) -> State {
         any {
-            any defects in DEFECTS.subsets(),
+            any defects in DRIVEN,
             is_just_allowed: Bool {
                 self.another_hash(defects, is_just_allowed)
             },
@@ -542,6 +547,7 @@ impl State {
 model metadata_admission {
     const PEERS = 3;
     const DEFECTS = UNWANTED | ODD | UNREADABLE;
+    const DRIVEN = {};
     const FLAWS = {};
     init = State::init;
     next = State::next;
@@ -763,10 +769,24 @@ model bug_says_at_once_that_one_stayed_busy {
 // large together itself, as one that it can't read, so the rules never see such a size.
 model driven {
     ..metadata_admission;
-    const DEFECTS = UNWANTED | {HashOfTheOtherVersion, NoDictionary, UnknownVersion};
+    const DRIVEN = (UNWANTED | {HashOfTheOtherVersion, NoDictionary, UnknownVersion}).subsets();
     init = State::init_driven;
     next = State::next_driven;
     view = State::is_only_for_tests;
+}
+
+// Each torrent has one defect or none. With all that can be wrong at once, a certain kind of metadata comes too seldom.
+model driven_one_by_one {
+    ..driven;
+    const DRIVEN = {
+        {},
+        {ShortName},
+        {TooSmall},
+        {NoText},
+        {HashOfTheOtherVersion},
+        {NoDictionary},
+        {UnknownVersion, TooSmall},
+    };
 }
 
 test real_lookups {
@@ -786,6 +806,11 @@ test real_lookups_to_every_corner {
     ..real_lookups;
     strategy = coverage;
     seeds = 60;
+}
+
+test real_lookups_one_by_one {
+    ..real_lookups;
+    model = driven_one_by_one;
 }
 
 // Crawlers that are wrong.

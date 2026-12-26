@@ -278,8 +278,8 @@ impl Lookup {
         place.expect("one of the peers of this hash") + 1
     }
 
-    /// What the stage has counted it as.
-    fn outcome(&self) -> Value {
+    /// What the stage has counted it as, or what doesn't fit together.
+    fn outcome(&self) -> Result<Option<&'static str>, String> {
         let stats = self.stats.snapshot();
         let refusals = stats.refusals.by_reason().filter(|(_, count)| *count > 0);
         let refusals: BTreeSet<_> = refusals.map(|(label, _)| outcome_of(label)).collect();
@@ -299,7 +299,7 @@ impl Lookup {
         let is_late = stats.out_of_time > 0;
         let left = [stats.refused, stats.banned];
         let is_right = match outcomes[..] {
-            [] => return Value::Null,
+            [] => return Ok(None),
             ["Odd" | "Unreadable"] => left == [1, 0],
             // The stage counts it once the database has answered.
             ["Unwanted"] => left == [0, u64::from(self.is_over() && !self.was_stopped)],
@@ -311,11 +311,11 @@ impl Lookup {
         };
         let has_to_end = (!self.was_stopped).then(|| end_of(outcomes[0], is_late));
         match &self.ended {
-            _ if !is_right => json!(format!("{outcomes:?}, and it counts {stats:?}")),
+            _ if !is_right => Err(format!("{outcomes:?}, and it counts {stats:?}")),
             Some(ended) if ended.how.iter().copied().ne(has_to_end) => {
-                json!(format!("{outcomes:?}, and it ends as {:?}", ended.how))
+                Err(format!("{outcomes:?}, and it ends as {:?}", ended.how))
             }
-            _ => json!(outcomes[0]),
+            _ => Ok(Some(outcomes[0])),
         }
     }
 }
@@ -374,15 +374,16 @@ impl Crawler {
         self.lookup.as_ref().is_none_or(Lookup::is_over)
     }
 
-    fn phase(&self) -> Value {
+    /// What it does, or why that can't be.
+    fn phase(&self) -> Result<Value, String> {
         let Some(lookup) = self.lookup.as_ref().filter(|lookup| !lookup.is_over()) else {
-            return json!("Idle");
+            return Ok(json!("Idle"));
         };
         if self.blocker.is_asked() {
-            return json!("Blocks");
+            return Ok(json!("Blocks"));
         }
         let Some(asked) = lock(&self.waiting).as_ref().map(|asked| asked.peer) else {
-            return json!("it waits for nobody");
+            return Err("it waits for nobody".to_owned());
         };
         let (left, again) = lookup.turns_left();
         let next = if left > 0 {
@@ -391,36 +392,46 @@ impl Crawler {
             again.first().copied()
         };
         if next != Some(lookup.place_of(asked)) {
-            return json!(format!("it asks {asked}, whose turn it isn't"));
+            return Err(format!("it asks {asked}, whose turn it isn't"));
         }
         let stats = lookup.stats.snapshot();
-        json!({ "Asks": {
+        Ok(json!({ "Asks": {
             "left": left,
             "again": again,
             "lacked_room": stats.request_attempts_no_memory > 0,
             "stayed_busy": stats.peer_occurrences_busy > 0,
-        }})
+        }}))
+    }
+
+    fn counted(&self) -> Result<Option<&'static str>, String> {
+        self.lookup.as_ref().map_or(Ok(None), Lookup::outcome)
+    }
+
+    /// What can't be, in words. The model has none for it, so its state says only that there is something.
+    fn wrong(&self) -> Vec<String> {
+        let wrong = [self.phase().err(), self.counted().err()];
+        wrong.into_iter().flatten().collect()
     }
 
     fn state(&self) -> Value {
         let mut state = json!({
             "defects": self.defects,
             "is_just_allowed": self.is_just_allowed,
-            "phase": self.phase(),
+            "phase": self.phase().unwrap_or_else(|_| json!("Idle")),
             "is_saved": self.is_saved,
             "is_blocked": self.is_blocked(),
-            "counted": null,
+            "counted": self.counted().unwrap_or_default(),
             "came": null,
             "times": 0,
             "peers": 0,
             "had": [],
             "in_time": null,
             "was_cut_short": false,
+            "adds_up": self.wrong().is_empty(),
         });
         if let Some(lookup) = &self.lookup {
             let stats = lookup.stats.snapshot();
             let came = (stats.request_attempts_succeeded > 0).then_some(&self.defects);
-            state["counted"] = lookup.outcome();
             state["came"] = json!(came);
             state["times"] = json!(stats.request_attempts_succeeded);
             state["peers"] = json!(lookup.peers.len());
@@ -750,6 +761,11 @@ fn the_driver_takes_each_step() {
     let mut step = |action: &str, args: &[Value], phase: &str, counted: Value| {
         assert!(crawler.step(action, args), "{action} {args:?}");
         let state = crawler.state();
+        assert!(
+            crawler.wrong().is_empty(),
+            "{action} {args:?}: {:?}",
+            crawler.wrong()
+        );
         let is = match &state["phase"] {
             Value::Object(phase) => phase.keys().next().map(String::as_str),
             phase => phase.as_str(),
@@ -890,6 +906,9 @@ fn drive() {
                 let action = action.rsplit("::").next().unwrap();
                 let took = crawler.step(action, request["args"].as_array().unwrap());
                 let outcome = if took { "took" } else { "refused" };
+                for wrong in crawler.wrong() {
+                    eprintln!("{wrong}");
+                }
                 json!({ "outcome": outcome, "state": crawler.state() })
             }
             "quit" => break,
