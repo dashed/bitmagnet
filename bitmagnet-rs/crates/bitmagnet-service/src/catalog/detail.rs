@@ -61,8 +61,8 @@ pub struct ExternalLink {
     pub url: String,
 }
 
-/// One statement, so it sees one moment. Only a number of files that is not saved needs another one. If a
-/// torrent has two contents, it takes the one that was saved last.
+/// Both reads use the same snapshot. For a torrent with two contents,
+/// take the one that was saved last.
 const DETAIL: &str = r#"
 SELECT t.name, t.size, t.files_status::text AS files_status, t.files_count::bigint AS files_count, t.extension,
        t.info_hash_v1, t.info_hash_v2,
@@ -164,15 +164,17 @@ struct Row {
 
 pub(super) async fn read(reader: Reader<'_>, info_hash: InfoHash) -> Result<Option<TorrentDetail>> {
     let query = sqlx::query(DETAIL).bind(info_hash.as_slice().to_vec());
-    let rows = reader.fetch_all(query).await?;
+    let (rows, snapshot) = reader.snapshot().await?.fetch_all(query).await?;
     let Some(row) = rows.first() else {
+        snapshot.end().await?;
         return Ok(None);
     };
     let mut detail = detail(Row::from_row(row)?, info_hash)?;
     if detail.files_count.is_none() {
-        // The number is not saved with every torrent. Then it takes a look at the list.
-        let mut numbers = numbers_of_files(reader, &[info_hash]).await?;
+        let mut numbers = numbers_of_files(snapshot, &[info_hash]).await?;
         detail.files_count = numbers.remove(&info_hash);
+    } else {
+        snapshot.end().await?;
     }
     Ok(Some(detail))
 }

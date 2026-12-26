@@ -1605,6 +1605,7 @@ driver user_changes::bug_real_endpoints_only_read  works  diverges at State::sen
 
 # What a search that is over leaves behind in PostgreSQL.
 test limit_pg::after_the_answer_no_search_still_runs  ok
+test limit_pg::the_name_and_file_count_are_from_one_snapshot  ok
 test limit_pg::a_page_is_found_while_all_other_connections_are_busy  ok
 
 # A page of a search has two statements, and both have to find the same.
