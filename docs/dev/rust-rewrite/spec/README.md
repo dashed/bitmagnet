@@ -1851,6 +1851,12 @@ is the step `halves`, and only a single torrent ends as unheard (`only_one_torre
 the whole batch ended so (`before_several_in_doubt_were_halved`). A batch of sources still does, since
 sources are not saved twice.
 
+The stages and their driver assume the database saved the batch before the reply was lost.
+`crawler_save.spock` checks both orders. In `commit_fails` the connection breaks before the server
+gets the commit. In `commit_goes_unheard` the server commits first. Both leave the crawler unsure.
+The regression `a_lost_reply_leaves_two_halves_to_ask_about` replays the shortened history 62
+from seed 20261224 with the real stages and with a writer that gives up the whole batch.
+
 **Four things were wrong with the stop:**
 
 | Model | What happened |
