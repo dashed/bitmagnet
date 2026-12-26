@@ -1700,6 +1700,8 @@ test bitmagnet_search_query::search::both_ways::only_the_first_way_follows_the_o
 test changes_pg::a_deletion_and_a_scrape_never_wait_for_each_other  ok
 test changes_pg::a_deletion_takes_the_torrents_that_were_seen_and_blocks_them  ok
 test changes_pg::a_deletion_looks_after_it_has_waited  ok
+test changes_pg::a_deletion_has_no_hint_while_it_waits_for_a_torrent  ok
+test changes_pg::a_deletion_that_meets_an_importer_of_go_starts_again  ok
 test changes_pg::tags_change_on_all_torrents_or_on_none                 ok
 test changes_pg::two_that_set_the_tags_leave_those_of_one               ok
 test changes_pg::a_tag_is_taken_away_beside_a_deletion                 ok
