@@ -181,7 +181,7 @@ impl Racer {
     async fn place(&self, until: Instant) -> Result<OwnedSemaphorePermit, BoundedError> {
         let place = timeout_at(until, Arc::clone(&self.reads).acquire_owned()).await;
         Ok(place
-            .map_err(|_| BoundedError::TimedOut)?
+            .map_err(|_| BoundedError::NoConnection)?
             .expect("never closed"))
     }
 

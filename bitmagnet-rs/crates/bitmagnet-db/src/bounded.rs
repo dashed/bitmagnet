@@ -5,11 +5,12 @@ use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::time::Duration;
 
-use sqlx::pool::PoolConnection;
 use sqlx::postgres::{PgArguments, PgDatabaseError, PgRow, PgSeverity};
 use sqlx::query::Query;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use tokio::time::{timeout_at, Instant};
+
+use crate::connection::Connection;
 
 /// How often PostgreSQL looks whether the client of a running query is still there.
 const CONNECTION_CHECK_MILLIS: u32 = 1_000;
@@ -21,6 +22,9 @@ const QUERY_CANCELED: &str = "57014";
 /// Why a query has no answer. Nothing was saved.
 #[derive(Debug, thiserror::Error)]
 pub enum BoundedError {
+    /// The time limit was reached before there was a connection. PostgreSQL was asked nothing.
+    #[error("there was no connection to PostgreSQL in time")]
+    NoConnection,
     /// The time limit was reached, or an administrator canceled the query.
     #[error("the time limit was reached, or the query was canceled")]
     TimedOut,
@@ -37,6 +41,7 @@ pub enum BoundedError {
 impl From<BoundedError> for sqlx::Error {
     fn from(error: BoundedError) -> Self {
         match error {
+            BoundedError::NoConnection => Self::PoolTimedOut,
             BoundedError::TimedOut | BoundedError::TooLong => {
                 Self::Io(std::io::ErrorKind::TimedOut.into())
             }
@@ -62,7 +67,8 @@ pub enum CommitError {
 /// Dropping the future of a query does not end the query: PostgreSQL works on, and the pool waits
 /// for it before it gives the connection to anybody else. So PostgreSQL is told how much time is
 /// left, and a transaction that is dropped closes its connection. PostgreSQL notices that within a
-/// second or so, and rolls back.
+/// second or so, and rolls back. If the way between them is gone and it notices nothing, it waits for
+/// the next statement for as long as the transaction had in the beginning, and then rolls back.
 ///
 /// Every step uses the transaction up. After an error there is nothing left to commit, and no step
 /// but the commit gives out rows. [`Self::check`] can look at them before:
@@ -85,7 +91,7 @@ pub enum CommitError {
 #[must_use = "a transaction that is dropped is rolled back"]
 #[derive(Debug)]
 pub struct BoundedTransaction<T = ()> {
-    connection: ClosedIfDropped,
+    connection: Connection,
     until: Instant,
     /// What it means if PostgreSQL cancels a statement.
     canceled: fn() -> BoundedError,
@@ -99,7 +105,8 @@ impl BoundedTransaction {
     ///
     /// # Errors
     ///
-    /// [`BoundedError::TimedOut`] at the limit, and otherwise what PostgreSQL reports.
+    /// [`BoundedError::TimedOut`] at the limit, or [`BoundedError::NoConnection`] if there was none until
+    /// then, and otherwise what PostgreSQL reports.
     pub async fn begin(pool: &PgPool, until: Instant) -> Result<Self, BoundedError> {
         Self::begin_as("BEGIN ISOLATION LEVEL READ COMMITTED", pool, until).await
     }
@@ -110,10 +117,9 @@ impl BoundedTransaction {
         pool: &PgPool,
         until: Instant,
     ) -> Result<Self, BoundedError> {
-        let mut connection = ClosedIfDropped(Some(in_time(until, pool.acquire()).await?));
+        let mut connection = Connection::from(pool, until).await?;
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            connection.give_back();
             return Err(BoundedError::TimedOut);
         }
         let settings = settings(left, connection.server_version_num());
@@ -419,7 +425,7 @@ impl DerefMut for OpenTransaction<'_> {
 pub type Working<'c, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'c>>;
 
 /// Gives the connection back if it still works, and closes it otherwise.
-async fn roll_back(mut connection: ClosedIfDropped, until: Instant) {
+async fn roll_back(mut connection: Connection, until: Instant) {
     if run(&mut connection, until, "ROLLBACK").await.is_ok() {
         connection.give_back();
     }
@@ -434,9 +440,9 @@ async fn roll_back(mut connection: ClosedIfDropped, until: Instant) {
 ///
 /// # Errors
 ///
-/// [`BoundedError::TimedOut`] at `until`, and otherwise what PostgreSQL reports.
+/// As [`BoundedTransaction::begin`].
 pub async fn save_nothing(pool: &PgPool, until: Instant) -> Result<(), BoundedError> {
-    let mut connection = ClosedIfDropped(Some(in_time(until, pool.acquire()).await?));
+    let mut connection = Connection::from(pool, until).await?;
     let left = until.saturating_duration_since(Instant::now());
     // One message is one transaction.
     let sql = format!(
@@ -491,45 +497,19 @@ fn millis(limit: Duration) -> u128 {
 
 /// Settings that end with the transaction.
 fn settings(left: Duration, server_version: Option<u32>) -> String {
-    let mut sql = format!("SET LOCAL statement_timeout = {}", millis(left));
+    let limit = millis(left);
+    // The second one is for a client that PostgreSQL never hears of again. Without it the transaction
+    // would stay open, with its locks.
+    let mut sql = format!(
+        "SET LOCAL statement_timeout = {limit}; \
+         SET LOCAL idle_in_transaction_session_timeout = {limit}"
+    );
     if server_version.is_some_and(|version| version >= CHECKS_THE_CONNECTION) {
         sql.push_str(&format!(
             "; SET LOCAL client_connection_check_interval = {CONNECTION_CHECK_MILLIS}"
         ));
     }
     sql
-}
-
-/// A connection that goes back to the pool only when told to.
-#[derive(Debug)]
-struct ClosedIfDropped(Option<PoolConnection<Postgres>>);
-
-impl ClosedIfDropped {
-    fn give_back(mut self) {
-        drop(self.0.take());
-    }
-}
-
-impl Deref for ClosedIfDropped {
-    type Target = PgConnection;
-
-    fn deref(&self) -> &PgConnection {
-        self.0.as_ref().expect("held until it is given back")
-    }
-}
-
-impl DerefMut for ClosedIfDropped {
-    fn deref_mut(&mut self) -> &mut PgConnection {
-        self.0.as_mut().expect("held until it is given back")
-    }
-}
-
-impl Drop for ClosedIfDropped {
-    fn drop(&mut self) {
-        if let Some(connection) = self.0.take() {
-            drop(connection.detach());
-        }
-    }
 }
 
 #[cfg(test)]
@@ -540,15 +520,18 @@ mod tests {
     fn a_limit_is_never_sent_as_none() {
         assert_eq!(
             settings(Duration::from_nanos(1), None),
-            "SET LOCAL statement_timeout = 1"
+            "SET LOCAL statement_timeout = 1; \
+             SET LOCAL idle_in_transaction_session_timeout = 1"
         );
         assert_eq!(
             settings(Duration::MAX, Some(130_011)),
-            "SET LOCAL statement_timeout = 2147483647"
+            "SET LOCAL statement_timeout = 2147483647; \
+             SET LOCAL idle_in_transaction_session_timeout = 2147483647"
         );
         assert_eq!(
             settings(Duration::from_millis(20_000), Some(160_009)),
             "SET LOCAL statement_timeout = 20000; \
+             SET LOCAL idle_in_transaction_session_timeout = 20000; \
              SET LOCAL client_connection_check_interval = 1000"
         );
     }
