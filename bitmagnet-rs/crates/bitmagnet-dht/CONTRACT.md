@@ -682,75 +682,57 @@ The twenty-second bounded source-only slice adds the two production DHT rate
 policies as independent, cloneable values, without wiring either policy into a
 client, responder, driver, supervisor, or socket runtime:
 
-- `DhtInboundRateLimiter::new` and `Default` construct an initially full
-  per-IP one-token-per-second bucket with burst ten, bounded to 1,000 keys with
-  a fixed 20-second lifetime, followed by one shared 50-per-second bucket with
-  burst twenty. `allow(SocketAddr)` consumes the per-IP token before consulting
-  the global bucket, so a later global denial retains the Go production
-  wrapper's consumption; a per-IP denial short-circuits without consuming a
-  global token;
-- `DhtOutboundRateLimiter::new` and `Default` construct initially full
-  per-IP one-token-per-second buckets with burst four and the same 1,000-key,
-  fixed-20-second bound. No turn may take longer than the longest wait that the
-  limiter was built with, 20 seconds here as in Go. `wait(SocketAddr)` refuses such
-  a turn with `DhtAddressBusy`, without a place in the line. A deadline can only
-  shorten the longest wait. `wait_until(SocketAddr, Instant)` and
-  `wait_with(SocketAddr, Option<Instant>, Future<Output = ()>)` return the exhaustive
+- a bucket of tokens is kept as one point in time: when it is full again. A token
+  that is taken moves that on by one interval. A full bucket has nothing to
+  remember and is dropped, and no other is. So an address gets a new burst only
+  when its bucket is full again. Full buckets are looked for once in the time that it takes to fill one, so the table
+  holds the addresses of at most twice that time, and gives the memory of the
+  others back. Go has the same rule in `keyedLimiter`;
+- `DhtInboundRateLimiter::new` and `Default` admit ten queries at once and one a
+  second for each IP, and twenty at once and fifty a second in all.
+  `allow(SocketAddr)` and `admit(SocketAddr)` take a token of both or of neither: a
+  query that is refused uses up nothing. `admit` says which limit refused it;
+- `DhtOutboundRateLimiter::new` and `Default` admit four queries at once and one a
+  second for each IP. Nobody waits for longer than twenty seconds, the longest wait
+  of the limiter: whoever would have to is refused at once, and uses up nothing.
+  `wait(SocketAddr)` says so with `DhtAddressBusy`. A deadline can only shorten the
+  longest wait. `wait_until(SocketAddr, Instant)` and `wait_with(SocketAddr,
+  Option<Instant>, Future<Output = ()>)` return the exhaustive
   `DhtRateLimitWaitError::{Cancelled, WouldExceedDeadline}` boundary. All three
-  reserve in bucket lock-acquisition order and await the exact action time
-  without holding either cache or bucket mutex. Clones share the same cache,
-  buckets, reservations, and global inbound state;
+  reserve in lock-acquisition order and await the exact action time without
+  holding the mutex. Clones share the same buckets;
 - keys discard the socket port and IPv6 flow information. IPv4, IPv4-mapped
   IPv6, and native IPv6 remain distinct; nonzero numeric IPv6 scope IDs use
   Go's exact `%N` suffix, so `fe80::1%7` and `fe80::1%8` are distinct public
   Rust keys as well as distinct real-Go oracle observations;
-- cache hits refresh capacity recency but not expiry. Capacity replacement is
-  least-recently-used. An entry remains valid at its exact insertion deadline
-  and is replaced on the first access strictly after 20 seconds with a full
-  bucket. Rust performs this expiry lazily during access and owns no cleanup
-  task. Go's expirable LRU uses `time.Now` and a non-injectable background
-  reaper; its positive-TTL oracle therefore locks only immediate pre-expiry
-  identity. The deterministic Rust boundary and reset are independently
-  locked with Tokio paused time;
-- Rust's generic token-to-duration helper saturates non-finite or
-  greater-than-or-equal-to-MaxInt64 nanosecond results. Go's `x/time/rate`
-  guard uses strict greater-than before its float-to-`time.Duration`
-  conversion, so behavior at that astronomical exact float boundary is not a
-  parity claim. The fixed production one-token intervals cannot reach this
-  delta;
-- dropping an uncompleted outbound wait cancels only the reservation tokens
-  that Go's `x/time/rate` calculation permits. Dropping or aborting the latest
-  wait removes its extra scheduled delay but does not manufacture an immediate
-  token; a replacement still acts at the original next-token instant. An
-  older canceled reservation cannot over-restore across a later reservation,
-  and a completed wait is committed. `wait_with` polls cancellation first, so
-  a pre-ready cancellation wins before cache lookup or deadline validation and
-  a post-reservation cancellation ready alongside admission wins the biased
-  tie; cancellation while sleeping rolls back the eligible reservation. An
-  expired deadline and a reservation strictly after a future deadline return
-  `WouldExceedDeadline` without reserving, while an action exactly at the
-  deadline is accepted. Rust preserves these Go outcome classes as a typed
-  local error instead of exposing Go context and string errors;
-- poisoned internal cache and bucket mutexes recover the protected state
-  instead of cascading another panic. Source-unit poison gates and public
-  high-contention clone gates cover that behavior. Concurrent outbound waits
-  lock reservation order, one completion per one-second refill, task abort,
-  and reuse; and
+- dropping an uncompleted outbound wait gives its place back if nobody has asked
+  for a later one. The later ones keep their time, and a completed wait is
+  committed. `wait_with` polls cancellation first, so a pre-ready cancellation
+  wins before the limiter is asked, and one that is ready together with the
+  admission wins too. An expired deadline and a reservation strictly after a
+  future deadline return `Busy` without reserving, while an action
+  exactly at the deadline is accepted. In Go, a wait that is given up has used its
+  token;
+- a poisoned mutex gives its state back instead of cascading another panic.
+  Concurrent outbound waits lock reservation order, one completion per one-second
+  refill, task abort, and reuse; and
 - four fully typed, unknown-field-denying real-Go JSONL oracles are consumed
-  with fixed row counts and ordered IDs. The four generic token-bucket rows and
-  five generic keyed-LRU rows are exhaustive primitive evidence because the
-  Rust public API intentionally exposes only fixed production policies. Three
-  responder-limiter rows lock production defaults, per-IP-before-global
-  ordering, exact textual keys, denial, and delegate effects. Seven query-
-  limiter rows lock wait-before-delegate ordering, exact wait/delegate error
-  identity, decided cancellation/deadline cases, textual keys, and outbound
-  production defaults. The Rust public-default lifecycle gates separately
-  exercise exact bursts, refill times, ports/flow ignored, mapped/native/scoped
-  address identities, 1,000-key eviction, strict TTL, typed pre-cancellation,
-  expired and insufficient deadlines, in-flight cancellation rollback, simple
-  future drop, abort, clone sharing, and contention. Go responder/query
-  delegate effects remain outer composition evidence because this slice
-  exports policy primitives rather than wrapper types.
+  with fixed row counts and ordered IDs. The five rows of the keyed limiter are
+  lists of uses, one of them random, with what Go answers and how long it lets each
+  wait. The real Rust limiter takes the same steps on a paused clock and has to
+  agree with every one. The four generic token-bucket rows are evidence for the
+  primitive that Go uses for its overall limit. Three responder-limiter rows lock
+  production defaults, what is asked before what, exact textual keys, denial, and
+  delegate effects. Seven query-limiter rows lock wait-before-delegate ordering,
+  exact wait/delegate error identity, decided cancellation/deadline cases, textual
+  keys, and outbound production defaults. The Rust public-default lifecycle gates
+  separately exercise exact bursts, refill times, ports/flow ignored,
+  mapped/native/scoped address identities, typed pre-cancellation, expired and
+  insufficient deadlines, in-flight cancellation rollback, simple future drop,
+  abort, clone sharing, and contention.
+
+`dht_limits.spock` has these rules as a model, and its driver takes the steps of the
+model with the real limiters.
 
 No existing responder, client, query-send, driver, supervisor, transport,
 transaction, or KTable type is wrapped or changed by
@@ -854,9 +836,8 @@ The twenty-fifth slice adds bounded inbound admission and rejection to
   Rust `DhtResponder` or mutates the KTable; when the bounded rejection lane
   accepts it, the query reaches the Go-compatible protocol-error composition;
 - the production `DhtInboundRateLimiter` implementation supplies Go's deployed
-  defaults: one token per second with burst ten for each source-IP identity,
-  a bounded 1,000-key cache with strict twenty-second TTL, followed by a shared
-  fifty-per-second bucket with burst twenty. Ports and IPv6 flow information
+  defaults: one token per second with burst ten for each source-IP identity, and a
+  shared fifty-per-second bucket with burst twenty. Ports and IPv6 flow information
   are excluded from the per-IP key, while IPv4, mapped IPv4, native IPv6, and
   numeric IPv6 zones retain their distinct Go-compatible identities;
 - both a handler-capacity denial and a typed per-IP or global rate denial select
@@ -939,8 +920,7 @@ runtime client without changing its existing convenience surface:
   data and sources. No admission variant was added to the closed generic
   `DhtClientError`;
 - every client clone continues to share the runtime's production outbound
-  limiter: one token per second per exact IP identity, burst four, a
-  1,000-key access-recency bound, and strict twenty-second TTL. A controlled
+  limiter: one token per second per exact IP identity, burst four. A controlled
   method first awaits `wait_with`. Only successful admission clones the weak
   sender and immediately enters the selected `DhtClient` method. That method
   issues and registers its two-byte TID before encode and send, and starts the
@@ -950,7 +930,7 @@ runtime client without changing its existing convenience surface:
 - the supplied deadline and cancellation govern only the outbound admission
   wait. Pre-ready cancellation wins before deadline validation or cache access;
   an expired deadline and a reservation scheduled strictly after its future
-  deadline both project to Rust's typed `WouldExceedDeadline`, while an action
+  deadline both project to Rust's typed `Busy`, while an action
   exactly at the deadline is admitted. Once admission succeeds, its token is
   committed and the supplied cancellation future is dropped. It cannot cancel
   registration, send, or response waiting, and the admission deadline is not a
@@ -959,14 +939,9 @@ runtime client without changing its existing convenience surface:
   it cancels the eligible reservation without registration, while after
   admission it drops the exact registration guard without refunding the
   committed token;
-- Go's production `queryLimiter` obtains or refreshes the keyed limiter before
-  `rate.Limiter.Wait` observes a pre-cancelled or already-expired context. Rust
-  deliberately detects those two decided conditions before keyed-cache lookup,
-  so their error outcomes short-circuit equally but their cache-touch behavior
-  is not a parity claim. A future deadline that cannot accommodate the next
-  reservation reaches the keyed limiter in both implementations; Go reports
-  its `rate: Wait(n=1) would exceed context deadline` string, while Rust groups
-  that case with the already-expired case under `WouldExceedDeadline`;
+- a wait whose context is already over, or whose turn would come after its
+  deadline, takes no token in both. Go tells the two apart, and Rust groups the
+  second with an expired deadline under `Busy`;
 - Go passes the same context through its limiter wrapper into the delegated
   server query, so that context remains able to cancel response waiting. Rust's
   caller-supplied admission future is intentionally phase-local and is dropped
