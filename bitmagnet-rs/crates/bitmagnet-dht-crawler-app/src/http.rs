@@ -12,7 +12,10 @@ use axum::{Json, Router};
 use bitmagnet_common::metrics::{
     register_computed_counters, register_computed_gauge, register_computed_gauges,
 };
-use bitmagnet_dht::{register_inbound_metrics, DhtRuntimeHealthFailure, DhtRuntimeHealthStatus};
+use bitmagnet_dht::{
+    register_inbound_metrics, register_not_asked_metrics, DhtRuntimeHealthFailure,
+    DhtRuntimeHealthStatus, WhoAsks,
+};
 use bitmagnet_dht_crawler::{
     DhtCrawlerPipelineObservabilityHandle, DhtCrawlerPipelineObservabilitySnapshot,
     DhtCrawlerPipelineObservedLifecycle, DhtCrawlerStagePlaces,
@@ -346,6 +349,14 @@ fn register_writer_metrics_from_source(source: WriterSnapshotSource) {
         },
     );
     register_places_metrics(&source);
+    let nodes = source.clone();
+    register_not_asked_metrics(WhoAsks::DhtServer, move || {
+        nodes.snapshot().runtime.not_asked
+    });
+    let peers = source.clone();
+    register_not_asked_metrics(WhoAsks::MetaInfoRequester, move || {
+        peers.snapshot().downstream.peers_not_asked
+    });
     register_inbound_metrics(move || source.snapshot().runtime.inbound);
 }
 
@@ -495,7 +506,7 @@ mod tests {
     use axum::body::{to_bytes, Body};
     use axum::http::Request;
     use bitmagnet_common::metrics::gather_text;
-    use bitmagnet_dht::{DhtInboundStatsSnapshot, DhtRuntimeHealthSnapshot};
+    use bitmagnet_dht::{DhtInboundStatsSnapshot, DhtRuntimeHealthSnapshot, NotAskedSnapshot};
     use bitmagnet_dht_crawler::{
         DhtBudgetStats, DhtCrawlerPipelineDownstreamObservabilitySnapshot,
         DhtCrawlerPipelineMaintenanceObservabilitySnapshot, DhtCrawlerPipelinePlaces,
@@ -521,6 +532,11 @@ mod tests {
                 inbound: DhtInboundStatsSnapshot {
                     reply_transport_failed: 19,
                     ..DhtInboundStatsSnapshot::default()
+                },
+                not_asked: NotAskedSnapshot {
+                    waiting: 73,
+                    busy: 79,
+                    not_public: 83,
                 },
                 ..DhtCrawlerPipelineRuntimeObservabilitySnapshot::default()
             },
@@ -559,6 +575,11 @@ mod tests {
                 budget: DhtBudgetStats {
                     held: 59,
                     waits: 61,
+                },
+                peers_not_asked: NotAskedSnapshot {
+                    waiting: 89,
+                    busy: 97,
+                    not_public: 101,
                 },
                 ..downstream
             },
@@ -743,6 +764,12 @@ mod tests {
             "bitmagnet_dht_crawler_hand_on_seconds{stage=\"request_meta_info\"} 43.25",
             "bitmagnet_dht_crawler_working_places{stage=\"triage\"} 0",
             "bitmagnet_dht_inbound_total{outcome=\"reply_transport_failed\"} 19",
+            "bitmagnet_dht_server_limiter_waiting 73",
+            "bitmagnet_dht_server_limiter_refused_total 79",
+            "bitmagnet_dht_server_refused_addresses_total 83",
+            "bitmagnet_meta_info_requester_limiter_waiting 89",
+            "bitmagnet_meta_info_requester_limiter_refused_total 97",
+            "bitmagnet_meta_info_requester_refused_addresses_total 101",
             "bitmagnet_meta_info_requester_held_bytes 59",
             "bitmagnet_meta_info_requester_waits_total 61",
             "bitmagnet_meta_info_requester_no_room_total{reason=\"full\"} 67",

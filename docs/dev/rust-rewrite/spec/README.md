@@ -2196,13 +2196,14 @@ socket for them. Whoever is refused gets nothing, and a refused node leaves the 
 A reply is no request of our own: it goes to where the query came from.
 
 A node can get another address after somebody has named it. So the address is checked right before something is
-sent. In Rust there are two ways out, both in `bitmagnet-dht/src/outbound.rs`: `QueryWayOut` gives out the sender
-for a query together with the address that has passed, and `Reach::connect` opens connections. In Go each query and
-each connection passes `outbound.Door`, which also counts the refused ones: `refused_addresses_total`.
+sent, by a `Door`: in Rust in `bitmagnet-dht/src/outbound.rs`, in Go in `outbound.Door`. It counts the refused
+ones, and both programs show them as `refused_addresses_total`. In Rust there are two ways on from there.
+`QueryWayOut` gives out the sender for a query together with the address that has passed, and only an address that
+has `Passed` can be connected to.
 
 `dht_addresses.spock` is the model of that, and each `bug_` model breaks it in one way. In
 `bug_checks_an_address_when_it_is_named`, a node moves after the check. The `test` blocks run the real runtime,
-the worker that asks nodes, the table and `Reach::connect` (`outbound_drive.rs`). Somebody listens at each address
+the worker that asks nodes, the table and the connections (`outbound_drive.rs`). Somebody listens at each address
 on this machine that a step names, and must hear nothing. All sockets are bound to this machine, so that no packet
 of the driver leaves it, and the system's error shows that a public address got as far as the socket.
 
