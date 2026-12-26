@@ -6,14 +6,15 @@ use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 use anyhow::{ensure, Context as _, Result};
+use bitmagnet_campaign::prelude::*;
+// `Seen` is a torrent that a source has, here.
+use bitmagnet_campaign::{assert_seen, run, Refusal, Seen as Reached};
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
-use ephyra::prelude::*;
-use ephyra::TestResult;
 use serde_json::{json, Map, Value};
 use sqlx::PgPool;
 
 use crate::jobs::{job, Job, AS_ALL_JOBS, QUEUES, STATUSES};
-use crate::{differences, reached, Differences, Sides};
+use crate::{differences, Differences, Sides};
 
 const JOBS: &str = "query($input: QueueMetricsQueryInput!) {
   queue { metrics(input: $input) {
@@ -285,6 +286,7 @@ async fn compare_jobs(
     asked: &Asked,
     moments: &[DateTime<Utc>],
     found: &mut Differences,
+    reached: &mut Reached,
 ) -> Result<()> {
     let filters = [
         ("queues", "queue", &asked.queues),
@@ -312,16 +314,16 @@ async fn compare_jobs(
         let waited = waited.as_f64().map(|seconds| (seconds * 1e6).round());
         bucket.insert("waited".to_owned(), json!(waited));
     }
-    classify(buckets.is_empty(), "no job");
-    classify(buckets.len() > 3, "jobs in several buckets");
+    reached.count(buckets.is_empty(), "no job");
+    reached.count(buckets.len() > 3, "jobs in several buckets");
     let has = |name: &str, what: fn(&Value) -> bool| buckets.iter().any(|one| what(&one[name]));
-    classify(has("waited", |it| !it.is_null()), "jobs that waited");
-    classify(has("ranAt", Value::is_null), "jobs that have not run");
-    classify(
+    reached.count(has("waited", |it| !it.is_null()), "jobs that waited");
+    reached.count(has("ranAt", Value::is_null), "jobs that have not run");
+    reached.count(
         has("count", |it| it.as_u64() > Some(1)),
         "two jobs in a bucket",
     );
-    classify(
+    reached.count(
         !buckets.is_empty() && asked.from.is_some() && !asked.queues.is_empty(),
         "jobs by time and queue",
     );
@@ -341,6 +343,7 @@ async fn compare_torrents(
     asked: &Asked,
     moments: &[DateTime<Utc>],
     found: &mut Differences,
+    reached: &mut Reached,
 ) -> Result<()> {
     const PATH: &str = "/api/torrents/metrics";
     let requests = both(asked, moments, &[("sources", "source", &asked.sources)]);
@@ -349,10 +352,10 @@ async fn compare_torrents(
         let refused = json!([400, "invalid_request"]);
         let answer = json!([status.as_u16(), rust["error"]["code"]]);
         differences("torrents of a long time", &refused, &answer, found);
-        classify(true, "torrents of a long time");
+        reached.count(true, "torrents of a long time");
         return Ok(());
     }
-    classify(asked.until.is_none(), "torrents until now");
+    reached.count(asked.until.is_none(), "torrents until now");
     let (go, rust) = answers(sides, TORRENTS, PATH, requests).await?;
     let buckets = go["torrent"]["metrics"]["buckets"].as_array();
     let buckets = buckets.context("Go's buckets")?.iter().map(|bucket| {
@@ -374,28 +377,28 @@ async fn compare_torrents(
 
     let buckets = rust["buckets"].as_array().context("buckets")?;
     let has = |updated: bool| buckets.iter().any(|one| one["updated"] == updated);
-    classify(buckets.is_empty(), "no torrent");
-    classify(has(false), "new torrents");
-    classify(has(true), "torrents that were there before");
+    reached.count(buckets.is_empty(), "no torrent");
+    reached.count(has(false), "new torrents");
+    reached.count(has(true), "torrents that were there before");
     Ok(())
 }
 
-async fn compare(sides: &Sides, it: &Scenario) -> Result<Differences> {
+async fn compare(sides: &Sides, it: &Scenario) -> Result<(Differences, Reached)> {
     let moments = it.moments();
     write(it, &moments, &sides.pool).await?;
+    let (mut found, mut reached) = (Differences::new(), Reached::nothing());
     let hour_apart = it.seen.iter().any(|seen| {
         let (first, last) = (MOMENTS[seen.first], MOMENTS[seen.last]);
         (first, last) == ("2024-01-31T23:00:00Z", "2024-02-01T00:00:00Z")
             || (first, last) == ("2024-02-01T00:00:00Z", "2024-02-01T01:00:00Z")
     });
-    classify(hour_apart, "a torrent that came back after exactly an hour");
-    let mut found = Differences::new();
+    reached.count(hour_apart, "a torrent that came back after exactly an hour");
     for asked in &it.asked {
-        compare_jobs(sides, asked, &moments, &mut found).await?;
-        compare_torrents(sides, asked, &moments, &mut found).await?;
-        classify(true, format!("buckets of one {}", asked.bucket));
+        compare_jobs(sides, asked, &moments, &mut found, &mut reached).await?;
+        compare_torrents(sides, asked, &moments, &mut found, &mut reached).await?;
+        reached.count(true, format!("buckets of one {}", asked.bucket));
     }
-    Ok(found)
+    Ok((found, reached))
 }
 
 const DATABASES: u64 = 300;
@@ -429,16 +432,12 @@ fn both_count_the_same() {
         .seed(20_261_225)
         .tests(DATABASES)
         .no_regressions();
-    let report = check(&config, scenario.with_shrink(shrink), |it: Scenario| {
+    let report = run(&config, scenario.with_shrink(shrink), |it: Scenario| {
         let found = sides.runtime.block_on(compare(&sides, &it));
-        let found = found.expect("both servers answer");
-        if found.is_empty() {
-            return TestResult::Pass;
-        }
-        let text = found.iter().map(|(part, both)| format!("{part}: {both}"));
-        TestResult::fail(text.collect::<String>())
+        let (found, reached) = found.expect("both servers answer");
+        let found = found.into_iter();
+        Refusal::of(found.map(|(part, both)| Refusal::new(format!("{part}:"), both)))?;
+        Ok(reached)
     });
-    println!("{report}");
-    report.assert_passed();
-    reached(&report, AT_LEAST);
+    assert_seen(&report, AT_LEAST.iter().copied());
 }
