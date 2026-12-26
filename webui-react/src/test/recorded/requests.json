@@ -515,7 +515,7 @@
         "query": "\n    query FileSearch($input: FileSearchInput!) {\n  torrentContent {\n    fileSearch(input: $input) {\n      totalCount\n      totalCountIsEstimate\n      hasNextPage\n      items {\n        infoHash\n        index\n        path\n        extension\n        size\n        torrentContent {\n          infoHash\n          seeders\n          leechers\n          publishedAt\n          updatedAt\n          dhtLastSeenAt\n          dhtSeenCount\n          title\n          torrent {\n            name\n            magnetUri\n          }\n        }\n      }\n    }\n  }\n}\n    ",
         "variables": {
           "input": {
-            "limit": 20,
+            "limit": 5,
             "maxSize": 1000,
             "minSize": 1,
             "offset": 0,
@@ -535,7 +535,7 @@
     },
     "json": {
       "body": {
-        "limit": 20,
+        "limit": 5,
         "order": {
           "by": "path",
           "descending": false

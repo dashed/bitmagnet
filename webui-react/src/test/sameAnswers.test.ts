@@ -143,9 +143,10 @@ const FILES: Record<string, Questions["searchFiles"][0]> = {
     query: ".mkv",
     size: {},
   },
-  // The index of paths takes nothing that is so short, so the index of files answers.
+  // The index of paths takes nothing that is so short, so the index of files answers. The recorded one
+  // shows 8 files at most.
   "by two letters and size, by path": {
-    limit: 20,
+    limit: 5,
     order: { descending: false, field: "path" },
     page: 1,
     query: "a/",

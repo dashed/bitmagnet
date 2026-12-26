@@ -329,6 +329,652 @@
         }
       }
     },
+    "found files: by size": {
+      "graphql": {
+        "status": 200,
+        "body": {
+          "data": {
+            "torrentContent": {
+              "fileSearch": {
+                "hasNextPage": false,
+                "items": [
+                  {
+                    "extension": "mkv",
+                    "index": 0,
+                    "infoHash": "0707070707070707070707070707070707070707",
+                    "path": "1080p.5.mkv",
+                    "size": 2147483648,
+                    "torrentContent": {
+                      "dhtLastSeenAt": "2024-03-02T00:00:00Z",
+                      "dhtSeenCount": 5,
+                      "infoHash": "0707070707070707070707070707070707070707",
+                      "leechers": 5,
+                      "publishedAt": "1969-12-31T23:59:59.75Z",
+                      "seeders": 2,
+                      "title": "Film 1 / Le film (1999)",
+                      "torrent": {
+                        "magnetUri": "magnet:?xt=urn:btih:0707070707070707070707070707070707070707&dn=1080p.5.mkv&xl=2147483648",
+                        "name": "1080p.5.mkv"
+                      },
+                      "updatedAt": "2024-01-01T00:00:00Z"
+                    }
+                  },
+                  {
+                    "extension": "mkv",
+                    "index": 0,
+                    "infoHash": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+                    "path": "Don't.9.mkv",
+                    "size": 1,
+                    "torrentContent": {
+                      "dhtLastSeenAt": "2024-03-02T00:00:00Z",
+                      "dhtSeenCount": 9,
+                      "infoHash": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+                      "leechers": null,
+                      "publishedAt": "2024-01-31T23:59:59Z",
+                      "seeders": 4,
+                      "title": "Don't.9.mkv",
+                      "torrent": {
+                        "magnetUri": "magnet:?xt=urn:btih:0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b&dn=Don%27t.9.mkv&xl=1",
+                        "name": "Don't.9.mkv"
+                      },
+                      "updatedAt": "2024-01-01T00:00:00Z"
+                    }
+                  },
+                  {
+                    "extension": "mkv",
+                    "index": 0,
+                    "infoHash": "0303030303030303030303030303030303030303",
+                    "path": "Matrix.1.mkv",
+                    "size": 1,
+                    "torrentContent": {
+                      "dhtLastSeenAt": "2024-03-02T00:00:00Z",
+                      "dhtSeenCount": 1,
+                      "infoHash": "0303030303030303030303030303030303030303",
+                      "leechers": 1,
+                      "publishedAt": "2024-01-01T00:00:00Z",
+                      "seeders": 0,
+                      "title": "Matrix.1.mkv",
+                      "torrent": {
+                        "magnetUri": "magnet:?xt=urn:btih:0303030303030303030303030303030303030303&dn=Matrix.1.mkv&xl=1",
+                        "name": "Matrix.1.mkv"
+                      },
+                      "updatedAt": "2024-01-01T00:00:00Z"
+                    }
+                  },
+                  {
+                    "extension": "mkv",
+                    "index": 0,
+                    "infoHash": "0808080808080808080808080808080808080808",
+                    "path": "S01E02/6.mkv",
+                    "size": 1,
+                    "torrentContent": {
+                      "dhtLastSeenAt": "2024-03-02T00:00:00Z",
+                      "dhtSeenCount": 6,
+                      "infoHash": "0808080808080808080808080808080808080808",
+                      "leechers": null,
+                      "publishedAt": "1999-01-01T00:00:00Z",
+                      "seeders": 3,
+                      "title": "S01E02_6",
+                      "torrent": {
+                        "magnetUri": "magnet:?xt=urn:btih:0808080808080808080808080808080808080808&dn=S01E02_6&xl=3221225472",
+                        "name": "S01E02_6"
+                      },
+                      "updatedAt": "2024-01-01T00:00:00Z"
+                    }
+                  },
+                  {
+                    "extension": "mkv",
+                    "index": 0,
+                    "infoHash": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+                    "path": "a/10.mkv",
+                    "size": 1,
+                    "torrentContent": {
+                      "dhtLastSeenAt": "2024-03-02T00:00:00Z",
+                      "dhtSeenCount": 10,
+                      "infoHash": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+                      "leechers": 10,
+                      "publishedAt": "2024-01-31T23:59:59.5Z",
+                      "seeders": 5,
+                      "title": "Film 1 / Le film (1999)",
+                      "torrent": {
+                        "magnetUri": "magnet:?xt=urn:btih:0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c&dn=a_10&xl=1000",
+                        "name": "a_10"
+                      },
+                      "updatedAt": "2024-01-01T00:00:00Z"
+                    }
+                  },
+                  {
+                    "extension": "mkv",
+                    "index": 0,
+                    "infoHash": "0404040404040404040404040404040404040404",
+                    "path": "matrix/2.mkv",
+                    "size": 1,
+                    "torrentContent": {
+                      "dhtLastSeenAt": "2024-03-02T00:00:00Z",
+                      "dhtSeenCount": 2,
+                      "infoHash": "0404040404040404040404040404040404040404",
+                      "leechers": 2,
+                      "publishedAt": "2024-01-31T23:59:59Z",
+                      "seeders": 1,
+                      "title": "matrix_2",
+                      "torrent": {
+                        "magnetUri": "magnet:?xt=urn:btih:0404040404040404040404040404040404040404&dn=matrix_2&xl=1000",
+                        "name": "matrix_2"
+                      },
+                      "updatedAt": "2024-01-01T00:00:00Z"
+                    }
+                  },
+                  {
+                    "extension": "mkv",
+                    "index": 0,
+                    "infoHash": "0101010101010101010101010101010101010101",
+                    "path": "a.mkv",
+                    "size": 0,
+                    "torrentContent": {
+                      "dhtLastSeenAt": null,
+                      "dhtSeenCount": 0,
+                      "infoHash": "0101010101010101010101010101010101010101",
+                      "leechers": null,
+                      "publishedAt": "2024-01-01T00:00:00Z",
+                      "seeders": 0,
+                      "title": "Film 0",
+                      "torrent": {
+                        "magnetUri": "magnet:?xt=urn:btih:0101010101010101010101010101010101010101&dn=a.mkv&xl=0",
+                        "name": "a.mkv"
+                      },
+                      "updatedAt": "2024-01-01T00:00:00Z"
+                    }
+                  }
+                ],
+                "totalCount": 7,
+                "totalCountIsEstimate": true
+              }
+            }
+          }
+        }
+      },
+      "json": {
+        "status": 200,
+        "body": {
+          "backend": "path_index",
+          "hasNextPage": false,
+          "incomplete": [],
+          "items": [
+            {
+              "extension": "mkv",
+              "index": 0,
+              "infoHash": "0707070707070707070707070707070707070707",
+              "path": "1080p.5.mkv",
+              "size": 2147483648,
+              "torrent": {
+                "dhtLastSeenAt": "2024-03-02T00:00:00Z",
+                "dhtSeenCount": 5,
+                "leechers": 5,
+                "magnetUri": "magnet:?xt=urn:btih:0707070707070707070707070707070707070707&dn=1080p.5.mkv&xl=2147483648",
+                "name": "1080p.5.mkv",
+                "publishedAt": "1969-12-31T23:59:59.75Z",
+                "seeders": 2,
+                "title": "Film 1 / Le film (1999)",
+                "updatedAt": "2024-01-01T00:00:00Z"
+              }
+            },
+            {
+              "extension": "mkv",
+              "index": 0,
+              "infoHash": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+              "path": "Don't.9.mkv",
+              "size": 1,
+              "torrent": {
+                "dhtLastSeenAt": "2024-03-02T00:00:00Z",
+                "dhtSeenCount": 9,
+                "leechers": null,
+                "magnetUri": "magnet:?xt=urn:btih:0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b&dn=Don%27t.9.mkv&xl=1",
+                "name": "Don't.9.mkv",
+                "publishedAt": "2024-01-31T23:59:59Z",
+                "seeders": 4,
+                "title": "Don't.9.mkv",
+                "updatedAt": "2024-01-01T00:00:00Z"
+              }
+            },
+            {
+              "extension": "mkv",
+              "index": 0,
+              "infoHash": "0303030303030303030303030303030303030303",
+              "path": "Matrix.1.mkv",
+              "size": 1,
+              "torrent": {
+                "dhtLastSeenAt": "2024-03-02T00:00:00Z",
+                "dhtSeenCount": 1,
+                "leechers": 1,
+                "magnetUri": "magnet:?xt=urn:btih:0303030303030303030303030303030303030303&dn=Matrix.1.mkv&xl=1",
+                "name": "Matrix.1.mkv",
+                "publishedAt": "2024-01-01T00:00:00Z",
+                "seeders": 0,
+                "title": "Matrix.1.mkv",
+                "updatedAt": "2024-01-01T00:00:00Z"
+              }
+            },
+            {
+              "extension": "mkv",
+              "index": 0,
+              "infoHash": "0808080808080808080808080808080808080808",
+              "path": "S01E02/6.mkv",
+              "size": 1,
+              "torrent": {
+                "dhtLastSeenAt": "2024-03-02T00:00:00Z",
+                "dhtSeenCount": 6,
+                "leechers": null,
+                "magnetUri": "magnet:?xt=urn:btih:0808080808080808080808080808080808080808&dn=S01E02_6&xl=3221225472",
+                "name": "S01E02_6",
+                "publishedAt": "1999-01-01T00:00:00Z",
+                "seeders": 3,
+                "title": "S01E02_6",
+                "updatedAt": "2024-01-01T00:00:00Z"
+              }
+            },
+            {
+              "extension": "mkv",
+              "index": 0,
+              "infoHash": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+              "path": "a/10.mkv",
+              "size": 1,
+              "torrent": {
+                "dhtLastSeenAt": "2024-03-02T00:00:00Z",
+                "dhtSeenCount": 10,
+                "leechers": 10,
+                "magnetUri": "magnet:?xt=urn:btih:0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c&dn=a_10&xl=1000",
+                "name": "a_10",
+                "publishedAt": "2024-01-31T23:59:59.5Z",
+                "seeders": 5,
+                "title": "Film 1 / Le film (1999)",
+                "updatedAt": "2024-01-01T00:00:00Z"
+              }
+            },
+            {
+              "extension": "mkv",
+              "index": 0,
+              "infoHash": "0404040404040404040404040404040404040404",
+              "path": "matrix/2.mkv",
+              "size": 1,
+              "torrent": {
+                "dhtLastSeenAt": "2024-03-02T00:00:00Z",
+                "dhtSeenCount": 2,
+                "leechers": 2,
+                "magnetUri": "magnet:?xt=urn:btih:0404040404040404040404040404040404040404&dn=matrix_2&xl=1000",
+                "name": "matrix_2",
+                "publishedAt": "2024-01-31T23:59:59Z",
+                "seeders": 1,
+                "title": "matrix_2",
+                "updatedAt": "2024-01-01T00:00:00Z"
+              }
+            },
+            {
+              "extension": "mkv",
+              "index": 0,
+              "infoHash": "0101010101010101010101010101010101010101",
+              "path": "a.mkv",
+              "size": 0,
+              "torrent": {
+                "dhtLastSeenAt": null,
+                "dhtSeenCount": 0,
+                "leechers": null,
+                "magnetUri": "magnet:?xt=urn:btih:0101010101010101010101010101010101010101&dn=a.mkv&xl=0",
+                "name": "a.mkv",
+                "publishedAt": "2024-01-01T00:00:00Z",
+                "seeders": 0,
+                "title": "Film 0",
+                "updatedAt": "2024-01-01T00:00:00Z"
+              }
+            }
+          ],
+          "moreMatch": false,
+          "total": {
+            "count": 7,
+            "isEstimate": false
+          }
+        }
+      }
+    },
+    "found files: by the seeders of the torrent, second page": {
+      "graphql": {
+        "status": 200,
+        "body": {
+          "data": {
+            "torrentContent": {
+              "fileSearch": {
+                "hasNextPage": true,
+                "items": [
+                  {
+                    "extension": "mkv",
+                    "index": 0,
+                    "infoHash": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+                    "path": "Don't.9.mkv",
+                    "size": 1,
+                    "torrentContent": {
+                      "dhtLastSeenAt": "2024-03-02T00:00:00Z",
+                      "dhtSeenCount": 9,
+                      "infoHash": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+                      "leechers": null,
+                      "publishedAt": "2024-01-31T23:59:59Z",
+                      "seeders": 4,
+                      "title": "Don't.9.mkv",
+                      "torrent": {
+                        "magnetUri": "magnet:?xt=urn:btih:0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b&dn=Don%27t.9.mkv&xl=1",
+                        "name": "Don't.9.mkv"
+                      },
+                      "updatedAt": "2024-01-01T00:00:00Z"
+                    }
+                  }
+                ],
+                "totalCount": 7,
+                "totalCountIsEstimate": true
+              }
+            }
+          }
+        }
+      },
+      "json": {
+        "status": 200,
+        "body": {
+          "backend": "path_index",
+          "hasNextPage": true,
+          "incomplete": [],
+          "items": [
+            {
+              "extension": "mkv",
+              "index": 0,
+              "infoHash": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+              "path": "Don't.9.mkv",
+              "size": 1,
+              "torrent": {
+                "dhtLastSeenAt": "2024-03-02T00:00:00Z",
+                "dhtSeenCount": 9,
+                "leechers": null,
+                "magnetUri": "magnet:?xt=urn:btih:0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b&dn=Don%27t.9.mkv&xl=1",
+                "name": "Don't.9.mkv",
+                "publishedAt": "2024-01-31T23:59:59Z",
+                "seeders": 4,
+                "title": "Don't.9.mkv",
+                "updatedAt": "2024-01-01T00:00:00Z"
+              }
+            }
+          ],
+          "moreMatch": false,
+          "total": {
+            "count": 7,
+            "isEstimate": false
+          }
+        }
+      }
+    },
+    "found files: by two letters and size, by path": {
+      "graphql": {
+        "status": 200,
+        "body": {
+          "data": null,
+          "errors": [
+            {
+              "message": "file search offset exceeds the sidecar result window: offset=0 limit=20 max_rows=8",
+              "path": [
+                "torrentContent",
+                "fileSearch"
+              ]
+            }
+          ]
+        }
+      },
+      "json": {
+        "status": 200,
+        "body": {
+          "backend": "file_index",
+          "hasNextPage": false,
+          "incomplete": [],
+          "items": [
+            {
+              "extension": "mkv",
+              "index": 0,
+              "infoHash": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+              "path": "a/10.mkv",
+              "size": 1,
+              "torrent": {
+                "dhtLastSeenAt": "2024-03-02T00:00:00Z",
+                "dhtSeenCount": 10,
+                "leechers": 10,
+                "magnetUri": "magnet:?xt=urn:btih:0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c&dn=a_10&xl=1000",
+                "name": "a_10",
+                "publishedAt": "2024-01-31T23:59:59.5Z",
+                "seeders": 5,
+                "title": "Film 1 / Le film (1999)",
+                "updatedAt": "2024-01-01T00:00:00Z"
+              }
+            },
+            {
+              "extension": "srt",
+              "index": 1,
+              "infoHash": "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c",
+              "path": "a/10.srt",
+              "size": 1,
+              "torrent": {
+                "dhtLastSeenAt": "2024-03-02T00:00:00Z",
+                "dhtSeenCount": 10,
+                "leechers": 10,
+                "magnetUri": "magnet:?xt=urn:btih:0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c&dn=a_10&xl=1000",
+                "name": "a_10",
+                "publishedAt": "2024-01-31T23:59:59.5Z",
+                "seeders": 5,
+                "title": "Film 1 / Le film (1999)",
+                "updatedAt": "2024-01-01T00:00:00Z"
+              }
+            }
+          ],
+          "moreMatch": false,
+          "total": {
+            "count": 2,
+            "isEstimate": false
+          }
+        }
+      }
+    },
+    "found files: nothing": {
+      "graphql": {
+        "status": 200,
+        "body": {
+          "data": {
+            "torrentContent": {
+              "fileSearch": {
+                "hasNextPage": false,
+                "items": [],
+                "totalCount": 0,
+                "totalCountIsEstimate": true
+              }
+            }
+          }
+        }
+      },
+      "json": {
+        "status": 200,
+        "body": {
+          "backend": "path_index",
+          "hasNextPage": false,
+          "incomplete": [],
+          "items": [],
+          "moreMatch": false,
+          "total": {
+            "count": 0,
+            "isEstimate": false
+          }
+        }
+      }
+    },
+    "found paths: all": {
+      "graphql": {
+        "status": 200,
+        "body": {
+          "data": {
+            "torrentContent": {
+              "collapsePaths": {
+                "groups": [
+                  {
+                    "infoHashes": [
+                      "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c"
+                    ],
+                    "path": "a/10.mkv"
+                  },
+                  {
+                    "infoHashes": [
+                      "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"
+                    ],
+                    "path": "Don't.9.mkv"
+                  },
+                  {
+                    "infoHashes": [
+                      "0808080808080808080808080808080808080808"
+                    ],
+                    "path": "S01E02/6.mkv"
+                  },
+                  {
+                    "infoHashes": [
+                      "0707070707070707070707070707070707070707"
+                    ],
+                    "path": "1080p.5.mkv"
+                  },
+                  {
+                    "infoHashes": [
+                      "0404040404040404040404040404040404040404"
+                    ],
+                    "path": "matrix/2.mkv"
+                  },
+                  {
+                    "infoHashes": [
+                      "0303030303030303030303030303030303030303"
+                    ],
+                    "path": "Matrix.1.mkv"
+                  },
+                  {
+                    "infoHashes": [
+                      "0101010101010101010101010101010101010101"
+                    ],
+                    "path": "a.mkv"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "json": {
+        "status": 200,
+        "body": {
+          "hasNextPage": false,
+          "incomplete": [],
+          "items": [
+            {
+              "infoHashes": [
+                "0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c"
+              ],
+              "path": "a/10.mkv"
+            },
+            {
+              "infoHashes": [
+                "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"
+              ],
+              "path": "Don't.9.mkv"
+            },
+            {
+              "infoHashes": [
+                "0808080808080808080808080808080808080808"
+              ],
+              "path": "S01E02/6.mkv"
+            },
+            {
+              "infoHashes": [
+                "0707070707070707070707070707070707070707"
+              ],
+              "path": "1080p.5.mkv"
+            },
+            {
+              "infoHashes": [
+                "0404040404040404040404040404040404040404"
+              ],
+              "path": "matrix/2.mkv"
+            },
+            {
+              "infoHashes": [
+                "0303030303030303030303030303030303030303"
+              ],
+              "path": "Matrix.1.mkv"
+            },
+            {
+              "infoHashes": [
+                "0101010101010101010101010101010101010101"
+              ],
+              "path": "a.mkv"
+            }
+          ],
+          "moreMatch": false
+        }
+      }
+    },
+    "found paths: nothing": {
+      "graphql": {
+        "status": 200,
+        "body": {
+          "data": {
+            "torrentContent": {
+              "collapsePaths": {
+                "groups": []
+              }
+            }
+          }
+        }
+      },
+      "json": {
+        "status": 200,
+        "body": {
+          "hasNextPage": false,
+          "incomplete": [],
+          "items": [],
+          "moreMatch": false
+        }
+      }
+    },
+    "found paths: second page": {
+      "graphql": {
+        "status": 200,
+        "body": {
+          "data": {
+            "torrentContent": {
+              "collapsePaths": {
+                "groups": [
+                  {
+                    "infoHashes": [
+                      "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"
+                    ],
+                    "path": "Don't.9.mkv"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "json": {
+        "status": 200,
+        "body": {
+          "hasNextPage": true,
+          "incomplete": [],
+          "items": [
+            {
+              "infoHashes": [
+                "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"
+              ],
+              "path": "Don't.9.mkv"
+            }
+          ],
+          "moreMatch": false
+        }
+      }
+    },
     "health": {
       "graphql": {
         "status": 200,
@@ -13387,6 +14033,54 @@
             "count": 0,
             "isEstimate": false
           }
+        }
+      }
+    },
+    "suggested paths: a folder": {
+      "graphql": {
+        "status": 200,
+        "body": {
+          "data": {
+            "torrentContent": {
+              "pathTypeahead": {
+                "suggestions": [
+                  "a/10.mkv",
+                  "a/10.srt"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "json": {
+        "status": 200,
+        "body": {
+          "incomplete": [],
+          "suggestions": [
+            "a/10.mkv",
+            "a/10.srt"
+          ]
+        }
+      }
+    },
+    "suggested paths: nothing": {
+      "graphql": {
+        "status": 200,
+        "body": {
+          "data": {
+            "torrentContent": {
+              "pathTypeahead": {
+                "suggestions": []
+              }
+            }
+          }
+        }
+      },
+      "json": {
+        "status": 200,
+        "body": {
+          "incomplete": [],
+          "suggestions": []
         }
       }
     },
