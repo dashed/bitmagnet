@@ -209,7 +209,6 @@ bitmagnet-model Content::content_ref
 bitmagnet-model ContentRef
 bitmagnet-model FileType::from_path
 bitmagnet-model FileType::to_proto_value
-bitmagnet-model TorrentFileSummary::from_files
 bitmagnet-parquet AGG_EXT
 bitmagnet-parquet AGG_TORRENT_EXT
 bitmagnet-parquet FACT

@@ -56,6 +56,17 @@ impl SaveError {
         }
     }
 
+    /// The error itself, without what it means for something that was to be saved.
+    pub fn into_source(self) -> Source {
+        match self {
+            Self::Busy(source)
+            | Self::Rejected(source)
+            | Self::TooMuch(source)
+            | Self::Failed(source)
+            | Self::Unknown(source) => source,
+        }
+    }
+
     pub(crate) const fn answer(&self) -> Answer {
         match self {
             Self::Busy(_) => Answer::Busy,

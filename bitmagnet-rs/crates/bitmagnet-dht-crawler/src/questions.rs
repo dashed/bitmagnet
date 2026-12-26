@@ -51,10 +51,7 @@ impl From<BoundedError> for DhtLookupError {
         match SaveError::from(error) {
             // PostgreSQL refuses a value of the statement, and would do it again.
             SaveError::Rejected(source) => Self::unusable(source),
-            SaveError::Busy(source)
-            | SaveError::TooMuch(source)
-            | SaveError::Failed(source)
-            | SaveError::Unknown(source) => Self::no_answer(source),
+            error => Self::no_answer(error.into_source()),
         }
     }
 }
