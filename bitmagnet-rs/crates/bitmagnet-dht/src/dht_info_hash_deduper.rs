@@ -7,10 +7,13 @@
 //! BoomFilters dependency; exact random decrement offsets and retention age
 //! deliberately do not.
 
+use std::collections::HashSet;
 #[cfg(test)]
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
+#[cfg(test)]
+use std::time::Duration;
 
 use bitmagnet_bloom::{
     DecrementStartSource as BloomDecrementStartSource, RandomDecrementStartSource,
@@ -23,6 +26,9 @@ const CELL_COUNT: usize = 10_000_000;
 const BITS_PER_CELL: usize = 2;
 const HASH_FUNCTIONS: usize = 5;
 const DECREMENT_CELLS: usize = 49;
+/// How many info hashes [`DhtInfoHashDeduper::take_again`] remembers. If there are more, all of them have to
+/// wait until the filter forgets them.
+const MAX_AGAIN: usize = 10_000;
 #[cfg(test)]
 const MAX_CELL_VALUE: u8 = 3;
 #[cfg(test)]
@@ -36,13 +42,69 @@ const CELL_PAYLOAD_BYTES: usize = CELL_COUNT * BITS_PER_CELL / 8;
 /// allocates exactly 2,500,000 bytes for packed cells, excluding ordinary Rust
 /// allocation and synchronization overhead.
 #[derive(Clone)]
-pub struct DhtInfoHashDeduper {
+pub(crate) struct DhtInfoHashDeduper {
     inner: Arc<Mutex<DhtInfoHashDeduperState>>,
 }
 
 struct DhtInfoHashDeduperState {
-    filter: StableBloomFilter,
-    decrement_starts: DecrementStartSource,
+    filter: Filter,
+    /// Info hashes that the filter knows, and that are new once more all the same.
+    again: HashSet<Id20>,
+}
+
+enum Filter {
+    Stable {
+        cells: StableBloomFilter,
+        decrement_starts: DecrementStartSource,
+    },
+    /// Forgets each info hash after this time, and not at random. That is for a driver.
+    #[cfg(test)]
+    Timed {
+        time: Duration,
+        until: HashMap<Id20, tokio::time::Instant>,
+    },
+}
+
+impl Filter {
+    fn test(&self, info_hash: Id20) -> bool {
+        match self {
+            Self::Stable { cells, .. } => cells.test(info_hash.as_bytes()),
+            #[cfg(test)]
+            Self::Timed { until, .. } => until
+                .get(&info_hash)
+                .is_some_and(|until| *until > tokio::time::Instant::now()),
+        }
+    }
+
+    fn add(&mut self, info_hash: Id20) {
+        match self {
+            Self::Stable {
+                cells,
+                decrement_starts,
+            } => {
+                cells.add(info_hash.as_bytes(), decrement_starts);
+            }
+            #[cfg(test)]
+            Self::Timed { time, until } => {
+                until.insert(info_hash, tokio::time::Instant::now() + *time);
+            }
+        }
+    }
+
+    fn test_and_add(&mut self, info_hash: Id20) -> bool {
+        match self {
+            Self::Stable {
+                cells,
+                decrement_starts,
+            } => cells.test_and_add(info_hash.as_bytes(), decrement_starts),
+            #[cfg(test)]
+            Self::Timed { .. } => {
+                let is_known = self.test(info_hash);
+                self.add(info_hash);
+                is_known
+            }
+        }
+    }
 }
 
 enum DecrementStartSource {
@@ -51,16 +113,9 @@ enum DecrementStartSource {
     Scripted(VecDeque<usize>),
 }
 
-impl Default for DhtInfoHashDeduper {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl DhtInfoHashDeduper {
     /// Construct one fresh filter with the fixed Go production geometry.
-    #[must_use]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::with_source(DecrementStartSource::Random(
             RandomDecrementStartSource::new(),
         ))
@@ -71,24 +126,81 @@ impl DhtInfoHashDeduper {
     /// `true` means the hash appeared present immediately before this call;
     /// `false` means at least one membership cell was zero. Neither result is
     /// exact set membership. The stable-eviction mutation runs for both results.
-    #[must_use]
-    pub fn test_and_add(&self, info_hash: Id20) -> bool {
+    pub(crate) fn test_and_add(&self, info_hash: Id20) -> bool {
         let mut state = self
             .inner
             .lock()
             .expect("DHT info-hash deduper state lock poisoned");
-        let state = &mut *state;
-        state
-            .filter
-            .test_and_add(info_hash.as_bytes(), &mut state.decrement_starts)
+        let is_known = state.filter.test_and_add(info_hash);
+        let again = state.again.remove(&info_hash);
+        is_known && !again
+    }
+
+    /// Whether the filter has the info hash, which is only added if it hasn't. So each one is
+    /// forgotten at some point, however often it turns up.
+    pub(crate) fn test_or_add(&self, info_hash: Id20) -> bool {
+        let mut state = self
+            .inner
+            .lock()
+            .expect("DHT info-hash deduper state lock poisoned");
+        let again = state.again.remove(&info_hash);
+        if state.filter.test(info_hash) && !again {
+            return true;
+        }
+        state.filter.add(info_hash);
+        false
+    }
+
+    /// The next call says that this info hash is new. That is for one whose lookup ended for
+    /// a reason that has nothing to do with it.
+    pub(crate) fn take_again(&self, info_hash: Id20) {
+        let mut state = self
+            .inner
+            .lock()
+            .expect("DHT info-hash deduper state lock poisoned");
+        if state.again.len() >= MAX_AGAIN {
+            state.again.clear();
+        }
+        state.again.insert(info_hash);
     }
 
     fn with_source(decrement_starts: DecrementStartSource) -> Self {
+        Self::with_filter(Filter::Stable {
+            cells: StableBloomFilter::new(deduper_geometry()),
+            decrement_starts,
+        })
+    }
+
+    fn with_filter(filter: Filter) -> Self {
         Self {
             inner: Arc::new(Mutex::new(DhtInfoHashDeduperState {
-                filter: StableBloomFilter::new(deduper_geometry()),
-                decrement_starts,
+                filter,
+                again: HashSet::new(),
             })),
+        }
+    }
+
+    /// Forgets each info hash after this time.
+    #[cfg(test)]
+    pub(crate) fn timed(time: Duration) -> Self {
+        Self::with_filter(Filter::Timed {
+            time,
+            until: HashMap::new(),
+        })
+    }
+
+    /// For how long it still has this info hash, if it forgets after a time.
+    #[cfg(test)]
+    pub(crate) fn time_left(&self, info_hash: Id20) -> Duration {
+        let state = self.inner.lock().unwrap();
+        let Filter::Timed { until, .. } = &state.filter else {
+            panic!("this filter forgets at random");
+        };
+        match until.get(&info_hash) {
+            Some(until) if !state.again.contains(&info_hash) => {
+                until.saturating_duration_since(tokio::time::Instant::now())
+            }
+            _ => Duration::ZERO,
         }
     }
 
@@ -164,10 +276,13 @@ mod tests {
         assert_eq!(CELL_PAYLOAD_BYTES, 2_500_000);
         assert_send_sync::<DhtInfoHashDeduper>();
 
-        let deduper = DhtInfoHashDeduper::default();
+        let deduper = DhtInfoHashDeduper::new();
         let state = deduper.inner.lock().unwrap();
-        assert_eq!(state.filter.geometry(), deduper_geometry());
-        assert_eq!(state.filter.packed_cells().len(), CELL_PAYLOAD_BYTES);
+        let Filter::Stable { cells, .. } = &state.filter else {
+            panic!("the crawler has a stable Bloom filter");
+        };
+        assert_eq!(cells.geometry(), deduper_geometry());
+        assert_eq!(cells.packed_cells().len(), CELL_PAYLOAD_BYTES);
     }
 
     #[test]
@@ -243,6 +358,20 @@ mod tests {
         assert!(deduper.test_and_add(info_hash));
     }
 
+    /// There is a start for each hash that is added, and adding one more would panic.
+    #[test]
+    fn a_known_hash_is_not_added_again() {
+        let info_hash = id("00000000000000000000000000000000000000a1");
+        let deduper = DhtInfoHashDeduper::with_decrement_starts([5_000_000, 5_000_000]);
+
+        assert!(!deduper.test_or_add(info_hash));
+        assert!(deduper.test_or_add(info_hash));
+        assert!(deduper.test_or_add(info_hash));
+        deduper.take_again(info_hash);
+        assert!(!deduper.test_or_add(info_hash));
+        assert!(deduper.test_or_add(info_hash));
+    }
+
     #[test]
     fn scripted_stable_eviction_can_make_a_prior_hash_absent() {
         let victim = id("00000000000000000000000000000000000000a1");
@@ -274,6 +403,34 @@ mod tests {
         assert!(!first.test_and_add(info_hash));
         assert!(clone.test_and_add(info_hash));
         assert!(!separate.test_and_add(info_hash));
+    }
+
+    #[test]
+    fn an_info_hash_that_comes_again_is_new_once_more() {
+        let info_hash = id("00000000000000000000000000000000000000a1");
+        let deduper = DhtInfoHashDeduper::new();
+        let again = deduper.clone();
+        assert!(!deduper.test_and_add(info_hash));
+        again.take_again(info_hash);
+        assert!(!deduper.test_and_add(info_hash));
+        assert!(deduper.test_and_add(info_hash));
+
+        // Also if the filter did not know it.
+        let other = id("00000000000000000000000000000000000000b2");
+        again.take_again(other);
+        assert!(!deduper.test_and_add(other));
+        assert!(deduper.test_and_add(other));
+    }
+
+    #[test]
+    fn it_remembers_a_limited_number_of_those_that_come_again() {
+        let deduper = DhtInfoHashDeduper::new();
+        for number in 0..=MAX_AGAIN as u64 {
+            let mut info_hash = [0; 20];
+            info_hash[..8].copy_from_slice(&number.to_be_bytes());
+            deduper.take_again(Id20::from_slice(&info_hash).unwrap());
+        }
+        assert_eq!(deduper.inner.lock().unwrap().again.len(), 1);
     }
 
     #[test]

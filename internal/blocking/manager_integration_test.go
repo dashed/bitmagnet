@@ -83,6 +83,35 @@ func TestHashesThatCanWaitSurviveAFailedDeletion(t *testing.T) {
 		[]protocol.ID{refused, before, both, during}, []protocol.ID{refused})
 }
 
+// Everybody who filters waits for a flush. If it never ended, the crawler would stand still without an error.
+func TestAFlushWithoutAConnectionEnds(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPool(t)
+	hashes := []protocol.ID{testHash(1)}
+
+	m := newTestManager(pool)
+	m.maxFlushTime = 100 * time.Millisecond
+
+	taken := pool.AcquireAllIdle(ctx)
+	for len(taken) < int(pool.Config().MaxConns) {
+		conn, err := pool.Acquire(ctx)
+		require.NoError(t, err)
+
+		taken = append(taken, conn)
+	}
+
+	_, err := m.Filter(ctx, hashes)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	for _, conn := range taken {
+		conn.Release()
+	}
+
+	m.maxFlushTime = time.Minute
+
+	requireAllowed(t, m, hashes, hashes)
+}
+
 func newTestPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 
@@ -99,6 +128,7 @@ func newTestManager(pool *pgxpool.Pool) *manager {
 		buffer:        make(map[protocol.ID]struct{}),
 		maxBufferSize: 1000,
 		maxFlushWait:  time.Hour,
+		maxFlushTime:  time.Minute,
 	}
 }
 

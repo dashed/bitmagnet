@@ -1,6 +1,6 @@
 // The JSON API of the Rust server. Its types are generated from the server's own description.
 
-import type { Backend, HttpRequest, Operation, OperationName } from "./backend";
+import type { Backend, HttpRequest, Operation } from "./backend";
 import { type Failure, OTHER_SERVER } from "./failure";
 import type { components, paths } from "./generated/openapi";
 import type {
@@ -48,14 +48,20 @@ const TIME_LIMIT_MS = 60_000;
 /** With each code that a server can give. One that is missing here does not compile. */
 const REASONS: Record<Schemas["ErrorCode"], Failure["reason"]> = {
   busy: "refused",
+  foreign_page: "refused",
   // Something broke in the middle of it.
   internal: "unclear",
   invalid_request: "refused",
   method_not_allowed: "other_server",
   not_found: "other_server",
   not_json: "refused",
+  // The server has lost the answer of its database, so it doesn't know either.
+  outcome_unknown: "unclear",
+  read_only: "refused",
   timed_out: "timed_out",
   too_large: "refused",
+  torrents_not_found: "refused",
+  torrents_replaced: "refused",
   unavailable: "refused",
 };
 
@@ -208,5 +214,3 @@ export const json: Backend<Ready> = {
   },
   timeLimitMs: TIME_LIMIT_MS,
 };
-
-export type MissingInJson = Exclude<OperationName, Ready>;

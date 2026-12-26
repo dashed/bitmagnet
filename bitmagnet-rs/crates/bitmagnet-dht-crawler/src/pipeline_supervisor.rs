@@ -39,7 +39,8 @@ use bitmagnet_dht::{
     DhtDiscoveryStatsHandle, DhtInboundStats, DhtInboundStatsSnapshot, DhtInfoHashTriageInput,
     DhtOldestNodeFindProducerStats, DhtOldestNodePingProducerStats, DhtRuntime, DhtRuntimeClient,
     DhtRuntimeExit, DhtRuntimeHealthHandle, DhtRuntimeHealthSnapshot, DhtRuntimeHealthStatus,
-    DhtRuntimeStartError, DhtSampleInfoHashesProducerStats, DhtSampleInfoHashesWorkerStats, KTable,
+    DhtRuntimeStartError, DhtSampleInfoHashesProducerStats, DhtSampleInfoHashesWorkerStats,
+    DhtTriedInfoHashesCounts, KTable,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
@@ -48,9 +49,10 @@ use crate::course::{
     Course, DhtCrawlerPipelineDownstreamChild, DhtCrawlerPipelineLifecycle,
     DhtCrawlerPipelineTrigger, Happened, Orders, Part,
 };
+use crate::lookup_end::Lookups;
 use crate::search::{Search, SearchEnd};
 use crate::{
-    random_metainfo_peer_id, DhtCrawlerAppProjection, DhtCrawlerAppProjectionError,
+    random_metainfo_peer_id, DhtBudgetStats, DhtCrawlerAppProjection, DhtCrawlerAppProjectionError,
     DhtCrawlerDownstreamComposition, DhtCrawlerDownstreamStatsHandle, DhtCrawlerDownstreamWorkers,
     DhtCrawlerStagePlaces, DhtGetPeersWorkerExit, DhtGetPeersWorkerStats, DhtInfoHashTriageStats,
     DhtInfoHashTriageWorkerExit, DhtPersistSourceWorkerExit, DhtPersistSourceWorkerStats,
@@ -302,6 +304,7 @@ pub struct DhtCrawlerPipelineMaintenanceObservabilitySnapshot {
     pub ping: DhtDiscoveredNodePingStats,
     pub find_node: DhtDiscoveredNodeFindStats,
     pub sample_infohashes_worker: DhtSampleInfoHashesWorkerStats,
+    pub tried_info_hashes: DhtTriedInfoHashesCounts,
     pub oldest_find: DhtOldestNodeFindProducerStats,
     pub oldest_ping: DhtOldestNodePingProducerStats,
     pub bootstrap_ping: DhtBootstrapPingProducerStats,
@@ -317,6 +320,8 @@ pub struct DhtCrawlerPipelineDownstreamObservabilitySnapshot {
     pub persist_torrent: DhtPersistTorrentWorkerStats,
     pub scrape: DhtScrapeWorkerStats,
     pub persist_source: DhtPersistSourceWorkerStats,
+    /// The memory for what peers have sent.
+    pub budget: DhtBudgetStats,
     pub places: DhtCrawlerPipelinePlaces,
 }
 
@@ -451,6 +456,7 @@ impl DhtCrawlerPipelineObservabilityHandle {
                 ping: self.maintenance.ping.snapshot(),
                 find_node: self.maintenance.find_node.snapshot(),
                 sample_infohashes_worker: self.maintenance.sample_infohashes_worker.snapshot(),
+                tried_info_hashes: self.maintenance.tried_info_hashes.counts(),
                 oldest_find: self.maintenance.oldest_find.snapshot(),
                 oldest_ping: self.maintenance.oldest_ping.snapshot(),
                 bootstrap_ping: self.maintenance.bootstrap_ping.snapshot(),
@@ -463,6 +469,7 @@ impl DhtCrawlerPipelineObservabilityHandle {
                 persist_torrent: self.downstream.persist_torrent.snapshot(),
                 scrape: self.downstream.scrape.snapshot(),
                 persist_source: self.downstream.persist_source.snapshot(),
+                budget: self.downstream.budget.stats(),
                 places: self.downstream.places(),
             },
         }
@@ -858,8 +865,9 @@ impl PipelineFactories {
             observability: _,
         } = supervisor;
         let (search, search_end) = Search::new();
-        let get_peers = get_peers.searching(search.clone());
-        let request_meta_info = request_meta_info.searching(search.clone());
+        let lookups = Lookups::heard_by(maintenance.tried_info_hashes());
+        let get_peers = get_peers.searching(search.clone()).telling(lookups.clone());
+        let request_meta_info = request_meta_info.searching(search.clone()).telling(lookups);
         let scrape = scrape.searching(search);
         (
             Self {
@@ -3009,6 +3017,7 @@ mod tests {
                     ping: DhtDiscoveredNodePingStats::default(),
                     find_node: DhtDiscoveredNodeFindStats::default(),
                     sample_infohashes_worker: DhtSampleInfoHashesWorkerStats::default(),
+                    tried_info_hashes: DhtTriedInfoHashesCounts::default(),
                     oldest_find: DhtOldestNodeFindProducerStats::default(),
                     oldest_ping: DhtOldestNodePingProducerStats::default(),
                     bootstrap_ping: DhtBootstrapPingProducerStats::default(),
@@ -3024,6 +3033,7 @@ mod tests {
                     persist_torrent: DhtPersistTorrentWorkerStats::default(),
                     scrape: DhtScrapeWorkerStats::default(),
                     persist_source: DhtPersistSourceWorkerStats::default(),
+                    budget: DhtBudgetStats::default(),
                     places: initial.downstream.places,
                 }
             );

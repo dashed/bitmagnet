@@ -12,7 +12,7 @@ exports[`what Go is asked > by a new classification of all torrents of some kind
           null,
         ],
         "localSearchDisabled": false,
-        "purge": true,
+        "purge": false,
       },
     },
   ],
