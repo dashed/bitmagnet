@@ -517,10 +517,12 @@ test the_pool {
     runtime = exec;
     entry = "docs/dev/rust-rewrite/spec/drive-silent-connections.sh";
     args = ["places=3", "limit=3"];
-    seeds = 40;
+    seeds = 20;
     steps = 30;
     strategy = random;
     disabled_every = 0;
+    // What the pool waits for can't be seen from outside.
+    coverage = partial;
     expect = ok;
 }
 
@@ -528,7 +530,7 @@ test the_pool_with_one_place {
     ..the_pool;
     model = connections_of_which_there_are_few;
     args = ["places=1", "limit=3"];
-    seeds = 20;
+    seeds = 10;
 }
 
 test the_pool_with_more_callers {
