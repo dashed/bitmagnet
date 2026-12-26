@@ -247,6 +247,7 @@ edits = [
   { old = "Self::WrongHash => return Reason::Peer,", new = "Self::WrongHash => Unreadable::Field," },
 ]
 caught_by = [
+  { program = "crawler", test = "request_meta_info::tests::metadata_with_another_hash_ends_nothing", message = "the second peer has the torrent" },
   { program = "crawler", test = "request_meta_info::tests::it_says_how_each_lookup_ends", message = "[1, 2] left: [([\"as_before\", \"0\", \"unreadable\"], 1)] right: [([\"as_before\", \"0\", \"failed\"], 1)]" },
 ]
 

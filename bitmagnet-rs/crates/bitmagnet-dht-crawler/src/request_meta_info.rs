@@ -1337,6 +1337,34 @@ mod tests {
         }
     }
 
+    /// Or else one peer could end the lookup for all others.
+    #[tokio::test]
+    async fn metadata_with_another_hash_ends_nothing() {
+        let (input, worker, stats, mut output, _) = worker(
+            1,
+            requester(|_, peer| {
+                Box::pin(ready(if peer == addr(1) {
+                    Err(refused(admit(VALID_HASH, b"de").unwrap_err()))
+                } else {
+                    Ok(valid_info())
+                }))
+            }),
+            successful_blocker(),
+        );
+        input
+            .send(request(1, vec![addr(1), addr(2)]))
+            .await
+            .unwrap();
+        drop(input);
+        worker.run(pending()).await;
+
+        assert!(output.try_recv().is_ok(), "the second peer has the torrent");
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.request_attempts_failed, 1);
+        assert_eq!((snapshot.allowed, snapshot.refused), (1, 0));
+        assert_normal_conservation(snapshot);
+    }
+
     /// The ports say how a peer answers. What a lookup ends with comes from all of its peers, until one had the
     /// metadata.
     #[tokio::test]
