@@ -141,7 +141,9 @@ pub(super) struct Importer {
     stop: Option<oneshot::Sender<()>>,
     time_is_up: Option<oneshot::Sender<()>>,
     said: Arc<Mutex<Vec<String>>>,
-    task: JoinHandle<Verdict>,
+    /// The client waits for the answer. The owner joins the import even if the client leaves.
+    answer: Option<oneshot::Receiver<Verdict>>,
+    task: JoinHandle<(Verdict, bool)>,
     verdict: Option<Verdict>,
 }
 
@@ -168,9 +170,17 @@ impl Importer {
         let (time_is_up, no_time_is_left) = when_told();
         let said = Arc::new(Mutex::new(Vec::new()));
         let hears = Arc::clone(&said);
+        let (mut reply, answer) = oneshot::channel();
         let task = tokio::spawn(async move {
             let say = |line| hears.lock().expect("what it has said").push(line);
-            import(feed, stopped, no_time_is_left, settings, &pool, say).await
+            let stop = async {
+                tokio::select! {
+                    () = stopped => {},
+                    () = reply.closed() => {},
+                }
+            };
+            let verdict = import(feed, stop, no_time_is_left, settings, &pool, say).await;
+            (verdict, reply.send(verdict).is_ok())
         });
         Self {
             name,
@@ -180,6 +190,7 @@ impl Importer {
             stop: Some(stop),
             time_is_up: Some(time_is_up),
             said,
+            answer: Some(answer),
             task,
             verdict: None,
         }
@@ -194,6 +205,11 @@ impl Importer {
     /// The lines are over.
     pub(super) fn end(&mut self) {
         self.input = None;
+    }
+
+    /// The client leaves without ending the upload or asking the server to stop.
+    pub(super) fn leave(&mut self) {
+        drop(self.answer.take().expect("a client is waiting"));
     }
 
     pub(super) fn stop(&mut self) {
@@ -225,11 +241,18 @@ impl Importer {
                 return Stop::Ended(verdict);
             }
             if self.task.is_finished() {
-                let verdict = (&mut self.task).await.expect("the importer");
+                let (verdict, delivered) = (&mut self.task).await.expect("the importer");
+                assert_eq!(delivered, self.answer.is_some());
+                if let Some(mut answer) = self.answer.take() {
+                    assert_eq!(answer.try_recv().expect("the answer"), verdict);
+                }
                 self.verdict = Some(verdict);
                 return Stop::Ended(verdict);
             }
-            if self.stop.is_some() && self.input.as_ref().is_some_and(Input::is_reading) {
+            if self.stop.is_some()
+                && self.answer.is_some()
+                && self.input.as_ref().is_some_and(Input::is_reading)
+            {
                 return Stop::Reads;
             }
             if database.waits_for_another(&self.name).await {

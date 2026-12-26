@@ -3,11 +3,12 @@
 # BITMAGNET_IMPORTER_TEST_DATABASE_URL names a migrated database that nothing uses at the moment. The
 # driver works in a copy of it, and drops the copy.
 #
-#   drive-import-saves.sh lines=N faults=N
+#   drive-import-saves.sh lines=N faults=N [client-leaves]
 #                         [refuses-everything | takes-silence-for-success |
 #                          takes-success-for-silence]    # break it on purpose
 #
-# N is the model's bound of that name.
+# N is the model's bound of that name. With client-leaves, a client that stops waiting
+# for its answer takes the place of a read error in the breaks step.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../../../../bitmagnet-rs"
