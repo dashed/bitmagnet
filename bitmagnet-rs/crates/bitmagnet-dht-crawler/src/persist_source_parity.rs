@@ -7,11 +7,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bitmagnet_db::SaveError;
 use bitmagnet_dht::{Id20, ScrapeBloomFilter};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::batch_write::{DhtBatchWriteError, DhtBatchWriter};
+use crate::batch_write::DhtBatchWriter;
 
 use super::{
     dht_persist_source_channel, DhtPersistSourceRequest, DhtPersistSourceWorker,
@@ -519,12 +520,9 @@ impl ScriptWriter {
 }
 
 #[async_trait]
-impl DhtBatchWriter<Vec<DhtSourceWrite>> for ScriptWriter {
-    async fn write_batch(
-        &self,
-        sources: &Vec<DhtSourceWrite>,
-    ) -> Result<Vec<Id20>, DhtBatchWriteError> {
-        self.calls.lock().unwrap().push(sources.clone());
+impl DhtBatchWriter<DhtSourceWrite> for ScriptWriter {
+    async fn write_batch(&self, sources: &[DhtSourceWrite]) -> Result<Vec<Id20>, SaveError> {
+        self.calls.lock().unwrap().push(sources.to_vec());
         Ok(vec![])
     }
 

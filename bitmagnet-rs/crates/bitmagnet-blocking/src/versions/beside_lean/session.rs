@@ -200,7 +200,6 @@ pub(super) struct Session {
     /// The numbers of PostgreSQL for those of the history.
     numbers: HashMap<String, u64>,
     pub(super) read: BTreeMap<InfoHash, InputVersion>,
-    asked: Vec<u8>,
     ours: Ours,
     /// Where the code is, in the words of Lean.
     pub(super) at: &'static str,
@@ -264,7 +263,6 @@ impl Session {
             open: BTreeMap::new(),
             numbers: HashMap::new(),
             read: BTreeMap::new(),
-            asked: Vec::new(),
             ours: Ours::Nothing,
             at: "returned",
             ended_early: None,
@@ -274,7 +272,6 @@ impl Session {
     pub(super) async fn begin(&mut self, rows: &[Key]) -> sqlx::Result<()> {
         self.numbers.clear();
         self.read.clear();
-        self.asked.clear();
         self.at = "returned";
         self.gate.got.store(0, Ordering::SeqCst);
         run(&mut self.observer, "DELETE FROM torrents".to_owned()).await?;
@@ -340,7 +337,6 @@ impl Session {
                 .collect()
         };
         let (saves, deletes) = (versions(saves), versions(deletes));
-        self.asked = torrents_of(saves.keys().chain(deletes.keys()));
         let pool = self.pool.clone();
         self.ours = Ours::Runs(tokio::spawn(async move {
             UnchangedTorrents::begin(&pool, &saves, &deletes).await
@@ -408,19 +404,12 @@ impl Session {
         });
         let saved = (saved.await).map_err(|error: sqlx::Error| error.to_string())?;
         let written = saved.commit().await.map_err(|error| with_cause(&error))?;
-        let mut answers = Answers {
+        Ok(Answers {
             saves: torrents_of(&written.saved),
             deletes: torrents_of(&written.deleted),
             changed: torrents_of(&written.changed),
-            gone: Vec::new(),
-        };
-        let known: BTreeSet<_> = [&answers.saves, &answers.deletes, &answers.changed]
-            .into_iter()
-            .flatten()
-            .collect();
-        answers.gone = self.asked.clone();
-        answers.gone.retain(|torrent| !known.contains(torrent));
-        Ok(answers)
+            gone: torrents_of(&written.gone),
+        })
     }
 
     /// The transaction with this number, which begins if it hasn't yet.

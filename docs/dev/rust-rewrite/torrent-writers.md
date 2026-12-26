@@ -6,11 +6,12 @@ A torrent gets its content from a `process_torrent` job. So whoever changes some
 
 **How a program asks:** with the function `ensure_process_torrent_jobs` in PostgreSQL. In Go that is `queue.EnsureJobsAfterCommit`, in Rust `bitmagnet-queue`. An insert into `queue_jobs` isn't enough: an equal job may have read the torrent already, and still be running.
 
-**That nothing is saved if the job can't be made** has a test for each program that asks for one, on a real PostgreSQL:
+**How each writer is checked** on PostgreSQL
 
 - Go's crawler: `TestATorrentWithoutItsJobIsNotSaved` lets each insert of a job fail.
 - Go's importer: the drivers of [`import_stream.spock`](spec/import_stream.spock) have storage that writes everything but the job.
 - Rust's crawler: the generated runs `crawler_saves` let the statement for any table fail, also the one for the jobs.
+- The Rust importer driver for [`import_saves.spock`](spec/import_saves.spock) reads back the torrents and their jobs after each step. The tests in `import_pg` check that changing a hint or source date also asks for a job.
 
 ## Changes without a job
 
@@ -70,6 +71,7 @@ Here the patterns under `every-change-asks` in [`assurance.toml`](spec/assurance
 | --- | --- | --- |
 | `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs` | `torrents`, `torrent_files`, `torrent_file_summary`, sources, pieces | in the same transaction |
 | `bitmagnet-dht-crawler/src/pg_source_batch_writer.rs` | the scrape | none, on purpose |
+| `bitmagnet-importer/src/rows.rs` | new torrents, sources, source dates and hints | in the same transaction |
 | `bitmagnet-processor/src/persist.rs` | `content` and what belongs to it, `torrent_contents`, tags | none, this is the result of one. If a job is split, its parts are asked for in the same transaction |
 | `bitmagnet-blocking/src/filter.rs`, `versions.rs` | deletes torrents, and writes the filter of blocked ones | none, there is nothing left to read |
 | `bitmagnet-queue/src/producer_pg.rs`, `claim.rs`, `cleanup.rs`, `purge.rs` | jobs. The last two delete some | the function that asks for them is called in `producer_pg.rs` alone. A torrent whose job somebody purged needs `reprocess` |

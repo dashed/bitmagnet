@@ -29,7 +29,7 @@ describe("the choice of the API", () => {
   });
 
   // `constructor` and `toString` are there in every object.
-  it.each(["deleteTorrents", "notThere", "constructor", "toString"])(
+  it.each(["searchFiles", "notThere", "constructor", "toString"])(
     "stays at GraphQL and says so if this page can't ask for it over JSON: %s",
     (name) => {
       const { problems } = choose(`graphql json=version,${name}`, null);
