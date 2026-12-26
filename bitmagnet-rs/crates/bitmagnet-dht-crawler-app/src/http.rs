@@ -12,7 +12,10 @@ use axum::{Json, Router};
 use bitmagnet_common::metrics::{
     register_computed_counters, register_computed_gauge, register_computed_gauges,
 };
-use bitmagnet_dht::{register_inbound_metrics, DhtRuntimeHealthFailure, DhtRuntimeHealthStatus};
+use bitmagnet_dht::{
+    register_inbound_metrics, register_not_asked_metrics, DhtRuntimeHealthFailure,
+    DhtRuntimeHealthStatus, WhoAsks,
+};
 use bitmagnet_dht_crawler::{
     DhtCrawlerPipelineObservabilityHandle, DhtCrawlerPipelineObservabilitySnapshot,
     DhtCrawlerPipelineObservedLifecycle, DhtCrawlerStagePlaces,
@@ -352,17 +355,44 @@ fn register_writer_metrics_from_source(source: WriterSnapshotSource) {
     register_computed_counters(
         "bitmagnet_meta_info_requester_no_room_total",
         "Total number of meta info requests that failed because of the limit for memory.",
-        "reason",
+        ["reason"],
         move || {
             let requests = requests.snapshot().downstream.request_meta_info;
             [
-                ("full", requests.request_attempts_no_memory),
-                ("too_large", requests.request_attempts_too_large),
+                (["full"], requests.request_attempts_no_memory),
+                (["too_large"], requests.request_attempts_too_large),
             ]
         },
     );
+    register_tried_info_hashes_metrics(&source);
     register_places_metrics(&source);
+    let nodes = source.clone();
+    register_not_asked_metrics(WhoAsks::DhtServer, move || {
+        nodes.snapshot().runtime.not_asked
+    });
+    let peers = source.clone();
+    register_not_asked_metrics(WhoAsks::MetaInfoRequester, move || {
+        peers.snapshot().downstream.peers_not_asked
+    });
     register_inbound_metrics(move || source.snapshot().runtime.inbound);
+}
+
+/// They are empty as long as no hash can rest.
+fn register_tried_info_hashes_metrics(source: &WriterSnapshotSource) {
+    let sampled = source.clone();
+    register_computed_counters(
+        "bitmagnet_dht_crawler_sampled_hashes_total",
+        "Total number of hashes that nodes have named, by how they rest, and by whether they go on.",
+        ["group", "result"],
+        move || sampled.snapshot().maintenance.tried_info_hashes.sampled,
+    );
+    let lookups = source.clone();
+    register_computed_counters(
+        "bitmagnet_dht_crawler_lookups_by_history_total",
+        "Total number of lookups, by how the hash rests, by how many of its lookups have failed before, and by how they end.",
+        ["group", "failures", "result"],
+        move || lookups.snapshot().maintenance.tried_info_hashes.lookups,
+    );
 }
 
 fn waiting_seconds(waits: Option<Duration>) -> f64 {
@@ -511,7 +541,10 @@ mod tests {
     use axum::body::{to_bytes, Body};
     use axum::http::Request;
     use bitmagnet_common::metrics::gather_text;
-    use bitmagnet_dht::{DhtInboundStatsSnapshot, DhtRuntimeHealthSnapshot};
+    use bitmagnet_dht::{
+        DhtInboundStatsSnapshot, DhtRuntimeHealthSnapshot, DhtTriedInfoHashesCounts,
+        NotAskedSnapshot,
+    };
     use bitmagnet_dht_crawler::{
         DhtBudgetStats, DhtCrawlerPipelineDownstreamObservabilitySnapshot,
         DhtCrawlerPipelineMaintenanceObservabilitySnapshot, DhtCrawlerPipelinePlaces,
@@ -538,9 +571,20 @@ mod tests {
                     reply_transport_failed: 19,
                     ..DhtInboundStatsSnapshot::default()
                 },
+                not_asked: NotAskedSnapshot {
+                    waiting: 73,
+                    busy: 79,
+                    not_public: 83,
+                },
                 ..DhtCrawlerPipelineRuntimeObservabilitySnapshot::default()
             },
-            maintenance: DhtCrawlerPipelineMaintenanceObservabilitySnapshot::default(),
+            maintenance: DhtCrawlerPipelineMaintenanceObservabilitySnapshot {
+                tried_info_hashes: DhtTriedInfoHashesCounts {
+                    sampled: vec![(["by_hash", "rests"], 73)],
+                    lookups: vec![(["by_address", "4+", "failed"], 79)],
+                },
+                ..DhtCrawlerPipelineMaintenanceObservabilitySnapshot::default()
+            },
             downstream: DhtCrawlerPipelineDownstreamObservabilitySnapshot {
                 triage: DhtInfoHashTriageStats {
                     dequeued: 17,
@@ -575,6 +619,11 @@ mod tests {
                 budget: DhtBudgetStats {
                     held: 59,
                     waits: 61,
+                },
+                peers_not_asked: NotAskedSnapshot {
+                    waiting: 89,
+                    busy: 97,
+                    not_public: 101,
                 },
                 ..downstream
             },
@@ -764,10 +813,18 @@ mod tests {
             "bitmagnet_dht_crawler_hand_on_seconds{stage=\"request_meta_info\"} 43.25",
             "bitmagnet_dht_crawler_working_places{stage=\"triage\"} 0",
             "bitmagnet_dht_inbound_total{outcome=\"reply_transport_failed\"} 19",
+            "bitmagnet_dht_server_limiter_waiting 73",
+            "bitmagnet_dht_server_limiter_refused_total 79",
+            "bitmagnet_dht_server_refused_addresses_total 83",
+            "bitmagnet_meta_info_requester_limiter_waiting 89",
+            "bitmagnet_meta_info_requester_limiter_refused_total 97",
+            "bitmagnet_meta_info_requester_refused_addresses_total 101",
             "bitmagnet_meta_info_requester_held_bytes 59",
             "bitmagnet_meta_info_requester_waits_total 61",
             "bitmagnet_meta_info_requester_no_room_total{reason=\"full\"} 67",
             "bitmagnet_meta_info_requester_no_room_total{reason=\"too_large\"} 71",
+            "bitmagnet_dht_crawler_sampled_hashes_total{group=\"by_hash\",result=\"rests\"} 73",
+            "bitmagnet_dht_crawler_lookups_by_history_total{failures=\"4+\",group=\"by_address\",result=\"failed\"} 79",
         ] {
             assert!(metrics.lines().any(|line| line == expected), "{expected}");
         }

@@ -17,7 +17,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use bitmagnet_common::metrics::register_computed_gauge;
-use bitmagnet_dht::{register_inbound_metrics, DhtRuntimeHealthFailure, DhtRuntimeHealthStatus};
+use bitmagnet_dht::{
+    register_inbound_metrics, register_not_asked_metrics, DhtRuntimeHealthFailure,
+    DhtRuntimeHealthStatus, WhoAsks,
+};
 use serde::Serialize;
 
 use bitmagnet_dht_crawler::{
@@ -158,6 +161,10 @@ pub fn register_observe_only_metrics(handle: DhtCrawlerObserveOnlyObservabilityH
         "Info-hash occurrences counted and discarded by the observe-only sink.",
         |snapshot| snapshot.observation.observed as f64,
     );
+    let nodes = handle.clone();
+    register_not_asked_metrics(WhoAsks::DhtServer, move || {
+        nodes.snapshot().runtime.not_asked
+    });
     register_inbound_metrics(move || handle.snapshot().runtime.inbound);
 }
 
@@ -413,6 +420,8 @@ mod tests {
             "bitmagnet_dht_observe_sample_queries_succeeded 0",
             "bitmagnet_dht_observe_info_hashes_observed 0",
             "bitmagnet_dht_inbound_total{outcome=\"reply_transport_failed\"} 0",
+            "bitmagnet_dht_server_limiter_refused_total 0",
+            "bitmagnet_dht_server_refused_addresses_total 0",
         ] {
             assert!(metrics.lines().any(|line| line == expected), "{expected}");
         }

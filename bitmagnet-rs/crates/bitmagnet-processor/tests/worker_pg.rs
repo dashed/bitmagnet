@@ -55,6 +55,10 @@ mod deletes;
 mod lost_replies;
 #[path = "worker_pg/refused_settles.rs"]
 mod refused_settles;
+#[path = "worker_pg/rights.rs"]
+mod rights;
+#[path = "../../bitmagnet-queue/tests/rights/mod.rs"]
+mod rights_of;
 #[path = "drive/roles.rs"]
 mod roles;
 #[path = "worker_pg/stale.rs"]
