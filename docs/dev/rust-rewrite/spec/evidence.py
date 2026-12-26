@@ -2,7 +2,8 @@
 
 A line counts for a guarantee only if it is about it: about its specification, or about the code of its
 owner. The name of the line says that. For a test that has no such name, the guarantee says what of the
-owner it runs, or what it asks a real server that has the owner in it. A line counts as a control only if something ran and was refused.
+owner it runs, or what it asks a real server that has the owner in it. A line counts as a control only if
+something ran and was refused.
 """
 
 import json
