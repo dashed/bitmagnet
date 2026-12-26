@@ -92,6 +92,9 @@ fn scenario(g: &mut Source) -> Scenario {
     if g.bool_with(0.4) {
         copy_a_list(&mut library);
     }
+    if g.bool_with(0.4) {
+        share_a_folder(&mut library);
+    }
     let gone: Vec<_> = (0..g.int(0..=2_u32)).map(|_| files(g).stored).collect();
     let here = library.torrents.iter().map(|torrent| &torrent.files.stored);
     let paths = here.chain(&gone).flatten().map(|(path, _)| path.as_str());
@@ -116,6 +119,15 @@ fn copy_a_list(library: &mut Library) {
         let files = torrents[from].files.clone();
         let to = (from + 1) % torrents.len();
         torrents[to].files = files;
+    }
+}
+
+/// All files are in one folder, so many paths have the same text.
+fn share_a_folder(library: &mut Library) {
+    for torrent in &mut library.torrents {
+        for (path, _) in &mut torrent.files.stored {
+            path.insert_str(0, "Season 1/");
+        }
     }
 }
 
