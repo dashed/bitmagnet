@@ -328,7 +328,6 @@ the specification itself gives each torrent exactly one end, and that some torre
 - **That the facts are true of the metadata** is not proven here: its version, the length of the name, whether all names
   are UTF-8 without a zero byte, the size of all files and their number.
 - **What the crawler does with the answer** is not in the crate: that it saves, asks the next peer or writes the block.
-  **It doesn't ask the crate yet.**
 - **The loop is written by hand** in Lean, with one answer for each peer. In Rust it is in the crawler, with the network
   in it. When the time is up, and that a lookup breaks off when the crawler stops, belongs there.
 - 9 takes for granted that all who have the hash have the same metadata.
