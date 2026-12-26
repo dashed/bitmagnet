@@ -77,10 +77,12 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [What the manifest names is complete and on disk, whenever the power fails](#parquet-publish) | L1, L2, L3, L4 | L4 | P1 |
 | Search and storage | [Folding layers of the file search never changes an answer, and a deleted torrent never comes back](#parquet-layers) | none | L3 | P1 |
 | Search and storage | [Each torrent search gets one answer in time, an error is never an empty page, and a path index that recovered is asked again](#search-answers) | L1, L2, L3 | L5 | P2 |
-| Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes](#search-pages) | none | L3 | P2 |
+| Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes, and they are the same on both ways to them](#search-pages) | L3 | L3 | P2 |
 | Search and storage | [A read with two statements gets the first answer that comes and leaves neither running, and slow reads don't take the connections from each other](#second-statement) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [Equal candidates of the path index keep their order when it writes a torrent again or merges its files](#path-index-order) | L1, L3 | L5 | P2 |
 | Search and storage | [Each page of the Torznab feed is right or an error, and pages neither skip nor repeat a torrent while none is added or deleted](#torznab-pages) | none | L3 | P1 |
+| Search and storage | [How many files a torrent has is one answer for all: the number saved with it, else that of its summary, else the length of its list](#file-count) | L3 | L3 | P2 |
+| Search and storage | [If a search for words has more hits than are ranked, all its pages come from the same newest ones, and a page behind them is an error and not the end](#newest-hits) | L1, L2, L3 | L3 | P1 |
 | Importer | [The bytes of an import become the same lines wherever a piece of them ends, and no more than one line is held](#import-lines) | none | L5 | P1 |
 | Importer | [A line of an import becomes the torrent that Go makes of it, or is refused with a reason that names the field](#import-record) | none | L3 | P1 |
 | Web app | [A page never shows an old answer as if it were the one to its question, and never waits forever](#webui-answers) | L1, L2, L3 | L3 | P2 |
@@ -151,8 +153,8 @@ The routing tree is exactly the set of IDs that were admitted and not dropped, e
 - **Now:** L1, L5. CI checks theorems about the translated code, for every history, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). They rest on Charon and Aeneas for the translation, which nothing proves.
 - **Specification:** `bitmagnet-proofs/RoutingTree/Spec.lean`
 - **Evidence:** `proof bitmagnet_routing_tree.*`
-- **Proven:** After `new` and any calls of `put` and `drop`, none has panicked, each has answered like a set of IDs, and the tree stands for that set (`proof bitmagnet_routing_tree.every_history`); `contains` says whether the ID is in the set (`proof bitmagnet_routing_tree.contains_is_membership`); `put` adds exactly the ID that it admits, and changes nothing otherwise (`proof bitmagnet_routing_tree.put_adds_or_changes_nothing`); `drop` removes exactly this ID, and says whether it was there (`proof bitmagnet_routing_tree.drop_removes_exactly`); An ID is admitted if and only if it is not the origin, not there yet, and has room by the written rule (`proof bitmagnet_routing_tree.admission_rule`); `count` is the number of IDs in the set (`proof bitmagnet_routing_tree.count_is_true`); In every branch the two cached counts are those of its two children (`proof bitmagnet_routing_tree.branch_counts_are_true`); Each bucket counts the IDs that share so many first bits with the origin (`proof bitmagnet_routing_tree.bucket_counts_are_true`); `closest` gives distinct IDs of the set, as many as are asked for or as there are (`proof bitmagnet_routing_tree.closest_is_distinct_members`); `closest` gives the first ones in the written order (`proof bitmagnet_routing_tree.closest_is_the_first`); `all` gives every ID of the set, once (`proof bitmagnet_routing_tree.all_is_every_member`); `get` gives the value that was put in for this ID, and nothing if the ID is not there (`proof bitmagnet_routing_tree.get_is_the_value`); A change through `get_mut` changes the value of this ID and nothing else (`proof bitmagnet_routing_tree.get_mut_changes_one_value`)
-- **Refused:** 15 bugs planted in the code by [`planted/routing-tree.toml`](spec/planted/routing-tree.toml), when somebody starts them
+- **Proven:** After `new` and any calls of `put`, `get_mut` and `drop`, none has panicked, each has answered like a set of IDs, and the tree stands for that set (`proof bitmagnet_routing_tree.every_history`); `contains` says whether the ID is in the set (`proof bitmagnet_routing_tree.contains_is_membership`); `put` adds exactly the ID that it admits, and changes nothing otherwise (`proof bitmagnet_routing_tree.put_adds_or_changes_nothing`); `drop` removes exactly this ID, and says whether it was there (`proof bitmagnet_routing_tree.drop_removes_exactly`); An ID is admitted if and only if it is not the origin, not there yet, and has room by the written rule (`proof bitmagnet_routing_tree.admission_rule`); `count` is the number of IDs in the set (`proof bitmagnet_routing_tree.count_is_true`); In every branch the two cached counts are those of its two children. This is part of what `every_history` calls standing for a set (`proof bitmagnet_routing_tree.branch_counts_are_true`); Each bucket counts the IDs that share so many first bits with the origin. This is part of what `every_history` calls standing for a set (`proof bitmagnet_routing_tree.bucket_counts_are_true`); `closest` gives distinct IDs of the set, as many as are asked for or as there are (`proof bitmagnet_routing_tree.closest_is_distinct_members`); `closest` gives the first ones in the written order (`proof bitmagnet_routing_tree.closest_is_the_first`); `all` gives every ID of the set, once (`proof bitmagnet_routing_tree.all_is_every_member`); `get` gives the value that was put in for this ID, and nothing if the ID is not there (`proof bitmagnet_routing_tree.get_is_the_value`); A change through `get_mut` changes the value of this ID and nothing else (`proof bitmagnet_routing_tree.get_mut_changes_one_value`)
+- **Refused:** 17 bugs planted in the code by [`planted/routing-tree.toml`](spec/planted/routing-tree.toml), when somebody starts them
 - **About the controls:** CI plants bugs in the Rust code, translates it again, and Lean refuses the proofs. The one in `get` takes the proof of `get_is_the_value`. Each of the others takes that of `every_history` or of the theorems about `closest`. Most theorems keep their proof, because they speak of a tree that stands for a set, and after such a bug nothing says any more that the tree does.
 - **Bounds:** At most `usize::MAX` calls after `new`.
 - **Missing:** Outside of the proof: `bitmagnet-dht` converts its own type for an ID, which only tests cover, and the lock and the network around the table.
@@ -1086,15 +1088,16 @@ Each torrent search gets one answer in time, an error is never an empty page, an
 
 ### search-pages
 
-The pages of a torrent search neither skip nor repeat a torrent while nothing changes.
+The pages of a torrent search neither skip nor repeat a torrent while nothing changes, and they are the same on both ways to them.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-search-query/src/order.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-search-query/src/search.rs`, `bitmagnet-rs/crates/bitmagnet-search-query/src/order.rs`
 - **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
 - **Choke points:** Semguard's rule [`search-pages`](../../../bitmagnet-rs/.semguard/rules/search-pages.dl)
 - **Ways around it:** none known
-- **Now:** none.
-- **Evidence:** none that gives a level
-- **Refused:** nothing yet
+- **Now:** L3.
+- **Evidence:** `test bitmagnet_search_query::search::both_ways::*`, `generated both_ways_pg`
+- **Refused:** 3 bugs planted in the code by [`planted/search-pages.toml`](spec/planted/search-pages.toml), when somebody starts them
+- **Bounds:** PostgreSQL's own search for up to 14 torrents, whose values are few, so that many are equal. Torznab's query has the same order, and is not a part of it.
 - **Missing:** A client that reads the real server page by page, while the database and the index change. For the index alone there is one, see [path-index-order](#path-index-order).
 - **Architecture:** None.
 - **Way to L3:** Spock updates the database while a client reads the real server page by page.
@@ -1105,9 +1108,9 @@ The pages of a torrent search neither skip nor repeat a torrent while nothing ch
 A read with two statements gets the first answer that comes and leaves neither running, and slow reads don't take the connections from each other.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/racer.rs`
-- **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
-- **Ways around it:** Whoever takes a connection of the same pool by other means. Then the kept one can be missing.
-- **Now:** L1, L2, L3. No program uses it yet. The search of `bitmagnet-service` is to be the first.
+- **Programs:** `bitmagnet-api`, `bitmagnet-graphql`, `bitmagnet-torznab`
+- **Ways around it:** Whoever takes a connection of the same pool by other means. Then the kept one can be missing. `Racer::beside` makes a pool that nobody else has.
+- **Now:** L1, L2, L3. The JSON API and the GraphQL server find each page of PostgreSQL's own search with it, and Torznab the newest hits of its search for words. That both statements have the same answer is a part of [search-pages](#search-pages) and of [newest-hits](#newest-hits).
 - **Specification:** `docs/dev/rust-rewrite/spec/two_statements.spock`
 - **Evidence:** `model two_statements::*`, `driver two_statements::*`
 - **Runs too, and counts for no level:** `test racer_pg::*`
@@ -1152,6 +1155,40 @@ Each page of the Torznab feed is right or an error, and pages neither skip nor r
 - **Way to L3:** Spock drives the real server over HTTP. Generated requests are compared with Go.
 - **Done when:** A server that always sends an empty feed is refused, and so is the old order.
 - **Depends on:** [#37](https://github.com/dashed/bitmagnet/issues/37), [#90](https://github.com/dashed/bitmagnet/pull/90)
+
+### file-count
+
+How many files a torrent has is one answer for all: the number saved with it, else that of its summary, else the length of its list.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-search-query/src/files.rs`
+- **Programs:** `bitmagnet-torznab`
+- **Ways around it:** none known
+- **Now:** L3. **A deliberate difference from Go**, whose feed shows the length of the list, and nothing without one. An older list can lack files, and a torrent with too many files has a number and no list. The comparison with Go allows a different number only where ours is what this rule says and Go's is the length of the list.
+- **Evidence:** `test files_pg::*`
+- **Evidence from elsewhere:** `generated feed_parity`: The feed as a whole, beside Go's. Each item has the number of files that this owner gave it
+- **Refused:** 2 bugs planted in the code by [`planted/file-count.toml`](spec/planted/file-count.toml), when somebody starts them
+- **Bounds:** Every combination of a saved number, a summary and a list, each of them also empty, 0 or damaged. The feeds are compared for 5,000 generated requests about 701 torrents.
+- **Missing:** A client that sees a list and a number that differ gets no hint why. The JSON API and GraphQL still decide this by themselves.
+- **Architecture:** The JSON API takes the number from here.
+- **Way to L3:** None beyond this.
+- **Done when:** No other place chooses between the three numbers.
+
+### newest-hits
+
+If a search for words has more hits than are ranked, all its pages come from the same newest ones, and a page behind them is an error and not the end.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-search-query/src/newest.rs`
+- **Programs:** `bitmagnet-torznab`
+- **Ways around it:** none known
+- **Now:** L1, L2, L3. **A deliberate difference from Go**, which ranks every hit, however long that takes. Two statements find the newest hits, one from the words and one from the dates, and the first answer counts.
+- **Specification:** `docs/dev/rust-rewrite/spec/torznab_newest.spock`
+- **Evidence:** `model torznab_newest::*`, `driver torznab_newest::*`, `generated newest_pg`, `generated newest_pg_large`
+- **Refused:** L2: 12 in the same campaigns; 8 bugs planted in the code by [`planted/torznab-newest.toml`](spec/planted/torznab-newest.toml), when somebody starts them
+- **Bounds:** The model and the driver have four torrents, of which two or three are ranked. 400 generated sets are compared with a search that ranks everything, and 12 sets with 9,999, 10,000 or 10,001 hits.
+- **Missing:** A search stays slow if PostgreSQL finds many torrents with the word and none of them passes the filter: neither statement can stop early then. How long a search takes in a large database is in no check.
+- **Architecture:** None.
+- **Way to L3:** None beyond this.
+- **Done when:** It holds now: a search that filters after the cut is refused, and so is an empty page behind the ranked hits.
 
 ## Importer
 
