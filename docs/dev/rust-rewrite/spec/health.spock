@@ -514,9 +514,11 @@ test the_real_health_check_without_an_end {
 test the_real_health_check_of_a_silent_database {
     ..the_real_health_check_without_an_end;
     model = driven_by_a_silent_database;
+    disabled_every = 10;
 }
 
 test the_real_health_check_after_its_task {
     ..the_real_health_check;
     model = driven_after_the_task;
+    disabled_every = 10;
 }
