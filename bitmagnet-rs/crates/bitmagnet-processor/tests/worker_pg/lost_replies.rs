@@ -635,8 +635,7 @@ impl Drive {
 
     async fn blocked(&self) -> BTreeSet<&'static str> {
         let hash = |torrent: &str| -> InfoHash { self.hash(torrent).parse().expect("a hash") };
-        let mut connection = self.pool.acquire().await.expect("a connection");
-        let blocked = blocked(&mut connection, &TORRENTS.map(hash))
+        let blocked = blocked(soon(&self.pool), &TORRENTS.map(hash))
             .await
             .expect("ask the filter");
         let is_blocked = |torrent: &&str| blocked.contains(&hash(torrent));

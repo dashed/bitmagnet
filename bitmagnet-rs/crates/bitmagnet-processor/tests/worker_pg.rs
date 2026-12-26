@@ -17,6 +17,7 @@ use bitmagnet_blocking::{blocked, delete_and_block};
 use bitmagnet_classifier::resolver::tmdb;
 use bitmagnet_classifier::{ContentResolver, ContentResultItem, ResolveError};
 use bitmagnet_content_search::PgContentSearch;
+use bitmagnet_db::Reader;
 use bitmagnet_model::{Content, ContentType, InfoHash};
 use bitmagnet_processor::{
     check_organic_payload, check_payload_key_set, load_writer_plan, persist_writer_plan,
@@ -1807,17 +1808,18 @@ async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
 const BLOOM_FILTER_LOCK_SQL: &str = "SELECT pg_catalog.pg_advisory_xact_lock(\
     pg_catalog.hashtextextended('bloom_filters:blocked_torrents', 0))";
 
+/// A reader for one question.
+fn soon(pool: &PgPool) -> Reader<'_> {
+    Reader::until(pool, tokio::time::Instant::now() + Duration::from_secs(60))
+}
+
 /// Which of these torrents are blocked, for a connection that has seen nothing before.
 async fn blocked_now(info_hashes: &[&str]) -> Vec<String> {
     let pool = connect().await;
     let hashes: Vec<InfoHash> = (info_hashes.iter())
         .map(|hash| hash.parse().expect("info hash"))
         .collect();
-    let mut connection = pool.acquire().await.expect("a connection");
-    let blocked = blocked(&mut connection, &hashes)
-        .await
-        .expect("ask the filter");
-    drop(connection);
+    let blocked = blocked(soon(&pool), &hashes).await.expect("ask the filter");
     pool.close().await;
     blocked.iter().map(ToString::to_string).collect()
 }

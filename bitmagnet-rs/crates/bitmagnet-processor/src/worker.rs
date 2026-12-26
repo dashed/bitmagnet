@@ -121,6 +121,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use bitmagnet_blocking::{blocked, BlockError, BlockStep};
+use bitmagnet_db::Reader;
 use bitmagnet_queue::worker::{
     poll_once, work, Event, Pace, QueueWork, Refused, RefusedBy, WorkerCounts,
 };
@@ -265,6 +266,8 @@ const DEFAULT_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 const DEFAULT_ABSTAIN_COOLOFF: Duration = Duration::from_secs(600);
 /// Upper bound on the jobs that are excluded.
 const DEFAULT_MAX_EXCLUDED: usize = 1_024;
+/// How long the database has to say which torrents are blocked.
+const LONGEST_QUESTION: Duration = Duration::from_secs(60);
 /// How long an in-flight job may keep running after shutdown is requested.
 const DEFAULT_SHUTDOWN_GRACE: Duration = Duration::from_secs(20);
 /// What the liveness check allows beyond each wait's own bound (see
@@ -726,13 +729,9 @@ impl ProcessTorrentWorker {
         if missing.is_empty() {
             return Ok(());
         }
-        let mut connection = self
-            .store
-            .pool()
-            .acquire()
-            .await
-            .map_err(BlockError::Begin)?;
-        let done = blocked(&mut connection, &missing).await?;
+        // Without an answer the job is tried again: nobody knows then whether its torrents are done.
+        let until = tokio::time::Instant::now() + LONGEST_QUESTION;
+        let done = blocked(Reader::until(self.store.pool(), until), &missing).await?;
         if done.is_empty() {
             return Ok(());
         }
