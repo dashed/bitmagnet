@@ -63,3 +63,60 @@ impl Owner {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::future::{pending, ready};
+
+    use futures::FutureExt as _;
+    use tokio::sync::oneshot;
+
+    use super::Owner;
+
+    #[tokio::test]
+    async fn leaving_does_not_free_a_live_writer_or_let_shutdown_pass_it() {
+        let owner = Owner::new();
+        let running = || pending().boxed().shared();
+        let (go, wait) = oneshot::channel();
+        let (done, mut observed) = oneshot::channel();
+        let reader = owner
+            .admit(running(), async move {
+                wait.await.expect("release the writer");
+                done.send(()).expect("the observer");
+            })
+            .expect("one writer");
+        drop(reader);
+        assert!(
+            owner.admit(running(), ready(())).is_none(),
+            "a live writer still owns its slot"
+        );
+
+        let drain = owner.drain();
+        tokio::pin!(drain);
+        assert!(
+            futures::poll!(&mut drain).is_pending(),
+            "shutdown must join the writer"
+        );
+        assert!(
+            owner.admit(running(), ready(())).is_none(),
+            "admission during shutdown"
+        );
+        go.send(()).expect("the writer still runs");
+        drain.await;
+        observed.try_recv().expect("the writer finished");
+        assert!(
+            owner.admit(running(), ready(())).is_none(),
+            "admission after shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stop_closes_admission_before_the_owner_drains() {
+        let owner = Owner::new();
+        let stopping = ready(()).boxed().shared();
+        assert!(
+            owner.admit(stopping, ready(())).is_none(),
+            "a stop must end intake"
+        );
+    }
+}
