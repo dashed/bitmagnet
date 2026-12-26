@@ -43,6 +43,9 @@ enum Command {
     /// The database is the one of the variables BITMAGNET_POSTGRES_*. The last line of the output is
     /// `import complete`, or it says from which line to go on. It ends with 0 if all lines are saved,
     /// and with 3 if not. To import a file again does no harm.
+    ///
+    /// Whoever imports a file wants its torrents. So one that was deleted comes back, also if it was
+    /// blocked.
     Save {
         /// The lines, each a JSON object with one torrent. `-` is the standard input.
         file: PathBuf,

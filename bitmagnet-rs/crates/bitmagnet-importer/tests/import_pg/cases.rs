@@ -513,6 +513,73 @@ async fn a_commit_on_its_way_when_a_stop_is_over_is_unknown() {
     database.drop().await;
 }
 
+/// A piece can have more lines than a group. The stop comes while the first one is saved.
+#[tokio::test]
+#[ignore = "requires BITMAGNET_IMPORTER_TEST_DATABASE_URL"]
+async fn a_stop_is_heard_after_each_group_of_a_piece() {
+    let database = Database::copy("piece").await;
+    let small = Settings {
+        group: 2,
+        ..settings()
+    };
+    let mut importer = Importer::start(&database, small).await;
+    let file: String = (1..=7).map(|torrent| line(torrent, &json!({}))).collect();
+    importer.send(Ok(file.into_bytes()));
+    assert_eq!(importer.go_on(&database).await, Stop::Commits);
+    importer.stop();
+    importer.commit(&database, Fate::Acknowledged).await;
+    let verdict = Verdict {
+        goes_on_from: Some(3),
+        ..complete(2)
+    };
+    assert_eq!(importer.go_on(&database).await, Stop::Ended(verdict));
+    assert_eq!(importer.said(), Vec::<String>::new());
+    importer.kill(&database).await;
+    assert_eq!(database.saved().await.asked, [1, 2].into());
+    database.drop().await;
+}
+
+/// Nothing is wrong with such a line, and the answer says so.
+#[tokio::test]
+#[ignore = "requires BITMAGNET_IMPORTER_TEST_DATABASE_URL"]
+async fn a_line_whose_torrent_somebody_else_holds_can_be_sent_again() {
+    let database = Database::copy("held").await;
+    let file = |fields: &Value| line(1, fields) + &line(2, fields);
+    let (verdict, _) = load(&database, settings(), &file(&json!({}))).await;
+    assert_eq!(verdict, complete(2));
+    let mut somebody = database.pool.begin().await.expect("begin");
+    sqlx::query("SELECT FROM torrents WHERE get_byte(info_hash, 19) = 2 FOR UPDATE")
+        .fetch_one(&mut *somebody)
+        .await
+        .expect("hold the second torrent");
+
+    let file = file(&json!({ "contentType": "movie", "title": "new" }));
+    let soon = Settings {
+        limit: Duration::from_secs(1),
+        ..settings()
+    };
+    let (verdict, said) = load(&database, soon, &file).await;
+    let expected = Verdict {
+        refused: 1,
+        ..complete(1)
+    };
+    assert_eq!(verdict, expected);
+    let why = "the time limit was reached, or the query was canceled";
+    assert_eq!(
+        said,
+        [format!("line 2 not saved: {why}; it can be sent again")]
+    );
+    let new = || Some("new".to_owned());
+    assert_eq!(database.saved().await.hints, [(1, new())].into());
+
+    somebody.rollback().await.expect("let go of it");
+    let (verdict, said) = load(&database, settings(), &file).await;
+    assert_eq!((verdict, said), (complete(2), vec![]));
+    let hints = [(1, new()), (2, new())];
+    assert_eq!(database.saved().await.hints, hints.into());
+    database.drop().await;
+}
+
 /// Nothing listens there.
 #[tokio::test]
 async fn a_database_out_of_reach_ends_the_import_after_a_while() {

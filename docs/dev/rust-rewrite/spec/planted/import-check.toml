@@ -21,7 +21,7 @@ edits = [
   { old = "if self.is_too_long || !self.held.is_empty() {", new = "if self.is_too_long {" },
 ]
 caught_by = [
-  { proof = "end_spec", loses = ["the_lines_are_those_of_the_text"] },
+  { proof = "Cutter.end_spec", loses = ["the_lines_are_those_of_the_text"] },
   { program = "lines", test = "tests::every_short_text_is_cut_by_the_rules", message = "[97] with 1 left: [] right: [Whole([97])]" },
 ]
 

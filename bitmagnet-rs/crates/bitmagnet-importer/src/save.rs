@@ -11,9 +11,6 @@ use tokio::time::Instant;
 use crate::rows::{one_job, Rows};
 use crate::Item;
 
-/// One try to save a group ends after this.
-const LIMIT: Duration = Duration::from_secs(30);
-
 /// An item, and the line that it comes from.
 #[derive(Debug)]
 pub(crate) struct Numbered {
@@ -26,20 +23,23 @@ pub(crate) fn numbers(items: &[Numbered]) -> Vec<u64> {
     items.iter().map(|item| item.line).collect()
 }
 
-/// Saves a group for the import with the ID `import`, and tells `heard` how its items end.
+/// Saves a group for the import with the ID `import`, and tells `heard` how its items end. Each try ends
+/// after `limit`.
 pub(crate) struct Group<'a, F> {
     pool: &'a PgPool,
     import: &'a str,
+    limit: Duration,
     heard: F,
     /// The lines in a transaction whose `COMMIT` has no answer yet.
     committing: Vec<u64>,
 }
 
 impl<'a, F: FnMut(&[Numbered], &Ended)> Group<'a, F> {
-    pub(crate) fn new(pool: &'a PgPool, import: &'a str, heard: F) -> Self {
+    pub(crate) fn new(pool: &'a PgPool, import: &'a str, limit: Duration, heard: F) -> Self {
         Self {
             pool,
             import,
+            limit,
             heard,
             committing: Vec::new(),
         }
@@ -61,7 +61,7 @@ impl<F: FnMut(&[Numbered], &Ended) + Send> SaveInParts for Group<'_, F> {
 
     async fn save(&mut self, items: &[Numbered]) -> Result<(), SaveError> {
         let rows = &Rows::of(items.iter().map(|numbered| &numbered.item));
-        let until = Instant::now() + LIMIT;
+        let until = Instant::now() + self.limit;
         let write = Write::begin(self.pool, until)
             .await
             .map_err(|error| SaveError::Busy(error.into()))?
