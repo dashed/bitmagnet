@@ -66,6 +66,18 @@ impl From<connection::NoConnection> for BoundedError {
     }
 }
 
+/// A query canceled in a bounded transaction counts against the statement
+/// limit set for it. A caller with no such policy gets PostgreSQL's error.
+fn statement_error(error: sqlx::Error, canceled: Option<fn() -> BoundedError>) -> BoundedError {
+    let Some(canceled) = canceled else {
+        return error.into();
+    };
+    match BoundedError::in_step(error) {
+        BoundedError::TimedOut => canceled(),
+        other => other,
+    }
+}
+
 /// For whoever tells only PostgreSQL's errors apart.
 impl From<BoundedError> for sqlx::Error {
     fn from(error: BoundedError) -> Self {
@@ -224,13 +236,9 @@ impl<T> BoundedTransaction<T> {
                 canceled: self.canceled,
                 returned,
             }),
-            Err(sqlx::Error::Database(error)) => {
+            Err(error @ sqlx::Error::Database(_)) => {
                 roll_back(self.connection, self.until).await;
-                // An administrator can end a query as well. That is no answer in time either.
-                if error.code().as_deref() == Some(QUERY_CANCELED) {
-                    return Err((self.canceled)());
-                }
-                Err(sqlx::Error::Database(error).into())
+                Err(statement_error(error, Some(self.canceled)))
             }
             Err(error) => Err(error.into()),
         }
@@ -246,7 +254,8 @@ impl<T> BoundedTransaction<T> {
         mut self,
         work: impl for<'c> FnOnce(OpenTransaction<'c>) -> Working<'c, U, E>,
     ) -> Result<BoundedTransaction<U>, E> {
-        let done = timeout_at(self.until, work(OpenTransaction(&mut self.connection)))
+        let open = OpenTransaction::bounded(&mut self.connection, self.canceled);
+        let done = timeout_at(self.until, work(open))
             .await
             .map_err(|_| BoundedError::TimedOut)?;
         match done {
@@ -355,7 +364,7 @@ impl<T> BoundedTransaction<T> {
         mut self,
         work: impl AsyncFnOnce(OpenTransaction<'_>, T) -> Result<U, E>,
     ) -> Result<BoundedTransaction<U>, E> {
-        let open = OpenTransaction(&mut self.connection);
+        let open = OpenTransaction::bounded(&mut self.connection, self.canceled);
         let done = timeout_at(self.until, work(open, self.returned))
             .await
             .map_err(|_| BoundedError::TimedOut)?;
@@ -379,9 +388,37 @@ impl<T> BoundedTransaction<T> {
 /// Only a transaction can be made into one. So a function that takes it cannot be called with a
 /// connection that commits each statement by itself.
 #[derive(Debug)]
-pub struct OpenTransaction<'c>(&'c mut PgConnection);
+pub struct OpenTransaction<'c> {
+    connection: &'c mut PgConnection,
+    canceled: Option<fn() -> BoundedError>,
+}
 
-impl OpenTransaction<'_> {
+impl<'c> OpenTransaction<'c> {
+    fn bounded(connection: &'c mut PgConnection, canceled: fn() -> BoundedError) -> Self {
+        Self {
+            connection,
+            canceled: Some(canceled),
+        }
+    }
+
+    /// Runs a statement inside the caller's transaction. The caller still
+    /// decides whether to commit or roll back the work.
+    ///
+    /// # Errors
+    ///
+    /// PostgreSQL's error. A cancellation in [`BoundedTransaction::work`] has
+    /// the same meaning as in [`BoundedTransaction::execute`].
+    pub async fn execute(
+        &mut self,
+        statement: Query<'_, Postgres, PgArguments>,
+    ) -> Result<(), BoundedError> {
+        statement
+            .execute(&mut *self.connection)
+            .await
+            .map(drop)
+            .map_err(|error| statement_error(error, self.canceled))
+    }
+
     /// Begins a part that can be taken back alone.
     ///
     /// [`sqlx::Connection::begin`] would not do that here. It doesn't know of the transaction that is
@@ -392,9 +429,12 @@ impl OpenTransaction<'_> {
     /// What PostgreSQL reports.
     pub async fn begin(&mut self) -> Result<Savepoint<'_>, sqlx::Error> {
         sqlx::raw_sql("SAVEPOINT part")
-            .execute(&mut *self.0)
+            .execute(&mut *self.connection)
             .await?;
-        Ok(Savepoint(OpenTransaction(self.0)))
+        Ok(Savepoint(OpenTransaction {
+            connection: self.connection,
+            canceled: self.canceled,
+        }))
     }
 }
 
@@ -412,7 +452,7 @@ impl Savepoint<'_> {
     ///
     /// What PostgreSQL reports.
     pub async fn commit(self) -> Result<(), sqlx::Error> {
-        let done = sqlx::raw_sql("RELEASE SAVEPOINT part").execute(self.0 .0);
+        let done = sqlx::raw_sql("RELEASE SAVEPOINT part").execute(self.0.connection);
         done.await.map(drop)
     }
 
@@ -423,7 +463,7 @@ impl Savepoint<'_> {
     /// What PostgreSQL reports.
     pub async fn rollback(self) -> Result<(), sqlx::Error> {
         let done = sqlx::raw_sql("ROLLBACK TO SAVEPOINT part; RELEASE SAVEPOINT part");
-        done.execute(self.0 .0).await.map(drop)
+        done.execute(self.0.connection).await.map(drop)
     }
 }
 
@@ -444,7 +484,10 @@ impl<'c> DerefMut for Savepoint<'c> {
 
 impl<'c> From<&'c mut Transaction<'_, Postgres>> for OpenTransaction<'c> {
     fn from(transaction: &'c mut Transaction<'_, Postgres>) -> Self {
-        Self(transaction)
+        Self {
+            connection: transaction,
+            canceled: None,
+        }
     }
 }
 
@@ -452,13 +495,13 @@ impl Deref for OpenTransaction<'_> {
     type Target = PgConnection;
 
     fn deref(&self) -> &PgConnection {
-        self.0
+        self.connection
     }
 }
 
 impl DerefMut for OpenTransaction<'_> {
     fn deref_mut(&mut self) -> &mut PgConnection {
-        self.0
+        self.connection
     }
 }
 

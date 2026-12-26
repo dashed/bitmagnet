@@ -1625,6 +1625,7 @@ test bounded_pg::a_commit_without_an_answer_is_unknown                          
 test bounded_pg::a_transaction_rests_for_longer_than_a_step_may_take                  ok
 test bounded_pg::a_rest_leaves_no_lock_and_no_silent_connection                       ok
 test bounded_pg::a_client_that_falls_silent_does_not_keep_its_locks                   ok
+test bounded_pg::a_savepoint_inherits_the_statement_limit                             ok
 test bounded_pg::too_much_work_is_told_from_a_lock_and_from_silence                   ok
 test bounded_pg::nothing_is_saved_only_if_something_could_be                          ok
 test bounded_pg::work_is_there_as_a_whole_or_not_at_all                               ok

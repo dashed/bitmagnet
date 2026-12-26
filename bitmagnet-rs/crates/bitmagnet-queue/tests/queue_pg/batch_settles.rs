@@ -53,25 +53,40 @@ async fn added(pool: &PgPool) -> i64 {
 #[ignore = "requires the disposable migrated PostgreSQL database"]
 async fn a_batch_that_is_not_settled_has_added_nothing() {
     let (pool, store) = with_five_torrents().await;
-    at(
-        &pool,
-        "UPDATE",
-        "NEW.status = 'processed'",
-        "ASSERT (SELECT count(*) FROM public.queue_jobs) = 4, 'the jobs come first'; \
-         RAISE EXCEPTION 'the settle fails'",
-    )
-    .await;
-    let error = run_batch(&store, Utc::now)
-        .await
-        .expect_err("the settle fails");
-    assert!(error.to_string().contains("the settle fails"), "{error}");
-    assert_eq!(added(&pool).await, 0);
-    assert_eq!(
-        job_row(&pool, "batch").await,
-        ("pending".to_owned(), 0, true)
-    );
+    for (fault, canceled) in [
+        ("RAISE EXCEPTION 'the settle fails'", false),
+        ("RAISE query_canceled", true),
+    ] {
+        at(
+            &pool,
+            "UPDATE",
+            "NEW.status = 'processed'",
+            &format!(
+                "ASSERT (SELECT count(*) FROM public.queue_jobs) = 4, 'the jobs come first'; {fault}"
+            ),
+        )
+        .await;
+        let error = run_batch(&store, Utc::now)
+            .await
+            .expect_err("the settle fails");
+        assert_eq!(added(&pool).await, 0);
+        assert_eq!(
+            job_row(&pool, "batch").await,
+            ("pending".to_owned(), 0, true)
+        );
+        drop_fault(&pool).await;
+        if canceled {
+            // Cancellation is a timeout. It says nothing about this job.
+            assert!(
+                matches!(&error, QueuePgError::Database(sqlx::Error::Io(why))
+                    if why.kind() == std::io::ErrorKind::TimedOut),
+                "{error:?}"
+            );
+        } else {
+            assert!(error.to_string().contains("the settle fails"), "{error}");
+        }
+    }
 
-    drop_fault(&pool).await;
     let outcome = run_batch(&store, Utc::now).await.expect("run it again");
     assert!(
         matches!(

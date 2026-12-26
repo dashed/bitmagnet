@@ -173,13 +173,13 @@ mod held {
                     Instead::Batch { .. } | Instead::Nothing => &[],
                 };
                 if !children.is_empty() {
-                    ensure_jobs_beside_claim(children, &self.fingerprint)?.execute(&mut *tx).await?;
+                    tx.execute(ensure_jobs_beside_claim(children, &self.fingerprint)?).await?;
                 }
                 // A pause keeps how often there was one.
                 if !matches!(settlement, Settlement::Pause { .. }) {
-                    forget(self.settle.notes, id).execute(&mut *tx).await?;
+                    tx.execute(forget(self.settle.notes, id)).await?;
                 }
-                statement.execute(&mut *tx).await?;
+                tx.execute(statement).await?;
                 Ok((settlement, error, instead))
             })).await?;
             Ok(done.commit().await?)
