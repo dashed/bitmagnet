@@ -306,10 +306,9 @@ impl Conversation {
                 _ => request.await,
             };
             // The connection ends with the request, whatever has ended that.
-            let heard = tokio::time::timeout(patience, peer.talk).await;
-            (found, heard.map(Result::unwrap))
+            (found, peer.heard(patience).await)
         });
-        let Ok(heard) = heard else {
+        let Some(heard) = heard else {
             let reason = "the connection is still there after the end";
             return Err(Refusal::new(reason, found));
         };
@@ -358,6 +357,13 @@ const WANTED: [&str; 15] = [
     "Twice",
     "ItsLength",
 ];
+
+#[tokio::test]
+async fn a_peer_that_nobody_came_to_has_heard_nothing() {
+    let peer = Peer::start(Vec::new(), PeerEnd::FallsSilent).await;
+    let heard = peer.heard(Duration::from_secs(30)).await;
+    assert_eq!(heard.expect("it still waits").requests(), []);
+}
 
 #[test]
 fn every_conversation_ends_as_it_should() {

@@ -98,7 +98,7 @@ pub(super) enum PeerEnd {
 pub(super) struct Peer {
     pub(super) address: SocketAddr,
     /// Ends with the connection.
-    pub(super) talk: JoinHandle<Heard>,
+    talk: JoinHandle<Heard>,
 }
 
 impl Peer {
@@ -135,6 +135,14 @@ impl Peer {
             tokio::join!(says, hears).1
         });
         Self { address, talk }
+    }
+
+    /// What it has heard, once the other side has left. `None` if that takes longer.
+    pub(super) async fn heard(self, patience: Duration) -> Option<Heard> {
+        // On a busy machine, whoever gave up can be gone before there was a connection. Then this is the first one.
+        drop(Reach::Anybody.connect(self.address).await);
+        let heard = tokio::time::timeout(patience, self.talk).await;
+        heard.ok().map(Result::unwrap)
     }
 }
 
