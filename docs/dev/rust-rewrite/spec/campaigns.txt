@@ -1999,14 +1999,26 @@ harness bitmagnet_dht::inbound::message_proofs::an_ip_without_a_port_costs_nothi
 harness bitmagnet_dht::inbound::message_proofs::an_odd_entry_costs_no_other_address              1 covers
 harness bitmagnet_dht::inbound::message_proofs::three_addresses_of_a_list_come_out_in_order      1 covers
 
-harness bitmagnet_dht::inbound::skip_proofs::a_number_is_a_part_of_the_input                2 covers
-harness bitmagnet_dht::inbound::skip_proofs::a_raw_string_is_a_part_of_the_input            2 covers
 harness bitmagnet_dht::inbound::skip_proofs::a_skipped_dictionary_ends_inside_the_input     2 covers, begin_uncounted for begin_value, any_string for parse_bytes, any_value for skip_generic
 harness bitmagnet_dht::inbound::skip_proofs::a_skipped_list_ends_inside_the_input           2 covers, begin_uncounted for begin_value, any_value for skip_generic
 harness bitmagnet_dht::inbound::skip_proofs::a_skipped_raw_container_ends_inside_the_input  2 covers, begin_uncounted for begin_value, any_value for skip_raw
 harness bitmagnet_dht::inbound::skip_proofs::a_skipped_raw_value_ends_inside_the_input      3 covers, begin_uncounted for begin_value, any_raw_string for parse_raw_bytes, any_raw_container for skip_raw_container
 harness bitmagnet_dht::inbound::skip_proofs::a_skipped_value_ends_inside_the_input          3 covers, any_string for parse_bytes, any_number for parse_integer_raw, any_value for skip_generic_dictionary, any_value for skip_generic_list
-harness bitmagnet_dht::inbound::skip_proofs::a_string_is_a_part_of_the_input                2 covers
+
+harness bitmagnet_dht::inbound::any_message_proofs::a_list_with_one_entry_stays_in_the_message        3 covers, any_entries for each_entry
+harness bitmagnet_dht::inbound::any_message_proofs::a_number_grows_by_a_digit_or_is_none              2 covers
+harness bitmagnet_dht::inbound::any_message_proofs::a_number_of_any_length_stays_in_the_message       2 covers, any_number for parse_decimal_i64, any_raw_integer for parse_integer_raw, any_answer for valid_generic_integer
+harness bitmagnet_dht::inbound::any_message_proofs::a_number_or_a_list_with_one_stays_in_the_message  2 covers, any_only_entry for only_entry, any_integer for parse_integer
+harness bitmagnet_dht::inbound::any_message_proofs::a_raw_string_of_any_length_stays_in_the_message   2 covers, any_length for parse_decimal_usize, any_run for pass_over
+harness bitmagnet_dht::inbound::any_message_proofs::a_run_of_bytes_ends_in_the_message                2 covers
+harness bitmagnet_dht::inbound::any_message_proofs::a_string_of_any_length_stays_in_the_message       2 covers, any_length for parse_decimal_usize, any_run for pass_over
+harness bitmagnet_dht::inbound::any_message_proofs::a_string_or_a_list_with_one_stays_in_the_message  2 covers, any_only_entry for only_entry, any_bytes for parse_bytes
+harness bitmagnet_dht::inbound::any_message_proofs::a_yes_or_no_stays_in_the_message                  2 covers, any_only_entry for only_entry, any_bytes for parse_bytes, any_raw_integer for parse_integer_raw
+harness bitmagnet_dht::inbound::any_message_proofs::an_entry_goes_on_or_the_container_ends            3 covers
+harness bitmagnet_dht::inbound::any_message_proofs::an_id_stays_in_the_message                        2 covers, any_scalar_bytes for parse_scalar_bytes
+harness bitmagnet_dht::inbound::any_message_proofs::any_text_is_a_number_or_not                       2 covers, any_answer for all_digits
+harness bitmagnet_dht::inbound::any_message_proofs::the_entries_of_a_container_end_in_the_message     4 covers
+harness bitmagnet_dht::inbound::any_message_proofs::the_text_of_any_number_stays_in_the_message       2 covers, any_run for pass_over
 
 harness bitmagnet_dht::scrape::proofs::an_index_sets_its_own_bit_and_no_other        4 covers
 harness bitmagnet_dht::scrape::proofs::only_strings_of_256_bytes_are_scrape_filters  3 covers
