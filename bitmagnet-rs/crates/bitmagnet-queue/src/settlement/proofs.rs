@@ -19,7 +19,7 @@ fn is_miscounted(seen: Seen) -> bool {
 fn run_of(seen: Seen) -> Option<Attempt> {
     match seen.begin() {
         Begun::Runs(attempt) => Some(attempt),
-        Begun::Ends { .. } => None,
+        Begun::Ends { .. } | Begun::Pauses { .. } => None,
     }
 }
 
@@ -32,15 +32,17 @@ fn runs_left(seen: Seen) -> i64 {
     seen.max_retries - seen.retries + i64::from(seen.status == Waiting::Pending)
 }
 
-/// Which jobs run: all but those that are late, and those that nobody could settle afterwards.
+/// Which jobs run: all but those that are late, those that nobody could settle afterwards, and
+/// those whose last claim was lost. Only the last ones come back.
 #[kani::proof]
-fn a_job_runs_unless_it_is_late_or_miscounted() {
+fn a_job_runs_unless_it_is_late_or_miscounted_or_was_lost() {
     let seen: Seen = kani::any();
 
     match seen.begin() {
         Begun::Runs(attempt) => {
             assert!(!seen.expired);
             assert!(!is_miscounted(seen));
+            assert!(seen.lost.is_none());
             let retried = i64::from(seen.status == Waiting::Retry);
             assert_eq!(i64::from(attempt.retries()), seen.retries + retried);
             kani::cover!(retried == 0, "a first run");
@@ -53,8 +55,17 @@ fn a_job_runs_unless_it_is_late_or_miscounted() {
             let retries = seen.retries;
             assert_eq!(settlement, Settlement::Failed { retries });
             kani::cover!(why == Refused::Expired && seen.max_retries > 0, "late");
+            kani::cover!(seen.lost.is_some(), "late or miscounted, and lost");
             kani::cover!(why == Refused::Miscounted && retries == -1, "below zero");
             kani::cover!(why == Refused::Miscounted && retries == LARGEST, "full");
+        }
+        Begun::Pauses { pauses, settlement } => {
+            assert!(!seen.expired && !is_miscounted(seen));
+            assert_eq!(seen.lost, Some(pauses));
+            let seconds = crate::pause::seconds(pauses);
+            assert_eq!(settlement, Settlement::Pause { seconds });
+            kani::cover!(pauses == 0, "the first pause");
+            kani::cover!(pauses == u32::MAX, "the last pause");
         }
     }
 }
@@ -114,6 +125,7 @@ fn every_retry_leaves_one_run_less() {
             retries,
             max_retries: seen.max_retries,
             expired: false,
+            lost: None,
         };
         assert_eq!(runs_left(next), runs_left(seen) - 1);
         assert!(runs_left(next) > 0);

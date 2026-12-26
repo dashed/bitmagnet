@@ -20,7 +20,7 @@ There, `drivers` leaves out what the list gives to another job.
     campaigns.py everywhere DIR [BINARY...]
                                  each of them has to have passed in one of the jobs, whose list and
                                  records are in DIR/JOB, but for those of a BINARY, whose job was
-                                 skipped
+                                 skipped. verified.py asks this before it says yes
 
 Exits with 1 if a campaign ended in another way than its line says, and with 2 if one did not run,
 has no line, ran twice or gave no verdict. `start` does so if a tool is missing that the job needs.
@@ -72,6 +72,7 @@ REAL_TIME = {
     "drive-both-workers.sh": "it gives up after 5 s on a row that a worker still has",
     "drive-go-importer.sh": "one mistake shows in what has no answer after 2 s",
     "drive-go-queue.sh": "a poll has 10 s",
+    "drive-lost-claims.sh": "a worker waits 10 s for its note",
     "drive-queue-cleanup.sh": "a cleaner has 3 s to stop, and 2 s to say that it has swept",
     "drive-queue-worker.sh": "a worker has 3 s to stop, 8 s for its job, and polls each second",
     "drive-torznab-feed.sh": "a query has 3 s, and 8 s to end after that",
@@ -95,6 +96,23 @@ class NoVerdict(Exception):
 # What each tool reports, as (campaign, how it ended, details). Details are only printed.
 
 UNLIKE_SPEC = ", but its `expect` is"
+# What an indented line of the list says about the campaign above it. The actions of the model that a
+# driver does not take, the labels that the runs of a generated campaign have to get, and what is wrong
+# with the first case that fails.
+NEVER, REACHED, BECAUSE = "never", "reached", "because"
+
+
+def with_more(ended, said, names):
+    """An end with what its indented lines say, one name a line, so that it can be compared."""
+    return "\n".join([ended, *(f"{said} {name}" for name in sorted(names))])
+
+
+def together(facts):
+    """What `with_more` says one a line, with all names of a kind on one."""
+    names = {}
+    for said, _, name in (fact.partition(" ") for fact in facts):
+        names.setdefault(said, []).append(name)
+    return [f"{said} {(', ' if said == NEVER else '; ').join(them)}" for said, them in names.items()]
 
 
 def ending(outcome):
@@ -160,21 +178,29 @@ def from_spock_trace(name, text):
 
 def without_end(text, name, end):
     """A spec in which the test `name` no longer says that it ends so. Only then spock tells where."""
-    test = re.search(rf"^test {name} \{{\n.*?^\}}", text, re.M | re.S)
-    without, found = re.subn(rf"^ *expect = {end};\n", "", test[0] if test else "", flags=re.M)
-    if found != 1:
-        raise NoVerdict(f"the test {name} does not say `expect = {end};`")
-    return text.replace(test[0], without)
+    asked = name
+    while test := re.search(rf"^test {name} \{{\n.*?^\}}", text, re.M | re.S):
+        without, found = re.subn(rf"^ *expect = {end};\n", "", test[0], flags=re.M)
+        if found == 1 and name == asked:
+            return text.replace(test[0], without)
+        if found == 1:
+            # It has this from a test that it builds on. `ok` is what a test expects that says nothing.
+            return re.sub(rf"^(test {asked} \{{\n.*?)^\}}", r"\1    expect = ok;\n}", text, flags=re.M | re.S)
+        built_on = re.search(r"^ *\.\.(\w+);", test[0], re.M)
+        if not built_on or re.search(r"^ *expect = ", test[0], re.M):
+            break
+        name = built_on[1]
+    raise NoVerdict(f"the test {asked} does not say `expect = {end};`")
 
 
 def place(detail):
     """The step at which a driver left its model, and the first field that differs, from the `detail` that
-    spock gives of a test that should end in another way. Nothing if it failed otherwise, such as before
-    its first step, and no field if there is none."""
+    spock gives of a test that should end in another way. The first state of all comes from the model's
+    `init`. Nothing if it failed otherwise, and no field if there is none."""
     if refused := re.match(r"driver refused `([\w:]+)`", detail):
         return refused[1], None
     line = re.search(r"^.* line (\d+)\b", detail)
-    if not line or line[1] == "1":
+    if not line:
         return None, None
     if left := re.search(r"^ *the spec's ([\w:]+)", detail, re.M):
         field = re.search(r"and the line says (\w+) = |differs from the line:\n *(\w+): ", detail)
@@ -198,12 +224,18 @@ def from_spock_test(text, placed=None, seeds=None):
     """`placed` is the campaign, if this was the run of a spec `without_end`. `seeds` is how many runs the
     driver may take."""
     for report in json.loads(text):
-        ended, runs = report["actual"], report["seeds_run"]
-        if ended == "ok":
-            ended = f"ok in {runs} runs"
-        elif ended != "error" and not report["actions_covered"]:
-            ended += " before its first step"
-        if placed and ended in ("diverges", "refused_enabled"):
+        ended, runs, never = report["actual"], report["seeds_run"], ()
+        actions = f"{report['actions_covered']} of {report['actions_total']} actions"
+        says_where = ended in ("diverges", "refused_enabled")
+        # One that takes no step agrees with every model. If it is refused, then for whatever keeps it from
+        # working, unless the line says where.
+        if ended != "error" and not report["actions_covered"] and not (placed and says_where):
+            ended = f"error: `{ended}` with {actions}"
+            if says_where:
+                ended += f". The line has to say where, such as `{report['actual']} at State::init in FIELD`"
+        elif ended == "ok":
+            ended, never = f"ok in {runs} runs, {actions}", report["missing_actions"]
+        if placed and says_where:
             step, field = place(report["detail"])
             if not step:
                 raise NoVerdict(f"spock does not say where: {report['detail']}")
@@ -212,23 +244,30 @@ def from_spock_test(text, placed=None, seeds=None):
             ended += f"{UNLIKE_SPEC} {report['expected']}: {report.get('detail')}"
             if report.get("replay"):
                 ended += f"\n  {report['replay']}\n"
-        details = f"{report['actions_covered']} of {report['actions_total']} actions"
-        if report["failed_seed"] is not None:
-            details += f", run {runs} of {seeds}" if seeds else f", run {runs}"
+        details = f"{report['seconds']:.0f} s"
         if report.get("shrunk_steps"):
-            details += f", {report['shrunk_steps']} steps"
-        yield placed or driver(report), ended, f"{details}, {report['seconds']:.0f} s"
+            details = f"{report['shrunk_steps']} steps, {details}"
+        if report["failed_seed"] is not None:
+            details = f"{actions}, run {runs}" + (f" of {seeds}" if seeds else "") + f", {details}"
+        yield placed or driver(report), with_more(ended, NEVER, never), details
 
 
 def from_ephyra(text):
+    """A campaign ends with its seed, which decides what is generated, and with the labels that it got,
+    or with the reason of its failure. `bitmagnet-campaign` puts that on the first line. One without
+    either shows nothing of what the code did, so it is no verdict, whatever its line says."""
     for report in map(json.loads, text.splitlines()):
-        details = f"seed {report['seed']}"
-        if report.get("labels"):
-            details += f", reached: {', '.join(report['labels'])}"
-        ended = f"{report['status'].lower()} {report['tests']} tests"
-        if report["status"] not in ("Passed", "Failed"):
+        ended = f"{report['status'].lower()} {report['tests']} tests, seed {report['seed']}"
+        said, names = REACHED, report.get("labels", ())
+        if report["status"] == "Failed":
+            said, names = BECAUSE, (report["failure"].get("message") or "").splitlines()[:1]
+        elif report["status"] != "Passed":
             ended = f"error {report['status']} after {report['tests']} tests"
-        yield f"generated {report['name']}", ended, details
+        if odd := [name for name in names if ";" in name or "#" in name or name != name.strip() or not name]:
+            ended, names = f"error: the list can't have {odd}, of a run that {ended}", ()
+        elif not names and report["status"] in ("Passed", "Failed"):
+            ended = f"error: {ended}, and says no {'reason' if said == BECAUSE else 'label'}"
+        yield f"generated {report['name']}", with_more(ended, said, names), ""
 
 
 def from_lean(text, kind="theorem"):
@@ -358,7 +397,8 @@ def answered(line):
         print(f"{Path(report['spec']).stem}::{report['model']}: no answer for {report['unknown']} "
               f"of {report['obligations']} steps in 10 seconds each, so again with a minute",
               file=sys.stderr)
-        return prove(SPEC / Path(report["spec"]).name, report["model"])
+        # One line, as before. The reports on the other models come after it.
+        return prove(SPEC / Path(report["spec"]).name, report["model"]).strip()
     return line
 
 
@@ -480,7 +520,7 @@ def compile_first(scripts):
 def drive_one(test, end):
     """What `from_spock_test` takes. If the end that the test must have names a place, so does this."""
     run_test = ("--test", test["name"], "--json")
-    if " at " not in end:
+    if " at " not in end.partition("\n")[0]:
         return run(SPOCK, "test", test["spec"], *run_test, verdicts=(1,)), None, test["seeds"]
     spec = SPEC / test["spec"]
     with tempfile.TemporaryDirectory() as scratch:
@@ -542,32 +582,39 @@ def drivers():
         raise NoVerdict("; ".join(broken))
 
 
-def built(project, files):
-    """What Theorems.lean reports of a Lean project, after building it."""
+def built(project, parts):
+    """What Theorems.lean reports of a Lean project, after building it. Each list of files is read by itself."""
     # `--wfail`, because a proof with `sorry` in it is only a warning.
     if subprocess.run([LAKE, "build", "--wfail"], cwd=project).returncode != 0:
         raise NoVerdict("`lake build` failed")
-    modules = [".".join(file.relative_to(project).with_suffix("").parts) for file in files]
-    return run(LAKE, "env", "lean", "--run", str(LEAN / "Theorems.lean"), *modules, cwd=project)
+    return "".join(run(LAKE, "env", "lean", "--run", str(LEAN / "Theorems.lean"), *modules_of(project, files),
+                       cwd=project) for files in parts)
+
+
+def modules_of(project, files):
+    return [".".join(file.relative_to(project).with_suffix("").parts) for file in files]
 
 
 def theorems():
     yield "tool lean", run(LAKE, "env", "lean", "--short-version", cwd=LEAN).strip(), ""
-    yield from sorted(from_lean(built(LEAN, LEAN.glob("Bitmagnet/**/*.lean"))))
+    yield from sorted(from_lean(built(LEAN, [LEAN.glob("Bitmagnet/**/*.lean")])))
 
 
 def proofs():
     os.environ.pop("CI", None)  # as in tools.sh there, or Lake compiles Aeneas's library again
     yield "tool lean", run(LAKE, "env", "lean", "--short-version", cwd=PROOFS).strip(), ""
-    files = []
+    # Two crates may each have a type `Next`. Lean refuses to read both translations at once, because Aeneas
+    # puts something of each such type outside the crate's namespace.
+    crates = []
     for line in (PROOFS / "crates.txt").read_text().splitlines():
         if line.strip() and not line.startswith("#"):
             _, folder, *_ = line.split()
-            files += (PROOFS / folder).glob("**/*.lean")
+            files = list((PROOFS / folder).glob("**/*.lean"))
             for name in ("Translated", "Spec", "Promises"):
                 if PROOFS / folder / f"{name}.lean" not in files:
                     raise NoVerdict(f"{folder} has no {name}.lean")
-    yield from sorted(from_proofs(built(PROOFS, files)))
+            crates.append(files)
+    yield from sorted(from_proofs(built(PROOFS, crates)))
 
 
 def kani(crates, *options, workspace=WORKSPACE):
@@ -629,13 +676,6 @@ def harnesses():
 # The list, and the comparison.
 
 
-def without_comments(text):
-    """The lines of the list that say something. A comment begins at the start of a line or after a
-    space: Spock numbers the parts of a rule, as in `State::the_limit_holds#2`."""
-    lines = [re.sub(r"(^|\s)#.*", "", line).strip() for line in text.splitlines()]
-    return [line for line in lines if line]
-
-
 def split(line):
     """The campaign, how it must end, and for a driver how it spends its time, if the line says so."""
     kind, name, ended = line.split(None, 2)
@@ -645,25 +685,71 @@ def split(line):
     return f"{kind} {name}", ended, None
 
 
+def more_of(line):
+    """What an indented line says, and the names that it says it of."""
+    said, _, names = line.strip().partition(" ")
+    if said == NEVER:
+        names, _, why = names.partition(": ")
+        if not why.strip():
+            raise NoVerdict(f"{LIST.name}: why does the driver never get there? `{NEVER} ACTION, ACTION: why`, "
+                            f"and not `{line.strip()}`")
+        return said, names.split(", ")
+    if said == REACHED:
+        return said, [name.strip() for name in names.split(";")]
+    if said == BECAUSE:
+        return said, [names]
+    raise NoVerdict(f"{LIST.name}: an indented line begins with {NEVER}, {REACHED} or {BECAUSE}: {line.strip()}")
+
+
+def entries(text):
+    """What the list says: for each campaign its job, how it must end, and how a driver spends its time.
+    The end has what the indented lines below say, as `with_more` writes it. A comment begins at the start
+    of a line or after a space: Spock numbers the parts of a rule, as in `State::the_limit_holds#2`."""
+    job, found = None, []
+    for line in text.splitlines():
+        line = re.sub(r"(^|\s)#.*", "", line).rstrip()
+        if line.startswith("["):
+            job = line.strip("[]")
+        elif line[:1].isspace():
+            if not found or found[-1][0] != job:
+                raise NoVerdict(f"{LIST.name}: an indented line without a campaign above it: {line.strip()}")
+            said, names = more_of(line)
+            found[-1][-1].update(f"{said} {name}" for name in names)
+        elif line:
+            found.append((job, *split(line), set()))
+    for job, campaign, ended, time, more in found:
+        yield job, campaign, "\n".join([ended, *sorted(more)]), time
+
+
+def as_listed(campaign, ended, time=None):
+    """The lines for the list. Whoever adds them has to say why a driver never takes an action."""
+    ended, *more = ended.split("\n")
+    lines = [f"{campaign}  {time}  {ended}" if time else f"{campaign}  {ended}"]
+    never = [line.removeprefix(f"{NEVER} ") for line in more if line.startswith(f"{NEVER} ")]
+    if never:
+        lines.append(f"    {NEVER} {', '.join(never)}: WHY")
+    for line in more:
+        if line.startswith(f"{REACHED} ") and len(line) + len(lines[-1]) < 100 and REACHED in lines[-1][:11]:
+            lines[-1] += f"; {line.removeprefix(REACHED).strip()}"
+        elif not line.startswith(f"{NEVER} "):
+            lines.append(f"    {line}")
+    return "\n".join(lines)
+
+
 def sections(text):
     """{job: {campaign: how it must end}}"""
-    jobs, current = {}, None
-    for line in without_comments(text):
-        if line.startswith("["):
-            current = jobs.setdefault(line.strip("[]"), {})
-        else:
-            campaign, ended, _ = split(line)
-            if current is None or campaign in current:
-                raise NoVerdict(f"{LIST.name}: a line outside a job, or a second one: {line}")
-            current[campaign] = ended
+    jobs = {}
+    for job, campaign, ended, _ in entries(text):
+        if job is None or campaign in jobs.setdefault(job, {}):
+            raise NoVerdict(f"{LIST.name}: a line outside a job, or a second one: {campaign}  {ended}")
+        jobs[job][campaign] = ended
     return jobs
 
 
 def time_of_drivers():
     """{driver: WORKS or WAITS}. Each line has to say it, so that whoever adds one thinks of it."""
-    lines = without_comments(LIST.read_text())
-    drivers = [split(line) for line in lines if line.startswith("driver ")]
-    if silent := [f"{driver}  {WORKS}  {ended}" for driver, ended, time in drivers if not time]:
+    drivers = [entry[1:] for entry in entries(LIST.read_text()) if entry[1].startswith("driver ")]
+    if silent := [as_listed(driver, ended, WORKS) for driver, ended, time in drivers if not time]:
         raise NoVerdict("\n".join((
             f"{LIST.name} has to say of each driver whether it {WORKS} or {WAITS}. Write these lines "
             f"like this, but with `{WAITS}` for one that uses less than half a processor, because it "
@@ -684,6 +770,18 @@ def expected(*kinds, job=None):
     return {campaign: ended for campaign, ended in lines if campaign.split()[0] in kinds}
 
 
+def difference(ended, wanted):
+    """What a campaign's end and its line do not have in common."""
+    if UNLIKE_SPEC in ended:
+        return f"`{ended}`, not `{wanted}`"
+    (ended, *has), (wanted, *needs) = ended.split("\n"), wanted.split("\n")
+    said = [f"`{ended}`, not `{wanted}`"] if ended != wanted else []
+    lacks, is_new = [more for more in needs if more not in has], [more for more in has if more not in needs]
+    said += [f"its line has `{more}`, and the run has not" for more in together(lacks)]
+    said += [f"the run has `{more}`, and its line has not" for more in together(is_new)]
+    return "; ".join(said)
+
+
 def compare(job, wanted, results, broken=()):
     """Prints what ran, and then what is wrong. Returns the exit code."""
     ran, late, other, missing = set(), [], [], [f"NO VERDICT  {why}" for why in broken]
@@ -697,21 +795,22 @@ def compare(job, wanted, results, broken=()):
         elif campaign not in wanted and UNLIKE_SPEC in ended:
             missing.append(f"NO LINE     {campaign}: `{ended}`")
         elif campaign not in wanted:
-            time = f"{WORKS}  " if campaign.startswith("driver ") else ""
-            unlisted.append(f"{campaign}  {time}{ended}")
+            unlisted.append(as_listed(campaign, ended, WORKS if campaign.startswith("driver ") else None))
         elif ended != wanted[campaign]:
-            other.append(f"WRONG END   {campaign}: `{ended}`, not `{wanted[campaign]}`")
+            other.append(f"WRONG END   {campaign}: {difference(ended, wanted[campaign])}")
         else:
             good = campaign.startswith(("theorem ", "proof ")) or re.match(
                 r"ok|matches|passed|proved|\d", ended)
             group = "Known limits" if "known_limit_" in campaign else (
                 "Holds" if good else "Refused, as it must be")
-            table[group].append(f"  {campaign}  {ended}" + (f"  ({details})" if details else ""))
+            ended, *more = ended.split("\n")
+            table[group].append("\n        ".join(
+                [f"  {campaign}  {ended}" + (f"  ({details})" if details else ""), *more]))
             found = campaign.startswith("driver ") and re.search(r", run (\d+) of (\d+)\b", details)
             if found and is_late(int(found[1]), int(found[2])):
                 late.append(f"  {campaign}  {found[0][2:]}")
         ran.add(campaign)
-    missing += [f"DID NOT RUN {name}, which must end with `{wanted[name]}`"
+    missing += [f"DID NOT RUN {name}, which must end with `{wanted[name].partition(chr(10))[0]}`"
                 for name in wanted if name not in ran]
     for group, lines in table.items():
         if lines:
@@ -739,11 +838,14 @@ def no_longer_expected():
         print(f"The base revision has no {LIST.name}, or is not here to compare with.")
         return
     # A line that moved to another job is still expected.
-    now = [line for lines in sections(LIST.read_text()).values() for line in lines.items()]
+    now = {}
+    for lines in sections(LIST.read_text()).values():
+        for campaign, ended in lines.items():
+            now.setdefault(campaign, []).extend(ended.split("\n"))
     for job, lines in sections(base.stdout).items():
         for campaign, ended in lines.items():
-            if (campaign, ended) not in now:
-                print(f"::warning::{job} no longer expects: {campaign}  {ended}")
+            if gone := [part for part in ended.split("\n") if part not in now.get(campaign, ())]:
+                print(f"::warning::{job} no longer expects: {campaign}  {'; '.join(gone)}")
 
 
 # The commands.

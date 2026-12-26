@@ -17,9 +17,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 
 use bitmagnet_blocking::{BlockError, UnchangedTorrents};
+use bitmagnet_db::BoundedError;
 use bitmagnet_fts::Tsvector;
 use serde_json::{Map, Value};
-use sqlx::{PgPool, Postgres, QueryBuilder};
+use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder};
 
 use bitmagnet_model::{Content, InfoHash};
 
@@ -130,6 +131,16 @@ pub async fn persist_write_set(
         &BTreeSet::new(),
     )
     .await
+    .map(|changed| changed.torrents)
+}
+
+/// The torrents of a job that were left as they are.
+#[derive(Debug, Default)]
+#[must_use = "the torrents must be classified again"]
+pub(crate) struct Changed {
+    pub(crate) torrents: BTreeSet<InfoHash>,
+    /// How many of them only because somebody was writing one of their sources.
+    pub(crate) scraped: usize,
 }
 
 /// [`persist_write_set`] for a classifier result that also knows which empty
@@ -142,7 +153,7 @@ pub(crate) async fn persist_write_set_with_episode_objects(
     content_persistence: &BTreeMap<ContentPersistenceKey, ContentPersistence>,
     versions: &BTreeMap<String, InputVersion>,
     empty_episode_objects: &BTreeSet<String>,
-) -> Result<BTreeSet<InfoHash>, PersistError> {
+) -> Result<Changed, PersistError> {
     let mut prepared =
         PreparedWriteSet::new(write_set, persistence, content_persistence, versions)?;
     for (row, tc) in prepared
@@ -156,47 +167,51 @@ pub(crate) async fn persist_write_set_with_episode_objects(
     }
 
     if prepared.saves.is_empty() && prepared.deletes.is_empty() {
-        return Ok(BTreeSet::new());
+        return Ok(Changed::default());
     }
 
     let deletes = !prepared.deletes.is_empty();
-    let mut unchanged = UnchangedTorrents::begin(pool, &prepared.saves, &prepared.deletes)
+    let unchanged = UnchangedTorrents::begin(pool, &prepared.saves, &prepared.deletes)
         .await
         .map_err(|error| PersistError::of(error, deletes))?;
-    prepared.keep_only(unchanged.to_save());
-    let saved: Vec<_> = (unchanged.to_save().iter())
-        .map(|info_hash| info_hash.as_slice().to_vec())
-        .collect();
-    let tx = unchanged.transaction();
+    let written = unchanged
+        .save(async |mut tx, saves| {
+            prepared.keep_only(saves);
+            let saved: Vec<_> = saves
+                .iter()
+                .map(|info_hash| info_hash.as_slice().to_vec())
+                .collect();
 
-    for chunk in prepared.contents.chunks(BATCH_SIZE) {
-        upsert_content_batch(tx, chunk).await?;
-    }
+            upsert_contents(&mut tx, &prepared.contents).await?;
 
-    if !write_set.delete_ids.is_empty() && !saved.is_empty() {
-        sqlx::query(
-            "DELETE FROM torrent_contents \
-             WHERE id = ANY($1::text[]) AND info_hash = ANY($2::bytea[])",
-        )
-        .bind(&write_set.delete_ids)
-        .bind(&saved)
-        .execute(&mut **tx)
-        .await?;
-    }
+            if !write_set.delete_ids.is_empty() && !saved.is_empty() {
+                sqlx::query(
+                    "DELETE FROM torrent_contents \
+                     WHERE id = ANY($1::text[]) AND info_hash = ANY($2::bytea[])",
+                )
+                .bind(&write_set.delete_ids)
+                .bind(&saved)
+                .execute(&mut *tx)
+                .await?;
+            }
 
-    for chunk in prepared.torrent_contents.chunks(BATCH_SIZE) {
-        upsert_torrent_contents(tx, chunk).await?;
-    }
+            for chunk in prepared.torrent_contents.chunks(BATCH_SIZE) {
+                upsert_torrent_contents(&mut tx, chunk).await?;
+            }
 
-    for chunk in prepared.tags.chunks(BATCH_SIZE) {
-        insert_tags(tx, chunk).await?;
-    }
-
-    let changed = unchanged
+            for chunk in prepared.tags.chunks(BATCH_SIZE) {
+                insert_tags(&mut tx, chunk).await?;
+            }
+            Ok::<_, PersistError>(())
+        })
+        .await?
         .commit()
         .await
         .map_err(|error| PersistError::of(error, deletes))?;
-    Ok(changed.into_iter().collect())
+    Ok(Changed {
+        torrents: written.changed.into_iter().collect(),
+        scraped: written.scraped,
+    })
 }
 
 /// Run every pure persistence-input check without touching the DB.
@@ -263,13 +278,22 @@ pub enum PersistError {
     InvalidInfoHash(#[from] super::MaterializeError),
 }
 
+impl From<BoundedError> for PersistError {
+    fn from(error: BoundedError) -> Self {
+        Self::Database(error.into())
+    }
+}
+
 impl PersistError {
     /// What failed when a job was written, which `deletes` torrents or doesn't. Both
     /// kinds go through the same transaction, and one that deletes nothing has not
     /// failed to delete.
     fn of(error: BlockError, deletes: bool) -> Self {
         match error {
-            BlockError::Begin(source) | BlockError::Hold(source) | BlockError::Commit(source)
+            BlockError::Begin(source)
+            | BlockError::Hold(source)
+            | BlockError::Commit(source)
+            | BlockError::TimedOut(source)
                 if !deletes =>
             {
                 Self::Database(source)
@@ -743,7 +767,7 @@ fn validate_tag_name(name: &str) -> Result<(), PersistError> {
 }
 
 async fn upsert_content_batch(
-    tx: &mut sqlx::Transaction<'_, Postgres>,
+    tx: &mut PgConnection,
     contents: &[PreparedContent],
 ) -> Result<(), sqlx::Error> {
     let mut query = QueryBuilder::<Postgres>::new(
@@ -789,7 +813,19 @@ async fn upsert_content_batch(
          updated_at = EXCLUDED.updated_at, \
          tsv = EXCLUDED.tsv",
     );
-    query.build().execute(&mut **tx).await?;
+    query.build().execute(&mut *tx).await?;
+    Ok(())
+}
+
+/// Writes all of these, and then what several films can share. The other way round, somebody who has
+/// the next film could wait for a collection of this one.
+async fn upsert_contents(
+    tx: &mut PgConnection,
+    contents: &[PreparedContent],
+) -> Result<(), sqlx::Error> {
+    for chunk in contents.chunks(BATCH_SIZE) {
+        upsert_content_batch(tx, chunk).await?;
+    }
 
     let mut attributes = BTreeMap::new();
     let mut collections = BTreeMap::new();
@@ -841,7 +877,7 @@ async fn upsert_content_batch(
 }
 
 async fn insert_content_attributes(
-    tx: &mut sqlx::Transaction<'_, Postgres>,
+    tx: &mut PgConnection,
     attributes: &[PreparedContentAttribute],
 ) -> Result<(), sqlx::Error> {
     let mut query = QueryBuilder::<Postgres>::new(
@@ -862,12 +898,12 @@ async fn insert_content_attributes(
     // association. They are also conflict-key columns, so DO NOTHING is the
     // same observable operation and deliberately preserves an existing value.
     query.push(" ON CONFLICT DO NOTHING");
-    query.build().execute(&mut **tx).await?;
+    query.build().execute(&mut *tx).await?;
     Ok(())
 }
 
 async fn insert_content_collections(
-    tx: &mut sqlx::Transaction<'_, Postgres>,
+    tx: &mut PgConnection,
     collections: &[PreparedContentCollection],
 ) -> Result<(), sqlx::Error> {
     let mut query = QueryBuilder::<Postgres>::new(
@@ -882,14 +918,14 @@ async fn insert_content_collections(
             .push("NOW()");
     });
     query.push(" ON CONFLICT DO NOTHING");
-    query.build().execute(&mut **tx).await?;
+    query.build().execute(&mut *tx).await?;
     Ok(())
 }
 
 type PreparedContentCollectionLink = (String, String, String, String, String, String);
 
 async fn insert_content_collection_links(
-    tx: &mut sqlx::Transaction<'_, Postgres>,
+    tx: &mut PgConnection,
     links: &[PreparedContentCollectionLink],
 ) -> Result<(), sqlx::Error> {
     let mut query = QueryBuilder::<Postgres>::new(
@@ -906,12 +942,12 @@ async fn insert_content_collection_links(
             .push_bind(&link.5);
     });
     query.push(" ON CONFLICT DO NOTHING");
-    query.build().execute(&mut **tx).await?;
+    query.build().execute(&mut *tx).await?;
     Ok(())
 }
 
 async fn upsert_torrent_contents(
-    tx: &mut sqlx::Transaction<'_, Postgres>,
+    tx: &mut PgConnection,
     rows: &[PreparedTorrentContent],
 ) -> Result<(), sqlx::Error> {
     let mut query = QueryBuilder::<Postgres>::new(
@@ -967,14 +1003,11 @@ async fn upsert_torrent_contents(
          size = EXCLUDED.size, \
          files_count = EXCLUDED.files_count",
     );
-    query.build().execute(&mut **tx).await?;
+    query.build().execute(&mut *tx).await?;
     Ok(())
 }
 
-async fn insert_tags(
-    tx: &mut sqlx::Transaction<'_, Postgres>,
-    tags: &[PreparedTag],
-) -> Result<(), sqlx::Error> {
+async fn insert_tags(tx: &mut PgConnection, tags: &[PreparedTag]) -> Result<(), sqlx::Error> {
     let mut query = QueryBuilder::<Postgres>::new(
         "INSERT INTO torrent_tags (info_hash, name, created_at, updated_at) ",
     );
@@ -985,7 +1018,7 @@ async fn insert_tags(
             .push("NOW()");
     });
     query.push(" ON CONFLICT DO NOTHING");
-    query.build().execute(&mut **tx).await?;
+    query.build().execute(&mut *tx).await?;
     Ok(())
 }
 
@@ -1071,6 +1104,7 @@ mod tests {
             (BlockError::Begin as Fails, BlockStep::Transaction),
             (BlockError::Hold, BlockStep::DeleteTorrents),
             (BlockError::Commit, BlockStep::Transaction),
+            (BlockError::TimedOut, BlockStep::Transaction),
         ] {
             let error = fails(sqlx::Error::PoolTimedOut);
             assert_eq!(error.step(), step);

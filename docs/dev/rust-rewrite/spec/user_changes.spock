@@ -340,6 +340,20 @@ impl State {
         }
     }
 
+    // Of the jobs that wait, the one that is due first is enough. If that one waits for its next try,
+    // it does not any more. The tries of several come in the order of their numbers.
+    fn pulled(self) -> Set<Nat> {
+        if self.waiting == self.delayed {
+            {
+                n for n in self.delayed if all m in self.delayed {
+                    n <= m
+                }
+            }
+        } else {
+            {}
+        }
+    }
+
     fn reprocessed(self) -> State {
         let asked = Self {
             ..self,
@@ -349,7 +363,7 @@ impl State {
             IsHeldOrFollowed => Self {
                 ..asked,
                 waiting: self.with_a_job(),
-                delayed: if PULLS_FORWARD { {} } else { self.delayed },
+                delayed: if PULLS_FORWARD { self.delayed - self.pulled() } else { self.delayed },
             },
             IsEnough => Self {
                 ..asked,
@@ -568,6 +582,19 @@ impl State {
         }
     }
 
+    // The shortest way to a worker that has read one torrent and finds another at its write: after its read,
+    // a user deletes the torrent and someone imports it. Nothing else happens meanwhile.
+    action an_import_comes(self) -> State {
+        match self.worker {
+            Working { found, read, changed } => if self.imports == 0 {
+                any { any r: Request { self.send(r, Delete), self.commit(r), }, self.import(), }
+            } else {
+                self.write()
+            },
+            _ => self.work(),
+        }
+    }
+
     // ---- Rules
 
     // Only an import brings it back.
@@ -745,6 +772,19 @@ model driven {
     const FINDS = 0;
 }
 
+// The endpoints of the JSON API. One request deletes more jobs than there are here. changes_pg.rs has the
+// purge in parts.
+model endpoints {
+    ..driven;
+    const PART = 3;
+}
+
+// In the 30 runs of `endpoints`, chance has never come this way.
+model an_import_meets_a_job {
+    ..endpoints;
+    next = State::an_import_comes;
+}
+
 // The seven changes as they were written after Go. The invariants that are left hold for them.
 model driven_as_before {
     ..driven;
@@ -883,7 +923,8 @@ test as_before {
     entry = "docs/dev/rust-rewrite/spec/drive-changes.sh";
     // It leaves a file as evidence that each situation came up which this is about.
     args = ["--each-happens"];
-    // The driver can't see what only the rules read.
+    // The driver can't see what only the rules read. No driver takes `ask_again`: it belongs to a purge
+    // that says what is left, and today's takes everything at once.
     coverage = partial;
     seeds = 30;
     steps = 40;
@@ -908,5 +949,32 @@ test a_server_classifies {
     ..as_before;
     args = [];
     model = reprocess_queues;
+    expect = diverges;
+}
+
+// The same with the endpoints of the JSON API in place of the mutations.
+test real_endpoints {
+    ..as_before;
+    args = ["--endpoints", "--each-happens"];
+    model = endpoints;
+}
+
+// The worker puts the torrent back, and does not save what it found of the one that is gone. That some job
+// did is in a file of its own.
+test the_endpoints_beside_an_import {
+    ..as_before;
+    args = ["--endpoints", "--puts-back"];
+    model = an_import_meets_a_job;
+    seeds = 5;
+    steps = 15;
+    // The model refuses most steps only to keep to its way.
+    disabled_every = 0;
+}
+
+// A server without a role for changes says no to each. Its answer is the difference. The worker takes its
+// job before, so there is a step that this server does not spoil.
+test bug_real_endpoints_only_read {
+    ..the_endpoints_beside_an_import;
+    args = ["--endpoints", "--read-only"];
     expect = diverges;
 }

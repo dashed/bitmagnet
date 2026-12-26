@@ -19,11 +19,20 @@ GRANT
   UPDATE (status, retries, ran_at, error, run_after)
 ON public.queue_jobs TO {runtime};
 
+-- Migration 46: the note that the handler of a job runs.
+GRANT EXECUTE ON FUNCTION
+  public.queue_job_start(text, uuid),
+  public.queue_job_start_undone(text, uuid),
+  public.queue_job_start_settled(text),
+  public.queue_job_lost_claim(text),
+  public.queue_job_pause(text, bigint)
+TO {runtime};
+
 -- What it reads of a torrent. A deletion locks the rows, and for that PostgreSQL wants UPDATE of one
 -- column.
 GRANT SELECT, DELETE, UPDATE (updated_at) ON public.torrents TO {runtime};
 GRANT SELECT, UPDATE (updated_at) ON public.torrent_hints TO {runtime};
-GRANT SELECT ON public.torrents_torrent_sources TO {runtime};
+GRANT SELECT, UPDATE (updated_at) ON public.torrents_torrent_sources TO {runtime};
 
 -- A trigger on torrents keeps a record of each deletion, with the rights of whoever deletes.
 GRANT

@@ -24,7 +24,7 @@ file.
 | `torrents` | `SELECT`, `DELETE`, `UPDATE (updated_at)` | reading and deleting; `UPDATE` only for the row lock |
 | `torrent_hints` | `SELECT`, `UPDATE (updated_at)` | the same |
 | `deleted_torrents` | `SELECT (info_hash)`, `INSERT (info_hash, deleted_at)`, `UPDATE (deleted_at)` | the trigger that records a deletion runs with the worker's rights |
-| `torrents_torrent_sources` | `SELECT` | seeders, leechers and the date |
+| `torrents_torrent_sources` | `SELECT`, `UPDATE (updated_at)` | seeders, leechers and the date; `UPDATE` only for the row lock of a deletion |
 | `torrent_contents` | `SELECT`, `INSERT`, `DELETE`, and `UPDATE` of all but `id`, `info_hash`, `created_at` and `published_at` | the result |
 | `content` | `SELECT`, `INSERT`, and `UPDATE` of all but `type`, `source`, `id` and `created_at` | the content that it found |
 | `content_attributes`, `content_collections`, `content_collections_content` | `SELECT`, `INSERT` | what belongs to it |
@@ -342,7 +342,9 @@ A database error while claiming or settling (an unreachable server, an
 exhausted pool) never stops the worker. As in Go's `serverHandler`, it is
 logged as `error handling process_torrent job`, the claim transaction rolls
 back, and the worker polls again after one check interval. Each such attempt
-increments `bitmagnet_process_torrent_worker_jobs_total{outcome="error"}`.
+increments `bitmagnet_process_torrent_worker_jobs_total{outcome="error"}`. If
+PostgreSQL has refused the settle, the worker doesn't wait, and leaves that job
+alone for a while (**Abstention reasons**).
 
 The pool keeps `--postgres-min-connections` (`BITMAGNET_POSTGRES_MIN_CONNECTIONS`,
 default 1, at most `--postgres-max-connections`) open while idle. sqlx 0.9
@@ -796,6 +798,15 @@ deletion or the filter of blocked torrents failed, and empty otherwise
 - `conflict`: `WriterLoadError::ConflictingReusableContent`, which no single snapshot produces since Milestone 14's NaN fix;
 - `unsupported`: any other loader or composer limit;
 - `filter`: the deletion waited too long for a lock (Milestone 18).
+
+On `outcome="error"` it is `settle_refused` if PostgreSQL refused to settle the job, for
+example because a right is missing, and empty otherwise. The job is left alone for
+`--abstain-cooloff-seconds` then, also under sole, and comes back until somebody repairs
+the cause. Each time its handler runs again, and only this counter and the log show it.
+The list has 1,024 places. If it is full, the worker pauses and takes the same job again,
+so more such jobs than that hold up those behind them. So do fewer if running them all
+takes longer than the cool-off. The batch worker has no such list. Both series of
+`outcome="error"` are there from the start.
 
 Under organic admission `payload` should stay at 0, because SQL rejects those
 shapes before any claim. A non-zero count there means the SQL predicate and
@@ -1510,19 +1521,13 @@ instead of failing every later call for the life of the process. Calls
 inside the backoff fail with the latched error, so their torrents take Go's
 retry path. A 401 and a disabled client still latch.
 
-**Redaction.** Under sole every stored error (`Fail` and `FailNow`) has the
-value of each `api_key` query parameter replaced by `REDACTED`, with Go's
-M2c pattern `([?&]api_key=)[^&#"\s]*`. The Rust client never renders a
-request URL, so this is a backstop. A panic in the job's handler is caught
-by the worker rather than by the queue, which stores what it catches as it
-is. It takes Go's retry path with the queue's text, `job handler panicked:
-<message>`, redacted under every admission, beside Go too: Go has no such
-text, so there is no parity to keep, and a job failed at max retries logs
-its stored error at error, which reaches the log store. Beside Go any other
-error is stored as before. What a panic prints is redacted too, under
-every admission: the binary's first act is to install a panic hook
-(`install_redacting_panic_hook`) that prints Rust's default report with
-each `api_key` value redacted, since its stderr goes to the log store.
+**What an error shows.** An error of a job shows a URL without its query, and without a user and a
+password: `https://u:p@h/3/x?a=1` becomes `https://…@h/3/x?…`. The queue does that to every error that it stores, under every admission,
+and also takes out what PostgreSQL can't store (`ErrorText` in `bitmagnet-queue`). The worker adds
+nothing to it. A panic in the job's handler is such an error too: it takes Go's retry path with
+`job handler panicked: <message>`. What a panic prints shows its URLs in the same way, since the
+binary's first act is to install a panic hook for it (`install_redacting_panic_hook`). The records
+below are older and show `REDACTED` there.
 
 **Metrics.** `bitmagnet_process_torrent_worker_jobs_total` is unchanged: a
 job failed at once is `outcome="failed"`, and a split job and each job split
@@ -1747,9 +1752,16 @@ writer of an association or a hint leaves the torrent's row as it was. So a comp
 one statement would miss a classification that it had just waited for. The torrent is
 locked last because the workers and the importer also come to it last, by a foreign key.
 
+Just before the deletion it locks the torrent's rows in `torrents_torrent_sources`, which go with
+it. A crawler updates those without a lock on the torrent, and Go's updates those of many torrents
+in the order in which they arrived. A deletion that waited for one of them could be a deadlock's
+victim, or make the crawler one. So it doesn't wait: if someone is writing a source of a torrent
+right now, the torrent counts as changed.
+
 To lock a row, PostgreSQL asks for `UPDATE` on at least one column of its table. So the
-worker's role needs that on `torrents` and on `torrent_hints`. `GRANT UPDATE (updated_at)` is
-enough. Without it on `torrent_hints`, every job that deletes fails with `permission denied`.
+worker's role needs that on `torrents`, `torrent_hints` and `torrents_torrent_sources`.
+`GRANT UPDATE (updated_at)` is enough. Without it on one of the last two, every job that deletes
+fails with `permission denied`.
 Without it on `torrents`, every job does (Milestone 16). All its rights are listed under
 [Rights in the database](#rights-in-the-database).
 
@@ -1821,14 +1833,16 @@ only once, before it writes. What changes later has a job that runs later, howev
 **Locks.** To save a torrent, the worker locks its row `FOR NO KEY UPDATE` and its
 associations `FOR UPDATE`. A crawler that adds a source, or an importer that adds the first
 hint, does not wait for that. Such a hint was written after the comparison, and its own job reads
-it. To delete a torrent, the worker takes `FOR UPDATE` on all of them, as in Milestone 15.
+it. To delete a torrent, the worker takes `FOR UPDATE` on all of them and on its sources, as in
+Milestone 15.
 
 A job never waits for these locks (`SKIP LOCKED`). A torrent that someone is writing counts
 as changed. One that has changed is not locked, so nobody waits for the worker because of it.
 
 **Grants.** Every job that saves something needs `UPDATE` on at least one column of
 `torrents`, as PostgreSQL asks for that to lock a row. `GRANT UPDATE (updated_at)` is enough.
-Before, only a job that deletes needed it. `torrent_hints` still needs it only for deletions.
+Before, only a job that deletes needed it. `torrent_hints` and `torrents_torrent_sources` need it
+only for deletions.
 Without it, jobs fail with `permission denied`, so the grant has to come before the worker.
 
 Whoever queues a job with `ensure_process_torrent_jobs` (migration 38) needs `INSERT` on
@@ -1843,8 +1857,12 @@ starts, and `bitmagnet-graphql`'s CONTRACT.md has the exact list.
 queued, the caller gets an error, though the others are saved.
 
 **What to watch.** `bitmagnet_process_torrent_worker_put_back_torrents_total` counts the
-torrents that were put back, and each such job logs one line with their number and its id. A
-steady rise means that something writes the same torrents all the time.
+torrents that were put back, and each such job logs one line with their number and its id. The
+label `reason` is `changed` for a torrent that somebody wrote or was writing, and `scraped` for
+one that was to be deleted while somebody was writing one of its sources. Each of the two should
+rise now and then. A torrent that is put back again and again adds up to 12 a minute, because it
+is left alone for 5 seconds each time. So a steady rise means that something writes the same
+torrents all the time.
 
 **Limits.**
 
@@ -1986,7 +2004,7 @@ once for each attempt. All its series are there from the start.
 | `op` | What failed |
 | --- | --- |
 | `transaction` | To begin or commit it. After a commit that failed without an answer the torrents may be gone all the same. The next attempt then finds them blocked |
-| `delete_torrents` | To lock the torrents or to delete them, with the audit trigger. For the locks a role needs `UPDATE` on a column of `torrents`, `torrent_hints` and `torrent_contents` |
+| `delete_torrents` | To lock the torrents or to delete them, with the audit trigger. For the locks a role needs `UPDATE` on a column of `torrents`, `torrent_hints`, `torrent_contents` and `torrents_torrent_sources` |
 | `bloom_filter` | To lock, read or write the filter, also when a job only asks about a missing torrent |
 
 `sqlstate_class` is `42501` for a missing right, `42` for the rest of that class, `08`, `40`, `53` or `57`,

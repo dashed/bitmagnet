@@ -24,8 +24,12 @@ fn jobs_in_order() -> [QueueJob; 3] {
 }
 
 /// The worker of `job` replaces it by `children`.
-async fn split(store: &QueueStore, job: &QueueJob, children: &[&QueueJob]) -> Result<(), String> {
-    let children: Vec<_> = children.iter().copied().cloned().collect();
+async fn split<const N: usize>(
+    store: &QueueStore,
+    job: &QueueJob,
+    children: [&QueueJob; N],
+) -> Result<(), String> {
+    let children = Vec::from(children.map(Clone::clone));
     // The other jobs are excluded, so that each worker gets the one that is meant.
     let others: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM queue_jobs WHERE payload <> $1::jsonb AND status = 'pending'",
@@ -34,11 +38,10 @@ async fn split(store: &QueueStore, job: &QueueJob, children: &[&QueueJob]) -> Re
     .fetch_all(store.pool())
     .await
     .expect("find the other jobs");
-    let count = children.len();
     let verdict = JobVerdict::Split(children);
     let sole = ProcessTorrentAdmission::Sole;
     match consume_process_torrent(store, sole, &others, |_| async { verdict }).await {
-        Ok(AdmittedConsumeOutcome::Split { children, .. }) if children == count => Ok(()),
+        Ok(AdmittedConsumeOutcome::Split { children, .. }) if children == N => Ok(()),
         Ok(other) => Err(format!("{other:?}")),
         Err(error) => Err(error.to_string()),
     }
@@ -103,8 +106,8 @@ async fn two_jobs_that_are_split_into_each_other_both_end() {
         .expect("add the first job");
 
     let (one_ended, other_ended, ()) = tokio::join!(
-        split(&store, one, &[first, other]),
-        split(&store, other, &[first, one]),
+        split(&store, one, [first, other]),
+        split(&store, other, [first, one]),
         async {
             until_waiting(&pool, 2).await;
             third.rollback().await.expect("roll back");
@@ -139,7 +142,7 @@ async fn a_split_and_a_save_that_want_the_same_jobs_both_end() {
         .await
         .expect("add the first job");
 
-    let (split, saved) = tokio::join!(split(&store, job, &[first]), async {
+    let (split, saved) = tokio::join!(split(&store, job, [first]), async {
         until_waiting(&pool, 1).await;
         ensure_jobs_after_commit(&mut save, std::slice::from_ref(job))
             .await

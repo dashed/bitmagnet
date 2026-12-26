@@ -23,8 +23,8 @@
 //! 200 while the poll loop keeps to its waits' bounds, 503 once a wait
 //! outlives its bound by `--liveness-slack-seconds`.
 //!
-//! Its panic hook prints what Rust's default hook does with every `api_key`
-//! query value redacted, since its stderr goes to the log store.
+//! Its panic hook prints what Rust's default hook does, but each URL without
+//! its query.
 
 use std::fmt;
 use std::num::NonZeroUsize;
@@ -47,11 +47,11 @@ use clap::Parser;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 
-/// Oldest Goose head the worker runs against: the function that replaces a job by
-/// others (`00045_ensure_process_torrent_jobs_beside_a_claim.sql`). The claims need the partial
+/// Oldest Goose head the worker runs against: the notes of the jobs that run
+/// (`00046_queue_job_starts.sql`). The claims need the partial
 /// indexes of migrations 35 and 36, without which every poll reads the whole
 /// `process_torrent` backlog.
-const MIN_GOOSE_VERSION: i64 = 45;
+const MIN_GOOSE_VERSION: i64 = 46;
 
 const DEFAULT_CLASSIFY_PARALLELISM: usize = 4;
 
@@ -897,8 +897,7 @@ mod tests {
     }
 
     /// The runtime `main` runs on comes with the redacting panic hook: in a
-    /// child process this test runs, a panic carrying an API key prints it
-    /// redacted, and never the key.
+    /// child process this test runs, a panic prints a URL without its query.
     #[test]
     fn the_runtime_comes_with_the_redacting_panic_hook() {
         const CHILD: &str = "BITMAGNET_WORKER_PANIC_HOOK_TEST_CHILD";
@@ -921,9 +920,7 @@ mod tests {
         let stderr = String::from_utf8(output.stderr).expect("utf-8 stderr");
         assert!(!output.status.success(), "{stdout}{stderr}");
         assert!(
-            stderr.contains(
-                ":\nTMDB request http://tmdb.invalid/3/configuration?api_key=REDACTED fell over\n"
-            ),
+            stderr.contains(":\nTMDB request http://tmdb.invalid/3/configuration?… fell over\n"),
             "{stderr}"
         );
         assert!(

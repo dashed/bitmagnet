@@ -4,7 +4,9 @@ import json
 import py_compile
 import re
 import tempfile
+from io import BytesIO
 from pathlib import Path
+from zipfile import ZipFile
 
 import verified
 from verified import WORKFLOWS, git, judge, judge_head, judge_line, names, needed_by, replaced, triggers
@@ -25,6 +27,11 @@ class World:
                            PUBLISH: "skipped" if event == "pull_request" else "success"})
         self.records[self.check("which checks have to run")["id"]] = [{"jobs": ["test"], "since": OTHER}]
         self.verified.add(OTHER)
+        self.lists_are_wrong, self.compared = [], 0
+
+    def compare(self, run, checks):
+        self.compared += 1
+        return self.lists_are_wrong
 
     def run(self, number, path, jobs, **more):
         self.runs.append({"id": number, "check_suite_id": number, "path": path, "event": self.event,
@@ -41,7 +48,7 @@ class World:
     def wrong(self):
         return [f"{kind}: {text}" for kind, text in judge(
             self.commit, self.event, {CHECKS, RUST}, self.runs, self.checks,
-            lambda check: self.records.get(check, []), self.verified.__contains__)]
+            lambda check: self.records.get(check, []), self.verified.__contains__, self.compare)]
 
 
 def no_workflow(world):
@@ -156,6 +163,21 @@ def by_hand_only(world):
     world.runs[1]["event"] = "workflow_dispatch"
 
 
+def compiled_by_hand(world):
+    """With the names that the needed jobs have, and the newest of all runs."""
+    world.run(3, WORKFLOWS + "compile.yml", {"clippy": "success", "test": "success"}, event="workflow_dispatch")
+
+
+def only_compiled_by_hand(world):
+    no_workflow(world)
+    compiled_by_hand(world)
+
+
+def cancelled_and_compiled_by_hand(world):
+    cancelled(world)
+    compiled_by_hand(world)
+
+
 def findings(world):
     world.checks.append({"id": 9, "name": "CodeQL", "status": "completed", "conclusion": "failure",
                          "check_suite": {"id": 9}})
@@ -246,6 +268,46 @@ def in_another_workflow(world):
     world.check("lint").update(name=PUBLISH, status="queued", conclusion=None)
 
 
+def compared_by_a_job(world):
+    """As in older pull requests."""
+    world.checks.append({**world.check("clippy"), "name": verified.COMPARED})
+
+
+def that_job_waits(world):
+    compared_by_a_job(world)
+    world.checks[-1].update(status="queued", conclusion=None)
+    world.runs[1].update(status="queued", conclusion=None)
+
+
+def that_job_waits_and_a_check(world):
+    that_job_waits(world)
+    world.check("clippy").update(status="queued", conclusion=None)
+
+
+def that_job_and_publishing_wait(world):
+    that_job_waits(world)
+    world.check(PUBLISH).update(status="queued", conclusion=None)
+
+
+def that_job_fails(world):
+    compared_by_a_job(world)
+    world.runs[1]["conclusion"] = world.checks[-1]["conclusion"] = "failure"
+
+
+def a_test_ran_nowhere(world):
+    world.lists_are_wrong = [("failed", "a test ran nowhere")]
+
+
+def a_test_ran_nowhere_and_that_job_waits(world):
+    a_test_ran_nowhere(world)
+    that_job_waits(world)
+
+
+def a_test_ran_nowhere_and_a_check_fails(world):
+    a_test_ran_nowhere(world)
+    failed(world)
+
+
 def base_not_verified(world):
     world.verified.clear()
 
@@ -286,6 +348,9 @@ FAULTS = [
     (green_later, "pull_request", []),
     (by_hand, "push", []),
     (by_hand_only, "push", ["absent: rust.yml has not run"]),
+    (only_compiled_by_hand, "pull_request", ["absent: rust.yml has not run"]),
+    (only_compiled_by_hand, "push", ["absent: rust.yml has not run"]),
+    (cancelled_and_compiled_by_hand, "pull_request", ["missing: rust.yml, clippy: cancelled"]),
     (findings, "pull_request", ["failed: CodeQL: failure"]),
     (nothing_to_find, "pull_request", []),
     (still_looks, "pull_request", ["waiting: CodeQL is in_progress"]),
@@ -306,6 +371,17 @@ FAULTS = [
     (on_no_list, "push", [ONE_WAITS]),
     (on_no_list_and_fails, "push", [ONE_WAITS, "failed: rust.yml, new: failure"]),
     (in_another_workflow, "push", ["waiting: checks.yml is queued, with 1 unfinished jobs"]),
+    (compared_by_a_job, "pull_request", []),
+    (that_job_waits, "pull_request", []),
+    (that_job_waits, "push", []),
+    (that_job_waits_and_a_check, "pull_request", ["waiting: rust.yml is queued, with 2 unfinished jobs"]),
+    (that_job_and_publishing_wait, "push", []),
+    (that_job_fails, "pull_request", []),
+    (a_test_ran_nowhere, "pull_request", ["failed: a test ran nowhere"]),
+    (a_test_ran_nowhere, "push", ["failed: a test ran nowhere"]),
+    (a_test_ran_nowhere_and_that_job_waits, "pull_request", ["failed: a test ran nowhere"]),
+    # The lists may not even be there.
+    (a_test_ran_nowhere_and_a_check_fails, "pull_request", ["failed: rust.yml, clippy: failure"]),
     # A pull request is compared with the main line as it is, and the complete run after the merge judges that.
     (base_not_verified, "pull_request", []),
     (base_not_verified, "push", [NOT_SINCE]),
@@ -320,8 +396,10 @@ def control_judge():
     run = {"status": "queued", "conclusion": None}
     for expected, jobs in ((True, ["Build Docker images (linux/amd64)", "Build Docker images (linux/arm64)"]),
                            (False, []), (False, ["Build Docker images (linux/amd64)", "Build Docker image"])):
-        checks = [{"name": name, "status": "completed"} for name in ("Build distribution binaries", *jobs)]
-        if (verified.before_publishing("ghcr.yml", run, checks)[0]["status"] == "completed") != expected:
+        checks = [{"name": name, "status": "completed", "conclusion": "success"}
+                  for name in ("Build distribution binaries", *jobs)]
+        jobs = verified.spare("ghcr.yml", "push")
+        if (verified.without(jobs, "ghcr.yml", "push", run, checks)[0]["status"] == "completed") != expected:
             yield f"only the images {jobs} are there: expected {expected}"
 
 
@@ -332,6 +410,117 @@ def control_faults():
             fault(world)
         if sorted(found := world.wrong()) != sorted(expected):
             yield f"{fault and fault.__name__}, {event}: expected {expected}, found {found}"
+        if world.compared != (not [text for text in found if "rust.yml" in text]):
+            yield f"{fault and fault.__name__}, {event}: the lists were compared {world.compared} times"
+
+
+def control_lists():
+    """Which lists count, and what is said about them."""
+    jobs = {"test": "test", "with images": "docker-filesearch", "new": "new"}
+
+    def check(name, hour, conclusion="success"):
+        return {"name": name, "conclusion": conclusion, "execution": (name, f"T{hour}:00:00Z", f"T{hour}:30:00Z")}
+
+    def artifact(name, hour, **more):
+        return {"id": f"{name} {hour}", "name": name, "created_at": f"T{hour}:29:00Z", "expired": False, **more}
+
+    checks = [check("test", 10), check("with images", 10), check("clippy", 10)]
+    good = [artifact("ran-test", 10), artifact("ran-docker-filesearch", 10), artifact("an image", 10)]
+    both = {"test": "ran-test 10", "docker-filesearch": "ran-docker-filesearch 10"}
+    skipped = [checks[0], check("with images", 10, "skipped")]
+    again = [check("test", 12), checks[1]]
+
+    def missing(why="is not there, so look at why this job has uploaded none, and run it again", name="test"):
+        return [("missing", f"rust.yml, {name}: the list of the tests that it has run {why}")]
+
+    for what, checks, artifacts, expected in (
+            ("all lists", checks, good, (both, [], [])),
+            ("a job is left out", skipped, good[:1], ({"test": "ran-test 10"}, ["merge_memory"], [])),
+            ("no list of a job", checks, good[1:], ({"docker-filesearch": both["docker-filesearch"]}, [], missing())),
+            ("no list at all", checks, [], ({}, [], missing() + missing(name="with images"))),
+            ("no job with a list", [check("clippy", 10)], [], ({}, [], [
+                ("missing", "rust.yml: no job has a list of its tests")])),
+            ("only a list of the attempt before", again, good, (
+                {"docker-filesearch": both["docker-filesearch"]}, [], missing())),
+            ("a list of each attempt", again, [*good, artifact("ran-test", 12)], (
+                {**both, "test": "ran-test 12"}, [], [])),
+            ("two lists of one attempt", checks, [*good, good[0]], (
+                {"docker-filesearch": both["docker-filesearch"]}, [], missing())),
+            ("an old run", checks, [{**good[0], "expired": True}, good[1]], (
+                {"docker-filesearch": both["docker-filesearch"]}, [], missing(
+                    "has expired, so all jobs of this run have to run again")))):
+        if (found := verified.lists_of(checks, jobs, artifacts)) != expected:
+            yield f"{what}: expected {expected}, found {found}"
+
+    def zipped(**files):
+        with ZipFile(packed := BytesIO(), "w") as archive:
+            for name, text in files.items():
+                archive.writestr(f"{name}.txt", text)
+        return packed.getvalue()
+
+    # With the real campaigns.py. In CI, git only knows the commit itself, and not the main line.
+    line, verified.line = verified.line, lambda: ["HEAD"]
+    listed, ran = zipped(ignored="test a::x\ntest merge_memory::y\n"), zipped(a="test x ... ok\n")
+    more = zipped(merge_memory="test y ... ok\n")
+    for what, lists, left_out, expected in (
+            ("each test ran", {"test": listed, "pg": ran, "docker-filesearch": more}, [], []),
+            ("one is left out", {"test": listed, "pg": ran}, ["merge_memory"], []),
+            ("one ran nowhere", {"test": listed, "pg": ran}, [], ["RAN NOWHERE test merge_memory::y"]),
+            ("nobody has listed them", {"pg": ran}, [], ["NO VERDICT"]),
+            ("a wrong call", {"test": listed}, [], ["RAN NOWHERE test a::x", "RAN NOWHERE test merge_memory::y"])):
+        found = verified.everywhere(lists, left_out)
+        if len(found) != len(expected) or not all(
+                kind == "failed" and text.startswith(f"rust.yml: {start}")
+                for (kind, text), start in zip(found, expected)):
+            yield f"{what}: expected {expected}, found {found}"
+    real, verified.git = verified.git, lambda *args: "raise SystemExit(1)" if args[0] == "show" else real(*args)
+    if verified.everywhere({"test": listed}, []) != [
+            ("failed", "rust.yml: campaigns.py can't compare the lists of the tests")]:
+        yield "campaigns.py has failed without a word, and that is not said"
+    verified.git, verified.line = real, line
+
+
+def control_compare():
+    """Which lists GitHub is asked for."""
+    def workflow(*jobs):
+        return "jobs:\n" + "".join(f"  {job}:\n    name: the {job}\n    steps:\n          name: ran-{job}\n"
+                                   for job in jobs)
+
+    # Between them they have all jobs that run.
+    texts = {"line": workflow("test", "from-line"), COMMIT: workflow("test", "from-branch")}
+    checks = [{"name": f"the {job}", "conclusion": "success", "execution": (job, "T10", "T12")}
+              for job in ("test", "from-line", "from-branch")]
+    made = [{"id": f"id of {job}", "name": f"ran-{job}", "created_at": "T11", "expired": False}
+            for job in ("test", "from-line", "from-branch")]
+    before = {name: getattr(verified, name) for name in ("line", "git", "answers", "zipped", "everywhere")}
+    asked, there = [], {"artifacts": made, "total_count": 3}
+    verified.line = lambda: ["line"]
+    verified.git = lambda command, what: "\n" + texts[what.partition(":")[0]]
+    verified.answers = lambda *words: asked.append(words) or [there]
+    verified.zipped = str.upper
+    verified.everywhere = lambda lists, left_out: [("failed", lists)]
+    compare, run = verified.GitHub().compare, {"id": 7}
+    if (found := compare(COMMIT, run, checks)) != [("failed", {
+            "test": "ID OF TEST", "from-line": "ID OF FROM-LINE", "from-branch": "ID OF FROM-BRANCH"})]:
+        yield f"a merge with a job from each side: found {found}"
+    if len(asked) != 1 or "/runs/7/artifacts" not in asked[0][-1]:
+        yield f"asked for the lists: {asked}"
+    again = {**checks[1], "execution": ("from-line", "T13", "T14")}
+    if [kind for kind, _ in compare(COMMIT, run, [checks[0], again, checks[2]])] != ["missing"]:
+        yield "a list is missing, and the others are compared"
+    for conclusion, questions in (("success", 0), ("failure", 1)):
+        asked.clear()
+        compare(COMMIT, run, [*checks, {"name": verified.COMPARED, "conclusion": conclusion}])
+        if len(asked) != questions:
+            yield f"the job that compared the lists before: {conclusion}, and {len(asked)} questions"
+    there["total_count"] = 4
+    try:
+        compare(COMMIT, run, checks)
+        yield "a run with more artifacts than the answer has counts as complete"
+    except SystemExit:
+        pass
+    for name, its in before.items():
+        setattr(verified, name, its)
 
 
 def control_answers():
@@ -347,6 +536,11 @@ def control_answers():
 
     def times(ended, hour=10):
         return {"startedAt": f"2027-01-01T{hour}:00:00Z", "completedAt": ended and f"2027-01-01T{hour}:01:00Z"}
+
+    def asked_about():
+        github = verified.GitHub()
+        github.with_status, github.compare = lambda commits: commits, lambda *run: []
+        return github
 
     decides, asked = "which checks have to run", []
     said = json.dumps({"jobs": ["test"], "since": OTHER})
@@ -374,15 +568,13 @@ def control_answers():
               ("missing", "checks.yml, test: skipped, and nobody says why")]
     real, verified.answers = verified.answers, answers
     for what, notices in (("a decider has been kept", kept), ("its old check comes first", kept[::-1])):
-        suites, github = good, verified.GitHub()
-        github.with_status = lambda commits: commits
+        suites, github = good, asked_about()
         if found := github.judge(COMMIT, "push", {CHECKS, RUST}):
             yield f"in GitHub's words, {what}: found {found}"
     for what, notices in (("nobody has said anything", kept[:2]),
                           ("only an earlier run of it has", [*kept[:2], (decides, times(True, 9), [left_out])]),
                           ("only another job has", [*kept[:2], ("lint", times(True), [left_out])])):
-        github = verified.GitHub()
-        github.with_status = lambda commits: commits
+        github = asked_about()
         if (found := github.judge(COMMIT, "push", {CHECKS, RUST})) != silent:
             yield f"in GitHub's words, {what}: found {found}"
     asked, notices = [], says
@@ -397,8 +589,7 @@ def control_answers():
              [("absent", "rust.yml has not run")]),
             ("CodeQL has found something", [*good[:2], suite(3, None, "FAILURE", ("CodeQL", "FAILURE"))],
              [("failed", "CodeQL: failure")])):
-        github = verified.GitHub()
-        github.with_status = lambda commits: commits
+        github = asked_about()
         if (found := github.judge(COMMIT, "push", {CHECKS, RUST}, only=False)) != expected:
             yield f"in GitHub's words, {what}: expected {expected}, found {found}"
     if len([words for words in asked if f"query={verified.NOTICES}" in words]) != 5:
@@ -730,6 +921,18 @@ def control_line(folder):
 
 def control_workflows():
     """What is written down here about the workflows still has to be so."""
+    text = (verified.ROOT / WORKFLOWS / verified.LISTS).read_text()
+    parts = re.split(r"(?m)^(?=  [\w-]+:\s*$)", text.partition("\njobs:\n")[2])
+    runs = {found[1]: part for part in parts if (found := re.match(r"  ([\w-]+):", part))}
+    with_list = set(verified.with_lists(text).values())
+    if with_list != (needed := {job for job, part in runs.items() if re.search(
+            r"campaigns\.py (start|ignored)\b", part)}):
+        yield f"rust.yml: these jobs run tests and upload no list, or the other way round: {with_list ^ needed}"
+    if may_skip := {job for job in with_list if re.search(r"(?m)^    if:", runs[job])} ^ verified.LEFT_OUT.keys():
+        yield f"LEFT_OUT is not what a pull request can leave out: {may_skip}"
+    for job, binary in verified.LEFT_OUT.items():
+        if f" --test {binary} " not in runs[job]:
+            yield f"rust.yml: {job} does not run the tests of {binary}"
     asks, elsewhere, listed, publishes, counts = set(), set(), set(), {}, {}
     for path in sorted((verified.ROOT / WORKFLOWS).glob("*.yml")):
         text = path.read_text()
@@ -757,11 +960,15 @@ def control_workflows():
     if verified.COUNTS.keys() != verified.PUBLISHES.keys():
         yield "COUNTS and PUBLISHES are not about the same workflows"
     for name, jobs in verified.COUNTS.items():
-        if jobs != counts.get(name):
-            yield (f"{name} has other jobs than COUNTS in verified.py: {sorted(jobs ^ counts.get(name, set()))}. "
-                   "All that check something belong there")
+        there = counts.get(name, set())
+        for job in sorted(there - jobs):
+            yield (f'{name} has a new job. Add "{job}", to COUNTS["{name}"] in .github/verified.py, if it checks '
+                   "something. A job that only publishes an image belongs into PUBLISHES")
+        for job in sorted(jobs - there):
+            yield f'{name} no longer has the job "{job}". Take it out of COUNTS["{name}"] in .github/verified.py'
     if elsewhere != verified.ELSEWHERE.keys():
         yield f"ELSEWHERE is not what depends on the event: {elsewhere ^ verified.ELSEWHERE.keys()}"
+    yield from wrong_by_hand((verified.ROOT / WORKFLOWS / "compile.yml").read_text(), runs)
     waits = (verified.ROOT / WORKFLOWS / "verified.yml").read_text().partition("types:")[0]
     own = re.findall(r"(?m)^      - (.+)$", waits)
     if set(own) != listed:
@@ -771,6 +978,37 @@ def control_workflows():
         group = re.search(r"(?m)^concurrency:\n(?:  #.*\n)*  group: (.+)$", text)
         if "github.sha" not in group[1]:
             yield f"{path}: a waiting run of the main line is cancelled as soon as the next one waits"
+
+
+def wrong_by_hand(text, needed):
+    """compile.yml must not count for a commit, and only reads the caches of the same jobs in rust.yml. These have
+    the name of the job, the toolchain and more in their key, so all of that has to be the same."""
+    def setup(part):
+        return re.findall(r"(?m)^ +(?:- )?((?:RUSTUP_TOOLCHAIN|workspaces): .*|uses: (?!actions/checkout).*)$", part)
+
+    if re.findall(r"(?m)^  (\w+):", text.partition("\non:\n")[2].partition("\n\n")[0]) != ["workflow_dispatch"]:
+        yield "compile.yml: only somebody may start it, because a run by hand is evidence for nothing"
+    for part in re.split(r"(?m)^(?=  [\w-]+:\s*$)", text.partition("\njobs:\n")[2])[1:]:
+        job = part.split(":")[0].strip()
+        if job not in needed or setup(part) != setup(needed[job])[:len(setup(part))]:
+            yield f"compile.yml: {job} has another toolchain or other actions than in rust.yml, and finds no cache"
+        if re.findall(r"save-if: (.*)", part) != ["false"]:
+            yield f"compile.yml: {job} must not save a cache"
+
+
+def control_by_hand():
+    """Whether `wrong_by_hand` sees each of these."""
+    folder = verified.ROOT / WORKFLOWS
+    text = (folder / "compile.yml").read_text()
+    parts = re.split(r"(?m)^(?=  [\w-]+:\s*$)", (folder / verified.LISTS).read_text().partition("\njobs:\n")[2])
+    needed = {part.split(":")[0].strip(): part for part in parts}
+    for before, after in (("  workflow_dispatch:\n", "  push:\n  workflow_dispatch:\n"),
+                          ("save-if: false", "save-if: true"), ("          save-if: false\n", ""),
+                          ("rust-toolchain@", "rust-toolchain@9"),
+                          ('RUSTUP_TOOLCHAIN: "', 'RUSTUP_TOOLCHAIN: "9'), ("\n  clippy:\n", "\n  lints:\n"),
+                          ("      - uses: ./.github/actions/optimised-dependencies\n", "")):
+        if before not in text or not list(wrong_by_hand(text.replace(before, after, 1), needed)):
+            yield f"compile.yml: nobody notices `{after.strip() or 'nothing'}` instead of `{before.strip()}`"
 
 
 def control_states():
@@ -785,7 +1023,8 @@ def control_states():
 
 
 def controls():
-    wrong = [*control_judge(), *control_answers(), *control_states(), *control_workflows(), *control_own_page()]
+    wrong = [wrong for control in (control_judge, control_lists, control_compare, control_answers, control_states,
+                                   control_workflows, control_by_hand, control_own_page) for wrong in control()]
     here = verified.ROOT
     for control in (control_merges, control_page, control_readme, control_line):
         with tempfile.TemporaryDirectory() as folder:

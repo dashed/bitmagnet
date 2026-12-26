@@ -11,8 +11,8 @@
 use std::ops::ControlFlow;
 
 use anyhow::{ensure, Context as _, Result};
-use ephyra::prelude::*;
-use ephyra::TestResult;
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::{assert_seen, run, Refusal, Seen};
 use serde_json::{json, Map, Value};
 
 use crate::library::{hash, library, page, suggest, Library, Page, Suggest};
@@ -84,6 +84,8 @@ struct Asked<'a> {
     sides: &'a Sides,
     it: &'a Scenario,
     found: Differences,
+    /// What the JSON API was seen to answer.
+    seen: Seen,
 }
 
 impl Asked<'_> {
@@ -133,6 +135,7 @@ impl Asked<'_> {
         for (at, torrent) in library.torrents.iter().enumerate() {
             let info_hash = hash(at);
             let rust = self.rust_detail(&info_hash).await?;
+            self.look_at(&rust, torrent.taken.len());
             let go = self.go_items(&info_hash).await?;
             differences(
                 "contents",
@@ -157,13 +160,6 @@ impl Asked<'_> {
                     unclassified.push((info_hash, rust));
                 }
             }
-            classify(torrent.taken.is_empty(), "nobody has looked at the torrent");
-            classify(torrent.taken.len() > 1, "a torrent with two contents");
-            classify(
-                library.has_a_full_film(at),
-                "a film with links, collections and votes",
-            );
-            classify(true, format!("files: {}", torrent.files.status));
         }
 
         // Neither has a torrent that is not there.
@@ -205,6 +201,28 @@ impl Asked<'_> {
             differences("unclassified", &go, &rust, &mut self.found);
         }
         Ok(())
+    }
+
+    fn look_at(&mut self, rust: &Value, contents: usize) {
+        let (seen, classified) = (&mut self.seen, &rust["classified"]);
+        let is_classified = classified.is_object();
+        seen.count(
+            rust.is_object() && !is_classified,
+            "nobody has looked at the torrent",
+        );
+        seen.count(is_classified && contents > 1, "a torrent with two contents");
+        let has_some = |what: &str| {
+            let list = classified["content"][what].as_array();
+            list.is_some_and(|list| !list.is_empty())
+        };
+        seen.count(
+            has_some("externalLinks")
+                && has_some("collections")
+                && classified["content"]["voteAverage"].is_number(),
+            "a film with links, collections and votes",
+        );
+        let status = rust["filesStatus"].as_str().unwrap_or("none");
+        seen.count(true, format!("files: {status}"));
     }
 
     /// The answers of the JSON API for every torrent.
@@ -277,20 +295,23 @@ impl Asked<'_> {
         let level = sorted_by
             .windows(2)
             .any(|two| two[0].is_some() && two[0] == two[1]);
-        classify(!items.is_empty(), "files on the page");
-        classify(level, "files that are level");
-        classify(rust["hasNextPage"] == true, "another page of files");
-        classify(
+        self.seen.count(!items.is_empty(), "files on the page");
+        self.seen.count(level, "files that are level");
+        self.seen
+            .count(rust["hasNextPage"] == true, "another page of files");
+        self.seen.count(
             page.page > 1 && !items.is_empty() && rust["hasNextPage"] == false,
             "the last page of several",
         );
-        classify(listed > 0 && items.is_empty(), "a page after the last file");
-        classify(
+        self.seen
+            .count(listed > 0 && items.is_empty(), "a page after the last file");
+        self.seen.count(
             rust["total"].as_u64() > Some(listed),
             "more files than are listed",
         );
-        classify(rust["total"].is_null(), "nobody knows how many files");
-        classify(true, format!("files by {by}"));
+        self.seen
+            .count(rust["total"].is_null(), "nobody knows how many files");
+        self.seen.count(true, format!("files by {by}"));
         Ok(())
     }
 
@@ -321,10 +342,11 @@ impl Asked<'_> {
             .windows(2)
             .any(|two| two[0]["count"] == two[1]["count"]);
         let several = tags.iter().any(|tag| tag["count"].as_u64() > Some(1));
-        classify(tags.is_empty(), "no tag");
-        classify(tags.len() == 10, "as many tags as there may be");
-        classify(level, "tags that are level");
-        classify(several, "a tag that several torrents have");
+        self.seen.count(tags.is_empty(), "no tag");
+        self.seen
+            .count(tags.len() == 10, "as many tags as there may be");
+        self.seen.count(level, "tags that are level");
+        self.seen.count(several, "a tag that several torrents have");
         Ok(())
     }
 }
@@ -433,34 +455,20 @@ fn both_know_the_same_about_a_torrent() {
         .seed(20_261_225)
         .tests(LIBRARIES)
         .no_regressions();
-    let report = check(&config, scenario.with_shrink(shrink), |it: Scenario| {
+    let report = run(&config, scenario.with_shrink(shrink), |it: Scenario| {
         let mut asked = Asked {
             sides: &sides,
             it: &it,
             found: Differences::new(),
+            seen: Seen::nothing(),
         };
         sides
             .runtime
             .block_on(asked.compare())
             .expect("both servers answer");
-        if asked.found.is_empty() {
-            return TestResult::Pass;
-        }
-        let text = asked
-            .found
-            .iter()
-            .map(|(part, both)| format!("{part}: {both}"));
-        TestResult::fail(text.collect::<String>())
+        let found = asked.found.into_iter();
+        Refusal::of(found.map(|(part, both)| Refusal::new(format!("{part}:"), both)))?;
+        Ok(asked.seen)
     });
-    println!("{report}");
-    report.assert_passed();
-    let mut too_few = Vec::new();
-    for (label, at_least) in AT_LEAST {
-        let seen = report.labels.get(*label).copied().unwrap_or_default();
-        println!("{seen:5} {label}, of at least {at_least}");
-        if seen < *at_least {
-            too_few.push(label);
-        }
-    }
-    assert!(too_few.is_empty(), "too few with {too_few:?}");
+    assert_seen(&report, AT_LEAST.iter().copied());
 }
