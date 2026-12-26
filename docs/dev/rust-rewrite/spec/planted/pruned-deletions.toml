@@ -38,7 +38,7 @@ edits = [
 ]
 caught_by = [
   { program = "follow_pg", test = "cases::a_prune_of_what_was_read_stops_nobody", message = "assertion `left == right` failed" },
-  { program = "model", driver = "main_follower_prunes", ends = "diverges", at = "take_up" },
+  { program = "model", driver = "main_follower_prunes_what_it_read_last", ends = "diverges", at = "take_up" },
 ]
 
 [[bugs]]
