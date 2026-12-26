@@ -3,7 +3,7 @@
 
 use std::ops::ControlFlow;
 
-use ephyra::prelude::*;
+use bitmagnet_campaign::prelude::*;
 
 use crate::scenario::{scenario, shrink, title, torrent, Hint, Kind, Scenario};
 use crate::settlement::Around;

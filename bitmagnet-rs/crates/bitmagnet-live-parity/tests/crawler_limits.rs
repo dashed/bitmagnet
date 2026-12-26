@@ -19,14 +19,14 @@ use std::pin::Pin;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::{assert_seen, run, Refusal, Seen};
 use bitmagnet_dht::{
     ByteString, CompactAddr, CryptoTransactionIdIssuer, DatagramSender, DeliveryOutcome,
     DhtAddressBusy, DhtClient, DhtOutboundRateLimiter, Id20, KrpcMessage, MessageReturn,
     TransactionRegistry,
 };
 use bitmagnet_live_parity::oracle::GoProcess;
-use ephyra::prelude::*;
-use ephyra::{gens, TestResult};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use tokio::runtime::{Builder, Runtime};
@@ -144,7 +144,7 @@ fn both_take_the_same_number_of_peers_from_a_reply() {
     ]);
     // Of 100 peers in the reply, this many are different ones.
     let different = gens::pick_from(vec![100, 100, 100, 50, 1]);
-    let report = check(
+    let report = run(
         &config("peers_of_a_reply", 1_000),
         (peers, different),
         |(peers, different): (usize, usize)| {
@@ -159,16 +159,23 @@ fn both_take_the_same_number_of_peers_from_a_reply() {
             let go: Vec<SocketAddr> = go(&request);
             let named = request.peers;
             let rust = peers_of_a_reply(named.clone());
-            classify(peers > 200, "more than 200");
-            classify(peers <= 200, "200 at most");
-            classify(different < peers, "some twice");
-            let (of_go, of_rust) = (times_taken(&named, &go), times_taken(&named, &rust));
-            // Chance decides which ones, unless both take all of them.
-            let same = go.len() == rust.len() && (peers > 200 || of_go == of_rust);
-            TestResult::check(
-                same && of_go.is_some() && of_rust.is_some(),
-                format!("{peers} peers: Go takes {}, Rust {}", go.len(), rust.len()),
-            )
+            let mut seen = Seen::nothing();
+            seen.mark(peers > 200, "more than 200");
+            seen.mark(peers <= 200, "200 at most");
+            seen.mark(different < peers, "some twice");
+            let shown = format!("{peers} peers: Go takes {}, Rust {}", go.len(), rust.len());
+            if go.len() != rust.len() {
+                return Err(Refusal::new("another number of peers", shown));
+            }
+            match (times_taken(&named, &go), times_taken(&named, &rust)) {
+                (Some(_), None) => Err(Refusal::new("Rust takes a peer too often", shown)),
+                (None, _) => Err(Refusal::new("Go takes a peer too often", shown)),
+                // Chance decides which ones, unless both take all of them.
+                (of_go, of_rust) if peers <= 200 && of_go != of_rust => {
+                    Err(Refusal::new("other peers", shown))
+                }
+                _ => Ok(seen),
+            }
         },
     );
     assert_agreed(&report, &["more than 200", "200 at most", "some twice"]);
@@ -230,7 +237,7 @@ fn both_refuse_the_same_queries() {
         (3, BoxGen::new(gens::int(0..=2_000u64))),
         (1, BoxGen::new(gens::int(0..=19_999u64))),
     ]);
-    let report = check(
+    let report = run(
         &config("turns_to_ask", 1_000),
         gens::vec(at).len(1..=60),
         |mut asks_at: Vec<u64>| {
@@ -255,18 +262,22 @@ fn both_refuse_the_same_queries() {
             let waits_nearly_too_long = |(wait, _): &(Option<u64>, _)| {
                 wait.is_some_and(|wait| wait + INTERVAL > LONGEST_WAIT)
             };
-            classify(go.iter().any(|(wait, _)| wait.is_none()), "refused");
-            classify(go.iter().any(waits_nearly_too_long), "nearly refused");
-            classify(go.iter().any(|(wait, _)| *wait == Some(0)), "at once");
+            let mut seen = Seen::nothing();
+            seen.mark(go.iter().any(|(wait, _)| wait.is_none()), "refused");
+            seen.mark(go.iter().any(waits_nearly_too_long), "nearly refused");
+            seen.mark(go.iter().any(|(wait, _)| *wait == Some(0)), "at once");
             // Tokio's clock goes in steps of a millisecond.
-            let same = go
-                .iter()
-                .zip(&rust)
-                .all(|((go, _), (rust, _))| match (go, rust) {
-                    (Some(go), Some(rust)) => go.abs_diff(*rust) <= 1,
-                    (go, rust) => go == rust,
-                });
-            TestResult::check(same, format!("go:   {go:?}\nrust: {rust:?}"))
+            for ((of_go, _), (of_rust, _)) in go.iter().zip(&rust) {
+                let reason = match (of_go, of_rust) {
+                    (Some(_), None) => "Rust refuses who has a turn in Go",
+                    (None, Some(_)) => "Rust gives a turn to whom Go refuses",
+                    (Some(go), Some(rust)) if go.abs_diff(*rust) > 1 => "another wait",
+                    _ => continue,
+                };
+                let shown = format!("go:   {go:?}\nrust: {rust:?}");
+                return Err(Refusal::new(reason, shown));
+            }
+            Ok(seen)
         },
     );
     assert_agreed(&report, &["refused", "nearly refused", "at once"]);
@@ -274,15 +285,7 @@ fn both_refuse_the_same_queries() {
 
 /// Agreement on inputs that never reach the limits shows nothing: each `label` must have come up in
 /// at least one test in twenty.
-fn assert_agreed(report: &ephyra::Report, labels: &[&str]) {
-    println!("{report}");
-    report.assert_passed();
-    for label in labels {
-        let seen = report.labels.get(*label).copied().unwrap_or_default();
-        assert!(
-            seen * 20 >= report.tests,
-            "{label}: {seen} of {} tests",
-            report.tests
-        );
-    }
+fn assert_agreed(report: &Report, labels: &[&str]) {
+    let one_in_twenty = report.tests.div_ceil(20);
+    assert_seen(report, labels.iter().map(|label| (label, one_in_twenty)));
 }
