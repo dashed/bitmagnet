@@ -23,7 +23,7 @@ use tokio::task::{spawn_blocking, JoinHandle};
 use tokio::time::{advance, timeout, Instant};
 
 /// Any database will do, as nothing is saved.
-const DATABASE_URL: &str = "BITMAGNET_POSTGRES_DSN";
+const DATABASE_URL: &str = "BITMAGNET_SEARCH_TEST_DATABASE_URL";
 
 /// A bit longer than PostgreSQL may take to answer on a connection that nobody uses.
 const WHILE: Duration = Duration::from_millis(2_100);
@@ -203,10 +203,14 @@ impl Run for Drive {
         }))
     }
 
-    async fn end(self) -> Result<()> {
-        for begins in self.waiting.into_values() {
+    /// The program counts for all runs together, so nothing of this one may be left for the next.
+    async fn end(mut self) -> Result<()> {
+        for begins in std::mem::take(&mut self.waiting).into_values() {
             begins.abort();
         }
-        Ok(())
+        self.has.clear();
+        self.settle().await?;
+        advance(WHILE).await;
+        self.settle().await
     }
 }
