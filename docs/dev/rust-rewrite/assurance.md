@@ -30,7 +30,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT messages | [No packet ends the loop that takes every datagram, and a reply that cannot be sent costs no other peer its answer. A socket that is gone ends the loop](#dht-loop) | L1, L2, L3 | L5 | P1 |
 | DHT messages | [The routing tree is exactly the set of IDs that were admitted and not dropped, each with its own value, and its counts are true](#dht-routing-tree) | L1, L5 | L5 | P0 |
 | DHT messages | [After every change, what the map by address names is there, and a hash has at most 50 peers, the ones that were named last](#dht-table) | L1, L2, L3 | L5 | P1 |
-| DHT messages | [Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout](#dht-transactions) | L1, L2, L3 | L5 | P1 |
+| DHT messages | [Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout](#dht-transactions) | L1, L2, L3, L5 | L5 | P1 |
 | DHT messages | [Queries and connections of our own go only to addresses that somebody on the public network can have. Whoever asks us gets a reply, wherever the query came from](#dht-addresses) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3 | L5 | P0 |
 | DHT crawler | [Whatever budget and stages it is given, the split stays within the budget, each stage has at least one place and none more than its rate limit, and no other such split is faster](#stage-split) | L1, L5 | L5 | P2 |
@@ -75,6 +75,8 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [What the manifest names is complete and on disk, whenever the power fails](#parquet-publish) | L1, L2, L3, L4 | L4 | P1 |
 | Search and storage | [Folding layers of the file search never changes an answer, and a deleted torrent never comes back](#parquet-layers) | none | L3 | P1 |
 | Search and storage | [Each torrent search gets one answer in time, an error is never an empty page, and a path index that recovered is asked again](#search-answers) | L1, L2, L3 | L5 | P2 |
+| Search and storage | [The list of the queue jobs has each job that was asked for once, in the order that was asked for, and counts those of every queue](#queue-job-list) | none | L3 | P2 |
+| Search and storage | [A server says `up` only of what was up a short time ago, and answers in time, whatever PostgreSQL and the other servers do](#server-health) | L1, L2, L3 | L3 | P2 |
 | Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes](#search-pages) | none | L3 | P2 |
 | Search and storage | [A read with two statements gets the first answer that comes and leaves neither running, and slow reads don't take the connections from each other](#second-statement) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [Equal candidates of the path index keep their order when it writes a torrent again or merges its files](#path-index-order) | L1, L3 | L5 | P2 |
@@ -182,20 +184,22 @@ After every change, what the map by address names is there, and a hash has at mo
 
 Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/transaction.rs`, `bitmagnet-rs/crates/bitmagnet-dht/src/transaction/table.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/transaction.rs`, `bitmagnet-rs/crates/bitmagnet-query-ids/src/lib.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** Semguard's rule [`dht-transactions`](../../../bitmagnet-rs/.semguard/rules/dht-transactions.dl)
-- **Ways around it:** An answer that takes twice the timeout or longer, or one whose ID was given out early since none was free, ends the next query to the same node, if that has the same ID by chance.
-- **Now:** L1, L2, L3. The table has one slot for each ID: free, open or resting. Each of its steps is proven for every table of 3 IDs. The ID of a query that was sent rests until twice the timeout after that, so a late answer ends no other query.
-- **Specification:** `docs/dev/rust-rewrite/spec/dht_transactions.spock`
-- **Evidence:** `model dht_transactions::*`, `driver dht_transactions::*`, `harness bitmagnet_dht::transaction::table::proofs::*`
-- **Refused:** L2: 15 in the same campaigns; L3: 3 in the same campaigns
-- **About the controls:** Bugs planted in the table, one at a time, in CI: `kani_controls.py bitmagnet-dht`. More in the registry: `planted/dht-transactions.toml`.
-- **Bounds:** 2 queries and 2 messages, or 3 queries and 1 message, with 2 nodes and 2 IDs in the model. 12 queries and 16 messages with the real registry, on a paused clock and in one thread. The proofs are about any table of 3 IDs. An ID rests for up to 8 seconds, so 1,000 to 2,000 queries a second keep 8,000 to 16,000 of the 65,536 IDs at rest. If only a few were free, a new query would draw up to 65,535 times while it holds the lock. So a much higher rate needs another way to find a free ID.
-- **Missing:** The step from the table to the registry is only driven: the lock, the channels and the clock around it. An answer in the moment between the end of a wait and the end of its query in the table is in no test.
-- **Architecture:** Done: the table has no lock, no channel and no clock in it.
-- **Way to L5:** Spock for the protocol, driven on the real registry. Kani for the table.
-- **Done when:** An answer from another address, a second answer and an answer after the timeout are each shown to be ignored, and planted bugs for all three are refused.
+- **Ways around it:** An answer that takes twice the timeout or longer ends the next query to the same node, if that has the same ID by chance.
+- **Now:** L1, L2, L3, L5. Level 5 is for two parts of the promise: which answer belongs to which query, and which ID is free for a new one. That each query ends, and with the timeout if no answer came, is level 3: the driver shows it with the real registry, and no proof does. Which open query has which ID is decided in the crate `bitmagnet-query-ids`. CI checks theorems about its translation, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md#the-ids-of-the-open-queries): for every history, no two open queries have the same ID, only the first answer of the node that was asked counts, and a query is refused only if each ID is open or rests. They rest on Charon and Aeneas, which nothing proves. The ID of a query that was sent rests until twice the timeout after that, so a late answer ends no other query. An answer that comes after the time is up and before the end counts.
+- **Specification:** `docs/dev/rust-rewrite/spec/dht_transactions.spock`, `bitmagnet-proofs/QueryIds/Spec.lean`
+- **Evidence:** `model dht_transactions::*`, `driver dht_transactions::*`, `proof bitmagnet_query_ids.*`
+- **Proven:** Whatever calls come after each other, none panics or overflows, and each gets a reply that the specification allows (`proof bitmagnet_query_ids.every_history`); An answer goes to a query if and only if that is open, has this ID, asked this node and has no answer yet (`proof bitmagnet_query_ids.the_first_answer_reaches_its_own_query`); In any history, the answers that went to a query went to different ones (`proof bitmagnet_query_ids.no_query_is_answered_twice`); Two open queries never have the same ID (`proof bitmagnet_query_ids.no_two_open_queries_share_an_id`); Whoever had an ID before a new query has ended, and its rest is over, if `now` never goes back (`proof bitmagnet_query_ids.an_id_is_given_out_again_only_after_its_rest`); A new query is refused if and only if each ID belongs to an open one or rests (`proof bitmagnet_query_ids.a_query_is_refused_only_if_each_id_is_taken`); When a query ends, its ID is taken for exactly as long as it rests (`proof bitmagnet_query_ids.an_id_is_free_after_its_rest`)
+- **Not proven:** `bitmagnet-rs/crates/bitmagnet-dht/src/transaction.rs`: It has the lock, the clock and the channel to whoever waits, and ends a query in any case, also if nobody waits any more. The model and the drivers of `dht_transactions.spock` cover that.
+- **Refused:** L2: 16 in the same campaigns; L3: 3 in the same campaigns; 15 bugs planted in the code by [`planted/query-ids.toml`](spec/planted/query-ids.toml), when somebody starts them
+- **About the controls:** In the same campaigns: a broken model for each rule, and three broken registries. CI plants 15 bugs in the crate, translates it again, and Lean refuses the proofs about each. A test has to notice each of them too, and that run is started by hand, as is the one for the registry: [`dht-transactions`](spec/planted/dht-transactions.toml).
+- **Bounds:** The proofs hold for any number of IDs up to 65,536 and any history, if `now` never goes back and comparing two addresses says whether they are the same. The model has 2 queries and 2 messages, or 3 queries and 1 message, with 2 nodes and 2 IDs. 12 queries and 16 messages with the real registry, on a paused clock and in one thread. An ID is in use for about 8 seconds, so more than 8,192 queries a second for that long are refused in part.
+- **Missing:** Nothing for the answers and the IDs. A proof that each query ends, once, and with the timeout only if no answer came: that is up to the lock, the channels and the clock of the registry around the crate. They are driven in one thread, and one test lets an answer and the end of a query meet on two.
+- **Architecture:** Done: a crate of its own without dependencies, which has no lock, no channel and no clock in it.
+- **Way to L5:** Aeneas translates the real code into Lean. The specification has each query by itself, and the theorems say that one slot for each ID is enough. Spock for the protocol, driven on the real registry.
+- **Done when:** An answer from another address, a second answer and an answer after the end are each shown to be ignored, and planted bugs for all three are refused. Official Lean accepts the proofs in CI, and planted bugs in the crate each break one.
 - **Depends on:** [#220](https://github.com/dashed/bitmagnet/issues/220), [#38](https://github.com/dashed/bitmagnet/issues/38)
 
 ### dht-addresses
@@ -1045,6 +1049,40 @@ Each torrent search gets one answer in time, an error is never an empty page, an
 - **Architecture:** The choice becomes a function without I/O, of what the index said and the time that is left.
 - **Way to L5:** Kani on that function, for every answer of the index and every error.
 - **Done when:** The routers that the model refuses are refused by the proof as well.
+
+### queue-job-list
+
+The list of the queue jobs has each job that was asked for once, in the order that was asked for, and counts those of every queue.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/catalog/queue_jobs.rs`
+- **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
+- **Ways around it:** none known
+- **Now:** none. The real server and Go's give the same answers, and all 8 bugs in `planted/jobs.toml` are noticed. **That gives no level 3 yet**: the comparison asks over HTTP, and a line counts only if its test uses a public item of the owner.
+- **Evidence:** none that gives a level
+- **Evidence from elsewhere:** `generated queue_jobs_parity`: The real server answers over HTTP, and all that it says of the jobs is from this file; `test go_parity::jobs::both_list_the_same_jobs`: The test that makes these databases and requests, and reads the answers of the real server
+- **Refused:** 7 bugs planted in the code by [`planted/jobs.toml`](spec/planted/jobs.toml), when somebody starts them
+- **Bounds:** 300 generated databases with up to 12 jobs and 1,200 requests, on the real servers, beside Go's. Nothing changes between two pages.
+- **Missing:** For level 3, a line that counts for the owner although its test asks over HTTP. No model, because this only reads. Pages while jobs come and go: a job that changes its place can be on two pages or on none.
+- **Architecture:** None.
+- **Way to L3:** Ephyra, against Go's server.
+- **Done when:** The bugs in `planted/jobs.toml` are noticed.
+
+### server-health
+
+A server says `up` only of what was up a short time ago, and answers in time, whatever PostgreSQL and the other servers do.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/health.rs`
+- **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
+- **Ways around it:** none known
+- **Now:** L1, L2, L3.
+- **Specification:** `docs/dev/rust-rewrite/spec/health.spock`
+- **Evidence:** `model health::*`, `driver health::*`
+- **Refused:** L2: 6 in the same campaigns; 6 bugs planted in the code by [`planted/health.toml`](spec/planted/health.toml), when somebody starts them
+- **Bounds:** Two other servers, and up to five faults in a run of 60 steps. The clock stands still while the real code works.
+- **Missing:** The time that the program itself needs, as when the processor is busy.
+- **Architecture:** None.
+- **Way to L3:** Spock takes the steps with the real check, on a real PostgreSQL behind a relay.
+- **Done when:** The bugs in `planted/health.toml` are noticed, those of the old check among them.
 
 ### search-pages
 
