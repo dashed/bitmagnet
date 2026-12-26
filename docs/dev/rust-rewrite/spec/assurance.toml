@@ -68,7 +68,7 @@ owner = "bitmagnet-rs/crates/bitmagnet-queue/src/worker.rs"
 rules_out = "A claim after a stop, a retry without a pause, a worker that ends on its first error"
 state = "The batch worker and the `process_torrent` worker use it. The cleanup is a step of it."
 next = "Every new queue worker starts on it."
-guarantees = ["worker-loop", "queue-cleanup", "cleanup-sweep", "queue-one-owner"]
+guarantees = ["worker-loop", "refused-settles", "queue-cleanup", "cleanup-sweep", "queue-one-owner"]
 
 [[abstraction]]
 name = "One stage of the crawler"
@@ -733,7 +733,7 @@ programs = ["bitmagnet-processor"]
 levels = [1, 2, 3]
 evidence = ["model both_workers::*", "model queue_ownership::*", "model queue_standby::*", "model expired_jobs::*", "driver both_workers::*", "driver queue_standby::*", "driver expired_jobs::*"]
 bounds = "Up to three jobs in the model, 100 histories with both real programs, and 50 with deadlines."
-missing = "Nothing for level 3. Types keep a job from being settled twice, but nothing says so here yet."
+missing = "Nothing for level 3. Types keep a job from being settled twice, but nothing says so here yet. A job whose process dies is not counted as tried."
 change = "All claims go through one function. `process_torrent_pg.rs` still brings four statements of its own."
 technique = "One statement with the admission as its parameter. `Held` is used up by the settle."
 accept = "`SKIP LOCKED` on jobs is left in one file, and a second settle does not compile."
@@ -804,13 +804,43 @@ programs = ["bitmagnet-processor"]
 levels = [1, 2, 3]
 evidence = ["model sole_settlement::*", "model lost_replies::*", "driver lost_replies::*", "trace sole_settlement/*", "test worker_pg::committed_effects::*"]
 bounds = "Three torrents, two crashes or three faults."
-missing = "The worker doesn't use the crate `bitmagnet-job-plan` yet, which decides what becomes of each torrent. The rule for any number of torrents is proven for that crate alone, see `bitmagnet-proofs/JobPlan`. Nothing is proven about any number of faults."
-change = "The worker asks that crate, and has no other way to call a job done."
-technique = "`spock prove` for every size, then Aeneas or Kani on that function."
-accept = "The decision is a pure function with a proof that its parts are exactly the job's torrents."
+missing = "A rule for any number of faults. What becomes of each torrent is decided and proven apart, see `job-plan`. That the worker tells the plan what the database has done is only tried."
+change = "Done: the worker asks `bitmagnet-job-plan`, and has no other way to call a job done."
+technique = "`spock prove` for every size."
+accept = "The model keeps its rules at every size, and the drivers and recorded runs keep to the model."
 priority = "P1"
 target = 5
 needs = ["[#34](https://github.com/dashed/bitmagnet/issues/34)", "[#52](https://github.com/dashed/bitmagnet/issues/52)"]
+
+[[guarantee]]
+id = "job-plan"
+part = "Queue"
+promise = "Each torrent of a job is saved, deleted, gone or in exactly one job that follows, or the job itself stays in the queue or has failed. Splitting a job ends"
+owner = ["bitmagnet-rs/crates/bitmagnet-job-plan/src/lib.rs"]
+programs = ["bitmagnet-processor"]
+levels = [4, 5]
+evidence = ["proof bitmagnet_job_plan.*"]
+planted = ["planted/job-plan.toml"]
+state = "Proven for every list of torrents, everything that the worker can have seen of them, and every reason to write nothing."
+by_construction = "Only this crate makes a `Plan` or a job that follows from one. Its options are of a type that it can't look into, so they are always those of the job. In the programs, only `verdict_of` calls a job of single torrents done, and it needs a `Plan`."
+bounds = "None for the number of torrents. It is about the Rust code as Charon and Aeneas translate it, and both are trusted."
+missing = "Nothing for level 5. Assumed: the worker says what it saw, which `worker-keeps-torrents` and `delete-jobs` try. A job for torrents that had changed can be as large as the one before it, so that these end is not proven."
+change = "Done: five functions in the worker decided this, each for one case. Now one crate without I/O does, and the queue takes its answer."
+technique = "Aeneas and Lean, for every size."
+accept = "The theorems are proven in CI, and each planted bug is refused."
+priority = "P0"
+target = 5
+needs = ["[#247](https://github.com/dashed/bitmagnet/issues/247)", "[#248](https://github.com/dashed/bitmagnet/issues/248)"]
+
+[guarantee.only_in]
+'JobVerdict::(Complete|Split)\b' = ["bitmagnet-processor/src/bin/bitmagnet-process-torrent-batch.rs", "bitmagnet-queue/src/claim.rs", "bitmagnet-queue/src/plan_verdict.rs"]
+
+[guarantee.states]
+"proof bitmagnet_job_plan.nothing_is_lost_after_a_write" = "After a write each name in the job has one fate. It is saved, deleted or gone exactly if the worker saw that, and any other is in exactly one job that follows, or in the job itself"
+"proof bitmagnet_job_plan.nothing_is_lost_without_a_write" = "If nothing was written, no torrent counts as saved, deleted or gone. Each is in exactly one job that follows, stays in the job, or has failed with it"
+"proof bitmagnet_job_plan.what_nobody_mentions_is_not_done" = "A torrent of which the worker says nothing runs again"
+"proof bitmagnet_job_plan.done_leaves_nothing" = "A job that is done leaves no torrent behind"
+"proof bitmagnet_job_plan.splitting_ends" = "A job of n torrents is split at most n - 1 times in a row"
 
 [[guarantee]]
 id = "worker-loop"
@@ -834,6 +864,27 @@ needs = ["[#53](https://github.com/dashed/bitmagnet/issues/53)"]
 [guarantee.only_in]
 # One poll without the loop. Only tests call it, and as a method, which Semguard doesn't see.
 '\brun_once\(' = ["bitmagnet-processor/src/worker.rs"]
+
+[[guarantee]]
+id = "refused-settles"
+part = "Queue"
+promise = "A job that PostgreSQL doesn't let the `process_torrent` worker settle holds up no other, and is done once the cause is repaired"
+owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/worker.rs", "bitmagnet-rs/crates/bitmagnet-processor/src/worker.rs"]
+spec = ["docs/dev/rust-rewrite/spec/refused_settles.spock"]
+programs = ["bitmagnet-processor"]
+levels = [1, 2]
+evidence = ["model refused_settles::*", "test worker_pg::refused_settles::*"]
+planted = ["planted/refused-settles.toml"]
+bounds = "Two jobs that can't be settled, one that can, and one worker in the model. The tests have one job that can't be settled, and a server that is in trouble itself."
+missing = "For level 3, a driver: no run steers the real worker through the model yet. The worker leaves at most 1,024 jobs alone, for ten minutes each. If more of them come first, the others wait. The batch worker takes such a job again and again, as its claim can't skip one, and so does Go."
+change = "None."
+technique = "A Spock driver that lets PostgreSQL refuse a settle, repairs the cause, and polls step by step."
+accept = "The driver agrees with the model, and refuses a worker that forgets the job at once, leaves it alone for ever, or gives it up."
+priority = "P1"
+target = 3
+needs = ["worker-loop", "queue-one-owner"]
+[guarantee.runs]
+"test worker_pg::refused_settles::*" = "ProcessTorrentWorker"
 
 [[guarantee]]
 id = "batch-plan"
@@ -1037,7 +1088,7 @@ needs = ["[#52](https://github.com/dashed/bitmagnet/issues/52)"]
 "driver crawler_save::*" = "The real crawler loses replies on its commits here, and they go through this owner"
 [guarantee.only_in]
 '\b(pool(\(\))?|connection)\s*\.begin(_with)?\(' = [
-  "bitmagnet-blocking/src/filter.rs",
+  "bitmagnet-blocking/src/deletion.rs",
   "bitmagnet-commit-trace/src/observer.rs",
   "bitmagnet-content-search/src/pg.rs",
   "bitmagnet-graphql/src/schema/metrics.rs",
@@ -1076,22 +1127,25 @@ needs = ["[#239](https://github.com/dashed/bitmagnet/issues/239)", "[#52](https:
 id = "deletions"
 part = "Classification and deletion"
 promise = "A torrent that the classifier deletes goes away, and no other, nor one that changed since it was read"
-owner = ["bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs", "bitmagnet-rs/crates/bitmagnet-blocking/src/filter.rs"]
+owner = ["bitmagnet-rs/crates/bitmagnet-blocking/src/deletion.rs", "bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs", "bitmagnet-rs/crates/bitmagnet-blocking/src/filter.rs"]
 spec = ["docs/dev/rust-rewrite/spec/delete_jobs.spock", "bitmagnet-lean/Bitmagnet/Blocking/Versions.lean"]
 programs = ["bitmagnet-processor"]
-levels = [1, 2, 3]
+levels = [1, 2, 3, 4]
 evidence = ["model delete_jobs::*", "driver delete_jobs::*", "generated deletes", "test worker_pg::deletes::*", "theorem Bitmagnet.Blocking.Versions.*", "generated versions", "test bitmagnet_blocking::versions::beside_lean::*"]
+by_construction = "The statement is private to `deletion.rs`. The classifier's deletion goes through `UnchangedTorrents`, which takes a version for each torrent, so hashes alone don't compile. `delete_and_block` takes a `Doomed`, which says that a user asked for it or that the metadata is banned, and in the programs only one file makes each of the two. `delete_seen` takes the time at which the user saw that each torrent was created."
 controls = "In the same campaigns, and bugs planted in the Rust code, one at a time and started by hand: those of [`delete-jobs`](spec/planted/delete-jobs.toml), those of `stale-results` that delete, and those of [`versioned-mutation`](spec/planted/versioned-mutation.toml), in `hold_unchanged` and in the loader that reads the versions"
 bounds = "None for the theorems, but they take it that the versions come from the same snapshot as the rows that are classified, and that no transaction number comes back between a read and its comparison, for which 2^32 transactions would have to begin. Three torrents and one job at a time in the model, 27 histories for each setup, 80 generated ones, and 1,500 generated histories of other transactions beside `hold_unchanged`. A torrent of which someone is writing a source is not deleted but classified again. `delete_and_block`, which takes a bare hash, still waits for that, and with a scrape of several torrents the two can deadlock. Then PostgreSQL ends one of them after a second: reproduced with the SQL of both, not with the programs. It is rare and loses no torrent. Either the job has used up one attempt and runs again, or the counts of that scrape are missing ([#230](https://github.com/dashed/bitmagnet/issues/230))."
-missing = "A proof about the SQL itself: the theorems are about a definition in Lean that says what the statements do, and a comparison tries some orders of steps. Types that keep a deletion apart that a user asked for (no version) from one that the classifier decided (with a version)."
-change = "One statement, whose parameter says who decided."
+missing = "A proof about the SQL itself: the theorems are about a definition in Lean that says what the statements do, and a comparison tries some orders of steps."
+change = "Done: one statement, in one file, and a parameter that says who decided."
 technique = "Lean proves the rule of versions for any number of writers, about a definition that is compared with the code. Types for the parameter."
 accept = "`DELETE FROM torrents` is left in one file, and a classifier's deletion without a version does not compile."
 priority = "P1"
 target = 4
 needs = ["[#47](https://github.com/dashed/bitmagnet/issues/47)", "[#101](https://github.com/dashed/bitmagnet/issues/101)"]
 [guarantee.only_in]
-'DELETE FROM (public\.)?torrents\b' = ["bitmagnet-blocking/src/filter.rs", "bitmagnet-blocking/src/versions.rs"]
+'DELETE FROM (public\.)?torrents\b' = ["bitmagnet-blocking/src/deletion.rs"]
+'Doomed::AskedFor\b' = ["bitmagnet-graphql/src/schema/torrent_delete_mutations.rs"]
+'Doomed::Banned\b' = ["bitmagnet-dht-crawler/src/blocked_torrents.rs"]
 
 [[guarantee]]
 id = "fresh-classification"
@@ -1146,10 +1200,10 @@ state = "The transaction that deletes a torrent writes its hash to the filter as
 evidence = ["model blocked_hashes::*", "model deletion_locks::*", "model shared_filter::*", "driver shared_filter::*", "generated blocked_histories"]
 bypasses = "Go has a buffer of its own, and loses what is in it when it is killed."
 bounds = "The filter forgets on purpose, so a hash can leave it again after some thousand others. One or two of our processes beside one of Go, and a few hashes."
-missing = "For level 4, a deletion that a user asked for and one of the classifier are two statements. Whoever has the filter's lock can only write the filter and commit already."
-change = "One statement, whose parameter says who decided, see `deletions`."
+missing = "For level 4: inside `bitmagnet-blocking`, a deletion that blocks nothing still compiles. Three functions there call the one statement, and each writes the filter afterwards. Whoever has the filter's lock can only write the filter and commit already."
+change = "The statement gives back what it has deleted, as a value that only the filter takes."
 technique = "Types for the parameter."
-accept = "`DELETE FROM torrents` is left in one file."
+accept = "A deletion that doesn't block does not compile."
 priority = "P1"
 target = 4
 needs = ["[#34](https://github.com/dashed/bitmagnet/issues/34)", "[#101](https://github.com/dashed/bitmagnet/issues/101)"]

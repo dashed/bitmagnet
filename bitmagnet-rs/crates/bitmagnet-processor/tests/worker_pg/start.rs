@@ -32,7 +32,7 @@ fn start(postgres_dsn: &str) -> Child {
 async fn the_program_takes_no_job_without_its_rights_on_the_filter() {
     let pool = connect().await;
     reset(&pool).await;
-    delete_and_block(&pool, &[HASH_MISSING.parse().unwrap()])
+    delete_and_block(&pool, Doomed::AskedFor(&[HASH_MISSING.parse().unwrap()]))
         .await
         .expect("another role makes the filter");
     let filter = async || {

@@ -179,15 +179,19 @@ impl Recorder {
     }
 
     /// The step a log line of the worker stands for.
-    fn logged(&self, message: &str, job_id: &str) {
-        let action = match message {
+    fn logged(
+        &self,
+        Fields {
+            message,
+            job_id,
+            ends,
+        }: &Fields,
+    ) {
+        let action = match message.as_str() {
             "claimed process_torrent job" => "SawClaim",
             "process_torrent job processed" => "SawSettle",
             "process_torrent job failed; retry scheduled" => "SawFailure",
-            "abstaining from unsupported process_torrent job"
-            | "abstaining from a process_torrent job whose deletion has waited too long for a lock" => {
-                "SawRefusal"
-            }
+            "process_torrent job refused" if ends == "left" => "SawRefusal",
             _ => return,
         };
         let mut state = serde_json::Map::new();
@@ -273,27 +277,38 @@ impl Recorder {
 
 impl<S: tracing::Subscriber> Layer<S> for Recorded {
     fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
-        #[derive(Default)]
-        struct Fields {
-            message: String,
-            job_id: String,
-        }
-        impl tracing::field::Visit for Fields {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                match field.name() {
-                    "message" => self.message = format!("{value:?}"),
-                    "job_id" => self.job_id = format!("{value:?}"),
-                    _ => {}
-                }
-            }
-        }
         let mut fields = Fields::default();
         event.record(&mut fields);
-        self.0.logged(&fields.message, &fields.job_id);
+        self.0.logged(&fields);
     }
 }
 
 struct Recorded(Arc<Recorder>);
+
+/// What a log line says that the recorder needs.
+#[derive(Default)]
+struct Fields {
+    message: String,
+    job_id: String,
+    /// What becomes of a refused job.
+    ends: String,
+}
+
+impl tracing::field::Visit for Fields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        match field.name() {
+            "message" => self.message = format!("{value:?}"),
+            "job_id" => self.job_id = format!("{value:?}"),
+            _ => {}
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "ends" {
+            value.clone_into(&mut self.ends);
+        }
+    }
+}
 
 async fn seed(pool: &PgPool, jobs: &[Job]) -> (Vec<String>, Vec<Option<String>>) {
     reset(pool).await;

@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use anyhow::{bail, ensure, Context as _, Result};
 use async_trait::async_trait;
-use bitmagnet_blocking::delete_and_block;
+use bitmagnet_blocking::{delete_and_block, Doomed};
 use bitmagnet_db::{PgPool, Reader};
 use bitmagnet_dht::{
     dht_get_peers_channel, dht_info_hash_triage_channel, dht_scrape_channel,
@@ -87,7 +87,7 @@ impl DhtInfoHashBlockFilter for Filter {
             Mistake::BlocksAlthoughThereIsARow => {
                 for (asked_for, all) in &self.asked_for {
                     if !all.iter().all(|hash| allowed.contains(hash)) {
-                        delete_and_block(&self.pool, &[model_hash(*asked_for)])
+                        delete_and_block(&self.pool, Doomed::Banned(&[model_hash(*asked_for)]))
                             .await
                             .map_err(|error| DhtLookupError::Unusable {
                                 source: error.into(),
@@ -455,7 +455,7 @@ impl Drive {
             return Ok(true);
         }
         let hashes: Vec<_> = rows.iter().map(|row| model_hash(self.id(row))).collect();
-        delete_and_block(&self.database.pool, &hashes).await?;
+        delete_and_block(&self.database.pool, Doomed::Banned(&hashes)).await?;
         Ok(true)
     }
 

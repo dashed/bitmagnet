@@ -11,7 +11,8 @@ use bitmagnet_model::InfoHash;
 use chrono::{DateTime, Utc};
 use sqlx::Row as _;
 
-use crate::filter::{block, BlockError, DELETE_SQL};
+use crate::deletion::delete;
+use crate::filter::{block, BlockError};
 
 /// What became of torrents that a user has seen.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,13 +84,7 @@ pub async fn delete_seen(
         return Ok(DeletedSeen::Replaced(replaced));
     }
     // Only what is locked. Another one with the same hash can be there since.
-    for hash in &same {
-        sqlx::query(DELETE_SQL)
-            .bind(hash.as_slice())
-            .execute(&mut *transaction)
-            .await
-            .map_err(BlockError::delete)?;
-    }
+    delete(&mut transaction, &same).await?;
     let gone = same.len();
     if gone > 0 {
         block(transaction, &same.into_iter().collect()).await?;

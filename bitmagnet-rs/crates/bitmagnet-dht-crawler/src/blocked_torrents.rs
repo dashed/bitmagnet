@@ -1,7 +1,7 @@
 //! The blocked torrents of [`bitmagnet_blocking`], as the crawler's stages see them.
 
 use async_trait::async_trait;
-use bitmagnet_blocking::{blocked, delete_and_block};
+use bitmagnet_blocking::{blocked, delete_and_block, Doomed};
 use bitmagnet_db::{PgPool, Reader};
 use bitmagnet_dht::Id20;
 use bitmagnet_model::InfoHash;
@@ -60,7 +60,7 @@ impl DhtInfoHashBlockFilter for PgBlockedTorrents {
 #[async_trait]
 impl DhtInfoHashBlocker for PgBlockedTorrents {
     async fn block(&self, id: Id20) -> Result<(), RequestMetaInfoCollaboratorError> {
-        Ok(delete_and_block(&self.pool, &[info_hash(id)]).await?)
+        Ok(delete_and_block(&self.pool, Doomed::Banned(&[info_hash(id)])).await?)
     }
 }
 

@@ -187,7 +187,7 @@ caught_by = [
 name = "a deletion says done, and does nothing"
 file = "crates/bitmagnet-blocking/src/seen.rs"
 edits = [
-  { old = "    for hash in &same {", new = "    for hash in same.iter().take(0) {" },
+  { old = "delete(&mut transaction, &same).await?;", new = "delete(&mut transaction, &same[..0]).await?;" },
 ]
 caught_by = [
   { program = "pg", test = "a_deletion_takes_the_torrents_that_were_seen_and_blocks_them", message = "left: Object {\"deleted\": Number(2)} right: Object {\"deleted\": Number(0)}" },

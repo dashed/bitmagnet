@@ -12,11 +12,15 @@
 // A deletion of several hashes can start anew once for each of them, since each time it finds what kept it the last time.
 // For one hash that is once, so the second round is the last (two_rounds_are_enough).
 //
-// Code: pg_save.rs and pg_torrent_batch_writer.rs of bitmagnet-dht-crawler, and filter.rs of bitmagnet-blocking.
+// Code: pg_save.rs and pg_torrent_batch_writer.rs of bitmagnet-dht-crawler, filter.rs and deletion.rs of
+// bitmagnet-blocking.
 
 type Crawler;
 
 type Deletion;
+
+// It holds the torrent while it waits for the row that says where we found it. Each save writes that row too.
+type Scrape;
 
 // When a save asks whether the torrent is blocked.
 type Asks =
@@ -58,6 +62,10 @@ const ROUNDS: Nat;
 const GIVES_UP: GivesUp;
 // A blocked torrent costs a batch the others.
 const LOSES_THE_OTHERS: Bool;
+// What it has written of a blocked torrent is deleted again, and not rolled back.
+const DELETES_WHAT_IT_HAS_WRITTEN: Bool;
+// The filter takes the torrent for a blocked one, although nobody has blocked it.
+const FILTER_IS_WRONG: Bool;
 // Saves nothing, and says that all is blocked.
 const REFUSES_EVERYTHING: Bool;
 // How often a try fails, and how often the answer to a commit gets lost.
@@ -71,10 +79,17 @@ type Save =
     | Open { wrote: Bool, locked: Bool, asked: Bool }
     // It waits for the lock, and has read the filter already.
     | AsksInOneGo { wrote: Bool, was_blocked: Bool }
+    // It has the answer that the torrent is blocked, and wants to delete it again.
+    | Deletes
     // The others of the batch are saved with it.
     | Saved
     // What it has written is rolled back, and the others go again without this one.
     | LeftOut { has_saved_others: Bool }
+
+type Scraping =
+    | Begins
+    | HasTorrent
+    | HasEnded
 
 type Delete =
     | NotYet
@@ -96,6 +111,7 @@ struct State {
     blocked: Bool,
     saves: Map<Crawler, Save>,
     deletions: Map<Deletion, Delete>,
+    scrapes: Map<Scrape, Scraping>,
     // How often each deletion has started anew.
     anew: Map<Deletion, Nat>,
     faults: Nat,
@@ -113,6 +129,7 @@ impl State {
                 blocked: false,
                 saves: {c -> Idle for c: Crawler},
                 deletions: {d -> NotYet for d: Deletion},
+                scrapes: {s -> Begins for s: Scrape},
                 anew: {d -> 0 for d: Deletion},
                 faults: 0,
                 #unwanted: false,
@@ -124,13 +141,14 @@ impl State {
     fn save_has_row(self, c: Crawler) -> Bool {
         match self.saves[c] {
             Open { wrote,.. } | AsksInOneGo { wrote,.. } => wrote,
+            Deletes => true,
             _ => false,
         }
     }
 
     fn is_open(self, c: Crawler) -> Bool {
         match self.saves[c] {
-            Open { .. } | AsksInOneGo { .. } => true,
+            Open { .. } | AsksInOneGo { .. } | Deletes => true,
             _ => false,
         }
     }
@@ -159,6 +177,7 @@ impl State {
         exists c: Crawler {
             match self.saves[c] {
                 Open { locked,.. } => locked,
+                Deletes => true,
                 _ => false,
             }
         }
@@ -189,13 +208,27 @@ impl State {
 
     // What a save does with the answer. If the torrent is blocked, what it has written is rolled back.
     fn answered(self, c: Crawler, is_blocked: Bool, if_allowed: Save) -> State {
-        let left_out = LeftOut { has_saved_others: false };
-        self.save(c, if is_blocked || REFUSES_EVERYTHING { left_out } else { if_allowed })
+        let left_out = if DELETES_WHAT_IT_HAS_WRITTEN {
+            Deletes
+        } else {
+            LeftOut { has_saved_others: false }
+        };
+        self.save(
+            c,
+            if is_blocked || FILTER_IS_WRONG || REFUSES_EVERYTHING { left_out } else { if_allowed }
+        )
     }
 
-    // In a transaction of their own.
+    // In a transaction of their own, which takes the filter too. Nobody deletes these.
     action saves_the_others(self, c: Crawler) -> State {
         require self.saves[c] == LeftOut { has_saved_others: false } && !LOSES_THE_OTHERS;
+        require SAVE_LOCKS == Never || !self.a_deletion_has_filter();
+        self.save(c, LeftOut { has_saved_others: true })
+    }
+
+    // The scrape lets others write the torrent, but not delete it.
+    action deletes_what_it_has_written(self, c: Crawler) -> State {
+        require self.saves[c] == Deletes && !self.a_scrape_has_torrent();
         self.save(c, LeftOut { has_saved_others: true })
     }
 
@@ -280,7 +313,7 @@ impl State {
     // `DELETE` sees only a row that is committed. It waits for whoever has that one, and for nobody if there is none.
     action deletes(self, d: Deletion) -> State {
         require self.deletions[d] == NotYet;
-        require !self.row || self.row_is_free();
+        require !self.row || self.row_is_free() && !self.a_scrape_has_torrent();
         self.deletion(d, Deleted { found: self.row })
     }
 
@@ -377,6 +410,39 @@ impl State {
         }
     }
 
+    // ---- A scrape
+
+    fn a_scrape_has_torrent(self) -> Bool {
+        exists s: Scrape {
+            self.scrapes[s] == HasTorrent
+        }
+    }
+
+    fn scrape(self, s: Scrape, now: Scraping) -> State {
+        Self {
+            ..self,
+            scrapes: self.scrapes.update(s, now),
+        }
+    }
+
+    // Without a torrent it has nothing to do.
+    action scrape_takes_torrent(self, s: Scrape) -> State {
+        require self.scrapes[s] == Begins;
+        require !self.row
+        || all d: Deletion {
+            !self.deletion_has_row(d)
+        };
+        self.scrape(s, if self.row { HasTorrent } else { HasEnded })
+    }
+
+    action scrape_writes_where_we_found_it(self, s: Scrape) -> State {
+        require self.scrapes[s] == HasTorrent;
+        require all c: Crawler {
+            !self.save_has_row(c)
+        };
+        self.scrape(s, HasEnded)
+    }
+
     // ---- All together
 
     fn has_ended(self, c: Crawler) -> Bool {
@@ -395,6 +461,9 @@ impl State {
         )
         && all d: Deletion {
             self.deletions[d] in {Reported, GaveUp}
+        }
+        && all s: Scrape {
+            self.scrapes[s] == HasEnded
         }
     }
 
@@ -417,6 +486,7 @@ impl State {
                 },
                 self.fails(c),
                 self.saves_the_others(c),
+                self.deletes_what_it_has_written(c),
             },
             any d: Deletion {
                 self.deletes(d),
@@ -427,6 +497,10 @@ impl State {
                 self.waits_for_filter_and_looks(d),
                 self.gets_filter_and_has_looked(d),
                 self.reports(d),
+            },
+            any s: Scrape {
+                self.scrape_takes_torrent(s),
+                self.scrape_writes_where_we_found_it(s),
             },
             self.rests(),
         }
@@ -498,6 +572,7 @@ impl State {
 model ours {
     type Crawler = {c1, c2};
     type Deletion = {d1, d2};
+    type Scrape = {};
     const ASKS = OnceItHasWritten;
     const SAVE_LOCKS = First;
     const LOOKS_AGAIN = First;
@@ -505,6 +580,8 @@ model ours {
     const ROUNDS = 2;
     const GIVES_UP = HasDoneNothing;
     const LOSES_THE_OTHERS = false;
+    const DELETES_WHAT_IT_HAS_WRITTEN = false;
+    const FILTER_IS_WRONG = false;
     const REFUSES_EVERYTHING = false;
     const FAULTS = 2;
     init = State::init;
@@ -550,6 +627,29 @@ model deletions_give_up {
     ..gives_up_after_one_round;
     invariants = [State::no_deletion_gives_up];
     expect = invariant(State::no_deletion_gives_up);
+}
+
+model with_a_scrape {
+    ..ours;
+    type Crawler = {c1};
+    type Scrape = {s1};
+}
+
+// Then a torrent that we have is written, and rolled back again.
+model with_a_scrape_and_a_wrong_filter {
+    ..with_a_scrape;
+    const FILTER_IS_WRONG = true;
+    invariants = [
+        State::a_blocked_torrent_is_gone,
+        State::a_blocked_torrent_costs_no_other,
+    ];
+}
+
+// The scrape has the torrent and waits for the row that the save has written, and the save waits for the scrape.
+model bug_deletes_what_it_has_written {
+    ..with_a_scrape_and_a_wrong_filter;
+    const DELETES_WHAT_IT_HAS_WRITTEN = true;
+    expect = deadlock;
 }
 
 // What the code did.

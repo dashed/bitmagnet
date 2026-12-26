@@ -11,8 +11,8 @@
 //!
 //! **A torrent that is deleted and blocked must not come back**, also if somebody saves it at that
 //! moment. `docs/dev/rust-rewrite/spec/blocked_while_saving.spock` has what that takes: whoever saves
-//! torrents asks [`blocked_until_the_end`] once they are written, and [`delete_and_block`] looks for the
-//! torrents once more when it has the lock.
+//! torrents asks [`blocked_until_the_end`] once they are written, and
+//! [`delete_and_block`](crate::delete_and_block) looks for the torrents once more when it has the lock.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,7 +25,7 @@ use bitmagnet_model::InfoHash;
 use sqlx::postgres::types::Oid;
 use sqlx::postgres::{PgArguments, PgRow};
 use sqlx::query::Query;
-use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Row};
 use thiserror::Error;
 
 const KEY: &str = "blocked_torrents";
@@ -35,15 +35,13 @@ const PAGE_BYTES: usize = 2_048;
 /// each of its five cells.
 const SMALL_PART_BYTES: usize = 128;
 
-/// Here each statement sees what was committed before it. The one that reads the
-/// filter must see what others wrote while we waited for its lock.
-const BEGIN_SQL: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 /// Go's flush waits for whoever has the filter's lock, and so do we. The server
 /// ends a statement that waits or runs for too long, and a transaction whose client
 /// is stuck. That is shorter than what a whole transaction may take: there is one lock for
 /// all, and everybody who blocks a torrent waits for it. Whoever has set a limit for the
 /// session keeps it, unless the transaction has lifted it before.
-const LIMITS_SQL: &str = "SELECT pg_catalog.set_config(l.name, l.value, true) FROM (VALUES \
+pub(crate) const LIMITS_SQL: &str =
+    "SELECT pg_catalog.set_config(l.name, l.value, true) FROM (VALUES \
      ('lock_timeout', '5s'), ('statement_timeout', '10s'), \
      ('idle_in_transaction_session_timeout', '10s')) AS l(name, value) \
      WHERE pg_catalog.current_setting(l.name) = '0'";
@@ -53,10 +51,6 @@ const LOCK_SQL: &str = "SELECT pg_catalog.pg_advisory_xact_lock(\
 /// The same lock, for those who only read. Many can have it at once, and nobody beside them who writes.
 const SHARE_SQL: &str = "SELECT pg_catalog.pg_advisory_xact_lock_shared(\
      pg_catalog.hashtextextended('bloom_filters:blocked_torrents', 0))";
-/// One that this transaction has not deleted: nobody had committed it at that time.
-const IS_THERE_SQL: &str =
-    "SELECT EXISTS (SELECT FROM public.torrents WHERE info_hash = ANY($1::bytea[]))";
-pub(crate) const DELETE_SQL: &str = "DELETE FROM public.torrents WHERE info_hash = $1::bytea";
 const READ_SQL: &str = "SELECT f.oid, p.part, \
      pg_catalog.lo_get(f.oid, p.part * $2::bigint, $2::integer) AS bytes \
      FROM public.bloom_filters f CROSS JOIN unnest($3::bigint[]) AS p(part) \
@@ -72,10 +66,6 @@ const INSERT_SQL: &str = "INSERT INTO public.bloom_filters (key, oid, created_at
      VALUES ($1::text, $2::oid, now(), now())";
 const UPDATE_SQL: &str = "UPDATE public.bloom_filters SET oid = $2::oid, updated_at = now() \
      WHERE key = $1::text";
-
-/// How often a deletion may begin. It begins anew if somebody has saved one of its torrents meanwhile, and
-/// then it finds that one. So it takes a new one each time to get further than the second.
-const ROUNDS: usize = 4;
 
 /// `lock_not_available`: the wait for a lock ran out.
 const LOCK_NOT_AVAILABLE: &str = "55P03";
@@ -278,61 +268,6 @@ pub async fn check_rights(pool: &PgPool) -> Result<(), BlockError> {
         .await
         .map(drop)
         .map_err(BlockError::filter("open"))
-}
-
-/// Deletes the torrents with these hashes, if there are any, and blocks the hashes.
-/// All of it is committed at once.
-///
-/// `DELETE` doesn't see a torrent that somebody has written and not committed. So once nobody can save
-/// one of them any more, this looks whether there is one, and starts anew if there is.
-pub async fn delete_and_block(pool: &PgPool, info_hashes: &[InfoHash]) -> Result<(), BlockError> {
-    let info_hashes: BTreeSet<InfoHash> = info_hashes.iter().copied().collect();
-    for _ in 0..ROUNDS {
-        if delete_and_block_what_is_there(pool, &info_hashes).await? {
-            return Ok(());
-        }
-    }
-    Err(BlockError::SavedAgain)
-}
-
-/// `false` if one of the torrents was saved meanwhile. Then nothing is deleted or blocked.
-async fn delete_and_block_what_is_there(
-    pool: &PgPool,
-    info_hashes: &BTreeSet<InfoHash>,
-) -> Result<bool, BlockError> {
-    let mut transaction = pool
-        .begin_with(BEGIN_SQL)
-        .await
-        .map_err(BlockError::Begin)?;
-    sqlx::query(LIMITS_SQL)
-        .execute(&mut *transaction)
-        .await
-        .map_err(BlockError::Begin)?;
-    // One after the other, since one statement for all would lock them in an order
-    // that PostgreSQL chooses. Two of us would then be able to wait for each other.
-    for info_hash in info_hashes {
-        sqlx::query(DELETE_SQL)
-            .bind(info_hash.as_slice())
-            .execute(&mut *transaction)
-            .await
-            .map_err(BlockError::delete)?;
-    }
-    if !info_hashes.is_empty() {
-        block(OpenTransaction::from(&mut transaction), info_hashes).await?;
-        // Whoever saves one of them from now on waits for the filter, and then sees that it is blocked.
-        let hashes: Vec<&[u8]> = info_hashes.iter().map(InfoHash::as_slice).collect();
-        let is_there: bool = sqlx::query_scalar(IS_THERE_SQL)
-            .bind(hashes)
-            .fetch_one(&mut *transaction)
-            .await
-            .map_err(BlockError::delete)?;
-        if is_there {
-            transaction.rollback().await.map_err(BlockError::Begin)?;
-            return Ok(false);
-        }
-    }
-    transaction.commit().await.map_err(BlockError::Commit)?;
-    Ok(true)
 }
 
 /// Blocks these hashes, as the last thing that `transaction` does. Nothing else writes the filter.

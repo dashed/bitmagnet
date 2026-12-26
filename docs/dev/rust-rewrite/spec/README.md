@@ -36,6 +36,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `shared_filter.spock` | Can real processes, ours and Go's, delete and block side by side without undoing each other's work or waiting for each other? | Yes, also if they are killed. Nobody deletes later what it reported as failed. See [below](#where-a-blocked-hash-is-kept) |
 | `stable_filter.spock` | Is a blocked hash found in the filter from then on? | **No.** The filter has a fixed size and forgets. See [below](#where-a-blocked-hash-is-kept) |
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | Yes, both programs do. See [below](#one-loop-for-the-queue-workers) |
+| `refused_settles.spock` | PostgreSQL never lets a worker settle a job, and that job comes first. Do the others get done, and this one after the repair? | Yes, while the worker has a place for each such job, and has tried them all before the first one is back |
 | `queue_cleanup.spock` | Do exactly the finished jobs go whose time is up, whoever cleans up, and is there always somebody who does? | Yes. **Before #33 not in every part.** See [below](#cleaning-up-finished-jobs) |
 | `cleanup_owner.spock` | Does the worker that cleans up get to it, with jobs all the time and with none, and do its jobs get their turn? | Yes, if every job ends. See [below](#cleaning-up-finished-jobs) |
 | `test_lists.spock` | Did every ignored test run in a job of `rust.yml`, although GitHub shows a list late, or that of an older attempt? | Yes, if `verified.py` compares the lists of the last attempts and wants one from each job. See [below](#what-ci-has-to-run) |
@@ -977,10 +978,11 @@ torrents there are and what is blocked, as PostgreSQL has them. Ours is broken o
 tests: it reads the filter before it waits, takes the filter before the torrents, deletes later what
 it has reported as failed, or refuses.
 
-In Rust, `block_and_commit` in `bitmagnet-blocking` is the only way to write the filter. It takes the
-transaction that has deleted the torrents, and commits it. So the filter's lock is always the last one,
-and nobody can delete with it and forget to block. `UnchangedTorrents` in `versions.rs` does that for
-a job. Nothing waits in memory, so there is no flush, on a timer or at the end. A worker that does not
+In Rust, `block` in `bitmagnet-blocking` is the only way to write the filter, and the last thing that the
+transaction does which has deleted the torrents. So the filter's lock is always the last one. The
+statement that deletes is private to `deletion.rs` in the same crate, and has two callers. Both block what
+they delete: `delete_and_block`, for whoever means the hash itself, and `UnchangedTorrents` in
+`versions.rs`, for a job. Nothing waits in memory, so there is no flush, on a timer or at the end. A worker that does not
 find a torrent of its job asks the filter: a blocked one is done, and only the others have failed.
 
 Go stays as it is. Its own deletions can still be forgotten, and a job that Go takes over after Rust
@@ -2815,6 +2817,9 @@ time or memory.
 - `expired_jobs.spock` has two jobs, and a poll is one step. A deadline passes only while no worker has
   the job. If it passes during the work, the job ends as it would have without one: neither worker looks
   again. Whether a job counts as expired at the very instant of its deadline is not tested.
+- `refused_settles.spock` has two jobs that can't be settled and one that can, and one worker. It counts all time
+  in polls. No run steers the real worker through it: `worker_pg::refused_settles` tests what it does with one
+  such job, and with a server that is in trouble itself.
 - `batch_queue.spock` has two batches over the same four pages, one batch worker, and at most two page
   jobs that run at once. Its driven runs kill the worker between its insert and its settle, not in the
   middle of a statement.
