@@ -1,84 +1,82 @@
-name: Compile by hand
-
-# Format, Clippy and the tests that need no database, for a branch that isn't ready for its full run:
-#
-#   gh workflow run compile.yml --ref BRANCH
-#   gh workflow run compile.yml --ref BRANCH -f crates="bitmagnet-queue bitmagnet-processor"
-#
-# The branch needs this file, so it has to contain the main line from the day when this came. It is evidence for
-# nothing: verified.py takes no run that somebody has started by hand.
+name: Compare queue decisions with Lean
 on:
   workflow_dispatch:
-    inputs:
-      crates:
-        description: Names of crates, with spaces between them. None means all.
-        default: ""
-
 permissions:
   contents: read
 
-concurrency:
-  group: compile-${{ github.ref }}
-  cancel-in-progress: true
+env:
+  # A test that stands still is named long before the job reaches its limit.
+  GOFLAGS: -timeout=5m
 
 defaults:
   run:
     working-directory: bitmagnet-rs
 
-# The names, the toolchain and the actions of both jobs are those of the same jobs in rust.yml, because the key of
-# the cache is made from them. So each finds the main line's dependencies compiled, if GitHub still has them, and
-# saves nothing itself. verified_controls.py compares them.
 jobs:
-  clippy:
-    name: "by hand: clippy and rustfmt"
+  lean:
+    name: Lean proofs, and their definitions beside the Rust code
     runs-on: ubuntu-latest
-    timeout-minutes: 15 # not measured
+    timeout-minutes: 15 # the longest took 6.5
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: bitmagnet
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
-      CRATES: ${{ inputs.crates }}
+      BITMAGNET_QUEUE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
+      BITMAGNET_BLOCKING_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: actions/setup-go@v5
         with:
-          components: clippy, rustfmt
-      - uses: ./.github/actions/protoc
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: bitmagnet-rs
-          save-if: false
-      - run: cargo fmt --all --check
-      # Each step runs even if one before it is red, so that one run shows everything.
-      - if: ${{ !cancelled() }}
+          go-version: "1.23.6"
+      - uses: ./.github/actions/postgres-without-disk
+      - name: Apply goose migrations (the Go schema is the source of truth)
+        working-directory: ${{ github.workspace }}
         run: |
-          read -ra crates <<< "$CRATES"
-          cargo clippy --locked "${crates[@]/#/--package=}" --all-targets --keep-going -- -D warnings
-      # Libraries and programs say why they wait, see clippy.toml.
-      - if: ${{ !cancelled() }}
-        run: |
-          read -ra crates <<< "$CRATES"
-          cargo clippy --locked "${crates[@]/#/--package=}" --lib --bins --keep-going -- \
-            -D warnings -D clippy::disallowed_methods
-
-  test:
-    name: "by hand: tests without a database"
-    runs-on: ubuntu-latest
-    timeout-minutes: 35 # not measured
-    env:
-      RUSTUP_TOOLCHAIN: "1.99.1"
-      CRATES: ${{ inputs.crates }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
+          go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
+          "$(go env GOPATH)/bin/goose" -dir migrations postgres "$BITMAGNET_QUEUE_TEST_DATABASE_URL" up
       - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: ./.github/actions/protoc
       - uses: ./.github/actions/optimised-dependencies
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
+          shared-key: drive-pg
           save-if: false
-      - run: |
-          read -ra crates <<< "$CRATES"
-          cargo test --locked "${crates[@]/#/--package=}" --no-fail-fast
+      - uses: ./.github/actions/lean
+      - name: Start the record of what runs
+        run: ../docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
+      - name: Build the proofs, and check which theorems there are and what they rest on
+        run: ../docs/dev/rust-rewrite/spec/campaigns.py theorems
+      - name: Compare the code with the definitions
+        env:
+          BITMAGNET_LEAN_BATCH_PLANNER: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/batch-planner
+          BITMAGNET_LEAN_ENSURE_JOB: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/ensure-job
+          BITMAGNET_LEAN_VERSIONS: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/versions
+        run: |
+          cargo test -p bitmagnet-queue --test lean_batch_planner --test lean_ensure_job -- \
+            --ignored --nocapture
+          cargo test -p bitmagnet-blocking --lib beside_lean -- --ignored --nocapture
+      - name: Compare what ran with campaigns.txt
+        if: ${{ !cancelled() }}
+        run: ../docs/dev/rust-rewrite/spec/campaigns.py verdict
+      - name: Keep the list of the tests that ran
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ran-lean
+          path: ${{ env.CAMPAIGNS }}/tests
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
