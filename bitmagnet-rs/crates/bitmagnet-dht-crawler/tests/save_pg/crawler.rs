@@ -3,7 +3,8 @@
 //!
 //! The connections of its writer go through [`CommitProxy`], which holds each `BEGIN`
 //! until the test lets it go, and each `COMMIT` until the test says how it ends. What it
-//! asks before it saves goes through a [`Proxy`] that can fall silent.
+//! asks before it saves, which torrents we have under another hash, goes through a [`Proxy`] that can fall
+//! silent.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroUsize;
@@ -13,11 +14,10 @@ use std::time::{Duration, Instant};
 use bitmagnet_db::PgPool;
 use bitmagnet_dht::{dht_scrape_channel, DhtScrapeReceiver, Id20};
 use bitmagnet_dht_crawler::{
-    dht_persist_torrent_channel, DhtInfoHashBlockFilter, DhtLookupError, DhtPersistTorrentInput,
-    DhtPersistTorrentRequest, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
-    DhtPersistTorrentWorkerExit, DhtPersistTorrentWorkerStats, DhtPersistTorrentWorkerStatsHandle,
-    DhtSaveFilter, DhtTorrentPlanConfig, PgBlockedTorrents, PgDhtTorrentBatchWriter,
-    PgDhtTorrentTriageLookup, PgDhtTorrentV2Lookup, PgSaveLimits,
+    dht_persist_torrent_channel, DhtPersistTorrentInput, DhtPersistTorrentRequest,
+    DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig, DhtPersistTorrentWorkerExit,
+    DhtPersistTorrentWorkerStats, DhtPersistTorrentWorkerStatsHandle, DhtTorrentPlanConfig,
+    PgDhtTorrentBatchWriter, PgDhtTorrentV2Lookup, PgSaveLimits,
 };
 use bitmagnet_metainfo::parse_info_bytes;
 use sha1::{Digest as _, Sha1};
@@ -57,6 +57,7 @@ pub(super) struct Counted {
     pub(super) rejected: usize,
     pub(super) given_up: usize,
     pub(super) unknown: usize,
+    pub(super) left_out: usize,
     /// Times that a part was halved.
     pub(super) halved: usize,
     /// Tries that say nothing about the batch.
@@ -71,6 +72,7 @@ impl Counted {
             rejected: count(stats.writer_rejected_projected),
             given_up: count(stats.writer_too_slow_projected),
             unknown: count(stats.writer_outcome_unknown_projected),
+            left_out: count(stats.blocked_dropped),
             halved: count(stats.writer_halvings),
             busy: count(stats.writer_busy),
         }
@@ -78,7 +80,7 @@ impl Counted {
 
     /// The torrents that have ended.
     pub(super) const fn ended(self) -> usize {
-        self.saved + self.rejected + self.given_up + self.unknown
+        self.saved + self.rejected + self.given_up + self.unknown + self.left_out
     }
 
     pub(super) const fn since(self, before: Self) -> Self {
@@ -87,6 +89,7 @@ impl Counted {
             rejected: self.rejected - before.rejected,
             given_up: self.given_up - before.given_up,
             unknown: self.unknown - before.unknown,
+            left_out: self.left_out - before.left_out,
             halved: self.halved - before.halved,
             busy: self.busy - before.busy,
         }
@@ -130,7 +133,7 @@ impl Crawler {
         Self::start_as(database, name, batch_limit, false, set).await
     }
 
-    /// As [`Self::start`], with a mistake: it takes no answer for a good one.
+    /// As [`Self::start`], with a mistake: it goes on without an answer, as if we had none of the torrents.
     pub(super) async fn start_that_goes_on(
         database: &Database,
         name: &str,
@@ -150,14 +153,8 @@ impl Crawler {
         let asks = PgPoolOptions::new()
             .max_connections(2)
             .connect_lazy_with(options);
-        let blocked =
-            Arc::new(PgBlockedTorrents::new(asks.clone()).with_answer_within(ANSWER_WITHIN));
-        let saved = PgDhtTorrentTriageLookup::new(asks.clone()).with_answer_within(ANSWER_WITHIN);
-        let filter: Arc<dyn DhtInfoHashBlockFilter> = if goes_on {
-            Arc::new(GoesOn(blocked.clone()))
-        } else {
-            blocked.clone()
-        };
+        // That is what its question finds out too, on a connection that never falls silent.
+        let asks = if goes_on { database.pool.clone() } else { asks };
         let lookup = PgDhtTorrentV2Lookup::new(asks).with_answer_within(ANSWER_WITHIN);
         let proxy = CommitProxy::before_transactions(server(database).await).await;
         let name = format!("crawler {name}");
@@ -168,7 +165,7 @@ impl Crawler {
         let (worker, stats) = DhtPersistTorrentWorker::with_config(
             requests,
             scrape,
-            DhtSaveFilter::new(filter, blocked, Arc::new(saved)),
+            database.other_names(),
             Arc::new(lookup),
             Arc::new(set(writer)),
             DhtPersistTorrentWorkerConfig {
@@ -267,6 +264,12 @@ impl Crawler {
     pub(super) async fn again_until_it_sleeps(&mut self, database: &Database) {
         self.begin.take().expect("it is about to begin").go();
         database.sleeps(&self.name).await;
+    }
+
+    /// Lets it begin the next attempt, and run until it waits for the filter of blocked torrents.
+    pub(super) async fn again_until_it_waits_for_the_filter(&mut self, database: &Database) {
+        self.begin.take().expect("it is about to begin").go();
+        database.waits_for_an_advisory_lock(&self.name).await;
     }
 
     /// The `COMMIT` that is held.
@@ -371,19 +374,6 @@ fn with_time(writer: PgDhtTorrentBatchWriter) -> PgDhtTorrentBatchWriter {
     })
 }
 
-/// The filter of a crawler that takes no answer for a good one.
-struct GoesOn(Arc<PgBlockedTorrents>);
-
-#[async_trait::async_trait]
-impl DhtInfoHashBlockFilter for GoesOn {
-    async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, DhtLookupError> {
-        match self.0.filter(info_hashes).await {
-            Err(DhtLookupError::NoAnswer { .. }) => Ok(info_hashes.to_vec()),
-            answer => answer,
-        }
-    }
-}
-
 /// Saves one batch without a proxy, and returns what the crawler counted.
 pub(super) async fn save_directly(
     database: &Database,
@@ -394,7 +384,7 @@ pub(super) async fn save_directly(
     let (worker, stats) = DhtPersistTorrentWorker::new(
         requests,
         scrape,
-        database.save_filter.clone(),
+        database.other_names(),
         Arc::new(PgDhtTorrentV2Lookup::new(database.pool.clone())),
         Arc::new(PgDhtTorrentBatchWriter::new(database.pool.clone())),
     );
@@ -430,22 +420,28 @@ pub(super) fn pool_through(proxy: &CommitProxy, database: &Database, name: &str)
         .connect_lazy_with(options)
 }
 
-/// A torrent with two files, as another peer sent it.
+/// A torrent of versions 1 and 2 with two files, as another peer sent it. So the crawler asks whether we
+/// have it under its other hash.
 pub(super) fn torrent(marker: &str) -> DhtPersistTorrentRequest {
     let name = format!("Synthetic Story {marker}");
-    let mut raw = b"d5:filesl".to_vec();
-    for (path, length) in [("story.mkv", 4_096), ("story.srt", 512)] {
-        raw.extend_from_slice(
-            format!("d6:lengthi{length}e4:pathl{}:{path}ee", path.len()).as_bytes(),
-        );
-    }
-    raw.extend_from_slice(
+    let files = [("story.mkv", 4_096), ("story.srt", 512)];
+    let root = "r".repeat(32);
+    let of_v2 = files.map(|(path, length)| {
         format!(
-            "e4:name{}:{name}12:piece lengthi16384e6:pieces20:",
-            name.len()
+            "{}:{path}d0:d6:lengthi{length}e11:pieces root32:{root}ee",
+            path.len()
         )
-        .as_bytes(),
-    );
+    });
+    let of_v1 =
+        files.map(|(path, length)| format!("d6:lengthi{length}e4:pathl{}:{path}ee", path.len()));
+    let mut raw = format!(
+        "d9:file treed{}e5:filesl{}e12:meta versioni2e4:name{}:{name}\
+         12:piece lengthi16384e6:pieces20:",
+        of_v2.concat(),
+        of_v1.concat(),
+        name.len()
+    )
+    .into_bytes();
     raw.extend_from_slice(&[7; 20]);
     raw.push(b'e');
     request(&raw)

@@ -472,37 +472,46 @@ impl State {
         self
     }
 
-    action any_step(self) -> State {
+    // What our crawlers and deletions do.
+    action our_step(self) -> State {
         any {
             any c: Crawler {
                 self.takes(c),
                 self.begins(c),
+                self.writes(c),
                 self.locks_filter(c),
                 self.asks(c),
-                self.gets_filter_and_answer(c),
-                self.writes(c),
                 any is_heard: Bool {
                     self.commits(c, is_heard)
                 },
                 self.fails(c),
                 self.saves_the_others(c),
-                self.deletes_what_it_has_written(c),
             },
             any d: Deletion {
                 self.deletes(d),
                 self.takes_filter(d),
                 self.looks_again(d),
+                self.reports(d),
+            },
+            self.rests(),
+        }
+    }
+
+    // The others are steps of a scrape, and of those who do it wrong.
+    action any_step(self) -> State {
+        any {
+            self.our_step(),
+            any c: Crawler { self.gets_filter_and_answer(c), self.deletes_what_it_has_written(c), },
+            any d: Deletion {
                 self.commits_before_it_looks(d),
                 self.looks_after_its_commit(d),
                 self.waits_for_filter_and_looks(d),
                 self.gets_filter_and_has_looked(d),
-                self.reports(d),
             },
             any s: Scrape {
                 self.scrape_takes_torrent(s),
                 self.scrape_writes_where_we_found_it(s),
             },
-            self.rests(),
         }
     }
 
@@ -598,6 +607,12 @@ model ours {
         Crawler,
         Deletion,
     ];
+}
+
+// For the driver. Only the steps are left out that ours can't take anyway.
+model driven {
+    ..ours;
+    next = State::our_step;
 }
 
 // The model reaches what it is about.
@@ -749,4 +764,41 @@ model bug_refuses_everything {
     ..ours;
     const REFUSES_EVERYTHING = true;
     expect = invariant(State::only_a_blocked_one_is_left_out);
+}
+
+// The crawler's real writer and the real deletion, on PostgreSQL. The driver holds each before its next statement.
+test real_saves_and_deletions {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-blocked-while-saving.sh";
+    args = ["right"];
+    seeds = 200;
+    steps = 40;
+    strategy = random;
+    disabled_every = 8;
+}
+
+test bug_real_save_takes_no_lock {
+    ..real_saves_and_deletions;
+    args = ["the-save-takes-no-lock"];
+    expect = diverges;
+}
+
+test bug_real_save_does_not_ask {
+    ..real_saves_and_deletions;
+    args = ["the-save-does-not-ask"];
+    expect = diverges;
+}
+
+test bug_real_deletion_does_not_look_again {
+    ..real_saves_and_deletions;
+    args = ["the-deletion-does-not-look-again"];
+    expect = diverges;
+}
+
+test bug_real_ones_refuse_everything {
+    ..real_saves_and_deletions;
+    args = ["refuses-everything"];
+    expect = refused_enabled(State::takes);
 }

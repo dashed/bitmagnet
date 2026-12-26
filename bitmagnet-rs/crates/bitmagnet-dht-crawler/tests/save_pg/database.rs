@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use bitmagnet_db::PgPool;
 use bitmagnet_dht::Id20;
-use bitmagnet_dht_crawler::{DhtSaveFilter, PgBlockedTorrents, PgDhtTorrentTriageLookup};
+use bitmagnet_dht_crawler::{DhtOtherNameBlocker, PgBlockedTorrents, PgDhtTorrentTriageLookup};
 use serde_json::Value;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, Connection as _, PgConnection, Row as _};
@@ -40,15 +40,6 @@ pub(super) struct Database {
     name: String,
     pub(super) options: PgConnectOptions,
     pub(super) pool: PgPool,
-    /// Nothing is blocked here. All crawlers ask the same one, and not through their proxy, because it
-    /// has a transaction of its own.
-    pub(super) save_filter: DhtSaveFilter,
-}
-
-fn save_filter(pool: &PgPool) -> DhtSaveFilter {
-    let blocked = Arc::new(PgBlockedTorrents::new(pool.clone()));
-    let saved = Arc::new(PgDhtTorrentTriageLookup::new(pool.clone()));
-    DhtSaveFilter::new(blocked.clone(), blocked, saved)
 }
 
 /// What a save leaves of one torrent.
@@ -133,7 +124,6 @@ impl Database {
             server,
             name,
             options,
-            save_filter: save_filter(&pool),
             pool,
         };
         database.empty().await;
@@ -150,9 +140,16 @@ impl Database {
             server: self.server.clone(),
             name: self.name.clone(),
             options: self.options.clone(),
-            save_filter: save_filter(&pool),
             pool,
         }
+    }
+
+    /// What blocks the other hash of a torrent that is blocked. All crawlers have the same one, and not
+    /// through their proxy, because it has transactions of its own.
+    pub(super) fn other_names(&self) -> DhtOtherNameBlocker {
+        let blocked = Arc::new(PgBlockedTorrents::new(self.pool.clone()));
+        let saved = Arc::new(PgDhtTorrentTriageLookup::new(self.pool.clone()));
+        DhtOtherNameBlocker::new(blocked, saved)
     }
 
     pub(super) async fn drop(self) {
@@ -399,6 +396,12 @@ impl Database {
     /// Waits until a statement of the program with this name waits for somebody else's transaction.
     pub(super) async fn is_blocked(&self, name: &str) {
         self.waits(name, "transactionid").await;
+    }
+
+    /// Waits until a statement of the program with this name waits for an advisory lock, such as the one
+    /// of the filter of blocked torrents.
+    pub(super) async fn waits_for_an_advisory_lock(&self, name: &str) {
+        self.waits(name, "advisory").await;
     }
 
     async fn waits(&self, name: &str, event: &str) {
