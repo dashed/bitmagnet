@@ -1601,6 +1601,19 @@ test program_pg::a_stop_waits_for_a_request_that_takes_nearly_its_whole_limit  o
 
 # Go's crawler and ours, as whole programs, on the same made-up DHT.
 test whole_crawler::both_crawlers_save_the_same_torrents  ok
+generated whole_crawler  passed 1 tests, seed 20261225
+    reached a commit that is rolled back; a commit whose reply is lost; a hash from two nodes
+    reached a hybrid under both hashes; a node that answers late
+    reached a node that asks the crawler; a node that has left; a node that never answers
+    reached a node that says that something went wrong; a node that sends no message
+    reached a node without counts; a node without the peers of a hash that it named
+    reached a peer that breaks off; a peer that closes at once; a peer that lies
+    reached a peer that refuses; a peer that rejects; a peer that says nothing
+    reached a peer where nobody is; a peer with another torrent; a peer with too much
+    reached a slow database; a sudden load; a torrent of version 2
+    reached a torrent that appears later; a torrent that is blocked; a torrent that is known
+    reached a torrent that is unwelcome; a torrent with metadata in two parts
+    reached a torrent with old counts; a torrent with too many files
 
 [live-go-parity]
 

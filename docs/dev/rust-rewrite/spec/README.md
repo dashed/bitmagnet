@@ -2449,11 +2449,42 @@ cargo test -p bitmagnet-crawler-network
 cargo test -p bitmagnet-dht-crawler-app --test whole_crawler
 ```
 
-What this doesn't show:
+### Worlds that Ephyra makes up
+
+`generated.rs` has a campaign, `whole_crawler`. Each of its worlds is drawn from the seed, down to the
+hashes, so the same seed gives the same network:
+
+- nodes that never answer, answer late, with an error or with something else, that forget the peers
+  they know of, have no counts, or leave on the way
+- peers that refuse, close, say nothing, lie, or break off
+- torrents that the database has already, has with old counts, or has blocked. Names that are no text,
+  and more files than are saved
+- a database whose commits take seconds, one that rolls the first save back, and one whose reply to it
+  gets lost
+
+What a crawler must do with each torrent follows from the world. Some of it is luck, such as which of
+two nodes is asked first. Then only the rest is compared. The campaign fails for each kind of trouble
+that one of the programs never met.
+
+A rollback or a lost reply must hit a batch with torrents. The first trial runs also took a batch of
+counts for one. So they prove nothing about these two kinds for our crawler.
+
+Both crawlers leave a node alone for more than five minutes after an answer without a new hash, and
+what appears then would be found after the end of the test. So a node that has room for more names in
+its answer adds one that it made up, and that no peer has.
+
+`crowded.rs` is a world with more silent peers than a crawler has places. The good ones appear after
+those, so a crawler that doesn't get its places back saves none of them.
+
+### What this doesn't show
 
 - Anything about the real network: who is there, what they send, and how many of them answer.
-- Load. The world is small, and all its nodes answer.
-- A database that is slow or fails, and a crawler that is stopped or killed on the way.
+- Load, and how fast a crawler is. The worlds are small.
+- A crawler that is stopped or killed on the way, and a database that goes away.
+- How long a crawler takes. In a network of a few nodes, both can take minutes until they ask a node for
+  hashes again: only a node that hasn't answered for five seconds is asked, and an answer about its
+  neighbours counts too. The campaign waits for that, and prints who was late and what it asked
+  in that time.
 
 ## Reading the standby counter
 
