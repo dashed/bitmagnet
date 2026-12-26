@@ -381,9 +381,8 @@ impl RegisteredQuery {
     }
 }
 
-/// What somebody who waits for an answer sees.
-enum Seen {
-    Answer(AcceptedResponse),
+/// What somebody who waits for an answer sees instead of one.
+enum NoAnswer {
     TimeIsUp,
     Closed,
 }
@@ -419,26 +418,25 @@ impl PendingTransaction {
         self.end(seen)
     }
 
-    async fn look(&mut self, timeout: Duration) -> Seen {
+    async fn look(&mut self, timeout: Duration) -> Result<AcceptedResponse, NoAnswer> {
         match tokio::time::timeout(timeout, &mut self.receiver).await {
-            Ok(Ok(accepted)) => Seen::Answer(accepted),
-            Ok(Err(_)) => Seen::Closed,
-            Err(_) => Seen::TimeIsUp,
+            Ok(accepted) => accepted.map_err(|_| NoAnswer::Closed),
+            Err(_) => Err(NoAnswer::TimeIsUp),
         }
     }
 
     /// The query is open until its end in here. So an answer can come after somebody saw that the time is up,
     /// and before the end. It was taken for the first one then, and it counts. After the end there can be none.
-    fn end(self, seen: Seen) -> TransactionWaitOutcome {
+    fn end(self, seen: Result<AcceptedResponse, NoAnswer>) -> TransactionWaitOutcome {
         let Self {
             mut receiver,
             guard,
         } = self;
         drop(guard);
         match seen {
-            Seen::Answer(accepted) => classify_response(accepted),
-            Seen::Closed => TransactionWaitOutcome::RegistryClosed,
-            Seen::TimeIsUp => match receiver.try_recv() {
+            Ok(accepted) => classify_response(accepted),
+            Err(NoAnswer::Closed) => TransactionWaitOutcome::RegistryClosed,
+            Err(NoAnswer::TimeIsUp) => match receiver.try_recv() {
                 Ok(accepted) => classify_response(accepted),
                 Err(_) => TransactionWaitOutcome::Timeout,
             },
@@ -954,7 +952,7 @@ mod tests {
 
         let mut pending = ask();
         let seen = pending.look(TIMEOUT).await;
-        assert!(matches!(seen, Seen::TimeIsUp));
+        assert!(matches!(seen, Err(NoAnswer::TimeIsUp)));
         let outcome = registry.deliver(remote, message(b"A1", b"r", true));
         assert_eq!(outcome, DeliveryOutcome::Delivered);
         let end = pending.end(seen);
@@ -983,7 +981,7 @@ mod tests {
                     registry.deliver(remote, answer)
                 });
                 both.wait();
-                let end = pending.end(Seen::TimeIsUp);
+                let end = pending.end(Err(NoAnswer::TimeIsUp));
                 (sender.join().unwrap(), end)
             });
             match (said, end) {

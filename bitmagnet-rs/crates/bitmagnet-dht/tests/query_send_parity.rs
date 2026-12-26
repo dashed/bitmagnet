@@ -232,7 +232,11 @@ async fn actual_go_server_query_matrix_matches_registered_async_send() {
         assert_eq!(fixture.expected.send_calls, 1);
         assert!(!fixture.expected.owned_pending_after);
         let calls = Arc::new(AtomicUsize::new(0));
-        let mut issuer_ids = transaction_ids(&fixture.input.issuer_tids_hex);
+        // Go draws again if an ID is taken, and Rust takes the next one that is free. So Rust gets those that Go used.
+        let mut drawn = fixture.input.issuer_tids_hex.clone();
+        drawn.retain(|id| *id != fixture.input.preexisting_tid_hex);
+        let drawn_again = fixture.input.issuer_tids_hex.len() - drawn.len();
+        let mut issuer_ids = transaction_ids(&drawn);
         if !fixture.input.preexisting_tid_hex.is_empty() {
             issuer_ids.push_front(Ok(TransactionId::from_slice(
                 &hex::decode(&fixture.input.preexisting_tid_hex).unwrap(),
@@ -302,7 +306,7 @@ async fn actual_go_server_query_matrix_matches_registered_async_send() {
 
         assert_eq!(
             calls.load(Ordering::SeqCst) - usize::from(preexisting.is_some()),
-            fixture.expected.issuer_calls,
+            fixture.expected.issuer_calls - drawn_again,
         );
         assert_eq!(
             registry.pending_count(),

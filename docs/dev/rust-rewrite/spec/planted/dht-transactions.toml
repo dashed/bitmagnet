@@ -37,10 +37,10 @@ edits = [
         self.end(seen)
 ''', new = '''
         let seen = match self.look(timeout).await {
-            Seen::TimeIsUp => match (&mut self.receiver).await {
-                Ok(accepted) => Seen::Answer(accepted),
-                Err(_) => Seen::Closed,
-            },
+            Err(NoAnswer::TimeIsUp) => {
+                let late = (&mut self.receiver).await;
+                late.map_err(|_| NoAnswer::Closed)
+            }
             seen => seen,
         };
         self.end(seen)
@@ -55,12 +55,12 @@ name = "an answer between the timeout and the end is lost"
 file = "crates/bitmagnet-dht/src/transaction.rs"
 edits = [
   { old = '''
-            Seen::TimeIsUp => match receiver.try_recv() {
+            Err(NoAnswer::TimeIsUp) => match receiver.try_recv() {
                 Ok(accepted) => classify_response(accepted),
                 Err(_) => TransactionWaitOutcome::Timeout,
             },
 ''', new = '''
-            Seen::TimeIsUp => {
+            Err(NoAnswer::TimeIsUp) => {
                 receiver.close();
                 TransactionWaitOutcome::Timeout
             }
