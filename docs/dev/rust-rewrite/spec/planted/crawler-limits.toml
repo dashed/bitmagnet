@@ -226,7 +226,7 @@ caught_by = [
 name = "a hash whose time is up counts as one whose peers all failed"
 file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
 edits = [
-  { old = "                Why::OutOfTime\n", new = "                Why::AllFailed\n" },
+  { old = "            Why::OutOfTime\n", new = "            Why::AllFailed\n" },
 ]
 caught_by = [
   { program = "crawler", test = "request_meta_info::tests::no_hash_takes_longer_than_its_time", message = "left: 0 right: 1" },

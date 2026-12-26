@@ -8,10 +8,11 @@ compare them with the code. `BatchPlan` uses one of those definitions as its spe
 | Crate                         | Promise                                                                                                    | Folder                                                                     |
 | ----------------------------- | ---------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
 | `bitmagnet-batch-plan`        | Each torrent of a batch is planned once, a chunk is bounded, and a batch ends                              | [`BatchPlan`](BatchPlan) ([below](#the-batch-planner))                     |
+| `bitmagnet-hash-rest`         | A hash that wasn't found rests, for a reason and for six hours at most, and no other hash does             | [`HashRest`](HashRest) ([below](#hashes-that-rest))                        |
 | `bitmagnet-import-lines`      | The bytes of an import become its lines, however they arrive, and no more is held than the limit of a line | [`ImportLines`](ImportLines) ([below](#the-lines-of-an-import))            |
 | `bitmagnet-lock-order`        | Transactions that take their locks in this order never wait for each other in a circle                     | [`LockOrder`](LockOrder) ([below](#the-order-of-the-locks))                |
 | `bitmagnet-metadata-exchange` | Metadata from a peer is the pieces that it sent, in order, for the torrent that it was asked for           | [`MetadataExchange`](MetadataExchange) ([below](#metadata-from-a-peer))    |
-| `bitmagnet-metadata-rules`    | A torrent is saved exactly if it keeps the rules, and a hash is blocked only for what blocks it in Go      | [`MetadataRules`](MetadataRules) ([below](#which-metadata-is-saved))       |
+| `bitmagnet-metadata-rules`    | A torrent is saved exactly if it keeps the rules, and each peer is asked once, until one has the metadata  | [`MetadataRules`](MetadataRules) ([below](#which-metadata-is-saved))       |
 | `bitmagnet-routing-tree`      | The tree is the set of the IDs that were admitted and not dropped, and answers like that set               | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree))                  |
 | `bitmagnet-stage-ledger`      | The books of a crawler stage show what became of each item and each result                                 | [`StageLedger`](StageLedger) ([below](#the-books-of-a-crawler-stage))      |
 | `bitmagnet-stage-places`      | The places of the crawler's stages stay within a budget, and no split of it is faster                      | [`StagePlaces`](StagePlaces) ([below](#the-places-of-the-crawlers-stages)) |
@@ -199,6 +200,38 @@ one (`ascend_spec`), it ends a chunk at a full page (`page_spec`), it wants a pa
 
 CI doesn't run these three.
 
+## Hashes that rest
+
+Nodes name the same hashes again and again. If the crawler is set so, a hash that wasn't found rests before its next
+lookup. `known` in the crate says whether it does, and `ended` is told how each lookup ends. What they remember is in
+buckets of a fixed size, eight bytes for each hash. If a bucket is full, one hash has to go.
+
+`Spec.lean` says what a memory without any limit would know of a hash, which is `remembered`. The theorems are about
+`afterCalls`, which is any number of lookups of any hashes, one after the other, in a bucket that was free at first.
+
+| Promise                                                                                                                                                                        | Theorem                                           |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------- |
+| 1. A hash rests only for a reason: less than six hours ago a lookup of it failed, or its metadata couldn't be read, or its peers were too busy, and no later one has found it. | `a_rest_has_a_reason`                             |
+| 2. If there is a place for each hash, the code knows exactly what the specification does.                                                                                      | `with_a_place_for_each_hash_nothing_is_forgotten` |
+| 3. No rest is longer than six hours, whatever minutes the code was told.                                                                                                       | `no_rest_is_longer_than_six_hours`                |
+| 4. The end of a lookup changes nothing for any other hash. Or no place was free, and it takes the place of one whose rest is over first.                                       | `whose_rest_is_over_first_makes_room`             |
+| 5. How a hash rests is up to the setting and its last two bits.                                                                                                                | `the_last_two_bits_decide`                        |
+
+That each call ends, without a panic and without an overflow, is part of the first four.
+
+**Bounds.** Promises 1, 2 and 4 are about the first two years of a process, less a few hours, because the minutes begin
+again after 2<sup>20</sup> of them. A hash could then rest once more, for six hours at most, which is promise 3. A
+bucket has any number of places but none at all.
+
+**What this doesn't say:**
+
+- **That two hashes are never taken for one.** The code sees a mark of each hash, and compares its first 41 bits. That
+  the mark comes from the hash, and that the bucket belongs to it, is up to `DhtTriedInfoHashes`, which calls the crate.
+- **That the clock is right**, and that the calls come in the order of the lookups. A lock and a clock that never goes
+  back see to that.
+- **That these times are good ones**, or how many lookups they save.
+- **How a lookup really ended.** The stages of the crawler say that, and tests cover it.
+
 ## The lines of an import
 
 `Spec.lean` says what the lines of a text are, for a text of any length: `IsCut` holds if the text is these lines,
@@ -289,6 +322,9 @@ other.
 - **Whether a peer that breaks a rule should be given up** is no question for a proof. The specification says that it
   is: after a piece that comes twice, for example.
 
+The planted bugs are those of [`metadata-exchange.toml`](../docs/dev/rust-rewrite/spec/planted/metadata-exchange.toml),
+see [above](#planted-bugs). The promises that the list names are false for the bug, and not only without a proof.
+
 ## Which metadata is saved
 
 A peer has sent the metadata of a torrent, and it has the hash that was asked for. The crate decides from eight facts
@@ -297,16 +333,26 @@ saved and when we want it. It doesn't mention the order in which the code asks, 
 
 `outcome` in `Promises.lean` is the check and then, if there is a reason against the torrent, what follows from it.
 
-| Promise                                                                                                               | Theorems                                       |
-| --------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
-| 1. For any facts, nothing panics or overflows, and the hash ends as the specification says.                           | `every_metadata_ends_as_it_should`             |
-| 2. A torrent is saved if and only if it can be saved and we want it.                                                  | `saved_iff`                                    |
-| 3. A hash is blocked only because we don't want its torrent, whatever the reason is and wherever it comes from.       | `blocked_iff`                                  |
-| 4. Then the name has fewer than 8 bytes, or the files have fewer than 1,024, or a text is none that PostgreSQL takes. | `a_blocked_hash_breaks_one_of_the_three_rules` |
-| 5. Another peer is asked only if we have no metadata with this hash.                                                  | `asks_another_iff`                             |
+The crate also says whom to ask for the metadata and when to stop: its answer to each failure is the place of the next
+peer, or that it is over. `lookupOf` in `Proof/Lookup.lean` is the loop around that. What the peers give is an input of
+the theorems, and so is the number of peers for which there is time. So they hold for any number of peers, whatever each
+of them does and however long it takes.
 
-2 is there so that code that refuses everything would not pass. `Spec.lean` also shows that the specification itself
-gives each torrent exactly one end, and that some torrent of each version is saved.
+| Promise                                                                                                               | Theorems                                                 |
+| --------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| 1. For any facts, nothing panics or overflows, and the hash ends as the specification says.                           | `every_metadata_ends_as_it_should`                       |
+| 2. A torrent is saved if and only if it can be saved and we want it.                                                  | `saved_iff`                                              |
+| 3. A hash is blocked only because we don't want its torrent, whatever the reason is and wherever it comes from.       | `blocked_iff`                                            |
+| 4. Then the name has fewer than 8 bytes, or the files have fewer than 1,024, or a text is none that PostgreSQL takes. | `a_blocked_hash_breaks_one_of_the_three_rules`           |
+| 5. Another peer is asked only if we have no metadata with this hash.                                                  | `asks_another_iff`                                       |
+| 6. Every lookup ends, without a panic, and goes the one way that the specification allows.                            | `every_lookup_goes_as_it_should`, `a_lookup_has_one_way` |
+| 7. The peers are asked in their order, none of them twice, and none once the time is up.                              | `no_peer_is_asked_twice`                                 |
+| 8. If nobody had the metadata, all were asked for whom there was time. It is said if there was no room for an answer. | `without_metadata_all_have_been_asked`                   |
+| 9. A torrent that keeps the rules is saved if a peer has it for which there is time, wherever it is among the others. | `what_one_peer_has_is_saved`                             |
+| 10. A lookup blocks a hash only if a peer has sent its metadata, and only for that.                                   | `a_lookup_blocks_only_for_the_metadata`                  |
+
+2 and 9 are there so that code that refuses everything, or gives up early, would not pass. `Spec.lean` also shows that
+the specification itself gives each torrent exactly one end, and that some torrent of each version is saved.
 
 **Left out of the translation:** the derived `Debug`.
 
@@ -316,7 +362,13 @@ gives each torrent exactly one end, and that some torrent of each version is sav
   are UTF-8 without a zero byte, the size of all files and their number.
 - **What the crawler does with the answer** is not in the crate: that it saves, asks the next peer or writes the block.
   **It doesn't ask the crate yet.**
+- **The loop is written by hand** in Lean, with one answer for each peer. In Rust it is in the crawler, with the network
+  in it. When the time is up, and that a lookup breaks off when the crawler stops, belongs there.
+- 9 takes for granted that all who have the hash have the same metadata.
 - **That these are the right rules** is no question for a proof. The three that block a hash are those of the Go app.
+
+The planted bugs are those of [`metadata-rules.toml`](../docs/dev/rust-rewrite/spec/planted/metadata-rules.toml), see
+[above](#planted-bugs). The promises that the list names are false for the bug here too.
 
 ## The routing tree
 

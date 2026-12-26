@@ -170,7 +170,8 @@ but for this, which is meant:
   say that there are others.
 - **Jobs that are level are in the order in which they were made,** and then in that of their `id`. Go
   leaves it to PostgreSQL, so there a job can be on two pages or on none.
-- **An error shows a URL without its query,** with `?…` in its place. Go shows the text as it is.
+- **An error shows a URL without its query,** with `?…` in its place, and without a user and a password. Go shows the
+  text as it is.
 - **A job that is kept for days hides no other.** `archival_duration` says how long. Go can't read an
   interval with days or months, and then answers with an error instead of the list. All writers use
   hours, as Go's worker can't claim such a job either.
