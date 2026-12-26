@@ -2,6 +2,7 @@
 //! when it starts.
 
 use std::error::Error as _;
+use std::ffi::{OsStr, OsString};
 
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{Command, Error, Parser};
@@ -16,17 +17,24 @@ pub fn read<Settings: Parser>() -> Settings {
 }
 
 fn read_from<Settings: Parser>(
-    arguments: impl IntoIterator<Item = std::ffi::OsString>,
+    arguments: impl IntoIterator<Item = OsString>,
 ) -> Result<Settings, Error> {
+    let arguments: Vec<OsString> = arguments.into_iter().collect();
     debug_assert!(
         reads_variables_once(&Settings::command()),
         "a `global` setting has a variable, and clap reads that again in the command, whatever the flag before it says"
     );
-    Settings::try_parse_from(arguments).map_err(|error| {
+    Settings::try_parse_from(&arguments).map_err(|error| {
         let mut command = Settings::command();
-        // Before this, a setting can't say its name.
-        command.build();
-        match without_value(&command, &error) {
+        let message = if error.kind() == ErrorKind::InvalidUtf8 {
+            unreadable(&command, &arguments)
+                .map(|name| format!("{name} has a value that isn't UTF-8"))
+        } else {
+            // Before this, a setting can't say its name.
+            command.build();
+            without_value(&command, &error)
+        };
+        match message {
             Some(message) => command.error(error.kind(), message),
             None => error,
         }
@@ -39,28 +47,50 @@ fn reads_variables_once(command: &Command) -> bool {
         && command.get_subcommands().all(reads_variables_once)
 }
 
+/// The variable whose value isn't UTF-8 and that counts. A flag hides the variable of its setting, so
+/// clap says which one it is, as it reads only one of them at a time here. `None` if it is a flag.
+fn unreadable(command: &Command, arguments: &[OsString]) -> Option<String> {
+    let fails_with = |variable: Option<&OsStr>| {
+        let read = with_only(command.clone(), variable).try_get_matches_from(arguments);
+        read.is_err_and(|error| error.kind() == ErrorKind::InvalidUtf8)
+    };
+    if fails_with(None) {
+        return None;
+    }
+    let mut variables = settings(command)
+        .into_iter()
+        .filter_map(|(_, variable)| variable);
+    let name = variables.find(|name| fails_with(Some(OsStr::new(name))))?;
+    Some(name.to_owned())
+}
+
+/// The command as if none of its settings had a variable but those with this one.
+fn with_only(command: Command, variable: Option<&OsStr>) -> Command {
+    command
+        .mut_args(|setting| {
+            if setting.get_env() == variable {
+                setting
+            } else {
+                setting.env(None::<&'static str>)
+            }
+        })
+        .mut_subcommands(|command| with_only(command, variable))
+}
+
 /// What to say of an error about a value. `None` if it is about something else.
 fn without_value(command: &Command, error: &Error) -> Option<String> {
     let text = |kind| match error.get(kind) {
         Some(ContextValue::String(text)) => Some(text.as_str()),
         _ => None,
     };
-    let settings = settings(command);
-    if error.kind() == ErrorKind::InvalidUtf8 {
-        let unreadable =
-            |name: &&str| std::env::var_os(name).is_some_and(|value| value.to_str().is_none());
-        let mut variables = settings.iter().filter_map(|(_, variable)| *variable);
-        let name = variables.find(unreadable)?;
-        return Some(format!("{name} has a value that isn't UTF-8"));
-    }
     let (setting, value) = (
         text(ContextKind::InvalidArg)?,
         text(ContextKind::InvalidValue)?,
     );
-    let variable = settings
-        .iter()
+    let variable = settings(command)
+        .into_iter()
         .find(|(name, _)| name == setting)
-        .and_then(|(_, variable)| *variable);
+        .and_then(|(_, variable)| variable);
     let allowed = match error.get(ContextKind::ValidValue) {
         Some(ContextValue::Strings(allowed)) if !allowed.is_empty() => {
             format!("allowed: {}", allowed.join(", "))
