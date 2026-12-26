@@ -1,9 +1,7 @@
 //! SELECT-only implementation of `queue.metrics` and `torrent.metrics`.
 //!
-//! The SQL and ordering intentionally mirror the Go clients in
-//! `internal/metrics/{queue,torrent}metrics/client.go`, including the legacy
-//! queue time-filter boolean expression. That keeps dark-reader comparisons
-//! meaningful while mutations remain unavailable in the Rust service.
+//! The SQL and ordering mirror the Go clients in
+//! `internal/metrics/{queue,torrent}metrics/client.go`.
 
 use std::sync::Arc;
 
@@ -237,18 +235,20 @@ fn push_queue_filters(query: &mut QueryBuilder<Postgres>, request: &QueueMetrics
     query.push(" WHERE (");
     let mut separator = "";
     if let Some(value) = request.start_time {
-        query.push("status::text != 'pending' OR created_at >= ");
+        query.push("(status::text != 'pending' OR created_at >= ");
         query.push_bind(value);
-        query.push(" AND status::text = 'pending' OR ran_at >= ");
+        query.push(") AND (status::text = 'pending' OR ran_at >= ");
         query.push_bind(value);
+        query.push(")");
         separator = " AND ";
     }
     if let Some(value) = request.end_time {
         query.push(separator);
-        query.push("status::text != 'pending' OR created_at <= ");
+        query.push("(status::text != 'pending' OR created_at <= ");
         query.push_bind(value);
-        query.push(" AND status::text = 'pending' OR ran_at <= ");
+        query.push(") AND (status::text = 'pending' OR ran_at <= ");
         query.push_bind(value);
+        query.push(")");
         separator = " AND ";
     }
     if let Some(values) = &request.queues {

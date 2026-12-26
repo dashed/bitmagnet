@@ -224,10 +224,10 @@ fn render_error(error: &TorznabError) -> Result<Vec<u8>, XmlError> {
 
 #[cfg(test)]
 mod tests {
+    use bitmagnet_campaign::prelude::gens;
+    use bitmagnet_campaign::prelude::*;
     use bitmagnet_campaign::{assert_seen, run, Refusal, Seen};
     use chrono::DateTime;
-    use ephyra::gens;
-    use ephyra::prelude::*;
 
     use super::writer::tests::held;
     use crate::response::{

@@ -1,8 +1,11 @@
-import type { IncompleteBackend, Operation, OperationName } from "./backend";
-import { ApiError } from "./failure";
+import type { Backend, Choice, OperationName } from "./backend";
+import { ApiError, type EndOfPage, endsPage, IS_A_NO, SIGNED_OUT } from "./failure";
 import type { Change, Changes, Question, Questions } from "./types";
 
 type Send = (url: string, init: RequestInit) => Promise<Response>;
+
+/** `unknown`: no answer came. The server may have done it, or may still do it. */
+export type Outcome = "done" | "unknown";
 
 /** The one way from the app to a server. */
 export type Client = {
@@ -12,11 +15,14 @@ export type Client = {
     request: Questions[Q][0],
     signal?: AbortSignal,
   ) => Promise<Questions[Q][1]>;
-  /** Has no signal, since nobody could say whether a change took place that was given up. */
-  change: <C extends Change>(change: C, request: Changes[C]) => Promise<void>;
-  /** Whether the server has turned out not to be the one that this page was made for. */
-  isOutdated: () => boolean;
-  /** Calls `listener` when `isOutdated` changes. Returns how to stop that. */
+  /**
+   * Ends with an `ApiError` only if the server said no. Has no signal, as nobody could say what became
+   * of a change that was given up.
+   */
+  change: <C extends Change>(change: C, request: Changes[C]) => Promise<Outcome>;
+  /** Why only a new page can go on, or `null` as long as this one can. */
+  endOfPage: () => EndOfPage | null;
+  /** Calls `listener` when `endOfPage` changes. Returns how to stop that. */
   subscribe: (listener: () => void) => () => void;
 };
 
@@ -29,26 +35,18 @@ function parse(text: string): unknown {
 }
 
 export function createClient(
-  backend: IncompleteBackend,
+  choice: Choice,
   origin: string,
   send: Send = (url, init) => fetch(url, init),
 ): Client {
   const listeners = new Set<() => void>();
-  let outdated = false;
+  let end: EndOfPage | null = null;
 
   async function call(name: OperationName, request: never, signal?: AbortSignal): Promise<unknown> {
     signal?.throwIfAborted();
 
-    const operation = backend.operations[name] as Operation<never, unknown> | undefined;
-
-    if (!operation) {
-      throw new ApiError({
-        message: `The server can't do this yet: ${name}.`,
-        reason: "refused",
-        temporary: false,
-      });
-    }
-
+    const backend = choice[name] as Backend;
+    const operation = backend.operations[name];
     const { body, method, path } = operation.ask(request);
     const stop = new AbortController();
     const cancel = () => stop.abort();
@@ -61,15 +59,19 @@ export function createClient(
 
     let status: number;
     let answer: unknown;
+    let isLogin: boolean;
 
     try {
       const response = await send(origin + path, {
         body: body === undefined ? undefined : JSON.stringify(body),
         headers: body === undefined ? undefined : { "Content-Type": "application/json" },
         method,
+        // Otherwise the browser would go on to the login and look for an answer there.
+        redirect: "manual",
         signal: stop.signal,
       });
       status = response.status;
+      isLogin = response.type === "opaqueredirect" || status === 401;
       answer = parse(await response.text());
       // An answer can cross with the end. The end wins.
       stop.signal.throwIfAborted();
@@ -85,11 +87,11 @@ export function createClient(
       signal?.removeEventListener("abort", cancel);
     }
 
-    const failure = backend.failure(status, answer);
+    const failure = isLogin ? SIGNED_OUT : backend.failure(status, answer);
 
     if (failure) {
-      if (failure.reason === "other_server" && !outdated) {
-        outdated = true;
+      if (endsPage(failure.reason) && !end) {
+        end = failure.reason;
         listeners.forEach((listener) => listener());
       }
 
@@ -101,7 +103,7 @@ export function createClient(
     } catch {
       throw new ApiError({
         message: "The server gave an answer that this page doesn't understand.",
-        reason: "refused",
+        reason: "unclear",
         temporary: false,
       });
     }
@@ -110,9 +112,19 @@ export function createClient(
   return {
     ask: (question, request, signal) => call(question, request as never, signal) as never,
     change: async (change, request) => {
-      await call(change, request as never);
+      try {
+        await call(change, request as never);
+
+        return "done";
+      } catch (error) {
+        if (error instanceof ApiError && !IS_A_NO[error.reason]) {
+          return "unknown";
+        }
+
+        throw error;
+      }
     },
-    isOutdated: () => outdated,
+    endOfPage: () => end,
     subscribe: (listener) => {
       listeners.add(listener);
 

@@ -21,6 +21,7 @@ use bitmagnet_dht::{
     DHT_SCRAPE_ROUTE_CAPACITY,
 };
 
+use crate::budget::{Budget, HELD_LIMIT};
 use crate::get_peers::DhtGetPeersWorkerConfig;
 use crate::rate_limited_meta_info_requester::DhtRateLimitedMetaInfoRequester;
 use crate::request_meta_info::DhtRequestMetaInfoWorkerConfig;
@@ -35,7 +36,7 @@ use crate::{
     DhtPersistSourceWorkerStatsHandle, DhtPersistTorrentInput, DhtPersistTorrentReceiver,
     DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig, DhtPersistTorrentWorkerStatsHandle,
     DhtRequestMetaInfoInput, DhtRequestMetaInfoReceiver, DhtRequestMetaInfoWorker,
-    DhtRequestMetaInfoWorkerStatsHandle, DhtScrapeWorker, DhtScrapeWorkerConfig,
+    DhtRequestMetaInfoWorkerStatsHandle, DhtSaveFilter, DhtScrapeWorker, DhtScrapeWorkerConfig,
     DhtScrapeWorkerStatsHandle, DhtSourceBatchWriter, DhtTorrentBatchWriter,
     DhtTorrentTriageLookup, DhtTorrentV2Lookup, PgBlockedTorrents, PgDhtSourceBatchWriter,
     PgDhtTorrentBatchWriter, PgDhtTorrentTriageLookup, PgDhtTorrentV2Lookup,
@@ -276,12 +277,13 @@ pub struct DhtCrawlerDownstreamStatsHandle {
     pub scrape: DhtScrapeWorkerStatsHandle,
     pub persist_torrent: DhtPersistTorrentWorkerStatsHandle,
     pub persist_source: DhtPersistSourceWorkerStatsHandle,
+    pub(crate) budget: Budget,
 }
 
 impl DhtCrawlerDownstreamStatsHandle {
     /// What the places of each stage do now. Each stage is looked at by itself.
     #[must_use]
-    pub fn places(&self) -> DhtCrawlerPipelinePlaces {
+    pub(crate) fn places(&self) -> DhtCrawlerPipelinePlaces {
         DhtCrawlerPipelinePlaces {
             triage: self.triage.places(),
             get_peers: self.get_peers.places(),
@@ -402,21 +404,25 @@ impl DhtCrawlerDownstreamComposition {
 
         let triage_lookup: Arc<dyn DhtTorrentTriageLookup> =
             Arc::new(PgDhtTorrentTriageLookup::new(pool.clone()));
-        let source_writer: Arc<dyn DhtSourceBatchWriter> =
+        let source_writer: Arc<DhtSourceBatchWriter> =
             Arc::new(PgDhtSourceBatchWriter::new(pool.clone()));
         let torrent_lookup: Arc<dyn DhtTorrentV2Lookup> =
             Arc::new(PgDhtTorrentV2Lookup::new(pool.clone()));
-        let torrent_writer: Arc<dyn DhtTorrentBatchWriter> =
+        let torrent_writer: Arc<DhtTorrentBatchWriter> =
             Arc::new(PgDhtTorrentBatchWriter::new(pool.clone()));
+        let budget = Budget::new(HELD_LIMIT);
         let requester: Arc<dyn DhtMetaInfoRequester> = Arc::new(
             DhtRateLimitedMetaInfoRequester::new(DhtPeerWireMetaInfoRequester::with_config(
                 metainfo_peer_id,
+                budget.clone(),
                 config.metainfo_requester,
             )),
         );
         let checker: Arc<dyn DhtMetaInfoBanningChecker> =
             Arc::new(DefaultDhtMetaInfoBanningChecker);
 
+        let save_filter =
+            DhtSaveFilter::new(block_filter.clone(), blocker.clone(), triage_lookup.clone());
         let (triage, triage_stats) = DhtInfoHashTriageWorker::with_config(
             triage_receiver,
             get_peers_input,
@@ -449,10 +455,12 @@ impl DhtCrawlerDownstreamComposition {
         let (persist_torrent, persist_torrent_stats) = DhtPersistTorrentWorker::with_config(
             persist_torrent_receiver,
             persist_torrent_scrape_input,
+            save_filter,
             torrent_lookup,
             torrent_writer,
             config.persist_torrent,
         );
+        let persist_torrent = persist_torrent.saving_early(budget.clone());
         let (scrape, scrape_stats) = DhtScrapeWorker::with_config(
             scrape_receiver,
             client.clone(),
@@ -482,6 +490,7 @@ impl DhtCrawlerDownstreamComposition {
                 scrape: scrape_stats,
                 persist_torrent: persist_torrent_stats,
                 persist_source: persist_source_stats,
+                budget,
             },
         }
     }
@@ -794,6 +803,7 @@ mod tests {
             .unwrap();
         let mut runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: bitmagnet_dht::Reach::Anybody,
             ..DhtRuntimeConfig::default()
         })
         .await
@@ -902,6 +912,7 @@ mod tests {
             .unwrap();
         let runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: bitmagnet_dht::Reach::Anybody,
             ..DhtRuntimeConfig::default()
         })
         .await
@@ -996,6 +1007,7 @@ mod tests {
         for is_scrape in [false, true] {
             let runtime = DhtRuntime::start(DhtRuntimeConfig {
                 bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+                reach: bitmagnet_dht::Reach::Anybody,
                 query_timeout: Duration::from_secs(60),
                 ..DhtRuntimeConfig::default()
             })
@@ -1078,6 +1090,7 @@ mod tests {
 
         let mut runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: bitmagnet_dht::Reach::Anybody,
             ..DhtRuntimeConfig::default()
         })
         .await

@@ -68,7 +68,11 @@ const en = {
   },
   app: {
     title: "bitmagnet",
+    trial: "API trial",
     version: "v0.0.0",
+  },
+  changes: {
+    unknown: "No answer came back. The server may have done it, or may still do it.",
   },
   contentTypes: {
     audiobook: "Audiobook",
@@ -376,6 +380,7 @@ const en = {
   outdated: {
     body: "The server was updated and doesn't answer this page any more.",
     reload: "Reload",
+    signedOut: "The login has expired.",
     title: "Reload this page",
   },
   palette: {
@@ -436,6 +441,8 @@ const en = {
       reprocessOrphansOnly: "Process orphaned torrents only",
       reprocessPending: "Enqueuing jobs",
       reprocessPurge: "Purge queue jobs",
+      reprocessPurgeWarning:
+        "This empties the whole queue first: all jobs of every kind, also those that are running.",
       reprocessSuccess: "Torrent processing batch enqueued",
       statusScope: "Status scope",
       title: "Admin",

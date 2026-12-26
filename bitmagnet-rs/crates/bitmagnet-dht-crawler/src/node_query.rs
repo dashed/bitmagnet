@@ -1,6 +1,6 @@
 //! Asking the DHT node that named a hash, which get-peers and scrape both do.
 //!
-//! The routing table is told whether the node answered. An answer also names other
+//! The routing table is told whether the node answered, unless the node was not asked. An answer also names other
 //! nodes. They go back to the crawler's maintenance, which finds more hashes there.
 //! All of an answer's nodes together wait a limited time for room on that way back,
 //! and those that are left then are dropped. That is what keeps this loop in the
@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bitmagnet_dht::{
-    DhtDiscoveryOffer, DhtDiscoverySender, DhtInfoHashTriageRequest, Id20, KTable, KTableCommand,
-    KTableNodeOption, RoutingNode,
+    DhtAddressBusy, DhtAsked, DhtDiscoveryOffer, DhtDiscoverySender, DhtInfoHashTriageRequest,
+    Id20, KTable, KTableCommand, KTableNodeOption, RoutingNode,
 };
 use tokio::time::{sleep_until, Instant};
 
@@ -26,15 +26,16 @@ pub(crate) const WAY_BACK_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(crate) type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
-/// Asks a node about a hash. The first future waits until the crawler may ask this address
-/// again. It gives the one that asks.
-pub(crate) type Question<A> =
-    Box<dyn Fn(SocketAddr, Id20) -> BoxFuture<BoxFuture<Option<A>>> + Send + Sync>;
+/// Asks a node about a hash, when it is its turn.
+pub(crate) type Question<A> = Box<dyn Fn(SocketAddr, Id20) -> Turn<A> + Send + Sync>;
+
+/// Waits until the crawler may ask this address again, and gives the future that asks.
+pub(crate) type Turn<A> = BoxFuture<Result<BoxFuture<Option<A>>, DhtAddressBusy>>;
 
 /// What became of the questions, and of the nodes that the answers named.
 ///
 /// ```text
-/// started = succeeded + failed + stopped, and those that wait or whose task was dropped
+/// started = succeeded + failed + not_sent + stopped, and those that wait or whose task was dropped
 /// nodes = nodes_queued + nodes_closed_dropped + nodes_timed_out + nodes_task_dropped
 /// ```
 #[derive(Default)]
@@ -42,6 +43,8 @@ pub(crate) struct NodeQueryCounts {
     pub(crate) started: Counter,
     pub(crate) succeeded: Counter,
     pub(crate) failed: Counter,
+    /// Not asked, because too many waited already for their turn to ask the same address.
+    pub(crate) not_sent: Counter,
     /// Not asked, or not heard out, because the crawler stopped.
     pub(crate) stopped: Counter,
     pub(crate) put_node_commands: Counter,
@@ -81,6 +84,8 @@ pub(crate) struct NodeQuery<A> {
 pub(crate) enum Asked<A> {
     Answer(A),
     NoAnswer,
+    /// It was not this question's turn soon enough. That says nothing about the node.
+    NotSent,
     /// The crawler stops.
     Stopped,
 }
@@ -94,9 +99,16 @@ impl<A: NodeAnswer> NodeQuery<A> {
         self.counts.started.one();
         let addr = request.source_node_addr;
         let its_turn = (self.question)(addr, request.info_hash);
-        let answer = async { held.wait_its_turn(its_turn).await.await };
+        let answer = async {
+            match held.wait_its_turn(its_turn).await {
+                Ok(question) => question
+                    .await
+                    .map_or(DhtAsked::NoAnswer(()), DhtAsked::Answer),
+                Err(DhtAddressBusy) => DhtAsked::NotSent,
+            }
+        };
         match self.search.ask(answer).await {
-            Some(Some(answer)) => {
+            Some(DhtAsked::Answer(answer)) => {
                 self.counts.succeeded.one();
                 self.tell_table(KTableCommand::PutNode {
                     node: RoutingNode {
@@ -108,11 +120,15 @@ impl<A: NodeAnswer> NodeQuery<A> {
                 self.counts.put_node_commands.one();
                 Asked::Answer(answer)
             }
-            Some(None) => {
+            Some(DhtAsked::NoAnswer(())) => {
                 self.counts.failed.one();
                 self.tell_table(KTableCommand::DropAddr { addr });
                 self.counts.drop_addr_commands.one();
                 Asked::NoAnswer
+            }
+            Some(DhtAsked::NotSent) => {
+                self.counts.not_sent.one();
+                Asked::NotSent
             }
             None => {
                 self.counts.stopped.one();
@@ -151,9 +167,11 @@ impl<A: NodeAnswer> NodeQuery<A> {
                 }
                 self.way_back.reserve().await
             };
+            #[expect(clippy::disallowed_methods, reason = "a time limit")]
+            let time_is_up = sleep_until(deadline);
             let room = tokio::select! {
                 biased;
-                () = sleep_until(deadline) => return left.are(&self.counts.nodes_timed_out),
+                () = time_is_up => return left.are(&self.counts.nodes_timed_out),
                 room = room => room,
             };
             match room.map(|room| room.deliver(node)) {

@@ -21,11 +21,11 @@ use std::ops::ControlFlow;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use bitmagnet_campaign::prelude::*;
 use bitmagnet_campaign::{assert_seen, run, Refusal, Seen};
 use bitmagnet_live_parity::oracle::GoProcess;
 use bitmagnet_queue::worker::{work, Pace, QueueWork, WorkerCounts};
 use bitmagnet_queue::{Claim, Cleanup, DequeuedJob, JobVerdict, PROCESS_TORRENT_BATCH};
-use ephyra::prelude::*;
 use prometheus::Registry;
 use sqlx::postgres::types::PgInterval;
 use sqlx::postgres::PgPoolOptions;
@@ -224,6 +224,8 @@ struct Sides {
     runtime: Runtime,
     go: Mutex<GoProcess>,
     db: PgPool,
+    /// Only the worker uses these connections. What is left is read over `db`.
+    worker: PgPool,
     /// The definition of Rust's function, with the clock that stands still.
     sweep: String,
 }
@@ -273,8 +275,11 @@ impl Sides {
         )
         .expect("start the Go oracle");
         let url: String = go.read().expect("the database");
-        let connecting = PgPoolOptions::new().max_connections(3).connect(&url);
-        let db = runtime.block_on(connecting).expect("connect");
+        let connect = |connections| {
+            let connecting = PgPoolOptions::new().max_connections(connections);
+            runtime.block_on(connecting.connect(&url)).expect("connect")
+        };
+        let (db, worker) = (connect(3), connect(2));
         let sweep: String = runtime.block_on(async {
             // The statement has its snapshot when it first looks at the clock. A test can
             // hold it there.
@@ -300,6 +305,7 @@ impl Sides {
             runtime,
             go: Mutex::new(go),
             db,
+            worker,
             sweep: changed(&sweep, "pg_catalog.now()", "clock.now()"),
         };
         sides.define(&sides.sweep);
@@ -423,7 +429,7 @@ impl Sides {
             }
         };
         self.runtime.block_on(async {
-            let dropped = work(&self.db, &Idle, &PACE, &counts, Some(&cleanup), ended).await;
+            let dropped = work(&self.worker, &Idle, &PACE, &counts, Some(&cleanup), ended).await;
             assert_eq!(dropped, None);
         });
         Said {

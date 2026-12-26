@@ -6,6 +6,7 @@ use std::sync::Arc;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, FromRequest as _, State};
+use axum::http::uri::Authority;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodFilter, MethodRouter};
@@ -18,6 +19,7 @@ use serde_json::{json, Map, Value};
 
 use crate::failure::{Code, ErrorAnswer, Failure};
 use crate::json::Json;
+use crate::measure::Measured;
 use crate::Server;
 
 /// Larger than any request that makes sense: three lists of a hundred names each, and a query.
@@ -33,6 +35,11 @@ pub(crate) trait Endpoint: 'static {
     type Request: Request;
     /// What it answers.
     type Answer: Serialize + JsonSchema;
+
+    /// What to say if the answer does not come in time.
+    fn too_late() -> Failure {
+        Failure::timed_out()
+    }
 
     /// Answers one request that makes sense, or says why not.
     fn call(
@@ -64,10 +71,7 @@ impl Request for () {
     fn describe(_: &mut SchemaGenerator, _: &mut Map<String, Value>) {}
 }
 
-/// JSON in the body of a POST.
-///
-/// It needs the content type of JSON. A form on another site cannot send that without asking this
-/// server first, and the server never agrees.
+/// JSON in the body of a POST. It needs the content type of JSON, which no form can send.
 pub(crate) struct Body<T>(pub(crate) T);
 
 impl<T: DeserializeOwned + JsonSchema + Send + 'static> Request for Body<T> {
@@ -192,20 +196,54 @@ impl Builder {
     }
 }
 
+/// Refuses what a page of another site sends. The browser adds the login to that as well.
+///
+/// A browser names the page in `Origin` with every POST. A program sends none, and has no login that
+/// somebody else could use. The proxy in front of the server has to leave `Host` as it was. The scheme
+/// is not compared, as only the proxy knows it.
+fn refuse_foreign_page(request: &axum::extract::Request) -> Result<(), Failure> {
+    let mut origins = request.headers().get_all(header::ORIGIN).iter();
+    let Some(origin) = origins.next() else {
+        return Ok(());
+    };
+    // HTTP/2 has it in the address.
+    let host = request.headers().get(header::HOST);
+    let host = host
+        .and_then(|host| host.to_str().ok())
+        .or_else(|| request.uri().authority().map(Authority::as_str));
+    let page = origin
+        .to_str()
+        .ok()
+        .and_then(|origin| origin.split_once("://"));
+    let is_ours = match (page, host) {
+        (Some((_, page)), Some(host)) => !host.is_empty() && page.eq_ignore_ascii_case(host),
+        _ => false,
+    };
+    if is_ours && origins.next().is_none() {
+        Ok(())
+    } else {
+        let message = "A page of another site cannot ask this server.";
+        Err(Failure::new(Code::ForeignPage, message))
+    }
+}
+
 /// Reads a request, calls its endpoint and writes the answer. No endpoint has another way.
 ///
-/// The time limit holds for all of it, as a client can be slow to send its request.
+/// The time limit holds for all of it, as a client can be slow to send its request. Each request is
+/// measured here.
 async fn answer<E: Endpoint>(
     State(server): State<Arc<Server>>,
     request: axum::extract::Request,
 ) -> Response {
+    let measured = Measured::begins(E::PATH);
     let answer = async {
+        refuse_foreign_page(&request)?;
         let headers = request.headers().clone();
         let body = Bytes::from_request(request, &()).await;
         try_answer::<E>(&server, &headers, body).await
     };
     let answer = tokio::time::timeout(server.time_limit, answer).await;
-    match answer.unwrap_or_else(|_| Err(Failure::timed_out())) {
+    measured.ends_with(match answer.unwrap_or_else(|_| Err(E::too_late())) {
         Ok(json) => {
             let headers = [
                 (header::CONTENT_TYPE, "application/json"),
@@ -214,7 +252,7 @@ async fn answer<E: Endpoint>(
             (headers, json).into_response()
         }
         Err(failure) => failure.into_response(),
-    }
+    })
 }
 
 async fn try_answer<E: Endpoint>(

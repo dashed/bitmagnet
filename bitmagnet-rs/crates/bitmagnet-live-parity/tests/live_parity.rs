@@ -10,14 +10,14 @@
 //!
 //! `EPHYRA_TESTS` changes the number of inputs, `EPHYRA_SEED` the inputs.
 
+use bitmagnet_campaign::prelude::gens;
+use bitmagnet_campaign::prelude::*;
 use bitmagnet_campaign::{assert_seen, run, Refusal, Seen};
 use bitmagnet_classifier::{Classifier, ClassifierInput};
 use bitmagnet_live_parity::names::{self, free_text, release_name, Pieces};
 use bitmagnet_live_parity::oracle::{go, Request};
 use bitmagnet_live_parity::torrents::{flags, torrent, Torrent, CONTENT_TYPES};
 use bitmagnet_release::{parse_video_content, ContentType};
-use ephyra::gens;
-use ephyra::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -97,7 +97,7 @@ fn config(name: &str) -> Config {
 
 /// Agreement on inputs that never reach the interesting answers shows nothing:
 /// each `label` must have come up in at least one test in a hundred.
-fn assert_agreed(report: &ephyra::Report, labels: &[&str]) {
+fn assert_agreed(report: &bitmagnet_campaign::prelude::Report, labels: &[&str]) {
     let one_percent = report.tests.div_ceil(100);
     assert_seen(report, labels.iter().map(|label| (label, one_percent)));
 }

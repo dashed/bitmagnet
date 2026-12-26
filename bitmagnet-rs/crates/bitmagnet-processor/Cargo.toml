@@ -53,7 +53,6 @@ fastrand.workspace = true
 # Records what the worker committed, and checks it against docs/dev/rust-rewrite/spec.
 bitmagnet-commit-trace = { path = "../bitmagnet-commit-trace" }
 # Generates the schedules that worker_pg drives the worker's loop through.
-ephyra = "=0.0.1"
 # A clock that the tests of the loop can stop.
 tokio = { workspace = true, features = ["test-util"] }
 # Captures the abstain guard's log lines, which the parity harness reads.

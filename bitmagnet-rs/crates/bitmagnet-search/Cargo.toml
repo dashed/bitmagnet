@@ -19,13 +19,13 @@ bitmagnet-model = { path = "../bitmagnet-model" }
 # `bitmagnet-db`: keyset-paginated `stream_torrents_with_files` for the backfill
 # bin (src/bin/backfill.rs).
 bitmagnet-db = { path = "../bitmagnet-db" }
+bitmagnet-program = { path = "../bitmagnet-program" }
 # `tokio` is the workspace's `full` feature set, which already includes the
 # `sync` (Mutex), `macros` (#[tokio::main]/#[tokio::test]) and `rt` features the
 # server + backfill need.
 tokio.workspace = true
 tracing.workspace = true
 tonic.workspace = true
-tonic-health.workspace = true
 # Tantivy 0.26 exposes aggregations at `tantivy::aggregation` with NO cargo
 # feature gate, so the read path needs no extra feature here. (The old
 # `aggregation` feature no longer exists; enabling it would fail to build.)
@@ -52,8 +52,8 @@ bitmagnet-campaign = { path = "../bitmagnet-campaign" }
 serde_json = { workspace = true }
 tempfile = "3"
 # tests/follow_pg: the follow loop on a real PostgreSQL.
-ephyra = "=0.0.1"
 sqlx.workspace = true
+tonic-health.workspace = true
 tracing-subscriber.workspace = true
 
 [[bin]]

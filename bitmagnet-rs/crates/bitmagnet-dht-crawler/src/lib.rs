@@ -14,6 +14,11 @@
 mod app_config;
 mod batch_write;
 mod blocked_torrents;
+mod budget;
+mod chunks;
+#[cfg(test)]
+mod counted_memory;
+mod course;
 mod downstream_composition;
 mod get_peers;
 mod info_hash_triage;
@@ -35,6 +40,7 @@ mod pipeline_supervisor;
 mod rate_limited_meta_info_requester;
 mod request_meta_info;
 mod request_meta_info_route;
+mod save_filter;
 mod scrape;
 mod search;
 mod stage;
@@ -65,7 +71,10 @@ pub use app_config::{
     DhtCrawlerAppConfig, DhtCrawlerAppConfigError, DhtCrawlerAppProjection,
     DhtCrawlerObserveOnlyAppConfig,
 };
+pub use batch_write::{DhtBatchWriteError, DhtBatchWriter};
 pub use blocked_torrents::PgBlockedTorrents;
+pub use budget::{DhtBudgetStats, DhtHeldInfo};
+pub use course::DhtCrawlerPipelineLifecycle;
 pub use info_hash_triage::{
     DhtInfoHashBlockFilter, DhtInfoHashTriageStats, DhtInfoHashTriageWorker,
     DhtInfoHashTriageWorkerExit, DhtTorrentTriageLookup,
@@ -92,18 +101,20 @@ pub use persist_torrent_worker::{
     DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig, DhtPersistTorrentWorkerExit,
     DhtPersistTorrentWorkerStats, DhtPersistTorrentWorkerStatsHandle, DhtTorrentBatchWriter,
 };
+pub use pg_save::PgSaveLimits;
 pub use pg_source_batch_writer::PgDhtSourceBatchWriter;
 pub use pg_torrent_batch_writer::PgDhtTorrentBatchWriter;
 pub use pg_torrent_triage_lookup::PgDhtTorrentTriageLookup;
 pub use pg_torrent_v2_lookup::PgDhtTorrentV2Lookup;
 pub use pipeline_supervisor::{
     DhtCrawlerPipelineDownstreamObservabilitySnapshot, DhtCrawlerPipelineExit,
-    DhtCrawlerPipelineHandles, DhtCrawlerPipelineLifecycle,
-    DhtCrawlerPipelineMaintenanceObservabilitySnapshot, DhtCrawlerPipelineObservabilityHandle,
-    DhtCrawlerPipelineObservabilitySnapshot, DhtCrawlerPipelineObservedLifecycle,
-    DhtCrawlerPipelinePlaces, DhtCrawlerPipelineRuntimeObservabilitySnapshot,
-    DhtCrawlerPipelineStartError, DhtCrawlerPipelineSupervisor,
+    DhtCrawlerPipelineHandles, DhtCrawlerPipelineMaintenanceObservabilitySnapshot,
+    DhtCrawlerPipelineObservabilityHandle, DhtCrawlerPipelineObservabilitySnapshot,
+    DhtCrawlerPipelineObservedLifecycle, DhtCrawlerPipelinePlaces,
+    DhtCrawlerPipelineRuntimeObservabilitySnapshot, DhtCrawlerPipelineStartError,
+    DhtCrawlerPipelineSupervisor,
 };
+pub use save_filter::DhtSaveFilter;
 pub use stage::DhtCrawlerStagePlaces;
 
 pub(crate) use app_config::DhtCrawlerAppProjectionError;

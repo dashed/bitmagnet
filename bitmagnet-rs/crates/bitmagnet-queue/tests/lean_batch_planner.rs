@@ -17,13 +17,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::ops::ControlFlow;
 
+use bitmagnet_campaign::prelude::Source;
+use bitmagnet_campaign::prelude::*;
 use bitmagnet_campaign::{Refusal, Seen};
 use bitmagnet_queue::{
     BatchPlan, BatchPlanError, BatchPlanner, BatchSelection, ProcessTorrentBatchParams,
     ProcessTorrentParams, ProtocolId, QueueJob, PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
 };
-use ephyra::prelude::*;
-use ephyra::Source;
 use lean_program::{assert_agreed, config, Definition};
 use serde_json::{json, Value};
 

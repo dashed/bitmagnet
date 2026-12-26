@@ -3,10 +3,11 @@
 //! index. `docs/dev/rust-rewrite/spec/drive-index-follower.sh` starts it.
 //!
 //! What is real: the follower, in a process of its own, which is killed with
-//! `SIGKILL`; PostgreSQL, whose trigger records the deletions; and the Tantivy index
-//! and the watermark file, on disk. The errors are real too: a table is missing, or a
-//! directory cannot be written. Only a lost answer is made up, and a commit whose last step
-//! or whose sync fails.
+//! `SIGKILL`; PostgreSQL, whose triggers record the deletions and how far they were
+//! pruned; the statement with which `merge-base` prunes; and the Tantivy index and the
+//! watermark file, on disk. The errors are real too: a table is missing, or a directory
+//! cannot be written. Only a lost answer is made up, and a commit whose last step or
+//! whose sync fails.
 //! What stands in: the driver sets the clock and the time of each change. The follower
 //! stops where it asks its index to refresh a batch, and goes on when spock says so. The
 //! index lies on a [`Disk`], which fails those two, and which can lose what was not synced
@@ -28,7 +29,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 use anyhow::{bail, ensure, Context as _, Result};
-use bitmagnet_db::ChangeSource;
+use bitmagnet_db::{ChangeSource, DeletionsAfter};
 use bitmagnet_model::InfoHash;
 use bitmagnet_search::follow::{FollowConfig, FollowedIndex, Follower, Refreshed};
 use bitmagnet_search::pathsearch::watermark::{read_watermark, write_watermark};
@@ -92,6 +93,8 @@ struct Setup {
     changes: i64,
     failures: i64,
     late: i64,
+    /// Deletions are pruned once they are this old, if it is given.
+    margin: Option<i64>,
     /// The driver's copy of the database, and where the follower keeps its files. Only the
     /// driver sets them.
     database: String,
@@ -120,6 +123,7 @@ impl Setup {
             changes: take("changes")?.parse()?,
             failures: take("failures")?.parse()?,
             late: take("late")?.parse()?,
+            margin: take("margin").ok().map(str::parse).transpose()?,
             bug: take("bug").unwrap_or("none").to_owned(),
             database: take("database").unwrap_or_default().to_owned(),
             dir: take("dir").unwrap_or_default().into(),
@@ -180,7 +184,10 @@ fn template() -> Result<PgConnectOptions> {
 /// To the driver's copy of the database.
 async fn connect(setup: &Setup) -> Result<PgPool> {
     ensure!(!setup.database.is_empty(), "no database=");
-    let copy = template()?.database(&setup.database);
+    // The follower says `public.` where it looks for prunes, so it never sees the first one.
+    let copy = template()?
+        .database(&setup.database)
+        .options([("search_path", "hidden,public")]);
     let pool = PgPoolOptions::new().max_connections(2);
     Ok(pool.connect_with(copy).await?)
 }
@@ -240,7 +247,8 @@ async fn tick_on_request<I: FollowedIndex>(
         if setup.bug != "refuses-a-large-window" || !is_too_large(pool, setup, now).await? {
             follower.step(now).await;
         }
-        answer(&json!("ended"))?;
+        let stuck = matches!(follower.deletions(), Some(DeletionsAfter::Pruned { .. }));
+        answer(&json!({ "ended": { "stuck": stuck } }))?;
     }
 }
 
@@ -367,6 +375,7 @@ async fn run_on_server(template: &PgConnectOptions, statement: &str) -> Result<(
 
 async fn answer_all(setup: &Setup) -> Result<()> {
     let pool = connect(setup).await?;
+    plant(setup, &pool).await?;
     let mut drive: Option<Drive> = None;
     for line in std::io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line?)?;
@@ -402,6 +411,28 @@ async fn answer_all(setup: &Setup) -> Result<()> {
         };
         answer(&reply.unwrap_or_else(|error| json!({ "error": format!("{error:#}") })))?;
     }
+    Ok(())
+}
+
+/// The bugs that are in PostgreSQL. The triggers go on, with a table that the follower does
+/// not look at, and the driver does ([`connect`]).
+async fn plant(setup: &Setup, pool: &PgPool) -> Result<()> {
+    let instead = match setup.bug.as_str() {
+        // As before migration 44. The follower goes on, and only its log says anything.
+        "cannot-tell" => "",
+        "trusts-the-oldest" => {
+            "CREATE VIEW public.deleted_torrents_pruned AS \
+             SELECT min(deleted_at) AS up_to FROM public.deleted_torrents"
+        }
+        _ => return Ok(()),
+    };
+    let hide = "CREATE SCHEMA hidden; \
+         ALTER TABLE public.deleted_torrents_pruned SET SCHEMA hidden; \
+         DO $$ BEGIN EXECUTE replace( \
+             pg_get_functiondef('public.record_pruned_deletions'::regproc), \
+             'public.deleted_torrents_pruned', 'hidden.deleted_torrents_pruned'); END $$";
+    sqlx::raw_sql(hide).execute(pool).await?;
+    sqlx::raw_sql(instead).execute(pool).await?;
     Ok(())
 }
 
@@ -473,6 +504,8 @@ struct Drive {
     dir: tempfile::TempDir,
     /// The torrents that the follower has asked for. It waits while there are any.
     asked: Vec<i64>,
+    /// It has said, at the end of a tick, that it needs a new index.
+    stuck: bool,
     now: i64,
     changes: i64,
     failures: i64,
@@ -484,9 +517,12 @@ type Write = (i64, i64);
 impl Drive {
     /// A new run: every torrent has its rows, and the real follower has indexed them.
     async fn start(setup: &Setup, pool: &PgPool) -> Result<Self> {
-        sqlx::query("TRUNCATE torrents, torrent_contents, deleted_torrents, content CASCADE")
-            .execute(pool)
-            .await?;
+        sqlx::query(
+            "TRUNCATE torrents, torrent_contents, deleted_torrents, deleted_torrents_pruned, \
+             content CASCADE",
+        )
+        .execute(pool)
+        .await?;
         let dir = tempfile::tempdir()?;
         let setup = Setup {
             dir: dir.path().to_owned(),
@@ -499,6 +535,7 @@ impl Drive {
             pool: pool.clone(),
             dir,
             asked: Vec::new(),
+            stuck: false,
             now: 0,
             changes: -1,
             failures: 0,
@@ -539,6 +576,8 @@ impl Drive {
                 let all: Vec<i64> = self.torrents().await?.into_keys().collect();
                 self.delete(&all, number(0)?).await?
             }
+            "prune" => self.prune(number(0)?, true).await?,
+            "prune_in_vain" => self.prune(number(0)?, false).await?,
             "pass_time" => {
                 let has_time = self.now < self.setup.last;
                 self.now += i64::from(has_time);
@@ -666,18 +705,58 @@ impl Drive {
         Ok(true)
     }
 
+    /// The statement of `merge-base`, in a transaction that is committed or rolled back.
+    async fn prune(&mut self, upto: i64, commits: bool) -> Result<bool> {
+        let may = self
+            .setup
+            .margin
+            .is_some_and(|margin| upto + margin <= self.now);
+        let old: Option<i64> = sqlx::query_scalar(
+            "SELECT max(extract(epoch FROM deleted_at))::bigint FROM deleted_torrents \
+             WHERE deleted_at <= to_timestamp($1)",
+        )
+        .bind(BEGIN + upto)
+        .fetch_one(&self.pool)
+        .await?;
+        let (true, Some(newest)) = (may, old) else {
+            return Ok(false);
+        };
+        let mut tx = self.pool.begin().await?;
+        bitmagnet_db::prune_deleted_torrents(&mut *tx, BEGIN + upto).await?;
+        if commits {
+            tx.commit().await?;
+            return Ok(true);
+        }
+        tx.rollback().await?;
+        if self.setup.bug == "marks-outside" {
+            sqlx::query(
+                "INSERT INTO deleted_torrents_pruned (up_to) VALUES (to_timestamp($1)) \
+                 ON CONFLICT (one_row) DO UPDATE SET up_to = excluded.up_to",
+            )
+            .bind(newest)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(true)
+    }
+
     // --- The follower
 
     fn hear(&mut self, reply: &Value) -> Result<()> {
-        self.asked = match &reply["asked"] {
-            Value::Null if *reply == json!("ended") => Vec::new(),
-            Value::Array(asked) => asked.iter().filter_map(Value::as_i64).collect(),
-            _ => bail!("the follower answered {reply}"),
-        };
+        if let Some(asked) = reply["asked"].as_array() {
+            self.asked = asked.iter().filter_map(Value::as_i64).collect();
+            self.stuck = false;
+            return Ok(());
+        }
+        self.asked = Vec::new();
+        self.stuck = reply["ended"]["stuck"]
+            .as_bool()
+            .with_context(|| format!("the follower answered {reply}"))?;
         Ok(())
     }
 
-    /// Start a tick. One that asks for nothing and moves nothing had nothing to do.
+    /// Start a tick. One that asks for nothing, moves nothing and has nothing to say had
+    /// nothing to do.
     fn take_up(&mut self) -> Result<bool> {
         if !self.asked.is_empty() {
             return Ok(false);
@@ -685,7 +764,7 @@ impl Drive {
         let before = self.watermark()?;
         let reply = self.process.ask(&format!("tick {}", BEGIN + self.now))?;
         self.hear(&reply)?;
-        Ok(!self.asked.is_empty() || self.watermark()? != before)
+        Ok(!self.asked.is_empty() || self.stuck || self.watermark()? != before)
     }
 
     fn refresh(&mut self) -> Result<bool> {
@@ -760,6 +839,7 @@ impl Drive {
         // The index has one writer, so the old process must be gone before the new one starts.
         self.process = Process::start(&self.setup)?;
         self.asked = Vec::new();
+        self.stuck = false;
         Ok(())
     }
 
@@ -798,6 +878,11 @@ impl Drive {
             .into_iter()
             .map(|(hash, at)| (hash[0], at - BEGIN))
             .collect();
+        let pruned: Option<i64> = sqlx::query_scalar(
+            "SELECT (SELECT extract(epoch FROM up_to)::bigint FROM deleted_torrents_pruned)",
+        )
+        .fetch_one(&self.pool)
+        .await?;
         let on_disk = disk::synced(&self.setup.dir).context("the index was never synced")?;
         let index = self.index(&self.setup.index_dir())?;
         let mut state = json!({
@@ -805,10 +890,12 @@ impl Drive {
             "torrents": pairs(&torrents),
             "contents": pairs(&contents),
             "deleted": deleted,
+            "pruned": pruned.map_or(0, |at| at - BEGIN),
             "index": pairs(&index),
             "on_disk": pairs(&self.index(&on_disk)?),
             "watermark": self.watermark()?,
             "asked": self.asked,
+            "stuck": self.stuck,
             "changes": self.changes,
             "failures": self.failures,
         });

@@ -20,7 +20,7 @@ There, `drivers` leaves out what the list gives to another job.
     campaigns.py everywhere DIR [BINARY...]
                                  each of them has to have passed in one of the jobs, whose list and
                                  records are in DIR/JOB, but for those of a BINARY, whose job was
-                                 skipped
+                                 skipped. verified.py asks this before it says yes
 
 Exits with 1 if a campaign ended in another way than its line says, and with 2 if one did not run,
 has no line, ran twice or gave no verdict. `start` does so if a tool is missing that the job needs.
@@ -39,14 +39,17 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-SPEC = Path(__file__).resolve().parent
+# With REPOSITORY=FOLDER this script and those beside it look at that one. So the main line's own scripts can
+# judge a commit whose scripts nobody has read yet.
+ROOT = Path(os.environ.get("REPOSITORY") or Path(__file__).resolve().parents[4]).resolve()
+SPEC = ROOT / "docs/dev/rust-rewrite/spec"
 LIST = SPEC / "campaigns.txt"
-WORKFLOWS = SPEC.parents[3] / ".github/workflows"
+WORKFLOWS = ROOT / ".github/workflows"
 SPOCK = os.environ.get("SPOCK", "spock")
 EVERYSTATE = os.environ.get("EVERYSTATE", "everystate")
-WORKSPACE = SPEC.parents[3] / "bitmagnet-rs"
-LEAN = SPEC.parents[3] / "bitmagnet-lean"
-PROOFS = SPEC.parents[3] / "bitmagnet-proofs"
+WORKSPACE = ROOT / "bitmagnet-rs"
+LEAN = ROOT / "bitmagnet-lean"
+PROOFS = ROOT / "bitmagnet-proofs"
 LAKE = os.environ.get("LAKE", "lake")
 # `spock prove` starts it by this name.
 SOLVER = "z3"
@@ -181,13 +184,28 @@ def block_of(text, name):
     return test[0] if test else ""
 
 
+def says_the_end(text, name):
+    """The test that says how the test `name` must end, and what it says: itself, or one that it builds on."""
+    while test := block_of(text, name):
+        if expects := re.search(r"^ *expect = (.+);$", test, re.M):
+            return name, expects[1]
+        built_on = re.search(r"^ *\.\.(\w+);", test, re.M)
+        if not built_on:
+            break
+        name = built_on[1]
+    return None, None
+
+
 def without_end(text, name, end):
     """A spec in which the test `name` no longer says that it ends so. Only then spock tells where."""
-    test = block_of(text, name)
-    without, found = re.subn(rf"^ *expect = {end};\n", "", test, flags=re.M)
-    if found != 1:
+    says, expects = says_the_end(text, name)
+    if expects != end:
         raise NoVerdict(f"the test {name} does not say `expect = {end};`")
-    return text.replace(test, without)
+    test = block_of(text, name)
+    if says == name:
+        return text.replace(test, re.sub(r"^ *expect = .+;\n", "", test, flags=re.M))
+    # `ok` is what a test expects that says nothing.
+    return text.replace(test, f"{test[:-1]}    expect = ok;\n}}")
 
 
 def place(detail):
@@ -251,7 +269,8 @@ def from_spock_test(text, placed=None, seeds=None):
 
 def from_ephyra(text):
     """A campaign ends with its seed, which decides what is generated, and with the labels that it got,
-    or with the reason of its failure. `bitmagnet-campaign` puts that on the first line."""
+    or with the reason of its failure. `bitmagnet-campaign` puts that on the first line. One without
+    either shows nothing of what the code did, so it is no verdict, whatever its line says."""
     for report in map(json.loads, text.splitlines()):
         ended = f"{report['status'].lower()} {report['tests']} tests, seed {report['seed']}"
         said, names = REACHED, report.get("labels", ())
@@ -261,6 +280,8 @@ def from_ephyra(text):
             ended = f"error {report['status']} after {report['tests']} tests"
         if odd := [name for name in names if ";" in name or "#" in name or name != name.strip() or not name]:
             ended, names = f"error: the list can't have {odd}, of a run that {ended}", ()
+        elif not names and report["status"] in ("Passed", "Failed"):
+            ended = f"error: {ended}, and says no {'reason' if said == BECAUSE else 'label'}"
         yield f"generated {report['name']}", with_more(ended, said, names), ""
 
 
@@ -391,7 +412,8 @@ def answered(line):
         print(f"{Path(report['spec']).stem}::{report['model']}: no answer for {report['unknown']} "
               f"of {report['obligations']} steps in 10 seconds each, so again with a minute",
               file=sys.stderr)
-        return prove(SPEC / Path(report["spec"]).name, report["model"])
+        # One line, as before. The reports on the other models come after it.
+        return prove(SPEC / Path(report["spec"]).name, report["model"]).strip()
     return line
 
 
@@ -515,8 +537,8 @@ def drive_one(test, end):
     of its line. One without a line is new, and its spec says how it has to end."""
     run_test = ("--test", test["name"], "--json")
     spec = SPEC / test["spec"]
-    if not end and (expects := re.search(r"^ *expect = (\w+);", block_of(spec.read_text(), test["name"]), re.M)):
-        end = expects[1]
+    if not end:
+        end = says_the_end(spec.read_text(), test["name"])[1] or ""
     if end.partition("\n")[0].partition(" at ")[0] not in LEAVES:
         return run(SPOCK, "test", test["spec"], *run_test, verdicts=(1,)), None, test["seeds"]
     with tempfile.TemporaryDirectory() as scratch:
@@ -578,32 +600,39 @@ def drivers():
         raise NoVerdict("; ".join(broken))
 
 
-def built(project, files):
-    """What Theorems.lean reports of a Lean project, after building it."""
+def built(project, parts):
+    """What Theorems.lean reports of a Lean project, after building it. Each list of files is read by itself."""
     # `--wfail`, because a proof with `sorry` in it is only a warning.
     if subprocess.run([LAKE, "build", "--wfail"], cwd=project).returncode != 0:
         raise NoVerdict("`lake build` failed")
-    modules = [".".join(file.relative_to(project).with_suffix("").parts) for file in files]
-    return run(LAKE, "env", "lean", "--run", str(LEAN / "Theorems.lean"), *modules, cwd=project)
+    return "".join(run(LAKE, "env", "lean", "--run", str(LEAN / "Theorems.lean"), *modules_of(project, files),
+                       cwd=project) for files in parts)
+
+
+def modules_of(project, files):
+    return [".".join(file.relative_to(project).with_suffix("").parts) for file in files]
 
 
 def theorems():
     yield "tool lean", run(LAKE, "env", "lean", "--short-version", cwd=LEAN).strip(), ""
-    yield from sorted(from_lean(built(LEAN, LEAN.glob("Bitmagnet/**/*.lean"))))
+    yield from sorted(from_lean(built(LEAN, [LEAN.glob("Bitmagnet/**/*.lean")])))
 
 
 def proofs():
     os.environ.pop("CI", None)  # as in tools.sh there, or Lake compiles Aeneas's library again
     yield "tool lean", run(LAKE, "env", "lean", "--short-version", cwd=PROOFS).strip(), ""
-    files = []
+    # Two crates may each have a type `Next`. Lean refuses to read both translations at once, because Aeneas
+    # puts something of each such type outside the crate's namespace.
+    crates = []
     for line in (PROOFS / "crates.txt").read_text().splitlines():
         if line.strip() and not line.startswith("#"):
             _, folder, *_ = line.split()
-            files += (PROOFS / folder).glob("**/*.lean")
+            files = list((PROOFS / folder).glob("**/*.lean"))
             for name in ("Translated", "Spec", "Promises"):
                 if PROOFS / folder / f"{name}.lean" not in files:
                     raise NoVerdict(f"{folder} has no {name}.lean")
-    yield from sorted(from_proofs(built(PROOFS, files)))
+            crates.append(files)
+    yield from sorted(from_proofs(built(PROOFS, crates)))
 
 
 def kani(crates, *options, workspace=WORKSPACE):

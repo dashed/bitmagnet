@@ -1,8 +1,12 @@
 """Does verified.py say no where it has to, and for the right reason? `verified.py controls` runs this."""
 
+import json
+import py_compile
 import re
 import tempfile
+from io import BytesIO
 from pathlib import Path
+from zipfile import ZipFile
 
 import verified
 from verified import WORKFLOWS, git, judge, judge_head, judge_line, names, needed_by, replaced, triggers
@@ -23,6 +27,11 @@ class World:
                            PUBLISH: "skipped" if event == "pull_request" else "success"})
         self.records[self.check("which checks have to run")["id"]] = [{"jobs": ["test"], "since": OTHER}]
         self.verified.add(OTHER)
+        self.lists_are_wrong, self.compared = [], 0
+
+    def compare(self, run, checks):
+        self.compared += 1
+        return self.lists_are_wrong
 
     def run(self, number, path, jobs, **more):
         self.runs.append({"id": number, "check_suite_id": number, "path": path, "event": self.event,
@@ -39,7 +48,7 @@ class World:
     def wrong(self):
         return [f"{kind}: {text}" for kind, text in judge(
             self.commit, self.event, {CHECKS, RUST}, self.runs, self.checks,
-            lambda check: self.records.get(check, []), self.verified.__contains__)]
+            lambda check: self.records.get(check, []), self.verified.__contains__, self.compare)]
 
 
 def no_workflow(world):
@@ -63,6 +72,25 @@ def failed_before_a_job(world):
 
 def failed(world):
     world.runs[1]["conclusion"] = world.check("clippy")["conclusion"] = "failure"
+
+
+def red_stops_others(world, first, others):
+    """The clippy job stops the others when it is red. GitHub may show the job itself as cancelled, too."""
+    world.runs[1]["conclusion"] = "failure" if others == "skipped" else "cancelled"
+    world.check("clippy")["conclusion"] = first
+    world.check("test", 2)["conclusion"] = others
+
+
+def red_and_others_skipped(world):
+    red_stops_others(world, "failure", "skipped")
+
+
+def red_and_others_cancelled(world):
+    red_stops_others(world, "failure", "cancelled")
+
+
+def red_stops_itself_too(world):
+    red_stops_others(world, "cancelled", "cancelled")
 
 
 def still_runs(world):
@@ -135,6 +163,21 @@ def by_hand_only(world):
     world.runs[1]["event"] = "workflow_dispatch"
 
 
+def compiled_by_hand(world):
+    """With the names that the needed jobs have, and the newest of all runs."""
+    world.run(3, WORKFLOWS + "compile.yml", {"clippy": "success", "test": "success"}, event="workflow_dispatch")
+
+
+def only_compiled_by_hand(world):
+    no_workflow(world)
+    compiled_by_hand(world)
+
+
+def cancelled_and_compiled_by_hand(world):
+    cancelled(world)
+    compiled_by_hand(world)
+
+
 def findings(world):
     world.checks.append({"id": 9, "name": "CodeQL", "status": "completed", "conclusion": "failure",
                          "check_suite": {"id": 9}})
@@ -154,12 +197,124 @@ def publish_skipped(world):
     world.check(PUBLISH)["conclusion"] = "skipped"
 
 
+def publish_waits(world):
+    world.runs[1].update(status="queued", conclusion=None)
+    world.check(PUBLISH).update(status="queued", conclusion=None)
+
+
+def publish_fails(world):
+    world.runs[1]["conclusion"] = world.check(PUBLISH)["conclusion"] = "failure"
+
+
+def publish_cancelled(world):
+    world.runs[1]["conclusion"] = world.check(PUBLISH)["conclusion"] = "cancelled"
+
+
+def publish_not_there_yet(world):
+    publish_waits(world)
+    world.checks.remove(world.check(PUBLISH))
+
+
+def also_a_check_waits(world):
+    publish_waits(world)
+    world.check("clippy").update(status="queued", conclusion=None)
+
+
+def also_a_check_fails(world):
+    publish_waits(world)
+    world.check("clippy")["conclusion"] = "failure"
+
+
+def also_a_check_is_skipped(world):
+    publish_waits(world)
+    world.check("test", 2)["conclusion"] = "skipped"
+
+
+def a_check_is_not_there_yet(world):
+    publish_waits(world)
+    world.checks.remove(world.check("test", 2))
+
+
+def renamed(world):
+    """A check that has failed is called what the job is called that publishes, and that is gone."""
+    publish_not_there_yet(world)
+    world.runs[1].update(status="completed", conclusion="failure")
+    world.check("test", 2).update(name=PUBLISH, conclusion="failure")
+
+
+def renamed_beside_it(world):
+    publish_waits(world)
+    world.check("test", 2)["name"] = PUBLISH
+
+
+def renamed_and_replaced(world):
+    """A new check takes the place of the one that is hidden."""
+    renamed_beside_it(world)
+    world.checks.append({**world.check("clippy"), "name": "test"})
+
+
+def on_no_list(world):
+    publish_waits(world)
+    world.checks.append({**world.check("clippy"), "name": "new"})
+
+
+def on_no_list_and_fails(world):
+    on_no_list(world)
+    world.check("new")["conclusion"] = "failure"
+
+
+def in_another_workflow(world):
+    world.runs[0].update(status="queued", conclusion=None)
+    world.check("lint").update(name=PUBLISH, status="queued", conclusion=None)
+
+
+def compared_by_a_job(world):
+    """As in older pull requests."""
+    world.checks.append({**world.check("clippy"), "name": verified.COMPARED})
+
+
+def that_job_waits(world):
+    compared_by_a_job(world)
+    world.checks[-1].update(status="queued", conclusion=None)
+    world.runs[1].update(status="queued", conclusion=None)
+
+
+def that_job_waits_and_a_check(world):
+    that_job_waits(world)
+    world.check("clippy").update(status="queued", conclusion=None)
+
+
+def that_job_and_publishing_wait(world):
+    that_job_waits(world)
+    world.check(PUBLISH).update(status="queued", conclusion=None)
+
+
+def that_job_fails(world):
+    compared_by_a_job(world)
+    world.runs[1]["conclusion"] = world.checks[-1]["conclusion"] = "failure"
+
+
+def a_test_ran_nowhere(world):
+    world.lists_are_wrong = [("failed", "a test ran nowhere")]
+
+
+def a_test_ran_nowhere_and_that_job_waits(world):
+    a_test_ran_nowhere(world)
+    that_job_waits(world)
+
+
+def a_test_ran_nowhere_and_a_check_fails(world):
+    a_test_ran_nowhere(world)
+    failed(world)
+
+
 def base_not_verified(world):
     world.verified.clear()
 
 
 NOBODY = "missing: checks.yml, test: skipped, and nobody says why"
 SILENT = "missing: checks.yml, which checks have to run: does not say what it leaves out"
+ONE_WAITS = "waiting: rust.yml is queued, with 1 unfinished jobs"
 NOT_SINCE = "missing: checks.yml leaves out what has not changed since bbbbbbbbb, and that is not verified"
 # What is changed, for a pull request or a push, and all that has to be said about it.
 FAULTS = [
@@ -170,6 +325,12 @@ FAULTS = [
     (cancelled_before_a_job, "push", ["missing: rust.yml has no jobs"]),
     (failed_before_a_job, "push", ["failed: rust.yml: startup_failure", "missing: rust.yml has no jobs"]),
     (failed, "pull_request", ["failed: rust.yml, clippy: failure"]),
+    (red_and_others_skipped, "pull_request", [
+        "failed: rust.yml, clippy: failure", "missing: rust.yml, test: skipped, and nobody says why"]),
+    (red_and_others_cancelled, "pull_request", [
+        "failed: rust.yml, clippy: failure", "missing: rust.yml, test: cancelled"]),
+    (red_stops_itself_too, "pull_request", [
+        "missing: rust.yml, clippy: cancelled", "missing: rust.yml, test: cancelled"]),
     (still_runs, "pull_request", ["waiting: rust.yml is in_progress, with 1 unfinished jobs"]),
     (no_reason, "pull_request", [NOBODY]),
     (another_reason, "pull_request", [NOBODY]),
@@ -187,10 +348,40 @@ FAULTS = [
     (green_later, "pull_request", []),
     (by_hand, "push", []),
     (by_hand_only, "push", ["absent: rust.yml has not run"]),
+    (only_compiled_by_hand, "pull_request", ["absent: rust.yml has not run"]),
+    (only_compiled_by_hand, "push", ["absent: rust.yml has not run"]),
+    (cancelled_and_compiled_by_hand, "pull_request", ["missing: rust.yml, clippy: cancelled"]),
     (findings, "pull_request", ["failed: CodeQL: failure"]),
     (nothing_to_find, "pull_request", []),
     (still_looks, "pull_request", ["waiting: CodeQL is in_progress"]),
-    (publish_skipped, "push", [f"missing: rust.yml, {PUBLISH}: skipped, and nobody says why"]),
+    (publish_skipped, "push", []),
+    (publish_waits, "push", []),
+    (publish_waits, "pull_request", [ONE_WAITS]),
+    (publish_fails, "push", []),
+    (publish_fails, "pull_request", [f"failed: rust.yml, {PUBLISH}: failure"]),
+    (publish_cancelled, "push", []),
+    (publish_not_there_yet, "push", []),
+    (also_a_check_waits, "push", ["waiting: rust.yml is queued, with 2 unfinished jobs"]),
+    (also_a_check_fails, "push", ["failed: rust.yml, clippy: failure"]),
+    (also_a_check_is_skipped, "push", ["missing: rust.yml, test: skipped, and nobody says why"]),
+    (a_check_is_not_there_yet, "push", [ONE_WAITS]),
+    (renamed, "push", [f"failed: rust.yml, {PUBLISH}: failure"]),
+    (renamed_beside_it, "push", [ONE_WAITS]),
+    (renamed_and_replaced, "push", [ONE_WAITS]),
+    (on_no_list, "push", [ONE_WAITS]),
+    (on_no_list_and_fails, "push", [ONE_WAITS, "failed: rust.yml, new: failure"]),
+    (in_another_workflow, "push", ["waiting: checks.yml is queued, with 1 unfinished jobs"]),
+    (compared_by_a_job, "pull_request", []),
+    (that_job_waits, "pull_request", []),
+    (that_job_waits, "push", []),
+    (that_job_waits_and_a_check, "pull_request", ["waiting: rust.yml is queued, with 2 unfinished jobs"]),
+    (that_job_and_publishing_wait, "push", []),
+    (that_job_fails, "pull_request", []),
+    (a_test_ran_nowhere, "pull_request", ["failed: a test ran nowhere"]),
+    (a_test_ran_nowhere, "push", ["failed: a test ran nowhere"]),
+    (a_test_ran_nowhere_and_that_job_waits, "pull_request", ["failed: a test ran nowhere"]),
+    # The lists may not even be there.
+    (a_test_ran_nowhere_and_a_check_fails, "pull_request", ["failed: rust.yml, clippy: failure"]),
     # A pull request is compared with the main line as it is, and the complete run after the merge judges that.
     (base_not_verified, "pull_request", []),
     (base_not_verified, "push", [NOT_SINCE]),
@@ -198,12 +389,218 @@ FAULTS = [
 
 
 def control_judge():
+    lists, verified.COUNTS = verified.COUNTS, {"rust.yml": {"clippy", "test"}}
+    yield from control_faults()
+    verified.COUNTS = lists
+    # The jobs of a matrix, of which each has its own name.
+    run = {"status": "queued", "conclusion": None}
+    for expected, jobs in ((True, ["Build Docker images (linux/amd64)", "Build Docker images (linux/arm64)"]),
+                           (False, []), (False, ["Build Docker images (linux/amd64)", "Build Docker image"])):
+        checks = [{"name": name, "status": "completed", "conclusion": "success"}
+                  for name in ("Build distribution binaries", *jobs)]
+        jobs = verified.spare("ghcr.yml", "push")
+        if (verified.without(jobs, "ghcr.yml", "push", run, checks)[0]["status"] == "completed") != expected:
+            yield f"only the images {jobs} are there: expected {expected}"
+
+
+def control_faults():
     for fault, event, expected in FAULTS:
         world = World(event)
         if fault:
             fault(world)
         if sorted(found := world.wrong()) != sorted(expected):
             yield f"{fault and fault.__name__}, {event}: expected {expected}, found {found}"
+        if world.compared != (not [text for text in found if "rust.yml" in text]):
+            yield f"{fault and fault.__name__}, {event}: the lists were compared {world.compared} times"
+
+
+def control_lists():
+    """Which lists count, and what is said about them."""
+    jobs = {"test": "test", "with images": "docker-filesearch", "new": "new"}
+
+    def check(name, hour, conclusion="success"):
+        return {"name": name, "conclusion": conclusion, "execution": (name, f"T{hour}:00:00Z", f"T{hour}:30:00Z")}
+
+    def artifact(name, hour, **more):
+        return {"id": f"{name} {hour}", "name": name, "created_at": f"T{hour}:29:00Z", "expired": False, **more}
+
+    checks = [check("test", 10), check("with images", 10), check("clippy", 10)]
+    good = [artifact("ran-test", 10), artifact("ran-docker-filesearch", 10), artifact("an image", 10)]
+    both = {"test": "ran-test 10", "docker-filesearch": "ran-docker-filesearch 10"}
+    skipped = [checks[0], check("with images", 10, "skipped")]
+    again = [check("test", 12), checks[1]]
+
+    def missing(why="is not there, so look at why this job has uploaded none, and run it again", name="test"):
+        return [("missing", f"rust.yml, {name}: the list of the tests that it has run {why}")]
+
+    for what, checks, artifacts, expected in (
+            ("all lists", checks, good, (both, [], [])),
+            ("a job is left out", skipped, good[:1], ({"test": "ran-test 10"}, ["merge_memory"], [])),
+            ("no list of a job", checks, good[1:], ({"docker-filesearch": both["docker-filesearch"]}, [], missing())),
+            ("no list at all", checks, [], ({}, [], missing() + missing(name="with images"))),
+            ("no job with a list", [check("clippy", 10)], [], ({}, [], [
+                ("missing", "rust.yml: no job has a list of its tests")])),
+            ("only a list of the attempt before", again, good, (
+                {"docker-filesearch": both["docker-filesearch"]}, [], missing())),
+            ("a list of each attempt", again, [*good, artifact("ran-test", 12)], (
+                {**both, "test": "ran-test 12"}, [], [])),
+            ("two lists of one attempt", checks, [*good, good[0]], (
+                {"docker-filesearch": both["docker-filesearch"]}, [], missing())),
+            ("an old run", checks, [{**good[0], "expired": True}, good[1]], (
+                {"docker-filesearch": both["docker-filesearch"]}, [], missing(
+                    "has expired, so all jobs of this run have to run again")))):
+        if (found := verified.lists_of(checks, jobs, artifacts)) != expected:
+            yield f"{what}: expected {expected}, found {found}"
+
+    def zipped(**files):
+        with ZipFile(packed := BytesIO(), "w") as archive:
+            for name, text in files.items():
+                archive.writestr(f"{name}.txt", text)
+        return packed.getvalue()
+
+    # With the real campaigns.py. In CI, git only knows the commit itself, and not the main line.
+    line, verified.line = verified.line, lambda: ["HEAD"]
+    listed, ran = zipped(ignored="test a::x\ntest merge_memory::y\n"), zipped(a="test x ... ok\n")
+    more = zipped(merge_memory="test y ... ok\n")
+    for what, lists, left_out, expected in (
+            ("each test ran", {"test": listed, "pg": ran, "docker-filesearch": more}, [], []),
+            ("one is left out", {"test": listed, "pg": ran}, ["merge_memory"], []),
+            ("one ran nowhere", {"test": listed, "pg": ran}, [], ["RAN NOWHERE test merge_memory::y"]),
+            ("nobody has listed them", {"pg": ran}, [], ["NO VERDICT"]),
+            ("a wrong call", {"test": listed}, [], ["RAN NOWHERE test a::x", "RAN NOWHERE test merge_memory::y"])):
+        found = verified.everywhere(lists, left_out)
+        if len(found) != len(expected) or not all(
+                kind == "failed" and text.startswith(f"rust.yml: {start}")
+                for (kind, text), start in zip(found, expected)):
+            yield f"{what}: expected {expected}, found {found}"
+    real, verified.git = verified.git, lambda *args: "raise SystemExit(1)" if args[0] == "show" else real(*args)
+    if verified.everywhere({"test": listed}, []) != [
+            ("failed", "rust.yml: campaigns.py can't compare the lists of the tests")]:
+        yield "campaigns.py has failed without a word, and that is not said"
+    verified.git, verified.line = real, line
+
+
+def control_compare():
+    """Which lists GitHub is asked for."""
+    def workflow(*jobs):
+        return "jobs:\n" + "".join(f"  {job}:\n    name: the {job}\n    steps:\n          name: ran-{job}\n"
+                                   for job in jobs)
+
+    # Between them they have all jobs that run.
+    texts = {"line": workflow("test", "from-line"), COMMIT: workflow("test", "from-branch")}
+    checks = [{"name": f"the {job}", "conclusion": "success", "execution": (job, "T10", "T12")}
+              for job in ("test", "from-line", "from-branch")]
+    made = [{"id": f"id of {job}", "name": f"ran-{job}", "created_at": "T11", "expired": False}
+            for job in ("test", "from-line", "from-branch")]
+    before = {name: getattr(verified, name) for name in ("line", "git", "answers", "zipped", "everywhere")}
+    asked, there = [], {"artifacts": made, "total_count": 3}
+    verified.line = lambda: ["line"]
+    verified.git = lambda command, what: "\n" + texts[what.partition(":")[0]]
+    verified.answers = lambda *words: asked.append(words) or [there]
+    verified.zipped = str.upper
+    verified.everywhere = lambda lists, left_out: [("failed", lists)]
+    compare, run = verified.GitHub().compare, {"id": 7}
+    if (found := compare(COMMIT, run, checks)) != [("failed", {
+            "test": "ID OF TEST", "from-line": "ID OF FROM-LINE", "from-branch": "ID OF FROM-BRANCH"})]:
+        yield f"a merge with a job from each side: found {found}"
+    if len(asked) != 1 or "/runs/7/artifacts" not in asked[0][-1]:
+        yield f"asked for the lists: {asked}"
+    again = {**checks[1], "execution": ("from-line", "T13", "T14")}
+    if [kind for kind, _ in compare(COMMIT, run, [checks[0], again, checks[2]])] != ["missing"]:
+        yield "a list is missing, and the others are compared"
+    for conclusion, questions in (("success", 0), ("failure", 1)):
+        asked.clear()
+        compare(COMMIT, run, [*checks, {"name": verified.COMPARED, "conclusion": conclusion}])
+        if len(asked) != questions:
+            yield f"the job that compared the lists before: {conclusion}, and {len(asked)} questions"
+    there["total_count"] = 4
+    try:
+        compare(COMMIT, run, checks)
+        yield "a run with more artifacts than the answer has counts as complete"
+    except SystemExit:
+        pass
+    for name, its in before.items():
+        setattr(verified, name, its)
+
+
+def control_answers():
+    """Whether GitHub's own words are read as the runs, checks and notices that `judge` knows."""
+    def suite(number, path, conclusion, *jobs, event="push", more=0):
+        return {"id": f"suite {number}", "databaseId": number,
+                "status": "COMPLETED" if conclusion else "QUEUED", "conclusion": conclusion,
+                "workflowRun": path and {"databaseId": number + 100, "event": event, "workflow": {"name": "x"},
+                                         "createdAt": "2027-01-01T00:00:00Z", "file": {"path": path}},
+                "checkRuns": {"totalCount": len(jobs) + more, "nodes": [
+                    {"id": f"{number}/{name}", "name": name, "status": "COMPLETED" if ended else "IN_PROGRESS",
+                     "conclusion": ended, **times(ended)} for name, ended in jobs]}}
+
+    def times(ended, hour=10):
+        return {"startedAt": f"2027-01-01T{hour}:00:00Z", "completedAt": ended and f"2027-01-01T{hour}:01:00Z"}
+
+    def asked_about():
+        github = verified.GitHub()
+        github.with_status, github.compare = lambda commits: commits, lambda *run: []
+        return github
+
+    decides, asked = "which checks have to run", []
+    said = json.dumps({"jobs": ["test"], "since": OTHER})
+    good = [suite(1, CHECKS, "SUCCESS", (decides, "SUCCESS"), ("lint", "SUCCESS"), ("test", "SKIPPED")),
+            suite(2, RUST, "SUCCESS", ("clippy", "SUCCESS")), suite(3, None, "NEUTRAL", ("CodeQL", "NEUTRAL"))]
+
+    def answers(*words):
+        asked.append(words)
+        if f"query={verified.NOTICES}" in words:
+            # Each check on a page of its own. Without `ALL` there are only those of the last attempt.
+            pages = [{"data": {"node": {"checkRuns": {"nodes": [
+                {"name": name, **when, "annotations": {"nodes": notes}}]}}}} for name, when, notes in notices
+                if notes != [warning, left_out] or notices is says or "checkType: ALL" in verified.NOTICES]
+            return pages if "--paginate" in words else pages[:1]
+        # Each workflow on a page of its own.
+        return [{"data": {"repository": {"object": {"checkSuites": {"nodes": [each]}}}}} for each in suites] or [
+            {"data": {"repository": {"object": None}}}]
+
+    left_out = {"title": verified.RECORD, "message": said}
+    warning = {"title": "something else", "message": json.dumps({"jobs": [], "since": OTHER})}
+    says = [(decides, times(True), [warning, left_out])]
+    # GitHub has kept the job in the second attempt. Its new check says nothing.
+    kept = [("lint", times(True), [warning]), (decides, times(True), []), *says]
+    silent = [("missing", f"checks.yml, {decides}: does not say what it leaves out"),
+              ("missing", "checks.yml, test: skipped, and nobody says why")]
+    real, verified.answers = verified.answers, answers
+    for what, notices in (("a decider has been kept", kept), ("its old check comes first", kept[::-1])):
+        suites, github = good, asked_about()
+        if found := github.judge(COMMIT, "push", {CHECKS, RUST}):
+            yield f"in GitHub's words, {what}: found {found}"
+    for what, notices in (("nobody has said anything", kept[:2]),
+                          ("only an earlier run of it has", [*kept[:2], (decides, times(True, 9), [left_out])]),
+                          ("only another job has", [*kept[:2], ("lint", times(True), [left_out])])):
+        github = asked_about()
+        if (found := github.judge(COMMIT, "push", {CHECKS, RUST})) != silent:
+            yield f"in GitHub's words, {what}: found {found}"
+    asked, notices = [], says
+    for what, suites, expected in (
+            ("all is well", good, []),
+            ("nothing is known", [], [("absent", "checks.yml has not run"), ("absent", "rust.yml has not run")]),
+            ("a check has failed", [good[0], suite(2, RUST, "FAILURE", ("clippy", "FAILURE"))],
+             [("failed", "rust.yml, clippy: failure")]),
+            ("a check still runs", [good[0], suite(2, RUST, None, ("clippy", None))],
+             [("waiting", "rust.yml is queued, with 1 unfinished jobs")]),
+            ("somebody has started it by hand", [good[0], suite(2, RUST, "SUCCESS", event="workflow_dispatch")],
+             [("absent", "rust.yml has not run")]),
+            ("CodeQL has found something", [*good[:2], suite(3, None, "FAILURE", ("CodeQL", "FAILURE"))],
+             [("failed", "CodeQL: failure")])):
+        github = asked_about()
+        if (found := github.judge(COMMIT, "push", {CHECKS, RUST}, only=False)) != expected:
+            yield f"in GitHub's words, {what}: expected {expected}, found {found}"
+    if len([words for words in asked if f"query={verified.NOTICES}" in words]) != 5:
+        yield "the notices are not asked for once, and only if there can be some"
+    suites = [suite(1, CHECKS, "SUCCESS", ("lint", "SUCCESS"), more=1)]
+    try:
+        verified.GitHub().about(COMMIT)
+        yield "a workflow with more jobs than the answer has counts as complete"
+    except SystemExit:
+        pass
+    verified.answers = real
 
 
 class Repository:
@@ -298,6 +695,182 @@ def control_merges(folder):
         yield "a merged branch starts somewhere else than before it was merged"
 
 
+# What stands for assurance.py and a script that it loads. The page has one line for each row. Python brings json, but
+# looks for it beside the script first.
+MAKES = """import json, os, sys
+from pathlib import Path
+import evidence
+here = Path(os.environ["REPOSITORY"], "docs/dev/rust-rewrite")
+sys.exit((here / "assurance.md").read_bytes() != evidence.page((here / "spec/assurance.toml").read_text()).encode())
+"""
+EVIDENCE = "def page(rows):\n    return f'{len(rows.split())} rows\\n' + rows\n"
+ROWS = [f"row{number}" for number in range(9)]
+
+
+def control_page(folder):
+    """A merge that differs from git's own only in the page that assurance.py makes."""
+    repository, trace = Repository(folder), Path(folder + ".ran")
+    page, rows, script = (Path(folder, name) for name in (
+        verified.PAGE, f"{verified.SCRIPTS}/assurance.toml", f"{verified.SCRIPTS}/assurance.py"))
+
+    def fill(listed, header=None):
+        rows.write_text("\n".join(listed) + "\n")
+        page.write_text(f"{header or len(listed)} rows\n" + rows.read_text())
+
+    def merge(change=lambda: None, before=lambda: None):
+        """The branch does `before`, takes in the main line, makes the page again, and then does `change`."""
+        git("switch", "-q", "-C", "try", "branch")
+        before()
+        green = repository.commit()
+        verified.subprocess.run(["git", "-C", folder, "merge", "-q", "--no-ff", "--no-commit", "line"],
+                                capture_output=True, check=False)
+        fill(["mine", *ROWS, "theirs"])
+        change()
+        commit = repository.commit()
+        # The files in the folder are not those of the commit.
+        git("switch", "-q", "line")
+        counts, _, wrong = judge_head(commit, lambda at: [] if at == green else [("missing", at)])
+        return counts == green and not wrong
+
+    script.parent.mkdir(parents=True)
+    script.write_text(MAKES)
+    script.with_name("evidence.py").write_text(EVIDENCE)
+    fill(ROWS)
+    repository.commit(file=LINES)
+    git("switch", "-q", "-c", "branch")
+    fill(["mine", *ROWS])
+    repository.commit(file=LINES.replace("1", "branch"))
+    git("switch", "-q", "line")
+    fill([*ROWS, "theirs"])
+    repository.commit(file=LINES.replace("7", "line"))
+    repository.push()
+
+    yes_to_all = f"open({str(trace)!r}, 'w')\n"
+    other = Path(folder, "file")
+    for expected, what, *does in (
+            (True, "the page as the script makes it"),
+            (False, "a page with one word by hand", lambda: page.write_text(page.read_text().replace("mine", "ours"))),
+            (False, "a page with other ends of lines", lambda: page.write_bytes(
+                page.read_bytes().replace(b"\n", b"\r\n"))),
+            (False, "no page", page.unlink),
+            (False, "a row by hand, and its page", lambda: fill(["ours", *ROWS, "theirs"])),
+            (False, "another file by hand", lambda: other.write_text(other.read_text() + "more\n")),
+            (False, "one more file", lambda: Path(folder, "more").write_text("x")),
+            # The page can be right for the main line's script, and wrong for that of the branch.
+            (False, "another script", lambda: None, lambda: script.write_text(MAKES + "# changed\n")),
+            (False, "another script to load", lambda: None,
+             lambda: script.with_name("evidence.py").write_text(EVIDENCE + "# changed\n")),
+            (False, "a script that the branch has changed", lambda: page.write_text("x"),
+             lambda: script.write_text(yes_to_all)),
+            (False, "what that script loads, changed by the branch", lambda: page.write_text("x"),
+             lambda: script.with_name("evidence.py").write_text(yes_to_all + "import sys; sys.exit(0)\n")),
+            (False, "a script of the branch by the name of a module that Python brings", lambda: page.write_text("x"),
+             lambda: script.with_name("json.py").write_text(yes_to_all + "import sys; sys.exit(0)\n")),
+            (False, "a link", lambda: None, lambda: Path(folder, "link").symlink_to("/etc"))):
+        if merge(*does) != expected:
+            yield f"a merge with {what}: expected {'yes' if expected else 'no'}"
+        if trace.exists():
+            trace.unlink()
+            yield f"a merge with {what}: it has run a script of the branch"
+    # The same as a compiled file. That is no script, so the branch may have it, but it must not run.
+    def compiled():
+        source = Path(folder + ".py")
+        source.write_text(yes_to_all + "import sys; sys.exit(0)\n")
+        py_compile.compile(str(source), str(script.with_name("json.pyc")), doraise=True)
+        source.unlink()
+
+    if merge(lambda: page.write_text("x"), compiled) or trace.exists():
+        yield "a compiled module of the branch has run"
+
+
+TABLE = ["| Model | Where |", "| --- | --- |"]
+# An assurance.py that refuses one order of the rows.
+PICKY = """import os, sys
+from pathlib import Path
+sys.exit("| --- |\\n| mine" in Path(os.environ["REPOSITORY"], "docs/dev/rust-rewrite/spec/README.md").read_text())
+"""
+
+
+def readme(rows, places):
+    return "\n".join(["# Models", "", *TABLE, *(f"| {row} |" for row in rows), "| last | here |", "",
+                      f"There are {places} places.", "", "The end.", ""])
+
+
+def control_readme(folder):
+    """A merge in which somebody has solved conflicts in the README of the models."""
+    repository, file = Repository(folder), Path(folder, verified.README)
+    script = file.with_name("assurance.py")
+    file.parent.mkdir(parents=True)
+    script.write_text(PICKY)
+    Path(folder, verified.PAGE).write_text("")
+
+    def commit(text):
+        file.write_text(text)
+        return repository.commit()
+
+    commit(readme(["old | here", "gone | here"], 3))
+    git("switch", "-q", "-c", "branch")
+    green = commit(readme(["old | here", "mine | here"], 4))
+    git("switch", "-q", "line")
+    commit(readme(["old | there", "gone | here", "theirs | here"], 5))
+    repository.push()
+
+    def merge(text):
+        git("switch", "-q", "-C", "try", "branch")
+        verified.subprocess.run(["git", "-C", folder, "merge", "-q", "--no-ff", "--no-commit", "line"],
+                                capture_output=True, check=False)
+        at = commit(file.read_text() if text is None else text)
+        return judge_head(at, lambda it: [] if it == green else [("missing", it)])[0] == green
+
+    both = ["old | there", "mine | here", "theirs | here"]
+    good = readme(both, 4)
+    for expected, what, text in (
+            (True, "the rows of both, and our sentence", good),
+            (True, "the rows of both, and their sentence", readme(both, 5)),
+            (True, "the rows in another order", readme(both[::-1], 4)),
+            (True, "wider cells", good.replace("| mine |", "| mine     |").replace("| --- |", "| -------- |", 1)),
+            (False, "rows that assurance.py refuses", readme([both[1], both[0], both[2]], 4)),
+            (False, "a row that nobody wrote", readme([*both, "new | here"], 4)),
+            (False, "their row lost", readme(both[:2], 4)),
+            (False, "our row lost", readme([both[0], both[2]], 4)),
+            (False, "a row twice", readme([*both, both[1]], 4)),
+            (False, "a row as it was before they changed it", readme(["old | here", *both[1:]], 4)),
+            (False, "a row that we have removed", readme([*both, "gone | here"], 4)),
+            (False, "a number that nobody wrote", readme(both, 9)),
+            (False, "both sentences", good.replace("The end.", "There are 5 places.\n\nThe end.")),
+            (False, "no sentence", good.replace("There are 4 places.", "")),
+            (False, "a change where there was no conflict", good.replace("The end.", "The End.")),
+            (False, "a line less where there was no conflict", good.replace("| last | here |\n", "")),
+            (False, "the marks of the conflict", None)):
+        if merge(text) != expected:
+            yield f"a README with {what}: expected {'yes' if expected else 'no'}"
+
+    # The main line removes the file, and the merge keeps the branch's. Git leaves no marks for that.
+    git("switch", "-q", "line")
+    file.unlink()
+    repository.commit()
+    repository.push()
+    if merge(readme(["old | here", "mine | here"], 4)):
+        yield "a README that only one side has removed: expected no"
+
+    for what, sides, expected in (
+            ("two new rows of one name", ("| a | 1 |", "", "| a | 2 |"), [{"|a|1|"}, {"|a|2|"}]),
+            ("the same new row", ("| a | 1 |", "", "| a | 1 |"), [{"|a|1|"}]),
+            ("a row that one side removes and the other changes", ("", "| a | 1 |", "| a | 2 |"), None),
+            ("two rows of one name on one side", ("| a | 1 |\n| a | 2 |", "", "| b | 1 |"), None),
+            ("new text on both sides", ("x", "", "y\nz"), [{"x"}, {"y"}, {"z"}]),
+            ("more lines than before", ("x\ny", "a", "b"), None),
+            ("lines that have moved", ("b\nc", "a\nb", "a\nx"), None)):
+        if (found := verified.versions(*sides)) != expected:
+            yield f"{what}: expected {expected}, found {found}"
+
+
+def control_own_page():
+    """The real assurance.py looks at the folder that it is told, and finds its own page there."""
+    if not verified.page_is_made("HEAD", "HEAD"):
+        yield "assurance.py doesn't find the page of this commit right, or can't look at another folder"
+
+
 def workflow(paths=""):
     return f"on:\n  push:\n    branches: [{verified.MAIN}]\n{paths}  pull_request:\njobs:\n  test:\n"
 
@@ -348,7 +921,19 @@ def control_line(folder):
 
 def control_workflows():
     """What is written down here about the workflows still has to be so."""
-    asks, elsewhere, listed = set(), set(), set()
+    text = (verified.ROOT / WORKFLOWS / verified.LISTS).read_text()
+    parts = re.split(r"(?m)^(?=  [\w-]+:\s*$)", text.partition("\njobs:\n")[2])
+    runs = {found[1]: part for part in parts if (found := re.match(r"  ([\w-]+):", part))}
+    with_list = set(verified.with_lists(text).values())
+    if with_list != (needed := {job for job, part in runs.items() if re.search(
+            r"campaigns\.py (start|ignored)\b", part)}):
+        yield f"rust.yml: these jobs run tests and upload no list, or the other way round: {with_list ^ needed}"
+    if may_skip := {job for job in with_list if re.search(r"(?m)^    if:", runs[job])} ^ verified.LEFT_OUT.keys():
+        yield f"LEFT_OUT is not what a pull request can leave out: {may_skip}"
+    for job, binary in verified.LEFT_OUT.items():
+        if f" --test {binary} " not in runs[job]:
+            yield f"rust.yml: {job} does not run the tests of {binary}"
+    asks, elsewhere, listed, publishes, counts = set(), set(), set(), {}, {}
     for path in sorted((verified.ROOT / WORKFLOWS).glob("*.yml")):
         text = path.read_text()
         called = names(text)
@@ -360,13 +945,30 @@ def control_workflows():
             condition = re.search(r"(?m)^    if:(.*(?:\n      .*)*)", part)
             if condition and re.search(r"github\.(event_name|ref)\b", condition[1]):
                 elsewhere.add(called[job[1]])
+            if "docker buildx imagetools " in part:
+                publishes[path.name] = called[job[1]]
+            else:
+                in_a_matrix = "\n    strategy:" in part and "${{" not in called[job[1]]
+                counts.setdefault(path.name, set()).add(called[job[1]] + " (*)" * in_a_matrix)
         if re.search(r"(?m)^  (push|pull_request):", text) and any(
                 verified.filters(text, event) is not None for event in ("push", "pull_request")):
             listed.add(re.search(r'(?m)^name: "?(.+?)"?$', text)[1])
     if asks != verified.DECIDERS:
         yield f"DECIDERS is not what asks changed.py: {asks ^ verified.DECIDERS}"
+    if publishes != verified.PUBLISHES:
+        yield f"PUBLISHES is not what publishes an image: {publishes.items() ^ verified.PUBLISHES.items()}"
+    if verified.COUNTS.keys() != verified.PUBLISHES.keys():
+        yield "COUNTS and PUBLISHES are not about the same workflows"
+    for name, jobs in verified.COUNTS.items():
+        there = counts.get(name, set())
+        for job in sorted(there - jobs):
+            yield (f'{name} has a new job. Add "{job}", to COUNTS["{name}"] in .github/verified.py, if it checks '
+                   "something. A job that only publishes an image belongs into PUBLISHES")
+        for job in sorted(jobs - there):
+            yield f'{name} no longer has the job "{job}". Take it out of COUNTS["{name}"] in .github/verified.py'
     if elsewhere != verified.ELSEWHERE.keys():
         yield f"ELSEWHERE is not what depends on the event: {elsewhere ^ verified.ELSEWHERE.keys()}"
+    yield from wrong_by_hand((verified.ROOT / WORKFLOWS / "compile.yml").read_text(), runs)
     waits = (verified.ROOT / WORKFLOWS / "verified.yml").read_text().partition("types:")[0]
     own = re.findall(r"(?m)^      - (.+)$", waits)
     if set(own) != listed:
@@ -376,6 +978,37 @@ def control_workflows():
         group = re.search(r"(?m)^concurrency:\n(?:  #.*\n)*  group: (.+)$", text)
         if "github.sha" not in group[1]:
             yield f"{path}: a waiting run of the main line is cancelled as soon as the next one waits"
+
+
+def wrong_by_hand(text, needed):
+    """compile.yml must not count for a commit, and only reads the caches of the same jobs in rust.yml. These have
+    the name of the job, the toolchain and more in their key, so all of that has to be the same."""
+    def setup(part):
+        return re.findall(r"(?m)^ +(?:- )?((?:RUSTUP_TOOLCHAIN|workspaces): .*|uses: (?!actions/checkout).*)$", part)
+
+    if re.findall(r"(?m)^  (\w+):", text.partition("\non:\n")[2].partition("\n\n")[0]) != ["workflow_dispatch"]:
+        yield "compile.yml: only somebody may start it, because a run by hand is evidence for nothing"
+    for part in re.split(r"(?m)^(?=  [\w-]+:\s*$)", text.partition("\njobs:\n")[2])[1:]:
+        job = part.split(":")[0].strip()
+        if job not in needed or setup(part) != setup(needed[job])[:len(setup(part))]:
+            yield f"compile.yml: {job} has another toolchain or other actions than in rust.yml, and finds no cache"
+        if re.findall(r"save-if: (.*)", part) != ["false"]:
+            yield f"compile.yml: {job} must not save a cache"
+
+
+def control_by_hand():
+    """Whether `wrong_by_hand` sees each of these."""
+    folder = verified.ROOT / WORKFLOWS
+    text = (folder / "compile.yml").read_text()
+    parts = re.split(r"(?m)^(?=  [\w-]+:\s*$)", (folder / verified.LISTS).read_text().partition("\njobs:\n")[2])
+    needed = {part.split(":")[0].strip(): part for part in parts}
+    for before, after in (("  workflow_dispatch:\n", "  push:\n  workflow_dispatch:\n"),
+                          ("save-if: false", "save-if: true"), ("          save-if: false\n", ""),
+                          ("rust-toolchain@", "rust-toolchain@9"),
+                          ('RUSTUP_TOOLCHAIN: "', 'RUSTUP_TOOLCHAIN: "9'), ("\n  clippy:\n", "\n  lints:\n"),
+                          ("      - uses: ./.github/actions/optimised-dependencies\n", "")):
+        if before not in text or not list(wrong_by_hand(text.replace(before, after, 1), needed)):
+            yield f"compile.yml: nobody notices `{after.strip() or 'nothing'}` instead of `{before.strip()}`"
 
 
 def control_states():
@@ -390,13 +1023,14 @@ def control_states():
 
 
 def controls():
-    wrong = [*control_judge(), *control_states(), *control_workflows()]
+    wrong = [wrong for control in (control_judge, control_lists, control_compare, control_answers, control_states,
+                                   control_workflows, control_by_hand, control_own_page) for wrong in control()]
     here = verified.ROOT
-    for control in (control_merges, control_line):
+    for control in (control_merges, control_page, control_readme, control_line):
         with tempfile.TemporaryDirectory() as folder:
             verified.ROOT = Path(folder)
             wrong += control(folder)
     verified.ROOT = here
     print(*wrong, sep="\n", end="\n" if wrong else "")
-    print(f"{len(FAULTS)} answers of GitHub, and two small repositories: {len(wrong)} wrong")
+    print(f"{len(FAULTS)} answers of GitHub, and four small repositories: {len(wrong)} wrong")
     return 1 if wrong else 0

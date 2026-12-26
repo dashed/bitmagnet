@@ -23,12 +23,15 @@ mod batch_handler;
 mod batch_pg;
 mod claim;
 mod cleanup;
+mod error_text;
 mod id;
 mod job;
 mod message;
 mod pg;
 mod process_torrent_pg;
 mod producer_pg;
+mod purge;
+mod settlement;
 mod status_pg;
 pub mod worker;
 
@@ -36,6 +39,7 @@ pub use batch::{BatchPlan, BatchPlanError, BatchPlanner, BatchSelection};
 pub use batch_handler::{BatchHandleError, BatchHandleReport};
 pub use claim::Claim;
 pub use cleanup::Cleanup;
+pub use error_text::without_url_queries;
 pub use id::ProtocolId;
 pub use job::{
     fingerprint, new_queue_job, JobError, QueueJob, QueueJobOptions, QueueJobStatus,
@@ -53,7 +57,9 @@ pub use process_torrent_pg::{
     ORGANIC_PAYLOAD_PREDICATE, ORGANIC_PROCESS_TORRENT_CLAIM_SQL, SOLE_PROCESS_TORRENT_CLAIM_SQL,
 };
 pub use producer_pg::{
-    ensure_jobs_after_commit, ensure_jobs_due_now, insert_job_idempotent_with_executor,
-    insert_jobs_strict_with_executor, ActiveJobInsertReceipt, PreparedQueueJob,
+    ensure_jobs_after_commit, ensure_jobs_due_now, ensure_jobs_statement,
+    insert_job_idempotent_with_executor, insert_job_once, insert_jobs_strict_with_executor,
+    ActiveJobInsertReceipt, PreparedQueueJob,
 };
+pub use purge::JobScope;
 pub use status_pg::ProcessTorrentBatchStatusCount;

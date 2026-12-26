@@ -4,10 +4,8 @@
 
 import { describe, expect, it, vi } from "vitest";
 
-import type { IncompleteBackend } from "../api/backend";
+import { choose } from "../api/choose";
 import { type Client, createClient } from "../api/client";
-import { graphql } from "../api/graphql";
-import { json } from "../api/json";
 import {
   getTorrentSearch,
   ORDER_OPTIONS,
@@ -16,6 +14,7 @@ import {
 } from "../routes/searchParams";
 import recorded from "./recorded/answers.json?raw";
 
+type Api = "graphql" | "json";
 type Answer = { body: unknown; status: number };
 
 type Answers = { graphql: Answer; json: Answer };
@@ -87,11 +86,11 @@ const ASKED: Record<string, (client: Client) => Promise<unknown>> = {
 };
 
 /** The request that the client sends for a question. */
-async function requestOf(backend: IncompleteBackend, ask: (client: Client) => Promise<unknown>) {
+async function requestOf(api: Api, ask: (client: Client) => Promise<unknown>) {
   const send = vi.fn<(path: string, init: RequestInit) => Promise<Response>>(() =>
     Promise.resolve(new Response("")),
   );
-  await ask(createClient(backend, "", send)).catch(() => undefined);
+  await ask(createClient(choose(api, null).choice, "", send)).catch(() => undefined);
   const [path, init] = send.mock.calls[0] ?? [];
 
   return {
@@ -101,8 +100,8 @@ async function requestOf(backend: IncompleteBackend, ask: (client: Client) => Pr
   };
 }
 
-const clientWith = (backend: IncompleteBackend, { body, status }: Answer) =>
-  createClient(backend, "", () =>
+const clientWith = (api: Api, { body, status }: Answer) =>
+  createClient(choose(api, null).choice, "", () =>
     Promise.resolve(
       new Response(typeof body === "string" ? body : JSON.stringify(body), { status }),
     ),
@@ -114,7 +113,7 @@ describe("the two servers", () => {
       await Promise.all(
         Object.entries(ASKED).map(async ([name, ask]) => [
           name,
-          { graphql: await requestOf(graphql, ask), json: await requestOf(json, ask) },
+          { graphql: await requestOf("graphql", ask), json: await requestOf("json", ask) },
         ]),
       ),
     ) as unknown;
@@ -130,9 +129,9 @@ describe("the two servers", () => {
     async (name) => {
       const ask = ASKED[name];
       const { graphql: go, json: rust } = answers[name];
-      const fromGo = await ask(clientWith(graphql, go));
+      const fromGo = await ask(clientWith("graphql", go));
 
-      expect(await ask(clientWith(json, rust))).toEqual(fromGo);
+      expect(await ask(clientWith("json", rust))).toEqual(fromGo);
       expect(fromGo).toBeDefined();
     },
   );
@@ -141,15 +140,15 @@ describe("the two servers", () => {
     const { graphql: go, json: rust } = answers["version"];
 
     // Nobody gave this build of Go a tag.
-    expect(await clientWith(graphql, go).ask("version", null)).toBe("");
-    expect(await clientWith(json, rust).ask("version", null)).toBe("v0-rust");
+    expect(await clientWith("graphql", go).ask("version", null)).toBe("");
+    expect(await clientWith("json", rust).ask("version", null)).toBe("v0-rust");
   });
 
   // Two servers that find nothing agree on little.
   it("have found something", async () => {
     const found = await Promise.all(
       Object.keys(ADDRESSES).map(async (name) => {
-        const page = await clientWith(json, answers[`search: ${name}`].json).ask(
+        const page = await clientWith("json", answers[`search: ${name}`].json).ask(
           "searchTorrents",
           search(name),
         );
@@ -174,12 +173,12 @@ describe("the two servers", () => {
   });
 
   it.each([
-    [graphql, fromTheOtherServer.graphql],
-    [json, fromTheOtherServer.json],
-  ])("tell the app when they are not the one it was made for", async (backend, answer) => {
-    const client = clientWith(backend, answer);
+    ["graphql" as const, fromTheOtherServer.graphql],
+    ["json" as const, fromTheOtherServer.json],
+  ])("tell the app when they are not the one it was made for: %s", async (api, answer) => {
+    const client = clientWith(api, answer);
 
     await expect(client.ask("version", null)).rejects.toMatchObject({ reason: "other_server" });
-    expect(client.isOutdated()).toBe(true);
+    expect(client.endOfPage()).toBe("other_server");
   });
 });

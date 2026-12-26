@@ -2,7 +2,7 @@ import { Link, useRouterState } from "@tanstack/react-router";
 import type { PropsWithChildren } from "react";
 import { useTranslation } from "react-i18next";
 
-import { useIsOutdated, useQuestion } from "../api";
+import { type EndOfPage, useEndOfPage, useIsTrial, useQuestion } from "../api";
 import { useCommandPalette } from "../commands/CommandPaletteProvider";
 import { LanguageMenu } from "../components/LanguageMenu";
 import { ThemeToggle } from "../components/ThemeToggle";
@@ -44,13 +44,13 @@ function NavLink({
 }
 
 /** Once and here, since no request of this page can work any more. */
-function OutdatedPage() {
+function OutdatedPage({ reason }: { reason: EndOfPage }) {
   const { t } = useTranslation();
 
   return (
     <div className="route-state" role="alert">
       <h1>{t("outdated.title")}</h1>
-      <p>{t("outdated.body")}</p>
+      <p>{t(reason === "signed_out" ? "outdated.signedOut" : "outdated.body")}</p>
       <button
         className={styles["reloadButton"]}
         onClick={() => window.location.reload()}
@@ -66,7 +66,8 @@ export function AppShell({ children }: PropsWithChildren) {
   const { open: openCommandPalette } = useCommandPalette();
   const { t } = useTranslation();
   const pathname = useRouterState({ select: (state) => state.location.pathname });
-  const isOutdated = useIsOutdated();
+  const endOfPage = useEndOfPage();
+  const isTrial = useIsTrial();
   const version = useQuestion("version", null).answer ?? t("app.version");
   const torrentsActive =
     pathname === "/" || pathname === "/torrents" || pathname.startsWith("/torrents/");
@@ -93,6 +94,7 @@ export function AppShell({ children }: PropsWithChildren) {
         </nav>
 
         <div className={styles["actions"]}>
+          {isTrial ? <span className={styles["trial"]}>{t("app.trial")}</span> : null}
           <button
             aria-label={t("palette.open")}
             className={styles["paletteButton"]}
@@ -109,7 +111,9 @@ export function AppShell({ children }: PropsWithChildren) {
         </div>
       </header>
 
-      <main className={styles["main"]}>{isOutdated ? <OutdatedPage /> : children}</main>
+      <main className={styles["main"]}>
+        {endOfPage ? <OutdatedPage reason={endOfPage} /> : children}
+      </main>
 
       <nav aria-label="Primary mobile" className={styles["bottomNav"]}>
         <NavLink active={torrentsActive} to="/">

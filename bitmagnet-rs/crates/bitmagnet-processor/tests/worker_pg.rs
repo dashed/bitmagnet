@@ -883,7 +883,7 @@ async fn deadline_and_timeout_failures_use_go_text() {
     let worker = worker(&pool, fast_config());
     worker.run_once().await.unwrap();
     let row = job_row(&pool, &expired).await;
-    assert_eq!(row.status, "retry");
+    assert_eq!(row.status, "failed", "a deadline doesn't move");
     assert_eq!(row.retries, 0);
     assert_eq!(
         row.error.as_deref(),
@@ -1600,7 +1600,7 @@ async fn progress_metrics_time_each_claimed_job_and_stamp_every_poll() {
     );
     assert_eq!(job_duration(&metrics, "count", "failed"), 1.0);
 
-    // A job past its deadline settles as a retry without running.
+    // A job past its deadline fails without running, though it has retries left.
     let expired = enqueue(&store, &supported_params(&[HASH_B, HASH_A])).await;
     sqlx::query(
         "UPDATE queue_jobs SET deadline = clock_timestamp() - interval '1 second' WHERE id = $1",
@@ -1612,19 +1612,19 @@ async fn progress_metrics_time_each_claimed_job_and_stamp_every_poll() {
     let (outcome, before, after, metrics) = poll().await;
     assert!(matches!(
         outcome,
-        AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { ref job, .. }) if job.id == expired
+        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { ref job, .. }) if job.id == expired
     ));
     assert!(
         (before..=after).contains(&metrics[LAST_SETTLED]),
         "{metrics:?}"
     );
-    assert_eq!(job_duration(&metrics, "count", "retry"), 2.0);
+    assert_eq!(job_duration(&metrics, "count", "failed"), 2.0);
 
     // Each outcome's histogram counts exactly its counter's jobs.
     for (outcome, reason, count) in [
         ("processed", "", 1),
-        ("retry", "", 2),
-        ("failed", "", 1),
+        ("retry", "", 1),
+        ("failed", "", 2),
         ("abstained", "hint", 1),
     ] {
         assert_eq!(jobs.with_label_values(&[outcome, reason]).get(), count);
@@ -6773,8 +6773,8 @@ async fn a_split_commits_with_its_settle_or_not_at_all() {
 }
 
 /// A resolver failure the worker beside Go abstains on: the queue's only
-/// consumer fails just the torrent, with Rust's own text and any `api_key`
-/// value redacted, so the job takes Go's retry lifecycle to `failed` at
+/// consumer fails just the torrent, with Rust's own text and the URL without
+/// its query, so the job takes Go's retry lifecycle to `failed` at
 /// max retries. A failed key check is retried on each run, not latched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
@@ -6788,7 +6788,7 @@ async fn a_sole_worker_retries_a_resolver_failure_then_fails_it_at_max_retries()
             "query=Unknown",
             Err(leaked.to_owned()),
             4,
-            "Get \"http://tmdb.invalid/3/search/movie?api_key=REDACTED&query=Unknown\": \
+            "Get \"http://tmdb.invalid/3/search/movie?…\": \
              operation timed out",
         ),
         (
@@ -7194,11 +7194,11 @@ impl Transport for PanickingTmdb {
 }
 
 /// A panic in the job's handler takes Go's retry path with the queue's text,
-/// stored with the API key redacted under every admission: beside Go as
-/// well as under sole.
+/// and shows a URL without its query under every admission: beside Go as well
+/// as under sole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn a_panic_is_stored_with_its_api_key_redacted() {
+async fn a_panic_is_stored_with_a_url_without_its_query() {
     let pool = connect().await;
     for config in [organic_config(0), sole_config()] {
         seed_tmdb_fixture(&pool).await;
@@ -7220,7 +7220,7 @@ async fn a_panic_is_stored_with_its_api_key_redacted() {
             row.error.as_deref(),
             Some(
                 "job handler panicked: TMDB request \
-                 http://tmdb.invalid/3/configuration?api_key=REDACTED&language=en fell over"
+                 http://tmdb.invalid/3/configuration?… fell over"
             )
         );
         assert_eq!(live_image(&pool).await, image_before);
