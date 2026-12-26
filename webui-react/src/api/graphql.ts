@@ -26,13 +26,14 @@ import {
   type TorrentDetailQuery,
   type TypedDocumentString,
 } from "../graphql/generated/graphql";
-import type { Backend, HttpRequest, Operation } from "./backend";
+import { type Backend, type HttpRequest, type Operation, unlessEmpty } from "./backend";
 import { type Failure, OTHER_SERVER } from "./failure";
 import type {
   Content,
   ContentLookup,
   FacetCount,
   JobCounts,
+  JobStatus,
   TorrentDetail,
   TorrentFacet,
   TorrentPage,
@@ -202,13 +203,16 @@ function torrentDetail(item: DetailItem): TorrentDetail {
     publishedAt: item.publishedAt,
     seeders: item.seeders ?? null,
     size: torrent.size,
-    sources: torrent.sources.map(({ firstSeenAt, key, lastSeenAt, name, seenCount }) => ({
-      firstSeenAt,
-      key,
-      lastSeenAt,
-      name,
-      seenCount,
-    })),
+    // Go has them in any order.
+    sources: torrent.sources
+      .map(({ firstSeenAt, key, lastSeenAt, name, seenCount }) => ({
+        firstSeenAt,
+        key,
+        lastSeenAt,
+        name,
+        seenCount,
+      }))
+      .sort((one, other) => (one.key < other.key ? -1 : 1)),
   };
 }
 
@@ -219,17 +223,21 @@ const offset = (page: number, limit: number) => Math.max(0, page - 1) * limit;
 const startTime = (lastSeconds: number | null) =>
   lastSeconds === null ? undefined : new Date(Date.now() - lastSeconds * 1000).toISOString();
 
-const unlessEmpty = <T>(values: T[]) => (values.length ? values : undefined);
-
 const lookup = (where: ContentLookup) => ({
   apisDisabled: where !== "apis",
   localSearchDisabled: where === "none",
 });
 
+/** In the order of the JSON API. */
+const STATUSES: readonly JobStatus[] = ["pending", "retry", "failed", "processed"];
+
 function jobCounts(from: QueueJobsQuery["queue"]["jobs"]["aggregations"]): JobCounts {
   return {
     queue: from.queue?.map(({ count, value }) => ({ count, value })) ?? [],
-    status: from.status?.map(({ count, value }) => ({ count, value })) ?? [],
+    status:
+      from.status
+        ?.map(({ count, value }) => ({ count, value }))
+        .sort((one, other) => STATUSES.indexOf(one.value) - STATUSES.indexOf(other.value)) ?? [],
   };
 }
 
@@ -278,7 +286,8 @@ export const graphql: Backend = {
       () => ({}),
       ({ health, workers }) => ({
         checks: health.checks.map(({ error, key, status, timestamp }) => ({
-          checkedAt: timestamp,
+          // Go has no other word for never.
+          checkedAt: timestamp.startsWith("0001-01-01") ? null : timestamp,
           error: error ?? null,
           key,
           status,
@@ -455,14 +464,13 @@ export const graphql: Backend = {
         totalCount: true,
       }),
       ({ torrent: { files } }) => ({
-        hasNextPage: files.hasNextPage ?? false,
         items: files.items.map(({ fileType, index, path, size }) => ({
           fileType: fileType ?? null,
           index,
           path,
           size,
         })),
-        total: files.totalCount,
+        listed: files.totalCount,
       }),
     ),
     torrentMetrics: operation(

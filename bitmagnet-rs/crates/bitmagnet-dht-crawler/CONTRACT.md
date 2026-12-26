@@ -75,20 +75,20 @@ Rust-consumer checkpoint is `7c49c4be0a5d8465d234b4c63d2ac5bf190572ca`.
 The scraped-source route checkpoint is
 `a76591e92430ceb65fc7eb62af4ffbbaa791dad7`. The frozen Go scrape-oracle
 checkpoint is `c6b365ab0a62000351baf76ec78cfca38506b5ee`, and its fixture SHA-256
-is `326c07c3799b5e9dccb91b6d74cfd218712a2f0aaf4155a6c868e3f8af48414c`.
+is `67f18a4f6dc7be5fd9bfd12735475e076bedca342937cd43f6a438fe4eaaa25b`.
 The owned scrape-worker checkpoint is
 `c9921be38a9d68a9812d4647bf1c33b74812ad5f`, and its strict Rust-consumer
 checkpoint is `6f45f7b6eeb29b0c3d41c327246d9a27df0f5ac5`.
 The frozen Go request-metainfo oracle checkpoint is
 `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`, and its fixture SHA-256 is
-`7f5c919d9c6f74e289893bba573b13def5b7b1ccad6a84da6b2d017a71e40b84`.
+`24f4da064873e152fd197155f763122905926c2689021730142cb7c72aa02c83`.
 The executable Go peer-wire requester oracle checkpoint is
 `7fa9c4ad6da0aa2188b185a0f02c2501b73facee`, and
 `testdata/parity/dht/metainfo_requester.jsonl` has SHA-256
 `759df1c66a6501a09f8e3bda9879ecbe7c2a88cfa9d7e2d077bc263d640a51ff`.
 The frozen Go source-persistence oracle checkpoint is
 `445385c62be25e221dfb8b8f3efe9a25abd0b364`, and its fixture SHA-256 is
-`3a8886c57e072e979904995083f7ee0c795de129cd3946cf993c80a820c4bb7b`.
+`eb373bbca1d36a5c0418b5803fe817a6cdcb5059d3448483289e764d9659e1e7`.
 Its recorded contract checkpoint is
 `ad4b62c4d699fb6cd601f69fe289d00c2574f2da`. The owned source-persistence
 worker checkpoint is `600e8e7e4eeff4c8427130c8bd1f1566834ad883`, and its strict
@@ -595,7 +595,7 @@ state.
 
 The strict consumer pins
 `testdata/parity/dht/dht_crawler_persist_sources.jsonl` at SHA-256
-`3a8886c57e072e979904995083f7ee0c795de129cd3946cf993c80a820c4bb7b`,
+`eb373bbca1d36a5c0418b5803fe817a6cdcb5059d3448483289e764d9659e1e7`,
 requires exactly four LF-terminated rows in order, and recursively denies
 unknown fields across all twenty fixture schema shapes. Its execution
 partition is one `SOURCE_ONLY` row, two `RUNTIME_EXACT` rows, and one
@@ -713,7 +713,7 @@ At quiescent normal EOF, the exact statistics equations are:
 
 ```text
 dequeued = queries_started = tasks_completed
-queries_started = queries_succeeded + queries_failed
+queries_started = queries_succeeded + queries_failed + queries_not_sent
 put_node_commands = queries_succeeded
 drop_addr_commands = queries_failed
 queries_succeeded = responses_without_peers + responses_with_peers
@@ -799,7 +799,7 @@ At quiescent normal EOF, the exact statistics equations are:
 
 ```text
 dequeued = queries_started = tasks_completed
-queries_started = queries_succeeded + queries_failed
+queries_started = queries_succeeded + queries_failed + queries_not_sent
 put_node_commands = queries_succeeded
 drop_addr_commands = queries_failed
 recursive_nodes
@@ -910,8 +910,9 @@ peer_occurrences
   = request_attempts_failed
   + request_attempts_succeeded
   + peer_occurrences_skipped
+  + peer_occurrences_busy
 request_attempts_started
-  = request_attempts_failed + request_attempts_succeeded
+  = request_attempts_failed + request_attempts_succeeded + request_attempts_busy
 request_attempts_succeeded = allowed + banned
 tasks_completed = empty_peers_dropped + all_peers_failed + allowed + banned
 banned = block_calls_started = block_succeeded + block_failed_ignored
@@ -930,10 +931,12 @@ peer_occurrences
   = request_attempts_failed
   + request_attempts_succeeded
   + peer_occurrences_skipped
+  + peer_occurrences_busy
   + shutdown_peer_occurrences_dropped
 request_attempts_started
   = request_attempts_failed
   + request_attempts_succeeded
+  + request_attempts_busy
   + shutdown_request_attempts_cancelled
 request_attempts_succeeded
   = allowed
@@ -981,13 +984,18 @@ connect or I/O and starts no retry or detached task.
 
 The taskless downstream composition installs one shared outer rate-limiting
 decorator in front of this requester. It keys on the remote IP string without
-the port, starts each key with a burst of four, refills one token every 500
-milliseconds, bounds the lazy cache at 1,000 keys, and replaces entries after
-a fixed 20-second insertion TTL. The wait occurs before IPv4 validation and
-before the inner six-second request timeout begins, matching Go's wrapper
-order. Clones share the cache; separate compositions do not. Dropping a blocked
-request cancels its pending reservation as far as later reservations permit,
-and lazy expiry owns no cleanup task.
+the port, and admits four requests at once and one every 500 milliseconds. An
+address is remembered until it has all its tokens again. A request that would have
+to wait for longer than a second is refused at once with
+`DhtRateLimitWaitError::WouldExceedDeadline`, so an address never keeps more than two places of
+workers with waiting. The wait occurs before IPv4 validation and before the inner
+six-second request timeout begins, matching Go's wrapper order. Clones share the
+limiter; separate compositions do not. Dropping a blocked request gives its place
+back, unless somebody else has asked for a later one.
+
+A busy peer was not asked. It gets a second turn after the other peers of the
+torrent, and if it is busy then too, it counts as `peer_occurrences_busy`, and not
+as a failed request.
 
 The requester accepts only `SocketAddr::V4`; IPv6 is rejected before socket
 construction. `Reach::Public.connect` in `bitmagnet-dht` opens the connection.
@@ -1184,7 +1192,7 @@ retains the whole vector.
 
 The eight-line fixture is
 `testdata/parity/dht/dht_crawler_get_peers.jsonl`, with SHA-256
-`742ac43be446d14665028737df2fc7f9a84c2a3e364f87843ef57df0cc2c6ad7`.
+`fb04c22b2aabeed7a33c6a87425cb28ecec862ee765e75bdaa5354787b13b6c8`.
 It fixes one source-only row, three exact runtime rows, three deliberate
 Rust-owned-shutdown-delta rows, and one Go-only lane-error row. Runtime rows
 execute the actual `runGetPeers` and `requestPeersForHash` through a manual
@@ -1263,7 +1271,13 @@ caller can forget it:
   once.
 
 Go counts how many peers it has asked for each hash, in the histogram
-`bitmagnet_dht_crawler_peers_asked`. This port has the sums only.
+`bitmagnet_dht_crawler_peers_asked`. If nobody had the metadata, its result is the
+first of these that fits: `time` if the time was up, `no_room` if there was no
+memory for what one of the peers sent, `busy` if too many waited for the address of
+a peer in both of its turns, and `none`. This port has the sums only. A hash whose
+time was up counts as `out_of_time`, whatever else was in the way, and any other as
+`all_peers_failed`. In both programs, a hash for which there was no memory gets
+another turn, also after its time was up.
 
 The strict consumers replay rows in which none of these limits is reached.
 
@@ -1607,7 +1621,7 @@ whitespace checks. Those gates use no live PostgreSQL instance.
 
 Go oracle checkpoint `c6b365ab0a62000351baf76ec78cfca38506b5ee`
 generated `testdata/parity/dht/dht_crawler_scrape.jsonl` with SHA-256
-`326c07c3799b5e9dccb91b6d74cfd218712a2f0aaf4155a6c868e3f8af48414c`.
+`67f18a4f6dc7be5fd9bfd12735475e076bedca342937cd43f6a438fe4eaaa25b`.
 It contains exactly eight ordered rows:
 
 1. `production_source_factory_and_lifecycle_contract` (`SOURCE_ONLY`) pins the
@@ -1686,7 +1700,7 @@ the oracle checkpoint.
 Go oracle checkpoint `445385c62be25e221dfb8b8f3efe9a25abd0b364`
 generated `testdata/parity/dht/dht_crawler_persist_sources.jsonl` with
 SHA-256
-`3a8886c57e072e979904995083f7ee0c795de129cd3946cf993c80a820c4bb7b`.
+`eb373bbca1d36a5c0418b5803fe817a6cdcb5059d3448483289e764d9659e1e7`.
 It contains exactly four ordered, recursively strict-ready rows:
 
 1. `production_source_factory_batcher_lifecycle_model_sql_and_schema_contract`
@@ -1785,7 +1799,7 @@ documented above. They do not retroactively execute Go `runPersistSources`.
 Go oracle checkpoint `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`
 generated `testdata/parity/dht/dht_crawler_request_meta_info.jsonl` with
 SHA-256
-`7f5c919d9c6f74e289893bba573b13def5b7b1ccad6a84da6b2d017a71e40b84`.
+`24f4da064873e152fd197155f763122905926c2689021730142cb7c72aa02c83`.
 It contains exactly eight ordered rows:
 
 1. `production_source_factory_and_lifecycle_contract` (`SOURCE_ONLY`) pins the
