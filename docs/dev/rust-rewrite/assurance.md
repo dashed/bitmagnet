@@ -1107,7 +1107,7 @@ A connection on which PostgreSQL no longer answers soon loses its place in the p
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/connection.rs`
 - **Programs:** `bitmagnet-api`, `bitmagnet-dht-crawler-app`, `bitmagnet-processor`, `bitmagnet-queue`, `bitmagnet-search-serve`, `bitmagnet-torznab`
 - **Choke points:** `\breturn_to_pool\(` only in `bitmagnet-db/src/connection.rs`
-- **Ways around it:** Whoever takes a connection from sqlx's pool itself: sqlx asks it without a limit when it comes back, and its place can be lost for good. `bitmagnet-rs/checks/pool_calls.txt` lists them, among them the crawler's questions in `blocked_torrents.rs`, `pg_torrent_triage_lookup.rs` and `pg_torrent_v2_lookup.rs`, and `delete_and_block` of `bitmagnet-blocking`.
+- **Ways around it:** Whoever takes a connection from sqlx's pool itself: sqlx asks it without a limit when it comes back, and its place can be lost for good. `bitmagnet-rs/checks/pool_calls.txt` lists them, among them `delete_and_block` of `bitmagnet-blocking`.
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/silent_connections.spock`
 - **Evidence:** `model silent_connections::*`, `driver silent_connections::*`
