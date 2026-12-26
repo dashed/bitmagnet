@@ -179,6 +179,17 @@ model crawler_save::driven_as_before                                     ok in o
 model crawler_save::driven_with_several_jobs                             ok in only 1 states
 model crawler_save::whole_crawler                                        ok in only 1 states
 
+model import_saves::import_saves                                          ok
+model import_saves::one_importer_with_several_groups                      ok
+model import_saves::one_importer_with_a_large_group                       ok
+model import_saves::asks_first                                            ok
+model import_saves::bug_tries_again_blindly                               invariant State::no_change_is_undone
+model import_saves::bug_takes_silence_for_success                         invariant State::it_says_the_truth
+model import_saves::bug_a_group_is_lost_as_a_whole                        invariant State::only_bad_lines_are_refused
+model import_saves::bug_refuses_everything                                invariant State::only_bad_lines_are_refused
+model import_saves::bug_asks_for_what_has_not_changed                     step_property State::only_a_change_asks
+model import_saves::driven                                                ok in only 1 states
+
 model torrent_two_names::two_names                                     ok
 model torrent_two_names::wrong_filter                                  ok
 model torrent_two_names::wrong_about_a_row                             ok in only 51 states
@@ -524,6 +535,15 @@ model queue_worker::bug_dies_of_a_stop                                    step_p
 model queue_worker::bug_claims_after_a_stop                               invariant State::takes_nothing_after_a_stop
 model queue_worker::bug_polls_at_once                                     invariant State::waits_after_an_error
 model queue_worker::bug_refuses_everything                                property State::every_job_is_processed
+model refused_settles::others_get_done                                    ok
+model refused_settles::bug_forgets_it_at_once                             property State::whoever_can_be_settled_is
+model refused_settles::bug_leaves_it_alone_for_ever                       property State::whoever_can_be_settled_is
+model refused_settles::bug_gives_it_up                                    step_property State::a_refused_job_waits
+model refused_settles::known_limit_more_than_the_places                   property State::whoever_can_be_settled_is
+model refused_settles::known_limit_more_than_the_polls                    property State::whoever_can_be_settled_is
+model refused_settles::driven                                             ok
+model refused_settles::driven_before_the_repair                           ok in only 50 states
+model refused_settles::driven_with_one_place                              ok
 
 model same_torrent::known_limit_two_rows_for_one_torrent                  invariant State::at_most_one_row
 model same_torrent::one_worker_keeps_one_row                              ok in only 59 states
@@ -1079,6 +1099,11 @@ driver crawler_save::bug_real_crawler_takes_silence_for_success  works  diverges
 driver crawler_save::bug_real_crawler_takes_success_for_silence  works  diverges
 driver crawler_save::bug_real_crawler_goes_on_without_an_answer  works  diverges at State::save_unanswered in crawler
 
+driver import_saves::real_importer                                  works  ok in 100 runs, 8 of 8 actions
+driver import_saves::bug_real_importer_refuses_everything           works  diverges
+driver import_saves::bug_real_importer_takes_silence_for_success    works  diverges
+driver import_saves::bug_real_importer_takes_success_for_silence    works  diverges
+
 driver torrent_two_names::real_crawler                                     works  ok in 60 runs, 6 of 6 actions
 driver torrent_two_names::real_crawler_with_a_wrong_filter                 works  ok in 200 runs, 7 of 7 actions
 driver torrent_two_names::real_crawler_with_a_wrong_answer_about_a_row     works  ok in 60 runs, 4 of 4 actions
@@ -1214,6 +1239,13 @@ driver delete_jobs::looks_twice                                   works  diverge
 driver delete_jobs::blocks_only_what_is_gone                      works  diverges
 driver delete_jobs::does_block                                    works  diverges at State::write in filter
 driver delete_jobs::knows_what_it_deleted                         works  diverges at State::write in jobs
+
+driver refused_settles::process_torrent_worker                    works  ok in 40 runs, 3 of 3 actions
+driver refused_settles::before_the_repair                         works  ok in 10 runs, 2 of 2 actions
+driver refused_settles::with_one_place                            works  ok in 20 runs, 3 of 3 actions
+driver refused_settles::bug_forgets_it_at_once                    works  diverges at State::polls in tried
+driver refused_settles::bug_leaves_it_alone_for_ever              works  diverges at State::polls in tried
+driver refused_settles::bug_gives_it_up                           works  diverges at State::polls in waiting
 
 driver shared_filter::ours_and_go                                 works  ok in 30 runs, 8 of 8 actions
 driver shared_filter::two_of_ours                                 works  ok in 30 runs, 8 of 8 actions
@@ -1416,6 +1448,10 @@ test writer_load_pg::raw_snapshots_share_the_loaded_keyset_and_preserve_database
 test worker_pg::worker_loop::the_hard_cases_follow_the_model     ok
 test worker_pg::worker_loop::an_altered_run_is_refused           ok
 test worker_pg::worker_loop::the_workers_loop_follows_its_model  ok
+test worker_pg::refused_settles::a_job_that_cannot_be_settled_lets_the_others_pass  ok
+test worker_pg::refused_settles::a_job_that_cannot_be_split_lets_the_others_pass  ok
+test worker_pg::refused_settles::a_job_that_could_not_be_settled_is_done_after_the_repair  ok
+test worker_pg::refused_settles::a_server_in_trouble_puts_no_job_aside  ok
 test worker_pg::committed_effects::every_commit_of_a_split_is_a_step_of_the_model  ok
 test worker_pg::committed_effects::a_job_that_is_given_back_leaves_no_commit  ok
 test worker_pg::committed_effects::an_error_is_no_evidence_of_a_rollback  ok
@@ -1439,6 +1475,7 @@ test worker_pg::stale::a_job_does_not_wait_for_whoever_writes_one_of_its_torrent
 test worker_pg::stale::the_new_job_keeps_the_request  ok
 test worker_pg::stale::a_busy_torrent_is_left_alone_for_a_while  ok
 test worker_pg::stale::only_what_is_written_is_locked_and_no_more_than_it_takes  ok
+test worker_pg::stale::each_torrent_of_a_job_ends_in_one_place  ok
 test worker_pg::lost_replies::each_commit_can_fail_or_go_unheard  ok
 test worker_pg::start::the_program_takes_no_job_without_its_rights_on_the_filter  ok
 test worker_pg::rights::the_worker_needs_all_its_rights_and_no_more  ok
@@ -1948,11 +1985,15 @@ proof bitmagnet_hash_rest.the_last_two_bits_decide                         Class
 proof bitmagnet_hash_rest.whose_rest_is_over_first_makes_room              Classical.choice, Quot.sound, propext
 proof bitmagnet_hash_rest.with_a_place_for_each_hash_nothing_is_forgotten  Classical.choice, Quot.sound, propext
 
-proof Bitmagnet.Import.every_text_has_one_cut                    Quot.sound, propext
-proof bitmagnet_import_lines.a_line_comes_out_with_its_newline   Classical.choice, Quot.sound, propext
-proof bitmagnet_import_lines.no_more_is_held_than_the_limit      Classical.choice, Quot.sound, propext
-proof bitmagnet_import_lines.the_lines_are_those_of_the_text     Classical.choice, Quot.sound, propext
-proof bitmagnet_import_lines.where_a_piece_ends_does_not_matter  Classical.choice, Quot.sound, propext
+proof Bitmagnet.Import.every_text_has_one_cut                         Quot.sound, propext
+proof bitmagnet_import_lines.a_line_comes_out_with_its_newline        Classical.choice, Quot.sound, propext
+proof bitmagnet_import_lines.books.going_on_begins_as_late_as_it_can  Classical.choice, Quot.sound, propext
+proof bitmagnet_import_lines.books.going_on_leaves_no_line_out        Classical.choice, Quot.sound, propext
+proof bitmagnet_import_lines.books.the_counts_are_those_of_the_lines  Classical.choice, Quot.sound, propext
+proof bitmagnet_import_lines.no_more_is_held_than_the_limit           Classical.choice, Quot.sound, propext
+proof bitmagnet_import_lines.the_lines_are_those_of_the_text          Classical.choice, Quot.sound, propext
+proof bitmagnet_import_lines.where_a_piece_ends_does_not_matter       Classical.choice, Quot.sound, propext
+
 proof bitmagnet_job_plan.a_child_runs_as_its_reason_says  Classical.choice, Quot.sound, propext
 proof bitmagnet_job_plan.a_saved_b_failed_c_changed       Classical.choice, Quot.sound, propext
 proof bitmagnet_job_plan.a_split_is_smaller               Classical.choice, Quot.sound, propext
@@ -2027,6 +2068,26 @@ proof bitmagnet_routing_tree.get_mut_changes_one_value    Classical.choice, Quot
 proof bitmagnet_routing_tree.gets_in_while_there_is_room  Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.origin_never_gets_in         Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.put_adds_or_changes_nothing  Classical.choice, Quot.sound, propext
+
+proof bitmagnet_save_plan.each_find_has_one_verdict  Classical.choice, Quot.sound, propext
+proof bitmagnet_save_plan.each_row_is_in_one_chunk   Classical.choice, Quot.sound, propext
+proof bitmagnet_save_plan.it_follows_the_rule        Classical.choice, Quot.sound, propext
+proof bitmagnet_save_plan.no_torrent_is_saved_twice  Classical.choice, Quot.sound, propext
+proof bitmagnet_save_plan.nothing_is_lost            Classical.choice, Quot.sound, propext
+proof bitmagnet_save_plan.what_is_saved_is_right     Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.a_lost_reply_costs_no_other           Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.each_item_is_there_once               Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.it_ends                               Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.it_follows_the_rule                   Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.it_is_not_tried_again                 Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.nothing_is_saved_twice                Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.nothing_panics                        Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.one_refused_item_costs_no_other       Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.the_log_has_every_try                 Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.what_it_says_agrees_with_the_answers  Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.what_it_says_is_true                  Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.what_no_try_saves_is_given_up         Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.who_is_not_saved_was_tried_alone      Classical.choice, Quot.sound, propext
 
 proof bitmagnet_stage_ledger.each_place_does_one_thing    Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.every_history                 Classical.choice, Quot.sound, propext

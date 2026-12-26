@@ -80,7 +80,7 @@ impl Steps for ReprocessTorrents {
     type End = Jobs;
 
     async fn take(&self, write: Write) -> Result<Write<Jobs, usize>, Stopped> {
-        let locked = write.step(Torrents, async |mut transaction, ()| {
+        let locked = write.without_a_job(Torrents, async |mut transaction, ()| {
             lock(
                 &mut transaction,
                 &self.torrents,

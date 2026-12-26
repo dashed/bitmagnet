@@ -254,6 +254,8 @@ impl Deletes {
             )?,
             ProcessTorrentWorkerConfig {
                 sole: true,
+                // In the model any poll can take a job whose settle has failed.
+                abstain_cooloff: Duration::ZERO,
                 ..ProcessTorrentWorkerConfig::default()
             },
         );

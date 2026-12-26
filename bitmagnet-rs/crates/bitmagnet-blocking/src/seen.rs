@@ -57,7 +57,7 @@ pub async fn delete_seen(
     write: Write,
     seen: &BTreeMap<InfoHash, DateTime<Utc>>,
 ) -> Result<Write<Filter, usize>, NotDeleted> {
-    let held = write.step(Torrents, async |transaction, ()| {
+    let held = write.without_a_job(Torrents, async |transaction, ()| {
         lock_and_compare(transaction, seen).await
     });
     let deleted = held

@@ -112,21 +112,21 @@ impl Got {
     /// compile.
     fn step(self, kind: Lock, keys: Vec<i32>, sql: &'static str) -> Result<Step, Self> {
         macro_rules! ways {
-            ($($from:ident => $($to:ident)*;)*) => {
+            ($($from:ident => $($to:ident.$step:ident)*;)*) => {
                 match (self, kind) {
                     $($((Self::$from(write), Lock::$to) => Ok(Box::pin(async move {
                         let work = async move |tx: OpenTransaction<'_>, ()| lock(tx, kind, &keys, sql).await;
-                        Ok(Self::$to(write.step(place::$to, work).await?))
+                        Ok(Self::$to(write.$step(place::$to, work).await?))
                     })),)*)*
                     (got, _) => Err(got),
                 }
             };
         }
         ways! {
-            Nothing => Claim Torrents Sources Films;
-            Claim => Torrents Sources Films;
-            Torrents => Sources Films;
-            Sources => Films;
+            Nothing => Claim.step Torrents.without_a_job Sources.without_a_job Films.step;
+            Claim => Torrents.without_a_job Sources.without_a_job Films.step;
+            Torrents => Sources.without_a_job Films.step;
+            Sources => Films.step;
         }
     }
 

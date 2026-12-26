@@ -63,7 +63,7 @@ impl Steps for ChangeTags {
             TagChange::Set(tags) => (IfGone::Refuse, tags, SET),
         };
         let names: Vec<&str> = tags.iter().map(|Tag(name)| name.as_str()).collect();
-        let changed = write.step(Torrents, async |mut transaction, ()| {
+        let changed = write.without_a_job(Torrents, async |mut transaction, ()| {
             let there = lock(&mut transaction, &self.torrents, Lock::Alone, if_gone).await?;
             let changed = sqlx::query(statement).bind(bytes(&there)).bind(names);
             let rows = changed.fetch_all(&mut *transaction).await?;

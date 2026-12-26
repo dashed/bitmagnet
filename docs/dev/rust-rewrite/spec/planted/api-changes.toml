@@ -221,9 +221,9 @@ name = "a deletion locks the hints before the torrents"
 file = "crates/bitmagnet-blocking/src/seen.rs"
 edits = [
   { old = """
-    let held = write.step(Torrents, async |transaction, ()| {
+    let held = write.without_a_job(Torrents, async |transaction, ()| {
 """, new = """
-    let held = write.step(Torrents, async |mut transaction, ()| {
+    let held = write.without_a_job(Torrents, async |mut transaction, ()| {
         let hashes: Vec<_> = seen.keys().map(InfoHash::as_slice).collect();
         sqlx::query(
             "SELECT FROM public.torrent_hints WHERE info_hash = ANY($1::bytea[]) \\
