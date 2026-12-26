@@ -152,7 +152,7 @@ impl Write {
     ///
     /// # Errors
     ///
-    /// [`BoundedError::TimedOut`] at the limit, and otherwise what PostgreSQL reports.
+    /// As [`BoundedTransaction::begin`].
     pub async fn begin(pool: &PgPool, until: Instant) -> Result<Self, BoundedError> {
         Write::beside(Nothing, pool, until).await
     }

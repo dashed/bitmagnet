@@ -33,6 +33,7 @@ mod agg;
 mod bounded;
 mod changes;
 mod config;
+mod connection;
 mod deleted;
 mod error;
 mod goose;
