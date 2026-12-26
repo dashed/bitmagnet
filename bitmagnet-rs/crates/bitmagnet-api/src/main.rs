@@ -1,5 +1,7 @@
 //! The server of the JSON API.
 
+mod site;
+
 use std::fmt;
 use std::net::SocketAddr;
 use std::str::FromStr;
@@ -66,6 +68,9 @@ struct Serve {
     /// A server needs it to start.
     #[arg(long, env = "BITMAGNET_API_EXPECTED_GOOSE_VERSION")]
     expected_goose_version: Option<i64>,
+
+    #[command(flatten)]
+    react: site::ReactSettings,
 
     #[command(flatten)]
     search: Settings,
@@ -144,6 +149,7 @@ async fn answer(api: Api, serve: Serve, start: &mut Start) -> Result<Work> {
     let expected = serve.expected_goose_version.context(
         "set BITMAGNET_API_EXPECTED_GOOSE_VERSION to the version of the schema that the database has",
     )?;
+    let react = serve.react.routes(start).await?;
     let database = DbConfig::from_compatible_env()?;
     let pool = bitmagnet_db::connect(&database)
         .await
@@ -182,6 +188,10 @@ async fn answer(api: Api, serve: Serve, start: &mut Start) -> Result<Work> {
         version,
         time_limit: serve.time_limit,
     });
+    let router = match react {
+        Some(routes) => router.merge(routes),
+        None => router,
+    };
     Ok(Work::http_only(router, serve.time_limit))
 }
 

@@ -1729,5 +1729,4 @@ A program takes all its settings at the start, or ends there and names one that 
 
 CI fails if there is another one, or if one of these is wired up or gone.
 
-- `bitmagnet-api/src/react.rs`: The tests mount the optional React shell to compare it with Go. The binary leaves the app to Go during the transition for [#41](https://github.com/dashed/bitmagnet/issues/41).
 - `bitmagnet-graphql/src/normalize.rs`: For one test. Goes with GraphQL, see [#44](https://github.com/dashed/bitmagnet/issues/44).
