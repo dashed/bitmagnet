@@ -745,7 +745,7 @@ A claimed job runs unless it is late or can't be counted. What its handler says 
 - **Evidence:** `harness bitmagnet_queue::settlement::proofs::*`
 - **Proven:** A job runs exactly if its deadline hasn't passed and its counts can be written back. One that doesn't run fails for good, and its count stays (`harness bitmagnet_queue::settlement::proofs::a_job_runs_unless_it_is_late_or_miscounted`); Each answer of the handler leads to its one settlement with the count of this run, and only a job with tries left waits for another (`harness bitmagnet_queue::settlement::proofs::the_answer_of_the_handler_settles_the_job`); Each new try leaves one run less, so no job is retried for ever (`harness bitmagnet_queue::settlement::proofs::every_retry_leaves_one_run_less`)
 - **Refused:** 11 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
-- **Bounds:** None for the row, the answer and the draw. What PostgreSQL does with the settlement is outside, and so is the clock that says whether the deadline has passed. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
+- **Bounds:** None for the row, the answer and the draw. What PostgreSQL does with the settlement is outside, and so is the clock that says whether the deadline has passed. That it can store each error text is tested, not proven (`ErrorText`). Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
 - **Missing:** Nothing for level 5. Go decides the same in code of its own, which only the drivers check.
 - **Architecture:** Done: one function without I/O decides, and `claim.rs` writes what it says.
 - **Way to L5:** Kani, for every value.
