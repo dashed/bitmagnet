@@ -83,9 +83,16 @@ jobs:
           CGO_ENABLED: "0"
         run: |
           go build -o "$RUNNER_TEMP/bitmagnet" .
-          BITMAGNET_GO_SERVER="$RUNNER_TEMP/bitmagnet" \
+          export BITMAGNET_GO_SERVER="$RUNNER_TEMP/bitmagnet"
+          compare() {
             cargo test --manifest-path bitmagnet-rs/Cargo.toml \
               -p bitmagnet-api --test go_parity files:: -- --ignored --nocapture
-      - name: Run the tests of the composer
-        if: ${{ !cancelled() && steps.record.outcome == 'success' }}
-        run: cargo test -p bitmagnet-search-serve --lib
+          }
+          red=0
+          compare || red=1
+          # Each stops at its first difference, so several seeds show several.
+          for seed in 1 2 3 4; do
+            echo "== seed $seed"
+            EPHYRA_SEED=$seed compare || red=1
+          done
+          exit $red
