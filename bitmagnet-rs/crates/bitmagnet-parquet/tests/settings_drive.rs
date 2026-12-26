@@ -122,13 +122,13 @@ impl Program {
         if ran {
             return json!("Ran");
         }
-        // The first setting in the first line. If the program names none, that is no state of the model.
+        // The first setting in the first line.
         let first = said.lines().next().unwrap_or_default();
-        let names = SETTINGS
+        let named = SETTINGS
             .iter()
             .find(|setting| first.contains(setting.flag) || first.contains(setting.variable))
-            .map(|setting| setting.name);
-        json!({ "Refused": { "names": names, "shows_the_value": said.contains(SECRET) } })
+            .unwrap_or_else(|| panic!("the program names no setting: {said}"));
+        json!({ "Refused": { "names": named.name, "shows_the_value": said.contains(SECRET) } })
     }
 
     fn state(&self) -> Value {

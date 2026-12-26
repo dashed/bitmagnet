@@ -5,7 +5,7 @@ use std::error::Error as _;
 use std::ffi::{OsStr, OsString};
 
 use clap::error::{ContextKind, ContextValue, ErrorKind};
-use clap::{Command, Error, Parser};
+use clap::{Arg, Command, Error, Parser};
 
 /// Reads all settings of a program. If one is bad, the program ends here with exit code 2.
 ///
@@ -57,11 +57,16 @@ fn unreadable(command: &Command, arguments: &[OsString]) -> Option<String> {
     if fails_with(None) {
         return None;
     }
-    let mut variables = settings(command)
+    let name = variables(command)
         .into_iter()
-        .filter_map(|(_, variable)| variable);
-    let name = variables.find(|name| fails_with(Some(OsStr::new(name))))?;
-    Some(name.to_owned())
+        .find(|name| fails_with(Some(name)))?;
+    Some(name.to_string_lossy().into_owned())
+}
+
+fn variables(command: &Command) -> Vec<&OsStr> {
+    let own = command.get_arguments().filter_map(Arg::get_env);
+    own.chain(command.get_subcommands().flat_map(variables))
+        .collect()
 }
 
 /// The command as if none of its settings had a variable but those with this one.
