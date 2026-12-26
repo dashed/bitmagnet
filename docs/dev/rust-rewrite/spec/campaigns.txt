@@ -1493,6 +1493,7 @@ test queue_pg::lost_claims::a_late_job_fails_also_if_its_claim_was_lost  ok
 test queue_pg::lost_claims::a_note_from_before_the_last_settle_says_nothing  ok
 test queue_pg::lost_claims::the_cleanup_removes_the_notes_of_jobs_that_are_gone  ok
 test queue_pg::rights::a_worker_is_refused_what_is_not_its_own  ok
+test queue_pg::lost_claims::a_custom_queue_uses_the_rights_of_its_caller  ok
 test queue_pg::rights::a_producer_needs_its_rights_and_no_more  ok
 test writer_load_pg::the_version_is_that_of_the_rows_that_were_loaded              ok
 test writer_load_pg::raw_snapshots_share_the_loaded_keyset_and_preserve_database_values  ok

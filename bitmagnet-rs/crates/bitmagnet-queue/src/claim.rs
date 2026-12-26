@@ -214,6 +214,11 @@ const SETTLE_PROCESS_TORRENT_BATCH: SettleSql = SettleSql {
 #[derive(Debug, Clone)]
 pub enum Claim<'a> {
     /// The next due job of this queue.
+    ///
+    /// For a custom queue, the consumer needs read and update rights on
+    /// `queue_jobs`, read and write rights on `queue_job_starts`, and
+    /// `EXECUTE` on `queue_job_note_queue` and the five `queue_job_*_for`
+    /// functions of migration 46. These run with the caller's rights.
     Next(&'a str),
     /// The next due `process_torrent` job that `admission` takes and that is
     /// not one of `excluded_ids`.

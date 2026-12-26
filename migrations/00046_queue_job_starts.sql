@@ -302,7 +302,7 @@ $function$;
 DO $grant$
 BEGIN
   EXECUTE pg_catalog.format(
-    'GRANT SELECT, INSERT, UPDATE, DELETE ON public.queue_job_starts TO %I',
+    'GRANT SELECT, UPDATE, DELETE ON public.queue_job_starts TO %I',
     (
       SELECT pg_catalog.pg_get_userbyid(proowner)
       FROM pg_catalog.pg_proc
