@@ -3,7 +3,6 @@
 package gqlmodel
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
@@ -163,7 +162,7 @@ func seedQueueJobsAndVerifyGoOracle(t *testing.T, gormDB *gorm.DB, db *sql.DB) {
 		require.NoError(t, queryErr, "oracle case %q", cases[i].ID)
 		cases[i].Expected = queueJobsOracleExpectedFromGo(t, actual)
 	}
-	reconcileQueueJobsCorpus(t, cases)
+	reconcileCorpus(t, filepath.Join(queueJobsParityDir(t), "corpus.jsonl"), *updateQueueJobsParity, cases)
 }
 
 func queueJobsOracleCases() []queueJobsOracleCase {
@@ -317,32 +316,6 @@ func parseQueueJobsTime(t *testing.T, raw string) time.Time {
 	value, err := time.Parse(time.RFC3339, raw)
 	require.NoError(t, err)
 	return value
-}
-
-func reconcileQueueJobsCorpus(t *testing.T, cases []queueJobsOracleCase) {
-	t.Helper()
-	var actual bytes.Buffer
-	for _, oracle := range cases {
-		require.NoError(t, json.NewEncoder(&actual).Encode(oracle))
-	}
-	path := filepath.Join(queueJobsParityDir(t), "corpus.jsonl")
-	if *updateQueueJobsParity {
-		require.NoError(t, os.WriteFile(path, actual.Bytes(), 0o644))
-		return
-	}
-	expected, err := os.ReadFile(path)
-	require.NoError(t, err, "run with -update-queue-jobs-parity to regenerate")
-	if bytes.Equal(expected, actual.Bytes()) {
-		return
-	}
-	wantScanner := bufio.NewScanner(bytes.NewReader(expected))
-	gotScanner := bufio.NewScanner(bytes.NewReader(actual.Bytes()))
-	for line := 1; wantScanner.Scan() || gotScanner.Scan(); line++ {
-		if !bytes.Equal(wantScanner.Bytes(), gotScanner.Bytes()) {
-			t.Fatalf("queue.jobs oracle differs at line %d\nwant: %s\n got: %s", line, wantScanner.Bytes(), gotScanner.Bytes())
-		}
-	}
-	t.Fatal("queue.jobs oracle differs")
 }
 
 func queueJobsParityDir(t *testing.T) string {

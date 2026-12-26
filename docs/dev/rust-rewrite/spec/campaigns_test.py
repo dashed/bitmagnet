@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -739,6 +740,69 @@ model m  ok
             self.assertIn("driver s::new  works  ok in 300 runs", printed.getvalue())
             self.assertFalse((Path(scratch) / "kept").exists())
 
+    def test_a_driver_that_stands_still_is_ended_and_named(self):
+        listed = json.dumps([{"spec": "s.spock", "name": name, "seeds": 300, "entry": "drive-a.sh"}
+                             for name in ("stands", "goes_on")])
+        passes = json.dumps([json.loads(SPOCK_TEST)[0] | {"spec": "s.spock", "name": "goes_on"}])
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch = Path(scratch)
+            (scratch / "campaigns.txt").write_text(
+                "[job]\ndriver s::stands  works  ok in 300 runs\ndriver s::goes_on  works  ok in 300 runs\n")
+            (scratch / "spock").write_text(f"""#!/bin/sh
+case "$*" in
+  --version) echo spock 0.18.0 ;;
+  *--list*) echo '{listed}' ;;
+  *goes_on*) echo '{passes}' ;;
+  *) trap 'touch "{scratch}/cleaned"; exit' TERM
+     # What it starts has the same output, and doesn't listen.
+     (trap '' TERM; exec sleep 60) & echo $! >"{scratch}/child"; wait ;;
+esac
+""")
+            (scratch / "spock").chmod(0o755)
+            began = time.monotonic()
+            with mock.patch.multiple(campaigns, SPEC=scratch, LIST=scratch / "campaigns.txt", SPOCK=scratch / "spock",
+                                     DRIVER_MINUTES=0.05, PATIENCE=1):
+                results, broken = campaigns.collect(campaigns.drivers())
+            self.assertLess(time.monotonic() - began, 40)
+            self.assertEqual([name for name, *_ in results], ["tool spock", "driver s::goes_on"])
+            self.assertEqual(len(broken), 1, broken)
+            self.assertIn("test s.spock --test stands --json` stood still: it still ran after 0.05 minutes", broken[0])
+            self.assertTrue((scratch / "cleaned").exists())
+            self.assertTrue(self.has_ended(scratch / "child"))
+
+    def test_what_a_stopped_script_has_started_ends_too(self):
+        for sent in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(sent=sent), tempfile.TemporaryDirectory() as scratch:
+                child = Path(scratch) / "child"
+                (Path(scratch) / "spock").write_text(f"#!/bin/sh\nsleep 60 & echo $! >'{child}'; wait\n")
+                (Path(scratch) / "spock").chmod(0o755)
+                script = subprocess.Popen([campaigns.SPEC / "campaigns.py", "models"],
+                                          env=os.environ | {"SPOCK": f"{scratch}/spock"})
+                while not child.exists() or not child.read_text().strip():
+                    time.sleep(0.05)
+                script.send_signal(sent)
+                self.assertEqual(script.wait(timeout=30), 128 + sent)
+                self.assertTrue(self.has_ended(child))
+
+    def has_ended(self, file):
+        for _ in range(100):
+            # One that has ended is still there until somebody has asked for its exit code. In a container
+            # often nobody does, so that counts as not ended.
+            if not Path(f"/proc/{int(file.read_text())}").exists():
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_go_keeps_the_flags_of_the_workflow(self):
+        for flags, kept in (({}, ""), ({"GOFLAGS": "-timeout=5m -v"}, " -timeout=5m -v")):
+            with (tempfile.TemporaryDirectory() as scratch,
+                  mock.patch.dict(os.environ, {"GITHUB_JOB": "none", **flags}),
+                  contextlib.redirect_stdout(io.StringIO()) as printed):
+                if not flags:
+                    os.environ.pop("GOFLAGS", None)
+                campaigns.start(Path(scratch) / "kept")
+            self.assertIn(f"GOFLAGS=-exec={campaigns.SPEC / 'ran.sh'}{kept}\n", printed.getvalue())
+
     def test_everything_is_compiled_before_the_first_driver(self):
         scripts = sorted(campaigns.SPEC.glob("drive-*.sh"))
         with_cargo = [script for script in scripts if "cargo test" in script.read_text()]
@@ -990,7 +1054,7 @@ class Proofs(unittest.TestCase):
 
     def test_each_crate_is_read_by_itself(self):
         """Lean can't read two translations at once that each have a type of the same name."""
-        def run(*command, cwd):
+        def run(*command, cwd, **_):
             if command[-1] == "--short-version":
                 return "4.36.0"
             modules = command[command.index("--run") + 2:]
@@ -1281,7 +1345,7 @@ case "$(cat "$program" "$server")" in
 *three*) fails panicked a::b "it is 3" ;;
 *elsewhere*) fails elsewhere ;;
 *silent*) fails true ;;
-*hangs*) sleep 60 ;;
+*hangs*) exec sleep 60 ;;
 *aborts*) echo "it is 2" ;;
 *nameless*) printf 'test result: ok. 0 passed; 0 failed; 0 ignored\n' ;;
 *) printf 'test a::b ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored\n' ;;
@@ -1624,10 +1688,12 @@ class Evidence(unittest.TestCase):
         root = Path(scratch.name)
         for name, text in files.items():
             file = root / name.replace("__", "/").replace("_rs", ".rs").replace("_sh", ".sh").replace("_spock", ".spock")
+            file = file.with_name(file.name.replace("_json", ".json"))
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text(text)
         patched = mock.patch.multiple(evidence, ROOT=root, CRATES=root / "bitmagnet-rs/crates", SPEC=root / "spec")
-        cached = evidence.is_in, evidence.module_of, evidence.driven, evidence.built_from
+        cached = (evidence.is_in, evidence.module_of, evidence.driven, evidence.built_from, evidence.behind,
+                  evidence.routes, evidence.test_programs)
         for one in cached:
             one.cache_clear()
             self.addCleanup(one.cache_clear)
@@ -1645,6 +1711,66 @@ class Evidence(unittest.TestCase):
             self.repository(**{"bitmagnet-rs__crates__one__src__lib_rs": says,
                                "bitmagnet-rs__crates__one__src__proofs_rs": "fn holds() {}\n"})
             self.assertEqual(evidence.is_in("one::proofs::holds", "bitmagnet-rs/crates/one/src/lib.rs"), belongs, says)
+
+    def test_a_request_counts_only_if_this_test_sends_it_to_the_real_server(self):
+        starts, asks = 'env!("CARGO_BIN_EXE_one");\n', 'ask("/api/jobs");\n'
+        for main, jobs, why in (
+                (starts, asks, None),
+                (starts, 'format!("http://{address}/api/jobs");\n', None),
+                ("", asks, "does not start"),
+                (f"// {starts}", asks, "does not start"),
+                ('env!("CARGO_BIN_EXE_other");\n', asks, "does not start"),
+                # Only another test asks for it.
+                (starts + asks, "", "does not ask"),
+                (starts, f"// {asks}", "does not ask"),
+                (starts, f"other(); // {asks}", "does not ask"),
+                (starts, f"/* It was\n{asks}*/\n", "does not ask"),
+                (starts, 'ask("/api/jobs/old");\n', "does not ask"),
+                (starts, 'ask("/old/api/jobs");\n', "does not ask")):
+            self.repository(**{
+                "bitmagnet-rs__crates__one__openapi_json": '{"paths": {"/api/jobs": {"post": {}}}}',
+                "bitmagnet-rs__crates__one__tests__go__main_rs": f"mod jobs;\n{main}",
+                "bitmagnet-rs__crates__one__tests__go__jobs_rs": f'config("jobs_parity");\n{jobs}'})
+            for line in "generated jobs_parity", "test go::jobs::both":
+                with self.subTest(line=line, main=main, jobs=jobs), mock.patch.object(evidence, "noticed", return_value=1):
+                    said = evidence.not_asked(line, ["POST /api/jobs"], {"owner": [], "planted": ["planted/jobs.toml"]})
+                    self.assertTrue(said is None if why is None else said and why in said, said)
+
+    def test_a_test_runs_what_its_own_crate_needs_for_tests_and_not_what_a_crate_below_needs_for_them(self):
+        def crate(name, **tables):
+            lines = [f'[package]\nname = "{name}"']
+            lines += [f"[{table}]\n" + "\n".join(f'{one} = "1"' for one in names) for table, names in tables.items()]
+            return {f"bitmagnet-rs__crates__{name}__Cargo.toml": "\n".join([*lines, ""]),
+                    f"bitmagnet-rs__crates__{name}__src__lib_rs": ""}
+
+        self.repository(**{
+            **crate("top", dependencies=["below", "serde"], **{"dev-dependencies": ["helper", "tokio"]}),
+            **crate("below", **{"dev-dependencies": ["unseen"]}),
+            **crate("helper", dependencies=["deeper"], **{"dev-dependencies": ["unseen"]}),
+            **crate("deeper"), **crate("unseen"),
+            "bitmagnet-rs__crates__top__tests__whole_rs": 'fn whole() { Config::new().name("whole_runs"); }\n'})
+        for line in ("generated whole_runs", "test whole::whole"):
+            self.assertEqual(evidence.crates_run(line), {"top", "below", "helper", "deeper"}, line)
+        self.assertEqual(evidence.built_from("top"), {"top", "below"})
+        self.assertEqual(evidence.crates_run("generated nobody"), set())
+
+    def test_a_server_answers_with_what_it_is_built_from_and_not_with_what_its_tests_need(self):
+        self.repository(**{
+            "bitmagnet-rs__crates__one__Cargo.toml": """
+[dependencies]
+two = { path = "../two" }
+
+[dev-dependencies]
+three = { path = "../three" }
+""",
+            "bitmagnet-rs__crates__two__Cargo.toml": "", "bitmagnet-rs__crates__three__Cargo.toml": "",
+            "bitmagnet-rs__crates__one__openapi_json": '{"paths": {"/api/jobs": {"post": {}}}}',
+            "bitmagnet-rs__crates__one__tests__go_rs": 'env!("CARGO_BIN_EXE_one"); config("jobs"); ask("/api/jobs");\n'})
+        self.assertEqual(evidence.crates_run("generated jobs"), {"one", "two", "three"})
+        with mock.patch.object(evidence, "noticed", return_value=1):
+            for owner, why in {"two": None, "three": "the program one is built without three"}.items():
+                row = {"owner": [f"bitmagnet-rs/crates/{owner}/src/lib.rs"], "planted": ["planted/jobs.toml"]}
+                self.assertEqual(evidence.not_asked("generated jobs", ["POST /api/jobs"], row), why)
 
     def test_each_driver_says_something_about_the_crates_that_it_starts_itself(self):
         manifest = "[dependencies]\n"

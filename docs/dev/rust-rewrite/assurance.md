@@ -73,6 +73,10 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [What the manifest names is complete and on disk, whenever the power fails](#parquet-publish) | L1, L2, L3, L4 | L4 | P1 |
 | Search and storage | [Folding layers of the file search never changes an answer, and a deleted torrent never comes back](#parquet-layers) | none | L3 | P1 |
 | Search and storage | [Each search for torrents or files gets one answer in time, an error is never an empty page, and a path index that recovered is asked again](#search-answers) | L1, L2, L3 | L5 | P2 |
+| Search and storage | [The list of the queue jobs has each job that was asked for once, in the order that was asked for, and counts those of every queue](#queue-job-list) | L3 | L3 | P2 |
+| Search and storage | [How many jobs and torrents the API says there were in a minute, an hour or a day is what the database has](#counts-over-time) | none | L3 | P2 |
+| Search and storage | [A search for files or paths shows what the indexes and the database have, each file once and in the order that was asked for, and says so if more files match than it can show](#file-search) | none | L3 | P2 |
+| Search and storage | [A server says `up` only of what was up a short time ago, and answers in time, whatever PostgreSQL and the other servers do](#server-health) | L1, L2, L3 | L3 | P2 |
 | Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes](#search-pages) | none | L3 | P2 |
 | Search and storage | [A read with two statements gets the first answer that comes and leaves neither running, and slow reads don't take the connections from each other](#second-statement) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [Equal candidates of the path index keep their order when it writes a torrent again or merges its files](#path-index-order) | L1, L3 | L5 | P2 |
@@ -761,7 +765,7 @@ A commit whose reply is lost counts as unknown, never as done or as rolled back.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/bounded.rs`
 - **Programs:** `bitmagnet-processor`
-- **Choke points:** `\b(pool(\(\))?|connection)\s*\.begin(_with)?\(` only in `bitmagnet-blocking/src/filter.rs`, `bitmagnet-commit-trace/src/observer.rs`, `bitmagnet-content-search/src/pg.rs`, `bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-graphql/src/schema/torrent_tag_mutations.rs`, `bitmagnet-processor/src/load.rs`, `bitmagnet-processor/src/shadow.rs`, `bitmagnet-processor/src/writer_load.rs`, `bitmagnet-queue/src/claim.rs`, `bitmagnet-queue/src/producer_pg.rs`
+- **Choke points:** Semguard's rule [`save-outcome`](../../../bitmagnet-rs/.semguard/rules/save-outcome.dl); `\b(pool(\(\))?|connection)\s*\.begin(_with)?\(` only in `bitmagnet-blocking/src/filter.rs`, `bitmagnet-commit-trace/src/observer.rs`, `bitmagnet-content-search/src/pg.rs`, `bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-graphql/src/schema/torrent_tag_mutations.rs`, `bitmagnet-processor/src/load.rs`, `bitmagnet-processor/src/shadow.rs`, `bitmagnet-processor/src/writer_load.rs`, `bitmagnet-queue/src/claim.rs`, `bitmagnet-queue/src/producer_pg.rs`
 - **Ways around it:** Everybody who begins a transaction with sqlx: the files under `only_in`. One of them is no program's: `observer.rs` is a tool for tests, and writes only to a test database that is thrown away.
 - **Now:** L1, L2. The drivers lose replies on the commits of the real `process_torrent` worker, and those of `crawler_save.spock` on the crawler's. Both take a lost reply as unknown. The crawler commits through this owner, and the worker saves and deletes through it, but the worker's claim commits with sqlx and keeps the rule by itself. **So that is no level 3 for it.** Two tests of its own lose a reply too, `a_commit_without_an_answer_is_unknown` and `a_write_says_what_became_of_it`.
 - **Specification:** `docs/dev/rust-rewrite/spec/lost_replies.spock`
@@ -1005,6 +1009,74 @@ Each search for torrents or files gets one answer in time, an error is never an 
 - **Way to L5:** Kani on that function, for every answer of the index and every error.
 - **Done when:** The routers that the model refuses are refused by the proof as well.
 
+### queue-job-list
+
+The list of the queue jobs has each job that was asked for once, in the order that was asked for, and counts those of every queue.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/catalog/queue_jobs.rs`
+- **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
+- **Ways around it:** none known
+- **Now:** L3. The real server and Go's give the same answers, and all 8 bugs in `planted/jobs.toml` are noticed.
+- **Evidence:** `generated queue_jobs_parity`, `test go_parity::jobs::both_list_the_same_jobs`
+- **Asks the real server for:** `POST /api/queue/jobs`
+- **Refused:** 7 bugs planted in the code by [`planted/jobs.toml`](spec/planted/jobs.toml), when somebody starts them
+- **Bounds:** 300 generated databases with up to 12 jobs and 1,200 requests, on the real servers, beside Go's. Nothing changes between two pages.
+- **Missing:** No model, because this only reads. Pages while jobs come and go: a job that changes its place can be on two pages or on none.
+- **Architecture:** None.
+- **Way to L3:** Ephyra, against Go's server.
+- **Done when:** The bugs in `planted/jobs.toml` are noticed.
+
+### counts-over-time
+
+How many jobs and torrents the API says there were in a minute, an hour or a day is what the database has.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/catalog/metrics.rs`
+- **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
+- **Ways around it:** none known
+- **Now:** none. The real server and Go's give the same answers. **That gives no level 3 yet**, because the list `planted/metrics.toml` has not run.
+- **Evidence:** `generated metrics_parity`, `test go_parity::metrics::both_count_the_same`
+- **Asks the real server for:** `POST /api/queue/metrics`, `POST /api/torrents/metrics`
+- **Refused:** 10 bugs planted in the code by [`planted/metrics.toml`](spec/planted/metrics.toml), when somebody starts them
+- **Bounds:** 300 generated databases with up to 12 jobs and 12 torrents, and 1,200 requests for each of the two, on the real servers, beside Go's. Torrents are counted for eight days at the most, which Go does not limit, and for one request at a time. Whoever waits too long for that hears `busy`.
+- **Missing:** No model, because this only reads. That torrents are counted for one request at a time is checked by unit tests only.
+- **Architecture:** None.
+- **Way to L3:** Ephyra, against Go's server.
+- **Done when:** The bugs in `planted/metrics.toml` are noticed.
+
+### file-search
+
+A search for files or paths shows what the indexes and the database have, each file once and in the order that was asked for, and says so if more files match than it can show.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/files.rs`, `bitmagnet-rs/crates/bitmagnet-service/src/file_index.rs`, `bitmagnet-rs/crates/bitmagnet-search-serve/src/composer.rs`
+- **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
+- **Ways around it:** none known
+- **Now:** none. **No level yet**: neither this comparison nor the list `planted/files.toml` has run.
+- **Evidence:** `generated file_search_parity`, `test go_parity::files::both_find_the_same_files`
+- **Asks the real server for:** `POST /api/files/search`, `POST /api/files/paths/search`, `POST /api/files/paths/suggest`
+- **Refused:** 8 bugs planted in the code by [`planted/files.toml`](spec/planted/files.toml), when somebody starts them
+- **Bounds:** 300 generated databases with up to four torrents, some more that only the indexes still know, and four searches each, on the real servers, beside Go's. The two indexes are stand-ins that have the generated files. A search can show 500 files, and eight in this comparison.
+- **Missing:** No model, because this only reads. What happens when an index is slow or away belongs to `search-answers`. What the real indexes find is not compared here.
+- **Architecture:** None.
+- **Way to L3:** Ephyra, against Go's server.
+- **Done when:** The bugs in `planted/files.toml` are noticed.
+
+### server-health
+
+A server says `up` only of what was up a short time ago, and answers in time, whatever PostgreSQL and the other servers do.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/health.rs`
+- **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
+- **Ways around it:** none known
+- **Now:** L1, L2, L3.
+- **Specification:** `docs/dev/rust-rewrite/spec/health.spock`
+- **Evidence:** `model health::*`, `driver health::*`
+- **Refused:** L2: 6 in the same campaigns; 6 bugs planted in the code by [`planted/health.toml`](spec/planted/health.toml), when somebody starts them
+- **Bounds:** Two other servers, and up to five faults in a run of 60 steps. The clock stands still while the real code works.
+- **Missing:** The time that the program itself needs, as when the processor is busy.
+- **Architecture:** None.
+- **Way to L3:** Spock takes the steps with the real check, on a real PostgreSQL behind a relay.
+- **Done when:** The bugs in `planted/health.toml` are noticed, those of the old check among them.
+
 ### search-pages
 
 The pages of a torrent search neither skip nor repeat a torrent while nothing changes.
@@ -1135,6 +1207,7 @@ A page never shows an old answer as if it were the one to its question, and neve
 | Abstraction | Rules out | Now | Next |
 | --- | --- | --- | --- |
 | **A transaction with a limit and three answers**<br>`bitmagnet-db/src/bounded.rs` | A lost reply taken for success or for a rollback, a read that writes, a statement that hangs, a limit that somebody forgot | In use for reads, in which PostgreSQL refuses to write, for the cleanup of the queue, for both writers of the crawler, and as `Write` for the worker's save and deletion of torrents. Two answers only for `sqlx`, which is why the others have to move. | The claim. GraphQL's go with [#44](https://github.com/dashed/bitmagnet/issues/44). |
+| **A batch that is saved in parts**<br>`bitmagnet-db/src/save_in_parts.rs` | One bad item that costs the others, a batch given up because the database was busy, one that may be saved and is counted as refused, an item that ends twice or never | No program uses it yet. What follows from a try is decided in `bitmagnet-save-tries`, which is made so that it can be translated into Lean. `save_error.rs` says what an error means. | The writers of the importer, with its next pull request for [#40](https://github.com/dashed/bitmagnet/issues/40). Then those of the crawler, with [#230](https://github.com/dashed/bitmagnet/issues/230). They have a loop of their own until then. |
 | **One order for all locks**<br>`bitmagnet-db/src/write.rs` | Two transactions that wait for each other, also through a third one or through a second connection of the same program | The worker saves and deletes classified torrents with it. A step for a lock that comes too early doesn't compile. | The crawler's saves, the other deletions, the claim, and the importer. Then a rule that nobody begins a transaction that writes in another way. |
 | **A job for a change**<br>`bitmagnet-queue/src/producer_pg.rs` | A change that no job reads, a batch that fails because an equal job waits, two programs that disagree on what a duplicate is | One function in the database, so that Go and Rust share it, and rights can enforce it. | Every writer moves to it, and roles lose the right to insert jobs in any other way. |
 | **One loop for all queues**<br>`bitmagnet-queue/src/worker.rs` | A claim after a stop, a retry without a pause, a worker that ends on its first error | The batch worker and the `process_torrent` worker use it. The cleanup is a step of it. | Every new queue worker starts on it. |

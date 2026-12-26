@@ -44,7 +44,8 @@ pub(crate) struct Hits {
     pub(crate) total_count: u64,
     pub(crate) total_count_is_estimate: bool,
     pub(crate) has_next_page: bool,
-    /// More files match than all pages can show.
+    /// More files match than all pages can show. If the total is an estimate, only the last page can
+    /// tell.
     pub(crate) more_match: bool,
 }
 
@@ -132,14 +133,17 @@ impl FileIndex {
 
         let last = asked == self.window;
         let total_count = count.as_ref().map_or(0, |count| count.count);
+        let total_count_is_estimate = count.is_some_and(|count| count.estimated);
+        // An estimate can be too high, so it promises nothing.
+        let too_many = !total_count_is_estimate && total_count > self.window.into();
         let page = found.files.into_iter().take(widen(asked));
         let page = page.skip(widen(offset)).take(widen(limit));
         Ok(Hits {
             files: page.map(Hit::try_from).collect::<Result<_>>()?,
             total_count,
-            total_count_is_estimate: count.is_some_and(|count| count.estimated),
+            total_count_is_estimate,
             has_next_page: found.has_next && !last,
-            more_match: found.has_next && last || total_count > self.window.into(),
+            more_match: found.has_next && last || too_many,
         })
     }
 
@@ -397,6 +401,21 @@ mod tests {
             let asked = index.searches.lock().unwrap();
             let most = asked.iter().map(|it| it.pagination.as_ref().unwrap().limit);
             assert_eq!(most.max(), Some(7));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_estimate_does_not_say_that_more_files_match() {
+        let index = Index {
+            files: 8,
+            estimated: true,
+            ..Index::default()
+        };
+        let client = index.with_window(7).await;
+        for (offset, more_match) in [(0, false), (3, false), (6, true)] {
+            let hits = client.files(&page(3, offset)).await.unwrap();
+            assert!(hits.total_count_is_estimate);
+            assert_eq!(hits.more_match, more_match, "after {offset}");
         }
     }
 

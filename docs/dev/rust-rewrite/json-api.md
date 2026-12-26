@@ -367,7 +367,8 @@ same model and the same driver cover them. What differs is who stands in:
 **The pages end, and the answer says so.** The index of files gives the first 500 files of a search, and
 the path index names a limited number of torrents. Go offers a next page after the 500th file, and then
 refuses it. Here `hasNextPage` is `false` on the last page that can be shown, and `moreMatch` is `true`
-if more files match. Only a search for less finds those, for example with a filter.
+if more files match. Only a search for less finds those, for example with a filter. If `total` is an
+estimate, only the last page that can be shown says that more match, because an estimate can be too high.
 
 Other differences from Go, all of them meant:
 
