@@ -297,6 +297,33 @@ async fn of_several_lines_of_a_torrent_the_last_one_counts() {
 
 #[tokio::test]
 #[ignore = "requires BITMAGNET_IMPORTER_TEST_DATABASE_URL"]
+async fn only_a_local_import_shows_what_postgresql_said() {
+    let database = Database::copy("refusal").await;
+    let file = line(1, &json!({ "contentType": "movie", "title": REFUSED }));
+    let public = Settings {
+        show_database_errors: false,
+        ..Settings::with_id(None)
+    };
+    assert!(public.id.parse::<u64>().is_ok());
+    let local = Settings::with_id(Some("my file".to_owned()));
+    assert_eq!(local.id, "my file");
+    let refused = Verdict {
+        refused: 1,
+        ..complete(0)
+    };
+    let (verdict, said) = load(&database, local, &file).await;
+    assert_eq!(verdict, refused);
+    assert_eq!(said.len(), 1);
+    assert!(said[0].contains("the test refuses this"));
+    let (verdict, said) = load(&database, public, &file).await;
+    assert_eq!(verdict, refused);
+    assert_eq!(said, ["line 1 refused: the database refused the line"]);
+    assert_eq!(database.saved().await, Saved::default());
+    database.drop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires BITMAGNET_IMPORTER_TEST_DATABASE_URL"]
 async fn a_large_file_loses_only_its_bad_lines() {
     let database = Database::copy("large").await;
     let mut file = String::new();
