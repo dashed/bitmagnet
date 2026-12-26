@@ -764,6 +764,7 @@ A job whose process has died pauses before it runs again, so the others get thei
 - **Now:** L1, L2.
 - **Specification:** `docs/dev/rust-rewrite/spec/lost_claims.spock`
 - **Evidence:** `model lost_claims::*`
+- **Runs too, and counts for no level:** `test queue_pg::lost_claims::*`
 - **Refused:** L2: 13 in the same campaigns
 - **Bounds:** Three jobs and two workers. Pauses are counted in claims of others, up to 2, and up to 4 with two jobs that are lost each time.
 - **Missing:** A run of the driver with two real workers (`drive-lost-claims.sh`), for level 3. A handler whose session has ended goes on without its row. If its process dies after that, nobody sees it: at most one death for each ended session. If the claim of a living worker fails, it takes back its note on another connection. If it can't, or another worker is faster, or the note arrives only after a stop has taken it back, the job pauses once for nothing. A crash of PostgreSQL empties the table of the notes. The worker in Go writes no notes.

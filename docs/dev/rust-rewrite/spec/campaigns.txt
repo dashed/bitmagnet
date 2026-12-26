@@ -1329,6 +1329,16 @@ generated feed_text               passed 5000 tests, seed 20261224
 # Tests with a verdict of their own. Every test in the module or the Go package of one that is listed
 # needs a line. A skipped one ran no test.
 test queue_pg::rights::the_batch_worker_needs_all_its_rights_and_no_more  ok
+test queue_pg::lost_claims::a_job_whose_claim_was_lost_pauses_and_the_next_one_runs  ok
+test queue_pg::lost_claims::each_pause_is_longer_until_the_job_is_settled  ok
+test queue_pg::lost_claims::a_job_that_a_stop_drops_does_not_pause  ok
+test queue_pg::lost_claims::a_job_whose_settle_failed_does_not_pause  ok
+test queue_pg::lost_claims::a_worker_takes_back_no_note_of_another  ok
+test queue_pg::lost_claims::a_job_that_its_handler_leaves_does_not_pause  ok
+test queue_pg::lost_claims::a_handler_does_not_run_without_its_note  ok
+test queue_pg::lost_claims::a_late_job_fails_also_if_its_claim_was_lost  ok
+test queue_pg::lost_claims::a_note_from_before_the_last_settle_says_nothing  ok
+test queue_pg::lost_claims::the_cleanup_removes_the_notes_of_jobs_that_are_gone  ok
 test writer_load_pg::the_version_is_that_of_the_rows_that_were_loaded              ok
 test writer_load_pg::raw_snapshots_share_the_loaded_keyset_and_preserve_database_values  ok
 test worker_pg::worker_loop::the_hard_cases_follow_the_model     ok
