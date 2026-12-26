@@ -31,7 +31,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `lost_replies.spock` | If a commit of a job fails, or its reply is lost, does each torrent end up written, deleted or named by a job? | Yes, with 3 torrents and up to 3 faults. See [below](#a-commit-whose-reply-is-lost) |
 | `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
 | `blocked_hashes.spock` | Is the hash of a deleted torrent safe from the moment of the deletion, and who hears of it when? | Yes in Rust, where the transaction that deletes the torrent also writes the hash. **No in Go.** See [below](#where-a-blocked-hash-is-kept) |
-| `deletion_locks.spock` | Can transactions that delete torrents wait for each other? | Not ours: they take the torrents in the order of their hashes, and the filter last. Go's flush can still take two torrents in another order. See [below](#where-a-blocked-hash-is-kept) |
+| `deletion_locks.spock` | Can transactions that delete torrents wait for each other? | Not ours: they take the torrents in the order of their hashes, and the filter last. Nor for an importer that has its torrents before their hints. Go's flush can still take two torrents in another order, and Go's importer a hint before a torrent. See [below](#where-a-blocked-hash-is-kept) |
 | `lock_order.spock` | Can transactions wait for each other in a circle? | Not if each waits only for kinds of locks that come later than all it holds, takes several of one kind sorted and in one go, and counts what it took without waiting, and the claim on its other connection, as held. Without any one of these they can |
 | `two_statements.spock` | If PostgreSQL may take a bad plan for a read and a second statement is tried beside the first, does the read get the first answer that comes, and do slow reads not take the connections from each other? | Yes, with 3 reads and up to 3 connections, one of which is kept for second statements. The search of the JSON API and Torznab have it. See [below](#a-read-with-two-statements) |
 | `silent_connections.spock` | If PostgreSQL falls silent on some connections of a pool, does each soon lose its place, and does whoever waits for one get on or hear that there is none? | Yes, with up to 3 connections and 3 callers. See [below](#connections-that-fall-silent) |
@@ -323,6 +323,15 @@ PostgreSQL about these statements again. So it fails for a right that is missing
 No driver needs all rights of the batch worker: none of its jobs fails for good, and none asks for
 a type of content. So `the_batch_worker_needs_all_its_rights_and_no_more` in `queue_pg/rights.rs` calls
 each of its functions, and again without one right after the other.
+
+The crawler has a role too, `dht_crawler.sql`, and all tests of `save_pg` run it with that. Its
+`the_crawler_needs_all_its_rights_and_no_more` does all that the crawler asks of PostgreSQL, and again
+without one right after the other.
+
+**The `process_torrent` worker and the crawler compare their role with their file when they start**, and
+end if something is missing (`check_rights` of `bitmagnet-db`). So the file is the only list: what a
+deployment has to grant, what the tests grant, and what the program asks for. `planted/rights.toml` has
+the faults that this has to notice, in the check and in the file.
 
 `CONTRACT.md` of `bitmagnet-processor` has the same list for whoever deploys the `process_torrent`
 worker. The drivers themselves, and the Go worker beside a Rust one, stay superusers.
@@ -1040,7 +1049,8 @@ What each needs is shown by a `bug_` model:
   Go does it right too.
 - The filter's lock comes last, after the torrents, because Go's flush takes them in that order. The
   other way round, the two can wait for each other. `deletion_locks.spock` checks the order for
-  several torrents, which ours take in the order of their hashes.
+  several torrents, which ours take in the order of their hashes. Hints come after the torrents: a
+  deletion that locked them first could wait for an importer that waited for it.
 - A flush removes only the rows that it has read, in the transaction that writes the filter. It
   leaves out what has come back, and something has to start it.
 - Whoever has waited too long for the filter leaves the job as it was, and takes it again after a

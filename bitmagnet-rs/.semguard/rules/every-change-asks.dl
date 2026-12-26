@@ -1,0 +1,3 @@
+% Only the queue may implement Cover and discharge the jobs a write owes.
+door("bitmagnet_db::write::Cover", "crates/bitmagnet-queue/src/cover.rs").
+names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)

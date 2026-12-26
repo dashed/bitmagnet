@@ -24,7 +24,7 @@ edits = [
 ]
 caught_by = [
   { program = "pg", test = "tags_change_on_all_torrents_or_on_none", message = "left: 2 right: 0" },
-  { program = "model", driver = "real_endpoints", ends = "diverges", at = "commit" },
+  { program = "model", driver = "a_tag_is_saved", ends = "diverges", at = "commit" },
 ]
 
 [[bugs]]
@@ -35,7 +35,7 @@ edits = [
 ]
 caught_by = [
   { program = "pg", test = "a_reprocess_leaves_a_job_that_is_due_for_each_torrent", message = "retry 10 2 later" },
-  { program = "model", driver = "real_endpoints", ends = "diverges", at = "commit" },
+  { program = "model", driver = "a_failed_job_is_due_again", ends = "diverges", at = "commit" },
 ]
 
 [[bugs]]
@@ -77,14 +77,14 @@ edits = [
 ]
 caught_by = [
   { program = "pg", test = "a_reprocess_leaves_a_job_that_is_due_for_each_torrent", message = "left: 200 right: 404" },
-  { program = "model", driver = "real_endpoints", ends = "diverges", at = "commit" },
+  { program = "model", driver = "no_job_for_a_missing_torrent", ends = "diverges", at = "commit" },
 ]
 
 [[bugs]]
 name = "two that set the tags of a torrent leave those of both"
 file = "crates/bitmagnet-service/src/changes/tags.rs"
 edits = [
-  { old = "lock(transaction, &self.torrents, Lock::Alone, if_gone)", new = "lock(transaction, &self.torrents, Lock::Stays, if_gone)" },
+  { old = "lock(&mut transaction, &self.torrents, Lock::Alone, if_gone)", new = "lock(&mut transaction, &self.torrents, Lock::Stays, if_gone)" },
 ]
 caught_by = [
   { program = "pg", test = "two_that_set_the_tags_leave_those_of_one", message = "[\"1 a\", \"1 b\"]" },
@@ -95,17 +95,17 @@ caught_by = [
 name = "a tag is taken away before its torrent is locked"
 file = "crates/bitmagnet-service/src/changes/tags.rs"
 edits = [
-  { old = "        let (transaction, there) = lock(transaction, &self.torrents, Lock::Alone, if_gone).await?;", new = "        let (transaction, there) = match if_gone {\n            IfGone::LeaveOut => (transaction, self.torrents.clone()),\n            IfGone::Refuse => lock(transaction, &self.torrents, Lock::Alone, if_gone).await?,\n        };" },
+  { old = "            let there = lock(&mut transaction, &self.torrents, Lock::Alone, if_gone).await?;", new = "            let there = match if_gone {\n                IfGone::LeaveOut => self.torrents.clone(),\n                IfGone::Refuse => lock(&mut transaction, &self.torrents, Lock::Alone, if_gone).await?,\n            };" },
 ]
 caught_by = [
-  { program = "pg", test = "a_tag_is_taken_away_beside_a_deletion", message = "the deletion was ended" },
+  { program = "pg", test = "a_tag_is_taken_away_beside_a_deletion", message = "left: [\"torrent_tags\"]" },
 ]
 
 [[bugs]]
 name = "whoever adds a tag lets others write tags too"
 file = "crates/bitmagnet-service/src/changes/tags.rs"
 edits = [
-  { old = "        let (transaction, there) = lock(transaction, &self.torrents, Lock::Alone, if_gone).await?;", new = "        let kept = match &self.change {\n            TagChange::Add(_) => Lock::Stays,\n            TagChange::Remove(_) | TagChange::Set(_) => Lock::Alone,\n        };\n        let (transaction, there) = lock(transaction, &self.torrents, kept, if_gone).await?;" },
+  { old = "            let there = lock(&mut transaction, &self.torrents, Lock::Alone, if_gone).await?;", new = "            let kept = match &self.change {\n                TagChange::Add(_) => Lock::Stays,\n                TagChange::Remove(_) | TagChange::Set(_) => Lock::Alone,\n            };\n            let there = lock(&mut transaction, &self.torrents, kept, if_gone).await?;" },
 ]
 caught_by = [
   { program = "pg", test = "tags_are_added_beside_a_request_that_sets_them", message = "timed_out" },
@@ -129,7 +129,7 @@ edits = [
 ]
 caught_by = [
   { program = "pg", test = "tags_change_on_all_torrents_or_on_none", message = "torrents_not_found" },
-  { program = "model", driver = "real_endpoints", ends = "diverges", at = "commit" },
+  { program = "model", driver = "no_tag_on_a_missing_torrent", ends = "diverges", at = "commit" },
 ]
 
 [[bugs]]
@@ -149,7 +149,7 @@ edits = [
   { old = "ContentSearch::Local => &[\"apis_enabled\"],", new = "ContentSearch::Local => &[]," },
 ]
 caught_by = [
-  { program = "pg", test = "a_job_says_where_to_look", message = "left: Object {\"ClassifierFlags\": Object {}" },
+  { program = "pg", test = "a_job_says_where_to_look", message = "left: Object {\"InfoHashes\": Array [String(\"0000000000000000000000000000000000000002\")]}" },
 ]
 
 [[bugs]]
@@ -160,6 +160,7 @@ edits = [
 ]
 caught_by = [
   { program = "pg", test = "a_change_that_loses_a_deadlock_starts_again", message = "left: 503 right: 404" },
+  { program = "pg", test = "a_deletion_that_meets_an_importer_of_go_starts_again", message = "left: 503 right: 200" },
 ]
 
 [[bugs]]
@@ -180,14 +181,14 @@ edits = [
 ]
 caught_by = [
   { program = "pg", test = "a_deletion_takes_the_torrents_that_were_seen_and_blocks_them", message = "left: 200 right: 409" },
-  { program = "model", driver = "real_endpoints", ends = "diverges", at = "commit" },
+  { program = "model", driver = "an_import_survives_a_repeated_deletion", ends = "diverges", at = "commit" },
 ]
 
 [[bugs]]
 name = "a deletion says done, and does nothing"
 file = "crates/bitmagnet-blocking/src/seen.rs"
 edits = [
-  { old = "    for hash in &same {", new = "    for hash in same.iter().take(0) {" },
+  { old = "            delete_held(&mut transaction, &held).await?;", new = "            delete_held(&mut transaction, &[]).await?;" },
 ]
 caught_by = [
   { program = "pg", test = "a_deletion_takes_the_torrents_that_were_seen_and_blocks_them", message = "left: Object {\"deleted\": Number(2)} right: Object {\"deleted\": Number(0)}" },
@@ -198,11 +199,44 @@ caught_by = [
 name = "a deletion does not block"
 file = "crates/bitmagnet-blocking/src/seen.rs"
 edits = [
-  { old = "    if gone > 0 {", new = "    if gone > usize::MAX - 1 {" },
+  { old = "            if !deleted.is_empty() {", new = "            if deleted.len() > usize::MAX - 1 {" },
 ]
 caught_by = [
   { program = "pg", test = "a_deletion_takes_the_torrents_that_were_seen_and_blocks_them", message = "left: [] right: [1, 2]" },
   { program = "model", driver = "real_endpoints", ends = "diverges", at = "commit" },
+]
+
+[[bugs]]
+name = "a deletion waits for a crawler that has one of its sources"
+file = "crates/bitmagnet-blocking/src/seen.rs"
+edits = [
+  { old = "            if !busy.is_empty() {", new = "            if busy.len() > usize::MAX - 1 {" },
+]
+caught_by = [
+  { program = "pg", test = "a_deletion_and_a_scrape_never_wait_for_each_other", message = "timed_out" },
+]
+
+[[bugs]]
+name = "a deletion locks the hints before the torrents"
+file = "crates/bitmagnet-blocking/src/seen.rs"
+edits = [
+  { old = """
+    let held = write.without_a_job(Torrents, async |transaction, ()| {
+""", new = """
+    let held = write.without_a_job(Torrents, async |mut transaction, ()| {
+        let hashes: Vec<_> = seen.keys().map(InfoHash::as_slice).collect();
+        sqlx::query(
+            "SELECT FROM public.torrent_hints WHERE info_hash = ANY($1::bytea[]) \\
+             ORDER BY info_hash FOR UPDATE",
+        )
+        .bind(hashes)
+        .execute(&mut *transaction)
+        .await
+        .map_err(BlockError::Hold)?;
+""" },
+]
+caught_by = [
+  { program = "pg", test = "a_deletion_has_no_hint_while_it_waits_for_a_torrent", message = "timed_out" },
 ]
 
 [[bugs]]

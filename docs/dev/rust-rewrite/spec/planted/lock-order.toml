@@ -16,6 +16,10 @@ databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_processor_write
 cargo = "-p bitmagnet-processor --test persist_pg"
 databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_processor_writer_load_test" }
 
+[programs.jobs]
+cargo = "-p bitmagnet-queue --test ensure_job"
+databases = { BITMAGNET_QUEUE_TEST_DATABASE_URL = "bitmagnet_queue_test" }
+
 [[bugs]]
 name = "the sources come before their torrents"
 file = "crates/bitmagnet-lock-order/src/lib.rs"
@@ -129,4 +133,56 @@ edits = [
 ]
 caught_by = [
   { program = "worker_pg", test = "deletes::a_deletion_and_a_scrape_never_wait_for_each_other", message = "is no victim: " },
+]
+
+# A transaction that has changed torrents owes their jobs. The first two end alike: one job of two is missing.
+
+[[bugs]]
+name = "a change forgets what the one before it changed"
+file = "crates/bitmagnet-db/src/write.rs"
+edits = [
+  { old = "let mut owed = self.debt.owed();", new = "let mut owed = BTreeSet::new();\n        drop(self.debt.owed());" },
+]
+caught_by = [
+  { program = "jobs", test = "cover::the_jobs_have_each_changed_torrent_once", message = 'bbbb"]), 7, true)]' },
+]
+
+[[bugs]]
+name = "only the first job for the changed torrents is asked for"
+file = "crates/bitmagnet-queue/src/cover.rs"
+edits = [
+  { old = "ensure_jobs_statement(&jobs)", new = "ensure_jobs_statement(&jobs[..1])" },
+]
+caught_by = [
+  { program = "jobs", test = "cover::the_jobs_have_each_changed_torrent_once", message = 'bbbb"]), 7, true)]' },
+]
+
+[[bugs]]
+name = "a debt is paid without a job"
+file = "crates/bitmagnet-db/src/write.rs"
+edits = [
+  { old = "jobs.cover(transaction, changed).await?;", new = "if false {\n                    jobs.cover(transaction, changed).await?;\n                }" },
+]
+caught_by = [
+  { program = "jobs", test = "cover::the_jobs_have_each_changed_torrent_once", message = "left: []" },
+]
+
+[[bugs]]
+name = "a statement without RETURNING is taken for one that has changed nothing"
+file = "crates/bitmagnet-db/src/changed.rs"
+edits = [
+  { old = "if written != returned {", new = "if false {" },
+]
+caught_by = [
+  { program = "jobs", test = "cover::a_statement_says_which_torrents_it_has_changed", message = "it says nothing: " },
+]
+
+[[bugs]]
+name = "it makes a difference that PostgreSQL notices the limit first"
+file = "crates/bitmagnet-db/src/bounded.rs"
+edits = [
+  { old = "Some(QUERY_CANCELED) => {", new = "Some(\"\") => {" },
+]
+caught_by = [
+  { program = "jobs", test = "cover::it_makes_no_difference_who_notices_the_limit", message = "Err(Failed(Database(" },
 ]

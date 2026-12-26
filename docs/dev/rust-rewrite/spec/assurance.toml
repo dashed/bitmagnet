@@ -54,7 +54,7 @@ guarantees = ["crawler-save"]
 name = "One order for all locks"
 owner = "bitmagnet-rs/crates/bitmagnet-db/src/write.rs"
 rules_out = "Two transactions that wait for each other, also through a third one or through a second connection of the same program"
-state = "The worker saves and deletes classified torrents with it, and our own importer saves with it. A step for a lock that comes too early doesn't compile."
+state = "The worker saves and deletes classified torrents, the importer saves torrents and the JSON API makes its changes through `Write`. A step for a lock that comes too early does not compile."
 next = "The crawler's saves, the other deletions and the claim. Then a rule that nobody begins a transaction that writes in another way."
 guarantees = ["lock-order", "commit-outcome"]
 
@@ -1019,11 +1019,11 @@ part = "Queue"
 promise = "After a change of a torrent whose transaction calls `ensure_process_torrent_jobs`, a job reads it"
 owner = ["migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql", "bitmagnet-rs/crates/bitmagnet-queue/src/producer_pg.rs"]
 spec = ["docs/dev/rust-rewrite/spec/ensure_job.spock", "docs/dev/rust-rewrite/spec/job_splits.spock", "docs/dev/rust-rewrite/spec/job_due_now.spock", "bitmagnet-lean/Bitmagnet/Queue/EnsureJob.lean"]
-programs = ["bitmagnet-processor", "bitmagnet-dht-crawler-app"]
+programs = ["bitmagnet-api", "bitmagnet-dht-crawler-app", "bitmagnet-importer", "bitmagnet-processor"]
 levels = [1, 2, 3]
 evidence = ["model ensure_job::*", "driver ensure_job::*", "model job_splits::*", "driver job_splits::*", "model job_due_now::*", "driver job_due_now::*", "theorem Bitmagnet.Queue.EnsureJob.*", "generated ensure_job"]
 bounds = "None for the theorems. Two torrents and three transactions in the model, 60 runs of the driver in each of three setups, and 3,000 generated calls that nobody disturbs. For a job that is replaced by others, 80, 40 and 4 runs of two real workers, the first ones beside the call of the crawler, with up to three jobs. The program no longer has the order of statements from before migration 45, so a copy of them in the test takes it. For a job that is due now, one torrent, two users and the crawler."
-state = "The `process_torrent` worker calls it when it splits a job, and so do the batch job and the importers and crawlers of Go and Rust when they save torrents. That every program does is `every-change-asks`. When the JSON API asks to reprocess individual torrents, `due_now` makes the jobs due at the commit."
+state = "The crawlers and importers of Go and Rust call it when they save torrents. The batch job calls it too. When the `process_torrent` worker splits a job it passes the fingerprint of the job it holds, so a child with the same fingerprint gets its own job ([#356](https://github.com/dashed/bitmagnet/pull/356)). Only the JSON API asks for `due_now`, when a user reprocesses individual torrents ([#36](https://github.com/dashed/bitmagnet/issues/36)). The jobs are then due at the commit. The list of writers is in `every-change-asks`."
 missing = "A proof about the function itself. It is written in PL/pgSQL, and the theorems are about a definition in Lean."
 change = "None. One function in the database adds a job, or holds one that waits."
 technique = "Spock drives the real function. Lean proves the rule for any number of jobs, workers and changes, about a definition that is compared with the function."
@@ -1032,11 +1032,14 @@ priority = "P0"
 target = 3
 [guarantee.only_in]
 'ensure_process_torrent_jobs\(' = ["bitmagnet-queue/src/producer_pg.rs"]
+# Only the claim knows the fingerprint of the job whose lock this transaction holds.
+'ensure_jobs_beside_claim\(' = ["bitmagnet-queue/src/claim.rs"]
 # It gives a job new tries, which is right only if a person has asked. So no crawler and no worker may be here.
 'ensure_jobs_due_now\(' = ["bitmagnet-queue/src/producer_pg.rs", "bitmagnet-service/src/changes/reprocess.rs"]
 
 [[guarantee]]
 id = "every-change-asks"
+rules = ["every-change-asks"]
 part = "Queue"
 promise = "Every program that changes a torrent calls `ensure_process_torrent_jobs` in the same transaction"
 owner = ["migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"]
@@ -1234,6 +1237,27 @@ target = 3
 "test worker_pg::rights::*" = "testdata/roles/process_torrent.sql"
 
 [[guarantee]]
+id = "crawler-rights"
+part = "Crawler"
+promise = "The crawler starts only with all rights that it needs in the database, and needs none that isn't listed"
+owner = ["bitmagnet-rs/crates/bitmagnet-db/src/rights.rs", "testdata/roles/dht_crawler.sql"]
+programs = ["bitmagnet-dht-crawler"]
+levels = []
+evidence = ["test save_pg::rights::*"]
+state = "The program contains the file and compares its role with it before it binds a socket. The test takes each right away once: each time one of the crawler's statements fails, and the check names exactly this right. All tests of `save_pg` run the crawler with the role from the file. The `process_torrent` worker makes the same check with its own file."
+planted = ["planted/rights.toml"]
+controls = "One right too many is noticed too. A filter that another role made is refused without `SELECT` or without `UPDATE` on it, and passes with both."
+bounds = "The statements that the test knows, on PostgreSQL 16. The check is made at the start only."
+missing = "The real program in a network, `whole_crawler`, still connects as a superuser. A statement that is new in the crawler and not in the test shows only there. The other programs make no such check."
+change = "None."
+technique = "One list, which the program, the tests and a deployment read. Each right is taken away once."
+accept = "Every program that has a role compares it with its file when it starts."
+priority = "P1"
+target = 3
+[guarantee.runs]
+"test save_pg::rights::*" = "check_rights"
+
+[[guarantee]]
 id = "queue-cleanup"
 part = "Queue"
 promise = "The cleanup deletes a finished job once its time is up and never another one, and somebody does it in every step of the switch from Go to Rust and back"
@@ -1385,25 +1409,34 @@ needs = ["[#52](https://github.com/dashed/bitmagnet/issues/52)"]
 
 [[guarantee]]
 id = "lock-order"
+rules = ["lock-order"]
 part = "Classification and deletion"
 promise = "Transactions that are written with `Write` never wait for each other in a circle"
 owner = ["bitmagnet-rs/crates/bitmagnet-db/src/write.rs", "bitmagnet-rs/crates/bitmagnet-lock-order/src/lib.rs"]
-spec = ["docs/dev/rust-rewrite/spec/lock_order.spock", "bitmagnet-proofs/LockOrder/Spec.lean"]
-programs = ["bitmagnet-processor"]
+spec = ["docs/dev/rust-rewrite/spec/lock_order.spock", "docs/dev/rust-rewrite/spec/deletion_locks.spock", "bitmagnet-proofs/LockOrder/Spec.lean"]
+programs = ["bitmagnet-api", "bitmagnet-importer", "bitmagnet-processor"]
 levels = [1, 2, 3]
-evidence = ["model lock_order::*", "driver lock_order::*"]
-controls = "In the same campaigns: five models and two drivers without one of the rules. And six bugs of [`lock-order`](spec/planted/lock-order.toml), started by hand: four in the order and in the types, which the compiler has to refuse, and two in how a deletion takes the sources, which deadlock with a scrape."
+evidence = ["model lock_order::*", "driver lock_order::*", "model deletion_locks::*"]
+controls = "In the same campaigns: five models and two drivers without one of the rules. And six bugs of [`lock-order`](spec/planted/lock-order.toml), started by hand: four in the order and in the types, which the compiler has to refuse, and two in how a deletion takes the sources, which deadlock with a scrape. `api-changes` has two more, in the deletion by a user: one waits for a source, and one locks the hints before the torrents."
 state = "The driver takes the steps of the model with real transactions, and reads from PostgreSQL who has what and who waits for whom. Lean accepts the theorem for any number of transactions about the translation of `bitmagnet-lock-order`. **That is no level 5 yet**, because CI doesn't plant bugs that the proof has to refuse."
 by_construction = "Each step names the kind of lock that it may wait for, and the types have no step to an earlier kind or to the same one again. The compiler compares them with the order of `bitmagnet-lock-order`, for every pair of kinds. What a job writes begins after its claim."
-bypasses = "Everybody who begins a transaction in another way: the files under `only_in` of `commit-outcome`. Go's transactions have orders of their own: it writes the sources of a batch of scrapes in the order in which they arrived, without a lock on the torrents. A deletion by the worker waits for none of those rows. But the first source of a torrent waits for its deletion, by the foreign key, and then the batch fails."
+bypasses = "Everybody who begins a transaction in another way: the files under `only_in` here, but for `write.rs` itself, and those of `commit-outcome`. Go's transactions have orders of their own: it writes the sources of a batch of scrapes in the order in which they arrived, without a lock on the torrents. A deletion by the worker or by a user waits for none of those rows. But the first source of a torrent waits for its deletion, by the foreign key, and then the batch fails. Go's importer has no lock on the torrents whose hints it writes, so a user's deletion can still wait for it in a circle (`known_limit_an_importer_of_go`). Against that importer, torrents first is no better than hints first, only different. PostgreSQL ends one of the two after a second, and either of them starts again, Go's importer at most twice."
 bounds = "Up to three programs with one lock of each of four kinds, and two with two locks of each, in the model."
-missing = "The other writers: only the worker's save and deletion of versions use it so far. That a statement locks no more than its step says is not checked: foreign keys, triggers and unique indexes lock rows that it doesn't name. Nor that a program that holds a claim, or another transaction, says so with `Write::beside`."
+missing = "Other writers still use different transactions. The worker's save and deletion of versions, the importer and the JSON API use `Write`. Foreign keys, triggers and unique indexes may lock rows outside the declared step. Nothing checks that a caller holding another transaction or a claim declares it with `Write::beside`."
 change = "The list of files that begin a transaction in another way gets shorter with each writer that moves."
 technique = "Types for the order, Spock for what goes wrong without each rule, and Lean for any number of transactions."
 accept = "Only `bitmagnet-db` begins a transaction that writes, and CI plants bugs in the order that the proof refuses."
 priority = "P1"
 target = 5
 needs = ["[#239](https://github.com/dashed/bitmagnet/issues/239)", "[#52](https://github.com/dashed/bitmagnet/issues/52)"]
+[guarantee.only_in]
+'\bBoundedTransaction::begin\(' = [
+  "bitmagnet-db/src/write.rs",
+  "bitmagnet-dht-crawler/src/pg_save.rs",
+  "bitmagnet-queue/src/claim.rs",
+  "bitmagnet-queue/src/cleanup.rs",
+  "bitmagnet-queue/src/producer_pg.rs",
+]
 
 [[guarantee]]
 id = "deletions"

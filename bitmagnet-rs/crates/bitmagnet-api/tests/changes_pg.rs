@@ -29,7 +29,7 @@ use bitmagnet_service::{Changes, Search};
 use drive::Database;
 use futures::FutureExt as _;
 use serde_json::{json, Value};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use tower::ServiceExt as _;
 
 const TEMPLATE_URL: &str = "BITMAGNET_PROCESSOR_TEST_DATABASE_URL";
@@ -500,9 +500,8 @@ async fn a_change_that_loses_a_deadlock_starts_again() -> Result<()> {
 #[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
 async fn a_tag_is_taken_away_beside_a_deletion() -> Result<()> {
     with_a_database("api_untag_and_delete", async |world| {
-        // A deletion has the torrents, and takes their tags one after the other. The tags lie the other
-        // way round on disk. So a statement that starts with them has that of torrent 2 when it meets the
-        // deletion at torrent 1. PostgreSQL ends whoever looks first, and here that is the deletion.
+        // A deletion holds two torrents. Give the tags the reverse order so a remove that
+        // starts with tags may also block the deletion, depending on the scan plan.
         world
             .sql(
                 "INSERT INTO torrent_tags (info_hash, name, created_at, updated_at) \
@@ -521,6 +520,18 @@ async fn a_tag_is_taken_away_beside_a_deletion() -> Result<()> {
         .expect("a deletion");
         let deletes = async {
             world.waits(1).await;
+            // Look at the waiting request before unblocking it. Even an index scan that
+            // encounters torrent 1 first must take the torrent locks before writing tags.
+            let tables = world
+                .rows(
+                    "SELECT c.relname::text FROM pg_stat_activity AS a \
+                     JOIN pg_locks AS l USING (pid) JOIN pg_class AS c ON c.oid = l.relation \
+                     WHERE a.datname = current_database() AND a.wait_event_type = 'Lock' \
+                       AND l.granted AND c.relname IN ('torrents', 'torrent_tags') \
+                       AND l.mode IN ('RowShareLock', 'RowExclusiveLock') ORDER BY c.relname",
+                )
+                .await;
+            assert_eq!(tables, ["torrents"]);
             let second = sqlx::raw_sql("DELETE FROM torrents WHERE name = 'torrent 2'")
                 .execute(&mut *deletion)
                 .await;
@@ -590,6 +601,124 @@ async fn blocked(world: &World) -> Vec<u32> {
     (1..=3)
         .filter(|&n| blocked.contains(&all[n as usize - 1]))
         .collect()
+}
+
+/// A crawler writes the seeders of several torrents in the order in which they arrived, and has no lock
+/// on the torrents.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
+async fn a_deletion_and_a_scrape_never_wait_for_each_other() -> Result<()> {
+    with_a_database_set_up("api_delete_and_scrape", CIRCLES_STAY, async |world| {
+        const SCRAPE: &str = "UPDATE torrents_torrent_sources SET seeders = 7, updated_at = now() \
+             WHERE source = 'dht' \
+               AND info_hash = (SELECT info_hash FROM torrents WHERE name = $1)";
+        for order in [["torrent 1", "torrent 2"], ["torrent 2", "torrent 1"]] {
+            world
+                .sql(
+                    "INSERT INTO torrents (info_hash, name, size, private, created_at, updated_at) \
+                     SELECT decode(lpad(n::text, 40, '0'), 'hex'), 'torrent ' || n, 1, false, now(), \
+                       now() FROM generate_series(1, 2) AS n ON CONFLICT DO NOTHING; \
+                     INSERT INTO torrent_sources (key, name, created_at, updated_at) \
+                     VALUES ('dht', 'DHT', now(), now()) ON CONFLICT DO NOTHING; \
+                     INSERT INTO torrents_torrent_sources (source, info_hash, created_at, updated_at) \
+                     SELECT 'dht', info_hash, now(), now() FROM torrents ON CONFLICT DO NOTHING",
+                )
+                .await;
+            let created = world.rows(CREATED).await;
+            let seen = [1, 2].map(|n: u32| {
+                json!({ "infoHash": hash(n), "createdAt": created[n as usize - 1] })
+            });
+            let seen = json!({ "torrents": seen });
+            let mut crawler = world.admin.begin().await.expect("begin");
+            let first = sqlx::query(SCRAPE).bind(order[0]);
+            first.execute(&mut *crawler).await.expect("a scrape");
+            let scrapes = async {
+                // Long enough for a deletion to get to the sources, and to wait for this one if it does.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let second = sqlx::query(SCRAPE).bind(order[1]);
+                second.execute(&mut *crawler).await.expect("a scrape");
+                crawler.commit().await.expect("commit");
+            };
+            let (deleted, ()) = tokio::join!(world.done("/api/torrents/delete", &seen), scrapes);
+            // It started again until the scrape was over.
+            assert_eq!(deleted, json!({ "deleted": 2 }), "{order:?}");
+            assert_eq!(world.rows(NAMES).await, ["torrent 3"]);
+        }
+    })
+    .await
+}
+
+/// As Go's importer writes them: it has no lock on the torrents, but the first hint of one shares it, by
+/// the foreign key.
+const HINT: &str = "\
+    INSERT INTO torrent_hints (info_hash, content_type, created_at, updated_at) \
+    SELECT info_hash, 'movie', now(), now() FROM torrents WHERE name = $1 \
+    ON CONFLICT (info_hash) DO UPDATE SET updated_at = now()";
+
+async fn write_hint(connection: &mut PgConnection, torrent: &str) {
+    let written = sqlx::query(HINT).bind(torrent).execute(connection).await;
+    written.expect("PostgreSQL does not end the importer");
+}
+
+/// A request to delete the first two torrents. The second one has a hint.
+async fn first_two(world: &World) -> Value {
+    let mut admin = world.admin.acquire().await.expect("a connection");
+    write_hint(&mut admin, "torrent 2").await;
+    let created = world.rows(CREATED).await;
+    let seen = [1, 2].map(|n| json!({ "infoHash": hash(n), "createdAt": created[n as usize - 1] }));
+    json!({ "torrents": seen })
+}
+
+/// `bug_the_hints_before_the_torrents_beside_go` in `deletion_locks.spock`.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
+async fn a_deletion_has_no_hint_while_it_waits_for_a_torrent() -> Result<()> {
+    with_a_database_set_up("api_delete_and_import", CIRCLES_STAY, async |world| {
+        // The role has no right to lock hints. If it ever gets one, the order still has to be right.
+        world
+            .sql("GRANT SELECT, UPDATE ON torrent_hints TO PUBLIC")
+            .await;
+        let request = first_two(world).await;
+        let mut importer = world.admin.begin().await.expect("begin");
+        write_hint(&mut importer, "torrent 1").await;
+        let imports = async {
+            world.waits(1).await;
+            write_hint(&mut importer, "torrent 2").await;
+            importer.commit().await.expect("commit");
+        };
+        let deletes = world.done("/api/torrents/delete", &request);
+        let (deleted, ()) = tokio::join!(deletes, imports);
+        assert_eq!(deleted, json!({ "deleted": 2 }));
+        assert_eq!(world.rows(NAMES).await, ["torrent 3"]);
+    })
+    .await
+}
+
+/// `known_limit_an_importer_of_go` in `deletion_locks.spock`: the same two hints the other way round.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
+async fn a_deletion_that_meets_an_importer_of_go_starts_again() -> Result<()> {
+    with_a_database("api_delete_and_go", async |world| {
+        let request = first_two(world).await;
+        let mut importer = world.admin.begin().await.expect("begin");
+        // PostgreSQL ends whoever looks first, and this one never looks.
+        sqlx::raw_sql("SET LOCAL deadlock_timeout = '1min'")
+            .execute(&mut *importer)
+            .await
+            .expect("a superuser");
+        write_hint(&mut importer, "torrent 2").await;
+        let imports = async {
+            world.waits(1).await;
+            write_hint(&mut importer, "torrent 1").await;
+            importer.commit().await.expect("commit");
+        };
+        let deletes = world.done("/api/torrents/delete", &request);
+        // Both wait at the same time, and only the end of one of them gets the other one on.
+        let (deleted, (), ()) = tokio::join!(deletes, imports, world.waits(2));
+        assert_eq!(deleted, json!({ "deleted": 2 }));
+        assert_eq!(world.rows(NAMES).await, ["torrent 3"]);
+    })
+    .await
 }
 
 const NAMES: &str = "SELECT name FROM torrents ORDER BY name";
