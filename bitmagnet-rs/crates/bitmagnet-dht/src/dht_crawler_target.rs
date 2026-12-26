@@ -85,7 +85,7 @@ impl DhtCrawlerTargetRotator {
 
     /// [`Self::new`] with targets from outside, for the simulated crawler: with the same ones it does
     /// the same again.
-    pub fn from_source(
+    pub(crate) fn from_source(
         mut fill: DhtCrawlerTargetSource,
     ) -> Result<(DhtCrawlerTarget, Self), DhtCrawlerTargetError> {
         let (target, rotator) =
