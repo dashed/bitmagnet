@@ -96,9 +96,8 @@
 //! retry path instead: the resolver failures per torrent, as answered TMDB
 //! statuses do (see the `live` module). A failed TMDB key check is retried
 //! after a backoff rather than latched (`bitmagnet_tmdb::KeyCheckRetry`).
-//! Every error the worker stores in this mode has any `api_key` query value
-//! replaced by `REDACTED`, as Go's does. Split jobs and jobs failed at once
-//! are counted by reason ([`register_sole_metrics`]).
+//! Split jobs and jobs failed at once are counted by reason
+//! ([`register_sole_metrics`]).
 //!
 //! A torrent is deleted in the transaction that also blocks its hash and writes
 //! the rest of the job. If that fails, the attempt fails with Go's text, `blocking
@@ -117,7 +116,6 @@
 //! bound, so the check goes stale only when the loop is stuck outside them.
 
 use std::future::Future;
-use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -129,7 +127,6 @@ use bitmagnet_queue::{
     ProcessTorrentAdmission, ProcessTorrentParams, ProtocolId, QueueJob, QueuePgError, QueueStore,
     PROCESS_TORRENT,
 };
-use futures::FutureExt;
 use prometheus::{Gauge, HistogramVec, IntCounter, IntCounterVec};
 
 use crate::liveness::{WorkerLiveness, WorkerPhase};
@@ -565,39 +562,20 @@ impl ProcessTorrentWorker {
     }
 
     /// Run `job`; on a refusal, record its reason in `notes`.
-    ///
-    /// As the queue's only consumer, every error text it stores has its
-    /// `api_key` query values redacted ([`redact_api_key`]). A panic's text
-    /// is redacted under every admission: the panic is caught here, with the
-    /// queue's own text, rather than by the queue, which stores what it
-    /// catches as it is, and Go has no such text to keep.
     async fn handle(
         &self,
         job: DequeuedJob,
         admission: ProcessTorrentAdmission,
         notes: &JobNotes,
     ) -> JobVerdict {
-        let processed = AssertUnwindSafe(self.process(&job, admission, notes)).catch_unwind();
-        let verdict = match processed.await {
-            Ok(Ok(verdict)) => verdict,
-            Ok(Err(Refusal::Abstain(reason, text))) => {
-                let _ = notes.refused.set(reason);
-                JobVerdict::Abstain(text)
-            }
-            Ok(Err(Refusal::Fail(reason, text))) => {
-                let _ = notes.refused.set(reason);
-                JobVerdict::FailNow(text)
-            }
-            Ok(Err(Refusal::Split(reason, jobs))) => {
-                let _ = notes.refused.set(reason);
-                JobVerdict::Split(jobs)
-            }
-            Err(payload) => JobVerdict::Fail(redact_api_key(&format!(
-                "job handler panicked: {}",
-                panic_message(&*payload)
-            ))),
+        let (reason, verdict) = match self.process(&job, admission, notes).await {
+            Ok(verdict) => return verdict,
+            Err(Refusal::Abstain(reason, text)) => (reason, JobVerdict::Abstain(text)),
+            Err(Refusal::Fail(reason, text)) => (reason, JobVerdict::FailNow(text)),
+            Err(Refusal::Split(reason, jobs)) => (reason, JobVerdict::Split(jobs)),
         };
-        redacted_for(admission, verdict)
+        let _ = notes.refused.set(reason);
+        verdict
     }
 
     /// The job's verdict, or why and how it is refused.
@@ -1348,56 +1326,6 @@ fn refusal_lines(refused: &[(ProtocolId, WriterPlanError)]) -> String {
     lines.collect::<Vec<_>>().join("\n")
 }
 
-/// `text` with the value of each `api_key` query parameter replaced by
-/// `REDACTED`, as Go's `tmdb.redactAPIKey` does: its pattern
-/// `([?&]api_key=)[^&#"\s]*` replaced by `${1}REDACTED`. The Rust client
-/// never renders a request URL, so this is a backstop.
-pub(crate) fn redact_api_key(text: &str) -> String {
-    const KEY: &str = "api_key=";
-    let mut redacted = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(KEY) {
-        let value = at + KEY.len();
-        let after_key = &rest[value..];
-        if !(rest[..at].ends_with('?') || rest[..at].ends_with('&')) {
-            redacted.push_str(&rest[..value]);
-            rest = after_key;
-            continue;
-        }
-        let end = after_key
-            .find(|c: char| matches!(c, '&' | '#' | '"') || c.is_ascii_whitespace())
-            .unwrap_or(after_key.len());
-        redacted.push_str(&rest[..value]);
-        redacted.push_str("REDACTED");
-        rest = &after_key[end..];
-    }
-    redacted.push_str(rest);
-    redacted
-}
-
-/// A panic payload's text, as the queue renders it.
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
-    payload
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("non-string panic payload")
-}
-
-/// `verdict` with the error it stores redacted ([`redact_api_key`]) for the
-/// queue's only consumer; unchanged under any other admission.
-fn redacted_for(admission: ProcessTorrentAdmission, verdict: JobVerdict) -> JobVerdict {
-    match (admission, verdict) {
-        (ProcessTorrentAdmission::Sole, JobVerdict::Fail(error)) => {
-            JobVerdict::Fail(redact_api_key(&error))
-        }
-        (ProcessTorrentAdmission::Sole, JobVerdict::FailNow(error)) => {
-            JobVerdict::FailNow(redact_api_key(&error))
-        }
-        (_, verdict) => verdict,
-    }
-}
-
 /// Only database transport/query failures are retried as Go would retry them.
 /// Every other loader or composer error is a Rust capability or invariant
 /// limit, and occurs before any mutation, so the job is abstained.
@@ -1697,95 +1625,6 @@ mod tests {
                 ),
                 "{admission:?}"
             );
-        }
-    }
-
-    /// Go's `TestRedactAPIKey` cases, plus a key the pattern must leave alone
-    /// mid-word and a run of values.
-    #[test]
-    fn the_api_key_redaction_matches_gos_pattern() {
-        for (text, redacted) in [
-            (
-                "https://api.themoviedb.org/3/search/movie?api_key=abc123&query=x",
-                "https://api.themoviedb.org/3/search/movie?api_key=REDACTED&query=x",
-            ),
-            (
-                "https://h/3/movie/1?append_to_response=credits&api_key=abc123",
-                "https://h/3/movie/1?append_to_response=credits&api_key=REDACTED",
-            ),
-            (
-                "https://h/3/x?api_key=a%26b%22c&query=x",
-                "https://h/3/x?api_key=REDACTED&query=x",
-            ),
-            (
-                "https://h/3/x?api_key=&query=x",
-                "https://h/3/x?api_key=REDACTED&query=x",
-            ),
-            (
-                "https://h/3/x?api_key=abc123#top",
-                "https://h/3/x?api_key=REDACTED#top",
-            ),
-            (
-                r#"Get "http://h/3/x?api_key=abc123&query=x": dial tcp: connection refused, Attempt 2"#,
-                r#"Get "http://h/3/x?api_key=REDACTED&query=x": dial tcp: connection refused, Attempt 2"#,
-            ),
-            (
-                "a?api_key=k1 b?api_key=k2",
-                "a?api_key=REDACTED b?api_key=REDACTED",
-            ),
-            (
-                "https://h/3/x?my_api_key=k1&api_keys=k2&xapi_key=k3",
-                "https://h/3/x?my_api_key=k1&api_keys=k2&xapi_key=k3",
-            ),
-            ("?api_key=k1\tx", "?api_key=REDACTED\tx"),
-            ("&api_key=k1?api_key=k2", "&api_key=REDACTED"),
-            ("api_key=k1 ?API_KEY=k2", "api_key=k1 ?API_KEY=k2"),
-            ("no key at all", "no key at all"),
-        ] {
-            assert_eq!(redact_api_key(text), redacted, "{text}");
-        }
-    }
-
-    /// Only the queue's only consumer redacts, and only the errors it stores.
-    #[test]
-    fn only_a_sole_worker_redacts_its_stored_errors() {
-        let text = "job failed to process: Get \"http://h/3/x?api_key=k1\": timeout";
-        let redacted = "job failed to process: Get \"http://h/3/x?api_key=REDACTED\": timeout";
-        let sole = ProcessTorrentAdmission::Sole;
-        for (admission, verdict, expected) in [
-            (
-                sole,
-                JobVerdict::Fail(text.to_owned()),
-                JobVerdict::Fail(redacted.to_owned()),
-            ),
-            (
-                sole,
-                JobVerdict::FailNow(text.to_owned()),
-                JobVerdict::FailNow(redacted.to_owned()),
-            ),
-            (
-                sole,
-                JobVerdict::Abstain(text.to_owned()),
-                JobVerdict::Abstain(text.to_owned()),
-            ),
-            (sole, JobVerdict::Complete, JobVerdict::Complete),
-            (
-                ProcessTorrentAdmission::Organic { max_priority: 0 },
-                JobVerdict::Fail(text.to_owned()),
-                JobVerdict::Fail(text.to_owned()),
-            ),
-            (
-                ProcessTorrentAdmission::FlagsOffOrOn,
-                JobVerdict::Fail(text.to_owned()),
-                JobVerdict::Fail(text.to_owned()),
-            ),
-            (
-                ProcessTorrentAdmission::FlagsOff,
-                JobVerdict::Fail(text.to_owned()),
-                JobVerdict::Fail(text.to_owned()),
-            ),
-        ] {
-            assert_eq!(redacted_for(admission, verdict), expected, "{admission:?}");
         }
     }
 
