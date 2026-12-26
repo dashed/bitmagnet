@@ -1,14 +1,13 @@
 //! PostgreSQL composition for the Torznab adapter.
 
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::Router;
 use bitmagnet_common::metrics::{register_computed_counters, register_int_counter};
-use bitmagnet_db::{PgPool, Racer, Second};
+use bitmagnet_db::{PgPool, Racer, SecondEnds};
 use bitmagnet_search_query::{search_newest, NewestPage, SearchQueryError, TorznabSearchParams};
 use prometheus::IntCounter;
 use tokio::time::Instant;
@@ -50,32 +49,16 @@ static LEFT_OUT: LazyLock<IntCounter> = LazyLock::new(|| {
     )
 });
 
-/// How often a second statement had which end.
-static SECOND: [(Second, &str, AtomicU64); 4] = [
-    (Second::Won, "won", AtomicU64::new(0)),
-    (Second::Lost, "lost", AtomicU64::new(0)),
-    (Second::NotStarted, "not_started", AtomicU64::new(0)),
-    (Second::NoAnswer, "no_answer", AtomicU64::new(0)),
-];
+static SECOND: SecondEnds = SecondEnds::new();
 
 static SHOW_SECOND: LazyLock<()> = LazyLock::new(|| {
     register_computed_counters(
         "torznab_slow_searches_total",
         "Torznab searches whose first statement took long, by what became of the second one.",
-        "second",
-        || {
-            SECOND
-                .each_ref()
-                .map(|(_, name, count)| (*name, count.load(Relaxed)))
-        },
+        ["second"],
+        || SECOND.each(),
     );
 });
-
-fn count_second(end: Second) {
-    for (_, _, count) in SECOND.iter().filter(|(second, ..)| *second == end) {
-        count.fetch_add(1, Relaxed);
-    }
-}
 
 struct PgSearchClient {
     racer: Racer,
@@ -116,6 +99,6 @@ pub fn pg_router(config: Config, pool: PgPool, limits: SearchLimits) -> Router {
     // Or the metric would be missing until the first one.
     LazyLock::force(&LEFT_OUT);
     LazyLock::force(&SHOW_SECOND);
-    let racer = Racer::new(pool, limits.second_after, count_second);
+    let racer = Racer::new(pool, limits.second_after, |end| SECOND.count(end));
     router(config, Arc::new(PgSearchClient { racer, limits }))
 }

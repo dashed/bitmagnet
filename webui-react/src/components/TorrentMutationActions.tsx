@@ -2,7 +2,7 @@ import type { ChangeEvent, KeyboardEvent } from "react";
 import { useEffect, useId, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { type ContentLookup, useChange, useQuestion } from "../api";
+import { type ContentLookup, type SeenTorrent, useChange, useQuestion } from "../api";
 import { useToast } from "./toast";
 import { useDebouncedValue } from "../utils/debounce";
 import { useDialogFocus } from "../utils/dialogFocus";
@@ -21,15 +21,13 @@ import {
 } from "../utils/torrentMutationActions";
 import styles from "./TorrentMutationActions.module.css";
 
-export type TorrentActionItem = {
-  infoHash: string;
-  magnetUri: string;
-};
+export type TorrentActionItem = SeenTorrent & { magnetUri: string };
 
 type TorrentMutationActionsProps = {
   className?: string;
-  infoHashes: readonly string[];
   onDeleteSuccess?: () => void;
+  /** None of them twice. */
+  torrents: readonly SeenTorrent[];
 };
 
 type TorrentBulkActionsBarProps = {
@@ -104,8 +102,8 @@ export function TorrentBulkActionsBar({ items, onClearSelection }: TorrentBulkAc
 
         <TorrentMutationActions
           className={styles["bulkMutationPanels"]}
-          infoHashes={infoHashes}
           onDeleteSuccess={onClearSelection}
+          torrents={items}
         />
       </div>
     </section>
@@ -114,16 +112,17 @@ export function TorrentBulkActionsBar({ items, onClearSelection }: TorrentBulkAc
 
 export function TorrentMutationActions({
   className,
-  infoHashes,
   onDeleteSuccess,
+  torrents,
 }: TorrentMutationActionsProps) {
+  const infoHashes = useMemo(() => torrents.map(({ infoHash }) => infoHash), [torrents]);
   const classNames = className ? `${styles["actionPanels"]} ${className}` : styles["actionPanels"];
 
   return (
     <div className={classNames}>
       <TagActions infoHashes={infoHashes} />
       <ReprocessActions infoHashes={infoHashes} />
-      <DeleteActions infoHashes={infoHashes} onDeleteSuccess={onDeleteSuccess} />
+      <DeleteActions onDeleteSuccess={onDeleteSuccess} torrents={torrents} />
     </div>
   );
 }
@@ -170,8 +169,8 @@ function TagActions({ infoHashes }: { infoHashes: readonly string[] }) {
         }),
       });
     },
-    onUnknown: () => {
-      notify({ message: t("changes.unknown"), tone: "error" });
+    onUnclear: (outcome) => {
+      notify({ message: t(`changes.${outcome}`), tone: "error" });
     },
   });
 
@@ -386,8 +385,8 @@ function ReprocessActions({ infoHashes }: { infoHashes: readonly string[] }) {
     onDone: ({ infoHashes: queued }) => {
       notify({ message: t("actions.reprocess.success", { count: queued.length }) });
     },
-    onUnknown: () => {
-      notify({ message: t("changes.unknown"), tone: "error" });
+    onUnclear: (outcome) => {
+      notify({ message: t(`changes.${outcome}`), tone: "error" });
     },
   });
 
@@ -446,12 +445,9 @@ function ReprocessActions({ infoHashes }: { infoHashes: readonly string[] }) {
 }
 
 function DeleteActions({
-  infoHashes,
   onDeleteSuccess,
-}: {
-  infoHashes: readonly string[];
-  onDeleteSuccess?: () => void;
-}) {
+  torrents,
+}: Pick<TorrentMutationActionsProps, "onDeleteSuccess" | "torrents">) {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [acknowledged, setAcknowledged] = useState(false);
   const notify = useToast();
@@ -464,16 +460,16 @@ function DeleteActions({
         tone: "error",
       });
     },
-    onDone: ({ infoHashes: deleted }) => {
+    onDone: ({ torrents: deleted }) => {
       setDialogOpen(false);
       setAcknowledged(false);
       notify({ message: t("actions.delete.success", { count: deleted.length }) });
       onDeleteSuccess?.();
     },
-    onUnknown: () => {
+    onUnclear: (outcome) => {
       setDialogOpen(false);
       setAcknowledged(false);
-      notify({ message: t("changes.unknown"), tone: "error" });
+      notify({ message: t(`changes.${outcome}`), tone: "error" });
     },
   });
 
@@ -487,7 +483,7 @@ function DeleteActions({
   }
 
   function openDialog() {
-    if (infoHashes.length === 0 || deletion.isPending) {
+    if (torrents.length === 0 || deletion.isPending) {
       return;
     }
 
@@ -495,11 +491,13 @@ function DeleteActions({
   }
 
   function confirmDelete() {
-    if (!canConfirmDelete(infoHashes.length, acknowledged, deletion.isPending)) {
+    if (!canConfirmDelete(torrents.length, acknowledged, deletion.isPending)) {
       return;
     }
 
-    deletion.send({ infoHashes: [...infoHashes] });
+    deletion.send({
+      torrents: torrents.map(({ createdAt, infoHash }) => ({ createdAt, infoHash })),
+    });
   }
 
   const dialogRef = useDialogFocus(dialogOpen, closeDialog);
@@ -512,7 +510,7 @@ function DeleteActions({
         <div className={styles["buttonRow"]}>
           <button
             className={styles["dangerButton"]}
-            disabled={infoHashes.length === 0 || deletion.isPending}
+            disabled={torrents.length === 0 || deletion.isPending}
             onClick={openDialog}
             type="button"
           >
@@ -540,10 +538,10 @@ function DeleteActions({
             tabIndex={-1}
           >
             <h3 id="torrent-delete-dialog-title">
-              {t("actions.delete.dialogTitle", { count: infoHashes.length })}
+              {t("actions.delete.dialogTitle", { count: torrents.length })}
             </h3>
             <p className={styles["panelText"]}>
-              {t("actions.delete.dialogBody", { count: infoHashes.length })}
+              {t("actions.delete.dialogBody", { count: torrents.length })}
             </p>
             <p className={styles["warningText"]}>{t("actions.delete.warning")}</p>
             <label className={styles["checkboxRow"]}>
@@ -566,7 +564,7 @@ function DeleteActions({
               </button>
               <button
                 className={styles["dangerButton"]}
-                disabled={!canConfirmDelete(infoHashes.length, acknowledged, deletion.isPending)}
+                disabled={!canConfirmDelete(torrents.length, acknowledged, deletion.isPending)}
                 onClick={confirmDelete}
                 type="button"
               >
