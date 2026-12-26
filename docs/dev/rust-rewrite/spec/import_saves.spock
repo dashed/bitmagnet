@@ -700,6 +700,8 @@ test real_importer {
     steps = 40;
     strategy = random;
     disabled_every = 8;
+    // An importer doesn't say in which parts it will save its lines.
+    coverage = partial;
 }
 
 // Broken on purpose, so the tests must fail.
