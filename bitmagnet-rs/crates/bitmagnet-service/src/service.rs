@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use bitmagnet_db::PgPool;
 use bitmagnet_search_query::SearchBuildConfig;
 use bitmagnet_search_serve::{
-    gate, spawn_health_poller_with_metrics, Client, ClientConfig, Composer, ComposerConfig,
-    Disabled, HealthConfig, HealthState, PathsearchMetrics, PgSearch, SearchServe,
+    gate, spawn_health_poller_with_metrics, Client, Composer, ComposerConfig, Disabled,
+    HealthConfig, HealthState, PathsearchMetrics, PgSearch, SearchServe,
 };
 use tokio::task::JoinHandle;
 
