@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 
 use bitmagnet_search_query::{
-    build_query, search, Criteria, FacetRequest, HydrateOptions, InfoHash, Reader,
+    build_query, search, Criteria, FacetRequest, HydrateOptions, InfoHash, Racer, Reader,
     SearchBuildConfig, SearchOptions, SearchResultItem, TorrentContentFacet, TorrentContentOrder,
     TorznabSearchParams,
 };
@@ -102,7 +102,9 @@ async fn page(
         .with_has_next_page(true);
     options.query = text.map(str::to_owned);
     let config = SearchBuildConfig::default();
-    let found = search(reader(pool), &options, &config, HydrateOptions::default())
+    let racer = Racer::new(pool.clone(), Duration::ZERO, |_| {});
+    let hydrate = HydrateOptions::default();
+    let found = search(&racer, reader(pool), &options, &config, hydrate)
         .await
         .expect("search");
     let films = &found.aggregations[TorrentContentFacet::ContentType.key()].items;
