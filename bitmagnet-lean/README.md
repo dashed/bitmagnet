@@ -350,9 +350,6 @@ although the key is the same: the version of the row is its own then, and Postgr
 `World.step` has a write and a lock as two steps, and the program takes both for such a write. The theorems hold for
 both, in any order.
 
-The definition also has `deleteOnceFree`, a call that waits for whoever holds a torrent. The worker deleted like that in
-its timed flush, which is gone. No code does it any more, so nothing compares it.
-
 - **1,500 generated histories**, with three torrents and up to three open transactions beside ours. Each kind of step
   and each answer has to come up in at least one of a hundred, or the test fails. In four of ten, others may add
   associations without a lock on the torrent, as Go does.

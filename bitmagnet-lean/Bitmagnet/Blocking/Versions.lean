@@ -56,23 +56,19 @@ inductive Statement where
 /-- What `hold_unchanged` does in each round, and what it compares. -/
 structure Code where
   statements : List Statement
-  /-- A row that somebody else has locked is waited for, and not passed over. -/
-  waits : Bool := false
   /-- What was locked has to be what the second read finds. -/
   comparesLocked : Bool := true
   deriving DecidableEq, Repr
 
 /-- What the locks are for. -/
 inductive Hold where
-  | save | delete | deleteOnceFree
+  | save | delete
   deriving DecidableEq, Repr
 
 def Hold.code : Hold → Code
   | .save => { statements := [.locks .contents .update, .locks .torrent .noKeyUpdate, .readsAgain] }
   | .delete =>
     { statements := [.locks .contents .update, .locks .hint .update, .locks .torrent .update, .readsAgain] }
-  | .deleteOnceFree =>
-    { statements := [.locks .contents .update, .locks .hint .update, .locks .torrent .update, .readsAgain], waits := true }
 
 def Code.lockOf (code : Code) (which : Which) : Bool :=
   code.statements.any fun
@@ -296,7 +292,7 @@ def World.ours (rules : Rules) (ids : List Nat) (me : Tx) (w : World) : Event �
   | .passes => match w.mine.call with
     | some call => match call.todo, call.visiting with
       | .locks _ how :: _, some ((r, seen) :: rows) =>
-        if w.rows r ≠ some seen ∨ (!call.code.waits ∧ !w.isFree me r how) then
+        if w.rows r ≠ some seen ∨ !w.isFree me r how then
           some (w.withCall (some { call with visiting := some rows }))
         else none
       | _, _ => none
@@ -1741,10 +1737,10 @@ private theorem step_quiet {ids : List Nat} {me : Tx} {h : Nat} {rows : Row → 
       · -- It has no reason to pass this one over.
         cases eq
         exfalso
-        rcases why with changed | ⟨_, busy⟩
+        rcases why with changed | busy
         · exact changed ((quiet.same p).trans (listed _ List.mem_cons_self rfl))
         · have free : w.isFree me ⟨h, p⟩ how = true := isFree_iff.2 fun u s m => .inl (quiet.locks p (u, s) m)
-          rw [free] at busy; cases busy
+          simp [free] at busy
       · exact ⟨v, m⟩
     | finishes =>
       simp only [World.ours] at ours

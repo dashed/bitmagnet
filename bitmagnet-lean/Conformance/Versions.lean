@@ -188,7 +188,6 @@ def readStrength : String → Except String Strength
 def readHold : String → Except String Hold
   | "save" => pure .save
   | "delete" => pure .delete
-  | "deleteOnceFree" => pure .deleteOnceFree
   | hold => throw s!"nothing is held to {hold}"
 
 def readCall (json : Json) : Except String (Hold × List Nat) := do
