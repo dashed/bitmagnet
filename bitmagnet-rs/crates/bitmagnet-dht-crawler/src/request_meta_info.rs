@@ -1355,8 +1355,9 @@ mod tests {
         }
     }
 
-    /// The first peer fails in this way, and the second takes longer than the time that is left. Only
-    /// a busy address counts for less than the time: the hash had its turn.
+    /// The first peer fails in this way. The second is busy once, and then takes longer than the time
+    /// that is left, so a first one that is busy has had both of its turns. Only a busy address counts
+    /// for less than the time: the hash had its turn.
     #[tokio::test(start_paused = true)]
     async fn it_says_how_a_lookup_ends_whose_time_is_up() {
         use bitmagnet_dht::DhtWhichHashesRest;
@@ -1374,15 +1375,19 @@ mod tests {
             (|| Parse(ParseInfoError::TooLarge).into(), "unreadable", 0),
         ];
         for (fails, end, out_of_time) in cases {
+            let turns = TestAtomicUsize::new(0);
             let (input, worker, stats, _output, _) = worker(
                 1,
                 requester(move |_, peer| {
-                    Box::pin(async move {
-                        if peer != addr(1) {
-                            pending::<()>().await;
-                        }
-                        Err(fails())
-                    })
+                    if peer == addr(1) {
+                        return Box::pin(ready(Err(fails())));
+                    }
+                    match turns.fetch_add(1, TestOrdering::Relaxed) {
+                        0 => Box::pin(ready(
+                            Err(DhtRateLimitWaitError::WouldExceedDeadline.into()),
+                        )),
+                        _ => Box::pin(pending()),
+                    }
                 }),
                 allowing_checker(),
                 successful_blocker(),
