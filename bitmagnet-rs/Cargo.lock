@@ -1078,6 +1078,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "bitmagnet-blocking",
+ "bitmagnet-campaign",
  "bitmagnet-common",
  "bitmagnet-crawler-network",
  "bitmagnet-db",

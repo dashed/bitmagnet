@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use bitmagnet_db::Reader;
-use bitmagnet_queue::QueueJobStatus;
+use bitmagnet_queue::{without_url_queries, QueueJobStatus};
 use chrono::{DateTime, Utc};
 use sqlx::FromRow;
 
@@ -244,41 +244,9 @@ fn job(row: JobRow) -> Result<QueueJob> {
         priority: row.priority,
         run_after: row.run_after,
         ran_at: row.ran_at,
-        error: row.error.as_deref().map(without_queries),
+        error: row.error.as_deref().map(without_url_queries),
         created_at: row.created_at,
     })
-}
-
-/// The text with `?…` in place of the query of each URL.
-///
-/// A URL ends at a space. One that starts after a `"` ends at the next `"`, as it can have spaces if
-/// it is no valid one. A bracket does not end it, because a query can have one.
-fn without_queries(text: &str) -> String {
-    let mut shown = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(scheme_ends) = rest.find("://") {
-        let is_scheme = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
-        let is_quoted = rest[..scheme_ends]
-            .trim_end_matches(is_scheme)
-            .ends_with('"');
-        let (before, url) = rest.split_at(scheme_ends);
-        let ends = |c: char| c == '"' || (!is_quoted && c.is_whitespace());
-        let (url, after) = url.split_at(url.find(ends).unwrap_or(url.len()));
-        shown.push_str(before);
-        if let Some((address, query)) = url.split_once('?') {
-            shown.push_str(address);
-            shown.push_str("?…");
-            // What the sentence goes on with.
-            let of_the_query =
-                query.trim_end_matches([')', ']', '}', '\\', '\'', ':', ',', ';', '.']);
-            shown.push_str(&query[of_the_query.len()..]);
-        } else {
-            shown.push_str(url);
-        }
-        rest = after;
-    }
-    shown.push_str(rest);
-    shown
 }
 
 #[cfg(test)]
@@ -287,35 +255,6 @@ mod tests {
 
     #[test]
     fn an_error_shows_a_url_without_its_query() {
-        for (error, shown) in [
-            ("no URL? None at all", "no URL? None at all"),
-            ("at http://a.b/c: refused", "at http://a.b/c: refused"),
-            (
-                r#"Get "https://a.b/c?x=1&y=SECRET": timeout?"#,
-                r#"Get "https://a.b/c?…": timeout?"#,
-            ),
-            (
-                "request for url (https://a.b/c?x=(1)&y=SECRET): timeout",
-                "request for url (https://a.b/c?…): timeout",
-            ),
-            (
-                r#"parse "https://a.b/c?x=1 2&y=SECRET": not valid"#,
-                r#"parse "https://a.b/c?…": not valid"#,
-            ),
-            (
-                r#"{"error":"Get \"HTTPS://a.b?y=SECRET\": timeout"}"#,
-                r#"{"error":"Get \"HTTPS://a.b?…\": timeout"}"#,
-            ),
-            (
-                "http://a?SECRET http://b/?u=http://c?SECRET, and\nhttp://d?SECRET",
-                "http://a?… http://b/?…, and\nhttp://d?…",
-            ),
-            ("\"http://a.b/c?y=SECR", "\"http://a.b/c?…"),
-            ("é://ü?SECRET.", "é://ü?…."),
-            ("://", "://"),
-        ] {
-            assert_eq!(without_queries(error), shown, "{error}");
-        }
         let row = JobRow {
             id: "1".to_owned(),
             queue: "a".to_owned(),
