@@ -948,6 +948,7 @@ name = "bitmagnet-commit-trace"
 version = "0.1.0"
 dependencies = [
  "bitmagnet-blocking",
+ "bitmagnet-db",
  "bitmagnet-model",
  "serde_json",
  "spock_engine",
@@ -1004,6 +1005,7 @@ dependencies = [
  "bitmagnet-common",
  "bitmagnet-lock-order",
  "bitmagnet-model",
+ "bitmagnet-save-tries",
  "reqwest",
  "serde_json",
  "sqlx",
@@ -1022,6 +1024,8 @@ dependencies = [
  "bitmagnet-bloom",
  "bitmagnet-campaign",
  "bitmagnet-common",
+ "bitmagnet-hash-rest",
+ "bitmagnet-query-ids",
  "bitmagnet-routing-tree",
  "fastrand",
  "getrandom 0.3.4",
@@ -1047,7 +1051,6 @@ dependencies = [
  "bitmagnet-blocking",
  "bitmagnet-campaign",
  "bitmagnet-commit-trace",
- "bitmagnet-common",
  "bitmagnet-db",
  "bitmagnet-dht",
  "bitmagnet-metadata-exchange",
@@ -1078,6 +1081,7 @@ dependencies = [
  "axum",
  "bitmagnet-blocking",
  "bitmagnet-campaign",
+ "bitmagnet-commit-trace",
  "bitmagnet-common",
  "bitmagnet-crawler-network",
  "bitmagnet-db",
@@ -1198,6 +1202,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitmagnet-hash-rest"
+version = "0.1.0"
+
+[[package]]
 name = "bitmagnet-import-lines"
 version = "0.1.0"
 
@@ -1206,17 +1214,28 @@ name = "bitmagnet-importer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bitmagnet-db",
  "bitmagnet-import-lines",
  "bitmagnet-model",
  "bitmagnet-processor",
+ "bitmagnet-program",
+ "bitmagnet-queue",
  "bitmagnet-release",
  "chrono",
  "clap",
+ "futures",
  "hex",
  "serde",
  "serde_json",
+ "sqlx",
  "thiserror 2.0.18",
+ "tokio",
+ "tracing-subscriber",
 ]
+
+[[package]]
+name = "bitmagnet-job-plan"
+version = "0.1.0"
 
 [[package]]
 name = "bitmagnet-live-parity"
@@ -1229,6 +1248,7 @@ dependencies = [
  "bitmagnet-classifier",
  "bitmagnet-commit-trace",
  "bitmagnet-content-search",
+ "bitmagnet-db",
  "bitmagnet-dht",
  "bitmagnet-fts",
  "bitmagnet-import-lines",
@@ -1280,6 +1300,7 @@ version = "0.1.0"
 dependencies = [
  "bitmagnet-common",
  "bitmagnet-fts",
+ "rmp",
  "rmp-serde",
  "serde",
  "serde_json",
@@ -1324,6 +1345,7 @@ dependencies = [
  "bitmagnet-content-search",
  "bitmagnet-db",
  "bitmagnet-fts",
+ "bitmagnet-job-plan",
  "bitmagnet-model",
  "bitmagnet-program",
  "bitmagnet-queue",
@@ -1379,6 +1401,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitmagnet-query-ids"
+version = "0.1.0"
+
+[[package]]
 name = "bitmagnet-queue"
 version = "0.1.0"
 dependencies = [
@@ -1386,6 +1412,7 @@ dependencies = [
  "bitmagnet-batch-plan",
  "bitmagnet-campaign",
  "bitmagnet-db",
+ "bitmagnet-job-plan",
  "chrono",
  "fastrand",
  "futures",
@@ -1430,6 +1457,10 @@ name = "bitmagnet-save-plan"
 version = "0.1.0"
 
 [[package]]
+name = "bitmagnet-save-tries"
+version = "0.1.0"
+
+[[package]]
 name = "bitmagnet-search"
 version = "0.1.0"
 dependencies = [
@@ -1462,6 +1493,7 @@ name = "bitmagnet-search-query"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bitmagnet-campaign",
  "bitmagnet-common",
  "bitmagnet-db",
  "bitmagnet-diff",
@@ -3165,9 +3197,9 @@ dependencies = [
 
 [[package]]
 name = "hyper"
-version = "1.10.1"
+version = "1.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55281c53a1894c864990125767da440a4e630446785086f52523b20033b74498"
+checksum = "27b501faa50e7a26c3d3560ca625132f4078a17771f4810baf70475ae48cbe43"
 dependencies = [
  "atomic-waker",
  "bytes",

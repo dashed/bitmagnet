@@ -6,7 +6,7 @@
 //! somebody else has added and not committed yet.
 
 use super::*;
-use bitmagnet_queue::{ensure_jobs_after_commit, process_torrent_job, ProcessTorrentParams};
+use bitmagnet_queue::QueueJob;
 
 /// Three jobs in the order in which every caller asks for them, which is the one
 /// of their fingerprints.

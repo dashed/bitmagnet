@@ -1,7 +1,7 @@
-% Whatever the DHT programs send on their own passes Reach first.
+% Whatever the DHT programs send on their own passes a Door first.
 %
 % Others name the nodes and peers that we ask, and only public addresses count. So queries get
-% their sender from the way out in outbound.rs, and connections are opened there. The other files that have a
+% their sender from the way out in outbound.rs, and connections to who has passed are opened there. The other files that have a
 % TcpStream take connections of others.
 door("bitmagnet_dht::outbound::Reach::Anybody", "nobody").
 door("bitmagnet_dht::outbound::QueryWayOut", "crates/bitmagnet-dht/src/dht_runtime.rs").

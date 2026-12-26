@@ -20,6 +20,9 @@
 //! * [`Reader`] and [`BoundedTransaction`] — reads and writes with a time limit that
 //!   PostgreSQL keeps too.
 //! * [`Racer`] — reads with a second statement, for when the first one takes long.
+//! * [`SavesInParts`] — saves a batch so that one bad item costs no other, and a database that
+//!   can't save for a while costs nothing. [`SaveError`] says what an error means for that.
+//! * [`Pauses`] — how long to wait before the same is asked again.
 //!
 //! All queries use the runtime [`sqlx::query()`] API (not the compile-time
 //! `query!` macros), so the crate builds and tests green without a live
@@ -34,9 +37,12 @@ mod config;
 mod deleted;
 mod error;
 mod goose;
+mod pauses;
 mod pool;
 mod racer;
 mod reader;
+mod save_error;
+mod save_in_parts;
 mod stream;
 mod write;
 
@@ -53,9 +59,12 @@ pub use goose::{
     admit_pg, assert_goose_applied_head, read_goose_applied_head, GooseAppliedHead,
     GooseHeadMismatch, PgAdmissionError, GOOSE_VERSION_HISTORY_SQL, NEWEST_MIGRATION,
 };
+pub use pauses::Pauses;
 pub use pool::{connect, ping};
-pub use racer::{Racer, Second, Statement};
+pub use racer::{Racer, Second, SecondEnds, Statement};
 pub use reader::{Reader, Snapshot};
+pub use save_error::{Means, SaveError};
+pub use save_in_parts::{CanSave, Ended, InTheWay, SaveInParts, SavesInParts};
 pub use stream::{
     read_torrents_with_files, stream_changed_torrents, stream_torrents_for_index,
     stream_torrents_for_index_info_hashes, stream_torrents_with_files, TorrentForIndex,
