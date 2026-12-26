@@ -1953,6 +1953,11 @@ test changes_pg::a_purge_deletes_what_matches_and_nobody_has            ok
 test changes_pg::a_change_that_has_to_wait_too_long_changes_nothing     ok
 test changes_pg::a_change_that_loses_a_deadlock_starts_again            ok
 test changes_pg::the_web_app_changes_what_it_means_to                   ok
+test changes_pg::imports::the_http_import_keeps_line_numbers_and_returns_a_verdict  ok
+test changes_pg::imports::the_last_line_waits_for_the_commit_and_preserves_a_missing_reply  ok
+test changes_pg::imports::a_stop_finishes_the_group_and_names_the_next_line  ok
+test changes_pg::imports::a_client_leaves_while_postgresql_has_the_group  ok
+test changes_pg::imports::the_client_can_read_progress_before_ending_the_upload  ok
 
 # Ephyra, with the JSON API beside Go's GraphQL server.
 generated file_search_parity  passed 300 tests, seed 20261225
