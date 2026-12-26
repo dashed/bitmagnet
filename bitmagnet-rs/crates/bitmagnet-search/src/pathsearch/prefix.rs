@@ -44,7 +44,7 @@ impl Default for PrefixIndexConfig {
 }
 
 /// Normalize the path components that form suggestion entries.
-pub fn normalize_segments<'a>(
+fn normalize_segments<'a>(
     path: &'a str,
     cfg: &'a PrefixIndexConfig,
 ) -> impl Iterator<Item = String> + 'a {

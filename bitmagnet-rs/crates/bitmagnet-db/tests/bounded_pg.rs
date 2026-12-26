@@ -528,7 +528,7 @@ async fn a_write_says_what_became_of_it() {
         };
         Write::begin(&table.pool, Instant::now() + Duration::from_secs(2))
             .await?
-            .step(Torrents, async |transaction, ()| {
+            .without_a_job(Torrents, async |transaction, ()| {
                 insert(transaction, first).await
             })
             .await?
@@ -580,7 +580,7 @@ async fn a_part_of_a_step_can_be_taken_back() {
     let committed = Write::begin(&table.pool, Instant::now() + SOON)
         .await
         .expect("begin")
-        .step(Torrents, async |mut transaction, ()| {
+        .without_a_job(Torrents, async |mut transaction, ()| {
             for (number, stays) in [(1, true), (2, false), (3, true)] {
                 let mut part = transaction.begin().await?;
                 sqlx::query(table.sql("INSERT INTO NAME VALUES ($1)"))
@@ -612,7 +612,7 @@ async fn a_part_can_have_parts_of_its_own() {
     let committed = Write::begin(&table.pool, Instant::now() + SOON)
         .await
         .expect("begin")
-        .step(Torrents, async |mut transaction, ()| {
+        .without_a_job(Torrents, async |mut transaction, ()| {
             for (number, outer_stays, inner_stays) in [
                 (10, true, true),
                 (20, true, false),

@@ -6,7 +6,8 @@
 //! transaction in its `COMMIT`, until the driver lets go of a lock.
 //!
 //! Every reply is read back from the database: which torrents there are, who has locked them, what
-//! is blocked, and what each process waits for. The driver keeps what it asked for, and counts.
+//! is blocked, and what each process waits for. A process says itself what it still has to block. The
+//! driver keeps what it asked for, and counts.
 
 #[allow(dead_code)] // Its other users need the roles in it too.
 #[path = "../../bitmagnet-processor/tests/drive/mod.rs"]
@@ -178,6 +179,14 @@ impl SharedFilter {
         Ok(())
     }
 
+    /// Which transactions have written the pages of the filter.
+    async fn writers(&mut self) -> Result<Vec<String>> {
+        let writers = "SELECT DISTINCT xmin::text FROM pg_largeobject ORDER BY 1";
+        Ok(sqlx::query_scalar(writers)
+            .fetch_all(&mut self.admin)
+            .await?)
+    }
+
     /// Waits until each process is done or waits for a lock, and says for which one.
     async fn settled(&mut self) -> Result<BTreeMap<&'static str, String>> {
         let deadline = Instant::now() + TIMEOUT;
@@ -188,9 +197,12 @@ impl SharedFilter {
             // Whoever gets a lock has it as soon as the other lets go. So who doesn't have it here
             // does wait. But PostgreSQL tells a client of an error before it lets go of the locks of
             // that transaction. So who has answered is only done when it has none left.
+            // Autovacuum shortens the table of the large objects now and then, and holds it for a
+            // moment. Whoever waits for a whole table goes on by itself, so that is no step.
             let locks: Vec<(String, Option<String>)> = sqlx::query_as(
                 "SELECT a.application_name, CASE WHEN l.granted THEN NULL \
-                 WHEN l.locktype <> 'advisory' THEN 'ForATorrent' \
+                 WHEN l.locktype IN ('transactionid', 'tuple') THEN 'ForATorrent' \
+                 WHEN l.locktype <> 'advisory' THEN 'ForAMoment' \
                  WHEN l.objsubid = 2 THEN 'ToCommit' ELSE 'ForTheFilter' END \
                  FROM pg_locks l JOIN pg_stat_activity a USING (pid) \
                  WHERE a.datname = current_database()",
@@ -206,7 +218,9 @@ impl SharedFilter {
             for (name, process) in &self.processes {
                 match (process.asked.is_some(), waits.get(name)) {
                     (false, _) if !has_locks.contains(name) => at.insert(*name, "Idle".to_owned()),
-                    (true, Some(wait)) => at.insert(*name, (*wait).clone()),
+                    (true, Some(wait)) if *wait != "ForAMoment" => {
+                        at.insert(*name, (*wait).clone())
+                    }
                     _ => None,
                 };
             }
@@ -253,6 +267,29 @@ impl Drive for SharedFilter {
                 self.settled().await?;
                 if self.processes[name].refused {
                     return Ok("refused");
+                }
+            }
+            "can_wait" => {
+                let torrent = serde_json::from_value(args[1].clone())?;
+                let (_, process) = self.process(&args[0])?;
+                process.can_wait(torrent).await?;
+                self.settled().await?;
+            }
+            "interval_ends" => {
+                let (name, process) = self.process(&args[0])?;
+                let owes_nothing = process.owed.is_empty();
+                let before = self.writers().await?;
+                self.processes
+                    .get_mut(name)
+                    .context("a process")?
+                    .ask(BTreeSet::new())
+                    .await?;
+                self.settled().await?;
+                if owes_nothing {
+                    ensure!(
+                        before == self.writers().await?,
+                        "{name} owes nothing, and has written"
+                    );
                 }
             }
             "commit" => {
@@ -347,6 +384,9 @@ impl Drive for SharedFilter {
             "written": self.written,
             "refused": self.refused,
             "failed": each(&|_, process| json!(process.failed)),
+            "owed": each(&|_, process| json!(process.owed)),
+            // The model has it for those that break a rule.
+            "skips": [],
             "faults": self.faults,
             "returned": self.returned,
         }))
@@ -375,6 +415,8 @@ struct Process {
     refused: bool,
     /// It answered that it could not delete these, and was not asked again.
     failed: BTreeSet<u8>,
+    /// It said last that it still has to block these.
+    owed: BTreeSet<u8>,
     url: String,
     mistake: String,
 }
@@ -407,20 +449,33 @@ impl Process {
             asked: None,
             refused: false,
             failed: BTreeSet::new(),
+            owed: BTreeSet::new(),
             url: url.to_owned(),
             mistake: mistake.to_owned(),
         })
     }
 
+    /// To delete and block these at once, or whatever it still has to if there are none.
     async fn ask(&mut self, torrents: BTreeSet<u8>) -> Result<()> {
         let hashes: Vec<String> = torrents.iter().map(|&t| hash(t).to_string()).collect();
-        self.requests
-            .write_all(format!("{}\n", hashes.join(" ")).as_bytes())
-            .await?;
-        self.requests.flush().await?;
+        self.say(&hashes.join(" ")).await?;
         self.failed.retain(|torrent| !torrents.contains(torrent));
-        self.asked = Some(torrents);
+        self.asked = Some(&torrents | &self.owed);
         Ok(())
+    }
+
+    async fn can_wait(&mut self, torrent: u8) -> Result<()> {
+        self.say(&format!("can-wait {}", hash(torrent))).await?;
+        self.failed.remove(&torrent);
+        self.asked = Some(BTreeSet::new());
+        Ok(())
+    }
+
+    async fn say(&mut self, line: &str) -> Result<()> {
+        self.requests
+            .write_all(format!("{line}\n").as_bytes())
+            .await?;
+        Ok(self.requests.flush().await?)
     }
 
     /// What its transaction is to delete, going by the code. What it does delete is read from the
@@ -437,16 +492,19 @@ impl Process {
         let Ok(reply) = tokio::time::timeout(patience, self.replies.next_line()).await else {
             return Ok(());
         };
-        match reply?.as_deref() {
-            Some("done") => self.asked = None,
-            Some("refused") => (self.asked, self.refused) = (None, true),
-            Some(error) if error.contains(REFUSAL) => {
-                self.failed.extend(asked);
-                self.asked = None;
-            }
-            Some(error) => bail!("{error}"),
-            None => bail!("a process has ended"),
+        let reply = reply?.context("a process has ended")?;
+        // Ours has nothing left to do later, and says nothing about it.
+        let (answer, owed) = reply.split_once('\t').unwrap_or((&reply, ""));
+        match answer {
+            "done" => {}
+            "refused" => self.refused = true,
+            error if error.contains(REFUSAL) => self.failed.extend(asked - &self.owed),
+            error => bail!("{error}"),
         }
+        self.asked = None;
+        self.owed = (owed.split_whitespace())
+            .map(|hash| Ok(hash.parse::<InfoHash>()?.as_slice()[19]))
+            .collect::<Result<_>>()?;
         Ok(())
     }
 }
@@ -466,11 +524,12 @@ async fn process(url: &str) -> Result<()> {
     let mut kept = Vec::new();
     while let Some(request) = requests.next_line().await? {
         let hashes = request
-            .split(' ')
+            .split_whitespace()
             .map(|hash| hash.parse().map_err(|error| anyhow!("{hash}: {error}")))
             .collect::<Result<Vec<InfoHash>>>()?;
         let done = match mistake.as_str() {
-            "" => delete_and_block(&pool, &hashes)
+            // The second is a mistake of Go's.
+            "" | "skips-after-a-failure" => delete_and_block(&pool, &hashes)
                 .await
                 .map_err(anyhow::Error::from),
             "refuses-everything" => Err(anyhow!("refused")),

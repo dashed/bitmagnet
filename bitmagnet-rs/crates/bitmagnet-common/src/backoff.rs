@@ -5,7 +5,7 @@
 //! `bitmagnet-queue`.
 
 /// The longest wait of a loop that keeps failing.
-pub const LONGEST_WAIT_SECS: u64 = 300;
+const LONGEST_WAIT_SECS: u64 = 300;
 
 /// Seconds from one round of a loop to the next, after `failures` failed rounds in a row.
 ///

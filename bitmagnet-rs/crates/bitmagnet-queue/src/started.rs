@@ -16,7 +16,8 @@
 use std::io::Error as IoError;
 use std::time::Duration;
 
-use bitmagnet_db::BoundedTransaction;
+use bitmagnet_db::place::{Claim, Settled};
+use bitmagnet_db::{BoundedError, Commit, CommitError, Write};
 use sqlx::postgres::PgArguments;
 use sqlx::query::Query;
 use sqlx::{PgConnection, PgPool, Postgres};
@@ -144,13 +145,24 @@ async fn write(
     statement: Query<'_, Postgres, PgArguments>,
     limit: Duration,
 ) -> Result<(), sqlx::Error> {
-    BoundedTransaction::begin(pool, Instant::now() + limit)
+    // The other connection can still hold the claim. This one waits only
+    // for the note and releases it before any handler can start.
+    let write = Write::beside(Claim, pool, Instant::now() + limit)
         .await?
-        .execute(statement)
-        .await?
-        .commit()
-        .await
-        .map_err(|why| sqlx::Error::Io(IoError::other(why)))
+        .step(Settled, async move |mut tx, ()| {
+            statement
+                .execute(&mut *tx)
+                .await
+                .map(drop)
+                .map_err(BoundedError::in_step)
+        })
+        .await?;
+    let why = match write.commit().await {
+        Commit::Done(()) => return Ok(()),
+        Commit::RolledBack(error) => CommitError::RolledBack(error),
+        Commit::Unknown(error) => CommitError::Unknown(error),
+    };
+    Err(sqlx::Error::Io(IoError::other(why)))
 }
 
 /// In the transaction that has just claimed `job_id`: how often the job has paused

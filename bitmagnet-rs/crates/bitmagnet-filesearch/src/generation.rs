@@ -14,12 +14,20 @@ use std::time::Duration;
 
 use bitmagnet_parquet::generation::{Layer, Layout, Names};
 
-use crate::sql::{LayerPaths, LayerSet};
+/// One layer's server-controlled Parquet paths. The base layer has no
+/// tombstones; every newer layer is torrent-granular and carries them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerPaths {
+    pub fact: String,
+    pub agg_torrent_ext: String,
+    pub tombstones: Option<String>,
+}
 
 /// A resolved, immutable generation layer set plus identifying metadata.
 #[derive(Debug, Clone)]
 pub struct LoadedGeneration {
-    pub layers: LayerSet,
+    /// The first is the base, then come the segments, and the last is the current delta.
+    pub layers: Vec<LayerPaths>,
     pub base_version: String,
     pub manifest_version: u64,
     pub segment_count: usize,
@@ -59,7 +67,7 @@ pub fn resolve(layout: &Layout) -> Result<LoadedGeneration, GenError> {
         .ok_or_else(|| GenError::NoDelta(root()))?;
     let layers = layout.layers(&names).into_iter().map(paths_of).collect();
     Ok(LoadedGeneration {
-        layers: LayerSet::new(layers),
+        layers,
         base_version: version_of(base),
         manifest_version: manifest_version_of(&names),
         segment_count: names.segments().len(),
@@ -196,23 +204,14 @@ pub(crate) mod tests {
         let layout = tree();
         seal(&layout, 1, 150);
         let found = resolve(&layout).unwrap();
-        let facts: Vec<&str> = found
-            .layers
-            .layers
-            .iter()
-            .map(|layer| &*layer.fact)
-            .collect();
+        let facts: Vec<&str> = found.layers.iter().map(|layer| &*layer.fact).collect();
         let root = layout.root().display();
         let expected = ["base/v1", "seg/v150", "delta/v150"];
         assert_eq!(
             facts,
             expected.map(|dir| format!("{root}/{dir}/fact.parquet"))
         );
-        let hidden = found
-            .layers
-            .layers
-            .iter()
-            .map(|layer| layer.tombstones.is_some());
+        let hidden = found.layers.iter().map(|layer| layer.tombstones.is_some());
         assert_eq!(hidden.collect::<Vec<_>>(), [false, true, true]);
         assert_eq!(
             (found.base_version.as_str(), found.segment_count),

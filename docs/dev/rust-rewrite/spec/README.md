@@ -31,7 +31,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `lost_replies.spock` | If a commit of a job fails, or its reply is lost, does each torrent end up written, deleted or named by a job? | Yes, with 3 torrents and up to 3 faults. See [below](#a-commit-whose-reply-is-lost) |
 | `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
 | `blocked_hashes.spock` | Is the hash of a deleted torrent safe from the moment of the deletion, and who hears of it when? | Yes in Rust, where the transaction that deletes the torrent also writes the hash. **No in Go.** See [below](#where-a-blocked-hash-is-kept) |
-| `deletion_locks.spock` | Can transactions that delete torrents wait for each other? | Not ours: they take the torrents in the order of their hashes, and the filter last. Go's flush can still take two torrents in another order. See [below](#where-a-blocked-hash-is-kept) |
+| `deletion_locks.spock` | Can transactions that delete torrents wait for each other? | Not ours: they take the torrents in the order of their hashes, and the filter last. Nor for an importer that has its torrents before their hints. Go's flush can still take two torrents in another order, and Go's importer a hint before a torrent. See [below](#where-a-blocked-hash-is-kept) |
 | `lock_order.spock` | Can transactions wait for each other in a circle? | Not if each waits only for kinds of locks that come later than all it holds, takes several of one kind sorted and in one go, and counts what it took without waiting, and the claim on its other connection, as held. Without any one of these they can |
 | `two_statements.spock` | If PostgreSQL may take a bad plan for a read and a second statement is tried beside the first, does the read get the first answer that comes, and do slow reads not take the connections from each other? | Yes, with 3 reads and up to 3 connections, one of which is kept for second statements. The search of the JSON API and Torznab have it. See [below](#a-read-with-two-statements) |
 | `silent_connections.spock` | If PostgreSQL falls silent on some connections of a pool, does each soon lose its place, and does whoever waits for one get on or hear that there is none? | Yes, with up to 3 connections and 3 callers. See [below](#connections-that-fall-silent) |
@@ -70,6 +70,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `stage_gate.spock` | If one stage of the crawler gets places that another one gives up, does the budget hold meanwhile, and does each work keep its place? | Yes. A design, not built. See [below](#a-split-that-follows-the-measurements) |
 | `stage_tuner.spock` | If the split of the places follows what was measured, does it change only for a reason, keep only what is better, and never swing? | Yes, proven for every size. A design, not built. See [below](#a-split-that-follows-the-measurements) |
 | `program_frame.spock` | Does a program hear every signal, close things in order, and end within its limit whatever its work, a client or a closer does? | Yes, for the two DHT programs and the JSON API. See [below](#how-a-program-starts-runs-and-ends) |
+| `program_settings.spock` | Does a program start only with good settings, and otherwise name a bad one without showing its value? | Yes, for `bitmagnet-parquet`. The other programs come one by one. See [below](#how-a-program-reads-its-settings) |
 | `webui_question.spock` | Does a page of the web app ever show an old answer as if it were the one to its question, or wait forever, whatever the server and the person do? | No. **Before #41 it could, after a change, and said that a change had failed when only its answer was lost.** See [below](#what-the-web-app-asks) |
 
 ## What is established, and what isn't
@@ -1040,7 +1041,8 @@ What each needs is shown by a `bug_` model:
   Go does it right too.
 - The filter's lock comes last, after the torrents, because Go's flush takes them in that order. The
   other way round, the two can wait for each other. `deletion_locks.spock` checks the order for
-  several torrents, which ours take in the order of their hashes.
+  several torrents, which ours take in the order of their hashes. Hints come after the torrents: a
+  deletion that locked them first could wait for an importer that waited for it.
 - A flush removes only the rows that it has read, in the transaction that writes the filter. It
   leaves out what has come back, and something has to start it.
 - Whoever has waited too long for the filter leaves the job as it was, and takes it again after a
@@ -1053,13 +1055,19 @@ torrents there are and what is blocked, as PostgreSQL has them. Ours is broken o
 tests: it reads the filter before it waits, takes the filter before the torrents, deletes later what
 it has reported as failed, or refuses.
 
+Go's manager also keeps hashes that can wait, until a buffer is full or five minutes have passed. In the
+model that is `can_wait` and `interval_ends`. Nothing is written if nothing was blocked. The filter is read
+all the same, because others add to it. A deletion that failed is still owed, also if nobody blocks
+anything more: `bug_skips_the_write_after_a_failure` only looks for new hashes, and never blocks the old
+ones. Ours has nothing that can wait.
+
 In Rust, `block_and_commit` in `bitmagnet-blocking` is the only way to write the filter. It takes the
 transaction that has deleted the torrents, and commits it. So the filter's lock is always the last one,
 and nobody can delete with it and forget to block. `UnchangedTorrents` in `versions.rs` does that for
 a job. Nothing waits in memory, so there is no flush, on a timer or at the end. A worker that does not
 find a torrent of its job asks the filter: a blocked one is done, and only the others have failed.
 
-Go stays as it is. Its own deletions can still be forgotten, and a job that Go takes over after Rust
+Go keeps its buffer. Its own deletions can still be forgotten, and a job that Go takes over after Rust
 has deleted its torrent still fails.
 
 A torrent that is saved in the moment in which its hash is blocked stays, though it is blocked. Whoever
@@ -2695,6 +2703,27 @@ passes. And a start that blocks its own thread cannot be given up.
 spock test docs/dev/rust-rewrite/spec/program_frame.spock     # needs no database
 ```
 
+
+## How a program reads its settings
+
+`bitmagnet_common::settings::read` is the one way in: `main` calls it once, before anything else. A program
+takes all its settings there, or it ends with exit code 2 and says which one is bad and what is allowed. It
+leaves out what was there, because that can be a password in the wrong variable.
+
+In `program_settings.spock` somebody sets variables and flags and starts the program. A flag counts before its
+variable, and an empty value is the same as none. In `parquet` the real program gets them: a size or a number,
+nothing, a word that is no size, and bytes that are no text. The driver looks for that word in all that the
+program says.
+
+- **Before,** `bitmagnet-parquet` read `BITMAGNET_SORT_MEMORY` and `BITMAGNET_SORT_THREADS` each time it merged
+  or sorted. A bad one ended that command in the middle, and no other command noticed.
+- **What the model leaves out:** which value the program takes in the end. `publish_pg` folds with two sizes of
+  memory, and the tests of `duck.rs` have the arithmetic.
+
+```sh
+spock test docs/dev/rust-rewrite/spec/program_settings.spock     # needs no database
+```
+
 ## Comparing whole jobs with Go
 
 The models say who runs a job and when. What a job writes has no model, because there Go's own code
@@ -3034,6 +3063,8 @@ Messages with other keys or in another order are not proven yet.
 - The stages are told to drop what they have only if the time is up, or if one of them has ended too early or badly. The
   maintenance is dropped only if the time is up.
 - Whatever still runs has been told all that it needs to end. It is over exactly when everything has ended.
+- The end is clean if and only if somebody outside asked for it and everything has ended well. A failure is not forgotten,
+  whatever ends well after it.
 
 A proof begins with any state that keeps an invariant. Two more say that the machine begins in such a state, and that
 each step leads to one. So nothing here has a bound.
@@ -3161,6 +3192,22 @@ a handler ends: a job whose worker dies keeps its row, and no try is counted.
   second less than a day. With a longer one the program refuses to start.
 
 That the frame keeps to these times is for [its model and driver](#how-a-program-starts-runs-and-ends).
+
+### What a program does after what
+
+`order.rs` in `bitmagnet-program`, for every way in which the work, the HTTP server and a closer can end:
+
+- What was registered last is closed first, and each one once. A panic of one keeps none of the others from closing. If
+  the time is over, the rest stays as it is.
+- Nothing is closed while the work, a part beside it or a handler may still use it.
+- A program whose start fails closes what it had registered until then.
+- A program is clean if and only if a signal stopped it, its work ended well or never began, nothing of it was left, no
+  request was lost, all closers ended well and the metrics server too. This one is proven for up to four closers, the
+  others for any number.
+- Nothing that ends later hides how the work or the server ended.
+
+Each step can be answered once, and only its answer leads to the next. So a frame that leaves one out does not compile.
+What the frame answers, for example that a closer has panicked, is for its model and driver.
 
 ### What is trusted
 
