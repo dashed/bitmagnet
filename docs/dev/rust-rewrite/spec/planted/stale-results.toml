@@ -121,7 +121,7 @@ edits = [
   { old = """
             // Not every worker may call the function for it.
             if !children.is_empty() {
-                ensure_jobs_beside_claim(children, id)?
+                ensure_jobs_beside_claim(children, &self.fingerprint)?
                     .execute(&mut *self.claim)
                     .await?;
             }
@@ -130,7 +130,7 @@ edits = [
             statement.execute(&mut *self.claim).await?;
             sqlx::raw_sql("COMMIT; BEGIN").execute(&mut *self.claim).await?;
             if !children.is_empty() {
-                ensure_jobs_beside_claim(children, id)?
+                ensure_jobs_beside_claim(children, &self.fingerprint)?
                     .execute(&mut *self.claim)
                     .await?;
             }
@@ -145,7 +145,7 @@ name = "an identical job that runs takes the place of the new one"
 file = "crates/bitmagnet-queue/src/claim.rs"
 edits = [
   { old = """
-                ensure_jobs_beside_claim(children, id)?
+                ensure_jobs_beside_claim(children, &self.fingerprint)?
                     .execute(&mut *self.claim)
                     .await?;
 """, new = """

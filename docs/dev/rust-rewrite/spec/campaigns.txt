@@ -1271,7 +1271,8 @@ trace sole_settlement/refused-write::traces                                  mat
 trace sole_settlement/retry-key-check-500::traces                            matches all 5 lines
 trace sole_settlement/retry-transport::traces                                matches all 5 lines
 trace sole_settlement/split::traces                                          matches all 6 lines
-trace sole_settlement/split-rollback::traces                                 matches all 8 lines
+trace sole_settlement/split-rollback::traces                                 matches all 7 lines
+trace sole_settlement/split-rollback-at-settle::traces                       matches all 7 lines
 trace sole_settlement/transport-error::traces                                matches all 3 lines
 
 trace sole_settlement/split::traces_split_a_single_torrent                   diverges at line 5

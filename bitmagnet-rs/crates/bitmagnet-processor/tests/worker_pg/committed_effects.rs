@@ -531,8 +531,8 @@ async fn a_stop_during_a_split_leaves_all_of_it_or_nothing() {
         // The loop does not say what became of the job.
         let look = stage.recorder.polled(Reply::Failed).await;
         let look = look.expect("record the stopped worker");
-        // Undone are the settle, and the three inserts of one statement.
-        let (commits, undone) = if expected == whole { (1, 0) } else { (0, 4) };
+        // Undone are the three inserts of one statement. The settle would come after them.
+        let (commits, undone) = if expected == whole { (1, 0) } else { (0, 3) };
         assert_eq!(
             (look.commits.len(), look.undone),
             (commits, Some(undone)),
