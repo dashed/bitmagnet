@@ -13,6 +13,7 @@ bitmagnet-lock-order = { path = "../bitmagnet-lock-order" }
 bitmagnet-model = { path = "../bitmagnet-model" }
 prometheus.workspace = true
 bitmagnet-save-tries = { path = "../bitmagnet-save-tries" }
+futures.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

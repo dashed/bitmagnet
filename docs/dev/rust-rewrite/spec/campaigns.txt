@@ -727,6 +727,10 @@ model deletion_locks::known_limit_go_has_an_order_of_its_own              deadlo
 model deletion_locks::bug_rows_in_any_order                               deadlock
 model deletion_locks::bug_the_filter_before_a_torrent                     deadlock
 model deletion_locks::bug_the_filter_before_a_torrent_beside_go           deadlock
+model deletion_locks::beside_an_importer                                  ok
+model deletion_locks::bug_the_hints_before_the_torrents                   deadlock
+model deletion_locks::bug_the_hints_before_the_torrents_beside_go         deadlock
+model deletion_locks::known_limit_an_importer_of_go                       deadlock
 
 model lock_order::ordered                             ok
 model lock_order::ordered_three_kinds                 ok
@@ -844,6 +848,11 @@ model user_changes::driven                                       ok
 model user_changes::driven_as_before                             ok
 model user_changes::endpoints                                    ok
 model user_changes::an_import_meets_a_job                        ok
+model user_changes::a_tag_is_saved                               ok in only 7 states
+model user_changes::a_failed_job_is_due_again                    ok in only 9 states
+model user_changes::no_job_for_a_missing_torrent                 ok in only 19 states
+model user_changes::no_tag_on_a_missing_torrent                  ok in only 19 states
+model user_changes::an_import_survives_a_repeated_deletion       ok in only 13 states
 model user_changes::purge_skips                                  ok
 model user_changes::reprocess_queues                             ok
 model user_changes::bug_a_worker_writes_blindly                  invariant State::a_deleted_torrent_stays_away
@@ -1548,6 +1557,8 @@ generated newest_pg_large         passed 12 tests, seed 20261225
 test queue_pg::rights::the_batch_worker_needs_all_its_rights_and_no_more  ok
 test queue_pg::rights::a_worker_is_refused_what_is_not_its_own  ok
 test queue_pg::rights::a_producer_needs_its_rights_and_no_more  ok
+test save_pg::rights::the_crawler_needs_all_its_rights_and_no_more        ok
+test save_pg::rights::a_filter_that_another_role_made_needs_a_grant       ok
 test writer_load_pg::the_version_is_that_of_the_rows_that_were_loaded              ok
 test writer_load_pg::raw_snapshots_share_the_loaded_keyset_and_preserve_database_values  ok
 test worker_pg::worker_loop::the_hard_cases_follow_the_model     ok
@@ -1833,6 +1844,11 @@ driver user_changes::real_endpoints       works  ok in 30 runs, 12 of 15 actions
     never State::ask_again, State::find, State::save: there is no crawler here, and a purge leaves nothing below 10,000 jobs, see changes_pg::a_purge_deletes_what_matches_and_nobody_has
 driver user_changes::the_endpoints_beside_an_import  works  ok in 5 runs, 7 of 9 actions
     never State::ask_again, State::save: there is no crawler here, and nobody purges
+driver user_changes::a_tag_is_saved                          works  ok in 5 runs, 3 of 3 actions
+driver user_changes::a_failed_job_is_due_again               works  ok in 5 runs, 5 of 5 actions
+driver user_changes::no_job_for_a_missing_torrent            works  ok in 5 runs, 3 of 3 actions
+driver user_changes::no_tag_on_a_missing_torrent             works  ok in 5 runs, 3 of 3 actions
+driver user_changes::an_import_survives_a_repeated_deletion  works  ok in 5 runs, 5 of 5 actions
 driver user_changes::bug_real_endpoints_only_read  works  diverges at State::send in requests
 
 # What a search that is over leaves behind in PostgreSQL.
@@ -1849,8 +1865,11 @@ test bitmagnet_search_query::search::both_ways::both_ways_have_the_same_page  ok
 test bitmagnet_search_query::search::both_ways::only_the_first_way_follows_the_order  ok
 
 # What one change of the web app does alone.
+test changes_pg::a_deletion_and_a_scrape_never_wait_for_each_other  ok
 test changes_pg::a_deletion_takes_the_torrents_that_were_seen_and_blocks_them  ok
 test changes_pg::a_deletion_looks_after_it_has_waited  ok
+test changes_pg::a_deletion_has_no_hint_while_it_waits_for_a_torrent  ok
+test changes_pg::a_deletion_that_meets_an_importer_of_go_starts_again  ok
 test changes_pg::tags_change_on_all_torrents_or_on_none                 ok
 test changes_pg::two_that_set_the_tags_leave_those_of_one               ok
 test changes_pg::a_tag_is_taken_away_beside_a_deletion                 ok

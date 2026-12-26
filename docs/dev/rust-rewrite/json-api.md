@@ -250,11 +250,14 @@ only then has an answer. So:
   three of them. A deletion has `createdAt`. A reprocess finds the job that waits already. If the job has run in the meantime, the torrent
   is classified once more, with the same result. And for the job that goes through many torrents the
   client makes an ID, `requestId`, which becomes the ID of the job.
-- A change locks its torrents, in the order of their hashes, before it writes anything of theirs. Whoever
-  writes tags has the torrent alone. So no two changes wait for each other's rows, and none waits like that
-  for a deletion by the worker.
-- If PostgreSQL ends a change all the same, because it and another transaction wait for each other, it starts
-  again, within the same time limit.
+- A change waits for its locks in the order that all our transactions have, and one that doesn't is not
+  compiled (`bitmagnet_db::Write`). First come its torrents, in the order of their hashes, and whoever writes
+  tags or deletes has them alone. So no two of our transactions wait for each other in a circle.
+- Go's transactions have orders of their own. If PostgreSQL ends a change because it and another one wait for
+  each other, it starts again after a short, random pause, within the same time limit. So it does if a crawler
+  is writing the seeders of a torrent to delete: a deletion waits for none of those rows.
+  `bitmagnet_changes_started_again_total` counts both. Its `circle` has to stay at 0 once Go writes nothing
+  any more.
 
 A server changes something only if `BITMAGNET_API_CHANGES_POSTGRES_DSN` names a role for it. That role
 needs the rights in `testdata/roles/api_changes.sql`, and the tests run with these and no others. The

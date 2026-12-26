@@ -29,7 +29,8 @@ use std::pin::Pin;
 use std::task::Poll;
 
 use bitmagnet_db::{
-    assert_goose_applied_head, read_goose_applied_head, DbError, GooseHeadMismatch, PgPool,
+    assert_goose_applied_head, check_rights, read_goose_applied_head, DbError, GooseHeadMismatch,
+    PgPool, RightsError,
 };
 use bitmagnet_dht::{
     DhtBootstrapPingProducerStats, DhtCrawlerMaintenanceConfig, DhtCrawlerMaintenanceStatsHandle,
@@ -89,6 +90,8 @@ enum DhtCrawlerGooseAdmissionError {
     Read(#[source] DbError),
     #[error(transparent)]
     Head(GooseHeadMismatch),
+    #[error(transparent)]
+    Rights(RightsError),
 }
 
 #[async_trait::async_trait]
@@ -100,10 +103,12 @@ trait DhtCrawlerGooseAdmission: Send + Sync {
     ) -> Result<(), DhtCrawlerGooseAdmissionError>;
 }
 
-struct PgDhtCrawlerGooseAdmission;
+struct PgDhtCrawlerGooseAdmission<'a> {
+    role_file: &'a str,
+}
 
 #[async_trait::async_trait]
-impl DhtCrawlerGooseAdmission for PgDhtCrawlerGooseAdmission {
+impl DhtCrawlerGooseAdmission for PgDhtCrawlerGooseAdmission<'_> {
     async fn admit(
         &self,
         pool: &PgPool,
@@ -114,7 +119,9 @@ impl DhtCrawlerGooseAdmission for PgDhtCrawlerGooseAdmission {
             .map_err(DhtCrawlerGooseAdmissionError::Read)?;
         assert_goose_applied_head(actual, expected_version)
             .map_err(DhtCrawlerGooseAdmissionError::Head)?;
-        Ok(())
+        check_rights(pool, self.role_file)
+            .await
+            .map_err(DhtCrawlerGooseAdmissionError::Rights)
     }
 }
 
@@ -487,6 +494,8 @@ pub enum DhtCrawlerPipelineStartError {
     GooseRead(#[source] Box<DbError>),
     #[error("database failed the exact Goose migration-head assertion: {0}")]
     GooseHead(#[source] GooseHeadMismatch),
+    #[error("the crawler can't work with its role in the database")]
+    Rights(#[source] RightsError),
     #[error("could not generate the process-local metainfo peer ID: {0}")]
     MetaInfoPeerId(getrandom::Error),
     #[error("could not start the DHT runtime: {0}")]
@@ -524,6 +533,7 @@ impl DhtCrawlerPipelineStartError {
             Self::Projection(_)
             | Self::GooseRead(_)
             | Self::GooseHead(_)
+            | Self::Rights(_)
             | Self::MetaInfoPeerId(_)
             | Self::Runtime(_) => None,
         }
@@ -539,6 +549,7 @@ impl DhtCrawlerPipelineStartError {
             Self::Projection(_)
             | Self::GooseRead(_)
             | Self::GooseHead(_)
+            | Self::Rights(_)
             | Self::MetaInfoPeerId(_)
             | Self::Runtime(_) => None,
         }
@@ -566,7 +577,9 @@ impl DhtCrawlerPipelineSupervisor {
     ///
     /// The mutable projection is revalidated first. The exact applied Goose
     /// head is then read and asserted without applying or rolling back a
-    /// migration. Only after that read-only admission and process-local
+    /// migration. Then the pool's role has to have the rights that `role_file`
+    /// grants, see [`check_rights`]: without one of them the crawler would run
+    /// and save nothing. Only after that read-only admission and process-local
     /// metainfo peer-ID generation succeed may the UDP runtime bind.
     ///
     /// If construction fails after the runtime binds, this method explicitly
@@ -577,11 +590,12 @@ impl DhtCrawlerPipelineSupervisor {
     pub async fn start(
         projection: DhtCrawlerAppProjection,
         pool: &PgPool,
+        role_file: &str,
     ) -> Result<(Self, DhtCrawlerPipelineHandles), DhtCrawlerPipelineStartError> {
         Self::start_with_admission_and_maintenance_factory(
             projection,
             pool,
-            &PgDhtCrawlerGooseAdmission,
+            &PgDhtCrawlerGooseAdmission { role_file },
             DhtCrawlerMaintenanceSupervisor::with_config,
         )
         .await
@@ -621,6 +635,9 @@ impl DhtCrawlerPipelineSupervisor {
                 }
                 DhtCrawlerGooseAdmissionError::Head(source) => {
                     DhtCrawlerPipelineStartError::GooseHead(source)
+                }
+                DhtCrawlerGooseAdmissionError::Rights(source) => {
+                    DhtCrawlerPipelineStartError::Rights(source)
                 }
             })?;
 
