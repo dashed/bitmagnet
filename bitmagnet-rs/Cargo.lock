@@ -1004,6 +1004,7 @@ dependencies = [
  "bitmagnet-common",
  "bitmagnet-lock-order",
  "bitmagnet-model",
+ "bitmagnet-save-tries",
  "reqwest",
  "serde_json",
  "sqlx",
@@ -1431,6 +1432,10 @@ version = "0.1.0"
 
 [[package]]
 name = "bitmagnet-save-plan"
+version = "0.1.0"
+
+[[package]]
+name = "bitmagnet-save-tries"
 version = "0.1.0"
 
 [[package]]
