@@ -106,7 +106,7 @@ page_size: message.chunk_size,
                 chunk_size: message.batch_size,''' },
 ]
 caught_by = [
-  { program = "planner", test = "each_call_does_what_the_lean_definition_does", property = "batch_planner", message = "differs at shouldQuery: " },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", property = "batch_planner", message = 'differs at error: "", and in Lean null' },
 ]
 
 [[bugs]]
