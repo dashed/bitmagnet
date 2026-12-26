@@ -1,0 +1,461 @@
+// What a queue worker loses when PostgreSQL falls silent on its connections in the middle of a job.
+//
+// Code: Claimed::next and Held::end in bitmagnet-rs/crates/bitmagnet-queue/src/claim.rs, and Resting in
+// bitmagnet-db. The tests at the end steer the real process_torrent worker through these steps, on
+// PostgreSQL (drive-silent-claims.sh, tests/silent_drive.rs).
+//
+// A claim is a transaction that stays open while the job runs, with a lock on the job's row. A silent
+// connection looks like any other, and stays silent, while new ones work. What a pool does about
+// silent connections that nobody uses is in silent_connections.spock.
+//
+// A poll is one step here, with the moment at which all connections of that time fall silent.
+// The next poll starts after any pause for a lost claim. The driver takes out that start record,
+// leaving the job row, its lock and the pool alone. lost_claims.spock checks the pause itself.
+
+// How many connections the worker may have.
+const PLACES: Nat;
+const JOBS: Nat;
+const DESIGN: Design;
+// The moments that polls may meet.
+const MOMENTS: Set<Moment>;
+
+type Design =
+    | Right
+    // The worker before this rule: sqlx waits for an answer for as long as it takes.
+    | ClaimsWithoutALimit
+    | SettlesWithoutALimit
+    | GivesBackWithoutALimit
+    // The connection of a dropped claim stays open if PostgreSQL doesn't answer to the rollback.
+    | KeepsADroppedClaim
+
+type Job = 0..JOBS;
+
+type Moment =
+    | Never
+    // The claim has been sent.
+    | AtTheClaim
+    // The job has begun, and reads what it needs over another connection.
+    | DuringTheJob
+    // The statement that settles the job has been sent.
+    | AtTheSettle
+    | AtTheCommit
+    // PostgreSQL has answered to the commit, and the connection goes back to the pool.
+    | OnTheWayBack
+
+struct State {
+    waiting: Set<Job>,
+    settled: Set<Job>,
+    // Of the waiting jobs, those that no worker can claim because an old claim still has them.
+    locked: Set<Job>,
+    // Connections that keep their place although no poll is under way.
+    held: 0..=PLACES,
+    // The last poll does not end while the worker's own check of its loop holds.
+    stuck: Bool,
+    // The silence that the last poll met.
+    met: Moment,
+    // The worker says that the last poll has settled a job.
+    says_done: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            waiting: {},
+            settled: {},
+            locked: {},
+            held: 0,
+            stuck: false,
+            met: Never,
+            says_done: false,
+        }
+    }
+
+    fn free(self) -> Set<Job> {
+        self.waiting - self.locked
+    }
+
+    // One for the claim, and one for what the job reads.
+    fn has_connections(self) -> Bool {
+        self.held + 2 <= PLACES
+    }
+
+    fn settles(self, j: Job) -> State {
+        Self {
+            ..self,
+            waiting: self.waiting - {j},
+            settled: self.settled | {j},
+        }
+    }
+
+    // Without a limit, it waits for an answer that never comes.
+    fn waits_in(self, design: Design) -> State {
+        Self {
+            ..self,
+            stuck: DESIGN == design,
+        }
+    }
+
+    fn after(self, m: Moment, j: Job) -> State {
+        match m {
+            Never => self.settles(j).says_that_it_has(),
+            AtTheClaim => self.waits_in(ClaimsWithoutALimit),
+            // Nothing of the claim is saved, so another poll does the job again.
+            DuringTheJob => self.waits_in(SettlesWithoutALimit),
+            AtTheSettle => self.waits_in(SettlesWithoutALimit),
+            // PostgreSQL has saved it, and nobody hears that.
+            AtTheCommit => self.settles(j).waits_in(SettlesWithoutALimit),
+            OnTheWayBack => {
+                let done = self.settles(j).says_that_it_has();
+                Self {
+                    ..done,
+                    held: if DESIGN == GivesBackWithoutALimit { done.held + 1 } else { done.held },
+                }
+            },
+        }
+    }
+
+    fn says_that_it_has(self) -> State {
+        Self {
+            ..self,
+            says_done: true,
+        }
+    }
+
+    // What the last poll has met and said is over.
+    fn meets(self, m: Moment) -> State {
+        Self {
+            ..self,
+            met: m,
+            says_done: false,
+        }
+    }
+
+    action enqueue(self, j: Job) -> State {
+        require !(j in self.waiting) && !(j in self.settled);
+        Self {
+            ..self.meets(Never),
+            waiting: self.waiting | {j},
+        }
+    }
+
+    // The job with the lowest number comes first.
+    action polls(self, m: Moment) -> State {
+        require !self.stuck && m in MOMENTS;
+        if self.free() == {} {
+            require m == Never;
+            self.meets(Never)
+        } else if self.has_connections() {
+            any j: Job {
+                require j in self.free()
+                && all k in self.free() {
+                    j <= k
+                };
+                self.meets(m).after(m, j)
+            }
+        } else {
+            self.meets(Never)
+        }
+    }
+
+    // The worker is told to stop while a job runs, and drops it.
+    action is_dropped(self, silent: Bool) -> State {
+        require !self.stuck && self.has_connections();
+        any j: Job {
+            require j in self.free()
+            && all k in self.free() {
+                j <= k
+            };
+            Self {
+                ..self.meets(if silent { DuringTheJob } else { Never }),
+                locked:
+                    if silent && DESIGN == KeepsADroppedClaim {
+                        self.locked | {j}
+                    } else {
+                        self.locked
+                    },
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any j: Job {
+                self.enqueue(j)
+            },
+            any m: Moment {
+                self.polls(m)
+            },
+            any silent in {true, false} {
+                self.is_dropped(silent)
+            },
+        }
+    }
+
+    // One job after the other, and each poll meets its silence.
+    action next_poll_after_poll(self) -> State {
+        any {
+            any j: Job {
+                require j == self.waiting.len() + self.settled.len();
+                self.enqueue(j)
+            },
+            any m: Moment {
+                require self.waiting.len() + self.settled.len() == JOBS;
+                require (m == Never) == (self.waiting.len() == 1);
+                self.polls(m)
+            },
+        }
+    }
+
+    action next_dropped_once(self) -> State {
+        any {
+            {
+                require self.waiting == {} && self.settled == {};
+                self.enqueue(0)
+            },
+            self.is_dropped(true),
+        }
+    }
+
+    // Seed 2 of process_torrent_worker. The first job leaves a silent idle connection.
+    // The next claim must outlast its ping, reach its job, and give it back when stopped.
+    action next_drop_after_return(self) -> State {
+        any {
+            {
+                require self.waiting == {} && self.settled == {};
+                self.enqueue(1)
+            },
+            {
+                require self.waiting == {1} && self.settled == {};
+                self.enqueue(0)
+            },
+            {
+                require self.waiting == {0, 1};
+                self.polls(OnTheWayBack)
+            },
+            {
+                require self.met == OnTheWayBack;
+                self.is_dropped(true)
+            },
+            {
+                require self.met == DuringTheJob;
+                self.polls(Never)
+            },
+        }
+    }
+
+    // Seed 5. A claim lost before COMMIT never sends an end message. A ping on
+    // another connection before the next claim cannot belong to the next job.
+    action next_after_a_lost_claim(self) -> State {
+        if self.waiting == {} {
+            self.enqueue(0)
+        } else if self.met == Never {
+            self.polls(AtTheSettle)
+        } else if self.met == AtTheSettle {
+            self.polls(DuringTheJob)
+        } else {
+            self.polls(Never)
+        }
+    }
+
+    // --- Rules. They do not ask how the code works.
+
+    fn every_poll_ends(self) -> Bool {
+        !self.stuck
+    }
+
+    fn no_place_is_lost(self) -> Bool {
+        self.held == 0
+    }
+
+    fn every_job_can_be_claimed(self) -> Bool {
+        self.locked == {}
+    }
+
+    fn no_job_is_lost(self, next: State) -> Bool {
+        all j in self.waiting {
+            j in next.waiting || j in next.settled
+        }
+    }
+
+    fn a_settled_job_stays_settled(self, next: State) -> Bool {
+        self.settled <= next.settled && next.settled & next.waiting == {}
+    }
+
+    fn what_it_says_is_done_is_done(self, next: State) -> Bool {
+        !next.says_done || next.settled != self.settled
+    }
+
+    // However many silences there were.
+    fn every_job_gets_done() -> Temporal {
+        all j: Job {
+            leads_to(fn(s: State) { j in s.waiting }, fn(s: State) { j in s.settled },)
+        }
+    }
+}
+
+model silences {
+    const PLACES = 3;
+    const JOBS = 3;
+    const DESIGN = Right;
+    const MOMENTS = {Never, AtTheClaim, DuringTheJob, AtTheSettle, AtTheCommit, OnTheWayBack};
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::every_poll_ends,
+        State::no_place_is_lost,
+        State::every_job_can_be_claimed,
+    ];
+    step_properties = [
+        State::no_job_is_lost,
+        State::a_settled_job_stays_settled,
+        State::what_it_says_is_done_is_done,
+    ];
+    properties = [State::every_job_gets_done];
+    fairness = [weakly_fair(fn(s: State) { s.polls(Never) })];
+    deadlock = false;
+}
+
+// What each of them costs in the end: a job that nobody does.
+model bug_claims_without_a_limit {
+    ..silences;
+    const DESIGN = ClaimsWithoutALimit;
+    invariants = [];
+    expect = property(State::every_job_gets_done);
+}
+
+model bug_settles_without_a_limit {
+    ..silences;
+    const DESIGN = SettlesWithoutALimit;
+    invariants = [];
+    expect = property(State::every_job_gets_done);
+}
+
+// Two such silences leave one place of three, and a job needs two.
+model bug_gives_back_without_a_limit {
+    ..silences;
+    const DESIGN = GivesBackWithoutALimit;
+    invariants = [];
+    expect = property(State::every_job_gets_done);
+}
+
+model bug_keeps_a_dropped_claim {
+    ..silences;
+    const DESIGN = KeepsADroppedClaim;
+    invariants = [];
+    expect = property(State::every_job_gets_done);
+}
+
+// The tests below steer the real worker through these.
+model driven {
+    ..silences;
+    properties = [];
+    fairness = [];
+}
+
+model three_on_the_way_back {
+    ..driven;
+    const JOBS = 4;
+    const MOMENTS = {Never, OnTheWayBack};
+    next = State::next_poll_after_poll;
+}
+
+model three_at_the_commit {
+    ..three_on_the_way_back;
+    const MOMENTS = {Never, AtTheCommit};
+}
+
+// The job waits as before, so the next poll meets the same.
+model again_and_again_at_the_claim {
+    ..three_on_the_way_back;
+    const JOBS = 2;
+    const MOMENTS = {AtTheClaim};
+}
+
+model again_and_again_at_the_settle {
+    ..again_and_again_at_the_claim;
+    const MOMENTS = {AtTheSettle};
+}
+
+model dropped_in_a_silence {
+    ..driven;
+    const JOBS = 1;
+    next = State::next_dropped_once;
+}
+
+model dropped_after_return {
+    ..driven;
+    const JOBS = 2;
+    next = State::next_drop_after_return;
+}
+
+model after_a_lost_claim {
+    ..driven;
+    const JOBS = 1;
+    next = State::next_after_a_lost_claim;
+}
+
+test process_torrent_worker {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-silent-claims.sh";
+    args = ["places=3"];
+    seeds = 10;
+    steps = 14;
+    strategy = random;
+}
+
+test three_silences_on_the_way_back {
+    ..process_torrent_worker;
+    model = three_on_the_way_back;
+    seeds = 1;
+    steps = 8;
+}
+
+test three_silences_at_the_commit {
+    ..three_silences_on_the_way_back;
+    model = three_at_the_commit;
+}
+
+test three_silences_at_the_claim {
+    ..three_silences_on_the_way_back;
+    model = again_and_again_at_the_claim;
+    steps = 5;
+}
+
+test three_silences_at_the_settle {
+    ..three_silences_at_the_claim;
+    model = again_and_again_at_the_settle;
+}
+
+test a_job_is_dropped_in_a_silence {
+    ..three_silences_on_the_way_back;
+    model = dropped_in_a_silence;
+    steps = 3;
+}
+
+test a_job_is_dropped_after_a_silent_return {
+    ..three_silences_on_the_way_back;
+    model = dropped_after_return;
+    steps = 5;
+}
+
+test a_job_falls_silent_after_a_lost_claim {
+    ..three_silences_on_the_way_back;
+    model = after_a_lost_claim;
+    steps = 4;
+}
+
+// Broken on purpose, so the tests must fail. A worker that never gets a connection:
+test bug_does_nothing {
+    ..process_torrent_worker;
+    args = ["places=3", "bug=does-nothing"];
+    expect = diverges;
+}
+
+// One that has too few for a job:
+test bug_has_one_place {
+    ..process_torrent_worker;
+    args = ["places=1"];
+    expect = diverges;
+}

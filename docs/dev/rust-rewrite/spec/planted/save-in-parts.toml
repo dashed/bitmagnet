@@ -1,0 +1,335 @@
+# The loop that saves a batch in parts, the decision behind it, and what an error means. No test here needs a
+# database.
+
+[programs.db]
+cargo = "-p bitmagnet-db --lib"
+
+[programs.tries]
+cargo = "-p bitmagnet-save-tries --lib"
+
+# The parts.
+
+[[bugs]]
+name = "the second half is tried before the first one"
+file = "crates/bitmagnet-db/src/save_in_parts.rs"
+edits = [
+  { old = "open.push(current.split_off(first as usize));", new = "let later = current.split_off(first as usize);\n                    open.push(std::mem::replace(&mut current, later));" },
+]
+caught_by = [
+  { program = "db", test = "save_in_parts::tests::a_bad_item_costs_no_other_and_each_ends_once_in_order", message = "[1] is tried, and so many have ended: []" },
+]
+
+[[bugs]]
+name = "the third part is lost"
+file = "crates/bitmagnet-db/src/save_in_parts.rs"
+edits = [
+  { old = "(next, open.pop()) else {", new = "(next.filter(|_| open.len() < 2), open.pop()) else {" },
+]
+caught_by = [
+  { program = "db", test = "save_in_parts::tests::a_bad_item_costs_no_other_and_each_ends_once_in_order", message = "left: [0] right: [0, 1, 2, 3]" },
+]
+
+[[bugs]]
+name = "what may be saved is saved twice, although that makes a difference"
+file = "crates/bitmagnet-db/src/save_in_parts.rs"
+edits = [
+  { old = "Trying::new(items.len() as u64, S::TWICE_IS_THE_SAME)", new = "Trying::new(items.len() as u64, true)" },
+]
+caught_by = [
+  { program = "db", test = "save_in_parts::tests::what_must_not_be_saved_twice_ends_once_it_may_be_saved", message = "[0, 1], [0, 1], [2, 3]] right:" },
+]
+
+[[bugs]]
+name = "what may be saved ends as refused"
+file = "crates/bitmagnet-db/src/save_in_parts.rs"
+edits = [
+  { old = "(Err(error), End::Saved | End::Unknown) => Ended::Unknown(error)", new = "(Err(error), End::Saved | End::Unknown) => Ended::Refused(error)" },
+]
+caught_by = [
+  { program = "db", test = "save_in_parts::tests::what_may_be_saved_is_halved_and_not_said_to_be_refused", message = '([1], "refused: no 1")' },
+]
+
+[[bugs]]
+name = "an item that is too slow ends as refused"
+file = "crates/bitmagnet-db/src/save_in_parts.rs"
+edits = [
+  { old = "(Err(error), End::TooSlow) => Ended::TooSlow(error)", new = "(Err(error), End::TooSlow) => Ended::Refused(error)" },
+]
+caught_by = [
+  { program = "db", test = "save_in_parts::tests::a_bad_item_costs_no_other_and_each_ends_once_in_order", message = 'left: {0: "too much at once: slow 0"}' },
+]
+
+# The database that can't save.
+
+[[bugs]]
+name = "nobody asks whether the database can save anything"
+file = "crates/bitmagnet-db/src/save_in_parts.rs"
+edits = [
+  { old = "asking.answered(database.can_save().await)", new = "asking.answered(true)" },
+]
+caught_by = [
+  { program = "db", test = "save_in_parts::tests::a_database_that_cannot_save_costs_nothing_but_time", message = "left: [[0, 1, 2], [0, 1, 2], [0, 1, 2], [0, 1, 2], [0], [1, 2]] right:" },
+]
+
+[[bugs]]
+name = "a batch that no longer waits still counts as waiting"
+file = "crates/bitmagnet-db/src/save_in_parts.rs"
+edits = [
+  { old = "waiting.swap_remove(index);", new = "let _ = index;" },
+]
+caught_by = [
+  { program = "db", test = "save_in_parts::tests::whoever_waits_can_be_seen_until_it_is_dropped", message = "left: Some(0ns) right: Some(10s)" },
+]
+
+[[bugs]]
+name = "the next part counts as waiting because the last one did"
+file = "crates/bitmagnet-db/src/save_in_parts.rs"
+edits = [
+  { old = "(waits, pauses) = (None, Pauses::new(self.first_pause));", new = "pauses = Pauses::new(self.first_pause);" },
+]
+caught_by = [
+  { program = "db", test = "save_in_parts::tests::each_part_starts_with_the_first_pause_and_only_one_that_ends_stops_waiting", message = "left: (Some(0ns), Some(0ns)) right: (Some(0ns), None)" },
+]
+
+[[bugs]]
+name = "the batch that has waited least says for how long"
+file = "crates/bitmagnet-db/src/save_in_parts.rs"
+edits = [
+  { old = "seen.waiting.iter().min().copied()", new = "seen.waiting.iter().max().copied()" },
+]
+caught_by = [
+  { program = "db", test = "save_in_parts::tests::whoever_waits_can_be_seen_until_it_is_dropped", message = "left: Some(10s) right: Some(0ns)" },
+]
+
+[[bugs]]
+name = "a half waits as long as the whole batch did"
+file = "crates/bitmagnet-db/src/save_in_parts.rs"
+edits = [
+  { old = "                    open.push(current.split_off(first as usize));\n                    pauses = Pauses::new(self.first_pause);\n", new = "                    open.push(current.split_off(first as usize));\n" },
+]
+caught_by = [
+  { program = "db", test = "save_in_parts::tests::each_part_starts_with_the_first_pause_and_only_one_that_ends_stops_waiting", message = "left: (Some(0ns), Some(0ns)) right: (Some(0ns), None)" },
+]
+
+# What an error means.
+
+[[bugs]]
+name = "a commit without a reply is a failure"
+file = "crates/bitmagnet-db/src/save_error.rs"
+edits = [
+  { old = "CommitError::Unknown(_) => Self::Unknown,", new = "CommitError::Unknown(error) => Self::of_statement(error)," },
+]
+caught_by = [
+  { program = "db", test = "save_error::tests::only_a_commit_without_a_reply_is_unknown", message = "left: Failed right: Unknown" },
+]
+
+[[bugs]]
+name = "a batch is to blame for a lock that somebody else has"
+file = "crates/bitmagnet-db/src/save_error.rs"
+edits = [
+  { old = '"55P03" => SaveError::Busy', new = '"55P03" => SaveError::Rejected' },
+]
+caught_by = [
+  { program = "db", test = "save_error::tests::a_code_says_whether_the_batch_is_to_blame", message = "failed: 55P03 left: Rejected right: Busy" },
+]
+
+# The decision.
+
+[[bugs]]
+name = "what may be saved ends as saved"
+file = "crates/bitmagnet-save-tries/src/lib.rs"
+edits = [
+  { old = """
+            End::Unknown
+        } else {
+            end
+""", new = """
+            End::Saved
+        } else {
+            end
+""" },
+]
+caught_by = [
+  { proof = "given_up_spec", loses = ["a_lost_reply_costs_no_other", "each_item_is_there_once", "it_ends", "it_follows_the_rule", "it_is_not_tried_again", "nothing_is_saved_twice", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up", "who_is_not_saved_was_tried_alone"] },
+  { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "end: Saved" },
+]
+
+[[bugs]]
+name = "what may be saved ends as if no try had saved it"
+file = "crates/bitmagnet-save-tries/src/lib.rs"
+edits = [
+  { old = "let end = if self.maybe_saved() {", new = "let end = if false {" },
+]
+caught_by = [
+  { proof = "given_up_spec", loses = ["a_lost_reply_costs_no_other", "each_item_is_there_once", "it_ends", "it_follows_the_rule", "it_is_not_tried_again", "nothing_is_saved_twice", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up", "who_is_not_saved_was_tried_alone"] },
+  { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "end: Rejected" },
+]
+
+[[bugs]]
+name = "the first half forgets that it may be saved"
+file = "crates/bitmagnet-save-tries/src/lib.rs"
+edits = [
+  { old = """
+            items: first,
+            maybe_saved,
+""", new = """
+            items: first,
+            maybe_saved: MaybeSaved::no(),
+""" },
+]
+caught_by = [
+  { proof = "blamed_spec", loses = ["a_lost_reply_costs_no_other", "each_item_is_there_once", "it_ends", "it_follows_the_rule", "it_is_not_tried_again", "nothing_is_saved_twice", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up", "who_is_not_saved_was_tried_alone"] },
+  { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "[(Unknown, true), (Rejected, true), (Rejected, true)" },
+]
+
+[[bugs]]
+name = "the second half forgets that it may be saved"
+file = "crates/bitmagnet-save-tries/src/lib.rs"
+edits = [
+  { old = """
+            items: items - first,
+            maybe_saved,
+""", new = """
+            items: items - first,
+            maybe_saved: MaybeSaved::no(),
+""" },
+]
+caught_by = [
+  { proof = "blamed_spec", loses = ["a_lost_reply_costs_no_other", "each_item_is_there_once", "it_ends", "it_follows_the_rule", "it_is_not_tried_again", "nothing_is_saved_twice", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up", "who_is_not_saved_was_tried_alone"] },
+  { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "[(Unknown, true), (Rejected, true), (Saved, true), (Rejected, true)" },
+]
+
+[[bugs]]
+name = "a later answer makes one forget that a part may be saved"
+file = "crates/bitmagnet-save-tries/src/maybe_saved.rs"
+edits = [
+  { old = """
+                self
+""", new = """
+                Self(false)
+""" },
+]
+caught_by = [
+  { proof = "doubt_spec", loses = ["a_lost_reply_costs_no_other", "each_item_is_there_once", "it_ends", "it_follows_the_rule", "it_is_not_tried_again", "nothing_is_saved_twice", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up", "who_is_not_saved_was_tried_alone"] },
+  { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "[(Unknown, true), (Rejected, true), (Saved, true)" },
+]
+
+[[bugs]]
+name = "a busy database counts against the part"
+file = "crates/bitmagnet-save-tries/src/lib.rs"
+edits = [
+  { old = """
+            Answer::Busy => Step::Go(self.waits()),
+""", new = """
+            Answer::Busy => {
+                let mut trying = self;
+                trying.current.failed += 1;
+                if trying.current.failed == TRIES {
+                    Step::Go(trying.blamed())
+                } else {
+                    Step::Go(trying.waits())
+                }
+            }
+""" },
+]
+caught_by = [
+  { proof = "after_spec", loses = ["a_lost_reply_costs_no_other", "each_item_is_there_once", "it_ends", "it_follows_the_rule", "it_is_not_tried_again", "nothing_is_saved_twice", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up", "who_is_not_saved_was_tried_alone"] },
+  { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "Busy" },
+]
+
+[[bugs]]
+name = "one refused item costs the whole part"
+file = "crates/bitmagnet-save-tries/src/lib.rs"
+edits = [
+  { old = "Answer::Rejected => Step::Go(self.blamed()),", new = "Answer::Rejected => Step::Go(self.ended(End::Rejected))," },
+]
+caught_by = [
+  { proof = "after_spec", loses = ["a_lost_reply_costs_no_other", "each_item_is_there_once", "it_ends", "it_follows_the_rule", "it_is_not_tried_again", "nothing_is_saved_twice", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up", "who_is_not_saved_was_tried_alone"] },
+  { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "2 items" },
+]
+
+[[bugs]]
+name = "one slow item costs the whole part"
+file = "crates/bitmagnet-save-tries/src/lib.rs"
+edits = [
+  { old = """
+                if self.current.part.items > 1 {
+                    Step::Go(self.blamed())
+""", new = """
+                if self.current.part.items > 1 {
+                    Step::Go(self.ended(End::TooSlow))
+""" },
+]
+caught_by = [
+  { proof = "after_spec", loses = ["a_lost_reply_costs_no_other", "each_item_is_there_once", "it_ends", "it_follows_the_rule", "it_is_not_tried_again", "nothing_is_saved_twice", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up", "who_is_not_saved_was_tried_alone"] },
+  { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "2 items" },
+]
+
+[[bugs]]
+name = "one failure is enough to blame the part"
+file = "crates/bitmagnet-save-tries/src/lib.rs"
+edits = [
+  { old = "const TRIES: u32 = 3;", new = "const TRIES: u32 = 1;" },
+]
+caught_by = [
+  { proof = "asks_spec", loses = ["a_lost_reply_costs_no_other", "each_item_is_there_once", "it_ends", "it_follows_the_rule", "it_is_not_tried_again", "nothing_is_saved_twice", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up", "who_is_not_saved_was_tried_alone"] },
+  { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "Failed, true" },
+]
+
+[[bugs]]
+name = "it takes four failures to blame the part"
+file = "crates/bitmagnet-save-tries/src/lib.rs"
+edits = [
+  { old = "const TRIES: u32 = 3;", new = "const TRIES: u32 = 4;" },
+]
+caught_by = [
+  { proof = "asks_spec", loses = ["a_lost_reply_costs_no_other", "each_item_is_there_once", "it_ends", "it_follows_the_rule", "it_is_not_tried_again", "nothing_is_saved_twice", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up", "who_is_not_saved_was_tried_alone"] },
+  { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "[(Failed, true), (Failed, true), (Failed, true)" },
+]
+
+[[bugs]]
+name = "nobody has to ask before an item is given up as too slow"
+file = "crates/bitmagnet-save-tries/src/lib.rs"
+edits = [
+  { old = """
+                    self.asks(true)
+""", new = """
+                    Step::Go(self.ended(End::TooSlow))
+""" },
+]
+caught_by = [
+  { proof = "after_spec", loses = ["a_lost_reply_costs_no_other", "each_item_is_there_once", "it_ends", "it_follows_the_rule", "it_is_not_tried_again", "nothing_is_saved_twice", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up", "who_is_not_saved_was_tried_alone"] },
+  { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "TooMuch, false" },
+]
+
+[[bugs]]
+name = "the second half has one item too few"
+file = "crates/bitmagnet-save-tries/src/lib.rs"
+edits = [
+  { old = "items: items - first,", new = "items: items - first - items % 2," },
+]
+caught_by = [
+  { proof = "blamed_spec", loses = ["a_lost_reply_costs_no_other", "each_item_is_there_once", "it_ends", "it_follows_the_rule", "it_is_not_tried_again", "nothing_is_saved_twice", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up", "who_is_not_saved_was_tried_alone"] },
+  { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "3 items" },
+]
+
+[[bugs]]
+name = "only so many parts can wait as a batch of 2^62 items needs"
+file = "crates/bitmagnet-save-tries/src/lib.rs"
+edits = [
+  { old = "const OPEN: usize = 65;", new = "const OPEN: usize = 62;" },
+]
+caught_by = [
+  { proof = "ended_spec", loses = ["a_lost_reply_costs_no_other", "each_item_is_there_once", "it_ends", "it_follows_the_rule", "it_is_not_tried_again", "nothing_is_saved_twice", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up", "who_is_not_saved_was_tried_alone"] },
+  { program = "tries", test = "tests::the_largest_batch_has_room", message = "index out of bounds" },
+]
+
+[[bugs]]
+name = "without a pause nobody can stop it between two tries"
+file = "crates/bitmagnet-db/src/pauses.rs"
+edits = [
+  { old = "            tokio::task::yield_now().await;\n", new = "" },
+]
+caught_by = [
+  { program = "db", test = "save_in_parts::tests::also_without_a_pause_it_can_be_dropped_between_two_tries", message = "[([0], \"saved\")]" },
+]

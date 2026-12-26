@@ -24,7 +24,9 @@
 -- no handler is to blame. An immediate stop counts as a crash.
 
 CREATE UNLOGGED TABLE public.queue_job_starts (
-  job_id text PRIMARY KEY,
+  job_id text NOT NULL,
+  queue text NOT NULL,
+  PRIMARY KEY (job_id, queue),
   -- The claim whose handler runs, or has run when its process died. NULL if there is
   -- none, and the row only says how often the job has paused.
   claim uuid,
@@ -34,10 +36,119 @@ CREATE UNLOGGED TABLE public.queue_job_starts (
   pauses integer NOT NULL DEFAULT 0 CHECK (pauses >= 0)
 );
 
--- The functions let a role work with the notes that has no rights on the tables.
+-- Each worker role gets just the five entry points for its queue. The common
+-- statements run with the rights of their caller, the owner of the entry points.
+--
+-- Check the queue without locking the job. The connection that notes the start
+-- would otherwise wait for the connection that holds the claim. Keep the queue
+-- in the note too, so a deleted job's ID can never name another queue's note.
+CREATE FUNCTION public.queue_job_note_queue(claimed text, expected_queue text)
+RETURNS text
+LANGUAGE plpgsql
+STABLE
+SECURITY INVOKER
+SET search_path = pg_catalog, pg_temp
+AS $function$
+DECLARE
+  actual_queue text;
+BEGIN
+  SELECT job.queue INTO STRICT actual_queue
+  FROM public.queue_jobs AS job
+  WHERE job.id = claimed AND job.queue = expected_queue;
+  RETURN actual_queue;
+END;
+$function$;
 
--- Notes that the handler of a claimed job starts. The worker names its claim itself, so
--- it can also take back a note of which it never heard whether it is there.
+-- The caller names its claim so it can also undo a start when the reply is lost.
+CREATE FUNCTION public.queue_job_start_for(claimed text, own_claim uuid, expected_queue text)
+RETURNS void
+LANGUAGE sql
+VOLATILE
+SECURITY INVOKER
+SET search_path = pg_catalog, pg_temp
+AS $function$
+  INSERT INTO public.queue_job_starts (job_id, queue, claim, started_at)
+  VALUES (claimed, public.queue_job_note_queue(claimed, expected_queue),
+          own_claim, pg_catalog.clock_timestamp())
+  ON CONFLICT (job_id, queue) DO UPDATE
+    SET claim = excluded.claim, started_at = excluded.started_at;
+$function$;
+
+-- A live worker takes back its own note, leaving any later claim alone.
+CREATE FUNCTION public.queue_job_start_undone_for(claimed text, own_claim uuid, expected_queue text)
+RETURNS void
+LANGUAGE plpgsql
+VOLATILE
+SECURITY INVOKER
+SET search_path = pg_catalog, pg_temp
+AS $function$
+DECLARE
+  own_queue text := public.queue_job_note_queue(claimed, expected_queue);
+BEGIN
+  DELETE FROM public.queue_job_starts
+  WHERE job_id = claimed AND queue = own_queue AND claim = own_claim AND pauses = 0;
+  UPDATE public.queue_job_starts SET claim = NULL
+  WHERE job_id = claimed AND queue = own_queue AND claim = own_claim;
+END;
+$function$;
+
+-- In the same transaction that settles the job.
+CREATE FUNCTION public.queue_job_start_settled_for(claimed text, expected_queue text)
+RETURNS void
+LANGUAGE plpgsql
+VOLATILE
+SECURITY INVOKER
+SET search_path = pg_catalog, pg_temp
+AS $function$
+DECLARE
+  own_queue text := public.queue_job_note_queue(claimed, expected_queue);
+BEGIN
+  DELETE FROM public.queue_job_starts WHERE job_id = claimed AND queue = own_queue;
+END;
+$function$;
+
+-- A statement after the claim sees the preceding transaction's settle too.
+-- A worker in Go leaves its note. One older than the last settle says nothing.
+CREATE FUNCTION public.queue_job_lost_claim_for(claimed text, expected_queue text)
+RETURNS integer
+LANGUAGE plpgsql
+STABLE
+SECURITY INVOKER
+SET search_path = pg_catalog, pg_temp
+AS $function$
+DECLARE
+  own_queue text := public.queue_job_note_queue(claimed, expected_queue);
+BEGIN
+  RETURN (
+    SELECT start.pauses
+    FROM public.queue_job_starts AS start
+    JOIN public.queue_jobs AS job ON job.id = start.job_id AND job.queue = start.queue
+    WHERE start.job_id = claimed AND start.queue = own_queue AND start.claim IS NOT NULL
+      AND (job.ran_at IS NULL OR job.ran_at < start.started_at)
+  );
+END;
+$function$;
+
+-- Keep the status and retries. Recheck the queue on the row we actually update.
+CREATE FUNCTION public.queue_job_pause_for(claimed text, seconds bigint, expected_queue text)
+RETURNS void
+LANGUAGE plpgsql
+VOLATILE
+SECURITY INVOKER
+SET search_path = pg_catalog, pg_temp
+AS $function$
+DECLARE
+  own_queue text := public.queue_job_note_queue(claimed, expected_queue);
+BEGIN
+  UPDATE public.queue_job_starts SET claim = NULL, pauses = pauses + 1
+  WHERE job_id = claimed AND queue = own_queue;
+  UPDATE public.queue_jobs
+  SET run_after = pg_catalog.clock_timestamp() + pg_catalog.make_interval(secs => seconds)
+  WHERE id = claimed AND queue = own_queue AND status IN ('pending', 'retry');
+END;
+$function$;
+
+-- The five calls for process_torrent.
 CREATE FUNCTION public.queue_job_start(claimed text, own_claim uuid)
 RETURNS void
 LANGUAGE sql
@@ -45,14 +156,9 @@ VOLATILE
 SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
 AS $function$
-  INSERT INTO public.queue_job_starts (job_id, claim, started_at)
-  VALUES (claimed, own_claim, pg_catalog.clock_timestamp())
-  ON CONFLICT (job_id) DO UPDATE
-    SET claim = excluded.claim, started_at = excluded.started_at;
+  SELECT public.queue_job_start_for(claimed, own_claim, 'process_torrent');
 $function$;
 
--- For a worker that is alive and gives its job up. It knows its own claim, so it
--- leaves the note of another.
 CREATE FUNCTION public.queue_job_start_undone(claimed text, own_claim uuid)
 RETURNS void
 LANGUAGE sql
@@ -60,13 +166,9 @@ VOLATILE
 SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
 AS $function$
-  DELETE FROM public.queue_job_starts
-  WHERE job_id = claimed AND claim = own_claim AND pauses = 0;
-  UPDATE public.queue_job_starts SET claim = NULL
-  WHERE job_id = claimed AND claim = own_claim;
+  SELECT public.queue_job_start_undone_for(claimed, own_claim, 'process_torrent');
 $function$;
 
--- For the transaction that settles the job.
 CREATE FUNCTION public.queue_job_start_settled(claimed text)
 RETURNS void
 LANGUAGE sql
@@ -74,14 +176,9 @@ VOLATILE
 SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
 AS $function$
-  DELETE FROM public.queue_job_starts WHERE job_id = claimed;
+  SELECT public.queue_job_start_settled_for(claimed, 'process_torrent');
 $function$;
 
--- For a transaction that has just claimed the job: how often it has paused already, if
--- the claim before is lost, and NULL otherwise. It has to be a statement after the
--- claim. One that began before the row was free may not see that a note is gone.
--- A worker in Go settles a job and leaves its note. A note that is older than the last
--- settle is such a one, and says nothing.
 CREATE FUNCTION public.queue_job_lost_claim(claimed text)
 RETURNS integer
 LANGUAGE sql
@@ -89,14 +186,9 @@ STABLE
 SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
 AS $function$
-  SELECT start.pauses
-  FROM public.queue_job_starts AS start
-  JOIN public.queue_jobs AS job ON job.id = start.job_id
-  WHERE start.job_id = claimed AND start.claim IS NOT NULL
-    AND (job.ran_at IS NULL OR job.ran_at < start.started_at);
+  SELECT public.queue_job_lost_claim_for(claimed, 'process_torrent');
 $function$;
 
--- For the same transaction. The job keeps its status and its retries.
 CREATE FUNCTION public.queue_job_pause(claimed text, seconds bigint)
 RETURNS void
 LANGUAGE sql
@@ -104,11 +196,58 @@ VOLATILE
 SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
 AS $function$
-  UPDATE public.queue_job_starts SET claim = NULL, pauses = pauses + 1
-  WHERE job_id = claimed;
-  UPDATE public.queue_jobs
-  SET run_after = pg_catalog.clock_timestamp() + pg_catalog.make_interval(secs => seconds)
-  WHERE id = claimed AND status IN ('pending', 'retry');
+  SELECT public.queue_job_pause_for(claimed, seconds, 'process_torrent');
+$function$;
+
+-- The five calls for process_torrent_batch.
+CREATE FUNCTION public.process_torrent_batch_queue_job_start(claimed text, own_claim uuid)
+RETURNS void
+LANGUAGE sql
+VOLATILE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $function$
+  SELECT public.queue_job_start_for(claimed, own_claim, 'process_torrent_batch');
+$function$;
+
+CREATE FUNCTION public.process_torrent_batch_queue_job_start_undone(claimed text, own_claim uuid)
+RETURNS void
+LANGUAGE sql
+VOLATILE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $function$
+  SELECT public.queue_job_start_undone_for(claimed, own_claim, 'process_torrent_batch');
+$function$;
+
+CREATE FUNCTION public.process_torrent_batch_queue_job_start_settled(claimed text)
+RETURNS void
+LANGUAGE sql
+VOLATILE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $function$
+  SELECT public.queue_job_start_settled_for(claimed, 'process_torrent_batch');
+$function$;
+
+CREATE FUNCTION public.process_torrent_batch_queue_job_lost_claim(claimed text)
+RETURNS integer
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $function$
+  SELECT public.queue_job_lost_claim_for(claimed, 'process_torrent_batch');
+$function$;
+
+CREATE FUNCTION public.process_torrent_batch_queue_job_pause(claimed text, seconds bigint)
+RETURNS void
+LANGUAGE sql
+VOLATILE
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $function$
+  SELECT public.queue_job_pause_for(claimed, seconds, 'process_torrent_batch');
 $function$;
 
 -- As in migration 40, and it also removes the notes of the jobs that it deletes, and of
@@ -142,11 +281,12 @@ AS $function$
   ), forgotten AS (
     -- What another cleanup has locked is its own to remove, so the two never wait for each other.
     DELETE FROM public.queue_job_starts AS start
-    WHERE start.job_id IN (
-      SELECT note.job_id
+    WHERE (start.job_id, start.queue) IN (
+      SELECT note.job_id, note.queue
       FROM public.queue_job_starts AS note
       WHERE note.job_id IN (SELECT gone.id FROM gone)
-        OR NOT EXISTS (SELECT FROM public.queue_jobs AS job WHERE job.id = note.job_id)
+        OR NOT EXISTS (SELECT FROM public.queue_jobs AS job
+                       WHERE job.id = note.job_id AND job.queue = note.queue)
       FOR UPDATE OF note SKIP LOCKED
     )
   )
@@ -162,7 +302,7 @@ $function$;
 DO $grant$
 BEGIN
   EXECUTE pg_catalog.format(
-    'GRANT SELECT, INSERT, UPDATE, DELETE ON public.queue_job_starts TO %I',
+    'GRANT SELECT, UPDATE, DELETE ON public.queue_job_starts TO %I',
     (
       SELECT pg_catalog.pg_get_userbyid(proowner)
       FROM pg_catalog.pg_proc
@@ -173,11 +313,22 @@ END;
 $grant$;
 
 REVOKE ALL ON FUNCTION
+  public.queue_job_note_queue(text, text),
+  public.queue_job_start_for(text, uuid, text),
+  public.queue_job_start_undone_for(text, uuid, text),
+  public.queue_job_start_settled_for(text, text),
+  public.queue_job_lost_claim_for(text, text),
+  public.queue_job_pause_for(text, bigint, text),
   public.queue_job_start(text, uuid),
   public.queue_job_start_undone(text, uuid),
   public.queue_job_start_settled(text),
   public.queue_job_lost_claim(text),
-  public.queue_job_pause(text, bigint)
+  public.queue_job_pause(text, bigint),
+  public.process_torrent_batch_queue_job_start(text, uuid),
+  public.process_torrent_batch_queue_job_start_undone(text, uuid),
+  public.process_torrent_batch_queue_job_start_settled(text),
+  public.process_torrent_batch_queue_job_lost_claim(text),
+  public.process_torrent_batch_queue_job_pause(text, bigint)
 FROM PUBLIC;
 
 -- +goose StatementEnd
@@ -219,11 +370,22 @@ AS $function$
   FROM gone;
 $function$;
 
+DROP FUNCTION public.process_torrent_batch_queue_job_pause(text, bigint);
+DROP FUNCTION public.process_torrent_batch_queue_job_lost_claim(text);
+DROP FUNCTION public.process_torrent_batch_queue_job_start_settled(text);
+DROP FUNCTION public.process_torrent_batch_queue_job_start_undone(text, uuid);
+DROP FUNCTION public.process_torrent_batch_queue_job_start(text, uuid);
 DROP FUNCTION public.queue_job_pause(text, bigint);
 DROP FUNCTION public.queue_job_lost_claim(text);
 DROP FUNCTION public.queue_job_start_settled(text);
 DROP FUNCTION public.queue_job_start_undone(text, uuid);
 DROP FUNCTION public.queue_job_start(text, uuid);
+DROP FUNCTION public.queue_job_pause_for(text, bigint, text);
+DROP FUNCTION public.queue_job_lost_claim_for(text, text);
+DROP FUNCTION public.queue_job_start_settled_for(text, text);
+DROP FUNCTION public.queue_job_start_undone_for(text, uuid, text);
+DROP FUNCTION public.queue_job_start_for(text, uuid, text);
+DROP FUNCTION public.queue_job_note_queue(text, text);
 DROP TABLE public.queue_job_starts;
 
 -- +goose StatementEnd

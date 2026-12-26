@@ -29,59 +29,71 @@ use std::panic::AssertUnwindSafe;
 use std::pin::pin;
 use std::time::Duration;
 
+use bitmagnet_db::BoundedTransaction;
 use futures::FutureExt;
-use sqlx::postgres::PgArguments;
+use sqlx::postgres::{PgArguments, PgRow};
 use sqlx::query::Query;
 use sqlx::{PgPool, Postgres, Row};
+use tokio::time::Instant;
 
 use self::held::Held;
+use crate::admission::ClaimSql;
 use crate::backoff::Jitter;
+use crate::batch_handler::PlannedBatch;
 use crate::error_text::ErrorText;
-use crate::pg::{panic_message, parse_status, ConsumeOutcome, DequeuedJob};
+use crate::pg::{panic_message, parse_status, ConsumeOutcome, DequeuedJob, STEP};
 use crate::settlement::{Attempt, Begun, Refused, Said, Seen, Settlement, Waiting};
-use crate::started::{lost_claim, Note, Started, LAST};
+use crate::started::{self, lost_claim, Started, LAST};
 use crate::{
-    AdmittedConsumeOutcome, BatchReport, JobVerdict, ProcessTorrentAdmission, QueueJob,
-    QueueJobStatus, QueuePgError, PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
+    AdmittedConsumeOutcome, BatchReport, JobVerdict, ProcessTorrentAdmission, QueueJob, QueueJobStatus,
+    QueuePgError, PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
 };
 
 mod held {
-    use sqlx::{Acquire as _, Postgres, Transaction};
+    use bitmagnet_db::{OpenTransaction, Resting};
+    use tokio::time::Instant;
 
-    use super::SettleSql;
+    use super::{Instead, Plan, SettleSql};
+    use crate::backoff::Jitter;
     use crate::batch_handler::PlannedBatch;
     use crate::error_text::ErrorText;
+    use crate::pg::{DequeuedJob, STEP};
     use crate::producer_pg::ensure_jobs_beside_claim;
-    use crate::settlement::Settlement;
+    use crate::settlement::{Said, Settlement};
     use crate::started::{forget, Note};
-    use crate::{QueueJob, QueuePgError};
+    use crate::QueuePgError;
 
-    /// The transaction of a claim. It gives out nothing: whatever happens in it
-    /// after the claim happens in [`Held::add`] and [`Held::end`].
+    /// The transaction of a claim. Only a note can be made from its job.
+    /// All changes on this connection happen in [`Held::end`].
     pub(super) struct Held {
-        claim: Transaction<'static, Postgres>,
+        claim: Resting,
         settle: &'static SettleSql,
-        /// The ID of the claimed job.
         id: String,
+        fingerprint: String,
     }
 
     impl Held {
-        pub(super) const fn new(
-            claim: Transaction<'static, Postgres>,
-            settle: &'static SettleSql,
-            id: String,
-        ) -> Self {
-            Self { claim, settle, id }
+        pub(super) fn new(claim: Resting, settle: &'static SettleSql, job: &DequeuedJob) -> Self {
+            Self {
+                claim,
+                settle,
+                id: job.id.clone(),
+                fingerprint: job.fingerprint.clone(),
+            }
+        }
+
+        pub(super) fn note(&self) -> Note {
+            Note::new(&self.id, self.settle.notes)
         }
 
         /// Add the jobs of a batch, and say how many are new. They are there once the
         /// claim ends. If PostgreSQL refuses them, this says why, and the claim can
         /// go on as if nobody had asked.
-        pub(super) async fn add(
-            &mut self,
+        async fn add(
+            tx: &mut OpenTransaction<'_>,
             batch: &PlannedBatch,
         ) -> Result<Result<u64, String>, QueuePgError> {
-            let mut savepoint = self.claim.begin().await?;
+            let mut savepoint = tx.begin().await?;
             match batch.insert.add(&mut savepoint).await {
                 Ok(added) => {
                     savepoint.commit().await?;
@@ -95,8 +107,8 @@ mod held {
             }
         }
 
-        /// Make sure that `children` run in place of the job, forget that it was
-        /// started, write its settlement, and commit all of it at once.
+        /// Do what the handler's answer calls for, forget the start and settle
+        /// the job in the same commit. Only then give out what has been added.
         ///
         /// The settlement comes last, because others can wait for it. Whoever adds
         /// a job waits for a transaction that has settled the same one and is still
@@ -106,66 +118,81 @@ mod held {
         /// A job that stays as it is goes back in one commit with `note`, the one of
         /// this claim. So nobody can find the row free and the note still there.
         pub(super) async fn end(
-            mut self,
-            settlement: Settlement,
-            error: &ErrorText,
-            children: &[QueueJob],
+            self,
+            settles: impl FnOnce(Instant),
+            plan: Plan,
             note: Option<&Note>,
-        ) -> Result<(), QueuePgError> {
-            let id = self.id.as_str();
-            let error = error.as_str();
-            let statement = match settlement {
-                Settlement::Processed { retries } => {
-                    sqlx::query(self.settle.processed).bind(id).bind(retries)
+        ) -> Result<(Settlement, ErrorText, Instead), QueuePgError> {
+            let until = Instant::now() + STEP;
+            settles(until);
+            let mut claim = self.claim.go_on(until).await?;
+            if matches!(plan, Plan::Ready(Settlement::Unchanged, ..)) {
+                if let Some(note) = note {
+                    claim = claim.execute(note.undo()).await?;
                 }
-                Settlement::Retry {
-                    retries,
-                    wait_seconds,
-                } => sqlx::query(self.settle.retry)
-                    .bind(id)
-                    .bind(retries)
-                    .bind(error)
-                    .bind(i64::try_from(wait_seconds).unwrap_or(i64::MAX)),
-                Settlement::Failed { retries } => sqlx::query(self.settle.failed)
-                    .bind(id)
-                    .bind(retries)
-                    .bind(error),
-                Settlement::Pause { seconds } => {
-                    sqlx::query("SELECT public.queue_job_pause($1, $2)")
-                        .bind(id)
-                        .bind(i64::from(seconds))
-                }
-                Settlement::Unchanged => {
-                    if let Some(note) = note {
-                        note.undo().execute(&mut *self.claim).await?;
+            }
+            let done = claim.work(move |mut tx| Box::pin(async move {
+                let (settlement, error, instead) = match plan {
+                    Plan::Ready(settlement, error, instead) => (settlement, error, instead),
+                    Plan::Enqueue(attempt, batch) => {
+                        let (said, text, instead) = match Self::add(&mut tx, &batch).await? {
+                            Ok(added) => {
+                                let report = batch.report();
+                                (Said::Done, String::new(), Instead::Batch { report, added })
+                            }
+                            Err(refused) => {
+                                tracing::error!(error = %refused, "PostgreSQL refused the jobs of a batch job");
+                                (Said::Again, refused, Instead::Nothing)
+                            }
+                        };
+                        (attempt.settle(said, Jitter::draw()), ErrorText::new(&text), instead)
                     }
-                    return Ok(self.claim.commit().await?);
+                };
+                let id = self.id.as_str();
+                let statement = match settlement {
+                    Settlement::Processed { retries } => {
+                        sqlx::query(self.settle.processed).bind(id).bind(retries)
+                    }
+                    Settlement::Retry { retries, wait_seconds } => sqlx::query(self.settle.retry)
+                        .bind(id)
+                        .bind(retries)
+                        .bind(error.as_str())
+                        .bind(i64::try_from(wait_seconds).unwrap_or(i64::MAX)),
+                    Settlement::Failed { retries } => sqlx::query(self.settle.failed)
+                        .bind(id)
+                        .bind(retries)
+                        .bind(error.as_str()),
+                    Settlement::Pause { seconds } => sqlx::query(self.settle.notes.pause)
+                        .bind(id)
+                        .bind(i64::from(seconds)),
+                    Settlement::Unchanged => return Ok::<_, QueuePgError>((settlement, error, instead)),
+                };
+                // The jobs of a batch are there already.
+                let children = match &instead {
+                    Instead::Split(jobs) => jobs.as_slice(),
+                    Instead::Batch { .. } | Instead::Nothing => &[],
+                };
+                if !children.is_empty() {
+                    ensure_jobs_beside_claim(children, &self.fingerprint)?.execute(&mut *tx).await?;
                 }
-            };
-            // A pause keeps how often there was one.
-            if !matches!(settlement, Settlement::Pause { .. }) {
-                forget(&mut self.claim, id).await?;
-            }
-            // Not every worker may call the function for it.
-            if !children.is_empty() {
-                ensure_jobs_beside_claim(children, id)?
-                    .execute(&mut *self.claim)
-                    .await?;
-            }
-            statement.execute(&mut *self.claim).await?;
-            Ok(self.claim.commit().await?)
+                // A pause keeps how often there was one.
+                if !matches!(settlement, Settlement::Pause { .. }) {
+                    forget(self.settle.notes, id).execute(&mut *tx).await?;
+                }
+                statement.execute(&mut *tx).await?;
+                Ok((settlement, error, instead))
+            })).await?;
+            Ok(done.commit().await?)
         }
     }
 }
 
 pub(crate) const DEADLINE_ERROR: &str = "the job did not complete before its deadline";
 
-/// The first statement of every claim transaction. A claim or settle that
-/// waits on a lock, such as `queue_jobs` held `ACCESS EXCLUSIVE`, then fails as
-/// a database error after 30 s instead of waiting for as long as the lock is
-/// held. `LOCAL` ends it with the transaction, so it never reaches the
-/// handler's statements on other connections, nor this connection's next user.
-const CLAIM_LOCK_TIMEOUT_SQL: &str = "SET LOCAL lock_timeout = '30s'";
+/// A claim or settle that waits on a lock, such as `queue_jobs` held `ACCESS
+/// EXCLUSIVE`, fails as a database error after this instead of waiting for as
+/// long as the lock is held.
+const LOCK: Duration = Duration::from_secs(30);
 
 /// Go's claim: the next due job of one queue.
 const NEXT_CLAIM_SQL: &str = "\
@@ -185,12 +212,14 @@ LIMIT 1";
 /// for a failure take the error as `$3`, and `retry` the delay in seconds as
 /// `$4`.
 struct SettleSql {
+    notes: &'static started::Statements,
     processed: &'static str,
     retry: &'static str,
     failed: &'static str,
 }
 
 const SETTLE_TABLE: SettleSql = SettleSql {
+    notes: &started::TABLE,
     processed: "\
 UPDATE queue_jobs SET status = 'processed', retries = $2, \
 ran_at = clock_timestamp() WHERE id = $1",
@@ -205,9 +234,15 @@ UPDATE queue_jobs SET status = 'failed', retries = $2, \
 ran_at = clock_timestamp(), error = $3 WHERE id = $1",
 };
 
+const SETTLE_PROCESS_TORRENT: SettleSql = SettleSql {
+    notes: &started::TORRENTS,
+    ..SETTLE_TABLE
+};
+
 /// For `process_torrent_batch`. Its runtime role has no `UPDATE` on
 /// `queue_jobs`, only these functions (migration 00030).
 const SETTLE_PROCESS_TORRENT_BATCH: SettleSql = SettleSql {
+    notes: &started::BATCH,
     processed: "SELECT public.process_torrent_batch_settle_processed($1::text, $2::bigint)",
     retry: "SELECT public.process_torrent_batch_settle_retry(\
               $1::text, $2::bigint, $3::text, $4::bigint)",
@@ -219,6 +254,11 @@ const SETTLE_PROCESS_TORRENT_BATCH: SettleSql = SettleSql {
 #[derive(Debug, Clone)]
 pub enum Claim<'a> {
     /// The next due job of this queue.
+    ///
+    /// For a custom queue, the consumer needs read and update rights on
+    /// `queue_jobs`, read and write rights on `queue_job_starts`, and
+    /// `EXECUTE` on `queue_job_note_queue` and the five `queue_job_*_for`
+    /// functions of migration 46. These run with the caller's rights.
     Next(&'a str),
     /// The next due `process_torrent` job that `admission` takes and that is
     /// not one of `excluded_ids`.
@@ -240,23 +280,29 @@ impl<'a> Claim<'a> {
 
     /// The claim statement, and the statements that settle what it claims.
     /// Every difference between the queues is in this function.
-    fn statements(self) -> (Query<'a, Postgres, PgArguments>, &'static SettleSql) {
+    fn statements(self) -> (Query<'static, Postgres, PgArguments>, &'static SettleSql) {
         match self {
             Self::Next(PROCESS_TORRENT_BATCH) => (
                 sqlx::query("SELECT * FROM public.process_torrent_batch_claim_job()"),
                 &SETTLE_PROCESS_TORRENT_BATCH,
             ),
-            Self::Next(queue) => (sqlx::query(NEXT_CLAIM_SQL).bind(queue), &SETTLE_TABLE),
+            Self::Next(PROCESS_TORRENT) => (
+                sqlx::query(NEXT_CLAIM_SQL).bind(PROCESS_TORRENT),
+                &SETTLE_PROCESS_TORRENT,
+            ),
+            Self::Next(queue) => (
+                sqlx::query(NEXT_CLAIM_SQL).bind(queue.to_owned()),
+                &SETTLE_TABLE,
+            ),
             Self::ProcessTorrent {
                 admission,
                 excluded_ids,
             } => {
-                let claim = sqlx::query(admission.claim_sql()).bind(excluded_ids);
-                let claim = match admission.max_priority() {
-                    Some(max_priority) => claim.bind(max_priority),
-                    None => claim,
+                let claim = match admission.claim() {
+                    ClaimSql::OfAnyPriority(sql) => sqlx::query(sql).bind(excluded_ids),
+                    ClaimSql::UpTo(sql, last) => sqlx::query(sql).bind(excluded_ids).bind(last),
                 };
-                (claim, &SETTLE_TABLE)
+                (claim, &SETTLE_PROCESS_TORRENT)
             }
         }
     }
@@ -275,45 +321,32 @@ impl Claimed {
     pub(crate) async fn next(
         pool: &PgPool,
         claim: Claim<'_>,
+        until: Instant,
     ) -> Result<Option<Self>, QueuePgError> {
-        let mut tx = pool.begin().await?;
-        sqlx::query(CLAIM_LOCK_TIMEOUT_SQL)
-            .execute(&mut *tx)
-            .await?;
         let (claim, settle) = claim.statements();
-        let Some(row) = claim.fetch_optional(&mut *tx).await? else {
-            tx.commit().await?;
+        let claimed = BoundedTransaction::begin(pool, until)
+            .await?
+            .with_limits(STEP, LOCK)
+            .await?
+            .work(move |mut tx| {
+                Box::pin(async move {
+                    let Some(row) = claim.fetch_optional(&mut *tx).await? else {
+                        return Ok::<_, QueuePgError>(None);
+                    };
+                    let id: String = row.try_get("id")?;
+                    let lost = lost_claim(settle.notes, &mut tx, &id).await?;
+                    read(&row, id, lost).map(Some)
+                })
+            })
+            .await?
+            .check(|claimed| claimed.ok_or(()))
+            .await;
+        let Ok(claimed) = claimed else {
             return Ok(None);
         };
-        let id: String = row.try_get("id")?;
-        let status: String = row.try_get("status")?;
-        let original_status = parse_status(&status)?;
-        let seen = Seen {
-            status: match original_status {
-                QueueJobStatus::Pending => Waiting::Pending,
-                QueueJobStatus::Retry => Waiting::Retry,
-                QueueJobStatus::Processed | QueueJobStatus::Failed => {
-                    return Err(QueuePgError::InvalidStatus(status));
-                }
-            },
-            retries: row.try_get("retries")?,
-            max_retries: row.try_get("max_retries")?,
-            expired: row.try_get("deadline_exceeded")?,
-            lost: lost_claim(&mut tx, &id).await?,
-        };
-        let job = DequeuedJob {
-            id,
-            fingerprint: row.try_get("fingerprint")?,
-            queue: row.try_get("queue")?,
-            original_status,
-            payload: row.try_get("payload")?,
-            // A job whose counts are none doesn't run, so nobody works with a zero from here.
-            retries: u32::try_from(seen.retries).unwrap_or_default(),
-            max_retries: u32::try_from(seen.max_retries).unwrap_or_default(),
-            priority: row.try_get("priority")?,
-        };
+        let ((job, seen), claim) = claimed.rest().await?;
         Ok(Some(Self {
-            held: Held::new(tx, settle, job.id.clone()),
+            held: Held::new(claim, settle, &job),
             job,
             seen,
         }))
@@ -333,6 +366,7 @@ impl Claimed {
         self,
         pool: &PgPool,
         handler: H,
+        settles: impl FnOnce(Instant),
         time_is_up: impl Future<Output = ()>,
     ) -> Option<Result<Worked, QueuePgError>>
     where
@@ -356,23 +390,25 @@ impl Claimed {
                     ),
                 };
                 let error = ErrorText::new(&error);
-                let ended = held.end(settlement, &error, &[], None);
-                let ended = before(late(time_is_up), ended).await?;
-                let failed = ConsumeOutcome::Failed {
-                    job,
-                    error: error.into(),
-                };
-                return Some(ended.map(|()| Worked::settled(failed)));
+                let plan = Plan::Ready(settlement, error, Instead::Nothing);
+                let ended = before(late(time_is_up), held.end(settles, plan, None)).await?;
+                return Some(ended.map(|(_, error, _)| {
+                    Worked::settled(ConsumeOutcome::Failed {
+                        job,
+                        error: error.into(),
+                    })
+                }));
             }
             Begun::Pauses { pauses, settlement } => {
                 let no_error = ErrorText::new("");
-                let ended = held.end(settlement, &no_error, &[], None);
+                let plan = Plan::Ready(settlement, no_error, Instead::Nothing);
+                let ended = held.end(settles, plan, None);
                 let ended = before(late(time_is_up), ended).await?;
-                return Some(ended.map(|()| Worked::Paused { pauses, settlement }));
+                return Some(ended.map(|_| Worked::Paused { pauses, settlement }));
             }
         };
 
-        let note = Note::new(&job.id);
+        let note = held.note();
         let stored_retries = job.retries;
         job.retries = attempt.retries();
         let answer = async {
@@ -385,14 +421,15 @@ impl Claimed {
             cut_short => {
                 let settlement = attempt.settle(Said::Leave, Jitter::draw());
                 let no_error = ErrorText::new("");
-                let ended = held.end(settlement, &no_error, &[], Some(&note));
-                if !matches!(tokio::time::timeout(LAST, ended).await, Ok(Ok(()))) {
+                let plan = Plan::Ready(settlement, no_error, Instead::Nothing);
+                let ended = held.end(settles, plan, Some(&note));
+                if !matches!(tokio::time::timeout(LAST, ended).await, Ok(Ok(_))) {
                     note.take_back(pool).await;
                 }
                 return cut_short.and_then(Result::err).map(Err);
             }
         };
-        let ended = carry_out(held, attempt, verdict, &note);
+        let ended = held.end(settles, Plan::answer(attempt, verdict), Some(&note));
         let ended = before(late(time_is_up), ended).await;
         if !matches!(ended, Some(Ok(_))) {
             // The process lives, so this claim is not lost.
@@ -445,40 +482,59 @@ enum Instead {
     Batch { report: BatchReport, added: u64 },
 }
 
-/// Do with the job what follows from the handler's answer, and commit all of it at
-/// once. Dropped before that, nothing of it stays.
-async fn carry_out(
-    mut held: Held,
-    attempt: Attempt,
-    verdict: JobVerdict,
-    note: &Note,
-) -> Result<(Settlement, ErrorText, Instead), QueuePgError> {
-    let (said, text, instead) = match verdict {
-        JobVerdict::Complete => (Said::Done, String::new(), Instead::Nothing),
-        JobVerdict::Split(jobs) => (Said::Done, String::new(), Instead::Split(jobs)),
-        JobVerdict::Enqueue(batch) => match held.add(&batch).await? {
-            Ok(added) => {
-                let report = batch.report();
-                (Said::Done, String::new(), Instead::Batch { report, added })
-            }
-            Err(refused) => {
-                tracing::error!(error = %refused, "PostgreSQL refused the jobs of a batch job");
-                (Said::Again, refused, Instead::Nothing)
+/// A batch can be settled only after its jobs have been offered to PostgreSQL.
+enum Plan {
+    Ready(Settlement, ErrorText, Instead),
+    Enqueue(Attempt, PlannedBatch),
+}
+
+impl Plan {
+    fn answer(attempt: Attempt, verdict: JobVerdict) -> Self {
+        let (said, text, instead) = match verdict {
+            JobVerdict::Complete => (Said::Done, String::new(), Instead::Nothing),
+            JobVerdict::Split(jobs) => (Said::Done, String::new(), Instead::Split(jobs)),
+            JobVerdict::Enqueue(batch) => return Self::Enqueue(attempt, batch),
+            JobVerdict::Fail(error) => (Said::Again, error, Instead::Nothing),
+            JobVerdict::FailNow(error) => (Said::Never, error, Instead::Nothing),
+            JobVerdict::Abstain(reason) => (Said::Leave, reason, Instead::Nothing),
+        };
+        Self::Ready(
+            attempt.settle(said, Jitter::draw()),
+            ErrorText::new(&text),
+            instead,
+        )
+    }
+}
+
+/// What a claim has read of its job.
+fn read(row: &PgRow, id: String, lost: Option<u32>) -> Result<(DequeuedJob, Seen), QueuePgError> {
+    let status: String = row.try_get("status")?;
+    let original_status = parse_status(&status)?;
+    let seen = Seen {
+        status: match original_status {
+            QueueJobStatus::Pending => Waiting::Pending,
+            QueueJobStatus::Retry => Waiting::Retry,
+            QueueJobStatus::Processed | QueueJobStatus::Failed => {
+                return Err(QueuePgError::InvalidStatus(status));
             }
         },
-        JobVerdict::Fail(error) => (Said::Again, error, Instead::Nothing),
-        JobVerdict::FailNow(error) => (Said::Never, error, Instead::Nothing),
-        JobVerdict::Abstain(reason) => (Said::Leave, reason, Instead::Nothing),
+        retries: row.try_get("retries")?,
+        max_retries: row.try_get("max_retries")?,
+        expired: row.try_get("deadline_exceeded")?,
+        lost,
     };
-    let settlement = attempt.settle(said, Jitter::draw());
-    let error = ErrorText::new(&text);
-    let children = match &instead {
-        Instead::Split(jobs) => jobs.as_slice(),
-        // Those of a batch are there already.
-        Instead::Nothing | Instead::Batch { .. } => &[],
+    let job = DequeuedJob {
+        id,
+        fingerprint: row.try_get("fingerprint")?,
+        queue: row.try_get("queue")?,
+        original_status,
+        payload: row.try_get("payload")?,
+        // A job whose counts are none doesn't run, so nobody works with a zero from here.
+        retries: u32::try_from(seen.retries).unwrap_or_default(),
+        max_retries: u32::try_from(seen.max_retries).unwrap_or_default(),
+        priority: row.try_get("priority")?,
     };
-    held.end(settlement, &error, children, Some(note)).await?;
-    Ok((settlement, error, instead))
+    Ok((job, seen))
 }
 
 /// How the work on a claimed job ended.

@@ -13,12 +13,14 @@
 //! `docs/dev/rust-rewrite/spec/lost_claims.spock` is the model, and migration 46
 //! has the table and its functions.
 
-use std::io::{Error as IoError, ErrorKind};
+use std::io::Error as IoError;
 use std::time::Duration;
 
+use bitmagnet_db::BoundedTransaction;
 use sqlx::postgres::PgArguments;
 use sqlx::query::Query;
 use sqlx::{PgConnection, PgPool, Postgres};
+use tokio::time::Instant;
 
 use crate::QueuePgError;
 
@@ -31,10 +33,55 @@ const NOTE_LIMIT: Duration = Duration::from_secs(10);
 /// note.
 pub(crate) const LAST: Duration = Duration::from_millis(500);
 
+/// The claim chooses a set of calls once. Each worker role can call only the
+/// functions for its own queue. For a custom queue see [`crate::Claim::Next`].
+pub(crate) struct Statements {
+    start: &'static str,
+    undo: &'static str,
+    lost: &'static str,
+    settled: &'static str,
+    pub(crate) pause: &'static str,
+}
+
+pub(crate) const TORRENTS: Statements = Statements {
+    start: "SELECT public.queue_job_start($1, $2::text::uuid)",
+    undo: "SELECT public.queue_job_start_undone($1, $2::text::uuid)",
+    lost: "SELECT public.queue_job_lost_claim($1)",
+    settled: "SELECT public.queue_job_start_settled($1)",
+    pause: "SELECT public.queue_job_pause($1, $2)",
+};
+
+pub(crate) const BATCH: Statements = Statements {
+    start: "SELECT public.process_torrent_batch_queue_job_start($1, $2::text::uuid)",
+    undo: "SELECT public.process_torrent_batch_queue_job_start_undone($1, $2::text::uuid)",
+    lost: "SELECT public.process_torrent_batch_queue_job_lost_claim($1)",
+    settled: "SELECT public.process_torrent_batch_queue_job_start_settled($1)",
+    pause: "SELECT public.process_torrent_batch_queue_job_pause($1, $2)",
+};
+
+// The caller of these statements already has direct access to both tables.
+macro_rules! on_table {
+    ($call:literal) => {
+        concat!(
+            $call,
+            ", (SELECT queue FROM public.queue_jobs WHERE id = $1))"
+        )
+    };
+}
+
+pub(crate) const TABLE: Statements = Statements {
+    start: on_table!("SELECT public.queue_job_start_for($1, $2::text::uuid"),
+    undo: on_table!("SELECT public.queue_job_start_undone_for($1, $2::text::uuid"),
+    lost: on_table!("SELECT public.queue_job_lost_claim_for($1"),
+    settled: on_table!("SELECT public.queue_job_start_settled_for($1"),
+    pause: on_table!("SELECT public.queue_job_pause_for($1, $2"),
+};
+
 /// The note of one claim. The worker chooses its name before it is written, so it can
 /// take back a note of which it never heard whether it is there.
 #[must_use = "a note that stays lets the job pause"]
 pub(crate) struct Note {
+    statements: &'static Statements,
     job_id: String,
     /// The name of the claim, as PostgreSQL reads a `uuid`.
     claim: String,
@@ -46,8 +93,9 @@ pub(crate) struct Started<'a> {
 }
 
 impl Note {
-    pub(crate) fn new(job_id: &str) -> Self {
+    pub(crate) fn new(job_id: &str, statements: &'static Statements) -> Self {
         Self {
+            statements,
             job_id: job_id.to_owned(),
             claim: format!("{:032x}", fastrand::u128(..)),
         }
@@ -56,10 +104,9 @@ impl Note {
     /// Notes that the handler of the claimed job starts. `pool` gives another
     /// connection than the claim's, or the note would go with the claim.
     pub(crate) async fn commit(&self, pool: &PgPool) -> Result<Started<'_>, QueuePgError> {
-        let note = self.call("SELECT public.queue_job_start($1, $2::text::uuid)");
-        tokio::time::timeout(NOTE_LIMIT, note.execute(pool))
+        let note = self.call(self.statements.start);
+        write(pool, note, NOTE_LIMIT)
             .await
-            .unwrap_or_else(|_| Err(IoError::from(ErrorKind::TimedOut).into()))
             .map_err(QueuePgError::NotNoted)?;
         Ok(Started { _note: self })
     }
@@ -67,7 +114,7 @@ impl Note {
     /// The statement that takes the note back. If another claim has noted its start by
     /// now, that note stays.
     pub(crate) fn undo(&self) -> Query<'_, Postgres, PgArguments> {
-        self.call("SELECT public.queue_job_start_undone($1, $2::text::uuid)")
+        self.call(self.statements.undo)
     }
 
     /// Takes the note back on another connection than the claim's, for a worker that is
@@ -75,14 +122,12 @@ impl Note {
     ///
     /// If this fails too, the job pauses once although nothing has happened to it.
     pub(crate) async fn take_back(self, pool: &PgPool) {
-        let error = match tokio::time::timeout(LAST, self.undo().execute(pool)).await {
-            Ok(Ok(_)) => return,
-            Ok(Err(error)) => error.to_string(),
-            Err(late) => late.to_string(),
+        let Err(error) = write(pool, self.undo(), LAST).await else {
+            return;
         };
         tracing::warn!(
             job_id = self.job_id,
-            error,
+            %error,
             "the note that this job runs could not be taken back, so its next claim may let it pause"
         );
     }
@@ -92,16 +137,33 @@ impl Note {
     }
 }
 
+/// The note and its undo use another connection. An unanswered commit is
+/// uncertain, so the caller still takes back its own note on another connection.
+async fn write(
+    pool: &PgPool,
+    statement: Query<'_, Postgres, PgArguments>,
+    limit: Duration,
+) -> Result<(), sqlx::Error> {
+    BoundedTransaction::begin(pool, Instant::now() + limit)
+        .await?
+        .execute(statement)
+        .await?
+        .commit()
+        .await
+        .map_err(|why| sqlx::Error::Io(IoError::other(why)))
+}
+
 /// In the transaction that has just claimed `job_id`: how often the job has paused
 /// already, if the claim before was lost, and `None` otherwise.
 ///
 /// It is a statement after the claim. The snapshot of the claim itself can be older
 /// than the end of the claim before, and would show a note that is gone.
 pub(crate) async fn lost_claim(
+    statements: &Statements,
     claim: &mut PgConnection,
     job_id: &str,
 ) -> Result<Option<u32>, sqlx::Error> {
-    let pauses: Option<i32> = sqlx::query_scalar("SELECT public.queue_job_lost_claim($1)")
+    let pauses: Option<i32> = sqlx::query_scalar(statements.lost)
         .bind(job_id)
         .fetch_one(claim)
         .await?;
@@ -110,10 +172,9 @@ pub(crate) async fn lost_claim(
 }
 
 /// In the transaction that settles `job_id`: whatever was noted about the job goes.
-pub(crate) async fn forget(claim: &mut PgConnection, job_id: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("SELECT public.queue_job_start_settled($1)")
-        .bind(job_id)
-        .execute(claim)
-        .await?;
-    Ok(())
+pub(crate) fn forget<'q>(
+    statements: &Statements,
+    job_id: &'q str,
+) -> Query<'q, Postgres, PgArguments> {
+    sqlx::query(statements.settled).bind(job_id)
 }

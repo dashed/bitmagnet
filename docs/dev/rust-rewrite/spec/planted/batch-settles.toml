@@ -18,7 +18,9 @@ edits = [
                     Ok(Ok(added))
 """, new = """
                     savepoint.commit().await?;
-                    sqlx::raw_sql("COMMIT; BEGIN").execute(&mut *self.claim).await?;
+                    for sql in ["COMMIT", "BEGIN"] {
+                        sqlx::query(sql).execute(&mut **tx).await?;
+                    }
                     Ok(Ok(added))
 """ },
 ]

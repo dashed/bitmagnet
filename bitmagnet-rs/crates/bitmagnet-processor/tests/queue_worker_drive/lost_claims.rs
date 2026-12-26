@@ -48,7 +48,7 @@ SELECT substr(job.id, 5) AS name, job.status::text, job.retries, \
   note.claim::text AS claim, coalesce(note.pauses, 0) AS pauses, \
   coalesce(note.claim IS NOT NULL AND note.started_at < job.ran_at, false) AS old \
 FROM queue_jobs job \
-LEFT JOIN queue_job_starts note ON note.job_id = job.id \
+LEFT JOIN queue_job_starts note ON note.job_id = job.id AND note.queue = job.queue \
 LEFT JOIN pg_locks lock ON lock.locktype = 'transactionid' AND lock.granted \
   AND lock.mode = 'ExclusiveLock' AND lock.transactionid = job.xmax \
 LEFT JOIN pg_stat_activity session ON session.pid = lock.pid";

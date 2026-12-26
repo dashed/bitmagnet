@@ -20,6 +20,7 @@ members = [
     "crates/bitmagnet-api",
     "crates/bitmagnet-graphql",
     "crates/bitmagnet-batch-plan",
+    "crates/bitmagnet-job-plan",
     "crates/bitmagnet-queue",
     "crates/bitmagnet-release",
     # Property tests against the running Go code; see its lib.rs.
@@ -43,14 +44,20 @@ members = [
     "crates/bitmagnet-metainfo",
     "crates/bitmagnet-metadata-rules",
     "crates/bitmagnet-routing-tree",
+    # Which open query has which transaction ID. Arithmetic only, so that it can be proven.
+    "crates/bitmagnet-query-ids",
     "crates/bitmagnet-dht",
     # In which order transactions take locks. Without I/O, so that it can be proven.
     "crates/bitmagnet-lock-order",
     # Which finds of a batch the crawler saves. Without I/O, so that it can be proven.
     "crates/bitmagnet-save-plan",
+    # What follows from a try to save a batch. Without I/O, so that it can be proven.
+    "crates/bitmagnet-save-tries",
     # What a crawler stage holds, in numbers. Without I/O, so that it can be proven.
     "crates/bitmagnet-stage-ledger",
     "crates/bitmagnet-stage-places",
+    # Whether a hash rests before its next lookup. Without I/O, so that it can be proven.
+    "crates/bitmagnet-hash-rest",
     # What a peer sends for a torrent. Without I/O too, for the same reason.
     "crates/bitmagnet-metadata-exchange",
     # Test support: a made-up DHT for whole crawlers; see its lib.rs.
@@ -101,6 +108,7 @@ anyhow = "1"
 # Serialization + file-blob format (MessagePack -> ZSTD, mirrors the Go
 # `internal/blobmigration` serializer).
 serde = { version = "1", features = ["derive"] }
+rmp = "0.8"
 rmp-serde = "1"
 zstd = "0.13"
 # JSON — currently test-only (the tokenizer parity fixtures); pinned centrally

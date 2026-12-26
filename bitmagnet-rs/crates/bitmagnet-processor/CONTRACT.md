@@ -35,6 +35,28 @@ that made it. If that was another role, the worker needs `SELECT` and `UPDATE` o
 asks for them when it starts, and ends with the reason if one is missing.
 The built-in classifier adds no tags. One that does would need `INSERT` on `torrent_tags`.
 
+Two tests hold this list: `worker_pg/rights.rs` fails if the real worker lacks a right of the file, or
+does not need one, and `queue_pg/rights.rs` has calls that the worker must be refused.
+
+To see whether a deployment still has these rights, and no others, compare what this query says there
+with what it says of a new database with all migrations and the role from the file. It only reads.
+
+```sql
+SELECT coalesce(c.relname, p.oid::regprocedure::text) AS on_what, a.attname AS "column",
+       acl.privilege_type
+FROM (SELECT 'pg_class'::regclass AS class, oid, 0 AS attnum, relacl AS acl FROM pg_class
+      UNION ALL SELECT 'pg_class'::regclass, attrelid, attnum, attacl FROM pg_attribute
+      UNION ALL SELECT 'pg_proc'::regclass, oid, 0, proacl FROM pg_proc) AS o
+CROSS JOIN LATERAL aclexplode(o.acl) AS acl
+LEFT JOIN pg_class AS c ON o.class = 'pg_class'::regclass AND c.oid = o.oid
+LEFT JOIN pg_attribute AS a ON o.attnum > 0 AND a.attrelid = o.oid AND a.attnum = o.attnum
+LEFT JOIN pg_proc AS p ON o.class = 'pg_proc'::regclass AND p.oid = o.oid
+WHERE acl.grantee = 'WORKER'::regrole
+ORDER BY 1, 2 NULLS FIRST, 3;
+```
+
+It leaves out what the role may do as a member of another role, and what everybody may do.
+
 ## Milestone 1: write-set materialization
 
 The crate now implements the pure classifier-to-write-set boundary and gates it
@@ -549,9 +571,9 @@ transport error, a 401, a status whose reason phrase cannot be rebuilt, an
 undecodable body, or a disabled client. Recording it stops the scope, so every
 resolver call in the job that starts later fails without I/O. The
 composition then returns `MaterializeError::ResolverFailed` ahead of any other
-result. The worker logs `abstaining from process_torrent job after a content
-resolver failure` (job ID, info hash, call, error) and abstains: the claim
-rolls back, the row is untouched, and the ID cools off. A TMDB details 404
+result. The worker logs `process_torrent job refused` (job ID, error, reason,
+detail, how the job ends; the error names the info hash and the call) and
+abstains: the claim rolls back, the row is untouched, and the ID cools off. A TMDB details 404
 is not an error: as in Go, the torrent stays unmatched. The engine's own error
 texts are unchanged. Dropping the job future (timeout or shutdown) also stops
 the scope, so an abandoned composition makes no further TMDB or search calls.
@@ -651,7 +673,7 @@ too; it is not treated as unmatched. Once the initialiser has failed, no call
 reaches the network, so the seam knows that an error seen under a failed latch
 is the latched one.
 
-**Retry workflow.** `compose_retry_job` rebuilds the message from Go's four
+**Retry workflow.** `job_of` rebuilds the message from Go's four
 fields, with the workflow Go resolved (`resolved_workflow`: the job's
 workflow, or `default` when it is empty), as Go's
 `NewQueueJob(MessageParams{...})` does. That closes Milestone 7's "Retry
@@ -1468,7 +1490,7 @@ job cannot be pinned on one torrent: two torrents' content conflicts, or a
 job budget. A loader bound that one torrent trips (its sources, its blob,
 its file count) also refuses the whole load. Under sole a job of more than
 one distinct torrent is then replaced by one job per distinct torrent, in
-request order (`split_jobs`), and settles `processed`. A new job has the shape of
+request order, and settles `processed`. A new job has the shape of
 Go's retry job for its hash, and the priority of the job that it replaces. Each then runs alone: the torrents the job could not
 hold together are persisted, and one that still trips a limit fails now
 with its own error. The jobs are inserted on the claim transaction
@@ -1815,7 +1837,7 @@ others are saved as usual:
   a rematch stays a rematch.
 - It is inserted in the transaction that settles the old one, as the jobs of a split are. If that
   fails, the old job runs again as a whole.
-- It is due after 5 seconds (`PUT_BACK_PAUSE`), so that whoever is writing the torrent is done.
+- It is due after 5 seconds (`Child::pause`), so that whoever is writing the torrent is done.
   Without the pause, the worker would claim it again at once and ask TMDB time and again.
 - That is no failure. It uses up no retry, and the new job starts with all of its own.
 - If an identical job is already waiting, that one does the work. If a worker already has it, that
@@ -2030,3 +2052,30 @@ wait longer for it. The `op` of a flush that ran out of time, which was `other`,
   one at a time, and `queue_worker_drive.rs` looks for the counter in the program's `/metrics`.
 - `filter_pg.rs` has the first filter, a damaged one, many writers at once and a lock that stays taken.
   `partial.rs` in `bitmagnet-bloom` compares the parts with the whole filter.
+
+## Milestone 19: one plan decides how a job ends
+
+`bitmagnet-job-plan` decides how a `process_torrent` job ends and which jobs do the rest. The worker tells it
+what it saw, and does what the plan says:
+
+| The worker                                                                 | tells the plan                                        |
+| -------------------------------------------------------------------------- | ----------------------------------------------------- |
+| has committed what it wrote                                                | what became of each torrent (`Job::after_write`)      |
+| has written nothing, because something failed that a retry may get past    | `Stop::Transient`                                     |
+| has had an error for an answer to its commit, so it may be written or not  | `Stop::Unknown`                                       |
+| has written nothing, because something else has to end first               | `Stop::NotNow`                                        |
+| has written nothing, because it can't do the job, or not for some torrents | `Stop::Refused`, with those torrents if it knows them |
+
+`UnchangedTorrents::commit` names each torrent that it was given: saved, deleted, changed or gone. A torrent that it
+left out was gone before, and nothing said so. Now the worker tells the plan only what the transaction said. If there
+are two answers about one torrent, that is an error, and the job runs again.
+
+A job settles as `processed` only with a plan, and only the crate can make one. For jobs of any size it is proven
+that each torrent of the job is done or in exactly one job that follows, and that splitting ends
+([`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md#what-becomes-of-a-job)).
+
+**What is new for the outside:** a torrent about which nothing is known counts as failed and runs again. Before, the
+worker asked only which torrents had failed or changed, and any other one counted as done.
+
+**What is not proven:** that what the worker tells is true. `worker_pg` and the specifications above check that, with a
+real database.

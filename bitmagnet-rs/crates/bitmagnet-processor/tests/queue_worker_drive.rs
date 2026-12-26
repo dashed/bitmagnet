@@ -29,6 +29,7 @@
 mod drive;
 #[path = "queue_worker_drive/lost_claims.rs"]
 mod lost_claims;
+#[allow(dead_code)] // Its other user needs more of it.
 #[path = "drive/proxy.rs"]
 mod proxy;
 
@@ -256,7 +257,7 @@ struct Workers {
     late: bool,
     counts: BTreeMap<&'static str, u64>,
     /// The connections of workers that are gone, whose `COMMIT` is still on its way.
-    unanswered: BTreeMap<&'static str, Arc<Link>>,
+    unanswered: BTreeMap<&'static str, Unanswered>,
     /// The jobs whose worker was killed, or gave up on a `COMMIT`. Their notes may stay.
     lost: BTreeSet<&'static str>,
 }
@@ -282,6 +283,20 @@ LEFT JOIN pg_locks lock ON lock.locktype = 'transactionid' AND lock.granted \
   AND lock.mode = 'ExclusiveLock' AND lock.transactionid = job.xmax \
 LEFT JOIN pg_stat_activity session ON session.pid = lock.pid \
 WHERE job.queue = $1";
+
+/// A `COMMIT` that is still on its way when its worker is gone.
+struct Unanswered {
+    link: Arc<Link>,
+    /// The worker's `application_name`.
+    worker: String,
+}
+
+/// How many sessions `$1` has, but for those that wait for another one of its own.
+const LEFT: &str = "\
+SELECT count(*) FROM pg_stat_activity AS session \
+WHERE application_name = $1 AND NOT EXISTS ( \
+  SELECT FROM pg_stat_activity AS other \
+  WHERE other.application_name = $1 AND other.pid = ANY (pg_blocking_pids(session.pid)))";
 
 /// The worker's sessions that wait for the lock on `torrents`, which the driver
 /// has: a handler. A wait for any other lock says nothing here. PostgreSQL makes
@@ -536,7 +551,8 @@ impl Workers {
                 .find(|(_, row)| row.owner.as_ref() == Some(&name))
             {
                 Some((job, _)) => {
-                    self.unanswered.insert(job, link);
+                    let worker = name.clone();
+                    self.unanswered.insert(job, Unanswered { link, worker });
                     self.lost.insert(job);
                     left = 1;
                 }
@@ -544,19 +560,19 @@ impl Workers {
                 None => link.sever(),
             }
         }
-        // A handler that waits for a lock does not see that its worker is gone.
+        // A handler that waits for a lock does not see that its worker is gone. Nor does the
+        // statement that takes a note back: it waits for the `COMMIT` that is on its way.
         self.wait_until("the dead worker's connections stay", async |workers| {
             workers.end_handler(&name).await?;
-            let still: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_stat_activity WHERE application_name = $1",
-            )
-            .bind(&name)
-            .fetch_one(&workers.pool)
-            .await?;
-            Ok(still <= left)
+            Ok(workers.sessions(&name).await? <= left)
         })
         .await?;
         self.make_due(&[]).await
+    }
+
+    async fn sessions(&self, worker: &str) -> Result<i64> {
+        let sessions = sqlx::query_scalar(LEFT).bind(worker);
+        Ok(sessions.fetch_one(&self.pool).await?)
     }
 
     // ---- The queue
@@ -926,7 +942,7 @@ impl Workers {
 
     /// The `COMMIT` of a worker that is gone gets through, or its connection breaks.
     async fn end_unanswered(&mut self, job: &'static str, commits: bool) -> Result<bool> {
-        let Some(link) = self.unanswered.remove(job) else {
+        let Some(Unanswered { link, worker }) = self.unanswered.remove(job) else {
             return Ok(false);
         };
         if commits {
@@ -936,6 +952,12 @@ impl Workers {
             link.sever();
             self.given_back(job).await?;
         }
+        // Also the one that has waited for it.
+        self.wait_until(
+            "the unanswered worker's connections stay",
+            async |workers| Ok(workers.sessions(&worker).await? == 0),
+        )
+        .await?;
         Ok(true)
     }
 

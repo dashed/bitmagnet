@@ -248,6 +248,10 @@ def without_proof(guarantee, counted, level):
                   or any(evidence.noticed(listed, [path], stated) for listed in guarantee.get("planted", []))):
             yield (f"level {level} needs something that is refused for {path}: a list in `planted` with a bug "
                    "that a line in `states` notices. A sentence is no control")
+    # A proof also stops at right code that is written in another way. So alone it doesn't show a mistake.
+    for path, bug, listed in evidence.without_a_test():
+        if path in guarantee["owner"]:
+            yield f"level {level} needs a test that notices each bug planted in {path}, and {listed} has none for `{bug}`"
 
 
 def has_control(guarantee, counted, level):
@@ -398,7 +402,11 @@ def page(guarantees, abstractions, spare, lines):
                 "tasks, and what PostgreSQL does stay at level 3: they are checked by running the real code, "
                 "and no proof covers them. So a guarantee at level 5 also names what it leaves to them.", "",
                 "CI can't tell whether a theorem or a model says what the promise means. So each proof "
-                "that counts for L5 has a sentence here, for a reader to compare.", "", "## Overview", "",
+                "that counts for L5 has a sentence here, for a reader to compare.", "",
+                "**A check counts only as long as it notices planted bugs.** The bugs for the proofs are planted "
+                "again when the code or the proofs change. Each list in [`planted`](spec/planted) runs in its turn "
+                f"on the main line, about once a week, and [these runs]({NIGHTLY}) are red if one has had no good run "
+                "in 14 days.", "", "## Overview", "",
                 "| Part | Guarantee | Now | Target | Priority |", "| --- | --- | --- | --- | --- |")
     for guarantee in guarantees:
         yield (f"| {guarantee['part']} | [{guarantee['promise']}](#{guarantee['id']}) | "
@@ -453,6 +461,7 @@ def page(guarantees, abstractions, spare, lines):
     yield ""
 
 
+NIGHTLY = "https://github.com/dashed/bitmagnet/actions/workflows/planted-nightly.yml"
 DECODER = "harness bitmagnet_dht::inbound::proofs::a_look_ahead_is_the_next_byte"
 LOOKS = "The decoder looks at the next byte"
 # What must give no level, although somebody could take it for a result.
@@ -566,9 +575,9 @@ def faults(lines, sources):
     yield "level 3 needs something that is refused", on(
         "batch-plan", levels=[3], evidence=[runs], runs={runs: "BatchPlanner"}, planted=["planted/batch-planner.toml"])
     # No bug of the list takes the proof of this one.
-    counts = "proof bitmagnet_routing_tree.count_is_true"
+    counts = "proof bitmagnet_routing_tree.branch_counts_are_true"
     yield "level 5 needs something that is refused", on(
-        "dht-routing-tree", levels=[5], evidence=[counts], states={counts: "The number of its IDs is right"},
+        "dht-routing-tree", levels=[5], evidence=[counts], states={counts: "The counts in a branch are right"},
         planted=["planted/routing-tree.toml"])
     # It is about the same module, but shows only that a test can fail, and no proof.
     failing = "test bitmagnet_dht::inbound::tests::fails"

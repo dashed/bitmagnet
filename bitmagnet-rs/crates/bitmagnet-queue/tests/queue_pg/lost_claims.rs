@@ -9,8 +9,9 @@ use bitmagnet_queue::worker::poll_once;
 
 /// A process has started this job, and has died.
 async fn lose(pool: &PgPool, id: &str) {
-    sqlx::query("SELECT queue_job_start($1, gen_random_uuid())")
+    sqlx::query("SELECT public.queue_job_start_for($1, gen_random_uuid(), $2)")
         .bind(id)
+        .bind(LOOP_QUEUE)
         .execute(pool)
         .await
         .expect("note a start");
@@ -291,7 +292,8 @@ async fn a_note_from_before_the_last_settle_says_nothing() {
 #[ignore = "requires the disposable migrated PostgreSQL database"]
 async fn the_cleanup_removes_the_notes_of_jobs_that_are_gone() {
     let pool = connect().await;
-    seed_loop_jobs(&pool, &["old", "waits"]).await;
+    let jobs = ["old", "waits", "reused", "held by another cleanup"];
+    seed_loop_jobs(&pool, &jobs).await;
     sqlx::query(
         "UPDATE queue_jobs SET status = 'processed', ran_at = clock_timestamp() - interval '8 days' \
          WHERE id = 'old'",
@@ -299,9 +301,46 @@ async fn the_cleanup_removes_the_notes_of_jobs_that_are_gone() {
     .execute(&pool)
     .await
     .expect("finish a job long ago");
-    for id in ["old", "waits", "deleted by hand", "held by another cleanup"] {
+    for id in jobs {
         lose(&pool, id).await;
     }
+    sqlx::query("DELETE FROM queue_jobs WHERE id IN ('reused', 'held by another cleanup')")
+        .execute(&pool)
+        .await
+        .expect("delete two jobs without their notes");
+    // A replacement in a different queue has its own note. The cleanup can
+    // remove the old one even though the same job ID exists again.
+    seed(
+        &pool,
+        "reused",
+        PROCESS_TORRENT,
+        "pending",
+        0,
+        -1,
+        0,
+        2,
+        "{}",
+    )
+    .await;
+    let lost: Option<i32> = sqlx::query_scalar("SELECT public.queue_job_lost_claim('reused')")
+        .fetch_one(&pool)
+        .await
+        .expect("look for the new job's note");
+    assert_eq!(lost, None);
+    sqlx::raw_sql(
+        "SELECT public.queue_job_start('reused', gen_random_uuid()); \
+         SELECT public.queue_job_start_settled('reused')",
+    )
+    .execute(&pool)
+    .await
+    .expect("note and settle the new job");
+    let remaining: Vec<String> =
+        sqlx::query_scalar("SELECT queue FROM public.queue_job_starts WHERE job_id = 'reused'")
+            .fetch_all(&pool)
+            .await
+            .expect("look for the old job's note");
+    assert_eq!(remaining, [LOOP_QUEUE]);
+
     let mut another = pool.begin().await.expect("begin");
     sqlx::query("SELECT FROM queue_job_starts WHERE job_id LIKE 'held%' FOR UPDATE")
         .execute(&mut *another)
@@ -320,4 +359,75 @@ async fn the_cleanup_removes_the_notes_of_jobs_that_are_gone() {
     assert_eq!(clean_up().await, (1, left.to_vec()));
     another.rollback().await.expect("let go");
     assert_eq!(clean_up().await, (0, vec!["waits".to_owned()]));
+}
+
+/// A custom queue has no worker role of its own. Exercise both connections of a
+/// claim as a caller that owns neither the tables nor the functions.
+#[tokio::test]
+#[ignore = "requires the disposable migrated PostgreSQL database"]
+async fn a_custom_queue_uses_the_rights_of_its_caller() {
+    let pool = connect().await;
+    seed_loop_jobs(&pool, &["custom"]).await;
+    lose(&pool, "custom").await;
+    let role = format!("rights_test_custom_{}", std::process::id());
+    let run = async |statement: String| {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
+            .execute(&pool)
+            .await
+            .unwrap();
+    };
+    run(format!(
+        "CREATE ROLE {role}; \
+         GRANT USAGE ON SCHEMA public TO {role}; \
+         GRANT SELECT, UPDATE ON public.queue_jobs TO {role}; \
+         GRANT SELECT, INSERT, UPDATE, DELETE ON public.queue_job_starts TO {role}"
+    ))
+    .await;
+    let options = PgConnectOptions::from_str(&database_url())
+        .unwrap()
+        .options([("role", role.as_str())]);
+    let caller = PgPoolOptions::new().connect_with(options).await.unwrap();
+    let (_, refused) = poll(&caller, completes).await;
+    let before = noted(&pool, "custom").await;
+    run(format!(
+        "GRANT EXECUTE ON FUNCTION \
+           public.queue_job_note_queue(text, text), \
+           public.queue_job_start_for(text, uuid, text), \
+           public.queue_job_start_undone_for(text, uuid, text), \
+           public.queue_job_start_settled_for(text, text), \
+           public.queue_job_lost_claim_for(text, text), \
+           public.queue_job_pause_for(text, bigint, text) TO {role}"
+    ))
+    .await;
+    let (_, paused) = poll(&caller, completes).await;
+    let after_pause = noted(&pool, "custom").await;
+    make_ready(&pool, "custom").await;
+    let leaves = |_| std::future::ready(JobVerdict::Abstain("not mine".into()));
+    let (_, left) = poll(&caller, leaves).await;
+    let after_undo = noted(&pool, "custom").await;
+    let (_, settled) = poll(&caller, completes).await;
+    caller.close().await;
+    run(format!("DROP OWNED BY {role}; DROP ROLE {role}")).await;
+
+    assert_queue_database_code(refused.unwrap_err(), "42501");
+    assert_eq!(before, Some((true, 0)));
+    assert_eq!(
+        paused.unwrap(),
+        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty)
+    );
+    assert_eq!(after_pause, Some((false, 1)));
+    assert!(matches!(
+        left.unwrap(),
+        AdmittedConsumeOutcome::Abstained { .. }
+    ));
+    assert_eq!(after_undo, after_pause);
+    assert!(matches!(
+        settled.unwrap(),
+        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { .. })
+    ));
+    assert_eq!(
+        job_row(&pool, "custom").await,
+        ("processed".into(), 0, true)
+    );
+    assert_eq!(noted(&pool, "custom").await, None);
 }

@@ -1,11 +1,14 @@
 //! Strict PostgreSQL insertion for constructed queue jobs.
 
+use bitmagnet_db::{BoundedTransaction, Savepoint};
 use chrono::{DateTime, TimeDelta, Utc};
 use sqlx::postgres::types::PgInterval;
 use sqlx::postgres::PgArguments;
 use sqlx::query::Query;
-use sqlx::{PgConnection, Postgres, QueryBuilder, Transaction};
+use sqlx::{Postgres, QueryBuilder, Transaction};
+use tokio::time::Instant;
 
+use crate::pg::STEP;
 use crate::{
     fingerprint, QueueJob, QueueJobStatus, QueuePgError, QueueStore, DEFAULT_ARCHIVAL_DURATION,
     PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
@@ -177,9 +180,13 @@ impl QueueStore {
     /// Those of [`ensure_jobs_after_commit`]. If the commit fails, the jobs may be
     /// there or not. To call this again does no harm.
     pub async fn ensure_jobs(&self, jobs: &[QueueJob]) -> Result<(), QueuePgError> {
-        let mut transaction = self.pool().begin().await?;
-        ensure_jobs_after_commit(&mut transaction, jobs).await?;
-        transaction.commit().await?;
+        let statement = ensure_jobs_statement(jobs)?;
+        BoundedTransaction::begin(self.pool(), Instant::now() + STEP)
+            .await?
+            .execute(statement)
+            .await?
+            .commit()
+            .await?;
         Ok(())
     }
 
@@ -266,7 +273,7 @@ impl BatchInsert {
 
     /// Adds a job for each page that has none waiting, also if one runs, and the
     /// one for the next chunk unless it is active. Returns how many it has added.
-    pub(crate) async fn add(&self, claim: &mut PgConnection) -> Result<u64, QueuePgError> {
+    pub(crate) async fn add(&self, claim: &mut Savepoint<'_>) -> Result<u64, QueuePgError> {
         let (continuation_payload, continuation_run_after) = self
             .continuation
             .as_ref()
@@ -284,7 +291,7 @@ impl BatchInsert {
         .bind(continuation_payload)
         .bind(continuation_run_after)
         .bind(Utc::now())
-        .fetch_one(claim)
+        .fetch_one(&mut ***claim)
         .await?;
         let planned = self.children() + usize::from(self.continues());
         match u64::try_from(added) {
@@ -465,22 +472,22 @@ pub fn ensure_jobs_statement(
 }
 
 /// The statement of [`ensure_jobs_after_commit`] for a transaction that has claimed
-/// the job with the ID `claimed`, and settles it afterwards. That job counts as one
+/// the job with this fingerprint, and settles it afterwards. That job counts as one
 /// that runs, so a new one that is the same gets a copy. Needs migration 45.
 ///
 /// Only the claim itself calls it, because it knows which job it holds.
 pub(crate) fn ensure_jobs_beside_claim<'q>(
     jobs: &'q [QueueJob],
-    claimed: &'q str,
+    claimed_fingerprint: &'q str,
 ) -> Result<Query<'q, Postgres, PgArguments>, QueuePgError> {
     let statement = statement(
         jobs,
         "SELECT public.ensure_process_torrent_jobs(\
            $1::text[], $2::timestamptz[], $3::integer[], $4::integer[], $5::timestamptz, \
-           claimed => $6::text\
+           claimed_fingerprint => $6::text\
          )",
     )?;
-    Ok(statement.bind(claimed))
+    Ok(statement.bind(claimed_fingerprint))
 }
 
 /// The statement of [`ensure_jobs_after_commit`] for somebody who waits for the
