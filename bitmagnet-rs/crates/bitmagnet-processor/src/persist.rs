@@ -16,7 +16,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 
-use bitmagnet_blocking::{BlockError, UnchangedTorrents};
+use bitmagnet_blocking::{BlockError, UnchangedTorrents, Written};
 use bitmagnet_db::BoundedError;
 use bitmagnet_fts::Tsvector;
 use serde_json::{Map, Value};
@@ -131,11 +131,12 @@ pub async fn persist_write_set(
         &BTreeSet::new(),
     )
     .await
+    .map(|written| written.changed.into_iter().collect())
 }
 
 /// [`persist_write_set`] for a classifier result that also knows which empty
-/// episode maps Go had allocated: those rows store `{}` instead of `NULL`.
-#[must_use = "the returned torrents must be classified again"]
+/// episode maps Go had allocated: those rows store `{}` instead of `NULL`. It says what
+/// became of every torrent.
 pub(crate) async fn persist_write_set_with_episode_objects(
     pool: &PgPool,
     write_set: &WriteSet,
@@ -143,7 +144,7 @@ pub(crate) async fn persist_write_set_with_episode_objects(
     content_persistence: &BTreeMap<ContentPersistenceKey, ContentPersistence>,
     versions: &BTreeMap<String, InputVersion>,
     empty_episode_objects: &BTreeSet<String>,
-) -> Result<BTreeSet<InfoHash>, PersistError> {
+) -> Result<Written, PersistError> {
     let mut prepared =
         PreparedWriteSet::new(write_set, persistence, content_persistence, versions)?;
     for (row, tc) in prepared
@@ -157,14 +158,14 @@ pub(crate) async fn persist_write_set_with_episode_objects(
     }
 
     if prepared.saves.is_empty() && prepared.deletes.is_empty() {
-        return Ok(BTreeSet::new());
+        return Ok(Written::default());
     }
 
     let deletes = !prepared.deletes.is_empty();
     let unchanged = UnchangedTorrents::begin(pool, &prepared.saves, &prepared.deletes)
         .await
         .map_err(|error| PersistError::of(error, deletes))?;
-    let written = unchanged
+    unchanged
         .save(async |mut tx, saves| {
             prepared.keep_only(saves);
             let saved: Vec<_> = saves
@@ -197,8 +198,7 @@ pub(crate) async fn persist_write_set_with_episode_objects(
         .await?
         .commit()
         .await
-        .map_err(|error| PersistError::of(error, deletes))?;
-    Ok(written.changed.into_iter().collect())
+        .map_err(|error| PersistError::of(error, deletes))
 }
 
 /// Run every pure persistence-input check without touching the DB.
@@ -261,8 +261,15 @@ pub enum PersistError {
     Blocking(#[source] BlockError),
     #[error(transparent)]
     Database(#[from] sqlx::Error),
+    /// The commit of a job that deletes nothing has failed. If the server didn't say why,
+    /// nobody knows whether everything is written.
+    #[error(transparent)]
+    Commit(sqlx::Error),
     #[error(transparent)]
     InvalidInfoHash(#[from] super::MaterializeError),
+    /// What there was to write is written, but it isn't clear what became of this torrent.
+    #[error("torrent {0} has two answers")]
+    TwoAnswers(InfoHash),
 }
 
 impl From<BoundedError> for PersistError {
@@ -277,14 +284,12 @@ impl PersistError {
     /// failed to delete.
     fn of(error: BlockError, deletes: bool) -> Self {
         match error {
-            BlockError::Begin(source)
-            | BlockError::Hold(source)
-            | BlockError::Commit(source)
-            | BlockError::TimedOut(source)
+            BlockError::Begin(source) | BlockError::Hold(source) | BlockError::TimedOut(source)
                 if !deletes =>
             {
                 Self::Database(source)
             }
+            BlockError::Commit(source) if !deletes => Self::Commit(source),
             error => Self::Blocking(error),
         }
     }
@@ -293,7 +298,7 @@ impl PersistError {
     /// PostgreSQL doesn't say which torrent it was.
     pub(crate) fn is_about_the_data(&self) -> bool {
         match self {
-            Self::Database(error) => (error.as_database_error())
+            Self::Database(error) | Self::Commit(error) => (error.as_database_error())
                 .and_then(sqlx::error::DatabaseError::code)
                 .is_some_and(|code| {
                     // A value that the type or an index can't hold, a missing one, and one
@@ -303,7 +308,8 @@ impl PersistError {
                         || code.starts_with("54")
                         || matches!(&*code, "23502" | "23514")
                 }),
-            Self::Blocking(_) => false,
+            // The write has gone through, and it does no harm to run the job again.
+            Self::Blocking(_) | Self::TwoAnswers(_) => false,
             _ => true,
         }
     }
@@ -1087,16 +1093,21 @@ mod tests {
     #[test]
     fn only_a_job_that_deletes_fails_to_delete() {
         type Fails = fn(sqlx::Error) -> BlockError;
-        for (fails, step) in [
-            (BlockError::Begin as Fails, BlockStep::Transaction),
-            (BlockError::Hold, BlockStep::DeleteTorrents),
-            (BlockError::Commit, BlockStep::Transaction),
-            (BlockError::TimedOut, BlockStep::Transaction),
+        for (fails, step, fails_to_commit) in [
+            (BlockError::Begin as Fails, BlockStep::Transaction, false),
+            (BlockError::Hold, BlockStep::DeleteTorrents, false),
+            (BlockError::Commit, BlockStep::Transaction, true),
+            (BlockError::TimedOut, BlockStep::Transaction, false),
         ] {
             let error = fails(sqlx::Error::PoolTimedOut);
             assert_eq!(error.step(), step);
             let error = PersistError::of(error, false);
-            assert!(matches!(error, PersistError::Database(_)), "{error:?}");
+            let is_commit = matches!(error, PersistError::Commit(_));
+            assert!(
+                is_commit || matches!(error, PersistError::Database(_)),
+                "{error:?}"
+            );
+            assert_eq!(is_commit, fails_to_commit, "{error:?}");
             let error = PersistError::of(fails(sqlx::Error::PoolTimedOut), true);
             assert!(matches!(error, PersistError::Blocking(_)), "{error:?}");
         }

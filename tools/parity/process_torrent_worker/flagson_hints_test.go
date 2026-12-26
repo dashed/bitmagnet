@@ -466,13 +466,13 @@ func TestCheckAbstainLogHintReasons(t *testing.T) {
 	job := func(n int) string { return "00000000-0000-0000-0000-00000000000" + string(rune('0'+n)) }
 
 	lines := []string{
-		`INFO abstaining from unsupported process_torrent job job_id=` + job(1) +
-			` error=writer plan cannot reproduce the complete Go hint/enrichment path for ` + h1 + ` reason="hint" detail="content_id"`,
-		`INFO abstaining from unsupported process_torrent job job_id=` + job(2) +
+		`INFO process_torrent job refused job_id=` + job(1) +
+			` error=writer plan cannot reproduce the complete Go hint/enrichment path for ` + h1 + ` reason="hint" detail="content_id" ends="left" jobs=0`,
+		`INFO process_torrent job refused job_id=` + job(2) +
 			` error=writer plan cannot reproduce Go's reused association for ` + h2 +
-			`: more than one is eligible, and Go takes the first in row order reason="ambiguous" detail=""`,
-		`INFO abstaining from unsupported process_torrent job job_id=` + job(3) +
-			` error=conflicting attached content images for movie:tmdb:9001 reason="unsupported" detail=""`,
+			`: more than one is eligible, and Go takes the first in row order reason="ambiguous" detail="" ends="left" jobs=0`,
+		`INFO process_torrent job refused job_id=` + job(3) +
+			` error=conflicting attached content images for movie:tmdb:9001 reason="unsupported" detail="" ends="left" jobs=0`,
 	}
 
 	path := filepath.Join(t.TempDir(), "rust.log")
@@ -502,19 +502,18 @@ func TestCheckAbstainLogHintReasons(t *testing.T) {
 	}
 }
 
-// Payload lines name no torrent and carry no label; a reusable conflict is
-// labelled conflict, an attached one unsupported; an unclaimed job has no
-// line.
+// Payload lines name no torrent; a reusable conflict is labelled conflict, an
+// attached one unsupported; an unclaimed job has no line.
 func TestCheckAbstainLogPayloadAndConflictLabels(t *testing.T) {
 	t.Parallel()
 
 	job := func(n int) string { return "00000000-0000-0000-0000-00000000000" + string(rune('0'+n)) }
 	lines := []string{
-		` INFO abstaining from process_torrent payload outside Go's key set job_id=` + job(1) +
-			` error=classifier flag "delete_xxx" is not an attach flag`,
-		` INFO abstaining from undecodable process_torrent payload job_id=` + job(2) + ` error=invalid type: null`,
-		` INFO abstaining from unsupported process_torrent job job_id=` + job(3) +
-			` error=conflicting reusable content images for movie:tmdb:42 reason="conflict" detail=""`,
+		` INFO process_torrent job refused job_id=` + job(1) +
+			` error=payload: classifier flag "delete_xxx" is not an attach flag reason="payload" detail="" ends="left" jobs=0`,
+		` INFO process_torrent job refused job_id=` + job(2) + ` error=payload: invalid type: null reason="payload" detail="" ends="left" jobs=0`,
+		` INFO process_torrent job refused job_id=` + job(3) +
+			` error=conflicting reusable content images for movie:tmdb:42 reason="conflict" detail="" ends="left" jobs=0`,
 	}
 
 	path := filepath.Join(t.TempDir(), "rust.log")
@@ -542,6 +541,39 @@ func TestCheckAbstainLogPayloadAndConflictLabels(t *testing.T) {
 
 	if _, violations, err = checkAbstainLog(path, reasonOf, hashesOf); err != nil || len(violations) != 3 {
 		t.Fatalf("want 3 violations (label, unexpected payload, unclaimed job with a line), got %v (%v)", violations, err)
+	}
+}
+
+// A resolver abstention names the torrent in its error. A job that the worker
+// itself fails or splits is not left to Go, and a line without its reason is a
+// violation.
+func TestCheckAbstainLogResolver(t *testing.T) {
+	t.Parallel()
+
+	const job = "00000000-0000-0000-0000-000000000001"
+
+	h := testHash(1).String()
+	left := `INFO process_torrent job refused job_id=` + job + ` error=content resolver: tmdb_search_movie for ` + h +
+		` failed: timeout reason="resolver" detail="" ends="left" jobs=0`
+
+	for _, c := range []struct {
+		line              string
+		lines, violations int
+	}{
+		{left, 1, 0},
+		{strings.Replace(left, h, testHash(2).String(), 1), 1, 2},
+		{strings.Replace(left, ` reason="resolver"`, "", 1), 1, 2},
+		{strings.Replace(left, `ends="left"`, `ends="failed"`, 1), 0, 1},
+	} {
+		path := filepath.Join(t.TempDir(), "rust.log")
+		if err := os.WriteFile(path, []byte(c.line+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		n, violations, err := checkAbstainLog(path, map[string]string{job: abstainResolver}, map[string][]string{job: {h}})
+		if err != nil || n != c.lines || len(violations) != c.violations {
+			t.Errorf("%s: %d lines, %v, %v", c.line, n, violations, err)
+		}
 	}
 }
 

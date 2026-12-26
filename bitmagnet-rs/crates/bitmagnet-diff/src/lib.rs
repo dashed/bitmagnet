@@ -17,6 +17,6 @@ pub mod normalize;
 pub mod runner;
 
 pub use driver::Driver;
-pub use fixture::{load_file, load_jsonl, Fixture};
+pub use fixture::{load_file, Fixture};
 pub use normalize::{canonical, Normalizer};
 pub use runner::{run, Diff, Options, Report};

@@ -83,7 +83,7 @@ impl SearchRequest {
     /// authoritative page after exact file-path refinement. The build
     /// configuration lives on [`PgSearch`], outside this transformation.
     #[must_use]
-    pub fn for_candidates(
+    pub(crate) fn for_candidates(
         &self,
         ids: &[bitmagnet_model::InfoHash],
         hydrate: HydrateOptions,
@@ -108,7 +108,7 @@ impl SearchRequest {
     /// Facet filters still constrain membership, but their aggregate work is
     /// disabled because the composer re-aggregates only the exact refined IDs.
     #[must_use]
-    pub fn for_hydration_candidates(
+    pub(crate) fn for_hydration_candidates(
         &self,
         ids: &[bitmagnet_model::InfoHash],
         hydrate: HydrateOptions,
@@ -144,7 +144,7 @@ pub struct QueryOptions {
 impl QueryOptions {
     /// Return per-chunk options, falling back to combined when omitted.
     #[must_use]
-    pub fn refine_request(&self) -> &SearchRequest {
+    pub(crate) fn refine_request(&self) -> &SearchRequest {
         self.refine.as_ref().unwrap_or(&self.combined)
     }
 }
@@ -248,12 +248,6 @@ impl PgSearch {
     #[must_use]
     pub const fn pool(&self) -> &PgPool {
         &self.pool
-    }
-
-    /// Return the stable server-side builder flags used by all searches.
-    #[must_use]
-    pub const fn build_config(&self) -> SearchBuildConfig {
-        self.build_config
     }
 }
 
@@ -439,7 +433,9 @@ fn pg_error(error: impl std::fmt::Display) -> crate::Error {
 
 fn read_error(error: BoundedError) -> crate::Error {
     match error {
-        BoundedError::TimedOut | BoundedError::TooLong => crate::Error::TimedOut,
+        BoundedError::NoConnection | BoundedError::TimedOut | BoundedError::TooLong => {
+            crate::Error::TimedOut
+        }
         BoundedError::Database(error) => pg_error(error),
     }
 }
@@ -649,7 +645,7 @@ mod tests {
             },
         );
 
-        assert_eq!(backend.build_config(), build_config);
+        assert_eq!(backend.build_config, build_config);
     }
 
     #[test]
