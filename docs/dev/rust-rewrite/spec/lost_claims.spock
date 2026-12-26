@@ -439,6 +439,25 @@ impl State {
         }
     }
 
+    // Two workers record their starts. The first holds the job that always
+    // dies, so only the second can fail a job. Then the first worker stops.
+    // Each step must remove just the note of the job it gives back.
+    action next_failure_then_stop(self) -> State {
+        require self.stops == 0;
+        any w in self.may_go_on() {
+            {
+                require self.failures == 0;
+                self.claim(w)
+            },
+            self.note(w),
+            self.fails(w),
+            {
+                require self.failures == 1;
+                self.stops(w)
+            },
+        }
+    }
+
     // Two processes never die of the same job without a pause between them.
     fn a_pause_lies_between(self) -> Bool {
         !self.died_twice
@@ -706,6 +725,11 @@ model driven {
     constraints = [State::few_pauses];
 }
 
+model failure_then_stop {
+    ..driven;
+    next = State::next_failure_then_stop;
+}
+
 test process_torrent_workers {
     model = driven;
     mode = drive;
@@ -719,6 +743,14 @@ test process_torrent_workers {
     disabled_every = 10;
     // The driver can't give what no worker can read, such as `lost`.
     coverage = partial;
+}
+
+test failure_then_stop {
+    ..process_torrent_workers;
+    model = failure_then_stop;
+    seeds = 1;
+    // The order of failure and stop is a choice of this test.
+    disabled_every = 0;
 }
 
 // Broken on purpose, so the tests must fail. No note gets into the table, as before there were any:

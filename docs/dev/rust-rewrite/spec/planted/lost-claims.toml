@@ -21,19 +21,25 @@ caught_by = [
 ]
 
 # The note is still on its way when the handler starts. If the process dies then, nobody knows.
+# Pick the schedule in which the spawned task runs after the handler has let go of Started.
+# Otherwise the driver can see either the note or the handler first at the same claim.
 [[bugs]]
 name = "the handler doesn't wait for its note"
 file = "crates/bitmagnet-queue/src/started.rs"
 edits = [
+  { old = "    _note: &'a Note,\n", new = "    _note: &'a Note,\n    _in_handler: tokio::sync::oneshot::Receiver<()>,\n" },
   { old = """
         let note = self.call(self.statements.start);
         write(pool, note, NOTE_LIMIT)
             .await
             .map_err(QueuePgError::NotNoted)?;
+        Ok(Started { _note: self })
 """, new = """
         let start = self.statements.start;
         let (pool, job_id, claim) = (pool.clone(), self.job_id.clone(), self.claim.clone());
+        let (mut after, in_handler) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
+            after.closed().await;
             let note = sqlx::query(start)
                 .bind(job_id)
                 .bind(claim);
@@ -41,6 +47,7 @@ edits = [
                 .await
                 .map_err(QueuePgError::NotNoted)
         });
+        Ok(Started { _note: self, _in_handler: in_handler })
 """ },
 ]
 caught_by = [
@@ -57,7 +64,7 @@ edits = [
 ]
 caught_by = [
   { program = "queue_pg", test = "lost_claims::each_pause_is_longer_until_the_job_is_settled", message = "left: Some((true, 3)) right: None" },
-  { program = "lost_claims", driver = "process_torrent_workers", ends = "diverges", at = "finishes" },
+  { program = "lost_claims", driver = "failure_then_stop", ends = "diverges", at = "fails" },
 ]
 
 # Each stop with a job would cost that job ten minutes.
@@ -70,7 +77,7 @@ edits = [
 caught_by = [
   { program = "queue_pg", test = "lost_claims::a_job_that_a_stop_drops_does_not_pause", message = "left: Some((true, 0)) right: None" },
   { program = "queue_pg", test = "lost_claims::a_job_that_its_handler_leaves_does_not_pause", message = "left: Some((true, 0)) right: None" },
-  { program = "lost_claims", driver = "process_torrent_workers", ends = "diverges", at = "stops" },
+  { program = "lost_claims", driver = "failure_then_stop", ends = "diverges", at = "stops" },
 ]
 
 # The same for each session that ends, although the process lives.

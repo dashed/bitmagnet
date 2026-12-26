@@ -72,6 +72,7 @@ model lost_claims::bug_a_note_that_nobody_heard_of_stays              invariant 
 model lost_claims::bug_an_old_note_counts                             invariant State::only_a_lost_claim_pauses
 model lost_claims::bug_a_lost_claim_is_a_try                          invariant State::no_other_job_fails
 model lost_claims::driven                                             ok
+model lost_claims::failure_then_stop                                  ok in only 19 states
 model expired_jobs::an_expired_job_fails_for_good                          ok
 model expired_jobs::every_job_ends                                        ok
 model expired_jobs::bug_an_expired_job_is_tried_again                     invariant State::claims_are_bounded
@@ -1276,6 +1277,7 @@ driver queue_worker::bug_process_torrent_waits_for_its_claim        waits  diver
 driver queue_worker::bug_process_torrent_refuses_everything         waits  refused_enabled
 
 driver lost_claims::process_torrent_workers  waits  ok in 12 runs, 11 of 11 actions
+driver lost_claims::failure_then_stop        waits  ok in 1 runs, 4 of 4 actions
 driver lost_claims::bug_without_notes        waits  diverges at State::note in notes
 driver lost_claims::bug_keeps_its_notes      waits  diverges
 driver lost_claims::bug_refuses_everything   waits  diverges at State::note in at
