@@ -18,9 +18,6 @@ set_option maxHeartbeats 1000000
 /- You can set the `maxRecDepth` value with the `-max-recdepth` CLI option -/
 set_option maxRecDepth 2048
 
-/- You can remove the following line by using the CLI option `-all-computable`: -/
-noncomputable section
-
 namespace bitmagnet_unchanged
 
 /-- Trait implementation: [core::array::equality::{impl core::cmp::PartialEq<[U; N]> for [T; N]}]
@@ -34,7 +31,7 @@ def Array.Insts.CoreCmpPartialEqArray {T : Type _} {U : Type _} (N : Std.Usize)
 }
 
 /-- [bitmagnet_unchanged::Version]
-    Source: 'src/lib.rs', lines 21:0-25:1
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 21:0-25:1
     Visibility: public -/
 structure Version where
   torrent : alloc.vec.Vec Std.U8
@@ -42,7 +39,7 @@ structure Version where
   contents : alloc.vec.Vec Std.U8
 
 /-- [bitmagnet_unchanged::{impl core::clone::Clone for bitmagnet_unchanged::Version}::clone]:
-    Source: 'src/lib.rs', lines 20:9-20:14
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 20:9-20:14
     Visibility: public -/
 def Version.Insts.CoreCloneClone.clone (self : Version) : Result Version := do
   let v ← alloc.vec.CloneVec.clone core.clone.CloneU8 self.torrent
@@ -51,7 +48,7 @@ def Version.Insts.CoreCloneClone.clone (self : Version) : Result Version := do
   ok { torrent := v, hint := v1, contents := v2 }
 
 /-- [bitmagnet_unchanged::{impl core::cmp::PartialEq<bitmagnet_unchanged::Version> for bitmagnet_unchanged::Version}::eq]:
-    Source: 'src/lib.rs', lines 20:23-20:32
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 20:23-20:32
     Visibility: public -/
 def Version.Insts.CoreCmpPartialEqVersion.eq
   (self : Version) (other : Version) : Result Bool := do
@@ -71,14 +68,14 @@ def Version.Insts.CoreCmpPartialEqVersion.eq
   else ok false
 
 /-- [bitmagnet_unchanged::{impl core::cmp::Eq for bitmagnet_unchanged::Version}::assert_fields_are_eq]:
-    Source: 'src/lib.rs', lines 20:34-20:36
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 20:34-20:36
     Visibility: public -/
 def Version.Insts.CoreCmpEq.assert_fields_are_eq
   (self : Version) : Result Unit := do
   ok ()
 
 /-- [bitmagnet_unchanged::Hold]
-    Source: 'src/lib.rs', lines 29:0-34:1
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 29:0-34:1
     Visibility: public -/
 @[discriminant isize]
 inductive Hold where
@@ -86,13 +83,13 @@ inductive Hold where
 | Delete : Hold
 
 /-- [bitmagnet_unchanged::{impl core::clone::Clone for bitmagnet_unchanged::Hold}::clone]:
-    Source: 'src/lib.rs', lines 28:9-28:14
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 28:9-28:14
     Visibility: public -/
 def Hold.Insts.CoreCloneClone.clone (self : Hold) : Result Hold := do
   ok self
 
 /-- [bitmagnet_unchanged::{impl core::cmp::PartialEq<bitmagnet_unchanged::Hold> for bitmagnet_unchanged::Hold}::eq]:
-    Source: 'src/lib.rs', lines 28:29-28:38
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 28:29-28:38
     Visibility: public -/
 def Hold.Insts.CoreCmpPartialEqHold.eq
   (self : Hold) (other : Hold) : Result Bool := do
@@ -101,7 +98,7 @@ def Hold.Insts.CoreCmpPartialEqHold.eq
   ok (self1 = other1)
 
 /-- [bitmagnet_unchanged::Held]
-    Source: 'src/lib.rs', lines 38:0-45:1
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 38:0-45:1
     Visibility: public -/
 structure Held where
   unchanged : alloc.vec.Vec (Array Std.U8 20#usize)
@@ -109,7 +106,7 @@ structure Held where
   gone : alloc.vec.Vec (Array Std.U8 20#usize)
 
 /-- [bitmagnet_unchanged::{impl core::cmp::PartialEq<bitmagnet_unchanged::Held> for bitmagnet_unchanged::Held}::eq]:
-    Source: 'src/lib.rs', lines 37:25-37:34
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 37:16-37:25
     Visibility: public -/
 def Held.Insts.CoreCmpPartialEqHeld.eq
   (self : Held) (other : Held) : Result Bool := do
@@ -129,13 +126,13 @@ def Held.Insts.CoreCmpPartialEqHeld.eq
   else ok false
 
 /-- [bitmagnet_unchanged::{impl core::cmp::Eq for bitmagnet_unchanged::Held}::assert_fields_are_eq]:
-    Source: 'src/lib.rs', lines 37:36-37:38
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 37:27-37:29
     Visibility: public -/
 def Held.Insts.CoreCmpEq.assert_fields_are_eq (self : Held) : Result Unit := do
   ok ()
 
 /-- [bitmagnet_unchanged::Rounds]
-    Source: 'src/lib.rs', lines 48:0-56:1
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 48:0-56:1
     Visibility: public -/
 structure Rounds where
   read : alloc.vec.Vec ((Array Std.U8 20#usize) × Version)
@@ -145,7 +142,7 @@ structure Rounds where
   gone : alloc.vec.Vec (Array Std.U8 20#usize)
 
 /-- [bitmagnet_unchanged::Next]
-    Source: 'src/lib.rs', lines 59:0-64:1
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 59:0-64:1
     Visibility: public -/
 @[discriminant isize]
 inductive Next where
@@ -153,7 +150,7 @@ inductive Next where
 | GiveBack : Rounds → Next
 
 /-- [bitmagnet_unchanged::Found]
-    Source: 'src/lib.rs', lines 68:0-72:1 -/
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 68:0-72:1 -/
 @[discriminant isize]
 inductive Found where
 | Unchanged : Found
@@ -161,13 +158,13 @@ inductive Found where
 | Gone : Found
 
 /-- [bitmagnet_unchanged::{impl core::clone::Clone for bitmagnet_unchanged::Found}::clone]:
-    Source: 'src/lib.rs', lines 67:9-67:14
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 67:9-67:14
     Visibility: public -/
 def Found.Insts.CoreCloneClone.clone (self : Found) : Result Found := do
   ok self
 
 /-- [bitmagnet_unchanged::{impl core::cmp::PartialEq<bitmagnet_unchanged::Found> for bitmagnet_unchanged::Found}::eq]:
-    Source: 'src/lib.rs', lines 67:22-67:31
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 67:22-67:31
     Visibility: public -/
 def Found.Insts.CoreCmpPartialEqFound.eq
   (self : Found) (other : Found) : Result Bool := do
@@ -176,7 +173,7 @@ def Found.Insts.CoreCmpPartialEqFound.eq
   ok (self1 = other1)
 
 /-- [bitmagnet_unchanged::{bitmagnet_unchanged::Version}::new]:
-    Source: 'src/lib.rs', lines 76:4-82:5
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 76:4-82:5
     Visibility: public -/
 def Version.new
   (torrent : alloc.vec.Vec Std.U8) (hint : alloc.vec.Vec Std.U8)
@@ -186,7 +183,7 @@ def Version.new
   ok { torrent, hint, contents }
 
 /-- [bitmagnet_unchanged::is_same_hash]: loop body 0:
-    Source: 'src/lib.rs', lines 232:4-239:1 -/
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 232:4-239:1 -/
 @[rust_loop_body]
 def is_same_hash_loop.body
   (one : Array Std.U8 20#usize) (other : Array Std.U8 20#usize)
@@ -204,7 +201,7 @@ def is_same_hash_loop.body
   else ok (done true)
 
 /-- [bitmagnet_unchanged::is_same_hash]: loop 0:
-    Source: 'src/lib.rs', lines 232:4-239:1 -/
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 232:4-239:1 -/
 @[rust_loop]
 def is_same_hash_loop
   (one : Array Std.U8 20#usize) (other : Array Std.U8 20#usize)
@@ -216,7 +213,7 @@ def is_same_hash_loop
     index
 
 /-- [bitmagnet_unchanged::is_same_hash]:
-    Source: 'src/lib.rs', lines 230:0-239:1 -/
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 230:0-239:1 -/
 @[reducible]
 def is_same_hash
   (one : Array Std.U8 20#usize) (other : Array Std.U8 20#usize) :
@@ -225,7 +222,7 @@ def is_same_hash
   is_same_hash_loop one other 0#usize
 
 /-- [bitmagnet_unchanged::find]: loop body 0:
-    Source: 'src/lib.rs', lines 171:4-178:1 -/
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 171:4-178:1 -/
 @[rust_loop_body]
 def find_loop.body
   (all : Slice ((Array Std.U8 20#usize) × Version))
@@ -244,7 +241,7 @@ def find_loop.body
   else ok (done index)
 
 /-- [bitmagnet_unchanged::find]: loop 0:
-    Source: 'src/lib.rs', lines 171:4-178:1 -/
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 171:4-178:1 -/
 @[rust_loop]
 def find_loop
   (all : Slice ((Array Std.U8 20#usize) × Version))
@@ -256,7 +253,7 @@ def find_loop
     index
 
 /-- [bitmagnet_unchanged::find]:
-    Source: 'src/lib.rs', lines 169:0-178:1 -/
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 169:0-178:1 -/
 @[reducible]
 def find
   (all : Slice ((Array Std.U8 20#usize) × Version))
@@ -266,7 +263,7 @@ def find
   find_loop all hash 0#usize
 
 /-- [bitmagnet_unchanged::{bitmagnet_unchanged::Rounds}::new]: loop body 0:
-    Source: 'src/lib.rs', lines 91:8-96:9
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 91:8-96:9
     Visibility: public -/
 @[rust_loop_body]
 def Rounds.new_loop.body
@@ -291,7 +288,7 @@ def Rounds.new_loop.body
   else ok (done left)
 
 /-- [bitmagnet_unchanged::{bitmagnet_unchanged::Rounds}::new]: loop 0:
-    Source: 'src/lib.rs', lines 91:8-96:9
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 91:8-96:9
     Visibility: public -/
 @[rust_loop]
 def Rounds.new_loop
@@ -304,7 +301,7 @@ def Rounds.new_loop
     (left, index)
 
 /-- [bitmagnet_unchanged::{bitmagnet_unchanged::Rounds}::new]:
-    Source: 'src/lib.rs', lines 88:4-104:5
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 88:4-104:5
     Visibility: public -/
 def Rounds.new
   (all : alloc.vec.Vec ((Array Std.U8 20#usize) × Version)) (hold : Hold) :
@@ -321,7 +318,7 @@ def Rounds.new
     }
 
 /-- [bitmagnet_unchanged::named]: loop body 0:
-    Source: 'src/lib.rs', lines 217:4-220:5 -/
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 217:4-220:5 -/
 @[rust_loop_body]
 def named_loop.body
   (read : Slice ((Array Std.U8 20#usize) × Version))
@@ -341,7 +338,7 @@ def named_loop.body
   else ok (done list)
 
 /-- [bitmagnet_unchanged::named]: loop 0:
-    Source: 'src/lib.rs', lines 217:4-220:5 -/
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 217:4-220:5 -/
 @[rust_loop]
 def named_loop
   (read : Slice ((Array Std.U8 20#usize) × Version))
@@ -354,7 +351,7 @@ def named_loop
     (list, index)
 
 /-- [bitmagnet_unchanged::named]:
-    Source: 'src/lib.rs', lines 215:0-222:1 -/
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 215:0-222:1 -/
 @[reducible]
 def named
   (read : Slice ((Array Std.U8 20#usize) × Version))
@@ -364,7 +361,7 @@ def named
   named_loop read places list 0#usize
 
 /-- [bitmagnet_unchanged::{bitmagnet_unchanged::Rounds}::asks]:
-    Source: 'src/lib.rs', lines 109:4-111:5
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 109:4-111:5
     Visibility: public -/
 def Rounds.asks
   (self : Rounds) : Result (alloc.vec.Vec (Array Std.U8 20#usize)) := do
@@ -373,7 +370,7 @@ def Rounds.asks
   named s s1 (alloc.vec.Vec.new (Array Std.U8 20#usize))
 
 /-- [bitmagnet_unchanged::is_same_text]: loop body 0:
-    Source: 'src/lib.rs', lines 246:4-253:1 -/
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 246:4-253:1 -/
 @[rust_loop_body]
 def is_same_text_loop.body
   (one : Slice Std.U8) (other : Slice Std.U8) (index : Std.Usize) :
@@ -391,7 +388,7 @@ def is_same_text_loop.body
   else ok (done true)
 
 /-- [bitmagnet_unchanged::is_same_text]: loop 0:
-    Source: 'src/lib.rs', lines 246:4-253:1 -/
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 246:4-253:1 -/
 @[rust_loop]
 def is_same_text_loop
   (one : Slice Std.U8) (other : Slice Std.U8) (index : Std.Usize) :
@@ -402,7 +399,7 @@ def is_same_text_loop
     index
 
 /-- [bitmagnet_unchanged::is_same_text]:
-    Source: 'src/lib.rs', lines 241:0-253:1 -/
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 241:0-253:1 -/
 def is_same_text
   (one : Slice Std.U8) (other : Slice Std.U8) : Result Bool := do
   let i := Slice.len one
@@ -412,7 +409,7 @@ def is_same_text
   else is_same_text_loop one other 0#usize
 
 /-- [bitmagnet_unchanged::is_same]:
-    Source: 'src/lib.rs', lines 224:0-228:1 -/
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 224:0-228:1 -/
 def is_same (one : Version) (other : Version) : Result Bool := do
   let s := alloc.vec.Vec.deref one.torrent
   let s1 := alloc.vec.Vec.deref other.torrent
@@ -431,7 +428,7 @@ def is_same (one : Version) (other : Version) : Result Bool := do
   else ok false
 
 /-- [bitmagnet_unchanged::is_locked]:
-    Source: 'src/lib.rs', lines 204:0-212:1 -/
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 204:0-212:1 -/
 def is_locked
   (locked : Version) (now : Version) (hold : Hold) : Result Bool := do
   match hold with
@@ -448,7 +445,7 @@ def is_locked
   | Hold.Delete => is_same locked now
 
 /-- [bitmagnet_unchanged::found]:
-    Source: 'src/lib.rs', lines 181:0-201:1 -/
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 181:0-201:1 -/
 def found
   (read : ((Array Std.U8 20#usize) × Version)) (hold : Hold)
   (locked : Slice ((Array Std.U8 20#usize) × Version))
@@ -478,7 +475,7 @@ def found
       else ok Found.Changed
 
 /-- [bitmagnet_unchanged::{bitmagnet_unchanged::Rounds}::places]: loop body 0:
-    Source: 'src/lib.rs', lines 148:8-154:9 -/
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 148:8-154:9 -/
 @[rust_loop_body]
 def Rounds.places_loop.body
   (self : Rounds) (what : Found)
@@ -507,7 +504,7 @@ def Rounds.places_loop.body
   else ok (done places)
 
 /-- [bitmagnet_unchanged::{bitmagnet_unchanged::Rounds}::places]: loop 0:
-    Source: 'src/lib.rs', lines 148:8-154:9 -/
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 148:8-154:9 -/
 @[rust_loop]
 def Rounds.places_loop
   (self : Rounds) (what : Found)
@@ -522,7 +519,7 @@ def Rounds.places_loop
     (places, index)
 
 /-- [bitmagnet_unchanged::{bitmagnet_unchanged::Rounds}::places]:
-    Source: 'src/lib.rs', lines 140:4-156:5 -/
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 140:4-156:5 -/
 @[reducible]
 def Rounds.places
   (self : Rounds) (what : Found)
@@ -534,7 +531,7 @@ def Rounds.places
     0#usize
 
 /-- [bitmagnet_unchanged::{bitmagnet_unchanged::Rounds}::after]:
-    Source: 'src/lib.rs', lines 117:4-137:5
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 117:4-137:5
     Visibility: public -/
 def Rounds.after
   (self : Rounds) (locked : Slice ((Array Std.U8 20#usize) × Version))
@@ -562,7 +559,7 @@ def Rounds.after
       { self with left := unchanged, changed := changed1, gone := gone1 })
 
 /-- [bitmagnet_unchanged::{bitmagnet_unchanged::Rounds}::none_left]:
-    Source: 'src/lib.rs', lines 160:4-166:5
+    Source: 'crates/bitmagnet-unchanged/src/lib.rs', lines 160:4-166:5
     Visibility: public -/
 def Rounds.none_left (self : Rounds) : Result Held := do
   ok
