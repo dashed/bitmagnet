@@ -9,10 +9,8 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/search/tantivy/pb"
 )
 
-// A torrent with two contents has a row for each, with the same files.
-func TestComposer_SearchFileRows_ListsEachFileOnce(t *testing.T) {
-	t.Parallel()
-
+// composerOfOneTorrent finds a torrent with three contents. It has a row for each, with the same files.
+func composerOfOneTorrent() *Composer {
 	row := func(id string, saved int64) search.TorrentContentResultItem {
 		row := item(1, tf("movie-1.mkv", "mkv", 2), tf("movie-2.mkv", "mkv", 1))
 		row.ID = id
@@ -28,7 +26,34 @@ func TestComposer_SearchFileRows_ListsEachFileOnce(t *testing.T) {
 		row("first", 1), row("last", 3), row("second", 2),
 	}}}
 
-	res, served, err := newTestComposer(l3, pg).SearchFileRows(
+	return newTestComposer(l3, pg)
+}
+
+func TestComposer_CollapsePaths_NamesEachTorrentOnce(t *testing.T) {
+	t.Parallel()
+
+	groups, served, err := composerOfOneTorrent().CollapsePaths(
+		context.Background(), Filters{Query: "movie"}, QueryOptions{}, 10, 0, nil,
+	)
+	if err != nil || !served {
+		t.Fatalf("served=%v err=%v", served, err)
+	}
+
+	if len(groups) != 2 {
+		t.Fatalf("%d groups for two paths", len(groups))
+	}
+
+	for _, group := range groups {
+		if len(group.InfoHashes) != 1 {
+			t.Errorf("%s has %d torrents, and there is one", group.Path, len(group.InfoHashes))
+		}
+	}
+}
+
+func TestComposer_SearchFileRows_ListsEachFileOnce(t *testing.T) {
+	t.Parallel()
+
+	res, served, err := composerOfOneTorrent().SearchFileRows(
 		context.Background(), Filters{Query: "movie"}, QueryOptions{}, 10, 0, nil,
 	)
 	if err != nil || !served {

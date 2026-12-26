@@ -1476,7 +1476,7 @@ collapse:
 		}
 
 		orderItemsByIDs(res.Items, chunk)
-		items := restrictToSet(res.Items, chunk)
+		items := OneRowForEachTorrent(restrictToSet(res.Items, chunk))
 
 		for i := range items {
 			// Inner-loop checkpoint (c): bound the Go refine CPU on a huge chunk.
