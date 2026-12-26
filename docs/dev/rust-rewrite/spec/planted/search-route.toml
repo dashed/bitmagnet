@@ -98,7 +98,7 @@ edits = [
   { old = "(1..=MOST_VALUES).contains(&values.len())", new = "(1..).contains(&values.len())" },
 ]
 caught_by = [
-  { program = "api_requests", test = "nothing_outside_the_description_is_taken", message = "left: 200 right: 400" },
+  { program = "api_requests", test = "nothing_outside_the_description_is_taken", message = "Err(\"200 OK {" },
 ]
 
 [[bugs]]
@@ -308,9 +308,9 @@ caught_by = [
 
 [[bugs]]
 name = "PostgreSQL gets no time limit"
-file = "crates/bitmagnet-service/src/backends.rs"
+file = "crates/bitmagnet-db/src/bounded.rs"
 edits = [
-  { old = "Reader::until(&self.pool, until)", new = "{ let _ = until; Reader::without_limit(&self.pool) }" },
+  { old = "let settings = settings(left, connection.server_version_num());", new = 'let settings = "";' },
 ]
 caught_by = [
   { program = "limit", test = "after_the_answer_no_search_still_runs", message = "still run" },
