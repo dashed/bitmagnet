@@ -491,10 +491,16 @@ async fn a_commit_on_its_way_when_the_import_gives_up_is_unknown() {
 #[ignore = "requires BITMAGNET_IMPORTER_TEST_DATABASE_URL"]
 async fn a_commit_on_its_way_when_a_stop_is_over_is_unknown() {
     let database = Database::copy("stop").await;
-    let mut importer = Importer::start(&database, settings()).await;
+    let patient = Settings {
+        pause: Duration::from_secs(3_600),
+        ..settings()
+    };
+    let mut importer = Importer::start(&database, patient).await;
     for torrent in [1, 2] {
         importer.send(Ok(line(torrent, &json!({})).into_bytes()));
     }
+    // What it has not read when the stop comes is not saved.
+    assert_eq!(importer.go_on(&database).await, Stop::Reads);
     importer.stop();
     assert_eq!(importer.go_on(&database).await, Stop::Commits);
     importer.time_is_up();

@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"math"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"testing"
@@ -25,7 +27,7 @@ const (
 	rateLimiterSubsystem     = "dht_rate_limiter"
 	keyedLimiterSubsystem    = "dht_keyed_limiter"
 	rateLimiterGoldenSHA256  = "130b229c6fd4dd971d3c908a456495239edb933f5f6c357643eeb9252a2773a2"
-	keyedLimiterGoldenSHA256 = "53787bb82f1b4c51519a4e412848ead5d9e03a316bc8403a928004f2446bfac8"
+	keyedLimiterGoldenSHA256 = "c6f143b898bbf64e6152879f888c088b7fe9f657af2241562f19fe3c3598cf61"
 )
 
 var rateLimiterFixtureIDs = [...]string{
@@ -36,11 +38,11 @@ var rateLimiterFixtureIDs = [...]string{
 }
 
 var keyedLimiterFixtureIDs = [...]string{
-	"initial_burst_is_independent_per_key",
-	"exact_string_keys_remain_distinct",
-	"get_refreshes_lru_recency_and_capacity_evicts_oldest",
-	"zero_ttl_disables_expiry",
-	"positive_ttl_wall_clock_limit",
+	"burst_then_one_each_interval",
+	"each_key_has_its_own_tokens",
+	"a_refused_wait_takes_no_token",
+	"a_key_is_kept_until_it_has_all_its_tokens",
+	"random_steps",
 }
 
 type rateLimiterFixture struct {
@@ -82,38 +84,28 @@ type rateLimiterEvent struct {
 }
 
 type keyedLimiterFixture struct {
-	ID        string               `json:"id"`
-	Subsystem string               `json:"subsystem"`
-	Input     keyedLimiterInput    `json:"input"`
-	Expected  keyedLimiterExpected `json:"expected"`
+	ID        string              `json:"id"`
+	Subsystem string              `json:"subsystem"`
+	Input     keyedLimiterInput   `json:"input"`
+	Expected  []keyedLimiterEvent `json:"expected"`
 }
 
 type keyedLimiterInput struct {
-	LimitPerSecond float64            `json:"limitPerSecond"`
-	Burst          int                `json:"burst"`
-	Capacity       int                `json:"capacity"`
-	TTLNanos       int64              `json:"ttlNanos"`
-	Steps          []keyedLimiterStep `json:"steps"`
+	EveryNanos int64              `json:"everyNanos"`
+	Burst      int                `json:"burst"`
+	Steps      []keyedLimiterStep `json:"steps"`
 }
 
+// keyedLimiterStep is one use of a key, that may wait for so long.
 type keyedLimiterStep struct {
-	Operation string `json:"operation"`
-	Key       string `json:"key"`
-}
-
-type keyedLimiterExpected struct {
-	Events                     []keyedLimiterEvent `json:"events"`
-	TTLClockInjectionAvailable bool                `json:"ttlClockInjectionAvailable"`
-	PositiveTTLBoundaryFixture bool                `json:"positiveTtlBoundaryFixture"`
-	ImplementationLimit        string              `json:"implementationLimit"`
+	Key          string `json:"key"`
+	AtNanos      int64  `json:"atNanos"`
+	LongestNanos int64  `json:"longestNanos"`
 }
 
 type keyedLimiterEvent struct {
-	Operation                 string   `json:"operation"`
-	Key                       string   `json:"key"`
-	Allowed                   bool     `json:"allowed"`
-	SameInstanceAsPreviousKey bool     `json:"sameInstanceAsPreviousKey"`
-	KeysOldestToNewest        []string `json:"keysOldestToNewest"`
+	Allowed   bool  `json:"allowed"`
+	WaitNanos int64 `json:"waitNanos"`
 }
 
 func TestGenerateDHTRatePolicyParity(t *testing.T) {
@@ -247,101 +239,79 @@ func runRateLimiterSteps(t *testing.T, input rateLimiterInput) []rateLimiterEven
 
 func generateKeyedLimiterFixtures(t *testing.T) []keyedLimiterFixture {
 	t.Helper()
-	positiveTTL := 20 * time.Second
-	scenarios := []keyedLimiterFixture{
-		newKeyedFixture("initial_burst_is_independent_per_key", 0, 2, 4, 0, []keyedLimiterStep{
-			{Operation: "allow", Key: "alpha"},
-			{Operation: "allow", Key: "alpha"},
-			{Operation: "allow", Key: "alpha"},
-			{Operation: "allow", Key: "beta"},
-			{Operation: "allow", Key: "beta"},
-			{Operation: "allow", Key: "beta"},
-		}),
-		newKeyedFixture("exact_string_keys_remain_distinct", 0, 1, 8, 0, []keyedLimiterStep{
-			{Operation: "allow", Key: "192.0.2.1"},
-			{Operation: "allow", Key: "::ffff:192.0.2.1"},
-			{Operation: "allow", Key: "fe80::1%7"},
-			{Operation: "allow", Key: "fe80::1%8"},
-			{Operation: "allow", Key: "192.0.2.1"},
-			{Operation: "allow", Key: "::ffff:192.0.2.1"},
-		}),
-		newKeyedFixture("get_refreshes_lru_recency_and_capacity_evicts_oldest", 0, 1, 2, 0, []keyedLimiterStep{
-			{Operation: "get", Key: "alpha"},
-			{Operation: "get", Key: "beta"},
-			{Operation: "get", Key: "alpha"},
-			{Operation: "get", Key: "gamma"},
-			{Operation: "get", Key: "beta"},
-		}),
-		newKeyedFixture("zero_ttl_disables_expiry", 0, 1, 2, 0, []keyedLimiterStep{
-			{Operation: "get", Key: "stable"}, {Operation: "get", Key: "stable"},
-		}),
-		newKeyedFixture("positive_ttl_wall_clock_limit", 0, 1, 2, positiveTTL, []keyedLimiterStep{
-			{Operation: "get", Key: "wall-clock"}, {Operation: "get", Key: "wall-clock"},
-		}),
+
+	const (
+		every = 500 * time.Millisecond
+		burst = 4
+	)
+	step := func(key string, at, longest time.Duration) keyedLimiterStep {
+		return keyedLimiterStep{Key: key, AtNanos: int64(at), LongestNanos: int64(longest)}
+	}
+	one, other := "192.0.2.1", "192.0.2.2"
+
+	scenarios := map[string][]keyedLimiterStep{}
+
+	for i := range 8 {
+		at := time.Duration(i) * time.Millisecond
+		scenarios["burst_then_one_each_interval"] = append(scenarios["burst_then_one_each_interval"],
+			step(one, at, time.Minute))
+		scenarios["each_key_has_its_own_tokens"] = append(scenarios["each_key_has_its_own_tokens"],
+			step([]string{one, other}[i%2], at, 0))
 	}
 
-	fixtures := make([]keyedLimiterFixture, 0, len(scenarios))
-	for index, fixture := range scenarios {
-		if fixture.ID != keyedLimiterFixtureIDs[index] {
-			t.Fatalf("keyed scenario %d ID = %q, want %q", index, fixture.ID, keyedLimiterFixtureIDs[index])
-		}
-		fixture.Expected.Events = runKeyedLimiterSteps(t, fixture.Input)
-		if fixture.ID == "positive_ttl_wall_clock_limit" {
-			fixture.Expected.ImplementationLimit = "positive TTL expiry and reset boundaries use time.Now plus a non-injectable background reaper; only pre-expiry identity is deterministic without sleeps or production changes"
-		}
-		fixtures = append(fixtures, fixture)
+	for i := range 12 {
+		// Every second one has no time to wait, and the others get the place that it did not take.
+		scenarios["a_refused_wait_takes_no_token"] = append(scenarios["a_refused_wait_takes_no_token"],
+			step(one, time.Duration(i)*time.Millisecond, time.Duration(i%2)*time.Minute))
 	}
+
+	// We look for full buckets after two seconds. By then the first key has got back only two of its tokens.
+	kept := []keyedLimiterStep{step(other, 0, 0)}
+	for i := range 4 {
+		kept = append(kept, step(one, time.Second+time.Duration(i)*time.Millisecond, 0))
+	}
+
+	kept = append(kept, step(other, 2*time.Second, 0))
+	for i := range 5 {
+		kept = append(kept, step(one, 2*time.Second+time.Duration(100+i)*time.Millisecond, 0))
+	}
+
+	scenarios["a_key_is_kept_until_it_has_all_its_tokens"] = kept
+
+	random := rand.New(rand.NewPCG(1, 2))
+	at := time.Duration(0)
+
+	for range 1_000 {
+		at += time.Duration(1+random.IntN(150)) * time.Millisecond
+		scenarios["random_steps"] = append(scenarios["random_steps"],
+			step(fmt.Sprintf("203.0.113.%d", random.IntN(3)), at, time.Duration(random.IntN(4))*400*time.Millisecond))
+	}
+
+	fixtures := make([]keyedLimiterFixture, 0, len(keyedLimiterFixtureIDs))
+
+	for _, id := range keyedLimiterFixtureIDs {
+		input := keyedLimiterInput{EveryNanos: int64(every), Burst: burst, Steps: scenarios[id]}
+		fixtures = append(fixtures, keyedLimiterFixture{
+			ID: id, Subsystem: keyedLimiterSubsystem, Input: input, Expected: runKeyedLimiterSteps(t, input),
+		})
+	}
+
 	return fixtures
-}
-
-func newKeyedFixture(
-	id string,
-	limit rate.Limit,
-	burst int,
-	capacity int,
-	ttl time.Duration,
-	steps []keyedLimiterStep,
-) keyedLimiterFixture {
-	return keyedLimiterFixture{
-		ID: id, Subsystem: keyedLimiterSubsystem,
-		Input: keyedLimiterInput{
-			LimitPerSecond: float64(limit), Burst: burst, Capacity: capacity,
-			TTLNanos: int64(ttl), Steps: steps,
-		},
-		Expected: keyedLimiterExpected{
-			Events: []keyedLimiterEvent{}, TTLClockInjectionAvailable: false,
-			PositiveTTLBoundaryFixture: false, ImplementationLimit: "",
-		},
-	}
 }
 
 func runKeyedLimiterSteps(t *testing.T, input keyedLimiterInput) []keyedLimiterEvent {
 	t.Helper()
-	created := NewKeyedLimiter(
-		rate.Limit(input.LimitPerSecond), input.Burst, input.Capacity, time.Duration(input.TTLNanos),
-	)
+	created := NewKeyedLimiter(time.Duration(input.EveryNanos), input.Burst, 0)
 	limiter, ok := created.(*keyedLimiter)
 	if !ok {
 		t.Fatalf("NewKeyedLimiter returned %T, want production *keyedLimiter", created)
 	}
-	previous := make(map[string]*rate.Limiter)
+	start := time.Unix(1_700_000_000, 0)
 	events := make([]keyedLimiterEvent, 0, len(input.Steps))
 	for _, step := range input.Steps {
-		event := keyedLimiterEvent{Operation: step.Operation, Key: step.Key, KeysOldestToNewest: []string{}}
-		switch step.Operation {
-		case "allow":
-			event.Allowed = limiter.Allow(step.Key)
-		case "get":
-			value := limiter.getLimiter(step.Key)
-			if prior, exists := previous[step.Key]; exists {
-				event.SameInstanceAsPreviousKey = prior == value
-			}
-			previous[step.Key] = value
-		default:
-			t.Fatalf("unknown keyed limiter operation %q", step.Operation)
-		}
-		event.KeysOldestToNewest = append(event.KeysOldestToNewest, limiter.lru.Keys()...)
-		events = append(events, event)
+		wait, allowed := limiter.take(
+			step.Key, start.Add(time.Duration(step.AtNanos)), time.Duration(step.LongestNanos))
+		events = append(events, keyedLimiterEvent{Allowed: allowed, WaitNanos: int64(wait)})
 	}
 	return events
 }
@@ -371,10 +341,9 @@ func assertKeyedLimiterGoldens(t *testing.T, fixtures []keyedLimiterFixture) {
 		if fixture.ID != keyedLimiterFixtureIDs[index] || fixture.Subsystem != keyedLimiterSubsystem {
 			t.Fatalf("unstable keyed fixture %d: %#v", index, fixture)
 		}
-		if fixture.ID == "positive_ttl_wall_clock_limit" {
-			if fixture.Expected.TTLClockInjectionAvailable || fixture.Expected.PositiveTTLBoundaryFixture || fixture.Expected.ImplementationLimit == "" {
-				t.Fatalf("positive TTL limitation was overclaimed: %#v", fixture.Expected)
-			}
+		if len(fixture.Input.Steps) == 0 || len(fixture.Expected) != len(fixture.Input.Steps) {
+			t.Fatalf("keyed fixture %s has %d steps and %d results",
+				fixture.ID, len(fixture.Input.Steps), len(fixture.Expected))
 		}
 	}
 }

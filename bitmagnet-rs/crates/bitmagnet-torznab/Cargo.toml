@@ -13,6 +13,11 @@ name = "feed_drive"
 path = "tests/feed_drive.rs"
 harness = false
 
+[[test]]
+name = "newest_drive"
+path = "tests/newest_drive.rs"
+harness = false
+
 [dependencies]
 bitmagnet-common = { path = "../bitmagnet-common" }
 bitmagnet-db = { path = "../bitmagnet-db" }

@@ -32,7 +32,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `blocked_hashes.spock` | Is the hash of a deleted torrent safe from the moment of the deletion, and who hears of it when? | Yes in Rust, where the transaction that deletes the torrent also writes the hash. **No in Go.** See [below](#where-a-blocked-hash-is-kept) |
 | `deletion_locks.spock` | Can transactions that delete torrents wait for each other? | Not ours: they take the torrents in the order of their hashes, and the filter last. Go's flush can still take two torrents in another order. See [below](#where-a-blocked-hash-is-kept) |
 | `lock_order.spock` | Can transactions wait for each other in a circle? | Not if each waits only for kinds of locks that come later than all it holds, takes several of one kind sorted and in one go, and counts what it took without waiting, and the claim on its other connection, as held. Without any one of these they can |
-| `two_statements.spock` | If PostgreSQL may take a bad plan for a read and a second statement is tried beside the first, does the read get the first answer that comes, and do slow reads not take the connections from each other? | Yes, with 3 reads and up to 3 connections, one of which is kept for second statements. No program has it yet. See [below](#a-read-with-two-statements) |
+| `two_statements.spock` | If PostgreSQL may take a bad plan for a read and a second statement is tried beside the first, does the read get the first answer that comes, and do slow reads not take the connections from each other? | Yes, with 3 reads and up to 3 connections, one of which is kept for second statements. The search of the JSON API and Torznab have it. See [below](#a-read-with-two-statements) |
 | `shared_filter.spock` | Can real processes, ours and Go's, delete and block side by side without undoing each other's work or waiting for each other? | Yes, also if they are killed. Nobody deletes later what it reported as failed. See [below](#where-a-blocked-hash-is-kept) |
 | `stable_filter.spock` | Is a blocked hash found in the filter from then on? | **No.** The filter has a fixed size and forgets. See [below](#where-a-blocked-hash-is-kept) |
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | Yes, both programs do. See [below](#one-loop-for-the-queue-workers) |
@@ -49,10 +49,13 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `parquet_publish.spock` | Is every Parquet file on disk before a name leads to it, and does the watermark only cover what is on disk? | Yes, since only one module names files. See [below](#the-files-of-the-parquet-store) |
 | `parquet_fold.spock` | Does a backlog of sealed segments shrink, although a fold that needs too much memory is killed? | Yes, since a fold takes only what fits. See [below](#the-files-of-the-parquet-store) |
 | `torznab_feed.spock` | Is each page of the Torznab feed right or an error, and does a client that reads page by page see each torrent once? | Yes, as far as an offset can promise it. See [below](#the-torznab-feed) |
+| `torznab_newest.spock` | If a word is in more torrents than are ranked, are all pages of the search from the same newest ones, and does a client hear that something is missing? | Yes. See [below](#a-word-in-very-many-torrents) |
 | `dht_loop.spock` | Does the loop that takes every datagram of the DHT go on whatever a peer does, and end if its socket is gone? | Yes. See [below](#the-loop-that-takes-every-datagram) |
 | `dht_memory_budget.spock` | Do the infos that all peers together have sent stay within one limit until they are saved, also if peers are slow or the database is? | Yes, and the requests never all wait for each other. See [below](#the-memory-for-what-peers-send) |
 | `dht_transactions.spock` | Does each query to another node end once, with that node's answer or error or because its time is up? | Yes, with two known limits. See [below](#the-open-queries-of-the-dht) |
 | `dht_addresses.spock` | Do our own queries and connections go to public addresses only, whatever others name, and does whoever asks us get a reply? | Yes. See [below](#whom-the-dht-programs-send-something-to) |
+| `dht_limits.spock` | Does one address get no more than its share of what we answer and ask, and do all together have a limit? | Yes. See [below](#how-often-the-dht-programs-answer-and-ask-an-address) |
+| `dht_busy_address.spock` | Do requests for a busy address leave the places of the workers to the others? | Yes, since a request that would wait for longer than the limiter allows is refused at once. See [below](#how-often-the-dht-programs-answer-and-ask-an-address) |
 | `dht_table.spock` | Is every node and hash that the map by address names there, after every change, and does a hash keep the last 50 peers? | Yes. See [below](#the-table-of-the-dht) |
 | `maintenance_stop.spock` | Does the crawler's maintenance tell a stop from a child that ended by itself, whoever hears the stop first? | Yes. See [below](#the-end-of-the-crawlers-maintenance) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
@@ -200,6 +203,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | The worker's loop | `bitmagnet-processor` | `worker_loop/`, schedules in `worker_pg/worker_loop.rs` | `worker_pg/worker_loop.rs` | `campaigns.py charts`, `cargo test --test worker_pg` |
 | Whole jobs | `internal/processor`, `bitmagnet-processor` | `job_parity/scenario.rs` | `job_parity/main.rs`, `internal/processor/processortest` | `cargo test --test job_parity` |
 | The Torznab feed, read page by page | `bitmagnet-torznab`, `bitmagnet-search-query`, `Snapshot` in `bitmagnet-db` | `torznab_feed.spock` | `drive-torznab-feed.sh`, `feed_drive.rs` | `campaigns.py drivers` |
+| A word in very many torrents | `search_newest` in `bitmagnet-search-query` | `torznab_newest.spock` | `drive-torznab-newest.sh`, `newest_drive.rs`, `newest/tests.rs` | `campaigns.py drivers`, `cargo test --lib newest::tests` |
 | Torznab requests | `internal/torznab`, `bitmagnet-torznab` | `feed_parity/request.rs`, `feed_parity/store.rs` | `feed_parity/main.rs`, `feed_oracle_test.go` | `cargo test --test feed_parity` |
 | Parsers and classifier | `internal/classifier`, `bitmagnet-classifier` | `bitmagnet-live-parity/src` | `live_parity.rs` | `cargo test --test live_parity`, in the job `live-go-parity` |
 | Two limits of the crawler: the peers of a reply, and the wait for a turn | `internal/dhtcrawler`, `bitmagnet-dht` | `crawler_limits.rs` | `crawler_limits.rs`, `limits_oracle_test.go` | `cargo test --test crawler_limits`, in the job `live-go-parity` |
@@ -227,6 +231,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | The open queries of the DHT | `bitmagnet-dht` | `dht_transactions.spock` | `drive-dht-transactions.sh`, `bitmagnet-dht/src/transaction/drive.rs` | `campaigns.py drivers` |
 | The memory for what peers send | `internal/protocol/untrusted`, `bitmagnet-dht-crawler` | `dht_memory_budget.spock` | `drive-memory-budget.sh`, `spock_budget_drive_integration_test.go`; `drive-memory-budget-rust.sh`, `bitmagnet-dht-crawler/src/budget/drive.rs` | `campaigns.py drivers` |
 | Whom the DHT programs send something to | `bitmagnet-dht` | `dht_addresses.spock` | `drive-dht-addresses.sh`, `bitmagnet-dht/src/outbound_drive.rs` | `campaigns.py drivers`, and Semguard for the ways around it |
+| How often the DHT programs answer and ask an address | `bitmagnet-dht` | `dht_limits.spock` | `drive-dht.sh`, `bitmagnet-dht/tests/dht_drive.rs` | `campaigns.py drivers` |
 | The table of the DHT | `bitmagnet-dht` | `dht_table.spock` | `drive-dht-table.sh`, `bitmagnet-dht/src/ktable_core_drive.rs` | `campaigns.py drivers` |
 | The stages of the crawler | `bitmagnet-dht-crawler` | `crawler_stages.spock`, histories in `crawler_stages_histories.rs` | `drive-crawler-stages.sh`, `crawler_stages_drive.rs`, `crawler_stages_histories.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
 | Metadata from one peer | `bitmagnet-metadata-exchange`, `bitmagnet-dht-crawler` | `metadata_exchange.spock`, histories in `peer_wire_meta_info_requester/histories.rs` | `drive-metadata-exchange.sh`, `peer_wire_meta_info_requester/drive.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
@@ -1294,6 +1299,7 @@ committed, as only the path server did.
 | --- | --- | --- |
 | `main_follower`, `main_follower_longer`, `path_follower` | As it is | Agree at every step |
 | `main_follower_prunes`, `path_follower_prunes` | As it is. Deletions are pruned at any moment, or a prune is rolled back | Agree at every step |
+| `main_follower_prunes_what_it_read_last` | As it is. Each deletion is read in a window that ends at its very time, and pruned right after | Agree at every step |
 | `main_follower_power_cuts`, `path_follower_power_cuts` | As it is, with two failures or power cuts in a run | Agree at every step |
 | `before_a_large_window_is_refused` | Fails a window with more deletions than a page, as before | Be caught |
 | `before_a_classification_is_ignored` | Does not read `torrent_contents`, as before | Be caught |
@@ -1407,7 +1413,8 @@ which is right for the rare one. The wrong choice takes minutes.
 
 `Racer` in `bitmagnet-db` runs the first statement alone for a while, and then the second one beside it.
 The first answer counts, and the other statement is ended in PostgreSQL before the reader gets it. An
-error of one is no answer as long as the other one may still have one.
+error of one is no answer as long as the other one may still have one. The JSON API finds the pages of
+a search with it, see `json-api.md`.
 
 A read with two statements needs two connections, and a pool has few. So one connection is kept for
 second statements, and all others are for reads. The model shows why:
@@ -1424,6 +1431,7 @@ has its second statement at a time. They get on one after the other, and not all
 In the `test` blocks, Spock picks who asks, who gets late, which statement answers or fails, and who
 leaves. The driver has a real `Racer` do it on PostgreSQL. The statements wait for locks that the driver
 holds. After each step it reads from `pg_stat_activity` what runs, and compares that with the model.
+Two of the blocks only have the few steps that lead to a second statement that loses or fails.
 `racer_pg.rs` has what the model leaves out: the time limit, a statement that ignores the request to
 end, and that the next read finds the connections as they were.
 
@@ -1684,6 +1692,38 @@ An offset can't promise more, which two `known_limit_` models show. If a torrent
 page goes away, one that did not change is on no page. If one arrives in front, one that did not
 change is on two pages. A client that reads again sees both right. This limit stays: a Torznab request
 names a page only by its offset, and the server can't tell which requests belong together.
+
+### A word in very many torrents
+
+The feed lists the torrents with a word by how well they match. To know that of a torrent, PostgreSQL has
+to read it, and with a word in millions of torrents that takes longer than a client waits. So if a search
+matches more than 10,000 torrents, the best matches are chosen among the 10,000 newest, and older ones are
+left out. Up to 10,000, nothing is different.
+
+`torznab_newest.spock` has a client that asks for the pages of a search in any order, with and without a
+filter, and torrents that change between two searches. Its rules:
+
+- All pages of a search are from the same torrents: the newest that match the words and the filter. None
+  comes twice, none of them is missing, and a better one is listed before.
+- Of torrents with one date, those with the greater id count as newer. Without this, two pages could come
+  from two different sets.
+- A page behind the last torrent that is ranked is an error, if there are more. A client takes an empty
+  page for the end. If nothing was left out, it is empty.
+- The server counts each search that left something out.
+
+Of the designs that the rules refuse, one is dangerous: to take the newest torrents with the word first,
+and to filter them after that. Then films go missing, and nothing shows it.
+
+There are two ways to find the newest torrents with a word. PostgreSQL can read all of them and sort them,
+or follow the dates and stop at the last one that it needs. The first takes minutes for a frequent word, and
+the second does for a rare one. With a filter, PostgreSQL's own guess can be wrong by a factor of a thousand.
+So the server begins with the first way, and after half a second it tries the second one beside it. Both find
+the same torrents, and the first answer counts.
+
+`newest_drive` in `bitmagnet-torznab` has the real server take these steps, with three torrents that count
+instead of 10,000. `newest_pg` compares the pages of both ways with those of a search that ranks everything,
+for 400 generated sets of torrents. `newest_pg_large` does so for 12 sets with exactly 9,999, 10,000 or
+10,001 hits.
 
 ### Driving the real Torznab server
 
@@ -2248,6 +2288,41 @@ sockets of tokio, and not those of the standard library.
 spock test docs/dev/rust-rewrite/spec/dht_addresses.spock     # needs no database
 ```
 
+## How often the DHT programs answer and ask an address
+
+An address gets a few answers or queries at once, and then one for each interval:
+
+| What | At once | Then | Longest wait |
+| --- | --- | --- | --- |
+| Queries that we answer, for each address | 10 | one a second | none: refused at once |
+| Queries that we answer, for all together | 20 | 50 a second | none: refused at once |
+| Queries that we send, for each address | 4 | one a second | 20 seconds |
+| Requests for metadata, for each address | 4 | two a second | one second |
+
+Ports don't count: all of an address have one share. The limiter keeps a bucket of tokens for each address, as
+one point in time, when it is full again. Only a full bucket is dropped, since there is nothing to remember. So an
+address gets a new burst only when its bucket is full again, and the limiter only knows addresses that got a token within twice
+the time that it takes to fill a bucket. A query that is refused uses up nothing.
+
+A request that waits keeps the place of a worker. So the limiter also has a longest wait. Whoever would wait for
+longer is refused at once (`DhtAddressBusy`, and `ErrBusy` in Go), and nobody was asked. That says nothing about the node, so
+it stays in the table. A peer that is busy gets a second turn after the other peers of the torrent. The two limiters
+of Go count how many wait and how many were refused: `limiter_waiting` and `limiter_refused_total`.
+
+- **`dht_limits.spock`** has two addresses that ask, a crowd of others, and the queries that wait. The rules hold
+  from any moment on: an address gets a burst, and one for each interval since. The `test` blocks run both limiters
+  of Rust on a clock that only the driver moves.
+- **`dht_busy_address.spock`** has the places of the workers. A busy address never has more of them than may wait
+  for it, and the one that asks it. All others are for the rest, whenever time goes on. In Go,
+  `TestBusyAddressTakesNoPlacesFromOthers` runs 400 workers for half an hour on a clock of its own.
+
+Go and Rust give the same answers: Go records what its limiter says to 1,000 random uses and how long each waits,
+and Rust's has to agree with every one (`dht_rate_limit_parity.rs`).
+
+```sh
+spock test docs/dev/rust-rewrite/spec/dht_limits.spock     # needs no database
+```
+
 ## The table of the DHT
 
 `KTableCore` holds the nodes that we know, and the peers that we have heard of for each hash. Nodes and hashes
@@ -2533,6 +2608,14 @@ that one of the programs never met.
 
 A rollback or a lost reply must hit a batch with torrents. The first trial runs also took a batch of
 counts for one. So they prove nothing about these two kinds for our crawler.
+
+**Each network has 70 nodes more than its world.** They answer in time and know of no torrent. Both crawlers ask a
+node for hashes only if it has answered nothing for five seconds. By the same rule they ask for its neighbours, ten
+nodes a second, those first that have answered nothing for the longest time. Among ten nodes, that question can
+come first every time. Then nobody is asked for hashes for minutes: Go once took 335 seconds, and once more than
+900. With 80 nodes, their turn for that question comes only every seven or eight seconds, so there is time for the
+other one. What the 70 are asked is not written down. With them, a world still notices a crawler that keeps its
+places, see `planted/crawler-places.toml`.
 
 Both crawlers leave a node alone for more than five minutes after an answer without a new hash, and
 what appears then would be found after the end of the test. So a node that has room for more names in
@@ -2908,10 +2991,15 @@ time or memory.
 - `torznab_feed.spock` has one client, four torrents with two dates, pages of two and two changes, or
   five torrents and three changes without trouble. A client that begins again is not promised
   anything about its last time. Orders other than by date are left out.
+- `torznab_newest.spock` has four torrents with two dates and two ranks, of which two or three count.
+  A torrent that changes ends the search, as nobody promises anything across a change.
 - `crawler_stages.spock` has three hashes and room for one or two of everything, or up to 24 hashes in
   the driven runs, or eight in the generated histories. A hash comes only once, a batch fails or
   succeeds as a whole, and no stage panics. The nine tasks of the maintenance are one object there, and
   so are the routing table and the blocking filter, which never fail.
+- `dht_limits.spock` has two addresses, and a share is for one address.
+- `dht_busy_address.spock` has seven places and two busy addresses, and each request takes one tick. The limit is
+  for each address.
 - `stage_ledger.spock` has integers without a largest value, and the code has 64 bits. It assumes fewer
   than 2^64 hashes and results, and that a batch goes back to the ledger that it came from. The driven
   runs have two batches and 60 steps.

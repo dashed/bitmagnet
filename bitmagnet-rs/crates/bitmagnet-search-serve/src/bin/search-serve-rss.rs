@@ -190,7 +190,7 @@ struct DiskPg {
 
 #[async_trait::async_trait]
 impl PgSearchBackend for DiskPg {
-    async fn torrent_content(
+    async fn candidate_torrent_content(
         &self,
         request: SearchRequest,
         _until: tokio::time::Instant,
