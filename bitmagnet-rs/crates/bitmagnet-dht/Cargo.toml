@@ -33,3 +33,9 @@ tracing-subscriber.workspace = true
 
 [lints]
 workspace = true
+
+# A program that `spock test` talks to on stdin and stdout.
+[[test]]
+name = "dht_drive"
+path = "tests/dht_drive.rs"
+harness = false
