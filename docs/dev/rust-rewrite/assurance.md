@@ -93,7 +93,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [A connection on which PostgreSQL no longer answers soon loses its place in the pool, and whoever waits for one gets on or hears in time that there is none](#silent-connections) | L1, L2, L3 | L4 | P1 |
 | Queue | [Whatever moment of a job PostgreSQL falls silent at, the poll ends, no connection is lost, the job is settled or free again, and the worker says that it is done only if it is](#silent-claims) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [Equal candidates of the path index keep their order when it writes a torrent again or merges its files](#path-index-order) | L1, L3 | L5 | P2 |
-| Search and storage | [Each page of the Torznab feed is right or an error, and pages neither skip nor repeat a torrent while none is added or deleted](#torznab-pages) | L1, L2, L3 | L3 | P1 |
+| Search and storage | [Each Torznab page comes from one snapshot or ends in an error. For a fixed query and page size, consecutive pages neither skip nor repeat a matching row while the result set and its order stay the same](#torznab-pages) | L1, L2, L3 | L3 | P1 |
 | Search and storage | [Whatever text is in the database, the feed is XML that a strict parser reads, and it reads back every character that XML can have](#torznab-readable) | L3, L4 | L4 | P2 |
 | Search and storage | [How many files a torrent has is one answer for all: the number saved with it, else that of its summary, else the length of its list](#file-count) | L3 | L3 | P2 |
 | Search and storage | [If a search for words has more hits than are ranked, all its pages come from the same newest ones, and a page behind them is an error and not the end](#newest-hits) | L1, L2, L3 | L3 | P1 |
@@ -1423,7 +1423,7 @@ Equal candidates of the path index keep their order when it writes a torrent aga
 
 ### torznab-pages
 
-Each page of the Torznab feed is right or an error, and pages neither skip nor repeat a torrent while none is added or deleted.
+Each Torznab page comes from one snapshot or ends in an error. For a fixed query and page size, consecutive pages neither skip nor repeat a matching row while the result set and its order stay the same.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-torznab/src/pg.rs`, `bitmagnet-rs/crates/bitmagnet-torznab/src/service.rs`
 - **Programs:** `bitmagnet-torznab`
@@ -1433,8 +1433,8 @@ Each page of the Torznab feed is right or an error, and pages neither skip nor r
 - **Evidence:** `model torznab_feed::*`, `driver torznab_feed::*`
 - **Runs too, and counts for no level:** `generated feed_parity`
 - **Refused:** L2: 11 in the same campaigns; 1 bugs planted in the code by [`planted/torznab-feed.toml`](spec/planted/torznab-feed.toml), when somebody starts them
-- **Bounds:** One client, four torrents with two dates, pages of two, and two or three changes. 240 histories with the real server. 5,000 generated requests beside Go, on 700 torrents.
-- **Missing:** An offset moves if a torrent is added or deleted in front of it, so a client can then see one twice or not at all. Torznab has no other way to ask for the next page. How long a search takes in a large database is in no check.
+- **Bounds:** One client, four torrents with two dates, pages of two, and up to three changes. 240 histories with the real server. 5,000 generated requests beside Go, on 700 torrents.
+- **Missing:** One torrent can have several matching content rows. An insert, deletion or reclassification can shift a row across a page boundary. Ranked searches have the limit described in newest-hits. The checks do not measure latency on a large database.
 - **Architecture:** None.
 - **Way to L3:** None beyond this.
 - **Done when:** It holds now: a server that always sends an empty feed is refused, and so is the old order.
@@ -1450,8 +1450,8 @@ Whatever text is in the database, the feed is XML that a strict parser reads, an
 - **Now:** L3, L4.
 - **Evidence:** `generated feed_text`, `test bitmagnet_torznab::xml::writer::tests::*`
 - **Refused:** 2 bugs planted in the code by [`planted/torznab-feed.toml`](spec/planted/torznab-feed.toml), when somebody starts them
-- **Bounds:** 5,000 generated feeds with a text in each place that can have one, and a test with every character that Rust has. Each character is written without regard to those beside it, so longer texts add nothing.
-- **Missing:** Nothing that is known. A proof about the function that escapes would say no more than the test with every character.
+- **Bounds:** 5,000 generated feeds vary the text in each field. A separate test writes all 1,112,064 Unicode scalar values in element text and attributes. The writer escapes each character independently.
+- **Missing:** The exhaustive character test uses a fixed order. Only the generated feeds vary the text around each character.
 - **Architecture:** None.
 - **Way to L4:** None beyond this.
 - **Done when:** It holds now: without one of the escapes, or with a control character as it is, a test fails.

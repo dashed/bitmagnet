@@ -110,10 +110,9 @@ valid, else `AddSeason(season)`. Maps to [`Criteria::Episodes`] →
 - season+episode(s): `torrent_contents.episodes #> '{<season>}' @> '{"<ep>":{}}'::jsonb`
 - multiple seasons AND-combined.
 
-No index holds `episodes`. With a name or an id beside it, that finds the torrents and the seasons only
-filter them. Without either, PostgreSQL walks back along the dates until it has a page, and for a rare
-episode it reaches the time limit, which is an error and never a shorter feed. Go sends the same SQL and
-has no limit. Sonarr always sends a name or an id with a season.
+Migration 42 drops the B-tree index on the whole episodes value. The predicates above inspect fields
+inside that value. A name or an ID can narrow the candidates. A search for a rare episode alone may
+have to scan many rows. If the Torznab search reaches its deadline, the server returns a search error.
 
 ### 2.5 IDs `imdbid=` / `tmdbid=`
 

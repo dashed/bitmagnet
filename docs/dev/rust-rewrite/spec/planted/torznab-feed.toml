@@ -8,6 +8,9 @@ helpers = { BITMAGNET_FEED_ORACLE = "go-feed" }
 [programs.texts]
 cargo = "-p bitmagnet-torznab --lib"
 
+[programs.query]
+cargo = "-p bitmagnet-search-query --lib"
+
 [programs.driver]
 spec = "torznab_feed"
 databases = { BITMAGNET_SEARCH_TEST_DATABASE_URL = "feed" }
@@ -41,7 +44,7 @@ edits = [
 ''' },
 ]
 caught_by = [
-  { program = "feed", test = "go_and_rust_answer_the_same", message = "Go answers 500, and Rust 200" },
+  { program = "feed", test = "go_and_rust_answer_the_same", property = "feed_parity", message = "Go answers 500, and Rust 200" },
   { program = "driver", driver = "a_failure_is_an_error", ends = "diverges", at = "cut_off" },
 ]
 
@@ -63,7 +66,8 @@ edits = [
   { old = "ids.iter().map(|id| category_criteria", new = "ids.iter().take(2).map(|id| category_criteria" },
 ]
 caught_by = [
-  { program = "feed", test = "go_and_rust_answer_the_same", message = "/torznab/api?t=search&cat=" },
+  { program = "texts", test = "mapping::tests::a_torrent_has_to_be_in_one_of_the_categories", message = "all three requested categories reach the filter" },
+  { program = "feed", test = "go_and_rust_answer_the_same", property = "feed_parity", message = "/torznab/api?t=search&cat=" },
 ]
 
 # One of the five newest torrents has a quote in the name of its team: `&#34;` from Go, and `"` with the bug.
@@ -90,7 +94,7 @@ edits = [
 ]
 caught_by = [
   { program = "texts", test = "xml::writer::tests::a_parser_reads_back_every_character", message = "a document: NonXmlChar" },
-  { program = "texts", test = "xml::tests::a_strict_parser_reads_back_every_text_of_a_feed", message = "no strict parser reads the feed" },
+  { program = "texts", test = "xml::tests::a_strict_parser_reads_back_every_text_of_a_feed", property = "feed_text", message = "no strict parser reads the feed" },
   { program = "feed", test = "go_and_rust_answer_the_same", message = "another text /torznab/api?t=search&offset=-1" },
 ]
 
@@ -110,6 +114,7 @@ edits = [
 ''' },
 ]
 caught_by = [
+  { program = "query", test = "query::tests::builds_browse_query_without_joins", message = 'ORDER BY torrent_contents.published_at DESC\nLIMIT 100' },
   { program = "feed", test = "go_and_rust_answer_the_same", message = "another text" },
   { program = "driver", driver = "the_feed_changes", ends = "diverges", at = "ask" },
 ]
