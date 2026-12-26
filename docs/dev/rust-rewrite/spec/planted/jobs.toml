@@ -25,7 +25,7 @@ edits = [
   { old = "created_at {last}, id {last}\"", new = "created_at {last}, id ASC\"" },
 ]
 caught_by = [
-  { program = "go_parity", test = "jobs::both_list_the_same_jobs", message = "jobs:" },
+  { program = "go_parity", test = "jobs::both_list_the_same_jobs", property = "queue_jobs_parity", message = "jobs:" },
 ]
 
 [[bugs]]
@@ -35,7 +35,7 @@ edits = [
   { old = "format!(\"{column} {}, \", direction(order.descending))", new = "format!(\"{column} {} NULLS LAST, \", direction(order.descending))" },
 ]
 caught_by = [
-  { program = "go_parity", test = "jobs::both_list_the_same_jobs", message = "jobs:" },
+  { program = "go_parity", test = "jobs::both_list_the_same_jobs", property = "queue_jobs_parity", message = "jobs:" },
 ]
 
 [[bugs]]
@@ -45,7 +45,7 @@ edits = [
   { old = ".bind(i64::from(query.limit) + 1);", new = ".bind(i64::from(query.limit));" },
 ]
 caught_by = [
-  { program = "go_parity", test = "jobs::both_list_the_same_jobs", message = "another page:" },
+  { program = "go_parity", test = "jobs::both_list_the_same_jobs", property = "queue_jobs_parity", message = "another page:" },
 ]
 
 [[bugs]]
@@ -55,7 +55,7 @@ edits = [
   { old = "if query.has_status(*status) {", new = "if query.has_status(*status) && query.has_queue(queue) {" },
 ]
 caught_by = [
-  { program = "go_parity", test = "jobs::both_list_the_same_jobs", message = "queues." },
+  { program = "go_parity", test = "jobs::both_list_the_same_jobs", property = "queue_jobs_parity", message = "queues." },
 ]
 
 [[bugs]]
@@ -65,7 +65,7 @@ edits = [
   { old = "if query.has_status(*status) && query.has_queue(queue) {", new = "if query.has_queue(queue) {" },
 ]
 caught_by = [
-  { program = "go_parity", test = "jobs::both_list_the_same_jobs", message = "total:" },
+  { program = "go_parity", test = "jobs::both_list_the_same_jobs", property = "queue_jobs_parity", message = "total:" },
 ]
 
 [[bugs]]
@@ -75,7 +75,7 @@ edits = [
   { old = "named.map(|name| (name.as_str(), 0)).collect();", new = "named.take(0).map(|name| (name.as_str(), 0)).collect();" },
 ]
 caught_by = [
-  { program = "go_parity", test = "jobs::both_list_the_same_jobs", message = "queues." },
+  { program = "go_parity", test = "jobs::both_list_the_same_jobs", property = "queue_jobs_parity", message = "queues." },
 ]
 
 [[bugs]]
@@ -85,5 +85,5 @@ edits = [
   { old = "error: row.error.as_deref().map(without_url_queries),", new = "error: row.error.as_deref().map(without_url_queries).filter(|_| false)," },
 ]
 caught_by = [
-  { program = "go_parity", test = "jobs::both_list_the_same_jobs", message = "jobs:" },
+  { program = "go_parity", test = "jobs::both_list_the_same_jobs", property = "queue_jobs_parity", message = "jobs:" },
 ]
