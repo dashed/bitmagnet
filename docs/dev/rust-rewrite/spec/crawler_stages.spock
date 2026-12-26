@@ -1417,6 +1417,8 @@ test real_crawler_out_of_time {
     ..real_crawler_with_room_for_two;
     model = driven_out_of_time;
     seeds = 20;
+    // This path has no condition of its own, so the crawler refuses whatever the path refuses.
+    disabled_every = 10;
 }
 
 // In these the queues fill. The model has a step that the crawler takes too, an early stop, so none is
