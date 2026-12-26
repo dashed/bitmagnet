@@ -1404,6 +1404,7 @@ committed, as only the path server did.
 | `main_follower_prunes`, `path_follower_prunes` | As it is. Deletions are pruned at any moment, or a prune is rolled back | Agree at every step |
 | `main_follower_prunes_what_it_read_last` | As it is. Each deletion is read in a window that ends at its very time, and pruned right after | Agree at every step |
 | `main_follower_power_cuts`, `path_follower_power_cuts` | As it is, with two failures or power cuts in a run | Agree at every step |
+| `main_follower_retries_a_sync`, `path_follower_retries_a_sync` | A sync fails, the row changes, then the next rename fails | Keep the first commit on disk and advance the watermark only on a successful retry |
 | `before_a_large_window_is_refused` | Fails a window with more deletions than a page, as before | Be caught |
 | `before_a_classification_is_ignored` | Does not read `torrent_contents`, as before | Be caught |
 | `before_the_sync_is_skipped` | Does not sync after a commit, as before | Be caught |
@@ -1419,6 +1420,11 @@ committed, as only the path server did.
 export BITMAGNET_SEARCH_TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/bitmagnet_search_follow_test?sslmode=disable'
 spock test docs/dev/rust-rewrite/spec/index_follow.spock
 ```
+
+Tantivy syncs the directory before it renames a new metadata file. If that rename fails,
+the sync has already made the previous visible commit durable. The two retry cases change a
+row between attempts so publishing the failed write and forgetting the previous commit give
+different wrong answers. The last attempt must publish the changed row and move the watermark.
 
 The database must be migrated. Each driver works in a copy of its own, so the tests can run at the
 same time. A driver must not run as root, who can write to any file.
