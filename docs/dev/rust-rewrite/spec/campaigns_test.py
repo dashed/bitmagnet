@@ -410,6 +410,9 @@ class Verdict(unittest.TestCase):
                   for name in names]
         ways = ("Mutations", "Endpoints", "PutsBack")
 
+        def marker(way):
+            return f"user_changes {way} ok\n".encode()
+
         def run(_, command, *args, **__):
             if "--list" in args:
                 return json.dumps(listed)
@@ -417,17 +420,21 @@ class Verdict(unittest.TestCase):
             seen.append(name)
             if name == "user_changes":
                 for way in ways:
-                    if way != missing or empty:
-                        report(way).write_text(" \n" if way == missing else "covered\n")
+                    if way != bad or replacement is not None:
+                        report(way).write_bytes(replacement if way == bad else marker(way))
             return json.dumps([json.loads(SPOCK_TEST)[0] | {"spec": args[0], "name": "a"}])
 
-        variants = [(None, False)] + [(way, blank) for way in ways for blank in (False, True)]
+        variants = [(None, None)]
+        for way in ways:
+            other = next(name for name in ways if name != way)
+            wrong = (None, b" \n", b"\xff", marker(way)[:-1], marker(way) + b"x", marker(other))
+            variants += [(way, data) for data in wrong]
         for asked, selected in (("", names), (" \t ", names), ("user_changes", ["user_changes"]),
                                 ("bitmagnet-api\tuser_changes", ["user_changes"]),
                                 ("search_route", ["search_route"]), ("bitmagnet-api", []),
                                 ("user_changes_more", [])):
-            for missing, empty in variants if "user_changes" in selected else [(None, False)]:
-                with self.subTest(asked=asked, missing=missing, empty=empty), tempfile.TemporaryDirectory() as scratch:
+            for bad, replacement in variants if "user_changes" in selected else [(None, None)]:
+                with self.subTest(asked=asked, bad=bad, data=replacement), tempfile.TemporaryDirectory() as scratch:
                     here = Path(scratch)
                     seen = []
                     files = here / "campaigns.txt"
@@ -438,15 +445,15 @@ class Verdict(unittest.TestCase):
                     def report(way):
                         return here / f"seen.{way}"
 
-                    if missing and not empty:
-                        report(missing).write_text("from an earlier run\n")
+                    if bad:
+                        report(bad).write_bytes(marker(bad))  # A valid report, but from an earlier run.
                     with (mock.patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()),
                           mock.patch.multiple(campaigns, SPEC=here, LIST=files, run=run, version=lambda _: ())):
                         _, broken = campaigns.collect(campaigns.drivers())
                     self.assertEqual(sorted(seen), selected)
-                    if missing:
+                    if bad:
                         self.assertEqual(len(broken), 1)
-                        self.assertIn(report(missing).name, broken[0])
+                        self.assertIn(report(bad).name, broken[0])
                     else:
                         self.assertEqual(broken, [])
 

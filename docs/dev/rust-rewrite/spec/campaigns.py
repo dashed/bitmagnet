@@ -673,8 +673,9 @@ def drivers():
     if job == "search-service-pg" and selected("user_changes"):
         if not (base := os.environ.get("SPOCK_DRIVE_HAPPENED")):
             raise NoVerdict("user_changes needs SPOCK_DRIVE_HAPPENED in search-service-pg")
-        changes = [Path(f"{base}.{way}") for way in ("Mutations", "Endpoints", "PutsBack")]
-        for report in changes:
+        changes = [(Path(f"{base}.{way}"), f"user_changes {way} ok\n".encode())
+                   for way in ("Mutations", "Endpoints", "PutsBack")]
+        for report, _ in changes:
             report.unlink(missing_ok=True)
     broken = [f"no `test` block starts {script.name}"
               for script in sorted(SPEC.glob("drive-*.sh")) if script.name not in started]
@@ -714,11 +715,11 @@ def drivers():
             yield from from_spock_test(*report or ["[]"])
         except NoVerdict as error:
             broken.append(str(error))
-    for report in changes:
-        if report.is_file() and (said := report.read_text().strip()):
-            print(said)
+    for report, marker in changes:
+        if report.is_file() and report.read_bytes() == marker:
+            print(marker.decode(), end="")
         else:
-            broken.append(f"user_changes left no report in {report.name}")
+            broken.append(f"user_changes left no complete report in {report.name}")
     if broken:
         raise NoVerdict("; ".join(broken))
 
