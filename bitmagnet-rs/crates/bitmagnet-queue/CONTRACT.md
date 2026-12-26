@@ -243,7 +243,7 @@ The rule is one function in PostgreSQL, `ensure_process_torrent_jobs` of migrati
 Go and the functions of the batch queue can call too. It is only for the queue
 `process_torrent`, and takes the payload as text, since the fingerprint comes from the text. It
 runs with the rights of its caller, who needs `SELECT`, `INSERT` and `UPDATE` on at least one
-column of `queue_jobs`. Everyone may execute it.
+column of `queue_jobs`. Everyone may execute it. `queue_pg` takes these rights away one at a time.
 
 `QueueStore::ensure_jobs(jobs)` does the same in a transaction of its own, for changes that
 are committed.

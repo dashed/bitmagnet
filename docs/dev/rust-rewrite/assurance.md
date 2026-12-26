@@ -57,7 +57,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Queue | [A worker outlives errors of the database, waits before it polls again, takes nothing after a stop, and stops in time](#worker-loop) | L1, L2, L3, L4 | L4 | P1 |
 | Queue | [A batch plans each torrent that it selects exactly once, and ends](#batch-plan) | L1, L3, L5 | L5 | P1 |
 | Queue | [After a batch is requested, a job reads every torrent that it selects, also if equal jobs wait or run](#batch-jobs) | L1, L2, L3 | L3 | P1 |
-| Queue | [Each queue worker does its work with the rights that are listed for it, and no others](#worker-rights) | none | L3 | P1 |
+| Queue | [Each queue worker does its work with the rights that are listed for it, and no others](#worker-rights) | L3 | L3 | P1 |
 | Queue | [The cleanup deletes a finished job once its time is up and never another one, and somebody does it in every step of the switch from Go to Rust and back](#queue-cleanup) | L1, L2, L3 | L3 | P1 |
 | Queue | [A sweep of the cleanup is said to have got through only if it did, the next batch follows without a pause only after one that deleted something, and an error is reported as what it was](#cleanup-sweep) | L5 | L5 | P1 |
 | Queue | [The wait before a retry stays within its limits for every number of retries](#backoff) | L5 | L5 | P2 |
@@ -708,15 +708,15 @@ Each queue worker does its work with the rights that are listed for it, and no o
 - **Owner:** `testdata/roles/process_torrent_batch.sql`, `testdata/roles/process_torrent.sql`
 - **Programs:** `bitmagnet-processor`
 - **Ways around it:** none known
-- **Now:** none. The drivers of the real workers connect with a role made from the file, so what these runs need is there. `queue_pg::rights` takes each right of the batch worker away once, and one of the worker's statements has to fail each time. **That gives no level 3 yet**: what these campaigns refuse is about other promises, so no line shows that a missing right is noticed, or one too many.
-- **Evidence:** `test queue_pg::rights::*`
-- **Evidence from elsewhere:** `driver batch_queue::batch_worker*`: The real batch worker runs with the role from the file; `driver queue_worker::*_worker*`: Both real workers run with their roles from the files; `driver both_workers::*`: The real `process_torrent` worker runs beside Go's with the role from the file; `driver same_torrent::both_workers_on_one_torrent`: The real `process_torrent` worker writes a torrent with the role from the file; `driver stale_results::two_rust_workers*`: Two real `process_torrent` workers write with the role from the file; `driver lost_replies::real_worker*`: The real `process_torrent` worker writes with the role from the file, also after a lost reply
+- **Now:** L3.
+- **Evidence:** `test worker_pg::rights::*`, `test queue_pg::rights::*`
+- **Evidence from elsewhere:** `driver batch_queue::batch_worker*`: The real batch worker runs with the role from the file; `driver queue_worker::*_worker*`: Both real workers run with their roles from the files; `driver both_workers::*`: The real `process_torrent` worker runs beside Go's with the role from the file; `driver same_torrent::both_workers_on_one_torrent`: The real `process_torrent` worker writes a torrent with the role from the file; `driver stale_results::two_rust_workers*`: Two real `process_torrent` workers write with the role from the file; `driver lost_replies::real_worker*`: The real `process_torrent` worker writes with the role from the file, also after a lost reply; `driver delete_jobs::*`: The real `process_torrent` worker deletes torrents with the role from the file
 - **Runs too, and counts for no level:** `test worker_pg::lost_replies::each_commit_can_fail_or_go_unheard`, `test worker_pg::start::*`
-- **Refused:** nothing yet
-- **About the controls:** Each right taken from its role, one at a time. `queue_pg::rights` fails without any one of the batch worker's. The drivers and `worker_pg` fail without any one of the `process_torrent` worker's, but for the two under Missing.
-- **Bounds:** What the runs of these drivers execute.
-- **Missing:** A list of planted bugs for the files: a right taken away, and one too many. Two rights of the `process_torrent` worker that no test has been seen to miss: `DELETE` on `torrent_contents`, with which it replaces a classification, and `UPDATE` on `bloom_filters`, with which it blocks the hash of a deleted torrent. The driver of the deletions, `delete_drive`, still connects as a superuser. Nothing compares the files with the roles of a deployment.
-- **Architecture:** None.
+- **Refused:** 4 bugs planted in the code by [`planted/worker-rights.toml`](spec/planted/worker-rights.toml), when somebody starts them
+- **About the controls:** Each right taken from its role, one at a time: `queue_pg::rights` does that for the batch worker's functions, and `worker_pg::rights` for the statements that the real `process_torrent` worker sends. `queue_pg::rights` does it too for a role that queues jobs and for one that may ask for a job now. All of them also fail for a right too many. The planted list `worker-rights` has one of each for both roles. 31 calls that are not theirs are refused.
+- **Bounds:** The statements of one job that saves, deletes, fails and is split, and those at the start of the program.
+- **Missing:** The `process_torrent` worker writes `queue_jobs` itself, and a right on a table or a column does not tell queues apart. So a bug in this worker could settle a job of another queue, queue one there, or give a job its tries back, and nothing in the database would stop it. The batch worker can do none of that: its functions check the queue. Therefore this has no level 4. Nothing compares the files with the roles of a deployment.
+- **Architecture:** [#295](https://github.com/dashed/bitmagnet/issues/295): the worker claims and settles through functions that check the queue.
 - **Way to L3:** The drivers of the real workers connect with a role made from the file.
 - **Done when:** Every driver of a Rust program that writes connects with that program's role. Each bug of that list is noticed.
 
