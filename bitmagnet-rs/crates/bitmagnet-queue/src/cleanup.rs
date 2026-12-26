@@ -166,7 +166,7 @@ impl BatchError {
     /// is the same.
     const fn failure(&self, time_is_up: bool) -> Failure {
         match self {
-            Self::NotRun(BoundedError::TimedOut)
+            Self::NotRun(BoundedError::NoConnection | BoundedError::TimedOut)
             | Self::NotCommitted(CommitError::RolledBack(BoundedError::TimedOut))
                 if time_is_up =>
             {

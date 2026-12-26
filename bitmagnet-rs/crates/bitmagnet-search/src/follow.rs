@@ -72,7 +72,7 @@ pub const DEFAULT_CARVE_LAG_SECS: i64 = 30;
 pub const DEFAULT_FOLLOW_MAX_WINDOW_SECS: i64 = 3600;
 pub const DEFAULT_FOLLOW_BATCH_SIZE: usize = 1000;
 pub const DEFAULT_KEY_PAGE_SIZE: i64 = 100_000;
-pub const DEFAULT_WATERMARK_FILE_NAME: &str = "watermark";
+const DEFAULT_WATERMARK_FILE_NAME: &str = "watermark";
 
 /// Follow-loop runtime configuration, normally built from CLI flags/env.
 #[derive(Debug, Clone)]
@@ -162,9 +162,9 @@ pub fn seed_watermark(
 
 /// One lagged follow window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FollowWindow {
-    pub since: i64,
-    pub until: i64,
+struct FollowWindow {
+    since: i64,
+    until: i64,
 }
 
 /// An index that a [`Follower`] keeps equal to PostgreSQL.
@@ -360,7 +360,7 @@ impl<I: FollowedIndex> Follower<I> {
 
     /// One tick at the time `now_epoch`. Returns how long to wait for the next.
     pub async fn step(&mut self, now_epoch: i64) -> Duration {
-        let Some(window) = carve_window_with_max(
+        let Some(window) = carve_window(
             self.checkpoint.epoch,
             now_epoch,
             self.config.carve_lag_secs,
@@ -560,21 +560,9 @@ fn decode_files(row: &TorrentForIndex, done: &mut Refreshed) -> Vec<BlobFile> {
     }
 }
 
-/// Compute the next lagged carve window. Returns `None` until lagged now has
+/// Compute the next lagged carve window, capped to a bounded width. Returns `None` until lagged now has
 /// moved beyond the durable watermark.
-#[must_use]
-pub fn carve_window(watermark: i64, now_epoch: i64, carve_lag_secs: i64) -> Option<FollowWindow> {
-    carve_window_with_max(
-        watermark,
-        now_epoch,
-        carve_lag_secs,
-        DEFAULT_FOLLOW_MAX_WINDOW_SECS,
-    )
-}
-
-/// Compute the next lagged carve window, capped to a bounded width.
-#[must_use]
-pub fn carve_window_with_max(
+fn carve_window(
     watermark: i64,
     now_epoch: i64,
     carve_lag_secs: i64,
@@ -600,8 +588,7 @@ fn window_has_backlog(window: FollowWindow, now_epoch: i64, carve_lag_secs: i64)
 
 /// Seconds to sleep after a tick. A successful capped window should immediately
 /// carve the next backlog slice; failures still use exponential backoff.
-#[must_use]
-pub fn follow_sleep_secs(
+fn follow_sleep_secs(
     interval_secs: u64,
     consecutive_failures: u32,
     backlog_remaining: bool,
@@ -616,8 +603,8 @@ pub fn follow_sleep_secs(
 #[cfg(test)]
 mod tests {
     use super::{
-        carve_window, carve_window_with_max, follow_sleep_secs, seed_watermark, window_has_backlog,
-        Checkpoint, FollowWindow, BACKFILL_OVERLAP_SECS,
+        carve_window, follow_sleep_secs, seed_watermark, window_has_backlog, Checkpoint,
+        FollowWindow, BACKFILL_OVERLAP_SECS, DEFAULT_FOLLOW_MAX_WINDOW_SECS,
     };
     use crate::pathsearch::watermark::read_watermark;
     use crate::writer::commit;
@@ -675,14 +662,17 @@ mod tests {
 
     #[test]
     fn carve_window_uses_lagged_now_and_waits_when_not_ready() {
-        assert_eq!(carve_window(100, 129, 30), None);
         assert_eq!(
-            carve_window(100, 130, 30),
+            carve_window(100, 129, 30, DEFAULT_FOLLOW_MAX_WINDOW_SECS),
+            None
+        );
+        assert_eq!(
+            carve_window(100, 130, 30, DEFAULT_FOLLOW_MAX_WINDOW_SECS),
             None,
             "the window is half-open and only advances when until > watermark"
         );
         assert_eq!(
-            carve_window(100, 131, 30),
+            carve_window(100, 131, 30, DEFAULT_FOLLOW_MAX_WINDOW_SECS),
             Some(FollowWindow {
                 since: 100,
                 until: 101
@@ -692,9 +682,12 @@ mod tests {
 
     #[test]
     fn carve_window_saturates_lagged_now_at_zero() {
-        assert_eq!(carve_window(0, 10, 30), None);
         assert_eq!(
-            carve_window(0, 31, 30),
+            carve_window(0, 10, 30, DEFAULT_FOLLOW_MAX_WINDOW_SECS),
+            None
+        );
+        assert_eq!(
+            carve_window(0, 31, 30, DEFAULT_FOLLOW_MAX_WINDOW_SECS),
             Some(FollowWindow { since: 0, until: 1 })
         );
     }
@@ -702,7 +695,7 @@ mod tests {
     #[test]
     fn carve_window_caps_huge_since_gap() {
         assert_eq!(
-            carve_window_with_max(100, 10_000, 30, 3_600),
+            carve_window(100, 10_000, 30, 3_600),
             Some(FollowWindow {
                 since: 100,
                 until: 3_700
@@ -716,7 +709,7 @@ mod tests {
         let lag = 30;
         let max_window = 3_600;
 
-        let first = carve_window_with_max(0, now, lag, max_window).expect("first window");
+        let first = carve_window(0, now, lag, max_window).expect("first window");
         assert_eq!(
             first,
             FollowWindow {
@@ -726,8 +719,7 @@ mod tests {
         );
         assert!(window_has_backlog(first, now, lag));
 
-        let second =
-            carve_window_with_max(first.until, now, lag, max_window).expect("second window");
+        let second = carve_window(first.until, now, lag, max_window).expect("second window");
         assert_eq!(
             second,
             FollowWindow {
@@ -737,8 +729,7 @@ mod tests {
         );
         assert!(window_has_backlog(second, now, lag));
 
-        let third =
-            carve_window_with_max(second.until, now, lag, max_window).expect("third window");
+        let third = carve_window(second.until, now, lag, max_window).expect("third window");
         assert_eq!(
             third,
             FollowWindow {

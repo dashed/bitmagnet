@@ -167,7 +167,7 @@ impl Racer {
             // Given out, as its connection is in use until the first statement is over.
             let kept = timeout_at(until, self.second.acquire()).await;
             let Ok(Ok(kept)) = kept else {
-                return (None, Err(BoundedError::TimedOut));
+                return (None, Err(BoundedError::NoConnection));
             };
             let answer = async {
                 let (backend, snapshot) = self.begin(until, second.without).await?;
@@ -224,7 +224,7 @@ impl Racer {
     async fn place(&self, until: Instant) -> Result<OwnedSemaphorePermit, BoundedError> {
         let place = timeout_at(until, Arc::clone(&self.reads).acquire_owned()).await;
         Ok(place
-            .map_err(|_| BoundedError::TimedOut)?
+            .map_err(|_| BoundedError::NoConnection)?
             .expect("never closed"))
     }
 

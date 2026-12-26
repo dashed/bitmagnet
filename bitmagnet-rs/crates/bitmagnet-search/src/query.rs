@@ -18,7 +18,7 @@
 //!    plus quotes and parens. It tokenises each word as [`crate::tokenizer`],
 //!    the index writer's analyzer, does; both are held to the same Go corpus, so
 //!    query lexemes equal indexed terms byte-for-byte.
-//! 2. [`tsquery_to_tantivy`] parses that `tsquery` string with Postgres operator
+//! 2. `parse_tsquery` parses that `tsquery` string with Postgres operator
 //!    precedence (`!` > `<->` > `&` > `|`) into a Tantivy [`Query`]. Plain
 //!    lexemes are searched across the four weight tiers `text_a..d` with the
 //!    A/B/C/D boosts (a [`DisjunctionMaxQuery`] of per-tier [`BoostQuery`]s).
@@ -40,7 +40,7 @@ use tantivy::query::{
     AllQuery, BooleanQuery, BoostQuery, DisjunctionMaxQuery, EmptyQuery, EnableScoring, Occur,
     PhrasePrefixQuery, PhraseQuery, Query, RangeQuery, TermQuery, Weight,
 };
-use tantivy::schema::{Field, IndexRecordOption, Schema, Value};
+use tantivy::schema::{Field, IndexRecordOption, Value};
 use tantivy::{
     DocAddress, Index, IndexReader, Order, Score, Searcher, TantivyDocument, TantivyError, Term,
 };
@@ -106,21 +106,6 @@ pub fn run_search(
     };
 
     Ok(SearchResponse { hits, total_hits })
-}
-
-/// Parse a Postgres-style `tsquery` string (as produced by
-/// [`app_query_to_tsquery`]) into a Tantivy [`Query`] over the weight tiers.
-///
-/// Supports lexemes (bare or `'single-quoted'`), the prefix marker `:*`, the
-/// operators `!` `<->` `&` `|`, and parentheses, parsed with Postgres precedence
-/// (`!` > `<->` > `&` > `|`). An empty/blank query becomes an [`AllQuery`].
-///
-/// # Errors
-/// Returns a [`tantivy::TantivyError`] if `schema` is missing a tier field — i.e.
-/// it was not produced by [`crate::schema::build_schema`].
-pub fn tsquery_to_tantivy(schema: &Schema, tsquery: &str) -> tantivy::Result<Box<dyn Query>> {
-    let fields = Fields::from_schema(schema)?;
-    Ok(lower(&parse_tsquery(tsquery), &fields))
 }
 
 // ===========================================================================
