@@ -919,14 +919,14 @@ The parsers and the classifier answer as Go's do.
 
 A search index has every change up to its watermark, also after a power cut or once old deletions are pruned, and catches up with a backlog of any size.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-search/src/writer.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-search/src/writer.rs`, `bitmagnet-rs/crates/bitmagnet-search/src/follow.rs`
 - **Programs:** `bitmagnet-search`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3. PostgreSQL remembers how far old deletions were pruned, whoever does it. An index that has missed one stops, and its log asks for a new index.
 - **Specification:** `docs/dev/rust-rewrite/spec/index_follow.spock`, `docs/dev/rust-rewrite/spec/index_follow/IndexFollow.tla`
 - **Evidence:** `model index_follow::*`, `chart index_follow/*`, `driver index_follow::*`
 - **Runs too, and counts for no level:** `generated index_follow_*`, `test follow_pg::*`
-- **Refused:** L2: 20 in the same campaigns; L3: 9 in the same campaigns
+- **Refused:** L2: 20 in the same campaigns; L3: 9 in the same campaigns; 2 bugs planted in the code by [`planted/pruned-deletions.toml`](spec/planted/pruned-deletions.toml), when somebody starts them
 - **Bounds:** Before migration 44, the follower can't tell whether it has missed a deletion. It goes on, and its log says so (`before_prunes_are_noticed`). No commit is later than the lag of 30 seconds (`known_limit_a_commit_later_than_the_lag`).
 - **Missing:** A design without the assumption about late commits, and a proof of the windows for every page size.
 - **Architecture:** The next window and page are chosen by a function without a database.
@@ -962,8 +962,9 @@ What the manifest names is complete and on disk, whenever the power fails.
 - **Now:** L1, L2, L3, L4.
 - **Specification:** `docs/dev/rust-rewrite/spec/parquet_publish.spock`
 - **Evidence:** `model parquet_publish::*`, `driver parquet_publish::*`
-- **Runs too, and counts for no level:** `generated parquet_publish_histories`, `generated parquet_versions`, `test publish_pg::*`
-- **Refused:** L2: 12 in the same campaigns; L3: 4 in the same campaigns
+- **Evidence from elsewhere:** `test publish_pg::*`: They start the finished program, on a tree that loses what was not synced. Only this owner gives its files a name
+- **Runs too, and counts for no level:** `generated parquet_publish_histories`, `generated parquet_versions`
+- **Refused:** L2: 12 in the same campaigns; L3: 4 in the same campaigns; 10 bugs planted in the code by [`planted/parquet-publish.toml`](spec/planted/parquet-publish.toml), when somebody starts them
 - **Bounds:** The disk keeps what it says it has synced, and renames reach it one directory after another. A small merge takes the place of DuckDB's. CI runs clippy without the feature `duckdb-sort`, so in the code of that feature only the searches in the text apply, and `export.rs` may rename a file in a draft.
 - **Missing:** Damage between the first and the last bytes of a file is not noticed.
 - **Architecture:** None.
