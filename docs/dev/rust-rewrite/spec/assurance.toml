@@ -1099,6 +1099,29 @@ target = 5
 "harness bitmagnet_queue::backoff::proofs::every_draw_is_below_its_limit" = "For any reading of the clock, what is drawn for a wait is below its limit"
 
 [[guarantee]]
+id = "claimed-priorities"
+part = "Queue"
+promise = "The only consumer of process_torrent claims jobs of every priority. Beside Go, a worker claims them up to the bound that is set, and no worker claims what it can't do"
+owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/admission.rs"]
+programs = ["bitmagnet-processor"]
+levels = [5]
+state = "Proven for all settings and every priority. One function chooses the claim from the worker's settings, and one has its statement together with the bound."
+evidence = ["harness bitmagnet_queue::admission::proofs::*"]
+planted = ["kani_controls.py"]
+bounds = "None for the settings and the priority. An only consumer without a live classifier would claim only the jobs that need none, and nobody else would do the others. The program refuses to start like that: `validate_args` in `bitmagnet-process-torrent-worker.rs` takes `--sole` only with `--admit-organic`, that only with `--admit-flags-on`, and that only with a TMDB key. This is tested, not proven. Which payloads a statement takes is SQL and outside: tests on PostgreSQL compare it with what the worker accepts. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
+missing = "A retry is claimed only when no new job is due, in Go as well. So it waits for as long as new ones keep coming, and nothing here says that it gets its turn. Images from before [#71](https://github.com/dashed/bitmagnet/pull/71) still have a bound as the only consumer."
+change = "Done: the choice was in the worker, and the statement and its bound came from two functions."
+technique = "Kani, for every value."
+accept = "The harnesses run in CI, and each planted bug is refused."
+priority = "P0"
+target = 5
+needs = ["[#50](https://github.com/dashed/bitmagnet/issues/50)"]
+[guarantee.states]
+"harness bitmagnet_queue::admission::proofs::the_only_consumer_leaves_no_priority_out" = "The claim of the only consumer has no bound, also if one is set. With a live classifier it takes every payload"
+"harness bitmagnet_queue::admission::proofs::beside_go_the_bound_is_the_one_that_is_set" = "Beside Go a job is left out for its priority exactly if that is above the bound that is set"
+"harness bitmagnet_queue::admission::proofs::a_worker_claims_only_what_it_can_do" = "A worker claims every payload only as the only consumer, and one that needs TMDB or the search only with a live classifier"
+
+[[guarantee]]
 id = "job-settlement"
 part = "Queue"
 promise = "A claimed job runs unless it is late or can't be counted. What its handler says decides how it ends, and each new try leaves one less"
