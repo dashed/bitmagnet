@@ -40,7 +40,7 @@ enum Target {
 ///
 /// Unix-prefixed targets are preserved, bare absolute paths gain a `unix://`
 /// prefix, and TCP `host:port` targets are returned after trimming.
-pub fn normalize_target(address: &str) -> Result<String> {
+fn normalize_target(address: &str) -> Result<String> {
     let address = address.trim();
     if address.is_empty() {
         return Err(Error::Candidate("pathsearch: empty address".into()));

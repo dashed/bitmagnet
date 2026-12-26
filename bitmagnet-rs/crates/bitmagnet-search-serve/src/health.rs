@@ -14,7 +14,7 @@ use crate::metrics::PathsearchMetrics;
 ///
 /// Its follower reads every 5 seconds, and saves a watermark that is 30 seconds old, so that it
 /// misses no transaction that ends late. So about 36 seconds behind is normal.
-pub const DEFAULT_MAX_WATERMARK_LAG: Duration = Duration::from_secs(120);
+const DEFAULT_MAX_WATERMARK_LAG: Duration = Duration::from_secs(120);
 
 /// Configuration for the background L3 health reporter ported from Go
 /// `searchfx.registerPathsearchHealthReporter`.
@@ -63,7 +63,7 @@ pub struct HealthState {
 impl HealthState {
     /// Creates a fail-closed health state with all metrics set to zero.
     #[must_use]
-    pub const fn new() -> Self {
+    const fn new() -> Self {
         Self {
             trust: AtomicU8::new(Trust::Unavailable as u8),
             doc_count: AtomicI64::new(0),
@@ -83,7 +83,7 @@ impl HealthState {
     }
 
     /// Publishes a fresh health observation from the background poller.
-    pub fn set_trust(
+    fn set_trust(
         &self,
         trust: Trust,
         doc_count: i64,
@@ -96,12 +96,6 @@ impl HealthState {
             .store(watermark_epoch, Ordering::Relaxed);
         self.last_success_epoch
             .store(last_success_epoch, Ordering::Relaxed);
-    }
-
-    /// Returns the epoch seconds of the last successful health poll, or zero.
-    #[must_use]
-    pub fn last_success_epoch(&self) -> i64 {
-        self.last_success_epoch.load(Ordering::Relaxed)
     }
 
     /// Returns the cached trust decision, document count, watermark, and last success.
@@ -142,9 +136,8 @@ pub async fn poll_once<C: CandidateSource + ?Sized>(
 
 /// Performs one L3 health poll and publishes the canonical C6 health metrics.
 ///
-/// This is the production composition-root variant of [`poll_once`]. Tests and
-/// callers that intentionally omit metrics keep using the original function.
-pub async fn poll_once_with_metrics<C: CandidateSource + ?Sized>(
+/// [`poll_once`] is the same without metrics, for tests.
+async fn poll_once_with_metrics<C: CandidateSource + ?Sized>(
     client: &C,
     state: &HealthState,
     config: &HealthConfig,
@@ -232,18 +225,6 @@ pub async fn poll_once_with_metrics<C: CandidateSource + ?Sized>(
 /// The first poll runs immediately. The composition root owns the returned
 /// handle and should retain it for lifecycle management and abort it on
 /// shutdown. A zero interval defensively falls back to the 15-second default.
-pub fn spawn_health_poller<C: CandidateSource + 'static>(
-    client: Arc<C>,
-    state: Arc<HealthState>,
-    config: HealthConfig,
-) -> tokio::task::JoinHandle<()> {
-    spawn_health_poller_with_metrics(client, state, config, None)
-}
-
-/// Starts the background health poller with canonical C6 metrics attached.
-///
-/// The optional facade keeps disabled/test roots lightweight while allowing the
-/// GraphQL composition root to pass one registered shared instance.
 pub fn spawn_health_poller_with_metrics<C: CandidateSource + 'static>(
     client: Arc<C>,
     state: Arc<HealthState>,
@@ -360,7 +341,6 @@ mod tests {
         let state = HealthState::default();
 
         assert_eq!(state.trust(), Trust::Unavailable);
-        assert_eq!(state.last_success_epoch(), 0);
         assert_eq!(state.snapshot(), (Trust::Unavailable, 0, 0, 0));
     }
 
@@ -373,7 +353,6 @@ mod tests {
         for trust in [Trust::Trusted, Trust::Behind, Trust::Unavailable] {
             state.set_trust(trust, 42, 1_700_000_000, 1_700_000_010);
             assert_eq!(health_gate(), trust);
-            assert_eq!(state.last_success_epoch(), 1_700_000_010);
             assert_eq!(state.snapshot(), (trust, 42, 1_700_000_000, 1_700_000_010));
         }
     }

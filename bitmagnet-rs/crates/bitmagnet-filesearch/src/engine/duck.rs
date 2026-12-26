@@ -402,9 +402,8 @@ fn query_group_aggs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::generation::GenerationManager;
+    use crate::generation::{GenerationManager, LayerPaths};
     use crate::query::{Filters, Sort, SortDir, SortField};
-    use crate::sql::{LayerPaths, LayerSet};
     use bitmagnet_model::BlobFile;
     use bitmagnet_parquet::export::Sinks;
     use bitmagnet_parquet::generation::{Kind, Layout};
@@ -826,13 +825,13 @@ mod tests {
         std::os::unix::fs::symlink(root.join("delta-v9"), root.join("current")).unwrap();
 
         let gen = LoadedGeneration {
-            layers: LayerSet::new(vec![
+            layers: vec![
                 layer_paths(&root.join("base"), false),
                 layer_paths(&root.join("seg1"), true),
                 layer_paths(&root.join("seg2"), true),
                 layer_paths(&root.join("seg3"), true),
                 layer_paths(&root.join("current"), true),
-            ]),
+            ],
             base_version: "v1".into(),
             manifest_version: 3,
             segment_count: 3,
@@ -923,11 +922,11 @@ mod tests {
         let mut seg = layer_paths(&root.join("seg1"), true);
         seg.fact = format!("file://{}", seg.fact);
         let gen = LoadedGeneration {
-            layers: LayerSet::new(vec![
+            layers: vec![
                 layer_paths(&root.join("base"), false),
                 seg,
                 layer_paths(&root.join("delta"), true),
-            ]),
+            ],
             base_version: "v1".into(),
             manifest_version: 1,
             segment_count: 1,

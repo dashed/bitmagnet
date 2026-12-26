@@ -90,7 +90,7 @@ impl Default for Sort {
 
 impl Sort {
     /// Parse a proto sort field name; unknown names fall back to the default.
-    pub fn from_proto(field: &str, descending: bool) -> Self {
+    pub(crate) fn from_proto(field: &str, descending: bool) -> Self {
         let field = match field {
             "path" => SortField::Path,
             "info_hash" => SortField::InfoHash,
@@ -126,20 +126,20 @@ pub struct CountQuery {
 
 /// Default/maximum page sizes (defensive caps — a broad path-ILIKE must always
 /// be bounded; CB campaign / ARCH-C).
-pub const DEFAULT_LIMIT: u32 = 50;
-pub const MAX_LIMIT: u32 = 500;
-pub const DEFAULT_PREVIEW: u32 = 5;
-pub const MAX_PREVIEW: u32 = 50;
+const DEFAULT_LIMIT: u32 = 50;
+const MAX_LIMIT: u32 = 500;
+const DEFAULT_PREVIEW: u32 = 5;
+const MAX_PREVIEW: u32 = 50;
 
 /// Clamp a requested limit into `[1, MAX_LIMIT]`, defaulting 0 to `DEFAULT_LIMIT`.
-pub fn clamp_limit(requested: u32) -> u32 {
+pub(crate) fn clamp_limit(requested: u32) -> u32 {
     match requested {
         0 => DEFAULT_LIMIT,
         n => n.min(MAX_LIMIT),
     }
 }
 
-pub fn clamp_preview(requested: u32) -> u32 {
+pub(crate) fn clamp_preview(requested: u32) -> u32 {
     match requested {
         0 => DEFAULT_PREVIEW,
         n => n.min(MAX_PREVIEW),

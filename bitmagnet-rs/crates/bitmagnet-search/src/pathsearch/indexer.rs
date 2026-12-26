@@ -7,7 +7,7 @@ use crate::pathsearch::schema::Fields;
 
 /// Build a Tantivy document from a pathsearch [`PathDocument`].
 #[must_use]
-pub fn document_to_tantivy(fields: &Fields, doc: &PathDocument) -> TantivyDocument {
+fn document_to_tantivy(fields: &Fields, doc: &PathDocument) -> TantivyDocument {
     let mut td = TantivyDocument::new();
     for path in &doc.paths {
         if !path.is_empty() {
