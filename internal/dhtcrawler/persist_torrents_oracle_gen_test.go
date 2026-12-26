@@ -36,7 +36,7 @@ var updateDHTCrawlerPersistTorrentsOracle = flag.Bool(
 	"rewrite the DHT crawler persist-torrents oracle fixture",
 )
 
-const crawlerPersistTorrentsFixtureSHA256 = "a6df49f8dd6c26e3b1ab1e2fd8b09da72fc196a068e7bda8f2e2e241576b9eee"
+const crawlerPersistTorrentsFixtureSHA256 = "59d32f498603ed0afa1636b4fa3937f37d42053248eb7422d803d6396cab0969"
 
 var crawlerPersistTorrentsFixtureIDs = [...]string{
 	"production_source_factory_batcher_lifecycle_lookup_dedup_transaction_and_fanout_contract",
@@ -48,10 +48,10 @@ var crawlerPersistTorrentsFixtureIDs = [...]string{
 }
 
 var crawlerPersistTorrentsExpectedNormalizedASTSHA256 = map[string]string{
-	"batching.NewBatchingChannel":            "2c9a3fa894f82680a8cb8437d8dbad6d3bc2da9a7594c83553ef7650dd472dc6",
+	"batching.NewBatchingChannel":            "2dfb94af6c9f1dd45aac6e4cac3b9a08de7efa594fe803fae44c82b5fcf20066",
 	"batching.In":                            "f5ef939724dc08bc0fa39e9fa2e0863e45acd1c965609ad91fa7082fd6632b21",
 	"batching.Out":                           "f677733fd65c621331747365d30bc29503cda90a21e5aba68ece706afd5d2e3c",
-	"batching.batch":                         "ebedd32544fc4a53c3cb016fd883da2e76267dd492a7c5f88ba2ebcf8232858c",
+	"batching.batch":                         "0a65e58a851af5aef9a85ea40bd45b0f22d25a7f3021791fd20780245499ba94",
 	"batching.flush":                         "3c72fb1d8c6d52bfed5b60a796d5bfee0e13da3b745c220ac01467a88de1f274",
 	"blob.BuildFileSummary":                  "be962f342758d0e7f03a831d49827c8af57a4d8a3560b3c80cc716196610854c",
 	"blob.DeserializeFiles":                  "d150898e585295c4eb231b6308e0477ac64da15062b468fe6f4c1cb1a5e53bd3",
@@ -59,13 +59,13 @@ var crawlerPersistTorrentsExpectedNormalizedASTSHA256 = map[string]string{
 	"blob.SerializeFiles":                    "62127451ffc61b855c9c5a2a0ffc4977f7d1ecc5b546ca9f670c13296842c1b2",
 	"config.Config":                          "3883ac0fbf4869de1caa10bfe01100147e8b5e9681a65ad44c2910a79e531a73",
 	"config.NewDefaultConfig":                "d044a4710817daf9a87dfab03ce22f138da3c6e1bf94d40bbbfd0fea70673f32",
-	"crawler.infoHashWithMetaInfo":           "7de701e7f26b3dbbe7f82adc220ec88ffc362afd476bf5899fe20401afa0ce6d",
+	"crawler.infoHashWithMetaInfo":           "921df5c5f3c5abf46b006a5ae4d834bbbcef420aeb11894cb1dd0a8b7b888bae",
 	"crawler.start":                          "d61a318ce626352ee4f5cd5dd48191d767bbfe45b6a9def673cd185eada4f67b",
-	"factory.New":                            "925b78c06c8551627d9332adb8adb6d0cb80229723a59d659a567b0c22c56b23",
-	"factory.Params":                         "265ba054222c6a3e228fb2b11e822ab994c6295a36a536531bc1c1bb4401c00a",
+	"factory.New":                            "b8deaa2d6bf3f2c2e4d13bfc3b8750579353f04624aaccfa3da978e971de56ec",
+	"factory.Params":                         "9d07a09f909027070f9fa6937ba41f28284fb1b0f52042cdb69474476019232a",
 	"factory.Result":                         "e04493f3450b48c5407084e3978997611878f6cc304d84406265e5a70a3a0a72",
 	"metainfo.Info":                          "08928b81ea00a8adcee59959f876fcdd623a7059f580e7452f41eded1789954e",
-	"metainfo.ParseMetaInfoBytes":            "e424ae2db7c96a222833c34a02cd79bfa4824f465ccd50d0671949b2f1039fca",
+	"metainfo.ParseMetaInfoBytes":            "b741ed6a44a2205ff87fab600006f8657de5271942ad9380cb1af5069b52ad72",
 	"metainfo.ParsedInfo":                    "51664f615ffbaff8382bef86eadfc7d0b1c722acfd76b2ca86705a921d3065d0",
 	"model.NewQueueJob":                      "a1a890551e6feb59b062a2dd48be25758013050fa62ebf21e4b84f5772f8e25a",
 	"model.QueueJob":                         "7183f138723be0f7dab2841209f85a97bfb18a6c95735b84130c5cb6f0db9285",
@@ -83,7 +83,7 @@ var crawlerPersistTorrentsExpectedNormalizedASTSHA256 = map[string]string{
 	"persist.Transaction":                    "4161c44becece5ab729d2b97bc79f2d531c222f421f958a03e5bb96d84f40017",
 	"persist.mayPass":                        "e92509ec55371dd833d96012e9ff1dc579f9ea7875eaa4c1a20b624def69f037",
 	"persist.persistBatch":                   "ae4418c4c2553d131f035d8eadf20654b784609f81f0fee4099f58b360a24ebb",
-	"persist.runPersistTorrents":             "9faa2468866a8cc2770b64361ff1106c538cce44d2213624430d06a6835a345c",
+	"persist.runPersistTorrents":             "1ac5e2d92ed09ba4a7f31d9497af288f98e0d011ffe9ddbcceefdb3c88d58dfb",
 	"persist.torrentFileSummaryPersistQuery": "dac2d8fa8853858404ddb89cd926f70ab04a014472a815af195361b5e0f0254f",
 	"processor.MessageParams":                "d440147bc9e96dac2e745fedbe4f8c1a64f5192a76bb9122d4614cccf1e78990",
 	"processor.NewQueueJob":                  "5ce97c9b684c7a1f1e18afcd873a7e162cc50c8a093c0b2276a6c94dc80fa0da",
@@ -1302,7 +1302,7 @@ func crawlerPersistTorrentsSourceDigests(t *testing.T) map[string]string {
 func crawlerPersistTorrentsPrerequisiteDigests(t *testing.T) map[string]string {
 	t.Helper()
 	want := map[string]string{
-		"testdata/parity/dht/dht_crawler_request_meta_info.jsonl":        "c67e0b551db381b8506df8747a5d15348f0ba693cd4a6f3224245f26e5f3f2cf",
+		"testdata/parity/dht/dht_crawler_request_meta_info.jsonl":        "7f5c919d9c6f74e289893bba573b13def5b7b1ccad6a84da6b2d017a71e40b84",
 		"internal/dhtcrawler/testdata/bittorrent-v2-hybrid-test.torrent": "8ba7575e64e9046cac74ca6523bff6445ff5c3e369d5d132607a793a1834e93f",
 		"testdata/parity/queue/fingerprints.jsonl":                       "5636896337cf3c27cda78eae4d4315f48bc4c447300beecfef55b35a5f831a8b",
 	}

@@ -2,11 +2,11 @@
 
 use std::ops::ControlFlow;
 
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::prelude::{gens, BoxGen};
 use bitmagnet_live_parity::names::{free_text, search_query, Pieces};
-use ephyra::prelude::*;
-use ephyra::{gens, BoxGen};
 
-use crate::store::{TITLES, WORDS};
+use crate::store::{ODD_CODEC_WORD, TITLES, WORDS};
 
 /// A path, a function, and what else is between the `&` of the query string.
 pub(crate) type Request = (String, String, Vec<String>);
@@ -25,9 +25,15 @@ pub(crate) fn has_an_id_that_is_no_text(target: &str) -> bool {
     target.contains("&imdbid=%ff")
 }
 
+/// Whether the path has a `%` that begins no byte. [`PATHS`] has the only one.
+pub(crate) fn has_a_broken_path(target: &str) -> bool {
+    target.starts_with("/torznab/%zz")
+}
+
 const PATHS: &[(u32, &str)] = &[
     (12, "/torznab/api"),
     (2, "/torznab/"),
+    (1, "/torznab"),
     (1, "/torznab/api/"),
     (1, "/torznab/API"),
     (1, "/torznab/default/api"),
@@ -43,6 +49,7 @@ const PATHS: &[(u32, &str)] = &[
     (1, "/torznab/%C5%BFmall"),
     (1, "/torznab//small"),
     (1, "/torznab/sm%61ll"),
+    (1, "/torznab/%zz/api"),
 ];
 
 const CATEGORIES: &[&str] = &[
@@ -237,6 +244,7 @@ fn parameter(g: &mut Source) -> String {
             if g.bool() { *g.pick(SIZES) } else { number(g) }
         ),
         9 => (*g.pick(OTHERS)).to_owned(),
+        10 if g.bool_with(0.1) => format!("q={ODD_CODEC_WORD}"),
         _ => {
             let pieces: Pieces = match g.int(0..=5) {
                 0 => g.draw(&search_query()),

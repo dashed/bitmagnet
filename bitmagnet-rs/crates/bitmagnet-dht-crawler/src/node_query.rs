@@ -1,6 +1,6 @@
 //! Asking the DHT node that named a hash, which get-peers and scrape both do.
 //!
-//! The routing table is told whether the node answered. An answer also names other
+//! The routing table is told whether the node answered, unless the node was not asked. An answer also names other
 //! nodes. They go back to the crawler's maintenance, which finds more hashes there.
 //! All of an answer's nodes together wait a limited time for room on that way back,
 //! and those that are left then are dropped. That is what keeps this loop in the
@@ -13,26 +13,29 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bitmagnet_dht::{
-    DhtDiscoveryOffer, DhtDiscoverySender, DhtInfoHashTriageRequest, Id20, KTable, KTableCommand,
-    KTableNodeOption, RoutingNode,
+    DhtAddressBusy, DhtAsked, DhtDiscoveryOffer, DhtDiscoverySender, DhtInfoHashTriageRequest,
+    Id20, KTable, KTableCommand, KTableNodeOption, RoutingNode,
 };
 use tokio::time::{sleep_until, Instant};
 
 use crate::search::Search;
-use crate::stage::Counter;
+use crate::stage::{Counter, Held};
 
 /// How long the nodes of one answer wait for room.
 pub(crate) const WAY_BACK_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(crate) type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
-/// Sends a question about a hash to a node.
-pub(crate) type Question<A> = Box<dyn Fn(SocketAddr, Id20) -> BoxFuture<Option<A>> + Send + Sync>;
+/// Asks a node about a hash, when it is its turn.
+pub(crate) type Question<A> = Box<dyn Fn(SocketAddr, Id20) -> Turn<A> + Send + Sync>;
+
+/// Waits until the crawler may ask this address again, and gives the future that asks.
+pub(crate) type Turn<A> = BoxFuture<Result<BoxFuture<Option<A>>, DhtAddressBusy>>;
 
 /// What became of the questions, and of the nodes that the answers named.
 ///
 /// ```text
-/// started = succeeded + failed + stopped, and those that wait or whose task was dropped
+/// started = succeeded + failed + not_sent + stopped, and those that wait or whose task was dropped
 /// nodes = nodes_queued + nodes_closed_dropped + nodes_timed_out + nodes_task_dropped
 /// ```
 #[derive(Default)]
@@ -40,6 +43,8 @@ pub(crate) struct NodeQueryCounts {
     pub(crate) started: Counter,
     pub(crate) succeeded: Counter,
     pub(crate) failed: Counter,
+    /// Not asked, because too many waited already for their turn to ask the same address.
+    pub(crate) not_sent: Counter,
     /// Not asked, or not heard out, because the crawler stopped.
     pub(crate) stopped: Counter,
     pub(crate) put_node_commands: Counter,
@@ -79,17 +84,31 @@ pub(crate) struct NodeQuery<A> {
 pub(crate) enum Asked<A> {
     Answer(A),
     NoAnswer,
+    /// It was not this question's turn soon enough. That says nothing about the node.
+    NotSent,
     /// The crawler stops.
     Stopped,
 }
 
 impl<A: NodeAnswer> NodeQuery<A> {
-    pub(crate) async fn ask(&self, request: &DhtInfoHashTriageRequest) -> Asked<A> {
+    pub(crate) async fn ask<F>(
+        &self,
+        request: &DhtInfoHashTriageRequest,
+        held: &mut Held<F>,
+    ) -> Asked<A> {
         self.counts.started.one();
         let addr = request.source_node_addr;
-        let question = (self.question)(addr, request.info_hash);
-        match self.search.ask(question).await {
-            Some(Some(answer)) => {
+        let its_turn = (self.question)(addr, request.info_hash);
+        let answer = async {
+            match held.wait_its_turn(its_turn).await {
+                Ok(question) => question
+                    .await
+                    .map_or(DhtAsked::NoAnswer(()), DhtAsked::Answer),
+                Err(DhtAddressBusy) => DhtAsked::NotSent,
+            }
+        };
+        match self.search.ask(answer).await {
+            Some(DhtAsked::Answer(answer)) => {
                 self.counts.succeeded.one();
                 self.tell_table(KTableCommand::PutNode {
                     node: RoutingNode {
@@ -101,11 +120,15 @@ impl<A: NodeAnswer> NodeQuery<A> {
                 self.counts.put_node_commands.one();
                 Asked::Answer(answer)
             }
-            Some(None) => {
+            Some(DhtAsked::NoAnswer(())) => {
                 self.counts.failed.one();
                 self.tell_table(KTableCommand::DropAddr { addr });
                 self.counts.drop_addr_commands.one();
                 Asked::NoAnswer
+            }
+            Some(DhtAsked::NotSent) => {
+                self.counts.not_sent.one();
+                Asked::NotSent
             }
             None => {
                 self.counts.stopped.one();
@@ -121,12 +144,14 @@ impl<A: NodeAnswer> NodeQuery<A> {
         }
     }
 
-    /// Sends the nodes of an answer back to the maintenance.
-    pub(crate) async fn send_back(&self, nodes: Vec<RoutingNode>) {
+    /// Sends the nodes of an answer back to the maintenance. That is the last thing that a
+    /// request waits for, before its result goes to the next stage. Its work is through.
+    pub(crate) async fn send_back<F>(&self, nodes: Vec<RoutingNode>, held: &mut Held<F>) {
         self.counts.nodes.add(nodes.len());
         if nodes.is_empty() {
             return;
         }
+        held.only_hands_on();
         let mut left = NodesLeft {
             count: nodes.len(),
             counts: &self.counts,

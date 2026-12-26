@@ -1,8 +1,9 @@
 pub(crate) mod enums;
+mod health;
 mod inputs;
 pub mod metrics;
 pub(crate) mod objects;
-pub mod queue_jobs;
+mod queue_jobs;
 pub mod queue_mutations;
 mod roots;
 pub(crate) mod scalars;
@@ -21,17 +22,11 @@ use async_graphql::EmptySubscription;
 use bitmagnet_service::catalog::Catalog;
 use bitmagnet_service::files::SearchRuntime;
 
-use crate::health::{HealthRuntime, RuntimeConfig};
+use bitmagnet_service::health::{Health, HealthConfig};
 
 pub use metrics::{
     MetricsBucket, MetricsError, MetricsRuntime, MetricsRuntimeData, PgMetricsRuntime,
     QueueMetricsRecord, QueueMetricsRequest, TorrentMetricsRecord, TorrentMetricsRequest,
-};
-pub use queue_jobs::{
-    PgQueueJobsRuntime, QueueJobRecord, QueueJobsAggRecord, QueueJobsError, QueueJobsFacetRequest,
-    QueueJobsOrder, QueueJobsOrderField, QueueJobsRecord, QueueJobsRequest, QueueJobsRuntime,
-    QueueJobsRuntimeData, MAX_QUEUE_JOBS_FILTER_VALUES, MAX_QUEUE_JOBS_LIMIT,
-    MAX_QUEUE_JOBS_OFFSET, MAX_QUEUE_NAME_CHARS,
 };
 pub use queue_mutations::{
     EnqueueReprocessTorrentsBatchRequest, PgQueueMutationsRuntime, PurgeJobsRequest,
@@ -76,7 +71,6 @@ pub fn schema() -> Schema {
     async_graphql::Schema::build(Query, Mutation, EmptySubscription)
         .data(SearchRuntimeData::disabled())
         .data(MetricsRuntimeData::disabled())
-        .data(QueueJobsRuntimeData::disabled())
         .data(QueueMutationsRuntimeData::disabled())
         .data(TorrentDeleteMutationsRuntimeData::disabled())
         .data(TorrentReprocessMutationsRuntimeData::disabled())
@@ -92,7 +86,6 @@ pub fn build_schema(version: String) -> Schema {
         .data(Version(version))
         .data(SearchRuntimeData::disabled())
         .data(MetricsRuntimeData::disabled())
-        .data(QueueJobsRuntimeData::disabled())
         .data(QueueMutationsRuntimeData::disabled())
         .data(TorrentDeleteMutationsRuntimeData::disabled())
         .data(TorrentReprocessMutationsRuntimeData::disabled())
@@ -108,7 +101,6 @@ pub fn build_search_schema(version: String, search: std::sync::Arc<dyn SearchRun
         .data(Version(version))
         .data(SearchRuntimeData::new(search))
         .data(MetricsRuntimeData::disabled())
-        .data(QueueJobsRuntimeData::disabled())
         .data(QueueMutationsRuntimeData::disabled())
         .data(TorrentDeleteMutationsRuntimeData::disabled())
         .data(TorrentReprocessMutationsRuntimeData::disabled())
@@ -123,14 +115,13 @@ pub fn build_search_schema(version: String, search: std::sync::Arc<dyn SearchRun
 pub fn build_runtime_schema(
     version: String,
     pool: bitmagnet_db::PgPool,
-    config: RuntimeConfig,
+    config: HealthConfig,
 ) -> Schema {
     async_graphql::Schema::build(Query, Mutation, EmptySubscription)
         .data(Version(version))
-        .data(HealthRuntime::new(pool.clone(), config))
+        .data(Health::start(pool.clone(), config))
         .data(SearchRuntimeData::disabled())
         .data(MetricsRuntimeData::pg(pool.clone()))
-        .data(QueueJobsRuntimeData::pg(pool.clone()))
         .data(QueueMutationsRuntimeData::disabled())
         .data(TorrentDeleteMutationsRuntimeData::disabled())
         .data(TorrentReprocessMutationsRuntimeData::disabled())
@@ -146,7 +137,7 @@ pub fn build_runtime_schema(
 pub fn build_runtime_search_schema(
     version: String,
     pool: bitmagnet_db::PgPool,
-    config: RuntimeConfig,
+    config: HealthConfig,
     search: std::sync::Arc<dyn SearchRuntime>,
 ) -> Schema {
     build_runtime_search_schema_with_tag_mutations(
@@ -166,7 +157,7 @@ pub fn build_runtime_search_schema(
 pub fn build_runtime_search_schema_with_tag_mutations(
     version: String,
     pool: bitmagnet_db::PgPool,
-    config: RuntimeConfig,
+    config: HealthConfig,
     search: std::sync::Arc<dyn SearchRuntime>,
     tag_mutations: TorrentTagMutationsRuntimeData,
 ) -> Schema {
@@ -191,7 +182,7 @@ pub fn build_runtime_search_schema_with_tag_mutations(
 pub fn build_runtime_search_schema_with_mutations(
     version: String,
     pool: bitmagnet_db::PgPool,
-    config: RuntimeConfig,
+    config: HealthConfig,
     search: std::sync::Arc<dyn SearchRuntime>,
     tag_mutations: TorrentTagMutationsRuntimeData,
     queue_mutations: QueueMutationsRuntimeData,
@@ -200,10 +191,9 @@ pub fn build_runtime_search_schema_with_mutations(
 ) -> Schema {
     async_graphql::Schema::build(Query, Mutation, EmptySubscription)
         .data(Version(version))
-        .data(HealthRuntime::new(pool.clone(), config))
+        .data(Health::start(pool.clone(), config))
         .data(SearchRuntimeData::new(search))
         .data(MetricsRuntimeData::pg(pool.clone()))
-        .data(QueueJobsRuntimeData::pg(pool.clone()))
         .data(queue_mutations)
         .data(torrent_delete_mutations)
         .data(torrent_reprocess_mutations)
@@ -222,8 +212,8 @@ mod tests {
     use async_trait::async_trait;
 
     use super::{build_runtime_schema, build_runtime_search_schema, build_schema};
-    use crate::health::RuntimeConfig;
     use bitmagnet_service::files::SearchRuntime;
+    use bitmagnet_service::health::HealthConfig;
     use bitmagnet_service::query::SearchResult;
     use bitmagnet_service::{Result, Source, TorrentAnswer, TorrentQuery, TorrentSearch};
 
@@ -282,7 +272,7 @@ mod tests {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://localhost/bitmagnet")
             .expect("lazy postgres pool");
-        let response = build_runtime_schema("test".into(), pool, RuntimeConfig::default())
+        let response = build_runtime_schema("test".into(), pool, HealthConfig::default())
             .execute("{ workers { listAll { workers { key started } } } }")
             .await;
 
@@ -313,7 +303,7 @@ mod tests {
             called: Arc::clone(&called),
         });
         let response =
-            build_runtime_search_schema("test".into(), pool, RuntimeConfig::default(), search)
+            build_runtime_search_schema("test".into(), pool, HealthConfig::default(), search)
                 .execute(
                     "{ workers { listAll { workers { key started } } } \
              torrentContent { search(input: {}) { totalCount } } }",

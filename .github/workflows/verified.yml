@@ -36,7 +36,7 @@ jobs:
   status:
     name: write down which commits are verified
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 15 # not measured
     steps:
       - uses: actions/checkout@v4
         with:

@@ -1,9 +1,9 @@
 //! The torrents that both servers read. They are made from a fixed seed, so a request that fails
 //! once fails again.
 
+use bitmagnet_campaign::prelude::*;
 use bitmagnet_live_parity::names::{free_text, release_name, Pieces};
 use bitmagnet_model::{file_extension_from_path, serialize_files, BlobFile};
-use ephyra::prelude::*;
 use sqlx::PgPool;
 
 const SEEDED: &str = "2024-01-02 03:04:05.123456+00";
@@ -24,6 +24,11 @@ const HARD_NAMES: &[&str] = &[
 
 /// Words that many names have, so that a search for one finds more than a page.
 pub(crate) const WORDS: &[&str] = &["nebula", "aurora", "comet", "titan", "x"];
+
+/// A video codec that neither Go nor Rust has a name for. One torrent has it, and the only one with
+/// this word. It has the earliest date, so that the other feeds are still compared.
+pub(crate) const ODD_CODEC: &str = "AV9";
+pub(crate) const ODD_CODEC_WORD: &str = "oddcodec";
 
 const CONTENT_TYPES: &[Option<&str>] = &[
     Some("movie"),
@@ -102,7 +107,32 @@ pub(crate) async fn seed(pool: &PgPool) {
     for number in 0..TORRENTS {
         seed_torrent(pool, &mut source, number).await;
     }
+    seed_the_odd_codec(pool).await;
     execute(pool, "ANALYZE", &[]).await;
+}
+
+async fn seed_the_odd_codec(pool: &PgPool) {
+    let hash = "f".repeat(40);
+    execute(
+        pool,
+        "INSERT INTO torrents (info_hash, name, size, private, files_status, created_at, updated_at) \
+         VALUES (decode($1, 'hex'), $2, 1, false, 'no_info', $3::timestamptz, $3::timestamptz)",
+        &[text(&hash), text(ODD_CODEC_WORD), text(SEEDED)],
+    )
+    .await;
+    execute(
+        pool,
+        "INSERT INTO torrent_contents (info_hash, languages, video_codec, tsv, published_at, size, \
+         created_at, updated_at) VALUES (decode($1, 'hex'), '[]', $2, to_tsvector('simple', $3), \
+         '0001-01-01 00:00:00+00', 1, $4::timestamptz, $4::timestamptz)",
+        &[
+            text(&hash),
+            text(ODD_CODEC),
+            text(ODD_CODEC_WORD),
+            text(SEEDED),
+        ],
+    )
+    .await;
 }
 
 fn name(g: &mut Source, number: usize) -> String {
