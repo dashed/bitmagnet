@@ -17,7 +17,7 @@ use tokio::time::{timeout, timeout_at, Instant};
 use crate::BoundedError;
 
 /// How long PostgreSQL may take to say that it is there. It has nothing else to do on such a connection.
-const ANSWERS_WITHIN: Duration = Duration::from_secs(2);
+pub(crate) const ANSWERS_WITHIN: Duration = Duration::from_secs(2);
 
 static SILENT: LazyLock<IntCounter> = LazyLock::new(|| {
     register_int_counter(

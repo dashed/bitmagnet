@@ -6,7 +6,7 @@ use sqlx::{PgPool, Postgres};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::Instant;
 
-use crate::{BoundedError, BoundedTransaction};
+use crate::{BoundedError, BoundedTransaction, OpenTransaction};
 
 /// A pool to read from, and until when. For what is written, see [`BoundedTransaction`].
 ///
@@ -98,6 +98,21 @@ impl Snapshot {
         let (rows, transaction) = self.transaction.fetch_all(query).await?.split();
         let place = self.place;
         Ok((rows, Self { transaction, place }))
+    }
+
+    /// Has `work` run its reads, such as those of another crate, and gives out what it returns.
+    ///
+    /// # Errors
+    ///
+    /// What `work` says, or that the time is over.
+    pub async fn work<U, E: From<BoundedError>>(
+        self,
+        work: impl AsyncFnOnce(OpenTransaction<'_>) -> Result<U, E>,
+    ) -> Result<(U, Self), E> {
+        let read = self.transaction.step(async |open, ()| work(open).await);
+        let (read, transaction) = read.await?.split();
+        let place = self.place;
+        Ok((read, Self { transaction, place }))
     }
 
     /// Gives the connection back.

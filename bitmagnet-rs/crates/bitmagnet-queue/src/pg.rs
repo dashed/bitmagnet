@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use bitmagnet_db::{BoundedError, CommitError};
 use sqlx::PgPool;
 
 use crate::QueueJobStatus;
@@ -43,6 +44,21 @@ pub enum QueuePgError {
         field: &'static str,
         submicro_nanoseconds: u32,
     },
+}
+
+impl From<BoundedError> for QueuePgError {
+    fn from(error: BoundedError) -> Self {
+        Self::Database(error.into())
+    }
+}
+
+/// An unknown outcome and none are the same here: the job is there, or it is settled.
+impl From<CommitError> for QueuePgError {
+    fn from(error: CommitError) -> Self {
+        match error {
+            CommitError::RolledBack(error) | CommitError::Unknown(error) => error.into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
