@@ -1794,6 +1794,7 @@ mod tests {
 
         let runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: crate::Reach::Anybody,
             query_timeout: Duration::from_secs(1),
             sample_infohashes_interval: 10,
             discovery_capacity: NonZeroUsize::new(crate::DHT_DISCOVERY_QUEUE_CAPACITY).unwrap(),
@@ -1857,6 +1858,7 @@ mod tests {
 
         let runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: crate::Reach::Anybody,
             query_timeout: Duration::from_secs(1),
             sample_infohashes_interval: 10,
             discovery_capacity: NonZeroUsize::new(crate::DHT_DISCOVERY_QUEUE_CAPACITY).unwrap(),
@@ -1953,6 +1955,7 @@ mod tests {
     async fn known_direct_ping_bypasses_scheduler_and_is_counted_only_by_the_worker() {
         let runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: crate::Reach::Anybody,
             query_timeout: Duration::from_secs(1),
             sample_infohashes_interval: 10,
             discovery_capacity: NonZeroUsize::new(crate::DHT_DISCOVERY_QUEUE_CAPACITY).unwrap(),

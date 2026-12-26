@@ -1,14 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { IncompleteBackend } from "./backend";
+import type { Choice } from "./backend";
+import { choose } from "./choose";
 import { createClient } from "./client";
 import { ApiError } from "./failure";
 import { graphql } from "./graphql";
 import { json } from "./json";
 
+const GO = choose("graphql", null).choice;
+const RUST = choose("json", null).choice;
+const GRAPHQL_URL = "http://server/graphql";
 const HTML = "<html>404 page not found</html>";
 
-function clientOf(backend: IncompleteBackend, ...answers: [status: number, body: unknown][]) {
+function clientOf(choice: Choice, ...answers: [status: number, body: unknown][]) {
   const send = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(() => {
     const [status, body] = answers.shift() ?? [500, ""];
 
@@ -17,7 +21,7 @@ function clientOf(backend: IncompleteBackend, ...answers: [status: number, body:
     );
   });
 
-  return { client: createClient(backend, "http://server", send), send };
+  return { client: createClient(choice, "http://server", send), send };
 }
 
 const failureOf = (asking: Promise<unknown>) =>
@@ -35,14 +39,14 @@ const failureOf = (asking: Promise<unknown>) =>
 
 describe("the client", () => {
   it("asks both servers in their own way", async () => {
-    const go = clientOf(graphql, [200, { data: { version: "v1" } }]);
-    const rust = clientOf(json, [200, { version: "v1" }]);
+    const go = clientOf(GO, [200, { data: { version: "v1" } }]);
+    const rust = clientOf(RUST, [200, { version: "v1" }]);
 
     expect(await go.client.ask("version", null)).toBe("v1");
     expect(await rust.client.ask("version", null)).toBe("v1");
 
     expect(go.send).toHaveBeenCalledExactlyOnceWith(
-      "http://server/graphql",
+      GRAPHQL_URL,
       expect.objectContaining({
         body: expect.stringContaining('"variables":{}') as string,
         headers: { "Content-Type": "application/json" },
@@ -61,7 +65,7 @@ describe("the client", () => {
     ["a proxy", 502, "<html>", "unclear", "The server answered with the status 502.", true],
     ["no JSON", 200, "<html>", "unclear", "The server answered with the status 200.", true],
   ])("tells what Go says: %s", async (_, status, body, reason, message, temporary) => {
-    const { client } = clientOf(graphql, [status, body]);
+    const { client } = clientOf(GO, [status, body]);
 
     expect(await failureOf(client.ask("version", null))).toEqual({
       field: undefined,
@@ -80,7 +84,7 @@ describe("the client", () => {
     ["a_code_that_is_new", 404, "unclear", false, undefined],
   ])("tells what Rust says: %s", async (code, status, reason, temporary, field) => {
     const error = { code, field: field ?? null, message: "Why not.", temporary };
-    const { client } = clientOf(json, [status, { error }]);
+    const { client } = clientOf(RUST, [status, { error }]);
 
     expect(await failureOf(client.ask("version", null))).toEqual({
       field,
@@ -92,12 +96,12 @@ describe("the client", () => {
   });
 
   it.each([
-    ["Go is gone", graphql, 404, HTML],
-    ["Go is gone, and Rust knows no such path", graphql, 404, { error: { code: "not_found" } }],
-    ["Rust is gone", json, 404, HTML],
-    ["Rust has no such path", json, 404, { error: { code: "not_found", message: "Nothing." } }],
-  ])("says once that the page is out of date: %s", async (_, backend, status, body) => {
-    const { client } = clientOf(backend, [status, body], [status, body]);
+    ["Go is gone", GO, 404, HTML],
+    ["Go is gone, and Rust knows no such path", GO, 404, { error: { code: "not_found" } }],
+    ["Rust is gone", RUST, 404, HTML],
+    ["Rust has no such path", RUST, 404, { error: { code: "not_found", message: "Nothing." } }],
+  ])("says once that the page is out of date: %s", async (_, choice, status, body) => {
+    const { client } = clientOf(choice, [status, body], [status, body]);
     const listener = vi.fn();
     client.subscribe(listener);
 
@@ -115,7 +119,7 @@ describe("the client", () => {
     const send = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(() =>
       Promise.resolve({ ...response, text: () => Promise.resolve("") } as Response),
     );
-    const client = createClient(graphql, "", send);
+    const client = createClient(GO, "", send);
     const listener = vi.fn();
     client.subscribe(listener);
 
@@ -129,18 +133,28 @@ describe("the client", () => {
     expect(send.mock.calls[0]?.[1].redirect).toBe("manual");
   });
 
-  it("says so if it doesn't understand the answer, or the server can't do it", async () => {
-    const { client, send } = clientOf(json, [200, { somethingElse: 1 }]);
+  it("says so if it doesn't understand the answer", async () => {
+    const { client } = clientOf(RUST, [200, { somethingElse: 1 }]);
 
     expect((await failureOf(client.ask("countTorrents", null))).reason).toBe("unclear");
-    expect((await failureOf(client.ask("health", null))).message).toContain("health");
-    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  // Not another way after an error either: the same change could be made twice.
+  it("asks each thing its own way, whatever happens", async () => {
+    const { client, send } = clientOf(choose("graphql json=countTorrents", null).choice);
+
+    for (let round = 0; round < 2; round += 1) {
+      await failureOf(client.ask("countTorrents", null));
+      await failureOf(client.ask("version", null));
+      expect(await client.change("deleteTorrents", { infoHashes: ["a"] })).toBe("unknown");
+    }
+
+    const once = ["http://server/api/torrents/search", GRAPHQL_URL, GRAPHQL_URL];
+    expect(send.mock.calls.map(([url]) => url)).toEqual([...once, ...once]);
   });
 
   it("is told by the browser that there is no server", async () => {
-    const client = createClient(graphql, "", () =>
-      Promise.reject(new TypeError("Failed to fetch")),
-    );
+    const client = createClient(GO, "", () => Promise.reject(new TypeError("Failed to fetch")));
 
     expect(await failureOf(client.ask("version", null))).toMatchObject({
       reason: "unreachable",
@@ -154,7 +168,7 @@ describe("a change", () => {
     client.change("deleteTorrents", { infoHashes: ["a"] });
 
   it("is done if the server says so", async () => {
-    const { client } = clientOf(graphql, [200, { data: { torrent: { delete: null } } }]);
+    const { client } = clientOf(GO, [200, { data: { torrent: { delete: null } } }]);
 
     expect(await change(client)).toBe("done");
   });
@@ -163,7 +177,7 @@ describe("a change", () => {
     ["the server says no", 200, { data: null, errors: [{ message: "No." }] }, "refused"],
     ["the server is another one", 404, HTML, "other_server"],
   ])("is an error if %s", async (_, status, body, reason) => {
-    const { client, send } = clientOf(graphql, [status, body]);
+    const { client, send } = clientOf(GO, [status, body]);
 
     expect((await failureOf(change(client))).reason).toBe(reason);
     expect(send).toHaveBeenCalledTimes(1);
@@ -174,18 +188,57 @@ describe("a change", () => {
     ["the answer is cut off", 200, '{"data":{"torr'],
     ["there is no answer in it", 200, {}],
   ])("has an unknown end if %s, and isn't sent again", async (_, status, body) => {
-    const { client, send } = clientOf(graphql, [status, body]);
+    const { client, send } = clientOf(GO, [status, body]);
 
     expect(await change(client)).toBe("unknown");
     expect(send).toHaveBeenCalledTimes(1);
   });
 
   it("has an unknown end if the connection breaks", async () => {
-    const client = createClient(graphql, "", () =>
-      Promise.reject(new TypeError("Failed to fetch")),
-    );
+    const client = createClient(GO, "", () => Promise.reject(new TypeError("Failed to fetch")));
 
     expect(await change(client)).toBe("unknown");
+  });
+});
+
+describe("a change over the JSON API", () => {
+  // The app still sends all its changes to Go, so the operation is only here.
+  const choice: Choice = {
+    ...RUST,
+    deleteTorrents: {
+      ...json,
+      operations: {
+        deleteTorrents: {
+          ask: () => ({ body: {}, method: "POST", path: "/api/torrents/delete" }),
+          read: () => null,
+        },
+      },
+    },
+  };
+  const change = (code: string, status: number) => {
+    const error = { code, message: "Why not.", temporary: false };
+    const { client, send } = clientOf(choice, [status, { error }]);
+
+    return { changing: client.change("deleteTorrents", { infoHashes: ["a"] }), send };
+  };
+
+  it.each([
+    ["foreign_page", 403],
+    ["read_only", 403],
+    ["torrents_not_found", 404],
+    ["torrents_replaced", 409],
+  ])("is an error if the server has changed nothing: %s", async (code, status) => {
+    const { changing, send } = change(code, status);
+
+    expect(await failureOf(changing)).toMatchObject({ message: "Why not.", reason: "refused" });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("has an unknown end if the server doesn't know it, and isn't sent again", async () => {
+    const { changing, send } = change("outcome_unknown", 504);
+
+    expect(await changing).toBe("unknown");
+    expect(send).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -200,7 +253,7 @@ describe("a request that ends early", () => {
       answer = resolve;
     });
   });
-  const client = createClient(graphql, "", send);
+  const client = createClient(GO, "", send);
   const version = () => Response.json({ data: { version: "v1" } });
 
   beforeEach(() => {

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Plants the bugs of a list in the Rust code, one at a time, and runs what has to catch them.
 
+    planted_bugs.py fit                     whether the bugs of all lists still fit the code. Builds nothing
     planted_bugs.py run LIST [K/N] [FILE]   every Nth bug from the Kth on. FILE gets the results
     planted_bugs.py parts LIST              the parts for the machines of planted-bugs.yml, as JSON
     planted_bugs.py helpers LIST [FOLDER]   the programs that its tests start, as JSON, or builds them there
@@ -65,6 +66,7 @@ LAKE = 'cd bitmagnet-lean && lake build {0} && cp .lake/build/bin/{0} "$OUT"'
 HELPERS = {
     "go-server": 'CGO_ENABLED=0 go build -o "$OUT" .',
     "go-feed": 'CGO_ENABLED=0 go test -tags integration -c -o "$OUT" ./internal/torznab',
+    "go-jobs": 'CGO_ENABLED=0 go test -tags integration -c -o "$OUT" ./internal/processor/processortest',
     "go-importer": 'CGO_ENABLED=0 go test -c -o "$OUT" ./internal/importer',
     "lean-batch-planner": LAKE.format("batch-planner"),
     "lean-ensure-job": LAKE.format("ensure-job"),
@@ -191,8 +193,11 @@ def read(name):
 
 def has_to_fit(bug):
     """It says so at once if the bug no longer fits the code."""
-    if not in_the_database(bug):
-        planted((campaigns.WORKSPACE / bug.file).read_text(), bug.edits)
+    if in_the_database(bug):
+        return
+    if not (code := campaigns.WORKSPACE / bug.file).is_file():
+        sys.exit(f"there is no {bug.file}")
+    planted(code.read_text(), bug.edits)
 
 
 def that_fit(name):
@@ -201,6 +206,28 @@ def that_fit(name):
     for bug in listed.bugs:
         has_to_fit(bug)
     return listed
+
+
+def fit():
+    """Prints each bug of each list that no longer fits the code. Returns the exit code. Whether a bug is still
+    caught is another question, and only `run` answers it."""
+    lists, bugs, wrong = sorted(LISTS.glob("*")), 0, []
+    for file in lists:
+        try:
+            listed = read(file.name.removesuffix(".toml")).bugs
+        except SystemExit as why:
+            wrong.append(str(why))
+            continue
+        bugs += len(listed)
+        for bug in listed:
+            try:
+                has_to_fit(bug)
+            except SystemExit as why:
+                wrong.append(f"{file.name}: {bug.name}: {why}")
+    if not lists:
+        wrong.append(f"there are no lists in {LISTS}")
+    print(*wrong or [f"All {bugs} bugs of the {len(lists)} lists fit the code."], sep="\n")
+    return 1 if wrong else 0
 
 
 class NotCaught(Exception):
@@ -519,6 +546,8 @@ def table(name, files):
 
 def main():
     match sys.argv[1:]:
+        case ["fit"]:
+            return fit()
         case ["run", name, *rest] if len(rest) <= 2:
             return run(name, *rest)
         case ["parts", name]:

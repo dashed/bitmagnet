@@ -76,6 +76,10 @@ linters:
     - wastedassign
     - whitespace
   settings:
+    govet:
+      enable:
+        # Finds a condition on an error that is always nil there, which is mostly a slip for another one.
+        - nilness
     revive:
       rules:
         - name: argument-limit

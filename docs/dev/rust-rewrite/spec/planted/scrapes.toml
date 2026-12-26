@@ -1,0 +1,48 @@
+# The sources that a scrape has found, beside a deletion and beside other scrapes.
+
+[programs.save_pg]
+cargo = "-p bitmagnet-dht-crawler --test save_pg"
+databases = { BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL = "bitmagnet_dht_crawler_test" }
+
+[[bugs]]
+name = "a scrape doesn't lock its torrents"
+file = "crates/bitmagnet-dht-crawler/src/pg_source_batch_writer.rs"
+edits = [
+  { old = '= incoming.info_hash FOR KEY SHARE) \', new = '= incoming.info_hash) \' },
+]
+caught_by = [
+  { program = "save_pg", test = "sources::a_scrape_that_waits_for_a_deletion_is_not_in_its_way", message = "the scrape has written a source, and waits" },
+  { program = "save_pg", test = "sources::a_scrape_goes_by_the_order_of_the_info_hashes", message = "waits for torrents" },
+]
+
+[[bugs]]
+name = "a scrape locks each torrent just before it writes the source"
+file = "crates/bitmagnet-dht-crawler/src/pg_source_batch_writer.rs"
+edits = [
+  { old = '''
+ORDER BY incoming.info_hash \
+''', new = "" },
+]
+caught_by = [
+  { program = "save_pg", test = "sources::a_scrape_goes_by_the_order_of_the_info_hashes", message = "waits for torrents" },
+]
+
+[[bugs]]
+name = "a scrape locks the torrents in the order in which they came"
+file = "crates/bitmagnet-dht-crawler/src/pg_source_batch_writer.rs"
+edits = [
+  { old = "    prepared.sort_unstable_by_key(|source| source.info_hash);\n", new = "" },
+]
+caught_by = [
+  { program = "save_pg", test = "sources::a_scrape_goes_by_the_order_of_the_info_hashes", message = "waits for torrents" },
+]
+
+[[bugs]]
+name = "a source without a torrent counts as saved"
+file = "crates/bitmagnet-dht-crawler/src/pg_source_batch_writer.rs"
+edits = [
+  { old = "!saved.contains(torrent.as_bytes().as_slice())", new = "saved.contains(torrent.as_bytes().as_slice()) && false" },
+]
+caught_by = [
+  { program = "save_pg", test = "sources::a_scrape_that_waits_for_a_deletion_is_not_in_its_way", message = "sources_without_torrent: 0" },
+]

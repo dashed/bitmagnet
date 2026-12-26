@@ -26,12 +26,13 @@ use std::ops::ControlFlow;
 use std::str::FromStr as _;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
+use bitmagnet_campaign::prelude::Source;
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::{run, Refusal, Seen};
 use bitmagnet_queue::{
     ensure_jobs_after_commit, ensure_jobs_due_now, fingerprint, process_torrent_job,
     ProcessTorrentParams, ProtocolId, QueueJob, QueueJobOptions, QueuePgError,
 };
-use ephyra::prelude::*;
-use ephyra::{Source, TestResult};
 use lean_program::{assert_agreed, config, Definition};
 use serde_json::{json, Value};
 use sqlx::postgres::PgConnectOptions;
@@ -121,7 +122,7 @@ static NAMES: LazyLock<HashMap<String, (usize, usize)>> = LazyLock::new(|| {
 // Generators.
 
 fn case(g: &mut Source) -> Case {
-    let many = g.bool_with(0.02);
+    let many = g.bool_with(0.06);
     let copies = if many {
         100
     } else {
@@ -394,7 +395,14 @@ impl Sessions {
             .await?;
         let jobs: Vec<_> = case.asked.iter().map(|payload| job(*payload)).collect();
         let result = if case.due_now {
-            ensure_jobs_due_now(&mut caller, &jobs).await
+            match ensure_jobs_due_now(&jobs) {
+                Ok(asks) => asks
+                    .execute(&mut *caller)
+                    .await
+                    .map(drop)
+                    .map_err(Into::into),
+                Err(refused) => Err(refused),
+            }
         } else {
             ensure_jobs_after_commit(&mut caller, &jobs).await
         };
@@ -588,10 +596,10 @@ const KINDS: [&str; 26] = [
     "the limit of copies is reached",
     "the limit of rounds is reached",
     "an error after another job was added",
-    "a payload comes twice",
+    "a payload that comes twice gets one job",
     "three copies in one call",
-    "jobs have ended",
-    "a hundred copies",
+    "number 1 is added after one that has ended",
+    "a copy is added, of a hundred that there may be",
     "a job becomes due",
     "a job that is due keeps its time",
     "a job keeps its better priority",
@@ -603,6 +611,7 @@ const KINDS: [&str; 26] = [
     "a retry stays where it is",
 ];
 
+/// What the call did, which is `outcome`, and what it left in the queue.
 fn kinds_of(case: &Case, outcome: &Value, left: &[Row]) -> BTreeSet<&'static str> {
     let mut kinds = BTreeSet::new();
     let mut when = |is: bool, kind| {
@@ -704,13 +713,31 @@ fn kinds_of(case: &Case, outcome: &Value, left: &[Row]) -> BTreeSet<&'static str
         },
         "an error after another job was added",
     );
-    when(asked.len() < case.asked.len(), "a payload comes twice");
+    let jobs_of = |payload: usize| {
+        let (added, payload) = (outcome["adds"].as_array(), payload.to_string());
+        let added = added.into_iter().flatten();
+        added
+            .filter(|job| job[0].as_str() == Some(&payload))
+            .count()
+    };
+    when(
+        asked.iter().any(|payload| {
+            let times = case.asked.iter().filter(|other| *other == payload).count();
+            times > 1 && jobs_of(*payload) == 1
+        }),
+        "a payload that comes twice gets one job",
+    );
     when(copies >= 3, "three copies in one call");
     when(
-        case.rows.iter().any(|(row, _)| !row.is_active()),
-        "jobs have ended",
+        case.rows.iter().any(|(row, _)| {
+            !row.is_active() && row.number == 1 && number_of(row.payload) == Some(1)
+        }),
+        "number 1 is added after one that has ended",
     );
-    when(case.copies == 100, "a hundred copies");
+    when(
+        copies > 0 && case.copies == 100,
+        "a copy is added, of a hundred that there may be",
+    );
     kinds
 }
 
@@ -719,7 +746,7 @@ fn kinds_of(case: &Case, outcome: &Value, left: &[Row]) -> BTreeSet<&'static str
 fn a_call_alone_does_what_the_lean_definition_does() {
     let lean = Definition::start("BITMAGNET_LEAN_ENSURE_JOB");
     let database = Database::copy();
-    let report = check(
+    let report = run(
         &config("ensure_job", 3_000),
         case.with_shrink(shrink),
         |case: Case| {
@@ -727,21 +754,18 @@ fn a_call_alone_does_what_the_lean_definition_does() {
             let left = expected_left(&case, &answer);
             let expected = outcome_of(answer);
             let did = database.call(&case);
-            kinds_of(&case, &expected, &left)
-                .into_iter()
-                .for_each(label);
-            let wrong: Vec<_> = [
-                (did.outcome != expected, "it adds or raises something else"),
-                (!did.uncovered.is_empty(), "no job is kept until the commit"),
-                (did.left != left, "it leaves another queue"),
-            ]
-            .into_iter()
-            .filter_map(|(is, what)| is.then_some(what))
-            .collect();
-            TestResult::check(
-                wrong.is_empty(),
-                format!("{wrong:?}\n  {case:?}\n  lean: {expected}, and leaves {left:?}\n  real: {did:?}"),
-            )
+            let reason = if did.outcome != expected {
+                "the call answers something else"
+            } else if !did.uncovered.is_empty() {
+                "a payload has no job that can be claimed"
+            } else if did.left != left {
+                "the queue has other jobs"
+            } else {
+                return Ok(Seen::from_iter(kinds_of(&case, &did.outcome, &did.left)));
+            };
+            let shown =
+                format!("{case:?}\n  lean: {expected}, and leaves {left:?}\n  real: {did:?}");
+            Err(Refusal::new(reason, shown))
         },
     );
     database.drop();

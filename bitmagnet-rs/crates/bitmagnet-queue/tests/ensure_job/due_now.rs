@@ -1,16 +1,18 @@
 //! One case for each thing that [`ensure_jobs_due_now`] promises, and for what the
 //! function does not do to those who leave its last argument out.
+//!
+//! [`ensure_jobs_due_now`]: bitmagnet_queue::ensure_jobs_due_now
 
 use std::slice;
 use std::time::Duration;
 
 use bitmagnet_queue::{
-    ensure_jobs_after_commit, ensure_jobs_due_now, AdmittedConsumeOutcome, JobVerdict,
-    ProcessTorrentAdmission, QueueJob, QueuePgError, QueueStore,
+    ensure_jobs_after_commit, AdmittedConsumeOutcome, JobVerdict, ProcessTorrentAdmission,
+    QueueJob, QueuePgError, QueueStore,
 };
 use sqlx::AssertSqlSafe;
 
-use super::caller::{job, Asks, Caller, Insert, Stop};
+use super::caller::{ensure_due_now, job, Asks, Caller, Insert, Stop};
 use super::cases::{active_numbers, id_of, inserted, list, look_while, numbered, sqlstate, A, B};
 use super::consume::consume_process_torrent;
 use super::database::Database;
@@ -207,7 +209,7 @@ async fn a_job_that_waits_never_gets_later() {
         .await
         .unwrap();
     let mut transaction = database.pool.begin().await.unwrap();
-    ensure_jobs_due_now(&mut transaction, slice::from_ref(&job))
+    ensure_due_now(&mut transaction, slice::from_ref(&job))
         .await
         .unwrap();
     transaction.commit().await.unwrap();
@@ -235,7 +237,7 @@ async fn a_worker_takes_the_job_of_a_user_with_a_better_priority_first() {
     store.ensure_jobs(slice::from_ref(&crawled)).await.unwrap();
     add_failed(&database, &asked, 1).await;
     let mut transaction = database.pool.begin().await.unwrap();
-    ensure_jobs_due_now(&mut transaction, slice::from_ref(&asked))
+    ensure_due_now(&mut transaction, slice::from_ref(&asked))
         .await
         .unwrap();
     transaction.commit().await.unwrap();
@@ -355,7 +357,7 @@ async fn a_hundred_jobs_that_others_hold_are_the_limit() {
     sqlx::query(lock).execute(&mut *others).await.unwrap();
     let ask = async || {
         let mut transaction = database.pool.begin().await?;
-        ensure_jobs_due_now(&mut transaction, slice::from_ref(&job)).await?;
+        ensure_due_now(&mut transaction, slice::from_ref(&job)).await?;
         transaction.commit().await?;
         Ok::<_, QueuePgError>(())
     };
@@ -382,7 +384,7 @@ async fn a_delay_is_refused_before_the_first_statement() {
         ..job(&list(&[B]))
     };
     let mut transaction = database.pool.begin().await.unwrap();
-    let refused = ensure_jobs_due_now(&mut transaction, &[good, late]).await;
+    let refused = ensure_due_now(&mut transaction, &[good, late]).await;
     assert!(
         matches!(refused, Err(QueuePgError::InvalidProducerJob(_))),
         "{refused:?}"
@@ -436,7 +438,7 @@ async fn each_role_needs_the_rights_of_what_it_asks_for() {
             .await?;
         let jobs = slice::from_ref(&job);
         if due_now {
-            ensure_jobs_due_now(&mut transaction, jobs).await?;
+            ensure_due_now(&mut transaction, jobs).await?;
         } else {
             ensure_jobs_after_commit(&mut transaction, jobs).await?;
         }
