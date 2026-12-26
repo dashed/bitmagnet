@@ -2409,6 +2409,7 @@ class TestBinaries(unittest.TestCase):
                 (rust, "bitmagnet-queue", "bitmagnet-db bitmagnet-queue", True),
                 (rust, "bitmagnet-queue", "bitmagnet-db\tbitmagnet-queue", True),
                 (rust, "bitmagnet-queue", "", True),
+                (rust, "bitmagnet-queue", " \t ", True),
                 (rust, "bitmagnet-queue", "bitmagnet-db", False),
                 (rust, "bitmagnet-queue", "bitmagnet-queue-more", False),
                 (go, None, "bitmagnet-db", True)):
