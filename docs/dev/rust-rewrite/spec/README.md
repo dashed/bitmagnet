@@ -214,6 +214,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | That a torrent is written only as it was read, with any number of writers | `bitmagnet-blocking` | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md); histories in `versions/beside_lean.rs` | `versions/beside_lean.rs`: the definition that the theorems are about, and the code on PostgreSQL, step by step | `campaigns.py theorems`, `cargo test -p bitmagnet-blocking beside_lean`, in the job `lean` |
 | The routing tree of the DHT, for every history | `bitmagnet-routing-tree` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
 | The books of a crawler stage, for every history | `bitmagnet-stage-ledger` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
+| How long a hash rests after a lookup, and what is remembered of it, for every history | `bitmagnet-hash-rest` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
 | The places of the crawler's stages, for every budget | `bitmagnet-stage-places` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
 | The cells of the Bloom filter and of the scrape filter, compact addresses, nodes and IDs, both waits after a failure, the time of a stop, and the hash of metadata, for every value | `bitmagnet-bloom`, `bitmagnet-common`, `bitmagnet-dht`, `bitmagnet-metainfo`, `bitmagnet-program`, `bitmagnet-queue` | none: the harnesses in `proofs.rs` are about [the code itself](#proofs-about-the-rust-code-itself) | none: it is the code | `campaigns.py harnesses`, in `proofs.yml` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
@@ -2245,13 +2246,14 @@ spock test docs/dev/rust-rewrite/spec/dht_table.spock     # needs no database
 
 Nodes name the same hashes again and again. If a lookup of one fails, the next one at once would hardly do
 better. With `DHT_CRAWLER_REST_FAILED_HASHES` such a hash rests: 1 hour after the first failure, then 2, 4 and
-6 hours, and 6 hours at once if its metadata can't be read. It is off by default. `half` rests only half of the
-hashes, chosen by their last two bits, to compare them with the others.
+6 hours, and 6 hours at once if its metadata can't be read. If its peers were too busy, it rests for 10 minutes.
+It is off by default. `half` rests only half of the hashes, chosen by their last two bits, to compare them with
+the others.
 
 `hash_rest.spock` is the model of that, with the memory of failures, the filter of hashes that went on lately,
 and the time at which a node is asked again. These hold after every step:
 
-- Only a hash that a lookup has failed for rests, and nobody rests for longer than the longest rest.
+- A hash rests only after a lookup that didn't get its torrent, and never for longer than the longest rest.
 - Only the end of a lookup changes what is remembered. Another sample of a hash that rests doesn't.
 - Each end counts as it should. If a node doesn't answer, that says nothing about the hash.
 - The memory has a fixed size. If it is full, the hash whose rest is over first makes room.

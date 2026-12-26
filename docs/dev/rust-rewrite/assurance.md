@@ -33,7 +33,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3 | L5 | P0 |
 | DHT crawler | [Whatever budget and stages it is given, the split stays within the budget, each stage has at least one place and none more than its rate limit, and no other such split is faster](#stage-split) | L1, L5 | L5 | P2 |
 | DHT crawler | [If a budget is set, the crawler's three stages have the places that the split gives them, for the proportions 1 : 2 : 4](#stage-places) | none | L3 | P2 |
-| DHT crawler | [A hash rests only if its last lookup has failed, for six hours at most, and what is remembered of one hash changes nothing for another, unless its place is needed](#hash-rests) | L1, L2 | L5 | P2 |
+| DHT crawler | [A hash rests only after a lookup that did not get its torrent, never for longer than six hours, and changes nothing for another hash, unless that one has to make room](#hash-rests) | L1, L2 | L5 | P2 |
 | DHT crawler | [If failed hashes are set to rest, each end of a lookup is remembered for the hash that it was about, and a hash of a sample goes on only if it doesn't rest](#hash-rests-in-the-crawler) | L1, L2, L3 | L4 | P2 |
 | DHT crawler | [The books of a stage count each hash and each result once, and what each of its places does](#stage-books) | L1, L2, L3, L4 | L5 | P0 |
 | DHT crawler | [A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off](#crawler-stop) | L1, L2, L3 | L5 | P1 |
@@ -277,7 +277,7 @@ If a budget is set, the crawler's three stages have the places that the split gi
 
 ### hash-rests
 
-A hash rests only if its last lookup has failed, for six hours at most, and what is remembered of one hash changes nothing for another, unless its place is needed.
+A hash rests only after a lookup that did not get its torrent, never for longer than six hours, and changes nothing for another hash, unless that one has to make room.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-hash-rest/src/lib.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`

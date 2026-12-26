@@ -397,7 +397,7 @@ needs = ["[#225](https://github.com/dashed/bitmagnet/issues/225)", "[#235](https
 [[guarantee]]
 id = "hash-rests"
 part = "DHT crawler"
-promise = "A hash rests only if its last lookup has failed, for six hours at most, and what is remembered of one hash changes nothing for another, unless its place is needed"
+promise = "A hash rests only after a lookup that did not get its torrent, never for longer than six hours, and changes nothing for another hash, unless that one has to make room"
 owner = ["bitmagnet-rs/crates/bitmagnet-hash-rest/src/lib.rs"]
 spec = ["docs/dev/rust-rewrite/spec/hash_rest.spock", "bitmagnet-proofs/HashRest/Spec.lean"]
 programs = ["bitmagnet-dht-crawler-app"]
