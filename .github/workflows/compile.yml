@@ -1,84 +1,99 @@
-name: Compile by hand
+name: Jobs of Rust by hand
 
-# Format, Clippy and the tests that need no database, for a branch that isn't ready for its full run:
+# Single jobs of rust.yml for a branch, before its full run. So tests that need a database run without the other jobs:
 #
-#   gh workflow run compile.yml --ref BRANCH
-#   gh workflow run compile.yml --ref BRANCH -f crates="bitmagnet-queue bitmagnet-processor"
+#   gh workflow run by-hand.yml --ref BRANCH -f jobs="test-pg drive-pg"
+#   gh workflow run by-hand.yml --ref BRANCH -f jobs="test-pg drive-pg" -f tests="bitmagnet-queue ensure_job"
 #
-# The branch needs this file, so it has to contain the main line from the day when this came. It is evidence for
-# nothing: verified.py takes no run that somebody has started by hand.
+# These are the short names there. With `tests`, only the tests of these crates and the drivers of these models run,
+# beside those of Go. The branch needs this file, so it has to contain the main line from the day when
+# this came. A new run ends the one before it on the same branch, and never that of a pull request.
+#
+# It is evidence for nothing: verified.py takes no run that somebody has started by hand, and GitHub shows its jobs as
+# "by hand / NAME".
 on:
   workflow_dispatch:
     inputs:
-      crates:
-        description: Names of crates, with spaces between them. None means all.
+      jobs:
+        description: Short names of jobs in rust.yml, with spaces between them. Without any, it only lists them.
+        default: ""
+      tests:
+        description: Crates and models, with spaces between them, if only their tests and drivers have to run.
         default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: compile-${{ github.ref }}
+  group: by-hand-${{ github.ref }}
   cancel-in-progress: true
 
-defaults:
-  run:
-    working-directory: bitmagnet-rs
-
-# The names, the toolchain and the actions of both jobs are those of the same jobs in rust.yml, because the key of
-# the cache is made from them. So each finds the main line's dependencies compiled, if GitHub still has them, and
-# saves nothing itself. verified_controls.py compares them.
 jobs:
-  clippy:
-    name: "by hand: clippy and rustfmt"
+  names:
+    name: "by hand: which jobs"
     runs-on: ubuntu-latest
-    timeout-minutes: 15 # not measured
-    env:
-      RUSTUP_TOOLCHAIN: "1.99.1"
-      CRATES: ${{ inputs.crates }}
+    timeout-minutes: 10 # not measured
+    outputs:
+      jobs: ${{ steps.names.outputs.jobs }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.99.1
-        with:
-          components: clippy, rustfmt
-      - uses: ./.github/actions/protoc
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: bitmagnet-rs
-          save-if: false
-      - run: cargo fmt --all --check
-      # Each step runs even if one before it is red, so that one run shows everything.
-      - if: ${{ !cancelled() }}
+      - id: names
+        env:
+          JOBS: ${{ inputs.jobs }}
+          TESTS: ${{ inputs.tests }}
         run: |
-          read -ra crates <<< "$CRATES"
-          cargo clippy --locked "${crates[@]/#/--package=}" --all-targets --keep-going -- -D warnings
-      # Libraries and programs say why they wait, see clippy.toml.
-      - if: ${{ !cancelled() }}
-        run: |
-          read -ra crates <<< "$CRATES"
-          cargo clippy --locked "${crates[@]/#/--package=}" --lib --bins --keep-going -- \
-            -D warnings -D clippy::disallowed_methods
+          jobs="$(.github/by_hand.py "$JOBS" "$TESTS")"
+          echo "jobs=$jobs" | tee -a "$GITHUB_OUTPUT"
 
-  test:
-    name: "by hand: tests without a database"
+  rust:
+    name: by hand
+    needs: names
+    # GitHub starts nothing if a job there asks for more, not even if that job is left out. The one that publishes an
+    # image never runs here.
+    permissions:
+      contents: read
+      actions: write
+      packages: write
+    uses: ./.github/workflows/rust.yml
+    with:
+      jobs: ${{ needs.names.outputs.jobs }}
+      tests: ${{ inputs.tests }}
+
+  proofs:
+    name: Proofs about translated Rust code
     runs-on: ubuntu-latest
-    timeout-minutes: 35 # not measured
+    timeout-minutes: 40 # the longest took 16.6
     env:
-      RUSTUP_TOOLCHAIN: "1.99.1"
-      CRATES: ${{ inputs.crates }}
+      LEAN_ARCHIVE: lean-4.36.0-linux.tar.zst
+      LEAN_SHA256: 2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
     steps:
       - uses: actions/checkout@v4
+      # The same archive and key as in the job `lean` of rust.yml, so it is kept once. The other
+      # downloads are not kept: they come from GitHub and from Mathlib as fast as from the cache.
+      - name: Keep the download of Lean
+        uses: actions/cache@v4
         with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: ./.github/actions/protoc
-      - uses: ./.github/actions/optimised-dependencies
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: bitmagnet-rs
-          save-if: false
-      - run: |
-          read -ra crates <<< "$CRATES"
-          cargo test --locked "${crates[@]/#/--package=}" --no-fail-fast
+          path: ~/lean-download
+          key: lean-${{ env.LEAN_SHA256 }}
+      - name: Install Lean
+        run: |
+          mkdir -p ~/lean-download "$RUNNER_TEMP/lean"
+          cd ~/lean-download
+          [ -f "$LEAN_ARCHIVE" ] || curl --fail --silent --show-error --location --retry 3 \
+            --output "$LEAN_ARCHIVE" \
+            "https://github.com/leanprover/lean4/releases/download/v4.36.0/$LEAN_ARCHIVE"
+          echo "$LEAN_SHA256  $LEAN_ARCHIVE" | sha256sum --check
+          tar --zstd --extract --file "$LEAN_ARCHIVE" --directory "$RUNNER_TEMP/lean" --strip-components 1
+          echo "$RUNNER_TEMP/lean/bin" >> "$GITHUB_PATH"
+      - name: Install Charon and Aeneas
+        run: bitmagnet-proofs/tools.sh translator
+      - name: Translate again, and compare with what is committed
+        run: bitmagnet-proofs/translate.sh --check
+      - name: Fetch the compiled libraries
+        run: bitmagnet-proofs/tools.sh libraries
+      - name: Build the proofs, and check which there are and what they rest on
+        run: docs/dev/rust-rewrite/spec/campaigns.py proofs
+      - name: Plant bugs in the Rust code, which the proofs have to refuse
+        run: docs/dev/rust-rewrite/spec/proof_controls.py Unchanged

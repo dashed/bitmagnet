@@ -295,6 +295,73 @@ class Verdict(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("NO LINE", printed)
 
+    def test_somebody_asks_for_some_tests_by_hand(self):
+        line = next(line for line in LIST.splitlines() if line.startswith("test "))
+        more = LIST.replace(line, line + "\n" + line.replace("::", "::and_", 1))
+        code, printed = verdict(reports(), more)
+        self.assertEqual(code, 2, printed)
+        self.assertIn("DID NOT RUN", printed)
+        with mock.patch.dict(os.environ, {"ONLY_FOR": "bitmagnet-queue a_model"}):
+            code, printed = verdict(reports(), more)
+            self.assertEqual(code, 0, printed)
+            self.assertNotIn("DID NOT RUN", printed)
+            self.assertNotRegex(printed, r"(?m)^All ")
+            self.assertRegex(printed, r"ran for a_model bitmagnet-queue ended as .* This is no verdict about job: 1 of")
+            # What did run still has to end as its line says.
+            for name, report, old, new, want_code, want in CASES:
+                if new is not None and "DID NOT RUN" not in want:
+                    with self.subTest(name):
+                        altered = reports()
+                        altered[report] = altered[report].replace(old, new)
+                        code, printed = verdict(altered)
+                        self.assertIn(want, printed)
+                        self.assertEqual(code, want_code, printed)
+
+    def test_nothing_ran_of_what_somebody_asks_for(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            campaigns_txt, kept = Path(scratch, "campaigns.txt"), Path(scratch, "kept")
+            campaigns_txt.write_text(LIST)
+            (kept / "tests").mkdir(parents=True)
+            (kept / "tests/server.test.txt").write_text("--- PASS: TestA (0.00s)\nPASS\n")
+            with (mock.patch.object(campaigns, "LIST", campaigns_txt),
+                  mock.patch.dict(os.environ, {"ONLY_FOR": "bitmagnet-queue"}),
+                  contextlib.redirect_stdout(io.StringIO()) as printed):
+                code = campaigns.verdict("job", kept)
+        self.assertEqual(code, 2)
+        self.assertIn("nothing ran for bitmagnet-queue", printed.getvalue())
+
+    def test_other_commands_do_nothing_then(self):
+        for command in campaigns.KINDS.keys() - {"drivers"}:
+            with (self.subTest(command), mock.patch.dict(os.environ, {"ONLY_FOR": "bitmagnet-queue"}),
+                  mock.patch.object(sys, "argv", ["campaigns.py", command]),
+                  mock.patch.object(campaigns, "collect", side_effect=AssertionError("it ran")),
+                  contextlib.redirect_stdout(io.StringIO()) as printed):
+                self.assertEqual(campaigns.main(), 0)
+                self.assertIn("Left out", printed.getvalue())
+
+    def test_only_the_drivers_of_some_models(self):
+        listed = [{"spec": f"{model}.spock", "name": "a", "seeds": 300, "entry": f"drive-{model}.sh"} for model in "st"]
+        seen = []
+
+        def run(_, command, *rest, **__):
+            if "--list" in rest:
+                return json.dumps(listed)
+            seen.append(Path(rest[0]).stem)
+            return json.dumps([json.loads(SPOCK_TEST)[0] | {"spec": rest[0], "name": "a"}])
+
+        for asked, expected in (("", ["s", "t"]), ("t", ["t"]), ("bitmagnet-queue t", ["t"]), ("bitmagnet-queue", [])):
+            seen.clear()
+            with (self.subTest(asked), tempfile.TemporaryDirectory() as scratch,
+                  mock.patch.dict(os.environ, {"ONLY_FOR": asked})):
+                for model in "st":
+                    Path(scratch, f"{model}.spock").write_text("test a {\n}\n")
+                    Path(scratch, f"drive-{model}.sh").touch()
+                Path(scratch, "campaigns.txt").write_text("[job]\n")
+                with mock.patch.multiple(campaigns, SPEC=Path(scratch), LIST=Path(scratch, "campaigns.txt"), run=run,
+                                         version=lambda _: ()):
+                    _, broken = campaigns.collect(campaigns.drivers())
+                self.assertEqual((sorted(seen), broken), (expected, []))
+
     def test_a_missing_tool_is_no_verdict(self):
         results, broken = campaigns.collect(campaigns.version("/nonexistent/spock"))
         self.assertEqual((results, len(broken)), ([], 1))
@@ -2136,6 +2203,23 @@ class TestBinaries(unittest.TestCase):
         ]:
             with self.subTest(prints):
                 self.assertEqual(self.ran(name, prints, code), want)
+
+    def test_it_leaves_out_what_nobody_has_asked_for(self):
+        rust, go = "worker_pg-7646659738e172a8", "server.test"
+        for name, package, asked, runs in (
+                (rust, "bitmagnet-queue", "bitmagnet-queue", True),
+                (rust, "bitmagnet-queue", "bitmagnet-db bitmagnet-queue", True),
+                (rust, "bitmagnet-queue", "", True),
+                (rust, "bitmagnet-queue", "bitmagnet-db", False),
+                (rust, "bitmagnet-queue", "bitmagnet-queue-more", False),
+                (go, None, "bitmagnet-db", True)):
+            with self.subTest(f"{name} {package}, {asked}"), mock.patch.dict(os.environ, {"ONLY_FOR": asked}):
+                os.environ.pop("CARGO_PKG_NAME", None)
+                if package:
+                    os.environ["CARGO_PKG_NAME"] = package
+                prints = WORKER_PG if name == rust else "--- PASS: TestA (0.00s)\nPASS"
+                code, _, kept = self.ran(name, prints)
+                self.assertEqual((code, bool(kept)), (0, runs))
 
     def test_each_binary_has_a_file_for_ephyra(self):
         with tempfile.TemporaryDirectory() as scratch:
