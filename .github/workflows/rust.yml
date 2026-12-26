@@ -2322,12 +2322,13 @@ jobs:
       - name: Start the record of what runs
         working-directory: ${{ github.workspace }}
         run: docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
+      # Print diagnostics after the results so each uploaded test result stays on one line.
       - name: Let both crawlers find the same torrents, where they can reach nobody else
         env:
           BITMAGNET_GO_PROGRAM: ${{ runner.temp }}/bitmagnet
         run: >-
           enclosed cargo test --locked --offline -p bitmagnet-dht-crawler-app --test whole_crawler
-          -- --ignored --nocapture --skip silence:: --skip lost_client::
+          -- --ignored --show-output --skip silence:: --skip lost_client::
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}
@@ -2366,7 +2367,7 @@ jobs:
           BITMAGNET_GO_PROGRAM: ${{ runner.temp }}/bitmagnet
         run: >-
           enclosed cargo test --locked --offline -p bitmagnet-dht-crawler-app --test whole_crawler
-          -- --ignored --nocapture silence:: lost_client::
+          -- --ignored --show-output silence:: lost_client::
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}
