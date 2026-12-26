@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/bitmagnet-io/bitmagnet/internal/concurrency"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/metainfo/metainforequester"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/outbound"
@@ -37,8 +39,9 @@ func (c *crawler) runRequestMetaInfo(ctx context.Context) {
 const maxTimePerHash = 5 * time.Minute
 
 // newPeersAsked counts how many peers were asked for a hash. The result is "found" if the last of them
-// had the metadata, "none" if all peers were asked and none had it, and "time" if the time was up. It is "no_room"
-// if there was no memory for what one of them sent.
+// had the metadata. If nobody had it, it is the first of these that fits: "time" if the time was up, "no_room" if
+// there was no memory for what one of them sent, "busy" if too many others waited for one of them in both of its
+// turns, and "none".
 func newPeersAsked() *prometheus.HistogramVec {
 	return prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: "bitmagnet",
@@ -66,17 +69,32 @@ func (c *crawler) doRequestMetaInfo(
 	requestCtx, cancel := context.WithTimeout(ctx, c.maxTimePerHash)
 	defer cancel()
 
-	asked, noRoom := 0, 0
+	asked, busy, noRoom := 0, 0, 0
+	// Too many others may wait for the address of a peer. Then it was not asked, and gets a second turn after
+	// the others.
+	turns := slices.Clip(peers)
 
-	for _, p := range peers {
+	for i := 0; i < len(turns); i++ {
 		if requestCtx.Err() != nil {
 			addErr(requestCtx.Err())
 			break
 		}
 
-		res, err := c.metainfoRequester.Request(requestCtx, hash, p)
+		res, err := c.metainfoRequester.Request(requestCtx, hash, turns[i])
 		if errors.Is(err, outbound.ErrRefused) {
 			addErr(err)
+			continue
+		}
+
+		if errors.Is(err, concurrency.ErrBusy) {
+			if i < len(peers) {
+				turns = append(turns, turns[i])
+			} else {
+				busy++
+
+				addErr(err)
+			}
+
 			continue
 		}
 
@@ -106,10 +124,14 @@ func (c *crawler) doRequestMetaInfo(
 	// If the crawler has stopped, that says nothing about the peers.
 	if ctx.Err() == nil {
 		result := "none"
-		if requestCtx.Err() != nil {
+
+		switch {
+		case requestCtx.Err() != nil:
 			result = "time"
-		} else if noRoom > 0 {
+		case noRoom > 0:
 			result = "no_room"
+		case busy > 0:
+			result = "busy"
 		}
 
 		c.peersAsked.WithLabelValues(result).Observe(float64(asked))

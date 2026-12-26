@@ -564,6 +564,18 @@ caught_by = [
 ]
 
 [[bugs]]
+name = "a peer that was busy in both turns is forgotten"
+file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
+edits = [
+  { old = """
+            self.was_busy = true;
+""", new = "\n" },
+]
+caught_by = [
+  { program = "crawler", test = "request_meta_info::tests::it_says_how_each_lookup_ends", message = "[1, 6] left: [([\"as_before\", \"0\", \"failed\"], 1)] right: [([\"as_before\", \"0\", \"busy\"], 1)]" },
+]
+
+[[bugs]]
 name = "a hash whose time is up rests as one whose peers were busy"
 file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
 edits = [
