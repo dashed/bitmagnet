@@ -2,8 +2,8 @@
 
 use super::Answer;
 
-/// Only [`Answer::Unknown`] sets it, and nothing takes it back. A part that ends or is halved takes it
-/// along. This is a module of its own, so that nobody else can make one that is set or cleared.
+/// Only [`Answer::Unknown`] sets it, and nothing takes it back. A part that is halved gives it to both
+/// halves. This is a module of its own, so that nobody else can set one or clear it.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct MaybeSaved(bool);
 

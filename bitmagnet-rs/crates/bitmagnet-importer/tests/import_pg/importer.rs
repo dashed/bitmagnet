@@ -3,6 +3,7 @@
 //! All its connections go through [`CommitProxy`], which holds each `BEGIN` until the importer is to go
 //! on, and each `COMMIT` until the test says how it ends.
 
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -54,6 +55,17 @@ impl Stream for Feed {
     }
 }
 
+/// Done once somebody says so, and never if nobody can any more.
+fn when_told() -> (oneshot::Sender<()>, impl Future<Output = ()>) {
+    let (tell, told) = oneshot::channel();
+    let told = async {
+        if told.await.is_err() {
+            std::future::pending().await
+        }
+    };
+    (tell, told)
+}
+
 pub(super) struct Importer {
     /// As PostgreSQL knows it.
     pub(super) name: String,
@@ -62,6 +74,7 @@ pub(super) struct Importer {
     pieces: Option<mpsc::UnboundedSender<Piece>>,
     is_hungry: Arc<AtomicBool>,
     stop: Option<oneshot::Sender<()>>,
+    time_is_up: Option<oneshot::Sender<()>>,
     said: Arc<Mutex<Vec<String>>>,
     task: JoinHandle<Verdict>,
     verdict: Option<Verdict>,
@@ -91,17 +104,13 @@ impl Importer {
             pieces: received,
             is_hungry: Arc::clone(&is_hungry),
         };
-        let (stop, stopped) = oneshot::channel::<()>();
+        let (stop, stopped) = when_told();
+        let (time_is_up, no_time_is_left) = when_told();
         let said = Arc::new(Mutex::new(Vec::new()));
         let hears = Arc::clone(&said);
         let task = tokio::spawn(async move {
-            let stop = async {
-                if stopped.await.is_err() {
-                    std::future::pending::<()>().await;
-                }
-            };
             let say = |line| hears.lock().expect("what it has said").push(line);
-            import(feed, stop, settings, &pool, say).await
+            import(feed, stopped, no_time_is_left, settings, &pool, say).await
         });
         Self {
             name,
@@ -110,6 +119,7 @@ impl Importer {
             pieces: Some(pieces),
             is_hungry,
             stop: Some(stop),
+            time_is_up: Some(time_is_up),
             said,
             task,
             verdict: None,
@@ -133,6 +143,12 @@ impl Importer {
         self.is_hungry.store(false, Ordering::SeqCst);
         let stop = self.stop.take().expect("it was not stopped before");
         stop.send(()).expect("the importer runs");
+    }
+
+    /// The time that the stop leaves is over.
+    pub(super) fn time_is_up(&mut self) {
+        let time_is_up = self.time_is_up.take().expect("it was not over before");
+        time_is_up.send(()).expect("the importer runs");
     }
 
     /// Lets it run until it stops.

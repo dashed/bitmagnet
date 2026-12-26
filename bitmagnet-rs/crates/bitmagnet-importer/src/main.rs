@@ -5,19 +5,21 @@ use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
-use bitmagnet_common::signals::Signals;
 use bitmagnet_db::DbConfig;
 use bitmagnet_import_lines::{Cutter, Line};
 use bitmagnet_importer::{import, Record, Settings, Verdict, LONGEST_LINE};
+use bitmagnet_program::{run_command, Stop, StopLimit};
 use clap::{Parser, Subcommand};
 use futures::stream;
 use tokio::sync::mpsc;
 
 /// So much is read at once.
 const PIECE: usize = 64 * 1024;
+/// A signal ends an import within this time. The group that it has can still be saved in most of it.
+const STOPS_WITHIN: StopLimit = StopLimit::Whole(Duration::from_secs(20));
 
 /// Loads torrents from outside, such as the dump of another tracker.
 #[derive(Debug, Parser)]
@@ -84,7 +86,8 @@ fn main() -> Result<ExitCode> {
                 gives_up_after,
                 ..Settings::new(id.unwrap_or_else(now))
             };
-            let verdict = tokio::runtime::Runtime::new()?.block_on(save(open(&file)?, settings))?;
+            let from = open(&file)?;
+            let verdict = run_command(STOPS_WITHIN, |stop| save(from, settings, stop))?;
             say(verdict);
             verdict.is_complete()
         }
@@ -110,17 +113,15 @@ fn now() -> String {
     since.unwrap_or_default().as_secs().to_string()
 }
 
-async fn save(from: Box<dyn Read + Send>, settings: Settings) -> Result<Verdict> {
-    let mut signals = Signals::install().context("could not catch signals")?;
+async fn save(from: Box<dyn Read + Send>, settings: Settings, stop: Stop) -> Result<Verdict> {
     let pool = bitmagnet_db::connect(&DbConfig::from_compatible_env()?).await?;
     let (to, mut pieces) = mpsc::channel(1);
     // Nothing waits for this thread. It may read from a terminal that says nothing any more.
     std::thread::spawn(move || read(from, &to));
     let pieces = stream::poll_fn(move |context| pieces.poll_recv(context));
-    let stop = async {
-        signals.next().await;
-    };
-    Ok(import(pieces, stop, settings, &pool, |line| say(line)).await)
+    let (asked, time_is_up) = (stop.asked(), stop.time_is_up());
+    let say = |line: String| say(line);
+    Ok(import(pieces, asked, time_is_up, settings, &pool, say).await)
 }
 
 /// If nobody reads the output any more, the import goes on, and only its exit code says how it ended.

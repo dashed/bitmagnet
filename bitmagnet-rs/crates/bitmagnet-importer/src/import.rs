@@ -7,7 +7,7 @@
 use std::fmt;
 use std::future::Future;
 use std::io;
-use std::pin::pin;
+use std::pin::{pin, Pin};
 use std::time::Duration;
 
 use bitmagnet_db::{Ended, SaveError, SavesInParts};
@@ -109,10 +109,11 @@ impl fmt::Display for Verdict {
 /// Imports what comes in `pieces`, and calls `say` with each line of the answer but the last one.
 ///
 /// It ends when the pieces do, at their first error, or once `stop` is done. The group at that time is
-/// still saved.
+/// still saved, unless `time_is_up` comes first. That one may only come after `stop`.
 pub async fn import(
     pieces: impl Stream<Item = io::Result<impl AsRef<[u8]>>>,
     stop: impl Future<Output = ()>,
+    time_is_up: impl Future<Output = ()>,
     settings: Settings,
     pool: &PgPool,
     say: impl FnMut(String) + Send,
@@ -124,7 +125,8 @@ pub async fn import(
         reason = "the lines before a pause of the sender are saved in it"
     )]
     let a_pause = || sleep(pause);
-    let mut import = Import::new(settings, pool, say);
+    let time_is_up = pin!(time_is_up);
+    let mut import = Import::new(settings, pool, time_is_up, say);
     // The last line of the bytes counts only if all of them have come.
     let mut all_have_come = false;
     while import.goes_on() {
@@ -152,21 +154,24 @@ pub async fn import(
     import.finish(all_have_come).await
 }
 
-struct Import<'a, F> {
+struct Import<'a, U, F> {
     pool: &'a PgPool,
+    /// Nobody waits for a save any longer then.
+    time_is_up: Pin<&'a mut U>,
     cutter: Cutter,
     group: Vec<Numbered>,
     saves: SavesInParts,
     answer: Answer<F>,
     settings: Settings,
-    /// The database could save nothing for too long.
-    is_out_of_reach: bool,
+    /// A save took too long.
+    has_given_up: bool,
 }
 
-impl<'a, F: FnMut(String) + Send> Import<'a, F> {
-    fn new(settings: Settings, pool: &'a PgPool, say: F) -> Self {
+impl<'a, U: Future<Output = ()>, F: FnMut(String) + Send> Import<'a, U, F> {
+    fn new(settings: Settings, pool: &'a PgPool, time_is_up: Pin<&'a mut U>, say: F) -> Self {
         Self {
             pool,
+            time_is_up,
             cutter: Cutter::new(LONGEST_LINE),
             group: Vec::new(),
             saves: SavesInParts::new(FIRST_PAUSE),
@@ -176,14 +181,14 @@ impl<'a, F: FnMut(String) + Send> Import<'a, F> {
                 say,
             },
             settings,
-            is_out_of_reach: false,
+            has_given_up: false,
         }
     }
 
     fn goes_on(&self) -> bool {
         let books = &self.answer.books;
         let has_a_good_one = books.saved() > 0 || books.unknown() > 0 || !self.group.is_empty();
-        !self.is_out_of_reach && (has_a_good_one || books.refused() < self.settings.gives_up_after)
+        !self.has_given_up && (has_a_good_one || books.refused() < self.settings.gives_up_after)
     }
 
     async fn take(&mut self, piece: &[u8]) {
@@ -231,19 +236,21 @@ impl<'a, F: FnMut(String) + Send> Import<'a, F> {
         let mut group = Group::new(self.pool, &self.settings.id, |lines, end| {
             self.answer.ended(lines, end);
         });
-        let in_time = tokio::select! {
-            () = self.saves.save(&mut group, items, self.pool) => true,
-            () = waits_too_long(&self.saves, self.settings.patience) => false,
+        let patience = self.settings.patience;
+        let gives_up = tokio::select! {
+            () = self.saves.save(&mut group, items, self.pool) => None,
+            () = waits_too_long(&self.saves, patience) => {
+                Some(format!("the database could save nothing for {patience:?}"))
+            }
+            () = self.time_is_up.as_mut() => Some("there was no time left to save more".to_owned()),
         };
         let may_be_saved = group.may_be_saved();
-        if !in_time {
-            self.is_out_of_reach = true;
+        if let Some(why) = gives_up {
+            self.has_given_up = true;
             if !may_be_saved.is_empty() {
                 self.answer.unknown(&may_be_saved);
             }
-            let patience = self.settings.patience;
-            self.answer
-                .say(format!("the database could save nothing for {patience:?}"));
+            self.answer.say(why);
         }
     }
 
@@ -254,10 +261,10 @@ impl<'a, F: FnMut(String) + Send> Import<'a, F> {
                 self.line(&line).await;
             }
         }
-        if !self.group.is_empty() && !self.is_out_of_reach {
+        if !self.group.is_empty() && !self.has_given_up {
             self.save().await;
         }
-        if !self.goes_on() && !self.is_out_of_reach {
+        if !self.goes_on() && !self.has_given_up {
             let lines = self.settings.gives_up_after;
             self.answer.say(format!(
                 "the first {lines} lines are all refused, so this ends here"

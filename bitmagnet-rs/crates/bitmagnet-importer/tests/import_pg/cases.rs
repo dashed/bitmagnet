@@ -1,5 +1,6 @@
 //! What single files leave behind.
 
+use std::future::pending;
 use std::time::Duration;
 
 use bitmagnet_importer::{import, Settings, Verdict};
@@ -21,8 +22,7 @@ async fn load(database: &Database, settings: Settings, file: &str) -> (Verdict, 
     // Where a piece ends doesn't matter.
     let pieces = stream::iter(file.as_bytes().chunks(7).map(Ok));
     let say = |line| said.push(line);
-    let stop = std::future::pending();
-    let verdict = import(pieces, stop, settings, &database.pool, say).await;
+    let verdict = import(pieces, pending(), pending(), settings, &database.pool, say).await;
     (verdict, said)
 }
 
@@ -486,6 +486,33 @@ async fn a_commit_on_its_way_when_the_import_gives_up_is_unknown() {
     database.drop().await;
 }
 
+/// The same when it is stopped, and the time of the stop is over before the answer comes.
+#[tokio::test]
+#[ignore = "requires BITMAGNET_IMPORTER_TEST_DATABASE_URL"]
+async fn a_commit_on_its_way_when_a_stop_is_over_is_unknown() {
+    let database = Database::copy("stop").await;
+    let mut importer = Importer::start(&database, settings()).await;
+    for torrent in [1, 2] {
+        importer.send(Ok(line(torrent, &json!({})).into_bytes()));
+    }
+    importer.stop();
+    assert_eq!(importer.go_on(&database).await, Stop::Commits);
+    importer.time_is_up();
+    let verdict = Verdict {
+        unknown: 2,
+        goes_on_from: Some(1),
+        ..complete(0)
+    };
+    assert_eq!(importer.go_on(&database).await, Stop::Ended(verdict));
+    let said = [
+        "unknown whether saved: lines 1 to 2",
+        "there was no time left to save more",
+    ];
+    assert_eq!(importer.said(), said);
+    importer.kill(&database).await;
+    database.drop().await;
+}
+
 /// Nothing listens there.
 #[tokio::test]
 async fn a_database_out_of_reach_ends_the_import_after_a_while() {
@@ -502,7 +529,7 @@ async fn a_database_out_of_reach_ends_the_import_after_a_while() {
     let pieces = stream::iter([Ok(file)]);
     let mut said = Vec::new();
     let say = |line| said.push(line);
-    let verdict = import(pieces, std::future::pending(), impatient, &pool, say).await;
+    let verdict = import(pieces, pending(), pending(), impatient, &pool, say).await;
     let expected = Verdict {
         goes_on_from: Some(1),
         ..complete(0)

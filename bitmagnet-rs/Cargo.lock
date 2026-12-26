@@ -1205,11 +1205,11 @@ name = "bitmagnet-importer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bitmagnet-common",
  "bitmagnet-db",
  "bitmagnet-import-lines",
  "bitmagnet-model",
  "bitmagnet-processor",
+ "bitmagnet-program",
  "bitmagnet-queue",
  "bitmagnet-release",
  "chrono",

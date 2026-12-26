@@ -132,3 +132,13 @@ edits = [
 caught_by = [
   { program = "pg", test = "cases::a_commit_on_its_way_when_the_import_gives_up_is_unknown", message = "left: Ended(Verdict { saved: 0, refused: 0, unknown: 0, goes_on_from: Some(1) })" },
 ]
+
+[[bugs]]
+name = "a stop waits for the last group, however long that takes"
+file = "crates/bitmagnet-importer/src/import.rs"
+edits = [
+  { old = "() = self.time_is_up.as_mut() =>", new = "() = std::future::pending() =>" },
+]
+caught_by = [
+  { program = "pg", test = "cases::a_commit_on_its_way_when_a_stop_is_over_is_unknown", message = "the importer does not go on" },
+]
