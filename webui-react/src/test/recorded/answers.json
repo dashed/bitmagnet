@@ -213,8 +213,21 @@
             "torrent": {
               "files": {
                 "hasNextPage": false,
-                "items": [],
-                "totalCount": 0
+                "items": [
+                  {
+                    "fileType": "video",
+                    "index": 0,
+                    "path": "a/10.mkv",
+                    "size": 1
+                  },
+                  {
+                    "fileType": "subtitles",
+                    "index": 1,
+                    "path": "a/10.srt",
+                    "size": 1
+                  }
+                ],
+                "totalCount": 2
               }
             }
           }
@@ -254,8 +267,15 @@
             "torrent": {
               "files": {
                 "hasNextPage": false,
-                "items": [],
-                "totalCount": 0
+                "items": [
+                  {
+                    "fileType": "video",
+                    "index": 0,
+                    "path": "a/10.mkv",
+                    "size": 1
+                  }
+                ],
+                "totalCount": 2
               }
             }
           }
