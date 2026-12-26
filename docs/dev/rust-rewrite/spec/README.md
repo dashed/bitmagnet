@@ -263,7 +263,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | A worker whose connections fall silent | the claim in `bitmagnet-queue`, `Resting` in `bitmagnet-db` | `silent_claims.spock` | `drive-silent-claims.sh`, `silent_drive.rs`; `worker_pg/resting.rs` for the limit of its role | `campaigns.py drivers`, `cargo test --test worker_pg` |
 | Connections that fall silent | `Connection` in `bitmagnet-db`, below everything that has a limit | `silent_connections.spock` | `drive-silent-connections.sh`, `connections_drive.rs`; `connections_pg.rs` with ten connections | `campaigns.py drivers`, `cargo test --test connections_pg` |
 | What a server says about its health | `bitmagnet-service` | `health.spock` | `drive-health.sh`, `bitmagnet-service/src/health/drive.rs` | `campaigns.py drivers` |
-| What a user changes, beside a worker | the changes in `bitmagnet-graphql`, `bitmagnet-processor`, `bitmagnet-queue`, `bitmagnet-blocking` | `user_changes.spock` | `drive-changes.sh`, `bitmagnet-graphql/tests/changes_drive/` | `campaigns.py drivers`, and a step that looks for the evidence |
+| What a user changes, beside a worker | the changes in `bitmagnet-graphql`, `bitmagnet-processor`, `bitmagnet-queue`, `bitmagnet-blocking` | `user_changes.spock` | `drive-changes.sh`, `bitmagnet-graphql/tests/changes_drive/` | `campaigns.py drivers` also checks the three final reports |
 | What a torrent search finds, over JSON and in Go | `bitmagnet-api`, `bitmagnet-service`, `bitmagnet-search-query`, `internal/gql` | `bitmagnet-api/tests/go_parity/` | `go_parity/main.rs`, which starts both servers | `cargo test --test go_parity` |
 | What the web app asks, and what it shows meanwhile | `webui-react/src/api` | `webui_question.spock` | `drive-webui-question.sh`, `webui-react/src/test/drive.tsx` | `campaigns.py drivers`, in the job `drive-webui` of `webui-react-client.yml` |
 | What the web app makes of the answers, over GraphQL and over JSON | `webui-react/src/api/graphql.ts` and `json.ts`, beside both servers | the requests of the app's own client, in `webui-react/src/test/recorded/requests.json` | `go_parity/recorded.rs`, which compares the answers of both servers with `answers.json`, and `sameAnswers.test.ts`, which reads them | `cargo test --test go_parity`, and `pnpm test` |
@@ -1803,6 +1803,14 @@ A worker also puts a torrent back that somebody has written since its read. A mu
 that often, so `as_before` has to come across it too. With the endpoints only an import after a deletion does.
 Chance seldom puts both between a read and a write, so `the_endpoints_beside_an_import` goes there directly,
 and has a file of its own.
+
+After checking what happened and dropping its database, each of these three drivers writes one line,
+`user_changes NAME ok`, ending in a newline. NAME is also the suffix of its file, `Mutations`, `Endpoints`
+or `PutsBack`. For a full run or a selection that includes `user_changes`, `campaigns.py drivers` in
+`search-service-pg` clears the old files first and checks all three lines.
+A manual selection of a model needs every driver listed for it in that job. When the verdict passes,
+`tests/drivers.json` keeps those results in the job's artifact even if no test binary was selected.
+A full job still needs its ordinary test output.
 
 The purge in parts is not driven, as one request deletes more jobs than there are here. `changes_pg.rs`
 of `bitmagnet-api` has it, with everything that one request does alone.

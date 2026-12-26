@@ -2022,6 +2022,9 @@ test go_parity::lists::rows_have_the_limit_in_bytes_as_well  ok
 test go_parity::the_web_app_has_recorded_answers_of_today  ok
 test go_parity::what_was_found_before_is_equal  ok
 
+# The built React app served by Go and by Rust.
+test requests::react::every_built_file_and_deep_link_agrees_with_go  ok
+
 # The program of the JSON API, from its start to its end.
 test program_pg::a_server_changes_something_only_with_a_role_for_it  ok
 test program_pg::a_server_does_not_start_if_it_could_change_another_database  ok
