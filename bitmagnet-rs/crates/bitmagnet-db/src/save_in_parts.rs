@@ -219,6 +219,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    use tokio::task::yield_now;
     use tokio::time::{sleep, timeout};
 
     use super::*;
