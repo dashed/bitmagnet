@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """The jobs of rust.yml that by-hand.yml starts, for the names that somebody has given.
 
-    by_hand.py "test-pg drive-pg"    prints `,drive-pg,test-pg,` with the jobs that these need, too
+    by_hand.py "test-pg drive-pg" ["bitmagnet-queue ensure_job"]
+                                     prints `,drive-pg,test-pg,` with the jobs that these need, too
+
+The second list is of the crates whose tests somebody wants to see there, and of the models whose drivers. campaigns.py
+leaves out all others.
 
 A job that runs by hand has `asked(its name)` as its condition, or as the first part of it. In any other run nobody
 has named a job, and then that is true. verified_controls.py checks that no job forgets it.
@@ -13,7 +17,8 @@ from pathlib import Path
 
 from limits import jobs_of
 
-RUST = Path(__file__).resolve().parent / "workflows/rust.yml"
+ROOT = Path(__file__).resolve().parents[1]
+RUST = ROOT / ".github/workflows/rust.yml"
 
 
 def asked(job):
@@ -56,5 +61,15 @@ def chosen(names, jobs):
     return f",{','.join(sorted(found))},"
 
 
+def unknown(tests):
+    """Which of these are no crate and no model."""
+    return [name for name in tests if not re.fullmatch(r"[\w-]+", name) or not (
+        (ROOT / "bitmagnet-rs/crates" / name / "Cargo.toml").exists()
+        or (ROOT / "docs/dev/rust-rewrite/spec" / f"{name}.spock").exists())]
+
+
 if __name__ == "__main__":
-    print(chosen(" ".join(sys.argv[1:]).split(), by_hand(RUST.read_text())))
+    jobs, tests = (argument.split() for argument in (*sys.argv[1:], "", "")[:2])
+    if wrong := unknown(tests):
+        sys.exit(f"Neither a crate in bitmagnet-rs/crates nor a model in docs/dev/rust-rewrite/spec: {' '.join(wrong)}")
+    print(chosen(jobs, by_hand(RUST.read_text())))

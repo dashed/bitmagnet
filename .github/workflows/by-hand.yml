@@ -3,8 +3,10 @@ name: Jobs of Rust by hand
 # Single jobs of rust.yml for a branch, before its full run. So tests that need a database run without the other jobs:
 #
 #   gh workflow run by-hand.yml --ref BRANCH -f jobs="test-pg drive-pg"
+#   gh workflow run by-hand.yml --ref BRANCH -f jobs="test-pg drive-pg" -f tests="bitmagnet-queue ensure_job"
 #
-# These are the short names there. The branch needs this file, so it has to contain the main line from the day when
+# These are the short names there. With `tests`, only the tests of these crates and the drivers of these models run,
+# beside those of Go. The branch needs this file, so it has to contain the main line from the day when
 # this came. A new run ends the one before it on the same branch, and never that of a pull request.
 #
 # It is evidence for nothing: verified.py takes no run that somebody has started by hand, and GitHub shows its jobs as
@@ -14,6 +16,9 @@ on:
     inputs:
       jobs:
         description: Short names of jobs in rust.yml, with spaces between them. Without any, it only lists them.
+        default: ""
+      tests:
+        description: Crates and models, with spaces between them, if only their tests and drivers have to run.
         default: ""
 
 permissions:
@@ -37,8 +42,9 @@ jobs:
       - id: names
         env:
           JOBS: ${{ inputs.jobs }}
+          TESTS: ${{ inputs.tests }}
         run: |
-          jobs="$(.github/by_hand.py "$JOBS")"
+          jobs="$(.github/by_hand.py "$JOBS" "$TESTS")"
           echo "jobs=$jobs" | tee -a "$GITHUB_OUTPUT"
 
   rust:
@@ -53,3 +59,4 @@ jobs:
     uses: ./.github/workflows/rust.yml
     with:
       jobs: ${{ needs.names.outputs.jobs }}
+      tests: ${{ inputs.tests }}

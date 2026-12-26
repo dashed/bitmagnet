@@ -22,6 +22,10 @@ There, `drivers` leaves out what the list gives to another job.
                                  records are in DIR/JOB, but for those of a BINARY, whose job was
                                  skipped. verified.py asks this before it says yes
 
+by-hand.yml names in ONLY_FOR the crates and models that somebody wants to see. Then ran.sh runs the tests of
+these crates, `drivers` drives these models, and the other commands do nothing. `verdict` compares what ran, and says
+that this is no verdict about the job.
+
 Exits with 1 if a campaign ended in another way than its line says, and with 2 if one did not run,
 has no line, ran twice or gave no verdict. `start` does so if a tool is missing that the job needs.
 SPOCK, EVERYSTATE and LAKE name the binaries.
@@ -225,6 +229,11 @@ def is_late(run, runs):
     """Whether a driver was refused so late that it was luck. The seeds are always the same, but with any
     change of the model they pick other steps. The first run is never late, however few there are."""
     return run > 1 and run * 10 > runs
+
+
+def only_for():
+    """The crates and models that somebody has asked for by hand. None of them means all."""
+    return set(os.environ.get("ONLY_FOR", "").split())
 
 
 def driver(test):
@@ -611,7 +620,8 @@ def drivers():
     started = {Path(test["entry"]).name for test in tests}
     ends = expected("driver")
     others = ends.keys() - expected("driver", job=this_job()).keys()
-    tests = [test for test in tests if driver(test) not in others]
+    only = only_for()
+    tests = [test for test in tests if driver(test) not in others and (not only or Path(test["spec"]).stem in only)]
     broken = [f"no `test` block starts {script.name}"
               for script in sorted(SPEC.glob("drive-*.sh")) if script.name not in started]
     needed = {Path(test["entry"]).name for test in tests}
@@ -882,8 +892,10 @@ def compare(job, wanted, results, broken=()):
             if found and is_late(int(found[1]), int(found[2])):
                 late.append(f"  {campaign}  {found[0][2:]}")
         ran.add(campaign)
-    missing += [f"DID NOT RUN {name}, which must end with `{wanted[name].partition(chr(10))[0]}`"
-                for name in wanted if name not in ran]
+    left = [name for name in wanted if name not in ran]
+    only = " ".join(sorted(only_for()))
+    if not only:
+        missing += [f"DID NOT RUN {name}, which must end with `{wanted[name].partition(chr(10))[0]}`" for name in left]
     for group, lines in table.items():
         if lines:
             print(f"{group}: {len(lines)}", *lines, sep="\n")
@@ -898,7 +910,10 @@ def compare(job, wanted, results, broken=()):
                           if any(line.startswith("driver ") for line in unlisted) else ":"))
         missing += unlisted
     wrong = [*other, *missing]
-    print(*(wrong or [f"All {len(ran)} ran, and ended as {LIST.name} says."]), sep="\n")
+    all_well = (f"The {len(ran)} that ran for {only} ended as {LIST.name} says. This is no verdict about {job}: "
+                f"{len(left)} of its lines did not run." if only else
+                f"All {len(ran)} ran, and ended as {LIST.name} says.")
+    print(*(wrong or [all_well]), sep="\n")
     return 2 if missing else 1 if other else 0
 
 
@@ -1042,6 +1057,9 @@ def verdict(job, directory):
                     yield result
 
     more, why = collect(recorded())
+    if (only := only_for()) and not (any(name.startswith("driver ") for name, *_ in results) or any(
+            not file.name.endswith(".test.txt") for file in directory.glob("tests/*.txt"))):
+        broken.append(f"nothing ran for {' '.join(sorted(only))}, so ask for another job or for other names")
     print(f"{job} at {os.environ.get('GITHUB_SHA', 'this revision')}")
     return compare(job, wanted, results + more, broken + why)
 
@@ -1073,6 +1091,9 @@ def main():
         return code
     elif command in KINDS:
         campaigns, *kinds = KINDS[command]
+        if (only := only_for()) and command != "drivers":
+            print(f"Left out, because somebody has only asked for {' '.join(sorted(only))}")
+            return 0
         results, broken = collect(campaigns())
         if kept:
             with open(Path(kept) / f"{command}.json", "x") as file:

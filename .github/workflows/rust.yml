@@ -94,6 +94,9 @@ on:
       jobs:
         type: string
         required: true
+      tests:
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -109,6 +112,8 @@ concurrency:
 env:
   # A test that stands still is named long before the job reaches its limit.
   GOFLAGS: -timeout=5m
+  # What somebody wants to see of the jobs that by-hand.yml starts, see campaigns.py. Otherwise nothing, and that is all.
+  ONLY_FOR: ${{ inputs.tests }}
 
 defaults:
   run:

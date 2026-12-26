@@ -5,6 +5,13 @@
 # what Ephyra reports, in a file for each binary, because binaries may run at the same time.
 set -euo pipefail
 
+# Somebody has only asked for some crates by hand, see campaigns.py. Go's tests run all the same, because those in Rust
+# need what they write.
+if [[ -n "${ONLY_FOR:-}" && -n "${CARGO_PKG_NAME:-}" && " $ONLY_FOR " != *" $CARGO_PKG_NAME "* ]]; then
+  echo "LEFT OUT: $CARGO_PKG_NAME, because somebody has only asked for $ONLY_FOR"
+  exit 0
+fi
+
 name="$(basename "$1" | sed -E 's/-[0-9a-f]{16}$//')"
 printed="$(mktemp)"
 trap 'rm -f "$printed"' EXIT
