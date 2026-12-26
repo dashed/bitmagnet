@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use bitmagnet_model::{serialize_files, BlobFile};
 use bitmagnet_search_query::{
     number_of_files, numbers_of_files, search, search_candidates, Criteria, HydrateOptions,
-    InfoHash, Reader, SearchBuildConfig, SearchOptions,
+    InfoHash, Racer, Reader, SearchBuildConfig, SearchOptions,
 };
 use sqlx::PgPool;
 use tokio::time::{Duration, Instant};
@@ -134,8 +134,9 @@ async fn all_searches_know_how_many_files_there_are() {
     let options = SearchOptions::new().with_filter(ours).with_limit(None);
     let config = SearchBuildConfig::default();
     let hydrate = HydrateOptions::default();
+    let racer = Racer::new(pool.clone(), Duration::ZERO, |_| {});
     let pages = [
-        search(reader(), &options, &config, hydrate)
+        search(&racer, reader(), &options, &config, hydrate)
             .await
             .expect("search")
             .items,

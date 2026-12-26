@@ -16,12 +16,14 @@ use crate::criteria::{
     ContentCollectionRef, ContentRef, Criteria, Episodes, TorrentContentAttribute, Video3D,
     VideoResolution,
 };
+use crate::decode::{decode_error, decode_info_hash, decode_optional_u32};
+pub use crate::decode::{Result, SearchQueryError};
 use crate::natural::natural_cmp;
-use crate::order::{total_order, TorrentContentOrderField};
+use crate::order::{total_order, TorrentContentOrderField, PUBLISHED_AT};
 use crate::params::TorznabSearchParams;
 use crate::result::{derive_title, dht_seen_stats, SearchResultItem, TorrentSourceInfo};
 use bitmagnet_common::metrics::register_int_counter;
-use bitmagnet_db::{BoundedError, Reader, Snapshot};
+use bitmagnet_db::{Reader, Snapshot};
 use bitmagnet_fts::Tsquery;
 use bitmagnet_model::{
     Content, ContentType, FileType, FilesStatus, InfoHash, Torrent, TorrentContent, UnixMicros,
@@ -46,36 +48,6 @@ pub struct HydrateOptions {
     /// Oversized values are projected as NULL so SQLx never materialises them.
     pub max_files_data_bytes: Option<u64>,
 }
-
-/// Errors from building or running a search query.
-#[derive(Debug, thiserror::Error)]
-pub enum SearchQueryError {
-    /// The params could not be lowered to SQL (e.g. an identifier criterion
-    /// with no source). Mirrors the Go builder's option/criteria errors.
-    #[error("invalid search params: {0}")]
-    InvalidParams(String),
-    /// A database / execution error.
-    #[error(transparent)]
-    Db(#[from] sqlx::Error),
-    /// The time limit of the [`Reader`] was reached.
-    #[error("the search reached its time limit")]
-    TimedOut,
-    /// A row that belongs to a result is not in the database. The log says which.
-    #[error("the database is damaged")]
-    Incomplete,
-}
-
-impl From<BoundedError> for SearchQueryError {
-    fn from(error: BoundedError) -> Self {
-        match error {
-            BoundedError::TimedOut | BoundedError::TooLong => Self::TimedOut,
-            BoundedError::Database(error) => Self::Db(error),
-        }
-    }
-}
-
-/// A `SearchQueryError` result alias.
-pub type Result<T> = std::result::Result<T, SearchQueryError>;
 
 /// A single positional bind value for a `$N` placeholder, in declaration order.
 ///
@@ -168,7 +140,6 @@ impl SearchQuery {
     }
 
     /// The `$N`-placeholder SQL text.
-    #[cfg(test)]
     pub(crate) fn sql(&self) -> &str {
         &self.sql
     }
@@ -208,94 +179,9 @@ impl SearchQuery {
         // planner stays serial (a joined+subselect projection tips PG into a parallel
         // Gather Merge whose tie order is nondeterministic). See CONTRACT.md "Deviations".
         let ordering_sql = self.ordering_sql()?;
-        let has_query_string_rank = self.query_string_rank_placeholder().is_some();
-        let (ordered_rows, snapshot) = snapshot.fetch_all(self.bound(ordering_sql)).await?;
-
-        let mut ordered: Vec<OrderedRow> = Vec::with_capacity(ordered_rows.len());
-        for row in ordered_rows {
-            ordered.push(decode_ordered_row(&row, has_query_string_rank)?);
-        }
-        if ordered.is_empty() {
-            snapshot.end().await?;
-            return Ok(Vec::new());
-        }
-
-        // Query 2 — hydration keyed by the exact per-row identity (tc.id). No ORDER
-        // BY/LIMIT, so its (possibly parallel) plan cannot affect membership or order.
-        let ids: Vec<String> = ordered.iter().map(|row| row.id.clone()).collect();
-        let hydration_sql = hydration_by_id_sql(options);
-        let (hydration_rows, snapshot) = snapshot
-            .fetch_all(sqlx::query(sqlx::AssertSqlSafe(hydration_sql)).bind(&ids))
-            .await?;
-        let mut hydration: std::collections::HashMap<String, Hydration> =
-            std::collections::HashMap::with_capacity(hydration_rows.len());
-        for row in hydration_rows {
-            let (id, item) = decode_hydration_row(&row, options)?;
-            hydration.insert(id, item);
-        }
-
-        let info_hashes: Vec<Vec<u8>> = ordered
-            .iter()
-            .map(|row| row.info_hash.as_slice().to_vec())
-            .collect();
-        let (source_rows, snapshot) = snapshot
-            .fetch_all(
-                sqlx::query(sqlx::AssertSqlSafe(TORRENT_SOURCES_BY_INFO_HASH_SQL))
-                    .bind(&info_hashes),
-            )
-            .await?;
-        let mut sources_by_hash: std::collections::HashMap<InfoHash, Vec<TorrentSourceInfo>> =
-            std::collections::HashMap::new();
-        for source_row in source_rows {
-            let raw_info_hash: Vec<u8> = source_row.try_get("info_hash")?;
-            let info_hash = decode_info_hash(&raw_info_hash)?;
-            sources_by_hash
-                .entry(info_hash)
-                .or_default()
-                .push(TorrentSourceInfo {
-                    key: source_row.try_get("source")?,
-                    name: source_row
-                        .try_get::<Option<String>, _>("source_name")?
-                        .unwrap_or_default(),
-                    import_id: source_row.try_get("import_id")?,
-                    seeders: decode_optional_u32(
-                        "source_seeders",
-                        source_row.try_get("source_seeders")?,
-                    )?,
-                    leechers: decode_optional_u32(
-                        "source_leechers",
-                        source_row.try_get("source_leechers")?,
-                    )?,
-                    published_at: optional_moment(&source_row, "source_published_at")?,
-                    seen_count: decode_u32(
-                        "source_seen_count",
-                        source_row.try_get("source_seen_count")?,
-                    )?,
-                    first_seen_at: moment(&source_row, "source_created_at")?,
-                    last_seen_at: moment(&source_row, "source_updated_at")?,
-                });
-        }
-
-        let (tag_rows, snapshot) = snapshot
-            .fetch_all(
-                sqlx::query(sqlx::AssertSqlSafe(TORRENT_TAGS_BY_INFO_HASH_SQL)).bind(&info_hashes),
-            )
-            .await?;
-        snapshot.end().await?;
-        let mut tags_by_hash: std::collections::HashMap<InfoHash, Vec<String>> =
-            std::collections::HashMap::new();
-        for tag_row in tag_rows {
-            let raw_info_hash: Vec<u8> = tag_row.try_get("info_hash")?;
-            tags_by_hash
-                .entry(decode_info_hash(&raw_info_hash)?)
-                .or_default()
-                .push(tag_row.try_get("name")?);
-        }
-        for tags in tags_by_hash.values_mut() {
-            tags.sort_by(|left, right| natural_cmp(left, right));
-        }
-
-        assemble_items(ordered, hydration, &sources_by_hash, &tags_by_hash)
+        let has_query_string_rank = self.words().is_some();
+        let (rows, snapshot) = snapshot.fetch_all(self.bound(ordering_sql)).await?;
+        hydrate(&rows, has_query_string_rank, snapshot, options).await
     }
 
     /// Execute the composer-only, unpaginated candidate path in one statement.
@@ -313,7 +199,7 @@ impl SearchQuery {
         reader: Reader<'_>,
         options: HydrateOptions,
     ) -> Result<Vec<SearchResultItem>> {
-        let has_query_string_rank = self.query_string_rank_placeholder().is_some();
+        let has_query_string_rank = self.words().is_some();
         let sql = candidate_hydration_sql(&self.ordering_sql()?, options, has_query_string_rank)?;
         let rows = reader.fetch_all(self.bound(sql)).await?;
         let mut ordered = Vec::with_capacity(rows.len());
@@ -347,7 +233,7 @@ impl SearchQuery {
     ///
     /// PostgreSQL plans it for these values each time. If it kept the statement, it would soon take one
     /// plan for a word in three torrents and one in a million. This costs one more round trip.
-    fn bound(&self, sql: String) -> Query<'_, Postgres, PgArguments> {
+    pub(crate) fn bound(&self, sql: String) -> Query<'_, Postgres, PgArguments> {
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).persistent(false);
         for bind in self.binds() {
             query = match bind {
@@ -360,7 +246,13 @@ impl SearchQuery {
         query
     }
 
+    /// The rows of a page, with their rank if there are words.
     fn ordering_sql(&self) -> Result<String> {
+        self.rows_sql(self.words().as_deref().map(rank_column).as_deref())
+    }
+
+    /// What [`hydrate`] needs of each row, and one more column.
+    pub(crate) fn rows_sql(&self, more: Option<&str>) -> Result<String> {
         let sql_after_projection =
             self.sql.strip_prefix(INFO_HASH_PROJECTION).ok_or_else(|| {
                 SearchQueryError::InvalidParams(
@@ -374,17 +266,9 @@ impl SearchQuery {
         })?;
         let order_projections = &sql_after_projection[..from_offset];
         let suffix = &sql_after_projection[from_offset + BASE_FROM.len()..];
-        let mut ordering_select = self.query_string_rank_placeholder().map_or_else(
+        let mut ordering_select = more.map_or_else(
             || ORDERING_SELECT.to_owned(),
-            |placeholder| {
-                ORDERING_SELECT.replacen(
-                    "\nFROM torrent_contents",
-                    &format!(
-                        ",\n       ts_rank_cd(torrent_contents.tsv, ${placeholder}::tsquery) AS query_string_rank\nFROM torrent_contents"
-                    ),
-                    1,
-                )
-            },
+            |more| ORDERING_SELECT.replacen(BASE_FROM, &format!(",\n       {more}{BASE_FROM}"), 1),
         );
         if !order_projections.is_empty() {
             ordering_select =
@@ -393,12 +277,110 @@ impl SearchQuery {
         Ok(format!("{ordering_select}{suffix}"))
     }
 
-    fn query_string_rank_placeholder(&self) -> Option<usize> {
-        self.binds
-            .iter()
-            .position(|bind| matches!(bind, Bind::Tsquery(_)))
-            .map(|index| index + 1)
+    /// Where the words of the search are bound, such as `$1`, if it has any.
+    pub(crate) fn words(&self) -> Option<String> {
+        let is_words = |bind: &Bind| matches!(bind, Bind::Tsquery(_));
+        let at = self.binds.iter().position(is_words)?;
+        Some(format!("${}", at + 1))
     }
+}
+
+/// How relevant a row is, for [`hydrate`].
+pub(crate) fn rank_column(words: &str) -> String {
+    format!("ts_rank_cd(torrent_contents.tsv, {words}::tsquery) AS query_string_rank")
+}
+
+/// The items of the rows that [`SearchQuery::ordering_sql`] finds, in their order.
+pub(crate) async fn hydrate(
+    rows: &[PgRow],
+    has_query_string_rank: bool,
+    snapshot: Snapshot,
+    options: HydrateOptions,
+) -> Result<Vec<SearchResultItem>> {
+    let mut ordered: Vec<OrderedRow> = Vec::with_capacity(rows.len());
+    for row in rows {
+        ordered.push(decode_ordered_row(row, has_query_string_rank)?);
+    }
+    if ordered.is_empty() {
+        snapshot.end().await?;
+        return Ok(Vec::new());
+    }
+
+    // Query 2 — hydration keyed by the exact per-row identity (tc.id). No ORDER
+    // BY/LIMIT, so its (possibly parallel) plan cannot affect membership or order.
+    let ids: Vec<String> = ordered.iter().map(|row| row.id.clone()).collect();
+    let hydration_sql = hydration_by_id_sql(options);
+    let (hydration_rows, snapshot) = snapshot
+        .fetch_all(sqlx::query(sqlx::AssertSqlSafe(hydration_sql)).bind(&ids))
+        .await?;
+    let mut hydration: std::collections::HashMap<String, Hydration> =
+        std::collections::HashMap::with_capacity(hydration_rows.len());
+    for row in hydration_rows {
+        let (id, item) = decode_hydration_row(&row, options)?;
+        hydration.insert(id, item);
+    }
+
+    let info_hashes: Vec<Vec<u8>> = ordered
+        .iter()
+        .map(|row| row.info_hash.as_slice().to_vec())
+        .collect();
+    let (source_rows, snapshot) = snapshot
+        .fetch_all(
+            sqlx::query(sqlx::AssertSqlSafe(TORRENT_SOURCES_BY_INFO_HASH_SQL)).bind(&info_hashes),
+        )
+        .await?;
+    let mut sources_by_hash: std::collections::HashMap<InfoHash, Vec<TorrentSourceInfo>> =
+        std::collections::HashMap::new();
+    for source_row in source_rows {
+        let raw_info_hash: Vec<u8> = source_row.try_get("info_hash")?;
+        let info_hash = decode_info_hash(&raw_info_hash)?;
+        sources_by_hash
+            .entry(info_hash)
+            .or_default()
+            .push(TorrentSourceInfo {
+                key: source_row.try_get("source")?,
+                name: source_row
+                    .try_get::<Option<String>, _>("source_name")?
+                    .unwrap_or_default(),
+                import_id: source_row.try_get("import_id")?,
+                seeders: decode_optional_u32(
+                    "source_seeders",
+                    source_row.try_get("source_seeders")?,
+                )?,
+                leechers: decode_optional_u32(
+                    "source_leechers",
+                    source_row.try_get("source_leechers")?,
+                )?,
+                published_at: optional_moment(&source_row, "source_published_at")?,
+                seen_count: decode_u32(
+                    "source_seen_count",
+                    source_row.try_get("source_seen_count")?,
+                )?,
+                first_seen_at: moment(&source_row, "source_created_at")?,
+                last_seen_at: moment(&source_row, "source_updated_at")?,
+            });
+    }
+
+    let (tag_rows, snapshot) = snapshot
+        .fetch_all(
+            sqlx::query(sqlx::AssertSqlSafe(TORRENT_TAGS_BY_INFO_HASH_SQL)).bind(&info_hashes),
+        )
+        .await?;
+    snapshot.end().await?;
+    let mut tags_by_hash: std::collections::HashMap<InfoHash, Vec<String>> =
+        std::collections::HashMap::new();
+    for tag_row in tag_rows {
+        let raw_info_hash: Vec<u8> = tag_row.try_get("info_hash")?;
+        tags_by_hash
+            .entry(decode_info_hash(&raw_info_hash)?)
+            .or_default()
+            .push(tag_row.try_get("name")?);
+    }
+    for tags in tags_by_hash.values_mut() {
+        tags.sort_by(|left, right| natural_cmp(left, right));
+    }
+
+    assemble_items(ordered, hydration, &sources_by_hash, &tags_by_hash)
 }
 
 fn decode_ordered_row(row: &PgRow, has_query_string_rank: bool) -> Result<OrderedRow> {
@@ -684,7 +666,23 @@ fn assemble_items(
 /// (`torrents`/`content` only when a criterion or ordering needs them), the
 /// `tsv @@ $::tsquery` predicate, the filter tree, `ORDER BY`, `LIMIT`,
 /// `OFFSET`. See `CONTRACT.md` for the full mapping. Implemented in Q2.
-pub fn build_query(_params: &TorznabSearchParams) -> Result<SearchQuery> {
+pub fn build_query(params: &TorznabSearchParams) -> Result<SearchQuery> {
+    build_query_by(params, Way::Any)
+}
+
+/// How PostgreSQL finds the newest hits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Way {
+    /// As it likes.
+    Any,
+    /// It reads all hits and sorts them.
+    AllHits,
+    /// It follows the dates, and looks at each torrent whether it is a hit, until it has enough. Only
+    /// without sequential scans, see [`bitmagnet_db::Statement`].
+    ByDate,
+}
+
+pub(crate) fn build_query_by(_params: &TorznabSearchParams, way: Way) -> Result<SearchQuery> {
     let required_joins = _params
         .filter
         .as_ref()
@@ -715,8 +713,13 @@ pub fn build_query(_params: &TorznabSearchParams) -> Result<SearchQuery> {
         sql.push_str(LEFT_JOIN_CONTENT);
     }
     if !where_conditions.is_empty() {
+        let conditions = where_conditions.join("\n  AND ");
         sql.push_str("\nWHERE ");
-        sql.push_str(&where_conditions.join("\n  AND "));
+        // No index has the answer to this, which leaves the one of the dates.
+        sql.push_str(&match way {
+            Way::ByDate => format!("({conditions}) IS TRUE"),
+            Way::Any | Way::AllHits => conditions,
+        });
     }
 
     if let Some(order) = _params.order {
@@ -735,7 +738,14 @@ pub fn build_query(_params: &TorznabSearchParams) -> Result<SearchQuery> {
     let columns: Vec<String> =
         total_order(_params.order.as_slice(), tsquery_placeholder.as_deref())
             .iter()
-            .map(|column| format!("{} {}", column.expression, column.direction_sql()))
+            .map(|column| {
+                // No index has this order.
+                let more = match way {
+                    Way::AllHits if column.expression == PUBLISHED_AT => " + interval '0'",
+                    _ => "",
+                };
+                format!("{}{more} {}", column.expression, column.direction_sql())
+            })
             .collect();
     sql.push_str("\nORDER BY ");
     sql.push_str(&columns.join(", "));
@@ -1698,10 +1708,6 @@ impl From<DbEpisodes> for Episodes {
     }
 }
 
-pub(crate) fn decode_info_hash(raw: &[u8]) -> Result<InfoHash> {
-    InfoHash::from_slice(raw).map_err(|error| decode_error(format!("info_hash: {error}")))
-}
-
 fn decode_fixed_hash<const N: usize>(
     column: &str,
     value: Option<Vec<u8>>,
@@ -1760,15 +1766,6 @@ fn decode_u64(column: &str, value: i64) -> Result<u64> {
         .map_err(|_| decode_error(format!("{column}: negative bigint value {value}")))
 }
 
-pub(crate) fn decode_optional_u32(column: &str, value: Option<i64>) -> Result<Option<u32>> {
-    value
-        .map(|value| {
-            u32::try_from(value)
-                .map_err(|_| decode_error(format!("{column}: out-of-range bigint value {value}")))
-        })
-        .transpose()
-}
-
 fn decode_u32(column: &str, value: i64) -> Result<u32> {
     u32::try_from(value)
         .map_err(|_| decode_error(format!("{column}: out-of-range bigint value {value}")))
@@ -1781,13 +1778,6 @@ fn decode_optional_u16(column: &str, value: Option<i64>) -> Result<Option<u16>> 
                 .map_err(|_| decode_error(format!("{column}: out-of-range bigint value {value}")))
         })
         .transpose()
-}
-
-fn decode_error(message: String) -> SearchQueryError {
-    SearchQueryError::Db(sqlx::Error::Decode(Box::new(std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        message,
-    ))))
 }
 
 #[cfg(test)]
