@@ -1149,11 +1149,14 @@ jobs:
           docker stop --time 40 "$container"
           test "$(docker inspect --format '{{.State.ExitCode}}' "$container")" = 0
 
-          # With another schema it does not start.
+          # Require the database to be refused for exactly this migration mismatch.
           docker rm "$container"
-          container="$(start "$((newest - 1))")"
+          required=$((newest - 1))
+          container="$(start "$required")"
           code="$(timeout 60 docker wait "$container")"
-          test "$code" != 0
+          test "$code" = 1
+          logs="$(docker logs "$container" 2>&1)"
+          grep -Eq "Goose migration head is $newest; required version $required([^0-9]|$)" <<< "$logs"
 
   docker-torznab:
     name: docker build and smoke (Torznab server)
