@@ -1780,6 +1780,9 @@ After checking what happened and dropping its database, each of these three driv
 `user_changes NAME ok`, ending in a newline. NAME is also the suffix of its file, `Mutations`, `Endpoints`
 or `PutsBack`. For a full run or a selection that includes `user_changes`, `campaigns.py drivers` in
 `search-service-pg` clears the old files first and checks all three lines.
+A manual selection of a model needs every driver listed for it in that job. When the verdict passes,
+`tests/drivers.json` keeps those results in the job's artifact even if no test binary was selected.
+A full job still needs its ordinary test output.
 
 The purge in parts is not driven, as one request deletes more jobs than there are here. `changes_pg.rs`
 of `bitmagnet-api` has it, with everything that one request does alone.

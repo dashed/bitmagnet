@@ -1117,13 +1117,27 @@ def verdict(job, directory):
                     yield result
 
     more, why = collect(recorded())
+    selected = []
     if only := only_for():
-        driven = {name.removeprefix("driver ").partition("::")[0] for name, *_ in results if name.startswith("driver ")}
+        def requested(name):
+            return name.startswith("driver ") and name.removeprefix("driver ").partition("::")[0] in only
+
+        selected = [result for result in results if requested(result[0])]
+        missing = {name for name in wanted if requested(name)} - {name for name, *_ in selected}
+        broken += [f"selected {name} did not run" for name in sorted(missing)]
         passed = {file.name for file in directory.glob("passed/*") if file.is_file()}
-        if not only.intersection(driven | passed):
+        if not selected and not only.intersection(passed):
             broken.append(f"nothing ran for {' '.join(sorted(only))}, so ask for another job or for other names")
     print(f"{job} at {os.environ.get('GITHUB_SHA', 'this revision')}")
-    return compare(job, wanted, results + more, broken + why)
+    code = compare(job, wanted, results + more, broken + why)
+    if code == 0 and selected:
+        # A manual selection can run only drivers. Keep their actual results in the upload
+        # directory beside any binary reports. The ignored-test check reads only *.txt.
+        output = directory / "tests"
+        output.mkdir(exist_ok=True)
+        with (output / "drivers.json").open("x") as file:
+            json.dump(selected, file)
+    return code
 
 
 KINDS = {

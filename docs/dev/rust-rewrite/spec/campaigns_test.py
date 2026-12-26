@@ -372,6 +372,41 @@ class Verdict(unittest.TestCase):
                     self.assertEqual(campaigns.verdict("job", kept), code, printed.getvalue())
                 self.assertEqual("nothing ran for bitmagnet-queue" in printed.getvalue(), code == 2)
 
+    def test_selected_drivers_leave_their_results_with_the_tests_to_upload(self):
+        drivers = list(campaigns.from_spock_test(SPOCK_TEST))
+        wrong = [drivers[0], (drivers[1][0], "ok", "")]
+        for requested, binary, ran, broken, code in (
+                ("queue_standby", False, drivers, [], 0),
+                ("queue_standby bitmagnet-queue", True, drivers, [], 0),
+                ("bitmagnet-queue", True, [], [], 0),
+                ("queue_standby", False, drivers[:1], [], 2),
+                ("queue_standby bitmagnet-queue", True, [], [], 2),
+                ("queue_standby", False, [], [], 2),
+                ("queue_standby", False, wrong, [], 1),
+                ("queue_standby", False, drivers, ["missing final report"], 2)):
+            with (self.subTest(asked=requested, ran=ran, broken=broken), tempfile.TemporaryDirectory() as scratch,
+                  mock.patch.dict(os.environ, {"ONLY_FOR": requested}), contextlib.redirect_stdout(io.StringIO()) as log):
+                here = Path(scratch)
+                listed = here / "campaigns.txt"
+                listed.write_text(LIST)
+                (here / "drivers.json").write_text(json.dumps({"results": ran, "broken": broken}))
+                output = here / "tests"
+                if binary:
+                    (here / "passed").mkdir()
+                    (here / "passed/bitmagnet-queue").touch()
+                    output.mkdir()
+                    (output / "worker_pg.txt").write_text(WORKER_PG)
+                with mock.patch.multiple(campaigns, LIST=listed, of_no_job=lambda: []):
+                    self.assertEqual(campaigns.verdict("job", here), code, log.getvalue())
+                if binary:
+                    self.assertEqual((output / "worker_pg.txt").read_text(), WORKER_PG)
+                evidence = output / "drivers.json"
+                if code == 0 and ran:
+                    self.assertTrue(evidence.is_file(), "the upload must include the selected drivers")
+                    self.assertEqual(json.loads(evidence.read_text()), list(map(list, drivers)))
+                else:
+                    self.assertFalse(evidence.exists())
+
     def test_other_commands_do_nothing_then(self):
         for command in campaigns.KINDS.keys() - {"drivers"}:
             with (self.subTest(command), mock.patch.dict(os.environ, {"ONLY_FOR": "bitmagnet-queue"}),
