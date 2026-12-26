@@ -3,6 +3,9 @@
 [programs.dht]
 cargo = "-p bitmagnet-dht --lib"
 
+[programs.crawler]
+cargo = "-p bitmagnet-dht-crawler --lib"
+
 [programs.addresses]
 spec = "dht_addresses"
 
@@ -30,7 +33,7 @@ caught_by = [
 name = "a query isn't checked"
 file = "crates/bitmagnet-dht/src/outbound.rs"
 edits = [
-  { old = "let to = self.reach.pass(addr)?;", new = "let to = Reach::Anybody.pass(addr)?;" },
+  { old = "let to = self.door.pass(addr)?;", new = "let to = Door::new(Reach::Anybody).pass(addr)?;" },
 ]
 caught_by = [
   { program = "addresses", driver = "real_dht_addresses", ends = "diverges", at = "ask" },
@@ -38,12 +41,22 @@ caught_by = [
 
 [[bugs]]
 name = "a connection isn't checked"
-file = "crates/bitmagnet-dht/src/outbound.rs"
+file = "crates/bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs"
 edits = [
-  { old = "let peer = self.pass(peer)?;", new = "let peer = Self::Anybody.pass(peer)?;" },
+  { old = "let to = self.door.pass(peer)?;", new = "let to = Door::new(bitmagnet_dht::Reach::Anybody).pass(peer)?;" },
 ]
 caught_by = [
-  { program = "addresses", driver = "real_dht_addresses", ends = "diverges", at = "connect" },
+  { program = "crawler", test = "peer_wire_meta_info_requester::tests::no_connection_goes_to_an_address_that_is_not_public", message = "assertion failed: error" },
+]
+
+[[bugs]]
+name = "whoever is refused isn't counted"
+file = "crates/bitmagnet-dht/src/outbound.rs"
+edits = [
+  { old = "if to.is_err() {", new = "if false {" },
+]
+caught_by = [
+  { program = "dht", test = "outbound::tests::a_door_and_its_clones_count_together_whom_they_refuse", message = "left: 0 right: 4" },
 ]
 
 [[bugs]]
@@ -53,5 +66,5 @@ edits = [
   { old = "let (sender, remote) = self.client.way_out.to(self.remote)?;", new = "let (sender, remote) = (self.client.way_out.sender.clone(), self.remote);" },
 ]
 caught_by = [
-  { program = "dht", refused = "field `sender` of struct `QueryWayOut` is private" },
+  { program = "dht", refused = "field `sender` of struct `outbound::QueryWayOut` is private" },
 ]

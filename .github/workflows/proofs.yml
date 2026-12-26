@@ -24,7 +24,7 @@ jobs:
   changes:
     name: which proofs have to run
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 10 # the longest took 0.2
     permissions:
       contents: read
       statuses: read
@@ -55,7 +55,7 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.lean != 'unchanged' }}
     name: Proofs about translated Rust code
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 40 # the longest took 16.6
     env:
       LEAN_ARCHIVE: lean-4.36.0-linux.tar.zst
       LEAN_SHA256: 2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
@@ -102,7 +102,7 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.kani != 'unchanged' }}
     name: Kani, ${{ matrix.run }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 25 # the longest took 10.8
     strategy:
       fail-fast: false
       matrix:
@@ -113,10 +113,11 @@ jobs:
           - campaigns.py harnesses bitmagnet-dht::inbound::answer_proofs
           - campaigns.py harnesses bitmagnet-dht::inbound::message_proofs
           - campaigns.py harnesses bitmagnet-dht::inbound::proofs
-          - campaigns.py harnesses bitmagnet-dht::dht_concurrent_supervisor bitmagnet-dht::dht_crawler_maintenance_supervisor bitmagnet-dht::failed_receive bitmagnet-dht::inbound::skip_proofs bitmagnet-dht::transaction
+          - campaigns.py harnesses bitmagnet-dht::dht_concurrent_supervisor bitmagnet-dht::dht_crawler_maintenance_supervisor bitmagnet-dht::failed_receive bitmagnet-dht::inbound::any_message_proofs bitmagnet-dht::inbound::skip_proofs
           # Bugs planted in the code, a part of them on each machine, and there four at a time. GitHub
           # gives us about 20 machines for everything, so rather fill these than add one.
-          - kani_controls.py bitmagnet-bloom bitmagnet-common bitmagnet-dht-crawler bitmagnet-metainfo bitmagnet-program bitmagnet-queue
+          - kani_controls.py bitmagnet-bloom bitmagnet-common bitmagnet-dht-crawler bitmagnet-metainfo bitmagnet-program bitmagnet-queue 1/2
+          - kani_controls.py bitmagnet-bloom bitmagnet-common bitmagnet-dht-crawler bitmagnet-metainfo bitmagnet-program bitmagnet-queue 2/2
           - kani_controls.py bitmagnet-dht 1/4
           - kani_controls.py bitmagnet-dht 2/4
           - kani_controls.py bitmagnet-dht 3/4

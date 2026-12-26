@@ -10,6 +10,8 @@ description = "Phase-3 Lane Q — PG job-queue substrate for the bitmagnet Rust 
 [dependencies]
 bitmagnet-batch-plan = { path = "../bitmagnet-batch-plan" }
 bitmagnet-db = { path = "../bitmagnet-db" }
+bitmagnet-job-plan = { path = "../bitmagnet-job-plan" }
+bitmagnet-model = { path = "../bitmagnet-model" }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # The jitter of a worker's pauses.
 fastrand = { workspace = true }

@@ -829,6 +829,7 @@ test the_feed {
 test the_feed_with_a_short_limit {
     ..the_feed;
     model = driven_with_a_short_limit;
+    disabled_every = 10;
     args = ["torrents=4", "page=2", "changes=1", "limit_ms=3000"];
     seeds = 10;
     steps = 30;
@@ -843,6 +844,7 @@ model driven_by_changes {
 test the_feed_changes {
     ..the_feed;
     model = driven_by_changes;
+    disabled_every = 10;
 }
 
 // Whatever fails, a client never reads an empty or a shorter page in place of an error. The order of
@@ -859,6 +861,7 @@ model driven_with_failures {
 test a_failure_is_an_error {
     ..the_feed;
     model = driven_with_failures;
+    disabled_every = 10;
     args = ["torrents=4", "page=2", "changes=0"];
     seeds = 20;
 }
@@ -891,6 +894,7 @@ model driven_with_a_client_that_waits {
 test a_page_is_of_one_moment {
     ..the_feed;
     model = driven_slowly;
+    disabled_every = 10;
     args = ["torrents=4", "page=2", "changes=3", "change=under-way"];
 }
 
@@ -906,11 +910,13 @@ test a_torrent_goes_away_under_way {
 test a_query_ends_with_its_client {
     ..the_feed;
     model = driven_with_a_client_that_leaves;
+    disabled_every = 10;
     args = ["torrents=4", "page=2", "changes=0"];
 }
 
 test a_request_ends_at_its_limit {
     ..the_feed;
     model = driven_with_a_client_that_waits;
+    disabled_every = 10;
     args = ["torrents=4", "page=2", "changes=0", "limit_ms=3000"];
 }

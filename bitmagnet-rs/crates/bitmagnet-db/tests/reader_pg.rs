@@ -316,7 +316,10 @@ async fn the_limit_is_for_the_whole_snapshot() {
     let held = server.pool.acquire().await.expect("the only connection");
     let since = Real::now();
     let waited = twice(&mut server, limit, "SELECT 1", "SELECT 1").await;
-    assert!(matches!(waited, Err(BoundedError::TimedOut)), "{waited:?}");
+    assert!(
+        matches!(waited, Err(BoundedError::NoConnection)),
+        "{waited:?}"
+    );
     assert!(since.elapsed() >= limit);
     drop(held);
 }

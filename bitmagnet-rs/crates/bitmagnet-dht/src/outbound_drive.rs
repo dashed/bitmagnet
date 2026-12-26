@@ -2,7 +2,7 @@
 //! real code. `drive-dht-addresses.sh` starts it.
 //!
 //! What is real: the runtime with its socket, its client and its replies, the worker that asks nodes
-//! and drops those that don't answer, the table, and [`Reach::connect`]. Somebody listens at each
+//! and drops those that don't answer, the table, and [`Door`] with the connections of [`Passed`]. Somebody listens at each
 //! address on this machine that a step names, and must hear nothing.
 //!
 //! No packet leaves this machine. All sockets are bound to it, so the system refuses to send from
@@ -243,18 +243,19 @@ impl Driver {
             "connects-to-anybody" => Reach::Anybody,
             _ => Reach::Public,
         };
-        let refused = self.tokio.block_on(async {
-            let socket = TcpSocket::new_v4().unwrap();
-            socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
-            match reach.connect_from(socket, to.addr).await {
-                Ok(_) => None,
-                Err(ConnectError::Refused(refused)) => Some(refused),
-                Err(ConnectError::Io(error)) => {
+        let door = Door::new(reach);
+        let refused = match door.pass(to.addr) {
+            Ok(passed) => self.tokio.block_on(async {
+                let socket = TcpSocket::new_v4().unwrap();
+                socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+                if let Err(error) = passed.connect_from(socket).await {
                     assert!(is_from_the_system(&error), "{error}");
-                    None
                 }
-            }
-        });
+                None
+            }),
+            Err(refused) => Some(refused),
+        };
+        assert_eq!(door.refused(), u64::from(refused.is_some()));
         if self.bug == "refuses-everybody" {
             self.requested(&to, Some(NotPublic(to.addr)));
         } else {

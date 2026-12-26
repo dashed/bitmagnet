@@ -12,7 +12,6 @@ import (
 	"go.uber.org/fx"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
-	"golang.org/x/time/rate"
 )
 
 // heldLimit is how many bytes we hold at most of what all peers have sent, until their torrents are
@@ -37,6 +36,7 @@ type Result struct {
 	WaitsTotal          prometheus.Collector `group:"prometheus_collectors"`
 	NoRoomTotal         prometheus.Collector `group:"prometheus_collectors"`
 	RefusedAddresses    prometheus.Collector `group:"prometheus_collectors"`
+	Limiter             prometheus.Collector `group:"prometheus_collectors"`
 }
 
 func New(p Params) Result {
@@ -53,19 +53,19 @@ func New(p Params) Result {
 		pass:   door.Pass,
 	}, budget)
 
+	requester, limiter := WithLimit(requestLogger{
+		requester: collector,
+		// we make way to many requests to usefully log everything, but having a sample is
+		// helpful:
+		logger: p.Logger.WithOptions(zap.WrapCore(func(core zapcore.Core) zapcore.Core {
+			return zapcore.NewSamplerWithOptions(core, time.Minute, 10, 0)
+		})).Named("meta_info_requester"),
+	}, concurrency.RealClock{})
+
 	return Result{
-		Budget: budget,
-		Requester: requestLimiter{
-			requester: requestLogger{
-				requester: collector,
-				// we make way to many requests to usefully log everything, but having a sample is
-				// helpful:
-				logger: p.Logger.WithOptions(zap.WrapCore(func(core zapcore.Core) zapcore.Core {
-					return zapcore.NewSamplerWithOptions(core, time.Minute, 10, 0)
-				})).Named("meta_info_requester"),
-			},
-			limiter: concurrency.NewKeyedLimiter(rate.Every(time.Second/2), 4, 1000, time.Second*20),
-		},
+		Budget:              budget,
+		Requester:           requester,
+		Limiter:             limiter.Collector(namespace, subsystem),
 		RefusedAddresses:    door.Collector(),
 		RequestDuration:     collector.requestDuration,
 		RequestSuccessTotal: collector.requestSuccessTotal,

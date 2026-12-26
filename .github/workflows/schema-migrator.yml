@@ -42,6 +42,7 @@ jobs:
   test:
     name: bounded CLI and dependency contract
     runs-on: ubuntu-latest
+    timeout-minutes: 10 # the longest took 0.6
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-go@v5
@@ -53,7 +54,7 @@ jobs:
   transition:
     name: up, down and interrupted on PostgreSQL
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10 # the longest took 1.0
     services:
       postgres:
         image: postgres:16-alpine
@@ -79,6 +80,7 @@ jobs:
   docker:
     name: build and smoke migration-only image
     runs-on: ubuntu-latest
+    timeout-minutes: 10 # the longest took 1.7
     outputs:
       archive-sha256: ${{ steps.export.outputs.archive-sha256 }}
       artifact-name: ${{ steps.export.outputs.artifact-name }}
@@ -230,6 +232,7 @@ jobs:
       github.ref == 'refs/heads/alberto/my-fork'
     needs: [test, transition, docker]
     runs-on: ubuntu-latest
+    timeout-minutes: 10 # the longest took 2.1
     permissions:
       packages: write
     env:

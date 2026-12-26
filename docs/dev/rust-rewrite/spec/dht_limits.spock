@@ -1,0 +1,408 @@
+// How many DHT queries we answer, and how many we send, over time.
+//
+// Code: DhtInboundRateLimiter and DhtOutboundRateLimiter (bitmagnet-dht rate_limit.rs).
+//
+// Others decide how often they ask us, and which addresses we ask next. Whatever they do, one address
+// gets no more than its share, and what we answer has a limit in total. Both are buckets: a full one lets a few packets through at once, and after that one
+// for each interval.
+//
+// A level counts units of time, not packets, so it is a whole number: the bucket of an address gains
+// one for each unit, and a packet takes COST. The bucket for everybody gains a packet for each unit.
+
+// Addresses without their ports.
+type Address;
+
+const BURST: Nat;
+const COST: Nat;
+const BURST_IN_TOTAL: Nat;
+// How far the clock moves in a step, and where the check of the model ends.
+const PAUSES: Set<Nat>;
+const END: Nat;
+// Queries that wait to be sent.
+const WAITING: Nat;
+// Each of these is wrong.
+// The bucket of a busy address is thrown away, and it gets a full one.
+const FORGETS: Bool;
+// Nothing limits all addresses together.
+const NO_TOTAL: Bool;
+// What is refused counts too.
+const CHARGES_REFUSALS: Bool;
+// Nothing is answered.
+const REFUSES_EVERYTHING: Bool;
+
+type Decision =
+    | Nothing
+    | Admitted
+    // This address has had its share.
+    | RefusedForAddress
+    // All have had theirs together.
+    | RefusedInTotal
+    // So many of the crowd were answered.
+    | Crowd { answered: Nat }
+
+fn full() -> Nat {
+    BURST * COST
+}
+
+fn least(a: Int, b: Int) -> Int {
+    if a < b { a } else { b }
+}
+
+// ---- What we answer
+
+struct Inbound {
+    levels: Map<Address, Nat>,
+    total: Nat,
+    // What the last query got.
+    decision: Decision,
+    // When we answered whom.
+    #answered: Seq<(Nat, Address)>,
+    #now: Nat,
+}
+
+impl Inbound {
+    action init() -> Inbound {
+        Inbound {
+            levels: {a -> full() for a: Address},
+            total: BURST_IN_TOTAL,
+            decision: Nothing,
+            #answered: [],
+            #now: 0,
+        }
+    }
+
+    fn decide(self, address: Address) -> Decision {
+        if self.levels[address] < COST || REFUSES_EVERYTHING {
+            RefusedForAddress
+        } else if self.total == 0 && !NO_TOTAL {
+            RefusedInTotal
+        } else {
+            Admitted
+        }
+    }
+
+    action query(self, from: Address) -> Inbound {
+        let decision = self.decide(from);
+        let answers = decision == Admitted;
+        let level = self.levels[from];
+        Self {
+            ..self,
+            levels: if answers { self.levels.update(from, level - COST) } else { self.levels },
+            total:
+                if (answers || CHARGES_REFUSALS) && self.total > 0 {
+                    self.total - 1
+                } else {
+                    self.total
+                },
+            decision,
+            #answered:
+                if answers { self.#answered.push((self.#now, from)) } else { self.#answered },
+        }
+    }
+
+    // Many other addresses send one query each, more than are answered at once.
+    action crowd(self) -> Inbound {
+        Self {
+            ..self,
+            levels: if FORGETS { {a -> full() for a: Address} } else { self.levels },
+            total: 0,
+            decision: Crowd { answered: self.total },
+        }
+    }
+
+    action pause(self, units: Nat) -> Inbound {
+        Self {
+            ..self,
+            levels: self.levels.map_values(fn(n) { least(n + units, full()) }),
+            total: least(self.total + units, BURST_IN_TOTAL),
+            decision: Nothing,
+            #now: self.#now + units,
+        }
+    }
+
+    action any_step(self) -> Inbound {
+        any {
+            any from: Address {
+                self.query(from)
+            },
+            self.crowd(),
+            any units in PAUSES {
+                self.pause(units)
+            },
+        }
+    }
+
+    // ---- Rules
+
+    // Whenever one starts to look: a burst, and one for each interval since.
+    fn an_address_gets_its_share(self) -> Bool {
+        all a: Address {
+            let times = self.#answered.filter(fn(one) { one.1 == a });
+            all i in 0..times.len(),
+            j in i..times.len() {
+                (j - i + 1) * COST <= full() + times[j].0 - times[i].0
+            }
+        }
+    }
+
+    fn all_together_have_a_limit(self) -> Bool {
+        let times = self.#answered;
+        all i in 0..times.len(),
+        j in i..times.len() {
+            j - i + 1 <= BURST_IN_TOTAL + times[j].0 - times[i].0
+        }
+    }
+
+    // A query that is refused takes nothing from anybody.
+    fn a_refusal_costs_nothing(self, next: Inbound) -> Bool {
+        next.decision in {RefusedForAddress, RefusedInTotal}
+        ==> next.levels == self.levels && next.total == self.total
+    }
+
+    // For models that are only there for the tests on real code. `spock check` then takes all
+    // states for one and stops, but a test doesn't.
+    fn is_only_for_tests(self) -> Bool {
+        true
+    }
+
+    fn nobody_is_ever_answered(self) -> Bool {
+        self.decision != Admitted
+    }
+
+    fn before_the_end(self) -> Bool {
+        self.#now <= END
+    }
+}
+
+// ---- What we send
+
+// A query of ours waits until its address may get it. The bucket is the same as above, and here it
+// goes below zero: those units belong to the queries that wait.
+struct Outbound {
+    levels: Map<Address, Int>,
+    asked: Map<Address, Nat>,
+    sent: Map<Address, Nat>,
+    #now: Nat,
+}
+
+// A query that waits lacks up to COST units, and has those of the queries before it.
+fn waiting(level: Int) -> Nat {
+    if level >= 0 { 0 } else { (COST - 1 - level) / COST }
+}
+
+impl Outbound {
+    action init() -> Outbound {
+        Outbound {
+            levels: {a -> full() for a: Address},
+            asked: {a -> 0 for a: Address},
+            sent: {a -> 0 for a: Address},
+            #now: 0,
+        }
+    }
+
+    action ask(self, to: Address) -> Outbound {
+        require waiting(self.levels[to]) < WAITING;
+        self.at(
+            self.levels.update(to, self.levels[to] - COST),
+            self.asked.update(to, self.asked[to] + 1)
+        )
+    }
+
+    // The query that came last does not wait any more. The others keep their turns.
+    action give_up(self, to: Address) -> Outbound {
+        require self.levels[to] < 0;
+        self.at(
+            self.levels.update(to, self.levels[to] + COST),
+            self.asked.update(to, self.asked[to] - 1)
+        )
+    }
+
+    action pause(self, units: Nat) -> Outbound {
+        Self {
+            ..self.at(self.levels.map_values(fn(n) { least(n + units, full()) }), self.asked),
+            #now: self.#now + units,
+        }
+    }
+
+    // Everything that need not wait has gone.
+    fn at(self, levels: Map<Address, Int>, asked: Map<Address, Nat>) -> Outbound {
+        Self {
+            ..self,
+            levels,
+            asked,
+            sent: {a -> asked[a] - waiting(levels[a]) for a: Address},
+        }
+    }
+
+    action any_step(self) -> Outbound {
+        any {
+            any to: Address { self.ask(to), self.give_up(to), },
+            any units in PAUSES {
+                self.pause(units)
+            },
+        }
+    }
+
+    // ---- Rules
+
+    fn an_address_gets_its_share(self) -> Bool {
+        all a: Address {
+            self.sent[a] * COST <= full() + self.#now
+        }
+    }
+
+    fn what_is_sent_stays_so(self, next: Outbound) -> Bool {
+        all a: Address {
+            next.sent[a] >= self.sent[a]
+        }
+    }
+
+    fn is_only_for_tests(self) -> Bool {
+        true
+    }
+
+    fn before_the_end(self) -> Bool {
+        self.#now <= END
+    }
+}
+
+model answers {
+    type Address = {a, b};
+    const BURST = 2;
+    const COST = 2;
+    const BURST_IN_TOTAL = 3;
+    const PAUSES = {1, 3};
+    const END = 5;
+    const WAITING = 0;
+    const FORGETS = false;
+    const NO_TOTAL = false;
+    const CHARGES_REFUSALS = false;
+    const REFUSES_EVERYTHING = false;
+    init = Inbound::init;
+    next = Inbound::any_step;
+    invariants = [
+        Inbound::an_address_gets_its_share,
+        Inbound::all_together_have_a_limit,
+    ];
+    step_properties = [Inbound::a_refusal_costs_nothing];
+    constraints = [Inbound::before_the_end];
+    deadlock = false;
+}
+
+model bug_forgets_a_busy_address {
+    ..answers;
+    const FORGETS = true;
+    expect = invariant(Inbound::an_address_gets_its_share);
+}
+
+model bug_no_total {
+    ..answers;
+    const NO_TOTAL = true;
+    expect = invariant(Inbound::all_together_have_a_limit);
+}
+
+model bug_charges_refusals {
+    ..answers;
+    const CHARGES_REFUSALS = true;
+    expect = step_property(Inbound::a_refusal_costs_nothing);
+}
+
+// The good model answers, and one that refuses everything does not.
+model some_are_answered {
+    ..answers;
+    invariants = [Inbound::nobody_is_ever_answered];
+    step_properties = [];
+    expect = invariant(Inbound::nobody_is_ever_answered);
+}
+
+model bug_refuses_everything {
+    ..some_are_answered;
+    const REFUSES_EVERYTHING = true;
+    expect = ok;
+}
+
+model queries {
+    ..answers;
+    const WAITING = 2;
+    init = Outbound::init;
+    next = Outbound::any_step;
+    invariants = [Outbound::an_address_gets_its_share];
+    step_properties = [Outbound::what_is_sent_stays_so];
+    constraints = [Outbound::before_the_end];
+}
+
+// ---- The real limiters. A unit is 20 milliseconds.
+
+model driven_answers {
+    ..answers;
+    const BURST = 10;
+    const COST = 50;
+    const BURST_IN_TOTAL = 20;
+    // Up to 5 seconds: longer than 20 seconds together, while an address is never idle.
+    const PAUSES = {1, 25, 50, 250};
+    view = Inbound::is_only_for_tests;
+}
+
+model driven_queries {
+    ..queries;
+    const BURST = 4;
+    const COST = 50;
+    const PAUSES = {1, 25, 50, 250};
+    const WAITING = 3;
+    view = Outbound::is_only_for_tests;
+}
+
+test answers {
+    model = driven_answers;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-dht.sh";
+    args = ["answers"];
+    seeds = 100;
+    steps = 120;
+    strategy = random;
+    // The code does not say how full a bucket is.
+    coverage = partial;
+}
+
+test bug_answers_everybody {
+    ..answers;
+    args = ["answers", "no-limit"];
+    expect = diverges;
+}
+
+test bug_answers_nobody {
+    ..answers;
+    args = ["answers", "refuses-everything"];
+    expect = diverges;
+}
+
+test bug_answers_count_ports {
+    ..answers;
+    args = ["answers", "by-port"];
+    expect = diverges;
+}
+
+test bug_answers_have_no_total {
+    ..answers;
+    args = ["answers", "no-total"];
+    expect = diverges;
+}
+
+test sent_queries {
+    ..answers;
+    model = driven_queries;
+    args = ["sent-queries"];
+}
+
+test bug_sends_at_once {
+    ..sent_queries;
+    args = ["sent-queries", "no-limit"];
+    expect = diverges;
+}
+
+test bug_never_sends {
+    ..sent_queries;
+    args = ["sent-queries", "refuses-everything"];
+    expect = diverges;
+}

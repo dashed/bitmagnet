@@ -33,7 +33,7 @@ var updateDHTRuntimeConcurrencyInboundParity = flag.Bool(
 	"rewrite the Rust DHT runtime concurrency/inbound parity fixture",
 )
 
-const dhtRuntimeConcurrencyInboundGoldenSHA256 = "d94b1429ab9f1b822df5496861ae90738b9d37b7da2bfa32fd6615915febb153"
+const dhtRuntimeConcurrencyInboundGoldenSHA256 = "e572a5ddc92ba3ab9363f39b14fcbf809e2a2729fcf172ff297c267d4ae4485a"
 
 type dhtRuntimeConcurrencyInboundFixture struct {
 	ID        string                               `json:"id"`
@@ -79,8 +79,6 @@ type dhtRuntimeConcurrencyInboundLimiter struct {
 	OverallBurst          int     `json:"overallBurst"`
 	PerIPLimitPerSecond   float64 `json:"perIpLimitPerSecond"`
 	PerIPBurst            int     `json:"perIpBurst"`
-	PerIPCapacity         int     `json:"perIpCapacity"`
-	PerIPTTLNanos         int64   `json:"perIpTtlNanos"`
 }
 
 type dhtRuntimeConcurrencyInboundExpected struct {
@@ -414,9 +412,8 @@ func runDHTRuntimeConcurrencyInboundLimiterDenial(t *testing.T) dhtRuntimeConcur
 	}
 	queryWire := dhtRuntimeConcurrencyInboundMarshal(t, query)
 	effectResponder := &dhtRuntimeConcurrencyInboundEffectResponder{}
-	const perIPTTL = time.Hour
 	limiterAdapter := &dhtRuntimeConcurrencyInboundLimiterAdapter{
-		limiter:  dhtresponder.NewLimiter(rate.Limit(0), 0, rate.Limit(0), 0, 1, perIPTTL),
+		limiter:  dhtresponder.NewLimiter(rate.Limit(0), 0, time.Hour, 0),
 		delegate: effectResponder,
 	}
 	socket := &dhtRuntimeConcurrencyInboundSocket{}
@@ -452,7 +449,7 @@ func runDHTRuntimeConcurrencyInboundLimiterDenial(t *testing.T) dhtRuntimeConcur
 			ResponderKind: "actual_limiter_exact_denial_adapter",
 			Limiter: dhtRuntimeConcurrencyInboundLimiter{
 				Kind: "responder.NewLimiter", OverallLimitPerSecond: 0, OverallBurst: 0,
-				PerIPLimitPerSecond: 0, PerIPBurst: 0, PerIPCapacity: 1, PerIPTTLNanos: int64(perIPTTL),
+				PerIPLimitPerSecond: 0, PerIPBurst: 0,
 			},
 			SocketKind: "capture_send_success",
 		},

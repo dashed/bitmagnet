@@ -11,12 +11,15 @@ spec = "stage_ledger"
 name = "one batch more than there are places goes to work"
 file = "crates/bitmagnet-stage-ledger/src/lib.rs"
 edits = [
-  { old = "!self.is_closed && self.counts.free > 0", new = "!self.is_closed" },
+  { old = """
+            if self.counts.free == 0 {
+                return Next::Wait(Wait::Task);
+            }
+""", new = "" },
   { old = "self.counts.free -= 1;", new = "if self.counts.free > 0 {\n            self.counts.free -= 1;\n        }" },
 ]
 caught_by = [
-  { proof = "has_room_spec", loses = ["every_history", "nothing_starts_after_the_end", "has_room_is_true", "starts_while_there_is_room"] },
-  { program = "ledger", driver = "real_ledger", ends = "diverges", at = "start" },
+  { proof = "next_spec", loses = ["every_history", "next_is_true", "nothing_starts_after_the_end", "starts_while_there_is_room"] },
   { program = "ledger", driver = "real_ledger_one_at_a_time", ends = "diverges", at = "start" },
 ]
 
@@ -84,14 +87,14 @@ caught_by = [
 ]
 
 [[bugs]]
-name = "a stage that is closed starts a batch"
+name = "a batch goes to work although the time is up"
 file = "crates/bitmagnet-stage-ledger/src/lib.rs"
 edits = [
-  { old = "!self.is_closed && self.counts.free > 0", new = "self.counts.free > 0" },
+  { old = "if self.is_time_up || self.has_panicked {", new = "if self.has_panicked {" },
 ]
 caught_by = [
-  { proof = "has_room_spec", loses = ["every_history", "nothing_starts_after_the_end", "has_room_is_true", "starts_while_there_is_room"] },
-  { program = "ledger", driver = "real_ledger", ends = "diverges", at = "start" },
+  { proof = "next_spec", loses = ["every_history", "it_stops_soon", "next_is_true", "nothing_starts_after_the_end", "starts_while_there_is_room"] },
+  { program = "ledger", driver = "real_ledger", ends = "diverges", at = "time_is_up" },
 ]
 
 [[bugs]]
@@ -115,7 +118,7 @@ edits = [
 ]
 caught_by = [
   { proof = "end_spec", loses = ["every_history", "nothing_starts_after_the_end"] },
-  { program = "ledger", driver = "real_ledger", ends = "diverges", at = "end" },
+  { program = "ledger", driver = "real_ledger_ends_with_hashes", ends = "diverges", at = "end" },
 ]
 
 [[bugs]]
@@ -126,33 +129,160 @@ edits = [
 ]
 caught_by = [
   { proof = "end_spec", loses = ["every_history", "nothing_starts_after_the_end"] },
-  { program = "ledger", driver = "real_ledger", ends = "diverges", at = "end" },
+  { program = "ledger", driver = "real_ledger_ends_with_hashes", ends = "diverges", at = "end" },
 ]
 
 [[bugs]]
-name = "a batch is through with more items than it has"
+name = "more items leave a batch than it has"
 file = "crates/bitmagnet-stage-ledger/src/lib.rs"
 edits = [
   { old = """
-        if items > entry.items {
+        if items > entry.items || reason >= REASONS {
             return false;
         }
-""", new = "        let items = if items > entry.items { entry.items } else { items };\n" },
+""", new = """
+        if reason >= REASONS {
+            return false;
+        }
+        let items = if items > entry.items { entry.items } else { items };
+""" },
 ]
 caught_by = [
-  { proof = "done_spec", loses = ["every_history", "nothing_starts_after_the_end"] },
-  { program = "ledger", driver = "real_ledger", ends = "diverges", at = "done" },
+  { proof = "leave_spec", loses = ["every_history", "nothing_starts_after_the_end"] },
+  { program = "ledger", driver = "real_ledger_undisturbed", ends = "diverges", at = "leave" },
 ]
 
 [[bugs]]
-name = "items that are done stay in their batch"
+name = "items that leave stay in their batch"
 file = "crates/bitmagnet-stage-ledger/src/lib.rs"
 edits = [
   { old = "entry.items -= items;", new = "" },
 ]
 caught_by = [
-  { proof = "done_spec", loses = ["every_history", "nothing_starts_after_the_end"] },
-  { program = "ledger", driver = "real_ledger", ends = "diverges", at = "done" },
+  { proof = "leave_spec", loses = ["every_history", "nothing_starts_after_the_end"] },
+  { program = "ledger", driver = "real_ledger", ends = "diverges", at = "leave" },
+]
+
+# Why it left.
+
+[[bugs]]
+name = "an item that goes on has no reason"
+file = "crates/bitmagnet-stage-ledger/src/lib.rs"
+edits = [
+  { old = """
+        entry.items -= 1;
+        self.counts.at_work -= 1;
+        self.counts.worked += 1;
+        self.counts.went_on += 1;
+""", new = """
+        entry.items -= 1;
+        self.counts.at_work -= 1;
+        self.counts.worked += 1;
+""" },
+]
+caught_by = [
+  { proof = "pass_spec", loses = ["every_history", "nothing_starts_after_the_end"] },
+  { program = "ledger", driver = "real_ledger", ends = "diverges", at = "pass" },
+]
+
+[[bugs]]
+name = "items that leave one by one have no reason"
+file = "crates/bitmagnet-stage-ledger/src/lib.rs"
+edits = [
+  { old = "self.counts.left[reason] += items;", new = "" },
+]
+caught_by = [
+  { proof = "leave_spec", loses = ["every_history", "nothing_starts_after_the_end"] },
+  { program = "ledger", driver = "real_ledger", ends = "diverges", at = "leave" },
+]
+
+[[bugs]]
+name = "a reason that a stage does not have is not told"
+file = "crates/bitmagnet-stage-ledger/src/lib.rs"
+edits = [
+  { old = "self.counts.unexplained += entry.items;", new = "" },
+]
+caught_by = [
+  { proof = "end_spec", loses = ["every_history", "nothing_starts_after_the_end"] },
+  { program = "ledger", driver = "real_ledger", ends = "diverges", at = "end" },
+]
+
+# What the loop does next.
+
+[[bugs]]
+name = "a batch that is ready waits"
+file = "crates/bitmagnet-stage-ledger/src/lib.rs"
+edits = [
+  { old = "if self.is_ready() {", new = "if self.is_ready() && self.is_closed {" },
+]
+caught_by = [
+  { proof = "next_spec", loses = ["every_history", "it_is_never_stuck", "next_is_true", "nothing_starts_after_the_end", "starts_while_there_is_room", "there_is_a_way_to_the_end"] },
+  { program = "ledger", driver = "real_ledger_one_at_a_time", ends = "diverges", at = "take" },
+]
+
+[[bugs]]
+name = "an empty batch goes to work once nobody sends"
+file = "crates/bitmagnet-stage-ledger/src/lib.rs"
+edits = [
+  { old = """
+        self.counts.filling > 0
+            && (self.counts.filling >= self.size || self.is_due || self.nobody_sends)
+""", new = """
+        self.counts.filling >= self.size || self.is_due || self.nobody_sends
+""" },
+]
+caught_by = [
+  { proof = "next_spec", loses = ["every_history", "it_ends", "next_is_true", "nothing_starts_after_the_end", "starts_while_there_is_room"] },
+  { program = "ledger", driver = "real_ledger", ends = "diverges", at = "start" },
+]
+
+[[bugs]]
+name = "a stage ends while a task still runs"
+file = "crates/bitmagnet-stage-ledger/src/lib.rs"
+edits = [
+  { old = "self.nobody_sends && self.counts.filling == 0 && self.tasks == 0", new = "self.nobody_sends && self.counts.filling == 0" },
+]
+caught_by = [
+  { proof = "next_spec", loses = ["nothing_is_left_at_the_end"] },
+  { program = "ledger", driver = "real_ledger", ends = "diverges", at = "start" },
+]
+
+[[bugs]]
+name = "the next batch is due as soon as it has an item"
+file = "crates/bitmagnet-stage-ledger/src/lib.rs"
+edits = [
+  { old = """
+        self.is_due = false;
+        self.tasks += 1;
+""", new = """
+        self.tasks += 1;
+""" },
+]
+caught_by = [
+  { proof = "start_spec", loses = ["every_history", "nothing_starts_after_the_end"] },
+  { program = "ledger", driver = "real_ledger", ends = "diverges", at = "start" },
+]
+
+[[bugs]]
+name = "a task counts as joined while its batch is at work"
+file = "crates/bitmagnet-stage-ledger/src/lib.rs"
+edits = [
+  { old = "if self.tasks <= self.limit - self.counts.free {", new = "if self.tasks == 0 {" },
+]
+caught_by = [
+  { proof = "task_ended_spec", loses = ["every_history", "nothing_starts_after_the_end"] },
+  { program = "ledger", driver = "real_ledger", ends = "diverges", at = "task_ended" },
+]
+
+[[bugs]]
+name = "a batch that panicked does not end the stage"
+file = "crates/bitmagnet-stage-ledger/src/lib.rs"
+edits = [
+  { old = "self.has_panicked = true;", new = "" },
+]
+caught_by = [
+  { proof = "task_ended_spec", loses = ["every_history", "it_says_how_it_ended", "nothing_starts_after_the_end"] },
+  { program = "ledger", driver = "real_ledger", ends = "diverges", at = "task_ended" },
 ]
 
 # What becomes of a result.
@@ -165,7 +295,7 @@ edits = [
 ]
 caught_by = [
   { proof = "end_spec", loses = ["every_history", "nothing_starts_after_the_end"] },
-  { program = "ledger", driver = "real_ledger", ends = "diverges", at = "end" },
+  { program = "ledger", driver = "real_ledger_undisturbed", ends = "diverges", at = "end" },
 ]
 
 [[bugs]]
@@ -197,4 +327,81 @@ edits = [
 caught_by = [
   { proof = "hand_on_spec", loses = ["every_history", "nothing_starts_after_the_end"] },
   { program = "ledger", driver = "real_ledger", ends = "diverges", at = "hand_on" },
+]
+
+[[bugs]]
+name = "a stage whose time is up says that it is done"
+file = "crates/bitmagnet-stage-ledger/src/lib.rs"
+edits = [
+  { old = "} else if self.is_time_up || self.is_closed {", new = "} else if self.is_closed {" },
+]
+caught_by = [
+  { proof = "next_eq", loses = ["it_says_how_it_ended"] },
+  { program = "ledger", driver = "real_ledger", ends = "diverges", at = "time_is_up" },
+]
+
+[[bugs]]
+name = "while a batch fills up, the loop does not hear that a task has ended"
+file = "crates/bitmagnet-stage-ledger/src/lib.rs"
+edits = [
+  { old = "Wait::ItemOrDueOrTask\n            } else {", new = "Wait::ItemOrDue\n            } else {" },
+]
+caught_by = [
+  { proof = "next_eq", loses = ["it_waits_for_all_that_can_happen"] },
+  { program = "ledger", driver = "real_ledger_undisturbed", ends = "diverges", at = "take" },
+]
+
+[[bugs]]
+name = "the loop waits for an item although nobody sends any more"
+file = "crates/bitmagnet-stage-ledger/src/lib.rs"
+edits = [
+  { old = "if self.nobody_sends {\n            Wait::Task", new = "if self.nobody_sends {\n            Wait::Item" },
+]
+caught_by = [
+  { proof = "next_eq", loses = ["it_is_never_stuck", "there_is_a_way_to_the_end"] },
+  { program = "ledger", driver = "real_ledger", ends = "diverges", at = "start" },
+]
+
+[[bugs]]
+name = "the loop does not hear that a batch has waited long enough"
+file = "crates/bitmagnet-stage-ledger/src/lib.rs"
+edits = [
+  { old = "Self::ItemOrDue | Self::ItemOrDueOrTask => true,\n            Self::Item | Self::ItemOrTask | Self::Task => false,", new = "Self::ItemOrDue => true,\n            Self::Item | Self::ItemOrTask | Self::ItemOrDueOrTask | Self::Task => false," },
+]
+caught_by = [
+  { proof = "at_wait", loses = ["it_waits_for_all_that_can_happen"] },
+  { program = "ledger", driver = "real_ledger_undisturbed", ends = "diverges", at = "take" },
+]
+
+[[bugs]]
+name = "a stage closes again and again until its last task has ended"
+file = "crates/bitmagnet-stage-ledger/src/lib.rs"
+edits = [
+  { old = "if !self.is_closed {", new = "if !self.is_closed || self.tasks > 0 {" },
+]
+caught_by = [
+  { proof = "next_spec", loses = ["it_ends", "it_stops_soon"] },
+  { program = "ledger", driver = "real_ledger_closes_at_work", ends = "diverges", at = "close" },
+]
+
+[[bugs]]
+name = "the loop takes items while all places are taken"
+file = "crates/bitmagnet-stage-ledger/src/lib.rs"
+edits = [
+  { old = "return Next::Wait(Wait::Task);", new = "return Next::Wait(Wait::ItemOrTask);" },
+]
+caught_by = [
+  { proof = "next_eq", loses = ["it_waits_for_all_that_can_happen", "no_batch_is_too_large"] },
+  { program = "ledger", driver = "real_ledger_one_at_a_time", ends = "diverges", at = "start" },
+]
+
+[[bugs]]
+name = "a batch goes to work only once it has more items than it may have"
+file = "crates/bitmagnet-stage-ledger/src/lib.rs"
+edits = [
+  { old = "self.counts.filling >= self.size", new = "self.counts.filling > self.size" },
+]
+caught_by = [
+  { proof = "next_spec", loses = ["no_batch_is_too_large"] },
+  { program = "ledger", driver = "real_ledger", ends = "diverges", at = "take" },
 ]

@@ -1,0 +1,91 @@
+# A queue worker whose connections fall silent in the middle of a job, see silent_claims.spock.
+
+[programs.worker]
+spec = "silent_claims"
+databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_processor_writer_load_test" }
+
+[programs.on_postgresql]
+cargo = "-p bitmagnet-processor --test worker_pg"
+databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_processor_writer_load_test" }
+
+[programs.bounded]
+cargo = "-p bitmagnet-db --test bounded_pg"
+databases = { BITMAGNET_POSTGRES_DSN = "bitmagnet_bounded_test" }
+
+[programs.queue_pg]
+cargo = "-p bitmagnet-queue --test queue_pg"
+databases = { BITMAGNET_QUEUE_TEST_DATABASE_URL = "bitmagnet_queue_test" }
+
+# The worker before this rule: sqlx waits for an answer for as long as it takes.
+
+[[bugs]]
+name = "a claim waits for as long as it takes"
+file = "crates/bitmagnet-queue/src/worker.rs"
+edits = [
+  { old = "let until = Instant::now() + STEP;", new = "let until = Instant::now() + STEP * 1000;" },
+]
+caught_by = [
+  { program = "worker", driver = "three_silences_at_the_claim", ends = "diverges", at = "polls" },
+]
+
+[[bugs]]
+name = "a settle waits for as long as it takes"
+file = "crates/bitmagnet-queue/src/claim.rs"
+edits = [
+  { old = "let until = Instant::now() + STEP;", new = "let until = Instant::now() + STEP * 1000;" },
+]
+caught_by = [
+  { program = "worker", driver = "three_silences_at_the_settle", ends = "diverges", at = "polls" },
+  { program = "worker", driver = "three_silences_at_the_commit", ends = "diverges", at = "polls" },
+]
+
+[[bugs]]
+name = "the connection of a claim comes back for as long as it takes"
+file = "crates/bitmagnet-db/src/connection.rs"
+edits = [
+  { old = "if timeout(ANSWERS_WITHIN, goes_back)", new = "if timeout(ANSWERS_WITHIN * 1000, goes_back)" },
+]
+caught_by = [
+  { program = "worker", driver = "three_silences_on_the_way_back", ends = "diverges", at = "polls" },
+]
+
+[[bugs]]
+name = "a dropped claim waits for its rollback for as long as it takes"
+file = "crates/bitmagnet-db/src/bounded/resting.rs"
+edits = [
+  { old = "runtime.spawn(roll_back(connection, Instant::now() + ANSWERS_WITHIN))", new = "runtime.spawn(roll_back(connection, Instant::now() + ANSWERS_WITHIN * 1000))" },
+]
+caught_by = [
+  { program = "worker", driver = "a_job_is_dropped_in_a_silence", ends = "diverges", at = "is_dropped" },
+  { program = "bounded", test = "a_rest_leaves_no_lock_and_no_silent_connection", message = "dropped: true, PostgreSQL answers: false: cannot begin after rollback: NoConnection" },
+]
+
+[[bugs]]
+name = "a resting claim has no limit"
+file = "crates/bitmagnet-db/src/bounded/resting.rs"
+edits = [
+  { old = "idle_in_transaction_session_timeout TO DEFAULT", new = "idle_in_transaction_session_timeout TO 0" },
+]
+caught_by = [
+  { program = "on_postgresql", test = "resting::a_claim_ends_by_the_limit_of_its_role_and_another_worker_gets_the_job", message = "it never ends" },
+]
+
+[[bugs]]
+name = "a claim rests no longer than it may take"
+file = "crates/bitmagnet-db/src/bounded/resting.rs"
+edits = [
+  { old = "SET LOCAL idle_in_transaction_session_timeout TO DEFAULT", new = "SET LOCAL lock_timeout TO DEFAULT" },
+]
+caught_by = [
+  { program = "bounded", test = "a_transaction_rests_for_longer_than_a_step_may_take", message = "it is still open" },
+]
+
+[[bugs]]
+name = "nobody hears that a claim ends"
+file = "crates/bitmagnet-queue/src/claim.rs"
+edits = [
+  { old = "            settles(until);\n", new = "            drop(settles);\n" },
+]
+caught_by = [
+  { program = "queue_pg", test = "the_loop_says_that_it_ends_each_claim", message = "left: 0 right: 2" },
+]

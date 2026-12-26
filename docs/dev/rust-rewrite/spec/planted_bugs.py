@@ -5,6 +5,7 @@
     planted_bugs.py run LIST [K/N] [FILE]   every Nth bug from the Kth on. FILE gets the results
     planted_bugs.py parts LIST              the parts for the machines of planted-bugs.yml, as JSON
     planted_bugs.py helpers LIST [FOLDER]   the programs that its tests start, as JSON, or builds them there
+    planted_bugs.py enclosed LIST           whether one of its programs needs the enclosed network
     planted_bugs.py table LIST FILE...      the results of all parts as a table for a pull request
 
 A list is planted/LIST.toml. It says for each bug what catches it, from before it ran:
@@ -17,6 +18,10 @@ A list is planted/LIST.toml. It says for each bug what catches it, from before i
     { proof = "end_spec", loses = ["no_item_is_lost"] }              the first theorem at which Lean stops, and
                                                                      promises that have no proof then
 
+A bug can change a file of the Rust workspace, a migration function or a role such as
+`file = "../testdata/roles/process_torrent.sql"`.
+The test program has to include the role with `include_str!`, or it would be the same as without the bug.
+
 Nothing else is good enough, such as another message, a driver that does not start or a test that runs out of
 time. Each test and driver first has to pass without a bug, on the same machine.
 
@@ -26,10 +31,17 @@ whose model takes only the steps that lead to it. If it only needs so many runs 
 limit that few runs reach, say so in words: `late_because = "…"`.
 
 The last kind is for a crate that Aeneas translates, and proof_controls.py plants those. Here only the tests run.
-A bug with a proof needs a test too: a proof also stops at right code that is written in another way.
+A bug with a proof needs a test too: a proof also stops at right code that is written in another way. If no test
+notices it yet, say why: `no_test_yet = "…"`. Until one does, assurance.py takes no level 5 for the file.
 
 A program with a database gets a new one for each run, made from the one in POSTGRES_DSN. HELPERS is the
 folder with the programs that `helpers` built.
+
+A program with `enclosed = true` starts whole crawlers. It runs only where they can reach nobody, by way of
+the command `enclosed` of .github/actions/enclosed-network. There it makes its databases itself.
+
+A bug in a function of the database has the migration as its `file`, which has to be the newest one that creates
+this function. It changes the function in the new database, and the code of the program stays as it is.
 """
 
 import functools
@@ -38,11 +50,11 @@ import json
 import os
 import re
 import shlex
-import signal
 import subprocess
 import sys
 import time
 import tomllib
+from contextlib import nullcontext
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlsplit
@@ -63,6 +75,7 @@ HELPERS = {
     "go-server": 'CGO_ENABLED=0 go build -o "$OUT" .',
     "go-feed": 'CGO_ENABLED=0 go test -tags integration -c -o "$OUT" ./internal/torznab',
     "go-jobs": 'CGO_ENABLED=0 go test -tags integration -c -o "$OUT" ./internal/processor/processortest',
+    "go-limits": 'CGO_ENABLED=0 go test -c -o "$OUT" ./internal/dhtcrawler',
     "go-importer": 'CGO_ENABLED=0 go test -c -o "$OUT" ./internal/importer',
     "lean-batch-planner": LAKE.format("batch-planner"),
     "lean-ensure-job": LAKE.format("ensure-job"),
@@ -82,6 +95,8 @@ class Program(NamedTuple):
     helpers: dict = {}
     # How many seconds a test may take.
     limit: int = 300
+    # Whether it runs in a network without a way out, as it starts whole crawlers.
+    enclosed: bool = False
 
 
 class Edit(NamedTuple):
@@ -136,6 +151,8 @@ class Bug(NamedTuple):
     caught_by: list
     # What proof_controls.py checks. In the file these are in `caught_by` too.
     unproven: list = []
+    # Why only a proof notices it, if no test does.
+    no_test_yet: str | None = None
 
 
 class Listed(NamedTuple):
@@ -143,6 +160,11 @@ class Listed(NamedTuple):
     bugs: list
     # Fewer for tests that take minutes.
     bugs_on_a_machine: int
+
+
+def migration(file):
+    """Only SQL migrations name functions that we replace in a fresh database."""
+    return re.fullmatch(r"\.\./migrations/[0-9]+_\w+\.sql", file) is not None
 
 
 def read(name):
@@ -164,13 +186,23 @@ def read(name):
         wrong.append("it needs bugs, each with a name of its own")
     wrong += [f"{key}: it needs either `cargo` or `spec`" for key, program in programs.items()
               if bool(program.cargo) == bool(program.spec)]
+    wrong += [f"{key}: what is enclosed can't be a `spec`, and can't reach the databases of the others"
+              for key, program in programs.items() if program.enclosed and (program.spec or program.databases)]
     wrong += [f"{key}: {helper} is not among the HELPERS of planted_bugs.py" for key, program in programs.items()
               for helper in program.helpers.values() if helper not in HELPERS]
     for bug in bugs:
-        if not bug.edits or not bug.caught_by:
+        source = Path(bug.file)
+        if migration(bug.file):
+            if bug.unproven or any(not programs[c.program].databases for c in bug.caught_by if c.program in programs):
+                wrong.append(f"{bug.name}: a migration needs a test database for each check")
+        elif source.is_absolute() or (".." in source.parts and not re.fullmatch(r"\.\./testdata/roles/\w+\.sql", bug.file)):
+            wrong.append(f"{bug.name}: expected a workspace file, a role or a numbered SQL migration")
+        if not bug.edits or not (bug.caught_by or bug.no_test_yet):
             wrong.append(f"{bug.name}: it needs an edit, and something that catches it" + (
                 ". A proof also stops at right code that is written in another way, so a test has to notice the "
-                "bug too" if bug.unproven else ""))
+                "bug too, or `no_test_yet` says why none does" if bug.unproven else ""))
+        if bug.no_test_yet and (bug.caught_by or not bug.unproven or len(bug.no_test_yet.split()) < 4):
+            wrong.append(f"{bug.name}: `no_test_yet` is for a bug that a proof notices and no test, and says why")
         if len(bug.unproven) > 1 or not all(catch.proof and catch.loses for catch in bug.unproven):
             wrong.append(f"{bug.name}: name one `proof`, the first that stops, and what it `loses`")
         for catch in bug.caught_by:
@@ -182,6 +214,8 @@ def read(name):
                 wrong.append(f"{bug.name}: say what {catch.test} fails with")
             if isinstance(catch, Leaves) and not re.fullmatch(ENDS, catch.ends):
                 wrong.append(f"{bug.name}: a driver can't end with `{catch.ends}` because of a bug")
+    if bugs and not any(bug.caught_by for bug in bugs):
+        wrong.append("it needs a bug that a test notices")
     if wrong:
         sys.exit("\n".join(f"{path.name}: {one}" for one in wrong))
     return Listed(programs, bugs, bugs_on_a_machine)
@@ -189,6 +223,8 @@ def read(name):
 
 def has_to_fit(bug):
     """It says so at once if the bug no longer fits the code."""
+    if in_the_database(bug):
+        return
     if not (code := campaigns.WORKSPACE / bug.file).is_file():
         sys.exit(f"there is no {bug.file}")
     planted(code.read_text(), bug.edits)
@@ -228,6 +264,25 @@ class NotCaught(Exception):
     """What happened instead."""
 
 
+def in_the_database(bug):
+    """The function of a migration with the bug, as SQL, or None if the bug is in Rust."""
+    if not migration(bug.file):
+        return None
+    path = Path(bug.file)
+    if not (campaigns.WORKSPACE / path).is_file():
+        sys.exit(f"{bug.name}: missing {bug.file}")
+    up = (campaigns.WORKSPACE / path).read_text().split("-- +goose Down")[0]
+    created = re.findall(r"^CREATE FUNCTION (\S+?)\(.*?^\$function\$;$", up, re.M | re.S)
+    if len(created) != 1:
+        sys.exit(f"{path.name} creates {len(created)} functions, and a bug needs one")
+    newer = [other.name for other in (campaigns.WORKSPACE / path).parent.glob("*.sql") if other.name > path.name and
+             re.search(rf"FUNCTION {re.escape(created[0])}\(", other.read_text().split("-- +goose Down")[0])]
+    if newer:
+        sys.exit(f"{bug.name}: {created[0]} is another one since {', '.join(sorted(newer))}")
+    function = re.search(r"^CREATE FUNCTION .*?^\$function\$;$", up, re.M | re.S)[0]
+    return planted(function, bug.edits).replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1)
+
+
 class DoesNotBuild(NotCaught):
     def __init__(self, errors):
         super().__init__(f"it does not build: {errors[0] if errors else 'cargo says no more'}")
@@ -244,14 +299,9 @@ def short(text):
 
 def output(command, limit, **around):
     """What it prints, if it ends within this many seconds."""
-    running = subprocess.Popen(command, text=True, errors="replace", stdout=subprocess.PIPE,
-                               start_new_session=True, **around)
     try:
-        return running.communicate(timeout=limit)[0]
+        return campaigns.within(limit, command, **around)[0]
     except subprocess.TimeoutExpired:
-        # Also what it started.
-        os.killpg(running.pid, signal.SIGKILL)
-        running.communicate()
         raise NotCaught(f"it still ran after {limit} s") from None
 
 
@@ -307,6 +357,11 @@ def helpers(name, folder=None):
     return 0
 
 
+def enclosed(name):
+    print(json.dumps(any(program.enclosed for program in read(name).programs.values())))
+    return 0
+
+
 def built_helper(name):
     path = Path(os.environ.get("HELPERS", "")).resolve() / name
     if not path.is_file():
@@ -316,8 +371,8 @@ def built_helper(name):
     return str(path)
 
 
-def fresh(database):
-    """The address of a new database with this name, a copy of the one in POSTGRES_DSN."""
+def fresh(database, change=None):
+    """The address of a new database with this name, a copy of the one in POSTGRES_DSN with this change."""
     if not (address := os.environ.get("POSTGRES_DSN")):
         sys.exit("POSTGRES_DSN has to name a migrated database, to copy for the tests")
     server = urlsplit(address)
@@ -329,16 +384,19 @@ def fresh(database):
                     "-c", "SET client_min_messages = warning",
                     "-c", f'DROP DATABASE IF EXISTS "{database}" WITH (FORCE)',
                     "-c", f'CREATE DATABASE "{database}" TEMPLATE "{template}"'], check=True)
-    return server._replace(path=f"/{database}").geturl()
+    address = server._replace(path=f"/{database}").geturl()
+    if change:
+        subprocess.run(["psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", address, "-c", change], check=True)
+    return address
 
 
-def printed_by(program, catch, workspace):
-    """What the test or the driver prints on this code."""
+def printed_by(program, catch, workspace, change=None):
+    """What the test or the driver prints on this code, with this change of the database."""
     environment = os.environ | {"RUST_BACKTRACE": "0"}
     for variable, helper in program.helpers.items():
         environment[variable] = built_helper(helper)
     for variable, database in program.databases.items():
-        environment[variable] = fresh(database)
+        environment[variable] = fresh(database, change)
     if isinstance(catch, Leaves):
         repository = workspace.parent
         spec = repository / campaigns.SPEC.relative_to(campaigns.WORKSPACE.parent) / f"{program.spec}.spock"
@@ -348,6 +406,9 @@ def printed_by(program, catch, workspace):
                    "--entry-bin", f"{script}={repository / script}"]
         return output(command, program.limit, cwd=repository, env=environment)
     command = ["cargo", "test", *shlex.split(program.cargo), "--", "--exact", catch.test, "--include-ignored"]
+    if program.enclosed:
+        # What it needs has been fetched to build it.
+        command = ["enclosed", *command[:2], "--offline", *command[2:]]
     return output(command, program.limit, cwd=workspace, env=environment, stderr=subprocess.STDOUT)
 
 
@@ -430,7 +491,7 @@ def refusal(catch, cargo, workspace):
 
 def run(name, part="1/1", file=None):
     programs, bugs, _ = that_fit(name)
-    mine = part_of(bugs, part)
+    mine = part_of([bug for bug in bugs if bug.caught_by], part)
     os.environ.setdefault("CARGO_TARGET_DIR", str(campaigns.WORKSPACE / "target"))
     # Those without a bug first, for each `cargo test`.
     rows, built = [], {}
@@ -453,8 +514,8 @@ def run(name, part="1/1", file=None):
             print(f"passes without a bug: {catch.program} {catch.test}", flush=True)
 
     def caught(bug, workspace):
-        before, seen = len(rows), set()
-        with with_bug(workspace / bug.file, bug.edits):
+        before, seen, change = len(rows), set(), in_the_database(bug)
+        with nullcontext() if change else with_bug(workspace / bug.file, bug.edits):
             for catch in bug.caught_by:
                 row = {"bug": bug.name, "program": catch.program, "test": catch.test, "caught": False}
                 program, began, printed = programs[catch.program], time.monotonic(), ""
@@ -467,12 +528,12 @@ def run(name, part="1/1", file=None):
                         row["build"] = time.monotonic() - began
                         # The first use of this program shows whether the bug is in it: cargo compares only
                         # the times of the files.
-                        if cargo not in seen and which in built[cargo]:
+                        if not change and cargo not in seen and which in built[cargo]:
                             raise NotCaught("the program is the same as without this bug")
                         built[cargo].add(which)
                         seen.add(cargo)
                         began = time.monotonic()
-                        printed = printed_by(program, catch, workspace)
+                        printed = printed_by(program, catch, workspace, change)
                         runs = driver(program.spec, catch.driver)["seeds"] if program.spec else None
                         row["said"] = catch_it(catch, printed, runs)
                     row["caught"] = True
@@ -507,18 +568,24 @@ def table(name, files):
             cells = (bug.name, f"`{catch.test}`", ("" if row["caught"] else "**not as predicted:** ") + row["said"],
                      f"{row.get('build', 0):.0f} + {row.get('ran', 0):.0f}")
             lines.append(" | ".join(cell.replace("|", "\\|").replace("<", "&lt;") for cell in cells))
+    only_proofs = [bug for bug in bugs if not bug.caught_by]
     where = os.environ.get("GITHUB_SHA", "this revision")[:9]
     if "GITHUB_RUN_ID" in os.environ:
         where += " in [this run]({GITHUB_SERVER_URL}/{GITHUB_REPOSITORY}/actions/runs/{GITHUB_RUN_ID})".format_map(os.environ)
     print(f"**Planted bugs, list `{name}`,** at {where}: ",
           f"{missed} of {len(lines)} not as predicted." if missed else
-          f"{len(bugs)} bugs, and all {len(lines)} tests that had to fail did, with the predicted message.", sep="")
+          f"{len(bugs) - len(only_proofs)} bugs, and all {len(lines)} tests that had to fail did, with the predicted "
+          "message.", sep="")
     print("", "| bug | test | how it fails | seconds to build + to fail |", "| --- | --- | --- | --- |",
           *(f"| {line} |" for line in lines), sep="\n")
+    if only_proofs:
+        print("", "**No test notices these yet, only a proof:**", "",
+              *(f"- {bug.name}: {bug.no_test_yet}" for bug in only_proofs), sep="\n")
     return 1 if missed else 0
 
 
 def main():
+    campaigns.end_all_with_this()
     match sys.argv[1:]:
         case ["fit"]:
             return fit()
@@ -526,11 +593,13 @@ def main():
             return run(name, *rest)
         case ["parts", name]:
             listed = that_fit(name)
-            machines = min(MACHINES, -(-len(listed.bugs) // listed.bugs_on_a_machine))
+            machines = min(MACHINES, -(-sum(bool(bug.caught_by) for bug in listed.bugs) // listed.bugs_on_a_machine))
             print(json.dumps([f"{number}/{machines}" for number in range(1, machines + 1)]))
             return 0
         case ["helpers", name, *folder] if len(folder) <= 1:
             return helpers(name, *folder)
+        case ["enclosed", name]:
+            return enclosed(name)
         case ["table", name, *files]:
             return table(name, files)
     sys.exit(__doc__)

@@ -21,7 +21,7 @@ jobs:
   semguard:
     name: Semguard, guarded places
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 10 # the longest took 2.7
     defaults:
       run:
         working-directory: bitmagnet-rs

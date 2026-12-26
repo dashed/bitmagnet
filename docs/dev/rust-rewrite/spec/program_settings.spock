@@ -1,0 +1,230 @@
+// How a program reads its settings when it starts.
+//
+// Code: bitmagnet_common::settings. The tests at the end have a real program take these steps.
+//
+// Somebody sets variables of the environment and flags of the command line, and starts the program.
+// It takes all of them, or it ends and names one that is bad. It never shows what a bad one says:
+// that can be a password in the wrong variable.
+
+const FLAW: Flaw;
+
+type Flaw =
+    | Nothing
+    // As it was: a bad limit was noticed when something was sorted, if at all.
+    | RunsWithABadValue
+    // As clap does it.
+    | ShowsTheValue
+    | RefusesEverything
+    | NamesAnotherSetting
+    // An empty variable is the same as none, as in many deployments.
+    | TakesEmptyForBad
+    | PrefersTheVariable
+
+type Setting =
+    | Memory
+    | Threads
+
+type Value =
+    | Unset
+    | Empty
+    | Good
+    | Bad
+    | NotText
+
+type Outcome =
+// Nobody has started it with these settings yet.
+    | NotStarted
+    | Ran
+    | Refused { names: Setting, shows_the_value: Bool }
+
+struct State {
+    variables: Map<Setting, Value>,
+    flags: Map<Setting, Value>,
+    outcome: Outcome,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            variables: {s -> Unset for s: Setting},
+            flags: {s -> Unset for s: Setting},
+            outcome: NotStarted,
+        }
+    }
+
+    action set_variable(self, setting: Setting, value: Value) -> State {
+        require self.variables[setting] != value;
+        Self {
+            ..self,
+            variables: self.variables.update(setting, value),
+            outcome: NotStarted,
+        }
+    }
+
+    action set_flag(self, setting: Setting, value: Value) -> State {
+        require self.flags[setting] != value;
+        // The program refuses that as well, but clap doesn't say which flag it was.
+        require value != NotText;
+        Self {
+            ..self,
+            flags: self.flags.update(setting, value),
+            outcome: NotStarted,
+        }
+    }
+
+    // What counts for a setting: the flag, if there is one.
+    fn value(self, setting: Setting) -> Value {
+        if self.flags[setting] == Unset { self.variables[setting] } else { self.flags[setting] }
+    }
+
+    fn is_bad(self, setting: Setting) -> Bool {
+        self.value(setting) == Bad || self.value(setting) == NotText
+    }
+
+    fn looks_bad(self, setting: Setting) -> Bool {
+        match FLAW {
+            RefusesEverything => true,
+            RunsWithABadValue => false,
+            TakesEmptyForBad => self.is_bad(setting) || self.value(setting) == Empty,
+            PrefersTheVariable => {
+                let first = self.variables[setting];
+                let counts = if first == Unset { self.flags[setting] } else { first };
+                counts == Bad || counts == NotText
+            },
+            _ => self.is_bad(setting),
+        }
+    }
+
+    // If several are bad, it may name any of them.
+    action start(self) -> State {
+        require self.outcome == NotStarted;
+        let bad = {s for s: Setting if self.looks_bad(s)};
+        if bad.is_empty() {
+            Self {
+                ..self,
+                outcome: Ran,
+            }
+        } else {
+            any found in bad {
+                any named in if FLAW == NamesAnotherSetting { {Memory, Threads} } else { {found} } {
+                    Self {
+                        ..self,
+                        outcome: Refused { names: named, shows_the_value: FLAW == ShowsTheValue },
+                    }
+                }
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any setting: Setting,
+            value: Value {
+                self.set_variable(setting, value)
+            },
+            any setting: Setting,
+            value: Value {
+                self.set_flag(setting, value)
+            },
+            self.start(),
+        }
+    }
+
+    // --- Rules
+
+    fn it_runs_only_with_good_settings(self) -> Bool {
+        self.outcome == Ran
+        ==> all s: Setting {
+            !self.is_bad(s)
+        }
+    }
+
+    fn it_names_a_bad_setting(self) -> Bool {
+        match self.outcome {
+            Refused { names,.. } => self.is_bad(names),
+            _ => true,
+        }
+    }
+
+    fn it_shows_no_value(self) -> Bool {
+        match self.outcome {
+            Refused { shows_the_value,.. } => !shows_the_value,
+            _ => true,
+        }
+    }
+}
+
+model program {
+    const FLAW = Nothing;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::it_runs_only_with_good_settings,
+        State::it_names_a_bad_setting,
+        State::it_shows_no_value,
+    ];
+    deadlock = false;
+}
+
+model bug_runs_with_a_bad_value {
+    ..program;
+    const FLAW = RunsWithABadValue;
+    expect = invariant(State::it_runs_only_with_good_settings);
+}
+
+model bug_shows_the_value {
+    ..program;
+    const FLAW = ShowsTheValue;
+    expect = invariant(State::it_shows_no_value);
+}
+
+model bug_refuses_everything {
+    ..program;
+    const FLAW = RefusesEverything;
+    expect = invariant(State::it_names_a_bad_setting);
+}
+
+model bug_names_another_setting {
+    ..program;
+    const FLAW = NamesAnotherSetting;
+    expect = invariant(State::it_names_a_bad_setting);
+}
+
+model bug_takes_empty_for_bad {
+    ..program;
+    const FLAW = TakesEmptyForBad;
+    expect = invariant(State::it_names_a_bad_setting);
+}
+
+// A bad flag beside a good variable.
+model bug_prefers_the_variable {
+    ..program;
+    const FLAW = PrefersTheVariable;
+    invariants = [State::it_runs_only_with_good_settings];
+    expect = invariant(State::it_runs_only_with_good_settings);
+}
+
+test parquet {
+    model = program;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-parquet-settings.sh";
+    args = [];
+    seeds = 60;
+    steps = 40;
+    disabled_every = 0;
+    expect = ok;
+}
+
+// Broken on purpose, between the program and spock.
+test bug_parquet_refuses_everything {
+    ..parquet;
+    args = ["bug=refuses-everything"];
+    expect = diverges;
+}
+
+test bug_parquet_runs_with_anything {
+    ..parquet;
+    args = ["bug=runs-with-anything"];
+    expect = diverges;
+}

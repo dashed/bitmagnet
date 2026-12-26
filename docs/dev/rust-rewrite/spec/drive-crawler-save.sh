@@ -5,7 +5,8 @@
 #
 #   drive-crawler-save.sh saves=N requests=N faults=N failures=N [splits]
 #                         [fails-the-batch | saves-nothing | takes-silence-for-success |
-#                          takes-success-for-silence]    # break it on purpose
+#                          takes-success-for-silence |
+#                          goes-on-without-an-answer]    # break it on purpose
 #
 # N is the model's bound of that name. With `splits`, 100 torrents stand for each of the model's.
 set -euo pipefail

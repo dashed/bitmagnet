@@ -293,6 +293,27 @@ impl State {
         }
     }
 
+    // ---- Paths to what few of the driver's random runs reach
+
+    // PostgreSQL falls silent, and stays like that.
+    action falls_silent(self) -> State {
+        any { self.database_becomes(Stalled), self.database_answers(), self.pass_time(), }
+    }
+
+    // All are up. Only the task that checks can end.
+    action nobody_looks_any_more(self) -> State {
+        any {
+            self.task_ends(),
+            self.database_answers(),
+            self.ask(),
+            any p: Peer {
+                self.peer_answers(p)
+            },
+            self.read(),
+            self.pass_time(),
+        }
+    }
+
     // ---- The rules
 
     // Never `up` only because nobody has looked, or not for a long time.
@@ -445,6 +466,16 @@ model driven_without_an_end {
     ];
 }
 
+model driven_by_a_silent_database {
+    ..driven;
+    next = State::falls_silent;
+}
+
+model driven_after_the_task {
+    ..driven;
+    next = State::nobody_looks_any_more;
+}
+
 test the_real_health_check {
     model = driven;
     mode = drive;
@@ -469,6 +500,7 @@ test the_real_health_check {
 test the_real_health_check_without_an_end {
     ..the_real_health_check;
     model = driven_without_an_end;
+    disabled_every = 10;
     args = [
         "peers=a,b",
         "every=3",
@@ -478,4 +510,16 @@ test the_real_health_check_without_an_end {
         "can_end=false",
         "most=9"
     ];
+}
+
+test the_real_health_check_of_a_silent_database {
+    ..the_real_health_check_without_an_end;
+    model = driven_by_a_silent_database;
+    disabled_every = 10;
+}
+
+test the_real_health_check_after_its_task {
+    ..the_real_health_check;
+    model = driven_after_the_task;
+    disabled_every = 10;
 }

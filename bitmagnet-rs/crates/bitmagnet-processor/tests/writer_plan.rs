@@ -135,7 +135,7 @@ fn missing_requested_torrent_remains_retryable_without_persistence_intent() {
     let plan = compose_writer_plan(&materializer, &params, &[])
         .expect("missing source row produces a retryable plan");
 
-    assert_eq!(plan.retry_info_hashes(), &[info_hash]);
+    assert_eq!(plan.write_set().failed_info_hashes, [info_hash.to_hex()]);
     assert!(plan.write_set().torrent_contents.is_empty());
     assert!(plan.persistence().is_empty());
 }

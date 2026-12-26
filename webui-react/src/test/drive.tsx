@@ -4,14 +4,15 @@
 import { act, createContext, useContext, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 
-import { ApiProvider, type TorrentPage, type TorrentSearch, useChange, useQuestion } from "../api";
+import { ApiProvider, type JobPage, useChange, useQuestion } from "../api";
 import type { Choice } from "../api/backend";
 import { choose } from "../api/choose";
 import { type Client, createClient } from "../api/client";
 import type { components } from "../api/generated/openapi";
 import { createQueryClient, questionOptions } from "../api/questions";
+import type { Questions } from "../api/types";
 import { Clock } from "./clock";
-import { searchAnswer } from "./goAnswers";
+import { queueJobsAnswer } from "./goAnswers";
 
 const QUESTIONS = ["A", "B", "C"] as const;
 const TIME_LIMIT_MS = 100;
@@ -22,23 +23,21 @@ const PAUSE_MS = 1000;
 declare const setImmediate: (run: () => void) => void;
 
 /** What the model calls them. */
-const OPERATIONS = { Asks: "searchTorrents", Changes: "changeTags" };
+const OPERATIONS = { Asks: "jobs", Changes: "purgeJobs" };
 
 type Transport = "GraphQl" | "Json";
 type Shown = { nr: number; of: string };
-type End = "Done" | "NotDone" | "Unknown";
+type End = "Done" | "NotDone" | "Partly" | "Unknown";
 
-const searchFor = (query: string): TorrentSearch => ({
-  facets: ["content_type"],
-  filters: {},
+/** A question of the model is a queue. */
+const jobsOf = (queue: string): Questions["jobs"][0] => ({
+  filters: { queues: [queue], statuses: [] },
   limit: 20,
-  noCache: false,
-  order: { descending: true, field: "relevance" },
+  order: { descending: true, field: "created_at" },
   page: 1,
-  query,
 });
 
-/** Both APIs, as far as a page needs them here. They answer each search when they are told to. */
+/** Both APIs, as far as a page needs them here. They answer each request when they are told to. */
 class Server {
   readonly requests: {
     /** Until the server has answered. */
@@ -54,6 +53,8 @@ class Server {
     /** Until the server has done it or said no. */
     isHere: boolean;
     isDone: boolean;
+    /** Only a part is done, and this much is left. */
+    part?: number;
     reply: (response: Response) => void;
     /** The connection breaks. */
     tear: () => void;
@@ -62,6 +63,8 @@ class Server {
   changes = 0;
   /** How the last one went, once for each time that it was sent. */
   changeWent: Transport[] = [];
+  /** What the app was told about the parts of the last one. */
+  parts: number[] = [];
 
   /** `isDeaf`: an answer still arrives after the app has ended its request. */
   constructor(
@@ -80,14 +83,16 @@ class Server {
   readonly send = (url: string, init: RequestInit) =>
     new Promise<Response>((resolve, reject) => {
       const went: Transport = url === "/graphql" ? "GraphQl" : "Json";
-      // Over JSON, `query` is what the person looks for.
-      const { query, variables } = JSON.parse(init.body as string) as {
-        query: string;
-        variables: { queryString: string };
+      const body = JSON.parse(init.body as string) as {
+        filters?: { queue: string[] };
+        query?: string;
+        variables?: { input: { facets: { queue: { filter: string[] } } } };
       };
 
       if (
-        went === "Json" ? url !== "/api/torrents/search" : query.trimStart().startsWith("mutation")
+        went === "Json"
+          ? url === "/api/queue/purge"
+          : body.query?.trimStart().startsWith("mutation")
       ) {
         this.changeWent.push(went);
         const tear = () => reject(new TypeError("Failed to fetch"));
@@ -100,7 +105,7 @@ class Server {
 
       const request: Server["requests"][number] = {
         isGivenUp: false,
-        of: went === "Json" ? query : variables.queryString,
+        of: (body.filters?.queue ?? body.variables?.input.facets.queue.filter)?.[0] ?? "",
         timer: this.timer(),
         went,
       };
@@ -136,31 +141,33 @@ class Server {
   }
 }
 
-/** The title says what it answers, and the total is the number of the request. */
+/** The job is in the queue that it was asked for, and the total is the number of the request. */
 const ANSWERS: Record<Transport, (of: string, nr: number) => unknown> = {
   GraphQl(of, nr) {
-    const { search } = searchAnswer.torrentContent;
-    const items = search.items.slice(0, 1).map((item) => ({ ...item, title: of }));
+    const { jobs } = queueJobsAnswer.queue;
+    const items = jobs.items.map((item) => ({ ...item, queue: of }));
 
-    return { data: { torrentContent: { search: { ...search, items, totalCount: nr } } } };
+    return { data: { queue: { jobs: { ...jobs, items, totalCount: nr } } } };
   },
   Json: (of, nr) =>
     ({
-      backend: "postgresql",
-      facets: {},
+      counts: { queue: [], status: [] },
       hasNextPage: false,
-      incomplete: [],
       items: [
         {
-          dhtSeenCount: 0,
+          createdAt: "2026-07-10T11:45:00Z",
           id: of,
-          infoHash: "0".repeat(40),
-          title: of,
-          torrent: { fileExtensions: [], magnetUri: "", name: of, singleFile: true, size: 1 },
+          maxRetries: 0,
+          payload: "{}",
+          priority: 0,
+          queue: of,
+          retries: 0,
+          runAfter: "2026-07-10T11:45:00Z",
+          status: "pending",
         },
       ],
-      total: { count: nr, isEstimate: false },
-    }) satisfies components["schemas"]["TorrentSearchAnswer"],
+      total: nr,
+    }) satisfies components["schemas"]["QueueJobsAnswer"],
 };
 
 const NO: Record<Transport, unknown> = {
@@ -170,15 +177,20 @@ const NO: Record<Transport, unknown> = {
   } satisfies components["schemas"]["ErrorAnswer"],
 };
 
+const YES = {
+  GraphQl: { data: { queue: { purgeJobs: null } } },
+  Json: { deleted: 1, done: true, left: 0 } satisfies components["schemas"]["PurgeQueueAnswer"],
+};
+
 /** How a page would do it by hand: it shows each answer that comes. */
 function useLastAnswer(client: Client, query: string) {
-  const [answer, setAnswer] = useState<TorrentPage>();
+  const [answer, setAnswer] = useState<JobPage>();
   const [isFetching, setIsFetching] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
     setIsFetching(true);
-    client.ask("searchTorrents", searchFor(query), controller.signal).then(
+    client.ask("jobs", jobsOf(query), controller.signal).then(
       (next) => {
         setAnswer(next);
         setIsFetching(false);
@@ -197,16 +209,11 @@ function PageByHand({ client, query }: { client: Client; query: string }) {
 }
 
 function PageWithTheHook({ query }: { query: string }) {
-  return (
-    <Page
-      found={useQuestion("searchTorrents", searchFor(query), { keepPrevious: true })}
-      query={query}
-    />
-  );
+  return <Page found={useQuestion("jobs", jobsOf(query), { keepPrevious: true })} query={query} />;
 }
 
 type Found = {
-  answer: TorrentPage | undefined;
+  answer: JobPage | undefined;
   isError: boolean;
   isFetching: boolean;
   refetch: () => Promise<unknown>;
@@ -221,7 +228,7 @@ function Page({ found, query }: { found: Found; query: string }) {
   return (
     <main data-query={query}>
       {found.answer ? (
-        <output data-nr={found.answer.total.count} data-of={found.answer.items[0]?.title} />
+        <output data-nr={found.answer.total} data-of={found.answer.items[0]?.queue} />
       ) : null}
       {found.isError ? <p role="alert" /> : null}
       {found.isFetching ? <progress /> : null}
@@ -235,15 +242,15 @@ function App({ client, isByHand }: { client: Client; isByHand: boolean }) {
   const [query, setQuery] = useState<string>();
   const [told, setTold] = useState<End>();
   const PageHere = isByHand ? PageByHand : PageWithTheHook;
-  const { isPending, send } = useChange("changeTags", {
+  const { isPending, send } = useChange("purgeJobs", {
     onDone: () => setTold("Done"),
     onError: () => setTold("NotDone"),
-    onUnknown: () => setTold("Unknown"),
+    onUnclear: (outcome) => setTold(outcome === "partly" ? "Partly" : "Unknown"),
   });
 
   function change() {
     setTold(undefined);
-    send({ change: "put", infoHashes: [], tags: [] });
+    send({ queues: [], statuses: [] });
   }
 
   return (
@@ -286,9 +293,9 @@ export async function start(
   const find = <E extends HTMLElement>(selector: string) => container.querySelector<E>(selector);
   const page = () => find("main")?.dataset["query"] ?? null;
   const cached = (of: string) =>
-    queryClient.getQueryCache().find<{ answer: TorrentPage }>({
+    queryClient.getQueryCache().find<{ answer: JobPage }>({
       exact: true,
-      queryKey: questionOptions(client, "searchTorrents", searchFor(of)).queryKey,
+      queryKey: questionOptions(client, "jobs", jobsOf(of)).queryKey,
     })?.state;
   const isWaiting = () => {
     const of = page();
@@ -343,13 +350,17 @@ export async function start(
       return false;
     }
 
-    changedAt = server.requests.length;
+    const [went] = server.changeWent;
+
+    if (!went) {
+      return false;
+    }
 
     if (how === "yes") {
-      change.reply(Response.json({ data: { torrent: { putTags: null } } }));
+      change.reply(Response.json(YES[went]));
     } else if (how === "no") {
       change.isHere = false;
-      change.reply(Response.json({ data: null, errors: [{ message: "No." }] }));
+      change.reply(Response.json(NO[went], { status: 422 }));
     } else if (server.changes % 3 === 0) {
       return clock.end(change.timer);
     } else if (server.changes % 3 === 1) {
@@ -374,6 +385,7 @@ export async function start(
         }
 
         server.changeWent = [];
+        server.parts = [];
 
         return press(action);
       case "leave":
@@ -404,6 +416,32 @@ export async function start(
 
         change.isHere = false;
         change.isDone = true;
+
+        return true;
+      }
+      case "do_part": {
+        const { change } = server;
+
+        if (!change?.isHere || server.changeWent[0] !== "Json") {
+          return false;
+        }
+
+        change.isHere = false;
+        change.part = Number(argument);
+
+        return true;
+      }
+      case "say_part": {
+        const { change } = server;
+
+        if (change?.part === undefined || !isChanging()) {
+          return false;
+        }
+
+        const left = change.part;
+        change.part = undefined;
+        server.parts.push(left);
+        change.reply(Response.json({ ...YES.Json, done: false, left }));
 
         return true;
       }
@@ -453,11 +491,14 @@ export async function start(
         is_busy: find("progress") !== null,
         is_changing: isChanging(),
         is_done: server.change?.isDone ?? false,
-        known: each((q) => cached(q)?.data?.answer.total.count ?? 0),
+        known: each((q) => cached(q)?.data?.answer.total ?? 0),
         late: server.waiting(true),
         list,
+        left: server.parts.at(-1) ?? null,
         open: server.waiting(false),
         page: of,
+        part: server.change?.part ?? null,
+        parts: server.parts.length,
         pauses: pauses(),
         sent: server.requests.length,
         shown: shown(),
@@ -468,8 +509,14 @@ export async function start(
       };
     },
     async step(action: string, args: unknown[]) {
+      const wasChanging = isChanging();
+      const sent = server.requests.length;
       const isTaken = bug !== "refuses-everything" && take(action, args);
       await settle();
+
+      if (wasChanging && !isChanging()) {
+        changedAt = sent;
+      }
 
       return isTaken;
     },

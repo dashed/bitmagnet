@@ -4,8 +4,11 @@ import type { Change, Changes, Question, Questions } from "./types";
 
 type Send = (url: string, init: RequestInit) => Promise<Response>;
 
-/** `unknown`: no answer came. The server may have done it, or may still do it. */
-export type Outcome = "done" | "unknown";
+/**
+ * `partly`: the server has done a part of it. Whether it has done more, or still will, is open.
+ * `unknown`: no answer came. The server may have done it, or may still do it.
+ */
+export type Outcome = "done" | "partly" | "unknown";
 
 /** The one way from the app to a server. */
 export type Client = {
@@ -16,8 +19,8 @@ export type Client = {
     signal?: AbortSignal,
   ) => Promise<Questions[Q][1]>;
   /**
-   * Ends with an `ApiError` only if the server said no. Has no signal, as nobody could say what became
-   * of a change that was given up.
+   * Ends with an `ApiError` only if the server said no to all of it. Has no signal, as nobody could say
+   * what became of a change that was given up.
    */
   change: <C extends Change>(change: C, request: Changes[C]) => Promise<Outcome>;
   /** Why only a new page can go on, or `null` as long as this one can. */
@@ -112,16 +115,37 @@ export function createClient(
   return {
     ask: (question, request, signal) => call(question, request as never, signal) as never,
     change: async (change, request) => {
-      try {
-        await call(change, request as never);
+      for (let left = Infinity; ; ) {
+        let nowLeft: number;
 
-        return "done";
-      } catch (error) {
-        if (error instanceof ApiError && !IS_A_NO[error.reason]) {
-          return "unknown";
+        try {
+          nowLeft = (await call(change, request as never)) as number;
+        } catch (error) {
+          if (!(error instanceof ApiError)) {
+            throw error;
+          }
+
+          if (left < Infinity) {
+            return "partly";
+          }
+
+          if (!IS_A_NO[error.reason]) {
+            return "unknown";
+          }
+
+          throw error;
         }
 
-        throw error;
+        if (nowLeft === 0) {
+          return "done";
+        }
+
+        // Something can add to it as fast as the server gets on. So this ends in any case.
+        if (nowLeft >= left) {
+          return "partly";
+        }
+
+        left = nowLeft;
       }
     },
     endOfPage: () => end,

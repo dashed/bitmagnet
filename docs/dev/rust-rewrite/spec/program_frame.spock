@@ -41,6 +41,8 @@ type Flaw =
     | WaitsForTheWork
     | WaitsForClients
     | CutsClientsAtOnce
+    // A connection is closed as soon as its handler is done, whoever still reads.
+    | ForgetsWhoStillReads
     | ClosesHttpFirst
     | ClosesBesideTheWork
     | ClosesInOrder
@@ -87,6 +89,14 @@ type Work =
     | Dropped
     | Gone
 
+// The one client that the server knows of.
+type Client =
+    | Nobody
+    // Its handler runs.
+    | Asks
+    // Its answer is there, but longer than what the server can get rid of before the client reads.
+    | Reads
+
 type Http =
 // It has its address, and takes no request yet.
     | Bound
@@ -118,8 +128,7 @@ struct State {
     asks: 0..=ASKS,
     work: Work,
     http: Http,
-    // A client has sent a part of a request.
-    client: Bool,
+    client: Client,
     closers: Map<Closer, Closing>,
     metrics: Metrics,
     stop: Option<Reason>,
@@ -153,7 +162,7 @@ impl State {
             asks: 0,
             work: NotYet,
             http: Bound,
-            client: false,
+            client: Nobody,
             closers: {c -> Unknown for c: Closer},
             metrics: Serves,
             stop: None,
@@ -251,6 +260,15 @@ impl State {
         }
     }
 
+    // Whether the server has to wait for the client before it is closed.
+    fn holds_a_client(self) -> Bool {
+        match self.client {
+            Nobody => false,
+            Asks => true,
+            Reads => !(ForgetsWhoStillReads in FLAWS),
+        }
+    }
+
     // How long a client may hold up the end.
     fn clients_have_no_time(self, since: Time) -> Bool {
         if CLIENTS_ARE_THE_WORK { self.up != None } else { self.now >= since + HTTP }
@@ -313,8 +331,8 @@ impl State {
         } else {
             match self.http {
                 Bound => Closed,
-                Open => if self.client { Draining { since: self.now } } else { Closed },
-                Draining { since } => if self.client { self.http } else { Closed },
+                Open => if self.holds_a_client() { Draining { since: self.now } } else { Closed },
+                Draining { since } => if self.holds_a_client() { self.http } else { Closed },
                 _ => self.http,
             }
         };
@@ -327,7 +345,7 @@ impl State {
         Self {
             ..self,
             http: if is_cut { Cut } else { http },
-            client: if is_cut { false } else { self.client },
+            client: if is_cut { Nobody } else { self.client },
         }
     }
 
@@ -502,18 +520,28 @@ impl State {
     }
 
     action client_begins(self) -> State {
-        require self.http == Open && !self.client && self.over == None;
+        require self.http == Open && self.client == Nobody && self.over == None;
         Self {
             ..self,
-            client: true,
+            client: Asks,
         }
     }
 
-    action client_ends(self) -> State {
-        require self.client && self.over == None;
+    // The client doesn't read yet.
+    action handler_answers(self) -> State {
+        require self.client == Asks && self.over == None;
         Self {
             ..self,
-            client: false,
+            client: Reads,
+        }.react()
+    }
+
+    // It gets the whole answer.
+    action client_reads(self) -> State {
+        require self.client == Reads && self.over == None;
+        Self {
+            ..self,
+            client: Nobody,
         }.react()
     }
 
@@ -527,7 +555,7 @@ impl State {
             Self {
                 ..self.begin(HttpEnded),
                 http: Broken,
-                client: false,
+                client: Nobody,
             }.react()
         }
     }
@@ -564,14 +592,41 @@ impl State {
             },
             self.dropped_work_goes(),
             self.client_begins(),
-            self.client_ends(),
+            self.handler_answers(),
+            self.client_reads(),
             self.a_handler_panics(),
             self.closer_ends(),
             self.metrics_end(),
         }
     }
 
-    // Each of the next five has only the steps to one end, which chance finds seldom or never.
+    // The start succeeds. Otherwise most runs are over before anything has happened.
+    action next_once_it_works(self) -> State {
+        any {
+            self.open(),
+            self.start_works(),
+            {
+                require self.work != NotYet;
+                any {
+                    self.tick(),
+                    self.signal(),
+                    self.work_asks_for_a_stop(),
+                    any ok in {true, false} {
+                        self.work_ends(ok)
+                    },
+                    self.dropped_work_goes(),
+                    self.client_begins(),
+                    self.handler_answers(),
+                    self.client_reads(),
+                    self.a_handler_panics(),
+                    self.closer_ends(),
+                    self.metrics_end(),
+                }
+            },
+        }
+    }
+
+    // Each of the next eight has only the steps to one end, which chance finds seldom or never.
 
     // A signal comes before the work begins, and after something was opened. All ends well.
     action next_stops_during_the_start(self) -> State {
@@ -672,7 +727,7 @@ impl State {
                 self.client_begins()
             },
             {
-                require self.client && self.stop == None;
+                require self.client == Asks && self.stop == None;
                 self.signal()
             },
             {
@@ -685,6 +740,84 @@ impl State {
             },
             {
                 require self.http == Cut;
+                self.metrics_end()
+            },
+        }
+    }
+
+    // The start fails after something was opened.
+    action next_fails_to_start(self) -> State {
+        any {
+            {
+                require self.waiting_closers() == {};
+                self.open()
+            },
+            {
+                require self.waiting_closers() != {};
+                self.start_fails()
+            },
+            self.closer_ends(),
+            {
+                require self.metrics == Told;
+                self.metrics_end()
+            },
+        }
+    }
+
+    // The handler was done before the stop, and its client reads only after the work. All ends well.
+    action next_waits_for_who_already_reads(self) -> State {
+        any {
+            self.start_works(),
+            {
+                require self.stop == None;
+                self.client_begins()
+            },
+            {
+                require self.stop == None;
+                self.handler_answers()
+            },
+            {
+                require self.client == Reads && self.stop == None;
+                self.signal()
+            },
+            {
+                require self.stop != None;
+                self.work_ends(true)
+            },
+            {
+                require self.work == Ended { ok: true };
+                self.client_reads()
+            },
+            {
+                require self.metrics == Told;
+                self.metrics_end()
+            },
+        }
+    }
+
+    // The handler is done during the stop, and its client reads only then. All ends well.
+    action next_waits_for_who_still_reads(self) -> State {
+        any {
+            self.start_works(),
+            {
+                require self.stop == None;
+                self.client_begins()
+            },
+            {
+                require self.client == Asks && self.stop == None;
+                self.signal()
+            },
+            {
+                require self.stop != None;
+                self.work_ends(true)
+            },
+            {
+                require self.work == Ended { ok: true };
+                self.handler_answers()
+            },
+            self.client_reads(),
+            {
+                require self.metrics == Told;
                 self.metrics_end()
             },
         }
@@ -751,6 +884,11 @@ impl State {
         }
     }
 
+    // Only a server that says so has cut a client.
+    fn closed_means_that_every_client_has_its_answer(self) -> Bool {
+        self.http == Closed ==> self.client == Nobody
+    }
+
     fn one_request_ends_no_other(self) -> Bool {
         CLIENTS_ARE_THE_WORK ==> self.http != Broken
     }
@@ -797,7 +935,8 @@ impl State {
     }
 
     fn a_clean_report_is_true(self) -> Bool {
-        self.over == Some(true) ==> self.ended_well()
+        self.over == Some(true)
+        ==> self.ended_well() && (CLIENTS_ARE_THE_WORK ==> self.client == Nobody)
     }
 
     fn a_good_end_is_reported_as_clean(self) -> Bool {
@@ -830,6 +969,7 @@ model program {
         State::the_work_is_dropped_in_time,
         State::http_answers_while_the_work_runs,
         State::a_client_holds_nothing_up_for_long,
+        State::closed_means_that_every_client_has_its_answer,
         State::one_request_ends_no_other,
         State::nothing_closes_beside_the_work,
         State::what_was_opened_last_closes_first,
@@ -926,6 +1066,20 @@ model bug_cuts_clients_at_once {
     expect = step_property(State::a_client_has_time);
 }
 
+model bug_forgets_who_still_reads {
+    ..program;
+    const FLAWS = {ForgetsWhoStillReads};
+    expect = invariant(State::closed_means_that_every_client_has_its_answer);
+}
+
+// Such a frame doesn't know what it did, so it says that all went well.
+model bug_says_clean_to_who_still_reads {
+    ..clients_are_the_work;
+    const FLAWS = {ForgetsWhoStillReads};
+    invariants = [State::a_clean_report_is_true,];
+    expect = invariant(State::a_clean_report_is_true);
+}
+
 model bug_closes_http_first {
     ..program;
     const FLAWS = {ClosesHttpFirst};
@@ -1006,6 +1160,26 @@ model cuts_a_client {
     next = State::next_cuts_a_client;
 }
 
+model once_it_works {
+    ..program;
+    next = State::next_once_it_works;
+}
+
+model fails_to_start {
+    ..program;
+    next = State::next_fails_to_start;
+}
+
+model waits_for_who_already_reads {
+    ..program;
+    next = State::next_waits_for_who_already_reads;
+}
+
+model waits_for_who_still_reads {
+    ..program;
+    next = State::next_waits_for_who_still_reads;
+}
+
 model stops_during_the_start {
     ..program;
     next = State::next_stops_during_the_start;
@@ -1045,41 +1219,93 @@ test frame {
     seeds = 150;
     steps = 30;
     strategy = random;
+    coverage = partial;
     disabled_every = 8;
 }
 
-// These five refuse other steps only to keep to their path, and the real frame is right to take them.
+// Three of four runs of the last one never get to the work, as the start fails or a signal comes. These all do.
+// So here every step has to come, and `frame_fails_to_start` has the one that can't.
+//
+// This model and those below refuse some steps only to keep to their path, and the real frame is right to take them.
+// So nobody tries whether it refuses them too. `frame` does that.
+test frame_once_it_works {
+    ..frame;
+    model = once_it_works;
+    coverage = strict;
+    disabled_every = 0;
+}
+
 test frame_cuts_a_client {
     ..frame;
     model = cuts_a_client;
     seeds = 1;
     steps = 10;
+    coverage = strict;
+    disabled_every = 0;
+}
+
+test frame_fails_to_start {
+    ..frame_cuts_a_client;
+    model = fails_to_start;
+    disabled_every = 0;
+}
+
+// Before hyper 1.11 the server closed the connection here, without the end of the answer.
+test frame_waits_for_who_already_reads {
+    ..frame_cuts_a_client;
+    model = waits_for_who_already_reads;
+    disabled_every = 0;
+}
+
+// The same for a client that would like to ask again.
+test frame_waits_for_who_already_reads_and_stays {
+    ..frame_waits_for_who_already_reads;
+    args = [
+        "start=2",
+        "finish=2",
+        "count=1",
+        "last=2",
+        "http=1",
+        "horizon=8",
+        "closers=2",
+        "signals=3",
+        "asks=2",
+        "connection=keep-alive"
+    ];
+}
+
+test frame_waits_for_who_still_reads {
+    ..frame_cuts_a_client;
+    model = waits_for_who_still_reads;
     disabled_every = 0;
 }
 
 test frame_stops_during_the_start {
     ..frame_cuts_a_client;
     model = stops_during_the_start;
+    disabled_every = 0;
 }
 
 test frame_drops_the_work {
     ..frame_cuts_a_client;
     model = drops_the_work;
+    disabled_every = 0;
     steps = 20;
 }
 
 test frame_loses_its_http_server {
     ..frame_cuts_a_client;
     model = loses_its_http_server;
+    disabled_every = 0;
 }
 
 test frame_leaves_the_metrics {
     ..frame_cuts_a_client;
     model = leaves_the_metrics;
+    disabled_every = 0;
 }
 
-// It looks for new states. In 75 runs it never took `dropped_work_goes`. The runs above have to take every
-// step.
+// It looks for new states. In 75 runs it never took `dropped_work_goes`. `frame_once_it_works` has to take it.
 test frame_to_every_corner {
     ..frame;
     strategy = coverage;

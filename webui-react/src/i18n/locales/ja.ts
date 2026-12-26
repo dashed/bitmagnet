@@ -192,7 +192,6 @@ const ja = {
       reprocessLocalSearch: "ローカル検索でコンテンツを一致させる",
       reprocessOrphansOnly: "孤立したトレントのみ処理する",
       reprocessPending: "キューに追加されたジョブ",
-      reprocessPurge: "キュー内のジョブを削除",
       title: "管理者",
     },
     facets: {

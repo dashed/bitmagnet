@@ -15,6 +15,7 @@ import { MetricsControls } from "../metrics/MetricsControls";
 import {
   getTimeframeSeconds,
   metricAutoRefreshSeconds,
+  metricTimeframes,
   normalizeQueueMetrics,
   queueMetricStatuses,
   type MetricAutoRefreshInterval,
@@ -336,6 +337,7 @@ export default function DashboardPage() {
             value: selectedQueue,
           }}
           timeframe={timeframe}
+          timeframes={metricTimeframes}
         />
 
         {isQueueMetricsError ? (

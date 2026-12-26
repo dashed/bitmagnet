@@ -1,0 +1,138 @@
+# The code around `bitmagnet-metadata-rules`: what reads the facts out of the metadata, and what does as the rules say.
+# No proof covers it, so the driver, the histories and the parser's tests have to notice each of these.
+#
+# The first run (51898403826) noticed all of them, and not all as predicted. Unreadable metadata that counts as a failed
+# peer shows first in a peer that is asked for nothing. If the last file alone counts, only some torrents are missing.
+
+[programs.crawler]
+cargo = "-p bitmagnet-dht-crawler --lib"
+
+[programs.lookups]
+spec = "metadata_admission"
+
+[programs.parser]
+cargo = "-p bitmagnet-metainfo --test parse"
+
+# What Go does. The right hash makes no difference then.
+[[bugs]]
+name = "metadata that the parser cannot read is a peer that failed"
+file = "crates/bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs"
+edits = [
+  { old = "            Self::Parse(error) => error.reason(),\n", new = "            Self::Parse(ParseInfoError::Refused(reason)) => *reason,\n            Self::Parse(_) => Reason::Peer,\n" },
+]
+caught_by = [
+  { program = "crawler", test = "request_meta_info::histories::each_hash_gets_what_its_metadata_deserves", property = "metadata_admission", message = "a peer was asked for nothing" },
+  { program = "lookups", driver = "real_lookups_one_by_one", ends = "diverges", at = "asks" },
+]
+
+[[bugs]]
+name = "the hash of the other version is taken for its own"
+file = "crates/bitmagnet-metainfo/src/admission.rs"
+edits = [
+  { old = "        is_sha1: parsed.info_hash_v1() == Some(requested),\n", new = "        is_sha1: true,\n" },
+]
+caught_by = [
+  { program = "crawler", test = "request_meta_info::histories::each_hash_gets_what_its_metadata_deserves", property = "metadata_admission", message = "is saved twice, or as another one" },
+  { program = "lookups", driver = "real_lookups_one_by_one", ends = "diverges", at = "asks" },
+]
+
+[[bugs]]
+name = "a zero byte is good enough for a text"
+file = "crates/bitmagnet-metainfo/src/admission.rs"
+edits = [
+  { old = "    std::str::from_utf8(name).is_ok() && !name.contains(&0)\n", new = "    std::str::from_utf8(name).is_ok()\n" },
+]
+caught_by = [
+  { program = "crawler", test = "request_meta_info::histories::each_hash_gets_what_its_metadata_deserves", property = "metadata_admission", message = "saved: {[" },
+  { program = "lookups", driver = "real_lookups_check_texts", ends = "diverges", at = "asks" },
+]
+
+[[bugs]]
+name = "the paths are not looked at"
+file = "crates/bitmagnet-metainfo/src/admission.rs"
+edits = [
+  { old = "        is_text: info.names().all(is_text),\n", new = "        is_text: is_text(info.name()),\n" },
+]
+caught_by = [
+  { program = "crawler", test = "request_meta_info::histories::each_hash_gets_what_its_metadata_deserves", property = "metadata_admission", message = "saved: {[" },
+  { program = "lookups", driver = "real_lookups_check_texts", ends = "diverges", at = "asks" },
+]
+
+[[bugs]]
+name = "only the last file counts for the size"
+file = "crates/bitmagnet-metainfo/src/admission.rs"
+edits = [
+  { old = "        (files + 1, size + file.length)\n", new = "        (files + 1, size * 0 + file.length)\n" },
+]
+caught_by = [
+  { program = "crawler", test = "request_meta_info::histories::each_hash_gets_what_its_metadata_deserves", property = "metadata_admission", message = "]}, and not {[" },
+  { program = "lookups", driver = "real_lookups_one_by_one", ends = "diverges", at = "asks" },
+]
+
+[[bugs]]
+name = "files that are too large together are read"
+file = "crates/bitmagnet-metainfo/src/info.rs"
+edits = [
+  { old = """
+        self.0 = self
+            .0
+            .checked_add(length)
+            .ok_or(ParseInfoError::InvalidLength)?;
+""", new = """
+        self.0 = self.0.wrapping_add(length);
+""" },
+]
+caught_by = [
+  { program = "parser", test = "refuses_files_that_nobody_could_save", message = "left: None right: Some(InvalidLength)" },
+]
+
+[[bugs]]
+name = "the stage asks on whatever the reason was"
+file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
+edits = [
+  { old = "        next = asked.failed(reason);\n", new = "        next = asked.failed(Reason::Peer);\n" },
+]
+caught_by = [
+  { program = "lookups", driver = "real_lookups", ends = "diverges", at = "asks" },
+]
+
+[[bugs]]
+name = "a torrent that we do not want only rests"
+file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
+edits = [
+  { old = "Next::Block(_) => return Err(Why::Banned),", new = "Next::Block(_) => return Err(Why::Refused)," },
+]
+caught_by = [
+  { program = "crawler", test = "request_meta_info::histories::each_hash_gets_what_its_metadata_deserves", property = "metadata_admission", message = "blocked: [], and not [[" },
+  { program = "lookups", driver = "real_lookups_one_by_one", ends = "diverges", at = "asks" },
+]
+
+[[bugs]]
+name = "a hash for which there was no room gets no other turn"
+file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
+edits = [
+  { old = "Reason::NoRoom => Why::NoRoom,", new = "Reason::NoRoom => Why::AllFailed," },
+]
+caught_by = [
+  { program = "lookups", driver = "real_lookups", ends = "diverges", at = "asks" },
+]
+
+[[bugs]]
+name = "a peer whose address is busy counts as a failed one"
+file = "crates/bitmagnet-dht-crawler/src/rate_limited_meta_info_requester.rs"
+edits = [
+  { old = "WouldExceedDeadline => Reason::Busy", new = "WouldExceedDeadline => Reason::Peer" },
+]
+caught_by = [
+  { program = "crawler", test = "rate_limited_meta_info_requester::tests::only_two_wait_for_a_busy_address", message = "left: (0, 6) right: (14, 6)" },
+]
+
+[[bugs]]
+name = "a peer that stayed busy is never counted as done"
+file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
+edits = [
+  { old = "observer.request_busy(asked.is_second_turn());", new = "observer.request_busy(false);" },
+]
+caught_by = [
+  { program = "crawler", test = "request_meta_info::tests::a_busy_peer_gets_one_more_turn_after_the_others", message = "left: 0 right: 1" },
+]

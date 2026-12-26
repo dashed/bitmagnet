@@ -9,6 +9,7 @@ import {
   QueueJobsDocument,
   QueueMetricsDocument,
   QueuePurgeJobsDocument,
+  TorrentContentCountDocument,
   TorrentContentSearchDocument,
   TorrentDeleteDocument,
   TorrentDeleteTagsDocument,
@@ -26,13 +27,14 @@ import {
   type TorrentDetailQuery,
   type TypedDocumentString,
 } from "../graphql/generated/graphql";
-import type { Backend, HttpRequest, Operation } from "./backend";
+import { type Backend, type HttpRequest, type Operation, secondsAgo, unlessEmpty } from "./backend";
 import { type Failure, OTHER_SERVER } from "./failure";
 import type {
   Content,
   ContentLookup,
   FacetCount,
   JobCounts,
+  JobStatus,
   TorrentDetail,
   TorrentFacet,
   TorrentPage,
@@ -54,7 +56,8 @@ function operation<Request, Answer, Data, Variables extends object>(
   };
 }
 
-const done = () => undefined;
+/** Go does a change at once. */
+const done = () => 0;
 
 /** The browsers' own limit, as long as Go has none. */
 const TIME_LIMIT_MS = 300_000;
@@ -139,6 +142,7 @@ function torrentPage(result: SearchResult): TorrentPage {
       seeders: item.seeders ?? null,
       title: item.title,
       torrent: {
+        createdAt: item.torrent.createdAt,
         fileExtensions: item.torrent.fileExtensions,
         filesCount: item.torrent.filesCount ?? null,
         magnetUri: item.torrent.magnetUri,
@@ -189,6 +193,7 @@ function torrentDetail(item: DetailItem): TorrentDetail {
       languages: item.languages?.map(({ id, name }) => ({ id, name })) ?? [],
       title: item.title,
     },
+    createdAt: torrent.createdAt,
     dhtFirstSeenAt: item.dhtFirstSeenAt ?? null,
     dhtLastSeenAt: item.dhtLastSeenAt ?? null,
     dhtSeenCount: item.dhtSeenCount,
@@ -202,13 +207,16 @@ function torrentDetail(item: DetailItem): TorrentDetail {
     publishedAt: item.publishedAt,
     seeders: item.seeders ?? null,
     size: torrent.size,
-    sources: torrent.sources.map(({ firstSeenAt, key, lastSeenAt, name, seenCount }) => ({
-      firstSeenAt,
-      key,
-      lastSeenAt,
-      name,
-      seenCount,
-    })),
+    // Go has them in any order.
+    sources: torrent.sources
+      .map(({ firstSeenAt, key, lastSeenAt, name, seenCount }) => ({
+        firstSeenAt,
+        key,
+        lastSeenAt,
+        name,
+        seenCount,
+      }))
+      .sort((one, other) => (one.key < other.key ? -1 : 1)),
   };
 }
 
@@ -216,20 +224,39 @@ function torrentDetail(item: DetailItem): TorrentDetail {
 
 const offset = (page: number, limit: number) => Math.max(0, page - 1) * limit;
 
-const startTime = (lastSeconds: number | null) =>
-  lastSeconds === null ? undefined : new Date(Date.now() - lastSeconds * 1000).toISOString();
+/** What each letter stands for, in the way that Go writes a duration: `P1M2DT3M4.5S`. */
+const SECONDS = {
+  date: { D: 86_400, M: 730 * 3600, W: 7 * 86_400, Y: 365 * 86_400 },
+  time: { H: 3600, M: 60, S: 1 },
+};
 
-const unlessEmpty = <T>(values: T[]) => (values.length ? values : undefined);
+/** To the microsecond, as the database has it. */
+function seconds(duration: string): number {
+  const [date = "", time = ""] = duration.split("T");
+  const sum = (part: string, lengths: Record<string, number>) =>
+    [...part.matchAll(/([\d.]+)([A-Z])/g)].reduce(
+      (all, [, count, letter]) => all + Number(count) * (lengths[letter ?? ""] ?? Number.NaN),
+      0,
+    );
+
+  return Math.round((sum(date, SECONDS.date) + sum(time, SECONDS.time)) * 1e6) / 1e6;
+}
 
 const lookup = (where: ContentLookup) => ({
   apisDisabled: where !== "apis",
   localSearchDisabled: where === "none",
 });
 
+/** In the order of the JSON API. */
+const STATUSES: readonly JobStatus[] = ["pending", "retry", "failed", "processed"];
+
 function jobCounts(from: QueueJobsQuery["queue"]["jobs"]["aggregations"]): JobCounts {
   return {
     queue: from.queue?.map(({ count, value }) => ({ count, value })) ?? [],
-    status: from.status?.map(({ count, value }) => ({ count, value })) ?? [],
+    status:
+      from.status
+        ?.map(({ count, value }) => ({ count, value }))
+        .sort((one, other) => STATUSES.indexOf(one.value) - STATUSES.indexOf(other.value)) ?? [],
   };
 }
 
@@ -265,20 +292,25 @@ export const graphql: Backend = {
       }),
     ),
     countTorrents: operation(
-      TorrentContentSearchDocument,
-      () => ({ cached: true, hasNextPage: false, limit: 1, page: 1, totalCount: true }),
+      TorrentContentCountDocument,
+      () => ({}),
       ({ torrentContent: { search } }) => ({
         count: search.totalCount,
         isEstimate: search.totalCountIsEstimate,
       }),
     ),
-    deleteTorrents: operation(TorrentDeleteDocument, ({ infoHashes }) => ({ infoHashes }), done),
+    deleteTorrents: operation(
+      TorrentDeleteDocument,
+      ({ torrents }) => ({ infoHashes: torrents.map(({ infoHash }) => infoHash) }),
+      done,
+    ),
     health: operation(
       HealthCheckDocument,
       () => ({}),
       ({ health, workers }) => ({
         checks: health.checks.map(({ error, key, status, timestamp }) => ({
-          checkedAt: timestamp,
+          // Go has no other word for never.
+          checkedAt: timestamp.startsWith("0001-01-01") ? null : timestamp,
           error: error ?? null,
           key,
           status,
@@ -345,28 +377,28 @@ export const graphql: Backend = {
         input: {
           bucketDuration,
           queues: queue ? [queue] : undefined,
-          startTime: startTime(lastSeconds),
+          startTime: lastSeconds === null ? undefined : secondsAgo(lastSeconds),
         },
       }),
       ({ queue: { metrics } }) =>
         metrics.buckets.map((bucket) => ({
           count: bucket.count,
           createdAtBucket: bucket.createdAtBucket,
-          latency: bucket.latency ?? null,
           queue: bucket.queue,
           ranAtBucket: bucket.ranAtBucket ?? null,
           status: bucket.status,
+          waitedSeconds: bucket.latency ? seconds(bucket.latency) : null,
         })),
     ),
     reprocessMany: operation(
       QueueEnqueueReprocessTorrentsBatchDocument,
-      ({ lookup: where, purge, rematch, torrents }) => ({
+      ({ lookup: where, rematch, torrents }) => ({
         input: {
           ...lookup(where),
           classifierRematch: rematch,
           contentTypes: typeof torrents === "string" ? undefined : torrents,
           orphans: torrents === "orphans" ? true : undefined,
-          purge,
+          purge: false,
         },
       }),
       done,
@@ -455,14 +487,13 @@ export const graphql: Backend = {
         totalCount: true,
       }),
       ({ torrent: { files } }) => ({
-        hasNextPage: files.hasNextPage ?? false,
         items: files.items.map(({ fileType, index, path, size }) => ({
           fileType: fileType ?? null,
           index,
           path,
           size,
         })),
-        total: files.totalCount,
+        listed: files.totalCount,
       }),
     ),
     torrentMetrics: operation(
@@ -471,7 +502,7 @@ export const graphql: Backend = {
         input: {
           bucketDuration,
           sources: source ? [source] : undefined,
-          startTime: startTime(lastSeconds),
+          startTime: secondsAgo(lastSeconds),
         },
       }),
       ({ torrent }) => ({
