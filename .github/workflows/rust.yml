@@ -1143,7 +1143,7 @@ jobs:
         with:
           workspaces: bitmagnet-rs
           save-if: ${{ github.event_name == 'push' }}
-      - name: Drive the program of the image through its Spock model
+      - name: Drive the program of the image through its Spock models
         working-directory: ${{ github.workspace }}
         env:
           RUSTUP_TOOLCHAIN: "1.99.1"
@@ -1154,7 +1154,7 @@ jobs:
           docker rm "$container"
           npm install --global spock-cli@0.18.0
           BITMAGNET_TORZNAB_PROGRAM="$RUNNER_TEMP/bitmagnet-torznab" \
-            spock test docs/dev/rust-rewrite/spec/torznab_feed.spock
+            spock test docs/dev/rust-rewrite/spec/torznab_feed.spock docs/dev/rust-rewrite/spec/torznab_newest.spock
 
   docker-writeset-replay:
     name: docker build (write-set and tape parity replay)
@@ -1634,7 +1634,7 @@ jobs:
           cargo test --no-run -p bitmagnet-commit-trace --test reader --test observer_pg --test recorded
           cargo test --no-run -p bitmagnet-live-parity --test job_parity --test cleanup_parity --test feed_parity
           cargo test --no-run -p bitmagnet-torznab --lib --test parity_pg --test stop_pg
-          cargo test --no-run -p bitmagnet-search-query --test files_pg
+          cargo test --no-run -p bitmagnet-search-query --lib --test files_pg
           cargo test --no-run -p bitmagnet-graphql --test torrent_files_pg --test queue_jobs_pg --test torrent_tag_mutations_pg --test queue_mutations_pg --test torrent_delete_mutations_pg --test torrent_reprocess_mutations_pg --test metrics_pg --test full_reader_pg
           cd ..
           CGO_ENABLED=0 go test -tags integration -c -o "$RUNNER_TEMP/joboracle" ./internal/processor/processortest
@@ -1709,6 +1709,11 @@ jobs:
             cargo test -p bitmagnet-live-parity --test feed_parity -- --include-ignored --nocapture
           cargo test -p bitmagnet-search-query --test files_pg -- --ignored
           cargo test -p bitmagnet-torznab --lib xml:: -- --nocapture
+      - name: Search for words with many hits, of which only the newest are ranked
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: |
+          BITMAGNET_POSTGRES_DSN="$POSTGRES_DSN" \
+            cargo test -p bitmagnet-search-query --lib newest::tests -- --ignored --nocapture
       - name: Check the Spock models
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}

@@ -25,7 +25,7 @@ use std::time::Duration;
 use bitmagnet_campaign::prelude::*;
 use bitmagnet_campaign::{assert_seen, run, Refusal, Seen};
 use bitmagnet_live_parity::oracle::GoProcess;
-use bitmagnet_torznab::{pg_router, Config as FeedConfig, Profile};
+use bitmagnet_torznab::{pg_router, Config as FeedConfig, Profile, SearchLimits};
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
 use tokio::runtime::Runtime;
@@ -146,7 +146,8 @@ impl Servers {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await;
             let listener = listener.expect("a free port");
             let address = listener.local_addr().expect("an address").to_string();
-            let router = pg_router(config.merge_defaults(), pool, Duration::from_secs(60));
+            let limits = SearchLimits::within(Duration::from_secs(60));
+            let router = pg_router(config.merge_defaults(), pool, limits);
             tokio::spawn(async { axum::serve(listener, router).await });
             (address, files_of)
         });

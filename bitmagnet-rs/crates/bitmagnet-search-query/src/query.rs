@@ -17,7 +17,7 @@ use crate::criteria::{
     VideoResolution,
 };
 use crate::natural::natural_cmp;
-use crate::order::{total_order, TorrentContentOrderField};
+use crate::order::{total_order, TorrentContentOrderField, PUBLISHED_AT};
 use crate::params::TorznabSearchParams;
 use crate::result::{derive_title, dht_seen_stats, SearchResultItem, TorrentSourceInfo};
 use bitmagnet_common::metrics::register_int_counter;
@@ -694,7 +694,23 @@ fn assemble_items(
 /// (`torrents`/`content` only when a criterion or ordering needs them), the
 /// `tsv @@ $::tsquery` predicate, the filter tree, `ORDER BY`, `LIMIT`,
 /// `OFFSET`. See `CONTRACT.md` for the full mapping. Implemented in Q2.
-pub fn build_query(_params: &TorznabSearchParams) -> Result<SearchQuery> {
+pub fn build_query(params: &TorznabSearchParams) -> Result<SearchQuery> {
+    build_query_by(params, Way::Any)
+}
+
+/// How PostgreSQL finds the newest hits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Way {
+    /// As it likes.
+    Any,
+    /// It reads all hits and sorts them.
+    AllHits,
+    /// It follows the dates, and looks at each torrent whether it is a hit, until it has enough. Only
+    /// without sequential scans, see [`bitmagnet_db::Statement`].
+    ByDate,
+}
+
+pub(crate) fn build_query_by(_params: &TorznabSearchParams, way: Way) -> Result<SearchQuery> {
     let required_joins = _params
         .filter
         .as_ref()
@@ -725,8 +741,13 @@ pub fn build_query(_params: &TorznabSearchParams) -> Result<SearchQuery> {
         sql.push_str(LEFT_JOIN_CONTENT);
     }
     if !where_conditions.is_empty() {
+        let conditions = where_conditions.join("\n  AND ");
         sql.push_str("\nWHERE ");
-        sql.push_str(&where_conditions.join("\n  AND "));
+        // No index has the answer to this, which leaves the one of the dates.
+        sql.push_str(&match way {
+            Way::ByDate => format!("({conditions}) IS TRUE"),
+            Way::Any | Way::AllHits => conditions,
+        });
     }
 
     if let Some(order) = _params.order {
@@ -745,7 +766,14 @@ pub fn build_query(_params: &TorznabSearchParams) -> Result<SearchQuery> {
     let columns: Vec<String> =
         total_order(_params.order.as_slice(), tsquery_placeholder.as_deref())
             .iter()
-            .map(|column| format!("{} {}", column.expression, column.direction_sql()))
+            .map(|column| {
+                // No index has this order.
+                let more = match way {
+                    Way::AllHits if column.expression == PUBLISHED_AT => " + interval '0'",
+                    _ => "",
+                };
+                format!("{}{more} {}", column.expression, column.direction_sql())
+            })
             .collect();
     sql.push_str("\nORDER BY ");
     sql.push_str(&columns.join(", "));
