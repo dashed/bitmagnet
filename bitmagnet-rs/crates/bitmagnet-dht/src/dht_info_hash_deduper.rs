@@ -7,6 +7,7 @@
 //! BoomFilters dependency; exact random decrement offsets and retention age
 //! deliberately do not.
 
+use std::collections::HashSet;
 #[cfg(test)]
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
@@ -23,6 +24,9 @@ const CELL_COUNT: usize = 10_000_000;
 const BITS_PER_CELL: usize = 2;
 const HASH_FUNCTIONS: usize = 5;
 const DECREMENT_CELLS: usize = 49;
+/// How many info hashes [`DhtInfoHashDeduper::take_again`] remembers. If there are more, all of them have to
+/// wait until the filter forgets them.
+const MAX_AGAIN: usize = 10_000;
 #[cfg(test)]
 const MAX_CELL_VALUE: u8 = 3;
 #[cfg(test)]
@@ -43,6 +47,8 @@ pub struct DhtInfoHashDeduper {
 struct DhtInfoHashDeduperState {
     filter: StableBloomFilter,
     decrement_starts: DecrementStartSource,
+    /// Info hashes that the filter knows, and that are new once more all the same.
+    again: HashSet<Id20>,
 }
 
 enum DecrementStartSource {
@@ -78,9 +84,24 @@ impl DhtInfoHashDeduper {
             .lock()
             .expect("DHT info-hash deduper state lock poisoned");
         let state = &mut *state;
-        state
+        let is_known = state
             .filter
-            .test_and_add(info_hash.as_bytes(), &mut state.decrement_starts)
+            .test_and_add(info_hash.as_bytes(), &mut state.decrement_starts);
+        let again = state.again.remove(&info_hash);
+        is_known && !again
+    }
+
+    /// The next [`Self::test_and_add`] says that this info hash is new. That is for one whose lookup ended for
+    /// a reason that has nothing to do with it.
+    pub fn take_again(&self, info_hash: Id20) {
+        let mut state = self
+            .inner
+            .lock()
+            .expect("DHT info-hash deduper state lock poisoned");
+        if state.again.len() >= MAX_AGAIN {
+            state.again.clear();
+        }
+        state.again.insert(info_hash);
     }
 
     fn with_source(decrement_starts: DecrementStartSource) -> Self {
@@ -88,6 +109,7 @@ impl DhtInfoHashDeduper {
             inner: Arc::new(Mutex::new(DhtInfoHashDeduperState {
                 filter: StableBloomFilter::new(deduper_geometry()),
                 decrement_starts,
+                again: HashSet::new(),
             })),
         }
     }
@@ -274,6 +296,34 @@ mod tests {
         assert!(!first.test_and_add(info_hash));
         assert!(clone.test_and_add(info_hash));
         assert!(!separate.test_and_add(info_hash));
+    }
+
+    #[test]
+    fn an_info_hash_that_comes_again_is_new_once_more() {
+        let info_hash = id("00000000000000000000000000000000000000a1");
+        let deduper = DhtInfoHashDeduper::new();
+        let again = deduper.clone();
+        assert!(!deduper.test_and_add(info_hash));
+        again.take_again(info_hash);
+        assert!(!deduper.test_and_add(info_hash));
+        assert!(deduper.test_and_add(info_hash));
+
+        // Also if the filter did not know it.
+        let other = id("00000000000000000000000000000000000000b2");
+        again.take_again(other);
+        assert!(!deduper.test_and_add(other));
+        assert!(deduper.test_and_add(other));
+    }
+
+    #[test]
+    fn it_remembers_a_limited_number_of_those_that_come_again() {
+        let deduper = DhtInfoHashDeduper::new();
+        for number in 0..=MAX_AGAIN as u64 {
+            let mut info_hash = [0; 20];
+            info_hash[..8].copy_from_slice(&number.to_be_bytes());
+            deduper.take_again(Id20::from_slice(&info_hash).unwrap());
+        }
+        assert_eq!(deduper.inner.lock().unwrap().again.len(), 1);
     }
 
     #[test]
