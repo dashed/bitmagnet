@@ -158,9 +158,9 @@ async fn stop_at_asking(connection: &mut PgConnection) -> Result<(), sqlx::Error
         .map(drop)
 }
 
-/// A worker's connections. In each poll it opens one to claim a job, and one to read
-/// the torrents. It gets no other one before the driver lets it go on from
-/// [`Step::Asking`]. `taken` counts them.
+/// In each poll the worker opens one connection to claim the job, one to note
+/// that it starts, and one to read the torrents. Stop the next one at
+/// [`Step::Asking`], after the read, so a change can make the result stale.
 ///
 /// Each is counted when it is opened, as sqlx tells nobody of an open one that is
 /// taken with `try_acquire`. So none is open before the first poll, and none is used
@@ -171,7 +171,7 @@ fn worker_pool(options: PgConnectOptions, taken: &Arc<AtomicUsize>) -> PgPool {
         .max_connections(4)
         .acquire_timeout(TIMEOUT)
         .after_connect(move |connection, _| {
-            let stops = taken.fetch_add(1, Ordering::SeqCst) >= 2;
+            let stops = taken.fetch_add(1, Ordering::SeqCst) >= 3;
             Box::pin(async move {
                 if stops {
                     stop_at_asking(connection).await?;
