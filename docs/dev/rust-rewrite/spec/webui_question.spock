@@ -529,6 +529,23 @@ impl State {
         }
     }
 
+    // Only what a change in parts needs. Among all steps, chance seldom picks these one after the other.
+    action next_of_a_change(self) -> State {
+        any {
+            self.load({Changes}),
+            any q in {q for q: Question if self.page == None && self.list != {}} {
+                self.ask(q)
+            },
+            self.change(),
+            any left in 1..=MOST_LEFT {
+                self.do_part(left)
+            },
+            self.say_part(),
+            // Not before the app has heard of a part.
+            any _parts in {self.parts} - {0} { self.say_no(), self.lose_the_end(), },
+        }
+    }
+
     // ---- Rules
 
     fn waits_for_one_request(self) -> Bool {
@@ -762,6 +779,11 @@ model driven {
     view = State::is_only_for_tests;
 }
 
+model driven_in_parts {
+    ..driven;
+    next = State::next_of_a_change;
+}
+
 // The real client, with React Query and React, in a page without a browser.
 test real_client {
     model = driven;
@@ -773,6 +795,16 @@ test real_client {
     disabled_every = 5;
     coverage = strict;
     expect = ok;
+}
+
+// It isn't asked for a step that only this way leaves out, as it's right to take those.
+test real_client_in_parts {
+    ..real_client;
+    model = driven_in_parts;
+    // Otherwise Spock looks for new states, and a part that leaves as much as the one before is none.
+    strategy = random;
+    seeds = 20;
+    disabled_every = 0;
 }
 
 // Broken on purpose, with edits in the real source. `webui-react/scripts/drive.mjs` lists them.
@@ -813,13 +845,13 @@ test bug_sends_a_lost_change_the_other_way_for_real {
 }
 
 test bug_forgets_the_first_part_for_real {
-    ..real_client;
+    ..real_client_in_parts;
     args = ["forgets-the-first-part"];
     expect = diverges;
 }
 
 test bug_goes_on_forever_for_real {
-    ..real_client;
+    ..real_client_in_parts;
     args = ["goes-on-forever"];
     expect = diverges;
 }

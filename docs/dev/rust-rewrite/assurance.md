@@ -1121,7 +1121,7 @@ A page never shows an old answer as if it were the one to its question, and neve
 - **Specification:** `docs/dev/rust-rewrite/spec/webui_question.spock`
 - **Evidence:** `model webui_question::*`, `driver webui_question::*`
 - **Refused:** L2: 10 in the same campaigns; L3: 11 in the same campaigns
-- **Bounds:** One page, 3 questions, 4 requests and one change at a time in the model. 3 requests with each list of what goes over JSON, and at most 2 left of a change after a part of it. 100 histories of 40 steps for the real client. What an answer says is not in here.
+- **Bounds:** One page, 3 questions, 4 requests and one change at a time in the model. 3 requests with each list of what goes over JSON, and at most 2 left of a change after a part of it. 100 histories of 40 steps for the real client, and 20 with nothing but a change in parts. What an answer says is not in here.
 - **Missing:** Two pages with the same question at once. A change that the server makes only after the app has given up on it and asked again: the page says that this can be, but doesn't show it.
 - **Architecture:** None.
 - **Way to L3:** None beyond this.

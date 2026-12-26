@@ -350,6 +350,7 @@ model webui_question::bug_sends_a_lost_change_the_other_way   invariant State::s
 model webui_question::bug_forgets_the_first_part              invariant State::says_what_is_so
 model webui_question::bug_goes_on_forever                     invariant State::a_change_has_an_end
 model webui_question::driven                                  ok in only 1 states
+model webui_question::driven_in_parts                         ok in only 1 states
 
 model stage_ledger::small                                         ok
 model stage_ledger::small_one_at_a_time                           ok
@@ -2025,6 +2026,7 @@ harness bitmagnet_queue::settlement::proofs::the_answer_of_the_handler_settles_t
 tool spock  0.18.0
 
 driver webui_question::real_client                                  works  ok in 100 runs, 16 of 16 actions
+driver webui_question::real_client_in_parts                         works  ok in 20 runs, 7 of 7 actions
 driver webui_question::bug_never_cancels_a_request                  works  diverges
 driver webui_question::before_an_old_answer_counts_after_a_change   works  diverges
 driver webui_question::before_only_a_yes_asks_again_for_real        works  diverges

@@ -2102,7 +2102,8 @@ got and from what React Query remembers. The broken versions are edits in the re
 that asks by itself.
 
 A history can begin with a list. The driver's page asks for the jobs of a queue, and its change is the purge, as
-that is the one that can come in parts.
+that is the one that can come in parts. Chance seldom picks the steps for that one after the other, so
+`real_client_in_parts` and its two broken versions have no others.
 
 Not in here: two pages that ask the same, two changes at once, the pages themselves, and what an answer says.
 If the server makes a change after the app has given up on it and asked again, the page doesn't learn of it.
