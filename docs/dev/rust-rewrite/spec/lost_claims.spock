@@ -749,6 +749,8 @@ test failure_then_stop {
     ..process_torrent_workers;
     model = failure_then_stop;
     seeds = 1;
+    // The order of failure and stop is a choice of this test.
+    disabled_every = 0;
 }
 
 // Broken on purpose, so the tests must fail. No note gets into the table, as before there were any:
