@@ -15,6 +15,7 @@ mod json;
 mod measure;
 mod metrics;
 mod queue;
+mod react;
 mod search;
 mod tags;
 mod torrent;
@@ -30,6 +31,7 @@ use bitmagnet_service::{Changes, Search};
 use change::Change;
 
 pub use endpoint::Api;
+pub use react::ReactPage;
 
 /// What the endpoints work with.
 pub struct Server {

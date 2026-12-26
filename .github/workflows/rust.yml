@@ -1635,6 +1635,13 @@ jobs:
           workspaces: bitmagnet-rs
           shared-key: test-pg
           save-if: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: "10.10.0"
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.17.0"
       # From here on, a test binary in which no test runs fails its step.
       - name: Start the record of what runs
         id: record
@@ -1693,6 +1700,15 @@ jobs:
           if-no-files-found: ignore
           overwrite: true
           retention-days: 7
+      - name: Compare every built React file and deep link with Go
+        if: ${{ !cancelled() && steps.record.outcome == 'success' }}
+        working-directory: ${{ github.workspace }}
+        run: |
+          (cd webui-react && pnpm install --frozen-lockfile && pnpm build)
+          # Only the Rust test is a test binary. Keep the Go helper's file contents out of the test record.
+          GOFLAGS= cargo test --locked --manifest-path bitmagnet-rs/Cargo.toml \
+            -p bitmagnet-api --test requests -- --ignored --exact react::every_built_file_and_deep_link_agrees_with_go
+          test ! -e "$CAMPAIGNS/tests/shell.txt"
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}
