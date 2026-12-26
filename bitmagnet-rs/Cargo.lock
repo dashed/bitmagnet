@@ -1203,6 +1203,15 @@ name = "bitmagnet-hash-rest"
 version = "0.1.0"
 
 [[package]]
+name = "bitmagnet-hint"
+version = "0.1.0"
+dependencies = [
+ "bitmagnet-model",
+ "bitmagnet-release",
+ "serde_json",
+]
+
+[[package]]
 name = "bitmagnet-import-lines"
 version = "0.1.0"
 
@@ -1212,9 +1221,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bitmagnet-db",
+ "bitmagnet-hint",
  "bitmagnet-import-lines",
  "bitmagnet-model",
- "bitmagnet-processor",
  "bitmagnet-program",
  "bitmagnet-queue",
  "bitmagnet-release",
@@ -1343,6 +1352,7 @@ dependencies = [
  "bitmagnet-content-search",
  "bitmagnet-db",
  "bitmagnet-fts",
+ "bitmagnet-hint",
  "bitmagnet-job-plan",
  "bitmagnet-model",
  "bitmagnet-program",
