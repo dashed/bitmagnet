@@ -176,6 +176,7 @@ mod tests {
     fn only_a_refused_value_would_be_refused_again() {
         let gone = sqlx::Error::Io(std::io::ErrorKind::ConnectionReset.into());
         for error in [
+            BoundedError::NoConnection,
             BoundedError::TimedOut,
             BoundedError::TooLong,
             BoundedError::Database(gone),

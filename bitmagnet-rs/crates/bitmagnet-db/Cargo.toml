@@ -11,6 +11,7 @@ description = "SQLx-based PostgreSQL access layer for bitmagnet, mirroring inter
 bitmagnet-common = { path = "../bitmagnet-common" }
 bitmagnet-lock-order = { path = "../bitmagnet-lock-order" }
 bitmagnet-model = { path = "../bitmagnet-model" }
+prometheus.workspace = true
 bitmagnet-save-tries = { path = "../bitmagnet-save-tries" }
 sqlx.workspace = true
 thiserror.workspace = true
@@ -34,6 +35,11 @@ harness = false
 # `spock test` drives it, see drive-two-statements.sh.
 [[test]]
 name = "racer_drive"
+harness = false
+
+# The same, see drive-silent-connections.sh.
+[[test]]
+name = "connections_drive"
 harness = false
 
 [lints]

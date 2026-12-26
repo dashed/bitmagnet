@@ -5,11 +5,12 @@ use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::time::Duration;
 
-use sqlx::pool::PoolConnection;
 use sqlx::postgres::{PgArguments, PgDatabaseError, PgRow, PgSeverity};
 use sqlx::query::Query;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use tokio::time::{timeout_at, Instant};
+
+use crate::connection::{self, Connection};
 
 /// How often PostgreSQL looks whether the client of a running query is still there.
 const CONNECTION_CHECK_MILLIS: u32 = 1_000;
@@ -21,6 +22,9 @@ const QUERY_CANCELED: &str = "57014";
 /// Why a query has no answer. Nothing was saved.
 #[derive(Debug, thiserror::Error)]
 pub enum BoundedError {
+    /// The time limit was reached before there was a connection. PostgreSQL was asked nothing.
+    #[error("there was no connection to PostgreSQL in time")]
+    NoConnection,
     /// The time limit was reached, or an administrator canceled the query.
     #[error("the time limit was reached, or the query was canceled")]
     TimedOut,
@@ -33,10 +37,20 @@ pub enum BoundedError {
     Database(#[from] sqlx::Error),
 }
 
+impl From<connection::NoConnection> for BoundedError {
+    fn from(why: connection::NoConnection) -> Self {
+        match why {
+            connection::NoConnection::InTime => Self::NoConnection,
+            connection::NoConnection::Failed(error) => Self::Database(error),
+        }
+    }
+}
+
 /// For whoever tells only PostgreSQL's errors apart.
 impl From<BoundedError> for sqlx::Error {
     fn from(error: BoundedError) -> Self {
         match error {
+            BoundedError::NoConnection => Self::PoolTimedOut,
             BoundedError::TimedOut | BoundedError::TooLong => {
                 Self::Io(std::io::ErrorKind::TimedOut.into())
             }
@@ -86,7 +100,7 @@ pub enum CommitError {
 #[must_use = "a transaction that is dropped is rolled back"]
 #[derive(Debug)]
 pub struct BoundedTransaction<T = ()> {
-    connection: ClosedIfDropped,
+    connection: Connection,
     until: Instant,
     /// What it means if PostgreSQL cancels a statement.
     canceled: fn() -> BoundedError,
@@ -100,7 +114,8 @@ impl BoundedTransaction {
     ///
     /// # Errors
     ///
-    /// [`BoundedError::TimedOut`] at the limit, and otherwise what PostgreSQL reports.
+    /// [`BoundedError::TimedOut`] at the limit, or [`BoundedError::NoConnection`] if there was none until
+    /// then, and otherwise what PostgreSQL reports.
     pub async fn begin(pool: &PgPool, until: Instant) -> Result<Self, BoundedError> {
         Self::begin_as("BEGIN ISOLATION LEVEL READ COMMITTED", pool, until).await
     }
@@ -111,10 +126,9 @@ impl BoundedTransaction {
         pool: &PgPool,
         until: Instant,
     ) -> Result<Self, BoundedError> {
-        let mut connection = ClosedIfDropped(Some(in_time(until, pool.acquire()).await?));
+        let mut connection = Connection::from(pool, until).await?;
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            connection.give_back();
             return Err(BoundedError::TimedOut);
         }
         let settings = settings(left, connection.server_version_num());
@@ -430,7 +444,7 @@ impl DerefMut for OpenTransaction<'_> {
 pub type Working<'c, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'c>>;
 
 /// Gives the connection back if it still works, and closes it otherwise.
-async fn roll_back(mut connection: ClosedIfDropped, until: Instant) {
+async fn roll_back(mut connection: Connection, until: Instant) {
     if run(&mut connection, until, "ROLLBACK").await.is_ok() {
         connection.give_back();
     }
@@ -445,9 +459,9 @@ async fn roll_back(mut connection: ClosedIfDropped, until: Instant) {
 ///
 /// # Errors
 ///
-/// [`BoundedError::TimedOut`] at `until`, and otherwise what PostgreSQL reports.
+/// As [`BoundedTransaction::begin`].
 pub async fn save_nothing(pool: &PgPool, until: Instant) -> Result<(), BoundedError> {
-    let mut connection = ClosedIfDropped(Some(in_time(until, pool.acquire()).await?));
+    let mut connection = Connection::from(pool, until).await?;
     let left = until.saturating_duration_since(Instant::now());
     // One message is one transaction.
     let sql = format!(
@@ -515,38 +529,6 @@ fn settings(left: Duration, server_version: Option<u32>) -> String {
         ));
     }
     sql
-}
-
-/// A connection that goes back to the pool only when told to.
-#[derive(Debug)]
-struct ClosedIfDropped(Option<PoolConnection<Postgres>>);
-
-impl ClosedIfDropped {
-    fn give_back(mut self) {
-        drop(self.0.take());
-    }
-}
-
-impl Deref for ClosedIfDropped {
-    type Target = PgConnection;
-
-    fn deref(&self) -> &PgConnection {
-        self.0.as_ref().expect("held until it is given back")
-    }
-}
-
-impl DerefMut for ClosedIfDropped {
-    fn deref_mut(&mut self) -> &mut PgConnection {
-        self.0.as_mut().expect("held until it is given back")
-    }
-}
-
-impl Drop for ClosedIfDropped {
-    fn drop(&mut self) {
-        if let Some(connection) = self.0.take() {
-            drop(connection.detach());
-        }
-    }
 }
 
 #[cfg(test)]

@@ -139,20 +139,20 @@ async fn stop_at_asking(connection: &mut PgConnection) -> Result<(), sqlx::Error
         .map(drop)
 }
 
-/// A worker's connections. In each poll it takes one to claim a job, and one to read
+/// A worker's connections. In each poll it opens one to claim a job, and one to read
 /// the torrents. It gets no other one before the driver lets it go on from
 /// [`Step::Asking`]. `taken` counts them.
-async fn worker_pool(options: PgConnectOptions, taken: &Arc<AtomicUsize>) -> Result<PgPool> {
-    let counts = |taken: &Arc<AtomicUsize>| {
-        let taken = Arc::clone(taken);
-        move || taken.fetch_add(1, Ordering::SeqCst) >= 2
-    };
-    let (is_new, is_idle) = (counts(taken), counts(taken));
-    let pool = PgPoolOptions::new()
+///
+/// Each is counted when it is opened, as sqlx tells nobody of an open one that is
+/// taken with `try_acquire`. So none is open before the first poll, and none is used
+/// again.
+fn worker_pool(options: PgConnectOptions, taken: &Arc<AtomicUsize>) -> PgPool {
+    let taken = Arc::clone(taken);
+    PgPoolOptions::new()
         .max_connections(4)
         .acquire_timeout(TIMEOUT)
         .after_connect(move |connection, _| {
-            let stops = is_new();
+            let stops = taken.fetch_add(1, Ordering::SeqCst) >= 2;
             Box::pin(async move {
                 if stops {
                     stop_at_asking(connection).await?;
@@ -160,16 +160,8 @@ async fn worker_pool(options: PgConnectOptions, taken: &Arc<AtomicUsize>) -> Res
                 Ok(())
             })
         })
-        .before_acquire(move |connection, _| {
-            let stops = is_idle();
-            Box::pin(async move {
-                if stops {
-                    stop_at_asking(connection).await?;
-                }
-                Ok(true)
-            })
-        });
-    Ok(pool.connect_with(options).await?)
+        .after_release(|_, _| Box::pin(async { Ok(false) }))
+        .connect_lazy_with(options)
 }
 
 /// TMDB and the local search know nothing.
@@ -288,11 +280,11 @@ struct Side {
 }
 
 impl Side {
-    async fn new(index: usize, options: &PgConnectOptions) -> Result<Self> {
+    fn new(index: usize, options: &PgConnectOptions) -> Result<Self> {
         let name = WORKERS[index];
         let taken = Arc::default();
         let options = options.clone().application_name(&format!("drive-{name}"));
-        let pool = worker_pool(options, &taken).await?;
+        let pool = worker_pool(options, &taken);
         let (worker, failures) = worker(&pool, ProcessTorrentWorkerConfig::default().job_timeout)?;
         Ok(Self {
             name,
@@ -391,7 +383,7 @@ impl Workers {
         Ok(Self {
             pool,
             is_busy,
-            sides: [Side::new(0, &program).await?, Side::new(1, &program).await?],
+            sides: [Side::new(0, &program)?, Side::new(1, &program)?],
             options,
             gates,
             sources: BTreeMap::new(),

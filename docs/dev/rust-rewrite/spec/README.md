@@ -33,6 +33,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `deletion_locks.spock` | Can transactions that delete torrents wait for each other? | Not ours: they take the torrents in the order of their hashes, and the filter last. Go's flush can still take two torrents in another order. See [below](#where-a-blocked-hash-is-kept) |
 | `lock_order.spock` | Can transactions wait for each other in a circle? | Not if each waits only for kinds of locks that come later than all it holds, takes several of one kind sorted and in one go, and counts what it took without waiting, and the claim on its other connection, as held. Without any one of these they can |
 | `two_statements.spock` | If PostgreSQL may take a bad plan for a read and a second statement is tried beside the first, does the read get the first answer that comes, and do slow reads not take the connections from each other? | Yes, with 3 reads and up to 3 connections, one of which is kept for second statements. The search of the JSON API and Torznab have it. See [below](#a-read-with-two-statements) |
+| `silent_connections.spock` | If PostgreSQL falls silent on some connections of a pool, does each soon lose its place, and does whoever waits for one get on or hear that there is none? | Yes, with up to 3 connections and 3 callers. See [below](#connections-that-fall-silent) |
 | `shared_filter.spock` | Can real processes, ours and Go's, delete and block side by side without undoing each other's work or waiting for each other? | Yes, also if they are killed. Nobody deletes later what it reported as failed. See [below](#where-a-blocked-hash-is-kept) |
 | `stable_filter.spock` | Is a blocked hash found in the filter from then on? | **No.** The filter has a fixed size and forgets. See [below](#where-a-blocked-hash-is-kept) |
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | Yes, both programs do. See [below](#one-loop-for-the-queue-workers) |
@@ -250,6 +251,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | The books of one stage | `bitmagnet-stage-ledger` | `stage_ledger.spock` | `drive-stage-ledger.sh`, `bitmagnet-stage-ledger/src/drive.rs` | `campaigns.py models` and `drivers` |
 | How a torrent search picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
 | A read with two statements | `Racer` in `bitmagnet-db` | `two_statements.spock` | `drive-two-statements.sh`, `racer_drive.rs`; `racer_pg.rs` for what is left behind | `campaigns.py drivers`, `cargo test --test racer_pg` |
+| Connections that fall silent | `Connection` in `bitmagnet-db`, below everything that has a limit | `silent_connections.spock` | `drive-silent-connections.sh`, `connections_drive.rs`; `connections_pg.rs` with ten connections | `campaigns.py drivers`, `cargo test --test connections_pg` |
 | What a server says about its health | `bitmagnet-service` | `health.spock` | `drive-health.sh`, `bitmagnet-service/src/health/drive.rs` | `campaigns.py drivers` |
 | What a user changes, beside a worker | the changes in `bitmagnet-graphql`, `bitmagnet-processor`, `bitmagnet-queue`, `bitmagnet-blocking` | `user_changes.spock` | `drive-changes.sh`, `bitmagnet-graphql/tests/changes_drive/` | `campaigns.py drivers`, and a step that looks for the evidence |
 | What a torrent search finds, over JSON and in Go | `bitmagnet-api`, `bitmagnet-service`, `bitmagnet-search-query`, `internal/gql` | `bitmagnet-api/tests/go_parity/` | `go_parity/main.rs`, which starts both servers | `cargo test --test go_parity` |
@@ -1485,6 +1487,41 @@ end, and that the next read finds the connections as they were.
 ```sh
 export BITMAGNET_SEARCH_TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable'
 spock test docs/dev/rust-rewrite/spec/two_statements.spock
+```
+
+### Connections that fall silent
+
+A firewall can forget a connection, or a server goes away without a word. Then nobody says that the
+connection is over: whoever asks on it waits. sqlx asks PostgreSQL on every connection that comes back
+to the pool, and again before somebody gets it. The first question had no limit, so a connection that
+fell silent just then kept its place in the pool for good. The second one ended only with the caller's
+time, and the next caller had the next silent connection.
+
+`Connection` in `bitmagnet-db` gives each such question two seconds. After that the connection is closed,
+its place is free, and `bitmagnet_postgres_silent_connections_total` counts it. The model shows why it
+does what it does:
+
+| Design | What goes wrong |
+| --- | --- |
+| No limit on the way back (`bug_waits_on_the_way_back`), or before the use (`bug_waits_before_the_use`) | The place is lost for as long as the connection is silent |
+| Silent ones are asked one after the other (`bug_asks_one_after_the_other`) | Each costs a caller two seconds, and ten of them take longer than most callers have |
+| After one that is silent, all others are closed unasked (`bug_closes_the_others_unasked`) | One lost connection costs the pool those that work |
+| Whoever finds no connection isn't told (`bug_tells_nobody_that_there_is_none`) | It waits for as long as PostgreSQL is away |
+
+So a caller asks one connection, and if that one is silent, all others at once. It gets the first that
+answers, or a new one. If there is none within its time, the error is `BoundedError::NoConnection`, and
+nothing of its work has begun.
+
+In the `test` blocks, Spock picks who asks, commits or leaves, and when PostgreSQL falls silent, goes
+away and is back. The driver has real transactions do it, with a proxy in front of PostgreSQL that stops
+to answer. The clock of the pool stands still but for a step of the model. After each step the driver
+compares who has a connection, who waits, who was refused, how many are open and idle, and how many were
+counted. `the_pool_after_a_silence` goes one path: all connections are unused and fall silent, and one
+caller asks. Without the limit before the use, or if they are asked one after the other, it always fails.
+
+```sh
+export BITMAGNET_SEARCH_TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable'
+spock test docs/dev/rust-rewrite/spec/silent_connections.spock
 ```
 
 ### Driving the real health check
