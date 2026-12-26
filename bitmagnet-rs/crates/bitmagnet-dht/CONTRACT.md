@@ -2702,7 +2702,10 @@ cancelled runtime row still calls `GetNodesForSampleInfoHashes(60)` and eagerly
 evaluates the lane `In` operand before cancellation wins.
 
 Each completed Rust query returns generation-specific `KTableNodeHandle`
-values in the table's deterministic ID order. The producer preserves that
+values. If more than sixty nodes are due, chance decides which ones, and their
+order is random too. Go takes them from a map, so in no particular order. The
+producer brings the draw, and `drawn` in `ktable.rs` makes the choice: at most
+sixty, only nodes that are due, and none twice. The producer preserves the
 returned order and sends each exact handle through the direct sample input,
 which wraps it as internal `Retained` work. It performs no `RoutingNode`
 projection, generation replacement, dropped-state or candidate recheck, route
