@@ -1,7 +1,7 @@
 module
 public import Mathlib.Tactic.Common
 /-!
-# What becomes of a hash whose metadata we have
+# What becomes of a hash whose metadata we have, and whom we ask for it
 
 Written without the code. Metadata is what the rules ask about, with numbers that have no limit. That a size fits into
 its column is one of the rules here, not something that is taken for granted.
@@ -73,5 +73,46 @@ theorem Metadata.has_one_end {m : Metadata} {e e' : End} (h : m.Ends e) (h' : m.
 theorem some_metadata_is_saved (v1 v2 : Prop) (known : v1 ∨ v2) :
     Metadata.Ends ⟨v1, v2, v1, v2, 8, True, 1024, 1⟩ (.saved 1024) :=
   ⟨⟨known.imp (fun h => ⟨h, h⟩) (fun h => ⟨h, h⟩), by simp, by simp⟩, ⟨by simp, by simp, trivial⟩, rfl⟩
+
+/-! ## A whole lookup
+
+The peers of a hash are asked one after another, until one of them has the metadata. -/
+
+/-- What a peer gives when it is asked. -/
+inductive Gift where
+  /-- Nothing that has the hash: it can't be reached, breaks off, or sends something else. -/
+  | nothing
+  /-- More than there was room for at that time. So nobody knows what it was. -/
+  | tooMuch
+  /-- Bytes that have the hash, and that we can't read. -/
+  | unreadable
+  | metadata (m : Metadata)
+
+/-- It has the hash. Then every other peer has the same. -/
+def Gift.HasTheHash : Gift → Prop
+  | .nothing | .tooMuch => False
+  | .unreadable | .metadata _ => True
+
+/-- What becomes of the hash after this gift. -/
+def Gift.Ends : Gift → End → Prop
+  | .nothing, e | .tooMuch, e => e = .goesOn
+  | .unreadable, e => e = .rests
+  | .metadata m, e => m.Ends e
+
+/-- How a lookup ends. -/
+inductive Close where
+  /-- With metadata, and this became of the hash. -/
+  | settled (e : End)
+  /-- No peer had it. -/
+  | nobody
+  /-- No peer had it as far as we know, but we had no room for what one of them sent. -/
+  | noRoom
+
+/-- The lookup with these peers has asked those at the places `asked`, one after another, and has ended like this. -/
+def Looks (peers : List Gift) (asked : List Nat) : Close → Prop
+  | .settled e => ∃ before gift after, peers = before ++ gift :: after ∧ (∀ g ∈ before, ¬ g.HasTheHash) ∧
+      gift.HasTheHash ∧ gift.Ends e ∧ asked = List.range (before.length + 1)
+  | .nobody => (∀ g ∈ peers, ¬ g.HasTheHash) ∧ .tooMuch ∉ peers ∧ asked = List.range peers.length
+  | .noRoom => (∀ g ∈ peers, ¬ g.HasTheHash) ∧ .tooMuch ∈ peers ∧ asked = List.range peers.length
 
 end MetadataRules
