@@ -40,8 +40,9 @@ use sqlx::postgres::{PgDatabaseError, PgSeverity};
 use sqlx::PgPool;
 use tokio::time::Instant;
 
-use crate::claim::{Claim, Claimed, STEP};
+use crate::claim::{Claim, Claimed};
 use crate::cleanup::{batch_limit, Cleanup, Sweeper};
+use crate::pg::STEP;
 use crate::{AdmittedConsumeOutcome, ConsumeOutcome, DequeuedJob, JobVerdict, QueuePgError};
 
 /// What a queue supplies. [`work`] calls these one at a time, never two at once.

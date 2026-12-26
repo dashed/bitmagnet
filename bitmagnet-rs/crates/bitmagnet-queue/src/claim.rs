@@ -36,7 +36,7 @@ use self::held::Held;
 use crate::admission::ClaimSql;
 use crate::backoff::Jitter;
 use crate::error_text::ErrorText;
-use crate::pg::{panic_message, parse_status, ConsumeOutcome, DequeuedJob};
+use crate::pg::{panic_message, parse_status, ConsumeOutcome, DequeuedJob, STEP};
 use crate::settlement::{Begun, Refused, Said, Seen, Settlement, Waiting};
 use crate::{
     AdmittedConsumeOutcome, JobVerdict, ProcessTorrentAdmission, QueueJobStatus, QueuePgError,
@@ -47,9 +47,9 @@ mod held {
     use bitmagnet_db::Resting;
     use tokio::time::Instant;
 
-    use super::{SettleSql, STEP};
+    use super::SettleSql;
     use crate::error_text::ErrorText;
-    use crate::pg::DequeuedJob;
+    use crate::pg::{DequeuedJob, STEP};
     use crate::producer_pg::ensure_jobs_beside_claim;
     use crate::settlement::Settlement;
     use crate::{QueueJob, QueuePgError};
@@ -124,10 +124,6 @@ mod held {
 }
 
 pub(crate) const DEADLINE_ERROR: &str = "the job did not complete before its deadline";
-
-/// How long a claim may take, with the wait for its connection, and how long a
-/// settle with its commit. While the handler runs, the transaction rests.
-pub(crate) const STEP: Duration = Duration::from_secs(45);
 
 /// A claim or settle that waits on a lock, such as `queue_jobs` held `ACCESS
 /// EXCLUSIVE`, fails as a database error after this instead of waiting for as

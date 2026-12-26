@@ -7,6 +7,10 @@ use sqlx::PgPool;
 
 use crate::QueueJobStatus;
 
+/// Time to acquire a connection and run one queue operation, such as a claim,
+/// settlement or insertion. The claim rests while its handler runs.
+pub(crate) const STEP: Duration = Duration::from_secs(45);
+
 /// A scratch queue beside `process_torrent`, for jobs that must not reach the
 /// live worker. The crawler can put its jobs here. No program takes them.
 pub const PROCESS_TORRENT_SHADOW: &str = "process_torrent_shadow";

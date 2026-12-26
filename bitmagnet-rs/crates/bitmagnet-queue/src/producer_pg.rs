@@ -8,7 +8,7 @@ use sqlx::query::Query;
 use sqlx::{Postgres, QueryBuilder, Transaction};
 use tokio::time::Instant;
 
-use crate::claim::STEP;
+use crate::pg::STEP;
 use crate::{
     fingerprint, QueueJob, QueueJobStatus, QueuePgError, QueueStore, DEFAULT_ARCHIVAL_DURATION,
     PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
