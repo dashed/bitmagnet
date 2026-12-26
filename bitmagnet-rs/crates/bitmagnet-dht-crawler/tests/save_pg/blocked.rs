@@ -195,11 +195,18 @@ async fn with_long_waits(purpose: &str) -> Result<Database> {
 
 /// Those of the batch that are not blocked are saved, and a job reads them. Whoever deletes a torrent names
 /// one of its two hashes. If the crawler has asked for the other one, it blocks that too.
+///
+/// Another one was blocked long ago, and is there all the same: a program that doesn't ask has saved it. It
+/// is left out too, and stays as it is. The crawler deletes nothing that somebody has saved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
 async fn what_is_blocked_while_its_batch_waits_is_left_out() -> Result<()> {
     let database = with_long_waits("blocked_first").await?;
-    let batch: Vec<_> = (0..5).map(|n| torrent(&format!("waits {n}"))).collect();
+    let batch: Vec<_> = (0..6).map(|n| torrent(&format!("waits {n}"))).collect();
+    let stays = batch[5].info_hash;
+    delete_and_block(&database.pool, Doomed::AskedFor(&[model_hash(stays)])).await?;
+    save_row(&database.pool, stays).await?;
+    let version = database.torrents().await[&hex(stays)].version;
     let mut crawler = Crawler::start(&database, "one", batch.len()).await;
     crawler.take(&database, &batch).await;
 
@@ -210,17 +217,20 @@ async fn what_is_blocked_while_its_batch_waits_is_left_out() -> Result<()> {
 
     // The first try writes all of them, and is rolled back.
     assert_eq!(crawler.again(&database).await, Stop::Rests);
-    assert!(database.torrents().await.is_empty());
+    assert_eq!(database.torrents().await.len(), 1);
     assert_eq!(crawler.again(&database).await, Stop::Commits);
     assert_eq!(
         crawler.end(&database, Fate::Acknowledged).await,
         Stop::Ended
     );
     let counted = crawler.counted();
-    assert_eq!((counted.saved, counted.left_out), (3, 2), "{counted:?}");
+    assert_eq!((counted.saved, counted.left_out), (3, 3), "{counted:?}");
 
     let left = [&batch[0], &batch[2], &batch[4]].map(Clone::clone);
-    let saved: Vec<_> = database.torrents().await.into_keys().collect();
+    let mut saved = database.torrents().await;
+    let stayed = saved.remove(&hex(stays)).context("it is deleted")?;
+    assert_eq!(stayed.version, version);
+    let saved: Vec<_> = saved.into_keys().collect();
     let mut expected = hashes(&left);
     expected.sort();
     assert_eq!(saved, expected);
@@ -232,13 +242,15 @@ async fn what_is_blocked_while_its_batch_waits_is_left_out() -> Result<()> {
     let is_read = |hash: &String| payload.contains(hash);
     assert!(expected.iter().all(is_read), "{payload}");
     let asked_for = [batch[1].info_hash, batch[3].info_hash];
-    assert!(!asked_for.map(hex).iter().any(is_read), "{payload}");
+    let left_out = [batch[1].info_hash, batch[3].info_hash, stays].map(hex);
+    assert!(!left_out.iter().any(is_read), "{payload}");
 
     let deadline = Instant::now() + TIMEOUT;
     while blocked(&database, &asked_for).await?.len() < asked_for.len() {
         assert!(Instant::now() < deadline, "the other hash isn't blocked");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    assert!(database.torrents().await.contains_key(&hex(stays)));
 
     crawler.kill(&database).await;
     database.drop().await;
@@ -348,7 +360,8 @@ async fn what_is_blocked_after_a_commit_without_a_reply_is_gone() -> Result<()> 
     Ok(())
 }
 
-/// Each time, another of its torrents is saved after it has deleted those that were there.
+/// Each time, another of its torrents is saved after it has deleted those that were there. Whatever their
+/// order is, a later deletion finds them all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
 async fn a_deletion_that_gives_up_has_done_nothing() -> Result<()> {
@@ -357,33 +370,48 @@ async fn a_deletion_that_gives_up_has_done_nothing() -> Result<()> {
         rewrites: &[],
     };
     let database = with_long_waits("blocked_never").await?;
-    let hashes = ["a", "b", "c", "d"].map(|name| hash_of(&format!("again and again {name}")));
-    let mut given_up = deletion(&database, "deletion", &hashes, HOLDS).await?;
-    for (round, hash) in hashes.iter().enumerate() {
-        assert_eq!(given_up.begun, round + 1);
-        given_up.goes_on().await?;
-        assert!(given_up.is_before(LOCKS));
-        save_row(&database.pool, *hash).await?;
-        given_up.goes_on().await?;
-    }
-    assert!(matches!(given_up.end(), Some(Err(BlockError::SavedAgain))));
-    assert_eq!(database.torrents().await.len(), hashes.len());
-    assert!(blocked(&database, &hashes).await?.is_empty());
+    for order in 0..24 {
+        let mut hashes = [0, 1, 2, 3].map(|n| hash_of(&format!("again and again {order} {n}")));
+        hashes.sort_unstable();
+        let mut given_up = deletion(&database, "deletion", &hashes, HOLDS).await?;
+        for (round, hash) in in_order(order, &hashes).into_iter().enumerate() {
+            assert_eq!(given_up.begun, round + 1);
+            given_up.goes_on().await?;
+            assert!(given_up.is_before(LOCKS));
+            save_row(&database.pool, hash).await?;
+            given_up.goes_on().await?;
+        }
+        assert!(matches!(given_up.end(), Some(Err(BlockError::SavedAgain))));
+        assert_eq!(database.torrents().await.len(), hashes.len());
+        assert!(blocked(&database, &hashes).await?.is_empty());
 
-    // Now nobody saves them any more.
-    let mut done = deletion(&database, "deletion", &hashes, Rules::default()).await?;
-    while done.end().is_none() {
-        done.goes_on().await?;
-    }
-    assert!(matches!(done.end(), Some(Ok(()))));
-    assert_eq!(done.begun, 1);
-    assert!(database.torrents().await.is_empty());
-    assert_eq!(blocked(&database, &hashes).await?, hashes);
+        // Now nobody saves them any more.
+        let mut done = deletion(&database, "deletion", &hashes, Rules::default()).await?;
+        while done.end().is_none() {
+            done.goes_on().await?;
+        }
+        assert!(matches!(done.end(), Some(Ok(()))));
+        assert_eq!(done.begun, 1);
+        assert!(database.torrents().await.is_empty());
+        assert_eq!(blocked(&database, &hashes).await?, hashes);
 
-    given_up.is_killed(&database).await;
-    done.is_killed(&database).await;
+        given_up.is_killed(&database).await;
+        done.is_killed(&database).await;
+    }
     database.drop().await;
     Ok(())
+}
+
+/// One of the 24 orders of four hashes.
+fn in_order(mut order: usize, hashes: &[Id20; 4]) -> Vec<Id20> {
+    let mut left = hashes.to_vec();
+    let mut ordered = Vec::new();
+    while !left.is_empty() {
+        let next = left.remove(order % left.len());
+        order /= left.len() + 1;
+        ordered.push(next);
+    }
+    ordered
 }
 
 // ---- The steps of the model

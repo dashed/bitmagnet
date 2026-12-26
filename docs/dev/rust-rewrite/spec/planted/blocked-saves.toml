@@ -84,7 +84,7 @@ edits = [
   { old = "let without = left.extract_if(.., |torrent| torrent.names().any(is_blocked));", new = "let without = left.extract_if(.., |torrent| torrent.names().any(is_blocked) || !blocked.is_empty());" },
 ]
 caught_by = [
-  { program = "save_pg", test = "blocked::what_is_blocked_while_its_batch_waits_is_left_out", message = "left: (0, 5) right: (3, 2)" },
+  { program = "save_pg", test = "blocked::what_is_blocked_while_its_batch_waits_is_left_out", message = "left: (0, 6) right: (3, 3)" },
 ]
 
 [[bugs]]

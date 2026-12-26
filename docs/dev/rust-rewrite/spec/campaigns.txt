@@ -1305,7 +1305,7 @@ generated blocked_histories       passed 80 tests, seed 20261224
     reached killed in its commit; killed while it waited; refused
     reached two deletions of one torrent succeed
 generated crawler_saves           passed 60 tests, seed 20261224
-    reached a batch is halved; a batch is saved; a crawler is killed
+    reached a batch is halved; a batch is saved; a batch is saved without a blocked torrent; a crawler is killed
     reached a crawler waits for the other; a torrent is refused; an unknown outcome
 generated crawler_rows            passed 200 tests, seed 20261224
     reached a torrent of version 2 is saved; a torrent that is there gets its new name
@@ -1421,6 +1421,7 @@ test filter_pg::a_failed_deletion_is_forgotten                                  
 test filter_pg::a_damaged_filter_stops_everything                                     ok
 test filter_pg::a_lock_that_stays_taken_ends_the_wait                                 ok
 test filter_pg::keeps_what_was_written_during_the_wait                                ok
+test filter_pg::a_deletion_waits_for_all_who_save                                     ok
 test filter_pg::histories::every_deletion_is_whole_or_has_not_happened                ok
 
 test observer_pg::overlapping_transactions_are_in_commit_order                        ok

@@ -71,7 +71,7 @@ edits = [
 ]
 caught_by = [
   { program = "crawler", test = "other_names::tests::what_is_left_out_is_blocked_under_the_hash_that_was_asked_for", message = "assertion `left == right` failed left: [" },
-  { program = "save_pg", test = "blocked::what_is_blocked_while_its_batch_waits_is_left_out", message = "left: (4, 1) right: (3, 2)" },
+  { program = "save_pg", test = "blocked::what_is_blocked_while_its_batch_waits_is_left_out", message = "left: (4, 2) right: (3, 3)" },
 ]
 
 [[bugs]]

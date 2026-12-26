@@ -1,6 +1,9 @@
 //! Generated histories: two crawlers whose batches overlap, two workers and others
 //! who ask for jobs, all at once, with failing statements, lost replies and kills.
 //!
+//! Some torrents were deleted and blocked before, and what comes with them is saved
+//! without them.
+//!
 //! What each crawler must do and count follows from what goes wrong with its tries
 //! ([`Part::ends`]). One that fails for another reason, such as a deadlock, is an
 //! error. At the end the rows are read over a new connection: the torrents are those
@@ -14,10 +17,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bitmagnet_blocking::{delete_and_block, Doomed};
 use bitmagnet_campaign::prelude::gens;
 use bitmagnet_campaign::prelude::*;
 use bitmagnet_campaign::{assert_seen, Refusal};
 use bitmagnet_dht_crawler::DhtPersistTorrentRequest;
+use bitmagnet_model::InfoHash;
 use bitmagnet_queue::{
     AdmittedConsumeOutcome, ConsumeOutcome, JobVerdict, ProcessTorrentAdmission, QueueStore,
 };
@@ -142,6 +147,8 @@ enum Run {
 struct History {
     /// PostgreSQL refuses these, each a place in a group.
     refused: BTreeSet<(usize, usize)>,
+    /// Somebody has blocked these, under their other hash if it is `true`.
+    blocked: BTreeSet<(usize, usize, bool)>,
     saves: [Vec<Save>; 2],
     /// Someone else asks for a job for these groups, after some milliseconds.
     requests: Vec<(u64, BTreeSet<usize>)>,
@@ -204,19 +211,34 @@ fn history(g: &mut Source) -> History {
         (2, BoxGen::new(gens::constant(Vec::new()))),
         (1, BoxGen::new(gens::vec(place).len(1..=2))),
     ]);
+    let blocked = (
+        gens::int(0..=GROUPS - 1),
+        gens::int(0..=GROUP - 1),
+        gens::bool(),
+    );
+    let blocked = gens::frequency(vec![
+        (1, BoxGen::new(gens::constant(Vec::new()))),
+        (1, BoxGen::new(gens::vec(blocked).len(1..=3))),
+    ]);
     History {
         refused: g.draw(&refused).into_iter().collect(),
         saves,
         requests: g.draw(&gens::vec((gens::int(0..=60u64), groups())).len(0..=3)),
         runs: [g.draw(&runs()), g.draw(&runs())],
+        blocked: g.draw(&blocked).into_iter().collect(),
     }
 }
 
-/// Drop a batch, a request or a run, or take one trouble or refusal away.
+/// Drop a batch, a request or a run, or take one trouble, refusal or block away.
 fn shrink(history: &History, visit: &mut dyn FnMut(History) -> ControlFlow<()>) -> ControlFlow<()> {
     for place in &history.refused {
         let mut calmer = history.clone();
         calmer.refused.remove(place);
+        visit(calmer)?;
+    }
+    for place in &history.blocked {
+        let mut calmer = history.clone();
+        calmer.blocked.remove(place);
         visit(calmer)?;
     }
     for at in 0..history.requests.len() {
@@ -276,10 +298,11 @@ impl Stage {
         seen: &Mutex<Seen>,
     ) -> Result<(), Refusal> {
         let limit = GROUPS * GROUP;
-        let refused = self.refused(history);
+        let (refused, blocked) = (self.refused(history), self.blocked(history));
         let mut crawler = Crawler::start(&self.database, name, limit).await;
         for save in saves {
-            if !self.save(&mut crawler, save, &refused, seen).await? {
+            let saves = self.save(&mut crawler, save, &refused, &blocked, seen);
+            if !saves.await? {
                 crawler.kill(&self.database).await;
                 crawler = Crawler::start(&self.database, name, limit).await;
                 seen.lock()
@@ -298,12 +321,55 @@ impl Stage {
             .collect()
     }
 
+    fn blocked(&self, history: &History) -> BTreeSet<String> {
+        (history.blocked.iter())
+            .flat_map(|(group, place, _)| hashes(&self.torrents[*group][*place..=*place]))
+            .collect()
+    }
+
+    /// Somebody deletes and blocks them, each under one of its hashes.
+    async fn block(&self, history: &History) {
+        self.database.nothing_is_blocked().await;
+        let hashes = (history.blocked.iter()).map(|(group, place, under_other)| {
+            let torrent = &self.torrents[*group][*place];
+            let v2 = torrent.meta_info.info_hash_v2().expect("a hybrid");
+            match under_other {
+                true => InfoHash::from_slice(&v2[..20]).expect("20 bytes"),
+                false => InfoHash::new(*torrent.info_hash.as_bytes()),
+            }
+        });
+        let hashes: Vec<_> = hashes.collect();
+        if !hashes.is_empty() {
+            let deletion = delete_and_block(&self.database.pool, Doomed::Banned(&hashes));
+            deletion.await.expect("block them");
+        }
+    }
+
+    /// Lets it try the batch, or go on with it, up to where it stops of itself.
+    async fn runs(
+        &self,
+        crawler: &mut Crawler,
+        batch: Option<&[DhtPersistTorrentRequest]>,
+        seen: &Mutex<Seen>,
+    ) -> Stop {
+        let mut stop = match batch {
+            Some(batch) => crawler.save(&self.database, batch).await,
+            None => crawler.again(&self.database).await,
+        };
+        while stop == Stop::Waits {
+            seen.lock().expect("seen").waited = true;
+            stop = crawler.go_on(&self.database).await;
+        }
+        stop
+    }
+
     /// Saves one batch. `false` if the crawler has to be killed.
     async fn save(
         &self,
         crawler: &mut Crawler,
         save: &Save,
         refused: &BTreeSet<String>,
+        blocked: &BTreeSet<String>,
         seen: &Mutex<Seen>,
     ) -> Result<bool, Refusal> {
         let database = &self.database;
@@ -331,21 +397,31 @@ impl Stage {
                 let is_stuck = says == Says::LittleAndStuck;
                 database.set_stuck(&crawler.name, is_stuck).await;
             }
-            let mut stop = if std::mem::take(&mut is_first) {
-                crawler.save(database, &batch).await
-            } else {
-                crawler.again(database).await
+            let all = hashes(&part.torrents);
+            let is_refused = all.iter().any(|hash| refused.contains(hash));
+            let (left_out, torrents): (Vec<_>, Vec<_>) =
+                all.into_iter().partition(|hash| blocked.contains(hash));
+            // It asks once all torrents are written, and the jobs come later.
+            let asks = match trouble {
+                Some(Trouble::Statement(stage, _)) => !is_refused && STAGES[stage] == "queue_jobs",
+                _ => !is_refused,
             };
-            while stop == Stop::Waits {
-                seen.lock().expect("seen").waited = true;
-                stop = crawler.go_on(database).await;
+            let first = std::mem::take(&mut is_first).then_some(&batch[..]);
+            let mut stop = self.runs(crawler, first, seen).await;
+            if asks && !left_out.is_empty() && !torrents.is_empty() {
+                if stop != Stop::Rests {
+                    let shown = format!("{left_out:?} of {save:?} ends with {stop:?}");
+                    return Err(Refusal::new("a blocked torrent is not left out", shown));
+                }
+                // Now the others.
+                stop = self.runs(crawler, None, seen).await;
             }
             database.clear_fault(&crawler.name).await;
             database.set_stuck(&crawler.name, false).await;
 
-            let torrents = hashes(&part.torrents);
-            let is_refused = torrents.iter().any(|hash| refused.contains(hash));
             let end = match trouble {
+                // Nothing is left to be saved.
+                _ if asks && torrents.is_empty() => End::Saved,
                 // The torrents are the first that a try writes.
                 Some(Trouble::Statement(stage, says)) if stage == 0 || !is_refused => {
                     part.ends(Some(says))
@@ -388,8 +464,13 @@ impl Stage {
                     parts.extend(part.halves().into_iter().rev());
                 }
                 End::Saved => {
-                    happened("a batch is saved");
-                    expected.saved += count;
+                    happened(if left_out.is_empty() {
+                        "a batch is saved"
+                    } else {
+                        "a batch is saved without a blocked torrent"
+                    });
+                    expected.saved += torrents.len();
+                    expected.left_out += left_out.len();
                 }
                 End::Rejected => {
                     happened("a torrent is refused");
@@ -480,6 +561,7 @@ impl Stage {
         self.database.empty().await;
         let refused: Vec<_> = self.refused(history).into_iter().collect();
         self.database.refuse(&refused).await;
+        self.block(history).await;
         let (seen, read) = (Mutex::new(Seen::default()), Mutex::new(Read::new()));
         let is_over = AtomicBool::new(false);
         let crawls = async {
@@ -578,6 +660,7 @@ fn every_change_is_read_in_the_end() {
     let labels = [
         "a crawler waits for the other",
         "a batch is saved",
+        "a batch is saved without a blocked torrent",
         "a batch is halved",
         "a torrent is refused",
         "an unknown outcome",

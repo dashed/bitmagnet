@@ -418,4 +418,9 @@ mod tests {
         let go_sql: String = declared.split('"').skip(1).step_by(2).collect();
         assert_eq!(go_sql, LOCK_SQL);
     }
+
+    #[test]
+    fn whoever_saves_shares_the_same_lock() {
+        assert_eq!(SHARE_SQL, LOCK_SQL.replace("_lock(", "_lock_shared("));
+    }
 }

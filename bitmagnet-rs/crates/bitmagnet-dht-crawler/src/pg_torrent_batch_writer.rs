@@ -160,6 +160,9 @@ impl DhtBatchWriter<DhtTorrentWrite> for PgDhtTorrentBatchWriter {
             let is_blocked = |name: Id20| blocked.contains(&InfoHash::new(*name.as_bytes()));
             let without = left.extract_if(.., |torrent| torrent.names().any(is_blocked));
             left_out.extend(without.map(|torrent| torrent.info_hash));
+            if left.is_empty() {
+                return Ok(left_out);
+            }
         }
     }
 

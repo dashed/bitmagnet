@@ -285,6 +285,16 @@ impl Database {
             .expect("empty the tables");
     }
 
+    /// The filter of blocked torrents is gone. Whoever blocks one makes another.
+    pub(super) async fn nothing_is_blocked(&self) {
+        sqlx::raw_sql(
+            "SELECT lo_unlink(oid) FROM bloom_filters WHERE oid IS NOT NULL; DELETE FROM bloom_filters",
+        )
+        .execute(&self.pool)
+        .await
+        .expect("forget the filter");
+    }
+
     /// The torrents that are saved.
     pub(super) async fn torrents(&self) -> BTreeMap<String, Torrent> {
         let counts = PARTS.map(|table| {
