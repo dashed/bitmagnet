@@ -674,6 +674,17 @@ model two_statements::bug_keeps_the_place_of_a_failed_one     invariant State::w
 model two_statements::bug_nothing_but_errors                  invariant State::an_error_has_a_reason
 model two_statements::bug_says_that_the_first_one_won         invariant State::what_is_counted_is_true
 
+model silent_claims::silences                        ok
+model silent_claims::bug_claims_without_a_limit      property State::every_job_gets_done
+model silent_claims::bug_settles_without_a_limit     property State::every_job_gets_done
+model silent_claims::bug_gives_back_without_a_limit  property State::every_job_gets_done
+model silent_claims::bug_keeps_a_dropped_claim       property State::every_job_gets_done
+model silent_claims::driven                          ok
+model silent_claims::three_on_the_way_back           ok in only 9 states
+model silent_claims::three_at_the_commit             ok in only 9 states
+model silent_claims::again_and_again_at_the_claim    ok in only 4 states
+model silent_claims::again_and_again_at_the_settle   ok in only 4 states
+model silent_claims::dropped_in_a_silence            ok in only 3 states
 model silent_connections::connections                           ok
 model silent_connections::connections_of_which_there_are_few    ok
 model silent_connections::connections_for_more_callers          ok
@@ -1188,6 +1199,14 @@ driver two_statements::the_racer                       works  ok in 40 runs, 5 o
 driver two_statements::the_racer_with_one_connection   works  ok in 10 runs, 5 of 5 actions
 driver two_statements::the_racer_with_two_connections  works  ok in 10 runs, 5 of 5 actions
 
+driver silent_claims::process_torrent_worker          works  ok in 10 runs, 3 of 3 actions
+driver silent_claims::three_silences_on_the_way_back  works  ok in 1 runs, 2 of 2 actions
+driver silent_claims::three_silences_at_the_commit    works  ok in 1 runs, 2 of 2 actions
+driver silent_claims::three_silences_at_the_claim     works  ok in 1 runs, 2 of 2 actions
+driver silent_claims::three_silences_at_the_settle    works  ok in 1 runs, 2 of 2 actions
+driver silent_claims::a_job_is_dropped_in_a_silence   works  ok in 1 runs, 2 of 2 actions
+driver silent_claims::bug_does_nothing                works  diverges at State::polls
+driver silent_claims::bug_has_one_place               works  diverges
 driver silent_connections::the_pool                       works  ok in 20 runs, 8 of 8 actions
 driver silent_connections::the_pool_with_one_place        works  ok in 10 runs, 8 of 8 actions
 driver silent_connections::the_pool_with_more_callers     works  ok in 20 runs, 8 of 8 actions
@@ -1393,6 +1412,7 @@ test worker_pg::stale::a_busy_torrent_is_left_alone_for_a_while  ok
 test worker_pg::stale::only_what_is_written_is_locked_and_no_more_than_it_takes  ok
 test worker_pg::lost_replies::each_commit_can_fail_or_go_unheard  ok
 test worker_pg::start::the_program_takes_no_job_without_its_rights_on_the_filter  ok
+test worker_pg::resting::a_claim_ends_by_the_limit_of_its_role_and_another_worker_gets_the_job  ok
 # This one does nothing here. The `driver lost_replies::` lines above are for what it does with spock.
 test worker_pg::lost_replies::drive  ok
 
@@ -1409,6 +1429,8 @@ test bounded_pg::a_commit_that_fails_gives_out_the_error                        
 test bounded_pg::a_commit_that_is_answered_with_unknown_is_unknown                    ok
 test bounded_pg::without_a_commit_nothing_is_written                                  ok
 test bounded_pg::a_commit_without_an_answer_is_unknown                                ok
+test bounded_pg::a_transaction_rests_for_longer_than_a_step_may_take                  ok
+test bounded_pg::a_rest_leaves_no_lock_and_no_silent_connection                       ok
 test bounded_pg::a_client_that_falls_silent_does_not_keep_its_locks                   ok
 test bounded_pg::too_much_work_is_told_from_a_lock_and_from_silence                   ok
 test bounded_pg::nothing_is_saved_only_if_something_could_be                          ok

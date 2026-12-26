@@ -95,8 +95,7 @@ pub enum Refused {
 /// A step of the loop.
 #[derive(Debug)]
 pub enum Event<'a> {
-    /// It polls. The pool's acquire timeout bounds the wait for a connection.
-    /// Nothing bounds the claim itself, but for its lock timeout.
+    /// It polls. A claim takes at most 45 s, with the wait for a connection.
     Polls,
     /// It took this job, whose handler starts now.
     Claimed(&'a DequeuedJob),

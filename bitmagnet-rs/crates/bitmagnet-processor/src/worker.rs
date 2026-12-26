@@ -346,8 +346,8 @@ pub struct ProcessTorrentWorkerConfig {
     /// `organic_max_priority` is.
     pub sole: bool,
     /// What the liveness check allows beyond each wait's own bound: the
-    /// claim, settle and rollback statements, which have no client-side
-    /// bound, and scheduling. The check goes stale once a wait outlives its
+    /// claim, and the settle after a job, which take at most 45 s each, and
+    /// scheduling. The check goes stale once a wait outlives its
     /// bound by this much: a claim past the pool's acquire timeout, a job past
     /// the job timeout, or an idle sleep past its poll
     /// ([`DEFAULT_LIVENESS_SLACK`]).

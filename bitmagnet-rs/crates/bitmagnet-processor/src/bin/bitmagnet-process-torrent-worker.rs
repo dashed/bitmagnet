@@ -123,8 +123,8 @@ struct Args {
     #[arg(long, default_value_t = 20)]
     shutdown_grace_seconds: u64,
     /// What `/livez` allows beyond each wait's own bound (the claim's pool
-    /// acquire timeout, the job timeout, the idle sleep) for the claim and
-    /// settle statements, which have no client-side bound. It then answers 503
+    /// acquire timeout, the job timeout, the idle sleep) for the claim, and for
+    /// the settle after a job, which take at most 45 s each. It then answers 503
     /// until the loop moves on.
     #[arg(long, default_value_t = 60)]
     liveness_slack_seconds: u64,
