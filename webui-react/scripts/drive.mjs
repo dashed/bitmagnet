@@ -16,6 +16,11 @@ const EDITS = {
     "      askAgain();\n\n      if (outcome",
     '      if (outcome === "done") askAgain();\n\n      if (outcome',
   ],
+  "falls-back-to-graphql": [
+    "client.ts",
+    "      throw new ApiError(failure);\n",
+    "      choice = { ...choice, [name]: choice.changeTags };\n      throw new ApiError(failure);\n",
+  ],
   "has-no-time-limit": ["client.ts", "}, backend.timeLimitMs);", "}, 2 ** 31 - 1);"],
   "keeps-the-old-request": [
     "hooks.ts",
@@ -23,6 +28,14 @@ const EDITS = {
     "",
   ],
   "last-answer-wins": ["client.ts", "      stop.signal.throwIfAborted();\n", ""],
+  "sends-a-lost-change-the-other-way": [
+    "client.ts",
+    '          return "unknown";\n',
+    `          await send("/api/torrents/tags/add", { body: "{}", method: "POST" }).catch(() => null);
+
+          return "unknown";
+`,
+  ],
   "takes-silence-for-a-no": ["client.ts", "!IS_A_NO[error.reason]", "error.reason === null"],
   "never-cancels": [
     "questions.ts",
@@ -81,6 +94,7 @@ if (!isEdited) {
   throw new Error(`${edit[0]} was not loaded, so nothing is broken.`);
 }
 
+const start = (list) => module.start(window.document.getElementById("root"), bug, list);
 let run;
 
 for await (const line of createInterface({ input: process.stdin })) {
@@ -94,10 +108,23 @@ for await (const line of createInterface({ input: process.stdin })) {
 
   if (op === "reset") {
     await run?.close();
-    run = await module.start(window.document.getElementById("root"), bug);
+    run = await start();
     reply = { state: run.state() };
   } else {
-    const isTaken = await run.step(action.split("::").pop(), args);
+    const name = action.split("::").pop();
+    let isTaken;
+
+    if (name === "load") {
+      isTaken = run.canLoad();
+
+      if (isTaken) {
+        await run.close();
+        run = await start(args[0]);
+      }
+    } else {
+      isTaken = await run.step(name, args);
+    }
+
     reply = { outcome: isTaken ? "took" : "refused", state: run.state() };
   }
 
