@@ -37,9 +37,11 @@ PARSER = "bitmagnet-metainfo", "src/lib.rs", "proofs"
 VERIFIED = "bitmagnet-metainfo", "src/verified.rs", "verified::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
 COURSE = "bitmagnet-dht-crawler", "src/course.rs", "course::proofs"
+CRAWLER_EXIT = "bitmagnet-dht-crawler", "src/pipeline_supervisor.rs", "pipeline_supervisor::exit_proofs"
 ERRORS = "bitmagnet-queue", "src/cleanup.rs", "cleanup::proofs"
 SWEEP = "bitmagnet-queue", "src/cleanup/sweep.rs", "cleanup::sweep::proofs"
 SETTLEMENT = "bitmagnet-queue", "src/settlement.rs", "settlement::proofs"
+PAUSE = "bitmagnet-queue", "src/pause.rs", "pause::proofs"
 ADMISSION = "bitmagnet-queue", "src/admission.rs", "admission::proofs"
 TIMES = "bitmagnet-program", "src/stop.rs", "stop::proofs"
 REQUESTS = "bitmagnet-program", "src/lib.rs", "stop::proofs"
@@ -491,6 +493,9 @@ CONTROLS = {
         ("closers go while a handler may still use them", "nothing_is_closed_while_somebody_may_use_it",
          "nobody may use it any more",
          ("so_far.is_gone && so_far.http != HttpEnd::StillThere", "so_far.is_gone")),
+        ("closers go while a part may still use them, if a client was cut", "nothing_is_closed_while_somebody_may_use_it",
+         "nobody may use it any more",
+         ("so_far.is_gone && so_far.http", "(so_far.is_gone || so_far.http == HttpEnd::Cut) && so_far.http")),
         ("what was opened first is closed first", "nothing_is_closed_while_somebody_may_use_it",
          "the last one first", ("self.left.next_back()", "self.left.next()")),
         ("a closer that panics is the last", "each_closer_comes_after_the_one_that_was_registered_behind_it",
@@ -643,6 +648,32 @@ CONTROLS = {
         ("what is said twice is taken back", "what_is_said_twice_changes_nothing", "course == before",
          ("Self(self.0 | Self::bit(part))", "Self(self.0 ^ Self::bit(part))")),
     ],
+    CRAWLER_EXIT: [
+        ("a crawler that failed tells the frame it ended well",
+         "a_clean_exit_requires_a_complete_drain", "only a complete drain succeeds",
+         ("exit.is_some_and(DhtCrawlerPipelineExit::is_clean_external_shutdown)",
+          "exit.is_some()")),
+        ("an absent crawler result counts as success",
+         "a_clean_exit_requires_a_complete_drain", "only a complete drain succeeds",
+         ("exit.is_some_and(DhtCrawlerPipelineExit::is_clean_external_shutdown)",
+          "exit.is_none_or(DhtCrawlerPipelineExit::is_clean_external_shutdown)")),
+        ("a clean crawler never succeeds",
+         "a_clean_exit_requires_a_complete_drain", "only a complete drain succeeds",
+         ("exit.is_some_and(DhtCrawlerPipelineExit::is_clean_external_shutdown)",
+          "exit.is_some_and(|_| false)")),
+        ("a clean drain hides writes without a reply",
+         "a_clean_exit_requires_a_complete_drain", "only a complete drain succeeds",
+         (" && left.is_nothing()",
+          "")),
+        ("a torrent without a reply is forgotten at exit",
+         "a_clean_exit_requires_a_complete_drain", "keep uncertain torrents separate",
+         ("torrents_unsure: torrent.shutdown_write_abandoned,",
+          "torrents_unsure: 0,")),
+        ("a scrape without a reply is forgotten at exit",
+         "a_clean_exit_requires_a_complete_drain", "keep uncertain scrapes separate",
+         ("scrapes_unsure: source.shutdown_write_abandoned,",
+          "scrapes_unsure: 0,")),
+    ],
     ERRORS: [
         ("a commit without an answer is called rolled back",
          "a_failure_is_unknown_if_and_only_if_the_batch_can_have_been_committed", "failure == expected",
@@ -710,21 +741,21 @@ CONTROLS = {
          ("            } => Self::FlagsOffOrOn,\n", "            } => Self::FlagsOff,\n")),
     ],
     SETTLEMENT: [
-        ("a late job runs if it has been tried before", "a_job_runs_unless_it_is_late_or_miscounted", "!seen.expired",
+        ("a late job runs if it has been tried before", "a_job_runs_unless_it_is_late_or_miscounted_or_was_lost", "!seen.expired",
          ("        if self.expired {\n", "        if self.expired && self.status == Waiting::Pending {\n")),
-        ("no job runs", "a_job_runs_unless_it_is_late_or_miscounted", "seen.expired || is_miscounted(seen)",
+        ("no job runs", "a_job_runs_unless_it_is_late_or_miscounted_or_was_lost", "seen.expired || is_miscounted(seen)",
          ("        if self.expired {\n", "        if self.expired || self.retries >= 0 {\n")),
-        ("a job that is late is counted as tried", "a_job_runs_unless_it_is_late_or_miscounted",
+        ("a job that is late is counted as tried", "a_job_runs_unless_it_is_late_or_miscounted_or_was_lost",
          "settlement == Settlement::Failed",
          ("                retries: self.retries,\n", "                retries: self.retries.saturating_add(1),\n")),
-        ("the first run counts as a retry", "a_job_runs_unless_it_is_late_or_miscounted",
+        ("the first run counts as a retry", "a_job_runs_unless_it_is_late_or_miscounted_or_was_lost",
          "i64::from(attempt.retries()) == seen.retries + retried",
          ("Waiting::Pending => self.retries,", "Waiting::Pending => self.retries.saturating_add(1),")),
         ("a retry is not counted", "every_retry_leaves_one_run_less", "runs_left(next) == runs_left(seen) - 1",
          ("Waiting::Retry => self.retries.saturating_add(1),", "Waiting::Retry => self.retries,")),
-        ("a count of -1 becomes a zero", "a_job_runs_unless_it_is_late_or_miscounted", "!is_miscounted(seen)",
-         ("match (count(self.retries), count(retries),", "match (Some(0_u32), count(retries),")),
-        ("a count can be one more than the column holds", "a_job_runs_unless_it_is_late_or_miscounted",
+        ("a count of -1 becomes a zero", "a_job_runs_unless_it_is_late_or_miscounted_or_was_lost", "!is_miscounted(seen)",
+         ("(count(self.retries), count(retries),", "(Some(0_u32), count(retries),")),
+        ("a count can be one more than the column holds", "a_job_runs_unless_it_is_late_or_miscounted_or_was_lost",
          "!is_miscounted(seen)", ("LARGEST_COUNT: i64 = i32::MAX as i64;", "LARGEST_COUNT: i64 = i32::MAX as i64 + 1;")),
         ("a job gets one try too many", "the_answer_of_the_handler_settles_the_job", "settlement == expected",
          ("Said::Again if self.retries < self.max_retries", "Said::Again if self.retries <= self.max_retries")),
@@ -738,6 +769,24 @@ CONTROLS = {
           "Said::Leave => Settlement::Retry { retries, wait_seconds: 0 },")),
         ("a job waits as after one try less", "the_answer_of_the_handler_settles_the_job", "settlement == expected",
          ("jitter.wait_seconds(self.retries)", "jitter.wait_seconds(self.retries.saturating_sub(1))")),
+        ("a job whose claim was lost runs again at once", "a_job_runs_unless_it_is_late_or_miscounted_or_was_lost",
+         "seen.lost.is_none()", ("match self.lost {", "match self.lost.filter(|_| false) {")),
+        ("a late job pauses if its claim was lost", "a_job_runs_unless_it_is_late_or_miscounted_or_was_lost",
+         "!seen.expired && !is_miscounted(seen)",
+         ("        if self.expired {\n", "        if self.expired && self.lost.is_none() {\n")),
+        ("the first pause is as long as the second", "a_job_runs_unless_it_is_late_or_miscounted_or_was_lost",
+         "settlement == Settlement::Pause",
+         ("pause::seconds(pauses)", "pause::seconds(pauses.saturating_add(1))")),
+    ],
+    PAUSE: [
+        ("there is no pause", "a_pause_takes_ten_minutes_to_a_day", "TEN_MINUTES <= pause && pause <= A_DAY",
+         ("const FIRST: u32 = 600;", "const FIRST: u32 = 0;")),
+        ("a pause can take longer than a day", "a_pause_takes_ten_minutes_to_a_day",
+         "TEN_MINUTES <= pause && pause <= A_DAY", ("const DOUBLINGS: u32 = 8;", "const DOUBLINGS: u32 = 9;")),
+        ("the pause stays short", "each_pause_is_twice_the_last_up_to_a_day", "next == expected",
+         ("FIRST << pauses", "FIRST")),
+        ("a pause is a day too early", "each_pause_is_twice_the_last_up_to_a_day", "next == expected",
+         ("const DOUBLINGS: u32 = 8;", "const DOUBLINGS: u32 = 7;")),
     ],
 }
 

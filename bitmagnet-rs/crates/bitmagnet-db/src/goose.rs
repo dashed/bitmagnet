@@ -27,7 +27,7 @@ const GOOSE_VERSION_HISTORY_SQL: &str = "SELECT id, version_id, is_applied\
 /// their own.
 ///
 /// It is not a requirement: each program states the version it needs.
-pub const NEWEST_MIGRATION: i64 = 45;
+pub const NEWEST_MIGRATION: i64 = 46;
 
 /// The migration version Goose considers to be the current applied head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

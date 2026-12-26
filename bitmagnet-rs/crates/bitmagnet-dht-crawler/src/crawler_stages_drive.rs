@@ -1460,6 +1460,11 @@ fn a_stop_with_full_queues_and_a_slow_database_ends_in_time() {
     crawler.settle();
     println!("the stop took {seconds} s, and {computed:?} of computing");
     assert_eq!(seconds, 4);
+    let exit = crawler
+        .exit
+        .as_ref()
+        .and_then(|result| result.as_ref().ok());
+    assert_eq!(crawler.snapshot().check_exit(exit), Ok(()));
     // Whatever peers and nodes have given is saved.
     assert_eq!(
         crawler.database.torrents.lock().unwrap().len(),
@@ -1489,9 +1494,13 @@ fn a_stop_ends_when_the_time_is_up_and_counts_what_it_drops() {
         scrapes: 1_000 + 200,
         scrapes_unsure: 1_000,
     };
+    let exit = crawler
+        .exit
+        .as_ref()
+        .and_then(|result| result.as_ref().ok());
     assert_eq!(
-        crawler.snapshot().unsaved(),
-        unsaved,
+        crawler.snapshot().check_exit(exit),
+        Err(unsaved),
         "what the process logs"
     );
 

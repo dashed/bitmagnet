@@ -18,7 +18,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use axum::Router;
@@ -26,7 +25,7 @@ use bitmagnet_api::{Api, Server};
 use bitmagnet_db::Reader;
 use bitmagnet_service::catalog::Catalog;
 use bitmagnet_service::health::{Health, HealthConfig};
-use bitmagnet_service::{Changes, TorrentAnswer, TorrentQuery, TorrentSearch};
+use bitmagnet_service::{Changes, Search};
 use drive::Database;
 use futures::FutureExt as _;
 use serde_json::{json, Value};
@@ -39,14 +38,10 @@ const TIME_LIMIT: Duration = Duration::from_secs(4);
 /// A hash with this at its end is of no torrent.
 const GONE: u32 = 999;
 
+/// Only changes are sent.
 struct NoSearch;
 
-#[async_trait]
-impl TorrentSearch for NoSearch {
-    async fn search(&self, _: TorrentQuery) -> bitmagnet_service::Result<TorrentAnswer> {
-        unreachable!("only changes are sent")
-    }
-}
+impl Search for NoSearch {}
 
 struct World {
     api: Router,
@@ -137,7 +132,7 @@ async fn with_a_database_set_up(
     sqlx::raw_sql(set_up).execute(&admin).await?;
     let world = World {
         api: Api::new().serve(Server {
-            torrents: Arc::new(NoSearch),
+            search: Arc::new(NoSearch),
             catalog: Catalog::new(PgPool::connect_lazy(&role)?, TIME_LIMIT),
             changes: Some(Changes::new(PgPool::connect(&role).await?, TIME_LIMIT)),
             // Nobody asks for it here, so it gets no connection to this database.

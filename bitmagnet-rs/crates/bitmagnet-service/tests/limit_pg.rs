@@ -11,7 +11,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bitmagnet_service::{Error, PathsearchMetrics, Service, Settings, TorrentQuery, TorrentSearch};
+use bitmagnet_service::{Error, PathsearchMetrics, Search, Service, Settings, TorrentQuery};
 use clap::Parser as _;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection as _, PgConnection, PgPool};
@@ -65,18 +65,26 @@ async fn after_the_answer_no_search_still_runs() {
     let options = database();
     let mut admin = PgConnection::connect_with(&options).await.expect("connect");
     let mut owner = PgConnection::connect_with(&options).await.expect("connect");
-    // The client of the second search leaves long before its time is over.
-    for (limit, client_leaves) in [("3s", false), ("10m", true)] {
+    // The client of the second search leaves long before its time is over. The third one should
+    // ask a path index, which is not there.
+    for (limit, client_leaves, path_index) in [
+        ("3s", false, false),
+        ("10m", true, false),
+        ("3s", false, true),
+    ] {
         let pool = PgPoolOptions::new()
             .connect_with(options.clone().application_name("limit_pg"))
             .await
             .expect("connect");
-        let settings = [
+        let mut settings = vec![
             "--search-time-limit",
             limit,
             "--pathsearch-route-timeout=500ms",
             "--search-second-after=50ms",
         ];
+        if path_index {
+            settings.extend(["--pathsearch-enabled", "--pathsearch-address=127.0.0.1:1"]);
+        }
         let service = Arc::new(start(pool, &settings));
 
         // Nobody can read the table, so each statement waits until somebody ends it.
@@ -90,7 +98,7 @@ async fn after_the_answer_no_search_still_runs() {
             text: Some("nebula".to_owned()),
             ..TorrentQuery::default()
         };
-        let search = tokio::spawn(async move { searches.search(query).await });
+        let search = tokio::spawn(async move { searches.torrents(query).await });
         let since = Instant::now();
         while waiting(&mut admin, FIRST).await == 0 || waiting(&mut admin, SECOND).await == 0 {
             assert!(
@@ -142,7 +150,7 @@ async fn a_page_is_found_while_all_other_connections_are_busy() {
         total_count: false,
         ..TorrentQuery::default()
     };
-    let answer = tokio::time::timeout(SOON, service.search(query)).await;
+    let answer = tokio::time::timeout(SOON, service.torrents(query)).await;
     answer.expect("in time").expect("a page");
 }
 

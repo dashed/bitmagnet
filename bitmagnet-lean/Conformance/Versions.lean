@@ -75,11 +75,9 @@ partial def State.goesOn (s : State) : State :=
     let isThere := r ∉ s.unseen ∧ (s.world.rows r).isSome
     match (if isThere then s.step .gets else none) with
     | some s => { s with got := s.got + 1 }.goesOn
-    | none =>
-      if isThere ∧ s.world.mine.call.any (·.code.waits) then s
-      else match s.step .passes with
-        | some s => s.goesOn
-        | none => s
+    | none => match s.step .passes with
+      | some s => s.goesOn
+      | none => s
   | none => s
 
 def State.snapshot (s : State) : Option State :=
@@ -188,7 +186,6 @@ def readStrength : String → Except String Strength
 def readHold : String → Except String Hold
   | "save" => pure .save
   | "delete" => pure .delete
-  | "deleteOnceFree" => pure .deleteOnceFree
   | hold => throw s!"nothing is held to {hold}"
 
 def readCall (json : Json) : Except String (Hold × List Nat) := do

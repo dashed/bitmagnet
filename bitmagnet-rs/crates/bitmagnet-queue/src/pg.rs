@@ -19,6 +19,9 @@ pub const PROCESS_TORRENT_SHADOW: &str = "process_torrent_shadow";
 pub enum QueuePgError {
     #[error("queue database operation failed: {0}")]
     Database(#[from] sqlx::Error),
+    /// The handler of a claimed job has not started. That says nothing about the job.
+    #[error("the start of the job could not be noted: {0}")]
+    NotNoted(#[source] sqlx::Error),
     #[error("invalid queue status '{0}'")]
     InvalidStatus(String),
     #[error("queue integer '{field}' is outside the supported range: {value}")]

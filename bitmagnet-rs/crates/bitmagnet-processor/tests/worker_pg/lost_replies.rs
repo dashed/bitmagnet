@@ -453,7 +453,7 @@ impl Drive {
     /// A new run. Its seed picks what each torrent is, so 27 of them have every mix.
     async fn reset(&mut self, seed: u64) {
         self.replace_worker().await;
-        sqlx::raw_sql("TRUNCATE queue_jobs, torrents, deleted_torrents CASCADE")
+        sqlx::raw_sql("TRUNCATE queue_jobs, queue_job_starts, torrents, deleted_torrents CASCADE")
             .execute(&self.pool)
             .await
             .expect("empty the tables");
@@ -506,6 +506,12 @@ impl Drive {
             }
             "kill" => {
                 self.replace_worker().await;
+                // Its job would pause now, and the model has no pauses. `lost_claims.spock` is
+                // about them.
+                sqlx::raw_sql("DELETE FROM queue_job_starts")
+                    .execute(&self.pool)
+                    .await
+                    .expect("forget the lost claim");
                 self.faults += 1;
                 return true;
             }

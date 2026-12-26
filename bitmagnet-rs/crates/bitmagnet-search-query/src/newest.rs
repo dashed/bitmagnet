@@ -45,7 +45,9 @@ pub enum NewestPage {
 ///
 /// # Errors
 ///
-/// As [`crate::SearchQuery::fetch`], and [`crate::SearchQueryError::TimedOut`] at `until`.
+/// As [`crate::SearchQuery::fetch`]. If there is no connection by `until`, this returns
+/// [`crate::SearchQueryError::Db`]. A statement that takes too long returns
+/// [`crate::SearchQueryError::TimedOut`].
 pub async fn search_newest(
     params: &TorznabSearchParams,
     ranked: NonZeroU32,

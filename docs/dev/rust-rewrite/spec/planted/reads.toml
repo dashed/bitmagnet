@@ -18,7 +18,7 @@ edits = [
   { old = "ORDER BY torrent_contents.updated_at DESC", new = "ORDER BY torrent_contents.updated_at" },
 ]
 caught_by = [
-  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", message = "detail.classified." },
+  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", property = "torrent_parity", message = "detail.classified." },
 ]
 
 [[bugs]]
@@ -28,7 +28,7 @@ edits = [
   { old = "LEFT JOIN LATERAL (", new = "JOIN LATERAL (" },
 ]
 caught_by = [
-  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", message = "is there: go: true rust: false" },
+  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", property = "torrent_parity", message = "is there: go: true rust: false" },
 ]
 
 [[bugs]]
@@ -48,7 +48,7 @@ edits = [
   { old = "at_home.chain(elsewhere)", new = "at_home.chain(elsewhere.take(0))" },
 ]
 caught_by = [
-  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", message = "detail.classified.content.externalLinks" },
+  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", property = "torrent_parity", message = "detail.classified.content.externalLinks" },
 ]
 
 [[bugs]]
@@ -58,7 +58,7 @@ edits = [
   { old = 'if too_large.is_none() && torrent.try_get("has_rows")? {', new = 'if false && too_large.is_none() && torrent.try_get("has_rows")? {' },
 ]
 caught_by = [
-  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", message = "rows and list.items" },
+  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", property = "torrent_parity", message = "rows and list.items" },
 ]
 
 [[bugs]]
@@ -78,7 +78,7 @@ edits = [
   { old = "            by.reverse()", new = "            by.then_with(|| place(left).cmp(&place(right))).reverse()" },
 ]
 caught_by = [
-  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", message = "files.items" },
+  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", property = "torrent_parity", message = "files.items" },
   { program = "service", test = "catalog::stored_files::tests::files_that_are_level_keep_the_order_of_the_torrent", message = "left: [3, 2, 0, 1] right: [3, 0, 2, 1]" },
 ]
 
@@ -89,7 +89,7 @@ edits = [
   { old = "listed > offset.saturating_add(limit)", new = "listed >= offset.saturating_add(limit)" },
 ]
 caught_by = [
-  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", message = "files.hasNextPage" },
+  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", property = "torrent_parity", message = "files.hasNextPage" },
 ]
 
 [[bugs]]
@@ -109,7 +109,7 @@ edits = [
   { old = "if detail.files_count.is_none() {", new = "if false {" },
 ]
 caught_by = [
-  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", message = "a number that only the list has:" },
+  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", property = "torrent_parity", message = "a number that only the list has:" },
 ]
 
 [[bugs]]
@@ -119,7 +119,7 @@ edits = [
   { old = "starts_with(name, $1)", new = "name LIKE $1 || '%'" },
 ]
 caught_by = [
-  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", message = "tags.suggestions" },
+  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", property = "torrent_parity", message = "tags.suggestions" },
 ]
 
 [[bugs]]
@@ -129,7 +129,7 @@ edits = [
   { old = "ORDER BY count DESC, name", new = "ORDER BY count, name" },
 ]
 caught_by = [
-  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", message = "tags.suggestions" },
+  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", property = "torrent_parity", message = "tags.suggestions" },
 ]
 
 [[bugs]]
@@ -150,5 +150,5 @@ edits = [
   { old = "GRANT SELECT ON torrent_files TO bitmagnet_api;", new = "" },
 ]
 caught_by = [
-  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", message = "503 Service Unavailable" },
+  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", property = "torrent_parity", message = "503 Service Unavailable" },
 ]

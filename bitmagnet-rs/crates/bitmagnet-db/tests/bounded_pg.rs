@@ -426,6 +426,102 @@ async fn a_client_that_falls_silent_does_not_keep_its_locks() {
     table.drop().await;
 }
 
+/// A cancellation has the same meaning on the transaction, in a callback
+/// and in the innermost of two savepoints. Only the last one can keep the
+/// rest of the writes after rolling back that part.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn a_savepoint_inherits_the_statement_limit() {
+    const CANCEL: &str = "DO $$ BEGIN RAISE query_canceled; END $$";
+    const SLOW: &str = "SELECT pg_sleep(60)";
+    let table = Table::new("bounded_parts").await;
+    let insert = |n: i32| sqlx::query(table.sql("INSERT INTO NAME VALUES ($1)")).bind(n);
+    let mut expected = Vec::new();
+    for (number, limited, statement) in [
+        (10, false, CANCEL),
+        (20, true, CANCEL),
+        (30, false, SLOW),
+        (40, true, SLOW),
+    ] {
+        let start = async || {
+            let tx = table.begin(SOON).await;
+            if limited {
+                tx.with_limits(Duration::from_millis(300), SOON)
+                    .await
+                    .expect("limits")
+            } else {
+                tx.execute(sqlx::query("SET LOCAL statement_timeout = 300"))
+                    .await
+                    .expect("server limit")
+            }
+        };
+        let check = |error: BoundedError| {
+            assert!(
+                matches!(
+                    (&error, limited),
+                    (BoundedError::TimedOut, false) | (BoundedError::TooLong, true)
+                ),
+                "limited = {limited}, {statement}: {error:?}"
+            );
+        };
+
+        let direct = start().await.execute(insert(-1)).await.expect("insert");
+        check(
+            direct
+                .execute(sqlx::query(statement))
+                .await
+                .expect_err("cancel"),
+        );
+        let callback = start().await.execute(insert(-2)).await.expect("insert");
+        let canceled = callback
+            .work(move |mut open| {
+                Box::pin(async move { open.execute(sqlx::query(statement)).await })
+            })
+            .await;
+        check(canceled.expect_err("cancel"));
+        assert_eq!(table.numbers().await, expected);
+
+        let transaction = start().await.execute(insert(number)).await.expect("insert");
+        let (lost, kept) = (insert(number + 1), insert(number + 2));
+        let done = transaction
+            .work(move |mut open| {
+                Box::pin(async move {
+                    let mut outer = open.begin().await?;
+                    let mut inner = outer.begin().await?;
+                    inner.execute(lost).await?;
+                    let error = inner
+                        .execute(sqlx::query(statement))
+                        .await
+                        .expect_err("cancel");
+                    inner.rollback().await?;
+                    outer.execute(kept).await?;
+                    outer.commit().await?;
+                    Ok::<_, BoundedError>(error)
+                })
+            })
+            .await
+            .expect("only the inner part was lost");
+        assert_eq!(table.numbers().await, expected);
+        check(done.commit().await.expect("commit"));
+        expected.extend([number, number + 2]);
+        assert_eq!(table.numbers().await, expected);
+    }
+
+    // A caller without a policy still gets the original SQLSTATE.
+    let mut tx = table.pool.begin().await.expect("begin");
+    let raw = OpenTransaction::from(&mut tx)
+        .execute(sqlx::query(CANCEL))
+        .await;
+    let Err(BoundedError::Database(error)) = raw else {
+        panic!("{raw:?}");
+    };
+    let answer = error.into_database_error().expect("PostgreSQL's answer");
+    assert_eq!(answer.code().as_deref(), Some("57014"));
+    tx.rollback().await.expect("roll back");
+    assert_eq!(table.numbers().await, expected);
+    table.drop().await;
+}
+
 /// Each of these asks the caller for something else, so it must hear which one it was.
 #[tokio::test]
 #[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]

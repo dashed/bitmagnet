@@ -94,6 +94,11 @@ size range that ends before it starts. Each error has the same form:
 `temporary` says whether the same request can work a little later. What PostgreSQL said is only in the
 log.
 
+If a request fails because no database connection became available in time, the API returns
+503 `unavailable` with `temporary: true` and a `Retry-After` header. The client can retry the same
+request. A statement that takes too long still gives 504 `timed_out`. A lost reply to a commit
+still gives 504 `outcome_unknown` because the change may already have taken effect.
+
 `openapi.json` in the crate describes all of it. It is made from the Rust types, and a test fails if
 it is not up to date, or if a list, text or number of a request has no bound:
 
@@ -292,7 +297,7 @@ has made it, such as Go's, this one needs `SELECT` and `UPDATE` on that object t
 ## How a torrent search picks its backend
 
 `spec/search_route.spock` has this as a model, and its
-[driver](spec/README.md#driving-the-real-torrent-search) compares the code with it. The JSON API says
+[driver](spec/README.md#driving-the-real-searches-for-torrents-and-files) compares the code with it. The JSON API says
 where an answer came from. The Rust GraphQL server uses the same search, and leaves that out.
 
 The path index finds torrents by the files in them. It names candidates, and the search reads their
@@ -373,7 +378,8 @@ same conditions, the same order and the same window, so they find the same page.
 - **Pages have connections of their own** (`SEARCH_PAGE_CONNECTIONS`, 6), so no page waits for
   another search that counts. One of the six is for second statements, so five pages are looked for at
   once. More searches wait for their turn, which counts for their time limit. If several pages take
-  long, their second statements run one after the other.
+  long, their second statements run one after the other. A page of the index of files takes one of
+  these connections as well, to read its torrents.
 - `bitmagnet_search_slow_pages_total` counts the pages that took longer, by what became of the second
   statement: `won`, `lost`, `not_started` or `no_answer`.
 
@@ -384,6 +390,38 @@ the other role.
 Go starts up to three statements for a page: the plain one, after a quarter of a second the same
 without sequential scans, and for some searches at once one that collects all hits first. That one gives
 up if there are 50,000 or more, and ours has no such bound. Go has no bound for all searches together.
+
+## Files, and the paths that they have
+
+`POST /api/files/search`, `/api/files/paths/search` and `/api/files/paths/suggest` ask the path index
+first, by the same rules as a search for torrents (`first_the_path_index` in `bitmagnet-service`). The
+same model and the same driver cover them. What differs is who stands in:
+
+- **For files, the index of files does** (`backend: "file_index"`). It names files, and PostgreSQL reads
+  their torrents. It knows the orders by size and path, but nothing about the torrent. So a search that
+  is ordered by the seeders fails with `unavailable` when the path index does not answer.
+- **For paths and suggestions, nobody does.** They fail in the same way.
+- **Nobody asks the index of files how far behind it is.** A new file can be missing there, and the
+  answer does not say so.
+
+**The pages end, and the answer says so.** The index of files gives the first 500 files of a search, and
+the path index names a limited number of torrents. Go offers a next page after the 500th file, and then
+refuses it. Here `hasNextPage` is `false` on the last page that can be shown, and `moreMatch` is `true`
+if more files match. Only a search for less finds those, for example with a filter. If `total` is an
+estimate, only the last page that can be shown says that more match, because an estimate can be too high.
+
+Other differences from Go, all of them meant:
+
+- **Every page looks at the same torrents.** Go looks at more torrents for a later page and then sorts
+  their files, so a file can be on two pages or on none.
+- **`total` counts files.** For an answer of the path index, Go gives the number of torrents that it
+  named. Here it is the number of matching files in the torrents that were read, and an estimate if any
+  torrent was left out. Go also hides that the index of files only estimated a count.
+- **A file whose torrent is gone is left out,** so a page can have fewer files than `limit`. In Go the
+  whole page is an error.
+- **A size of at most 0 finds empty files.** Go takes it for no limit.
+- **What there was no memory for is said** (`memory` in `incomplete`). Go gives up on the path index then.
+- **A time limit is `timed_out`,** also that of the index of files. Go calls it a failure like any other.
 
 ## Torrents with an equal value are in the order of their `id`
 

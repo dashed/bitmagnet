@@ -130,19 +130,26 @@ name = "a job is done before the job for the rest is there"
 file = "crates/bitmagnet-queue/src/claim.rs"
 edits = [
   { old = """
-            if let Some(ensure) = ensure {
-                claim = claim.execute(ensure).await?;
-            }
-            Ok(claim.execute(statement).await?.commit().await?)
+                if !children.is_empty() {
+                    tx.execute(ensure_jobs_beside_claim(children, &self.fingerprint)?).await?;
+                }
+                // A pause keeps how often there was one.
+                if !matches!(settlement, Settlement::Pause { .. }) {
+                    tx.execute(forget(self.settle.notes, id)).await?;
+                }
+                tx.execute(statement).await?;
 """, new = """
-            claim = claim.execute(statement).await?;
-            for sql in ["COMMIT", "BEGIN"] {
-                claim = claim.execute(sqlx::query(sql)).await?;
-            }
-            if let Some(ensure) = ensure {
-                claim = claim.execute(ensure).await?;
-            }
-            Ok(claim.commit().await?)
+                // A pause keeps how often there was one.
+                if !matches!(settlement, Settlement::Pause { .. }) {
+                    tx.execute(forget(self.settle.notes, id)).await?;
+                }
+                tx.execute(statement).await?;
+                for sql in ["COMMIT", "BEGIN"] {
+                    sqlx::query(sql).execute(&mut *tx).await?;
+                }
+                if !children.is_empty() {
+                    tx.execute(ensure_jobs_beside_claim(children, &self.fingerprint)?).await?;
+                }
 """ },
 ]
 caught_by = [
@@ -154,19 +161,13 @@ name = "an identical job that runs takes the place of the new one"
 file = "crates/bitmagnet-queue/src/claim.rs"
 edits = [
   { old = """
-                claim = claim.execute(ensure).await?;
+                if !children.is_empty() {
+                    tx.execute(ensure_jobs_beside_claim(children, &self.fingerprint)?).await?;
+                }
 """, new = """
-                drop(ensure);
-                let children = children.to_vec();
-                let insert = claim.work(move |mut open| {
-                    Box::pin(async move {
-                        for child in &children {
-                            crate::insert_job_idempotent_with_executor(&mut *open, child).await?;
-                        }
-                        Ok::<_, QueuePgError>(())
-                    })
-                });
-                claim = insert.await?;
+                for child in children {
+                    crate::insert_job_idempotent_with_executor(&mut *tx, child).await?;
+                }
 """ },
 ]
 caught_by = [
