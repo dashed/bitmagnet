@@ -23,6 +23,7 @@
 
 use std::time::Duration;
 
+mod best;
 pub mod facets;
 pub mod follow;
 pub mod index;

@@ -17,15 +17,23 @@ fn info_hash(number: u32) -> Vec<u8> {
     bytes
 }
 
+/// A torrent can be several films. Two numbers after each other are the rows of one torrent.
 fn aurora(number: u32) -> TorrentDocument {
     TorrentDocument {
-        info_hash: info_hash(number),
+        info_hash: info_hash(number / 2),
+        content_source: "tmdb".to_owned(),
+        content_id: (number % 2).to_string(),
         torrent_name: "Aurora".to_owned(),
         content_type: ContentType::Movie as i32,
         size: 1,
         published_at: 1,
         ..TorrentDocument::default()
     }
+}
+
+/// What tells a row from all others.
+fn id(row: TorrentDocument) -> (Vec<u8>, String) {
+    (row.info_hash, row.content_id)
 }
 
 struct Main {
@@ -69,23 +77,23 @@ impl Main {
     }
 }
 
-/// Reads 50 torrents page by page. Between two pages, one of the page before is written again as it is.
+/// Reads 50 rows page by page. Between two pages, one of the page before is written again as it is.
 /// That happens whenever its row changes, for example its seeders.
 fn read_page_by_page(words: &str, sort: &[SortBy]) {
     let mut main = Main::new();
     main.write((0..30).map(aurora));
     main.write((30..50).map(aurora));
 
-    let mut seen: Vec<Vec<u8>> = Vec::new();
+    let mut seen = Vec::new();
     for page in 0..5 {
         let start = seen.len();
         let found = main.page(words, sort, page * PAGE, PAGE);
-        seen.extend(found.into_iter().map(|it| it.info_hash));
-        let again = (0..50).find(|number| Some(&info_hash(*number)) == seen.get(start));
+        seen.extend(found.into_iter().map(id));
+        let again = (0..50).find(|number| Some(&id(aurora(*number))) == seen.get(start));
         main.write(again.map(aurora));
     }
 
-    let mut all: Vec<_> = (0..50).map(info_hash).collect();
+    let mut all: Vec<_> = (0..50).map(|number| id(aurora(number))).collect();
     let missed = all.iter().filter(|it| !seen.contains(it)).count();
     let mut once = seen.clone();
     once.sort_unstable();
@@ -96,7 +104,7 @@ fn read_page_by_page(words: &str, sort: &[SortBy]) {
         missed == 0 && repeated == 0,
         "{missed} torrents are on no page, and {repeated} are there again"
     );
-    assert_eq!(seen, all, "not in the order of the info hashes");
+    assert_eq!(seen, all, "not in the order of the IDs");
 }
 
 #[test]
