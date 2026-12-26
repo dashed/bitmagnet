@@ -576,6 +576,8 @@ test the_pool_after_a_silence {
     model = one_asks_after_a_silence;
     seeds = 1;
     steps = 10;
+    // Some conditions of this path only keep to it.
+    disabled_every = 0;
 }
 
 // Broken on purpose, between the pool and spock.

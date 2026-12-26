@@ -5,7 +5,8 @@ use std::marker::PhantomData;
 use sqlx::PgPool;
 use tokio::time::Instant;
 
-use crate::bounded::{BoundedError, BoundedTransaction, CommitError, OpenTransaction};
+use crate::bounded::{BoundedTransaction, CommitError, OpenTransaction};
+use crate::BoundedError;
 use place::{After, Nothing, Place};
 
 /// The places in the order in which transactions wait for locks.

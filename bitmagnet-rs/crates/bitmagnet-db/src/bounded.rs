@@ -11,6 +11,7 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use tokio::time::{timeout_at, Instant};
 
 use crate::connection::Connection;
+use crate::BoundedError;
 
 /// How often PostgreSQL looks whether the client of a running query is still there.
 const CONNECTION_CHECK_MILLIS: u32 = 1_000;
@@ -18,37 +19,6 @@ const CONNECTION_CHECK_MILLIS: u32 = 1_000;
 const CHECKS_THE_CONNECTION: u32 = 140_000;
 /// PostgreSQL's code for a statement that it ended early.
 const QUERY_CANCELED: &str = "57014";
-
-/// Why a query has no answer. Nothing was saved.
-#[derive(Debug, thiserror::Error)]
-pub enum BoundedError {
-    /// The time limit was reached before there was a connection. PostgreSQL was asked nothing.
-    #[error("there was no connection to PostgreSQL in time")]
-    NoConnection,
-    /// The time limit was reached, or an administrator canceled the query.
-    #[error("the time limit was reached, or the query was canceled")]
-    TimedOut,
-    /// PostgreSQL ended the statement at the limit of [`BoundedTransaction::with_limits`], or an
-    /// administrator canceled it. PostgreSQL works, and the statement asks for too much.
-    #[error("the statement took too long, or was canceled")]
-    TooLong,
-    /// PostgreSQL, or the way to it, failed.
-    #[error(transparent)]
-    Database(#[from] sqlx::Error),
-}
-
-/// For whoever tells only PostgreSQL's errors apart.
-impl From<BoundedError> for sqlx::Error {
-    fn from(error: BoundedError) -> Self {
-        match error {
-            BoundedError::NoConnection => Self::PoolTimedOut,
-            BoundedError::TimedOut | BoundedError::TooLong => {
-                Self::Io(std::io::ErrorKind::TimedOut.into())
-            }
-            BoundedError::Database(error) => error,
-        }
-    }
-}
 
 /// Why a commit gives out nothing.
 #[derive(Debug, thiserror::Error)]
