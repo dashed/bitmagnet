@@ -27,8 +27,12 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT / "checks"))
+import old_list
+
 LIST = HERE / "unused.txt"
-NO_USER_YET = "*"
+NO_USER_YET = old_list.ALL
 RULES = {
     "public": "public_in(Name, Crate, File, Line)",
     "unused": "public_in(Name, Crate, File, Line), !needed(Name, _)",
@@ -240,29 +244,6 @@ def ask(semguard):
     return found
 
 
-def entry(line):
-    """What a line of the list names: a crate and a name, or None."""
-    return tuple(line.split("#")[0].split()) or None
-
-
-def read_list():
-    known = defaultdict(Counter)
-    for crate, name in filter(None, map(entry, LIST.read_text().splitlines())):
-        known[crate][name] += 1
-    return known
-
-
-def write_list(kept):
-    left = Counter((crate, name) for crate, names in kept.items() for name in names.elements())
-    lines = []
-    for line in LIST.read_text().splitlines(keepends=True):
-        named = entry(line)
-        if named is None or left[named] > 0:
-            lines.append(line)
-            left[named] -= 1
-    LIST.write_text("".join(lines))
-
-
 def compare(known, found):
     """The names that aren't on the list, and the list without the lines that needn't be on it any more."""
     new, kept = {}, {}
@@ -330,7 +311,7 @@ def main():
     if command not in ("check", "write", "show") or len(sys.argv) > 3 or (only and command != "show"):
         sys.exit(__doc__)
     semguard = shutil.which(os.environ.get("SEMGUARD", "semguard")) or sys.exit("semguard is not here")
-    known = read_list()
+    known = old_list.read(LIST)
     found = ask(semguard)
     if wrong := list(blind(found, known)):
         sys.exit("\n".join(wrong))
@@ -343,7 +324,7 @@ def main():
     gone = sum(names.total() for names in known.values()) - left
     waiting = sorted(crate for crate, names in kept.items() if names[NO_USER_YET])
     if command == "write":
-        write_list(kept)
+        old_list.write(LIST, kept)
     elif gone:
         print(f"{gone} names on the list are used now, or gone. `check.py write` takes them off.")
     if waiting:
