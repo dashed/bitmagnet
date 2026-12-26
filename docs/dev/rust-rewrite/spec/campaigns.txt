@@ -1663,6 +1663,8 @@ generated peers_of_a_reply     passed 1000 tests, seed 20261225
     reached 200 at most; more than 200; some twice
 generated turns_to_ask         passed 1000 tests, seed 20261225
     reached at once; nearly refused; refused
+generated nodes_that_are_due   passed 1000 tests, seed 20261225
+    reached all that are due; not those with the lowest IDs; some aren't due; some of those that are due
 
 [lean]
 
