@@ -99,7 +99,7 @@ edits = [
   { old = "count.map(|count| count.max(listed))", new = "count.map(|_| listed)" },
 ]
 caught_by = [
-  { program = "service", test = "catalog::stored_files::tests::it_says_how_many_files_there_are_and_how_many_are_listed", message = "left: (Some(2), 2) right: (Some(1001), 2): OverThreshold" },
+  { program = "service", test = "catalog::stored_files::tests::it_says_how_many_files_there_are_and_how_many_are_listed", message = "OverThreshold Some(1001) left: (Some(2), 2) right: (Some(1001), 2)" },
 ]
 
 [[bugs]]
@@ -122,6 +122,7 @@ caught_by = [
   { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", message = "tags.suggestions" },
 ]
 
+# The connections have a limit too, of 30 seconds. After that the database counts as away, and not as slow.
 [[bugs]]
 name = "a read has no limit of its own"
 file = "crates/bitmagnet-service/src/catalog.rs"
@@ -129,7 +130,7 @@ edits = [
   { old = "Instant::now() + self.time_limit", new = "Instant::now() + self.time_limit * 100" },
 ]
 caught_by = [
-  { program = "api_requests", test = "a_database_that_is_away_is_no_empty_answer", message = "left: 30 right: 5" },
+  { program = "api_requests", test = "a_database_that_is_away_is_no_empty_answer", message = "left: 503 right: 504" },
 ]
 
 [[bugs]]
