@@ -342,7 +342,9 @@ A database error while claiming or settling (an unreachable server, an
 exhausted pool) never stops the worker. As in Go's `serverHandler`, it is
 logged as `error handling process_torrent job`, the claim transaction rolls
 back, and the worker polls again after one check interval. Each such attempt
-increments `bitmagnet_process_torrent_worker_jobs_total{outcome="error"}`.
+increments `bitmagnet_process_torrent_worker_jobs_total{outcome="error"}`. If
+PostgreSQL has refused the settle, the worker doesn't wait, and leaves that job
+alone for a while (**Abstention reasons**).
 
 The pool keeps `--postgres-min-connections` (`BITMAGNET_POSTGRES_MIN_CONNECTIONS`,
 default 1, at most `--postgres-max-connections`) open while idle. sqlx 0.9
@@ -803,7 +805,8 @@ example because a right is missing, and empty otherwise. The job is left alone f
 the cause. Each time its handler runs again, and only this counter and the log show it.
 The list has 1,024 places. If it is full, the worker pauses and takes the same job again,
 so more such jobs than that hold up those behind them. So do fewer if running them all
-takes longer than the cool-off. The batch worker has no such list.
+takes longer than the cool-off. The batch worker has no such list. Both series of
+`outcome="error"` are there from the start.
 
 Under organic admission `payload` should stay at 0, because SQL rejects those
 shapes before any claim. A non-zero count there means the SQL predicate and

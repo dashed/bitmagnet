@@ -477,6 +477,9 @@ model refused_settles::bug_leaves_it_alone_for_ever                       proper
 model refused_settles::bug_gives_it_up                                    step_property State::a_refused_job_waits
 model refused_settles::known_limit_more_than_the_places                   property State::whoever_can_be_settled_is
 model refused_settles::known_limit_more_than_the_polls                    property State::whoever_can_be_settled_is
+model refused_settles::driven                                             ok
+model refused_settles::driven_before_the_repair                           ok in only 50 states
+model refused_settles::driven_with_one_place                              ok
 
 model same_torrent::known_limit_two_rows_for_one_torrent                  invariant State::at_most_one_row
 model same_torrent::one_worker_keeps_one_row                              ok in only 59 states
@@ -1117,6 +1120,13 @@ driver delete_jobs::looks_twice                                   works  diverge
 driver delete_jobs::blocks_only_what_is_gone                      works  diverges
 driver delete_jobs::does_block                                    works  diverges at State::write in filter
 driver delete_jobs::knows_what_it_deleted                         works  diverges at State::write in jobs
+
+driver refused_settles::process_torrent_worker                    works  ok in 40 runs, 3 of 3 actions
+driver refused_settles::before_the_repair                         works  ok in 10 runs, 2 of 2 actions
+driver refused_settles::with_one_place                            works  ok in 20 runs, 3 of 3 actions
+driver refused_settles::bug_forgets_it_at_once                    works  diverges at State::polls in tried
+driver refused_settles::bug_leaves_it_alone_for_ever              works  diverges at State::polls
+driver refused_settles::bug_gives_it_up                           works  diverges at State::polls
 
 driver shared_filter::ours_and_go                                 works  ok in 30 runs, 8 of 8 actions
 driver shared_filter::two_of_ours                                 works  ok in 30 runs, 8 of 8 actions

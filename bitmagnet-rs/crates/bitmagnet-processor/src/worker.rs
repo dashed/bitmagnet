@@ -118,7 +118,7 @@
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use bitmagnet_blocking::{blocked, BlockError, BlockStep};
 use bitmagnet_db::Reader;
@@ -131,6 +131,7 @@ use bitmagnet_queue::{
     PROCESS_TORRENT,
 };
 use prometheus::{Gauge, HistogramVec, IntCounter, IntCounterVec};
+use tokio::time::Instant;
 
 use crate::liveness::{WorkerLiveness, WorkerPhase};
 use crate::persist::blocking_cause;
@@ -1023,6 +1024,10 @@ pub fn register_worker_metrics(
         ),
         &["outcome", "reason"],
     )?;
+    // An alert on an increase would miss the first error of a series that is new.
+    for reason in ["", SETTLE_REFUSED] {
+        counter.with_label_values(&["error", reason]);
+    }
     registry.register(Box::new(counter.clone()))?;
     Ok(counter)
 }
@@ -1921,6 +1926,21 @@ mod tests {
                 .get(),
             1
         );
+    }
+
+    #[test]
+    fn the_errors_are_shown_before_there_is_one() {
+        let registry = prometheus::Registry::new();
+        register_worker_metrics(&registry).unwrap();
+        let exposition = prometheus::TextEncoder::new()
+            .encode_to_string(&registry.gather())
+            .unwrap();
+        for reason in ["", "settle_refused"] {
+            let series = format!(
+                "bitmagnet_process_torrent_worker_jobs_total{{outcome=\"error\",reason=\"{reason}\"}} 0\n"
+            );
+            assert!(exposition.contains(&series), "no {series}in {exposition}");
+        }
     }
 
     /// A split is counted `processed`, and by its refusal's reason: a
