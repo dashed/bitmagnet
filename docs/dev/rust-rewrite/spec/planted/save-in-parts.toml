@@ -46,7 +46,7 @@ edits = [
   { old = "(Err(error), End::Saved | End::Unknown) => Ended::Unknown(error)", new = "(Err(error), End::Saved | End::Unknown) => Ended::Refused(error)" },
 ]
 caught_by = [
-  { program = "db", test = "save_in_parts::tests::what_may_be_saved_stays_whole_and_is_not_refused", message = '([0, 1, 2], "refused: no 1")] right:' },
+  { program = "db", test = "save_in_parts::tests::what_may_be_saved_is_halved_and_not_said_to_be_refused", message = '([1], "refused: no 1")' },
 ]
 
 [[bugs]]
@@ -140,40 +140,63 @@ name = "what may be saved ends as saved"
 file = "crates/bitmagnet-save-tries/src/lib.rs"
 edits = [
   { old = """
-            trying.ended(End::Unknown)
+            End::Unknown
+        } else {
+            end
 """, new = """
-            trying.ended(End::Saved)
+            End::Saved
+        } else {
+            end
 """ },
 ]
 caught_by = [
-  { proof = "asks_spec", loses = ["each_item_is_there_once", "it_ends", "it_follows_the_rule", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up"] },
+  { proof = "given_up_spec", loses = ["a_lost_reply_costs_no_other", "each_item_is_there_once", "it_ends", "it_follows_the_rule", "it_is_not_tried_again", "nothing_is_saved_twice", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up", "who_is_not_saved_was_tried_alone"] },
   { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "end: Saved" },
 ]
 
 [[bugs]]
-name = "what may be saved is refused after three failures"
+name = "what may be saved ends as if no try had saved it"
 file = "crates/bitmagnet-save-tries/src/lib.rs"
 edits = [
-  { old = """
-            trying.ended(End::Unknown)
-""", new = """
-            trying.ended(End::Rejected)
-""" },
+  { old = "let end = if self.maybe_saved() {", new = "let end = if false {" },
 ]
 caught_by = [
-  { proof = "asks_spec", loses = ["each_item_is_there_once", "it_ends", "it_follows_the_rule", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up"] },
+  { proof = "given_up_spec", loses = ["a_lost_reply_costs_no_other", "each_item_is_there_once", "it_ends", "it_follows_the_rule", "it_is_not_tried_again", "nothing_is_saved_twice", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up", "who_is_not_saved_was_tried_alone"] },
   { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "end: Rejected" },
 ]
 
 [[bugs]]
-name = "what may be saved is halved"
+name = "the first half forgets that it may be saved"
 file = "crates/bitmagnet-save-tries/src/lib.rs"
 edits = [
-  { old = "if trying.maybe_saved() {", new = "if trying.maybe_saved() && trying.current.items <= 1 {" },
+  { old = """
+            items: first,
+            maybe_saved,
+""", new = """
+            items: first,
+            maybe_saved: MaybeSaved::no(),
+""" },
 ]
 caught_by = [
-  { proof = "asks_spec", loses = ["each_item_is_there_once", "it_ends", "it_follows_the_rule", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up"] },
-  { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "Halves" },
+  { proof = "blamed_spec", loses = ["a_lost_reply_costs_no_other", "each_item_is_there_once", "it_ends", "it_follows_the_rule", "it_is_not_tried_again", "nothing_is_saved_twice", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up", "who_is_not_saved_was_tried_alone"] },
+  { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "[(Unknown, true), (Rejected, true), (Rejected, true)" },
+]
+
+[[bugs]]
+name = "the second half forgets that it may be saved"
+file = "crates/bitmagnet-save-tries/src/lib.rs"
+edits = [
+  { old = """
+            items: items - first,
+            maybe_saved,
+""", new = """
+            items: items - first,
+            maybe_saved: MaybeSaved::no(),
+""" },
+]
+caught_by = [
+  { proof = "blamed_spec", loses = ["a_lost_reply_costs_no_other", "each_item_is_there_once", "it_ends", "it_follows_the_rule", "it_is_not_tried_again", "nothing_is_saved_twice", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up", "who_is_not_saved_was_tried_alone"] },
+  { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "[(Unknown, true), (Rejected, true), (Saved, true), (Rejected, true)" },
 ]
 
 [[bugs]]
@@ -187,7 +210,7 @@ edits = [
 """ },
 ]
 caught_by = [
-  { proof = "doubt_spec", loses = ["each_item_is_there_once", "it_ends", "it_follows_the_rule", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up"] },
+  { proof = "doubt_spec", loses = ["a_lost_reply_costs_no_other", "each_item_is_there_once", "it_ends", "it_follows_the_rule", "it_is_not_tried_again", "nothing_is_saved_twice", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up", "who_is_not_saved_was_tried_alone"] },
   { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "[(Unknown, true), (Rejected, true), (Saved, true)" },
 ]
 
@@ -210,7 +233,7 @@ edits = [
 """ },
 ]
 caught_by = [
-  { proof = "noted_spec", loses = ["each_item_is_there_once", "it_ends", "it_follows_the_rule", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up"] },
+  { proof = "after_spec", loses = ["a_lost_reply_costs_no_other", "each_item_is_there_once", "it_ends", "it_follows_the_rule", "it_is_not_tried_again", "nothing_is_saved_twice", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up", "who_is_not_saved_was_tried_alone"] },
   { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "Busy" },
 ]
 
@@ -221,7 +244,7 @@ edits = [
   { old = "Answer::Rejected => Step::Go(self.blamed()),", new = "Answer::Rejected => Step::Go(self.ended(End::Rejected))," },
 ]
 caught_by = [
-  { proof = "noted_spec", loses = ["each_item_is_there_once", "it_ends", "it_follows_the_rule", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up"] },
+  { proof = "after_spec", loses = ["a_lost_reply_costs_no_other", "each_item_is_there_once", "it_ends", "it_follows_the_rule", "it_is_not_tried_again", "nothing_is_saved_twice", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up", "who_is_not_saved_was_tried_alone"] },
   { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "2 items" },
 ]
 
@@ -230,15 +253,15 @@ name = "one slow item costs the whole part"
 file = "crates/bitmagnet-save-tries/src/lib.rs"
 edits = [
   { old = """
-                if self.current.items > 1 {
+                if self.current.part.items > 1 {
                     Step::Go(self.blamed())
 """, new = """
-                if self.current.items > 1 {
+                if self.current.part.items > 1 {
                     Step::Go(self.ended(End::TooSlow))
 """ },
 ]
 caught_by = [
-  { proof = "noted_spec", loses = ["each_item_is_there_once", "it_ends", "it_follows_the_rule", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up"] },
+  { proof = "after_spec", loses = ["a_lost_reply_costs_no_other", "each_item_is_there_once", "it_ends", "it_follows_the_rule", "it_is_not_tried_again", "nothing_is_saved_twice", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up", "who_is_not_saved_was_tried_alone"] },
   { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "2 items" },
 ]
 
@@ -249,7 +272,7 @@ edits = [
   { old = "const TRIES: u32 = 3;", new = "const TRIES: u32 = 1;" },
 ]
 caught_by = [
-  { proof = "asks_spec", loses = ["each_item_is_there_once", "it_ends", "it_follows_the_rule", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up"] },
+  { proof = "asks_spec", loses = ["a_lost_reply_costs_no_other", "each_item_is_there_once", "it_ends", "it_follows_the_rule", "it_is_not_tried_again", "nothing_is_saved_twice", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up", "who_is_not_saved_was_tried_alone"] },
   { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "Failed, true" },
 ]
 
@@ -260,8 +283,8 @@ edits = [
   { old = "const TRIES: u32 = 3;", new = "const TRIES: u32 = 4;" },
 ]
 caught_by = [
-  { proof = "asks_spec", loses = ["each_item_is_there_once", "it_ends", "it_follows_the_rule", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up"] },
-  { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "[(Unknown, true), (Rejected, true), (Rejected, true)" },
+  { proof = "asks_spec", loses = ["a_lost_reply_costs_no_other", "each_item_is_there_once", "it_ends", "it_follows_the_rule", "it_is_not_tried_again", "nothing_is_saved_twice", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up", "who_is_not_saved_was_tried_alone"] },
+  { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "[(Failed, true), (Failed, true), (Failed, true)" },
 ]
 
 [[bugs]]
@@ -275,7 +298,7 @@ edits = [
 """ },
 ]
 caught_by = [
-  { proof = "noted_spec", loses = ["each_item_is_there_once", "it_ends", "it_follows_the_rule", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up"] },
+  { proof = "after_spec", loses = ["a_lost_reply_costs_no_other", "each_item_is_there_once", "it_ends", "it_follows_the_rule", "it_is_not_tried_again", "nothing_is_saved_twice", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up", "who_is_not_saved_was_tried_alone"] },
   { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "TooMuch, false" },
 ]
 
@@ -283,10 +306,10 @@ caught_by = [
 name = "the second half has one item too few"
 file = "crates/bitmagnet-save-tries/src/lib.rs"
 edits = [
-  { old = "self.open[self.are_open] = items - first;", new = "self.open[self.are_open] = items - first - items % 2;" },
+  { old = "items: items - first,", new = "items: items - first - items % 2," },
 ]
 caught_by = [
-  { proof = "blamed_spec", loses = ["each_item_is_there_once", "it_ends", "it_follows_the_rule", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up"] },
+  { proof = "blamed_spec", loses = ["a_lost_reply_costs_no_other", "each_item_is_there_once", "it_ends", "it_follows_the_rule", "it_is_not_tried_again", "nothing_is_saved_twice", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up", "who_is_not_saved_was_tried_alone"] },
   { program = "tries", test = "tests::every_short_history_goes_by_the_rules", message = "3 items" },
 ]
 
@@ -297,7 +320,7 @@ edits = [
   { old = "const OPEN: usize = 65;", new = "const OPEN: usize = 62;" },
 ]
 caught_by = [
-  { proof = "ended_spec", loses = ["each_item_is_there_once", "it_ends", "it_follows_the_rule", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up"] },
+  { proof = "ended_spec", loses = ["a_lost_reply_costs_no_other", "each_item_is_there_once", "it_ends", "it_follows_the_rule", "it_is_not_tried_again", "nothing_is_saved_twice", "nothing_panics", "one_refused_item_costs_no_other", "what_it_says_agrees_with_the_answers", "what_it_says_is_true", "what_no_try_saves_is_given_up", "who_is_not_saved_was_tried_alone"] },
   { program = "tries", test = "tests::the_largest_batch_has_room", message = "index out of bounds" },
 ]
 
