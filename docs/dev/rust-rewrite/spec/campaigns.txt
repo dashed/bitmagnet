@@ -69,7 +69,7 @@ model lost_claims::bug_a_note_that_nobody_heard_of_stays              invariant 
 model lost_claims::bug_an_old_note_counts                             invariant State::only_a_lost_claim_pauses
 model lost_claims::bug_a_lost_claim_is_a_try                          invariant State::no_other_job_fails
 model lost_claims::driven                                             ok
-model lost_claims::failure_then_stop                                  ok
+model lost_claims::failure_then_stop                                  ok in only 19 states
 model expired_jobs::an_expired_job_fails_for_good                          ok
 model expired_jobs::every_job_ends                                        ok
 model expired_jobs::bug_an_expired_job_is_tried_again                     invariant State::claims_are_bounded
