@@ -176,14 +176,7 @@ caught_by = [
 name = "two batches of torrents are written at once"
 file = "crates/bitmagnet-dht-crawler/src/persist_torrent_worker.rs"
 edits = [
-  { old = """
-            plans: Arc::default(),
-        };
-""", new = """
-            plans: Arc::default(),
-        };
-        stats.items.begin(NonZeroUsize::new(2).unwrap());
-""" },
+  { old = "stats.items.begin(NonZeroUsize::MIN, config.batch_limit);", new = "stats.items.begin(NonZeroUsize::new(2).unwrap(), config.batch_limit);" },
 ]
 caught_by = [
   { program = "crate", test = "pipeline_supervisor::crawler_stages_drive::a_stop_with_full_queues_and_a_slow_database_ends_in_time", message = "failed: persist_torrent: DhtCrawlerStagePlaces { free: 2, working: 0," },

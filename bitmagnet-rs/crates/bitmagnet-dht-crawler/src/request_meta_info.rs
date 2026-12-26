@@ -10,9 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use bitmagnet_dht::queue::{self, QueueInput};
 use bitmagnet_dht::{DhtLookupEnd, Id20};
 use bitmagnet_metadata_rules::{begin, then, Next, Reason, Then};
-use bitmagnet_stage_ledger::HandedOn;
 use tokio::time::{timeout_at, Instant};
 
 use crate::budget::DhtHeldInfo;
@@ -20,7 +20,7 @@ use crate::lookup_end::{EndsLookup, Lookups};
 use crate::refusals::RefusalCounts;
 use crate::search::Search;
 use crate::stage::{
-    self, as_usize, handed_on, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Rest,
+    self, as_usize, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed, Held, Rest,
     Singles, Stage,
 };
 use crate::{
@@ -415,7 +415,7 @@ impl DhtRequestMetaInfoWorker {
         config: DhtRequestMetaInfoWorkerConfig,
     ) -> (Self, DhtRequestMetaInfoWorkerStatsHandle) {
         let stats = DhtRequestMetaInfoWorkerStatsHandle::default();
-        stats.items.begin(config.max_inflight);
+        stats.items.begin(config.max_inflight, NonZeroUsize::MIN);
         (
             Self {
                 input,
@@ -452,7 +452,7 @@ impl DhtRequestMetaInfoWorker {
         F: Future<Output = ()>,
     {
         let stage = MetaInfoStage {
-            persist_torrent: self.persist_torrent.clone(),
+            persist_torrent: self.persist_torrent.clone().sent_by(),
             requester: Arc::clone(&self.requester),
             blocker: Arc::clone(&self.blocker),
             search: self.search.clone(),
@@ -477,7 +477,8 @@ impl DhtRequestMetaInfoWorker {
 }
 
 struct MetaInfoStage {
-    persist_torrent: DhtPersistTorrentInput,
+    persist_torrent:
+        QueueInput<queue::PersistTorrent, DhtPersistTorrentRequest, queue::RequestMetaInfo>,
     requester: Arc<dyn DhtMetaInfoRequester>,
     blocker: Arc<dyn DhtInfoHashBlocker>,
     search: Search,
@@ -547,6 +548,7 @@ impl MetaInfoStage {
 }
 
 impl Stage for MetaInfoStage {
+    type At = queue::RequestMetaInfo;
     type Input = DhtMetaInfoRequest;
     type Found = DhtPersistTorrentRequest;
     type Reason = Why;
@@ -558,8 +560,8 @@ impl Stage for MetaInfoStage {
         rest
     }
 
-    async fn hand_on(&self, torrent: Self::Found) -> HandedOn {
-        handed_on(self.persist_torrent.send(torrent).await)
+    async fn hand_on(&self, torrent: Self::Found) -> Handed<Self::At> {
+        Handed::to(&self.persist_torrent, torrent).await
     }
 }
 

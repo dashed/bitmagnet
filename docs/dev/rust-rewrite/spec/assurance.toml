@@ -13,6 +13,9 @@
 #   states           for level 5: each proof that states a part of the promise, by its full name, and which part.
 #                    CI can't tell whether it does. A reviewer has to
 #   unproven         for level 5: a file of the owner that no proof is about, what it does, and what covers it
+#   assumes          what a proof takes for granted: `what`, `where` as FILE::ITEM, the code that has to keep it, and by
+#                    what it is `watched`: a line of campaigns.txt that holds, `rule NAME` for one of Semguard, or
+#                    `planted/LIST.toml: BUG` for a bug that breaks it and that a test notices
 #   planted          lists of planted bugs that show that the evidence can fail: kani_controls.py, or a file in
 #                    planted/. Not needed if a line about the same `spec` or crate is one that must be refused
 #   controls         more about the controls, for the reader. It gives no level
@@ -79,7 +82,7 @@ state = "All six stages say only what they do with a hash or a batch, where a re
 next = "The books say what the loop does next, so that a proof can be about it."
 instead_of = 'request = self\.input\.recv\('
 left = []
-guarantees = ["crawler-stages", "crawler-stop"]
+guarantees = ["crawler-stages", "crawler-stop", "crawler-queues"]
 
 [[abstraction]]
 name = "A write for the version that was read"
@@ -393,19 +396,43 @@ levels = [1, 2, 3, 4]
 state = "For one stage, the model is proven for every number of hashes, results and batches and every limit. In the code, all six stages use the module. Each has an enum of its reasons, and the books count them."
 evidence = ["model crawler_stages::*", "driver crawler_stages::*", "generated crawler_histories", "generated crawler_histories::*", "model stage_ledger::*", "inductive stage_ledger::*", "driver stage_ledger::*"]
 by_construction = "The work of a stage has to give back what becomes of the hashes that are left: a reason of its own, a result that waits in the books, or that the stop has ended it. So work that ends without a reason does not compile. Work that is dropped or panics counts itself, since what a stage works on is a value that goes back into the books when it is dropped. A batch that ends twice does not compile."
-bounds = "That the reason is the right one, only tests and the driver show. The six stages together: a few hashes and small queues in the model, 60 histories for each setup of the driver, and 1,000 generated ones with eight hashes. One stage alone: its books at every size, see `stage-books`, and its loop only in these histories."
-missing = "For level 5, anything about the code of the loop: only that of the books is proven."
+bounds = "The tests and driver check the reason each hash leaves. The model uses a few hashes and small queues. The six stages run together for 60 histories in each of five setups, 20 more for lookup timeouts and 1,000 generated histories with eight hashes. For a single stage, see the bounds in `stage-books` and `stage-loop`."
+missing = "For level 5, proofs that each of the six stages gives back the right reason: triage with [#226](https://github.com/dashed/bitmagnet/issues/226), the two that ask nodes with [#227](https://github.com/dashed/bitmagnet/issues/227), and the others. The books and the loop are proven, see `stage-books` and `stage-loop`."
 change = "The books say what the loop does next, so that a proof can be about it."
-technique = "The books are proven, see `stage-books`. For the loop, a kernel that decides what comes next, without tokio."
+technique = "The proofs cover the ledger and its decisions about the next step. The driver checks the asynchronous loop against the model. For each stage, move its decisions into a crate without Tokio."
 accept = "Each stage uses the module, no stage has a queue or a set of tasks of its own, and a hash that is dropped without a reason does not compile or is counted."
 priority = "P0"
 target = 5
-needs = ["[#226](https://github.com/dashed/bitmagnet/issues/226)", "[#227](https://github.com/dashed/bitmagnet/issues/227)", "stage-books", "[#38](https://github.com/dashed/bitmagnet/issues/38)"]
+needs = ["[#226](https://github.com/dashed/bitmagnet/issues/226)", "[#227](https://github.com/dashed/bitmagnet/issues/227)", "stage-books", "stage-loop", "[#38](https://github.com/dashed/bitmagnet/issues/38)"]
 [guarantee.only_in]
 # The proof that a result waits.
 '\bFound\(\(\)\)' = ["bitmagnet-dht-crawler/src/stage/books.rs"]
 # No stage has tasks of its own. These are the module, what runs whole programs, and the DHT's own workers.
 'JoinSet::new\(' = ["bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-dht-crawler/src/pipeline_supervisor.rs", "bitmagnet-dht-crawler/src/observe_only_supervisor.rs", "bitmagnet-program/src/http.rs", "bitmagnet-dht/src/dht_concurrent_supervisor.rs", "bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs", "bitmagnet-dht/src/dht_discovered_node_find_worker.rs", "bitmagnet-dht/src/dht_discovered_node_ping_worker.rs", "bitmagnet-dht/src/dht_sample_infohashes_worker.rs"]
+
+[[guarantee]]
+id = "crawler-queues"
+rules = ["crawler-queues"]
+part = "DHT crawler"
+promise = "The stages never wait for each other in a circle, and a node on its way back waits for a second at most"
+owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/queue.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs"]
+spec = ["docs/dev/rust-rewrite/spec/crawler_stages.spock"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [1, 2, 3, 4]
+state = "One list has all queues between the stages, and one all ways back. The model and the driver have both, with queues for one or two hashes."
+evidence = ["model crawler_stages::*", "driver crawler_stages::*", "generated crawler_histories", "generated crawler_histories::*"]
+by_construction = "Each stage has a position, and each position a rank. The compiler checks that every queue in the list leads to a higher rank. A stage can only hand on a result through a queue that the list has for it, and what it gives back says so (`Handed`). A way back needs a moment at which its wait is over."
+bounds = "Queues only. A stage can still wait for something else in its work, such as a lock, and the maintenance has a circle of its own that the scheduler keeps from locking up."
+missing = "For level 5, that a list whose ranks rise has no circle: a few lines of Lean. Then a rule that keeps a stage from sending in the middle of its work."
+change = "Done: one type for all queues between the stages."
+technique = "Lean, on the list and the ranks."
+accept = "A queue that leads backwards does not compile, and no stage has a channel of its own."
+priority = "P1"
+target = 5
+needs = ["crawler-stages", "[#239](https://github.com/dashed/bitmagnet/issues/239)"]
+[guarantee.only_in]
+'\bmpsc::channel\(' = ["bitmagnet-dht/src/queue.rs", "bitmagnet-dht/src/dht_discovery.rs", "bitmagnet-dht/src/dht_discovered_node_scheduler.rs", "bitmagnet-dht/src/dht_concurrent_supervisor.rs", "bitmagnet-filesearch/src/engine/duck.rs", "bitmagnet-importer/src/main.rs"]
+'\bHandedOn::Refused\b' = ["bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-stage-ledger/src/lib.rs"]
 
 [[guarantee]]
 id = "stage-split"
@@ -513,10 +540,10 @@ owner = ["bitmagnet-rs/crates/bitmagnet-stage-ledger/src/lib.rs"]
 spec = ["docs/dev/rust-rewrite/spec/stage_ledger.spock", "bitmagnet-proofs/StageLedger/Spec.lean"]
 programs = ["bitmagnet-dht-crawler-app"]
 levels = [1, 2, 3, 4, 5]
-state = "CI checks theorems about the translated code. For every limit and every history of calls: no call panics or overflows, each answers like the specification, and each number is how many hashes, results or places have that fate. So no more batches work than the limit. CI plants bugs in that code, and Lean refuses the proofs."
+state = "CI checks theorems about the translated code. For every limit and every history of calls: no call panics or overflows, each answers like the specification, and each number is how many hashes, results or places have that fate, or how many left for which reason. So no more batches work than the limit. CI plants bugs in that code, and Lean refuses the proofs."
 evidence = ["model stage_ledger::*", "inductive stage_ledger::*", "driver stage_ledger::*", "proof bitmagnet_stage_ledger.*"]
 planted = ["planted/stage-ledger.toml"]
-controls = "CI plants bugs in the Rust code, translates it again, and Lean refuses the proofs. The drivers have to notice the same bugs, in a list that is started by hand. They noticed all 14 in [run 51886694094](https://github.com/dashed/bitmagnet/actions/runs/51886694094), where each driver first passed without a bug."
+controls = "CI plants bugs in the Rust code, translates it again, and Lean refuses the proofs. The drivers have to notice the same bugs, in a list that is started by hand. They noticed every one in [run 51901636857](https://github.com/dashed/bitmagnet/actions/runs/51901636857), where each driver first passed without a bug. That run ends red because its machine lacked `z3` for the proof about the model."
 by_construction = "Only the ledger makes an `Entry`, and its end uses it up. In the crawler, `Held` gets an entry together with the books that it is from, and both are private to `stage/books.rs`. Books that have begun keep their ledger."
 bounds = "Fewer than 2^64 calls. `Ledger::new` is not translated: it is one line that gives its `NonZeroU64` to `with_limit`. The translation by Charon and Aeneas is trusted."
 missing = "Inside `stage/books.rs`, whoever changes it has to keep the two together."
@@ -530,9 +557,60 @@ needs = ["[#226](https://github.com/dashed/bitmagnet/issues/226)", "[#38](https:
 "proof bitmagnet_stage_ledger.every_history" = "No call panics or overflows, each answers like the specification, and each number is the true one, after any calls"
 "proof bitmagnet_stage_ledger.no_item_is_lost" = "Each hash that was taken has one fate"
 "proof bitmagnet_stage_ledger.no_result_is_lost" = "Each result that was found has one fate"
+"proof bitmagnet_stage_ledger.each_item_has_one_reason" = "What was worked on went on, or left for one reason"
+"proof bitmagnet_stage_ledger.each_reason_is_true" = "Each number of a reason is how many hashes left for it"
 "proof bitmagnet_stage_ledger.each_place_does_one_thing" = "Each place does one thing at a time, and there are as many as the limit"
 "proof bitmagnet_stage_ledger.no_work_is_lost" = "The work on each batch goes on, or it has ended once"
 "proof bitmagnet_stage_ledger.every_place_is_free" = "Without a batch at work, all places are free"
+
+[[guarantee]]
+id = "stage-loop"
+rules = ["crawler-stages"]
+part = "DHT crawler"
+promise = "The loop of a stage ends once nobody can send any more or its time is up, if every batch at work ends or is dropped. It hears of all that can happen meanwhile, and at the end it holds nothing"
+owner = ["bitmagnet-rs/crates/bitmagnet-stage-ledger/src/lib.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs"]
+spec = ["docs/dev/rust-rewrite/spec/stage_ledger.spock", "docs/dev/rust-rewrite/spec/crawler_stages.spock", "bitmagnet-proofs/StageLedger/Spec.lean"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [1, 2, 3, 5]
+state = "`Ledger::next` decides what the loop does. CI checks theorems about its translation, for every limit, every size of a batch and every history of a loop that does what `next` says, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). They rest on Charon and Aeneas for the translation, which nothing proves."
+evidence = ["model stage_ledger::*", "inductive stage_ledger::*", "driver stage_ledger::*", "driver crawler_stages::*", "proof bitmagnet_stage_ledger.*"]
+planted = ["planted/stage-ledger.toml"]
+controls = "CI plants bugs in the ledger, translates it again, and Lean refuses the proofs. The drivers have to notice the same bugs, see `stage-books`. The bugs in the loop itself, which `assumes` names, are for the tests of `stage.rs`."
+bounds = "Fewer than `u64::MAX` calls. For a path to the end after `n` calls, `6 * n + 2 <= u64::MAX`. How long a batch takes is not bounded here. A loop that is dropped before its end closes the books and counts what is left, and only `stage-books` is about that."
+missing = "A proof about the loop itself. It is asynchronous, and `assumes` says what the theorems take for granted about it."
+change = "Done: the ledger says what comes next, without tokio and without a clock. The loop has a `match` on that, and only `stage.rs` and `stage/books.rs` can name the answer."
+technique = "Aeneas translates the ledger into Lean. The theorems are about every order in which the loop, the tasks and whoever sends can go on."
+accept = "Official Lean accepts the proofs in CI, the translation is made again and compared there, each planted bug in the Rust code breaks a proof, and each assumption about the loop has something that watches over it."
+priority = "P0"
+target = 5
+needs = ["stage-books", "[#226](https://github.com/dashed/bitmagnet/issues/226)", "[#38](https://github.com/dashed/bitmagnet/issues/38)"]
+[[guarantee.assumes]]
+what = "The loop makes the one call that belongs to the answer of `next`, and while it waits, the one for what has happened"
+where = "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs::run"
+watched = ["driver crawler_stages::real_crawler", "rule crawler-stages", "planted/crawler-stages.toml: a stage ends as soon as its queue is empty", "planted/crawler-stages.toml: the loop takes items although no place is free"]
+[[guarantee.assumes]]
+what = "The loop hears that a task has ended only after the batch of that task has gone back into the books. When a task is dropped, that rests on Tokio, which drops all of it before it says so"
+where = "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs::see_through"
+watched = ["planted/crawler-stages.toml: the loop hears of the end of a task that is still going away"]
+[[guarantee.assumes]]
+what = "The loop hears only once that its time is up"
+where = "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs::run"
+watched = ["planted/crawler-stages.toml: the loop hears again that its time is up"]
+[guarantee.unproven]
+"bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs" = "It asks `next`, does what that says, and waits with tokio. What the proofs take for granted about it is under `assumes`. The driver of `crawler_stages.spock` runs it."
+[guarantee.states]
+"proof bitmagnet_stage_ledger.nothing_panics" = "`next` always has an answer, and the books agree to the call that belongs to it"
+"proof bitmagnet_stage_ledger.it_is_never_stuck" = "Until the end, the loop can go on at once, or it waits for something that is still to come"
+"proof bitmagnet_stage_ledger.it_waits_for_all_that_can_happen" = "While it waits, it hears of each task that is left, and of the queue exactly while a place is free or after its end"
+"proof bitmagnet_stage_ledger.there_is_a_way_to_the_end" = "There is a way to the end from everywhere, without a new hash"
+"proof bitmagnet_stage_ledger.it_ends" = "For the hashes that it took, it needs a bounded number of turns, whatever the tasks do"
+"proof bitmagnet_stage_ledger.it_stops_soon" = "After the loop hears of a timeout or a task panic, no batch starts. The loop needs at most one turn per outstanding task and per item still to drain, plus three"
+"proof bitmagnet_stage_ledger.nothing_is_left_at_the_end" = "At the end no batch is at work, all places are free, and each hash and each result is in one counter"
+"proof bitmagnet_stage_ledger.it_says_how_it_ended" = "It says truly whether it is done, its time was up or a task has panicked"
+"proof bitmagnet_stage_ledger.no_batch_is_too_large" = "No batch has more hashes than it may have"
+"proof bitmagnet_stage_ledger.starts_while_there_is_room" = "A batch goes to work exactly if it is ready, there is room, and nothing has told the stage to end"
+"proof bitmagnet_stage_ledger.next_is_true" = "`next` says so before"
+"proof bitmagnet_stage_ledger.nothing_starts_after_the_end" = "After its end the stage takes nothing and starts nothing"
 
 [[guarantee]]
 id = "crawler-stop"

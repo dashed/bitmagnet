@@ -6,13 +6,13 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::{future::ready, net::SocketAddr};
 
+use bitmagnet_dht::queue::{self, QueueInput, WayBack};
 #[cfg(test)]
 use bitmagnet_dht::RoutingNode;
 use bitmagnet_dht::{
     DhtDiscoverySender, DhtGetPeersReceiver, DhtInfoHashTriageRequest, DhtLookupEnd,
     DhtRuntimeClient, GetPeersResult, Id20, KTable, KTableCommand, KTableHashPeer,
 };
-use bitmagnet_stage_ledger::HandedOn;
 
 use crate::lookup_end::{EndsLookup, Lookups};
 use crate::node_query::{
@@ -20,7 +20,7 @@ use crate::node_query::{
 };
 use crate::search::Search;
 use crate::stage::{
-    self, as_usize, handed_on, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Rest,
+    self, as_usize, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed, Held, Rest,
     Singles, Stage,
 };
 use crate::{DhtMetaInfoRequest, DhtRequestMetaInfoInput};
@@ -322,7 +322,7 @@ impl DhtGetPeersWorkerCore {
         max_inflight: NonZeroUsize,
         stats: DhtGetPeersWorkerStatsHandle,
     ) -> Self {
-        stats.items.begin(max_inflight);
+        stats.items.begin(max_inflight, NonZeroUsize::MIN);
         Self {
             input,
             table,
@@ -393,11 +393,11 @@ impl DhtGetPeersWorkerCore {
                 question,
                 search: self.search.clone(),
                 table: self.table.clone(),
-                way_back: self.discovery.clone(),
+                way_back: WayBack::new(self.discovery.clone()),
                 counts: Arc::clone(&self.stats.nodes),
                 probes,
             },
-            meta_info: self.meta_info.clone(),
+            meta_info: self.meta_info.clone().sent_by(),
             before_hand_on,
             lookups: self.lookups.clone(),
             answers: Arc::clone(&self.stats.answers),
@@ -425,8 +425,8 @@ impl DhtGetPeersWorkerCore {
 }
 
 struct GetPeersStage {
-    node: NodeQuery<GetPeersResult>,
-    meta_info: DhtRequestMetaInfoInput,
+    node: NodeQuery<queue::GetPeers, GetPeersResult>,
+    meta_info: QueueInput<queue::RequestMetaInfo, DhtMetaInfoRequest, queue::GetPeers>,
     before_hand_on: Option<BeforeHandOn>,
     lookups: Lookups,
     answers: Arc<AnswerCounts>,
@@ -478,6 +478,7 @@ impl GetPeersStage {
 }
 
 impl Stage for GetPeersStage {
+    type At = queue::GetPeers;
     type Input = DhtInfoHashTriageRequest;
     type Found = DhtMetaInfoRequest;
     type Reason = Why;
@@ -489,11 +490,11 @@ impl Stage for GetPeersStage {
         rest
     }
 
-    async fn hand_on(&self, request: Self::Found) -> HandedOn {
+    async fn hand_on(&self, request: Self::Found) -> Handed<Self::At> {
         if let Some(before) = &self.before_hand_on {
             before(request.clone()).await;
         }
-        handed_on(self.meta_info.send(request).await)
+        Handed::to(&self.meta_info, request).await
     }
 }
 

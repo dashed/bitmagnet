@@ -255,6 +255,28 @@ def without_proof(guarantee, counted, level):
             yield f"level {level} needs a test that notices each bug planted in {path}, and {listed} has none for `{bug}`"
 
 
+def unwatched(guarantee, lines, rules):
+    """What a proof takes for granted has to stand somewhere, and something has to notice if it is not so."""
+    for one in guarantee.get("assumes", []):
+        what, (path, _, item) = one.get("what", ""), one.get("where", "").partition("::")
+        if vague(what):
+            yield "`assumes` has to say `what`"
+        elif not (ROOT / path).is_file() or not re.search(rf"\b(fn|struct|enum|trait|type) {re.escape(item) or '$'}\b",
+                                                         (ROOT / path).read_text()):
+            yield f"it assumes that {what}, and {one.get('where')} does not exist"
+        elif not one.get("watched"):
+            yield f"it assumes that {what}, and nothing watches over it"
+        for watch in one.get("watched", []):
+            listed, _, bug = watch.partition(".toml: ")
+            if bug:
+                holds = (SPEC / f"{listed}.toml").is_file() and bug in evidence.noticed_by_tests(listed)
+            else:
+                holds = watch.removeprefix("rule ") in rules if watch.startswith("rule ") else lines.get(watch)
+            if not holds:
+                yield (f"`{watch}` does not watch over an assumption: it is no line of campaigns.txt that holds, "
+                       "no `rule` of Semguard, and no bug of a list that a test notices")
+
+
 def has_control(guarantee, counted, level):
     """Whether a check of this level can fail. Without that, one that takes everything would look the same."""
     of_level = [(line, about, holds) for line, about, holds in counted if line.split()[0] in KINDS[level]]
@@ -351,6 +373,7 @@ def problems(guarantees, abstractions, lines, sources, spare, calls, rules):
 
         counted, _, wrong = sorted_out(guarantee, lines)
         yield from (f"{name}: {one}" for one in [*wrong, *without_evidence(guarantee, counted)])
+        yield from (f"{name}: {one}" for one in unwatched(guarantee, lines, rules))
         if guarantee["target"] not in LEVELS or guarantee["target"] < max(guarantee.get("levels", []), default=0):
             yield f"{name}: its target is below what it has"
 
@@ -440,6 +463,8 @@ def page(guarantees, abstractions, spare, lines):
             ("Proven", "; ".join(f"{says} (`{line}`)" for line, says in guarantee.get("states", {}).items())),
             ("Not proven", "; ".join(
                 f"`{path}`: {why}" for path, why in guarantee.get("unproven", {}).items())),
+            ("Assumed", "; ".join(f"{one['what']} (`{one['where']}`, watched by {named(one['watched'])})"
+                                  for one in guarantee.get("assumes", []))),
             ("Refused", "; ".join(refusals(guarantee, counted)) or "nothing yet"),
             ("About the controls", guarantee.get("controls", "")),
             ("Bounds", guarantee.get("bounds", "")),
@@ -518,6 +543,26 @@ def faults(lines, sources):
     lost = "docs/dev/rust-rewrite/spec/lost_replies.spock"
     skipped = next(line for line in lines if line.startswith("test ") and lines[line] is None)
     theorem = next(line for line in lines if line.startswith("proof bitmagnet_routing_tree."))
+
+    # What a proof takes for granted.
+    def assumes(**claims):
+        return lambda at: next(one for one in at["guarantee"] if one["id"] == "stage-books").update(assumes=[{
+            "what": "The loop makes the call that belongs to the answer",
+            "where": "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs::run", "watched": ["rule stage-books"],
+            **claims}])
+
+    yield "`assumes` has to say `what`", assumes(what="It works")
+    yield "stage.rs::walk does not exist", assumes(where="bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs::walk")
+    yield "stage.rs does not exist", assumes(where="bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs")
+    yield "nothing watches over it", assumes(watched=[])
+    yield "does not watch over an assumption", assumes(watched=["rule stage-loops"])
+    yield "does not watch over an assumption", assumes(watched=["driver crawler_stages::the_real_crawler"])
+    # This one ran and was refused.
+    yield "does not watch over an assumption", assumes(watched=["driver crawler_stages::bug_knows_everything"])
+    yield "does not watch over an assumption", assumes(watched=["planted/crawler-stages.toml: a stage ends"])
+    # A good rule cannot stand in for a missing list beside it.
+    yield "does not watch over an assumption", assumes(
+        watched=["rule stage-books", "planted/nobody.toml: a batch goes missing"])
 
     # A level without evidence, or with the wrong kind of it.
     yield "level 1 needs a `spec`", decoder(levels=[1])

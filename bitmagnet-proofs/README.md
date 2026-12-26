@@ -590,15 +590,17 @@ The planted bugs are those of [`save-plan.toml`](../docs/dev/rust-rewrite/spec/p
 
 `Spec.lean` has each item that a stage took and each result that it found there by itself, with one fate at a
 time: in the batch that fills up, at work in a certain batch, worked, given up, dropped, and so on. The code has
-only numbers. `every_history` ties them together: after `Ledger::with_limit` with any limit and any calls, no
-call has panicked or overflowed, each has answered like the specification, and each of the 20 numbers is how many
-items, results or places have that fate. The other theorems are about books that are those of such a stage (`Shows`):
+only numbers. `every_history` ties them together: after `Ledger::with_limit` with any limit, any size of a batch and
+any calls, no call has panicked or overflowed, each has answered like the specification, and each of the 30 numbers is
+how many items, results or places have that fate, or how many items left for which reason. The other theorems are
+about books that are those of such a stage (`Shows`):
 
 | Promise                                                          | Theorems                                                                 |
 | ---------------------------------------------------------------- | ------------------------------------------------------------------------ |
 | 1. No item and no result is lost or counted twice.               | `no_item_is_lost`, `no_result_is_lost`                                   |
+| 1. What was worked on went on, or left for one reason.           | `each_item_has_one_reason`, `each_reason_is_true`                        |
 | 2. Each place does one thing at a time, so the limit holds.      | `each_place_does_one_thing`, `no_work_is_lost`                           |
-| 2. A batch starts if there is room.                              | `starts_while_there_is_room`, `has_room_is_true`                         |
+| 2. A batch starts if it is ready and there is room.              | `starts_while_there_is_room`, `next_is_true`                             |
 | 2. A batch can say how many of its items are not done yet.       | `items_is_what_is_left`                                                  |
 | 3. After the end nothing starts, and in the end nothing is left. | `nothing_starts_after_the_end`, `nothing_is_left`, `every_place_is_free` |
 
@@ -609,15 +611,53 @@ driver of `stage_ledger.spock` goes through `new`, with the limits 1 and 2. `cra
 
 **Bounds and assumptions:**
 
-- At most `u64::MAX` calls after `new`. A stage that takes a million items a second needs 584,000 years for that.
+- `every_history` covers at most `u64::MAX` calls after `new`. The loop theorems below need fewer than `u64::MAX`
+  calls. To leave room for a path to the end after `n` calls, `there_is_a_way_to_the_end` assumes
+  `6 * n + 2 <= u64::MAX`.
 - An entry goes back to the ledger that made it, and is not copied. Rust sees to the second: an `Entry` can't be
   cloned or made elsewhere, and `end` takes it. In the crawler nobody outside `stage/books.rs` can
   reach either of them, and there `Held` keeps the two together.
-- The crawler's loop, which calls all this, is not translated. `crawler_stages.spock` drives it.
+- The code that calls the ledger is not translated. For the loop of a stage, the next section says what the theorems
+  assume of it.
 
-The planted bugs are those of [`stage-ledger.toml`](../docs/dev/rust-rewrite/spec/planted/stage-ledger.toml), see
-[above](#planted-bugs). Its drivers don't notice two of them yet, which the proofs refuse: the items of a dropped batch
-are in no counter, and the books are sure about a side effect that was dropped.
+### The loop of a stage
+
+A stage has one loop. It asks `next`, does the one thing that the answer says, and asks again. Beside it, the task of
+each batch calls the books whenever it likes. `Office.Goes` in `Loop.lean` has every order in which that can happen, and
+the theorems are about every history of that kind, for any limit and any size of a batch but 0:
+
+| Promise                                                                                                                      | Theorem                            |
+| ---------------------------------------------------------------------------------------------------------------------------- | ---------------------------------- |
+| 4. `next` always has an answer, and the books agree to the call that belongs to it.                                          | `nothing_panics`                   |
+| 5. Until the stage ends, the loop can go on at once, or it waits for something that is still to come.                        | `it_is_never_stuck`                |
+| 5. While it waits, it hears of all that can happen. It takes items exactly while a place is free, or after its end.          | `it_waits_for_all_that_can_happen` |
+| 5. There is a way to the end from everywhere, without a new item.                                                            | `there_is_a_way_to_the_end`        |
+| 6. For `n` items it needs at most `4 n + 3` turns, whatever the tasks do.                                                    | `it_ends`                          |
+| 6. After the loop hears of a timeout or panic, no batch starts. It allows at most one turn per task and queued item, plus 3. | `it_stops_soon`                    |
+| 7. At the end no batch is at work, all places are free, and each item and each result is in one counter.                     | `nothing_is_left_at_the_end`       |
+| 7. It says truly whether it is done, its time was up or a task has panicked.                                                 | `it_says_how_it_ended`             |
+| 8. No batch has more items than it may have.                                                                                 | `no_batch_is_too_large`            |
+
+So a stage only stands still if a batch never ends, or if somebody who can send neither sends nor goes. No theorem
+says how long a batch takes.
+
+**What this assumes of the loop**, which is `run` in `stage.rs` of `bitmagnet-dht-crawler`. It is not translated, and
+`crawler_stages.spock` drives it:
+
+- It makes the call that belongs to the answer, and no other. While it waits, it makes the call for what has happened.
+- It hears that a task has ended only after the batch of that task has gone back to `end`. If a task panics or is
+  aborted, that happens when its future is dropped, and Tokio has to drop it before `join_next` answers. No proof shows
+  that. A test on several threads checks it, with futures that take a while to go away.
+- It hears only once that its time is up.
+
+What watches over each of the three stands under `stage-loop` in [the matrix](../docs/dev/rust-rewrite/assurance.md#stage-loop).
+
+A loop that is dropped before its end closes the books and counts what is still in the queue. That is no history of a
+loop which does what `next` says, so only the promises 1 to 3 are about it.
+
+Each [planted bug](../docs/dev/rust-rewrite/spec/planted/stage-ledger.toml) has both a proof and a driver that
+must catch it. In particular, `real_ledger_ends_with_hashes` catches a dropped batch whose items go uncounted and a
+side effect whose outcome the books claim to know after it was dropped.
 
 ## The places of the crawler's stages
 

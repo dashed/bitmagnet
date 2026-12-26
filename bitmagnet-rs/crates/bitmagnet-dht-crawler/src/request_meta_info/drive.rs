@@ -24,8 +24,9 @@ use super::torrents::{conversation, Broken, Form, Torrent};
 use super::*;
 use crate::budget::{Budget, Share, HELD_LIMIT};
 use crate::peer_wire_meta_info_requester::drive::{about_metadata, greeting};
-use crate::persist_torrent_route::dht_persist_torrent_channel_with_capacity;
-use crate::request_meta_info_route::dht_request_meta_info_channel_with_capacity;
+use crate::routes::{
+    dht_persist_torrent_channel_with_capacity, dht_request_meta_info_channel_with_capacity,
+};
 use crate::{
     DhtPeerWireMetaInfoRequester, DhtPeerWireMetaInfoRequesterConfig, DhtPersistTorrentReceiver,
 };

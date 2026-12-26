@@ -223,74 +223,16 @@ integration test, and doctests passed in release mode. All-target checking,
 Clippy with warnings denied, rustdoc with warnings denied, formatting, and diff
 checks also passed. These gates used no database service or live network.
 
-### Request-metainfo handoff route
+### The queues to the stages that fetch and save
 
-`dht_request_meta_info_channel` constructs one taskless bounded Tokio MPSC
-queue with fixed capacity `DHT_REQUEST_META_INFO_ROUTE_CAPACITY = 100`, matching
-the Go request-metainfo input capacity at default scaling. Its cloneable
-`DhtRequestMetaInfoInput` and unique `DhtRequestMetaInfoReceiver` own the queue;
-the final input clone controls drain-then-EOF.
+`routes.rs` has them. Each is a queue of `bitmagnet_dht::queue`, whose contract says what they all have
+in common, and takes as much as Go's: 100 requests to request-metainfo, 1,000 to persist-torrent and
+1,000 to persist-source.
 
-Each `DhtMetaInfoRequest` owns the original `info_hash`, the queried DHT
-`source_node_addr`, and the complete ordered `peers` vector. IPv4 and scoped
-IPv6 addresses, order, and duplicates are preserved. A pending send owns that
-payload outside the queue and is cancellation-safe. Explicit receiver close or
-receiver destruction returns the exact unsent request through
-`DhtRequestMetaInfoInputClosed::into_request`; explicit close retains the
-already committed prefix for draining.
-
-Seven focused route tests freeze the public constant and type traits, payload
-identity, exact hundred-item FIFO and the blocked 101st send, pending-send
-cancellation, clone-controlled EOF, close-and-drain behavior, and receiver-drop
-recovery. At the route checkpoint, all 41 crawler unit tests, the concrete
-composition integration test, and doctests passed in release mode. All-target
-checking, strict Clippy, rustdoc, formatting, and diff checks also passed.
-
-At this route-only checkpoint, the queue did not reproduce Go's 400 concurrent
-request-metainfo callbacks or claim a total-retention bound. It constructed no
-get-peers or metainfo worker and performed no DHT query, TCP request, parsing,
-banning, blocking, persistence, database, classifier, supervisor, or
-application work. Later checkpoints add owned producer and consumer workers;
-the route itself remains taskless and retains exactly the ownership contract
-above.
-
-### Torrent-persistence handoff route
-
-`dht_persist_torrent_channel` constructs one taskless bounded Tokio MPSC queue
-with fixed capacity `DHT_PERSIST_TORRENT_ROUTE_CAPACITY = 1_000`, matching the
-Go persist-torrents input capacity at default scaling. Its cloneable
-`DhtPersistTorrentInput` and unique `DhtPersistTorrentReceiver` own the queue;
-the final input clone controls drain-then-EOF.
-
-Each `DhtPersistTorrentRequest` owns the original requested `info_hash`, the
-supplying DHT `source_node_addr`, and one shared `Arc<ParsedInfo>` containing
-the decoded info domain and verified v1 and optional v2 identities; normalized
-files can be projected fallibly from `Info`. IPv4 and scoped IPv6 source
-addresses are retained. The route does not recompute identity, copy parsed
-metainfo per input clone, or replace the original requested hash with an
-identity parsed from the payload.
-
-A pending `send` owns its exact request outside the queue and is
-cancellation-safe. A successful send is an irrevocable FIFO commit. Explicit
-receiver close or destruction rejects later and pending sends and returns the
-exact unsent request through `DhtPersistTorrentInputClosed::into_request`;
-explicit close retains the committed prefix for draining. Receiver EOF occurs
-only after explicit close or the final input clone is dropped and that prefix
-has drained.
-
-Seven focused tests freeze the public constant and type traits, exact parsed
-payload sharing and route identity, exact thousand-item FIFO and the blocked
-1,001st send, pending-send cancellation, clone-controlled EOF,
-close-and-drain behavior, and receiver-drop recovery. At the route checkpoint,
-all 101 then-registered crawler unit tests, the concrete composition
-integration test, and doctests passed in release mode. Release all-target
-checking, strict Clippy, rustdoc, formatting, and diff checks also passed.
-
-Construction starts no task. The route does not implement Go's maximum-1,000,
-60-second persist-torrents batcher, its output-capacity-one writer boundary,
-database writes, retries, metrics, supervision, or application ownership. The
-separate pure planner implements the bounded deduplication and model projection
-described below without owning this route.
+A request to request-metainfo has the hash, the DHT node that named it, and its peers in the order of the
+answer, also those that are named twice. One to persist-torrent has the parsed metadata in place of the
+peers. One to persist-source has the two filters of a scrape as they came. The stage that saves them
+makes numbers of them.
 
 ### Pure torrent-persistence planner
 
@@ -589,43 +531,6 @@ for that exact plan. It does not establish round-trip
 values for the other written columns, other constraint failures, trigger
 notifications, query plans, cancellation, crash durability, production data compatibility, or affected-row
 accounting.
-
-### Scraped-source handoff route
-
-`dht_persist_source_channel` constructs one taskless bounded Tokio MPSC queue
-with fixed capacity `DHT_PERSIST_SOURCE_ROUTE_CAPACITY = 1_000`, matching Go's
-raw persist-sources input capacity at default scaling. The function returns one
-cloneable `DhtPersistSourceInput` and one unique
-`DhtPersistSourceReceiver`; every input clone shares the same FIFO.
-
-Each `DhtPersistSourceRequest` owns the original `info_hash`, the supplying
-DHT `source_node_addr`, and exact `seeders_bloom` and `peers_bloom`
-`ScrapeBloomFilter` values. IPv4 and scoped IPv6 source addresses are retained.
-The peers filter is the filter the owned persistence worker projects as the DHT
-leecher count, but this route preserves both raw 256-byte filters and performs
-no count projection itself.
-
-A pending `send` owns its exact request outside the queue and is
-cancellation-safe. A successful send is an irrevocable queue commit. Explicit
-`DhtPersistSourceReceiver::close` or receiver destruction rejects pending and
-later sends and returns each exact unsent request through
-`DhtPersistSourceInputClosed::into_request`; explicit close retains the
-already-committed FIFO prefix for draining. `recv` awaits the next FIFO item and
-`try_recv` observes only a currently queued item. Receiver EOF occurs only
-after explicit close or the final input clone is dropped and the committed
-prefix is drained.
-
-Seven focused route tests freeze the public constant and type traits, raw empty
-and patterned filter identity, scoped source identity, exact thousand-item
-FIFO and backpressured 1,001st send, pending-send cancellation,
-clone-controlled drain-then-EOF, close-and-drain recovery, and receiver-drop
-recovery. Construction starts no task. The route does not batch, estimate
-counts, persist sources, access a database, or define worker, supervisor, or
-application ownership.
-
-At the scraped-source route checkpoint, the seven focused route tests and all
-71 crawler unit tests, the concrete-composition integration test, and doctests
-passed in release mode. These tests use no live network or database.
 
 ### Owned scraped-source persistence
 
@@ -1553,7 +1458,9 @@ documentation has the rules. A stage says what to do with a request or a batch a
 where the results go.
 
 The numbers are in a crate of their own, `bitmagnet-stage-ledger`, which has no I/O,
-no tasks and no clock. Only `stage/books.rs` talks to it. It says what happens, and
+no tasks and no clock. It also has each decision of the loop: `Ledger::next` says what to wait for, when a
+batch goes to work, when the stage closes and when it ends. The loop itself only waits and does what it is
+told. Only `stage/books.rs` talks to the ledger. It says what happens, and
 can't write a number itself. A batch at work can't get into the books of another
 stage: the rest of `stage.rs` can reach neither its entry nor its books. Its model `stage_ledger.spock` is proven for every number of requests.
 
@@ -1579,14 +1486,19 @@ somewhere after it, and that is a stage whose places all work or are held back. 
 stage until you find it. If they work, it needs more places, or shorter work.
 
 A stage whose places are all taken is not yet the brake. It can be just large enough for what arrives, and
-then more places stay empty. It is the brake only if more and more waits in the queue in front of it. No
-metric shows the queues yet.
+then more places stay empty. It is the brake only if the queue in front of it stays full too:
+`bitmagnet_dht_crawler_in_queue` is then as large as `bitmagnet_dht_crawler_queue_limit`, and the stages
+before it wait.
 
 This does not hold while a stage waits for the maintenance, since the brake can be there. That lasts a
 second at most, because the nodes are dropped then.
 
 If many places are held back, more places don't help much.
 
+- **When it ends.** Without a stop, once all who can send to it are gone and it has nothing left. After a
+  stop, it closes its queue, drops its tasks, and ends once the queue is empty and the last task is gone.
+  Whoever sends takes a place in the queue and fills it in one step, so nobody can hold up the end by
+  keeping a place.
 - **The limit** covers a request until its result is in the next route. So the
   results that wait for room there are no more than `max_inflight`.
 - **The counts** are kept where a request or a result leaves the stage, whichever

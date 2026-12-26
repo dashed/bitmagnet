@@ -42,10 +42,11 @@ use super::*;
 use crate::batch_write::DhtBatchWriter;
 use crate::budget::{Budget, DhtHeldInfo, HELD_LIMIT};
 use crate::get_peers::DhtGetPeersWorkerCore;
-use crate::persist_source_route::dht_persist_source_channel_with_capacity;
-use crate::persist_torrent_route::dht_persist_torrent_channel_with_capacity;
 use crate::request_meta_info::{
     DhtMetaInfoFailure, DhtRequestMetaInfoWorkerConfig, TIME_FOR_ONE_HASH,
+};
+use crate::routes::{
+    dht_persist_source_channel_with_capacity, dht_persist_torrent_channel_with_capacity,
 };
 use crate::scrape::DhtScrapeWorkerCore;
 use crate::{
