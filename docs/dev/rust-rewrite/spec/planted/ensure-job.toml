@@ -34,7 +34,7 @@ edits = [
   { old = "            AND status IN ('pending', 'retry')\n            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n", new = "            AND status IN ('pending', 'retry')\n            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after\n          LIMIT 1\n" },
 ]
 caught_by = [
-  { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the call answers something else", property = "ensure_job" },
+  { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "a payload has no job that can be claimed", property = "ensure_job" },
   { program = "cases", test = "cases::a_job_that_runs_gets_a_copy_and_the_next_caller_finds_it", message = "assertion `left == right` failed" },
 ]
 
@@ -98,7 +98,7 @@ edits = [
   { old = "      IF due_now THEN\n", new = "      IF true THEN\n" },
 ]
 caught_by = [
-  { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the queue has other jobs", property = "ensure_job" },
+  { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the call answers something else", property = "ensure_job" },
   { program = "cases", test = "due_now::the_crawler_leaves_a_job_as_it_is", message = "assertion `left == right` failed" },
 ]
 
