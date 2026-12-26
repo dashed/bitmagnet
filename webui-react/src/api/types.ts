@@ -308,7 +308,7 @@ export type Changes = {
   purgeJobs: JobFilters;
   reprocessMany: {
     lookup: ContentLookup;
-    /** Deletes the jobs that wait for the same first. */
+    /** Go first empties the whole queue, also of jobs of other kinds and those that a worker has. */
     purge: boolean;
     rematch: boolean;
     /** `null` in the list is "unknown". */
