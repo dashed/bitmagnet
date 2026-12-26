@@ -74,6 +74,16 @@ jobs:
           cargo test --locked --no-fail-fast -p bitmagnet-db --test bounded_pg -- --ignored --test-threads=1
           cargo test --locked --no-fail-fast -p bitmagnet-blocking --test filter_pg -- --ignored --test-threads=1
           exit "${failed:-0}"
+      - name: Where a run of the driver spends its time
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        timeout-minutes: 10
+        working-directory: .
+        run: |
+          export TRIAL_TIMES="$RUNNER_TEMP/times"
+          (cd bitmagnet-rs; cargo test --locked -p bitmagnet-dht-crawler --test save_pg --no-run)
+          time timeout 300 spock test docs/dev/rust-rewrite/spec/blocked_while_saving.spock \
+            --test real_saves_and_deletions --seeds 20 || true
+          cat "$TRIAL_TIMES"
       - name: The fixed cases, and how long a save has the filter
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: |

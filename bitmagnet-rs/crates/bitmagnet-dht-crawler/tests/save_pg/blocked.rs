@@ -513,7 +513,17 @@ async fn drive() {
     let mut drive = Drive::start(Mistake::named(&mistake))
         .await
         .expect("start the driver");
+    let mut times = BTreeMap::<String, (u32, Duration)>::new();
+    let mut last = Instant::now();
     for line in std::io::stdin().lock().lines() {
+        let mut took = |what: &str| {
+            let all = times.entry(what.to_owned()).or_default();
+            *all = (
+                all.0 + 1,
+                all.1 + std::mem::replace(&mut last, Instant::now()).elapsed(),
+            );
+        };
+        took("spock");
         let request: Value = serde_json::from_str(&line.expect("a request")).expect("JSON");
         let taken = match request["op"].as_str() {
             Some("quit") => break,
@@ -522,13 +532,25 @@ async fn drive() {
             Some("step") => drive.step(&request).await,
             _ => panic!("unknown request {request}"),
         };
+        let action = request["action"].as_str().unwrap_or("reset");
+        took(&format!(
+            "{action} {}",
+            taken.as_ref().is_ok_and(|took| *took)
+        ));
         let reply = match taken {
             Ok(took) => (drive.state().await).map(
                 |state| json!({ "outcome": if took { "took" } else { "refused" }, "state": state }),
             ),
             Err(error) => Err(error),
         };
+        took("state");
         let reply = reply.unwrap_or_else(|error| json!({ "error": format!("{error:#}") }));
+        if let Some(file) = std::env::var_os("TRIAL_TIMES") {
+            let lines = times.iter().map(|(what, (n, all))| {
+                format!("{what}: {n} times, {all:?}, {:?} each\n", *all / *n)
+            });
+            std::fs::write(file, lines.collect::<String>()).expect("write the times");
+        }
         writeln!(replies, "{reply}").expect("answer spock");
     }
     drive.ends().await;
@@ -904,7 +926,7 @@ async fn how_long_a_save_has_the_filter() -> Result<()> {
         }
         println!("inserts, lock, question, jobs and COMMIT: {times:?}");
         assert!(matches!(save.end(), Some(Ok(left_out)) if left_out.is_empty()));
-        save.is_killed(&database).await;
+        save.kill(&database).await;
     }
     database.drop().await;
     Ok(())
