@@ -57,8 +57,13 @@ pub(crate) enum PgSaveError {
     InvalidJob(#[source] QueuePgError),
     #[error("make sure of the jobs: {0}")]
     Jobs(#[source] BoundedError),
-    #[error("commit: {0}")]
-    Commit(#[from] CommitError),
+    /// Without an answer nobody can tell a slow disk from a connection that is gone. So this has the time
+    /// that the `COMMIT` had, which is less than that of the statements.
+    #[error("commit within {within:?}: {source}")]
+    Commit {
+        within: Duration,
+        source: CommitError,
+    },
 }
 
 impl From<PgSaveError> for SaveError {
@@ -73,7 +78,7 @@ impl From<PgSaveError> for SaveError {
             PgSaveError::Insert { source, .. } | PgSaveError::Jobs(source) => {
                 Self::of_statement(source)
             }
-            PgSaveError::Commit(error) => Self::of_commit(error),
+            PgSaveError::Commit { source, .. } => Self::of_commit(source),
         };
         means(Box::new(error))
     }
@@ -172,6 +177,12 @@ impl PgSaver {
         Ok((transaction, (Instant::now() + work).min(until - answer)))
     }
 
+    async fn commit<T>(&self, transaction: BoundedTransaction<T>) -> Result<T, PgSaveError> {
+        let within = self.limits.answer;
+        let committed = transaction.within(within).commit().await;
+        committed.map_err(|source| PgSaveError::Commit { within, source })
+    }
+
     async fn attempt(
         &self,
         inserts: impl Iterator<Item = Insert> + Send,
@@ -211,14 +222,14 @@ impl PgSaver {
             true => Ok(()),
             false => Err(blocked),
         };
-        let transaction = match answered.check(none).await {
+        transaction = match answered.check(none).await {
             Ok(transaction) => transaction,
             Err(blocked) => return Ok(Tried::Blocked(blocked)),
         };
         in_time()?;
         let jobs = ensure_jobs_statement(jobs).map_err(PgSaveError::InvalidJob)?;
-        let transaction = transaction.execute(jobs).await.map_err(PgSaveError::Jobs)?;
-        transaction.within(self.limits.answer).commit().await?;
+        transaction = transaction.execute(jobs).await.map_err(PgSaveError::Jobs)?;
+        self.commit(transaction).await?;
         Ok(Tried::Saved)
     }
 
@@ -237,7 +248,7 @@ impl PgSaver {
                 rows,
                 source,
             })?;
-        Ok(transaction.within(self.limits.answer).commit().await?)
+        self.commit(transaction).await
     }
 }
 
@@ -259,8 +270,12 @@ mod tests {
 
     #[test]
     fn each_error_gets_its_answer() {
-        let unknown = |error| PgSaveError::Commit(CommitError::Unknown(error));
-        let rolled_back = |error| PgSaveError::Commit(CommitError::RolledBack(error));
+        let commit = |source| PgSaveError::Commit {
+            within: Duration::from_secs(30),
+            source,
+        };
+        let unknown = |error| commit(CommitError::Unknown(error));
+        let rolled_back = |error| commit(CommitError::RolledBack(error));
         for (error, expected) in [
             (PgSaveError::Begin(io()), "Busy"),
             (PgSaveError::Begin(BoundedError::TimedOut), "Busy"),
@@ -287,5 +302,19 @@ mod tests {
                 "{text}: {answer}"
             );
         }
+    }
+
+    /// The log has nothing else to tell a slow disk by.
+    #[test]
+    fn a_commit_without_an_answer_says_how_long_it_had() {
+        let slow = PgSaveError::Commit {
+            within: Duration::from_secs(30),
+            source: CommitError::Unknown(BoundedError::TimedOut),
+        };
+        assert_eq!(
+            SaveError::from(slow).to_string(),
+            "unknown whether it is saved: commit within 30s: unknown whether PostgreSQL committed: \
+             the time limit was reached, or the query was canceled"
+        );
     }
 }

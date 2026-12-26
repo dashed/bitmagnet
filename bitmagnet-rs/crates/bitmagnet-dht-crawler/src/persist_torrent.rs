@@ -20,7 +20,6 @@ use bitmagnet_save_plan::{is_a_name_of, Batch, Found, Verdict};
 
 use crate::batch_write::{OfTorrent, Saved};
 use crate::chunks::chunks;
-use crate::other_names::names;
 use crate::DhtPersistTorrentRequest;
 
 /// The largest number of files with which a torrent keeps its list, as in Go.
@@ -102,6 +101,17 @@ impl DhtTorrentPlanner {
             serialize_files(files).map_err(|error| error.to_string())
         })
     }
+}
+
+/// All info hashes that the DHT knows a torrent under, first the one that we have asked for.
+pub(crate) fn names(
+    asked: Id20,
+    v1: Option<Id20>,
+    v2: Option<[u8; 32]>,
+) -> impl Iterator<Item = Id20> {
+    let short_v2 = v2.and_then(|hash| hash.first_chunk().copied().map(Id20::from));
+    let others = [v1, short_v2].into_iter().flatten();
+    std::iter::once(asked).chain(others.filter(move |hash| *hash != asked))
 }
 
 /// One torrent, with everything that is saved of it.

@@ -12,19 +12,9 @@ use std::time::Duration;
 
 use bitmagnet_dht::Id20;
 
+use crate::persist_torrent::names;
 use crate::questions::Questions;
 use crate::{DhtInfoHashBlocker, DhtPersistTorrentRequest, DhtTorrentTriageLookup};
-
-/// All info hashes that the DHT knows a torrent under, first the one that we have asked for.
-pub(crate) fn names(
-    asked: Id20,
-    v1: Option<Id20>,
-    v2: Option<[u8; 32]>,
-) -> impl Iterator<Item = Id20> {
-    let short_v2 = v2.and_then(|hash| hash.first_chunk().copied().map(Id20::from));
-    let others = [v1, short_v2].into_iter().flatten();
-    std::iter::once(asked).chain(others.filter(move |hash| *hash != asked))
-}
 
 fn names_of(torrent: &DhtPersistTorrentRequest) -> impl Iterator<Item = Id20> {
     let info = &torrent.meta_info;

@@ -64,40 +64,41 @@ caught_by = [
 ]
 
 [[bugs]]
-name = "one allowed hash is enough"
-file = "crates/bitmagnet-dht-crawler/src/save_filter.rs"
+name = "the save asks about one of two hashes"
+file = "crates/bitmagnet-dht-crawler/src/persist_torrent.rs"
 edits = [
-  { old = "info_hashes(torrent).all(|hash| allowed", new = "info_hashes(torrent).any(|hash| allowed" },
+  { old = "let others = [v1, short_v2].into_iter().flatten();", new = "let others = [v1, short_v2].into_iter().flatten().skip(2);" },
 ]
 caught_by = [
-  { program = "crawler", test = "save_filter::tests::a_torrent_is_blocked_under_all_its_hashes", message = "assertion `left == right` failed left: [" },
+  { program = "crawler", test = "other_names::tests::what_is_left_out_is_blocked_under_the_hash_that_was_asked_for", message = "assertion `left == right` failed left: [" },
+  { program = "save_pg", test = "blocked::what_is_blocked_while_its_batch_waits_is_left_out", message = "left: (4, 1) right: (3, 2)" },
 ]
 
 [[bugs]]
 name = "a torrent that we have is blocked, and so deleted"
-file = "crates/bitmagnet-dht-crawler/src/save_filter.rs"
+file = "crates/bitmagnet-dht-crawler/src/other_names.rs"
 edits = [
-  { old = "            .filter(|torrent| !info_hashes(torrent).any(|hash| saved.contains(&hash)))\n", new = "            .filter(|torrent| info_hashes(torrent).all(|hash| saved.len() < 1_000_000 || saved.contains(&hash)))\n" },
+  { old = "            .filter(|torrent| !names_of(torrent).any(|name| saved.contains(&name)))\n", new = "            .filter(|torrent| names_of(torrent).all(|name| saved.len() < 1_000_000 || saved.contains(&name)))\n" },
 ]
 caught_by = [
-  { program = "crawler", test = "save_filter::tests::a_torrent_is_blocked_under_all_its_hashes", message = "assertion `left == right` failed left: [" },
+  { program = "crawler", test = "other_names::tests::what_is_left_out_is_blocked_under_the_hash_that_was_asked_for", message = "assertion `left == right` failed left: [" },
 ]
 
 [[bugs]]
 name = "the hash that we have asked for is not blocked"
-file = "crates/bitmagnet-dht-crawler/src/save_filter.rs"
+file = "crates/bitmagnet-dht-crawler/src/other_names.rs"
 edits = [
   { old = "for info_hash in to_block {", new = "for info_hash in to_block.into_iter().skip(1_000_000) {" },
 ]
 caught_by = [
-  { program = "crawler", test = "save_filter::tests::a_torrent_is_blocked_under_all_its_hashes", message = "assertion `left == right` failed left: [" },
+  { program = "crawler", test = "other_names::tests::what_is_left_out_is_blocked_under_the_hash_that_was_asked_for", message = "assertion `left == right` failed left: [" },
 ]
 
 [[bugs]]
 name = "a blocked torrent is not counted"
-file = "crates/bitmagnet-dht-crawler/src/persist_torrent_worker.rs"
+file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
 edits = [
-  { old = "        self.plans.blocked.add(taken - batch.len());\n", new = "" },
+  { old = "                counts.left_out += (items.len() - torrents.len()) as u64;\n", new = "" },
 ]
 caught_by = [
   { program = "crawler", test = "persist_torrent_worker::tests::a_blocked_torrent_is_not_saved_and_not_scraped", message = "left: 0 right: 1" },

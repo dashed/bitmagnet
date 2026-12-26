@@ -27,6 +27,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `metadata_admission.spock` | A peer has sent metadata with the right hash. Is the torrent saved, left for another time, or is its hash blocked for good? | It is saved exactly if it keeps the rules, and blocked only if we don't want it. The crawler doesn't use this decision yet. See [below](#which-metadata-is-saved) |
 | `crawler_save.spock` | Are the torrents that the crawler takes saved with a job that reads them, whatever happens to the save, and does one that can't be saved cost no other? | Yes, with 2 crawlers and 2 torrents. See [below](#what-the-crawler-saves) |
 | `torrent_two_names.spock` | A torrent of versions 1 and 2 at once has two info hashes. Is it asked for again once we have it, and does it come back under one of them after somebody has deleted it under the other? | No, neither, since the crawler looks for both hashes. See [below](#a-torrent-with-two-info-hashes) |
+| `blocked_while_saving.spock` | Can a torrent come back that somebody deletes and blocks while a crawler saves it? | Not with the Rust crawler and the Rust deletion. **After a deletion by Go it can.** See [below](#deleted-while-it-is-saved) |
 | `lost_replies.spock` | If a commit of a job fails, or its reply is lost, does each torrent end up written, deleted or named by a job? | Yes, with 3 torrents and up to 3 faults. See [below](#a-commit-whose-reply-is-lost) |
 | `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
 | `blocked_hashes.spock` | Is the hash of a deleted torrent safe from the moment of the deletion, and who hears of it when? | Yes in Rust, where the transaction that deletes the torrent also writes the hash. **No in Go.** See [below](#where-a-blocked-hash-is-kept) |
@@ -214,6 +215,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | A job for each change, with any number of callers and workers | migration 38 | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md) | `lean_ensure_job.rs`, for a call that nobody disturbs; for the steps in between, `drive-ensure-job.sh` | `campaigns.py theorems`, `cargo test --test lean_ensure_job`, in the job `lean` |
 | What the crawler saves | `bitmagnet-dht-crawler`, beside itself and beside the worker of `bitmagnet-queue` | `crawler_save.spock`, histories and rows in `save_pg/` | `drive-crawler-save.sh`, `save_pg/`, `persist_rows_integration_test.go` | `campaigns.py drivers`, `cargo test --test save_pg` |
 | Torrents with two info hashes | `internal/dhtcrawler`, `internal/blocking`, `bitmagnet-dht-crawler`, `bitmagnet-blocking` | `torrent_two_names.spock` | `drive-two-names.sh`, `spock_two_names_drive_integration_test.go`, `other_hash_integration_test.go`, `drive-two-names-rust.sh`, `save_pg/two_names.rs` | `campaigns.py drivers`, `go test`, `cargo test --test save_pg` |
+| Deleted while it is saved | `bitmagnet-dht-crawler`, `bitmagnet-blocking` | `blocked_while_saving.spock` | `drive-blocked-while-saving.sh`, `save_pg/blocked.rs` | `campaigns.py drivers`, `cargo test --test save_pg` |
 | How a batch is planned, at any size | `bitmagnet-queue` | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md); calls in `lean_batch_planner.rs` | `lean_batch_planner.rs`, beside the definition that the theorems are about | `campaigns.py theorems`, `cargo test --test lean_batch_planner`, in the job `lean` |
 | That a torrent is written only as it was read, with any number of writers | `bitmagnet-blocking` | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md); histories in `versions/beside_lean.rs` | `versions/beside_lean.rs`: the definition that the theorems are about, and the code on PostgreSQL, step by step | `campaigns.py theorems`, `cargo test -p bitmagnet-blocking beside_lean`, in the job `lean` |
 | The routing tree of the DHT, for every history | `bitmagnet-routing-tree` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
@@ -777,6 +779,45 @@ runs do.
 ```sh
 POSTGRES_DSN=postgres://.. BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL=postgres://.. \
   spock test docs/dev/rust-rewrite/spec/torrent_two_names.spock
+```
+
+## Deleted while it is saved
+
+A batch of the crawler can wait for the database for as long as that is away. Somebody can delete and
+block one of its torrents meanwhile. The crawler used to ask only once whether its torrents are blocked,
+before its first try, so such a torrent came back. A deletion had a hole too: `DELETE` doesn't see a row
+that another transaction has written and not committed. So it blocked the hash, and the torrent was there
+a moment later.
+
+Now both look once more, and the lock of the filter says who comes first:
+
+- **The save** writes the torrents, takes the lock together with other saves, and then asks. If one is
+  blocked, it rolls back and saves the others in a new transaction.
+- **The deletion** deletes, takes the lock for itself, writes the filter, and then looks for the torrents
+  again. If one is there, it rolls back and begins anew. After four rounds it gives up with an error, and
+  then nothing is deleted or blocked.
+
+`blocked_while_saving.spock` has the rules, and what goes wrong otherwise. The question can't come before
+the torrents are written: then a save has the filter and waits for the row, while a deletion has the row
+and waits for the filter. The lock and the question can't be one statement, because that wouldn't see what
+has changed while it waited. And a save can't delete again what it has written, since a scrape can hold the
+torrent and wait for the save.
+
+`drive-blocked-while-saving.sh` has two real saves and two real deletions take each step on PostgreSQL. A
+proxy holds each of them before its next statement. Four `bug_` tests must fail: a save without the lock,
+one that doesn't ask, a deletion that doesn't look again, and programs that refuse everything. The proxy
+makes the first three out of the right programs, as it changes what the server gets.
+
+**What it costs:** a batch with a blocked torrent is written twice. That also happens if the filter only
+takes one for blocked, which is so for about 1 of 1,000 hashes.
+
+**Go's deletion doesn't look again.** If it runs while the Rust crawler saves the torrent, the torrent
+stays (`known_limit_go_does_not_look_again`). Go's crawler asks once before it saves, so there a blocked
+one can come back too.
+
+```sh
+BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL=postgres://.. \
+  spock test docs/dev/rust-rewrite/spec/blocked_while_saving.spock
 ```
 
 ## One loop for the queue workers
@@ -2885,6 +2926,10 @@ time or memory.
   one batch, and a torrent that is asked for always comes. It leaves out two crawlers at once: then both
   can save the same torrent, each under another hash. The Go driver's list of blocked hashes is
   smaller than the crawler's own, which takes 25 MB.
+- `blocked_while_saving.spock` has one hash, two crawlers, two deletions and two faults. Each crawler has
+  another torrent in its batch, which nobody deletes. A deletion of several hashes can begin anew once for
+  each of them, which only a fixed case tries, with four. The scrape is only in the model. The filter
+  forgets nothing there, and it only is wrong about a hash in one model.
 - `torznab_feed.spock` has one client, four torrents with two dates, pages of two and two changes, or
   five torrents and three changes without trouble. A client that begins again is not promised
   anything about its last time. Orders other than by date are left out.

@@ -346,23 +346,24 @@ batcher, there is no separate output buffer.
 
 The stage itself has four steps:
 
-1. **Blocked torrents.** Somebody may have deleted and blocked a torrent under its
-   other hash, which the triage couldn't know. `DhtSaveFilter` asks the filter
-   for all hashes of each torrent and leaves out those of which one is blocked. The
-   hash that was asked for is blocked too, unless the database has the torrent: then
-   the filter is wrong, and blocking would delete it. If the filter can't be read,
-   nothing is left out.
-2. **Lookup.** It asks which v2 hashes of the batch the database has, in calls
+1. **Lookup.** It asks which v2 hashes of the batch the database has, in calls
    of up to 1,000 sorted hashes without repeats. The v2 index of the database is
    not unique, so one hash can have several rows. The smallest info hash counts
    then, while Go takes the row that happens to come last. After an unusable answer,
    or one with a hash that nobody asked for, that answer is thrown away and the
    remaining calls are left out. What is not known counts as new.
    While there is no answer at all, it asks the same again and the batch waits, as in
-   [triage](#public-rust-boundary). That goes for the filter of blocked torrents too:
-   nothing is saved of which nobody knows whether it is blocked.
-3. **Write.** The writer tries to save the batch, also when no torrent of it can
-   be saved. If that fails, the batch is tried again or halved, as below.
+   [triage](#public-rust-boundary).
+2. **Write.** The writer tries to save the batch, also when no torrent of it can
+   be saved. If that fails, the batch is tried again or halved, as below. In each try,
+   once the torrents are written and before the `COMMIT`, the writer asks the filter
+   for all hashes of each torrent. Somebody may have deleted and blocked one while the
+   batch was waiting, or under its other hash, which the triage couldn't know. If one is
+   blocked, the try is rolled back and the others go again without it. While the filter
+   can't be read, nothing is saved.
+3. **Blocked torrents.** Of a torrent that was left out, the hash that was asked for is
+   blocked too, unless the database has the torrent: then the filter is wrong, and
+   blocking would delete it.
 4. **Scrape.** Once the writer has said that a part is saved, its torrents go
    on to the next stage, in the order in which they came. After any other answer
    none does. Torrents that could not be planned go with the first part that is

@@ -45,6 +45,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [A torrent is saved together with a job that will read it, or not at all, and one that can't be saved costs no other](#crawler-save) | L1, L2, L3 | L5 | P0 |
 | DHT crawler | [Metadata from a peer is put together completely and in order, or not at all, and it is compared with the hash that this peer was asked for](#metadata-exchange) | L2, L3, L4, L5 | L5 | P1 |
 | DHT crawler | [A torrent with two info hashes is saved once, is not asked for again, and does not come back under one hash after it was blocked under the other](#torrent-two-names) | L1, L2, L3 | L3 | P1 |
+| DHT crawler | [A torrent that somebody deletes and blocks while a crawler saves it doesn't come back, and costs the others of its batch nothing](#deleted-while-saved) | L1, L2, L3 | L4 | P1 |
 | DHT crawler | [Metadata is taken only if it has the hash that was asked for](#crawler-metadata) | L4, L5 | L5 | P1 |
 | DHT crawler | [What all peers together have sent stays within one limit of memory until it is saved, and the requests never all wait for each other](#peer-memory) | L1, L2 | L5 | P1 |
 | DHT crawler | [The ID of a node is never taken for the hash of a torrent, nor the other way round](#identities) | none | L4 | P2 |
@@ -418,7 +419,7 @@ A torrent is saved together with a job that will read it, or not at all, and one
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`, `bitmagnet-rs/crates/bitmagnet-db/src/save_in_parts.rs`, `bitmagnet-rs/crates/bitmagnet-db/src/save_error.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/batch_write.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** Semguard's rule [`save-outcome`](../../../bitmagnet-rs/.semguard/rules/save-outcome.dl); `INSERT INTO (public\.)?torrents\b` only in `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`; `(?<!:)\bSaved\(` only in `bitmagnet-dht-crawler/src/batch_write.rs`
+- **Choke points:** Semguard's rule [`save-outcome`](../../../bitmagnet-rs/.semguard/rules/save-outcome.dl); `INSERT INTO (public\.)?torrents\b` only in `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`; `\bSaved \{ torrents\b` only in `bitmagnet-dht-crawler/src/batch_write.rs`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_save.spock`
@@ -458,20 +459,38 @@ Metadata from a peer is put together completely and in order, or not at all, and
 
 A torrent with two info hashes is saved once, is not asked for again, and does not come back under one hash after it was blocked under the other.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/save_filter.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/info_hash_triage.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/other_names.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/info_hash_triage.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** `\bsaved_under_other_hash\(` only in `bitmagnet-dht-crawler/src/info_hash_triage.rs`, `bitmagnet-dht-crawler/src/pg_torrent_triage_lookup.rs`; `\.take_out\(` only in `bitmagnet-dht-crawler/src/persist_torrent_worker.rs`
+- **Choke points:** `\bsaved_under_other_hash\(` only in `bitmagnet-dht-crawler/src/info_hash_triage.rs`, `bitmagnet-dht-crawler/src/pg_torrent_triage_lookup.rs`; `\bDhtOtherNameBlocker::new\(` only in `bitmagnet-dht-crawler/src/downstream_composition.rs`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/torrent_two_names.spock`
 - **Evidence:** `model torrent_two_names::*`, `driver torrent_two_names::*rust_crawler*`
 - **Refused:** L2: 11 in the same campaigns; L3: 4 in the same campaigns
 - **Bounds:** One or two torrents and one crawler, in the model and in the driver.
-- **Missing:** **Before the Rust crawler goes into production:** a torrent that somebody deletes and blocks while its batch waits for the database is saved all the same, because the save asks only once, before its first try. The save has to ask in each try, inside its own transaction. Nothing for level 3. Two crawlers that save at the same time can still save a torrent under both of its hashes: the database has no rule against it, and no run tries it.
+- **Missing:** Nothing for level 3. Two crawlers that save at the same time can still save a torrent under both of its hashes: the database has no rule against it, and no run tries it.
 - **Architecture:** None.
 - **Way to L3:** Spock drives the real triage, the real save and the real filter on PostgreSQL, with the model that also holds the Go crawler.
 - **Done when:** The driver refuses the triage and the save as they were, and a save that blocks a torrent which is here.
-- **Depends on:** crawler-save, [#230](https://github.com/dashed/bitmagnet/issues/230)
+- **Depends on:** crawler-save, deleted-while-saved
+
+### deleted-while-saved
+
+A torrent that somebody deletes and blocks while a crawler saves it doesn't come back, and costs the others of its batch nothing.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_save.rs`, `bitmagnet-rs/crates/bitmagnet-blocking/src/deletion.rs`, `bitmagnet-rs/crates/bitmagnet-blocking/src/filter.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Ways around it:** Go's deletion doesn't look again, and Go's crawler asks only before it saves. Beside them a blocked torrent can come back.
+- **Now:** L1, L2, L3.
+- **Specification:** `docs/dev/rust-rewrite/spec/blocked_while_saving.spock`
+- **Evidence:** `model blocked_while_saving::*`, `driver blocked_while_saving::*`
+- **Refused:** L2: 16 in the same campaigns; L3: 4 in the same campaigns; 5 bugs planted in the code by [`planted/blocked-saves.toml`](spec/planted/blocked-saves.toml), when somebody starts them
+- **Bounds:** One hash, two crawlers, two deletions and two faults, in the model and in the driver. The filter forgets on purpose, so a hash can leave it again after some thousand others.
+- **Missing:** For level 4: whoever writes torrents with SQL of their own doesn't have to ask.
+- **Architecture:** A value that only the question to the filter gives out, and that the save needs to commit.
+- **Way to L4:** Spock drives the real writer and the real deletion on PostgreSQL, statement by statement.
+- **Done when:** The driver refuses a save without the lock or without the question, and a deletion that doesn't look again.
+- **Depends on:** crawler-save, blocked-stays-blocked
 
 ### crawler-metadata
 

@@ -194,6 +194,32 @@ model torrent_two_names::bug_remembers_before_it_is_saved              invariant
 model torrent_two_names::bug_never_asks_for_more_files                 invariant State::missing_files_are_asked_for
 model torrent_two_names::bug_skips_everything                          invariant State::what_we_do_not_have_is_asked_for
 
+model blocked_while_saving::ours                                        ok
+model blocked_while_saving::driven                                      ok
+model blocked_while_saving::torrents_are_saved                          invariant State::nothing_is_ever_saved
+model blocked_while_saving::deletions_start_anew                        invariant State::no_deletion_starts_anew
+model blocked_while_saving::two_rounds_are_enough                       ok
+model blocked_while_saving::gives_up_after_one_round                    ok
+model blocked_while_saving::deletions_give_up                           invariant State::no_deletion_gives_up
+model blocked_while_saving::with_a_scrape                               ok
+model blocked_while_saving::with_a_scrape_and_a_wrong_filter            ok
+model blocked_while_saving::bug_deletes_what_it_has_written             deadlock
+model blocked_while_saving::bug_asks_before_the_tries                   invariant State::what_is_deleted_stays_away
+model blocked_while_saving::bug_asks_before_it_writes                   deadlock
+model blocked_while_saving::bug_asks_before_it_writes_without_a_lock    invariant State::what_is_deleted_stays_away
+model blocked_while_saving::bug_without_lock_and_second_look            invariant State::what_is_deleted_stays_away
+model blocked_while_saving::bug_only_the_save_locks                     invariant State::what_is_deleted_stays_away
+model blocked_while_saving::bug_only_the_deletion_looks_again           invariant State::what_is_deleted_stays_away
+model blocked_while_saving::bug_the_save_locks_and_asks_in_one_go       invariant State::what_is_deleted_stays_away
+model blocked_while_saving::bug_the_deletion_locks_and_looks_in_one_go  invariant State::what_is_deleted_stays_away
+model blocked_while_saving::bug_the_deletion_commits_before_it_looks    invariant State::a_blocked_torrent_is_gone
+model blocked_while_saving::bug_gives_up_after_its_commit               invariant State::who_gives_up_has_done_nothing
+model blocked_while_saving::bug_gives_up_and_commits                    invariant State::what_is_deleted_stays_away
+model blocked_while_saving::bug_gives_up_and_says_that_it_is_done       invariant State::what_is_deleted_stays_away
+model blocked_while_saving::bug_a_blocked_torrent_costs_the_batch       invariant State::a_blocked_torrent_costs_no_other
+model blocked_while_saving::known_limit_go_does_not_look_again          invariant State::what_is_deleted_stays_away
+model blocked_while_saving::bug_refuses_everything                      invariant State::only_a_blocked_one_is_left_out
+
 model dht_memory_budget::budget                              ok
 model dht_memory_budget::tight                               ok
 model dht_memory_budget::bug_reserves_what_is_claimed        invariant State::only_what_has_come_takes_room
@@ -1002,6 +1028,12 @@ driver torrent_two_names::bug_real_rust_crawler_knows_one_name                 w
 driver torrent_two_names::bug_real_rust_crawler_asks_about_one_name            works  diverges
 driver torrent_two_names::bug_real_rust_crawler_blocks_although_there_is_a_row works  diverges
 driver torrent_two_names::bug_real_rust_crawler_refuses_everything             works  refused_enabled at State::starts_again
+
+driver blocked_while_saving::real_saves_and_deletions                works  ok in 200 runs, 13 of 13 actions
+driver blocked_while_saving::bug_real_save_takes_no_lock             works  diverges
+driver blocked_while_saving::bug_real_save_does_not_ask              works  diverges
+driver blocked_while_saving::bug_real_deletion_does_not_look_again   works  diverges
+driver blocked_while_saving::bug_real_ones_refuse_everything         works  refused_enabled at State::takes
 
 driver crawler_stages::real_crawler                                     works  ok in 60 runs, 11 of 13 actions
     never State::move_on, State::time_passes: only models take one move at a time, and a batch of one waits for no timer

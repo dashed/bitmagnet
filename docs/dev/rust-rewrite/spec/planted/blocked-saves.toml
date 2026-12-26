@@ -1,0 +1,121 @@
+# A torrent that is deleted and blocked while a crawler saves it: the question of the save, the second look
+# of the deletion, and what each of them says in the end. ../blocked_while_saving.spock models that.
+
+[programs.save_pg]
+cargo = "-p bitmagnet-dht-crawler --test save_pg"
+databases = { BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL = "bitmagnet_dht_crawler_test" }
+
+[programs.blocked_while_saving]
+spec = "blocked_while_saving"
+databases = { BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL = "bitmagnet_dht_crawler_test" }
+
+[[bugs]]
+name = "the save asks before its tries, as it did"
+file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
+edits = [
+  { old = """
+        let (mut transaction, work_until) = self.begin().await?;
+""", new = """
+        let soon = Instant::now() + self.limits.answer;
+        let asks = bitmagnet_db::Reader::until(&self.pool, soon);
+        let asked = bitmagnet_blocking::blocked(asks, &names).await?;
+        let (mut transaction, work_until) = self.begin().await?;
+""" },
+  { old = "Box::pin(async move { blocked_until_the_end(transaction, &names).await })", new = "drop(transaction); Box::pin(async move { Ok(asked) })" },
+]
+caught_by = [
+  { program = "save_pg", test = "blocked::what_is_blocked_while_its_batch_waits_is_left_out", message = "left: Commits right: Rests" },
+  { program = "blocked_while_saving", driver = "real_saves_and_deletions", ends = "diverges", at = "writes" },
+]
+
+[[bugs]]
+name = "the save asks before it writes the torrents"
+file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
+edits = [
+  { old = """
+        for mut insert in inserts {
+""", new = """
+        let answered = transaction
+            .work::<_, BlockError>(move |transaction| {
+                Box::pin(async move { blocked_until_the_end(transaction, &names).await })
+            })
+            .await?;
+        let mut blocked = BTreeSet::new();
+        transaction = match answered.check(|asked| { blocked = asked; Ok::<_, BlockError>(()) }).await {
+            Ok(transaction) => transaction,
+            Err(error) => return Err(error.into()),
+        };
+        for mut insert in inserts {
+""" },
+  { old = """
+        let answered = transaction
+            .work::<_, BlockError>(move |transaction| {
+                Box::pin(async move { blocked_until_the_end(transaction, &names).await })
+            })
+            .await?;
+        let none =""", new = """
+        let answered = transaction.check(|()| Ok::<_, BlockError>(blocked)).await?;
+        let none =""" },
+]
+caught_by = [
+  { program = "blocked_while_saving", driver = "real_saves_and_deletions", ends = "diverges", at = "begins" },
+]
+
+[[bugs]]
+name = "the save asks without the lock of the filter"
+file = "crates/bitmagnet-blocking/src/filter.rs"
+edits = [
+  { old = """
+    sqlx::query(SHARE_SQL)
+        .execute(&mut *connection)
+        .await
+        .map_err(BlockError::filter("lock"))?;
+""", new = "" },
+]
+caught_by = [
+  { program = "save_pg", test = "blocked::a_deletion_finds_what_was_not_committed_when_it_came", message = "deletion has no advisory" },
+  { program = "blocked_while_saving", driver = "real_saves_and_deletions", ends = "diverges", at = "writes" },
+]
+
+[[bugs]]
+name = "a blocked torrent costs the others of its batch"
+file = "crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"
+edits = [
+  { old = "let without = left.extract_if(.., |torrent| torrent.names().any(is_blocked));", new = "let without = left.extract_if(.., |torrent| torrent.names().any(is_blocked) || !blocked.is_empty());" },
+]
+caught_by = [
+  { program = "save_pg", test = "blocked::what_is_blocked_while_its_batch_waits_is_left_out", message = "left: (0, 5) right: (3, 2)" },
+]
+
+[[bugs]]
+name = "the deletion does not look again"
+file = "crates/bitmagnet-blocking/src/deletion.rs"
+edits = [
+  { old = "        if is_there {\n", new = "        if is_there && info_hashes.is_empty() {\n" },
+]
+caught_by = [
+  { program = "save_pg", test = "blocked::a_deletion_finds_what_was_not_committed_when_it_came", message = "left: 1 right: 2" },
+  { program = "save_pg", test = "blocked::a_deletion_that_gives_up_has_done_nothing", message = "left: 1 right: 2" },
+  { program = "blocked_while_saving", driver = "real_saves_and_deletions", ends = "diverges", at = "looks_again" },
+]
+
+[[bugs]]
+name = "the deletion looks again after its commit"
+file = "crates/bitmagnet-blocking/src/deletion.rs"
+edits = [
+  { old = "            transaction.rollback().await.map_err(BlockError::Begin)?;\n", new = "            transaction.commit().await.map_err(BlockError::Begin)?;\n" },
+]
+caught_by = [
+  { program = "save_pg", test = "blocked::a_deletion_that_gives_up_has_done_nothing", message = "left: 1 right: 2" },
+  { program = "blocked_while_saving", driver = "real_saves_and_deletions", ends = "diverges", at = "looks_again" },
+]
+
+[[bugs]]
+name = "a deletion that gives up says that it is done"
+file = "crates/bitmagnet-blocking/src/deletion.rs"
+edits = [
+  { old = "    Err(BlockError::SavedAgain)\n", new = "    Ok(())\n" },
+]
+caught_by = [
+  { program = "save_pg", test = "blocked::a_deletion_that_gives_up_has_done_nothing", message = "assertion failed: matches!(given_up.end(), Some(Err(BlockError::SavedAgain)))" },
+]

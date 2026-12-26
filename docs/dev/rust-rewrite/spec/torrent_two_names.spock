@@ -2,7 +2,8 @@
 // once, under the hash that comes first.
 //
 // Code: runInfoHashTriage (internal/dhtcrawler/infohash_triage.go) and runPersistTorrents
-// (internal/dhtcrawler/persist.go) in Go, info_hash_triage.rs and save_filter.rs of bitmagnet-dht-crawler in Rust.
+// (internal/dhtcrawler/persist.go) in Go, info_hash_triage.rs, pg_torrent_batch_writer.rs and other_names.rs of
+// bitmagnet-dht-crawler in Rust. blocked_while_saving.spock has what happens if it is deleted during a save.
 //
 // What a node names is one hash. That it belongs to a torrent that we have is known from the row of that torrent, which
 // has both hashes. That somebody has deleted the torrent under its other hash is only known once the metadata is here.

@@ -62,7 +62,11 @@ caught_by = [
 name = "a torrent is deleted, and its hash is not blocked"
 file = "crates/bitmagnet-blocking/src/filter.rs"
 edits = [
-  { old = "    let connection: &mut PgConnection = &mut transaction;\n", new = """
+  { old = """
+) -> Result<(), BlockError> {
+    let connection: &mut PgConnection = &mut transaction;
+""", new = """
+) -> Result<(), BlockError> {
     if !info_hashes.is_empty() {
         return Ok(());
     }
