@@ -24,7 +24,8 @@ edits = [
   { old = "Box::pin(async move { blocked_until_the_end(transaction, &names).await })", new = "drop(transaction); Box::pin(async move { Ok(asked) })" },
 ]
 caught_by = [
-  { program = "save_pg", test = "blocked::what_is_blocked_while_its_batch_waits_is_left_out", message = "left: Commits right: Rests" },
+  { program = "save_pg", test = "blocked::the_first_attempt_sees_a_block_that_arrived_before_it_began", message = "the first attempt must roll back left: Commits right: Rests" },
+  { program = "save_pg", test = "blocked::what_is_blocked_while_its_batch_waits_is_left_out", message = "the retry has only the unblocked torrents left: Rests right: Commits" },
   { program = "blocked_while_saving", driver = "real_deletions_after_a_save", ends = "refused_enabled", at = "writes" },
 ]
 
@@ -84,7 +85,7 @@ edits = [
   { old = "let without = left.extract_if(.., |torrent| torrent.names().any(is_blocked));", new = "let without = left.extract_if(.., |torrent| torrent.names().any(is_blocked) || !blocked.is_empty());" },
 ]
 caught_by = [
-  { program = "save_pg", test = "blocked::what_is_blocked_while_its_batch_waits_is_left_out", message = "left: (0, 6) right: (3, 3)" },
+  { program = "save_pg", test = "blocked::what_is_blocked_while_its_batch_waits_is_left_out", message = "the other torrents still need a retry left: Ended right: Rests" },
 ]
 
 [[bugs]]

@@ -198,6 +198,48 @@ async fn with_long_waits(purpose: &str) -> Result<Database> {
 
 // ---- One case each
 
+/// A single new block is enough to roll back the very first attempt. Nothing was blocked when the
+/// worker received the batch, so a filter read before its first transaction would let it commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn the_first_attempt_sees_a_block_that_arrived_before_it_began() -> Result<()> {
+    let database = with_long_waits("first_block").await?;
+    let batch = [torrent("first blocked"), torrent("first saved")];
+    let mut crawler = Crawler::start(&database, "first", batch.len()).await;
+    crawler.take(&database, &batch).await;
+    delete_and_block(
+        &database.crawler_pool,
+        Doomed::AskedFor(&[model_hash(batch[0].info_hash)]),
+    )
+    .await?;
+
+    assert_eq!(
+        crawler.again(&database).await,
+        Stop::Rests,
+        "the first attempt must roll back"
+    );
+    assert!(database.torrents().await.is_empty());
+    assert!(database.jobs().await.is_empty());
+    assert_eq!(crawler.again(&database).await, Stop::Commits);
+    assert_eq!(
+        crawler.end(&database, Fate::Acknowledged).await,
+        Stop::Ended
+    );
+    let counted = crawler.counted();
+    assert_eq!((counted.saved, counted.left_out), (1, 1));
+    let rows = database.torrents().await;
+    assert_eq!(rows.len(), 1);
+    assert!(rows.contains_key(&hex(batch[1].info_hash)));
+    let jobs = database.jobs().await;
+    assert_eq!(jobs.len(), 1);
+    let payload = jobs[0].row["payload"].to_string();
+    assert!(payload.contains(&hex(batch[1].info_hash)));
+    assert!(!payload.contains(&hex(batch[0].info_hash)));
+    crawler.kill(&database).await;
+    database.drop().await;
+    Ok(())
+}
+
 /// Those of the batch that are not blocked are saved, and a job reads them. Whoever deletes a torrent names
 /// one of its two hashes. If the crawler has asked for the other one, it blocks that too.
 ///
@@ -225,9 +267,17 @@ async fn what_is_blocked_while_its_batch_waits_is_left_out() -> Result<()> {
     delete_and_block(&database.crawler_pool, Doomed::AskedFor(&gone)).await?;
 
     // The first try writes all of them, and is rolled back.
-    assert_eq!(crawler.again(&database).await, Stop::Rests);
+    assert_eq!(
+        crawler.again(&database).await,
+        Stop::Rests,
+        "the other torrents still need a retry"
+    );
     assert_eq!(database.torrents().await.len(), 1);
-    assert_eq!(crawler.again(&database).await, Stop::Commits);
+    assert_eq!(
+        crawler.again(&database).await,
+        Stop::Commits,
+        "the retry has only the unblocked torrents"
+    );
     assert_eq!(
         crawler.end(&database, Fate::Acknowledged).await,
         Stop::Ended
