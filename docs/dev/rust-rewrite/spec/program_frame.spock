@@ -1247,12 +1247,14 @@ test frame_cuts_a_client {
 test frame_fails_to_start {
     ..frame_cuts_a_client;
     model = fails_to_start;
+    disabled_every = 0;
 }
 
 // Before hyper 1.11 the server closed the connection here, without the end of the answer.
 test frame_waits_for_who_already_reads {
     ..frame_cuts_a_client;
     model = waits_for_who_already_reads;
+    disabled_every = 0;
 }
 
 // The same for a client that would like to ask again.
@@ -1275,6 +1277,7 @@ test frame_waits_for_who_already_reads_and_stays {
 test frame_waits_for_who_still_reads {
     ..frame_cuts_a_client;
     model = waits_for_who_still_reads;
+    disabled_every = 0;
 }
 
 test frame_stops_during_the_start {
