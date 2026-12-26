@@ -60,6 +60,15 @@ def cancelled(world):
     world.runs[1]["conclusion"] = world.check("clippy")["conclusion"] = "cancelled"
 
 
+def at_its_limit(world):
+    world.runs[1]["conclusion"] = world.check("clippy")["conclusion"] = "timed_out"
+
+
+def at_its_limit_and_others_run(world):
+    still_runs(world)
+    world.check("test", 2)["conclusion"] = "timed_out"
+
+
 def cancelled_before_a_job(world):
     world.runs[1]["conclusion"] = "cancelled"
     world.checks = [check for check in world.checks if check["check_suite"]["id"] == 1]
@@ -161,6 +170,21 @@ def by_hand(world):
 
 def by_hand_only(world):
     world.runs[1]["event"] = "workflow_dispatch"
+
+
+def compiled_by_hand(world):
+    """With the names that the needed jobs have, and the newest of all runs."""
+    world.run(3, WORKFLOWS + "compile.yml", {"clippy": "success", "test": "success"}, event="workflow_dispatch")
+
+
+def only_compiled_by_hand(world):
+    no_workflow(world)
+    compiled_by_hand(world)
+
+
+def cancelled_and_compiled_by_hand(world):
+    cancelled(world)
+    compiled_by_hand(world)
 
 
 def findings(world):
@@ -307,6 +331,10 @@ FAULTS = [
     (None, "push", []),
     (no_workflow, "pull_request", ["absent: rust.yml has not run"]),
     (cancelled, "pull_request", ["missing: rust.yml, clippy: cancelled"]),
+    (at_its_limit, "pull_request", ["failed: rust.yml, clippy: ended by its time limit"]),
+    (at_its_limit, "push", ["failed: rust.yml, clippy: ended by its time limit"]),
+    (at_its_limit_and_others_run, "pull_request", [
+        "waiting: rust.yml is in_progress, with 1 unfinished jobs", "failed: rust.yml, test: ended by its time limit"]),
     (cancelled_before_a_job, "push", ["missing: rust.yml has no jobs"]),
     (failed_before_a_job, "push", ["failed: rust.yml: startup_failure", "missing: rust.yml has no jobs"]),
     (failed, "pull_request", ["failed: rust.yml, clippy: failure"]),
@@ -333,6 +361,9 @@ FAULTS = [
     (green_later, "pull_request", []),
     (by_hand, "push", []),
     (by_hand_only, "push", ["absent: rust.yml has not run"]),
+    (only_compiled_by_hand, "pull_request", ["absent: rust.yml has not run"]),
+    (only_compiled_by_hand, "push", ["absent: rust.yml has not run"]),
+    (cancelled_and_compiled_by_hand, "pull_request", ["missing: rust.yml, clippy: cancelled"]),
     (findings, "pull_request", ["failed: CodeQL: failure"]),
     (nothing_to_find, "pull_request", []),
     (still_looks, "pull_request", ["waiting: CodeQL is in_progress"]),
@@ -559,6 +590,29 @@ def control_answers():
         github = asked_about()
         if (found := github.judge(COMMIT, "push", {CHECKS, RUST})) != silent:
             yield f"in GitHub's words, {what}: found {found}"
+    # GitHub's words about two real jobs. The second notice is on every job that ends before its last step.
+    late, ended = ({"title": "", "message": text} for text in (
+        "The job has exceeded the maximum execution time of 45m0s", "The operation was canceled."))
+    stopped = [good[0], suite(2, RUST, "CANCELLED", ("clippy", "CANCELLED"), ("test", "SUCCESS"))]
+    for what, suites, notices, expected in (
+            ("a job has reached its limit", stopped, [*says, ("clippy", times(True), [late, ended])],
+             [("failed", "rust.yml, clippy: ended by its time limit")]),
+            ("somebody has cancelled a job", stopped, [*says, ("clippy", times(True), [ended])],
+             [("missing", "rust.yml, clippy: cancelled")]),
+            ("an earlier try of it has reached its limit", stopped, [*says, ("clippy", times(True, 9), [late, ended])],
+             [("missing", "rust.yml, clippy: cancelled")]),
+            ("one is late, and the others are cancelled for it",
+             [good[0], suite(2, RUST, "CANCELLED", ("clippy", "CANCELLED"), ("test", "CANCELLED"))],
+             [*says, ("clippy", times(True), [ended]), ("test", times(True), [late, ended])],
+             [("missing", "rust.yml, clippy: cancelled"), ("failed", "rust.yml, test: ended by its time limit")]),
+            ("one is late while others run",
+             [good[0], suite(2, RUST, None, ("clippy", None), ("test", "CANCELLED"))],
+             [*says, ("test", times(True), [late, ended])],
+             [("waiting", "rust.yml is queued, with 1 unfinished jobs"),
+              ("failed", "rust.yml, test: ended by its time limit")])):
+        github = asked_about()
+        if (found := github.judge(COMMIT, "push", {CHECKS, RUST})) != expected:
+            yield f"in GitHub's words, {what}: expected {expected}, found {found}"
     asked, notices = [], says
     for what, suites, expected in (
             ("all is well", good, []),
@@ -950,6 +1004,7 @@ def control_workflows():
             yield f'{name} no longer has the job "{job}". Take it out of COUNTS["{name}"] in .github/verified.py'
     if elsewhere != verified.ELSEWHERE.keys():
         yield f"ELSEWHERE is not what depends on the event: {elsewhere ^ verified.ELSEWHERE.keys()}"
+    yield from wrong_by_hand((verified.ROOT / WORKFLOWS / "compile.yml").read_text(), runs)
     waits = (verified.ROOT / WORKFLOWS / "verified.yml").read_text().partition("types:")[0]
     own = re.findall(r"(?m)^      - (.+)$", waits)
     if set(own) != listed:
@@ -959,6 +1014,37 @@ def control_workflows():
         group = re.search(r"(?m)^concurrency:\n(?:  #.*\n)*  group: (.+)$", text)
         if "github.sha" not in group[1]:
             yield f"{path}: a waiting run of the main line is cancelled as soon as the next one waits"
+
+
+def wrong_by_hand(text, needed):
+    """compile.yml must not count for a commit, and only reads the caches of the same jobs in rust.yml. These have
+    the name of the job, the toolchain and more in their key, so all of that has to be the same."""
+    def setup(part):
+        return re.findall(r"(?m)^ +(?:- )?((?:RUSTUP_TOOLCHAIN|workspaces): .*|uses: (?!actions/checkout).*)$", part)
+
+    if re.findall(r"(?m)^  (\w+):", text.partition("\non:\n")[2].partition("\n\n")[0]) != ["workflow_dispatch"]:
+        yield "compile.yml: only somebody may start it, because a run by hand is evidence for nothing"
+    for part in re.split(r"(?m)^(?=  [\w-]+:\s*$)", text.partition("\njobs:\n")[2])[1:]:
+        job = part.split(":")[0].strip()
+        if job not in needed or setup(part) != setup(needed[job])[:len(setup(part))]:
+            yield f"compile.yml: {job} has another toolchain or other actions than in rust.yml, and finds no cache"
+        if re.findall(r"save-if: (.*)", part) != ["false"]:
+            yield f"compile.yml: {job} must not save a cache"
+
+
+def control_by_hand():
+    """Whether `wrong_by_hand` sees each of these."""
+    folder = verified.ROOT / WORKFLOWS
+    text = (folder / "compile.yml").read_text()
+    parts = re.split(r"(?m)^(?=  [\w-]+:\s*$)", (folder / verified.LISTS).read_text().partition("\njobs:\n")[2])
+    needed = {part.split(":")[0].strip(): part for part in parts}
+    for before, after in (("  workflow_dispatch:\n", "  push:\n  workflow_dispatch:\n"),
+                          ("save-if: false", "save-if: true"), ("          save-if: false\n", ""),
+                          ("rust-toolchain@", "rust-toolchain@9"),
+                          ('RUSTUP_TOOLCHAIN: "', 'RUSTUP_TOOLCHAIN: "9'), ("\n  clippy:\n", "\n  lints:\n"),
+                          ("      - uses: ./.github/actions/optimised-dependencies\n", "")):
+        if before not in text or not list(wrong_by_hand(text.replace(before, after, 1), needed)):
+            yield f"compile.yml: nobody notices `{after.strip() or 'nothing'}` instead of `{before.strip()}`"
 
 
 def control_states():
@@ -974,7 +1060,7 @@ def control_states():
 
 def controls():
     wrong = [wrong for control in (control_judge, control_lists, control_compare, control_answers, control_states,
-                                   control_workflows, control_own_page) for wrong in control()]
+                                   control_workflows, control_by_hand, control_own_page) for wrong in control()]
     here = verified.ROOT
     for control in (control_merges, control_page, control_readme, control_line):
         with tempfile.TemporaryDirectory() as folder:
