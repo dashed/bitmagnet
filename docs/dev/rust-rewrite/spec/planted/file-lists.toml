@@ -9,11 +9,12 @@ databases = { BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL = "bitmagnet_dht_crawler_t
 
 [[bugs]]
 name = "a torrent with as many files as the limit loses its list"
-file = "crates/bitmagnet-dht-crawler/src/persist_torrent.rs"
+file = "crates/bitmagnet-triage/src/lib.rs"
 edits = [
   { old = "files <= limit", new = "files < limit" },
 ]
 caught_by = [
+  { proof = "keeps_file_list_spec", loses = ["a_hash_becomes_what_fits", "a_new_hash_goes_on", "only_its_own_row_matters", "every_batch"] },
   { program = "crate", test = "persist_torrent::tests::a_list_of_files_is_saved_whole_or_not_at_all", message = "1 files, limit 1, v2 false left: OverThreshold right: Multi" },
   { program = "crate", test = "info_hash_triage::tests::first_duplicate_filter_lookup_and_lazy_decision_matrix_are_exact", message = "192.0.2.2:7002 }] right: [DhtInfoHashTriageRequest" },
 ]
@@ -66,11 +67,12 @@ caught_by = [
 
 [[bugs]]
 name = "the triage has a limit of its own"
-file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
+file = "crates/bitmagnet-triage/src/lib.rs"
 edits = [
-  { old = "keeps_file_list(count, self.config.save_files_threshold)", new = "count < self.config.save_files_threshold" },
+  { old = "if keeps_file_list(number, saved) {", new = "if number < saved {" },
 ]
 caught_by = [
+  { proof = "lacks_of_files_spec", loses = ["a_hash_becomes_what_fits", "a_new_hash_goes_on", "only_its_own_row_matters", "every_batch"] },
   { program = "crate", test = "info_hash_triage::tests::first_duplicate_filter_lookup_and_lazy_decision_matrix_are_exact", message = "192.0.2.2:7002 }] right: [DhtInfoHashTriageRequest" },
 ]
 

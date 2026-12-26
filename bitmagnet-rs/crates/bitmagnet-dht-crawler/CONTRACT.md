@@ -156,10 +156,44 @@ After an error nothing is left out, and `other_hash_lookup_failures` counts it. 
 rules are in `docs/dev/rust-rewrite/spec/torrent_two_names.spock`, and
 `drive-two-names-rust.sh` holds the triage and the save against them.
 
-`DhtInfoHashTriageClock::now_unix_micros` is read lazily only for a candidate
-that reaches the timestamp-staleness predicate. The system implementation
-projects wall time into a signed Unix-microsecond value; deterministic callers
-can inject an alternate clock.
+`DhtInfoHashTriageClock::now_unix_micros` is read once for a batch, after the
+lookup, so all its hashes are judged at one moment. Go reads the time for each
+hash. If nothing is left after the filter, nobody reads it. The system
+implementation projects wall time into a signed Unix-microsecond value;
+deterministic callers can inject an alternate clock.
+
+What becomes of each hash is decided in a crate of its own, `bitmagnet-triage`,
+which has no queue, no database and no clock. The worker asks the questions, and
+sends the hashes on in the order of the batch, whatever the order of the filter's
+answer is.
+
+### Which hashes triage answers for
+
+Triage answers for each hash that it has taken from its queue: it goes on, or leaves
+for a counted reason. Two filters decide before that, and both are stable Bloom
+filters. So they can be wrong.
+
+| | `DhtInfoHashDeduper`, in front of triage | The blocked torrents, which triage asks |
+| --- | --- | --- |
+| Where it is | in this process, for the hashes of samples | in PostgreSQL, shared with Go and the workers |
+| It takes a new hash for one that it knows | The hash does not reach triage this time. It counts as suppressed in the sample worker. | The hash counts as `blocked`. |
+| It forgets a hash, since each new one clears some cells | The hash comes to triage again. That costs a lookup, and the database decides. | A blocked torrent can come back. |
+| After a restart | It is empty. Every hash goes to triage again. | It is as before. |
+| The same hash comes again | It is suppressed as long as the filter knows it. Then the rescrape threshold decides. | It is asked about each time. |
+
+A hash that the first filter suppresses wrongly is not looked for until the filter has
+forgotten it or the process starts anew. So "no hash is lost" is only said of
+those that triage has taken.
+
+How often the first filter is wrong follows from its size, by the usual formula for such
+filters. Nobody has measured it here:
+
+- Once it is full, it takes about 1 of 1,000 new hashes for one that it knows.
+- It forgets a hash after about 250,000 others, if nobody names it in the meantime. For 1 hash
+  in 100 it is less than 50,000, for another one more than 600,000.
+- Each time that a hash is named, it is remembered from the start again. So one that is
+  named all the time does not come to triage before the next restart, and its counts get
+  older than the rescrape threshold. Go does the same.
 
 ### Blocked torrents
 
@@ -244,7 +278,7 @@ A list of files is saved whole or not at all. A torrent with more files than
 `save_files_threshold` has the status `over_threshold` and its number of files, but
 no rows in `torrent_files`, no blob, no extensions and no summary. The search and the
 classifier take a torrent with this status to have no list. It gets its job and its
-scrape like any other. `keeps_file_list` is the rule, for the triage as well: it asks
+scrape like any other. `keeps_file_list` in `bitmagnet-triage` is the rule, for both: triage asks
 for the torrent again only if the limit is at least its number of files.
 
 A list that is saved already stays. If a torrent has the status `multi` and the
@@ -1214,8 +1248,8 @@ It deliberately differs at the surrounding ownership boundary:
   and no one-batch output buffer;
 - each completed or EOF-flushed batch starts a fresh delay, so there is no
   catch-up schedule;
-- filtered hashes route in first-filtered order instead of Go map iteration
-  order;
+- hashes route in the order of the batch instead of Go map iteration order, and
+  all of a batch are judged at one moment instead of one each;
 - the worker consumes abstract async collaborators; this crate supplies the
   SQLx lookup and persistent-manager adapters, and proves their public
   construction in an offline test, but not a live PostgreSQL or production
@@ -1583,7 +1617,7 @@ reconstructs every row's expected schema values before replay.
 The decision-matrix replay runs the actual Rust worker over twelve dequeued
 requests in two batches. It proves first-request duplicate retention, filter
 and lookup calls, five get-peers actions, two scrape actions, two policy
-discards, three lazy clock reads, and `InputClosed`. Its other nonzero stats are
+discards, one clock read for the batch that reaches the lookup, and `InputClosed`. Its other nonzero stats are
 one input duplicate, two filter calls, nine returned hashes, two suppressed
 hashes, and one lookup call. The empty-filter replay reaches `InputClosed` with
 two dequeued requests, two batches, two filter calls, two suppressed hashes,

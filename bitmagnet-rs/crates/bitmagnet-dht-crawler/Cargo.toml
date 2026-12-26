@@ -24,6 +24,7 @@ bitmagnet-queue = { path = "../bitmagnet-queue" }
 bitmagnet-save-plan = { path = "../bitmagnet-save-plan" }
 bitmagnet-stage-ledger = { path = "../bitmagnet-stage-ledger" }
 bitmagnet-stage-places = { path = "../bitmagnet-stage-places" }
+bitmagnet-triage = { path = "../bitmagnet-triage" }
 async-trait.workspace = true
 bendy.workspace = true
 clap.workspace = true

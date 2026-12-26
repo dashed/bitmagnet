@@ -1136,7 +1136,7 @@ async fn decision_matrix_replays_through_actual_worker_as_an_action_multiset() {
         [action("scrape", 6, 6), action("scrape", 7, 7)]
     );
     assert_eq!(replay.actions, fixture.expected.actions);
-    assert_eq!(replay.clock_calls, 3);
+    assert_eq!(replay.clock_calls, 1);
     assert_eq!(
         replay.stats,
         DhtInfoHashTriageStats {
@@ -1373,7 +1373,7 @@ fn assert_blocked_replay(fixture: &Fixture, replay: Replay) {
     );
     assert_lookup_calls(&replay, &fixture.expected);
     assert!(replay.actions.is_empty());
-    assert_eq!(replay.clock_calls, 0);
+    assert_eq!(replay.clock_calls, 1);
     assert_eq!(
         replay.stats,
         DhtInfoHashTriageStats {

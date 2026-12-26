@@ -27,6 +27,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `metadata_admission.spock` | A peer has sent metadata with the right hash. Is the torrent saved, left for another time, or is its hash blocked for good? | It is saved exactly if it keeps the rules, and blocked only if we don't want it. The crawler doesn't use this decision yet. See [below](#which-metadata-is-saved) |
 | `crawler_save.spock` | Are the torrents that the crawler takes saved with a job that reads them, whatever happens to the save, and does one that can't be saved cost no other? | Yes, with 2 crawlers and 2 torrents. See [below](#what-the-crawler-saves) |
 | `torrent_two_names.spock` | A torrent of versions 1 and 2 at once has two info hashes. Is it asked for again once we have it, and does it come back under one of them after somebody has deleted it under the other? | No, neither, since the crawler looks for both hashes. See [below](#a-torrent-with-two-info-hashes) |
+| `triage.spock` | Does each hash of a batch go where it has to, for what PostgreSQL has of it? In any order of the rows, at the moment at which counts get old, and if a question fails | Yes. See [below](#where-a-hash-goes) |
 | `lost_replies.spock` | If a commit of a job fails, or its reply is lost, does each torrent end up written, deleted or named by a job? | Yes, with 3 torrents and up to 3 faults. See [below](#a-commit-whose-reply-is-lost) |
 | `delete_jobs.spock` | Does each torrent that the classifier deletes go away, and no other? | Yes in Rust. **No in Go.** See [below](#driving-the-real-worker-through-deletions) |
 | `blocked_hashes.spock` | Is the hash of a deleted torrent safe from the moment of the deletion, and who hears of it when? | Yes in Rust, where the transaction that deletes the torrent also writes the hash. **No in Go.** See [below](#where-a-blocked-hash-is-kept) |
@@ -210,10 +211,12 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | A job for each change, with any number of callers and workers | migration 38 | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md) | `lean_ensure_job.rs`, for a call that nobody disturbs; for the steps in between, `drive-ensure-job.sh` | `campaigns.py theorems`, `cargo test --test lean_ensure_job`, in the job `lean` |
 | What the crawler saves | `bitmagnet-dht-crawler`, beside itself and beside the worker of `bitmagnet-queue` | `crawler_save.spock`, histories and rows in `save_pg/` | `drive-crawler-save.sh`, `save_pg/`, `persist_rows_integration_test.go` | `campaigns.py drivers`, `cargo test --test save_pg` |
 | Torrents with two info hashes | `internal/dhtcrawler`, `internal/blocking`, `bitmagnet-dht-crawler`, `bitmagnet-blocking` | `torrent_two_names.spock` | `drive-two-names.sh`, `spock_two_names_drive_integration_test.go`, `other_hash_integration_test.go`, `drive-two-names-rust.sh`, `save_pg/two_names.rs` | `campaigns.py drivers`, `go test`, `cargo test --test save_pg` |
+| Where triage sends a hash | `bitmagnet-triage`, `bitmagnet-dht-crawler` | `triage.spock`, `bitmagnet-proofs/Triage` | `drive-triage.sh`, `save_pg/triage.rs`, `save_pg/triage_batches.rs` | `campaigns.py drivers`, `cargo test --test save_pg` |
 | How a batch is planned, at any size | `bitmagnet-queue` | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md); calls in `lean_batch_planner.rs` | `lean_batch_planner.rs`, beside the definition that the theorems are about | `campaigns.py theorems`, `cargo test --test lean_batch_planner`, in the job `lean` |
 | That a torrent is written only as it was read, with any number of writers | `bitmagnet-blocking` | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md); histories in `versions/beside_lean.rs` | `versions/beside_lean.rs`: the definition that the theorems are about, and the code on PostgreSQL, step by step | `campaigns.py theorems`, `cargo test -p bitmagnet-blocking beside_lean`, in the job `lean` |
 | The routing tree of the DHT, for every history | `bitmagnet-routing-tree` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
 | The books of a crawler stage, for every history | `bitmagnet-stage-ledger` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
+| What triage does with each hash of a batch | `bitmagnet-triage` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
 | The places of the crawler's stages, for every budget | `bitmagnet-stage-places` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
 | The cells of the Bloom filter and of the scrape filter, compact addresses, nodes and IDs, both waits after a failure, the time of a stop, and the hash of metadata, for every value | `bitmagnet-bloom`, `bitmagnet-common`, `bitmagnet-dht`, `bitmagnet-metainfo`, `bitmagnet-program`, `bitmagnet-queue` | none: the harnesses in `proofs.rs` are about [the code itself](#proofs-about-the-rust-code-itself) | none: it is the code | `campaigns.py harnesses`, in `proofs.yml` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
@@ -763,6 +766,36 @@ runs do.
 ```sh
 POSTGRES_DSN=postgres://.. BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL=postgres://.. \
   spock test docs/dev/rust-rewrite/spec/torrent_two_names.spock
+```
+
+## Where a hash goes
+
+Triage gets batches of hashes that nodes have named. It leaves out the doubles, asks PostgreSQL which hashes
+are blocked and what it has of the others, and sends each on: to peers if the torrent or something about its
+files is missing, to any node if only the counts are missing or old, or nowhere. `bitmagnet-proofs/Triage`
+has theorems about the decisions, for every batch and any rows. They say nothing about what PostgreSQL
+really answers. `triage.spock` is about the whole stage:
+
+- Each place of a batch ends in one way, and is counted.
+- Only the first place of a hash goes on, with the node that named it there.
+- A blocked hash goes nowhere, also if the database has its torrent.
+- What the database lacks is asked for, and what is complete is left alone. Counts are old if they are from
+  more than the threshold ago, and not yet at exactly that moment.
+- If the filter or the first lookup fails, or the filter names a hash that is not in the batch, nothing of the
+  batch goes on. If only the search for the other hash fails, those hashes go to peers, and the save leaves
+  them out.
+
+The sums alone would not find a hash that is lost while a double is counted twice. So the rules ask about
+each hash, and `bug_a_double_hides_another_hash` shows that they do.
+
+`drive-triage.sh` has the real stage take each step, with its real questions to PostgreSQL. A moment of the
+model is a microsecond there, the smallest step of a time in PostgreSQL. Each question can go to a database that
+is gone, the rows come in both orders, and another source has counts of its own for each torrent. Five `bug_`
+tests must fail. `save_pg/triage_batches.rs` generates batches of up to 60 places with up to 25 hashes. What has to
+become of a hash follows there from how its row was made, in a table written by hand.
+
+```sh
+BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL=postgres://.. spock test docs/dev/rust-rewrite/spec/triage.spock
 ```
 
 ## One loop for the queue workers
@@ -2894,6 +2927,10 @@ time or memory.
   one batch, and a torrent that is asked for always comes. It leaves out two crawlers at once: then both
   can save the same torrent, each under another hash. The Go driver's list of blocked hashes is
   smaller than the crawler's own, which takes 25 MB.
+- `triage.spock` has three hashes with three kinds of rows, or one with every kind, and batches of up to three
+  places. A checked run ends with its first batch, since every other step forgets the last one. The driven runs
+  have batch after batch, and two hashes with every kind of row. What fills the queue in front of triage, and the
+  filter in memory before it, are not in it.
 - `torznab_feed.spock` has one client, four torrents with two dates, pages of two and two changes, or
   five torrents and three changes without trouble. A client that begins again is not promised
   anything about its last time. Orders other than by date are left out.

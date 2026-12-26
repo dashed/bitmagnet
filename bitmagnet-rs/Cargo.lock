@@ -1060,6 +1060,7 @@ dependencies = [
  "bitmagnet-save-plan",
  "bitmagnet-stage-ledger",
  "bitmagnet-stage-places",
+ "bitmagnet-triage",
  "clap",
  "futures",
  "getrandom 0.3.4",
@@ -1634,6 +1635,10 @@ dependencies = [
  "tower",
  "tracing",
 ]
+
+[[package]]
+name = "bitmagnet-triage"
+version = "0.1.0"
 
 [[package]]
 name = "bitpacking"
