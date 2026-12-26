@@ -939,6 +939,7 @@ fn u64_field(doc: &TantivyDocument, field: Field) -> u64 {
 mod tests {
     use super::*;
     use crate::index::{reader, register_tokenizer, writer};
+    use crate::proto::SortBy;
     use crate::proto::{ContentType, TorrentDocument};
     use crate::schema::build_schema;
     use tantivy::Index;
