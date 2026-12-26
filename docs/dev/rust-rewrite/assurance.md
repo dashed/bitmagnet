@@ -558,7 +558,7 @@ After a change of a torrent whose transaction calls `ensure_process_torrent_jobs
 - **Evidence:** `model ensure_job::*`, `driver ensure_job::*`, `model job_splits::*`, `driver job_splits::*`, `model job_due_now::*`, `driver job_due_now::*`, `theorem Bitmagnet.Queue.EnsureJob.*`
 - **Runs too, and counts for no level:** `generated ensure_job`
 - **Refused:** L2: 14 in the same campaigns; L3: 11 in the same campaigns
-- **Bounds:** None for the theorems. Two torrents and three transactions in the model, 60 runs of the driver in each of three setups, and 3,000 generated calls that nobody disturbs. For a job that is due now, one torrent, two users and the crawler.
+- **Bounds:** None for the theorems. Two torrents and three transactions in the model, 60 runs of the driver in each of three setups, and 3,000 generated calls that nobody disturbs. For a job that is replaced by others, 80, 40 and 4 runs of two real workers, the first ones beside the call of the crawler, with up to three jobs. The program no longer has the order of statements from before migration 45, so a copy of them in the test takes it. For a job that is due now, one torrent, two users and the crawler.
 - **Missing:** A proof about the function itself. It is written in PL/pgSQL, and the theorems are about a definition in Lean.
 - **Architecture:** None. One function in the database adds a job, or holds one that waits.
 - **Way to L3:** Spock drives the real function. Lean proves the rule for any number of jobs, workers and changes, about a definition that is compared with the function.

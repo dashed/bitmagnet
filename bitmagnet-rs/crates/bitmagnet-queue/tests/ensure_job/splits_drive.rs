@@ -230,17 +230,21 @@ enum Lock {
 }
 
 fn locks(job: &Job) -> Result<Vec<(&'static str, Lock)>> {
-    let lock = |(session, mode): (&String, &String)| {
+    let mut locks = Vec::new();
+    for (session, mode) in &job.locks {
         let lock = match mode.as_str() {
             // The second name is that of a lock that several hold.
             "For Share" | "Share" => Lock::Holds,
             "For Update" => Lock::Runs,
             "Update" | "No Key Update" => Lock::Settled,
+            // The statement that is to settle the job has it while a trigger stops it. Whoever
+            // has claimed the job has the stronger one, so this one has no claim any more.
+            "For No Key Update" => continue,
             other => bail!("{session} has locked a job: {other}"),
         };
-        Ok((owner(session)?, lock))
-    };
-    job.locks.iter().map(lock).collect()
+        locks.push((owner(session)?, lock));
+    }
+    Ok(locks)
 }
 
 impl Running {

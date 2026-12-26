@@ -56,6 +56,8 @@ caught_by = [
   { program = "job_splits", driver = "a_real_split_into_the_same_job", ends = "diverges", at = "asks" },
 ]
 
+# The commit in between gives up the claim. The driver sees that first with a worker that asks for no job, so
+# that `claims` already takes it to the end of its own.
 [[bugs]]
 name = "the jobs that take a job's place are there before it is done"
 file = "crates/bitmagnet-queue/src/claim.rs"
@@ -67,5 +69,5 @@ edits = [
 ]
 caught_by = [
   { program = "worker_pg", test = "a_split_commits_with_its_settle_or_not_at_all", message = "left: 3 right: 1" },
-  { program = "job_splits", driver = "real_splits", ends = "diverges", at = "asks" },
+  { program = "job_splits", driver = "real_splits", ends = "diverges", at = "claims" },
 ]
