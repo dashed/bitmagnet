@@ -783,7 +783,7 @@ A commit whose reply is lost counts as unknown, never as done or as rolled back.
 Transactions that are written with `Write` never wait for each other in a circle.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/write.rs`, `bitmagnet-rs/crates/bitmagnet-lock-order/src/lib.rs`
-- **Programs:** `bitmagnet-processor`
+- **Programs:** `bitmagnet-importer`, `bitmagnet-processor`
 - **Ways around it:** Everybody who begins a transaction in another way: the files under `only_in` of `commit-outcome`. Go's transactions have orders of their own: it writes the sources of a batch of scrapes in the order in which they arrived, without a lock on the torrents. A deletion by the worker waits for none of those rows. But the first source of a torrent waits for its deletion, by the foreign key, and then the batch fails.
 - **Now:** L1, L2, L3. The driver takes the steps of the model with real transactions, and reads from PostgreSQL who has what and who waits for whom. Lean accepts the theorem for any number of transactions about the translation of `bitmagnet-lock-order`. **That is no level 5 yet**, because CI doesn't plant bugs that the proof has to refuse.
 - **Specification:** `docs/dev/rust-rewrite/spec/lock_order.spock`, `bitmagnet-proofs/LockOrder/Spec.lean`
@@ -791,7 +791,7 @@ Transactions that are written with `Write` never wait for each other in a circle
 - **Refused:** L2: 5 in the same campaigns; L3: 2 in the same campaigns
 - **About the controls:** In the same campaigns: five models and two drivers without one of the rules. And six bugs of [`lock-order`](spec/planted/lock-order.toml), started by hand: four in the order and in the types, which the compiler has to refuse, and two in how a deletion takes the sources, which deadlock with a scrape.
 - **Bounds:** Up to three programs with one lock of each of four kinds, and two with two locks of each, in the model.
-- **Missing:** The other writers: only the worker's save and deletion of versions use it so far. That a statement locks no more than its step says is not checked: foreign keys, triggers and unique indexes lock rows that it doesn't name. Nor that a program that holds a claim, or another transaction, says so with `Write::beside`.
+- **Missing:** The other writers: only the worker's save and deletion of versions and the importer use it so far. The changes of the JSON API and its deletion, `delete_seen`, don't go through `Write` yet, and that deletion locks the hints before the torrents. So it can deadlock with an importer, and is then tried again. That a statement locks no more than its step says is not checked: foreign keys, triggers and unique indexes lock rows that it doesn't name. Nor that a program that holds a claim, or another transaction, says so with `Write::beside`.
 - **Architecture:** The list of files that begin a transaction in another way gets shorter with each writer that moves.
 - **Way to L5:** Types for the order, Spock for what goes wrong without each rule, and Lean for any number of transactions.
 - **Done when:** Only `bitmagnet-db` begins a transaction that writes, and CI plants bugs in the order that the proof refuses.
