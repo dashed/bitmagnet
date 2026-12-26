@@ -130,8 +130,23 @@ protection from it: a page can give its own name the address of the server, and 
 
 By default the API serves no web app. To serve React at `/app` on its existing listener, set
 `BITMAGNET_API_REACT_DIR` to a trusted, read-only copy of `webui-react/dist` from `pnpm build`.
-The API image does not include that directory. The server reads it once during startup. Changing
-the files or the selection takes a restart.
+The ordinary API image does not include that directory. The server reads it once during startup.
+Changing the files or the selection takes a restart.
+
+To package the files in a separate local image, run Docker Buildx Bake from the root of a clean
+checkout. The [recipe](../../../bitmagnet-rs/docker/api-react.hcl) uses the existing API image
+build and the `webui-react-builder` stage of `ci.Dockerfile` from the same commit.
+
+```sh
+REVISION="$(git rev-parse HEAD)" \
+SOURCE_TREE="$(git rev-parse HEAD:bitmagnet-rs)" \
+REACT_TREE="$(git rev-parse HEAD:webui-react)" \
+docker buildx bake -f bitmagnet-rs/docker/api-react.hcl --load api-react
+```
+
+The resulting `bitmagnet-api:react-local` includes the built files under
+`/usr/share/bitmagnet/react`. Serving them still requires
+`BITMAGNET_API_REACT_DIR=/usr/share/bitmagnet/react`. The image leaves the operation list unset.
 
 Use the whole build, including lazy chunks. The snapshot takes up to 256 regular, nonempty files
 and 16 MiB in total before compression. It expects `index.html` and a flat `assets` directory of
