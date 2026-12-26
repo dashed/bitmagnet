@@ -81,10 +81,12 @@ impl Table {
             .expect("read the table")
     }
 
+    async fn try_begin(&self, limit: Duration) -> Result<BoundedTransaction, BoundedError> {
+        BoundedTransaction::begin(&self.pool, Instant::now() + limit).await
+    }
+
     async fn begin(&self, limit: Duration) -> BoundedTransaction {
-        BoundedTransaction::begin(&self.pool, Instant::now() + limit)
-            .await
-            .expect("begin")
+        self.try_begin(limit).await.expect("begin")
     }
 
     async fn drop(self) {
@@ -325,8 +327,12 @@ async fn a_rest_leaves_no_lock_and_no_silent_connection() {
             .execute(&table.admin)
             .await
             .unwrap_or_else(|error| panic!("{case}: its lock is still there: {error}"));
-        // There is one place for a connection.
-        table.begin(SOON).await.commit().await.expect("commit");
+        // A ROLLBACK whose reply went missing frees the lock. The one pool slot must be free too.
+        let next = table
+            .try_begin(SOON)
+            .await
+            .unwrap_or_else(|error| panic!("{case}: cannot begin after rollback: {error:?}"));
+        next.commit().await.expect("commit");
         let opened = table.proxy.connections() - before;
         assert_eq!(opened, usize::from(!answers), "{case}");
     }

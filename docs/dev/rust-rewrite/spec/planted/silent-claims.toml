@@ -57,7 +57,7 @@ edits = [
 ]
 caught_by = [
   { program = "worker", driver = "a_job_is_dropped_in_a_silence", ends = "diverges", at = "is_dropped" },
-  { program = "bounded", test = "a_rest_leaves_no_lock_and_no_silent_connection", message = "its lock is still there" },
+  { program = "bounded", test = "a_rest_leaves_no_lock_and_no_silent_connection", message = "dropped: true, PostgreSQL answers: false: cannot begin after rollback: NoConnection" },
 ]
 
 [[bugs]]
