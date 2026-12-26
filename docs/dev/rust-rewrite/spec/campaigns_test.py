@@ -28,6 +28,9 @@ import planted_bugs
 import planted_runs
 import proof_controls
 
+# These tests also run in the jobs that somebody starts by hand for some crates only.
+os.environ.pop("ONLY_FOR", None)
+
 LIST = """
 [job]
 model queue_standby::standby  ok
@@ -324,6 +327,82 @@ class Verdict(unittest.TestCase):
         code, printed = verdict(reports(), LIST.replace("[job]", "[renamed]"))
         self.assertEqual(code, 2)
         self.assertIn("NO LINE", printed)
+
+    def test_somebody_asks_for_some_tests_by_hand(self):
+        line = next(line for line in LIST.splitlines() if line.startswith("test "))
+        more = LIST.replace(line, line + "\n" + line.replace("::", "::and_", 1))
+        code, printed = verdict(reports(), more)
+        self.assertEqual(code, 2, printed)
+        self.assertIn("DID NOT RUN", printed)
+        with mock.patch.dict(os.environ, {"ONLY_FOR": "bitmagnet-queue queue_standby"}):
+            code, printed = verdict(reports(), more)
+            self.assertEqual(code, 0, printed)
+            self.assertNotIn("DID NOT RUN", printed)
+            self.assertNotRegex(printed, r"(?m)^All ")
+            self.assertRegex(printed, r"ran for bitmagnet-queue queue_standby ended as .* This is no verdict about job: 1 of")
+            # What did run still has to end as its line says.
+            for name, report, old, new, want_code, want in CASES:
+                if new is not None and "DID NOT RUN" not in want:
+                    with self.subTest(name):
+                        altered = reports()
+                        altered[report] = altered[report].replace(old, new)
+                        code, printed = verdict(altered)
+                        self.assertIn(want, printed)
+                        self.assertEqual(code, want_code, printed)
+
+    def test_a_manual_run_needs_a_test_or_driver_that_was_requested(self):
+        for reports, passed, code in (
+                ({}, "", 2),
+                ({"helper": "starting"}, "", 2),
+                ({"helper": "starting"}, "bitmagnet-db", 2),
+                ({"helper": WORKER_PG}, "bitmagnet-queue", 0)):
+            with self.subTest(passed, files=sorted(reports)), tempfile.TemporaryDirectory() as scratch:
+                campaigns_txt, kept = Path(scratch, "campaigns.txt"), Path(scratch, "kept")
+                campaigns_txt.write_text(LIST)
+                (kept / "tests").mkdir(parents=True)
+                (kept / "tests/server.test.txt").write_text("--- PASS: TestA (0.00s)\nPASS\n")
+                for name, printed in reports.items():
+                    (kept / f"tests/{name}.txt").write_text(printed)
+                if passed:
+                    (kept / "passed").mkdir()
+                    (kept / "passed" / passed).touch()
+                with (mock.patch.multiple(campaigns, LIST=campaigns_txt, of_no_job=lambda: []),
+                      mock.patch.dict(os.environ, {"ONLY_FOR": "bitmagnet-queue"}),
+                      contextlib.redirect_stdout(io.StringIO()) as printed):
+                    self.assertEqual(campaigns.verdict("job", kept), code, printed.getvalue())
+                self.assertEqual("nothing ran for bitmagnet-queue" in printed.getvalue(), code == 2)
+
+    def test_other_commands_do_nothing_then(self):
+        for command in campaigns.KINDS.keys() - {"drivers"}:
+            with (self.subTest(command), mock.patch.dict(os.environ, {"ONLY_FOR": "bitmagnet-queue"}),
+                  mock.patch.object(sys, "argv", ["campaigns.py", command]),
+                  mock.patch.object(campaigns, "collect", side_effect=AssertionError("it ran")),
+                  contextlib.redirect_stdout(io.StringIO()) as printed):
+                self.assertEqual(campaigns.main(), 0)
+                self.assertIn("Left out", printed.getvalue())
+
+    def test_only_the_drivers_of_some_models(self):
+        listed = [{"spec": f"{model}.spock", "name": "a", "seeds": 300, "entry": f"drive-{model}.sh"} for model in "st"]
+        seen = []
+
+        def run(_, command, *rest, **__):
+            if "--list" in rest:
+                return json.dumps(listed)
+            seen.append(Path(rest[0]).stem)
+            return json.dumps([json.loads(SPOCK_TEST)[0] | {"spec": rest[0], "name": "a"}])
+
+        for asked, expected in (("", ["s", "t"]), ("t", ["t"]), ("bitmagnet-queue t", ["t"]), ("bitmagnet-queue", [])):
+            seen.clear()
+            with (self.subTest(asked), tempfile.TemporaryDirectory() as scratch,
+                  mock.patch.dict(os.environ, {"ONLY_FOR": asked})):
+                for model in "st":
+                    Path(scratch, f"{model}.spock").write_text("test a {\n}\n")
+                    Path(scratch, f"drive-{model}.sh").touch()
+                Path(scratch, "campaigns.txt").write_text("[job]\n")
+                with mock.patch.multiple(campaigns, SPEC=Path(scratch), LIST=Path(scratch, "campaigns.txt"), run=run,
+                                         version=lambda _: ()):
+                    _, broken = campaigns.collect(campaigns.drivers())
+                self.assertEqual((sorted(seen), broken), (expected, []))
 
     def test_a_missing_tool_is_no_verdict(self):
         results, broken = campaigns.collect(campaigns.version("/nonexistent/spock"))
@@ -2373,6 +2452,70 @@ class TestBinaries(unittest.TestCase):
         ]:
             with self.subTest(prints):
                 self.assertEqual(self.ran(name, prints, code), want)
+
+    def test_it_leaves_out_what_nobody_has_asked_for(self):
+        rust, go = "worker_pg-7646659738e172a8", "server.test"
+        for name, package, asked, runs in (
+                (rust, "bitmagnet-queue", "bitmagnet-queue", True),
+                (rust, "bitmagnet-queue", "bitmagnet-db bitmagnet-queue", True),
+                (rust, "bitmagnet-queue", "bitmagnet-db\tbitmagnet-queue", True),
+                (rust, "bitmagnet-queue", "", True),
+                (rust, "bitmagnet-queue", " \t ", True),
+                (rust, "bitmagnet-queue", "bitmagnet-db", False),
+                (rust, "bitmagnet-queue", "bitmagnet-queue-more", False),
+                (go, None, "bitmagnet-db", True)):
+            with self.subTest(f"{name} {package}, {asked}"), mock.patch.dict(os.environ, {"ONLY_FOR": asked}):
+                os.environ.pop("CARGO_PKG_NAME", None)
+                if package:
+                    os.environ["CARGO_PKG_NAME"] = package
+                prints = WORKER_PG if name == rust else "--- PASS: TestA (0.00s)\nPASS"
+                code, _, kept = self.ran(name, prints)
+                self.assertEqual((code, bool(kept)), (0, runs))
+
+    def test_torrent_delete_runs_the_whole_round_trip_or_none_of_it(self):
+        repo = campaigns.SPEC.parents[3]
+        workflow = (repo / ".github/workflows/rust.yml").read_text()
+        step = workflow.split("name: Run GraphQL torrent-delete Go-Rust-Go differential\n")[1].split("\n      - name:")[0]
+        self.assertIn("--test torrent_delete_mutations_pg", step)
+        self.assertIn("TestTorrentDeleteParityGoVerifyAfterRust", step)
+        shell = next((line.split("shell: ", 1)[1] for line in step.splitlines() if line.strip().startswith("shell: ")),
+                     "bash --noprofile --norc -eo pipefail {0}")
+        command = shell.split()
+        self.assertEqual(command.pop(), "{0}")
+        good = ["seed", "write", "verify"]
+        for asked, fail, code, want in [
+                ("bitmagnet-queue ensure_job", False, 0, []),
+                ("bitmagnet-graphql-extra", False, 0, []),
+                ("", False, 0, good),
+                (" \t ", False, 0, good),
+                ("bitmagnet-queue\tbitmagnet-graphql", False, 0, good),
+                ("bitmagnet-graphql", True, 1, ["seed", "write"])]:
+            with self.subTest(asked=asked, fail=fail), tempfile.TemporaryDirectory() as scratch:
+                script = Path(scratch) / "run.sh"
+                script.write_text("echo seed\necho write\n" + ("false | true\n" if fail else "") + "echo verify\n")
+                result = subprocess.run([*command, script], cwd=repo, env=os.environ | {"ONLY_FOR": asked},
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, code, result.stderr)
+                ran = [line for line in result.stdout.splitlines() if not line.startswith("LEFT OUT: ")]
+                self.assertEqual(ran, want)
+
+    def test_a_missing_round_trip_is_an_error_even_when_filtered_out(self):
+        for args in ([], ["", "missing"], ["bitmagnet-graphql", "missing"]):
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as scratch:
+                done = subprocess.run([campaigns.SPEC / "ran.sh", "--for-crate", *args], cwd=scratch,
+                                      env=os.environ | {"ONLY_FOR": "bitmagnet-queue"}, capture_output=True)
+                self.assertEqual(done.returncode, 2)
+
+    def test_only_a_successful_rust_test_counts_toward_a_manual_selection(self):
+        for text, code, passed in (("helper output", 0, False), (WORKER_PG, 1, False), (WORKER_PG, 0, True)):
+            with self.subTest(text, code=code), tempfile.TemporaryDirectory() as scratch:
+                binary = Path(scratch) / "worker_pg"
+                binary.write_text(f"#!/bin/sh\ncat <<'EOF'\n{text}\nEOF\nexit {code}\n")
+                binary.chmod(0o755)
+                env = os.environ | {"CAMPAIGNS": scratch, "ONLY_FOR": "bitmagnet-queue", "CARGO_PKG_NAME": "bitmagnet-queue"}
+                result = subprocess.run([campaigns.SPEC / "ran.sh", binary], env=env, capture_output=True)
+                self.assertEqual(result.returncode, code)
+                self.assertEqual(Path(scratch, "passed/bitmagnet-queue").is_file(), passed)
 
     def test_each_binary_has_a_file_for_ephyra(self):
         with tempfile.TemporaryDirectory() as scratch:

@@ -96,6 +96,9 @@ on:
       jobs:
         type: string
         required: true
+      tests:
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -111,6 +114,8 @@ concurrency:
 env:
   # A test that stands still is named long before the job reaches its limit.
   GOFLAGS: -timeout=5m
+  # What somebody wants to see of the jobs that by-hand.yml starts, see campaigns.py. Otherwise nothing, and that is all.
+  ONLY_FOR: ${{ inputs.tests }}
 
 defaults:
   run:
@@ -1986,6 +1991,7 @@ jobs:
       - name: Run GraphQL torrent-delete Go-Rust-Go differential
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
+        shell: bash docs/dev/rust-rewrite/spec/ran.sh --for-crate bitmagnet-graphql {0}
         run: |
           psql -X "$BITMAGNET_GRAPHQL_TORRENT_DELETE_TEST_ADMIN_DATABASE_URL" \
             -v ON_ERROR_STOP=1 <<'SQL'
