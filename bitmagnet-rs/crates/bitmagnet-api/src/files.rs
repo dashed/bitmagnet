@@ -150,7 +150,8 @@ pub(crate) struct FileSearchAnswer {
     items: Vec<FoundFile>,
     total: Total,
     has_next_page: bool,
-    /// Files match that no page shows. Only a search for less finds them.
+    /// Files match that no page shows. Only a search for less finds them. If `total` is an estimate,
+    /// only the last page that can be shown says so.
     more_match: bool,
     /// What there was no time or no memory for. The rest of the answer is right.
     incomplete: Vec<Part>,

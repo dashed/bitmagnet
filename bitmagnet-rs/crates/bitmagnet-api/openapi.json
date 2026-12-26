@@ -1662,7 +1662,7 @@
           },
           "moreMatch": {
             "type": "boolean",
-            "description": "Files match that no page shows. Only a search for less finds them."
+            "description": "Files match that no page shows. Only a search for less finds them. If `total` is an estimate,\nonly the last page that can be shown says so."
           },
           "incomplete": {
             "type": "array",

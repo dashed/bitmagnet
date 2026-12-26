@@ -1177,7 +1177,10 @@ export interface components {
       items: components["schemas"]["FoundFile"][];
       total: components["schemas"]["Total"];
       hasNextPage: boolean;
-      /** @description Files match that no page shows. Only a search for less finds them. */
+      /**
+       * @description Files match that no page shows. Only a search for less finds them. If `total` is an estimate,
+       *     only the last page that can be shown says so.
+       */
       moreMatch: boolean;
       /** @description What there was no time or no memory for. The rest of the answer is right. */
       incomplete: components["schemas"]["MissingPart"][];

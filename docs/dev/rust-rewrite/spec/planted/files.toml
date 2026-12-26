@@ -5,6 +5,9 @@ cargo = "-p bitmagnet-api --test go_parity"
 databases = { BITMAGNET_SEARCH_TEST_DATABASE_URL = "bitmagnet_files_test" }
 helpers = { BITMAGNET_GO_SERVER = "go-server" }
 
+[programs.service]
+cargo = "-p bitmagnet-service --lib"
+
 [[bugs]]
 name = "the files of a torrent with two contents are there twice"
 file = "crates/bitmagnet-search-serve/src/composer.rs"
@@ -60,10 +63,20 @@ caught_by = [
 name = "nobody hears that more files match"
 file = "crates/bitmagnet-service/src/file_index.rs"
 edits = [
-  { old = "more_match: found.has_next && last || total_count > self.window.into(),", new = "more_match: false," },
+  { old = "more_match: found.has_next && last || too_many,", new = "more_match: false," },
 ]
 caught_by = [
   { program = "go_parity", test = "files::both_find_the_same_files", property = "file_search_parity", message = "index of files.moreMatch:" },
+]
+
+[[bugs]]
+name = "an estimate says that more files match"
+file = "crates/bitmagnet-service/src/file_index.rs"
+edits = [
+  { old = "let too_many = !total_count_is_estimate && total_count", new = "let too_many = total_count" },
+]
+caught_by = [
+  { program = "service", test = "file_index::tests::an_estimate_does_not_say_that_more_files_match", message = "after 0" },
 ]
 
 [[bugs]]
