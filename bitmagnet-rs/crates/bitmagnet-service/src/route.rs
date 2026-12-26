@@ -6,7 +6,7 @@ use std::future::Future;
 use bitmagnet_search_serve::{Missing, PathAnswer, Reason};
 use tokio::time::{timeout_at, Instant};
 
-use crate::torrents::{Error, Result};
+use crate::error::{Error, Result};
 
 /// What was found, and by whom.
 #[derive(Debug, Clone, PartialEq)]

@@ -11,9 +11,9 @@ use bitmagnet_search_query::{
 use bitmagnet_search_serve::{FilePage, Filters, PathAnswer, QueryOptions, SearchServe};
 use tokio::time::Instant;
 
+use crate::error::{Error, Result};
 use crate::file_index::{FileIndex, Hits};
-use crate::files::{self, FileQuery};
-use crate::torrents::{Error, Result};
+use crate::file_query::{any_candidate, FileQuery, NO_SEARCH};
 
 /// What the path index is asked for one page of torrents.
 #[derive(Debug, Clone)]
@@ -52,7 +52,7 @@ pub(crate) trait Backends: Send + Sync {
 
     /// The page of the index of files, which does not know the torrents.
     async fn file_index(&self, _query: &FileQuery) -> Result<Hits> {
-        Err(files::NO_SEARCH)
+        Err(NO_SEARCH)
     }
 }
 
@@ -102,7 +102,7 @@ impl Backends for Connections {
             offset,
             total_count: _,
         } = query.clone();
-        let candidates = files::any_candidate();
+        let candidates = any_candidate();
         let page = self
             .paths
             .files(filters, candidates, limit.rows(), offset, order);
@@ -114,7 +114,7 @@ impl Backends for Connections {
     }
 
     async fn file_index(&self, query: &FileQuery) -> Result<Hits> {
-        let index = self.files.as_ref().ok_or(files::NO_SEARCH)?;
+        let index = self.files.as_ref().ok_or(NO_SEARCH)?;
         index.files(query).await
     }
 }

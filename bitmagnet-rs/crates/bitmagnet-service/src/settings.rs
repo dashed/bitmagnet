@@ -7,12 +7,32 @@ use bitmagnet_common::go::{parse_go_bool, parse_go_duration};
 use bitmagnet_search_query::SearchBuildConfig;
 use bitmagnet_search_serve::{ClientConfig, ComposerConfig, HealthConfig};
 
+use crate::error::StartError;
 use crate::file_index::FileIndexSettings;
 use crate::files::Offers;
 use crate::pages::PageSettings;
-use crate::service::{PathIndexSettings, StartError, Wiring};
 use crate::times::SearchTimes;
 use crate::torrents::Rules;
+
+/// What [`Settings`] mean for each part of a [`Service`].
+#[derive(Debug)]
+pub(crate) struct Wiring {
+    pub(crate) rules: Rules,
+    pub(crate) pages: PageSettings,
+    /// Without one, PostgreSQL answers every search.
+    pub(crate) path_index: Option<PathIndexSettings>,
+    pub(crate) offers: Offers,
+    /// Without one, only the path index finds files.
+    pub(crate) file_index: Option<FileIndexSettings>,
+}
+
+/// Where the path index is, when to trust it, and how much one search may read.
+#[derive(Debug, Clone)]
+pub(crate) struct PathIndexSettings {
+    pub(crate) client: ClientConfig,
+    pub(crate) health: HealthConfig,
+    pub(crate) bounds: ComposerConfig,
+}
 
 /// What a server searches with, and for how long. A server flattens this into its own arguments.
 ///

@@ -47,11 +47,13 @@ use index::Index;
 use relay::{Kind, Relay, Verdict};
 use runtime::{Bug, Watched};
 
+use crate::error::Error;
 use crate::files::FileQuery;
+use crate::query::PageSize;
 use crate::route::{Answer, Source};
 use crate::service::Health;
 use crate::spock::{answer, option, stop_the_clock, Args, Driven, Outcome};
-use crate::torrents::{Error, PageSize, TorrentQuery};
+use crate::torrents::TorrentQuery;
 
 /// Names a migrated database. The driver works in a copy of it.
 const TEMPLATE_URL: &str = "BITMAGNET_SEARCH_TEST_DATABASE_URL";

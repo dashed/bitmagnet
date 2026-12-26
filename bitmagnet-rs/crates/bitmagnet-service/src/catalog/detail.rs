@@ -12,8 +12,8 @@ use sqlx::types::Json;
 use sqlx::FromRow;
 
 use super::damaged;
+use crate::error::Result;
 use crate::present::{episodes_label, language_name, magnet};
-use crate::torrents::Result;
 
 /// All that is known about one torrent, but for its files.
 #[derive(Debug, Clone, PartialEq)]

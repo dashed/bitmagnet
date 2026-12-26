@@ -13,9 +13,8 @@ use bitmagnet_search_serve::{FileOrder, FileOrderBy, Filters};
 use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Response, Status};
 
-use crate::files::{ExtensionCount, FileQuery};
-use crate::service::StartError;
-use crate::torrents::{Error, Result};
+use crate::error::{Error, Result, StartError};
+use crate::file_query::{ExtensionCount, FileQuery};
 
 /// The index gives no more files than this for one question, whatever it is asked.
 const LARGEST_WINDOW: u32 = 500;
