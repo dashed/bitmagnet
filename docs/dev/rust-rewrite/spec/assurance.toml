@@ -354,13 +354,14 @@ promise = "Triage decides about each place of a batch exactly once: the hash goe
 owner = ["bitmagnet-rs/crates/bitmagnet-triage/src/lib.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"]
 spec = ["docs/dev/rust-rewrite/spec/triage.spock", "bitmagnet-proofs/Triage/Spec.lean"]
 programs = ["bitmagnet-dht-crawler-app"]
-levels = [1, 2, 3]
+levels = [1, 2, 3, 5]
 evidence = ["model triage::*", "driver triage::*", "generated triage_batches", "proof bitmagnet_triage.*"]
-controls = "The list [`triage`](spec/planted/triage.toml), started by hand, has bugs in the crate, in the stage and in its question to PostgreSQL. A test or the driver has to notice each of them. That the proofs refuse them is not checked in CI yet, so they give no level 5."
-state = "The crate `bitmagnet-triage` has all decisions, and nothing else. CI checks theorems about its translation, for every batch, every answer of the filter and any rows, in any order: no panic, each place ends in the one way that the specification allows, and nothing goes on that was not in the batch. They rest on Charon and Aeneas, which nothing proves. **They give no level 5 yet**, because nothing in CI shows that they refuse a bug. The stage around it asks the filter and the database, and sends the hashes where the crate says. `triage.spock` drives it with its real questions to PostgreSQL, rows in both orders, a clock of its own, and questions that fail. Generated batches do the same with more hashes."
+planted = ["planted/triage.toml", "planted/file-lists.toml"]
+controls = "CI plants the bugs of these lists that are in the crate, translates it again, and Lean refuses the proofs. By hand, the same bugs and those in the stage and in its question to PostgreSQL go to the tests and the drivers."
+state = "The crate `bitmagnet-triage` has all decisions, and nothing else. CI checks theorems about its translation, for every batch, every answer of the filter and any rows, in any order: no panic, each place ends in the one way that the specification allows, and nothing goes on that was not in the batch. CI also plants bugs in the crate, and Lean refuses the proofs. All of this rests on Charon and Aeneas, which nothing proves. The stage around it asks the filter and the database, and sends the hashes where the crate says. `triage.spock` drives it with its real questions to PostgreSQL, rows in both orders, a clock of its own, and questions that fail. Generated batches do the same with more hashes."
 bounds = "The theorems have none but the length of a list in Rust. The test compares with maps and sets for all batches of three hashes, with up to two rows. The model has up to three hashes and batches of up to three places, the driver the same, and the generated batches up to 25 hashes in 60 places."
-missing = "For level 5, that CI has the proofs refuse the planted bugs. The promise begins when triage takes a hash. The filter in memory before it can suppress a new one, about 1 of 1,000 once it is full: that is calculated and not measured, and `CONTRACT.md` says what follows from it."
-change = "Done: the decisions are a crate of their own without dependencies."
+missing = "Nothing for the decisions. That the stage asks and sends as the crate says is at level 3. The promise begins when triage takes a hash. The filter in memory before it can suppress a new one, about 1 of 1,000 once it is full: that is calculated and not measured, and `CONTRACT.md` says what follows from it."
+change = "None."
 technique = "Aeneas on that crate."
 accept = "Official Lean accepts the proofs in CI, the translation is made again and compared there, and planted bugs in the crate each break a proof."
 priority = "P0"
@@ -368,6 +369,18 @@ target = 5
 needs = ["[#226](https://github.com/dashed/bitmagnet/issues/226)"]
 [guarantee.only_in]
 '\bBecomes::' = ["bitmagnet-triage/src/lib.rs", "bitmagnet-dht-crawler/src/info_hash_triage.rs"]
+[guarantee.states]
+"proof bitmagnet_triage.every_batch" = "Without a panic, a place of the batch goes on or is known exactly if its hash stands there first and the filter let it through, once, and with the outcome that fits its row. Every other place is a double or blocked"
+"proof bitmagnet_triage.exactly_one_end" = "Each place of a batch has exactly one of these ends"
+"proof bitmagnet_triage.a_batch_has_each_hash_once" = "A hash that comes twice counts where it stands first"
+"proof bitmagnet_triage.a_foreign_hash_refuses_the_answer" = "An answer of the filter with a hash that nobody asked about is refused, and any other one lets through what it names"
+"proof bitmagnet_triage.a_hash_becomes_what_fits" = "What becomes of a hash is what fits its row, and nothing else fits"
+"proof bitmagnet_triage.a_new_hash_goes_on" = "A hash that the database doesn't know under any name goes on, and a peer is asked for its torrent"
+"proof bitmagnet_triage.only_its_own_row_matters" = "The rows of other hashes and the order of the rows change nothing"
+"proof bitmagnet_triage.asked_about_those_without_a_row" = "The database is asked for other names of exactly the hashes without a row"
+"proof bitmagnet_triage.only_counts_need_no_peer" = "A peer is asked unless only the counts are missing"
+[guarantee.unproven]
+"bitmagnet-rs/crates/bitmagnet-dht-crawler/src/info_hash_triage.rs" = "It asks the filter and the database, reads the clock once for a batch, and sends each hash where the crate says. The driver of `triage.spock` covers that, with the real questions to PostgreSQL."
 
 [[guarantee]]
 id = "crawler-queues"

@@ -1,4 +1,4 @@
-# What triage does with each hash of a batch. The proofs in bitmagnet-proofs/Triage have to stop at these too.
+# What triage does with each hash of a batch. The proofs in bitmagnet-proofs/Triage have to stop at each bug in the crate.
 # file-lists.toml has the bugs in `keeps_file_list`, and crawler-stages.toml those in the stage around the crate.
 
 [programs.triage]
@@ -22,6 +22,7 @@ edits = [
   { old = "if !is_among(&hash, hashes, place) {", new = "if !is_among(&hash, hashes, 0) {" },
 ]
 caught_by = [
+  { proof = "Batch.of_spec", loses = ["a_batch_has_each_hash_once", "every_batch"] },
   { program = "triage", test = "tests::every_small_batch_is_sorted_out", message = "left: 2 right: 1" },
   { program = "drivers", driver = "real_triage", ends = "diverges", at = "a_batch_comes" },
 ]
@@ -33,6 +34,7 @@ edits = [
   { old = "firsts.push(Placed { hash, place });", new = "firsts.push(Placed { hash, place: firsts.len() });" },
 ]
 caught_by = [
+  { proof = "Batch.of_spec", loses = ["a_batch_has_each_hash_once", "every_batch"] },
   { program = "triage", test = "tests::every_small_batch_is_sorted_out", message = "left: [(1, GoesOn(Torrent))] right: [(2, GoesOn(Torrent))]" },
   { program = "drivers", driver = "real_triage", ends = "diverges", at = "a_batch_comes" },
 ]
@@ -46,6 +48,7 @@ edits = [
   { old = "if is_among(&first.hash, answer, answer.len()) {", new = "if true {" },
 ]
 caught_by = [
+  { proof = "Batch.allow_spec", loses = ["a_foreign_hash_refuses_the_answer", "every_batch"] },
   { program = "triage", test = "tests::every_small_batch_is_sorted_out", message = "left: 1 right: 0" },
   { program = "drivers", driver = "real_triage", ends = "diverges", at = "a_batch_comes" },
 ]
@@ -57,6 +60,7 @@ edits = [
   { old = "if foreign > 0 {", new = "if foreign > self.firsts.len() {" },
 ]
 caught_by = [
+  { proof = "Batch.allow_spec", loses = ["a_foreign_hash_refuses_the_answer", "every_batch"] },
   { program = "triage", test = "tests::every_small_batch_is_sorted_out", message = "left: 1 right: 0" },
   { program = "drivers", driver = "real_triage", ends = "diverges", at = "a_batch_comes" },
 ]
@@ -70,6 +74,7 @@ edits = [
   { old = "        if rows[left].hash == *hash {\n            return Some(rows[left]);", new = "        let index = rows.len() - 1 - left;\n        if rows[index].hash == *hash {\n            return Some(rows[index]);" },
 ]
 caught_by = [
+  { proof = "row_of_spec", loses = ["a_hash_becomes_what_fits", "a_new_hash_goes_on", "only_its_own_row_matters", "every_batch", "asked_about_those_without_a_row"] },
   { program = "triage", test = "tests::every_small_batch_is_sorted_out", message = "left: [(0, Known)] right: [(0, GoesOn(NewCounts))]" },
 ]
 
@@ -80,6 +85,7 @@ edits = [
   { old = "    match row_of(hash, rows) {\n        None => {", new = "    if is_among(hash, under_other_hash, under_other_hash.len()) {\n        return Becomes::KnownOtherName;\n    }\n    match row_of(hash, rows) {\n        None => {" },
 ]
 caught_by = [
+  { proof = "becomes_spec", loses = ["a_hash_becomes_what_fits", "a_new_hash_goes_on", "only_its_own_row_matters", "every_batch"] },
   { program = "triage", test = "tests::every_small_batch_is_sorted_out", message = "left: [(0, KnownOtherName)] right: [(0, Known)]" },
 ]
 
@@ -90,6 +96,7 @@ edits = [
   { old = "                Becomes::KnownOtherName\n", new = "                Becomes::GoesOn(Lacks::Torrent)\n" },
 ]
 caught_by = [
+  { proof = "becomes_spec", loses = ["a_hash_becomes_what_fits", "a_new_hash_goes_on", "only_its_own_row_matters", "every_batch"] },
   { program = "triage", test = "tests::every_small_batch_is_sorted_out", message = "left: [(0, GoesOn(Torrent))] right: [(0, KnownOtherName)]" },
   { program = "drivers", driver = "real_triage", ends = "diverges", at = "a_batch_comes" },
 ]
@@ -103,6 +110,7 @@ edits = [
   { old = "if moment < old_before {", new = "if moment > old_before {" },
 ]
 caught_by = [
+  { proof = "lacks_of_counts_spec", loses = ["a_hash_becomes_what_fits", "a_new_hash_goes_on", "only_its_own_row_matters", "every_batch"] },
   { program = "triage", test = "tests::what_a_torrent_lacks", message = "left: Known right: GoesOn(NewCounts)" },
   { program = "drivers", driver = "real_triage", ends = "diverges", at = "a_batch_comes" },
 ]
@@ -114,6 +122,7 @@ edits = [
   { old = "if moment < old_before {", new = "if moment <= old_before {" },
 ]
 caught_by = [
+  { proof = "lacks_of_counts_spec", loses = ["a_hash_becomes_what_fits", "a_new_hash_goes_on", "only_its_own_row_matters", "every_batch"] },
   { program = "triage", test = "tests::what_a_torrent_lacks", message = "left: GoesOn(NewCounts) right: Known" },
   { program = "drivers", driver = "real_triage", ends = "diverges", at = "a_batch_comes" },
 ]
@@ -126,6 +135,7 @@ edits = [
   { old = "None => lacks_of_counts(row.has_counts, row.counted_at, rules.old_before),", new = "None => lacks_of_files(row.files, row.number_of_files, rules.files_saved)," },
 ]
 caught_by = [
+  { proof = "becomes_spec", loses = ["a_hash_becomes_what_fits", "a_new_hash_goes_on", "only_its_own_row_matters", "every_batch"] },
   { program = "triage", test = "tests::what_a_torrent_lacks", message = "left: GoesOn(Counts) right: GoesOn(Files)" },
   { program = "drivers", driver = "real_triage", ends = "diverges", at = "a_batch_comes" },
 ]
@@ -137,6 +147,7 @@ edits = [
   { old = "Self::Counts | Self::NewCounts => false,", new = "Self::Counts | Self::NewCounts => true," },
 ]
 caught_by = [
+  { proof = "Lacks.needs_a_peer_spec", loses = ["only_counts_need_no_peer"] },
   { program = "triage", test = "tests::only_counts_need_no_peer", message = "left: true right: false" },
   { program = "drivers", driver = "real_triage", ends = "diverges", at = "a_batch_comes" },
 ]
@@ -150,6 +161,7 @@ edits = [
   { old = "if !is_among(&hash, hashes, place) {", new = "if firsts.len() == place && !is_among(&hash, hashes, place) {" },
 ]
 caught_by = [
+  { proof = "Batch.of_spec", loses = ["a_batch_has_each_hash_once", "every_batch"] },
   { program = "triage", test = "tests::every_small_batch_is_sorted_out", message = "left: 1 right: 2" },
   { program = "drivers", driver = "real_triage_with_three_hashes", ends = "diverges", at = "a_batch_comes" },
 ]
