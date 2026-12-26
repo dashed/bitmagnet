@@ -52,6 +52,8 @@ async fn effects(pool: &PgPool) -> Result<[Vec<Value>; 2]> {
     .await?;
     let jobs = sqlx::query_scalar(
         "SELECT jsonb_build_array(hashes.hash, queue, status, priority, \
+         retries, max_retries, run_after <= clock_timestamp(), \
+         payload::jsonb - 'InfoHashes' = '{}'::jsonb, \
          jsonb_array_length(payload -> 'InfoHashes') BETWEEN 1 AND 100) \
          FROM queue_jobs LEFT JOIN LATERAL jsonb_array_elements_text(payload -> 'InfoHashes') \
          AS hashes(hash) ON true ORDER BY hashes.hash",
@@ -59,6 +61,21 @@ async fn effects(pool: &PgPool) -> Result<[Vec<Value>; 2]> {
     .fetch_all(pool)
     .await?;
     Ok([rows, jobs])
+}
+
+/// Due now with two retries available, only InfoHashes in the payload and a bounded group.
+fn waiting(hash: &str) -> Value {
+    json!([
+        hash,
+        "process_torrent",
+        "pending",
+        20,
+        0,
+        2,
+        true,
+        true,
+        true
+    ])
 }
 
 fn compare(
@@ -82,7 +99,7 @@ fn compare(
             let hash = format!("{n:040x}");
             let title = format!("torrent {n}");
             rows.push(json!([hash, title, 42, false, "s", "file", null, true]));
-            jobs.push(json!([hash, "process_torrent", "pending", 20, true]));
+            jobs.push(waiting(&hash));
         }
         assert_eq!(observed, [rows, jobs], "Go must save the expected records");
         assert_eq!(run(Side::Rust, rust).await?, observed, "committed effects");

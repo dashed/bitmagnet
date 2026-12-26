@@ -11,7 +11,7 @@ use reqwest::StatusCode;
 use serde_json::{json, Value};
 use sqlx::PgPool;
 
-use super::{clear, effects, post, Access, Side, Sides};
+use super::{clear, effects, post, waiting, Access, Side, Sides};
 
 const KINDS: [&str; 9] = [
     "movie",
@@ -104,12 +104,12 @@ impl File {
             let mut item = json!({
                 "infoHash": format!("{n:040x}"),
                 "name": if again { "replacement".to_owned() } else { format!("item {n}") },
-                "private": n % 2 == 1,
+                "private": !again && !n.is_multiple_of(2),
                 "size": if again { 0 } else { self.size },
             });
             if again {
                 item["source"] = json!("second");
-            } else if n % 2 == 0 {
+            } else if n.is_multiple_of(2) {
                 item["source"] = json!("first");
             }
             if let Some(kind) = self.kind(n, again) {
@@ -143,13 +143,15 @@ impl File {
                     && answer == "invalid character 'n' looking for beginning of object key string"
             }
             (Side::Rust, Upload::BrokenMiddle) => {
-                let mut lines = answer.lines();
                 code == StatusCode::OK
-                    && lines.next().is_some_and(|s| {
-                        s.starts_with("line 2 refused: ") && s.len() > "line 2 refused: ".len()
-                    })
-                    && lines.next() == Some("import incomplete: 2 saved, 1 refused, 0 unknown")
-                    && lines.next().is_none()
+                    && answer
+                        .strip_prefix("line 2 refused: not a JSON object: ")
+                        .and_then(|rest| {
+                            rest.strip_suffix(
+                                "\nimport incomplete: 2 saved, 1 refused, 0 unknown\n",
+                            )
+                        })
+                        .is_some_and(|why| !why.trim().is_empty() && !why.contains(['\n', '\r']))
             }
             (Side::Go, _) => {
                 code == StatusCode::OK
@@ -204,23 +206,21 @@ impl Saved {
             let hash = format!("{n:040x}");
             let title = format!("title {n}");
             let kind = file.kind(n, again);
-            let first = if n % 2 == 0 { "first" } else { "" };
+            let first = if n.is_multiple_of(2) { "first" } else { "" };
             for source in [first].into_iter().chain(again.then_some("second")) {
                 names.insert(source);
                 saved.rows.push(json!([
                     hash,
                     format!("item {n}"),
                     file.size,
-                    n % 2 == 1,
+                    !n.is_multiple_of(2),
                     source,
                     "file",
                     null,
                     kind.is_none()
                 ]));
             }
-            saved
-                .jobs
-                .push(json!([hash, "process_torrent", "pending", 20, true]));
+            saved.jobs.push(waiting(&hash));
             if let Some(kind) = kind {
                 let row = if kind == "movie" {
                     json!([hash, "movie", title, [], "imdb", "tt0123456", 1999,
@@ -322,6 +322,9 @@ fn compare(sides: &Sides, file: File) -> Result<Seen, Refusal> {
                 .block_on(Saved::read(&sides.pool))
                 .expect("committed effects");
             saved.check(file, side, again, &mut seen)?;
+            if again == matches!(file.upload, Upload::NewHint) {
+                seen.mark(true, format!("{side:?} reply and committed effects"));
+            }
             if matches!(file.upload, Upload::BrokenMiddle) {
                 seen.mark(
                     matches!(side, Side::Go) && saved.rows.len() == 1,
@@ -355,6 +358,8 @@ fn both_endpoints_account_for_the_imported_lines() {
         .no_regressions();
     let report = run(&config, file.with_shrink(shrink), |it| compare(&sides, it));
     let required = [
+        ("Go reply and committed effects", 100),
+        ("Rust reply and committed effects", 100),
         ("0 links", 3),
         ("1 links", 3),
         ("99 links", 3),
