@@ -2084,7 +2084,7 @@ jobs:
   crawler-network:
     name: whole crawlers on a made-up DHT
     runs-on: ubuntu-latest
-    timeout-minutes: 20 # the longest took 8.5
+    timeout-minutes: 35 # the longest took 12.4
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
       # The tests only copy it. It exists in the enclosed network and nowhere else.
