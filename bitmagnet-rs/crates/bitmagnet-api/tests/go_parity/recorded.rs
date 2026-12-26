@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context as _, Result};
+use bitmagnet_model::{serialize_files, BlobFile};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgPool;
@@ -121,6 +122,34 @@ const MORE: &str = "
         ) AS jobs (id, queue, status, priority, retries, ran_at, error, made_at);
 ";
 
+/// Keeps the files of a torrent as one list too, as the crawler does today: that is where Go looks for them.
+/// The rows stay, because Go still reads the kinds of files from them.
+async fn store_files_as_lists(pool: &PgPool) -> Result<()> {
+    let rows: Vec<(Vec<u8>, i64, String, i64)> = sqlx::query_as(
+        "SELECT info_hash, index::bigint, path, size FROM torrent_files ORDER BY info_hash, index",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut lists: BTreeMap<Vec<u8>, Vec<BlobFile>> = BTreeMap::new();
+    for (info_hash, index, path, size) in rows {
+        lists.entry(info_hash).or_default().push(BlobFile {
+            index: index.try_into()?,
+            path,
+            // The crawler leaves it out.
+            extension: String::new(),
+            size: size.try_into()?,
+        });
+    }
+    for (info_hash, files) in lists {
+        sqlx::query("UPDATE torrents SET files_data = $2 WHERE info_hash = $1")
+            .bind(info_hash)
+            .bind(serialize_files(&files)?)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
 /// The time of a check is another one each day. That it never ran stays as it is.
 fn without_check_times(answer: &mut Value) {
     match answer {
@@ -144,6 +173,7 @@ fn without_check_times(answer: &mut Value) {
 pub(crate) async fn check(servers: &Servers, pool: &PgPool) -> Result<()> {
     Database::fixed().write(pool, "NULL::timestamptz").await?;
     sqlx::raw_sql(MORE).execute(pool).await?;
+    store_files_as_lists(pool).await?;
     let now = serde_json::to_string_pretty(&ask(servers).await?)? + "\n";
     let path = file("answers.json");
     if std::env::var_os(RECORD).is_some() {
