@@ -1,0 +1,166 @@
+# A search for words ranks only its newest hits, see torznab_newest.spock.
+
+[programs.beside_the_uncut]
+cargo = "-p bitmagnet-search-query --lib"
+databases = { BITMAGNET_POSTGRES_DSN = "newest" }
+
+[programs.service]
+cargo = "-p bitmagnet-torznab --lib"
+
+[programs.driver]
+spec = "torznab_newest"
+databases = { BITMAGNET_SEARCH_TEST_DATABASE_URL = "newest" }
+
+[[bugs]]
+name = "the oldest hits are ranked"
+file = "crates/bitmagnet-search-query/src/newest.rs"
+edits = [
+  { old = "SELECT * FROM hits ORDER BY published_at DESC, id DESC LIMIT {ranked}", new = "SELECT * FROM hits ORDER BY published_at, id LIMIT {ranked}" },
+]
+caught_by = [
+  { program = "beside_the_uncut", test = "newest::tests::only_the_hits_behind_the_newest_are_left_out", message = "has a hit that does not count" },
+  { program = "driver", driver = "the_newest", ends = "diverges", at = "ask" },
+]
+
+# Films go missing, and nothing shows it.
+[[bugs]]
+name = "the newest hits are taken before the filter"
+file = "crates/bitmagnet-search-query/src/newest.rs"
+edits = [
+  { old = '''
+            offset: None,
+''', new = '''
+            offset: None,
+            filter: None,
+''' },
+  { old = '''
+FROM newest AS torrent_contents
+''', new = '''
+FROM newest AS torrent_contents {of_the_type}
+''' },
+  { old = '''
+                order = order.join(", "),
+''', new = '''
+                order = order.join(", "),
+                of_the_type = match &params.filter {
+                    Some(_) => "WHERE content_type IN ('movie', 'tv_show')",
+                    None => "",
+                },
+''' },
+]
+caught_by = [
+  { program = "beside_the_uncut", test = "newest::tests::only_the_hits_behind_the_newest_are_left_out", message = "has too few hits" },
+  { program = "driver", driver = "the_newest", ends = "diverges", at = "ask" },
+]
+
+[[bugs]]
+name = "of equally new hits, others count"
+file = "crates/bitmagnet-search-query/src/newest.rs"
+edits = [
+  { old = "SELECT * FROM hits ORDER BY published_at DESC, id DESC LIMIT {ranked}", new = "SELECT * FROM hits ORDER BY published_at DESC, id LIMIT {ranked}" },
+]
+caught_by = [
+  { program = "beside_the_uncut", test = "newest::tests::only_the_hits_behind_the_newest_are_left_out", message = "has a hit that does not count" },
+  { program = "driver", driver = "the_newest", ends = "diverges", at = "ask" },
+]
+
+# Either statement can answer first, so a user would see it now and then.
+[[bugs]]
+name = "the second statement ranks all hits"
+file = "crates/bitmagnet-search-query/src/newest.rs"
+edits = [
+  { old = "let both = [new(Way::AllHits)?, new(Way::ByDate)?];", new = "let both = [new(Way::AllHits)?, Self::new(params, order, u32::MAX - 1, Way::ByDate)?];" },
+]
+caught_by = [
+  { program = "beside_the_uncut", test = "newest::tests::only_the_hits_behind_the_newest_are_left_out", message = "has a hit that does not count" },
+]
+
+[[bugs]]
+name = "one hit too few is ranked"
+file = "crates/bitmagnet-search-query/src/newest.rs"
+edits = [
+  { old = "id DESC LIMIT {ranked}", new = "id DESC LIMIT {ranked} - 1" },
+]
+caught_by = [
+  { program = "beside_the_uncut", test = "newest::tests::only_the_hits_behind_the_newest_are_left_out", message = "has too few hits" },
+  { program = "driver", driver = "the_newest", ends = "diverges", at = "ask" },
+]
+
+[[bugs]]
+name = "the newest come first, not the best"
+file = "crates/bitmagnet-search-query/src/newest.rs"
+edits = [
+  { old = '''
+ORDER BY {order}
+''', new = '''
+ORDER BY published_at DESC, {order}
+''' },
+]
+caught_by = [
+  { program = "beside_the_uncut", test = "newest::tests::only_the_hits_behind_the_newest_are_left_out", message = "has other hits, or in another order" },
+  { program = "driver", driver = "the_newest", ends = "diverges", at = "ask" },
+]
+
+[[bugs]]
+name = "a page behind the ranked is empty"
+file = "crates/bitmagnet-search-query/src/newest.rs"
+edits = [
+  { old = "Ok(if left_out {", new = "Ok(if left_out && false {" },
+]
+caught_by = [
+  { program = "beside_the_uncut", test = "newest::tests::only_the_hits_behind_the_newest_are_left_out", message = "is behind the ranked, and no error" },
+  { program = "driver", driver = "the_newest", ends = "diverges", at = "ask" },
+]
+
+[[bugs]]
+name = "a page behind the ranked is an error although nothing is left out"
+file = "crates/bitmagnet-search-query/src/newest.rs"
+edits = [
+  { old = "Ok(if left_out {", new = "Ok(if hits >= i64::from(self.ranked) {" },
+]
+caught_by = [
+  { program = "beside_the_uncut", test = "newest::tests::only_the_hits_behind_the_newest_are_left_out", message = "is an error" },
+  { program = "driver", driver = "the_newest", ends = "diverges", at = "ask" },
+]
+
+[[bugs]]
+name = "nobody hears that hits were left out"
+file = "crates/bitmagnet-search-query/src/newest.rs"
+edits = [
+  { old = "limit: ranked.saturating_add(1)", new = "limit: ranked" },
+]
+caught_by = [
+  { program = "beside_the_uncut", test = "newest::tests::only_the_hits_behind_the_newest_are_left_out", message = "says of hits left out: false" },
+  { program = "driver", driver = "the_newest", ends = "diverges", at = "ask" },
+]
+
+[[bugs]]
+name = "the client does not hear that a page is behind the ranked"
+file = "crates/bitmagnet-torznab/src/service.rs"
+edits = [
+  { old = "return xml_response(behind.to_xml());", new = '''
+{
+                let _ = behind;
+                Vec::new()
+            }
+''' },
+]
+caught_by = [
+  { program = "service", test = "service::tests::a_page_behind_the_hits_that_are_ranked_is_an_error", message = "<channel>" },
+  { program = "driver", driver = "the_newest", ends = "diverges", at = "ask" },
+]
+
+[[bugs]]
+name = "the log has the words of a search"
+file = "crates/bitmagnet-torznab/src/pg.rs"
+edits = [
+  { old = '''
+                limit = params.limit,
+''', new = '''
+                limit = params.limit,
+                query = params.query,
+''' },
+]
+caught_by = [
+  { program = "driver", driver = "the_newest", ends = "diverges", at = "ask" },
+]

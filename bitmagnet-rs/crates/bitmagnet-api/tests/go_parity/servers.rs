@@ -123,6 +123,8 @@ impl Servers {
         let go = Server::start(&mut go, "HTTP_SERVER_LOCAL_ADDRESS")?;
         let mut rust = Command::new(env!("CARGO_BIN_EXE_bitmagnet-api"));
         rust.env("BITMAGNET_POSTGRES_DSN", for_rust)
+            // Both statements for a page start at once, and either may answer.
+            .env("SEARCH_SECOND_AFTER", "0s")
             .env("HEALTH_PEER_GRAPHQL_URLS", go.graphql())
             .env(
                 "BITMAGNET_API_EXPECTED_GOOSE_VERSION",
