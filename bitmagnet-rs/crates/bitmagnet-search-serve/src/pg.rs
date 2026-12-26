@@ -152,25 +152,12 @@ impl QueryOptions {
 /// Search dependency used by the bounded composer. Nothing that it does may go on after `until`.
 #[async_trait::async_trait]
 pub trait PgSearchBackend: Send + Sync {
-    /// Execute one fully shaped Lane-S PostgreSQL request.
-    async fn torrent_content(
-        &self,
-        request: SearchRequest,
-        until: Instant,
-    ) -> crate::Result<SearchResult>;
-
-    /// Execute one bounded L3 candidate chunk.
-    ///
-    /// The default preserves existing fake and alternate backend behavior. The
-    /// concrete PostgreSQL adapter overrides it with the one-statement candidate
-    /// executor; composer is responsible for supplying candidate-only controls.
+    /// Execute one bounded L3 candidate chunk. The composer supplies candidate-only controls.
     async fn candidate_torrent_content(
         &self,
         request: SearchRequest,
         until: Instant,
-    ) -> crate::Result<SearchResult> {
-        self.torrent_content(request, until).await
-    }
+    ) -> crate::Result<SearchResult>;
 
     /// Read authoritative counts and compressed sizes without selecting blobs.
     async fn refine_metadata(
@@ -262,29 +249,10 @@ impl PgSearch {
     pub const fn pool(&self) -> &PgPool {
         &self.pool
     }
-
-    /// Execute real Lane-S search directly for the plain PostgreSQL fallback.
-    pub async fn search(
-        &self,
-        options: &SearchOptions,
-        hydrate: HydrateOptions,
-        until: Instant,
-    ) -> crate::Result<SearchResult> {
-        let reader = Reader::until(&self.pool, until);
-        Ok(bitmagnet_search_query::search(reader, options, &self.build_config, hydrate).await?)
-    }
 }
 
 #[async_trait::async_trait]
 impl PgSearchBackend for PgSearch {
-    async fn torrent_content(
-        &self,
-        request: SearchRequest,
-        until: Instant,
-    ) -> crate::Result<SearchResult> {
-        self.search(&request.options, request.hydrate, until).await
-    }
-
     async fn candidate_torrent_content(
         &self,
         request: SearchRequest,

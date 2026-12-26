@@ -49,6 +49,8 @@ members = [
     "crates/bitmagnet-lock-order",
     # Which finds of a batch the crawler saves. Without I/O, so that it can be proven.
     "crates/bitmagnet-save-plan",
+    # What follows from a try to save a batch. Without I/O, so that it can be proven.
+    "crates/bitmagnet-save-tries",
     # What a crawler stage holds, in numbers. Without I/O, so that it can be proven.
     "crates/bitmagnet-stage-ledger",
     "crates/bitmagnet-stage-places",
@@ -102,6 +104,7 @@ anyhow = "1"
 # Serialization + file-blob format (MessagePack -> ZSTD, mirrors the Go
 # `internal/blobmigration` serializer).
 serde = { version = "1", features = ["derive"] }
+rmp = "0.8"
 rmp-serde = "1"
 zstd = "0.13"
 # JSON — currently test-only (the tokenizer parity fixtures); pinned centrally
