@@ -463,6 +463,12 @@ model queue_worker::bug_dies_of_a_stop                                    step_p
 model queue_worker::bug_claims_after_a_stop                               invariant State::takes_nothing_after_a_stop
 model queue_worker::bug_polls_at_once                                     invariant State::waits_after_an_error
 model queue_worker::bug_refuses_everything                                property State::every_job_is_processed
+model refused_settles::others_get_done                                    ok
+model refused_settles::bug_forgets_it_at_once                             property State::whoever_can_be_settled_is
+model refused_settles::bug_leaves_it_alone_for_ever                       property State::whoever_can_be_settled_is
+model refused_settles::bug_gives_it_up                                    step_property State::a_refused_job_waits
+model refused_settles::known_limit_more_than_the_places                   property State::whoever_can_be_settled_is
+model refused_settles::known_limit_more_than_the_polls                    property State::whoever_can_be_settled_is
 
 model same_torrent::known_limit_two_rows_for_one_torrent                  invariant State::at_most_one_row
 model same_torrent::one_worker_keeps_one_row                              ok in only 59 states
@@ -1284,6 +1290,10 @@ test writer_load_pg::raw_snapshots_share_the_loaded_keyset_and_preserve_database
 test worker_pg::worker_loop::the_hard_cases_follow_the_model     ok
 test worker_pg::worker_loop::an_altered_run_is_refused           ok
 test worker_pg::worker_loop::the_workers_loop_follows_its_model  ok
+test worker_pg::refused_settles::a_job_that_cannot_be_settled_lets_the_others_pass  ok
+test worker_pg::refused_settles::a_job_that_cannot_be_split_lets_the_others_pass  ok
+test worker_pg::refused_settles::a_job_that_could_not_be_settled_is_done_after_the_repair  ok
+test worker_pg::refused_settles::a_server_in_trouble_puts_no_job_aside  ok
 test worker_pg::committed_effects::every_commit_of_a_split_is_a_step_of_the_model  ok
 test worker_pg::committed_effects::a_job_that_is_given_back_leaves_no_commit  ok
 test worker_pg::committed_effects::an_error_is_no_evidence_of_a_rollback  ok
@@ -1298,6 +1308,7 @@ test worker_pg::deletes::a_torrent_that_changed_since_it_was_read_is_not_deleted
 test worker_pg::deletes::a_torrent_that_comes_back_never_has_a_version_from_before  ok
 test worker_pg::deletes::a_torrent_that_someone_is_writing_is_not_deleted  ok
 test worker_pg::deletes::a_deletion_and_a_scrape_never_wait_for_each_other  ok
+test worker_pg::deletes::a_torrent_that_is_being_scraped_is_put_back  ok
 test worker_pg::deletes::a_deletion_needs_update_on_one_column_of_each_table_that_it_locks  ok
 test worker_pg::deletes::deletions_follow_the_model_of_sole_mode  ok
 test worker_pg::deletes::a_torrent_ends_the_same_in_any_grouping_of_jobs  ok

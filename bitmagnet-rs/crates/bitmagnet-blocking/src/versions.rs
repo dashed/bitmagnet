@@ -51,6 +51,9 @@ pub struct Written {
     /// These were no longer there, so there was nothing to do. They are neither deleted
     /// nor blocked here: that was for whoever removed them.
     pub gone: Vec<InfoHash>,
+    /// How many of `changed` were as they had been read, but were to be deleted while
+    /// somebody was writing one of their sources.
+    pub scraped: usize,
 }
 
 /// A transaction that writes classified torrents, as long as they are still what
@@ -93,6 +96,7 @@ impl UnchangedTorrents {
                 deleted: info_hashes([deletes.unchanged]),
                 changed: info_hashes([saves.changed, deletes.changed]),
                 gone: info_hashes([saves.gone, deletes.gone]),
+                scraped: 0,
             })
         });
         Ok(Self(hold.await?))
@@ -128,6 +132,7 @@ where
                         .await
                         .map_err(BlockError::Hold)?;
                     held.deleted.retain(|info_hash| !busy.contains(info_hash));
+                    held.scraped = busy.len();
                     held.changed.extend(busy);
                 }
                 if !held.deleted.is_empty() {

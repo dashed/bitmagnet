@@ -261,7 +261,7 @@ caught_by = [
 name = "a job with a torrent that has changed fails, and is tried again"
 file = "crates/bitmagnet-processor/src/worker.rs"
 edits = [
-  { old = "let _ = notes.put_back.set(child.torrents().len());", new = 'return Err(Stopped::for_now(&format!("{} torrents have changed", child.torrents().len())));' },
+  { old = "let _ = notes.put_back.set(PutBack { torrents, scraped });", new = 'return Err(Stopped::for_now(&format!("{torrents} torrents have changed, {scraped} of them scraped")));' },
 ]
 caught_by = [
   { program = "worker_pg", test = "stale::a_torrent_that_changed_since_it_was_read_is_classified_again", message = 'another name, which is not banned left: "retry" right: "processed"' },

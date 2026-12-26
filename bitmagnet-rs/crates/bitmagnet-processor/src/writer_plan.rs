@@ -248,7 +248,7 @@ pub async fn persist_writer_plan(
     request: &ProcessTorrentParams,
     plan: &WriterPlan,
 ) -> Result<PersistWriterPlanReceipt, PersistWriterPlanError> {
-    let ended = persist_for_job(pool, job_plan(request, 0), plan).await?;
+    let (ended, _) = persist_for_job(pool, job_plan(request, 0), plan).await?;
     let Verdict::Done(children) = ended.verdict() else {
         return Err(PersistWriterPlanError::AllFailed {
             failures: plan.failures.clone(),
@@ -298,11 +298,12 @@ pub(crate) fn job_of(child: &Child, request: &&ProcessTorrentParams) -> Result<Q
 
 /// [`persist_writer_plan`] for a `job`, which has to queue what the returned plan
 /// asks for when it settles. If the settle fails, the job runs again as a whole.
+/// Also says how many of the torrents that had changed were only being [scraped](Written::scraped).
 pub(crate) async fn persist_for_job<O>(
     pool: &PgPool,
     job: Job<O>,
     plan: &WriterPlan,
-) -> Result<Plan<O>, PersistError> {
+) -> Result<(Plan<O>, usize), PersistError> {
     let written = if plan.write_set.has_work() {
         persist_write_set_with_episode_objects(
             pool,
@@ -316,7 +317,7 @@ pub(crate) async fn persist_for_job<O>(
     } else {
         Written::default()
     };
-    Ok(job.after_write(&plan.seen(&written)?))
+    Ok((job.after_write(&plan.seen(&written)?), written.scraped))
 }
 
 /// Why a writer plan was not persisted, or not all of it.
@@ -1266,7 +1267,7 @@ mod tests {
             });
             let mut params = supported_params();
             params.info_hashes = ids(&[deleted, failed].concat()).into();
-            let ended = persist_for_job(&pool, job_plan(&params, 0), &plan).await?;
+            let (ended, _) = persist_for_job(&pool, job_plan(&params, 0), &plan).await?;
             Ok::<_, PersistError>(format!("{:?}", ended.verdict()))
         };
         for (deleted, failed) in [
