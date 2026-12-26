@@ -19,7 +19,7 @@
 // The jobs are claimed by the real Rust queue, or by Go's real queue server (drive-ensure-job.sh,
 // bitmagnet-queue/tests/ensure_job).
 //
-// Code: bitmagnet-queue producer_pg.rs (ensure_jobs_after_commit) and claim.rs (Held).
+// Code: bitmagnet-queue producer_pg.rs (ensure_jobs_after_commit) and claim.rs (Held::end).
 
 type Torrent;
 
@@ -51,9 +51,9 @@ const ON_ACTIVE: OnActive;
 const LOOKS_AT_ONCE: Bool;
 // Whether the look locks a job that waits, until the transaction ends.
 const LOCKS: Bool;
-// Whether a job that puts torrents back has first given up its own place in the queue. The lock of
-// its own transaction does not keep it out: to itself, a running job looks like one that waits.
-const MARKS_FIRST: Bool;
+// Whether a job that puts torrents back tells the function which job it is. The lock of its own
+// transaction does not keep it out: to itself, a running job looks like one that waits.
+const NAMES_ITSELF: Bool;
 
 // The torrents that a job names, and its number. Everybody asks for number 1 first.
 type Job = (Set<Torrent>, Nat);
@@ -395,8 +395,9 @@ impl State {
     }
 
     // The job ends. In the same transaction it puts back the torrents that it did not do, which then
-    // have to be read once more, and asks for their job like everyone else. That is one step here, so
-    // nobody may have added the same one just now.
+    // have to be read once more, and asks for their job like everyone else. It keeps its own place in
+    // the queue until then, so a new job that is the same gets another number. That is one step here,
+    // so nobody may have added the same one just now. In job_splits.spock it is several.
     //
     // Whoever has seen the job in a look passes it over, as if it had tried the row by now. That a new
     // job may have the same name does not matter to it.
@@ -405,7 +406,7 @@ impl State {
         require let Running { read } = self.jobs[job];
         require left - job.0 == {} && (left == {} || self.give_backs < GIVE_BACKS);
         let others = self.jobs.remove(job);
-        let active = {other for other in others.keys() if other.0 == left};
+        let active = self.active(left);
         let first = (left, 1);
         let next = if first in active { first_free(left, active) } else { first };
         require left == {}
@@ -416,10 +417,10 @@ impl State {
         };
         let one_waits = first in active
         && exists other in active {
-            others[other] == Waiting
+            self.jobs[other] == Waiting
         };
         // To itself, it is one that waits.
-        let finds_itself = !MARKS_FIRST && first == job;
+        let finds_itself = !NAMES_ITSELF && first in active && job.0 == left;
         let adds_one = left != {} && !one_waits && !finds_itself;
         Self {
             ..self,
@@ -593,7 +594,7 @@ model ensure_job {
     const ON_ACTIVE = IsLookedAt;
     const LOOKS_AT_ONCE = false;
     const LOCKS = true;
-    const MARKS_FIRST = true;
+    const NAMES_ITSELF = true;
     init = State::init;
     next = State::next;
     invariants = [
@@ -665,9 +666,9 @@ model bug_no_lock_on_the_job_that_waits {
 }
 
 // A job that puts back all its torrents finds itself, and then ends.
-model bug_the_own_job_is_not_marked_first {
+model bug_a_job_does_not_name_itself {
     ..ensure_job;
-    const MARKS_FIRST = false;
+    const NAMES_ITSELF = false;
     expect = invariant(State::every_change_is_read);
 }
 

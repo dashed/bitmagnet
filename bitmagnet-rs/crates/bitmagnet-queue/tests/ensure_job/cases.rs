@@ -351,7 +351,8 @@ async fn a_transaction_that_is_rolled_back_leaves_no_job() {
 }
 
 /// The transaction of a claim has locked the job itself, which looks to it like
-/// one that waits. So a job that is split into itself is settled first.
+/// one that waits. So it says which job that is. The new one is a copy, since the
+/// old one keeps its fingerprint until it is settled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL"]
 async fn a_job_that_puts_itself_back_waits_again() {
@@ -362,8 +363,7 @@ async fn a_job_that_puts_itself_back_waits_again() {
     assert!(worker.claim(&database, &id).await.unwrap());
     let end = End::Done { left: list(&[A]) };
     worker.end(&database, &id, end).await.unwrap();
-    assert_eq!(active_numbers(&database, &job).await, [1]);
-    assert_ne!(id_of(&database, &job, 1).await, id);
+    assert_eq!(active_numbers(&database, &job).await, [2]);
     database.drop().await;
 }
 

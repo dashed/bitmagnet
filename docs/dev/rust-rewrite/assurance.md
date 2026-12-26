@@ -551,14 +551,14 @@ Each job settles once, whoever fails, disconnects or dies, with Go beside it, th
 
 After a change of a torrent whose transaction calls `ensure_process_torrent_jobs`, a job reads it.
 
-- **Owner:** `migrations/00043_ensure_process_torrent_jobs_due_now.sql`, `bitmagnet-rs/crates/bitmagnet-queue/src/producer_pg.rs`
+- **Owner:** `migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql`, `bitmagnet-rs/crates/bitmagnet-queue/src/producer_pg.rs`
 - **Programs:** `bitmagnet-processor`, `bitmagnet-dht-crawler-app`, `bitmagnet-service`
 - **Choke points:** `ensure_process_torrent_jobs\(` only in `bitmagnet-queue/src/producer_pg.rs`; `ensure_jobs_due_now\(` only in `bitmagnet-queue/src/producer_pg.rs`, `bitmagnet-service/src/changes/reprocess.rs`; `(?i)insert\s+into\s+(public\.)?queue_jobs` only in `bitmagnet-queue/src/producer_pg.rs`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3. The `process_torrent` worker calls it when it splits a job, and so do the batch job, Go's importer, and the crawlers of Go and Rust when they save torrents. That every program does is `every-change-asks`. With `due_now`, the job is due at the commit too. The JSON API's reprocess asks for that.
-- **Specification:** `docs/dev/rust-rewrite/spec/ensure_job.spock`, `docs/dev/rust-rewrite/spec/job_due_now.spock`, `bitmagnet-lean/Bitmagnet/Queue/EnsureJob.lean`
-- **Evidence:** `model ensure_job::*`, `driver ensure_job::*`, `model job_due_now::*`, `driver job_due_now::*`, `theorem Bitmagnet.Queue.EnsureJob.*`, `generated ensure_job`
-- **Refused:** L2: 11 in the same campaigns; L3: 7 in the same campaigns; 17 bugs planted in the code by [`planted/ensure-job.toml`](spec/planted/ensure-job.toml), when somebody starts them; 2 bugs planted in the code by [`planted/job-due-now.toml`](spec/planted/job-due-now.toml), when somebody starts them
+- **Specification:** `docs/dev/rust-rewrite/spec/ensure_job.spock`, `docs/dev/rust-rewrite/spec/job_splits.spock`, `docs/dev/rust-rewrite/spec/job_due_now.spock`, `bitmagnet-lean/Bitmagnet/Queue/EnsureJob.lean`
+- **Evidence:** `model ensure_job::*`, `driver ensure_job::*`, `model job_splits::*`, `model job_due_now::*`, `driver job_due_now::*`, `theorem Bitmagnet.Queue.EnsureJob.*`, `generated ensure_job`
+- **Refused:** L2: 13 in the same campaigns; L3: 7 in the same campaigns; 17 bugs planted in the code by [`planted/ensure-job.toml`](spec/planted/ensure-job.toml), when somebody starts them; 2 bugs planted in the code by [`planted/job-due-now.toml`](spec/planted/job-due-now.toml), when somebody starts them
 - **Bounds:** None for the theorems. Two torrents and three transactions in the model, 60 runs of the driver in each of three setups, and 3,000 generated calls that nobody disturbs. For a job that is due now, one torrent, two users and the crawler.
 - **Missing:** A proof about the function itself. It is written in PL/pgSQL, and the theorems are about a definition in Lean. They are about jobs without a deadline, and no producer sets one.
 - **Architecture:** None. What decides is the insert with `ON CONFLICT` and the look with `SKIP LOCKED`: what they find is only true because of the locks that they take until the commit. That stays in SQL. What could move to Rust is the choice after a look: one waits, add the next copy, or refuse. That is a dozen lines, it would take a round trip for each step, and Go's callers would need the rule a second time. So it stays in SQL too, at level 3.
@@ -569,7 +569,7 @@ After a change of a torrent whose transaction calls `ensure_process_torrent_jobs
 
 Every program that changes a torrent calls `ensure_process_torrent_jobs` in the same transaction.
 
-- **Owner:** `migrations/00043_ensure_process_torrent_jobs_due_now.sql`
+- **Owner:** `migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql`
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** `INSERT INTO (public\.)?queue_jobs` only in `bitmagnet-queue/src/producer_pg.rs`; `(INSERT INTO|UPDATE) (public\.)?(torrents|torrent_hints|torrent_files)\b` only in `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`; `(INSERT INTO|UPDATE) (public\.)?torrents_torrent_sources\b` only in `bitmagnet-dht-crawler/src/pg_source_batch_writer.rs`, `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`
 - **Ways around it:** Go's blob migration and its `extfix` write `files_data` without a job, and both can change what the classifier sees: the one gives a torrent the list of files that stood only in `torrent_files`, the other fills in missing extensions. The switch to Rust ends both. A reprocess, from the command line or the web UI, changes no torrent, but inserts its batch job itself.

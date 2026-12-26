@@ -18,9 +18,9 @@ databases = { BITMAGNET_QUEUE_TEST_DATABASE_URL = "bitmagnet_queue_test" }
 
 [[bugs]]
 name = "the look gives its lock back at once"
-file = "../migrations/00043_ensure_process_torrent_jobs_due_now.sql"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
-  { old = "        -- Of several that wait, the one that is due first.\n        WITH waiting AS (\n          SELECT\n          FROM public.queue_jobs\n          WHERE fingerprint = ANY (copies)\n            AND status IN ('pending', 'retry')\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n        )\n        SELECT\n          EXISTS (SELECT FROM waiting),\n          (\n            SELECT copy.fingerprint\n            FROM pg_catalog.unnest(copies) WITH ORDINALITY\n              AS copy(fingerprint, number)\n            WHERE NOT EXISTS (\n              SELECT\n              FROM public.queue_jobs AS active\n              WHERE active.fingerprint = copy.fingerprint\n                AND active.status IN ('pending', 'retry')\n            )\n            ORDER BY copy.number\n            LIMIT 1\n          )\n        INTO one_waits, next_fingerprint;\n", new = "        BEGIN\n        -- Of several that wait, the one that is due first.\n        WITH waiting AS (\n          SELECT\n          FROM public.queue_jobs\n          WHERE fingerprint = ANY (copies)\n            AND status IN ('pending', 'retry')\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n        )\n        SELECT\n          EXISTS (SELECT FROM waiting),\n          (\n            SELECT copy.fingerprint\n            FROM pg_catalog.unnest(copies) WITH ORDINALITY\n              AS copy(fingerprint, number)\n            WHERE NOT EXISTS (\n              SELECT\n              FROM public.queue_jobs AS active\n              WHERE active.fingerprint = copy.fingerprint\n                AND active.status IN ('pending', 'retry')\n            )\n            ORDER BY copy.number\n            LIMIT 1\n          )\n        INTO one_waits, next_fingerprint;\n        RAISE EXCEPTION 'undo' USING ERRCODE = 'UE001';\n        EXCEPTION WHEN SQLSTATE 'UE001' THEN NULL;\n        END;\n" },
+  { old = "        -- Of several that wait, the one that is due first.\n        WITH waiting AS (\n          SELECT\n          FROM public.queue_jobs\n          WHERE fingerprint = ANY (copies)\n            AND status IN ('pending', 'retry')\n            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n        )\n        SELECT\n          EXISTS (SELECT FROM waiting),\n          (\n            SELECT copy.fingerprint\n            FROM pg_catalog.unnest(copies) WITH ORDINALITY\n              AS copy(fingerprint, number)\n            WHERE NOT EXISTS (\n              SELECT\n              FROM public.queue_jobs AS active\n              WHERE active.fingerprint = copy.fingerprint\n                AND active.status IN ('pending', 'retry')\n            )\n            ORDER BY copy.number\n            LIMIT 1\n          )\n        INTO one_waits, next_fingerprint;\n", new = "        BEGIN\n        -- Of several that wait, the one that is due first.\n        WITH waiting AS (\n          SELECT\n          FROM public.queue_jobs\n          WHERE fingerprint = ANY (copies)\n            AND status IN ('pending', 'retry')\n            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n        )\n        SELECT\n          EXISTS (SELECT FROM waiting),\n          (\n            SELECT copy.fingerprint\n            FROM pg_catalog.unnest(copies) WITH ORDINALITY\n              AS copy(fingerprint, number)\n            WHERE NOT EXISTS (\n              SELECT\n              FROM public.queue_jobs AS active\n              WHERE active.fingerprint = copy.fingerprint\n                AND active.status IN ('pending', 'retry')\n            )\n            ORDER BY copy.number\n            LIMIT 1\n          )\n        INTO one_waits, next_fingerprint;\n        RAISE EXCEPTION 'undo' USING ERRCODE = 'UE001';\n        EXCEPTION WHEN SQLSTATE 'UE001' THEN NULL;\n        END;\n" },
 ]
 caught_by = [
   { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "a payload has no job that can be claimed", property = "ensure_job" },
@@ -29,9 +29,9 @@ caught_by = [
 
 [[bugs]]
 name = "the look takes no lock, so a job that runs counts as one that waits"
-file = "../migrations/00043_ensure_process_torrent_jobs_due_now.sql"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
-  { old = "            AND status IN ('pending', 'retry')\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n", new = "            AND status IN ('pending', 'retry')\n          ORDER BY run_after\n          LIMIT 1\n" },
+  { old = "            AND status IN ('pending', 'retry')\n            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n", new = "            AND status IN ('pending', 'retry')\n            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after\n          LIMIT 1\n" },
 ]
 caught_by = [
   { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the call answers something else", property = "ensure_job" },
@@ -40,9 +40,9 @@ caught_by = [
 
 [[bugs]]
 name = "the look waits for the job that runs"
-file = "../migrations/00043_ensure_process_torrent_jobs_due_now.sql"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
-  { old = "            AND status IN ('pending', 'retry')\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n", new = "            AND status IN ('pending', 'retry')\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE\n" },
+  { old = "            AND status IN ('pending', 'retry')\n            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n", new = "            AND status IN ('pending', 'retry')\n            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE\n" },
 ]
 caught_by = [
   { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the call answers something else", property = "ensure_job" },
@@ -50,7 +50,7 @@ caught_by = [
 
 [[bugs]]
 name = "a job that runs is enough"
-file = "../migrations/00043_ensure_process_torrent_jobs_due_now.sql"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
   { old = "      EXIT WHEN one_waits;\n", new = "      EXIT;\n" },
 ]
@@ -61,7 +61,7 @@ caught_by = [
 
 [[bugs]]
 name = "there is a copy although a job waits"
-file = "../migrations/00043_ensure_process_torrent_jobs_due_now.sql"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
   { old = "      EXIT WHEN one_waits;\n", new = "" },
 ]
@@ -72,9 +72,9 @@ caught_by = [
 
 [[bugs]]
 name = "a job that has failed does not count as one that waits"
-file = "../migrations/00043_ensure_process_torrent_jobs_due_now.sql"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
-  { old = "            AND status IN ('pending', 'retry')\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n", new = "            AND status IN ('pending')\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n" },
+  { old = "            AND status IN ('pending', 'retry')\n            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n", new = "            AND status IN ('pending')\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n" },
 ]
 caught_by = [
   { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the call answers something else", property = "ensure_job" },
@@ -82,9 +82,9 @@ caught_by = [
 
 [[bugs]]
 name = "the same for a job that is due now"
-file = "../migrations/00043_ensure_process_torrent_jobs_due_now.sql"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
-  { old = "            AND status IN ('pending', 'retry')\n          ORDER BY run_after\n          LIMIT 1\n          FOR UPDATE SKIP LOCKED\n", new = "            AND status IN ('pending')\n          ORDER BY run_after\n          LIMIT 1\n          FOR UPDATE SKIP LOCKED\n" },
+  { old = "            AND status IN ('pending', 'retry')\n            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after\n          LIMIT 1\n          FOR UPDATE SKIP LOCKED\n", new = "            AND status IN ('pending')\n          ORDER BY run_after\n          LIMIT 1\n          FOR UPDATE SKIP LOCKED\n" },
 ]
 caught_by = [
   { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the call answers something else", property = "ensure_job" },
@@ -93,7 +93,7 @@ caught_by = [
 
 [[bugs]]
 name = "every call gives a job a new turn, also the crawler's"
-file = "../migrations/00043_ensure_process_torrent_jobs_due_now.sql"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
   { old = "      IF due_now THEN\n", new = "      IF true THEN\n" },
 ]
@@ -104,7 +104,7 @@ caught_by = [
 
 [[bugs]]
 name = "a job that is due now keeps the state retry"
-file = "../migrations/00043_ensure_process_torrent_jobs_due_now.sql"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
   { old = "          SET status = 'pending',\n              retries = 0,\n", new = "          SET retries = 0,\n" },
 ]
@@ -115,7 +115,7 @@ caught_by = [
 
 [[bugs]]
 name = "a job that is due now keeps its used-up tries"
-file = "../migrations/00043_ensure_process_torrent_jobs_due_now.sql"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
   { old = "              retries = 0,\n", new = "" },
 ]
@@ -126,7 +126,7 @@ caught_by = [
 
 [[bugs]]
 name = "a call with due_now can make a job later"
-file = "../migrations/00043_ensure_process_torrent_jobs_due_now.sql"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
   { old = "LEAST(one.run_after, job.run_after)", new = "job.run_after" },
 ]
@@ -137,7 +137,7 @@ caught_by = [
 
 [[bugs]]
 name = "a call with due_now can give a job a worse priority"
-file = "../migrations/00043_ensure_process_torrent_jobs_due_now.sql"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
   { old = "LEAST(one.priority, job.priority)", new = "job.priority" },
 ]
@@ -148,9 +148,9 @@ caught_by = [
 
 [[bugs]]
 name = "of several that wait, due_now takes the last"
-file = "../migrations/00043_ensure_process_torrent_jobs_due_now.sql"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
-  { old = "            AND status IN ('pending', 'retry')\n          ORDER BY run_after\n          LIMIT 1\n          FOR UPDATE SKIP LOCKED\n", new = "            AND status IN ('pending', 'retry')\n          ORDER BY run_after DESC\n          LIMIT 1\n          FOR UPDATE SKIP LOCKED\n" },
+  { old = "            AND status IN ('pending', 'retry')\n            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after\n          LIMIT 1\n          FOR UPDATE SKIP LOCKED\n", new = "            AND status IN ('pending', 'retry')\n            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after DESC\n          LIMIT 1\n          FOR UPDATE SKIP LOCKED\n" },
 ]
 caught_by = [
   { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the queue has other jobs", property = "ensure_job" },
@@ -158,9 +158,9 @@ caught_by = [
 
 [[bugs]]
 name = "of several that wait, the look holds the last"
-file = "../migrations/00043_ensure_process_torrent_jobs_due_now.sql"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
-  { old = "            AND status IN ('pending', 'retry')\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n", new = "            AND status IN ('pending', 'retry')\n          ORDER BY run_after DESC\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n" },
+  { old = "            AND status IN ('pending', 'retry')\n            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n", new = "            AND status IN ('pending', 'retry')\n            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after DESC\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n" },
 ]
 caught_by = [
   { program = "cases", test = "cases::of_several_that_wait_the_first_that_is_due_is_held", message = "assertion `left == right` failed" },
@@ -168,7 +168,7 @@ caught_by = [
 
 [[bugs]]
 name = "at the limit of copies, the call succeeds and adds nothing"
-file = "../migrations/00043_ensure_process_torrent_jobs_due_now.sql"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
   { old = "      IF next_fingerprint IS NULL THEN\n        RAISE EXCEPTION\n", new = "      EXIT WHEN next_fingerprint IS NULL;\n      IF false THEN\n        RAISE EXCEPTION\n" },
 ]
@@ -179,7 +179,7 @@ caught_by = [
 
 [[bugs]]
 name = "the limit is one copy lower"
-file = "../migrations/00043_ensure_process_torrent_jobs_due_now.sql"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
   { old = "generate_series(1, max_copies) AS copy(number)", new = "generate_series(1, max_copies - 1) AS copy(number)" },
 ]
@@ -190,7 +190,7 @@ caught_by = [
 
 [[bugs]]
 name = "at the limit of rounds, the call succeeds and adds nothing"
-file = "../migrations/00043_ensure_process_torrent_jobs_due_now.sql"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
   { old = "      IF rounds = max_rounds THEN\n", new = "      EXIT WHEN rounds = max_rounds;\n      IF false THEN\n" },
 ]
@@ -201,7 +201,7 @@ caught_by = [
 
 [[bugs]]
 name = "all jobs of a call share the limit of rounds"
-file = "../migrations/00043_ensure_process_torrent_jobs_due_now.sql"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
   { old = "    rounds := 0;\n", new = "" },
   { old = "  rounds integer;\n", new = "  rounds integer := 0;\n" },
@@ -213,7 +213,7 @@ caught_by = [
 
 [[bugs]]
 name = "the jobs are taken in no fixed order"
-file = "../migrations/00043_ensure_process_torrent_jobs_due_now.sql"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
   { old = "    ORDER BY fingerprint\n  LOOP", new = "  LOOP" },
 ]
@@ -223,7 +223,7 @@ caught_by = [
 
 [[bugs]]
 name = "the fingerprint is that of the payload as PostgreSQL writes it"
-file = "../migrations/00043_ensure_process_torrent_jobs_due_now.sql"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
   { old = "'process_torrent' || wanted.payload,", new = "'process_torrent' || wanted.payload::jsonb::text," },
 ]
@@ -233,7 +233,7 @@ caught_by = [
 
 [[bugs]]
 name = "it runs with the rights of its owner"
-file = "../migrations/00043_ensure_process_torrent_jobs_due_now.sql"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
   { old = "SECURITY INVOKER", new = "SECURITY DEFINER" },
 ]
