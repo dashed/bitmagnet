@@ -10,13 +10,13 @@
 //! fails. Not generated is what Rust reads in another way: a whole number that stands for a text, a
 //! `releaseDate`, which it passes over as nothing uses it, and `episodes` twice in a line.
 
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::{assert_seen, Seen};
 use bitmagnet_import_lines::Line;
 use bitmagnet_importer::{Item, Record, Refusal};
 use bitmagnet_live_parity::names::release_name;
 use bitmagnet_live_parity::oracle::GoProcess;
 use chrono::{DateTime, Utc};
-use ephyra::prelude::*;
-use ephyra::{gens, BoxGen, TestResult};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Mutex;
@@ -260,7 +260,7 @@ fn a_line_becomes_the_same_torrent() {
         .seed(20_261_225)
         .tests(20_000)
         .no_regressions();
-    let report = check(&config, input(), |input: Input| {
+    let report = bitmagnet_campaign::run(&config, input(), |input: Input| {
         let line = line(input);
         let shown = String::from_utf8_lossy(&line).into_owned();
         let asked = go
@@ -270,33 +270,34 @@ fn a_line_becomes_the_same_torrent() {
         let expected: Option<Torrent> = asked.expect("an answer from the Go oracle");
         let expected = expected.map(without_null_seasons);
         let is_taken = expected.is_some();
-        let agrees = match Record::read(&Line::Whole(line)) {
+        let mut seen = Seen::nothing();
+        let wrong = match Record::read(&Line::Whole(line)) {
             Ok(Some(Record { item, .. })) => {
-                classify(item.hint.is_some(), "a hint");
-                classify(item.published_at.is_some(), "a time");
-                Some(item.into()) == expected
+                seen.mark(item.hint.is_some(), "a hint");
+                seen.mark(item.published_at.is_some(), "a time");
+                match &expected {
+                    None => Some("only Go refuses"),
+                    go => (Some(item.into()) != *go).then_some("another torrent"),
+                }
             }
-            Ok(None) => false,
+            Ok(None) => Some("no torrent in Rust"),
             Err(refusal) => {
-                classify(is_taken, "only Rust refuses");
-                classify(!is_taken, "both refuse");
-                !is_taken || only_rust_refuses(&refusal)
+                seen.mark(is_taken, "only Rust refuses");
+                seen.mark(!is_taken, "both refuse");
+                (is_taken && !only_rust_refuses(&refusal)).then_some("Rust refuses, and may not")
             }
         };
+        let Some(wrong) = wrong else {
+            return Ok(seen);
+        };
         let rust = Record::read(&Line::Whole(shown.clone().into_bytes()));
-        TestResult::check(
-            agrees,
+        Err(bitmagnet_campaign::Refusal::new(
+            wrong,
             format!("{shown}\n  go:   {expected:?}\n  rust: {rust:?}"),
-        )
+        ))
     });
-    println!("{report}");
-    report.assert_passed();
-    for label in ["a hint", "a time", "only Rust refuses", "both refuse"] {
-        let seen = report.labels.get(label).copied().unwrap_or_default();
-        assert!(
-            seen * 20 >= report.tests,
-            "{label}: {seen} of {}",
-            report.tests
-        );
-    }
+    // One in twenty.
+    let least = report.tests.div_ceil(20);
+    let labels = ["a hint", "a time", "only Rust refuses", "both refuse"];
+    assert_seen(&report, labels.map(|label| (label, least)));
 }

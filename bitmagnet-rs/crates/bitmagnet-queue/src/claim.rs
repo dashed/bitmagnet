@@ -33,6 +33,7 @@ use sqlx::{PgPool, Postgres, Row};
 use self::held::Held;
 use crate::admission::ClaimSql;
 use crate::backoff::Jitter;
+use crate::error_text::ErrorText;
 use crate::pg::{panic_message, parse_status, ConsumeOutcome, DequeuedJob};
 use crate::settlement::{Begun, Refused, Said, Seen, Settlement, Waiting};
 use crate::{
@@ -44,6 +45,7 @@ mod held {
     use sqlx::{Postgres, Transaction};
 
     use super::SettleSql;
+    use crate::error_text::ErrorText;
     use crate::producer_pg::ensure_jobs_after_commit;
     use crate::settlement::Settlement;
     use crate::{QueueJob, QueuePgError};
@@ -73,9 +75,10 @@ mod held {
             mut self,
             id: &str,
             settlement: Settlement,
-            error: &str,
+            error: &ErrorText,
             children: &[QueueJob],
         ) -> Result<(), QueuePgError> {
+            let error = error.as_str();
             let statement = match settlement {
                 Settlement::Processed { retries } => {
                     sqlx::query(self.settle.processed).bind(id).bind(retries)
@@ -291,8 +294,12 @@ impl Claimed {
                         seen.retries, seen.max_retries
                     ),
                 };
+                let error = ErrorText::new(&error);
                 held.end(&job.id, settlement, &error, &[]).await?;
-                let failed = ConsumeOutcome::Failed { job, error };
+                let failed = ConsumeOutcome::Failed {
+                    job,
+                    error: error.into(),
+                };
                 return Ok(AdmittedConsumeOutcome::Settled(failed));
             }
         };
@@ -306,10 +313,11 @@ impl Claimed {
             JobVerdict::Abstain(reason) => (Said::Leave, reason, None),
         };
         let settlement = attempt.settle(said, Jitter::draw());
+        let error = ErrorText::new(&text);
         held.end(
             &job.id,
             settlement,
-            &text,
+            &error,
             children.as_deref().unwrap_or_default(),
         )
         .await?;
@@ -326,12 +334,16 @@ impl Claimed {
                 AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { job, delay })
             }
             Settlement::Failed { .. } => {
-                AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { job, error: text })
+                let error = error.into();
+                AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { job, error })
             }
             Settlement::Unchanged => {
                 // As it is in the table.
                 job.retries = stored_retries;
-                AdmittedConsumeOutcome::Abstained { job, reason: text }
+                AdmittedConsumeOutcome::Abstained {
+                    job,
+                    reason: error.into(),
+                }
             }
         })
     }
