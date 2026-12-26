@@ -855,10 +855,21 @@ mod tests {
             ),
             (
                 "saved or not",
-                Database::new([looked_up()], [Unheard, Fails("no"), TooMuch]),
+                Database::new(
+                    [looked_up()],
+                    [
+                        Unheard,
+                        Fails("no"),
+                        TooMuch,
+                        Fails("no"),
+                        TooMuch,
+                        Fails("no"),
+                    ],
+                ),
                 DhtPersistTorrentWorkerExit::InputClosed,
                 DhtPersistTorrentWorkerStats {
-                    writer_outcomes_unknown: 1,
+                    writer_halvings: 2,
+                    writer_outcomes_unknown: 3,
                     writer_outcome_unknown_projected: 3,
                     ..planned
                 },
