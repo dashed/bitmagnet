@@ -453,7 +453,7 @@ edits = [
   { old = "        held.all_leave(Why::Known)\n", new = "        held.all_leave(Why::Blocked)\n" },
 ]
 caught_by = [
-  { program = "crawler", test = "info_hash_triage::tests::first_duplicate_filter_lookup_and_lazy_decision_matrix_are_exact", message = "scraped: 2, known: 0, blocked: 1" },
+  { program = "crawler", test = "info_hash_triage::tests::first_duplicate_filter_lookup_and_lazy_decision_matrix_are_exact", message = "scraped: 2, known: 0, known_other_name: 0, blocked: 1" },
 ]
 
 [[bugs]]
@@ -463,7 +463,7 @@ edits = [
   { old = "        held.leave(hashes.len() - allowed.len(), Why::Blocked);\n", new = "" },
 ]
 caught_by = [
-  { program = "crawler", test = "info_hash_triage::tests::shutdown_cancels_a_blocked_lookup_dependency_and_accounts_batch", message = "left: 0 right: 1" },
+  { program = "crawler", test = "info_hash_triage::tests::shutdown_cancels_a_blocked_lookup_dependency_and_accounts_batch", message = "left: Shutdown { queued_dropped: 0, batch_dropped: 2 } right: Shutdown { queued_dropped: 0, batch_dropped: 1 }" },
 ]
 
 [[bugs]]
