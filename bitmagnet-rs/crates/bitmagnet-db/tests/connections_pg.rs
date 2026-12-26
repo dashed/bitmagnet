@@ -76,3 +76,42 @@ async fn one_caller_gets_past_ten_silent_connections() {
     let transaction = begin(&pool).await.expect("a new connection works");
     transaction.commit().await.expect("commit");
 }
+
+/// A caller with little time ends a wait, and not a connection that works.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn a_caller_that_leaves_takes_no_connection_with_it() {
+    let (pool, proxy) = pool_of(1).await;
+    proxy.hold_after(0);
+    let soon = Instant::now() + Duration::from_millis(100);
+    let left = BoundedTransaction::begin(&pool, soon).await;
+    assert!(matches!(left, Err(BoundedError::NoConnection)), "{left:?}");
+    assert_eq!(pool.size(), 1, "it is asked for longer than that");
+    proxy.open();
+
+    let next = begin(&pool).await.expect("the same connection works");
+    next.commit().await.expect("commit");
+    assert_eq!(proxy.connections(), 1);
+}
+
+/// The limit is for the whole wait, whatever it is that the caller waits for.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn a_caller_hears_in_time_that_there_is_no_connection() {
+    let limit = Duration::from_secs(4);
+    let (pool, proxy) = pool_of(1).await;
+    let mut held = Some(begin(&pool).await.expect("begin"));
+    for what in ["the only one is in use", "no new one answers"] {
+        let since = Instant::now();
+        let none = BoundedTransaction::begin(&pool, since + limit).await;
+        let took = since.elapsed();
+        assert!(
+            matches!(none, Err(BoundedError::NoConnection)),
+            "{what}: {none:?}"
+        );
+        assert!(took >= limit && took < limit * 2, "{what}: took {took:?}");
+        // This closes it.
+        drop(held.take());
+        proxy.hold_after(0);
+    }
+}

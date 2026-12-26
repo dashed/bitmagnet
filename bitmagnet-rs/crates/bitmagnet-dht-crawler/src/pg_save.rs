@@ -98,6 +98,7 @@ impl PgSaveError {
             Self::Commit(CommitError::RolledBack(error) | CommitError::Unknown(error)) => error,
         };
         match error {
+            BoundedError::NoConnection => Says::Busy,
             BoundedError::TooLong => Says::TooMuch,
             BoundedError::Database(sqlx::Error::Database(error)) => {
                 error.code().map_or(Says::Little, |code| code_says(&code))
@@ -304,6 +305,7 @@ mod tests {
         let rolled_back = |error| PgSaveError::Commit(CommitError::RolledBack(error));
         for (error, expected) in [
             (PgSaveError::Begin(io()), "Busy"),
+            (PgSaveError::Begin(BoundedError::NoConnection), "Busy"),
             (PgSaveError::Begin(BoundedError::TimedOut), "Busy"),
             (PgSaveError::Begin(sqlx::Error::PoolTimedOut.into()), "Busy"),
             (PgSaveError::TooLong(Duration::from_secs(1)), "TooMuch"),

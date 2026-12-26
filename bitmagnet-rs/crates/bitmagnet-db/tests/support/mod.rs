@@ -84,6 +84,12 @@ impl Proxy {
         self.silent.store(connections, Ordering::SeqCst);
     }
 
+    /// How many there have been.
+    #[allow(dead_code)] // As above.
+    pub(crate) fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn open(&self) {
         self.answers.add_permits(Self::OPEN / 2);
     }
