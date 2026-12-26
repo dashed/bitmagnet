@@ -2395,6 +2395,7 @@ harness bitmagnet_dht_crawler::course::proofs::the_network_is_told_to_end_exactl
 harness bitmagnet_dht_crawler::course::proofs::what_is_said_twice_changes_nothing                                          1 covers
 harness bitmagnet_dht_crawler::course::proofs::whatever_happens_leads_to_a_possible_state                                  2 covers
 harness bitmagnet_dht_crawler::course::proofs::whatever_still_runs_has_been_told_to_end                                    3 covers
+harness bitmagnet_dht_crawler::pipeline_supervisor::exit_proofs::a_clean_exit_requires_a_complete_drain                     6 covers
 
 harness bitmagnet_metainfo::proofs::metadata_is_read_exactly_if_it_has_the_hash_that_was_asked_for    3 covers, finds_nothing for in_whole, any_sha1 for sha1, any_sha256 for sha256
 harness bitmagnet_metainfo::proofs::the_metadata_that_was_compared_is_decoded                         1 covers, finds_nothing for in_whole, any_sha1 for sha1, any_sha256 for sha256

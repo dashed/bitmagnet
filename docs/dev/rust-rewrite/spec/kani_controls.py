@@ -37,6 +37,7 @@ PARSER = "bitmagnet-metainfo", "src/lib.rs", "proofs"
 VERIFIED = "bitmagnet-metainfo", "src/verified.rs", "verified::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
 COURSE = "bitmagnet-dht-crawler", "src/course.rs", "course::proofs"
+CRAWLER_EXIT = "bitmagnet-dht-crawler", "src/pipeline_supervisor.rs", "pipeline_supervisor::exit_proofs"
 ERRORS = "bitmagnet-queue", "src/cleanup.rs", "cleanup::proofs"
 SWEEP = "bitmagnet-queue", "src/cleanup/sweep.rs", "cleanup::sweep::proofs"
 SETTLEMENT = "bitmagnet-queue", "src/settlement.rs", "settlement::proofs"
@@ -645,6 +646,32 @@ CONTROLS = {
          ("            && !self.is_broken\n", "")),
         ("what is said twice is taken back", "what_is_said_twice_changes_nothing", "course == before",
          ("Self(self.0 | Self::bit(part))", "Self(self.0 ^ Self::bit(part))")),
+    ],
+    CRAWLER_EXIT: [
+        ("a crawler that failed tells the frame it ended well",
+         "a_clean_exit_requires_a_complete_drain", "only a complete drain succeeds",
+         ("exit.is_some_and(DhtCrawlerPipelineExit::is_clean_external_shutdown)",
+          "exit.is_some()")),
+        ("an absent crawler result counts as success",
+         "a_clean_exit_requires_a_complete_drain", "only a complete drain succeeds",
+         ("exit.is_some_and(DhtCrawlerPipelineExit::is_clean_external_shutdown)",
+          "exit.is_none_or(DhtCrawlerPipelineExit::is_clean_external_shutdown)")),
+        ("a clean crawler never succeeds",
+         "a_clean_exit_requires_a_complete_drain", "only a complete drain succeeds",
+         ("exit.is_some_and(DhtCrawlerPipelineExit::is_clean_external_shutdown)",
+          "exit.is_some_and(|_| false)")),
+        ("a clean drain hides writes without a reply",
+         "a_clean_exit_requires_a_complete_drain", "only a complete drain succeeds",
+         (" && left.is_nothing()",
+          "")),
+        ("a torrent without a reply is forgotten at exit",
+         "a_clean_exit_requires_a_complete_drain", "keep uncertain torrents separate",
+         ("torrents_unsure: torrent.shutdown_write_abandoned,",
+          "torrents_unsure: 0,")),
+        ("a scrape without a reply is forgotten at exit",
+         "a_clean_exit_requires_a_complete_drain", "keep uncertain scrapes separate",
+         ("scrapes_unsure: source.shutdown_write_abandoned,",
+          "scrapes_unsure: 0,")),
     ],
     ERRORS: [
         ("a commit without an answer is called rolled back",

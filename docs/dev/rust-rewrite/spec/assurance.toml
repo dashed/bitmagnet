@@ -659,6 +659,29 @@ target = 4
 'Ok\(GetPeersResult \{' = ["bitmagnet-dht/src/dht_client.rs"]
 
 [[guarantee]]
+id = "crawler-exit"
+part = "DHT crawler"
+promise = "The crawler reports success to the frame exactly when it returned a clean external stop and its shutdown summary records no dropped items or abandoned writes"
+owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [5]
+state = "The final snapshot checks the optional pipeline result and returns either success or the four shutdown counts. A missing result or a failed stop is an error even at zero loss. The stages count rejections, timeouts and unknown outcomes of completed writer calls separately."
+evidence = ["harness bitmagnet_dht_crawler::pipeline_supervisor::exit_proofs::*"]
+planted = ["kani_controls.py"]
+controls = "The same changes are caught by tests in `planted/crawler-stages.toml`, including a successful stop and a child panic."
+bounds = "Kani varies the clean flag, the presence of the result and all ten loss counters over their full ranges. Other statistics are at their defaults. The supervisor tests cover completed runs. The stages driver tests a full drain and a cut with writes in flight."
+bypasses = "`bitmagnet-dht-crawler-app/src/process.rs` obtains the snapshot, logs nonzero counts and passes the verdict to the frame. The proof assumes the supplied counts and flag. It covers neither the atomic reads nor the outcome of an unanswered database write."
+missing = "Nothing for this decision. The pipeline flag belongs to `crawler-order`, the reported counts to `crawler-stages` and the final process status to `program-end`."
+change = "Use one decision for the verdict and the counts in its error."
+technique = "Kani checks the production decision against sums calculated in u128."
+accept = "A missing or failed result, an ignored uncertain write and refusal of a clean stop each break the proof and a test."
+priority = "P0"
+target = 5
+needs = ["crawler-order", "crawler-stages", "program-end"]
+[guarantee.states]
+"harness bitmagnet_dht_crawler::pipeline_supervisor::exit_proofs::a_clean_exit_requires_a_complete_drain" = "A clean external stop succeeds exactly when the four shutdown counts are zero. Failure retains both abandoned write counts and both dropped totals capped at u64::MAX"
+
+[[guarantee]]
 id = "crawler-order"
 part = "DHT crawler"
 promise = "The crawler is ready only while all its parts run. What ends it first starts the one clock of its stop, nothing is closed while a part may need it, and whatever still runs has been told to end. It says that the end was clean only if somebody asked for it and everything ended well"
@@ -669,7 +692,7 @@ levels = [1, 2, 3, 5]
 evidence = ["model crawler_stages::*", "driver crawler_stages::*", "harness bitmagnet_dht_crawler::course::proofs::*"]
 planted = ["kani_controls.py"]
 controls = "Bugs in the supervisor that carries the orders out are in the registry: `planted/crawler-stages.toml`."
-state = "The decisions are a machine without tokio. It hears what has happened and answers with orders, and the supervisor has one loop that carries them out. It also says whether the end was clean, and the exit of the program is that. The proofs are about every state that the machine can be in, so they hold for a history of any length and in any order."
+state = "The decisions are a machine without tokio. It hears what has happened and answers with orders, and the supervisor has one loop that carries them out. It gives the clean flag to `crawler-exit`, which also checks for lost or uncertain writes. The proofs are about every state that the machine can be in, so they hold for a history of any length and in any order."
 bounds = "None for the decisions. The supervisor around them is driven with 60 histories for each setup, a paused clock and one stop for each."
 bypasses = "The proofs believe what the supervisor says has happened. That it says so, and that an order does what its name says, is only driven and tested. The order of the stages comes from their queues: each ends once the one before has let go of its queue, see `crawler-stages`."
 missing = "Nothing for the decisions. Whether what was at work counts as saved, lost or unsure when the time is up belongs to the books of the stages."

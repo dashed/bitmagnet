@@ -8,8 +8,9 @@ use crate::{register_writer_metrics, writer_http_router};
 
 /// Connects to PostgreSQL, checks its schema, binds the UDP socket and builds the crawler.
 ///
-/// The work ends well if a stop from outside ended each part of it in order, and nothing was left that
-/// the database had not saved. Whatever way it ends, the log says how much that was.
+/// The work ends well if a stop from outside ended each part in order and the shutdown summary
+/// shows no dropped items or abandoned writes. Nonzero counts are logged. The stages report
+/// rejections, timeouts and unknown outcomes of completed writer calls separately.
 ///
 /// # Errors
 ///
@@ -41,20 +42,22 @@ pub async fn crawl(projection: DhtCrawlerAppProjection, start: &mut Start) -> an
             })
         },
         move |exit| {
-            let unsaved = observability.snapshot().downstream.unsaved();
-            if !unsaved.is_nothing() {
-                tracing::warn!(
-                    torrents = unsaved.torrents,
-                    torrents_unsure = unsaved.torrents_unsure,
-                    scrapes = unsaved.scrapes,
-                    scrapes_unsure = unsaved.scrapes_unsure,
-                    "bitmagnet-dht-crawler ended before the database had saved these"
-                );
-            }
-            match exit {
-                Some(exit) if exit.is_clean_external_shutdown() && unsaved.is_nothing() => Ok(()),
-                exit => anyhow::bail!("the crawler did not stop in order: {exit:?}"),
-            }
+            observability
+                .snapshot()
+                .downstream
+                .check_exit(exit)
+                .map_err(|unsaved| {
+                    if !unsaved.is_nothing() {
+                        tracing::warn!(
+                            torrents = unsaved.torrents,
+                            torrents_unsure = unsaved.torrents_unsure,
+                            scrapes = unsaved.scrapes,
+                            scrapes_unsure = unsaved.scrapes_unsure,
+                            "bitmagnet-dht-crawler ended before the database had saved these"
+                        );
+                    }
+                    anyhow::anyhow!("the crawler did not stop in order: {exit:?}")
+                })
         },
     ))
 }

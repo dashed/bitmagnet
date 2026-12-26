@@ -44,6 +44,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [The loop of a stage ends once nobody can send any more or its time is up, if every batch at work ends or is dropped. It hears of all that can happen meanwhile, and at the end it holds nothing](#stage-loop) | L1, L2, L3, L5 | L5 | P0 |
 | DHT crawler | [A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off](#crawler-stop) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [One reply gives no more than 200 peers, and a sample no more than 20 new hashes, both chosen at random. A query waits for its turn no longer than 20 seconds, and a node that was not asked stays in the table. The peers of one hash have five minutes together. A node is only asked for hashes if it is due, and chance decides which 60 of them are next](#crawler-limits) | L3 | L4 | P1 |
+| DHT crawler | [The crawler reports success to the frame exactly when it returned a clean external stop and its shutdown summary records no dropped items or abandoned writes](#crawler-exit) | L5 | L5 | P0 |
 | DHT crawler | [The crawler is ready only while all its parts run. What ends it first starts the one clock of its stop, nothing is closed while a part may need it, and whatever still runs has been told to end. It says that the end was clean only if somebody asked for it and everything ended well](#crawler-order) | L1, L2, L3, L5 | L5 | P0 |
 | DHT crawler | [A stop from outside is a good end for the crawler's maintenance, in whatever order its tasks hear it. A task that had ended by itself, failed or panicked is reported](#maintenance-end) | L1, L2, L3, L5 | L5 | P2 |
 | DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take](#program-end) | L1, L2, L3, L5 | L5 | P1 |
@@ -476,6 +477,25 @@ One reply gives no more than 200 peers, and a sample no more than 20 new hashes,
 - **Way to L4:** None beyond this.
 - **Done when:** No worker of the crawler can ask a node without `DhtRuntimeClient::admit`.
 
+### crawler-exit
+
+The crawler reports success to the frame exactly when it returned a clean external stop and its shutdown summary records no dropped items or abandoned writes.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Ways around it:** `bitmagnet-dht-crawler-app/src/process.rs` obtains the snapshot, logs nonzero counts and passes the verdict to the frame. The proof assumes the supplied counts and flag. It covers neither the atomic reads nor the outcome of an unanswered database write.
+- **Now:** L5. The final snapshot checks the optional pipeline result and returns either success or the four shutdown counts. A missing result or a failed stop is an error even at zero loss. The stages count rejections, timeouts and unknown outcomes of completed writer calls separately.
+- **Evidence:** `harness bitmagnet_dht_crawler::pipeline_supervisor::exit_proofs::*`
+- **Proven:** A clean external stop succeeds exactly when the four shutdown counts are zero. Failure retains both abandoned write counts and both dropped totals capped at u64::MAX (`harness bitmagnet_dht_crawler::pipeline_supervisor::exit_proofs::a_clean_exit_requires_a_complete_drain`)
+- **Refused:** 6 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
+- **About the controls:** The same changes are caught by tests in `planted/crawler-stages.toml`, including a successful stop and a child panic.
+- **Bounds:** Kani varies the clean flag, the presence of the result and all ten loss counters over their full ranges. Other statistics are at their defaults. The supervisor tests cover completed runs. The stages driver tests a full drain and a cut with writes in flight.
+- **Missing:** Nothing for this decision. The pipeline flag belongs to `crawler-order`, the reported counts to `crawler-stages` and the final process status to `program-end`.
+- **Architecture:** Use one decision for the verdict and the counts in its error.
+- **Way to L5:** Kani checks the production decision against sums calculated in u128.
+- **Done when:** A missing or failed result, an ignored uncertain write and refusal of a clean stop each break the proof and a test.
+- **Depends on:** crawler-order, crawler-stages, program-end
+
 ### crawler-order
 
 The crawler is ready only while all its parts run. What ends it first starts the one clock of its stop, nothing is closed while a part may need it, and whatever still runs has been told to end. It says that the end was clean only if somebody asked for it and everything ended well.
@@ -483,7 +503,7 @@ The crawler is ready only while all its parts run. What ends it first starts the
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/course.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Ways around it:** The proofs believe what the supervisor says has happened. That it says so, and that an order does what its name says, is only driven and tested. The order of the stages comes from their queues: each ends once the one before has let go of its queue, see `crawler-stages`.
-- **Now:** L1, L2, L3, L5. The decisions are a machine without tokio. It hears what has happened and answers with orders, and the supervisor has one loop that carries them out. It also says whether the end was clean, and the exit of the program is that. The proofs are about every state that the machine can be in, so they hold for a history of any length and in any order.
+- **Now:** L1, L2, L3, L5. The decisions are a machine without tokio. It hears what has happened and answers with orders, and the supervisor has one loop that carries them out. It gives the clean flag to `crawler-exit`, which also checks for lost or uncertain writes. The proofs are about every state that the machine can be in, so they hold for a history of any length and in any order.
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`
 - **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `harness bitmagnet_dht_crawler::course::proofs::*`
 - **Proven:** The crawler is ready if and only if all parts have started and nothing has ended it (`harness bitmagnet_dht_crawler::course::proofs::it_is_ready_exactly_while_all_parts_have_started_and_none_has_ended`); Whatever ends the crawler first gives the order to start the clock, and nothing after it does so again (`harness bitmagnet_dht_crawler::course::proofs::a_stop_begins_once_with_the_first_thing_that_ends_the_crawler`); No order is given twice (`harness bitmagnet_dht_crawler::course::proofs::each_order_is_given_once`); The first queue is closed once the maintenance has ended, and not before (`harness bitmagnet_dht_crawler::course::proofs::the_first_queue_is_closed_exactly_when_the_maintenance_has_ended`); The network is told to end once all parts have ended, and not before (`harness bitmagnet_dht_crawler::course::proofs::the_network_is_told_to_end_exactly_after_all_parts_have`); The maintenance is dropped only once the time is up. The stages drop their work only then, or after something in the crawler has failed (`harness bitmagnet_dht_crawler::course::proofs::nothing_is_dropped_without_a_reason`); In a stop, whatever has not ended has been told all that it needs to end (`harness bitmagnet_dht_crawler::course::proofs::whatever_still_runs_has_been_told_to_end`); The crawler is over if and only if everything in it has ended (`harness bitmagnet_dht_crawler::course::proofs::it_is_over_exactly_when_everything_has_ended`); All of this is proven for the states that the invariant allows, and each step from one of them leads to another one (`harness bitmagnet_dht_crawler::course::proofs::whatever_happens_leads_to_a_possible_state`); The first state is one of them, and no order has been given in it (`harness bitmagnet_dht_crawler::course::proofs::a_course_begins_in_a_possible_state_and_has_told_nothing`); The end is clean if and only if somebody asked for it and everything in the crawler ended well (`harness bitmagnet_dht_crawler::course::proofs::an_end_is_clean_exactly_if_somebody_asked_for_it_and_everything_ended_well`)
