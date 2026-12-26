@@ -835,7 +835,7 @@ mod tests {
         empty.files_data = Some(Vec::new());
         empty.file_extensions = Some(Vec::new());
         let rows = [none, empty];
-        let prepared = prepare_torrents(&rows).unwrap();
+        let prepared = prepare_torrents(&rows.each_ref()).unwrap();
 
         assert!(prepared[0].row.files_data.is_none());
         assert!(prepared[1].row.files_data.as_ref().unwrap().is_empty());
@@ -854,7 +854,7 @@ mod tests {
         let mut blob_only = torrent(1);
         blob_only.file_extensions = None;
         assert!(matches!(
-            prepare_torrents(&[blob_only]),
+            prepare_torrents(&[&blob_only]),
             Err(PgDhtTorrentBatchWriterError::BlobExtensionPresenceMismatch {
                 torrent_index: 0,
                 info_hash,
@@ -867,7 +867,7 @@ mod tests {
         extensions_only.files_data = None;
         extensions_only.file_extensions = Some(Vec::new());
         assert!(matches!(
-            prepare_torrents(&[extensions_only]),
+            prepare_torrents(&[&extensions_only]),
             Err(PgDhtTorrentBatchWriterError::BlobExtensionPresenceMismatch {
                 torrent_index: 0,
                 info_hash,
@@ -895,7 +895,7 @@ mod tests {
             let mut row = torrent(1);
             row.file_extensions = Some(extensions);
             assert!(matches!(
-                prepare_torrents(&[row]),
+                prepare_torrents(&[&row]),
                 Err(PgDhtTorrentBatchWriterError::InvalidExtension {
                     table: TORRENTS,
                     row_index: 0,
@@ -911,7 +911,7 @@ mod tests {
             summary.extensions = vec!["srt".to_owned(), "mkv".to_owned()];
         });
         assert!(matches!(
-            prepare_summaries(&[unsorted]),
+            prepare_summaries(&[&unsorted]),
             Err(PgDhtTorrentBatchWriterError::ExtensionsNotStrictlySorted {
                 table: SUMMARIES,
                 row_index: 0,
@@ -926,7 +926,7 @@ mod tests {
         let mut duplicate = torrent(2);
         duplicate.file_extensions = Some(vec!["mkv".to_owned(), "mkv".to_owned()]);
         assert!(matches!(
-            prepare_torrents(&[duplicate]),
+            prepare_torrents(&[&duplicate]),
             Err(PgDhtTorrentBatchWriterError::ExtensionsNotStrictlySorted {
                 table: TORRENTS,
                 row_index: 0,
@@ -945,7 +945,7 @@ mod tests {
         valid_sorted.file_extensions =
             Some(vec!["1080p".to_owned(), "mkv".to_owned(), "srt".to_owned()]);
         let torrents = [valid_empty, valid_sorted];
-        let prepared = prepare_torrents(&torrents).unwrap();
+        let prepared = prepare_torrents(&torrents.each_ref()).unwrap();
         assert!(prepared[0].file_extensions.is_empty());
         assert_eq!(prepared[1].file_extensions, ["1080p", "mkv", "srt"]);
 
@@ -954,7 +954,7 @@ mod tests {
             summary.extensions = vec!["mp3".to_owned(), "srt".to_owned()];
         });
         assert_eq!(
-            prepare_summaries(&[empty_summary, sorted_summary])
+            prepare_summaries(&[&empty_summary, &sorted_summary])
                 .unwrap()
                 .len(),
             2
@@ -1049,7 +1049,7 @@ mod tests {
         hybrid_v2_primary.meta_version = 2;
 
         let rows = [v1, pure_v2, hybrid_v1_primary, hybrid_v2_primary];
-        let prepared = prepare_torrents(&rows).unwrap();
+        let prepared = prepare_torrents(&rows.each_ref()).unwrap();
         assert_eq!(
             prepared
                 .iter()
@@ -1063,7 +1063,7 @@ mod tests {
     fn identity_version_duplicate_and_numeric_validation_are_exact() {
         let duplicate = [torrent(1), torrent(2), torrent(1)];
         assert!(matches!(
-            prepare_torrents(&duplicate),
+            prepare_torrents(&duplicate.each_ref()),
             Err(PgDhtTorrentBatchWriterError::DuplicateTorrentInfoHash {
                 info_hash,
                 first_index: 0,
@@ -1074,7 +1074,7 @@ mod tests {
         let mut invalid_version = torrent(3);
         invalid_version.meta_version = 0;
         assert!(matches!(
-            prepare_torrents(&[invalid_version]),
+            prepare_torrents(&[&invalid_version]),
             Err(PgDhtTorrentBatchWriterError::InvalidMetaVersion {
                 torrent_index: 0,
                 meta_version: 0,
@@ -1085,7 +1085,7 @@ mod tests {
         let mut invalid_v1 = torrent(4);
         invalid_v1.info_hash_v1 = None;
         assert!(matches!(
-            prepare_torrents(&[invalid_v1]),
+            prepare_torrents(&[&invalid_v1]),
             Err(PgDhtTorrentBatchWriterError::InvalidTorrentIdentity {
                 torrent_index: 0,
                 meta_version: 1,
@@ -1098,7 +1098,7 @@ mod tests {
         invalid_v2.info_hash_v1 = None;
         invalid_v2.info_hash_v2 = None;
         assert!(matches!(
-            prepare_torrents(&[invalid_v2]),
+            prepare_torrents(&[&invalid_v2]),
             Err(PgDhtTorrentBatchWriterError::InvalidTorrentIdentity {
                 torrent_index: 0,
                 meta_version: 2,
@@ -1111,7 +1111,7 @@ mod tests {
         mismatch.info_hash_v1 = Some(id(66));
         mismatch.info_hash_v2 = Some([0x66; 32]);
         assert!(matches!(
-            prepare_torrents(&[mismatch]),
+            prepare_torrents(&[&mismatch]),
             Err(PgDhtTorrentBatchWriterError::InvalidTorrentIdentity {
                 torrent_index: 0,
                 meta_version: 2,

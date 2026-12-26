@@ -238,7 +238,7 @@ async fn what_is_blocked_while_its_batch_waits_is_left_out() -> Result<()> {
     let [job] = &jobs[..] else {
         panic!("{jobs:?}");
     };
-    let payload = &job.payload;
+    let payload = job.row["payload"].to_string();
     let is_read = |hash: &String| payload.contains(hash);
     assert!(expected.iter().all(is_read), "{payload}");
     let asked_for = [batch[1].info_hash, batch[3].info_hash];
