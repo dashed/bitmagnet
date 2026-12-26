@@ -54,10 +54,11 @@ use crate::time_left::{Deadline, TimeLeft};
 use crate::{
     random_metainfo_peer_id, DhtBudgetStats, DhtCrawlerAppProjection, DhtCrawlerAppProjectionError,
     DhtCrawlerDownstreamComposition, DhtCrawlerDownstreamStatsHandle, DhtCrawlerDownstreamWorkers,
-    DhtCrawlerStagePlaces, DhtGetPeersWorkerExit, DhtGetPeersWorkerStats, DhtInfoHashTriageStats,
-    DhtInfoHashTriageWorkerExit, DhtPersistSourceWorkerExit, DhtPersistSourceWorkerStats,
-    DhtPersistTorrentWorkerExit, DhtPersistTorrentWorkerStats, DhtRequestMetaInfoWorkerExit,
-    DhtRequestMetaInfoWorkerStats, DhtScrapeWorkerExit, DhtScrapeWorkerStats,
+    DhtCrawlerStageItems, DhtCrawlerStagePlaces, DhtGetPeersWorkerExit, DhtGetPeersWorkerStats,
+    DhtInfoHashTriageStats, DhtInfoHashTriageWorkerExit, DhtPersistSourceWorkerExit,
+    DhtPersistSourceWorkerStats, DhtPersistTorrentWorkerExit, DhtPersistTorrentWorkerStats,
+    DhtRequestMetaInfoWorkerExit, DhtRequestMetaInfoWorkerStats, DhtScrapeWorkerExit,
+    DhtScrapeWorkerStats,
 };
 
 use DhtCrawlerPipelineDownstreamChild as Stage;
@@ -321,24 +322,26 @@ pub struct DhtCrawlerPipelineDownstreamObservabilitySnapshot {
     pub persist_source: DhtPersistSourceWorkerStats,
     /// The memory for what peers have sent.
     pub budget: DhtBudgetStats,
-    pub places: DhtCrawlerPipelinePlaces,
+    /// It shows which stage holds up the others.
+    pub places: DhtCrawlerStages<DhtCrawlerStagePlaces>,
+    pub items: DhtCrawlerStages<DhtCrawlerStageItems>,
 }
 
-/// What the places of the six stages do. It shows which stage holds up the others.
+/// The same for each of the six stages.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DhtCrawlerPipelinePlaces {
-    pub triage: DhtCrawlerStagePlaces,
-    pub get_peers: DhtCrawlerStagePlaces,
-    pub request_meta_info: DhtCrawlerStagePlaces,
-    pub persist_torrent: DhtCrawlerStagePlaces,
-    pub scrape: DhtCrawlerStagePlaces,
-    pub persist_source: DhtCrawlerStagePlaces,
+pub struct DhtCrawlerStages<T> {
+    pub triage: T,
+    pub get_peers: T,
+    pub request_meta_info: T,
+    pub persist_torrent: T,
+    pub scrape: T,
+    pub persist_source: T,
 }
 
-impl DhtCrawlerPipelinePlaces {
+impl<T> DhtCrawlerStages<T> {
     /// Each stage by its name, in the order in which a new torrent goes through them.
     #[must_use]
-    pub const fn by_stage(&self) -> [(&'static str, DhtCrawlerStagePlaces); 6] {
+    pub fn by_stage(self) -> [(&'static str, T); 6] {
         [
             ("triage", self.triage),
             ("get_peers", self.get_peers),
@@ -469,6 +472,7 @@ impl DhtCrawlerPipelineObservabilityHandle {
                 persist_source: self.downstream.persist_source.snapshot(),
                 budget: self.downstream.budget.stats(),
                 places: self.downstream.places(),
+                items: self.downstream.items(),
             },
         }
     }
@@ -1347,6 +1351,7 @@ mod crawler_stages_drive;
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
     use std::num::NonZeroUsize;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3019,6 +3024,7 @@ mod tests {
                     persist_source: DhtPersistSourceWorkerStats::default(),
                     budget: DhtBudgetStats::default(),
                     places: initial.downstream.places,
+                    items: initial.downstream.items.clone(),
                 }
             );
             for (stage, places) in initial.downstream.places.by_stage() {
@@ -3028,6 +3034,11 @@ mod tests {
                     ..DhtCrawlerStagePlaces::default()
                 };
                 assert_eq!(places, idle, "{stage}");
+            }
+            for (stage, items) in initial.downstream.items.clone().by_stage() {
+                assert_eq!(items.to_string(), "taken 0; found 0", "{stage}");
+                let names: HashSet<_> = items.ended.iter().map(|(how, _)| how).collect();
+                assert_eq!(names.len(), items.ended.len(), "{stage}: {:?}", items.ended);
             }
             assert!(!initial.is_ready());
             assert!(!observability.is_ready());

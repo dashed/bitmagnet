@@ -97,8 +97,11 @@ pub fn register_inbound_metrics(
         "bitmagnet_dht_inbound_total",
         "What became of the datagrams of the DHT: queries by whether they were admitted, refusals and \
          replies by how sending them ended, and receives that failed.",
-        "outcome",
-        move || snapshot().by_outcome(),
+        ["outcome"],
+        move || {
+            let outcomes = snapshot().by_outcome().into_iter();
+            outcomes.map(|(outcome, count)| ([outcome], count))
+        },
     );
 }
 

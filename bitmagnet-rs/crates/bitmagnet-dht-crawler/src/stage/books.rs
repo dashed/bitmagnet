@@ -6,6 +6,7 @@
 //! ledger.
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -60,6 +61,106 @@ pub struct DhtCrawlerStagePlaces {
     pub in_queue: u64,
     /// How many items the queue has room for. It is 0 before the stage runs.
     pub queue_limit: u64,
+}
+
+/// What became of the items of a stage, and of the results that it found for them. All numbers
+/// are of one moment, and only grow.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DhtCrawlerStageItems {
+    /// How many the stage has taken from its queue.
+    pub taken: u64,
+    /// How many have ended in each way: `went_on`, one of the reasons of the stage, or an end that
+    /// nobody has chosen. An item that is still in the stage has no end yet. So once the stage has
+    /// ended, the sum is `taken` and those that it has `never_taken` out of the queue.
+    pub ended: Vec<(String, u64)>,
+    pub found: u64,
+    /// The same for the results: `handed_on`, `refused` by the next queue, or `dropped`.
+    pub results_ended: Vec<(String, u64)>,
+}
+
+impl DhtCrawlerStageItems {
+    fn new(counts: &Counts, reasons: &[&str]) -> Self {
+        let Counts {
+            taken,
+            went_on,
+            left,
+            unexplained,
+            gave_up,
+            dropped,
+            unsure,
+            failed,
+            queue_dropped,
+            found,
+            handed_on,
+            refused,
+            results_dropped,
+            // What the stage does now, and sums of the others.
+            free: _,
+            working: _,
+            held_back: _,
+            handing_on: _,
+            works_ended: _,
+            filling: _,
+            at_work: _,
+            worked: _,
+            waiting: _,
+            acts_dropped: _,
+        } = *counts;
+        let reasons = reasons.iter().zip(left);
+        let mut ended = named([("went_on", went_on)]);
+        ended.extend(reasons.map(|(reason, items)| (in_snake_case(reason), items)));
+        ended.extend(named([
+            ("unexplained", unexplained),
+            ("gave_up", gave_up),
+            ("dropped", dropped),
+            ("unsure", unsure),
+            ("failed", failed),
+            ("never_taken", queue_dropped),
+        ]));
+        Self {
+            taken,
+            ended,
+            found,
+            results_ended: named([
+                ("handed_on", handed_on),
+                ("refused", refused),
+                ("dropped", results_dropped),
+            ]),
+        }
+    }
+}
+
+fn named<const N: usize>(counts: [(&str, u64); N]) -> Vec<(String, u64)> {
+    counts.map(|(name, count)| (name.to_owned(), count)).into()
+}
+
+/// The name of an enum's variant as the metrics spell theirs.
+fn in_snake_case(name: &str) -> String {
+    let mut snake = String::new();
+    for letter in name.chars() {
+        if letter.is_ascii_uppercase() && !snake.is_empty() {
+            snake.push('_');
+        }
+        snake.push(letter.to_ascii_lowercase());
+    }
+    snake
+}
+
+/// Without the ends that nothing has met.
+impl fmt::Display for DhtCrawlerStageItems {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut write = |what: &str, all: u64, ended: &[(String, u64)]| {
+            write!(f, "{what} {all}")?;
+            let mut before = ": ";
+            for (how, count) in ended.iter().filter(|(_, count)| *count > 0) {
+                write!(f, "{before}{how} {count}")?;
+                before = ", ";
+            }
+            Ok(())
+        };
+        write("taken", self.taken, &self.ended)?;
+        write("; found", self.found, &self.results_ended)
+    }
 }
 
 /// The books of a stage. Its loop and its tasks write them, and anybody may read them.
@@ -201,6 +302,13 @@ impl<R> Books<R> {
 
     pub(crate) fn places(&self) -> DhtCrawlerStagePlaces {
         self.look(Timed::places)
+    }
+
+    pub(crate) fn items(&self) -> DhtCrawlerStageItems
+    where
+        R: Reason,
+    {
+        DhtCrawlerStageItems::new(&self.counts(), R::NAMES)
     }
 
     /// Books that have not begun are empty, and have no place either.
@@ -422,6 +530,25 @@ mod tests {
         let two = NonZeroUsize::new(2).unwrap();
         books.begin(two, NonZeroUsize::MIN);
         assert_eq!(books.at_once(), two);
+    }
+
+    #[test]
+    fn every_end_has_a_name_and_a_reason_has_its_own() {
+        let books = Books::<Reason>::default();
+        let three = NonZeroUsize::new(3).unwrap();
+        books.begin(NonZeroUsize::MIN, three);
+        for _ in 0..3 {
+            assert!(books.take());
+        }
+        let mut held = Held::<Scripted>::start(&books).unwrap();
+        held.leave(1, Reason::NothingToDo);
+        held.goes_on(());
+        let rest = held.all_leave(Reason::HadItsTurn);
+        held.end(rest);
+        assert_eq!(
+            books.items().to_string(),
+            "taken 3: went_on 1, nothing_to_do 1, had_its_turn 1; found 1: dropped 1"
+        );
     }
 
     /// Otherwise a batch at work would go back into another ledger.

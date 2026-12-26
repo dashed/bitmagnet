@@ -1396,6 +1396,19 @@ second at most, because the nodes are dropped then.
 
 If many places are held back, more places don't help much.
 
+**What became of the hashes** of a stage is in four counters, also for each `stage`:
+
+- `bitmagnet_dht_crawler_items_taken_total`: what it has taken from its queue.
+- `bitmagnet_dht_crawler_items_ended_total`, by `how` they ended. `went_on`: there was a result for the next
+  stage. Then come the reasons of the stage, under the names that they have in its code, such as `no_answer`.
+  The other ends come from a stop or a panic: `gave_up`, `dropped`, `unsure`, `failed`, and `never_taken` for
+  what was still in the queue. `unexplained` stays 0.
+- `bitmagnet_dht_crawler_results_found_total` and `bitmagnet_dht_crawler_results_ended_total`: the same for the
+  results, which are `handed_on`, `refused` by the next queue, or `dropped`.
+
+Once a stage has ended, its ends are as many as `taken` and `never_taken` together. When the crawler ends,
+the log has one line for each stage with the same numbers, without those that are 0.
+
 - **When it ends.** Without a stop, once all who can send to it are gone and it has nothing left. After a
   stop, it closes its queue, drops its tasks, and ends once the queue is empty and the last task is gone.
   Whoever sends takes a place in the queue and fills it in one step, so nobody can hold up the end by

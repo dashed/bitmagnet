@@ -28,16 +28,16 @@ use crate::request_meta_info::DhtRequestMetaInfoWorkerConfig;
 use crate::{
     dht_persist_source_channel, dht_persist_torrent_channel,
     dht_request_meta_info_channel_with_capacity, DefaultDhtMetaInfoBanningChecker,
-    DhtCrawlerPipelinePlaces, DhtGetPeersWorker, DhtGetPeersWorkerStatsHandle,
-    DhtInfoHashBlockFilter, DhtInfoHashBlocker, DhtInfoHashTriageConfig,
-    DhtInfoHashTriageStatsHandle, DhtInfoHashTriageWorker, DhtMetaInfoBanningChecker,
-    DhtMetaInfoRequester, DhtPeerWireMetaInfoRequester, DhtPeerWireMetaInfoRequesterConfig,
-    DhtPersistSourceInput, DhtPersistSourceReceiver, DhtPersistSourceWorker,
-    DhtPersistSourceWorkerStatsHandle, DhtPersistTorrentInput, DhtPersistTorrentReceiver,
-    DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig, DhtPersistTorrentWorkerStatsHandle,
-    DhtRequestMetaInfoInput, DhtRequestMetaInfoReceiver, DhtRequestMetaInfoWorker,
-    DhtRequestMetaInfoWorkerStatsHandle, DhtSaveFilter, DhtScrapeWorker, DhtScrapeWorkerConfig,
-    DhtScrapeWorkerStatsHandle, DhtSourceBatchWriter, DhtTorrentBatchWriter,
+    DhtCrawlerStageItems, DhtCrawlerStagePlaces, DhtCrawlerStages, DhtGetPeersWorker,
+    DhtGetPeersWorkerStatsHandle, DhtInfoHashBlockFilter, DhtInfoHashBlocker,
+    DhtInfoHashTriageConfig, DhtInfoHashTriageStatsHandle, DhtInfoHashTriageWorker,
+    DhtMetaInfoBanningChecker, DhtMetaInfoRequester, DhtPeerWireMetaInfoRequester,
+    DhtPeerWireMetaInfoRequesterConfig, DhtPersistSourceInput, DhtPersistSourceReceiver,
+    DhtPersistSourceWorker, DhtPersistSourceWorkerStatsHandle, DhtPersistTorrentInput,
+    DhtPersistTorrentReceiver, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
+    DhtPersistTorrentWorkerStatsHandle, DhtRequestMetaInfoInput, DhtRequestMetaInfoReceiver,
+    DhtRequestMetaInfoWorker, DhtRequestMetaInfoWorkerStatsHandle, DhtSaveFilter, DhtScrapeWorker,
+    DhtScrapeWorkerConfig, DhtScrapeWorkerStatsHandle, DhtSourceBatchWriter, DhtTorrentBatchWriter,
     DhtTorrentTriageLookup, DhtTorrentV2Lookup, PgBlockedTorrents, PgDhtSourceBatchWriter,
     PgDhtTorrentBatchWriter, PgDhtTorrentTriageLookup, PgDhtTorrentV2Lookup,
     SystemDhtInfoHashTriageClock, DHT_REQUEST_META_INFO_ROUTE_CAPACITY,
@@ -283,14 +283,27 @@ pub struct DhtCrawlerDownstreamStatsHandle {
 impl DhtCrawlerDownstreamStatsHandle {
     /// What the places of each stage do now. Each stage is looked at by itself.
     #[must_use]
-    pub(crate) fn places(&self) -> DhtCrawlerPipelinePlaces {
-        DhtCrawlerPipelinePlaces {
+    pub(crate) fn places(&self) -> DhtCrawlerStages<DhtCrawlerStagePlaces> {
+        DhtCrawlerStages {
             triage: self.triage.places(),
             get_peers: self.get_peers.places(),
             request_meta_info: self.request_meta_info.places(),
             persist_torrent: self.persist_torrent.places(),
             scrape: self.scrape.places(),
             persist_source: self.persist_source.places(),
+        }
+    }
+
+    /// What became of the items of each stage. Each stage is looked at by itself.
+    #[must_use]
+    pub(crate) fn items(&self) -> DhtCrawlerStages<DhtCrawlerStageItems> {
+        DhtCrawlerStages {
+            triage: self.triage.stage_items(),
+            get_peers: self.get_peers.stage_items(),
+            request_meta_info: self.request_meta_info.stage_items(),
+            persist_torrent: self.persist_torrent.stage_items(),
+            scrape: self.scrape.stage_items(),
+            persist_source: self.persist_source.stage_items(),
         }
     }
 }
@@ -516,12 +529,11 @@ mod tests {
 
     use super::*;
     use crate::{
-        DhtCrawlerStagePlaces, DhtGetPeersWorkerExit, DhtGetPeersWorkerStats,
-        DhtInfoHashTriageStats, DhtInfoHashTriageWorkerExit, DhtPersistSourceWorkerExit,
-        DhtPersistSourceWorkerStats, DhtPersistTorrentWorkerExit, DhtPersistTorrentWorkerStats,
-        DhtRequestMetaInfoWorkerExit, DhtRequestMetaInfoWorkerStats, DhtScrapeWorkerExit,
-        DhtScrapeWorkerStats, DHT_PERSIST_SOURCE_ROUTE_CAPACITY,
-        DHT_PERSIST_TORRENT_ROUTE_CAPACITY,
+        DhtGetPeersWorkerExit, DhtGetPeersWorkerStats, DhtInfoHashTriageStats,
+        DhtInfoHashTriageWorkerExit, DhtPersistSourceWorkerExit, DhtPersistSourceWorkerStats,
+        DhtPersistTorrentWorkerExit, DhtPersistTorrentWorkerStats, DhtRequestMetaInfoWorkerExit,
+        DhtRequestMetaInfoWorkerStats, DhtScrapeWorkerExit, DhtScrapeWorkerStats,
+        DHT_PERSIST_SOURCE_ROUTE_CAPACITY, DHT_PERSIST_TORRENT_ROUTE_CAPACITY,
     };
 
     fn peer_id() -> Id20 {

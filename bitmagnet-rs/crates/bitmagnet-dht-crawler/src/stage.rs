@@ -53,11 +53,14 @@ use crate::budget::Budget;
 use crate::time_left::TimeLeft;
 
 mod books;
-pub use books::DhtCrawlerStagePlaces;
 pub(crate) use books::{Books, Held, Rest};
+pub use books::{DhtCrawlerStageItems, DhtCrawlerStagePlaces};
 
 /// Why an item can leave the crawler in a stage. [`reasons`] makes the enum for it.
 pub(crate) trait Reason: Copy + Send + 'static {
+    /// Its reasons by name, each at its index.
+    const NAMES: &'static [&'static str];
+
     /// Less than [`bitmagnet_stage_ledger::REASONS`].
     fn index(self) -> usize;
 }
@@ -71,6 +74,8 @@ macro_rules! reasons {
         }
 
         impl $crate::stage::Reason for $name {
+            const NAMES: &'static [&'static str] = &[$(stringify!($reason)),+];
+
             fn index(self) -> usize {
                 const _: () = assert!([$($name::$reason),+].len() <= bitmagnet_stage_ledger::REASONS);
                 self as usize
@@ -827,6 +832,10 @@ mod tests {
         assert_eq!(stage.items(), [3, 0, 1, 2, 0, 2]);
         assert_eq!(stage.places(), [2, 0, 0, 0]);
         assert_eq!(stage.results(), [5, 1, 0, 4]);
+        assert_eq!(
+            stage.books.items().to_string(),
+            "taken 3: gave_up 1, dropped 2, never_taken 2; found 5: handed_on 1, dropped 4"
+        );
         let input = stage.input.take().unwrap();
         assert!(input.send(Finds(0)).await.is_err(), "nobody waits for it");
     }

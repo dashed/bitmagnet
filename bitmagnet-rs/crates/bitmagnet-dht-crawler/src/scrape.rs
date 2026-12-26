@@ -19,8 +19,8 @@ use crate::node_query::{
 };
 use crate::search::Search;
 use crate::stage::{
-    self, as_usize, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed, Held, Rest,
-    Singles, Stage,
+    self, as_usize, reasons, Books, Counter, DhtCrawlerStageItems, DhtCrawlerStagePlaces, Ended,
+    Handed, Held, Rest, Singles, Stage,
 };
 use crate::time_left::TimeLeft;
 use crate::{DhtPersistSourceInput, DhtPersistSourceRequest};
@@ -136,6 +136,11 @@ impl DhtScrapeWorkerStatsHandle {
     #[must_use]
     pub(crate) fn places(&self) -> DhtCrawlerStagePlaces {
         self.items.places()
+    }
+
+    #[must_use]
+    pub(crate) fn stage_items(&self) -> DhtCrawlerStageItems {
+        self.items.items()
     }
 
     /// The counts of requests and results are of one moment, so their sums are right

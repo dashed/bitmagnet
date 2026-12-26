@@ -1183,6 +1183,7 @@ impl Crawler {
             persist_source: self.stats.persist_source.snapshot(),
             budget: self.stats.budget.stats(),
             places: self.stats.places(),
+            items: self.stats.items(),
         }
     }
 }

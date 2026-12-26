@@ -15,7 +15,7 @@ use bitmagnet_common::metrics::{
 use bitmagnet_dht::{register_inbound_metrics, DhtRuntimeHealthFailure, DhtRuntimeHealthStatus};
 use bitmagnet_dht_crawler::{
     DhtCrawlerPipelineObservabilityHandle, DhtCrawlerPipelineObservabilitySnapshot,
-    DhtCrawlerPipelineObservedLifecycle, DhtCrawlerStagePlaces,
+    DhtCrawlerPipelineObservedLifecycle, DhtCrawlerStageItems, DhtCrawlerStagePlaces,
 };
 use serde::Serialize;
 
@@ -336,16 +336,17 @@ fn register_writer_metrics_from_source(source: WriterSnapshotSource) {
     register_computed_counters(
         "bitmagnet_meta_info_requester_no_room_total",
         "Total number of meta info requests that failed because of the limit for memory.",
-        "reason",
+        ["reason"],
         move || {
             let requests = requests.snapshot().downstream.request_meta_info;
             [
-                ("full", requests.request_attempts_no_memory),
-                ("too_large", requests.request_attempts_too_large),
+                (["full"], requests.request_attempts_no_memory),
+                (["too_large"], requests.request_attempts_too_large),
             ]
         },
     );
     register_places_metrics(&source);
+    register_items_metrics(&source);
     register_inbound_metrics(move || source.snapshot().runtime.inbound);
 }
 
@@ -414,6 +415,63 @@ fn register_places_metrics(source: &WriterSnapshotSource) {
     let source = source.clone();
     register_computed_gauges(metrics, "stage", move || {
         source.snapshot().downstream.places.by_stage()
+    });
+}
+
+/// What became of the items of each stage. An item that has not ended is still in the stage.
+fn register_items_metrics(source: &WriterSnapshotSource) {
+    register_stage_counter(
+        source,
+        "bitmagnet_dht_crawler_items_taken_total",
+        "What a crawler stage has taken from the queue in front of it.",
+        |items| items.taken,
+    );
+    register_stage_ends(
+        source,
+        "bitmagnet_dht_crawler_items_ended_total",
+        "What a crawler stage has taken, by what became of it: a result went on to the next stage, the stage had a reason to end it, or the crawler stopped.",
+        |items| items.ended,
+    );
+    register_stage_counter(
+        source,
+        "bitmagnet_dht_crawler_results_found_total",
+        "The results that a crawler stage has found for the next one.",
+        |items| items.found,
+    );
+    register_stage_ends(
+        source,
+        "bitmagnet_dht_crawler_results_ended_total",
+        "The results that a crawler stage has found, by whether the next stage got them.",
+        |items| items.results_ended,
+    );
+}
+
+fn register_stage_counter(
+    source: &WriterSnapshotSource,
+    name: &str,
+    help: &str,
+    count: fn(DhtCrawlerStageItems) -> u64,
+) {
+    let source = source.clone();
+    register_computed_counters(name, help, ["stage"], move || {
+        let stages = source.snapshot().downstream.items.by_stage();
+        stages.map(|(stage, items)| ([stage], count(items)))
+    });
+}
+
+fn register_stage_ends(
+    source: &WriterSnapshotSource,
+    name: &str,
+    help: &str,
+    ends: fn(DhtCrawlerStageItems) -> Vec<(String, u64)>,
+) {
+    let source = source.clone();
+    register_computed_counters(name, help, ["stage", "how"], move || {
+        let stages = source.snapshot().downstream.items.by_stage();
+        stages.into_iter().flat_map(move |(stage, items)| {
+            let ends = ends(items).into_iter();
+            ends.map(move |(how, count)| ([stage.to_owned(), how], count))
+        })
     });
 }
 
@@ -505,8 +563,8 @@ mod tests {
     use bitmagnet_dht::{DhtInboundStatsSnapshot, DhtRuntimeHealthSnapshot};
     use bitmagnet_dht_crawler::{
         DhtBudgetStats, DhtCrawlerPipelineDownstreamObservabilitySnapshot,
-        DhtCrawlerPipelineMaintenanceObservabilitySnapshot, DhtCrawlerPipelinePlaces,
-        DhtCrawlerPipelineRuntimeObservabilitySnapshot, DhtInfoHashTriageStats,
+        DhtCrawlerPipelineMaintenanceObservabilitySnapshot,
+        DhtCrawlerPipelineRuntimeObservabilitySnapshot, DhtCrawlerStages, DhtInfoHashTriageStats,
         DhtPersistSourceWorkerStats, DhtPersistTorrentWorkerStats,
     };
     use serde_json::Value;
@@ -550,7 +608,7 @@ mod tests {
                     writer_outcomes_unknown: 7,
                     ..DhtPersistSourceWorkerStats::default()
                 },
-                places: DhtCrawlerPipelinePlaces {
+                places: DhtCrawlerStages {
                     request_meta_info: DhtCrawlerStagePlaces {
                         free: 23,
                         working: 29,
@@ -563,7 +621,16 @@ mod tests {
                         in_queue: 59,
                         queue_limit: 61,
                     },
-                    ..DhtCrawlerPipelinePlaces::default()
+                    ..DhtCrawlerStages::default()
+                },
+                items: DhtCrawlerStages {
+                    get_peers: DhtCrawlerStageItems {
+                        taken: 73,
+                        ended: vec![("went_on".to_owned(), 79), ("no_answer".to_owned(), 83)],
+                        found: 89,
+                        results_ended: vec![("handed_on".to_owned(), 97)],
+                    },
+                    ..DhtCrawlerStages::default()
                 },
                 budget: DhtBudgetStats {
                     held: 59,
@@ -753,6 +820,12 @@ mod tests {
             "bitmagnet_dht_crawler_in_queue{stage=\"request_meta_info\"} 59",
             "bitmagnet_dht_crawler_queue_limit{stage=\"request_meta_info\"} 61",
             "bitmagnet_dht_crawler_working_places{stage=\"triage\"} 0",
+            "bitmagnet_dht_crawler_items_taken_total{stage=\"get_peers\"} 73",
+            "bitmagnet_dht_crawler_items_taken_total{stage=\"triage\"} 0",
+            "bitmagnet_dht_crawler_items_ended_total{how=\"went_on\",stage=\"get_peers\"} 79",
+            "bitmagnet_dht_crawler_items_ended_total{how=\"no_answer\",stage=\"get_peers\"} 83",
+            "bitmagnet_dht_crawler_results_found_total{stage=\"get_peers\"} 89",
+            "bitmagnet_dht_crawler_results_ended_total{how=\"handed_on\",stage=\"get_peers\"} 97",
             "bitmagnet_dht_inbound_total{outcome=\"reply_transport_failed\"} 19",
             "bitmagnet_meta_info_requester_held_bytes 59",
             "bitmagnet_meta_info_requester_waits_total 61",

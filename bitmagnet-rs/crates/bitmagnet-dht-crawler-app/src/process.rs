@@ -9,7 +9,7 @@ use crate::{register_writer_metrics, writer_http_router};
 /// Connects to PostgreSQL, checks its schema, binds the UDP socket and builds the crawler.
 ///
 /// The work ends well if a stop from outside ended each part of it in order. Whatever way it ends, the
-/// log says how much the database had not saved.
+/// log says for each stage what became of its items, and how much the database had not saved.
 ///
 /// # Errors
 ///
@@ -37,7 +37,11 @@ pub async fn crawl(projection: DhtCrawlerAppProjection, start: &mut Start) -> an
         writer_http_router(observability.clone(), pool),
         |stop| supervisor.run(stop),
         move |exit| {
-            let unsaved = observability.snapshot().downstream.unsaved();
+            let downstream = observability.snapshot().downstream;
+            let unsaved = downstream.unsaved();
+            for (stage, items) in downstream.items.by_stage() {
+                tracing::info!(stage, "{items}");
+            }
             if !unsaved.is_nothing() {
                 tracing::warn!(
                     torrents = unsaved.torrents,

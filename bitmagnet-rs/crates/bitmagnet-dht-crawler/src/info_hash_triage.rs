@@ -15,8 +15,8 @@ use bitmagnet_stage_ledger::HandedOn;
 
 use crate::persist_torrent::keeps_file_list;
 use crate::stage::{
-    self, as_usize, reasons, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed,
-    Held, Rest, Stage,
+    self, as_usize, reasons, Batch, Batches, Books, Counter, DhtCrawlerStageItems,
+    DhtCrawlerStagePlaces, Ended, Handed, Held, Rest, Stage,
 };
 use crate::time_left::TimeLeft;
 
@@ -233,6 +233,11 @@ impl DhtInfoHashTriageStatsHandle {
     #[must_use]
     pub(crate) fn places(&self) -> DhtCrawlerStagePlaces {
         self.items.places()
+    }
+
+    #[must_use]
+    pub(crate) fn stage_items(&self) -> DhtCrawlerStageItems {
+        self.items.items()
     }
 
     #[must_use]

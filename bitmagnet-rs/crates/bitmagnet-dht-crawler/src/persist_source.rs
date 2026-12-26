@@ -10,8 +10,8 @@ use bitmagnet_save_plan::Names;
 use crate::batch_write::{self, Answer, DhtBatchWriter, SavedTogether, Writes};
 use crate::routes::{DhtPersistSourceReceiver, DhtPersistSourceRequest};
 use crate::stage::{
-    self, as_usize, reasons, Batch, Batches, Books, DhtCrawlerStagePlaces, Ended, Handed, Held,
-    Rest, Stage,
+    self, as_usize, reasons, Batch, Batches, Books, DhtCrawlerStageItems, DhtCrawlerStagePlaces,
+    Ended, Handed, Held, Rest, Stage,
 };
 use crate::time_left::TimeLeft;
 
@@ -165,6 +165,11 @@ impl DhtPersistSourceWorkerStatsHandle {
     #[must_use]
     pub(crate) fn places(&self) -> DhtCrawlerStagePlaces {
         self.items.places()
+    }
+
+    #[must_use]
+    pub(crate) fn stage_items(&self) -> DhtCrawlerStageItems {
+        self.items.items()
     }
 
     /// The counts of requests and results are of one moment, so their sums are right
