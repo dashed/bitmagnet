@@ -316,6 +316,38 @@ async fn a_save_waits_for_a_deletion_that_has_the_filter() -> Result<()> {
     Ok(())
 }
 
+/// The first try has saved it, and nobody has heard of that. The deletion takes it away again, and the second
+/// try leaves it out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn what_is_blocked_after_a_commit_without_a_reply_is_gone() -> Result<()> {
+    let database = with_long_waits("blocked_unheard").await?;
+    let batch: Vec<_> = (0..3).map(|n| torrent(&format!("unheard {n}"))).collect();
+    let mut crawler = Crawler::start(&database, "one", batch.len()).await;
+    assert_eq!(crawler.save(&database, &batch).await, Stop::Commits);
+    assert_eq!(crawler.end(&database, Fate::ReplyLost).await, Stop::Rests);
+    assert_eq!(database.torrents().await.len(), batch.len());
+
+    let gone = batch[1].info_hash;
+    delete_and_block(&database.pool, Doomed::AskedFor(&[model_hash(gone)])).await?;
+    assert_eq!(crawler.again(&database).await, Stop::Rests);
+    assert_eq!(crawler.again(&database).await, Stop::Commits);
+    assert_eq!(
+        crawler.end(&database, Fate::Acknowledged).await,
+        Stop::Ended
+    );
+    let counted = crawler.counted();
+    let counted = (counted.saved, counted.left_out, counted.unknown);
+    assert_eq!(counted, (2, 1, 0));
+    let saved = database.torrents().await;
+    assert_eq!(saved.len(), 2);
+    assert!(!saved.contains_key(&hex(gone)));
+
+    crawler.kill(&database).await;
+    database.drop().await;
+    Ok(())
+}
+
 /// Each time, another of its torrents is saved after it has deleted those that were there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]

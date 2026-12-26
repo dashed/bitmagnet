@@ -119,7 +119,8 @@ pub struct DhtPersistTorrentWorkerStatsHandle {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DhtPersistTorrentWorkerStats {
     pub dequeued: u64,
-    /// Somebody has blocked the torrent, under this hash or its other one.
+    /// Somebody has blocked the torrent, under this hash or its other one. An earlier try can have saved it
+    /// without a reply. Whoever blocks it has deleted it then.
     pub blocked_dropped: u64,
     /// Another torrent has the same v2 hash, in the database or earlier in the batch.
     pub planner_v2_dropped: u64,
