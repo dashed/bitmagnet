@@ -155,8 +155,8 @@ async fn answer_all(setup: Setup, database: PgConnectOptions) -> Result<()> {
         // Each statement then goes through the relay with its text.
         .statement_cache_capacity(0);
     let pool = PgPoolOptions::new()
-        // A search of PostgreSQL's own has six statements at once.
-        .max_connections(6 * u32::try_from(setup.requests.len())?)
+        // A search of PostgreSQL's own has five statements at once beside the one for its page.
+        .max_connections(5 * u32::try_from(setup.requests.len())?)
         .idle_timeout(None)
         .max_lifetime(None)
         .connect_with(through_relay)
