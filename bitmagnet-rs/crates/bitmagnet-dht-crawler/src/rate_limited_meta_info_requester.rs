@@ -15,6 +15,10 @@ use crate::request_meta_info::{DhtMetaInfoAnswer, TIME_FOR_ONE_HASH};
 use crate::{DhtMetaInfoRequester, RequestMetaInfoCollaboratorError};
 
 pub(crate) const METAINFO_RATE_LIMIT_INTERVAL: Duration = Duration::from_millis(500);
+/// A request that waits keeps one of the places of the crawler, so no address has more than two that
+/// wait. If requests for an address keep coming, it gets the same number of them however long they
+/// may wait.
+const METAINFO_LONGEST_WAIT: Duration = Duration::from_secs(1);
 
 /// Shared outer admission policy for a metainfo requester.
 #[derive(Clone)]
@@ -25,10 +29,9 @@ pub(crate) struct DhtRateLimitedMetaInfoRequester<R> {
 
 impl<R> DhtRateLimitedMetaInfoRequester<R> {
     pub(crate) fn new(requester: R) -> Self {
-        // Nobody waits any longer for a peer than for the whole hash.
         let limiter = DhtOutboundRateLimiter::try_with_interval(
             METAINFO_RATE_LIMIT_INTERVAL,
-            TIME_FOR_ONE_HASH,
+            METAINFO_LONGEST_WAIT,
         )
         .expect("the fixed metainfo limiter is faster than the DHT default");
         Self { requester, limiter }
@@ -242,6 +245,29 @@ mod tests {
             .expect("replacement task")
             .expect_err("delegate reached after one refill");
         assert_eq!(delegate.calls().len(), 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_two_wait_for_a_busy_address() {
+        let delegate = RecordingRequester::default();
+        let requester = DhtRateLimitedMetaInfoRequester::new(delegate.clone());
+        let peer = peer(Ipv4Addr::new(192, 0, 2, 30), 6_881);
+        let requests: Vec<_> = (0..20)
+            .map(|_| {
+                let requester = requester.clone();
+                tokio::spawn(async move { requester.request(id(1), peer).await })
+            })
+            .collect();
+        tokio::task::yield_now().await;
+        assert_eq!(delegate.calls().len(), 4);
+        let refused = requests.iter().filter(|request| request.is_finished());
+        assert_eq!(refused.count(), 4 + 14);
+        let mut busy = 0;
+        for request in requests {
+            let error = request.await.unwrap().unwrap_err();
+            busy += usize::from(error.is::<bitmagnet_dht::DhtRateLimitWaitError>());
+        }
+        assert_eq!((busy, delegate.calls().len()), (14, 6));
     }
 
     #[tokio::test(start_paused = true)]
