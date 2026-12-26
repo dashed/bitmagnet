@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 
+	"github.com/bitmagnet-io/bitmagnet/internal/database/postgres"
 	"github.com/bitmagnet-io/bitmagnet/internal/lazy"
 	migrationssql "github.com/bitmagnet-io/bitmagnet/migrations"
 	goose "github.com/pressly/goose/v3"
@@ -96,19 +97,19 @@ type boundedMigrator struct {
 
 func (m *migrator) Up(ctx context.Context) error {
 	m.logger.Info("checking and applying migrations...")
-	return goose.UpContext(ctx, m.db, ".")
+	return goose.UpContext(postgres.WithoutLimit(ctx), m.db, ".")
 }
 
 func (m *migrator) UpTo(ctx context.Context, version int64) error {
-	return goose.UpToContext(ctx, m.db, ".", version)
+	return goose.UpToContext(postgres.WithoutLimit(ctx), m.db, ".", version)
 }
 
 func (m *migrator) Down(ctx context.Context) error {
-	return goose.DownContext(ctx, m.db, ".")
+	return goose.DownContext(postgres.WithoutLimit(ctx), m.db, ".")
 }
 
 func (m *migrator) DownTo(ctx context.Context, version int64) error {
-	return goose.DownToContext(ctx, m.db, ".", version)
+	return goose.DownToContext(postgres.WithoutLimit(ctx), m.db, ".", version)
 }
 
 func (m *boundedMigrator) UpTo(ctx context.Context, version int64) error {

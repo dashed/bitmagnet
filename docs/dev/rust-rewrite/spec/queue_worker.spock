@@ -590,7 +590,9 @@ test batch_worker {
     steps = 20;
     strategy = random;
     disabled_every = 10;
-    // A few short runs do not get to every action. Those of all its tests together do.
+    // A few short runs do not get to every action. Those of all tests of this program together do.
+    // Those of process_torrent do not: only batch_worker_with_hanging_commits takes `roll_back_late`,
+    // a COMMIT without an answer that is rolled back after its worker has gone.
     coverage = partial;
 }
 

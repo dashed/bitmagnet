@@ -842,6 +842,8 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "bitmagnet-blocking",
+ "bitmagnet-campaign",
  "bitmagnet-common",
  "bitmagnet-db",
  "bitmagnet-fts",
@@ -849,8 +851,8 @@ dependencies = [
  "bitmagnet-program",
  "bitmagnet-queue",
  "bitmagnet-service",
+ "chrono",
  "clap",
- "ephyra",
  "futures",
  "prometheus",
  "reqwest",
@@ -874,8 +876,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bitmagnet-bloom",
+ "bitmagnet-campaign",
+ "bitmagnet-db",
  "bitmagnet-model",
- "ephyra",
+ "chrono",
  "futures",
  "reqwest",
  "serde_json",
@@ -888,12 +892,20 @@ dependencies = [
 name = "bitmagnet-bloom"
 version = "0.1.0"
 dependencies = [
- "ephyra",
+ "bitmagnet-campaign",
  "fastrand",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "bitmagnet-campaign"
+version = "0.1.0"
+dependencies = [
+ "ephyra",
+ "serde_json",
 ]
 
 [[package]]
@@ -926,6 +938,8 @@ dependencies = [
 name = "bitmagnet-commit-trace"
 version = "0.1.0"
 dependencies = [
+ "bitmagnet-blocking",
+ "bitmagnet-model",
  "serde_json",
  "spock_engine",
  "spock_ir",
@@ -976,8 +990,12 @@ dependencies = [
 name = "bitmagnet-db"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "bitmagnet-common",
+ "bitmagnet-lock-order",
  "bitmagnet-model",
+ "reqwest",
+ "serde_json",
  "sqlx",
  "thiserror 2.0.18",
  "tokio",
@@ -992,9 +1010,9 @@ version = "0.1.0"
 dependencies = [
  "bendy",
  "bitmagnet-bloom",
+ "bitmagnet-campaign",
  "bitmagnet-common",
  "bitmagnet-routing-tree",
- "ephyra",
  "fastrand",
  "getrandom 0.3.4",
  "hex",
@@ -1017,7 +1035,9 @@ dependencies = [
  "async-trait",
  "bendy",
  "bitmagnet-blocking",
+ "bitmagnet-campaign",
  "bitmagnet-commit-trace",
+ "bitmagnet-common",
  "bitmagnet-db",
  "bitmagnet-dht",
  "bitmagnet-metadata-exchange",
@@ -1028,7 +1048,6 @@ dependencies = [
  "bitmagnet-stage-ledger",
  "bitmagnet-stage-places",
  "clap",
- "ephyra",
  "futures",
  "getrandom 0.3.4",
  "serde",
@@ -1047,6 +1066,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "bitmagnet-blocking",
+ "bitmagnet-campaign",
  "bitmagnet-common",
  "bitmagnet-crawler-network",
  "bitmagnet-db",
@@ -1139,6 +1160,7 @@ dependencies = [
  "async-graphql-parser",
  "async-trait",
  "axum",
+ "bitmagnet-api",
  "bitmagnet-blocking",
  "bitmagnet-classifier",
  "bitmagnet-common",
@@ -1161,6 +1183,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tonic",
+ "tower",
  "tracing",
 ]
 
@@ -1192,9 +1215,11 @@ dependencies = [
  "anyhow",
  "axum",
  "bitmagnet-blocking",
+ "bitmagnet-campaign",
  "bitmagnet-classifier",
  "bitmagnet-commit-trace",
  "bitmagnet-content-search",
+ "bitmagnet-dht",
  "bitmagnet-fts",
  "bitmagnet-import-lines",
  "bitmagnet-importer",
@@ -1207,7 +1232,6 @@ dependencies = [
  "bitmagnet-tmdb",
  "bitmagnet-torznab",
  "chrono",
- "ephyra",
  "futures",
  "hex",
  "prometheus",
@@ -1216,6 +1240,10 @@ dependencies = [
  "sqlx",
  "tokio",
 ]
+
+[[package]]
+name = "bitmagnet-lock-order"
+version = "0.1.0"
 
 [[package]]
 name = "bitmagnet-metadata-exchange"
@@ -1230,6 +1258,7 @@ name = "bitmagnet-metainfo"
 version = "0.1.0"
 dependencies = [
  "bendy",
+ "bitmagnet-campaign",
  "sha1 0.10.7",
  "sha2 0.10.9",
  "thiserror 2.0.18",
@@ -1254,12 +1283,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "arrow 55.2.0",
+ "bitmagnet-campaign",
  "bitmagnet-common",
  "bitmagnet-db",
  "bitmagnet-model",
  "clap",
  "duckdb",
- "ephyra",
  "hex",
  "libc",
  "parquet",
@@ -1278,6 +1307,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "bitmagnet-blocking",
+ "bitmagnet-campaign",
  "bitmagnet-classifier",
  "bitmagnet-commit-trace",
  "bitmagnet-common",
@@ -1293,7 +1323,6 @@ dependencies = [
  "bitmagnet-tmdb",
  "chrono",
  "clap",
- "ephyra",
  "fastrand",
  "futures",
  "hex",
@@ -1345,9 +1374,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bitmagnet-batch-plan",
+ "bitmagnet-campaign",
  "bitmagnet-db",
  "chrono",
- "ephyra",
  "fastrand",
  "futures",
  "hex",
@@ -1395,6 +1424,7 @@ name = "bitmagnet-search"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bitmagnet-campaign",
  "bitmagnet-common",
  "bitmagnet-db",
  "bitmagnet-fts",
@@ -1402,7 +1432,6 @@ dependencies = [
  "bitmagnet-program",
  "bitmagnet-proto",
  "clap",
- "ephyra",
  "fst",
  "futures",
  "memmap2",
@@ -1467,6 +1496,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "bitmagnet-blocking",
  "bitmagnet-classifier",
  "bitmagnet-common",
  "bitmagnet-db",
@@ -1567,13 +1597,13 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
+ "bitmagnet-campaign",
  "bitmagnet-common",
  "bitmagnet-db",
  "bitmagnet-program",
  "bitmagnet-search-query",
  "chrono",
  "clap",
- "ephyra",
  "form_urlencoded",
  "percent-encoding",
  "prometheus",

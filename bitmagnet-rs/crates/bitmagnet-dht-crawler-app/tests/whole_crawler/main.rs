@@ -6,9 +6,14 @@
 #![cfg(target_os = "linux")]
 
 mod client;
+#[path = "../../../bitmagnet-processor/tests/worker_pg/commit_proxy.rs"]
+#[allow(dead_code)] // Its other users need more of it.
+mod commit_proxy;
 mod crawlers;
+mod crowded;
 mod database;
 mod enclosed;
+mod generated;
 mod network;
 mod peer;
 mod run;
@@ -20,6 +25,7 @@ mod support;
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::net::Ipv4Addr;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use bitmagnet_crawler_network::{
@@ -27,7 +33,7 @@ use bitmagnet_crawler_network::{
 };
 use crawlers::Program;
 use network::{Asks, Event, Network, Places};
-use run::Wanted;
+use run::{Case, Trouble, Wanted, SCALING_FACTOR};
 use tokio::runtime::Runtime;
 
 fn runtime() -> Runtime {
@@ -36,6 +42,14 @@ fn runtime() -> Runtime {
         .enable_all()
         .build()
         .unwrap()
+}
+
+/// Whoever starts crawlers holds this. Side by side, the tests would take each other's addresses, and
+/// one after the other because of `--test-threads=1`, they print in a way that `campaigns.py` can't read.
+fn alone() -> MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    // It guards nothing that a test that failed could have left broken.
+    ALONE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Addresses for tests that don't leave this machine. No crawler would take them.
@@ -98,6 +112,10 @@ fn a_node_tells_what_it_knows() {
                 ];
                 let answer = client::ask(node, "get_peers", &about[..1]).await.unwrap();
                 let answer = answer.get("r").unwrap();
+                if network::is_a_rumour(&hash) {
+                    assert!(answer.get("values").is_none());
+                    continue;
+                }
                 let Some(Value::List(peers)) = answer.get("values") else {
                     panic!("no peers");
                 };
@@ -148,6 +166,7 @@ fn a_node_does_what_its_world_says() {
         let world = World {
             nodes,
             torrents: vec![torrent],
+            ..World::default()
         };
         let hash = world.torrents[0].info.hashes()[0];
         let places = on_loopback(16_882);
@@ -191,17 +210,32 @@ fn a_torrent_appears_at_its_time() {
         let world = World {
             nodes: vec![Node::good([1; 20], vec![HashOf::first(0)])],
             torrents: vec![torrent],
+            ..World::default()
         };
         let network = Network::start(world, on_loopback(16_883)).await.unwrap();
         let samples = async || {
             let target = [("target", Value::bytes([5; 20]))];
             let answer = client::ask(network.first_node(), "sample_infohashes", &target).await;
             let answer = answer.unwrap().get("r").unwrap().get("samples").cloned();
-            answer.unwrap().as_bytes().unwrap().len()
+            let samples = answer
+                .unwrap()
+                .as_bytes()
+                .unwrap()
+                .as_chunks::<20>()
+                .0
+                .to_vec();
+            let (rumours, there): (Vec<_>, Vec<_>) =
+                samples.into_iter().partition(network::is_a_rumour);
+            assert_eq!(rumours.len(), 1);
+            (rumours[0], there.len())
         };
-        assert_eq!(samples().await, 0);
+        let (first, there) = samples().await;
+        assert_eq!(there, 0);
         tokio::time::sleep(Duration::from_secs(2)).await;
-        assert_eq!(samples().await, 20);
+        let (second, there) = samples().await;
+        assert_eq!(there, 1);
+        // Each answer has something new.
+        assert_ne!(first, second);
     });
 }
 
@@ -226,6 +260,7 @@ fn a_peer_does_what_its_world_says() {
         let world = World {
             nodes: Vec::new(),
             torrents: vec![torrent],
+            ..World::default()
         };
         let places = on_loopback(16_884);
         let network = Network::start(world, places).await.unwrap();
@@ -257,6 +292,7 @@ fn a_peer_does_what_its_world_says() {
 #[test]
 #[ignore = "requires a network namespace, BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL and BITMAGNET_GO_PROGRAM"]
 fn both_crawlers_save_the_same_torrents() {
+    let _alone = alone();
     let (world, welcome) = small::world();
     // What is expected of a world is worked out from it. Here it's written by hand as well.
     for number in 0..world.torrents.len() {
@@ -267,8 +303,21 @@ fn both_crawlers_save_the_same_torrents() {
             "{number}"
         );
     }
-    let outcomes = run::crawl(std::slice::from_ref(&world));
-    run::compare(&world, &outcomes[0]).unwrap();
+    let small = Case {
+        world,
+        trouble: Trouble::None,
+        scaling_factor: SCALING_FACTOR,
+    };
+    let cases = [small, crowded::case()];
+    let outcomes = run::crawl(&cases);
+    for (case, outcomes) in cases.iter().zip(&outcomes) {
+        run::compare(case, outcomes).unwrap();
+    }
+    for (program, outcome) in Program::BOTH.iter().zip(&outcomes[1]) {
+        let met = outcome.seen.count(crowded::is_silent);
+        println!("{program:?} connected to {met} silent peers.");
+        assert!(met > crowded::PLACES, "{program:?}");
+    }
     for (program, outcome) in Program::BOTH.iter().zip(&outcomes[0]) {
         let gave = outcome.seen.count(|event| matches!(event, Event::Gave(..)));
         let connected = outcome
