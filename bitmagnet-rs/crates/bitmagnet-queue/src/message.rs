@@ -302,6 +302,10 @@ impl ProcessTorrentBatchParams {
 /// `process_torrent_batch` queue name (`batch/message.go:12`).
 pub const PROCESS_TORRENT_BATCH: &str = "process_torrent_batch";
 
+/// How many torrents a batch puts into one job, unless it asks for fewer. A job has ten minutes for all
+/// of its torrents, so with this many there are six seconds for each.
+pub(crate) const MOST_TORRENTS_PER_JOB: u64 = 100;
+
 /// Build a `process_torrent_batch` job. Mirrors `batch.NewQueueJob`: injects
 /// `BatchSize=100`, `ChunkSize=10000` (when zero) **before** marshaling, then
 /// `MaxRetries(2)` (`batch/message.go:42-55`).
@@ -314,7 +318,7 @@ pub fn process_torrent_batch_job(
 ) -> Result<QueueJob, JobError> {
     let mut params = params.clone();
     if params.batch_size == 0 {
-        params.batch_size = 100;
+        params.batch_size = MOST_TORRENTS_PER_JOB;
     }
     if params.chunk_size == 0 {
         params.chunk_size = 10_000;

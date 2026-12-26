@@ -32,3 +32,6 @@ type Rules = {
   /** After this time nobody waits for an answer any more. It is longer than the server's own limit. */
   timeLimitMs: number;
 };
+
+/** For the app, an empty list means all. The servers want no list then. */
+export const unlessEmpty = <T>(list: T[]) => (list.length > 0 ? list : undefined);
