@@ -1,6 +1,6 @@
 // The JSON API of the Rust server. Its types are generated from the server's own description.
 
-import type { Backend, HttpRequest, Operation, OperationName } from "./backend";
+import type { Backend, HttpRequest, Operation } from "./backend";
 import { type Failure, OTHER_SERVER } from "./failure";
 import type { components, paths } from "./generated/openapi";
 import type {
@@ -214,5 +214,3 @@ export const json: Backend<Ready> = {
   },
   timeLimitMs: TIME_LIMIT_MS,
 };
-
-export type MissingInJson = Exclude<OperationName, Ready>;
