@@ -1,5 +1,6 @@
 //! What the tests with a live PostgreSQL share.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use sqlx::postgres::PgConnectOptions;
@@ -13,6 +14,9 @@ pub(crate) struct Proxy {
     answers: Semaphore,
     /// Told when an answer has to wait.
     pub(crate) holds: Notify,
+    connections: AtomicUsize,
+    /// As many of the first connections never hear anything again.
+    silent: AtomicUsize,
 }
 
 impl Proxy {
@@ -26,6 +30,8 @@ impl Proxy {
         let proxy = Arc::new(Self {
             answers: Semaphore::new(Self::OPEN),
             holds: Notify::new(),
+            connections: AtomicUsize::new(0),
+            silent: AtomicUsize::new(0),
         });
         let accepting = Arc::clone(&proxy);
         tokio::spawn(async move {
@@ -36,7 +42,8 @@ impl Proxy {
                 tokio::spawn(async move {
                     let _ = copy(&mut requests, &mut to_server).await;
                 });
-                tokio::spawn(Arc::clone(&accepting).answer(server, client));
+                let number = accepting.connections.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(Arc::clone(&accepting).answer(number, server, client));
             }
         });
         (proxy, options.host("127.0.0.1").port(port))
@@ -44,6 +51,7 @@ impl Proxy {
 
     async fn answer(
         self: Arc<Self>,
+        number: usize,
         mut server: tokio::net::tcp::OwnedReadHalf,
         mut client: tokio::net::tcp::OwnedWriteHalf,
     ) {
@@ -53,6 +61,10 @@ impl Proxy {
                 self.holds.notify_one();
             }
             self.answers.acquire().await.expect("open").forget();
+            if number < self.silent.load(Ordering::SeqCst) {
+                // Nobody closes it, and nobody hears anything on it.
+                std::future::pending::<()>().await;
+            }
             if client.write_all(&answer[..length]).await.is_err() {
                 return;
             }
@@ -63,6 +75,13 @@ impl Proxy {
     pub(crate) fn hold_after(&self, answers: usize) {
         self.answers.forget_permits(Self::OPEN);
         self.answers.add_permits(answers);
+    }
+
+    /// Whoever is connected now stays connected and never hears anything again. New connections work.
+    #[allow(dead_code)] // Only `connections_pg` needs it.
+    pub(crate) fn silence(&self) {
+        let connections = self.connections.load(Ordering::SeqCst);
+        self.silent.store(connections, Ordering::SeqCst);
     }
 
     pub(crate) fn open(&self) {
