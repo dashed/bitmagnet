@@ -176,12 +176,20 @@ jobs:
   assurance:
     name: assurance matrix
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
       # Whoever changes the line of a planted bug changes its list too. This doesn't say whether it is still caught.
       - run: ../docs/dev/rust-rewrite/spec/planted_bugs.py fit
       - run: ../docs/dev/rust-rewrite/spec/assurance.py check
       - run: ../docs/dev/rust-rewrite/spec/assurance.py controls
+      # Only warns, as no change is to blame for it. planted-nightly.yml fails.
+      - name: Say which lists of planted bugs have had no good run in 14 days
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ../docs/dev/rust-rewrite/spec/planted_runs.py late
 
   test:
     name: test
