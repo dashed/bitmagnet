@@ -1577,6 +1577,8 @@ test busy_crawler_with_room_for_two {
 test busy_crawler_in_doubt {
     ..busy_crawler_with_room_for_two;
     model = busy_in_doubt;
+    // As in busy_crawler, an early stop is possible but excluded to fill the queues.
+    disabled_every = 0;
 }
 
 // Broken on purpose.
