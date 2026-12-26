@@ -559,7 +559,7 @@ impl RequestMetaInfoAttemptObserver for Attempts<'_> {
         for cause in causes(&*error) {
             // Whatever else is wrong with the metadata, it has the right hash.
             self.was_unreadable |= cause
-                .downcast_ref()
+                .downcast_ref::<ParseInfoError>()
                 .is_some_and(|why| *why != ParseInfoError::WrongHash);
             self.was_busy |= matches!(
                 cause.downcast_ref(),
@@ -1169,7 +1169,7 @@ mod tests {
                     }))
                 }),
                 checker(|info| {
-                    if *info == *banned_info() {
+                    if info == banned_info().info() {
                         Err(boxed_error("banned"))
                     } else {
                         Ok(())
