@@ -35,11 +35,11 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+bitmagnet-campaign = { path = "../bitmagnet-campaign" }
 anyhow.workspace = true
 bitmagnet-commit-trace = { path = "../bitmagnet-commit-trace" }
 bitmagnet-dht-crawler = { path = "../bitmagnet-dht-crawler", features = ["test-support"] }
 bitmagnet-program = { path = "../bitmagnet-program", features = ["test-support"] }
-ephyra = "=0.0.1"
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true

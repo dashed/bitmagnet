@@ -8,10 +8,11 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bitmagnet_campaign::prelude::gens;
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::{assert_seen, Refusal, Seen};
 use bitmagnet_dht::Id20;
 use bitmagnet_dht_crawler::DhtInfoHashTriageStats;
-use ephyra::prelude::*;
-use ephyra::{gens, TestResult};
 
 use super::triage::{
     hash_of, Files, Maybe, Mistake, Outcome, Row, Trouble, World, FILES_SAVED, OLD_AFTER,
@@ -260,7 +261,8 @@ fn what_became_of_the_places(stats: DhtInfoHashTriageStats) -> DhtInfoHashTriage
     }
 }
 
-async fn run(world: &World, batch: &Batch, number: u64) -> anyhow::Result<Result<(), String>> {
+/// Has the real triage sort out the batch, and says what became of it.
+async fn sort_out(world: &World, batch: &Batch, number: u64) -> anyhow::Result<Outcome> {
     let mut hashes: Vec<Id20> = Vec::new();
     for (index, kind) in batch.hashes.iter().enumerate() {
         let hash = hash_of(&format!("{index} of batch {number}"));
@@ -277,16 +279,39 @@ async fn run(world: &World, batch: &Batch, number: u64) -> anyhow::Result<Result
         }
     }
     let places: Vec<_> = batch.places.iter().map(|hash| hashes[*hash]).collect();
-    let mut became = world
+    world
         .sort_out(&places, batch.trouble, batch.turned, Mistake::None)
-        .await?;
+        .await
+}
+
+fn judge(batch: &Batch, mut became: Outcome) -> Result<Seen, Refusal> {
+    let second_fails = became.left.other_hash_lookup_failures > 0;
     became.left = what_became_of_the_places(became.left);
     let expected = expected(batch);
-    Ok(if became == expected {
-        Ok(())
+    let reason = if became.peers != expected.peers {
+        "other hashes go to their peers"
+    } else if became.counts != expected.counts {
+        "other hashes go for their counts"
     } else {
-        Err(format!("{became:?}, and not {expected:?}"))
-    })
+        "a hash left for another reason"
+    };
+    if became != expected {
+        let shown = format!("{became:?}, and not {expected:?}");
+        return Err(Refusal::new(reason, shown));
+    }
+    let mut seen = Seen::nothing();
+    let left = &became.left;
+    seen.mark(!became.peers.is_empty(), "peers are asked");
+    seen.mark(!became.counts.is_empty(), "counts are asked for");
+    seen.mark(left.input_duplicates_dropped > 0, "a hash comes twice");
+    seen.mark(left.blocked > 0, "a hash is blocked");
+    seen.mark(left.known > 0, "a hash is known");
+    seen.mark(left.known_other_name > 0, "a hash is known elsewhere");
+    seen.mark(left.filter_failure_dropped > 0, "the filter fails");
+    seen.mark(left.filter_contract_dropped > 0, "the filter lies");
+    seen.mark(left.lookup_failure_dropped > 0, "the lookup fails");
+    seen.mark(second_fails, "the second lookup fails");
+    Ok(seen)
 }
 
 #[test]
@@ -307,33 +332,17 @@ fn each_hash_of_a_batch_goes_where_it_has_to() {
         .tests(batches)
         .timeout(Duration::from_secs(300))
         .no_regressions();
-    let report = check(&config, batch.with_shrink(shrink), |batch: Batch| {
+    let batches = batch.with_shrink(shrink);
+    let report = bitmagnet_campaign::run(&config, batches, |batch: Batch| {
         // Its hashes are new to the database, also while a failure is made smaller.
         let number = number.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let expected = expected(&batch);
-        let left = expected.left;
-        classify(!expected.peers.is_empty(), "peers are asked");
-        classify(!expected.counts.is_empty(), "counts are asked for");
-        classify(left.input_duplicates_dropped > 0, "a hash comes twice");
-        classify(left.blocked > 0, "a hash is blocked");
-        classify(left.known > 0, "a hash is known");
-        classify(left.known_other_name > 0, "a hash is known elsewhere");
-        classify(left.filter_failure_dropped > 0, "the filter fails");
-        classify(left.filter_contract_dropped > 0, "the filter lies");
-        classify(left.lookup_failure_dropped > 0, "the lookup fails");
-        classify(
-            batch.trouble == Trouble::OtherHashFails,
-            "the second lookup fails",
-        );
-        match runtime.block_on(run(&world, &batch, number)) {
-            Ok(Ok(())) => TestResult::Pass,
-            Ok(Err(why)) => TestResult::fail(why),
-            Err(error) => TestResult::fail(format!("{error:#}")),
-        }
+        let became = runtime.block_on(sort_out(&world, &batch, number));
+        judge(
+            &batch,
+            became.map_err(|error| Refusal::from_message(format!("{error:#}")))?,
+        )
     });
-    println!("{report}");
-    report.assert_passed();
-    for common in [
+    let labels = [
         "peers are asked",
         "counts are asked for",
         "a hash comes twice",
@@ -344,9 +353,8 @@ fn each_hash_of_a_batch_goes_where_it_has_to() {
         "the filter lies",
         "the lookup fails",
         "the second lookup fails",
-    ] {
-        assert!(report.labels.contains_key(common), "no batch had: {common}");
-    }
+    ];
+    assert_seen(&report, labels.map(|label| (label, 1)));
     let world = Arc::into_inner(world).expect("nothing uses it any more");
     runtime.block_on(world.database.drop());
 }
