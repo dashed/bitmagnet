@@ -1,16 +1,17 @@
 //! Saves a batch, in parts if it must.
 //!
 //! One item that can't be saved costs no other one, and a database that can't save for a while costs
-//! nothing. **Each item ends exactly once: as saved, as refused with the reason, or as unknown.**
+//! nothing. **Each item ends exactly once: as saved, as refused with the reason, or as unknown.** Nothing
+//! that may be saved ends as refused. Only if it makes a difference whether something is saved twice, a
+//! whole part ends as unknown together.
 //!
 //! What follows from an error is decided in `bitmagnet-save-tries`. [`SavesInParts::save`] is the loop
 //! around that decision: it has the batch and the clock. It halves what is to blame, tries again what is
 //! not, and asks the database whether it can save anything before it gives something up.
 //!
 //! **While the database can save nothing, this waits, and has no limit.** Whoever has one drops the
-//! future. Then the items that have not ended are not saved, except for one part: if
-//! [`SaveInParts::save`] was at work on it, or has ever said [`SaveError::Unknown`] about it, it may be
-//! saved.
+//! future. Then the items that have not ended are not saved, but for two kinds that may be: those that
+//! [`SaveInParts::save`] was at work on, and those about which it has ever said [`SaveError::Unknown`].
 
 use std::future::Future;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -293,14 +294,17 @@ mod tests {
         saves.in_the_way()
     }
 
-    /// Whichever of up to six items are refused or too slow.
+    /// Whichever of up to six items are refused or too slow, also if the first try may have saved them.
     #[tokio::test(start_paused = true)]
     async fn a_bad_item_costs_no_other_and_each_ends_once_in_order() {
         for items in 0..=6_u32 {
-            for kinds in 0..3_u32.pow(items) {
+            for kinds in 0..2 * 3_u32.pow(items) {
+                let is_in_doubt = kinds >= 3_u32.pow(items);
                 let kind = |item: u32| kinds / 3_u32.pow(item) % 3;
                 let of_kind = |wanted| (0..items).filter(move |item| kind(*item) == wanted);
+                let lost = is_in_doubt.then_some(SaveError::Unknown as Means);
                 let mut numbers = Numbers::<true> {
+                    says: lost.into_iter().collect(),
                     refused: of_kind(1).collect(),
                     slow: of_kind(2).collect(),
                     ..Numbers::default()
@@ -315,10 +319,12 @@ mod tests {
                 }
                 assert_eq!(order, (0..items).collect::<Vec<_>>(), "{kinds}");
                 let expected = (0..items).map(|item| {
-                    let end = match kind(item) {
-                        0 => "saved".to_owned(),
-                        1 => format!("refused: no {item}"),
-                        _ => format!("gave up, too much at once: slow {item}"),
+                    let end = match (kind(item), is_in_doubt) {
+                        (0, _) => "saved".to_owned(),
+                        (1, false) => format!("refused: no {item}"),
+                        (1, true) => format!("saved or not, refused: no {item}"),
+                        (_, false) => format!("gave up, too much at once: slow {item}"),
+                        (_, true) => format!("saved or not, too much at once: slow {item}"),
                     };
                     (item, end)
                 });
@@ -386,17 +392,31 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn what_may_be_saved_stays_whole_and_is_not_refused() {
+    async fn what_may_be_saved_is_halved_and_not_said_to_be_refused() {
         let mut numbers = Numbers::<true> {
             says: VecDeque::from([SaveError::Unknown as Means]),
             refused: BTreeSet::from([1]),
             ..Numbers::default()
         };
         let seen = save(&mut numbers, 3, 0).await;
-        assert_eq!(numbers.tried, vec![vec![0, 1, 2]; 3]);
-        let end = "saved or not, refused: no 1".to_owned();
-        assert_eq!(numbers.ended, [(vec![0, 1, 2], end)]);
-        assert_eq!(seen.halved, 0);
+        assert_eq!(
+            numbers.tried,
+            [
+                vec![0, 1, 2],
+                vec![0, 1, 2],
+                vec![0],
+                vec![1, 2],
+                vec![1],
+                vec![2]
+            ]
+        );
+        let ends = [
+            (vec![0], "saved".to_owned()),
+            (vec![1], "saved or not, refused: no 1".to_owned()),
+            (vec![2], "saved".to_owned()),
+        ];
+        assert_eq!(numbers.ended, ends);
+        assert_eq!(seen.halved, 2);
     }
 
     #[tokio::test(start_paused = true)]
