@@ -44,7 +44,7 @@ edits = [
 ]
 caught_by = [
   { program = "crawler", test = "request_meta_info::histories::each_hash_gets_what_its_metadata_deserves", property = "metadata_admission", message = "saved: {[" },
-  { program = "lookups", driver = "real_lookups_one_by_one", ends = "diverges", at = "asks" },
+  { program = "lookups", driver = "real_lookups_check_texts", ends = "diverges", at = "asks" },
 ]
 
 [[bugs]]
@@ -55,7 +55,7 @@ edits = [
 ]
 caught_by = [
   { program = "crawler", test = "request_meta_info::histories::each_hash_gets_what_its_metadata_deserves", property = "metadata_admission", message = "saved: {[" },
-  { program = "lookups", driver = "real_lookups_one_by_one", ends = "diverges", at = "asks" },
+  { program = "lookups", driver = "real_lookups_check_texts", ends = "diverges", at = "asks" },
 ]
 
 [[bugs]]

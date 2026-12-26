@@ -1937,7 +1937,9 @@ bytes of a peer to an `Admitted`, and only an `Admitted` can be handed to the sa
 `drive-metadata-admission.sh` takes the model's steps with the real stage, requester, parser, rules and memory budget.
 The peers, the database and the clock are the driver's, and it says which address is busy. `drive.rs` makes real metadata for each defect, in both
 versions. Two defects stay in the model alone: a mistake of our parser, since we know of none, and files that are too
-large together. The parser refuses those itself, before the rules see them.
+large together. The parser refuses those itself, before the rules see them. A separate run, `real_lookups_check_texts`,
+saves one valid torrent and then blocks three. Two have a path with invalid UTF-8 and one has a zero byte in its
+name. The driver always reaches all three cases in the same order.
 
 `request_meta_info/histories.rs` has 1,000 lookups of Ephyra, with up to five hashes at once and peers on 127.0.0.1. The
 names, sizes and texts are at the limits, one step to either side. What each hash deserves is worked out from its

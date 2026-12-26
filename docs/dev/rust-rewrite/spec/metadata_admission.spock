@@ -434,6 +434,17 @@ impl State {
         }
     }
 
+    // The first hash can be saved. All the others must be blocked. With one answer for each
+    // and no stops, every lookup finishes before the next one starts.
+    action reads_texts(self) -> State {
+        any {
+            self.finds(1),
+            self.asks(TheMetadata),
+            self.blocks(true),
+            self.another_hash({NoText}, true),
+        }
+    }
+
     fn is_only_for_tests(self) -> Bool {
         true
     }
@@ -796,6 +807,11 @@ model driven_one_by_one {
     };
 }
 
+model driven_texts {
+    ..driven;
+    next = State::reads_texts;
+}
+
 test real_lookups {
     model = driven;
     mode = drive;
@@ -818,6 +834,16 @@ test real_lookups_to_every_corner {
 test real_lookups_one_by_one {
     ..real_lookups;
     model = driven_one_by_one;
+}
+
+// The driver gives the first two NoText hashes a path with bad UTF-8 and the third a name with
+// a zero byte. It takes two steps to save the first torrent, then four for each of the three refusals.
+test real_lookups_check_texts {
+    ..real_lookups;
+    model = driven_texts;
+    steps = 14;
+    seeds = 1;
+    disabled_every = 0;
 }
 
 // Crawlers that are wrong.
