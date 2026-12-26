@@ -48,6 +48,7 @@ on:
       - "Makefile"
       - ".github/actions/**"
       - ".github/changed.py"
+      - ".github/go_tests.py"
       - ".github/workflows/rust.yml"
   pull_request:
     paths:
@@ -86,6 +87,7 @@ on:
       - "Makefile"
       - ".github/actions/**"
       - ".github/changed.py"
+      - ".github/go_tests.py"
       - ".github/workflows/rust.yml"
 
 permissions:
@@ -1298,17 +1300,17 @@ jobs:
       - name: Run the Go importer's PostgreSQL tests
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
-        run: go test -race -tags integration -count=1 ./internal/importer/...
+        run: .github/go_tests.py go test -race -tags integration -count=1 ./internal/importer/...
       - name: Run the Go blocking manager's PostgreSQL tests
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
-        run: go test -tags integration -count=1 -run 'FailedDeletion|AFlushWithoutAConnection|LostCommit|FlushesWait' ./internal/blocking
+        run: .github/go_tests.py go test -tags integration -count=1 -run 'FailedDeletion|AFlushWithoutAConnection|LostCommit|FlushesWait' ./internal/blocking
       - name: Run the Go queue's PostgreSQL tests, and drive the real programs through their Spock models
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         run: |
-          go test -tags integration -count=1 ./internal/database/postgres ./internal/queue ./internal/queue/manager \
-            ./internal/queue/server \
+          .github/go_tests.py go test -tags integration -count=1 \
+            ./internal/database/postgres ./internal/queue ./internal/queue/manager ./internal/queue/server \
             ./internal/processor/batch/queue ./internal/dhtcrawler ./internal/metrics/...
           docs/dev/rust-rewrite/spec/campaigns.py drivers
       - name: Compare what ran with campaigns.txt
