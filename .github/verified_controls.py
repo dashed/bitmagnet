@@ -9,6 +9,7 @@ from pathlib import Path
 from zipfile import ZipFile
 
 import verified
+from by_hand import asked, by_hand as jobs_by_hand, chosen, condition
 from verified import WORKFLOWS, git, judge, judge_head, judge_line, names, needed_by, replaced, triggers
 
 COMMIT, OTHER = "a" * 40, "b" * 40
@@ -414,6 +415,25 @@ def control_judge():
         jobs = verified.spare("ghcr.yml", "push")
         if (verified.without(jobs, "ghcr.yml", "push", run, checks)[0]["status"] == "completed") != expected:
             yield f"only the images {jobs} are there: expected {expected}"
+
+
+def control_started_by_hand():
+    """A run that somebody has started changes no answer, whatever it says and whatever its file is. by-hand.yml runs
+    the jobs of rust.yml, so its lists of tests and its names of jobs look like those that count."""
+    for fault, event, _ in FAULTS:
+        for path in (RUST, WORKFLOWS + "by-hand.yml"):
+            for end in ("success", "failure", "cancelled", None):
+                for inside in ("", "by hand / "):
+                    world = World(event)
+                    if fault:
+                        fault(world)
+                    before, compared = world.wrong(), world.compared
+                    world.run(900, path, {inside + job: end for job in ("clippy", "test", PUBLISH)}, conclusion=end,
+                              event="workflow_dispatch", status="completed" if end else "in_progress")
+                    world.records[world.check(f"{inside}clippy", 900)["id"]] = [{"jobs": ["test"], "since": OTHER}]
+                    if (after := world.wrong()) != before or world.compared != 2 * compared:
+                        yield (f"{fault and fault.__name__}, {event}, and {path} by hand ends with {end}: "
+                               f"expected {before}, found {after}")
 
 
 def control_faults():
@@ -1051,7 +1071,7 @@ def control_workflows():
     if with_list != (needed := {job for job, part in runs.items() if re.search(
             r"campaigns\.py (start|ignored)\b", part)}):
         yield f"rust.yml: these jobs run tests and upload no list, or the other way round: {with_list ^ needed}"
-    if may_skip := {job for job in with_list if re.search(r"(?m)^    if:", runs[job])} ^ verified.LEFT_OUT.keys():
+    if may_skip := {job for job in with_list if condition(runs[job]) != asked(job)} ^ verified.LEFT_OUT.keys():
         yield f"LEFT_OUT is not what a pull request can leave out: {may_skip}"
     for job, binary in verified.LEFT_OUT.items():
         if f" --test {binary} " not in runs[job]:
@@ -1065,8 +1085,7 @@ def control_workflows():
                 continue
             if re.search(r"changed\.py (jobs|images|proofs)\b", part):
                 asks.add(called[job[1]])
-            condition = re.search(r"(?m)^    if:(.*(?:\n      .*)*)", part)
-            if condition and re.search(r"github\.(event_name|ref)\b", condition[1]):
+            if re.search(r"github\.(event_name|ref)\b", condition(part)):
                 elsewhere.add(called[job[1]])
             if "docker buildx imagetools " in part:
                 publishes[path.name] = called[job[1]]
@@ -1092,6 +1111,7 @@ def control_workflows():
     if elsewhere != verified.ELSEWHERE.keys():
         yield f"ELSEWHERE is not what depends on the event: {elsewhere ^ verified.ELSEWHERE.keys()}"
     yield from wrong_by_hand((verified.ROOT / WORKFLOWS / "compile.yml").read_text(), runs)
+    yield from wrong_jobs_by_hand(*((verified.ROOT / WORKFLOWS / name).read_text() for name in BY_HAND))
     waits = (verified.ROOT / WORKFLOWS / "verified.yml").read_text().partition("types:")[0]
     own = re.findall(r"(?m)^      - (.+)$", waits)
     if set(own) != listed:
@@ -1188,6 +1208,75 @@ def control_by_hand():
             yield f"compile.yml: nobody notices `{after.strip() or 'nothing'}` instead of `{before.strip()}`"
 
 
+# Which workflow starts the jobs of the other.
+BY_HAND = "by-hand.yml", verified.LISTS
+
+
+def rights(text):
+    """What each `permissions:` of a workflow allows, as pairs."""
+    return {(name, level) for block in re.findall(r"(?m)^ *permissions:\n((?:\s+(?:#.*|[\w-]+: \w+)\n)+)", text)
+            for name, level in re.findall(r"(?m)^\s+([\w-]+): (\w+)$", block)}
+
+
+def wrong_jobs_by_hand(starts, needed):
+    """by-hand.yml only starts the jobs that somebody has named, and must not touch the runs that count."""
+    if triggers(starts).keys() != {"workflow_dispatch"}:
+        yield "by-hand.yml: only somebody may start it, because a run by hand is evidence for nothing"
+    if triggers(needed).keys() != {"push", "pull_request", "workflow_call"}:
+        yield "rust.yml: only a push, a pull request and by-hand.yml may start it"
+    groups = [re.search(r"(?m)^concurrency:\n(?:  #.*\n)*  group: (.+)$", text)[1] for text in (starts, needed)]
+    if groups != ["by-hand-${{ github.ref }}", "rust-${{ github.event_name == 'push' && github.sha || github.ref }}"]:
+        yield f"by-hand.yml and rust.yml: does one end the runs of the other? Their groups are {groups}"
+    if ("\n    uses: ./.github/workflows/rust.yml\n    with:\n      jobs: ${{ needs.names.outputs.jobs }}\n"
+            not in starts):
+        yield "by-hand.yml does not start the jobs of rust.yml that by_hand.py gives"
+    # GitHub starts nothing at all then.
+    order = ["none", "read", "write"]
+    gives = dict(rights(starts.partition("\n  rust:\n")[2]))
+    if more := {f"{name}: {level}" for name, level in rights(needed)
+                if order.index(level) > order.index(gives.get(name, "none"))}:
+        yield f"by-hand.yml: jobs in rust.yml ask for more than it gives: {sorted(more)}"
+    can = jobs_by_hand(needed)
+    for job, name in names(needed).items():
+        if job not in can and name != verified.PUBLISHES[verified.LISTS]:
+            yield (f"rust.yml: {job} would also run if somebody asks for other jobs by hand. Its condition is, or "
+                   f"begins with: {asked(job)}")
+        for other in can.get(job, ()):
+            if other not in can:
+                yield f"rust.yml: {job} needs {other}, which does not run by hand"
+
+
+def control_jobs_by_hand():
+    """Whether `wrong_jobs_by_hand` sees each of these, and what by_hand.py makes of names."""
+    starts, needed = ((verified.ROOT / WORKFLOWS / name).read_text() for name in BY_HAND)
+    for number, before, after in (
+            (0, "  workflow_dispatch:\n", "  push:\n  workflow_dispatch:\n"),
+            (0, "group: by-hand-", "group: rust-"),
+            (0, "jobs: ${{ needs.names.outputs.jobs }}", "jobs: ${{ inputs.jobs }}"),
+            (0, "      packages: write\n", ""), (0, "      actions: write\n", "      actions: read\n"),
+            (1, "  workflow_call:\n", "  workflow_dispatch:\n"),
+            (1, "  workflow_call:\n", "  workflow_dispatch:\n  workflow_call:\n"),
+            (1, "github.sha || github.ref", "github.sha || github.head_ref"),
+            (1, f"    if: {asked('test-pg')}\n", ""), (1, asked("test-pg"), asked("drive-pg")),
+            (1, asked("test-pg"), asked("test-pg") + " || true"), (1, asked("test-pg"), "true || " + asked("test-pg")),
+            (1, f"{asked('docker')}\n      && ", ""), (1, "\n  test-pg:\n", "\n  test-new:\n"),
+            (1, f"    if: {asked('images')}\n", ""),
+            (1, "\n    permissions:\n      contents: read\n", "\n    permissions:\n      contents: write\n")):
+        texts = [starts, needed]
+        texts[number] = texts[number].replace(before, after, 1)
+        if texts == [starts, needed] or not list(wrong_jobs_by_hand(*texts)):
+            yield f"{BY_HAND[number]}: nobody notices `{after.strip() or 'nothing'}` instead of `{before.strip()}`"
+    jobs = {"a": [], "b": ["c"], "c": ["a"]}
+    for asks, expected in ((["a"], ",a,"), (["b"], ",a,b,c,"), (["c", "a", "c"], ",a,c,"),
+                           ([], None), (["a", "d"], None), (["A"], None), ([","], None)):
+        try:
+            found = chosen(asks, jobs)
+        except SystemExit:
+            found = None
+        if found != expected:
+            yield f"by_hand.py, {asks}: expected {expected}, found {found}"
+
+
 def control_states():
     """What GitHub shows on a commit."""
     for kinds, in_the_middle, expected in (
@@ -1201,7 +1290,8 @@ def control_states():
 
 def controls():
     wrong = [wrong for control in (control_judge, control_lists, control_compare, control_answers, control_states,
-                                   control_workflows, control_by_hand, control_own_page) for wrong in control()]
+                                   control_workflows, control_by_hand, control_jobs_by_hand, control_started_by_hand,
+                                   control_own_page) for wrong in control()]
     here = verified.ROOT
     for control in (control_merges, control_page, control_readme, control_rows, control_line):
         with tempfile.TemporaryDirectory() as folder:
