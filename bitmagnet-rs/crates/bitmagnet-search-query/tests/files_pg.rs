@@ -127,7 +127,8 @@ async fn all_searches_know_how_many_files_there_are() {
     }
 
     let reader = || Reader::until(&pool, Instant::now() + Duration::from_secs(60));
-    let found = numbers_of_files(reader(), &info_hashes)
+    let snapshot = reader().snapshot().await.expect("snapshot");
+    let found = numbers_of_files(snapshot, &info_hashes)
         .await
         .expect("read");
     let ours = Criteria::torrent_content_info_hash_in(info_hashes.iter().copied());

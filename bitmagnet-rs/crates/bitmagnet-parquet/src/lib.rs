@@ -40,4 +40,5 @@ mod small_fold;
 pub mod verify;
 
 pub use decode::is_padding_path;
+pub use duck::SortLimits;
 pub use fact::SortMode;

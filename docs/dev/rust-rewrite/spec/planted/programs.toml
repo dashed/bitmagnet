@@ -3,6 +3,9 @@
 [programs.frame]
 cargo = "-p bitmagnet-program --lib"
 
+[programs.command]
+cargo = "-p bitmagnet-program --test command"
+
 [programs.api]
 cargo = "-p bitmagnet-api --test process"
 
@@ -194,10 +197,10 @@ caught_by = [
 name = "a part that is still there counts as gone"
 file = "crates/bitmagnet-program/src/frame.rs"
 edits = [
-  { old = "if part.ends_before(stop.end()).await.is_none() {", new = "if false {" },
+  { old = "is_gone &= part.ends_before(stop.end()).await.is_some();", new = "let _ = part.ends_before(stop.end()).await;" },
 ]
 caught_by = [
-  { program = "frame", test = "tests::a_part_that_blocks_its_thread_is_not_gone", message = "work: Ended(Ok(()))" },
+  { program = "frame", test = "tests::a_part_that_blocks_its_thread_is_not_gone", message = "work_is_gone: true" },
 ]
 
 [[bugs]]
@@ -211,11 +214,41 @@ caught_by = [
 ]
 
 [[bugs]]
-name = "a client that was cut hides a part that is still there"
-file = "crates/bitmagnet-program/src/frame.rs"
+name = "a second signal changes nothing"
+file = "crates/bitmagnet-program/src/stop.rs"
 edits = [
-  { old = "HttpEnd::Cut) if !work.may_still_run() =>", new = "HttpEnd::Cut) =>" },
+  { old = "let is_second = asked.signals == 2;", new = "let is_second = asked.signals == 3;" },
 ]
 caught_by = [
-  { program = "frame", test = "tests::a_client_that_is_cut_does_not_hide_a_part_that_is_still_there", message = "work: Dropped" },
+  { program = "command", test = "a_second_signal_leaves_it_a_moment", message = 'left: None right: Some("done")' },
+]
+
+[[bugs]]
+name = "a command goes on after its limit"
+file = "crates/bitmagnet-program/src/lib.rs"
+edits = [
+  { old = "work.ends_before(stop.time_to_drop()).await", new = "work.ends_before(std::future::pending()).await" },
+]
+caught_by = [
+  { program = "command", test = "it_is_dropped_at_its_limit", message = 'left: None right: Some("the command did not end in time' },
+]
+
+[[bugs]]
+name = "a command hears signals only once its work has begun"
+file = "crates/bitmagnet-program/src/lib.rs"
+edits = [
+  { old = """
+        let signals = Signals::install().context("could not install the signal handlers")?;
+        let stop = Stop::new(Times::new(Duration::ZERO, limit));
+        let _hears_signals = frame::hear(signals, &stop);
+        let mut work = Task::spawn(work(stop.clone()));
+""", new = """
+        let stop = Stop::new(Times::new(Duration::ZERO, limit));
+        let mut work = Task::spawn(work(stop.clone()));
+        let signals = Signals::install().context("could not install the signal handlers")?;
+        let _hears_signals = frame::hear(signals, &stop);
+""" },
+]
+caught_by = [
+  { program = "command", test = "it_hears_a_signal_that_comes_before_the_work_has_begun", message = 'left: None right: Some("done")' },
 ]

@@ -54,9 +54,12 @@ edits = [
   { old = "u64::from((score.to_bits() + (1 << (LOOSE_BITS - 1))) >> LOOSE_BITS)", new = "u64::from(score.to_bits())" },
 ]
 caught_by = [
-  { program = "pathsearch_order", test = "the_same_text_is_equal_in_every_segment", message = "segments " },
+  { program = "pathsearch_order", test = "the_same_text_is_equal_in_every_segment", message = "the same text is not equal in every segment" },
 ]
 
+# No driver sees this one. `by_a_word_that_all_have` has 400 more torrents, and by the formula of the score the better
+# text still is a step ahead of them: 2.6 steps of a 64th against 1.95. With the 4,000 of the unit test it is 0.26
+# against 0.2, and both are rounded to 0.
 [[bugs]]
 name = "scores are rounded to steps of one size"
 file = "crates/bitmagnet-search/src/pathsearch/best.rs"
@@ -65,7 +68,6 @@ edits = [
 ]
 caught_by = [
   { program = "best", test = "pathsearch::best::tests::only_torrents_that_are_equal_in_everything_cost_more", message = "looked_at: 4000, fetched: 100" },
-  { program = "path_pages", driver = "by_a_word_that_all_have", ends = "diverges", at = "init" },
 ]
 
 # A torrent that is written again comes to the front.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql/driver"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -76,32 +77,11 @@ func (c *crawler) persistTorrentBatch(ctx context.Context, is []infoHashWithMeta
 
 	var torrentPiecesToPersist []*model.TorrentPieces
 
-	var jobs []model.QueueJob
-
 	hashMap := make(map[protocol.ID]infoHashWithMetaInfo, len(is))
 
 	var hashesToClassify []protocol.ID
 
 	now := time.Now()
-
-	flushHashesToClassify := func() {
-		if len(hashesToClassify) > 0 {
-			job, err := processor.NewQueueJob(processor.MessageParams{
-				InfoHashes: hashesToClassify,
-			},
-				// delay the classifier by a minute to allow time for the S/L scrape:
-				model.QueueJobDelayBy(time.Minute),
-			)
-			if err != nil {
-				c.logger.Errorf("error creating queue job: %s", err.Error())
-			} else {
-				jobs = append(jobs, job)
-			}
-		}
-
-		hashesToClassify = make([]protocol.ID, 0, classifyBatchSize)
-	}
-	flushHashesToClassify()
 
 	// Collapse hybrid torrents discovered under BOTH their v1 and truncated-v2
 	// infohashes into a single row (first-one-wins). Only hybrids can reach this:
@@ -163,13 +143,13 @@ func (c *crawler) persistTorrentBatch(ctx context.Context, is []infoHashWithMeta
 			torrentsToPersist = append(torrentsToPersist, &t)
 
 			hashesToClassify = append(hashesToClassify, i.infoHash)
-			if len(hashesToClassify) >= classifyBatchSize {
-				flushHashesToClassify()
-			}
 		}
 	}
 
-	flushHashesToClassify()
+	jobs, err := classifyJobs(hashesToClassify)
+	if err != nil {
+		return err
+	}
 
 	save := func(tx *dao.Query) error {
 		if err := torrentPersistQuery(ctx, tx).CreateInBatches(torrentsToPersist, 100).Error; err != nil {
@@ -402,6 +382,27 @@ func buildTorrentFileSummary(
 }
 
 const classifyBatchSize = 100
+
+// classifyJobs makes the jobs that read these torrents, for the transaction that saves them. Without all of
+// them nothing may be saved: nobody would look for a torrent that has no job.
+func classifyJobs(infoHashes []protocol.ID) ([]model.QueueJob, error) {
+	jobs := make([]model.QueueJob, 0, len(infoHashes)/classifyBatchSize+1)
+
+	for part := range slices.Chunk(infoHashes, classifyBatchSize) {
+		job, err := processor.NewQueueJob(
+			processor.MessageParams{InfoHashes: part},
+			// delay the classifier by a minute to allow time for the S/L scrape:
+			model.QueueJobDelayBy(time.Minute),
+		)
+		if err != nil {
+			return nil, fmt.Errorf("error creating queue job: %w", err)
+		}
+
+		jobs = append(jobs, job)
+	}
+
+	return jobs, nil
+}
 
 // v2LookupChunkSize bounds the number of v2 hashes per dedup lookup query. The
 // persist batch is currently capped at 1000 (factory.go), so this is defensive

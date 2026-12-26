@@ -39,7 +39,8 @@ use bitmagnet_dht::{
     DhtDiscoveryStatsHandle, DhtInboundStats, DhtInboundStatsSnapshot, DhtInfoHashTriageInput,
     DhtOldestNodeFindProducerStats, DhtOldestNodePingProducerStats, DhtRuntime, DhtRuntimeClient,
     DhtRuntimeExit, DhtRuntimeHealthHandle, DhtRuntimeHealthSnapshot, DhtRuntimeHealthStatus,
-    DhtRuntimeStartError, DhtSampleInfoHashesProducerStats, DhtSampleInfoHashesWorkerStats, KTable,
+    DhtRuntimeStartError, DhtSampleInfoHashesProducerStats, DhtSampleInfoHashesWorkerStats,
+    DhtTriedInfoHashesCounts, KTable, NotAsked, NotAskedSnapshot,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
@@ -128,6 +129,8 @@ pub struct DhtCrawlerPipelineCompletedExit {
     pub downstream: DhtCrawlerPipelineDownstreamExits,
     /// Exact owned DHT runtime result after the drain and shutdown request.
     pub runtime: Result<DhtRuntimeExit, JoinError>,
+    /// See [`DhtCrawlerPipelineExit::is_clean_external_shutdown`].
+    pub is_clean: bool,
 }
 
 /// Terminal result of the staged pipeline supervisor.
@@ -140,6 +143,8 @@ pub enum DhtCrawlerPipelineExit {
     ShutdownBeforeStart {
         /// Exact owned DHT runtime result after the shutdown request.
         runtime: Result<DhtRuntimeExit, JoinError>,
+        /// See [`DhtCrawlerPipelineExit::is_clean_external_shutdown`].
+        is_clean: bool,
     },
     /// The pipeline started and retained every task's exact terminal result.
     Completed(Box<DhtCrawlerPipelineCompletedExit>),
@@ -148,45 +153,14 @@ pub enum DhtCrawlerPipelineExit {
 impl DhtCrawlerPipelineExit {
     /// Whether an external request produced a complete canonical drain.
     ///
-    /// A successful outer shutdown classification is not sufficient: every
-    /// nested maintenance and downstream child and the UDP runtime must also
-    /// retain the expected terminal evidence. A shutdown observed before task
-    /// start is clean only when the runtime shutdown completed successfully.
+    /// `Course::is_clean` decides it, from what each part said of its own end: every stage has
+    /// worked off its queue, no child of the maintenance had ended by itself, and the network ended
+    /// because it was told to. A stop before the start is clean if the network ended like that.
     #[must_use]
-    pub fn is_clean_external_shutdown(&self) -> bool {
+    pub const fn is_clean_external_shutdown(&self) -> bool {
         match self {
-            Self::ShutdownBeforeStart { runtime } => {
-                matches!(runtime, Ok(DhtRuntimeExit::Shutdown))
-            }
-            Self::Completed(exit) => {
-                exit.first_trigger == DhtCrawlerPipelineTrigger::ExternalShutdown
-                    && matches!(&exit.maintenance, Ok(exit) if exit.is_clean_shutdown())
-                    && matches!(
-                        &exit.downstream.triage,
-                        Ok(DhtInfoHashTriageWorkerExit::InputClosed)
-                    )
-                    && matches!(
-                        &exit.downstream.get_peers,
-                        Ok(DhtGetPeersWorkerExit::InputClosed)
-                    )
-                    && matches!(
-                        &exit.downstream.request_meta_info,
-                        Ok(DhtRequestMetaInfoWorkerExit::InputClosed)
-                    )
-                    && matches!(
-                        &exit.downstream.persist_torrent,
-                        Ok(DhtPersistTorrentWorkerExit::InputClosed)
-                    )
-                    && matches!(
-                        &exit.downstream.scrape,
-                        Ok(DhtScrapeWorkerExit::InputClosed)
-                    )
-                    && matches!(
-                        &exit.downstream.persist_source,
-                        Ok(DhtPersistSourceWorkerExit::InputClosed)
-                    )
-                    && matches!(&exit.runtime, Ok(DhtRuntimeExit::Shutdown))
-            }
+            Self::ShutdownBeforeStart { is_clean, .. } => *is_clean,
+            Self::Completed(exit) => exit.is_clean,
         }
     }
 }
@@ -291,6 +265,7 @@ impl DhtCrawlerPipelineLifecycleHandle {
 pub struct DhtCrawlerPipelineRuntimeObservabilitySnapshot {
     pub health: DhtRuntimeHealthSnapshot,
     pub inbound: DhtInboundStatsSnapshot,
+    pub not_asked: NotAskedSnapshot,
     pub discovery: DhtDiscoveryStats,
 }
 
@@ -302,6 +277,7 @@ pub struct DhtCrawlerPipelineMaintenanceObservabilitySnapshot {
     pub ping: DhtDiscoveredNodePingStats,
     pub find_node: DhtDiscoveredNodeFindStats,
     pub sample_infohashes_worker: DhtSampleInfoHashesWorkerStats,
+    pub tried_info_hashes: DhtTriedInfoHashesCounts,
     pub oldest_find: DhtOldestNodeFindProducerStats,
     pub oldest_ping: DhtOldestNodePingProducerStats,
     pub bootstrap_ping: DhtBootstrapPingProducerStats,
@@ -319,6 +295,8 @@ pub struct DhtCrawlerPipelineDownstreamObservabilitySnapshot {
     pub persist_source: DhtPersistSourceWorkerStats,
     /// The memory for what peers have sent.
     pub budget: DhtBudgetStats,
+    /// The peers that were not asked for metadata.
+    pub peers_not_asked: NotAskedSnapshot,
     pub places: DhtCrawlerPipelinePlaces,
 }
 
@@ -432,6 +410,7 @@ pub struct DhtCrawlerPipelineObservabilityHandle {
     lifecycle: DhtCrawlerPipelineLifecycleHandle,
     runtime_health: DhtRuntimeHealthHandle,
     runtime_inbound: DhtInboundStats,
+    nodes_not_asked: NotAsked,
     discovery: DhtDiscoveryStatsHandle,
     maintenance: DhtCrawlerMaintenanceStatsHandle,
     downstream: DhtCrawlerDownstreamStatsHandle,
@@ -446,6 +425,7 @@ impl DhtCrawlerPipelineObservabilityHandle {
             runtime: DhtCrawlerPipelineRuntimeObservabilitySnapshot {
                 health: self.runtime_health.snapshot(),
                 inbound: self.runtime_inbound.snapshot(),
+                not_asked: self.nodes_not_asked.snapshot(),
                 discovery: self.discovery.snapshot(),
             },
             maintenance: DhtCrawlerPipelineMaintenanceObservabilitySnapshot {
@@ -453,6 +433,7 @@ impl DhtCrawlerPipelineObservabilityHandle {
                 ping: self.maintenance.ping.snapshot(),
                 find_node: self.maintenance.find_node.snapshot(),
                 sample_infohashes_worker: self.maintenance.sample_infohashes_worker.snapshot(),
+                tried_info_hashes: self.maintenance.tried_info_hashes.counts(),
                 oldest_find: self.maintenance.oldest_find.snapshot(),
                 oldest_ping: self.maintenance.oldest_ping.snapshot(),
                 bootstrap_ping: self.maintenance.bootstrap_ping.snapshot(),
@@ -466,6 +447,7 @@ impl DhtCrawlerPipelineObservabilityHandle {
                 scrape: self.downstream.scrape.snapshot(),
                 persist_source: self.downstream.persist_source.snapshot(),
                 budget: self.downstream.budget.stats(),
+                peers_not_asked: self.downstream.peers_not_asked.snapshot(),
                 places: self.downstream.places(),
             },
         }
@@ -727,6 +709,7 @@ impl DhtCrawlerPipelineSupervisor {
             lifecycle: lifecycle_handle.clone(),
             runtime_health: runtime.health(),
             runtime_inbound: runtime.inbound_stats(),
+            nodes_not_asked: runtime.not_asked(),
             discovery: runtime.discovery_stats(),
             maintenance: maintenance.stats_handle(),
             downstream: stats.clone(),
@@ -861,10 +844,9 @@ impl PipelineFactories {
             observability: _,
         } = supervisor;
         let (search, search_end) = Search::new();
-        let get_peers = get_peers.searching(search.clone());
-        let request_meta_info = request_meta_info
-            .searching(search.clone())
-            .giving_another_turn(maintenance.tried_info_hashes());
+        let tried = maintenance.tried_info_hashes();
+        let get_peers = get_peers.searching(search.clone()).telling(tried.clone());
+        let request_meta_info = request_meta_info.searching(search.clone()).telling(tried);
         let scrape = scrape.searching(search);
         (
             Self {
@@ -971,16 +953,18 @@ struct TaskCollector {
 }
 
 impl TaskCollector {
-    /// Whether a stage ended badly, see [`Happened::Ended`].
+    /// Whether it ended badly, see [`Happened::Ended`].
     fn record(&mut self, part: Part, result: Result<TaskOutput, JoinError>) -> bool {
         match part {
             Part::Maintenance => {
-                self.maintenance = Some(match result {
+                let result = match result {
                     Ok(TaskOutput::Maintenance(exit)) => Ok(exit),
                     Ok(_) => panic!("maintenance task returned a mismatched output"),
                     Err(error) => Err(error),
-                });
-                false
+                };
+                let abnormal = !matches!(&result, Ok(exit) if exit.is_clean_shutdown());
+                self.maintenance = Some(result);
+                abnormal
             }
             Part::Stage(Stage::Triage) => {
                 let result = match result {
@@ -1325,8 +1309,9 @@ where
                 biased;
                 () = &mut shutdown, if runs => Happened::StopAsked,
                 result = runtime.as_mut(), if runtime_result.is_none() => {
+                    let badly = !matches!(&result, Ok(DhtRuntimeExit::Shutdown));
                     runtime_result = Some(result);
-                    Happened::RuntimeEnded
+                    Happened::RuntimeEnded { badly }
                 }
                 happened = controls.time_is_up() => happened,
                 happened = tasks.end(), if !tasks.running.is_empty() => happened,
@@ -1344,8 +1329,9 @@ where
     }
 
     let runtime = runtime_result.expect("the course is over once the runtime has ended");
+    let is_clean = course.is_clean();
     let exit = if is_told_before {
-        DhtCrawlerPipelineExit::ShutdownBeforeStart { runtime }
+        DhtCrawlerPipelineExit::ShutdownBeforeStart { runtime, is_clean }
     } else {
         let (maintenance, downstream) = tasks.ended.finish();
         DhtCrawlerPipelineExit::Completed(Box::new(DhtCrawlerPipelineCompletedExit {
@@ -1353,6 +1339,7 @@ where
             maintenance,
             downstream,
             runtime,
+            is_clean,
         }))
     };
     lifecycle.finish();
@@ -2403,6 +2390,7 @@ mod tests {
             exit,
             DhtCrawlerPipelineExit::ShutdownBeforeStart {
                 runtime: Ok(DhtRuntimeExit::Shutdown),
+                is_clean: true,
             }
         ));
         let events = log.snapshot();
@@ -2853,6 +2841,7 @@ mod tests {
             exit,
             DhtCrawlerPipelineExit::ShutdownBeforeStart {
                 runtime: Ok(DhtRuntimeExit::Shutdown),
+                is_clean: true,
             }
         ));
         assert_eq!(pool.size(), 0);
@@ -3006,6 +2995,7 @@ mod tests {
             );
             assert_eq!(initial.runtime.health.status(), DhtRuntimeHealthStatus::Up);
             assert_eq!(initial.runtime.inbound, DhtInboundStatsSnapshot::default());
+            assert_eq!(initial.runtime.not_asked, NotAskedSnapshot::default());
             assert_eq!(initial.runtime.discovery, expected_discovery_stats);
             assert_eq!(
                 initial.maintenance,
@@ -3014,6 +3004,7 @@ mod tests {
                     ping: DhtDiscoveredNodePingStats::default(),
                     find_node: DhtDiscoveredNodeFindStats::default(),
                     sample_infohashes_worker: DhtSampleInfoHashesWorkerStats::default(),
+                    tried_info_hashes: DhtTriedInfoHashesCounts::default(),
                     oldest_find: DhtOldestNodeFindProducerStats::default(),
                     oldest_ping: DhtOldestNodePingProducerStats::default(),
                     bootstrap_ping: DhtBootstrapPingProducerStats::default(),
@@ -3030,6 +3021,7 @@ mod tests {
                     scrape: DhtScrapeWorkerStats::default(),
                     persist_source: DhtPersistSourceWorkerStats::default(),
                     budget: DhtBudgetStats::default(),
+                    peers_not_asked: NotAskedSnapshot::default(),
                     places: initial.downstream.places,
                 }
             );
@@ -3069,6 +3061,7 @@ mod tests {
                 exit,
                 DhtCrawlerPipelineExit::ShutdownBeforeStart {
                     runtime: Ok(DhtRuntimeExit::Shutdown),
+                    is_clean: true,
                 }
             ));
             let stopped = observability.snapshot();

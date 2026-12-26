@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use bitmagnet_db::Reader;
+use bitmagnet_db::Snapshot;
 use bitmagnet_model::{length_of_list, InfoHash, START_OF_LIST};
 use sqlx::postgres::PgRow;
 use sqlx::Row as _;
@@ -63,13 +63,14 @@ pub(crate) fn of_row(row: &PgRow, info_hash: InfoHash) -> Result<Option<u32>> {
 }
 
 /// How many files each of these torrents has. One that is not there, or of which nobody knows it, is
-/// left out.
+/// left out. This is the last read in the caller's snapshot, so a change between
+/// finding a torrent and counting its files cannot change the answer.
 ///
 /// # Errors
 ///
-/// If PostgreSQL fails, or takes longer than `reader` allows.
+/// If PostgreSQL fails or the snapshot reaches its time limit.
 pub async fn numbers_of_files(
-    reader: Reader<'_>,
+    snapshot: Snapshot,
     info_hashes: &[InfoHash],
 ) -> Result<HashMap<InfoHash, u32>> {
     let columns = columns();
@@ -78,8 +79,10 @@ pub async fn numbers_of_files(
     );
     let hashes: Vec<&[u8]> = info_hashes.iter().map(InfoHash::as_slice).collect();
     let query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(hashes);
+    let (rows, snapshot) = snapshot.fetch_all(query).await?;
+    snapshot.end().await?;
     let mut numbers = HashMap::new();
-    for row in reader.fetch_all(query).await? {
+    for row in rows {
         let info_hash = decode_info_hash(row.try_get("info_hash")?)?;
         if let Some(number) = of_row(&row, info_hash)? {
             numbers.insert(info_hash, number);

@@ -115,8 +115,8 @@ edits = [
 ]
 caught_by = [
   { proof = "end_spec", loses = ["every_history", "nothing_starts_after_the_end"] },
+  { program = "ledger", driver = "real_ledger_ends_with_hashes", ends = "diverges", at = "end" },
 ]
-no_test_yet = "None of the 200 runs of `real_ledger` notices it. One that ends more batches with items in them has to."
 
 [[bugs]]
 name = "the books are sure about a side effect that was dropped"
@@ -126,8 +126,8 @@ edits = [
 ]
 caught_by = [
   { proof = "end_spec", loses = ["every_history", "nothing_starts_after_the_end"] },
+  { program = "ledger", driver = "real_ledger_ends_with_hashes", ends = "diverges", at = "end" },
 ]
-no_test_yet = "None of the 200 runs of `real_ledger` notices it. One that ends more batches with items in them has to."
 
 [[bugs]]
 name = "a batch is through with more items than it has"

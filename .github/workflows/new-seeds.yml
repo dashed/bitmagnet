@@ -1,0 +1,43 @@
+name: Whole crawlers with a new seed
+
+# The checks of a pull request always use the same worlds, so that a failure comes from the change. Here Ephyra
+# makes up others. The seed is in the summary, and the same seed gives the same worlds.
+on:
+  schedule:
+    - cron: "17 3 * * 6"
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: A number. Without one, the run takes a new one.
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  new-seed:
+    name: whole crawlers on worlds that nobody has seen
+    runs-on: ubuntu-latest
+    timeout-minutes: 60 # not measured
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
+      BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/bitmagnet
+      EPHYRA_SEED: ${{ inputs.seed || github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/whole-crawlers
+      - name: Say how to run it again
+        run: |
+          case "$EPHYRA_SEED" in *[!0-9]*) echo "::error::The seed must be a number."; exit 1;; esac
+          {
+            echo "Seed \`$EPHYRA_SEED\`. The same worlds again:"
+            echo
+            echo "\`gh workflow run new-seeds.yml --ref BRANCH -f seed=$EPHYRA_SEED\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Let both crawlers find the same torrents, and outlive their ends
+        working-directory: bitmagnet-rs
+        env:
+          BITMAGNET_GO_PROGRAM: ${{ runner.temp }}/bitmagnet
+        run: >-
+          enclosed cargo test --locked --offline -p bitmagnet-dht-crawler-app --test whole_crawler
+          -- --ignored --nocapture generated:: restarts::
