@@ -10,6 +10,7 @@ from zipfile import ZipFile
 
 import verified
 from by_hand import asked, by_hand as jobs_by_hand, chosen, condition
+from changed import ALL as IMAGES
 from verified import WORKFLOWS, git, judge, judge_head, judge_line, names, needed_by, replaced, triggers
 
 COMMIT, OTHER = "a" * 40, "b" * 40
@@ -1237,12 +1238,30 @@ def wrong_jobs_by_hand(starts, needed):
     if more := {f"{name}: {level}" for name, level in rights(needed)
                 if order.index(level) > order.index(gives.get(name, "none"))}:
         yield f"by-hand.yml: jobs in rust.yml ask for more than it gives: {sorted(more)}"
-    can = jobs_by_hand(needed)
+    can, parts = jobs_by_hand(needed), jobs_of(needed)
     for job, name in names(needed).items():
-        if job not in can and name != verified.PUBLISHES[verified.LISTS]:
+        part = parts[job]
+        if name == verified.PUBLISHES[verified.LISTS]:
+            if condition(part) != ("success() && github.repository == 'dashed/bitmagnet' && "
+                                   f"github.event_name == 'push' && github.ref == 'refs/heads/{verified.MAIN}'"):
+                yield f"rust.yml: {job} must only publish a successful push to the main line"
+            continue
+        if job not in can:
             yield (f"rust.yml: {job} would also run if somebody asks for other jobs by hand. Its condition is, or "
                    f"begins with: {asked(job)}")
-        for other in can.get(job, ()):
+            continue
+        # The request is one more condition. Keep what the image decision on a pull request says.
+        expected = asked(job)
+        if image := next((image for image in IMAGES if f"docker/Dockerfile.{image}\n" in part), None):
+            expected += f" && contains(fromJSON(needs.images.outputs.build), '{image}')"
+            if can[job] != ["images"]:
+                yield f"rust.yml: {job} needs the decision of images"
+        if condition(part) != expected:
+            yield f"rust.yml: {job} should run when {expected}"
+        for step in re.split(r"(?m)^      - ", part):
+            if "\n          cache-to:" in step and "\n        if: github.event_name == 'push'\n" not in step:
+                yield f"rust.yml: {job} may only write a Docker cache on a push"
+        for other in can[job]:
             if other not in can:
                 yield f"rust.yml: {job} needs {other}, which does not run by hand"
 
@@ -1262,6 +1281,12 @@ def control_jobs_by_hand():
             (1, asked("test-pg"), asked("test-pg") + " || true"), (1, asked("test-pg"), "true || " + asked("test-pg")),
             (1, f"{asked('docker')}\n      && ", ""), (1, "\n  test-pg:\n", "\n  test-new:\n"),
             (1, f"    if: {asked('images')}\n", ""),
+            (1, asked("cargo-deny"), asked("cargo-deny") + " && false"),
+            (1, "    needs: images\n", ""),
+            (1, "      && contains(fromJSON(needs.images.outputs.build), 'dht-crawler')\n", ""),
+            (1, "images.outputs.build), 'dht-crawler'", "images.outputs.build), 'dht-observe'"),
+            (1, "      github.event_name == 'push' &&", "      github.event_name != 'pull_request' &&"),
+            (1, "        if: github.event_name == 'push'\n", ""),
             (1, "\n    permissions:\n      contents: read\n", "\n    permissions:\n      contents: write\n")):
         texts = [starts, needed]
         texts[number] = texts[number].replace(before, after, 1)
