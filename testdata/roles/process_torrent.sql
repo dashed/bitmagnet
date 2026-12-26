@@ -24,7 +24,7 @@ ON public.queue_jobs TO {runtime};
 -- column.
 GRANT SELECT, DELETE, UPDATE (updated_at) ON public.torrents TO {runtime};
 GRANT SELECT, UPDATE (updated_at) ON public.torrent_hints TO {runtime};
-GRANT SELECT ON public.torrents_torrent_sources TO {runtime};
+GRANT SELECT, UPDATE (updated_at) ON public.torrents_torrent_sources TO {runtime};
 
 -- A trigger on torrents keeps a record of each deletion, with the rights of whoever deletes.
 GRANT

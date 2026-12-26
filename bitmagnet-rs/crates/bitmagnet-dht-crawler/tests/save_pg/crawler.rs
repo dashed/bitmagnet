@@ -373,7 +373,11 @@ pub(super) fn request_as(hash: [u8; 20], raw_info: &[u8]) -> DhtPersistTorrentRe
     DhtPersistTorrentRequest {
         info_hash: Id20::from_slice(&hash).expect("20 bytes"),
         source_node_addr: SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 6_881)),
-        meta_info: Arc::new(parse_info_bytes(hash, raw_info).expect("valid metainfo")),
+        meta_info: Arc::new(
+            parse_info_bytes(hash, raw_info)
+                .expect("valid metainfo")
+                .into(),
+        ),
     }
 }
 

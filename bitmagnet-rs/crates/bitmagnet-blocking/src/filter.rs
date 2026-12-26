@@ -7,7 +7,7 @@
 //! it. Go rewrites all of it, so whoever does not hold the lock can lose hashes to
 //! it. The lock comes last in a transaction: Go deletes its torrents first, and the
 //! other way round the two could wait for each other. That is why
-//! [`block_and_commit`] takes the transaction and does not give it back.
+//! [`block`] takes the transaction, and whoever has begun it only ends it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,6 +15,7 @@ use bitmagnet_bloom::{
     Addition, PartLayout, PartialStableBloomFilter, RandomDecrementStartSource,
     StableBloomCodecError, StableBloomFilter, StableBloomGeometry,
 };
+use bitmagnet_db::{BoundedError, OpenTransaction};
 use bitmagnet_model::InfoHash;
 use sqlx::postgres::types::Oid;
 use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
@@ -40,7 +41,7 @@ const LIMITS_SQL: &str = "SELECT pg_catalog.set_config(l.name, l.value, true) FR
 /// Byte for byte what Go's `blockedTorrentsBloomFilterLockSQL` is.
 const LOCK_SQL: &str = "SELECT pg_catalog.pg_advisory_xact_lock(\
      pg_catalog.hashtextextended('bloom_filters:blocked_torrents', 0))";
-const DELETE_SQL: &str = "DELETE FROM public.torrents WHERE info_hash = $1::bytea";
+pub(crate) const DELETE_SQL: &str = "DELETE FROM public.torrents WHERE info_hash = $1::bytea";
 const READ_SQL: &str = "SELECT f.oid, p.part, \
      pg_catalog.lo_get(f.oid, p.part * $2::bigint, $2::integer) AS bytes \
      FROM public.bloom_filters f CROSS JOIN unnest($3::bigint[]) AS p(part) \
@@ -66,8 +67,8 @@ pub enum BlockStep {
     /// Beginning or committing the transaction.
     Transaction,
     /// Locking the torrents and deleting them, with the audit trigger. To lock them
-    /// takes `UPDATE` on at least one column of `torrents`, `torrent_hints` and
-    /// `torrent_contents`.
+    /// takes `UPDATE` on at least one column of `torrents`, `torrent_hints`,
+    /// `torrent_contents` and `torrents_torrent_sources`.
     DeleteTorrents,
     /// Locking, reading or writing the filter: its `bloom_filters` row and its large
     /// object.
@@ -113,13 +114,22 @@ pub enum BlockError {
     /// It is not known whether the server committed.
     #[error("failed to commit blocked torrents")]
     Commit(#[source] sqlx::Error),
+    /// The whole transaction has a limit too. Nothing was written.
+    #[error("the transaction that blocks torrents took too long")]
+    TimedOut(#[source] sqlx::Error),
+}
+
+impl From<BoundedError> for BlockError {
+    fn from(error: BoundedError) -> Self {
+        Self::TimedOut(error.into())
+    }
 }
 
 impl BlockError {
     #[must_use]
     pub const fn step(&self) -> BlockStep {
         match self {
-            Self::Begin(_) | Self::Commit(_) => BlockStep::Transaction,
+            Self::Begin(_) | Self::Commit(_) | Self::TimedOut(_) => BlockStep::Transaction,
             Self::Hold(_) | Self::Delete(_) => BlockStep::DeleteTorrents,
             Self::Filter { .. } | Self::Damaged(_) => BlockStep::BloomFilter,
             Self::Locked { step, .. } => *step,
@@ -207,15 +217,19 @@ pub(crate) async fn block_and_commit(
     info_hashes: BTreeSet<InfoHash>,
 ) -> Result<(), BlockError> {
     if !info_hashes.is_empty() {
-        write(&mut transaction, &info_hashes).await?;
+        block(OpenTransaction::from(&mut transaction), &info_hashes).await?;
     }
     transaction.commit().await.map_err(BlockError::Commit)
 }
 
-async fn write(
-    connection: &mut PgConnection,
+/// Blocks these hashes, as the last thing that `transaction` does. Nothing else writes the filter.
+///
+/// The transaction must be `READ COMMITTED`.
+pub(crate) async fn block(
+    mut transaction: OpenTransaction<'_>,
     info_hashes: &BTreeSet<InfoHash>,
 ) -> Result<(), BlockError> {
+    let connection: &mut PgConnection = &mut transaction;
     sqlx::query(LIMITS_SQL)
         .execute(&mut *connection)
         .await

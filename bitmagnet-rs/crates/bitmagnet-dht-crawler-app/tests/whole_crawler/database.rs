@@ -1,11 +1,14 @@
 //! A database for one crawler, and what the crawler leaves in it.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::str::FromStr as _;
 
-use bitmagnet_model::deserialize_files;
+use bitmagnet_blocking::delete_and_block;
+use bitmagnet_crawler_network::{At, World};
+use bitmagnet_model::{deserialize_files, InfoHash};
 use serde_json::{json, Value};
-use sqlx::postgres::PgConnectOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, ConnectOptions as _, Connection as _, PgConnection, Row as _};
 
 const TEMPLATE_URL: &str = "BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL";
@@ -39,10 +42,12 @@ impl Saved {
         self.rows.contains_key("torrents")
     }
 
-    /// Whether it's known how many have it.
-    pub(crate) fn is_counted(&self) -> bool {
-        let sources = self.rows.get("torrents_torrent_sources");
-        sources.is_some_and(|rows| rows.iter().any(|row| row["seeders"].is_number()))
+    /// How many seeders and leechers it has, if that's known.
+    pub(crate) fn counts(&self) -> Option<(u64, u64)> {
+        let [row] = &self.rows.get("torrents_torrent_sources")?[..] else {
+            return None;
+        };
+        Some((row["seeders"].as_u64()?, row["leechers"].as_u64()?))
     }
 }
 
@@ -79,12 +84,68 @@ impl Database {
         (sqlx::raw_sql(AssertSqlSafe(sql)).execute(&mut admin).await).expect("copy or drop it");
     }
 
-    /// For the crawlers.
-    pub(crate) fn address(&self) -> String {
-        let mut address = self.server.clone().database(&self.name).to_url_lossy();
-        // sqlx has parameters of its own there, and Go would hand them to PostgreSQL.
-        address.set_query(None);
+    /// The server that all databases of the test are on.
+    pub(crate) fn server(&self) -> SocketAddr {
+        let ip = self
+            .server
+            .get_host()
+            .parse()
+            .expect("an address, not a name");
+        SocketAddr::new(ip, self.server.get_port())
+    }
+
+    /// For a crawler, which gets to the server by way of `proxy`.
+    pub(crate) fn address(&self, proxy: SocketAddr) -> String {
+        let options = self.server.clone().database(&self.name);
+        let options = options.host(&proxy.ip().to_string()).port(proxy.port());
+        let mut address = options.to_url_lossy();
+        // sqlx has parameters of its own there, and Go would hand them to PostgreSQL. Both know this
+        // one, and the proxy knows no TLS.
+        address.set_query(Some("sslmode=disable"));
         address.into()
+    }
+
+    /// Puts in what the database knows before the crawler starts.
+    pub(crate) async fn prepare(&self, world: &World) {
+        let options = self.server.clone().database(&self.name);
+        let pool = (PgPoolOptions::new().connect_with(options).await).expect("connect");
+        let mut blocked = Vec::new();
+        for torrent in &world.torrents {
+            let is_old = match torrent.at {
+                At::New => continue,
+                At::Blocked => {
+                    blocked.extend(torrent.info.hashes().into_iter().map(InfoHash::new));
+                    continue;
+                }
+                At::Known => false,
+                At::Old => true,
+            };
+            let hash = torrent.info.hashes()[0];
+            sqlx::query(
+                "INSERT INTO torrents (info_hash, name, size, private, created_at, updated_at, files_status) \
+                 VALUES ($1, 'an older name', 5000, false, now(), now(), 'single')",
+            )
+            .bind(&hash[..])
+            .execute(&pool)
+            .await
+            .expect("a torrent that is there");
+            // Counts from 60 days ago are due again. A crawler asks after 30.
+            sqlx::query(
+                "INSERT INTO torrents_torrent_sources \
+                   (source, info_hash, seeders, leechers, created_at, updated_at) \
+                 SELECT 'dht', $1, 200, 200, at, at \
+                 FROM (SELECT now() - make_interval(days => $2) AS at) t",
+            )
+            .bind(&hash[..])
+            .bind(if is_old { 60 } else { 0 })
+            .execute(&pool)
+            .await
+            .expect("its counts");
+        }
+        if !blocked.is_empty() {
+            (delete_and_block(&pool, &blocked).await).expect("block them");
+        }
+        pool.close().await;
     }
 
     /// Read over a connection that nobody has used before. `names` says what to call a hash: two

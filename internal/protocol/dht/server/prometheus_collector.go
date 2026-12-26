@@ -15,6 +15,7 @@ type prometheusCollector struct {
 	queryErrorTotal      *prometheus.CounterVec
 	queryConcurrency     *prometheus.GaugeVec
 	responseDroppedTotal *prometheus.CounterVec
+	unreadableTotal      prometheus.Counter
 }
 
 const (
@@ -57,6 +58,12 @@ func newPrometheusCollector() prometheusCollector {
 			Name:      "response_dropped_total",
 			Help:      "A counter of DHT responses dropped before delivery, by reason.",
 		}, []string{labelReason}),
+		unreadableTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: namespace,
+			Subsystem: subsystem,
+			Name:      "unreadable_total",
+			Help:      "A counter of packets that are no DHT messages.",
+		}),
 	}
 }
 
