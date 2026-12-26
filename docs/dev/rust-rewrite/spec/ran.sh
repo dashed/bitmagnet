@@ -5,13 +5,25 @@
 # what Ephyra reports, in a file for each binary, because binaries may run at the same time.
 set -euo pipefail
 
-# Somebody has only asked for some crates by hand, see campaigns.py. Go's tests run all the same, because those in Rust
-# need what they write.
+# Go fixtures normally run even for a selection of Rust crates. When Go verifies a Rust
+# write, run the whole workflow step through this same selection before doing any setup.
+package=${CARGO_PKG_NAME:-}
+if [[ $1 == --for-crate ]]; then
+  if [[ $# != 3 || -z $2 || ! -f $3 ]]; then
+    echo "Expected --for-crate NAME SCRIPT" >&2
+    exit 2
+  fi
+  package=$2
+fi
 only=${ONLY_FOR:-}
 only=${only//[[:space:]]/ }
-if [[ -n "${only// /}" && -n "${CARGO_PKG_NAME:-}" && " $only " != *" $CARGO_PKG_NAME "* ]]; then
-  echo "LEFT OUT: $CARGO_PKG_NAME, because somebody has only asked for $ONLY_FOR"
+if [[ -n "${only// /}" && -n "$package" && " $only " != *" $package "* ]]; then
+  echo "LEFT OUT: $package, because somebody has only asked for $ONLY_FOR"
   exit 0
+fi
+
+if [[ $1 == --for-crate ]]; then
+  exec bash --noprofile --norc -eo pipefail "$3"
 fi
 
 name="$(basename "$1" | sed -E 's/-[0-9a-f]{16}$//')"

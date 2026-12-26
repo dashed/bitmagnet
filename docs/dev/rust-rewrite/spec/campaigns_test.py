@@ -2472,6 +2472,40 @@ class TestBinaries(unittest.TestCase):
                 code, _, kept = self.ran(name, prints)
                 self.assertEqual((code, bool(kept)), (0, runs))
 
+    def test_torrent_delete_runs_the_whole_round_trip_or_none_of_it(self):
+        repo = campaigns.SPEC.parents[3]
+        workflow = (repo / ".github/workflows/rust.yml").read_text()
+        step = workflow.split("name: Run GraphQL torrent-delete Go-Rust-Go differential\n")[1].split("\n      - name:")[0]
+        self.assertIn("--test torrent_delete_mutations_pg", step)
+        self.assertIn("TestTorrentDeleteParityGoVerifyAfterRust", step)
+        shell = next((line.split("shell: ", 1)[1] for line in step.splitlines() if line.strip().startswith("shell: ")),
+                     "bash --noprofile --norc -eo pipefail {0}")
+        command = shell.split()
+        self.assertEqual(command.pop(), "{0}")
+        good = ["seed", "write", "verify"]
+        for asked, fail, code, want in [
+                ("bitmagnet-queue ensure_job", False, 0, []),
+                ("bitmagnet-graphql-extra", False, 0, []),
+                ("", False, 0, good),
+                (" \t ", False, 0, good),
+                ("bitmagnet-queue\tbitmagnet-graphql", False, 0, good),
+                ("bitmagnet-graphql", True, 1, ["seed", "write"])]:
+            with self.subTest(asked=asked, fail=fail), tempfile.TemporaryDirectory() as scratch:
+                script = Path(scratch) / "run.sh"
+                script.write_text("echo seed\necho write\n" + ("false | true\n" if fail else "") + "echo verify\n")
+                result = subprocess.run([*command, script], cwd=repo, env=os.environ | {"ONLY_FOR": asked},
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, code, result.stderr)
+                ran = [line for line in result.stdout.splitlines() if not line.startswith("LEFT OUT: ")]
+                self.assertEqual(ran, want)
+
+    def test_a_missing_round_trip_is_an_error_even_when_filtered_out(self):
+        for args in ([], ["", "missing"], ["bitmagnet-graphql", "missing"]):
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as scratch:
+                done = subprocess.run([campaigns.SPEC / "ran.sh", "--for-crate", *args], cwd=scratch,
+                                      env=os.environ | {"ONLY_FOR": "bitmagnet-queue"}, capture_output=True)
+                self.assertEqual(done.returncode, 2)
+
     def test_only_a_successful_rust_test_counts_toward_a_manual_selection(self):
         for text, code, passed in (("helper output", 0, False), (WORKER_PG, 1, False), (WORKER_PG, 0, True)):
             with self.subTest(text, code=code), tempfile.TemporaryDirectory() as scratch:
