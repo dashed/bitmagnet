@@ -1,9 +1,11 @@
 //! Takes the steps that `spock test` picks from `docs/dev/rust-rewrite/spec/path_pages.spock` with
-//! the real path index. `docs/dev/rust-rewrite/spec/drive-path-pages.sh` starts it.
+//! the real path index or the real main index. `docs/dev/rust-rewrite/spec/drive-path-pages.sh`
+//! starts it.
 //!
 //! What is real: the index, how a torrent is written to it, its merges and its search. The index is
-//! in memory, and the client is a loop here that takes its page from the best candidates, as the
-//! server does. The driver itself counts only the changes that it made.
+//! in memory. The main index is asked for the page itself. For the path index, the client is a loop
+//! here that takes its page from the best candidates, as the server does. The driver itself counts
+//! only the changes that it made.
 
 use std::io::{BufRead as _, Write as _};
 
@@ -11,12 +13,14 @@ use anyhow::{bail, ensure, Context as _, Result};
 use bitmagnet_search::pathsearch::document::PathDocument;
 use bitmagnet_search::pathsearch::indexer::upsert;
 use bitmagnet_search::pathsearch::{index, query, schema};
-use bitmagnet_search::proto::{PathCandidatesRequest, SortBy};
+use bitmagnet_search::proto::{
+    Pagination, PathCandidatesRequest, SearchRequest, SortBy, TorrentDocument,
+};
 use serde_json::{json, Value};
 use tantivy::collector::TopDocs;
 use tantivy::indexer::NoMergePolicy;
 use tantivy::query::TermQuery;
-use tantivy::schema::{IndexRecordOption, Value as _};
+use tantivy::schema::{Field, IndexRecordOption, Value as _};
 use tantivy::{Index, IndexReader, IndexWriter, TantivyDocument, Term};
 
 const HEAP: usize = 256 * 1024 * 1024;
@@ -63,6 +67,8 @@ fn main() -> Result<()> {
 /// What a test block passes in `args`.
 #[derive(Clone)]
 struct Setup {
+    /// Drives the main index in place of the path index.
+    main: bool,
     page: usize,
     changes: u32,
     /// How many more torrents have the word, and fit worse.
@@ -77,6 +83,7 @@ struct Setup {
 impl Setup {
     fn parse(args: &[String]) -> Result<Self> {
         let mut setup = Self {
+            main: false,
             page: 1,
             changes: 0,
             others: 0,
@@ -86,6 +93,7 @@ impl Setup {
         };
         for arg in args {
             match arg.split_once('=').context("arguments are name=value")? {
+                ("index", "main") => setup.main = true,
                 ("page", value) => setup.page = value.parse()?,
                 ("changes", value) => setup.changes = value.parse()?,
                 ("others", value) => setup.others = value.parse()?,
@@ -129,10 +137,52 @@ fn another(number: u32) -> PathDocument {
     }
 }
 
+enum Fields {
+    Path(schema::Fields),
+    Main(bitmagnet_search::schema::Fields),
+}
+
+impl Fields {
+    /// Where the name of a torrent is, and a part of it that all have.
+    fn words(&self) -> (Field, &'static str) {
+        match self {
+            Self::Path(fields) => (fields.name, "au"),
+            Self::Main(fields) => (fields.text_a, "aurora"),
+        }
+    }
+
+    fn info_hash(&self) -> Field {
+        match self {
+            Self::Path(fields) => fields.info_hash,
+            Self::Main(fields) => fields.info_hash,
+        }
+    }
+
+    fn write(&self, writer: &IndexWriter, torrent: PathDocument) -> Result<()> {
+        match self {
+            Self::Path(fields) => upsert(writer, fields, &torrent)?,
+            Self::Main(fields) => {
+                let torrent = TorrentDocument {
+                    info_hash: torrent.info_hash,
+                    torrent_name: torrent.name,
+                    file_paths: torrent.paths,
+                    size: torrent.size,
+                    files_count: u32::try_from(torrent.files_count)?,
+                    seeders: u32::try_from(torrent.seeders)?,
+                    published_at: torrent.published_at,
+                    ..TorrentDocument::default()
+                };
+                bitmagnet_search::indexer::upsert(writer, fields, &torrent)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 struct Pages {
     setup: Setup,
     index: Index,
-    fields: schema::Fields,
+    fields: Fields,
     writer: IndexWriter,
     reader: IndexReader,
     /// What the client has read.
@@ -142,13 +192,22 @@ struct Pages {
 
 impl Pages {
     fn new(setup: Setup) -> Result<Self> {
-        let index = Index::create_in_ram(schema::build_schema());
-        schema::register_tokenizer(&index)?;
+        let (index, fields) = if setup.main {
+            let index = Index::create_in_ram(bitmagnet_search::schema::build_schema());
+            bitmagnet_search::index::register_tokenizer(&index);
+            let fields = bitmagnet_search::schema::Fields::from_schema(&index.schema())?;
+            (index, Fields::Main(fields))
+        } else {
+            let index = Index::create_in_ram(schema::build_schema());
+            schema::register_tokenizer(&index)?;
+            let fields = schema::Fields::from_schema(&index.schema())?;
+            (index, Fields::Path(fields))
+        };
         let writer = index::writer(&index, HEAP, 1)?;
         // Spock says when there is a merge.
         writer.set_merge_policy(Box::new(NoMergePolicy));
         let mut pages = Self {
-            fields: schema::Fields::from_schema(&index.schema())?,
+            fields,
             reader: index::reader(&index)?,
             writer,
             index,
@@ -157,7 +216,7 @@ impl Pages {
             changes: 0,
         };
         for number in 0..pages.setup.others {
-            upsert(&pages.writer, &pages.fields, &another(number))?;
+            pages.fields.write(&pages.writer, another(number))?;
         }
         // All in one file, in the order by relevance. So only a change can give a wrong one.
         pages.write(&[0, 1, 2, 3])?;
@@ -171,7 +230,7 @@ impl Pages {
             if self.setup.by_last_update {
                 torrent.published_at += 10 * i64::from(self.changes);
             }
-            upsert(&self.writer, &self.fields, &torrent)?;
+            self.fields.write(&self.writer, torrent)?;
         }
         self.writer.commit()?;
         self.reader.reload()?;
@@ -189,13 +248,49 @@ impl Pages {
         Ok(())
     }
 
-    /// The best candidates, at most `limit`. Those of the model come before all others, so the client
-    /// ends with them. If another one is among them, it is left out, and there is one too few.
-    fn best(&self, limit: usize) -> Result<Vec<u8>> {
-        let limit = limit.min(usize::from(TORRENTS));
-        if self.setup.by_place {
-            return self.best_by_place(limit);
-        }
+    /// At most `count` torrents, after the first `start`. Those of the model come before all others,
+    /// so the client ends with them. If another one is among them, it is left out, and there is one
+    /// too few.
+    fn part(&self, start: usize, count: usize) -> Result<Vec<u8>> {
+        let end = (start + count).min(usize::from(TORRENTS));
+        let found = match &self.fields {
+            _ if self.setup.by_place => self.best_by_place(end)?,
+            Fields::Main(fields) => return self.page_of_main(fields, start, count),
+            Fields::Path(fields) => self.best_of_path(fields, end)?,
+        };
+        Ok(found.into_iter().skip(start).collect())
+    }
+
+    fn page_of_main(
+        &self,
+        fields: &bitmagnet_search::schema::Fields,
+        start: usize,
+        count: usize,
+    ) -> Result<Vec<u8>> {
+        let request = SearchRequest {
+            query: "aurora".to_owned(),
+            pagination: Some(Pagination {
+                limit: u32::try_from(count)?,
+                offset: u32::try_from(start)?,
+            }),
+            sort: self.setup.sort.clone(),
+            ..SearchRequest::default()
+        };
+        let found =
+            bitmagnet_search::query::run_search(&self.index, &self.reader, fields, request)?;
+        ensure!(found.total_hits == self.total(), "{found:?}");
+        let documents = found.hits.into_iter().filter_map(|hit| hit.document);
+        let numbers = documents.map(|it| number(&it.info_hash));
+        numbers
+            .filter(|number| !matches!(number, Ok(ANOTHER)))
+            .collect()
+    }
+
+    fn total(&self) -> u64 {
+        u64::from(TORRENTS) + u64::from(self.setup.others)
+    }
+
+    fn best_of_path(&self, fields: &schema::Fields, limit: usize) -> Result<Vec<u8>> {
         let request = PathCandidatesRequest {
             query: "aurora".to_owned(),
             // The index adds up both, and 0 means the default for each. So two is the least.
@@ -203,9 +298,8 @@ impl Pages {
             oversample: 1,
             sort: self.setup.sort.clone(),
         };
-        let found = query::run_path_candidates(&self.index, &self.reader, &self.fields, request)?;
-        let total = u64::from(TORRENTS) + u64::from(self.setup.others);
-        ensure!(found.candidate_total == total, "{found:?}");
+        let found = query::run_path_candidates(&self.index, &self.reader, fields, request)?;
+        ensure!(found.candidate_total == self.total(), "{found:?}");
         let candidates = found.candidates.iter().take(limit);
         let candidates = candidates.map(|it| number(&it.info_hash));
         candidates
@@ -214,13 +308,14 @@ impl Pages {
     }
 
     fn best_by_place(&self, limit: usize) -> Result<Vec<u8>> {
-        let term = Term::from_field_text(self.fields.name, "au");
+        let (field, word) = self.fields.words();
+        let term = Term::from_field_text(field, word);
         let query = TermQuery::new(term, IndexRecordOption::WithFreqs);
         let searcher = self.reader.searcher();
         let found = searcher.search(&query, &TopDocs::with_limit(limit).order_by_score())?;
         let places = found.into_iter().map(|(_, place)| {
             let torrent: TantivyDocument = searcher.doc(place)?;
-            let info_hash = torrent.get_first(self.fields.info_hash);
+            let info_hash = torrent.get_first(self.fields.info_hash());
             number(info_hash.and_then(|it| it.as_bytes()).unwrap_or_default())
         });
         places.collect()
@@ -235,8 +330,7 @@ impl Pages {
         match action {
             "read" if !self.is_at_the_end() => {
                 let start = self.pages.len() * self.setup.page;
-                let best = self.best(start + self.setup.page)?;
-                self.pages.push(best.into_iter().skip(start).collect());
+                self.pages.push(self.part(start, self.setup.page)?);
             }
             "begin_again" if self.is_at_the_end() => self.pages.clear(),
             "write_again" if self.changes < self.setup.changes => {
@@ -258,7 +352,7 @@ impl Pages {
         Ok(json!({
             "pages": self.pages,
             "changes": self.changes,
-            "order": self.best(usize::from(TORRENTS))?,
+            "order": self.part(0, usize::from(TORRENTS))?,
         }))
     }
 }

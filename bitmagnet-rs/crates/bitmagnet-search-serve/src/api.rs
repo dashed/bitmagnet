@@ -1,20 +1,19 @@
-//! Resolver-callable search-serving contract and its fail-closed implementation.
+//! What the path index can be asked, and how it is when there is none.
 
 use bitmagnet_proto::v1::SortBy;
 
 use crate::answer::PathAnswer;
-use crate::filters::{FileRowSort, FileRowsResult, Filters, PathGroup};
+use crate::filters::{FileOrder, FilePage, Filters, PathGroups};
 use crate::pg::{QueryOptions, SearchResult};
 
-/// Search-serving surface consumed by Lane G's GraphQL resolvers.
+/// The searches that the path index can answer, together with PostgreSQL.
 ///
-/// A method that declines, or returns `served == false`, instructs the resolver to
-/// fall back to the plain PostgreSQL search path. An error does not:
-/// [`Error::Busy`](crate::Error::Busy) and [`Error::TimedOut`](crate::Error::TimedOut)
-/// say that there is no room for a second search either.
+/// Each says itself whether it can: [`PathAnswer`] has an answer, or a reason why another backend has
+/// to give one. An error is no such reason: [`Error::Busy`](crate::Error::Busy) and
+/// [`Error::TimedOut`](crate::Error::TimedOut) say that there is no room for a second search either.
 #[async_trait::async_trait]
 pub trait SearchServe: Send + Sync {
-    /// Routes a path search through L3 candidates to an exact refined page.
+    /// One page of the torrents that match.
     async fn torrent_content(
         &self,
         filters: Filters,
@@ -24,42 +23,36 @@ pub trait SearchServe: Send + Sync {
         sorts: Vec<SortBy>,
     ) -> crate::Result<PathAnswer<SearchResult>>;
 
-    /// Collapses exact-refined L3 candidate matches by path.
-    async fn collapse_paths(
+    /// One page of the paths that match, each with its torrents.
+    async fn path_groups(
         &self,
         filters: Filters,
         options: QueryOptions,
         limit: u32,
         offset: u32,
-        sorts: Vec<SortBy>,
-    ) -> crate::Result<(Vec<PathGroup>, bool)>;
+    ) -> crate::Result<PathAnswer<PathGroups>>;
 
-    /// Routes file-search text to exact-refined matching file rows.
-    async fn search_file_rows(
+    /// One page of the files that match. The first `order` counts most, and without any the largest
+    /// file comes first.
+    async fn files(
         &self,
         filters: Filters,
         options: QueryOptions,
         limit: u32,
         offset: u32,
-        sort_by: Vec<FileRowSort>,
-    ) -> crate::Result<(FileRowsResult, bool)>;
+        order: Vec<FileOrder>,
+    ) -> crate::Result<PathAnswer<FilePage>>;
 
-    /// Derives child path-segment typeahead results from candidate refine.
+    /// What can come next in a path that starts like this, from the files of torrents.
     async fn path_typeahead(
         &self,
         prefix: String,
         options: QueryOptions,
         limit: u32,
-    ) -> crate::Result<(Vec<String>, bool)>;
+    ) -> crate::Result<PathAnswer<Vec<String>>>;
 
-    /// Calls L3's prefix-index Suggest RPC, distinct from path typeahead.
-    async fn suggest(&self, prefix: String, limit: u32) -> crate::Result<(Vec<String>, bool)>;
-
-    /// Reports whether a query passes the server broad-gram length guard.
-    fn eligible(&self, query: &str) -> bool;
-
-    /// Reports whether the cached L3 health gate allows attempting the route.
-    fn healthy(&self) -> bool;
+    /// As [`Self::path_typeahead`], but from the index's own list of prefixes.
+    async fn suggest(&self, prefix: String, limit: u32) -> crate::Result<PathAnswer<Vec<String>>>;
 
     /// Reports whether the UI path-typeahead route is enabled.
     fn typeahead_enabled(&self) -> bool;
@@ -71,10 +64,7 @@ pub trait SearchServe: Send + Sync {
     fn collapse_enabled(&self) -> bool;
 }
 
-/// Disabled, PostgreSQL-only state wired when pathsearch is turned off.
-///
-/// This is the Rust equivalent of Go's nil `*Composer`: every operation declines
-/// to serve and every resolver-level tier-selection gate is false.
+/// There is no path index, so another backend answers everything.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Disabled;
 
@@ -91,26 +81,25 @@ impl SearchServe for Disabled {
         Ok(PathAnswer::Unsuited)
     }
 
-    async fn collapse_paths(
+    async fn path_groups(
         &self,
         _filters: Filters,
         _options: QueryOptions,
         _limit: u32,
         _offset: u32,
-        _sorts: Vec<SortBy>,
-    ) -> crate::Result<(Vec<PathGroup>, bool)> {
-        Ok((Vec::new(), false))
+    ) -> crate::Result<PathAnswer<PathGroups>> {
+        Ok(PathAnswer::Unsuited)
     }
 
-    async fn search_file_rows(
+    async fn files(
         &self,
         _filters: Filters,
         _options: QueryOptions,
         _limit: u32,
         _offset: u32,
-        _sort_by: Vec<FileRowSort>,
-    ) -> crate::Result<(FileRowsResult, bool)> {
-        Ok((FileRowsResult::default(), false))
+        _order: Vec<FileOrder>,
+    ) -> crate::Result<PathAnswer<FilePage>> {
+        Ok(PathAnswer::Unsuited)
     }
 
     async fn path_typeahead(
@@ -118,20 +107,16 @@ impl SearchServe for Disabled {
         _prefix: String,
         _options: QueryOptions,
         _limit: u32,
-    ) -> crate::Result<(Vec<String>, bool)> {
-        Ok((Vec::new(), false))
+    ) -> crate::Result<PathAnswer<Vec<String>>> {
+        Ok(PathAnswer::Unsuited)
     }
 
-    async fn suggest(&self, _prefix: String, _limit: u32) -> crate::Result<(Vec<String>, bool)> {
-        Ok((Vec::new(), false))
-    }
-
-    fn eligible(&self, _query: &str) -> bool {
-        false
-    }
-
-    fn healthy(&self) -> bool {
-        false
+    async fn suggest(
+        &self,
+        _prefix: String,
+        _limit: u32,
+    ) -> crate::Result<PathAnswer<Vec<String>>> {
+        Ok(PathAnswer::Unsuited)
     }
 
     fn typeahead_enabled(&self) -> bool {
@@ -167,46 +152,16 @@ mod tests {
             .unwrap();
         assert_eq!(torrents, PathAnswer::Unsuited);
 
-        let (paths, collapse_served) = disabled
-            .collapse_paths(
-                Filters::default(),
-                QueryOptions::default(),
-                10,
-                0,
-                Vec::new(),
-            )
-            .await
-            .unwrap();
-        assert!(!collapse_served);
-        assert!(paths.is_empty());
+        let (filters, options) = (Filters::default(), QueryOptions::default());
+        let paths = disabled.path_groups(filters.clone(), options.clone(), 10, 0);
+        assert_eq!(paths.await.unwrap(), PathAnswer::Unsuited);
+        let files = disabled.files(filters, options.clone(), 10, 0, Vec::new());
+        assert!(matches!(files.await.unwrap(), PathAnswer::Unsuited));
+        let typeahead = disabled.path_typeahead("abc".to_owned(), options, 10);
+        assert_eq!(typeahead.await.unwrap(), PathAnswer::Unsuited);
+        let suggestions = disabled.suggest("abc".to_owned(), 10);
+        assert_eq!(suggestions.await.unwrap(), PathAnswer::Unsuited);
 
-        let (file_rows, file_rows_served) = disabled
-            .search_file_rows(
-                Filters::default(),
-                QueryOptions::default(),
-                10,
-                0,
-                Vec::new(),
-            )
-            .await
-            .unwrap();
-        assert!(!file_rows_served);
-        assert!(file_rows.rows.is_empty());
-
-        let (typeahead, typeahead_served) = disabled
-            .path_typeahead(String::from("abc"), QueryOptions::default(), 10)
-            .await
-            .unwrap();
-        assert!(!typeahead_served);
-        assert!(typeahead.is_empty());
-
-        let (suggestions, suggest_served) =
-            disabled.suggest(String::from("abc"), 10).await.unwrap();
-        assert!(!suggest_served);
-        assert!(suggestions.is_empty());
-
-        assert!(!disabled.eligible("long enough"));
-        assert!(!disabled.healthy());
         assert!(!disabled.typeahead_enabled());
         assert!(!disabled.file_search_route_text_enabled());
         assert!(!disabled.collapse_enabled());

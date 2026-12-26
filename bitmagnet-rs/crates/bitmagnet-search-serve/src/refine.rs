@@ -36,8 +36,8 @@ pub(crate) struct RefinePredicate {
     extensions: HashSet<String>,
     /// Minimum file size in bytes; zero is unbounded.
     min_size: u64,
-    /// Maximum file size in bytes; zero is unbounded.
-    max_size: u64,
+    /// The largest file, in bytes, if there is a limit.
+    max_size: Option<u64>,
 }
 
 impl Filters {
@@ -93,7 +93,7 @@ impl RefinePredicate {
         if self.is_empty_substr()
             || self.has_extension_filter()
             || self.min_size > 0
-            || self.max_size > 0
+            || self.max_size.is_some()
         {
             return false;
         }
@@ -146,7 +146,7 @@ pub(crate) fn match_file(file: &BlobFile, predicate: &RefinePredicate) -> bool {
         return false;
     }
 
-    if predicate.max_size > 0 && file.size > predicate.max_size {
+    if predicate.max_size.is_some_and(|max| file.size > max) {
         return false;
     }
 
@@ -408,7 +408,7 @@ mod tests {
                 .map(|extension| (*extension).to_owned())
                 .collect(),
             min_size,
-            max_size,
+            max_size: (max_size > 0).then_some(max_size),
         }
         .predicate()
     }
@@ -424,7 +424,7 @@ mod tests {
             HashSet::from(["mkv".to_owned(), "mp4".to_owned()])
         );
         assert_eq!(predicate.min_size, 10);
-        assert_eq!(predicate.max_size, 20);
+        assert_eq!(predicate.max_size, Some(20));
     }
 
     #[test]

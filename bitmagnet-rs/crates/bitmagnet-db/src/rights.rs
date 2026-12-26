@@ -25,6 +25,8 @@ const LACKS_SQL: &str = "SELECT need.what \
      WHERE NOT CASE \
        WHEN need.privilege = 'USAGE' \
          THEN pg_catalog.has_schema_privilege(need.object, need.privilege) \
+       WHEN need.privilege = 'EXECUTE' \
+         THEN pg_catalog.has_function_privilege(need.object, need.privilege) \
        WHEN need.col IS NULL \
          THEN pg_catalog.has_table_privilege(need.object, need.privilege) \
        ELSE pg_catalog.has_column_privilege(need.object, need.col, need.privilege) \
@@ -140,7 +142,7 @@ fn is_no_right(error: &sqlx::Error) -> bool {
     code.as_deref() == Some(NO_RIGHT)
 }
 
-/// One right on a table, on a column of one, or on a schema.
+/// One right on a table, a column, a schema or a function with its argument types.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Right {
     privilege: String,
@@ -168,6 +170,7 @@ impl fmt::Display for Right {
         let object = &self.object;
         match (self.privilege.as_str(), &self.column) {
             ("USAGE", _) => write!(f, "USAGE ON SCHEMA {object}"),
+            ("EXECUTE", _) => write!(f, "EXECUTE ON FUNCTION {object}"),
             (privilege, Some(column)) => write!(f, "{privilege} ({column}) ON {object}"),
             (privilege, None) => write!(f, "{privilege} ON {object}"),
         }
@@ -189,6 +192,11 @@ fn granted(role_file: &str) -> Vec<Right> {
             .and_then(|grant| grant.strip_suffix(" TO {runtime}"))
             .and_then(|grant| grant.split_once(" ON "))
             .unwrap_or_else(|| panic!("not a GRANT to the program's role: {statement}"));
+        if let Some(functions) = objects.strip_prefix("FUNCTION ") {
+            assert_eq!(privileges, "EXECUTE", "not known: {statement}");
+            rights.extend(function_rights(functions));
+            continue;
+        }
         let (is_schema, objects) = match objects.strip_prefix("SCHEMA ") {
             Some(schemas) => (true, schemas),
             None => (false, objects),
@@ -210,6 +218,36 @@ fn granted(role_file: &str) -> Vec<Right> {
         }
     }
     rights
+}
+
+/// Only simple signatures as in the role files. A comma between argument types belongs
+/// to the signature. PostgreSQL resolves the whole signature, including overloads.
+fn function_rights(functions: &str) -> impl Iterator<Item = Right> + '_ {
+    functions
+        .split_inclusive(')')
+        .enumerate()
+        .map(|(index, item)| {
+            let signature = if index == 0 {
+                item
+            } else {
+                item.strip_prefix(',')
+                    .expect("a comma between functions")
+                    .trim_start()
+            };
+            let (name, args) = signature
+                .strip_suffix(')')
+                .and_then(|call| call.split_once('('))
+                .expect("a function with its argument types");
+            assert!(
+                !name.is_empty() && !name.contains([' ', ',']) && !args.contains('('),
+                "not a simple signature: {signature}"
+            );
+            Right {
+                privilege: "EXECUTE".to_owned(),
+                column: None,
+                object: signature.to_owned(),
+            }
+        })
 }
 
 /// `SELECT (key, oid), INSERT` is three rights.
@@ -270,11 +308,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn each_overload_needs_its_own_grant() {
+        let sql = "GRANT EXECUTE ON FUNCTION
+            public.f(text, bigint), public.f(uuid), public.g()
+            TO {runtime};";
+        assert_eq!(
+            written(sql),
+            [
+                "EXECUTE ON FUNCTION public.f(text, bigint)",
+                "EXECUTE ON FUNCTION public.f(uuid)",
+                "EXECUTE ON FUNCTION public.g()",
+            ],
+            "a grant must include every signature"
+        );
+    }
+
     /// A right that is passed over would be missed only in production.
     #[test]
     fn what_it_does_not_understand_is_no_right() {
         for statement in [
-            "GRANT EXECUTE ON FUNCTION public.f(text, bigint) TO {runtime}",
+            "GRANT EXECUTE ON PROCEDURE public.f(text, bigint) TO {runtime}",
+            "GRANT SELECT ON FUNCTION public.f(text) TO {runtime}",
+            "GRANT EXECUTE ON FUNCTION public.f TO {runtime}",
+            "GRANT EXECUTE ON FUNCTION public.f(text), public.g TO {runtime}",
+            "GRANT EXECUTE ON FUNCTION public.f(text) public.g(uuid) TO {runtime}",
             "GRANT USAGE ON TYPE public.t TO {runtime}",
             "GRANT SELECT ON SCHEMA public TO {runtime}",
             "GRANT ALL ON public.a TO {runtime}",

@@ -19,7 +19,7 @@ cargo = "-p bitmagnet-graphql --lib"
 cargo = "-p bitmagnet-service --test limit_pg"
 databases = { BITMAGNET_SEARCH_TEST_DATABASE_URL = "limit_pg" }
 
-# Only Spock's driver sees these three.
+# Spock drives the route through both backends.
 [programs.route]
 spec = "search_route"
 databases = { BITMAGNET_SEARCH_TEST_DATABASE_URL = "search_route" }
@@ -62,7 +62,7 @@ caught_by = [
 
 [[bugs]]
 name = "a limit is not applied"
-file = "crates/bitmagnet-api/src/search.rs"
+file = "crates/bitmagnet-api/src/input.rs"
 edits = [
   { old = "PageSize::new(small(limit))", new = "PageSize::new(small(limit) * 0 + 100)" },
 ]
@@ -73,9 +73,9 @@ caught_by = [
 
 [[bugs]]
 name = "a page starts one row late"
-file = "crates/bitmagnet-api/src/search.rs"
+file = "crates/bitmagnet-api/src/input.rs"
 edits = [
-  { old = "offset: small((page - 1) * limit)", new = "offset: small((page - 1) * limit + (page - 1).min(1))" },
+  { old = "(small((page - 1) * limit), size)", new = "(small((page - 1) * limit + (page - 1).min(1)), size)" },
 ]
 caught_by = [
   { program = "api_requests", test = "every_part_of_a_request_reaches_the_search", message = "left: (100, 999901) right: (100, 999900)" },
@@ -98,7 +98,7 @@ edits = [
   { old = "(1..=MOST_VALUES).contains(&values.len())", new = "(1..).contains(&values.len())" },
 ]
 caught_by = [
-  { program = "api_requests", test = "nothing_outside_the_description_is_taken", message = "left: 200 right: 400" },
+  { program = "api_requests", test = "nothing_outside_the_description_is_taken", message = "Err(\"200 OK {" },
 ]
 
 [[bugs]]
@@ -128,7 +128,7 @@ edits = [
   { old = "is there twice\"),\n                Some(field),", new = "is there twice\"),\n                None," },
 ]
 caught_by = [
-  { program = "api_requests", test = "nothing_outside_the_description_is_taken", message = "left: None right: Some(\"limit\")" },
+  { program = "api_requests", test = "nothing_outside_the_description_is_taken", message = "left: Ok(None) right: Ok(Some(\"limit\"))" },
 ]
 
 [[bugs]]
@@ -165,12 +165,12 @@ caught_by = [
 
 [[bugs]]
 name = "the fallback is not said"
-file = "crates/bitmagnet-service/src/torrents.rs"
+file = "crates/bitmagnet-service/src/route.rs"
 edits = [
   { old = "PathAnswer::Declined(reason) => Some(reason),", new = "PathAnswer::Declined(_) => None," },
 ]
 caught_by = [
-  { program = "service", test = "torrents::tests::postgresql_stands_in_and_says_so", message = "left: PostgreSql { fallback: None } right: PostgreSql { fallback: Some(IndexFailed) }" },
+  { program = "service", test = "torrents::tests::postgresql_stands_in_and_says_so", message = "left: Other { fallback: None } right: Other { fallback: Some(IndexFailed) }" },
 ]
 
 [[bugs]]
@@ -229,10 +229,10 @@ caught_by = [
 name = "files are in the order of the sources"
 file = "crates/bitmagnet-search-serve/src/composer.rs"
 edits = [
-  { old = "                .torrent_content\n                .seeders\n                .cmp(&right.torrent_content.torrent_content.seeders)", new = "                .max_source_seeders\n                .cmp(&right.torrent_content.max_source_seeders)" },
+  { old = "            .torrent_content\n            .seeders\n            .cmp(&right_torrent.torrent_content.seeders)", new = "            .max_source_seeders\n            .cmp(&right_torrent.max_source_seeders)" },
 ]
 caught_by = [
-  { program = "serve", test = "composer::tests::file_rows_default_size_and_torrent_field_sorts_are_deterministic", message = "unexpected seeders ordering" },
+  { program = "serve", test = "composer::tests::files_have_an_order_by_themselves_and_by_their_torrents", message = "ordered by Seeders" },
 ]
 
 [[bugs]]
@@ -308,9 +308,9 @@ caught_by = [
 
 [[bugs]]
 name = "PostgreSQL gets no time limit"
-file = "crates/bitmagnet-service/src/backends.rs"
+file = "crates/bitmagnet-db/src/bounded.rs"
 edits = [
-  { old = "Reader::until(&self.pool, until)", new = "{ let _ = until; Reader::without_limit(&self.pool) }" },
+  { old = "let settings = settings(left, connection.server_version_num());", new = 'let settings = "";' },
 ]
 caught_by = [
   { program = "limit", test = "after_the_answer_no_search_still_runs", message = "still run" },
@@ -318,19 +318,21 @@ caught_by = [
 
 [[bugs]]
 name = "a timeout is an empty page"
-file = "crates/bitmagnet-service/src/torrents.rs"
+file = "crates/bitmagnet-service/src/route.rs"
 edits = [
-  { old = ".unwrap_or(Err(Error::TimedOut))", new = ".unwrap_or(Ok(TorrentAnswer { result: SearchResult::default(), source: Source::PostgreSql { fallback: None } }))" },
+  { old = "    O: Future<Output = Result<T>> + Send,\n", new = "    O: Future<Output = Result<T>> + Send,\n    T: Default,\n" },
+  { old = ".unwrap_or(Err(Error::TimedOut))", new = ".unwrap_or_else(|_| Ok(Answer { result: T::default(), source: Source::Other { fallback: None } }))" },
 ]
 caught_by = [
-  { program = "route", driver = "one_search_at_a_time", ends = "diverges", at = "pass_time" },
+  { program = "service", test = "route::tests::a_timeout_while_waiting_for_the_fallback_is_not_an_empty_page", message = "expected the fallback to time out, got Ok(Answer { result: 0" },
 ]
 
 [[bugs]]
 name = "a failing database is an empty page"
-file = "crates/bitmagnet-service/src/torrents.rs"
+file = "crates/bitmagnet-service/src/route.rs"
 edits = [
-  { old = "result: backends.postgresql(plan.postgresql, until).await?,", new = "result: backends.postgresql(plan.postgresql, until).await.unwrap_or_default()," },
+  { old = "    O: Future<Output = Result<T>> + Send,\n", new = "    O: Future<Output = Result<T>> + Send,\n    T: Default,\n" },
+  { old = "result: other(fallback).await?,", new = "result: other(fallback).await.unwrap_or_default()," },
 ]
 caught_by = [
   { program = "route", driver = "one_search_at_a_time", ends = "diverges", at = "database_fails" },
@@ -338,10 +340,10 @@ caught_by = [
 
 [[bugs]]
 name = "the first failure switches the index off"
-file = "crates/bitmagnet-service/src/torrents.rs"
+file = "crates/bitmagnet-service/src/route.rs"
 edits = [
   { old = "PathAnswer::Declined(reason) => Some(reason),", new = "PathAnswer::Declined(reason) => { OFF.store(true, std::sync::atomic::Ordering::SeqCst); Some(reason) }" },
-  { old = "    if let Some(request) = plan.path_index.filter(|_| backends.asks_path_index()) {", new = "    static OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);\n    if let Some(request) = plan.path_index.filter(|_| backends.asks_path_index() && !OFF.load(std::sync::atomic::Ordering::SeqCst)) {" },
+  { old = "        if let Some(path_index) = path_index {", new = "        static OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);\n        if let Some(path_index) = path_index.filter(|_| !OFF.load(std::sync::atomic::Ordering::SeqCst)) {" },
 ]
 caught_by = [
   { program = "route", driver = "one_search_at_a_time", ends = "diverges", at = "start" },

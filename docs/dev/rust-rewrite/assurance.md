@@ -44,9 +44,10 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [The loop of a stage ends once nobody can send any more or its time is up, if every batch at work ends or is dropped. It hears of all that can happen meanwhile, and at the end it holds nothing](#stage-loop) | L1, L2, L3, L5 | L5 | P0 |
 | DHT crawler | [A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off](#crawler-stop) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [One reply gives no more than 200 peers, and a sample no more than 20 new hashes, both chosen at random. A query waits for its turn no longer than 20 seconds, and a node that was not asked stays in the table. The peers of one hash have five minutes together. A node is only asked for hashes if it is due, and chance decides which 60 of them are next](#crawler-limits) | L3 | L4 | P1 |
+| DHT crawler | [The crawler reports success to the frame exactly when it returned a clean external stop and its shutdown summary records no dropped items or abandoned writes](#crawler-exit) | L5 | L5 | P0 |
 | DHT crawler | [The crawler is ready only while all its parts run. What ends it first starts the one clock of its stop, nothing is closed while a part may need it, and whatever still runs has been told to end. It says that the end was clean only if somebody asked for it and everything ended well](#crawler-order) | L1, L2, L3, L5 | L5 | P0 |
 | DHT crawler | [A stop from outside is a good end for the crawler's maintenance, in whatever order its tasks hear it. A task that had ended by itself, failed or panicked is reported](#maintenance-end) | L1, L2, L3, L5 | L5 | P2 |
-| DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take](#program-end) | L1, L2, L3 | L5 | P1 |
+| DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take](#program-end) | L1, L2, L3, L5 | L5 | P1 |
 | DHT crawler | [A stop takes no longer than its limit, the work has its share of it, and a pod is asked for a grace period that is enough](#stop-times) | L5 | L5 | P1 |
 | DHT crawler | [A torrent is saved together with a job that will read it, or not at all, and one that can't be saved costs no other](#crawler-save) | L1, L2, L3 | L5 | P0 |
 | DHT crawler | [Of the finds of a batch, those are saved whose metadata is right and whose torrent is not saved under another name, each torrent once, and none is lost without a reason](#crawler-finds) | L1, L5 | L5 | P1 |
@@ -70,8 +71,9 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Queue | [The cleanup deletes a finished job once its time is up and never another one, and somebody does it in every step of the switch from Go to Rust and back](#queue-cleanup) | L1, L2, L3 | L3 | P1 |
 | Queue | [A sweep of the cleanup is said to have got through only if it did, the next batch follows without a pause only after one that deleted something, and an error is reported as what it was](#cleanup-sweep) | L5 | L5 | P1 |
 | Queue | [The wait before a retry stays within its limits for every number of retries](#backoff) | L5 | L5 | P2 |
+| Queue | [A job whose process has died pauses before it runs again, so the others get their turn. No try is counted for it](#lost-claims) | L1, L2, L3 | L3 | P0 |
 | Queue | [The only consumer of process_torrent claims jobs of every priority. Beside Go, a worker claims them up to the bound that is set, and no worker claims what it can't do](#claimed-priorities) | L5 | L5 | P0 |
-| Queue | [A claimed job runs unless it is late or can't be counted. What its handler says decides how it ends, and each new try leaves one less](#job-settlement) | L5 | L5 | P0 |
+| Queue | [A claimed job runs unless it is late, can't be counted, or its last claim was lost. What its handler says decides how it ends, and each new try leaves one less](#job-settlement) | L5 | L5 | P0 |
 | Classification and deletion | [A commit whose reply is lost counts as unknown, never as done or as rolled back](#commit-outcome) | L1, L2 | L4 | P0 |
 | Classification and deletion | [Transactions that are written with `Write` never wait for each other in a circle](#lock-order) | L1, L2, L3 | L5 | P1 |
 | Classification and deletion | [A torrent that the classifier deletes goes away, and no other, nor one that changed since it was read](#deletions) | L1, L2, L3 | L4 | P1 |
@@ -84,15 +86,17 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [A follower whose rounds fail always pauses, and never longer than five minutes, whatever its interval and however often it fails](#follower-wait) | L5 | L5 | P2 |
 | Search and storage | [What the manifest names is complete and on disk, whenever the power fails](#parquet-publish) | L1, L2, L3, L4 | L4 | P1 |
 | Search and storage | [Folding layers of the file search never changes an answer, and a deleted torrent never comes back](#parquet-layers) | none | L3 | P1 |
-| Search and storage | [Each torrent search gets one answer in time, an error is never an empty page, and a path index that recovered is asked again](#search-answers) | L1, L2, L3 | L5 | P2 |
+| Search and storage | [Each search for torrents or files gets one answer in time, an error is never an empty page, and a path index that recovered is asked again](#search-answers) | L1, L2, L3 | L5 | P2 |
+| Search and storage | [Each API request for a torrent, its files or tag suggestions reads one database snapshot, and a failure is never an empty answer](#torrent-reads) | L3 | L3 | P2 |
 | Search and storage | [The list of the queue jobs has each job that was asked for once, in the order that was asked for, and counts those of every queue](#queue-job-list) | L3 | L3 | P2 |
 | Search and storage | [How many jobs and torrents the API says there were in a minute, an hour or a day is what the database has](#counts-over-time) | L3 | L3 | P2 |
+| Search and storage | [A search for files or paths shows what the indexes and the database have, each file once and in the order that was asked for, and says so if more files match than it can show](#file-search) | L3 | L3 | P2 |
 | Search and storage | [A server says `up` only of what was up a short time ago, and answers in time, whatever PostgreSQL and the other servers do](#server-health) | L1, L2, L3 | L3 | P2 |
 | Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes, and they are the same on both ways to them](#search-pages) | L3 | L3 | P2 |
 | Search and storage | [A read with two statements gets the first answer that comes and leaves neither running, and slow reads don't take the connections from each other](#second-statement) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [A connection on which PostgreSQL no longer answers soon loses its place in the pool, and whoever waits for one gets on or hears in time that there is none](#silent-connections) | L1, L2, L3 | L4 | P1 |
 | Queue | [Whatever moment of a job PostgreSQL falls silent at, the poll ends, no connection is lost, the job is settled or free again, and the worker says that it is done only if it is](#silent-claims) | L1, L2, L3 | L5 | P2 |
-| Search and storage | [Equal candidates of the path index keep their order when it writes a torrent again or merges its files](#path-index-order) | L1, L3 | L5 | P2 |
+| Search and storage | [Equal torrents keep their order in the path index and in the main index when a torrent is written again or files are merged](#path-index-order) | L1, L3 | L5 | P2 |
 | Search and storage | [Each page of the Torznab feed is right or an error, and pages neither skip nor repeat a torrent while none is added or deleted](#torznab-pages) | none | L3 | P1 |
 | Search and storage | [How many files a torrent has is one answer for all: the number saved with it, else that of its summary, else the length of its list](#file-count) | L3 | L3 | P2 |
 | Search and storage | [If a search for words has more hits than are ranked, all its pages come from the same newest ones, and a page behind them is an error and not the end](#newest-hits) | L1, L2, L3 | L3 | P1 |
@@ -477,6 +481,25 @@ One reply gives no more than 200 peers, and a sample no more than 20 new hashes,
 - **Way to L4:** None beyond this.
 - **Done when:** No worker of the crawler can ask a node without `DhtRuntimeClient::admit`.
 
+### crawler-exit
+
+The crawler reports success to the frame exactly when it returned a clean external stop and its shutdown summary records no dropped items or abandoned writes.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Ways around it:** `bitmagnet-dht-crawler-app/src/process.rs` obtains the snapshot, logs nonzero counts and passes the verdict to the frame. The proof assumes the supplied counts and flag. It covers neither the atomic reads nor the outcome of an unanswered database write.
+- **Now:** L5. The final snapshot checks the optional pipeline result and returns either success or the four shutdown counts. A missing result or a failed stop is an error even at zero loss. The stages count rejections, timeouts and unknown outcomes of completed writer calls separately.
+- **Evidence:** `harness bitmagnet_dht_crawler::pipeline_supervisor::exit_proofs::*`
+- **Proven:** A clean external stop succeeds exactly when the four shutdown counts are zero. Failure retains both abandoned write counts and both dropped totals capped at u64::MAX (`harness bitmagnet_dht_crawler::pipeline_supervisor::exit_proofs::a_clean_exit_requires_a_complete_drain`)
+- **Refused:** 6 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
+- **About the controls:** The same changes are caught by tests in `planted/crawler-stages.toml`, including a successful stop and a child panic.
+- **Bounds:** Kani varies the clean flag, the presence of the result and all ten loss counters over their full ranges. Other statistics are at their defaults. The supervisor tests cover completed runs. The stages driver tests a full drain and a cut with writes in flight.
+- **Missing:** Nothing for this decision. The pipeline flag belongs to `crawler-order`, the reported counts to `crawler-stages` and the final process status to `program-end`.
+- **Architecture:** Use one decision for the verdict and the counts in its error.
+- **Way to L5:** Kani checks the production decision against sums calculated in u128.
+- **Done when:** A missing or failed result, an ignored uncertain write and refusal of a clean stop each break the proof and a test.
+- **Depends on:** crawler-order, crawler-stages, program-end
+
 ### crawler-order
 
 The crawler is ready only while all its parts run. What ends it first starts the one clock of its stop, nothing is closed while a part may need it, and whatever still runs has been told to end. It says that the end was clean only if somebody asked for it and everything ended well.
@@ -484,7 +507,7 @@ The crawler is ready only while all its parts run. What ends it first starts the
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/course.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Ways around it:** The proofs believe what the supervisor says has happened. That it says so, and that an order does what its name says, is only driven and tested. The order of the stages comes from their queues: each ends once the one before has let go of its queue, see `crawler-stages`.
-- **Now:** L1, L2, L3, L5. The decisions are a machine without tokio. It hears what has happened and answers with orders, and the supervisor has one loop that carries them out. It also says whether the end was clean, and the exit of the program is that. The proofs are about every state that the machine can be in, so they hold for a history of any length and in any order.
+- **Now:** L1, L2, L3, L5. The decisions are a machine without tokio. It hears what has happened and answers with orders, and the supervisor has one loop that carries them out. It gives the clean flag to `crawler-exit`, which also checks for lost or uncertain writes. The proofs are about every state that the machine can be in, so they hold for a history of any length and in any order.
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`
 - **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `harness bitmagnet_dht_crawler::course::proofs::*`
 - **Proven:** The crawler is ready if and only if all parts have started and nothing has ended it (`harness bitmagnet_dht_crawler::course::proofs::it_is_ready_exactly_while_all_parts_have_started_and_none_has_ended`); Whatever ends the crawler first gives the order to start the clock, and nothing after it does so again (`harness bitmagnet_dht_crawler::course::proofs::a_stop_begins_once_with_the_first_thing_that_ends_the_crawler`); No order is given twice (`harness bitmagnet_dht_crawler::course::proofs::each_order_is_given_once`); The first queue is closed once the maintenance has ended, and not before (`harness bitmagnet_dht_crawler::course::proofs::the_first_queue_is_closed_exactly_when_the_maintenance_has_ended`); The network is told to end once all parts have ended, and not before (`harness bitmagnet_dht_crawler::course::proofs::the_network_is_told_to_end_exactly_after_all_parts_have`); The maintenance is dropped only once the time is up. The stages drop their work only then, or after something in the crawler has failed (`harness bitmagnet_dht_crawler::course::proofs::nothing_is_dropped_without_a_reason`); In a stop, whatever has not ended has been told all that it needs to end (`harness bitmagnet_dht_crawler::course::proofs::whatever_still_runs_has_been_told_to_end`); The crawler is over if and only if everything in it has ended (`harness bitmagnet_dht_crawler::course::proofs::it_is_over_exactly_when_everything_has_ended`); All of this is proven for the states that the invariant allows, and each step from one of them leads to another one (`harness bitmagnet_dht_crawler::course::proofs::whatever_happens_leads_to_a_possible_state`); The first state is one of them, and no order has been given in it (`harness bitmagnet_dht_crawler::course::proofs::a_course_begins_in_a_possible_state_and_has_told_nothing`); The end is clean if and only if somebody asked for it and everything in the crawler ended well (`harness bitmagnet_dht_crawler::course::proofs::an_end_is_clean_exactly_if_somebody_asked_for_it_and_everything_ended_well`)
@@ -524,17 +547,19 @@ A program hears every signal, closes what it opened in order, ends within its li
 - **Programs:** `bitmagnet-api`, `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`, `bitmagnet-filesearch`, `bitmagnet-importer`, `bitmagnet-processor`, `bitmagnet-search`, `bitmagnet-torznab`
 - **Choke points:** Semguard's rule [`program-end`](../../../bitmagnet-rs/.semguard/rules/program-end.dl); `SignalKind::terminate|signal::ctrl_c\(` only in `bitmagnet-common/src/signals.rs`; `hyper(_util)?::server|serve_connection\(` only in `bitmagnet-program/src/http.rs`; `\.accept\(\)|TcpListenerStream|UnixListenerStream|TcpIncoming|\.serve_with_shutdown\(` only in `bitmagnet-common/src/accept.rs`
 - **Ways around it:** All other programs, also the `process_torrent` worker of `bitmagnet-processor`. The metrics: their server ends last and waits for nobody, so whoever asks for them at that moment may get a closed connection. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock. For such a start there is `Start::blocking`. A task that blocks its thread also holds up the one that it woke last, as tokio gives that to no other thread. The frame itself is not such a task.
-- **Now:** L1, L2, L3. Work can't be made without the stop, and `main` can only return an end that the frame has made. What comes after what is decided in `order.rs`, without tokio: each step can be answered once, and only its answer leads on. Kani proves those decisions for every answer, with each change. That doesn't count as level 5 yet, see what is missing.
+- **Now:** L1, L2, L3, L5. Work can't be made without the stop, and `main` can only return an end that the frame has made. What comes after what is decided without tokio: each step can be answered once, and only its answer leads on. Kani proves those decisions for every answer. The frame carries them out.
 - **Specification:** `docs/dev/rust-rewrite/spec/program_frame.spock`
-- **Evidence:** `model program_frame::*`, `driver program_frame::*`
-- **Refused:** L2: 26 in the same campaigns; L3: 3 in the same campaigns; 5 bugs planted in the code by [`planted/paths.toml`](spec/planted/paths.toml), when somebody starts them
+- **Evidence:** `model program_frame::*`, `driver program_frame::*`, `harness bitmagnet_program::order::proofs::*`
+- **Proven:** What was opened last is closed first, and nothing is closed while the work, a part beside it or a request may still use it (`harness bitmagnet_program::order::proofs::nothing_is_closed_while_somebody_may_use_it`); After each closer comes the one that was opened before it, also after a panic. Once the time is over, no other one comes (`harness bitmagnet_program::order::proofs::each_closer_comes_after_the_one_that_was_registered_behind_it`); A start that fails closes what it had opened until then, in the same order (`harness bitmagnet_program::order::proofs::a_start_that_fails_closes_what_it_has_opened`); A program with up to 4 closers says that all went well if and only if a signal stopped it, its work ended well, nothing of it is left, no request was lost, and each closer and the metrics server ended (`harness bitmagnet_program::order::proofs::a_program_is_clean_exactly_if_nothing_was_lost`)
+- **Not proven:** `bitmagnet-rs/crates/bitmagnet-program/src/frame.rs`: It hears the signals, runs the tasks and the clock, and answers each step of `order.rs`. That it answers with what really happened, and that it ends within its limit, is what the model and the driver of `program_frame.spock` cover.
+- **Refused:** L2: 26 in the same campaigns; L3: 3 in the same campaigns; 12 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI; 5 bugs planted in the code by [`planted/paths.toml`](spec/planted/paths.toml), when somebody starts them
 - **About the controls:** Bugs that plain tests notice are in the registry too: `planted/programs.toml`.
-- **Bounds:** 3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. One client at a time, whose answer is longer than what the kernel takes, so that it is still being written when the stop comes. That is not tried with gRPC, see [#336](https://github.com/dashed/bitmagnet/issues/336). The metrics server and the signals are played by the driver. Real signals have a few fixed cases, and so have the gRPC server and the comparison of a request's limit with the stop. `run_command`, for a command that ends by itself, has tests with real processes, and is neither in the model nor driven.
-- **Missing:** For level 5, a list in which each planted bug is refused as predicted. When the decisions moved to `order.rs`, one bug of `planted/programs.toml` was planted in a way that no run can show, so it is out. A bug that hides a part that is still there behind a client that was cut has to come back. That the frame gives the right answers, such as whether a closer panicked, is only driven.
+- **Bounds:** The proof about whole programs has up to 4 closers, those about one step any number. The driver has: 3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. One client at a time, whose answer is longer than what the kernel takes, so that it is still being written when the stop comes. That is not tried with gRPC, see [#336](https://github.com/dashed/bitmagnet/issues/336). The metrics server and the signals are played by the driver. Real signals have a few fixed cases, and so have the gRPC server and the comparison of a request's limit with the stop. `run_command`, for a command that ends by itself, has tests with real processes, and is neither in the model nor driven.
+- **Missing:** A proof that the frame gives the right answers: what it waits for, and how it tells a panic from a drop, is only driven.
 - **Architecture:** Done for the decisions. The other programs move in one after the other.
 - **Way to L5:** Types for the ways around it, and Kani for the decisions. Real signals, sockets and Tokio's clock stay at level 3, with the driver.
-- **Done when:** The proofs hold, and a frame that hides a loss is refused: all bugs of `kani_controls.py`, `planted/paths.toml` and `planted/programs.toml`, each as predicted.
-- **Depends on:** stop-times, [#233](https://github.com/dashed/bitmagnet/issues/233)
+- **Done when:** The function is proven for every order of what can happen, and a frame that hides a loss is refused.
+- **Depends on:** stop-times
 
 ### stop-times
 
@@ -796,7 +821,7 @@ Each torrent of a job is saved, deleted, gone or in exactly one job that follows
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-job-plan/src/lib.rs`
 - **Programs:** `bitmagnet-processor`
-- **Choke points:** `JobVerdict::(Complete|Split)\b` only in `bitmagnet-processor/src/bin/bitmagnet-process-torrent-batch.rs`, `bitmagnet-queue/src/claim.rs`, `bitmagnet-queue/src/plan_verdict.rs`
+- **Choke points:** `JobVerdict::(Complete|Split)\b` only in `bitmagnet-queue/src/claim.rs`, `bitmagnet-queue/src/plan_verdict.rs`
 - **Ways around it:** none known
 - **Now:** L4, L5. Proven for every list of torrents, everything that the worker can have seen of them, and every reason to write nothing.
 - **Evidence:** `proof bitmagnet_job_plan.*`
@@ -876,10 +901,11 @@ After a batch is requested, a job reads every torrent that it selects, also if e
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/batch_pg.rs`
 - **Programs:** `bitmagnet-processor`
 - **Ways around it:** none known
-- **Now:** L1, L2, L3.
+- **Now:** L1, L2, L3. The Rust worker adds the jobs in the transaction that settles the batch job, so either all of it is there or nothing. If PostgreSQL refuses a job, that counts as a try. Go adds them in a transaction of their own, which commits before that, and `jobs_commit_first` is about that.
 - **Specification:** `docs/dev/rust-rewrite/spec/batch_queue.spock`
 - **Evidence:** `model batch_queue::*`, `driver batch_queue::*`
-- **Refused:** L2: 5 in the same campaigns; L3: 4 in the same campaigns
+- **Runs too, and counts for no level:** `test queue_pg::batch_settles::*`
+- **Refused:** L2: 6 in the same campaigns; L3: 4 in the same campaigns
 - **Bounds:** Two batches of a few pages. 12 histories for each setup. No check would notice if a next chunk that already runs got a second job: one batch worker can't get there, and with two it would cost extra work, at worst the rest of the batch once more, and lose nothing.
 - **Missing:** A batch job that fails on each of its tries drops its chunk and the later ones. It ends as failed, where the metrics show it.
 - **Architecture:** None. The batch uses the queue's shared function, in Go too.
@@ -982,6 +1008,25 @@ The wait before a retry stays within its limits for every number of retries.
 - **Way to L5:** Kani, for every value.
 - **Done when:** The harness runs in CI, and an overflow planted in the code is refused.
 
+### lost-claims
+
+A job whose process has died pauses before it runs again, so the others get their turn. No try is counted for it.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/started.rs`, `bitmagnet-rs/crates/bitmagnet-queue/src/claim.rs`, `migrations/00046_queue_job_starts.sql`
+- **Programs:** `bitmagnet-processor`
+- **Ways around it:** none known
+- **Now:** L1, L2, L3. The two-worker driver covered all 11 actions in 12 runs. A separate failure followed by a stop covered all four steps. The [seven planted faults](https://github.com/dashed/bitmagnet/actions/runs/51932358122/job/160566679686) produced all 13 predicted failures.
+- **Specification:** `docs/dev/rust-rewrite/spec/lost_claims.spock`
+- **Evidence:** `model lost_claims::*`, `driver lost_claims::*`
+- **Runs too, and counts for no level:** `test queue_pg::lost_claims::*`
+- **Refused:** L2: 13 in the same campaigns; L3: 3 in the same campaigns; 5 bugs planted in the code by [`planted/lost-claims.toml`](spec/planted/lost-claims.toml), when somebody starts them
+- **Bounds:** Three jobs and two workers. Pauses are counted in claims of others, up to 2, and up to 4 with two jobs that are lost each time.
+- **Missing:** A handler whose session has ended goes on without its row. If its process dies after that, nobody sees it: at most one death for each ended session. If the claim of a living worker fails, it takes back its note on another connection. If it can't, or another worker is faster, or the note arrives only after a stop has taken it back, the job pauses once for nothing. A crash of PostgreSQL empties the table of the notes. The worker in Go writes no notes.
+- **Architecture:** None.
+- **Way to L3:** Spock drives the real worker, whose process is ended during a job.
+- **Done when:** The driver agrees with the model, and refuses a worker without the pause, one whose handler doesn't wait for the note, and one that leaves its note at a stop.
+- **Depends on:** worker-loop, job-settlement
+
 ### claimed-priorities
 
 The only consumer of process_torrent claims jobs of every priority. Beside Go, a worker claims them up to the bound that is set, and no worker claims what it can't do.
@@ -1002,16 +1047,16 @@ The only consumer of process_torrent claims jobs of every priority. Beside Go, a
 
 ### job-settlement
 
-A claimed job runs unless it is late or can't be counted. What its handler says decides how it ends, and each new try leaves one less.
+A claimed job runs unless it is late, can't be counted, or its last claim was lost. What its handler says decides how it ends, and each new try leaves one less.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/settlement.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/settlement.rs`, `bitmagnet-rs/crates/bitmagnet-queue/src/pause.rs`
 - **Programs:** `bitmagnet-processor`
 - **Ways around it:** none known
 - **Now:** L5. Proven for every row, every answer and every draw. `claim.rs` writes what comes out, and makes no settlement of its own.
-- **Evidence:** `harness bitmagnet_queue::settlement::proofs::*`
-- **Proven:** A job runs exactly if its deadline hasn't passed and its counts can be written back. One that doesn't run fails for good, and its count stays (`harness bitmagnet_queue::settlement::proofs::a_job_runs_unless_it_is_late_or_miscounted`); Each answer of the handler leads to its one settlement with the count of this run, and only a job with tries left waits for another (`harness bitmagnet_queue::settlement::proofs::the_answer_of_the_handler_settles_the_job`); Each new try leaves one run less, so no job is retried for ever (`harness bitmagnet_queue::settlement::proofs::every_retry_leaves_one_run_less`)
-- **Refused:** 11 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
-- **Bounds:** None for the row, the answer and the draw. What PostgreSQL does with the settlement is outside, and so is the clock that says whether the deadline has passed. That it can store each error text is tested, not proven (`ErrorText`). Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
+- **Evidence:** `harness bitmagnet_queue::settlement::proofs::*`, `harness bitmagnet_queue::pause::proofs::*`
+- **Proven:** A job runs exactly if its deadline hasn't passed, its counts can be written back and its last claim was not lost. One that is late or miscounted fails for good, one that was lost pauses, and its count stays (`harness bitmagnet_queue::settlement::proofs::a_job_runs_unless_it_is_late_or_miscounted_or_was_lost`); For any number of pauses before, a job whose claim was lost pauses for ten minutes at least and a day at most (`harness bitmagnet_queue::pause::proofs::a_pause_takes_ten_minutes_to_a_day`); The first pause takes ten minutes, and each one after it twice as long as the last, up to a day (`harness bitmagnet_queue::pause::proofs::each_pause_is_twice_the_last_up_to_a_day`); Each answer of the handler leads to its one settlement with the count of this run, and only a job with tries left waits for another (`harness bitmagnet_queue::settlement::proofs::the_answer_of_the_handler_settles_the_job`); Each new try leaves one run less, so no job is retried for ever (`harness bitmagnet_queue::settlement::proofs::every_retry_leaves_one_run_less`)
+- **Refused:** 18 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
+- **Bounds:** None for the row, the answer and the draw. What PostgreSQL does with the settlement is outside, and so is the clock that says whether the deadline has passed. Whether the last claim was lost is read from the database, see `lost-claims`. That it can store each error text is tested, not proven (`ErrorText`). Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
 - **Missing:** Nothing for level 5. Go decides the same in code of its own, which only the drivers check.
 - **Architecture:** Done: one function without I/O decides, and `claim.rs` writes what it says.
 - **Way to L5:** Kani, for every value.
@@ -1255,21 +1300,38 @@ Folding layers of the file search never changes an answer, and a deleted torrent
 
 ### search-answers
 
-Each torrent search gets one answer in time, an error is never an empty page, and a path index that recovered is asked again.
+Each search for torrents or files gets one answer in time, an error is never an empty page, and a path index that recovered is asked again.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/torrents.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/route.rs`
 - **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
 - **Choke points:** Semguard's rule [`search-answers`](../../../bitmagnet-rs/.semguard/rules/search-answers.dl)
 - **Ways around it:** none known
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/search_route.spock`
 - **Evidence:** `model search_route::*`, `driver search_route::*`
-- **Refused:** L2: 12 in the same campaigns; L3: 9 in the same campaigns
-- **Bounds:** One or two searches at once. That the index falls behind is noticed at the next check, and the next page can come from the other backend (`known_limit_*`).
+- **Refused:** L2: 13 in the same campaigns; L3: 10 in the same campaigns
+- **Bounds:** One or two searches at once. That the index falls behind is noticed at the next check, and the next page can come from the other backend. Nobody asks the index of files how far behind it is (`known_limit_*`).
 - **Missing:** A proof about the real choice between the backends.
 - **Architecture:** The choice becomes a function without I/O, of what the index said and the time that is left.
 - **Way to L5:** Kani on that function, for every answer of the index and every error.
 - **Done when:** The routers that the model refuses are refused by the proof as well.
+
+### torrent-reads
+
+Each API request for a torrent, its files or tag suggestions reads one database snapshot, and a failure is never an empty answer.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/catalog.rs`, `bitmagnet-rs/crates/bitmagnet-service/src/catalog/detail.rs`, `bitmagnet-rs/crates/bitmagnet-service/src/catalog/stored_files.rs`
+- **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
+- **Ways around it:** none known
+- **Now:** L3.
+- **Evidence:** `generated torrent_parity`, `test go_parity::reads::both_know_the_same_about_a_torrent`
+- **Asks the real server for:** `POST /api/torrents/detail`, `POST /api/torrents/files`, `POST /api/torrents/tags/suggest`
+- **Refused:** 9 bugs planted in the code by [`planted/reads.toml`](spec/planted/reads.toml), when somebody starts them
+- **Bounds:** 300 generated databases with up to four torrents each. Ephyra compares the Rust JSON API with the Go GraphQL server. Rust GraphQL shares the file and tag readers. It has a separate torrent reader.
+- **Missing:** The requests only read data. The comparison uses a fixed database for each case. Separate tests cover an unavailable database. A connection lost during a reply and concurrent writes are outside this comparison.
+- **Architecture:** None.
+- **Way to L3:** Ephyra, against Go's server.
+- **Done when:** The bugs in `planted/reads.toml` are noticed.
 
 ### queue-job-list
 
@@ -1304,6 +1366,23 @@ How many jobs and torrents the API says there were in a minute, an hour or a day
 - **Architecture:** None.
 - **Way to L3:** Ephyra, against Go's server.
 - **Done when:** The bugs in `planted/metrics.toml` are noticed.
+
+### file-search
+
+A search for files or paths shows what the indexes and the database have, each file once and in the order that was asked for, and says so if more files match than it can show.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/files.rs`, `bitmagnet-rs/crates/bitmagnet-service/src/file_index.rs`, `bitmagnet-rs/crates/bitmagnet-search-serve/src/composer.rs`
+- **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
+- **Ways around it:** none known
+- **Now:** L3. The comparison with Go runs against both servers. The [file search tests](https://github.com/dashed/bitmagnet/actions/runs/51926049164/job/160555856804) detected all 12 planted faults, with 13 failures matching the predictions.
+- **Evidence:** `generated file_search_parity`, `test go_parity::files::both_find_the_same_files`
+- **Asks the real server for:** `POST /api/files/search`, `POST /api/files/paths/search`, `POST /api/files/paths/suggest`
+- **Refused:** 9 bugs planted in the code by [`planted/files.toml`](spec/planted/files.toml), when somebody starts them
+- **Bounds:** 300 generated databases with up to four torrents, some more that only the indexes still know, and four searches each, on the real servers, beside Go's. The two indexes are stand-ins that have the generated files. A search can show 500 files, and eight in this comparison.
+- **Missing:** No model, because this only reads. What happens when an index is slow or away belongs to `search-answers`. What the real indexes find is not compared here.
+- **Architecture:** None.
+- **Way to L3:** Ephyra, against Go's server.
+- **Done when:** The bugs in `planted/files.toml` are noticed.
 
 ### server-health
 
@@ -1402,23 +1481,23 @@ Whatever moment of a job PostgreSQL falls silent at, the poll ends, no connectio
 
 ### path-index-order
 
-Equal candidates of the path index keep their order when it writes a torrent again or merges its files.
+Equal torrents keep their order in the path index and in the main index when a torrent is written again or files are merged.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-search/src/pathsearch/best.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-search/src/best.rs`
 - **Programs:** `bitmagnet-search`
-- **Choke points:** Semguard's rule [`path-index-order`](../../../bitmagnet-rs/.semguard/rules/path-index-order.dl); `\bTopDocs\b` only in `bitmagnet-search/src/query.rs`
-- **Ways around it:** The main index still sorts with Tantivy's own collector.
-- **Now:** L1, L3. The drivers run the real path index in memory. No level 2: each case of the model has a few dozen states at most, so that it holds in all of them says little.
+- **Choke points:** Semguard's rule [`path-index-order`](../../../bitmagnet-rs/.semguard/rules/path-index-order.dl); `\bTopDocs\b` only in tests
+- **Ways around it:** none known
+- **Now:** L1, L3. The drivers run both real indexes in memory. No level 2: each case of the model has a few dozen states at most, so that it holds in all of them says little.
 - **Specification:** `docs/dev/rust-rewrite/spec/path_pages.spock`
 - **Evidence:** `model path_pages::*`, `driver path_pages::*`
 - **Evidence from elsewhere:** `generated path_scores`: It searches as the server does, and this owner sorts what is found. The same text comes in the order of the info hashes, although its scores differ in their last bits
 - **Runs too, and counts for no level:** `test follow_pg::cases::a_torrent_that_is_written_again_keeps_its_place_in_the_path_index`
-- **Refused:** L3: 2 in the same campaigns; 3 bugs planted in the code by [`planted/path-order.toml`](spec/planted/path-order.toml), when somebody starts them
+- **Refused:** L3: 3 in the same campaigns; 6 bugs planted in the code by [`planted/path-order.toml`](spec/planted/path-order.toml), when somebody starts them
 - **Bounds:** The drivers have four torrents with one text. 300 generated indexes have the same text in up to eight files, in which other parts of it are frequent. Scores are rounded to about a thousandth, and two of the same text can still lie on both sides of a step. Relevance changes as the index grows. See [the README](spec/README.md#pages-of-the-path-index).
 - **Missing:** The order for every set of documents, sizes and limits. For level 2, a model with more torrents, pages and changes.
 - **Architecture:** Which documents are kept is decided by a function that knows no Tantivy.
 - **Way to L5:** Kani or Aeneas on that function.
-- **Done when:** A limit that is applied before the info hashes are compared is refused by the proof.
+- **Done when:** A limit that is applied before the IDs are compared is refused by the proof.
 
 ### torznab-pages
 

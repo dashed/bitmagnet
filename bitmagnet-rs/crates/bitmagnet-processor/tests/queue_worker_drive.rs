@@ -17,13 +17,23 @@
 //! Rows, their locks and who has them are read from the database, and the rest
 //! from the process. The driver remembers only what it did itself: how often it
 //! stopped, killed, failed and stalled the worker.
+//!
+//! A job whose process has died pauses before it runs again. The model has no
+//! pauses: `lost_claims.spock` is about them. So the driver removes the note of a
+//! worker that it has killed, and of one whose `COMMIT` it held until the end. No
+//! other worker may leave one.
+
+//!
+//! Its module [`lost_claims`] is another driver for the same program.
 
 mod drive;
+#[path = "queue_worker_drive/lost_claims.rs"]
+mod lost_claims;
 #[allow(dead_code)] // Its other user needs more of it.
 #[path = "drive/proxy.rs"]
 mod proxy;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::{Child, Command, Stdio};
@@ -58,16 +68,19 @@ const ERRORS: &str = "bitmagnet_queue_worker_database_errors_total";
 const DELETIONS_THAT_FAILED: &str = "\nbitmagnet_process_torrent_worker_blocking_failures_total{";
 
 fn main() -> Result<()> {
-    // `cargo test` runs this too. Only spock talks to it.
-    let Ok(settings) = std::env::var("SPOCK_DRIVE_QUEUE_WORKER") else {
-        println!("SPOCK_DRIVE_QUEUE_WORKER not set: run by spock test");
-        return Ok(());
-    };
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
-        .build()?
-        .block_on(serve(Settings::read(&settings)?))
+        .build()?;
+    // `cargo test` runs this too. Only spock talks to it.
+    if let Ok(settings) = std::env::var("SPOCK_DRIVE_QUEUE_WORKER") {
+        runtime.block_on(serve(Settings::read(&settings)?))
+    } else if let Ok(settings) = std::env::var("SPOCK_DRIVE_LOST_CLAIMS") {
+        runtime.block_on(lost_claims::serve(&settings))
+    } else {
+        println!("neither SPOCK_DRIVE_QUEUE_WORKER nor SPOCK_DRIVE_LOST_CLAIMS is set: run by spock test");
+        Ok(())
+    }
 }
 
 async fn serve(settings: Settings) -> Result<()> {
@@ -98,6 +111,60 @@ impl Program {
             Self::ProcessTorrent => "process_torrent.sql",
         }
     }
+
+    /// Starts it. It reaches PostgreSQL through `proxy`, at the database and as the role of `url`,
+    /// and `name` is its `application_name`.
+    fn start(
+        self,
+        url: &reqwest::Url,
+        proxy: &Proxy,
+        name: &str,
+        grace: Duration,
+    ) -> Result<Child> {
+        let mut dsn = url.clone();
+        dsn.set_ip_host(proxy.address.ip())
+            .and_then(|()| dsn.set_port(Some(proxy.address.port())))
+            .map_err(|()| anyhow::anyhow!("no address in {dsn}"))?;
+        dsn.query_pairs_mut()
+            .clear()
+            .append_pair("sslmode", "disable")
+            .append_pair("application_name", name);
+        let program = match self {
+            Self::Batch => env!("CARGO_BIN_EXE_bitmagnet-process-torrent-batch"),
+            Self::ProcessTorrent => env!("CARGO_BIN_EXE_bitmagnet-process-torrent-worker"),
+        };
+        let mut command = Command::new(program);
+        command.env("BITMAGNET_METRICS_ADDR", metrics(proxy).to_string());
+        command.args(["--postgres-dsn", dsn.as_str()]);
+        command.args(["--check-interval-seconds", &INTERVAL.as_secs().to_string()]);
+        if self != Self::Batch {
+            let digest = bitmagnet_classifier::core_config_digest()?;
+            command.args(["--expected-classifier-config-digest", &digest]);
+        }
+        command.args(["--shutdown-grace-seconds", &grace.as_secs().to_string()]);
+        command
+            .stdin(Stdio::null())
+            // Spock talks to the driver on stdout.
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .with_context(|| format!("start {program}"))
+    }
+}
+
+/// Where a worker behind this proxy serves `/metrics`. The proxy has its port to itself on another
+/// address.
+fn metrics(proxy: &Proxy) -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 2], proxy.address.port()))
+}
+
+async fn metrics_page(proxy: &Proxy) -> Result<String> {
+    let mut stream = TcpStream::connect(metrics(proxy)).await?;
+    let request = b"GET /metrics HTTP/1.1\r\nHost: worker\r\nConnection: close\r\n\r\n";
+    stream.write_all(request).await?;
+    let mut page = String::new();
+    stream.read_to_string(&mut page).await?;
+    Ok(page)
 }
 
 /// What a test in the spec passes: `PROGRAM stops=N kills=N polls=N errors=N stalls=N [commits-hang] [told-twice] [BUG]`.
@@ -190,7 +257,9 @@ struct Workers {
     late: bool,
     counts: BTreeMap<&'static str, u64>,
     /// The connections of workers that are gone, whose `COMMIT` is still on its way.
-    unanswered: BTreeMap<&'static str, Arc<Link>>,
+    unanswered: BTreeMap<&'static str, Unanswered>,
+    /// The jobs whose worker was killed, or gave up on a `COMMIT`. Their notes may stay.
+    lost: BTreeSet<&'static str>,
 }
 
 /// One job, as PostgreSQL has it.
@@ -215,6 +284,20 @@ LEFT JOIN pg_locks lock ON lock.locktype = 'transactionid' AND lock.granted \
 LEFT JOIN pg_stat_activity session ON session.pid = lock.pid \
 WHERE job.queue = $1";
 
+/// A `COMMIT` that is still on its way when its worker is gone.
+struct Unanswered {
+    link: Arc<Link>,
+    /// The worker's `application_name`.
+    worker: String,
+}
+
+/// How many sessions `$1` has, but for those that wait for another one of its own.
+const LEFT: &str = "\
+SELECT count(*) FROM pg_stat_activity AS session \
+WHERE application_name = $1 AND NOT EXISTS ( \
+  SELECT FROM pg_stat_activity AS other \
+  WHERE other.application_name = $1 AND other.pid = ANY (pg_blocking_pids(session.pid)))";
+
 /// The worker's sessions that wait for the lock on `torrents`, which the driver
 /// has: a handler. A wait for any other lock says nothing here. PostgreSQL makes
 /// even transactions of different databases wait for each other, for a moment,
@@ -228,13 +311,7 @@ impl Workers {
     async fn new(settings: Settings, url: &str, program: &str) -> Result<Self> {
         let pool = PgPoolOptions::new().max_connections(4).connect(url).await?;
         for job in JOBS {
-            sqlx::query(
-                "INSERT INTO torrents (info_hash, name, size, private, created_at, updated_at) \
-                 VALUES (decode($1, 'hex'), 'Synthetic Story.m4b', 60000000, false, now(), now())",
-            )
-            .bind(hash(job))
-            .execute(&pool)
-            .await?;
+            add_torrent(&pool, job).await?;
         }
         let mut handlers = PgConnection::connect(url).await?;
         hold_handlers(&mut handlers).await?;
@@ -257,6 +334,7 @@ impl Workers {
             late: false,
             counts: BTreeMap::new(),
             unanswered: BTreeMap::new(),
+            lost: BTreeSet::new(),
         })
     }
 
@@ -294,39 +372,13 @@ impl Workers {
         // has a database of this name.
         let database = self.url.path().trim_start_matches('/');
         let name = format!("{database}-{}", self.started);
-        let mut dsn = self.url.clone();
-        dsn.set_ip_host(self.proxy.address.ip())
-            .and_then(|()| dsn.set_port(Some(self.proxy.address.port())))
-            .map_err(|()| anyhow::anyhow!("no address in {dsn}"))?;
-        dsn.query_pairs_mut()
-            .clear()
-            .append_pair("sslmode", "disable")
-            .append_pair("application_name", &name);
-        let program = match self.settings.program {
-            Program::Batch => env!("CARGO_BIN_EXE_bitmagnet-process-torrent-batch"),
-            Program::ProcessTorrent => env!("CARGO_BIN_EXE_bitmagnet-process-torrent-worker"),
-        };
-        let mut command = Command::new(program);
-        command.env("BITMAGNET_METRICS_ADDR", self.metrics().to_string());
-        command.args(["--postgres-dsn", dsn.as_str()]);
-        command.args(["--check-interval-seconds", &INTERVAL.as_secs().to_string()]);
-        if self.settings.program != Program::Batch {
-            let digest = bitmagnet_classifier::core_config_digest()?;
-            command.args(["--expected-classifier-config-digest", &digest]);
-        }
         let grace = if self.settings.patient {
             Duration::from_secs(3600)
         } else {
             GRACE
         };
-        command.args(["--shutdown-grace-seconds", &grace.as_secs().to_string()]);
-        let child = command
-            .stdin(Stdio::null())
-            // Spock talks to the driver on stdout.
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .with_context(|| format!("start {program}"))?;
+        let program = self.settings.program;
+        let child = program.start(&self.url, &self.proxy, &name, grace)?;
         self.process = Some(Process {
             child,
             name,
@@ -336,18 +388,9 @@ impl Workers {
         Ok(())
     }
 
-    /// Where the worker serves `/metrics`. The proxy has its port to itself on another address.
-    fn metrics(&self) -> SocketAddr {
-        SocketAddr::from(([127, 0, 0, 2], self.proxy.address.port()))
-    }
-
     /// How many database errors the worker says it had.
     async fn errors_counted(&self) -> Result<u64> {
-        let mut stream = TcpStream::connect(self.metrics()).await?;
-        let request = b"GET /metrics HTTP/1.1\r\nHost: worker\r\nConnection: close\r\n\r\n";
-        stream.write_all(request).await?;
-        let mut page = String::new();
-        stream.read_to_string(&mut page).await?;
+        let page = metrics_page(&self.proxy).await?;
         let counter = format!("{ERRORS}{{queue=\"{}\"}} ", self.queue());
         let count = page.lines().find_map(|line| line.strip_prefix(&counter));
         // An alert on a counter that the program does not show would never fire.
@@ -447,6 +490,7 @@ impl Workers {
     /// As [`Self::goes_on`], after an error at `since`.
     async fn recovers(&mut self, next: usize, since: Instant) -> Result<()> {
         if self.settings.supervised {
+            self.lost.extend(JOBS);
             let child = &mut self.process()?.child;
             child.kill()?;
             child.wait()?;
@@ -482,6 +526,9 @@ impl Workers {
 
     async fn kill(&mut self) -> Result<()> {
         if self.ended()?.is_none() {
+            if let At::Working(job) | At::Committing(job) = self.at().await? {
+                self.lost.insert(job);
+            }
             let child = &mut self.process()?.child;
             child.kill()?;
             child.wait()?;
@@ -504,26 +551,28 @@ impl Workers {
                 .find(|(_, row)| row.owner.as_ref() == Some(&name))
             {
                 Some((job, _)) => {
-                    self.unanswered.insert(job, link);
+                    let worker = name.clone();
+                    self.unanswered.insert(job, Unanswered { link, worker });
+                    self.lost.insert(job);
                     left = 1;
                 }
                 // A claim: the server never got it.
                 None => link.sever(),
             }
         }
-        // A handler that waits for a lock does not see that its worker is gone.
+        // A handler that waits for a lock does not see that its worker is gone. Nor does the
+        // statement that takes a note back: it waits for the `COMMIT` that is on its way.
         self.wait_until("the dead worker's connections stay", async |workers| {
             workers.end_handler(&name).await?;
-            let still: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_stat_activity WHERE application_name = $1",
-            )
-            .bind(&name)
-            .fetch_one(&workers.pool)
-            .await?;
-            Ok(still <= left)
+            Ok(workers.sessions(&name).await? <= left)
         })
         .await?;
         self.make_due(&[]).await
+    }
+
+    async fn sessions(&self, worker: &str) -> Result<i64> {
+        let sessions = sqlx::query_scalar(LEFT).bind(worker);
+        Ok(sessions.fetch_one(&self.pool).await?)
     }
 
     // ---- The queue
@@ -596,13 +645,28 @@ impl Workers {
         Ok(())
     }
 
+    /// Removes the note of a claim that was lost, if there is one, so that the job doesn't
+    /// pause. Nobody may have the job.
+    async fn forget_lost(&mut self, job: &'static str) -> Result<()> {
+        let forgotten = sqlx::query("DELETE FROM queue_job_starts WHERE job_id = $1")
+            .bind(format!("job-{job}"))
+            .execute(&self.pool)
+            .await?;
+        let was_lost = self.lost.remove(job);
+        ensure!(
+            was_lost || forgotten.rows_affected() == 0,
+            "a worker that lived has left its note about {job}"
+        );
+        Ok(())
+    }
+
     // ---- Steps
 
     async fn enqueue(&mut self, job: &'static str) -> Result<bool> {
         if self.rows().await?.contains_key(job) {
             return Ok(false);
         }
-        let payload = self.payload(job).await?;
+        let payload = self.payload(job);
         let options = QueueJobOptions::default()
             .with_max_retries(2)
             // Not due before spock names it.
@@ -618,17 +682,14 @@ impl Workers {
         Ok(true)
     }
 
-    async fn payload(&self, job: &str) -> Result<Value> {
-        let flags = json!({
-            "apis_enabled": false, "local_search_enabled": false, "tmdb_enabled": false,
-        });
-        let torrent = json!({
-            "ClassifierWorkflow": "default",
-            "ClassifierFlags": if self.settings.refused { json!({}) } else { flags },
-            "InfoHashes": [hash(job)],
-        });
-        Ok(match self.settings.program {
-            Program::ProcessTorrent => torrent,
+    fn payload(&self, job: &str) -> Value {
+        match self.settings.program {
+            Program::ProcessTorrent if self.settings.refused => {
+                let mut payload = torrent_payload(job);
+                payload["ClassifierFlags"] = json!({});
+                payload
+            }
+            Program::ProcessTorrent => torrent_payload(job),
             // No torrent comes after these.
             Program::Batch => json!({
                 "InfoHashGreaterThan": hash(job).replace('0', "f"),
@@ -636,7 +697,7 @@ impl Workers {
                 "ChunkSize": 10,
                 "BatchSize": 10,
             }),
-        })
+        }
     }
 
     /// Makes the job due, and waits until the worker has it and its handler runs.
@@ -649,6 +710,7 @@ impl Workers {
         if self.at().await? != At::Idle || !waits {
             return Ok(false);
         }
+        self.forget_lost(job).await?;
         self.make_due(&[job]).await?;
         // The second poll from here on was sent after the job fell due.
         let last = self.proxy.polls() + 2;
@@ -880,7 +942,7 @@ impl Workers {
 
     /// The `COMMIT` of a worker that is gone gets through, or its connection breaks.
     async fn end_unanswered(&mut self, job: &'static str, commits: bool) -> Result<bool> {
-        let Some(link) = self.unanswered.remove(job) else {
+        let Some(Unanswered { link, worker }) = self.unanswered.remove(job) else {
             return Ok(false);
         };
         if commits {
@@ -890,6 +952,12 @@ impl Workers {
             link.sever();
             self.given_back(job).await?;
         }
+        // Also the one that has waited for it.
+        self.wait_until(
+            "the unanswered worker's connections stay",
+            async |workers| Ok(workers.sessions(&worker).await? == 0),
+        )
+        .await?;
         Ok(true)
     }
 
@@ -897,6 +965,11 @@ impl Workers {
     async fn start(&mut self) -> Result<bool> {
         if self.ended()?.is_none() {
             return Ok(false);
+        }
+        for job in JOBS {
+            if !self.unanswered.contains_key(job) {
+                self.forget_lost(job).await?;
+            }
         }
         self.proxy.set_claims(Claims::Pass);
         let first = self.proxy.polls();
@@ -922,9 +995,10 @@ impl Drive for Workers {
             self.end_unanswered(job, false).await?;
         }
         self.proxy.set_claims(Claims::Pass);
-        sqlx::raw_sql("DELETE FROM queue_jobs")
+        sqlx::raw_sql("DELETE FROM queue_jobs; DELETE FROM queue_job_starts")
             .execute(&self.pool)
             .await?;
+        self.lost.clear();
         self.counts.clear();
         self.hurried = false;
         self.late = false;
@@ -1013,8 +1087,31 @@ fn failures(row: &Row) -> i32 {
     row.retries + i32::from(row.status == "retry")
 }
 
+/// `job` is one hexadecimal digit.
 fn hash(job: &str) -> String {
     format!("{job:0>40}")
+}
+
+async fn add_torrent(pool: &PgPool, job: &str) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO torrents (info_hash, name, size, private, created_at, updated_at) \
+         VALUES (decode($1, 'hex'), 'Synthetic Story.m4b', 60000000, false, now(), now())",
+    )
+    .bind(hash(job))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// What the `process_torrent` worker classifies without asking anybody.
+fn torrent_payload(job: &str) -> Value {
+    json!({
+        "ClassifierWorkflow": "default",
+        "ClassifierFlags": {
+            "apis_enabled": false, "local_search_enabled": false, "tmdb_enabled": false,
+        },
+        "InfoHashes": [hash(job)],
+    })
 }
 
 async fn hold_handlers(connection: &mut PgConnection) -> Result<()> {

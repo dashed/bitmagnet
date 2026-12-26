@@ -101,6 +101,15 @@ def owner(root, place):
     return crate if crate.is_dir() else None
 
 
+def can_name(root, place):
+    """A crate that can name the place: the one that defines it, or else one that depends on that."""
+    outside = re.match(r"<?(\w+)", place)[1].replace("_", "[-_]")
+    depends = re.compile(rf"^{outside}\b", re.M)
+    manifests = sorted((root / "crates").glob("*/Cargo.toml"))
+    users = (manifest.parent for manifest in manifests if depends.search(manifest.read_text()))
+    return owner(root, place) or next(users, root / "crates/bitmagnet-common")
+
+
 def bypass(place, crate):
     """Code that gets to the place under another name."""
     trait = re.fullmatch(r"<(.+) as .+>::(\w+)", place)
@@ -124,7 +133,7 @@ def plant(copy, rules):
     for rule, places in rules.items():
         for place, files in places.items():
             homes = [copy / "/".join(Path(file).parts[:2]) for file in sorted(files - {NOBODY})]
-            homes += [owner(copy, place) or copy / "crates/bitmagnet-common"]
+            homes += [can_name(copy, place)]
             roots = [home / "src" / name for home in homes for name in ("lib.rs", "main.rs")]
             root = next((root for root in roots if root.exists()), None)
             if not root:

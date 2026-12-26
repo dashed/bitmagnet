@@ -10,6 +10,10 @@
 //! none of its limits is over here. The proxy tells PostgreSQL when the worker closes a connection, as no
 //! network has to: without that, the role's own limit ends a claim, for which `worker_pg` has a test.
 
+// This driver keeps the complete worker poll in its paused runtime's future.
+// Computing that layout takes more than the default 128 nested queries.
+#![recursion_limit = "256"]
+
 #[path = "../../bitmagnet-common/tests/support/spock.rs"]
 mod spock;
 
@@ -32,7 +36,7 @@ use bitmagnet_processor::{
 };
 use bitmagnet_queue::{
     process_torrent_job, ActiveJobInsertReceipt, AdmittedConsumeOutcome, ConsumeOutcome,
-    ProcessTorrentParams, ProtocolId, QueueJobOptions, QueueStore,
+    ProcessTorrentParams, ProtocolId, QueueJobOptions, QueueStore, PROCESS_TORRENT,
 };
 use drive::Database;
 use proxy::{Moment, Proxy};
@@ -184,7 +188,7 @@ impl Silent {
         program: PgConnectOptions,
         places: u32,
     ) -> Result<Self> {
-        sqlx::raw_sql("TRUNCATE queue_jobs, torrents CASCADE")
+        sqlx::raw_sql("TRUNCATE queue_jobs, queue_job_starts, torrents CASCADE")
             .execute(pool)
             .await?;
         // As the program has it, but nothing is closed because of its age.
@@ -301,6 +305,38 @@ impl Silent {
         Ok(())
     }
 
+    /// One worker runs one poll at a time, starting with no notes. Only a
+    /// poll interrupted after the start may leave one. A live worker may
+    /// already have taken it back, but a poll dropped during its read cannot.
+    /// Pass that pause without touching the job, its lock or the worker pool.
+    async fn pass_pause(&self, dropped: bool) -> Result<()> {
+        let lost = matches!(self.met, Some(Moment::DuringTheJob | Moment::AtTheSettle));
+        let starts: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT job_id, claim::text FROM public.queue_job_starts")
+                .fetch_all(&self.pool)
+                .await?;
+        let (id, claim) = match starts.as_slice() {
+            [] if !dropped => return Ok(()),
+            [(id, Some(claim))] if (dropped || lost) && self.jobs.contains_key(id) => (id, claim),
+            _ => bail!("unexpected starts after the poll: {starts:?}"),
+        };
+        let start = sqlx::query(
+            "DELETE FROM public.queue_job_starts s USING public.queue_jobs j \
+             WHERE s.job_id = $1 AND s.queue = $2 AND s.claim = $3::text::uuid AND s.pauses = 0 \
+             AND j.id = s.job_id AND j.queue = s.queue AND j.status = 'pending'",
+        )
+        .bind(id)
+        .bind(PROCESS_TORRENT)
+        .bind(claim)
+        .execute(&self.pool)
+        .await?;
+        ensure!(
+            start.rows_affected() == 1,
+            "the start is not a pending job's"
+        );
+        Ok(())
+    }
+
     /// What still goes on after a poll has some time for it.
     async fn settle(&self) -> Result<()> {
         for _ in 0..2 {
@@ -345,6 +381,9 @@ impl Run for Silent {
             _ => return Ok(None),
         }
         self.settle().await?;
+        if !self.stuck {
+            self.pass_pause(action == "is_dropped").await?;
+        }
         Ok(Some(true))
     }
 

@@ -1,7 +1,8 @@
 //! What becomes of a claimed job. This is the only place that decides it.
 //!
 //! A claim reads the job's row ([`Seen`]). Either the handler may run now
-//! ([`Attempt`]), or the job ends at once ([`Refused`]). What the handler said
+//! ([`Attempt`]), or the job ends at once ([`Refused`]), or it pauses because the
+//! claim before was lost ([`Settlement::Pause`]). What the handler said
 //! ([`Said`]) gives the [`Settlement`], which is what to write into the row.
 //! `claim.rs` reads, runs and writes, and decides nothing.
 //!
@@ -11,6 +12,7 @@
 //! The proofs in `settlement/proofs.rs` hold for every row and every answer.
 
 use crate::backoff::Jitter;
+use crate::pause;
 
 /// The largest number that the columns `retries` and `max_retries` can hold.
 const LARGEST_COUNT: i64 = i32::MAX as i64;
@@ -34,6 +36,8 @@ pub(crate) struct Seen {
     pub(crate) max_retries: i64,
     /// Its deadline had passed.
     pub(crate) expired: bool,
+    /// The claim before was lost with its process. The job had paused so often then.
+    pub(crate) lost: Option<u32>,
 }
 
 /// Why a job ends without running.
@@ -52,6 +56,12 @@ pub(crate) enum Begun {
     Runs(Attempt),
     Ends {
         why: Refused,
+        settlement: Settlement,
+    },
+    /// Its last claim was lost, and it may be why. So the others go first.
+    Pauses {
+        /// How often it had paused before.
+        pauses: u32,
         settlement: Settlement,
     },
 }
@@ -92,6 +102,11 @@ pub(crate) enum Settlement {
     Failed {
         retries: i64,
     },
+    /// The job waits, and is as it was. Its last run is no try, as nobody knows how
+    /// that would have ended.
+    Pause {
+        seconds: u32,
+    },
     /// Nothing: the row stays as the claim found it, and so does its count.
     Unchanged,
 }
@@ -113,12 +128,22 @@ impl Seen {
             Waiting::Retry => self.retries.saturating_add(1),
         };
         // The stored count is looked at too, because -1 would become a zero.
-        match (count(self.retries), count(retries), count(self.max_retries)) {
-            (Some(_), Some(retries), Some(max_retries)) => Begun::Runs(Attempt {
+        let (Some(_), Some(retries), Some(max_retries)) =
+            (count(self.retries), count(retries), count(self.max_retries))
+        else {
+            return ends(Refused::Miscounted);
+        };
+        match self.lost {
+            Some(pauses) => Begun::Pauses {
+                pauses,
+                settlement: Settlement::Pause {
+                    seconds: pause::seconds(pauses),
+                },
+            },
+            None => Begun::Runs(Attempt {
                 retries,
                 max_retries,
             }),
-            _ => ends(Refused::Miscounted),
         }
     }
 }

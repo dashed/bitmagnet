@@ -1,0 +1,134 @@
+# The searches for files and for their paths, in the JSON API.
+
+[programs.go_parity]
+cargo = "-p bitmagnet-api --test go_parity"
+databases = { BITMAGNET_SEARCH_TEST_DATABASE_URL = "bitmagnet_files_test" }
+helpers = { BITMAGNET_GO_SERVER = "go-server" }
+
+[programs.query]
+cargo = "-p bitmagnet-search-query --lib"
+
+[programs.service]
+cargo = "-p bitmagnet-service --lib"
+
+[[bugs]]
+name = "the files of a torrent with two contents are there twice"
+file = "crates/bitmagnet-search-serve/src/composer.rs"
+edits = [
+  { old = "for mut item in one_row_for_each_torrent(items) {", new = "for mut item in items.into_iter().chain(one_row_for_each_torrent(Vec::new())) {" },
+]
+caught_by = [
+  { program = "go_parity", test = "files::both_find_the_same_files", property = "file_search_parity", message = "index of paths." },
+]
+
+[[bugs]]
+name = "a file has the content that was saved first"
+file = "crates/bitmagnet-search-query/src/result.rs"
+edits = [
+  { old = "if saved(&row) > saved(known) {", new = "if saved(&row) < saved(known) {" },
+]
+caught_by = [
+  { program = "go_parity", test = "files::both_find_the_same_files", property = "file_search_parity", message = "index of paths.items:" },
+  { program = "query", test = "result::tests::a_torrent_has_the_row_that_was_saved_last", message = 'left: ["d", "e"]' },
+]
+
+[[bugs]]
+name = "the number of the files is that of the page"
+file = "crates/bitmagnet-search-serve/src/composer.rs"
+edits = [
+  { old = "let (rows, has_next_page) = page(files, offset, limit);", new = "let (rows, has_next_page) = page(files, offset, limit);\n        let total_count = total_count.min(rows.len() as u64);" },
+]
+caught_by = [
+  { program = "go_parity", test = "files::both_find_the_same_files", property = "file_search_parity", message = "index of paths.total.count:" },
+]
+
+[[bugs]]
+name = "a page without files is the last one"
+file = "crates/bitmagnet-service/src/files.rs"
+edits = [
+  { old = "    Ok(FilePage {\n        rows: rows.collect(),", new = "    let rows: Vec<_> = rows.collect();\n    let any = !rows.is_empty();\n    Ok(FilePage {\n        rows," },
+  { old = "has_next_page: page.has_next_page,", new = "has_next_page: page.has_next_page && any," },
+]
+caught_by = [
+  { program = "go_parity", test = "files::both_find_the_same_files", property = "file_search_parity", message = "all pages stopped early on an empty page:" },
+]
+
+[[bugs]]
+name = "there is a page behind the last file that a search can show"
+file = "crates/bitmagnet-service/src/file_index.rs"
+edits = [
+  { old = "has_next_page: found.has_next && !last,", new = "has_next_page: found.has_next || last && total_count > self.window.into()," },
+]
+caught_by = [
+  { program = "go_parity", test = "files::both_find_the_same_files", property = "file_search_parity", message = "index of files.hasNextPage:" },
+]
+
+[[bugs]]
+name = "nobody hears that more files match"
+file = "crates/bitmagnet-service/src/file_index.rs"
+edits = [
+  { old = "more_match: found.has_next && last || too_many,", new = "more_match: false," },
+]
+caught_by = [
+  { program = "go_parity", test = "files::both_find_the_same_files", property = "file_search_parity", message = "index of files.moreMatch:" },
+]
+
+[[bugs]]
+name = "an estimate says that more files match"
+file = "crates/bitmagnet-service/src/file_index.rs"
+edits = [
+  { old = "let too_many = !total_count_is_estimate && total_count", new = "let too_many = total_count" },
+]
+caught_by = [
+  { program = "service", test = "file_index::tests::an_estimate_does_not_say_that_more_files_match", message = "after 0" },
+]
+
+[[bugs]]
+name = "files have another order than the one asked for"
+file = "crates/bitmagnet-service/src/files.rs"
+edits = [
+  { old = "if !query.order.iter().all(|order| FileIndex::knows(order.by)) {", new = "if query.order.is_empty() && !query.order.iter().all(|order| FileIndex::knows(order.by)) {" },
+]
+caught_by = [
+  { program = "go_parity", test = "files::both_find_the_same_files", property = "file_search_parity", message = "the order:" },
+]
+
+[[bugs]]
+name = "nobody hears that the index of paths had no answer"
+file = "crates/bitmagnet-service/src/route.rs"
+edits = [
+  { old = "source: Source::Other { fallback },", new = "source: Source::Other { fallback: None }," },
+]
+caught_by = [
+  { program = "go_parity", test = "files::both_find_the_same_files", property = "file_search_parity", message = "index of files.fallback:" },
+]
+
+[[bugs]]
+name = "paths have the order of the torrent"
+file = "crates/bitmagnet-search-serve/src/composer.rs"
+edits = [
+  { old = "let compared = left.path.cmp(&right.path);", new = "let compared = Ordering::Equal;" },
+]
+caught_by = [
+  { program = "go_parity", test = "files::both_find_the_same_files", property = "file_search_parity", message = "paths.items:" },
+]
+
+[[bugs]]
+name = "a page of paths begins too early"
+file = "crates/bitmagnet-search-serve/src/composer.rs"
+edits = [
+  { old = "let (groups, has_next_page) = page(groups, offset, limit);", new = "let (groups, has_next_page) = page(groups, offset / 2, limit);" },
+]
+caught_by = [
+  { program = "go_parity", test = "files::both_find_the_same_files", property = "file_search_parity", message = "paths." },
+]
+
+[[bugs]]
+name = "suggestions that are level come the other way round"
+file = "crates/bitmagnet-search-serve/src/composer.rs"
+edits = [
+  { old = ".then_with(|| left.first_seen.cmp(&right.first_seen))", new = ".then_with(|| right.first_seen.cmp(&left.first_seen))" },
+]
+caught_by = [
+  { program = "go_parity", test = "files::both_find_the_same_files", property = "file_search_parity", message = "suggestions.suggestions:" },
+]

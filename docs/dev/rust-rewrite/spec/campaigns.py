@@ -80,6 +80,7 @@ REAL_TIME = {
     "drive-both-workers.sh": "it gives up after 5 s on a row that a worker still has",
     "drive-go-importer.sh": "one mistake shows in what has no answer after 2 s",
     "drive-go-queue.sh": "a poll has 10 s",
+    "drive-lost-claims.sh": "a worker waits 10 s for its note",
     "drive-queue-cleanup.sh": "a cleaner has 3 s to stop, and 2 s to say that it has swept",
     "drive-queue-worker.sh": "a worker has 3 s to stop, 8 s for its job, and polls each second",
     "drive-torznab-feed.sh": "a query has 3 s, and 8 s to end after that",

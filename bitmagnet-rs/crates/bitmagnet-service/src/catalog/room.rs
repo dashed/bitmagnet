@@ -154,7 +154,9 @@ mod tests {
         let room = Rooms::for_lists().one(Instant::now()).await.unwrap();
         let (answered, other) = mpsc::channel();
         let work = room.work(move |_| other.recv_timeout(Duration::from_secs(10)));
-        let (other, ()) = tokio::join!(work, async { answered.send(()).unwrap() });
+        // Start the work first. If it blocks this thread, the receiver times out before the send.
+        let (other, sent) = tokio::join!(biased; work, async { answered.send(()) });
         assert_eq!(other, Ok(()), "the other one had to wait for the work");
+        sent.unwrap();
     }
 }

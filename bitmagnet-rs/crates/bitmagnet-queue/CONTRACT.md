@@ -68,18 +68,22 @@ not block the same fingerprint from being queued again. The general strict produ
 available for non-batch callers and tests, but the batch handler uses only the
 fixed capability.
 
-The insert runs as its own database statement/transaction. This preserves Go's
-surprising parent/child boundary: child jobs may commit before the parent batch
-job is settled. A parent that runs again then meets its own jobs, skips them, and
-settles as processed. The Rust batch handler must therefore use a pool with at least two connections while the claim retains the parent
-row transaction, and it must materialize children immediately after each page
-instead of assigning every child the same `run_after` at final insertion.
+The handler adds none of these jobs. It gives them to the claim
+(`JobVerdict::Enqueue`), which adds them in its own transaction and then settles
+the batch job there, so either all of it is there or nothing. The insert has a
+savepoint: if PostgreSQL refuses a job, none is there, and the batch job has had a
+try, so one that is refused every time ends as failed. In Go the jobs still have a
+transaction of their own, which commits before the settle. A batch job whose
+process dies in between runs again there, meets its own jobs, skips them, and
+settles as processed. The pool needs a second connection, on which the handler
+selects while the claim keeps the batch job's row, and each child is materialized
+immediately after its page instead of all with the same `run_after` at the end.
 
-The crate now exposes that select-plan-insert orchestration as a callable batch
+The crate now exposes that selecting and planning as a callable batch
 handler without registering any runtime consumer. It decodes one constructor-
 normalized payload, selects and plans each page, captures each child timestamp
-at that page boundary, captures the continuation timestamp after finalization,
-and then inserts the plan once. Zero `BatchSize` or `ChunkSize` is
+at that page boundary, and captures the continuation timestamp after finalization.
+Zero `BatchSize` or `ChunkSize` is
 rejected fail-closed because every supported producer injects those defaults
 before persistence. A `BatchSize` above 100, which is also the default, counts as
 100: the batch makes more jobs, and no torrent is left out. **Go differs here** and makes
@@ -199,10 +203,11 @@ longer, as behind `queue_jobs` held `ACCESS EXCLUSIVE`, fails as a database erro
 held. Go's claim sets no lock timeout. The setting ends with the transaction, so
 the handler's own statements, on other connections, are unaffected.
 
-`ProcessTorrentAdmission::Sole { max_priority }`
-(`SOLE_PROCESS_TORRENT_CLAIM_SQL`) is for a worker that is the queue's only
-consumer: Go's claim, bounded by `priority <= $2`, with no payload predicate,
-so it takes every due row in Go's order on `queue_jobs_claim_idx`. Its handler
+`ProcessTorrentAdmission::Sole` (`SOLE_PROCESS_TORRENT_CLAIM_SQL`) is for a worker
+that is the queue's only consumer: Go's claim, with no payload predicate and no bound
+for the priority, so it takes every due row in Go's order on `queue_jobs_claim_idx`.
+In that order a retry comes after every new job that is due, whatever their
+priorities are. Its handler
 may return `JobVerdict::FailNow`, which settles the row `failed` with its
 text whatever retries it has left; the claim's retry increment still applies.
 It may also return `JobVerdict::Split(jobs)`: the claim transaction makes sure of
@@ -361,7 +366,27 @@ run on it.
   does not ask if PostgreSQL gave no answer, ended the session (`FATAL`) or lacks
   something itself (SQLSTATE class 53, but for 53400): the next job would fare no
   better, so the loop pauses. Its log line has the job's ID and the SQLSTATE.
-- After a stop a job has the grace left, for its handler and its settle. Then the
+- Before a handler runs, the worker commits a note about it on a second connection
+  (`queue_job_starts`, migration 46), and the settle removes it. If a claim finds the
+  note of another claim, that one is gone, as it would still hold the row: its process
+  has died. The job then pauses, for ten minutes the first time and twice as long each
+  time after that, up to a day. It stays as it was, and no try is counted. The loop
+  goes on with the next job at once. It logs an error with the job's ID, and
+  `bitmagnet_queue_worker_job_lost_claims{queue,job_id}` shows how many claims of the job
+  were lost since its last settle. The number is from the table, as each new process would
+  count from one. A worker shows it until it settles the job itself, so with several of
+  them one can show a job that another has done. Such a job never fails by itself, so
+  somebody has to look at one whose number grows. Asking for the job once more ends its
+  pause, and the next one is longer all the same.
+- A worker that is alive takes its note back when it gives a job up. At a stop, and when the
+  handler leaves the job, that is one commit with the claim. After a settle that failed it
+  uses another connection, and removes only its own note, as another may have the job by
+  then. It has half a second for that. If it can't, the job pauses once
+  for nothing, and the log says so. If the note can't be written, the handler doesn't run,
+  and the poll counts as failed.
+- After a stop a job has the grace left, for its handler and its settle. A settle that
+  has begun by then gets half a second more, so a stop takes up to a second longer than
+  the grace. Then the
   claim rolls back. The worker logs a warning with the job's ID, counts it in
   `bitmagnet_queue_worker_dropped_jobs_total{queue}`, and exits with 0. The process
   ends soon after, so a scrape can miss that count. If the job's `COMMIT` was on its
