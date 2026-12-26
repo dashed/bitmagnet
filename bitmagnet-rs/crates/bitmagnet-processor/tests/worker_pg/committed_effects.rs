@@ -81,6 +81,9 @@ impl Stage {
                 Reply::Settled
             }
             Ok(AdmittedConsumeOutcome::Abstained { .. }) => Reply::Refused,
+            Ok(AdmittedConsumeOutcome::Enqueued { .. }) => {
+                unreachable!("this queue has no batches")
+            }
             Err(_) => Reply::Failed,
         };
         let look = self.recorder.polled(reply).await.expect("record the poll");

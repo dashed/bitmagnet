@@ -477,7 +477,10 @@ async fn a_leftover_job_does_not_stop_the_rest_of_a_batch() {
     assert_eq!(queued().await, hashes);
     // Its follow-up job finds no more torrents.
     let rest = run_batch().await.expect("run the first batch's follow-up");
-    assert!(matches!(rest, ConsumeOutcome::Processed { .. }), "{rest:?}");
+    assert!(
+        matches!(&rest, AdmittedConsumeOutcome::Enqueued { report, .. } if report.jobs() == 0),
+        "{rest:?}"
+    );
     // All of them are processed, but for one that fails and waits for its retry.
     sqlx::query(
         "UPDATE queue_jobs SET status = CASE WHEN payload->'InfoHashes'->>0 = $1 \
@@ -492,7 +495,7 @@ async fn a_leftover_job_does_not_stop_the_rest_of_a_batch() {
     make_ready(&pool, "second").await;
     let second = run_batch().await.expect("run the second batch");
     assert!(
-        matches!(&second, ConsumeOutcome::Processed { job, .. } if job.id == "second"),
+        matches!(&second, AdmittedConsumeOutcome::Enqueued { job, .. } if job.id == "second"),
         "{second:?}"
     );
     // Every torrent of the second request has a job, and the leftover is still

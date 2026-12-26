@@ -901,7 +901,7 @@ technique = "It is there. The driver runs the real worker with the rights of its
 accept = "`known_limit_a_running_job_is_enough` is gone from campaigns.txt, which it is."
 priority = "P1"
 target = 3
-needs = ["queue-covers-change"]
+needs = ["queue-covers-change", "[#32](https://github.com/dashed/bitmagnet/issues/32)"]
 
 [[guarantee]]
 id = "worker-rights"

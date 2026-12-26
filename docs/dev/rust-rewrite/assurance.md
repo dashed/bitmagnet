@@ -679,7 +679,7 @@ After a batch is requested, a job reads every torrent that it selects, also if e
 - **Architecture:** None. The batch uses the queue's shared function, in Go too.
 - **Way to L3:** It is there. The driver runs the real worker with the rights of its own role.
 - **Done when:** `known_limit_a_running_job_is_enough` is gone from campaigns.txt, which it is.
-- **Depends on:** queue-covers-change
+- **Depends on:** queue-covers-change, [#32](https://github.com/dashed/bitmagnet/issues/32)
 
 ### worker-rights
 
