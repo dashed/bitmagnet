@@ -278,7 +278,7 @@ Each hash gets through the stages, or leaves for a reason that is counted.
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`, `docs/dev/rust-rewrite/spec/stage_ledger.spock`
 - **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `model stage_ledger::*`, `inductive stage_ledger::*`, `driver stage_ledger::*`
 - **Runs too, and counts for no level:** `generated crawler_histories`, `generated crawler_histories::*`
-- **Refused:** L2: 34 in the same campaigns; L3: 9 in the same campaigns
+- **Refused:** L2: 35 in the same campaigns; L3: 10 in the same campaigns
 - **Bounds:** The six stages together: a few hashes and small queues in the model, 60 histories for each setup of the driver, and 1,000 generated ones with eight hashes. One stage alone: its books at every size, see `stage-books`, and its loop only in these histories.
 - **Missing:** For level 4, a type for the reason, which a stage has to give back with each hash. For level 5, anything about the code of the loop: only that of the books is proven.
 - **Architecture:** The work of a stage ends with a result or a reason, and the module counts both.
@@ -398,7 +398,7 @@ A stop ends the crawler in time, from outside or inside, also with a silent data
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`, `docs/dev/rust-rewrite/spec/stage_ledger.spock`
 - **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `inductive stage_ledger::*`, `driver stage_ledger::*`
 - **Runs too, and counts for no level:** `generated crawler_histories`, `generated crawler_histories::*`
-- **Refused:** L2: 22 in the same campaigns; L3: 9 in the same campaigns
+- **Refused:** L2: 23 in the same campaigns; L3: 10 in the same campaigns
 - **Bounds:** One stop for each run, with a paused clock. That nothing starts once a stage is closed holds for every size. That a closed stage ends is checked for two batches.
 - **Missing:** For level 4, a value for the stop that only the supervisor's clock makes. For level 5, the proof about what a stage does next.
 - **Architecture:** All stages use the module, so none can miss the stop. What is left is that value, and that the ledger decides what the loop of a stage does next, `Ledger::next`.
@@ -436,7 +436,7 @@ The crawler is ready only while all its parts run. What ends it first starts the
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`
 - **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `harness bitmagnet_dht_crawler::course::proofs::*`
 - **Proven:** The crawler is ready if and only if all parts have started and nothing has ended it (`harness bitmagnet_dht_crawler::course::proofs::it_is_ready_exactly_while_all_parts_have_started_and_none_has_ended`); Whatever ends the crawler first gives the order to start the clock, and nothing after it does so again (`harness bitmagnet_dht_crawler::course::proofs::a_stop_begins_once_with_the_first_thing_that_ends_the_crawler`); No order is given twice (`harness bitmagnet_dht_crawler::course::proofs::each_order_is_given_once`); The first queue is closed once the maintenance has ended, and not before (`harness bitmagnet_dht_crawler::course::proofs::the_first_queue_is_closed_exactly_when_the_maintenance_has_ended`); The network is told to end once all parts have ended, and not before (`harness bitmagnet_dht_crawler::course::proofs::the_network_is_told_to_end_exactly_after_all_parts_have`); The maintenance is dropped only once the time is up. The stages drop their work only then, or after something in the crawler has failed (`harness bitmagnet_dht_crawler::course::proofs::nothing_is_dropped_without_a_reason`); In a stop, whatever has not ended has been told all that it needs to end (`harness bitmagnet_dht_crawler::course::proofs::whatever_still_runs_has_been_told_to_end`); The crawler is over if and only if everything in it has ended (`harness bitmagnet_dht_crawler::course::proofs::it_is_over_exactly_when_everything_has_ended`); All of this is proven for the states that the invariant allows, and each step from one of them leads to another one (`harness bitmagnet_dht_crawler::course::proofs::whatever_happens_leads_to_a_possible_state`); The first state is one of them, and no order has been given in it (`harness bitmagnet_dht_crawler::course::proofs::a_course_begins_in_a_possible_state_and_has_told_nothing`)
-- **Refused:** L2: 17 in the same campaigns; L3: 7 in the same campaigns; 20 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
+- **Refused:** L2: 18 in the same campaigns; L3: 8 in the same campaigns; 20 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
 - **About the controls:** Bugs in the supervisor that carries the orders out are in the registry: `planted/crawler-stages.toml`.
 - **Bounds:** None for the decisions. The supervisor around them is driven with 60 histories for each setup, a paused clock and one stop for each.
 - **Missing:** Nothing for the decisions. Whether what was at work counts as saved, lost or unsure when the time is up belongs to the books of the stages.
