@@ -58,6 +58,7 @@
 
 mod aggregations;
 mod criteria;
+mod decode;
 mod facets;
 mod files;
 mod natural;

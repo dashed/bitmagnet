@@ -32,7 +32,7 @@ pub struct SearchLimits {
 
 impl SearchLimits {
     pub const RANKED: NonZeroU32 = NonZeroU32::new(10_000).expect("not zero");
-    pub const SECOND_AFTER: Duration = Duration::from_millis(500);
+    const SECOND_AFTER: Duration = Duration::from_millis(500);
 
     pub const fn within(time: Duration) -> Self {
         Self {

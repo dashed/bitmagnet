@@ -12,7 +12,7 @@ use bitmagnet_model::{length_of_list, InfoHash, START_OF_LIST};
 use sqlx::postgres::PgRow;
 use sqlx::Row as _;
 
-use crate::query::{decode_info_hash, decode_optional_u32, Result};
+use crate::decode::{decode_info_hash, decode_optional_u32, Result};
 
 /// How many files a torrent has, or nothing if nobody knows: the number that is saved with it, else the
 /// one of its summary, else the length of its list. No torrent has 0 files, so a 0 says nothing.
