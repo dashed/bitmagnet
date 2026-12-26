@@ -386,14 +386,22 @@ impl Worker {
         }
     }
 
-    async fn run(&mut self, row: (String, u64)) -> Result<bool> {
-        let before = self.active_page_jobs().await?;
-        if !self.claim_batch(&row).await? {
+    /// Observe the committed result in both `run` and `fail`. A worker that skips the
+    /// insert also skips the fault on it and reaches the barrier for a successful settle.
+    async fn finish_batch(&mut self, row: &(String, u64)) -> Result<bool> {
+        if !self.claim_batch(row).await? {
             return Ok(false);
         }
-        // Otherwise PostgreSQL refused its jobs, and it has settled as failed.
         if self.at_barrier().await? {
             self.settle().await?;
+        }
+        Ok(true)
+    }
+
+    async fn run(&mut self, row: (String, u64)) -> Result<bool> {
+        let before = self.active_page_jobs().await?;
+        if !self.finish_batch(&row).await? {
+            return Ok(false);
         }
         let after = self.active_page_jobs().await?;
         for (job, row) in &before {
@@ -417,7 +425,7 @@ impl Worker {
         sqlx::raw_sql("INSERT INTO drive_fault DEFAULT VALUES")
             .execute(&self.pool)
             .await?;
-        let took = self.claim_batch(&row).await;
+        let took = self.finish_batch(&row).await;
         sqlx::raw_sql("TRUNCATE drive_fault")
             .execute(&self.pool)
             .await?;

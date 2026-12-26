@@ -57,7 +57,7 @@ async fn a_batch_that_is_not_settled_has_added_nothing() {
         &pool,
         "UPDATE",
         "NEW.status = 'processed'",
-        "ASSERT (SELECT count(*) FROM queue_jobs) = 4, 'the jobs come first'; \
+        "ASSERT (SELECT count(*) FROM public.queue_jobs) = 4, 'the jobs come first'; \
          RAISE EXCEPTION 'the settle fails'",
     )
     .await;
