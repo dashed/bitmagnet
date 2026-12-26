@@ -1464,8 +1464,11 @@ Four limits remain:
 - Relevance counts how often a word is in the whole index. Torrents that fit nearly equally well can
   change places as it grows.
 - Scores that differ by less than about a thousandth count as equal, because the same text can get
-  another last bit in another file. They are rounded for that, and two such scores can still lie on both
-  sides of a step.
+  another last bit in another file. Tantivy adds up the parts of a score from the rarest one in a file to
+  the most frequent one, and the last bit of such a sum depends on the order. `path_scores` in
+  `pathsearch_order.rs` generates indexes in which that happens. The scores are rounded for it, and two
+  that differ only there can still lie on both sides of a step. For a difference of one bit, that is about
+  one text in 8,000.
 - **Very many torrents that are equal in time and size too make a search slow.** It fetches as many
   stored documents as before, plus all that are equal to its last candidate in score, time and size. Of
   2,000 such torrents it reads all 2,000 info hashes for a page of 100. A unit test in `best.rs` counts
