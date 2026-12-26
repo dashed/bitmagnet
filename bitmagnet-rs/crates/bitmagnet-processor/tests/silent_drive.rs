@@ -32,7 +32,7 @@ use bitmagnet_processor::{
 };
 use bitmagnet_queue::{
     process_torrent_job, ActiveJobInsertReceipt, AdmittedConsumeOutcome, ConsumeOutcome,
-    ProcessTorrentParams, ProtocolId, QueueJobOptions, QueueStore,
+    ProcessTorrentParams, ProtocolId, QueueJobOptions, QueueStore, PROCESS_TORRENT,
 };
 use drive::Database;
 use proxy::{Moment, Proxy};
@@ -184,7 +184,7 @@ impl Silent {
         program: PgConnectOptions,
         places: u32,
     ) -> Result<Self> {
-        sqlx::raw_sql("TRUNCATE queue_jobs, torrents CASCADE")
+        sqlx::raw_sql("TRUNCATE queue_jobs, queue_job_starts, torrents CASCADE")
             .execute(pool)
             .await?;
         // As the program has it, but nothing is closed because of its age.
@@ -301,6 +301,27 @@ impl Silent {
         Ok(())
     }
 
+    /// The next model step takes place after any lost claim's pause. The job
+    /// itself, its lock and all the worker's connections stay as we found them.
+    /// A poll dropped during its read must have committed the start. In a
+    /// silence a live worker may already have taken its own start back.
+    async fn pass_pause(&self, dropped: bool) -> Result<()> {
+        let start = sqlx::query(
+            "DELETE FROM public.queue_job_starts \
+             WHERE queue = $1 AND claim IS NOT NULL AND pauses = 0 AND job_id = ( \
+               SELECT id FROM public.queue_jobs WHERE queue = $1 AND status = 'pending' \
+               ORDER BY priority LIMIT 1)",
+        )
+        .bind(PROCESS_TORRENT)
+        .execute(&self.pool)
+        .await?;
+        ensure!(
+            !dropped || start.rows_affected() == 1,
+            "the dropped job had not started"
+        );
+        Ok(())
+    }
+
     /// What still goes on after a poll has some time for it.
     async fn settle(&self) -> Result<()> {
         for _ in 0..2 {
@@ -345,6 +366,11 @@ impl Run for Silent {
             _ => return Ok(None),
         }
         self.settle().await?;
+        let dropped = action == "is_dropped";
+        let lost = matches!(self.met, Some(Moment::DuringTheJob | Moment::AtTheSettle));
+        if !self.stuck && (dropped || lost) {
+            self.pass_pause(dropped).await?;
+        }
         Ok(Some(true))
     }
 

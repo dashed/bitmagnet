@@ -66,7 +66,7 @@ pub(crate) enum Claims {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Moment {
     AtTheClaim,
-    /// Something is asked on another connection than the claim's.
+    /// The handler takes its snapshot after its start has committed.
     DuringTheJob,
     AtTheSettle,
     AtTheCommit,
@@ -269,14 +269,14 @@ impl Proxy {
         links.any(|link| link.is_busy())
     }
 
-    /// `at` is the moment that a request on `link` is. Without one it can still be a
-    /// request of the job.
+    /// A handler reads on another connection, after the start record. An earlier
+    /// ping or a request to record the start is not yet a read.
     fn comes_to(&self, at: Option<Moment>, link: &Arc<Link>) {
         let mut seen = self.seen.lock().expect("seen");
         let is_other = !(seen.claimer.as_ref()).is_some_and(|claimer| Arc::ptr_eq(claimer, link));
         let Some(silence) = seen.silence.take_if(|silence| {
-            let at = at.or((silence.claiming && is_other).then_some(Moment::DuringTheJob));
             Some(silence.at) == at
+                && (silence.at != Moment::DuringTheJob || (silence.claiming && is_other))
         }) else {
             return;
         };
@@ -328,6 +328,7 @@ impl Proxy {
                 let request = request(&message, &mut names);
                 let mut moment = match request {
                     Request::At(Place::Claim) => Some(Moment::AtTheClaim),
+                    Request::At(Place::Read) => Some(Moment::DuringTheJob),
                     Request::Settle => Some(Moment::AtTheSettle),
                     Request::End { commits: true } if claiming => Some(Moment::AtTheCommit),
                     _ => None,
