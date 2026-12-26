@@ -410,6 +410,32 @@ impl State {
         }
     }
 
+    // All connections are unused when all fall silent, and then one caller asks. Chance seldom gets there.
+    action next_one_asks_after_a_silence(self) -> State {
+        any {
+            any c: Caller {
+                require self.idle == 0;
+                self.asks(c)
+            },
+            any c: Caller {
+                require self.has.len() == CALLERS || self.idle_good() > 0;
+                self.commits(c)
+            },
+            {
+                require self.idle_good() == PLACES;
+                self.falls_silent()
+            },
+            {
+                require self.idle_good() == 0 && self.idle_silent > 0 && self.waiting == {};
+                self.asks(0)
+            },
+            {
+                require self.waiting != {};
+                self.a_while_passes()
+            },
+        }
+    }
+
     // --- Rules. They do not ask how the code works.
 
     fn no_more_are_open_than_there_are_places(self) -> Bool {
@@ -470,6 +496,12 @@ model connections_for_more_callers {
 }
 
 // What the rules refuse.
+
+model one_asks_after_a_silence {
+    ..connections;
+    const CALLERS = 3;
+    next = State::next_one_asks_after_a_silence;
+}
 
 model bug_waits_before_the_use {
     ..connections;
@@ -537,6 +569,13 @@ test the_pool_with_more_callers {
     ..the_pool;
     model = connections_for_more_callers;
     args = ["places=2", "limit=3"];
+}
+
+test the_pool_after_a_silence {
+    ..the_pool;
+    model = one_asks_after_a_silence;
+    seeds = 1;
+    steps = 10;
 }
 
 // Broken on purpose, between the pool and spock.
