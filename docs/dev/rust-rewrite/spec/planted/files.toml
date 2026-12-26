@@ -100,6 +100,16 @@ caught_by = [
 ]
 
 [[bugs]]
+name = "paths have the order of the torrent"
+file = "crates/bitmagnet-search-serve/src/composer.rs"
+edits = [
+  { old = "let compared = left.path.cmp(&right.path);", new = "let compared = Ordering::Equal;" },
+]
+caught_by = [
+  { program = "go_parity", test = "files::both_find_the_same_files", property = "file_search_parity", message = "paths.items:" },
+]
+
+[[bugs]]
 name = "a page of paths begins too early"
 file = "crates/bitmagnet-search-serve/src/composer.rs"
 edits = [

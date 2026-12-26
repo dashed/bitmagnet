@@ -9,6 +9,7 @@
 mod backends;
 mod changes;
 mod file_index;
+mod pages;
 mod route;
 #[cfg(test)]
 mod search_drive;

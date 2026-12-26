@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -20,6 +21,7 @@ use super::{torrents, Setup, UNIT};
 use crate::backends::{Backends, Connections, PathRequest};
 use crate::file_index::{FileIndex, FileIndexSettings, Hits};
 use crate::files::{self, FileQuery};
+use crate::pages::PageSettings;
 use crate::route::{Answer, Source};
 use crate::service::{connect, Health, PathIndexSettings};
 use crate::times::SearchTimes;
@@ -103,7 +105,14 @@ pub(super) fn service(
         },
     };
     let metrics = Arc::new(PathsearchMetrics::new());
-    let (mut backends, health) = connect(pool.clone(), build, Some(index), &metrics)?;
+    let pages = PageSettings {
+        connections: NonZeroU32::try_from(1 + u32::try_from(setup.requests.len())?)?,
+        // No search takes so long. The second statement has a model and a driver of its own, see
+        // `two_statements.spock`.
+        second_after: Duration::from_secs(86_400),
+    };
+    let racer = pages.racer(pool);
+    let (mut backends, health) = connect(pool.clone(), racer, build, Some(index), &metrics)?;
     backends.files = Some(FileIndex::connect(FileIndexSettings {
         address: files.to_string(),
         // The search has its own limit.

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bitmagnet_db::PgPool;
+use bitmagnet_db::{PgPool, Racer};
 use bitmagnet_search_query::{SearchBuildConfig, SearchResult};
 use bitmagnet_search_serve::{
     gate, spawn_health_poller_with_metrics, Client, ClientConfig, Composer, ComposerConfig,
@@ -15,6 +15,7 @@ use tokio::task::JoinHandle;
 use crate::backends::Connections;
 use crate::file_index::{FileIndex, FileIndexSettings};
 use crate::files::{self, ExtensionCount, FilePage, FileQuery, Filters, Offers, PathGroups};
+use crate::pages::PageSettings;
 use crate::route::Answer;
 use crate::settings::Settings;
 use crate::torrents::{self, Error, PageSize, Result, Rules, TorrentQuery};
@@ -72,6 +73,7 @@ pub trait Search: Send + Sync {
 #[derive(Debug)]
 pub(crate) struct Wiring {
     pub(crate) rules: Rules,
+    pub(crate) pages: PageSettings,
     /// Without one, PostgreSQL answers every search.
     pub(crate) path_index: Option<PathIndexSettings>,
     pub(crate) offers: Offers,
@@ -145,13 +147,15 @@ impl Service {
     ) -> std::result::Result<Self, StartError> {
         let Wiring {
             rules,
+            pages,
             path_index,
             mut offers,
             file_index,
         } = wiring;
         // Without an index there is nobody to ask for suggestions.
         offers.suggestions &= path_index.is_some();
-        let (mut connections, health) = connect(pool, rules.build, path_index, &metrics)?;
+        let pages = pages.racer(&pool);
+        let (mut connections, health) = connect(pool, pages, rules.build, path_index, &metrics)?;
         connections.files = file_index.map(FileIndex::connect).transpose()?;
         let health_check = health.map(|health| {
             let Health {
@@ -177,6 +181,7 @@ impl Service {
 /// The backends of all searches but the index of files, which trust the path index as [`Health`] says.
 pub(crate) fn connect(
     pool: PgPool,
+    pages: Racer,
     build: SearchBuildConfig,
     index: Option<PathIndexSettings>,
     metrics: &Arc<PathsearchMetrics>,
@@ -204,6 +209,7 @@ pub(crate) fn connect(
     }
     let connections = Connections {
         pool,
+        pages,
         build,
         paths,
         files: None,
@@ -299,6 +305,7 @@ mod tests {
         let pool = PgPool::connect_lazy("postgres://127.0.0.1:1/nothing").expect("a valid address");
         let wiring = Wiring {
             rules: Rules::default(),
+            pages: PageSettings::DEFAULT,
             path_index,
             offers: Offers {
                 files: true,
