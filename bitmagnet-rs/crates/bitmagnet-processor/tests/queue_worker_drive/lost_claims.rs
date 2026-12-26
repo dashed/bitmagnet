@@ -337,6 +337,18 @@ impl LostClaims {
 
     // ---- Steps
 
+    /// Whether another worker waits for its note. It does so for ten seconds and no longer, so
+    /// nobody else does a step then.
+    async fn another_notes(&mut self, worker: &str) -> Result<bool> {
+        let rows = self.rows().await?;
+        for other in WORKERS.into_iter().filter(|other| *other != worker) {
+            if matches!(self.at(other, &rows).await?, At::Holds { noted: false, .. }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Ten minutes pass for all jobs that pause, but for this one.
     async fn time_goes_on(&self, but_for: Option<&str>) -> Result<()> {
         sqlx::query(
@@ -557,6 +569,9 @@ impl Drive for LostClaims {
             let worker = WORKERS.iter().find(|worker| args[0] == **worker);
             worker.copied().context("a worker")
         };
+        if action != "wait" && self.another_notes(worker()?).await? {
+            return Ok("refused");
+        }
         let took = match action {
             "claim" => self.claim(worker()?).await?,
             "note" => self.note(worker()?).await?,
