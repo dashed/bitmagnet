@@ -331,8 +331,9 @@ The stage itself has four steps:
    can't be read, nothing is saved.
 3. **Blocked torrents.** The writer returns the hashes it left out. They count
    as `blocked_dropped` and get no scrape. The stage also tries to block the requested
-   hash unless it finds a row under either hash. This extra block has its own
-   transaction and can fail or be interrupted after the writer returns.
+   hash unless it finds a row under either hash. It does this once per requested
+   hash in the batch, and only when the metadata belongs to that hash. Each block
+   has its own transaction and can fail or be interrupted after the writer returns.
 4. **Scrape.** Once the writer has said that a part is saved, its torrents go
    on to the next stage, in the order in which they came. After any other answer
    none does. Torrents that could not be planned go with the first part that is

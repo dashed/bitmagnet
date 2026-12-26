@@ -95,6 +95,28 @@ caught_by = [
 ]
 
 [[bugs]]
+name = "the other name is taken from a request with the wrong metadata"
+file = "crates/bitmagnet-dht-crawler/src/other_names.rs"
+edits = [
+  { old = "use crate::persist_torrent::{is_its_metadata, names};", new = "use crate::persist_torrent::names;" },
+  { old = "            .filter(|torrent| is_its_metadata(torrent))\n", new = "" },
+]
+caught_by = [
+  { program = "crawler", test = "other_names::tests::a_block_applies_once_to_each_real_name_of_the_torrent", message = "blocked an unrelated hash" },
+]
+
+[[bugs]]
+name = "repeated requests block the same hash again"
+file = "crates/bitmagnet-dht-crawler/src/other_names.rs"
+edits = [
+  { old = "        let mut asked = HashSet::new();\n", new = "" },
+  { old = "            .filter(|torrent| asked.insert(torrent.info_hash))\n", new = "" },
+]
+caught_by = [
+  { program = "crawler", test = "other_names::tests::a_block_applies_once_to_each_real_name_of_the_torrent", message = "expected one block per name" },
+]
+
+[[bugs]]
 name = "a blocked torrent is not counted"
 file = "crates/bitmagnet-dht-crawler/src/persist_torrent_worker.rs"
 edits = [

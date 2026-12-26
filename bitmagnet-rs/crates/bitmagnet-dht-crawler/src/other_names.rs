@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use bitmagnet_dht::Id20;
 
-use crate::persist_torrent::names;
+use crate::persist_torrent::{is_its_metadata, names};
 use crate::questions::Questions;
 use crate::{DhtInfoHashBlocker, DhtPersistTorrentRequest, DhtTorrentTriageLookup};
 
@@ -50,11 +50,20 @@ impl DhtOtherNameBlocker {
         questions: &Questions,
         pause: Duration,
     ) {
-        // The batch can have the torrent under both.
-        let is_left_out = |torrent: &&DhtPersistTorrentRequest| {
-            names_of(torrent).any(|name| left_out.contains(&name))
-        };
-        let torrents: Vec<_> = batch.iter().filter(is_left_out).collect();
+        if left_out.is_empty() {
+            return;
+        }
+        // The planner can leave a second name out of the write. It can also drop a repeat
+        // or a request whose metadata belongs to another torrent. Only a genuine name of the
+        // blocked torrent can authorize a block, at most once for each name in the batch.
+        let left_out: HashSet<_> = left_out.iter().copied().collect();
+        let mut asked = HashSet::new();
+        let torrents: Vec<_> = batch
+            .iter()
+            .filter(|torrent| is_its_metadata(torrent))
+            .filter(|torrent| names_of(torrent).any(|name| left_out.contains(&name)))
+            .filter(|torrent| asked.insert(torrent.info_hash))
+            .collect();
         if torrents.is_empty() {
             return;
         }
@@ -96,6 +105,7 @@ pub(crate) mod tests {
     use sha1::Sha1;
     use sha2::{Digest, Sha256};
 
+    use crate::persist_torrent::{DhtResolvedExistingV2, DhtTorrentPlanner};
     use crate::{DhtLookupError, DhtTorrentTriageRow, RequestMetaInfoCollaboratorError};
 
     use super::*;
@@ -174,6 +184,32 @@ pub(crate) mod tests {
             ),
         };
         (torrent, v1.into(), v2)
+    }
+
+    #[tokio::test]
+    async fn a_block_applies_once_to_each_real_name_of_the_torrent() {
+        let (torrent, v1, v2) = hybrid("a hybrid torrent");
+        let (_, unrelated, _) = hybrid("a different torrent");
+        let request = |info_hash| DhtPersistTorrentRequest {
+            info_hash,
+            ..torrent.clone()
+        };
+        let batch = [request(v1), request(v1), request(unrelated), request(v2)];
+        let plan = DhtTorrentPlanner::default().plan(&batch, &DhtResolvedExistingV2::new());
+        assert_eq!(plan.counts.primary_dropped, 1);
+        assert_eq!(plan.counts.projection_failed, 1);
+        assert_eq!(plan.counts.v2_dropped, 1);
+        let left_out: Vec<_> = plan.torrents.iter().map(|row| row.info_hash).collect();
+        assert_eq!(left_out, [v1]);
+
+        let database = Arc::new(Database::default());
+        let blocker = DhtOtherNameBlocker::new(database.clone(), database.clone());
+        blocker
+            .block(&left_out, &batch, &Questions::default(), Duration::ZERO)
+            .await;
+        let blocked = database.blocked.lock().unwrap();
+        assert!(!blocked.contains(&unrelated), "blocked an unrelated hash");
+        assert_eq!(*blocked, [v1, v2], "expected one block per name");
     }
 
     #[tokio::test]

@@ -340,7 +340,7 @@ fn found(request: &DhtPersistTorrentRequest, existing_v2: &DhtResolvedExistingV2
     }
 }
 
-fn is_its_metadata(request: &DhtPersistTorrentRequest) -> bool {
+pub(crate) fn is_its_metadata(request: &DhtPersistTorrentRequest) -> bool {
     let parsed = &request.meta_info;
     is_a_name_of(
         request.info_hash.as_bytes(),
