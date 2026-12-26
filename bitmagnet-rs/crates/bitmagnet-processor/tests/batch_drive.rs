@@ -225,7 +225,7 @@ impl Drive for Worker {
         if !self.locked(PROCESS_TORRENT_BATCH).await?.is_empty() {
             self.kill().await?;
         }
-        sqlx::raw_sql("TRUNCATE queue_jobs, torrents CASCADE")
+        sqlx::raw_sql("TRUNCATE queue_jobs, queue_job_starts, torrents CASCADE")
             .execute(&self.pool)
             .await?;
         for torrent in 1..=TORRENTS {
@@ -462,7 +462,19 @@ impl Worker {
             return Ok(false);
         }
         ensure!(self.at_barrier().await?, "it settled before it was killed");
+        let (id, _) = self.claimed_batch_job().await?;
         self.kill().await?;
+        // Only this job would pause now. lost_claims.spock checks the pause.
+        let start = sqlx::query(
+            "DELETE FROM queue_job_starts \
+             WHERE queue = $1 AND job_id = $2 AND claim IS NOT NULL AND pauses = 0 \
+             AND NOT EXISTS (SELECT FROM queue_job_starts WHERE queue = $1 AND job_id <> $2)",
+        )
+        .bind(PROCESS_TORRENT_BATCH)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        ensure!(start.rows_affected() == 1, "expected the batch job's start");
         self.make_due(PROCESS_TORRENT_BATCH, None).await?;
         self.kills += 1;
         Ok(true)
@@ -486,14 +498,6 @@ impl Worker {
             .await?;
             Ok(left == 0)
         })
-        .await?;
-        // Its job would pause now, and the model has no pauses. `lost_claims.spock` is about them.
-        sqlx::query(
-            "DELETE FROM queue_job_starts \
-             WHERE job_id IN (SELECT id FROM queue_jobs WHERE queue = $1)",
-        )
-        .bind(PROCESS_TORRENT_BATCH)
-        .execute(&self.pool)
         .await?;
         lock(&mut self.barrier).await
     }
@@ -624,6 +628,7 @@ impl Worker {
     async fn claimed_batch_job(&self) -> Result<(String, Option<String>)> {
         let mut claimed = self.locked(PROCESS_TORRENT_BATCH).await?;
         let job = claimed.pop().context("no claimed batch job")?;
+        ensure!(claimed.is_empty(), "more than one claimed batch job");
         Ok((job.id, job.ran_at))
     }
 

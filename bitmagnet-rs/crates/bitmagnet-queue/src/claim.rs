@@ -45,8 +45,8 @@ use crate::pg::{panic_message, parse_status, ConsumeOutcome, DequeuedJob, STEP};
 use crate::settlement::{Attempt, Begun, Refused, Said, Seen, Settlement, Waiting};
 use crate::started::{self, lost_claim, Started, LAST};
 use crate::{
-    AdmittedConsumeOutcome, BatchReport, JobVerdict, ProcessTorrentAdmission, QueueJob, QueueJobStatus,
-    QueuePgError, PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
+    AdmittedConsumeOutcome, BatchReport, JobVerdict, ProcessTorrentAdmission, QueueJob,
+    QueueJobStatus, QueuePgError, PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
 };
 
 mod held {
