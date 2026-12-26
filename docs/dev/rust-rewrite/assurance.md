@@ -784,7 +784,7 @@ At commit, each payload requested by `ensure_process_torrent_jobs` has a waiting
 Every program that changes a torrent calls `ensure_process_torrent_jobs` in the same transaction.
 
 - **Owner:** `migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql`
-- **Programs:** `bitmagnet-dht-crawler-app`, `bitmagnet-importer`
+- **Programs:** `bitmagnet-api`, `bitmagnet-dht-crawler-app`, `bitmagnet-importer`
 - **Choke points:** Semguard's rule [`every-change-asks`](../../../bitmagnet-rs/.semguard/rules/every-change-asks.dl); `INSERT INTO (public\.)?queue_jobs` only in `bitmagnet-queue/src/producer_pg.rs`; `(?i)\b(INSERT\s+INTO|UPDATE|MERGE\s+INTO|COPY)[\s\\]+(ONLY[\s\\]+)?(public\.)?[\\"]*(torrents|torrent_hints|torrent_files)\b` only in `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`, `bitmagnet-importer/src/rows.rs`; `(?i)\b(INSERT\s+INTO|UPDATE|MERGE\s+INTO|COPY)[\s\\]+(ONLY[\s\\]+)?(public\.)?[\\"]*torrents_torrent_sources\b` only in `bitmagnet-dht-crawler/src/pg_source_batch_writer.rs`, `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`, `bitmagnet-importer/src/rows.rs`; `(?i)\b(INSERT\s+INTO|UPDATE|MERGE\s+INTO|COPY)[\s\\]+(ONLY[\s\\]+)?(public\.)?[\\"]*\{` only in tests
 - **Ways around it:** Go's blob migration, its `extfix` and its live check write `files_data` without a job, and all three can change what the classifier sees: the first gives a torrent the list of files that stood only in `torrent_files`, the second fills in missing extensions, and the third takes a list away that has to be written again. The switch to Rust ends all three. A reprocess, from the command line or the web UI, changes no torrent, but inserts its batch job itself.
 - **Now:** none. Go's crawler and importer do ([#117](https://github.com/dashed/bitmagnet/pull/117)), and so do Rust's crawler ([#89](https://github.com/dashed/bitmagnet/pull/89)) and our own importer. [The list of all writers](torrent-writers.md) says what each changes, and in which transaction. A test counts the places in Go that can write, and the patterns here find those in Rust, so a new one is noticed. For both crawlers and Go's importer, a test lets the job fail and checks that no torrent is saved. The Rust importer tests read back the torrents and their jobs after each commit. New counts of seeders and leechers ask for no job on purpose: the built-in workflow doesn't look at them, and each scrape would add a job. So a content row shows the counts of its last processing, as with Go. A workflow of one's own could look at them.
@@ -1575,7 +1575,7 @@ If a search for words has more hits than are ranked, all its pages come from the
 The bytes of an import become the same lines wherever a piece of them ends, and no more than one line is held.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-import-lines/src/lib.rs`
-- **Programs:** `bitmagnet-importer`
+- **Programs:** `bitmagnet-api`, `bitmagnet-importer`
 - **Ways around it:** none known
 - **Now:** L1, L5. Taking one byte at a time makes the pieces irrelevant. CI checks theorems about the crate's translation, for texts and lines of any length: each line comes out once, in order and with its newline, no more is held than the limit, and where a piece ends makes no difference. They rest on Charon and Aeneas, which nothing proves. A test compares the lines of every text of up to seven bytes with the standard library's.
 - **Specification:** `bitmagnet-proofs/ImportLines/Spec.lean`
@@ -1595,7 +1595,7 @@ The bytes of an import become the same lines wherever a piece of them ends, and 
 The books of an import count each line as what has become of it, and whoever goes on from the line that they name leaves out none that waits or is unknown.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-import-lines/src/books.rs`
-- **Programs:** `bitmagnet-importer`
+- **Programs:** `bitmagnet-api`, `bitmagnet-importer`
 - **Ways around it:** none known
 - **Now:** L1, L5. The books keep only counts, the numbers of the lines that wait, and the first unknown one. CI checks theorems about their translation, for every history of an import: the counts are those of the lines, and the line to go on from is the first one that waits or is unknown. They rest on Charon and Aeneas, which nothing proves. A test goes through every history of up to five steps.
 - **Specification:** `bitmagnet-proofs/ImportLines/Spec/Fates.lean`
@@ -1615,7 +1615,7 @@ The books of an import count each line as what has become of it, and whoever goe
 A line of an import becomes the torrent that Go makes of it, or is refused with a reason that names the field.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-importer/src/record.rs`, `bitmagnet-rs/crates/bitmagnet-importer/src/json.rs`
-- **Programs:** `bitmagnet-importer`
+- **Programs:** `bitmagnet-api`, `bitmagnet-importer`
 - **Choke points:** `\bitem: Item \{` only in `bitmagnet-importer/src/record.rs`
 - **Ways around it:** none known
 - **Now:** none. 20,000 generated lines are compared with Go in CI. Here Go is the specification. The test has the list of what Rust refuses and Go takes, such as a hint that the worker can't read. What Rust takes and Go doesn't is a whole number where a text belongs. The comparison has found two planted bugs, and tests of the crate four others.
@@ -1633,7 +1633,7 @@ A line of an import becomes the torrent that Go makes of it, or is refused with 
 Each line of an import ends as saved, as refused with its reason, or as unknown because no reply came to the commit, and whoever goes on from the line that the importer names loses none.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-importer/src/import.rs`, `bitmagnet-rs/crates/bitmagnet-importer/src/save.rs`, `bitmagnet-rs/crates/bitmagnet-importer/src/rows.rs`
-- **Programs:** `bitmagnet-importer`
+- **Programs:** `bitmagnet-api`, `bitmagnet-importer`
 - **Ways around it:** none known
 - **Now:** none. Spock has the model and the driver for two importers at once. What is unknown is not saved again, because somebody else may have changed the torrent since.
 - **Specification:** `docs/dev/rust-rewrite/spec/import_saves.spock`

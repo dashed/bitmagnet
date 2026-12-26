@@ -4,10 +4,11 @@ The Rust port has no GraphQL in the end (#35, #36, #44). It answers the React ap
 HTTP, with one endpoint for each thing the app does. Go keeps `/graphql` until Go is retired, and
 stays the reference for what an answer contains.
 
-The API is `bitmagnet-rs/crates/bitmagnet-api`. It answers `Version`, `TorrentContentSearch`,
-`TorrentDetail`, `TorrentFiles`, `TorrentSuggestTags`, `QueueJobs`, `QueueMetrics`, `TorrentMetrics`
-and `HealthCheck` so far. It has no image, and no user: the React app still sends GraphQL. The tables
-below were read from the code at `62570c98`.
+`bitmagnet-api` has a [Dockerfile](../../../bitmagnet-rs/docker/Dockerfile.api) and an
+[OpenAPI description](../../../bitmagnet-rs/crates/bitmagnet-api/openapi.json) that includes the
+[upload stream](#importing-a-file). React
+[chooses a backend for each operation](../../../webui-react/src/api/choose.ts). The tables below
+describe the GraphQL callers at `62570c98`.
 
 ## What the React app reads
 
@@ -148,6 +149,9 @@ there is one. A missing final line leaves the result uncertain too. If the uploa
 importer finishes its accepted group and leaves out any unfinished line. A clean end includes a final
 line without a newline. A slow reader that fills the progress buffer stops intake. Space for the final
 answer is separate. A missing reply to a commit stays unknown. The server never retries it blindly.
+
+[The upload tests](spec/README.md#an-http-upload) check the final answer and use a separate
+connection to see what PostgreSQL saved.
 
 ## What is known about one torrent
 

@@ -969,22 +969,47 @@ mod tests {
 
     #[test]
     fn stored_and_classified_hints_use_the_same_content_types() {
+        use bitmagnet_classifier::ContentType as Classified;
+        use bitmagnet_model::ContentType as Model;
+
+        // A parser can accept an alias or return the wrong variant without changing its list.
+        fn check(raw: &str, expected: Option<&str>) {
+            assert_eq!(
+                Classified::parse(raw).map(Classified::as_str),
+                expected,
+                "{raw:?}"
+            );
+            assert_eq!(
+                raw.parse::<Model>().ok().map(Model::as_str),
+                expected,
+                "{raw:?}"
+            );
+            assert_eq!(
+                stored(raw).decode().map(|hint| hint.content_type),
+                expected.map(str::to_owned).ok_or("content_type"),
+                "{raw:?}"
+            );
+        }
+
         let model: Vec<_> = (1..)
-            .map_while(bitmagnet_model::ContentType::from_proto_value)
-            .map(bitmagnet_model::ContentType::as_str)
+            .map_while(Model::from_proto_value)
+            .map(Model::as_str)
             .collect();
-        let classifier: Vec<_> = bitmagnet_classifier::ContentType::all()
+        let classifier: Vec<_> = Classified::all()
             .iter()
             .map(|value| value.as_str())
             .collect();
         assert!(!model.is_empty());
         assert_eq!(model, classifier);
         for name in model {
-            assert!(stored(name).decode().is_ok(), "{name}");
-            assert_eq!(
-                stored(&name.to_uppercase()).decode().unwrap_err(),
-                "content_type"
-            );
+            check(name, Some(name));
+            check(&name.to_ascii_uppercase(), None);
+        }
+        // Uploads can normalize case. A stored row must already be canonical.
+        for other in [
+            "", "book", "Movie", "TV_Show", "movie ", "tv-show", "tvshow",
+        ] {
+            check(other, None);
         }
     }
 
