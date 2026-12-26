@@ -40,14 +40,8 @@
   "all torrents, counted": {
     "graphql": {
       "body": {
-        "query": "\n    query TorrentContentSearch($cached: Boolean, $facets: TorrentContentFacetsInput, $hasNextPage: Boolean, $limit: Int, $orderBy: [TorrentContentOrderByInput!], $page: Int, $queryString: String, $totalCount: Boolean) {\n  torrentContent {\n    search(\n      input: {cached: $cached, facets: $facets, hasNextPage: $hasNextPage, limit: $limit, orderBy: $orderBy, page: $page, queryString: $queryString, totalCount: $totalCount}\n    ) {\n      totalCount\n      totalCountIsEstimate\n      hasNextPage\n      items {\n        id\n        infoHash\n        title\n        contentType\n        seeders\n        leechers\n        dhtSeenCount\n        dhtFirstSeenAt\n        dhtLastSeenAt\n        publishedAt\n        torrent {\n          createdAt\n          fileExtensions\n          filesCount\n          magnetUri\n          name\n          singleFile\n          size\n        }\n      }\n      aggregations {\n        contentType {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentSource {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentTag {\n          value\n          label\n          count\n          isEstimate\n        }\n        torrentFileType {\n          value\n          label\n          count\n          isEstimate\n        }\n        language {\n          value\n          label\n          count\n          isEstimate\n        }\n        genre {\n          value\n          label\n          count\n          isEstimate\n        }\n        releaseYear {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoResolution {\n          value\n          label\n          count\n          isEstimate\n        }\n        videoSource {\n          value\n          label\n          count\n          isEstimate\n        }\n      }\n    }\n  }\n}\n    ",
-        "variables": {
-          "cached": true,
-          "hasNextPage": false,
-          "limit": 1,
-          "page": 1,
-          "totalCount": true
-        }
+        "query": "\n    query TorrentContentCount {\n  torrentContent {\n    search(\n      input: {cached: true, hasNextPage: false, limit: 1, page: 1, totalCount: true}\n    ) {\n      totalCount\n      totalCountIsEstimate\n    }\n  }\n}\n    ",
+        "variables": {}
       },
       "method": "POST",
       "path": "/graphql"

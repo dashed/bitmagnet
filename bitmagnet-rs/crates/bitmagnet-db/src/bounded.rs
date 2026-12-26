@@ -12,6 +12,10 @@ use tokio::time::{timeout_at, Instant};
 
 use crate::connection::{self, Connection};
 
+pub use self::resting::Resting;
+
+mod resting;
+
 /// How often PostgreSQL looks whether the client of a running query is still there.
 const CONNECTION_CHECK_MILLIS: u32 = 1_000;
 /// The first PostgreSQL that can look.

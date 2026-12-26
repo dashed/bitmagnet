@@ -467,15 +467,14 @@ impl State {
 
     action settle(self) -> State {
         require let Settling { puts_back } = self.worker;
-        let ended = Self {
+        Self {
             ..self,
+            // A replacement is chosen while the worker still holds the old job.
+            // Neither change is visible until the two commit together.
+            waiting: if puts_back { self.with_a_job() } else { self.waiting },
             running: {},
             worker: Idle,
             half: self.half || self.running == {},
-        };
-        Self {
-            ..ended,
-            waiting: if puts_back { ended.with_a_job() } else { ended.waiting },
         }
     }
 

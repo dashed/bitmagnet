@@ -11,6 +11,7 @@ use tokio::sync::oneshot;
 
 use crate::http::{serve, HttpEnd};
 use crate::measures::Measures;
+use crate::order::{Closed, Next, WorkEnd, Working};
 use crate::sealed::Routes;
 use crate::stop::{Reason, Stop};
 use crate::task::{BoxFuture, SaysThatItEnded, Task};
@@ -47,34 +48,47 @@ pub(crate) type MetricsServer =
 pub(crate) struct Report {
     pub(crate) reason: Reason,
     pub(crate) work: WorkEnd,
+    /// Whether nothing of it was left, also none of the parts beside it.
+    pub(crate) work_is_gone: bool,
+    /// What the program says about its work, if there was any.
+    pub(crate) judged: anyhow::Result<()>,
     pub(crate) http: HttpEnd,
     /// What was still there when the time was over, or panicked.
     pub(crate) not_closed: Vec<&'static str>,
     pub(crate) metrics_ended: bool,
-}
-
-#[derive(Debug)]
-pub(crate) enum WorkEnd {
-    /// The start did not come to its end, so nothing was done.
-    NeverBegan,
-    Ended(anyhow::Result<()>),
-    Panicked,
-    /// Its time was up, and it was dropped.
-    Dropped,
-    /// It was dropped, and did not even take notice of that.
-    StillThere,
+    is_clean: bool,
 }
 
 impl Report {
-    /// Whether a signal stopped the program, and nothing was lost or left behind. A client that
-    /// asks how the work is and does not end its request does not count: it is not in the program's
-    /// hands.
+    /// See [`Over::is_clean`](crate::order::Over::is_clean).
     pub(crate) fn is_clean(&self) -> bool {
-        matches!(self.reason, Reason::Signal(_))
-            && matches!(self.work, WorkEnd::NeverBegan | WorkEnd::Ended(Ok(())))
-            && matches!(self.http, HttpEnd::Closed | HttpEnd::Cut)
-            && self.not_closed.is_empty()
-            && self.metrics_ended
+        self.is_clean
+    }
+
+    /// The last line of the program in the log. If it stopped cleanly, there is little to say.
+    pub(crate) fn log(&self, name: &str, tasks_left: usize) {
+        let Self {
+            reason,
+            work,
+            work_is_gone,
+            judged,
+            http,
+            not_closed,
+            metrics_ended,
+            is_clean,
+        } = self;
+        if *http == HttpEnd::Cut {
+            tracing::warn!("a client did not end its request in time and was dropped");
+        }
+        if *is_clean {
+            tracing::info!(%reason, ?work, tasks_left, "{name} stopped cleanly");
+        } else {
+            let error = judged.as_ref().err().map(|error| format!("{error:#}"));
+            tracing::error!(
+                %reason, ?work, work_is_gone, error, ?http, ?not_closed, metrics_ended, tasks_left,
+                "{name} did not stop cleanly"
+            );
+        }
     }
 }
 
@@ -125,35 +139,39 @@ where
         }
     };
 
-    let (work, http, judge) = match started {
+    let closers = at_the_end.closers.into_iter();
+    let (mut next, judge) = match started {
         Some(work) => {
-            let (work, http, judge) = run_work(outside.name, &stop, outside.http, work).await;
-            (work, http, Some(judge))
+            let working = Working::begins(closers);
+            let (next, judge) = run_work(outside.name, &stop, outside.http, work, working).await;
+            (next, Some(judge))
         }
         None => {
             drop(outside.http);
-            (WorkEnd::NeverBegan, HttpEnd::Closed, None)
+            (Next::without_work(closers), None)
         }
     };
 
     at_the_end.measures.end();
-    // Work that is still there, or a handler, may use what they close.
-    let nobody_uses_it = !work.may_still_run() && !http.may_still_run();
     let mut not_closed = Vec::new();
-    let mut is_time_left = nobody_uses_it;
-    for (what, close) in at_the_end.closers.into_iter().rev() {
-        let closed = if is_time_left {
-            Task::spawn(close).ends_before(stop.end()).await
-        } else {
-            None
-        };
-        is_time_left = closed.is_some();
-        if !matches!(closed, Some(Ok(()))) {
-            not_closed.push(what);
+    let (watched, left_open) = loop {
+        next = match next {
+            Next::Close((what, close), closing) => {
+                let closed = match Task::spawn(close).ends_before(stop.end()).await {
+                    Some(Ok(())) => Closed::Well,
+                    Some(Err(_)) => Closed::Panicked,
+                    None => Closed::NotInTime,
+                };
+                if closed != Closed::Well {
+                    not_closed.push(what);
+                }
+                closing.over(closed)
+            }
+            Next::Metrics(watched, left_open) => break (watched, left_open),
         }
-    }
+    };
+    not_closed.extend(left_open.rev().map(|(what, _)| what));
 
-    // Whoever watches the program sees its whole stop.
     let metrics_ended = match metrics {
         Some((tell, mut server)) => {
             let _ = tell.send(());
@@ -161,10 +179,16 @@ where
         }
         None => true,
     };
+    let over = watched.over(metrics_ended);
+    let reason = stop.reason().expect("only a reason to stop gets here");
+    let judged = judge.map_or(Ok(()), |judge| judge());
     Report {
-        reason: stop.reason().expect("only a reason to stop gets here"),
-        work: judge.map_or(WorkEnd::NeverBegan, |judge| work.judged(judge)),
-        http,
+        reason,
+        work: over.work(),
+        work_is_gone: over.work_is_gone(),
+        http: over.http(),
+        is_clean: over.is_clean(matches!(reason, Reason::Signal(_)), judged.is_ok()),
+        judged,
         not_closed,
         metrics_ended,
     }
@@ -173,12 +197,13 @@ where
 type Judge = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
 
 /// Runs the work until it ends or is dropped, and the HTTP server for as long as the work.
-async fn run_work(
+async fn run_work<C: DoubleEndedIterator>(
     name: &'static str,
     stop: &Stop,
     connections: Option<Connections>,
     work: Work<Option<Router>>,
-) -> (WorkEnd, HttpEnd, Judge) {
+    working: Working<C>,
+) -> (Next<C>, Judge) {
     let (tell_http, told) = oneshot::channel();
     tracing::info!("{name} started");
     let (clients, judge) = (work.clients, work.judge);
@@ -202,69 +227,32 @@ async fn run_work(
     let in_time = work.ends_before(stop.time_to_drop()).await;
     // Before the rest: this is a reason to stop, if nobody had one.
     stop.begin_for(Reason::WorkEnded);
-    if in_time.is_none() {
-        work.abort();
-    }
+    let leaving = working.over(match in_time {
+        Some(Ok(())) => WorkEnd::Ended,
+        Some(Err(_)) => WorkEnd::Panicked,
+        None => {
+            work.abort();
+            WorkEnd::Dropped
+        }
+    });
     // It has answered until now, so that whoever asks for the program's health sees the stop.
     #[expect(clippy::disallowed_methods, reason = "a time limit")]
     let _ = tell_http.send(match clients {
         Clients::AfterTheWork => Box::pin(tokio::time::sleep(stop.times().http)),
         Clients::AreTheWork { .. } => Box::pin(stop.time_is_up()),
     });
-    let (work, http) = tokio::join!(
-        async {
-            let work = match in_time {
-                Some(Ok(())) => WorkEnd::Ended(Ok(())),
-                Some(Err(_)) => WorkEnd::Panicked,
-                None => match work.ends_before(stop.end()).await {
-                    Some(_) => WorkEnd::Dropped,
-                    None => WorkEnd::StillThere,
-                },
-            };
-            for part in &mut parts {
-                if part.ends_before(stop.end()).await.is_none() {
-                    return WorkEnd::StillThere;
-                }
-            }
-            work
-        },
-        async {
-            match &mut http {
-                // If the server itself has panicked, nobody has waited for its handlers.
-                Some(http) => (http.ends_before(stop.end()).await)
-                    .and_then(Result::ok)
-                    .unwrap_or(HttpEnd::StillThere),
-                None => HttpEnd::Closed,
-            }
-        },
-    );
-    let work = match (clients, http) {
-        (Clients::AreTheWork { .. }, HttpEnd::Cut) if !work.may_still_run() => WorkEnd::Dropped,
-        _ => work,
+    // One after the other, as all have the same end, and none needs this to go on.
+    let mut is_gone = in_time.is_some() || work.ends_before(stop.end()).await.is_some();
+    for part in &mut parts {
+        is_gone &= part.ends_before(stop.end()).await.is_some();
+    }
+    let http = match &mut http {
+        // If the server itself has panicked, nobody has waited for its handlers.
+        Some(http) => (http.ends_before(stop.end()).await)
+            .and_then(Result::ok)
+            .unwrap_or(HttpEnd::StillThere),
+        None => HttpEnd::Closed,
     };
-    (work, http, judge)
-}
-
-impl WorkEnd {
-    /// Whether it may still use what the program closes at its end.
-    fn may_still_run(&self) -> bool {
-        match self {
-            Self::StillThere => true,
-            Self::NeverBegan | Self::Ended(_) | Self::Panicked | Self::Dropped => false,
-        }
-    }
-
-    /// The program says itself whether its work ended as it should.
-    fn judged(self, judge: Judge) -> Self {
-        let verdict = judge();
-        match self {
-            Self::Ended(_) => Self::Ended(verdict),
-            other => {
-                if let Err(error) = verdict {
-                    tracing::error!(error = format!("{error:#}"), "the work did not end");
-                }
-                other
-            }
-        }
-    }
+    let clients_are_the_work = matches!(clients, Clients::AreTheWork { .. });
+    (leaving.over(is_gone, http, clients_are_the_work), judge)
 }

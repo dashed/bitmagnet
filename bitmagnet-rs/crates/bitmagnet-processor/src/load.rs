@@ -6,8 +6,10 @@
 //! reusable effective hint used by Go's default mode.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use bitmagnet_classifier::{ClassifierInput, ContentType, InputContent, InputFile, InputHint};
+use bitmagnet_db::{BoundedError, Reader, Snapshot};
 use bitmagnet_model::Content;
 use bitmagnet_model::{deserialize_files_bounded, BlobError};
 use bitmagnet_queue::{ProcessTorrentParams, CLASSIFY_MODE_REMATCH};
@@ -16,6 +18,7 @@ use bitmagnet_release::{
 };
 use futures::TryStreamExt;
 use sqlx::{PgConnection, PgPool, Row};
+use tokio::time::Instant;
 
 use super::LoadedTorrent;
 
@@ -24,6 +27,15 @@ const MAX_FILES_PER_TORRENT: usize = 300_000;
 const MAX_JOB_COMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_JOB_DECODED_BYTES: usize = 128 * 1024 * 1024;
 const MAX_JOB_FILES: usize = 300_000;
+
+/// How long the reads of one job may take. The save of a job has as long.
+const LONGEST_LOAD: Duration = Duration::from_secs(300);
+
+/// Waits for a connection for reads that all see the same.
+pub(crate) async fn snapshot(pool: &PgPool) -> Result<Snapshot, BoundedError> {
+    let until = Instant::now() + LONGEST_LOAD;
+    Reader::until(pool, until).snapshot().await
+}
 
 /// Hydrate the requested torrents without locking or mutating live rows.
 ///
@@ -34,12 +46,11 @@ pub async fn load_torrents(
     pool: &PgPool,
     params: &ProcessTorrentParams,
 ) -> Result<Vec<LoadedTorrent>, LoadError> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *tx)
+    let (loaded, snapshot) = snapshot(pool)
+        .await?
+        .work(async |mut open| load_torrents_in(&mut open, params).await)
         .await?;
-    let loaded = load_torrents_in(&mut tx, params).await?;
-    tx.commit().await?;
+    snapshot.end().await?;
     Ok(loaded)
 }
 
@@ -760,6 +771,12 @@ pub enum LoadError {
     },
     #[error("negative {field} value in live row: {value}")]
     NegativeInteger { field: &'static str, value: i64 },
+}
+
+impl From<BoundedError> for LoadError {
+    fn from(error: BoundedError) -> Self {
+        Self::Database(error.into())
+    }
 }
 
 fn nonnegative_u64(field: &'static str, value: i64) -> Result<u64, LoadError> {
