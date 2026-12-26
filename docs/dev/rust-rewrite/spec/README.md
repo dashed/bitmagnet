@@ -1517,9 +1517,10 @@ and nobody takes it again (`three_silences_at_the_commit`). If it hasn't, the jo
 claim does it again (`lost_replies.spock` drives both).
 
 **`/livez` stays green for as long as PostgreSQL is silent.** Each claim fails in time and the loop goes on, so
-a restart would bring nothing back. What shows such a silence is `bitmagnet_queue_worker_database_errors_total`.
-A poll takes 45 seconds at most and is followed by a pause of 30, so it grows by at least three in five minutes.
-The time of the last poll is no sign: a poll that failed counts there too.
+a restart would bring nothing back. What shows such a silence is `bitmagnet_process_torrent_worker_jobs_total`
+with `outcome="error"`, and `bitmagnet_queue_worker_database_errors_total` for any queue. A poll takes 45
+seconds at most and is followed by a pause of 30, so both grow by at least three in five minutes, and nothing
+else becomes of any attempt. The time of the last poll is no sign: a poll that failed counts there too.
 
 | What the loop does | Takes at most | `/livez` fails after |
 | --- | --- | --- |

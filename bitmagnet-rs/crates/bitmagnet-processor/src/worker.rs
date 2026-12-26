@@ -2499,8 +2499,10 @@ mod tests {
     }
 
     /// A server that takes connections and never says a word. The loop goes on by itself
-    /// once there is an answer, so a restart would not help, and the check stays live. The
-    /// counter is what shows it: an alert on three errors in five minutes hears of it.
+    /// once there is an answer, so a restart would not help, and the check stays live.
+    ///
+    /// The counters show it. An alert can ask for three failed attempts in five minutes,
+    /// and that nothing else becomes of any.
     #[tokio::test(start_paused = true)]
     async fn a_database_that_is_silent_for_an_hour_shows_in_the_errors_only() {
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2521,7 +2523,18 @@ mod tests {
             Materializer::from_core().expect("compile embedded classifier"),
             ProcessTorrentWorkerConfig::default(),
         )
-        .with_queue_counts(WorkerCounts::register(&registry, PROCESS_TORRENT).unwrap());
+        .with_queue_counts(WorkerCounts::register(&registry, PROCESS_TORRENT).unwrap())
+        .with_metrics(register_worker_metrics(&registry).unwrap());
+        let counted = |name: &str, only: &[&str]| -> f64 {
+            let families = registry.gather();
+            let family = families.iter().find(|family| family.name() == name);
+            let counts = family.expect(name).get_metric().iter();
+            let wanted = counts.filter(|count| {
+                let mut labels = count.get_label().iter();
+                only.is_empty() || labels.any(|label| only == [label.name(), label.value()])
+            });
+            wanted.map(|count| count.get_counter().value()).sum()
+        };
 
         let liveness = worker.liveness();
         let watches = async {
@@ -2532,10 +2545,16 @@ mod tests {
                     let check = liveness.check();
                     assert!(check.is_ok(), "{check:?}");
                 }
-                let families = registry.gather();
-                let name = "bitmagnet_queue_worker_database_errors_total";
-                let family = families.iter().find(|family| family.name() == name);
-                errors.push(family.unwrap().get_metric()[0].get_counter().value());
+                let attempts = "bitmagnet_process_torrent_worker_jobs_total";
+                let failed = counted(attempts, &["outcome", "error"]);
+                assert_eq!(
+                    counted(attempts, &[]),
+                    failed,
+                    "an attempt that did not fail"
+                );
+                let all = counted("bitmagnet_queue_worker_database_errors_total", &[]);
+                assert_eq!(all, failed);
+                errors.push(failed);
             }
             errors
         };
