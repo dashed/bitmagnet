@@ -67,5 +67,6 @@ edits = [
   { old = "Ok(batch) => JobVerdict::Enqueue(batch),", new = "Ok(_) => JobVerdict::Complete," },
 ]
 caught_by = [
-  { program = "batch_queue", driver = "batch_worker", ends = "diverges", at = "run" },
+  { program = "batch_queue", driver = "batch_worker", ends = "diverges", at = "fail" },
+  { program = "batch_queue", driver = "batch_worker_with_slow_pages", ends = "diverges", at = "run" },
 ]
