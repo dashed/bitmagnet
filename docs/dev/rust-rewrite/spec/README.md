@@ -966,13 +966,19 @@ torrents there are and what is blocked, as PostgreSQL has them. Ours is broken o
 tests: it reads the filter before it waits, takes the filter before the torrents, deletes later what
 it has reported as failed, or refuses.
 
+Go's manager also keeps hashes that can wait, until a buffer is full or five minutes have passed. In the
+model that is `can_wait` and `interval_ends`. Nothing is written if nothing was blocked. The filter is read
+all the same, because others add to it. A deletion that failed is still owed, also if nobody blocks
+anything more: `bug_skips_the_write_after_a_failure` only looks for new hashes, and never blocks the old
+ones. Ours has nothing that can wait.
+
 In Rust, `block_and_commit` in `bitmagnet-blocking` is the only way to write the filter. It takes the
 transaction that has deleted the torrents, and commits it. So the filter's lock is always the last one,
 and nobody can delete with it and forget to block. `UnchangedTorrents` in `versions.rs` does that for
 a job. Nothing waits in memory, so there is no flush, on a timer or at the end. A worker that does not
 find a torrent of its job asks the filter: a blocked one is done, and only the others have failed.
 
-Go stays as it is. Its own deletions can still be forgotten, and a job that Go takes over after Rust
+Go keeps its buffer. Its own deletions can still be forgotten, and a job that Go takes over after Rust
 has deleted its torrent still fails.
 
 A torrent that is saved in the moment in which its hash is blocked stays, though it is blocked. Whoever

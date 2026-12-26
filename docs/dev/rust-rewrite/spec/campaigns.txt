@@ -642,7 +642,9 @@ model stable_filter::bug_a_writer_undoes_another                          invari
 
 model shared_filter::shared_filter                                        ok
 model shared_filter::shared_by_two_of_ours                                ok
+model shared_filter::what_can_wait                                        ok
 model shared_filter::bug_go_deletes_later_what_failed                     invariant State::what_failed_is_left_alone
+model shared_filter::bug_skips_the_write_after_a_failure                  property State::what_can_wait_is_blocked_in_the_end
 model shared_filter::known_limit_a_torrent_is_saved_while_it_is_blocked   step_property State::what_was_blocked_is_gone
 
 model index_follow::pages                                                 ok
@@ -1097,11 +1099,13 @@ driver delete_jobs::blocks_only_what_is_gone                      works  diverge
 driver delete_jobs::does_block                                    works  diverges at State::write in filter
 driver delete_jobs::knows_what_it_deleted                         works  diverges at State::write in jobs
 
-driver shared_filter::ours_and_go                                 works  ok in 30 runs, 8 of 8 actions
-driver shared_filter::two_of_ours                                 works  ok in 30 runs, 8 of 8 actions
+driver shared_filter::ours_and_go                                 works  ok in 30 runs, 10 of 10 actions
+driver shared_filter::two_of_ours                                 works  ok in 30 runs, 9 of 10 actions
+    never State::can_wait: ours has nothing that can wait
 driver shared_filter::bug_reads_before_the_wait                   works  diverges
 driver shared_filter::bug_takes_the_filter_first                  works  diverges
 driver shared_filter::bug_keeps_what_failed                       works  diverges
+driver shared_filter::bug_skips_the_write_after_a_failure         works  diverges
 driver shared_filter::bug_refuses_everything                      works  refused_enabled at State::begin
 
 driver lock_order::transactions_in_order                   works  ok in 40 runs, 4 of 5 actions

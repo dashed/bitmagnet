@@ -868,7 +868,7 @@ The hash of a deleted torrent is in the filter once the deletion is reported, wh
 - **Specification:** `docs/dev/rust-rewrite/spec/blocked_hashes.spock`, `docs/dev/rust-rewrite/spec/deletion_locks.spock`, `docs/dev/rust-rewrite/spec/shared_filter.spock`, `docs/dev/rust-rewrite/spec/stable_filter.spock`
 - **Evidence:** `model blocked_hashes::*`, `model deletion_locks::*`, `model shared_filter::*`, `driver shared_filter::*`
 - **Runs too, and counts for no level:** `generated blocked_histories`
-- **Refused:** L2: 18 in the same campaigns; L3: 4 in the same campaigns
+- **Refused:** L2: 19 in the same campaigns; L3: 5 in the same campaigns
 - **Bounds:** The filter forgets on purpose, so a hash can leave it again after some thousand others. One or two of our processes beside one of Go, and a few hashes.
 - **Missing:** For level 4, a deletion that a user asked for and one of the classifier are two statements. Whoever has the filter's lock can only write the filter and commit already.
 - **Architecture:** One statement, whose parameter says who decided, see `deletions`.
