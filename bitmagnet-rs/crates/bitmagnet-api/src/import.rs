@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot};
 
 use self::owner::Owner;
-use crate::failure::{Code, Failure};
+use crate::failure::Failure;
 use crate::measure::Measured;
 
 pub(crate) const PATH: &str = "/import";
@@ -263,6 +263,7 @@ impl Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::failure::Code;
     use axum::body::to_bytes;
     use axum::extract::Request;
     use axum::http::HeaderValue;
