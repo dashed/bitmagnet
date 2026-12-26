@@ -27,6 +27,10 @@ use commit_proxy::{CommitProxy, Fate, Held};
 use support::{a_free_address, ask, get, Running};
 
 const WITHIN: Duration = Duration::from_secs(15);
+const UNKNOWN: &str = concat!(
+    "unknown whether saved: line 1\n",
+    "import incomplete: 0 saved, 0 refused, 1 unknown; go on from line 1\n"
+);
 const IMPORTS: &str = "BITMAGNET_API_IMPORT_POSTGRES_DSN";
 
 async fn isolated(name: &str, check: impl AsyncFnOnce(&str, &PgPool)) -> Result<()> {
@@ -76,6 +80,8 @@ async fn held_server(database: &str) -> (Server, CommitProxy) {
     url.set_ip_host(proxy.address.ip()).unwrap();
     url.set_port(Some(proxy.address.port())).unwrap();
     url.set_query(Some("sslmode=disable"));
+    url.query_pairs_mut()
+        .append_pair("application_name", &proxy.address.to_string());
     (start(database, url.as_str()), proxy)
 }
 
@@ -221,9 +227,13 @@ async fn answer(mut client: TcpStream, proxy: &mut CommitProxy) -> String {
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL"]
 async fn the_last_line_waits_for_the_commit_and_preserves_a_missing_reply() -> Result<()> {
     isolated("api_commit", async |url, pool| {
-        let (Server {api, http, ..}, mut proxy) = held_server(url).await;
+        let (Server { api, http, .. }, mut proxy) = held_server(url).await;
         let mut present = Vec::new();
-        for (n, fate) in [(1,Fate::ReplyLost), (2,Fate::RolledBack), (3,Fate::Acknowledged)] {
+        for (n, fate) in [
+            (1, Fate::ReplyLost),
+            (2, Fate::RolledBack),
+            (3, Fate::Acknowledged),
+        ] {
             let client = send(http, &line(n), false).await;
             let commit = holds_commit(&mut proxy).await;
             effects(pool, &present).await;
@@ -237,7 +247,7 @@ async fn the_last_line_waits_for_the_commit_and_preserves_a_missing_reply() -> R
             if fate == Fate::Acknowledged {
                 assert_eq!(text, "import complete\n");
             } else {
-                assert_eq!(text, "unknown whether saved: line 1\nimport incomplete: 0 saved, 0 refused, 1 unknown; go on from line 1\n", "{fate:?}");
+                assert_eq!(text, UNKNOWN, "{fate:?}");
             }
             if fate != Fate::RolledBack {
                 present.push(n);
@@ -246,7 +256,8 @@ async fn the_last_line_waits_for_the_commit_and_preserves_a_missing_reply() -> R
         }
         api.terminate();
         api.ends_with(0);
-    }).await
+    })
+    .await
 }
 
 /// Wait until a pause has sent the first line to PostgreSQL. There is still a valid record
@@ -350,6 +361,87 @@ async fn the_client_can_read_progress_before_ending_the_upload() -> Result<()> {
         effects(pool, &[1, 3]).await;
         api.terminate();
         api.ends_with(0);
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL"]
+async fn two_servers_import_the_same_torrent_when_one_commit_reply_is_lost() -> Result<()> {
+    fn file(source: &str, size: i64) -> String {
+        let row = json!({
+            "infoHash": format!("{:040x}", 1),
+            "name": source,
+            "size": size,
+            "source": source,
+            "contentType": "movie",
+            "title": source,
+        });
+        format!("{row}\n")
+    }
+
+    async fn rows(pool: &PgPool) -> Vec<Value> {
+        effects(pool, &[1]).await;
+        let priorities: Vec<i32> = sqlx::query_scalar("SELECT priority::integer FROM queue_jobs")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+        assert_eq!(priorities, [20], "one waiting job covers both writes");
+        sqlx::query_scalar(
+            "SELECT jsonb_build_array(t.name, t.size, h.title, s.source) FROM torrents t \
+             JOIN torrent_hints h USING (info_hash) \
+             JOIN torrents_torrent_sources s USING (info_hash) ORDER BY s.source",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    isolated("api_upload_overlap", async |url, pool| {
+        let (one, mut first) = held_server(url).await;
+        let (two, mut second) = held_server(url).await;
+        let a = send(one.http, &file("file", 1), false).await;
+        let held = holds_commit(&mut first).await;
+        let b = send(two.http, &file("other", 2), false).await;
+
+        // Different sources. Only the torrent is shared. Prove the wait before letting go.
+        timeout(WITHIN, async {
+            let waiting = "SELECT EXISTS (SELECT FROM pg_stat_activity waiter \
+                JOIN pg_stat_activity holder ON holder.pid = ANY(pg_blocking_pids(waiter.pid)) \
+                WHERE waiter.datname = current_database() AND holder.datname = current_database() \
+                AND waiter.application_name = $1 AND holder.application_name = $2)";
+            while !sqlx::query_scalar::<_, bool>(waiting)
+                .bind(second.address.to_string())
+                .bind(first.address.to_string())
+                .fetch_one(pool)
+                .await
+                .unwrap()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the second importer waits for the first");
+        effects(pool, &[]).await;
+
+        held.end(Fate::ReplyLost).await;
+        let next = holds_commit(&mut second).await;
+        assert_eq!(rows(pool).await, [json!(["file", 1, "file", "file"])]);
+        next.end(Fate::Acknowledged).await;
+        assert_eq!(answer(b, &mut second).await, "import complete\n");
+        assert_eq!(answer(a, &mut first).await, UNKNOWN);
+        one.api.terminate();
+        two.api.terminate();
+        one.api.ends_with(0);
+        two.api.ends_with(0);
+        // Keep the first name and size, both links and the later hint, even after both writers drain.
+        assert_eq!(
+            rows(pool).await,
+            [
+                json!(["file", 1, "other", "file"]),
+                json!(["file", 1, "other", "other"])
+            ]
+        );
     })
     .await
 }

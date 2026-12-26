@@ -1958,6 +1958,7 @@ test changes_pg::imports::the_last_line_waits_for_the_commit_and_preserves_a_mis
 test changes_pg::imports::a_stop_finishes_the_group_and_names_the_next_line  ok
 test changes_pg::imports::a_client_leaves_while_postgresql_has_the_group  ok
 test changes_pg::imports::the_client_can_read_progress_before_ending_the_upload  ok
+test changes_pg::imports::two_servers_import_the_same_torrent_when_one_commit_reply_is_lost  ok
 
 # Ephyra, with the JSON API beside Go's GraphQL server.
 generated file_search_parity  passed 300 tests, seed 20261225
