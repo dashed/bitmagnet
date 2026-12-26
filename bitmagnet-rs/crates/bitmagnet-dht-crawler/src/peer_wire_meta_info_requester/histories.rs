@@ -7,9 +7,9 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::{assert_seen, Refusal};
 use bitmagnet_metadata_exchange::PIECE_SIZE;
-use ephyra::prelude::*;
-use ephyra::TestResult;
 use sha1::{Digest as _, Sha1};
 
 use super::drive::{about_metadata, greeting, message, metadata, request, Peer, PeerEnd};
@@ -267,7 +267,7 @@ impl Conversation {
     }
 
     /// Lets the conversation take place. Says what came out, or what is wrong with that.
-    fn play(&self) -> Result<&'static str, String> {
+    fn play(&self) -> Result<&'static str, Refusal> {
         let outcome = self.outcome();
         let mut bytes = self.bytes();
         let (silent, end) = match self.end {
@@ -310,12 +310,13 @@ impl Conversation {
             (found, heard.map(Result::unwrap))
         });
         let Ok(heard) = heard else {
-            return Err(format!("{found}, and the connection is still there"));
+            let reason = "the connection is still there after the end";
+            return Err(Refusal::new(reason, found));
         };
         // Of a peer that falls silent, it may not have heard what would have ended it.
         let is_right = found == outcome && (!silent || outcome != "Waits");
         if !is_right && !(silent && matches!(found, "TimeIsUp" | "given up")) {
-            return Err(format!("{found}, and not {outcome}"));
+            return Err(Refusal::new(format!("{found}, and not {outcome}"), ""));
         }
         // It asks for each piece once, in their order, and only after a good offer.
         let requests = heard.requests();
@@ -332,7 +333,8 @@ impl Conversation {
         let all: Vec<_> = (0..pieces).map(|piece| (number, piece)).collect();
         // A silent peer may not have come to its offer.
         if !(requests == all || (silent && all.starts_with(&requests))) {
-            return Err(format!("it asked for {requests:?}, and there are {pieces}"));
+            let shown = format!("{requests:?}, and there are {pieces}");
+            return Err(Refusal::new("it asked for other pieces", shown));
         }
         Ok(found)
     }
@@ -359,7 +361,7 @@ const WANTED: [&str; 15] = [
 
 #[test]
 fn every_conversation_ends_as_it_should() {
-    let report = check(
+    let report = bitmagnet_campaign::run(
         &Config::default()
             .name("metadata_exchange")
             .seed(20_261_225)
@@ -368,19 +370,11 @@ fn every_conversation_ends_as_it_should() {
             .timeout(Duration::from_secs(1_200))
             .no_regressions(),
         conversation,
-        |conversation: Conversation| match conversation.play() {
-            Ok(outcome) => {
-                classify(true, outcome);
-                TestResult::Pass
-            }
-            Err(why) => TestResult::fail(why),
+        |conversation: Conversation| {
+            conversation
+                .play()
+                .map(|outcome| [outcome].into_iter().collect())
         },
     );
-    println!("{report}");
-    let missing: Vec<_> = WANTED
-        .into_iter()
-        .filter(|wanted| !report.labels.contains_key(*wanted))
-        .collect();
-    report.assert_passed();
-    assert!(missing.is_empty(), "no conversation ended with {missing:?}");
+    assert_seen(&report, WANTED.map(|wanted| (wanted, 1)));
 }

@@ -23,8 +23,8 @@ export type Backend<Name extends OperationName = OperationName> = Rules & {
   operations: Pick<Operations, Name>;
 };
 
-/** Only needed as long as there is a server that can't do everything yet. */
-export type IncompleteBackend = Rules & { operations: Partial<Operations> };
+/** Which server does each thing. It stays as it is for as long as the page is open. */
+export type Choice = { readonly [Name in OperationName]: Backend<Name> };
 
 type Rules = {
   /** Why this isn't an answer, or `null` if it is one. */

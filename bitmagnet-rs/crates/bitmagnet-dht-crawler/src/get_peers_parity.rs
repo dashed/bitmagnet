@@ -29,7 +29,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_get_peers.jsonl"
 ));
-const FIXTURE_SHA256: &str = "f907c79a122ce445a154bbe137c1a2d03d8682b7e5d42e0b731eb0eed551d083";
+const FIXTURE_SHA256: &str = "742ac43be446d14665028737df2fc7f9a84c2a3e364f87843ef57df0cc2c6ad7";
 
 const FIXTURE_IDS: [&str; 8] = [
     "production_source_factory_and_lifecycle_contract",
@@ -286,7 +286,7 @@ const PREREQUISITE_FIXTURES: [(&str, &[u8], &str); 5] = [
             env!("CARGO_MANIFEST_DIR"),
             "/../../../testdata/parity/dht/dht_crawler_info_hash_triage.jsonl"
         )),
-        "b9c53bdf0ed13a48b33bf09b526d236d83854d002bac72beb6c4c5195d0dedd9",
+        "2a1ab4df1f25a027defae9dbc570c93806bf004c524be5d022dc5f086bc4df03",
     ),
     (
         "testdata/parity/dht/ktable_core.jsonl",

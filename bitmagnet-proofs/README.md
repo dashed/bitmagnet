@@ -9,9 +9,10 @@ compare them with the code. `BatchPlan` uses one of those definitions as its spe
 | ----------------------------- | ---------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
 | `bitmagnet-batch-plan`        | Each torrent of a batch is planned once, a chunk is bounded, and a batch ends                              | [`BatchPlan`](BatchPlan) ([below](#the-batch-planner))                     |
 | `bitmagnet-import-lines`      | The bytes of an import become its lines, however they arrive, and no more is held than the limit of a line | [`ImportLines`](ImportLines) ([below](#the-lines-of-an-import))            |
+| `bitmagnet-job-plan`          | Each torrent of a job is done or in one job that follows, and splitting a job ends                         | [`JobPlan`](JobPlan) ([below](#what-becomes-of-a-job))                     |
 | `bitmagnet-lock-order`        | Transactions that take their locks in this order never wait for each other in a circle                     | [`LockOrder`](LockOrder) ([below](#the-order-of-the-locks))                |
 | `bitmagnet-metadata-exchange` | Metadata from a peer is the pieces that it sent, in order, for the torrent that it was asked for           | [`MetadataExchange`](MetadataExchange) ([below](#metadata-from-a-peer))    |
-| `bitmagnet-metadata-rules`    | A torrent is saved exactly if it keeps the rules, and a hash is blocked only for what blocks it in Go      | [`MetadataRules`](MetadataRules) ([below](#which-metadata-is-saved))       |
+| `bitmagnet-metadata-rules`    | A torrent is saved exactly if it keeps the rules, and each peer is asked once, until one has the metadata  | [`MetadataRules`](MetadataRules) ([below](#which-metadata-is-saved))       |
 | `bitmagnet-query-ids`         | An ID belongs to one open query at a time, and only the first answer to it counts                          | [`QueryIds`](QueryIds) ([below](#the-ids-of-the-open-queries))             |
 | `bitmagnet-routing-tree`      | The tree is the set of the IDs that were admitted and not dropped, and answers like that set               | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree))                  |
 | `bitmagnet-stage-ledger`      | The books of a crawler stage show what became of each item and each result                                 | [`StageLedger`](StageLedger) ([below](#the-books-of-a-crawler-stage))      |
@@ -47,7 +48,8 @@ name and not translate.
 3. `./translate.sh` writes `Translated.lean`. If Aeneas can't translate something, write it more plainly in Rust.
    Never edit the translation. The script fails if a function of the crate is not in it. One public function that
    Aeneas can't translate may be named in `crates.txt`, if all it does is call another one that is translated.
-   A translation counts only once Lean has compiled it: Aeneas can report success for code that Lean refuses.
+   A translation counts only once Lean has compiled it: Aeneas can report success for code that Lean refuses. A method that is
+   called `done` is one: Lean takes it for the end of a loop.
    It did so for `ended: self.ended || count < page_size` in a struct literal. A small function of its own for
    the expression helped.
    A function of the standard library also needs a theorem in Aeneas's library, or nothing can be proven about
@@ -221,6 +223,34 @@ each with a newline after it, and then a rest without one. The code gets the tex
   crate, with the read of the next piece in it. A test starts the real command for that.
 - The `Vec` may take more memory than it holds bytes: up to twice as much, as it grows.
 
+## What becomes of a job
+
+A `process_torrent` job names torrents, and the worker saves, deletes or fails each. The crate says how the job ends
+and which jobs do the rest. Only the crate can make such a `Plan`.
+
+`Spec.lean` says it twice. `Plan.Accounts` is what must hold for any plan. `afterWrite` and `stopped` say which plan it
+is. The code gives exactly that plan, for a job of any length and with any answers of the worker
+(`every_plan_after_a_write`, `every_plan_without_a_write`).
+
+| Promise                                                                                                                                                                                                                                              | Theorems                                                                                                                                                    |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1. Each name in a job has one fate, and it is true. If a child is to do the rest, that one has the torrent once, and no other has. No child has a torrent that the job doesn't name. A torrent about which the worker says nothing counts as failed. | `nothing_is_lost_after_a_write`, `nothing_is_lost_without_a_write`, `done_leaves_nothing`, `each_torrent_is_there_once`, `what_nobody_mentions_is_not_done` |
+| 2. The children of a split have exactly the torrents of the job, and each has fewer than the job. So splitting ends, after at most _n_ − 1 splits in a row.                                                                                          | `a_split_is_smaller`, `splitting_ends`, `what_failed_is_smaller`                                                                                            |
+| 3. It doesn't refuse too much. If all is saved, deleted or gone, the job is done. If A is saved, B has failed and C had changed, there are two jobs, for B and for C. A job fails for good only if nothing is left to split.                         | `what_is_fine_goes_through`, `a_saved_b_failed_c_changed`, `again_only_if_all_failed`, `fails_only_if_nothing_is_left`                                      |
+| 4. If nobody knows whether the commit went through, the job runs again.                                                                                                                                                                              | `an_unknown_commit_runs_again`                                                                                                                              |
+| 5. All children take over the options of the job. Why there is a child decides its workflow, its priority and its pause.                                                                                                                             | `every_plan_after_a_write`, `every_plan_without_a_write`, `a_child_runs_as_its_reason_says`                                                                 |
+
+**What this doesn't say:**
+
+- **That the worker saw what it says.** `Saved` stands for a commit that PostgreSQL has confirmed, and `Changed` for a
+  torrent that somebody has written since it was read. Whether that is so is decided elsewhere.
+- **That a job which runs again ends.** `Again` uses up an attempt, and after the last one the job has failed. The queue
+  counts them.
+- **That the job for torrents that had changed ends.** It can be as large as the job before it, and it comes back for
+  as long as somebody keeps writing them.
+- **Anything about a deadline, a timeout or a panic.** Then there is no plan, and the queue decides.
+- **How long it takes.** Each name is compared with the torrents before it, and each torrent with the answers.
+
 ## The order of the locks
 
 `bitmagnet_db::Write` takes its locks in steps, each of one kind, and a step for a kind that comes too early doesn't
@@ -290,6 +320,9 @@ other.
 - **Whether a peer that breaks a rule should be given up** is no question for a proof. The specification says that it
   is: after a piece that comes twice, for example.
 
+The planted bugs are those of [`metadata-exchange.toml`](../docs/dev/rust-rewrite/spec/planted/metadata-exchange.toml),
+see [above](#planted-bugs). The promises that the list names are false for the bug, and not only without a proof.
+
 ## Which metadata is saved
 
 A peer has sent the metadata of a torrent, and it has the hash that was asked for. The crate decides from eight facts
@@ -298,16 +331,26 @@ saved and when we want it. It doesn't mention the order in which the code asks, 
 
 `outcome` in `Promises.lean` is the check and then, if there is a reason against the torrent, what follows from it.
 
-| Promise                                                                                                               | Theorems                                       |
-| --------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- |
-| 1. For any facts, nothing panics or overflows, and the hash ends as the specification says.                           | `every_metadata_ends_as_it_should`             |
-| 2. A torrent is saved if and only if it can be saved and we want it.                                                  | `saved_iff`                                    |
-| 3. A hash is blocked only because we don't want its torrent, whatever the reason is and wherever it comes from.       | `blocked_iff`                                  |
-| 4. Then the name has fewer than 8 bytes, or the files have fewer than 1,024, or a text is none that PostgreSQL takes. | `a_blocked_hash_breaks_one_of_the_three_rules` |
-| 5. Another peer is asked only if we have no metadata with this hash.                                                  | `asks_another_iff`                             |
+The crate also says whom to ask for the metadata and when to stop: its answer to each failure is the place of the next
+peer, or that it is over. `lookupOf` in `Proof/Lookup.lean` is the loop around that. What the peers give is an input of
+the theorems, and so is the number of peers for which there is time. So they hold for any number of peers, whatever each
+of them does and however long it takes.
 
-2 is there so that code that refuses everything would not pass. `Spec.lean` also shows that the specification itself
-gives each torrent exactly one end, and that some torrent of each version is saved.
+| Promise                                                                                                               | Theorems                                                 |
+| --------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| 1. For any facts, nothing panics or overflows, and the hash ends as the specification says.                           | `every_metadata_ends_as_it_should`                       |
+| 2. A torrent is saved if and only if it can be saved and we want it.                                                  | `saved_iff`                                              |
+| 3. A hash is blocked only because we don't want its torrent, whatever the reason is and wherever it comes from.       | `blocked_iff`                                            |
+| 4. Then the name has fewer than 8 bytes, or the files have fewer than 1,024, or a text is none that PostgreSQL takes. | `a_blocked_hash_breaks_one_of_the_three_rules`           |
+| 5. Another peer is asked only if we have no metadata with this hash.                                                  | `asks_another_iff`                                       |
+| 6. Every lookup ends, without a panic, and goes the one way that the specification allows.                            | `every_lookup_goes_as_it_should`, `a_lookup_has_one_way` |
+| 7. The peers are asked in their order, none of them twice, and none once the time is up.                              | `no_peer_is_asked_twice`                                 |
+| 8. If nobody had the metadata, all were asked for whom there was time. It is said if there was no room for an answer. | `without_metadata_all_have_been_asked`                   |
+| 9. A torrent that keeps the rules is saved if a peer has it for which there is time, wherever it is among the others. | `what_one_peer_has_is_saved`                             |
+| 10. A lookup blocks a hash only if a peer has sent its metadata, and only for that.                                   | `a_lookup_blocks_only_for_the_metadata`                  |
+
+2 and 9 are there so that code that refuses everything, or gives up early, would not pass. `Spec.lean` also shows that
+the specification itself gives each torrent exactly one end, and that some torrent of each version is saved.
 
 **Left out of the translation:** the derived `Debug`.
 
@@ -317,7 +360,13 @@ gives each torrent exactly one end, and that some torrent of each version is sav
   are UTF-8 without a zero byte, the size of all files and their number.
 - **What the crawler does with the answer** is not in the crate: that it saves, asks the next peer or writes the block.
   **It doesn't ask the crate yet.**
+- **The loop is written by hand** in Lean, with one answer for each peer. In Rust it is in the crawler, with the network
+  in it. When the time is up, and that a lookup breaks off when the crawler stops, belongs there.
+- 9 takes for granted that all who have the hash have the same metadata.
 - **That these are the right rules** is no question for a proof. The three that block a hash are those of the Go app.
+
+The planted bugs are those of [`metadata-rules.toml`](../docs/dev/rust-rewrite/spec/planted/metadata-rules.toml), see
+[above](#planted-bugs). The promises that the list names are false for the bug here too.
 
 ## The routing tree
 

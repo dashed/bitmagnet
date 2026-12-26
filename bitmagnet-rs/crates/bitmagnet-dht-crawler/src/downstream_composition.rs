@@ -404,11 +404,11 @@ impl DhtCrawlerDownstreamComposition {
 
         let triage_lookup: Arc<dyn DhtTorrentTriageLookup> =
             Arc::new(PgDhtTorrentTriageLookup::new(pool.clone()));
-        let source_writer: Arc<dyn DhtSourceBatchWriter> =
+        let source_writer: Arc<DhtSourceBatchWriter> =
             Arc::new(PgDhtSourceBatchWriter::new(pool.clone()));
         let torrent_lookup: Arc<dyn DhtTorrentV2Lookup> =
             Arc::new(PgDhtTorrentV2Lookup::new(pool.clone()));
-        let torrent_writer: Arc<dyn DhtTorrentBatchWriter> =
+        let torrent_writer: Arc<DhtTorrentBatchWriter> =
             Arc::new(PgDhtTorrentBatchWriter::new(pool.clone()));
         let budget = Budget::new(HELD_LIMIT);
         let requester: Arc<dyn DhtMetaInfoRequester> = Arc::new(
