@@ -23,12 +23,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use bitmagnet_db::SaveError;
 use bitmagnet_dht::{
     dht_discovery_channel, dht_get_peers_channel_with_capacity, dht_info_hash_triage_channel,
-    dht_scrape_channel_with_capacity, DhtInfoHashTriageRequest, GetPeersResult,
-    GetPeersScrapeResult, Id20, RoutingNode, ScrapeBloomFilter,
+    dht_scrape_channel_with_capacity, DhtInfoHashTriageRequest, DhtOutboundRateLimiter, Door,
+    GetPeersResult, GetPeersScrapeResult, Id20, NotAsked, RoutingNode, ScrapeBloomFilter,
 };
-use bitmagnet_metainfo::{parse_info_bytes, Info, ParsedInfo};
+use bitmagnet_metadata_rules::{Reason, Unwanted};
+use bitmagnet_metainfo::{Admitted, CheckedInfo};
 use bitmagnet_model::FilesStatus;
 use serde_json::{json, Value};
 use sha1::{Digest as _, Sha1};
@@ -37,21 +39,23 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::*;
-use crate::batch_write::{DhtBatchWriteError, DhtBatchWriter};
+use crate::batch_write::DhtBatchWriter;
 use crate::budget::{Budget, DhtHeldInfo, HELD_LIMIT};
 use crate::get_peers::DhtGetPeersWorkerCore;
-use crate::persist_source_route::dht_persist_source_channel_with_capacity;
-use crate::persist_torrent_route::dht_persist_torrent_channel_with_capacity;
-use crate::request_meta_info::{DhtRequestMetaInfoWorkerConfig, TIME_FOR_ONE_HASH};
+use crate::request_meta_info::{
+    DhtMetaInfoFailure, DhtRequestMetaInfoWorkerConfig, TIME_FOR_ONE_HASH,
+};
+use crate::routes::{
+    dht_persist_source_channel_with_capacity, dht_persist_torrent_channel_with_capacity,
+};
 use crate::scrape::DhtScrapeWorkerCore;
 use crate::{
     dht_request_meta_info_channel_with_capacity, DhtGetPeersWorkerStatsHandle,
     DhtInfoHashBlockFilter, DhtInfoHashBlocker, DhtInfoHashTriageConfig, DhtInfoHashTriageWorker,
-    DhtMetaInfoBanningChecker, DhtMetaInfoRequester, DhtPersistSourceWorker,
-    DhtPersistSourceWorkerConfig, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
-    DhtRequestMetaInfoWorker, DhtSaveFilter, DhtScrapeWorkerStatsHandle, DhtSourceWrite,
-    DhtTorrentTransactionPlan, DhtTorrentTriageLookup, DhtTorrentTriageRow, DhtTorrentV2Lookup,
-    SystemDhtInfoHashTriageClock,
+    DhtLookupError, DhtMetaInfoRequester, DhtPersistSourceWorker, DhtPersistSourceWorkerConfig,
+    DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig, DhtRequestMetaInfoWorker,
+    DhtSaveFilter, DhtScrapeWorkerStatsHandle, DhtSourceWrite, DhtTorrentTriageLookup,
+    DhtTorrentTriageRow, DhtTorrentV2Lookup, DhtTorrentWrite, SystemDhtInfoHashTriageClock,
 };
 
 #[path = "crawler_stages_histories.rs"]
@@ -229,7 +233,7 @@ impl<K, R> Desk<K, R> {
     }
 }
 
-fn info(item: usize) -> ParsedInfo {
+fn info(item: usize) -> Admitted {
     let name = format!("synthetic {item}");
     let mut raw = format!(
         "d6:lengthi4096e4:name{}:{name}12:piece lengthi32768e6:pieces20:",
@@ -238,7 +242,19 @@ fn info(item: usize) -> ParsedInfo {
     .into_bytes();
     raw.extend_from_slice(&[0; 20]);
     raw.push(b'e');
-    parse_info_bytes(Sha1::digest(&raw).into(), &raw).expect("a valid info")
+    CheckedInfo::new(Sha1::digest(&raw).into(), &raw)
+        .and_then(CheckedInfo::admit)
+        .expect("a torrent that may be saved")
+}
+
+/// The peer had the torrent, and nobody wants it.
+fn not_wanted() -> DhtMetaInfoFailure {
+    let unwanted = Unwanted {
+        name: true,
+        small: false,
+        text: false,
+    };
+    DhtMetaInfoFailure::new(Reason::Unwanted(unwanted), failed("not wanted"))
 }
 
 fn hash(item: usize) -> Id20 {
@@ -263,15 +279,16 @@ struct Database {
     blocked: BTreeSet<usize>,
     /// How many of these triage asked the filter about.
     turned_away: Arc<AtomicUsize>,
-    lookups: Desk<Vec<usize>, Result<Vec<DhtTorrentTriageRow>, AnyError>>,
+    lookups: Desk<Vec<usize>, Result<Vec<DhtTorrentTriageRow>, DhtLookupError>>,
     torrent_writes: Writer,
     source_writes: Writer,
     torrents: Arc<Mutex<BTreeSet<usize>>>,
     sources: Arc<Mutex<BTreeSet<usize>>>,
 }
 
-/// What the model says becomes of a batch. How often the crawler tries that is not its business
-/// (`crawler_save.spock`), so all tries of a batch end in the same way.
+/// What the model says becomes of a batch, or of a part of one. How often the crawler tries the same part is
+/// not its business (`crawler_save.spock`), so all those tries end in the same way. If several torrents get no
+/// reply, the crawler halves them, and the model is asked about each half.
 #[derive(Clone, Copy)]
 enum Wrote {
     Saved,
@@ -286,17 +303,19 @@ struct Writer {
     refused: Arc<Mutex<BTreeSet<usize>>>,
     /// So many more tries get no reply either.
     unheard: Arc<AtomicU64>,
+    /// A mistake: nor does any later try of a batch in doubt. So the crawler gives up all of it, as it once did.
+    gives_up_in_doubt: bool,
 }
 
 impl Writer {
-    async fn write(&self, items: Vec<usize>, tries: u64) -> Result<(), DhtBatchWriteError> {
+    async fn write(&self, items: Vec<usize>, tries: u64) -> Result<(), SaveError> {
         let source = || Box::new(std::io::Error::other("no database"));
         let is_again = |left: u64| left.checked_sub(1);
         if (self.unheard)
             .try_update(Ordering::Relaxed, Ordering::Relaxed, is_again)
             .is_ok()
         {
-            return Err(DhtBatchWriteError::OutcomeUnknown { source: source() });
+            return Err(SaveError::Unknown(source()));
         }
         let is_refused = {
             let refused = self.refused.lock().unwrap();
@@ -315,11 +334,16 @@ impl Writer {
                     [item] => drop(refused.remove(&item)),
                     _ => refused.extend(items),
                 }
-                Err(DhtBatchWriteError::Rejected { source: source() })
+                Err(SaveError::Rejected(source()))
             }
             Wrote::Unheard => {
-                self.unheard.store(tries - 1, Ordering::Relaxed);
-                Err(DhtBatchWriteError::OutcomeUnknown { source: source() })
+                // Halved down to one, `n` items make `2 * n - 1` parts, and each part gets `tries`.
+                let parts = match items.len() as u64 {
+                    several @ 2.. if self.gives_up_in_doubt => 2 * several - 1,
+                    _ => 1,
+                };
+                self.unheard.store(tries * parts - 1, Ordering::Relaxed);
+                Err(SaveError::Unknown(source()))
             }
         }
     }
@@ -327,7 +351,7 @@ impl Writer {
 
 #[async_trait::async_trait]
 impl DhtInfoHashBlockFilter for Database {
-    async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, AnyError> {
+    async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, DhtLookupError> {
         let is_blocked = |hash: &Id20| self.blocked.contains(&self.items[hash]);
         let (blocked, others): (Vec<_>, Vec<_>) = info_hashes.iter().copied().partition(is_blocked);
         self.turned_away.fetch_add(blocked.len(), Ordering::Relaxed);
@@ -337,12 +361,15 @@ impl DhtInfoHashBlockFilter for Database {
 
 #[async_trait::async_trait]
 impl DhtTorrentTriageLookup for Database {
-    async fn lookup(&self, info_hashes: &[Id20]) -> Result<Vec<DhtTorrentTriageRow>, AnyError> {
+    async fn lookup(
+        &self,
+        info_hashes: &[Id20],
+    ) -> Result<Vec<DhtTorrentTriageRow>, DhtLookupError> {
         let items = info_hashes.iter().map(|hash| self.items[hash]).collect();
         self.lookups.ask(items).await
     }
 
-    async fn saved_under_other_hash(&self, _: &[Id20]) -> Result<HashSet<Id20>, AnyError> {
+    async fn saved_under_other_hash(&self, _: &[Id20]) -> Result<HashSet<Id20>, DhtLookupError> {
         Ok(HashSet::new())
     }
 }
@@ -359,18 +386,15 @@ impl DhtTorrentV2Lookup for Database {
     async fn lookup_existing_v2(
         &self,
         _: &[[u8; 32]],
-    ) -> Result<Vec<crate::DhtExistingV2Row>, AnyError> {
+    ) -> Result<Vec<crate::DhtExistingV2Row>, DhtLookupError> {
         unreachable!("no torrent here has a v2 hash")
     }
 }
 
 #[async_trait::async_trait]
-impl DhtBatchWriter<DhtTorrentTransactionPlan> for Database {
-    async fn write_batch(
-        &self,
-        plan: &DhtTorrentTransactionPlan,
-    ) -> Result<Vec<Id20>, DhtBatchWriteError> {
-        let items = plan.torrents.iter().map(|row| self.items[&row.info_hash]);
+impl DhtBatchWriter<DhtTorrentWrite> for Database {
+    async fn write_batch(&self, torrents: &[DhtTorrentWrite]) -> Result<Vec<Id20>, SaveError> {
+        let items = torrents.iter().map(|row| self.items[&row.info_hash]);
         self.torrent_writes.write(items.collect(), 3).await?;
         Ok(vec![])
     }
@@ -381,11 +405,8 @@ impl DhtBatchWriter<DhtTorrentTransactionPlan> for Database {
 }
 
 #[async_trait::async_trait]
-impl DhtBatchWriter<Vec<DhtSourceWrite>> for Database {
-    async fn write_batch(
-        &self,
-        rows: &Vec<DhtSourceWrite>,
-    ) -> Result<Vec<Id20>, DhtBatchWriteError> {
+impl DhtBatchWriter<DhtSourceWrite> for Database {
+    async fn write_batch(&self, rows: &[DhtSourceWrite]) -> Result<Vec<Id20>, SaveError> {
         let items = rows.iter().map(|row| self.items[&row.info_hash]);
         self.source_writes.write(items.collect(), 1).await?;
         Ok(vec![])
@@ -396,31 +417,24 @@ impl DhtBatchWriter<Vec<DhtSourceWrite>> for Database {
     }
 }
 
-/// The peers. `ban` makes the next torrent that one gives a banned one.
+/// The peers.
 #[derive(Clone)]
 struct Peers {
     items: BTreeMap<Id20, usize>,
     /// The hash, and which of its peers is asked.
-    requests: Desk<(usize, usize), Result<ParsedInfo, AnyError>>,
-    ban: Arc<AtomicBool>,
+    requests: Desk<(usize, usize), Result<Admitted, DhtMetaInfoFailure>>,
 }
 
 #[async_trait::async_trait]
 impl DhtMetaInfoRequester for Peers {
-    async fn request(&self, info_hash: Id20, peer: SocketAddr) -> Result<DhtHeldInfo, AnyError> {
+    async fn request(
+        &self,
+        info_hash: Id20,
+        peer: SocketAddr,
+    ) -> Result<DhtHeldInfo, DhtMetaInfoFailure> {
         let index = usize::from(peer.port()) - 1;
         let answer = self.requests.ask((self.items[&info_hash], index)).await;
         answer.map(DhtHeldInfo::from)
-    }
-}
-
-impl DhtMetaInfoBanningChecker for Peers {
-    fn check(&self, _: &Info) -> Result<(), AnyError> {
-        if self.ban.swap(false, Ordering::Relaxed) {
-            Err(failed("banned"))
-        } else {
-            Ok(())
-        }
     }
 }
 
@@ -488,7 +502,10 @@ impl Crawler {
             blocked: setup.blocked.clone(),
             turned_away: Arc::default(),
             lookups: Desk::default(),
-            torrent_writes: Writer::default(),
+            torrent_writes: Writer {
+                gives_up_in_doubt: setup.has_bug("gives-up-in-doubt"),
+                ..Writer::default()
+            },
             source_writes: Writer::default(),
             torrents: Arc::default(),
             sources: Arc::default(),
@@ -496,7 +513,6 @@ impl Crawler {
         let peers = Peers {
             items: items.clone(),
             requests: Desk::default(),
-            ban: Arc::default(),
         };
         let shared = Arc::new(database.clone());
         let asked = Arc::new(peers.clone());
@@ -550,7 +566,6 @@ impl Crawler {
         let (request_meta_info, meta_info_stats) = DhtRequestMetaInfoWorker::with_config(
             meta_info_receiver,
             torrent_input,
-            asked.clone(),
             asked,
             shared.clone(),
             DhtRequestMetaInfoWorkerConfig {
@@ -746,6 +761,7 @@ impl Crawler {
                 persist_torrent: torrent_stats,
                 persist_source: source_stats,
                 budget: Budget::new(HELD_LIMIT),
+                peers_not_asked: NotAsked::new(&DhtOutboundRateLimiter::new(), &Door::default()),
             },
             over,
             lifecycle,
@@ -834,19 +850,26 @@ impl Crawler {
                 "Scrape" => self.scrapes.answer(|i| *i == item(1), |_| Err(())),
                 _ => false,
             },
-            "got_torrent" => {
-                let answered = self
-                    .peers
-                    .requests
-                    .answer(|(i, _)| *i == item(0), |(i, _)| Ok(info(*i)));
-                self.peers.ban.store(answered && yes(1), Ordering::Relaxed);
-                answered
+            "got_torrent" => self.peers.requests.answer(
+                |(i, _)| *i == item(0),
+                |(i, _)| {
+                    if yes(1) {
+                        Err(not_wanted())
+                    } else {
+                        Ok(info(*i))
+                    }
+                },
+            ),
+            "peer_failed" => self.peers.requests.answer(
+                |(i, _)| *i == item(0),
+                |_| Err(DhtMetaInfoFailure::of_peer(failed("no such torrent"))),
+            ),
+            // Several torrents without a reply are a step of their own.
+            "wrote" => {
+                let halves = word(0) == "SaveTorrent" && word(1) == "Unheard";
+                !(halves && self.torrents_asked_about() > 1) && self.wrote(word(0), word(1))
             }
-            "peer_failed" => self
-                .peers
-                .requests
-                .answer(|(i, _)| *i == item(0), |_| Err(failed("no such torrent"))),
-            "wrote" => self.wrote(word(0), word(1)),
+            "halves" => self.torrents_asked_about() > 1 && self.wrote("SaveTorrent", "Unheard"),
             "time_passes" => {
                 if self.is_cut_off {
                     return false;
@@ -950,7 +973,8 @@ impl Crawler {
                 if well {
                     Ok(items.iter().filter_map(row).collect())
                 } else {
-                    Err(failed("no database"))
+                    // Without an answer it would ask again, which is no step of the model.
+                    Err(DhtLookupError::unusable(failed("no rows")))
                 }
             },
         )
@@ -991,6 +1015,10 @@ impl Crawler {
             ),
             _ => false,
         }
+    }
+
+    fn torrents_asked_about(&self) -> usize {
+        self.database.torrent_writes.desk.asked().concat().len()
     }
 
     fn wrote(&self, stage: &str, answer: &str) -> bool {
@@ -1129,7 +1157,8 @@ impl Crawler {
                 ["NotLookedUp", triage.lookup_failure_dropped],
                 ["NoNode", get_peers.queries_failed + get_peers.queries_not_sent],
                 ["NoPeers", get_peers.responses_without_peers],
-                ["NoInfo", meta_info.all_peers_failed + meta_info.out_of_time],
+                ["NoInfo", meta_info.all_peers_failed + meta_info.refused],
+                ["OutOfTime", meta_info.out_of_time],
                 ["IsBanned", meta_info.banned],
                 ["TorrentRefused", torrent.writer_rejected_projected],
                 ["TorrentUnheard", torrent.writer_outcome_unknown_projected],
@@ -1181,6 +1210,7 @@ impl Crawler {
             scrape: self.stats.scrape.snapshot(),
             persist_source: self.stats.persist_source.snapshot(),
             budget: self.stats.budget.stats(),
+            peers_not_asked: self.stats.peers_not_asked.snapshot(),
             places: self.stats.places(),
         }
     }
@@ -1192,8 +1222,7 @@ fn by_name(pairs: &Value, stage: &str) -> Value {
     pairs.iter().find(|pair| pair[0] == stage).unwrap()[1].clone()
 }
 
-/// Two hashes, with room for two. A peer has given the torrent of the first.
-fn crawler_with_one_torrent_in_a_batch_of_two() -> Crawler {
+fn crawler_asking_about_two_hashes() -> Crawler {
     let mut crawler = Crawler::start(Setup::parse(
         "items=2 queue=2 back=2 inflight=2 batch=2 peers=1",
     ));
@@ -1204,6 +1233,32 @@ fn crawler_with_one_torrent_in_a_batch_of_two() -> Crawler {
         crawler.takes("answered", json!(["GetPeers", item, true, false]));
     }
     assert_eq!(crawler.asks("MetaInfo"), json!([0, 1]));
+    crawler
+}
+
+#[test]
+fn a_lookup_that_runs_out_of_time_has_its_own_count() {
+    let mut crawler = crawler_asking_about_two_hashes();
+    crawler.takes("peer_failed", json!([0]));
+    assert_eq!(crawler.asks("MetaInfo"), json!([1]));
+    let state = crawler.state();
+    assert_eq!(by_name(&state["ended"], "NoInfo"), 1);
+    assert_eq!(by_name(&state["ended"], "OutOfTime"), 0);
+
+    crawler.takes("five_minutes_pass", json!([]));
+    assert_eq!(crawler.asks("MetaInfo"), json!([]));
+    let state = crawler.state();
+    assert_eq!(
+        by_name(&state["ended"], "OutOfTime"),
+        1,
+        "the second hash ran out of time"
+    );
+    assert_eq!(by_name(&state["ended"], "NoInfo"), 1);
+}
+
+/// Two hashes, with room for two. A peer has given the torrent of the first.
+fn crawler_with_one_torrent_in_a_batch_of_two() -> Crawler {
+    let mut crawler = crawler_asking_about_two_hashes();
     crawler.takes("got_torrent", json!([0, false]));
     assert_eq!(by_name(&crawler.state()["taken"], "SaveTorrent"), 1);
     assert_eq!(

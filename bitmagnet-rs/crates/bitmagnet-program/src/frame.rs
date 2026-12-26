@@ -92,6 +92,16 @@ impl Report {
     }
 }
 
+/// Tells `stop` of every signal for as long as the task is there.
+pub(crate) fn hear(mut signals: impl Ears, stop: &Stop) -> Task<()> {
+    let stop = stop.clone();
+    Task::spawn(async move {
+        loop {
+            stop.hear(signals.next().await);
+        }
+    })
+}
+
 /// Runs a program from its start to its end, which comes in time whatever the rest does.
 ///
 /// The caller must be able to poll this while every task of the program is stuck.
@@ -99,13 +109,7 @@ pub(crate) async fn run<S: Ears, R: Routes, F>(stop: Stop, outside: Outside<S>, 
 where
     F: AsyncFnOnce(&mut Start) -> anyhow::Result<Work<R>>,
 {
-    let mut signals = outside.signals;
-    let hear = stop.clone();
-    let _hears_signals = Task::spawn(async move {
-        loop {
-            hear.hear(signals.next().await);
-        }
-    });
+    let _hears_signals = hear(outside.signals, &stop);
     let metrics = outside.metrics.map(|serve| {
         let (tell, told) = oneshot::channel();
         let server = Task::spawn_part(&stop, Reason::MetricsEnded, serve(told));

@@ -1,14 +1,16 @@
 //! Stands between a queue worker and PostgreSQL, and breaks what they say.
 //!
-//! It finds two things in the worker's requests: the first statement of a claim
-//! (`bitmagnet-queue`'s `claim.rs`), and the `COMMIT` of the same transaction.
-//! It can fail or hold a claim, hold that `COMMIT`, and cut the connection on
-//! either side. The worker is not changed for it, and cannot tell it from a
-//! network and a server that do this.
+//! It finds three things in the worker's requests: the statement of a claim
+//! (`bitmagnet-queue`'s `claim.rs`), the one that settles its job, and the
+//! `COMMIT` of the same transaction. It can fail or hold a claim, hold that
+//! `COMMIT`, cut the connection on either side, and fall silent at a [`Moment`].
+//! The worker is not changed for it, and cannot tell it from a network and a
+//! server that do this.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use anyhow::Result;
@@ -16,9 +18,6 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
-
-/// The statement that each claim starts with, and nothing else runs.
-const CLAIM: &[u8] = b"SET LOCAL lock_timeout = '30s'";
 
 /// What becomes of the next claims.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,6 +27,29 @@ pub(crate) enum Claims {
     Fail,
     /// No answer comes, until this is changed.
     Hang,
+}
+
+/// When the worker's connections fall silent. The server gets the request of this
+/// moment and does what it says, and the worker never hears of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Moment {
+    AtTheClaim,
+    /// Something is asked on another connection than the claim's.
+    DuringTheJob,
+    AtTheSettle,
+    AtTheCommit,
+    /// The first request after the `COMMIT`, by which the pool finds out whether the
+    /// connection still works.
+    OnTheWayBack,
+}
+
+struct Silence {
+    at: Moment,
+    /// All connections that are open then, and not only the one of that request.
+    on_all: bool,
+    /// Only a claim that started after this silence was requested can reach its job.
+    /// A claim lost in an earlier poll might never have sent COMMIT or ROLLBACK.
+    claiming: bool,
 }
 
 /// What one connection lets through: less and less.
@@ -54,6 +76,9 @@ struct Seen {
     polls: Vec<Instant>,
     /// The connection of the last claim.
     claimer: Option<Arc<Link>>,
+    links: Vec<Weak<Link>>,
+    /// The next one, until it comes.
+    silence: Option<Silence>,
 }
 
 /// One connection of a worker.
@@ -63,6 +88,8 @@ pub(crate) struct Link {
     holds: watch::Sender<bool>,
     /// A claim or a `COMMIT` is held here.
     held: watch::Sender<bool>,
+    /// The server still has to answer.
+    is_asked: AtomicBool,
 }
 
 impl Link {
@@ -83,6 +110,11 @@ impl Link {
     /// Lets the server do what it is sent, but keeps the answers.
     pub(crate) fn keep_answers(&self) {
         self.flow.send_replace(Flow::Unanswered);
+    }
+
+    /// An answer is under way that the worker will hear.
+    fn is_busy(&self) -> bool {
+        self.is_asked.load(Ordering::SeqCst) && *self.flow.borrow() == Flow::Open
     }
 
     /// The server loses the connection. The worker is told by [`Self::close`].
@@ -132,6 +164,51 @@ impl Proxy {
         self.seen.lock().expect("seen").claimer.clone()
     }
 
+    /// The connections fall silent at this moment, once.
+    pub(crate) fn fall_silent(&self, at: Moment, on_all: bool) {
+        self.seen.lock().expect("seen").silence = Some(Silence {
+            at,
+            on_all,
+            claiming: false,
+        });
+    }
+
+    /// The silence has not come yet. It is called off if it hasn't.
+    pub(crate) fn call_off(&self) -> bool {
+        self.seen.lock().expect("seen").silence.take().is_some()
+    }
+
+    pub(crate) fn is_waiting_for_silence(&self) -> bool {
+        self.seen.lock().expect("seen").silence.is_some()
+    }
+
+    /// The server still has to answer on a connection that is not silent.
+    pub(crate) fn is_busy(&self) -> bool {
+        let seen = self.seen.lock().expect("seen");
+        let mut links = seen.links.iter().filter_map(Weak::upgrade);
+        links.any(|link| link.is_busy())
+    }
+
+    /// `at` is the moment that a request on `link` is. Without one it can still be a
+    /// request of the job.
+    fn comes_to(&self, at: Option<Moment>, link: &Arc<Link>) {
+        let mut seen = self.seen.lock().expect("seen");
+        let is_other = !(seen.claimer.as_ref()).is_some_and(|claimer| Arc::ptr_eq(claimer, link));
+        let Some(silence) = seen.silence.take_if(|silence| {
+            let at = at.or((silence.claiming && is_other).then_some(Moment::DuringTheJob));
+            Some(silence.at) == at
+        }) else {
+            return;
+        };
+        link.keep_answers();
+        if silence.on_all {
+            let links = seen.links.iter().filter_map(Weak::upgrade);
+            for other in links.filter(|other| *other.flow.borrow() == Flow::Open) {
+                other.keep_answers();
+            }
+        }
+    }
+
     async fn connect(&self, worker: TcpStream) {
         let Ok(server) = TcpStream::connect(self.server).await else {
             return;
@@ -141,7 +218,13 @@ impl Proxy {
             flow: watch::Sender::new(Flow::Open),
             holds: watch::Sender::new(false),
             held: watch::Sender::new(false),
+            is_asked: AtomicBool::new(false),
         });
+        {
+            let mut seen = self.seen.lock().expect("seen");
+            seen.links.retain(|link| link.strong_count() > 0);
+            seen.links.push(Arc::downgrade(&link));
+        }
         let (from_worker, to_worker) = worker.into_split();
         let (from_server, to_server) = server.into_split();
         tokio::spawn(answers(Arc::clone(&link), from_server, to_worker));
@@ -158,17 +241,30 @@ impl Proxy {
     ) -> Result<()> {
         let mut flow = link.flow.subscribe();
         let mut buffer = Vec::new();
-        let mut names = HashSet::new();
-        let (mut started, mut claiming) = (false, false);
+        let mut names = HashMap::new();
+        let (mut started, mut claiming, mut goes_back) = (false, false, false);
         loop {
             while let Some(message) = next_message(&mut buffer, &mut started) {
-                let cut = match request(&message, &mut names) {
+                let request = request(&message, &mut names);
+                let mut moment = match request {
+                    Request::Claim => Some(Moment::AtTheClaim),
+                    Request::Settle => Some(Moment::AtTheSettle),
+                    Request::End { commits: true } if claiming => Some(Moment::AtTheCommit),
+                    _ => None,
+                };
+                if std::mem::take(&mut goes_back) {
+                    moment = Some(Moment::OnTheWayBack);
+                }
+                let cut = match request {
                     Request::Claim => {
                         claiming = true;
                         {
                             let mut seen = self.seen.lock().expect("seen");
                             seen.polls.push(Instant::now());
                             seen.claimer = Some(Arc::clone(link));
+                            if let Some(silence) = &mut seen.silence {
+                                silence.claiming = true;
+                            }
                         }
                         let mut claims = self.claims.subscribe();
                         link.held.send_replace(*claims.borrow() == Claims::Hang);
@@ -181,6 +277,12 @@ impl Proxy {
                     }
                     Request::End { commits } => {
                         let ends_claim = std::mem::take(&mut claiming);
+                        if ends_claim {
+                            if let Some(silence) = &mut self.seen.lock().expect("seen").silence {
+                                silence.claiming = false;
+                            }
+                            goes_back = commits;
+                        }
                         if commits && ends_claim && *link.holds.borrow() {
                             let mut holds = link.holds.subscribe();
                             link.held.send_replace(true);
@@ -192,7 +294,7 @@ impl Proxy {
                             false
                         }
                     }
-                    Request::Other => false,
+                    Request::Settle | Request::Other => false,
                 };
                 link.held.send_replace(false);
                 if cut {
@@ -200,6 +302,10 @@ impl Proxy {
                         link.close();
                     }
                     return Ok(());
+                }
+                link.is_asked.store(true, Ordering::SeqCst);
+                if asks(&message) {
+                    self.comes_to(moment, link);
                 }
                 server.write_all(&message).await?;
             }
@@ -226,6 +332,7 @@ async fn answers(link: Arc<Link>, mut server: OwnedReadHalf, mut worker: OwnedWr
         };
         let open = flow.wait_for(|flow| matches!(flow, Flow::Open | Flow::Closed));
         let closed = open.await.map_or(true, |flow| *flow == Flow::Closed);
+        link.is_asked.store(false, Ordering::SeqCst);
         if closed || read == 0 || worker.write_all(&buffer[..read]).await.is_err() {
             return;
         }
@@ -246,8 +353,11 @@ fn next_message(buffer: &mut Vec<u8>, started: &mut bool) -> Option<Vec<u8>> {
     Some(std::mem::replace(buffer, rest))
 }
 
+#[derive(Clone, Copy)]
 enum Request {
     Claim,
+    /// The statement that settles the claimed job.
+    Settle,
     /// `COMMIT` or `ROLLBACK`.
     End {
         commits: bool,
@@ -255,8 +365,8 @@ enum Request {
     Other,
 }
 
-/// `claims` has the names of the prepared statements that start a claim.
-fn request(message: &[u8], claims: &mut HashSet<Vec<u8>>) -> Request {
+/// `names` has the prepared statements that claim or settle a job.
+fn request(message: &[u8], names: &mut HashMap<Vec<u8>, Request>) -> Request {
     let Some((kind, body)) = message.split_first() else {
         return Request::Other;
     };
@@ -266,17 +376,30 @@ fn request(message: &[u8], claims: &mut HashSet<Vec<u8>>) -> Request {
         strings.next().unwrap_or_default(),
     );
     match kind {
-        b'P' if second == CLAIM => {
-            claims.insert(first.to_owned());
-            Request::Other
-        }
         b'P' => {
-            claims.remove(first);
+            names.insert(first.to_owned(), statement(second));
             Request::Other
         }
-        b'B' if claims.contains(second) => Request::Claim,
+        b'B' => *names.get(second).unwrap_or(&Request::Other),
         b'Q' if first == b"COMMIT" => Request::End { commits: true },
         b'Q' if first == b"ROLLBACK" => Request::End { commits: false },
         _ => Request::Other,
     }
+}
+
+fn statement(sql: &[u8]) -> Request {
+    let sql = String::from_utf8_lossy(sql);
+    let locks_a_job = sql.contains("FROM queue_jobs") && sql.contains("FOR UPDATE SKIP LOCKED");
+    if (locks_a_job && !sql.contains("DELETE")) || sql.contains("process_torrent_batch_claim_job") {
+        Request::Claim
+    } else if sql.starts_with("UPDATE queue_jobs") || sql.contains("process_torrent_batch_settle") {
+        Request::Settle
+    } else {
+        Request::Other
+    }
+}
+
+/// Whether the message asks for something, as the ones that open a connection don't.
+fn asks(message: &[u8]) -> bool {
+    matches!(message[0], b'P' | b'B' | b'Q' | b'S')
 }

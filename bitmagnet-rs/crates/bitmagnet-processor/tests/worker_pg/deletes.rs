@@ -56,11 +56,7 @@ async fn left_of(info_hashes: &[&str]) -> Vec<Left> {
     let hashes: Vec<InfoHash> = (info_hashes.iter())
         .map(|hash| hash.parse().expect("info hash"))
         .collect();
-    let mut connection = pool.acquire().await.expect("a connection");
-    let blocked = blocked(&mut connection, &hashes)
-        .await
-        .expect("ask the filter");
-    drop(connection);
+    let blocked = blocked(soon(&pool), &hashes).await.expect("ask the filter");
     let mut left = Vec::new();
     for info_hash in &hashes {
         let row = sqlx::query(
@@ -89,7 +85,7 @@ pub(super) async fn left(info_hash: &str) -> Left {
 }
 
 /// [`seed_tmdb_fixture`]'s torrents, and two to delete.
-async fn seed_with_doomed(pool: &PgPool) {
+pub(super) async fn seed_with_doomed(pool: &PgPool) {
     allow(pool).await; // A failed test may have left its refusal.
     seed_tmdb_fixture(pool).await;
     seed_torrent(pool, HASH_A, BANNED_NAME, 1_000).await;
@@ -661,9 +657,43 @@ async fn a_deletion_and_a_scrape_never_wait_for_each_other() {
         let hash = |torrent: &str| torrent.parse::<InfoHash>().expect("info hash");
         assert_eq!(written.deleted, [hash(second)], "{name}");
         assert_eq!(written.changed, [hash(first)], "{name}");
+        assert_eq!(written.scraped, 1, "{name}");
         assert_eq!(left(second).await, DELETED, "{name}");
         assert!(left(first).await.torrent, "{name}");
     }
+}
+
+/// The next job deletes it, once the crawler is done with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_torrent_that_is_being_scraped_is_put_back() {
+    let pool = connect().await;
+    let outside = connect().await;
+    seed_with_doomed(&pool).await;
+    let id = enqueue_raw_at(&pool, &payload(&[HASH_A, HASH_DOOMED]), 10).await;
+    let registry = prometheus::Registry::new();
+    let put_back = bitmagnet_processor::register_put_back_metric(&registry).expect("the counter");
+    let counted = || ["changed", "scraped"].map(|why| put_back.with_label_values(&[why]).get());
+    let worker = sole_worker(&pool, &half_broken_tmdb()).with_put_back_metric(put_back.clone());
+    assert_eq!(counted(), [0, 0]);
+
+    let mut crawler = outside.begin().await.expect("begin the scrape");
+    let rows = scrape(&mut crawler, HASH_DOOMED).await.expect("scrape it");
+    assert_eq!(rows, 1);
+    worker.run_once().await.expect("run the job");
+    crawler.commit().await.expect("commit the scrape");
+    assert_eq!(job_status(&pool, &id).await, "processed");
+    assert_eq!(left(HASH_A).await, DELETED);
+    assert_eq!(left(HASH_DOOMED).await, kept(1));
+    assert_eq!(counted(), [0, 1]);
+
+    let again = queued_besides(&pool, &[&id]).await;
+    assert_eq!(again.len(), 1, "{again:?}");
+    assert_eq!(again[0].torrents(), [HASH_DOOMED]);
+    make_ready(&pool, &again[0].id).await;
+    worker.run_once().await.expect("run the new job");
+    assert_eq!(left(HASH_DOOMED).await, DELETED);
+    assert_eq!(counted(), [0, 1]);
 }
 
 /// Whether a transaction in this database waits for another one.
@@ -803,8 +833,8 @@ async fn deletions_follow_the_model_of_sole_mode() {
     trace.polled(&pool).await;
     assert_eq!(left(HASH_A).await, kept(1));
 
-    // The worker deletes the torrent, and the settle fails. The job runs again, and
-    // finds that it has nothing left to do.
+    // The worker deletes the torrent, and the settle fails. So it leaves the job alone
+    // for a while. The program starts again, and the job finds nothing left to do.
     seed_with_doomed(&pool).await;
     let mut trace = SpecTrace::start(&pool, "delete-redo", &[(HASH_A, "Doomed")]).await;
     let id = enqueue_raw_at(&pool, &payload(&[HASH_A]), 10).await;
@@ -813,8 +843,10 @@ async fn deletions_follow_the_model_of_sole_mode() {
     let registry = prometheus::Registry::new();
     let already_blocked =
         bitmagnet_processor::register_already_blocked_metric(&registry).expect("the counter");
-    let worker = sole_worker(&pool, &half_broken_tmdb())
-        .with_already_blocked_metric(already_blocked.clone());
+    let start = || {
+        sole_worker(&pool, &half_broken_tmdb()).with_already_blocked_metric(already_blocked.clone())
+    };
+    let worker = start();
     let settled = worker.run_once().await;
     allow(&pool).await;
     settled.expect_err("the settle fails");
@@ -822,7 +854,14 @@ async fn deletions_follow_the_model_of_sole_mode() {
     assert_eq!(left(HASH_A).await, DELETED);
     assert_eq!(job_status(&pool, &id).await, "pending");
     assert_eq!(already_blocked.get(), 0);
-    worker.run_once().await.expect("run the job again");
+    // Not recorded: the model knows no worker that leaves a job alone.
+    let polled = worker.run_once().await.expect("poll the queue");
+    assert_eq!(
+        polled,
+        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty)
+    );
+    assert_eq!(job_status(&pool, &id).await, "pending");
+    start().run_once().await.expect("run the job again");
     trace.polled(&pool).await;
     assert_eq!(
         status_and_error(&pool, &id).await,

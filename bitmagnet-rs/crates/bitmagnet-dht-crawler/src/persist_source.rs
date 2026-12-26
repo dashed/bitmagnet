@@ -5,14 +5,14 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bitmagnet_dht::Id20;
+use bitmagnet_dht::{queue, Id20};
 use bitmagnet_save_plan::Names;
-use bitmagnet_stage_ledger::HandedOn;
 
-use crate::batch_write::{self, DhtBatchWriter, SavedTogether, Writes};
-use crate::persist_source_route::{DhtPersistSourceReceiver, DhtPersistSourceRequest};
+use crate::batch_write::{self, Answer, DhtBatchWriter, OfTorrent, Writes};
+use crate::routes::{DhtPersistSourceReceiver, DhtPersistSourceRequest};
 use crate::stage::{
-    self, as_usize, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Stage,
+    self, as_usize, reasons, Batch, Batches, Books, DhtCrawlerStagePlaces, Ended, Handed, Held,
+    Rest, Stage,
 };
 
 /// Go production's maximum number of raw scrape observations in one batch.
@@ -37,23 +37,18 @@ pub struct DhtSourceWrite {
     pub leechers: u32,
 }
 
-impl SavedTogether for Vec<DhtSourceWrite> {
+impl OfTorrent for DhtSourceWrite {
     /// Each time counts as one more time that the torrent was seen.
-    const MAY_BE_SAVED_TWICE: bool = false;
+    const TWICE_IS_THE_SAME: bool = false;
 
-    fn torrents(&self) -> Vec<Id20> {
-        self.iter().map(|source| source.info_hash).collect()
-    }
-
-    fn halves(mut self) -> (Self, Self) {
-        let second = self.split_off(self.len() / 2);
-        (self, second)
+    fn torrent(&self) -> Id20 {
+        self.info_hash
     }
 }
 
 /// Saves what the scrapes have found, each torrent once per batch. Where Go saves each 100 rows for
 /// themselves, a batch is saved whole or not at all.
-pub type DhtSourceBatchWriter = dyn DhtBatchWriter<Vec<DhtSourceWrite>>;
+pub type DhtSourceBatchWriter = dyn DhtBatchWriter<DhtSourceWrite>;
 
 /// Owned batching policy for source persistence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,12 +71,38 @@ impl Default for DhtPersistSourceWorkerConfig {
     }
 }
 
+reasons! {
+    /// Why a source leaves the crawler. It is the last stage, so each one does.
+    enum Why {
+        /// The batch had this hash already.
+        Double,
+        Saved,
+        /// The database doesn't have the torrent, or not any more.
+        WithoutTorrent,
+        Rejected,
+        TooSlow,
+        /// Saved or not.
+        Unknown,
+    }
+}
+
+impl From<Answer> for Why {
+    fn from(answer: Answer) -> Self {
+        match answer {
+            Answer::Saved => Self::Saved,
+            Answer::WithoutTorrent => Self::WithoutTorrent,
+            Answer::Rejected => Self::Rejected,
+            Answer::TooSlow => Self::TooSlow,
+            Answer::Unknown => Self::Unknown,
+        }
+    }
+}
+
 /// Cloneable sender-free view of source-persistence counters.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct DhtPersistSourceWorkerStatsHandle {
-    items: Books,
+    items: Books<Why>,
     writes: Arc<Writes>,
-    duplicates: Arc<Counter>,
 }
 
 /// One snapshot of the worker's counters.
@@ -150,22 +171,22 @@ impl DhtPersistSourceWorkerStatsHandle {
         let writes = self.writes.counts();
         DhtPersistSourceWorkerStats {
             dequeued: items.taken,
-            batches: writes.sent.batches,
-            input_duplicates_dropped: self.duplicates.get(),
-            writer_calls: writes.sent.batches,
+            batches: writes.sent,
+            input_duplicates_dropped: items.left(Why::Double),
+            writer_calls: writes.sent,
             writer_halvings: writes.halved,
-            writer_successes: writes.saved.batches,
-            writer_rejections: writes.rejected.batches,
-            writer_too_slow: writes.too_slow.batches,
-            writer_outcomes_unknown: writes.unknown.batches,
+            writer_successes: writes.saved,
+            writer_rejections: writes.rejected,
+            writer_too_slow: writes.too_slow,
+            writer_outcomes_unknown: writes.unknown,
             writer_busy: writes.busy,
             not_saving_for: writes.not_saving_since.map(|since| since.elapsed()),
-            writer_sources_submitted: writes.sent.items,
-            sources_persisted: writes.saved.items,
-            sources_without_torrent: writes.without_torrent,
-            writer_rejected_sources: writes.rejected.items,
-            writer_too_slow_sources: writes.too_slow.items,
-            writer_outcome_unknown_sources: writes.unknown.items,
+            writer_sources_submitted: writes.items_sent,
+            sources_persisted: items.left(Why::Saved),
+            sources_without_torrent: items.left(Why::WithoutTorrent),
+            writer_rejected_sources: items.left(Why::Rejected),
+            writer_too_slow_sources: items.left(Why::TooSlow),
+            writer_outcome_unknown_sources: items.left(Why::Unknown),
             shutdown_queued_dropped: items.queue_dropped,
             shutdown_batch_dropped: items.dropped,
             shutdown_write_abandoned: items.unsure,
@@ -230,7 +251,11 @@ impl DhtPersistSourceWorker {
         writer: Arc<DhtSourceBatchWriter>,
         config: DhtPersistSourceWorkerConfig,
     ) -> (Self, DhtPersistSourceWorkerStatsHandle) {
-        let stats = DhtPersistSourceWorkerStatsHandle::default();
+        let stats = DhtPersistSourceWorkerStatsHandle {
+            items: Books::default(),
+            writes: Arc::new(Writes::new(config.pause)),
+        };
+        stats.items.begin(NonZeroUsize::MIN, config.batch_limit);
         (
             Self {
                 input,
@@ -249,12 +274,9 @@ impl DhtPersistSourceWorker {
     {
         let stage = SaveSourceStage {
             writer: Arc::clone(&self.writer),
-            pause: self.config.pause,
             writes: Arc::clone(&self.stats.writes),
-            duplicates: Arc::clone(&self.stats.duplicates),
         };
         let batches = Batches {
-            size: self.config.batch_limit,
             within: self.config.batch_interval,
             early: None,
         };
@@ -274,23 +296,22 @@ impl DhtPersistSourceWorker {
 
 struct SaveSourceStage {
     writer: Arc<DhtSourceBatchWriter>,
-    pause: Duration,
     writes: Arc<Writes>,
-    duplicates: Arc<Counter>,
 }
 
 impl Stage for SaveSourceStage {
+    type At = queue::PersistSource;
     type Input = Batch<DhtPersistSourceRequest>;
     /// It is the last stage.
     type Found = std::convert::Infallible;
+    type Reason = Why;
 
-    async fn work(&self, batch: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
+    async fn work(&self, batch: Self::Input, held: &mut Held<Self>) -> Rest<Why> {
         let mut names = Names::none();
         let mut sources = Vec::with_capacity(batch.len());
         for request in batch {
             if !names.is_new(request.info_hash.as_bytes()) {
-                self.duplicates.one();
-                held.done(1);
+                held.leave(1, Why::Double);
                 continue;
             }
             sources.push(DhtSourceWrite {
@@ -301,12 +322,11 @@ impl Stage for SaveSourceStage {
         }
 
         self.writes
-            .run(held, sources, &*self.writer, self.pause, |_, _| {})
-            .await;
-        Some(())
+            .run(held, sources, &*self.writer, |_, _| {})
+            .await
     }
 
-    async fn hand_on(&self, found: Self::Found) -> HandedOn {
+    async fn hand_on(&self, found: Self::Found) -> Handed<Self::At> {
         match found {}
     }
 }
@@ -324,10 +344,10 @@ mod tests {
     use std::task::{Context, Poll};
 
     use async_trait::async_trait;
+    use bitmagnet_db::SaveError;
     use bitmagnet_dht::ScrapeBloomFilter;
     use tokio::sync::Notify;
 
-    use crate::batch_write::DhtBatchWriteError;
     use crate::{dht_persist_source_channel, DhtPersistSourceInput};
 
     use super::*;
@@ -359,12 +379,9 @@ mod tests {
     }
 
     #[async_trait]
-    impl DhtBatchWriter<Vec<DhtSourceWrite>> for ScriptWriter {
-        async fn write_batch(
-            &self,
-            sources: &Vec<DhtSourceWrite>,
-        ) -> Result<Vec<Id20>, DhtBatchWriteError> {
-            self.calls.lock().unwrap().push(sources.clone());
+    impl DhtBatchWriter<DhtSourceWrite> for ScriptWriter {
+        async fn write_batch(&self, sources: &[DhtSourceWrite]) -> Result<Vec<Id20>, SaveError> {
+            self.calls.lock().unwrap().push(sources.to_vec());
             match self
                 .steps
                 .lock()
@@ -375,14 +392,10 @@ mod tests {
                 Step::Ok => Ok(vec![]),
                 Step::LeftOut(torrent) => Ok(vec![torrent]),
                 Step::Rejected(message) => {
-                    Err(DhtBatchWriteError::rejected(io::Error::other(message)))
+                    Err(SaveError::Rejected(io::Error::other(message).into()))
                 }
-                Step::OutcomeUnknown(message) => Err(DhtBatchWriteError::OutcomeUnknown {
-                    source: message.into(),
-                }),
-                Step::Busy => Err(DhtBatchWriteError::Busy {
-                    source: "busy".into(),
-                }),
+                Step::OutcomeUnknown(message) => Err(SaveError::Unknown(message.into())),
+                Step::Busy => Err(SaveError::Busy("busy".into())),
             }
         }
 
@@ -406,12 +419,9 @@ mod tests {
     }
 
     #[async_trait]
-    impl DhtBatchWriter<Vec<DhtSourceWrite>> for BlockingWriter {
-        async fn write_batch(
-            &self,
-            sources: &Vec<DhtSourceWrite>,
-        ) -> Result<Vec<Id20>, DhtBatchWriteError> {
-            self.calls.lock().unwrap().push(sources.clone());
+    impl DhtBatchWriter<DhtSourceWrite> for BlockingWriter {
+        async fn write_batch(&self, sources: &[DhtSourceWrite]) -> Result<Vec<Id20>, SaveError> {
+            self.calls.lock().unwrap().push(sources.to_vec());
             let _drop_flag = DropFlag(Arc::clone(&self.dropped));
             self.entered.notify_one();
             pending().await
@@ -428,11 +438,8 @@ mod tests {
     }
 
     #[async_trait]
-    impl DhtBatchWriter<Vec<DhtSourceWrite>> for SignalingWriter {
-        async fn write_batch(
-            &self,
-            _sources: &Vec<DhtSourceWrite>,
-        ) -> Result<Vec<Id20>, DhtBatchWriteError> {
+    impl DhtBatchWriter<DhtSourceWrite> for SignalingWriter {
+        async fn write_batch(&self, _sources: &[DhtSourceWrite]) -> Result<Vec<Id20>, SaveError> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             if let Some(signal) = self.signal.lock().unwrap().take() {
                 let _ = signal.send(());
@@ -577,25 +584,20 @@ mod tests {
         assert_eq!(defaults.batch_limit.get(), 1_000);
         assert_eq!(defaults.batch_interval, Duration::from_secs(60));
         assert_send_sync::<DhtSourceWrite>();
-        assert_send_sync::<DhtBatchWriteError>();
+        assert_send_sync::<SaveError>();
         assert_send_sync::<DhtPersistSourceWorkerStatsHandle>();
         assert_send_sync::<DhtPersistSourceWorkerStats>();
         assert_send::<DhtPersistSourceWorker>();
 
-        let rejected = DhtBatchWriteError::rejected(io::Error::other("rejected"));
-        assert!(matches!(&rejected, DhtBatchWriteError::Rejected { .. }));
-        assert_eq!(rejected.to_string(), "the batch is refused: rejected");
+        let rejected = SaveError::Rejected("rejected".into());
+        assert!(matches!(&rejected, SaveError::Rejected(_)));
+        assert_eq!(rejected.to_string(), "refused: rejected");
         assert_eq!(rejected.source().unwrap().to_string(), "rejected");
-        let unknown = DhtBatchWriteError::OutcomeUnknown {
-            source: "acknowledgement lost".into(),
-        };
-        assert!(matches!(
-            &unknown,
-            DhtBatchWriteError::OutcomeUnknown { .. }
-        ));
+        let unknown = SaveError::Unknown("acknowledgement lost".into());
+        assert!(matches!(&unknown, SaveError::Unknown(_)));
         assert_eq!(
             unknown.to_string(),
-            "unknown whether the batch is saved: acknowledgement lost"
+            "unknown whether it is saved: acknowledgement lost"
         );
         assert_eq!(
             unknown.source().unwrap().to_string(),

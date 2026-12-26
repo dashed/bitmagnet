@@ -18,8 +18,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-/** Opens the page of a torrent and deletes it. Without an answer to that, the server says no. */
-async function deleteTorrent(answers: Record<string, () => Promise<object>> = {}) {
+/** Opens the page of a torrent. */
+async function openPage(answers: Record<string, object> = {}) {
   const go = startGoServer({
     TorrentContentSearch: searchAnswer,
     TorrentDetail: torrentDetailAnswer,
@@ -38,6 +38,12 @@ async function deleteTorrent(answers: Record<string, () => Promise<object>> = {}
     </AppProviders>,
   );
 
+  return go;
+}
+
+/** Deletes the torrent on its page. Without an answer to that, the server says no. */
+async function deleteTorrent(answers: Record<string, () => Promise<object>> = {}) {
+  const go = await openPage(answers);
   const panel = (await screen.findByText("Delete", { selector: "summary" })).closest("details");
 
   if (!panel) {
@@ -54,6 +60,35 @@ async function deleteTorrent(answers: Record<string, () => Promise<object>> = {}
 
   return { askedAgain: () => go.asked("TorrentDetail").length > before, go };
 }
+
+describe("the files of a torrent", () => {
+  const [item] = torrentDetailAnswer.torrentContent.search.items;
+  const withManyFiles = {
+    torrentContent: {
+      search: {
+        items: [
+          {
+            ...item,
+            torrent: { ...item?.torrent, filesCount: 5000, filesStatus: "over_threshold" },
+          },
+        ],
+      },
+    },
+  };
+
+  it("are too many to keep them all", async () => {
+    await openPage({ TorrentDetail: withManyFiles });
+
+    await screen.findByText(/cover the first 2 of 5,000 files/);
+  });
+
+  it("are too many to keep any", async () => {
+    const none = { torrent: { files: { hasNextPage: false, items: [], totalCount: 0 } } };
+    await openPage({ TorrentDetail: withManyFiles, TorrentFiles: none });
+
+    await screen.findByText(/has 5,000 files, too many to list them here/);
+  });
+});
 
 describe("deleting a torrent on its page", () => {
   it("says that nobody knows if the answer is lost, and looks again", async () => {

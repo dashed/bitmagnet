@@ -1,10 +1,13 @@
 //! Candidates that are equal in everything come in the order of their info hashes, wherever the index
 //! has put them. So whoever reads page by page sees each of them once.
 
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::{assert_seen, run, Refusal, Seen};
 use bitmagnet_search::pathsearch::document::PathDocument;
 use bitmagnet_search::pathsearch::indexer::upsert;
 use bitmagnet_search::pathsearch::{index, query, schema};
 use bitmagnet_search::proto::PathCandidatesRequest;
+use tantivy::merge_policy::NoMergePolicy;
 use tantivy::{Index, IndexReader, IndexWriter};
 
 const HEAP: usize = 256 * 1024 * 1024;
@@ -60,6 +63,14 @@ impl Paths {
         self.reader.reload().expect("reload");
     }
 
+    /// Makes one segment of the first `count`.
+    fn merge(&mut self, count: usize) {
+        let segments = self.index.searchable_segment_ids().expect("the segments");
+        let merged = self.writer.merge(&segments[..count]);
+        merged.wait().expect("merge");
+        self.reader.reload().expect("reload");
+    }
+
     /// The best candidates, at most `limit`, with their scores.
     fn best(&self, words: &str, limit: u32) -> Vec<(Vec<u8>, f32)> {
         let request = PathCandidatesRequest {
@@ -107,60 +118,87 @@ fn equal_candidates_are_on_one_page_each() {
     assert_eq!(seen, all, "not in the order of the info hashes");
 }
 
-/// In each segment other words are frequent, and Tantivy adds up a score in the order of that.
-#[test]
-fn the_same_text_is_equal_in_every_segment() {
-    let words = [
-        "aurora",
-        "borealis",
-        "season",
-        "1080p",
-        "x264",
-        "complete",
-        "documentary",
-        "winter",
-    ];
-    let mut paths = Paths::new();
-    for segment in 0..6_usize {
-        let others = (0..400_usize).map(|at| {
-            let one = words[(at + segment) % 8];
-            let two = words[(at * (segment + 1)) % 5];
-            let number = u32::try_from(segment * 1000 + at).expect("a small number");
-            torrent(number, &format!("{one}.{two}"), &format!("{two}/{one}.mkv"))
-        });
-        let same = words.iter().enumerate().map(|(at, word)| {
-            let number = u32::try_from(100_000 + at * 10 + segment).expect("a small number");
-            torrent(
-                number,
-                &format!("the.{word}.film"),
-                &format!("a/{word}.mkv"),
-            )
-        });
-        paths.write(others.chain(same).collect::<Vec<_>>());
-    }
-    let segments = paths.reader.searcher().segment_readers().len();
-    assert!(segments > 1, "nothing to compare");
+/// Texts with one of the grams of [`TEXT`], so that this gram is frequent where many of them are.
+const OTHERS: [&str; 5] = ["ab", "bc", "cd", "de", "ef"];
+const TEXT: &str = "abcdef";
 
-    let mut wrong = Vec::new();
-    for (at, word) in (100_000..).step_by(10).zip(words) {
-        let same: Vec<_> = (at..at + 6).map(info_hash).collect();
-        for words in [
-            word.to_owned(),
-            format!("{word} film"),
-            format!("the {word} mkv"),
-        ] {
-            let mut found = paths.best(&words, 5_000);
-            found.retain(|(info_hash, _)| same.contains(info_hash));
-            assert_eq!(found.len(), 6, "{words}");
-            if !found.is_sorted_by_key(|(info_hash, _)| info_hash.clone()) {
-                let scores: Vec<_> = found.iter().map(|(_, score)| *score).collect();
-                wrong.push(format!("{words}: {scores:?}"));
+#[derive(Debug, Clone, PartialEq)]
+struct Case {
+    /// How many of the others each commit writes, beside one torrent with the text.
+    commits: Vec<[u32; 5]>,
+    /// So many of the segments become one.
+    merged: usize,
+}
+
+fn case(g: &mut Source) -> Case {
+    let count = gens::int(0..=30u32);
+    let commits = 0..g.draw(&gens::int(2..=8usize));
+    Case {
+        commits: commits
+            .map(|_| std::array::from_fn(|_| g.draw(&count)))
+            .collect(),
+        merged: g.draw(&gens::int(0..=7usize)),
+    }
+}
+
+/// Tantivy adds up the parts of a score from the rarest gram of a segment to the most frequent one. So
+/// the same text can get another last bit in another segment.
+fn judge(case: &Case) -> Result<Seen, Refusal> {
+    let mut paths = Paths::new();
+    // Tantivy's own merges come when they come.
+    paths.writer.set_merge_policy(Box::new(NoMergePolicy));
+    let mut number = 1000;
+    for (at, others) in (0..).zip(&case.commits) {
+        let mut torrents = vec![torrent(at, TEXT, TEXT)];
+        for (text, count) in OTHERS.iter().zip(others) {
+            for _ in 0..*count {
+                number += 1;
+                torrents.push(torrent(number, text, text));
             }
         }
+        paths.write(torrents);
     }
-    assert!(
-        wrong.is_empty(),
-        "{segments} segments\n{}",
-        wrong.join("\n")
+    let merged = case.merged.min(case.commits.len());
+    if merged > 1 {
+        paths.merge(merged);
+    }
+
+    let segments = paths.reader.searcher().segment_readers().len();
+    let found = paths.best(TEXT, 100);
+    let scores: Vec<_> = found.iter().map(|(_, score)| score.to_bits()).collect();
+    if found.len() != case.commits.len() {
+        return Err(Refusal::new("a torrent is missing", format!("{scores:?}")));
+    }
+    if !found.is_sorted_by_key(|(info_hash, _)| info_hash) {
+        let what = "the same text is not equal in every segment";
+        return Err(Refusal::new(
+            what,
+            format!("{segments} segments, {scores:?}"),
+        ));
+    }
+    let mut seen = Seen::nothing();
+    seen.mark(segments > 1, "several segments");
+    seen.mark(segments > 1 && merged > 1, "one of them is merged");
+    let differ = scores.iter().any(|score| *score != scores[0]);
+    seen.mark(differ, "the same text with other last bits");
+    Ok(seen)
+}
+
+#[test]
+fn the_same_text_is_equal_in_every_segment() {
+    let config = Config::default()
+        .name("path_scores")
+        .seed(20_261_226)
+        .tests(300)
+        .no_regressions();
+    let report = run(&config, case, |case: Case| judge(&case));
+    println!("{report:?}");
+    assert_seen(
+        &report,
+        [
+            ("several segments", 100),
+            ("one of them is merged", 50),
+            ("the same text with other last bits", 50),
+        ],
     );
 }

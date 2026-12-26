@@ -9,6 +9,7 @@
 mod backends;
 mod changes;
 mod file_search_client;
+mod pages;
 #[cfg(test)]
 mod search_drive;
 mod service;

@@ -96,10 +96,20 @@ caught_by = [
 name = "a torrent with a part of its list has no more files"
 file = "crates/bitmagnet-service/src/catalog/stored_files.rs"
 edits = [
-  { old = "count.map(|count| count.max(listed))", new = "count.map(|_| listed)" },
+  { old = "map(|number| number.max(listed))", new = "map(|_| listed)" },
 ]
 caught_by = [
-  { program = "service", test = "catalog::stored_files::tests::it_says_how_many_files_there_are_and_how_many_are_listed", message = "left: (Some(2), 2) right: (Some(1001), 2): OverThreshold" },
+  { program = "service", test = "catalog::stored_files::tests::it_says_how_many_files_there_are_and_how_many_are_listed", message = "OverThreshold Some(1001) left: (Some(2), 2) right: (Some(1001), 2)" },
+]
+
+[[bugs]]
+name = "the page of a torrent has only a number that is saved"
+file = "crates/bitmagnet-service/src/catalog/detail.rs"
+edits = [
+  { old = "if detail.files_count.is_none() {", new = "if false {" },
+]
+caught_by = [
+  { program = "go_parity", test = "reads::both_know_the_same_about_a_torrent", message = "a number that only the list has:" },
 ]
 
 [[bugs]]
@@ -123,6 +133,7 @@ caught_by = [
 ]
 
 [[bugs]]
+# Without its own limit the read waits for 30 seconds instead of five.
 name = "a read has no limit of its own"
 file = "crates/bitmagnet-service/src/catalog.rs"
 edits = [

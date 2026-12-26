@@ -20,8 +20,13 @@ set_option maxRecDepth 2048
 
 namespace bitmagnet_stage_ledger
 
+/-- [bitmagnet_stage_ledger::REASONS]
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 73:0-73:29
+    Visibility: public -/
+@[global_simps, irreducible] def REASONS : Std.Usize := 8#usize
+
 /-- [bitmagnet_stage_ledger::Counts]
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 69:0-108:1
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 77:0-123:1
     Visibility: public -/
 structure Counts where
   free : Std.U64
@@ -33,6 +38,9 @@ structure Counts where
   filling : Std.U64
   at_work : Std.U64
   worked : Std.U64
+  went_on : Std.U64
+  left : Array Std.U64 8#usize
+  unexplained : Std.U64
   gave_up : Std.U64
   dropped : Std.U64
   unsure : Std.U64
@@ -46,15 +54,16 @@ structure Counts where
   acts_dropped : Std.U64
 
 /-- [bitmagnet_stage_ledger::{impl core::clone::Clone for bitmagnet_stage_ledger::Counts}::clone]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 68:9-68:14
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 76:9-76:14
     Visibility: public -/
 def Counts.Insts.CoreCloneClone.clone (self : Counts) : Result Counts := do
   ok self
 
 /-- [bitmagnet_stage_ledger::{impl core::default::Default for bitmagnet_stage_ledger::Counts}::default]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 68:29-68:36
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 76:29-76:36
     Visibility: public -/
 def Counts.Insts.CoreDefaultDefault.default : Result Counts := do
+  let a ← core.default.DefaultArray.default 8#usize core.default.DefaultU64
   ok
     {
       free := (core.default.DefaultU64.default),
@@ -66,6 +75,9 @@ def Counts.Insts.CoreDefaultDefault.default : Result Counts := do
       filling := (core.default.DefaultU64.default),
       at_work := (core.default.DefaultU64.default),
       worked := (core.default.DefaultU64.default),
+      went_on := (core.default.DefaultU64.default),
+      left := a,
+      unexplained := (core.default.DefaultU64.default),
       gave_up := (core.default.DefaultU64.default),
       dropped := (core.default.DefaultU64.default),
       unsure := (core.default.DefaultU64.default),
@@ -80,7 +92,7 @@ def Counts.Insts.CoreDefaultDefault.default : Result Counts := do
     }
 
 /-- [bitmagnet_stage_ledger::{impl core::cmp::PartialEq<bitmagnet_stage_ledger::Counts> for bitmagnet_stage_ledger::Counts}::eq]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 68:38-68:47
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 76:38-76:47
     Visibility: public -/
 def Counts.Insts.CoreCmpPartialEqCounts.eq
   (self : Counts) (other : Counts) : Result Bool := do
@@ -102,29 +114,40 @@ def Counts.Insts.CoreCmpPartialEqCounts.eq
                 then
                   if self.worked = other.worked
                   then
-                    if self.gave_up = other.gave_up
+                    if self.went_on = other.went_on
                     then
-                      if self.dropped = other.dropped
+                      if self.unexplained = other.unexplained
                       then
-                        if self.unsure = other.unsure
+                        if self.gave_up = other.gave_up
                         then
-                          if self.failed = other.failed
+                          if self.dropped = other.dropped
                           then
-                            if self.queue_dropped = other.queue_dropped
+                            if self.unsure = other.unsure
                             then
-                              if self.found = other.found
+                              if self.failed = other.failed
                               then
-                                if self.waiting = other.waiting
+                                if self.queue_dropped = other.queue_dropped
                                 then
-                                  if self.handed_on = other.handed_on
+                                  if self.found = other.found
                                   then
-                                    if self.refused = other.refused
+                                    if self.waiting = other.waiting
                                     then
-                                      if self.results_dropped =
-                                        other.results_dropped
+                                      if self.handed_on = other.handed_on
                                       then
-                                        ok (self.acts_dropped =
-                                          other.acts_dropped)
+                                        if self.refused = other.refused
+                                        then
+                                          if self.results_dropped =
+                                            other.results_dropped
+                                          then
+                                            if self.acts_dropped =
+                                              other.acts_dropped
+                                            then
+                                              core.array.equality.PartialEqArray.eq
+                                                core.cmp.PartialEqU64 
+                                                self.left other.left
+                                            else ok false
+                                          else ok false
+                                        else ok false
                                       else ok false
                                     else ok false
                                   else ok false
@@ -146,22 +169,175 @@ def Counts.Insts.CoreCmpPartialEqCounts.eq
   else ok false
 
 /-- [bitmagnet_stage_ledger::{impl core::cmp::Eq for bitmagnet_stage_ledger::Counts}::assert_fields_are_eq]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 68:49-68:51
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 76:49-76:51
     Visibility: public -/
 def Counts.Insts.CoreCmpEq.assert_fields_are_eq
   (self : Counts) : Result Unit := do
   ok ()
 
 /-- [bitmagnet_stage_ledger::Ledger]
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 111:0-115:1
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 126:0-141:1
     Visibility: public -/
 structure Ledger where
   counts : Counts
   limit : Std.U64
+  size : Std.U64
+  tasks : Std.U64
+  nobody_sends : Bool
+  is_due : Bool
+  is_time_up : Bool
+  has_panicked : Bool
   is_closed : Bool
 
+/-- [bitmagnet_stage_ledger::Ended]
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 195:0-201:1
+    Visibility: public -/
+@[discriminant isize]
+inductive Ended where
+| Done : Ended
+| TimeIsUp : Ended
+| Panicked : Ended
+
+/-- [bitmagnet_stage_ledger::Wait]
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 158:0-168:1
+    Visibility: public -/
+@[discriminant isize]
+inductive Wait where
+| Item : Wait
+| ItemOrTask : Wait
+| ItemOrDue : Wait
+| ItemOrDueOrTask : Wait
+| Task : Wait
+
+/-- [bitmagnet_stage_ledger::Next]
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 145:0-154:1
+    Visibility: public -/
+@[discriminant isize]
+inductive Next where
+| Start : Next
+| Close : Next
+| Wait : Wait → Next
+| End : Ended → Next
+
+/-- [bitmagnet_stage_ledger::{impl core::clone::Clone for bitmagnet_stage_ledger::Next}::clone]:
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 144:9-144:14
+    Visibility: public -/
+def Next.Insts.CoreCloneClone.clone (self : Next) : Result Next := do
+  ok self
+
+/-- [bitmagnet_stage_ledger::{impl core::cmp::PartialEq<bitmagnet_stage_ledger::Ended> for bitmagnet_stage_ledger::Ended}::eq]:
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 194:29-194:38
+    Visibility: public -/
+def Ended.Insts.CoreCmpPartialEqEnded.eq
+  (self : Ended) (other : Ended) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [bitmagnet_stage_ledger::{impl core::cmp::PartialEq<bitmagnet_stage_ledger::Ended> for bitmagnet_stage_ledger::Ended}]
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 194:29-194:38 -/
+@[reducible]
+def Ended.Insts.CoreCmpPartialEqEnded : core.cmp.PartialEq Ended Ended := {
+  eq := Ended.Insts.CoreCmpPartialEqEnded.eq
+}
+
+/-- [bitmagnet_stage_ledger::{impl core::cmp::PartialEq<bitmagnet_stage_ledger::Wait> for bitmagnet_stage_ledger::Wait}::eq]:
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 157:29-157:38
+    Visibility: public -/
+def Wait.Insts.CoreCmpPartialEqWait.eq
+  (self : Wait) (other : Wait) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [bitmagnet_stage_ledger::{impl core::cmp::PartialEq<bitmagnet_stage_ledger::Wait> for bitmagnet_stage_ledger::Wait}]
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 157:29-157:38 -/
+@[reducible]
+def Wait.Insts.CoreCmpPartialEqWait : core.cmp.PartialEq Wait Wait := {
+  eq := Wait.Insts.CoreCmpPartialEqWait.eq
+}
+
+/-- [bitmagnet_stage_ledger::{impl core::cmp::PartialEq<bitmagnet_stage_ledger::Next> for bitmagnet_stage_ledger::Next}::eq]:
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 144:29-144:38
+    Visibility: public -/
+def Next.Insts.CoreCmpPartialEqNext.eq
+  (self : Next) (other : Next) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | Next.Start => ok true
+    | Next.Close => ok true
+    | Next.Wait __self_0 =>
+      match other with
+      | Next.Start => ok true
+      | Next.Close => ok true
+      | Next.Wait __arg1_0 =>
+        Wait.Insts.CoreCmpPartialEqWait.eq __self_0 __arg1_0
+      | Next.End _ => ok true
+    | Next.End __self_0 =>
+      match other with
+      | Next.Start => ok true
+      | Next.Close => ok true
+      | Next.Wait _ => ok true
+      | Next.End __arg1_0 =>
+        Ended.Insts.CoreCmpPartialEqEnded.eq __self_0 __arg1_0
+  else ok false
+
+/-- [bitmagnet_stage_ledger::{impl core::cmp::Eq for bitmagnet_stage_ledger::Next}::assert_fields_are_eq]:
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 144:40-144:42
+    Visibility: public -/
+def Next.Insts.CoreCmpEq.assert_fields_are_eq (self : Next) : Result Unit := do
+  ok ()
+
+/-- [bitmagnet_stage_ledger::{impl core::clone::Clone for bitmagnet_stage_ledger::Wait}::clone]:
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 157:9-157:14
+    Visibility: public -/
+def Wait.Insts.CoreCloneClone.clone (self : Wait) : Result Wait := do
+  ok self
+
+/-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Wait}::is_for_an_item]:
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 171:4-176:5
+    Visibility: public -/
+def Wait.is_for_an_item (self : Wait) : Result Bool := do
+  match self with
+  | Wait.Item => ok true
+  | Wait.ItemOrTask => ok true
+  | Wait.ItemOrDue => ok true
+  | Wait.ItemOrDueOrTask => ok true
+  | Wait.Task => ok false
+
+/-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Wait}::is_for_a_task]:
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 178:4-183:5
+    Visibility: public -/
+def Wait.is_for_a_task (self : Wait) : Result Bool := do
+  match self with
+  | Wait.Item => ok false
+  | Wait.ItemOrTask => ok true
+  | Wait.ItemOrDue => ok false
+  | Wait.ItemOrDueOrTask => ok true
+  | Wait.Task => ok true
+
+/-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Wait}::is_until_due]:
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 185:4-190:5
+    Visibility: public -/
+def Wait.is_until_due (self : Wait) : Result Bool := do
+  match self with
+  | Wait.Item => ok false
+  | Wait.ItemOrTask => ok false
+  | Wait.ItemOrDue => ok true
+  | Wait.ItemOrDueOrTask => ok true
+  | Wait.Task => ok false
+
+/-- [bitmagnet_stage_ledger::{impl core::clone::Clone for bitmagnet_stage_ledger::Ended}::clone]:
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 194:9-194:14
+    Visibility: public -/
+def Ended.Insts.CoreCloneClone.clone (self : Ended) : Result Ended := do
+  ok self
+
 /-- [bitmagnet_stage_ledger::Place]
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 132:0-140:1 -/
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 218:0-226:1 -/
 @[discriminant isize]
 inductive Place where
 | Works : Place
@@ -169,7 +345,7 @@ inductive Place where
 | HandsOn : Place
 
 /-- [bitmagnet_stage_ledger::Entry]
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 121:0-128:1
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 207:0-214:1
     Visibility: public -/
 structure Entry where
   items : Std.U64
@@ -178,13 +354,13 @@ structure Entry where
   place : Place
 
 /-- [bitmagnet_stage_ledger::{impl core::clone::Clone for bitmagnet_stage_ledger::Place}::clone]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 131:9-131:14
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 217:9-217:14
     Visibility: public -/
 def Place.Insts.CoreCloneClone.clone (self : Place) : Result Place := do
   ok self
 
 /-- [bitmagnet_stage_ledger::{impl core::cmp::PartialEq<bitmagnet_stage_ledger::Place> for bitmagnet_stage_ledger::Place}::eq]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 131:29-131:38
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 217:29-217:38
     Visibility: public -/
 def Place.Insts.CoreCmpPartialEqPlace.eq
   (self : Place) (other : Place) : Result Bool := do
@@ -193,7 +369,7 @@ def Place.Insts.CoreCmpPartialEqPlace.eq
   ok (self1 = other1)
 
 /-- [bitmagnet_stage_ledger::HandedOn]
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 144:0-148:1
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 230:0-234:1
     Visibility: public -/
 @[discriminant isize]
 inductive HandedOn where
@@ -201,14 +377,14 @@ inductive HandedOn where
 | Refused : HandedOn
 
 /-- [bitmagnet_stage_ledger::{impl core::clone::Clone for bitmagnet_stage_ledger::HandedOn}::clone]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 143:9-143:14
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 229:9-229:14
     Visibility: public -/
 def HandedOn.Insts.CoreCloneClone.clone
   (self : HandedOn) : Result HandedOn := do
   ok self
 
 /-- [bitmagnet_stage_ledger::{impl core::cmp::PartialEq<bitmagnet_stage_ledger::HandedOn> for bitmagnet_stage_ledger::HandedOn}::eq]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 143:29-143:38
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 229:29-229:38
     Visibility: public -/
 def HandedOn.Insts.CoreCmpPartialEqHandedOn.eq
   (self : HandedOn) (other : HandedOn) : Result Bool := do
@@ -217,58 +393,220 @@ def HandedOn.Insts.CoreCmpPartialEqHandedOn.eq
   ok (self1 = other1)
 
 /-- [bitmagnet_stage_ledger::Ending]
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 152:0-158:1
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 239:0-248:1
     Visibility: public -/
 @[discriminant isize]
 inductive Ending where
-| Worked : Ending
+| Left : Std.Usize → Ending
+| WentOn : Ending
 | GaveUp : Ending
 | Dropped : Ending
 | Panicked : Ending
 
 /-- [bitmagnet_stage_ledger::{impl core::clone::Clone for bitmagnet_stage_ledger::Ending}::clone]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 151:9-151:14
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 238:9-238:14
     Visibility: public -/
 def Ending.Insts.CoreCloneClone.clone (self : Ending) : Result Ending := do
   ok self
 
 /-- [bitmagnet_stage_ledger::{impl core::cmp::PartialEq<bitmagnet_stage_ledger::Ending> for bitmagnet_stage_ledger::Ending}::eq]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 151:29-151:38
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 238:29-238:38
     Visibility: public -/
 def Ending.Insts.CoreCmpPartialEqEnding.eq
   (self : Ending) (other : Ending) : Result Bool := do
   let self1 := read_discriminant self
   let other1 := read_discriminant other
-  ok (self1 = other1)
+  if self1 = other1
+  then
+    match self with
+    | Ending.Left __self_0 =>
+      match other with
+      | Ending.Left __arg1_0 =>
+        lift (core.cmp.impls.PartialEqUsize.eq __self_0 __arg1_0)
+      | Ending.WentOn => ok true
+      | Ending.GaveUp => ok true
+      | Ending.Dropped => ok true
+      | Ending.Panicked => ok true
+    | Ending.WentOn => ok true
+    | Ending.GaveUp => ok true
+    | Ending.Dropped => ok true
+    | Ending.Panicked => ok true
+  else ok false
+
+/-- [bitmagnet_stage_ledger::{impl core::cmp::Eq for bitmagnet_stage_ledger::Ending}::assert_fields_are_eq]:
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 238:40-238:42
+    Visibility: public -/
+def Ending.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : Ending) : Result Unit := do
+  ok ()
 
 /-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::with_limit]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 168:4-177:5 -/
-def Ledger.with_limit (limit : Std.U64) : Result Ledger := do
-  let c ← Counts.Insts.CoreDefaultDefault.default
-  ok { counts := { c with free := limit }, limit, is_closed := false }
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 258:4-294:5 -/
+def Ledger.with_limit (limit : Std.U64) (size : Std.U64) : Result Ledger := do
+  let a := Array.repeat 8#usize 0#u64
+  ok
+    {
+      counts :=
+        {
+          free := limit,
+          working := 0#u64,
+          held_back := 0#u64,
+          handing_on := 0#u64,
+          works_ended := 0#u64,
+          taken := 0#u64,
+          filling := 0#u64,
+          at_work := 0#u64,
+          worked := 0#u64,
+          went_on := 0#u64,
+          left := a,
+          unexplained := 0#u64,
+          gave_up := 0#u64,
+          dropped := 0#u64,
+          unsure := 0#u64,
+          failed := 0#u64,
+          queue_dropped := 0#u64,
+          found := 0#u64,
+          waiting := 0#u64,
+          handed_on := 0#u64,
+          refused := 0#u64,
+          results_dropped := 0#u64,
+          acts_dropped := 0#u64
+        },
+      limit,
+      size,
+      tasks := 0#u64,
+      nobody_sends := false,
+      is_due := false,
+      is_time_up := false,
+      has_panicked := false,
+      is_closed := false
+    }
 
 /-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::counts]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 179:4-181:5
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 296:4-298:5
     Visibility: public -/
 def Ledger.impl.counts (self : Ledger) : Result Counts := do
   ok self.counts
 
 /-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::limit]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 183:4-185:5
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 300:4-302:5
     Visibility: public -/
 def Ledger.impl.limit (self : Ledger) : Result Std.U64 := do
   ok self.limit
 
-/-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::has_room]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 188:4-190:5
+/-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::what_can_happen]:
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 347:4-361:5 -/
+def Ledger.what_can_happen (self : Ledger) : Result Wait := do
+  if self.nobody_sends
+  then ok Wait.Task
+  else
+    if self.counts.filling > 0#u64
+    then
+      if self.tasks > 0#u64
+      then ok Wait.ItemOrDueOrTask
+      else ok Wait.ItemOrDue
+    else if self.tasks > 0#u64
+         then ok Wait.ItemOrTask
+         else ok Wait.Item
+
+/-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::is_ready]:
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 342:4-345:5 -/
+def Ledger.is_ready (self : Ledger) : Result Bool := do
+  if self.counts.filling > 0#u64
+  then
+    if self.counts.filling >= self.size
+    then ok true
+    else if self.is_due
+         then ok true
+         else ok self.nobody_sends
+  else ok false
+
+/-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::how_it_ended]:
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 330:4-338:5 -/
+def Ledger.how_it_ended (self : Ledger) : Result Ended := do
+  if self.has_panicked
+  then ok Ended.Panicked
+  else
+    if self.is_time_up
+    then ok Ended.TimeIsUp
+    else if self.is_closed
+         then ok Ended.TimeIsUp
+         else ok Ended.Done
+
+/-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::has_nothing_left]:
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 326:4-328:5 -/
+def Ledger.has_nothing_left (self : Ledger) : Result Bool := do
+  if self.nobody_sends
+  then
+    if self.counts.filling = 0#u64
+    then ok (self.tasks = 0#u64)
+    else ok false
+  else ok false
+
+/-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::next]:
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 308:4-324:5
     Visibility: public -/
-def Ledger.has_room (self : Ledger) : Result Bool := do
-  if self.is_closed
-  then ok false
-  else ok (self.counts.free > 0#u64)
+def Ledger.next (self : Ledger) : Result Next := do
+  let b ← Ledger.has_nothing_left self
+  if b
+  then let e ← Ledger.how_it_ended self
+       ok (Next.End e)
+  else
+    if self.is_closed
+    then let w ← Ledger.what_can_happen self
+         ok (Next.Wait w)
+    else
+      if self.is_time_up
+      then ok Next.Close
+      else
+        if self.has_panicked
+        then ok Next.Close
+        else
+          if self.counts.free = 0#u64
+          then ok (Next.Wait Wait.Task)
+          else
+            let b1 ← Ledger.is_ready self
+            if b1
+            then ok Next.Start
+            else let w ← Ledger.what_can_happen self
+                 ok (Next.Wait w)
+
+/-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::nobody_sends]:
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 364:4-366:5
+    Visibility: public -/
+def Ledger.impl.nobody_sends (self : Ledger) : Result Ledger := do
+  ok { self with nobody_sends := true }
+
+/-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::is_due]:
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 369:4-373:5
+    Visibility: public -/
+def Ledger.impl.is_due (self : Ledger) : Result Ledger := do
+  if self.counts.filling > 0#u64
+  then ok { self with is_due := true }
+  else ok self
+
+/-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::time_is_up]:
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 376:4-378:5
+    Visibility: public -/
+def Ledger.time_is_up (self : Ledger) : Result Ledger := do
+  ok { self with is_time_up := true }
+
+/-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::task_ended]:
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 384:4-393:5
+    Visibility: public -/
+def Ledger.task_ended
+  (self : Ledger) (has_panicked : Bool) : Result (Bool × Ledger) := do
+  let i ← self.limit - self.counts.free
+  if self.tasks <= i
+  then ok (false, self)
+  else
+    let i1 ← self.tasks - 1#u64
+    if has_panicked
+    then ok (true, { self with tasks := i1, has_panicked := true })
+    else ok (true, { self with tasks := i1 })
 
 /-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::take]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 195:4-203:5
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 398:4-406:5
     Visibility: public -/
 def Ledger.take (self : Ledger) : Result (Bool × Ledger) := do
   if self.is_closed
@@ -282,15 +620,16 @@ def Ledger.take (self : Ledger) : Result (Bool × Ledger) := do
       { self with counts := { self.counts with taken := i, filling := i1 } })
 
 /-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::start]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 206:4-221:5
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 410:4-428:5
     Visibility: public -/
 def Ledger.start (self : Ledger) : Result ((Option Entry) × Ledger) := do
-  let b ← Ledger.has_room self
-  if b
-  then
-    let i ← self.counts.at_work + self.counts.filling
-    let i1 ← self.counts.free - 1#u64
-    let i2 ← self.counts.working + 1#u64
+  let n ← Ledger.next self
+  match n with
+  | Next.Start =>
+    let i ← self.tasks + 1#u64
+    let i1 ← self.counts.at_work + self.counts.filling
+    let i2 ← self.counts.free - 1#u64
+    let i3 ← self.counts.working + 1#u64
     ok (some
       {
         items := self.counts.filling,
@@ -305,13 +644,17 @@ def Ledger.start (self : Ledger) : Result ((Option Entry) × Ledger) := do
             {
               self.counts
                 with
-                free := i1, working := i2, filling := 0#u64, at_work := i
-            }
+                free := i2, working := i3, filling := 0#u64, at_work := i1
+            },
+          tasks := i,
+          is_due := false
       })
-  else ok (none, self)
+  | Next.Close => ok (none, self)
+  | Next.Wait _ => ok (none, self)
+  | Next.End _ => ok (none, self)
 
 /-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::find]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 224:4-228:5
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 431:4-435:5
     Visibility: public -/
 def Ledger.find
   (self : Ledger) (entry : Entry) : Result (Ledger × Entry) := do
@@ -322,7 +665,7 @@ def Ledger.find
     { entry with waiting := i })
 
 /-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::hold_back]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 232:4-238:5
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 439:4-445:5
     Visibility: public -/
 def Ledger.hold_back
   (self : Ledger) (entry : Entry) : Result (Ledger × Entry) := do
@@ -337,7 +680,7 @@ def Ledger.hold_back
   | Place.HandsOn => ok (self, entry)
 
 /-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::go_on]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 241:4-247:5
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 448:4-454:5
     Visibility: public -/
 def Ledger.go_on
   (self : Ledger) (entry : Entry) : Result (Ledger × Entry) := do
@@ -352,7 +695,7 @@ def Ledger.go_on
   | Place.HandsOn => ok (self, entry)
 
 /-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::only_hands_on]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 251:4-259:5
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 458:4-466:5
     Visibility: public -/
 def Ledger.only_hands_on
   (self : Ledger) (entry : Entry) : Result (Ledger × Entry) := do
@@ -377,7 +720,7 @@ def Ledger.only_hands_on
   | Place.HandsOn => ok (self1, entry1)
 
 /-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::hand_on]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 264:4-275:5
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 471:4-482:5
     Visibility: public -/
 def Ledger.hand_on
   (self : Ledger) (entry : Entry) (how : HandedOn) :
@@ -403,25 +746,55 @@ def Ledger.hand_on
         { self with counts := { self.counts with waiting := i1, refused := i2 }
         }, { entry with waiting := i })
 
-/-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::done]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 280:4-288:5
+/-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::leave]:
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 488:4-497:5
     Visibility: public -/
-def Ledger.done
-  (self : Ledger) (entry : Entry) (items : Std.U64) :
+def Ledger.leave
+  (self : Ledger) (entry : Entry) (items : Std.U64) (reason : Std.Usize) :
   Result (Bool × Ledger × Entry)
   := do
   if items > entry.items
   then ok (false, self, entry)
   else
-    let i ← entry.items - items
-    let i1 ← self.counts.at_work - items
-    let i2 ← self.counts.worked + items
+    if reason >= REASONS
+    then ok (false, self, entry)
+    else
+      let i ← entry.items - items
+      let i1 ← self.counts.at_work - items
+      let i2 ← self.counts.worked + items
+      let i3 ← Array.index_usize self.counts.left reason
+      let i4 ← i3 + items
+      let a ← Array.update self.counts.left reason i4
+      ok (true,
+        {
+          self
+            with
+            counts :=
+              { self.counts with at_work := i1, worked := i2, left := a }
+        }, { entry with items := i })
+
+/-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::pass]:
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 502:4-511:5
+    Visibility: public -/
+def Ledger.pass
+  (self : Ledger) (entry : Entry) : Result (Bool × Ledger × Entry) := do
+  if entry.items = 0#u64
+  then ok (false, self, entry)
+  else
+    let i ← entry.items - 1#u64
+    let i1 ← self.counts.at_work - 1#u64
+    let i2 ← self.counts.worked + 1#u64
+    let i3 ← self.counts.went_on + 1#u64
     ok (true,
-      { self with counts := { self.counts with at_work := i1, worked := i2 } },
-      { entry with items := i })
+      {
+        self
+          with
+          counts :=
+            { self.counts with at_work := i1, worked := i2, went_on := i3 }
+      }, { entry with items := i })
 
 /-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::end]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 295:4-312:5
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 518:4-546:5
     Visibility: public -/
 def Ledger.end
   (self : Ledger) (entry : Entry) (how : Ending) : Result Ledger := do
@@ -432,7 +805,7 @@ def Ledger.end
   let i3 ← self1.counts.waiting - entry1.waiting
   let i4 ← self1.counts.results_dropped + entry1.waiting
   match how with
-  | Ending.Worked =>
+  | Ending.Left reason =>
     if entry1.acts
     then
       let i5 ← self1.counts.unsure + entry1.items
@@ -456,6 +829,72 @@ def Ledger.end
         }
     else
       let i5 ← self1.counts.worked + entry1.items
+      if reason < REASONS
+      then
+        let i6 ← Array.index_usize self1.counts.left reason
+        let i7 ← i6 + entry1.items
+        let a ← Array.update self1.counts.left reason i7
+        ok
+          {
+            self1
+              with
+              counts :=
+                {
+                  self1.counts
+                    with
+                    free := i1,
+                    handing_on := i,
+                    at_work := i2,
+                    worked := i5,
+                    left := a,
+                    waiting := i3,
+                    results_dropped := i4
+                }
+          }
+      else
+        let i6 ← self1.counts.unexplained + entry1.items
+        ok
+          {
+            self1
+              with
+              counts :=
+                {
+                  self1.counts
+                    with
+                    free := i1,
+                    handing_on := i,
+                    at_work := i2,
+                    worked := i5,
+                    unexplained := i6,
+                    waiting := i3,
+                    results_dropped := i4
+                }
+          }
+  | Ending.WentOn =>
+    if entry1.acts
+    then
+      let i5 ← self1.counts.unsure + entry1.items
+      let i6 ← self1.counts.acts_dropped + 1#u64
+      ok
+        {
+          self1
+            with
+            counts :=
+              {
+                self1.counts
+                  with
+                  free := i1,
+                  handing_on := i,
+                  at_work := i2,
+                  unsure := i5,
+                  waiting := i3,
+                  results_dropped := i4,
+                  acts_dropped := i6
+              }
+        }
+    else
+      let i5 ← self1.counts.worked + entry1.items
+      let i6 ← self1.counts.went_on + entry1.items
       ok
         {
           self1
@@ -468,6 +907,7 @@ def Ledger.end
                   handing_on := i,
                   at_work := i2,
                   worked := i5,
+                  went_on := i6,
                   waiting := i3,
                   results_dropped := i4
               }
@@ -572,7 +1012,7 @@ def Ledger.end
       }
 
 /-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::close]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 316:4-320:5
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 550:4-555:5
     Visibility: public -/
 def Ledger.close (self : Ledger) : Result Ledger := do
   let i ← self.counts.dropped + self.counts.filling
@@ -581,23 +1021,24 @@ def Ledger.close (self : Ledger) : Result Ledger := do
       self
         with
         counts := { self.counts with filling := 0#u64, dropped := i },
+        is_due := false,
         is_closed := true
     }
 
 /-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Entry}::items]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 325:4-327:5
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 560:4-562:5
     Visibility: public -/
 def Entry.impl.items (self : Entry) : Result Std.U64 := do
   ok self.items
 
 /-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Entry}::act]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 331:4-333:5
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 566:4-568:5
     Visibility: public -/
 def Entry.act (self : Entry) : Result Entry := do
   ok { self with acts := true }
 
 /-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Entry}::has_acted]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 336:4-338:5
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 571:4-573:5
     Visibility: public -/
 def Entry.has_acted (self : Entry) : Result Entry := do
   ok { self with acts := false }

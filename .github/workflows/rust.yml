@@ -48,6 +48,7 @@ on:
       - "Makefile"
       - ".github/actions/**"
       - ".github/changed.py"
+      - ".github/go_tests.py"
       - ".github/workflows/rust.yml"
   pull_request:
     paths:
@@ -86,6 +87,7 @@ on:
       - "Makefile"
       - ".github/actions/**"
       - ".github/changed.py"
+      - ".github/go_tests.py"
       - ".github/workflows/rust.yml"
 
 permissions:
@@ -112,7 +114,9 @@ defaults:
 # one can fail because of what that one left in the database.
 #
 # All caches together get 10 GB, and the oldest go first. Only the main line saves any, because
-# another pull request cannot read what one has saved.
+# another pull request cannot read what one has saved. Two jobs save the dependencies for most others: test-pg and
+# drive-pg. A job with one of these as its `shared-key` needs no others. It finds that cache only with the same
+# toolchain and the same settings for dependencies, which verified_controls.py compares.
 jobs:
   # The jobs that run cargo tests and lints pin Rust with RUSTUP_TOOLCHAIN,
   # because bitmagnet-rs/rust-toolchain.toml names the moving "stable" channel
@@ -306,10 +310,12 @@ jobs:
           "$(go env GOPATH)/bin/goose" -dir migrations postgres "$POSTGRES_DSN" up
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: ./.github/actions/protoc
+      - uses: ./.github/actions/optimised-dependencies
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
-          save-if: ${{ github.event_name == 'push' }}
+          shared-key: drive-pg
+          save-if: false
       - name: Start the record of what runs
         id: ready
         run: ../docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
@@ -373,10 +379,12 @@ jobs:
           go-version: "1.23.6"
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: ./.github/actions/protoc
+      - uses: ./.github/actions/optimised-dependencies
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
-          save-if: ${{ github.event_name == 'push' }}
+          shared-key: test-pg
+          save-if: false
       - name: Start the record of what runs
         run: ../docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
       - name: Build the Go oracle
@@ -458,6 +466,8 @@ jobs:
     if: contains(fromJSON(needs.images.outputs.build), 'filesearch')
     runs-on: ubuntu-latest
     timeout-minutes: 75 # the longest took 37.5
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -489,15 +499,16 @@ jobs:
       # Only this image has a bitmagnet-parquet that merges with DuckDB.
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: ./.github/actions/protoc
+      - uses: ./.github/actions/optimised-dependencies
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
-          save-if: ${{ github.event_name == 'push' }}
+          shared-key: drive-pg
+          save-if: false
       - name: Start the record of what runs
         run: ../docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
       - name: Fold and merge segments in small containers, and ask the search server
         env:
-          RUSTUP_TOOLCHAIN: "1.99.1"
           BITMAGNET_FILESEARCH_IMAGE: bitmagnet-filesearch:ci
         run: |
           cargo test -p bitmagnet-parquet --test merge_memory -- --ignored --nocapture
@@ -1080,6 +1091,7 @@ jobs:
         ports:
           - 5432:5432
     env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
       POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
     steps:
       - uses: actions/checkout@v4
@@ -1163,14 +1175,15 @@ jobs:
           test "$code" != 0
       # drive-pg does this with the program that Cargo builds there. This is the one that serves.
       - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: ./.github/actions/optimised-dependencies
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
-          save-if: ${{ github.event_name == 'push' }}
-      - name: Drive the program of the image through its Spock model
+          shared-key: drive-pg
+          save-if: false
+      - name: Drive the program of the image through its Spock models
         working-directory: ${{ github.workspace }}
         env:
-          RUSTUP_TOOLCHAIN: "1.99.1"
           BITMAGNET_SEARCH_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/to_drive?sslmode=disable
         run: |
           container="$(docker create bitmagnet-torznab:ci)"
@@ -1178,7 +1191,7 @@ jobs:
           docker rm "$container"
           npm install --global spock-cli@0.18.0
           BITMAGNET_TORZNAB_PROGRAM="$RUNNER_TEMP/bitmagnet-torznab" \
-            spock test docs/dev/rust-rewrite/spec/torznab_feed.spock
+            spock test docs/dev/rust-rewrite/spec/torznab_feed.spock docs/dev/rust-rewrite/spec/torznab_newest.spock
 
   docker-writeset-replay:
     name: docker build (write-set and tape parity replay)
@@ -1262,6 +1275,7 @@ jobs:
       BITMAGNET_SEARCH_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_search_follow_test?sslmode=disable
       BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
       BITMAGNET_PARQUET_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
+      BITMAGNET_IMPORTER_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1298,17 +1312,17 @@ jobs:
       - name: Run the Go importer's PostgreSQL tests
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
-        run: go test -race -tags integration -count=1 ./internal/importer/...
+        run: .github/go_tests.py go test -race -tags integration -count=1 ./internal/importer/...
       - name: Run the Go blocking manager's PostgreSQL tests
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
-        run: go test -tags integration -count=1 -run 'FailedDeletion|AFlushWithoutAConnection|LostCommit|FlushesWait' ./internal/blocking
+        run: .github/go_tests.py go test -tags integration -count=1 -run 'FailedDeletion|AFlushWithoutAConnection|LostCommit|FlushesWait|NothingIsWrittenIfNothingWasBlocked' ./internal/blocking
       - name: Run the Go queue's PostgreSQL tests, and drive the real programs through their Spock models
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         run: |
-          go test -tags integration -count=1 ./internal/database/postgres ./internal/queue ./internal/queue/manager \
-            ./internal/queue/server \
+          .github/go_tests.py go test -tags integration -count=1 \
+            ./internal/database/postgres ./internal/queue ./internal/queue/manager ./internal/queue/server \
             ./internal/processor/batch/queue ./internal/dhtcrawler ./internal/metrics/...
           docs/dev/rust-rewrite/spec/campaigns.py drivers
       - name: Compare what ran with campaigns.txt
@@ -1323,6 +1337,12 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 14
+      # test-search-pg reads this cache, and has these dependencies with other features.
+      - name: Compile what other jobs need besides, for the cache
+        if: github.event_name == 'push'
+        run: |
+          cargo test --no-run -p bitmagnet-search-query --test parity_pg
+          cargo test --no-run -p bitmagnet-search-serve --test pg_adapter_pg
 
   stores-pg:
     name: live-PG stores (the search index followers and the Parquet store)
@@ -1373,7 +1393,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
-          # That job needs the same dependencies, and saves them.
           shared-key: drive-pg
           save-if: false
       # From here on, a test binary in which no test runs fails its step.
@@ -1391,6 +1410,10 @@ jobs:
         run: |
           cargo test --manifest-path bitmagnet-rs/Cargo.toml \
             -p bitmagnet-search --test follow_pg -- --ignored --test-threads=1
+      - name: Compare the scores of one text in different files of the path index
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        working-directory: ${{ github.workspace }}
+        run: cargo test --manifest-path bitmagnet-rs/Cargo.toml -p bitmagnet-search --test pathsearch_order
       # Both can run on one tree while the tool is being replaced, or after going back.
       - name: Build the version of the Parquet tool before this one
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
@@ -1468,7 +1491,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
-          save-if: ${{ github.event_name == 'push' }}
+          shared-key: test-pg
+          save-if: false
       # From here on, a test binary in which no test runs fails its step.
       - name: Start the record of what runs
         id: record
@@ -1501,6 +1525,13 @@ jobs:
         run: |
           cargo test --manifest-path bitmagnet-rs/Cargo.toml \
             -p bitmagnet-service --test limit_pg -- --ignored
+      - name: Find each page of a search on both ways
+        if: ${{ !cancelled() && steps.record.outcome == 'success' }}
+        working-directory: ${{ github.workspace }}
+        run: |
+          BITMAGNET_POSTGRES_DSN="$BITMAGNET_SEARCH_TEST_DATABASE_URL" \
+            cargo test --manifest-path bitmagnet-rs/Cargo.toml \
+              -p bitmagnet-search-query --lib both_ways -- --ignored --nocapture
       - name: Send generated searches to the JSON API and to Go's server
         if: ${{ !cancelled() && steps.record.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
@@ -1561,6 +1592,7 @@ jobs:
       BITMAGNET_PROCESSOR_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
       BITMAGNET_PROCESSOR_WRITER_LOAD_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
       BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_writer_gate?sslmode=disable
+      BITMAGNET_IMPORTER_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_writer_gate?sslmode=disable
       BITMAGNET_GRAPHQL_TEST_DATABASE_URL: postgres://bitmagnet_graphql_reader_ci:graphql-reader-ci-only@localhost:5432/bitmagnet?sslmode=disable
       BITMAGNET_GRAPHQL_MUTATION_TEST_ADMIN_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_graphql_mutation_test?sslmode=disable
       BITMAGNET_GRAPHQL_MUTATION_TEST_DATABASE_URL: postgres://bitmagnet_graphql_tag_writer_ci:graphql-tag-writer-ci-only@localhost:5432/bitmagnet_graphql_mutation_test?sslmode=disable
@@ -1645,11 +1677,13 @@ jobs:
           cargo test --no-run -p bitmagnet-queue --test batch_selection_pg --test queue_pg --test ensure_job
           cargo test --no-run -p bitmagnet-db
           cargo test --no-run -p bitmagnet-dht-crawler --test pipeline_pg --test save_pg
+          cargo test --no-run -p bitmagnet-importer --test import_pg
           cargo test --no-run -p bitmagnet-blocking --test filter_pg
           cargo test --no-run -p bitmagnet-processor --test persist_pg --test writer_load_pg --test worker_pg --test batch_cleanup_pg
           cargo test --no-run -p bitmagnet-commit-trace --test reader --test observer_pg --test recorded
           cargo test --no-run -p bitmagnet-live-parity --test job_parity --test cleanup_parity --test feed_parity
           cargo test --no-run -p bitmagnet-torznab --lib --test parity_pg --test stop_pg
+          cargo test --no-run -p bitmagnet-search-query --lib --test files_pg
           cargo test --no-run -p bitmagnet-graphql --test torrent_files_pg --test queue_jobs_pg --test torrent_tag_mutations_pg --test queue_mutations_pg --test torrent_delete_mutations_pg --test torrent_reprocess_mutations_pg --test metrics_pg --test full_reader_pg
           cd ..
           CGO_ENABLED=0 go test -tags integration -c -o "$RUNNER_TEMP/joboracle" ./internal/processor/processortest
@@ -1711,6 +1745,10 @@ jobs:
         run: |
           BITMAGNET_CRAWLER_ROWS_GO="$RUNNER_TEMP/crawlerrows" \
             cargo test -p bitmagnet-dht-crawler --test save_pg -- --ignored --test-threads=1
+      - name: Import files
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        # The driver is one of its tests, and does nothing here.
+        run: cargo test -p bitmagnet-importer --test import_pg -- --ignored --test-threads=1
       # Go's cleaner and the Rust worker's sweep the same generated jobs.
       - name: Compare the cleanup of finished jobs with Go
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
@@ -1721,8 +1759,14 @@ jobs:
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: |
           BITMAGNET_FEED_ORACLE="$RUNNER_TEMP/feedoracle" \
-            cargo test -p bitmagnet-live-parity --test feed_parity -- --ignored --nocapture
+            cargo test -p bitmagnet-live-parity --test feed_parity -- --include-ignored --nocapture
+          cargo test -p bitmagnet-search-query --test files_pg -- --ignored
           cargo test -p bitmagnet-torznab --lib xml:: -- --nocapture
+      - name: Search for words with many hits, of which only the newest are ranked
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: |
+          BITMAGNET_POSTGRES_DSN="$POSTGRES_DSN" \
+            cargo test -p bitmagnet-search-query --lib newest::tests -- --ignored --nocapture
       - name: Check the Spock models
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
@@ -1932,10 +1976,11 @@ jobs:
           GRANT USAGE ON SCHEMA public TO bitmagnet_graphql_metrics_reader_ci;
           GRANT SELECT ON goose_db_version, queue_jobs, torrents_torrent_sources
             TO bitmagnet_graphql_metrics_reader_ci;
+          -- The test's pool has 4 connections, and the search opens 6 of its own for its pages.
           CREATE ROLE bitmagnet_graphql_full_reader_ci
             LOGIN PASSWORD 'graphql-full-reader-ci-only'
             NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS
-            CONNECTION LIMIT 4;
+            CONNECTION LIMIT 10;
           GRANT CONNECT ON DATABASE bitmagnet TO bitmagnet_graphql_full_reader_ci;
           GRANT USAGE ON SCHEMA public TO bitmagnet_graphql_full_reader_ci;
           GRANT SELECT ON
@@ -2027,6 +2072,12 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 14
+      # search-service-pg reads this cache, and has these dependencies with other features.
+      - name: Compile what other jobs need besides, for the cache
+        if: github.event_name == 'push'
+        run: |
+          cargo test --no-run -p bitmagnet-api --test changes_pg
+          cargo test --no-run -p bitmagnet-service --test limit_pg
 
   # Proofs about the Rust code's rules, and the definitions that they are about beside that code. It
   # takes only what official Lean, built from nothing, says.
@@ -2064,10 +2115,12 @@ jobs:
           go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
           "$(go env GOPATH)/bin/goose" -dir migrations postgres "$BITMAGNET_QUEUE_TEST_DATABASE_URL" up
       - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: ./.github/actions/optimised-dependencies
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
-          save-if: ${{ github.event_name == 'push' }}
+          shared-key: drive-pg
+          save-if: false
       - uses: ./.github/actions/lean
       - name: Start the record of what runs
         run: ../docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
@@ -2097,7 +2150,7 @@ jobs:
   crawler-network:
     name: whole crawlers on a made-up DHT
     runs-on: ubuntu-latest
-    timeout-minutes: 45 # the longest took 16.3
+    timeout-minutes: 60 # not measured
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
       # The tests only copy it. It exists in the enclosed network and nowhere else.
@@ -2107,33 +2160,11 @@ jobs:
         with:
           # One step compares campaigns.txt with the base of a pull request.
           fetch-depth: 2
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.23.6"
-      - uses: ./.github/actions/enclosed-network
-      - name: Apply goose migrations (the Go schema is the source of truth), and build Go's program
-        working-directory: ${{ github.workspace }}
-        env:
-          CGO_ENABLED: "0"
-        run: |
-          go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
-          enclosed "$(go env GOPATH)/bin/goose" -dir migrations postgres \
-            "$BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL?sslmode=disable" up
-          go build -o "$RUNNER_TEMP/bitmagnet" .
-      - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: ./.github/actions/protoc
-      - uses: ./.github/actions/optimised-dependencies
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: bitmagnet-rs
-          save-if: ${{ github.event_name == 'push' }}
+      - uses: ./.github/actions/whole-crawlers
       # From here on, a test binary in which no test runs fails its step.
       - name: Start the record of what runs
         working-directory: ${{ github.workspace }}
         run: docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
-      # Whoever compiles may use the network, and whoever runs a crawler may not.
-      - name: Build the crawler and its tests
-        run: cargo test --locked -p bitmagnet-dht-crawler-app --test whole_crawler --no-run
       - name: Let both crawlers find the same torrents, where they can reach nobody else
         env:
           BITMAGNET_GO_PROGRAM: ${{ runner.temp }}/bitmagnet

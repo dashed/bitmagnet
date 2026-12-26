@@ -19,6 +19,8 @@ mod crawler;
 mod database;
 mod drive;
 mod histories;
+#[path = "../../../bitmagnet-db/tests/support/mod.rs"]
+mod proxy;
 mod rows;
 mod sources;
 mod two_names;

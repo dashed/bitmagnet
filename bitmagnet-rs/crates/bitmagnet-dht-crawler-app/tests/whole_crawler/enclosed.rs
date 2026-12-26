@@ -100,6 +100,12 @@ impl Enclosed {
     pub(crate) fn nobody_tried_to_leave(&self) {
         assert_eq!(Counts::now(), self.before);
     }
+
+    /// The same for crawlers that end on the way. What was meant for one of them then comes to nobody,
+    /// so this says nothing about datagrams within the made-up network.
+    pub(crate) fn nobody_had_a_way_out(&self) {
+        assert_eq!(Counts::now().without_a_way, self.before.without_a_way);
+    }
 }
 
 fn is_unreachable<T>(outside: SocketAddr, result: std::io::Result<T>) {

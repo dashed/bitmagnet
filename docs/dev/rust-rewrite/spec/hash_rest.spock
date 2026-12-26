@@ -1,0 +1,890 @@
+// Which hashes of a sample are looked up, if one that wasn't found rests before the next lookup.
+//
+// Code: `bitmagnet_hash_rest` has the decision and the memory, and `DhtTriedInfoHashes` in bitmagnet-dht the clock and
+// the filter. `choose` in dht_sample_infohashes_worker.rs goes through a sample.
+//
+// Nodes name the same hashes again and again, also those that weren't found. So a hash rests after a failed lookup,
+// longer each time and never longer than the last of RESTS. Three things remember something:
+//
+//   - The memory has the failures of a hash and how much is left of its rest. It has a fixed size. If it is full,
+//     the entry whose rest ends first makes room, and that hash is only looked up sooner.
+//   - The filter has the hashes that went on lately, whatever became of them, so that a hash isn't looked up twice at
+//     the same time, and the database isn't asked for each one that it has.
+//   - The table of nodes knows when a node is asked for the next sample.
+//
+// Time passes in ticks. What the filter really is forgets at random, and here after REMEMBERS ticks.
+//
+// Not in here: how a hash is found, places that are all taken, and that the memory can take one hash for another. The
+// last is a matter of how many bits it keeps.
+
+type Hash;
+
+type Node;
+
+// What each node gives us, every time, in all orders in which we may go through it.
+const GIVES: Map<Node, Set<Seq<Hash>>>;
+// The rest after the first failure, after the second and so on. The last is for all later ones.
+const RESTS: Seq<Nat>;
+// If too many others waited for the peers, the hash is not to blame. But the next lookup would meet the same.
+const PAUSE: Nat;
+const ROOM: Nat;
+const REMEMBERS: Nat;
+// So many hashes of one sample go on.
+const TAKES: Nat;
+// A node is asked again so soon if it gave us a hash that nobody has tried, and otherwise later.
+const SOON: Nat;
+const LATER: Nat;
+// These rest only for the node that gave them to us. Another one may know more about it.
+const BY_NODE: Set<Hash>;
+// These don't rest, and all is as before for them. They are there to compare with.
+const AS_BEFORE: Set<Hash>;
+// So much time can pass in one step.
+const TIMES: Set<Nat>;
+const LIMIT: Nat = RESTS[RESTS.len() - 1];
+
+type Flaw =
+// What it does without the setting.
+    | NeverRests
+    | FilterRenews
+    // What it does with and without it.
+    | SoonForTheSame
+    // Others that are wrong.
+    | RestsForEver
+    | SkipsRenewTheRest
+    | RestsDoubleWithoutLimit
+    | FailureInARestCounts
+    | BusyIsAFailure
+    | UnreadableIsAFailure
+    | SilenceIsAFailure
+    | FullForgetsTheNew
+    | FullSaysAllRest
+    | TheLongestMakesRoom
+    | RestingTakeASlot
+    | RefusesEverything
+    | NeverSoon
+    | NodesSpeakForOthers
+
+const FLAWS: Set<Flaw>;
+
+struct Key {
+    hash: Hash,
+    node: Option<Node>,
+}
+
+struct Entry {
+    // How often the lookup has failed. As many as there are RESTS stands for that and all above.
+    failures: Nat,
+    rest: Nat,
+}
+
+struct Lookup {
+    hash: Hash,
+    node: Node,
+}
+
+type End =
+    | Found
+    // Nobody had it: no peers, or none of them had the metadata, or the time was up.
+    | Failed
+    // A peer had it, and it has the right hash, but we can't read it. Any other peer has the same.
+    | Unreadable
+    // Too many others waited for some of the peers.
+    | Busy
+    // The node that gave us the hash didn't answer.
+    | NoAnswer
+    // There was no memory for what the peers sent.
+    | NoRoom
+
+type Event =
+    | Nothing
+    | TimePassed
+    | Sampled { node: Node, taken: Set<Hash> }
+    | Ended { lookup: Lookup, end: End }
+
+struct State {
+    memory: Map<Key, Entry>,
+    filter: Map<Hash, Nat>,
+    running: Set<Lookup>,
+    saved: Set<Hash>,
+    // How long until the node is asked for a sample.
+    wait: Map<Node, Nat>,
+    // How long ago the rest began, and which lookups have ever given a reason to rest.
+    #since: Map<Key, Nat>,
+    #reasons: Set<Lookup>,
+    #event: Event,
+}
+
+fn least(a: Nat, b: Nat) -> Nat {
+    if a < b { a } else { b }
+}
+
+fn less(n: Nat, by: Nat) -> Nat {
+    if n <= by { 0 } else { (n - by).to_nat() }
+}
+
+// The rest after one more failure than `before`.
+fn rest_after(before: Nat) -> Nat {
+    RESTS[least(before, (RESTS.len() - 1).to_nat())]
+}
+
+fn hashes_of(node: Node) -> Set<Hash> {
+    {
+        h for h: Hash if exists order in GIVES[node],
+        i in 0..order.len() {
+            order[i] == h
+        }
+    }
+}
+
+fn key(hash: Hash, node: Node) -> Key {
+    Key {
+        hash,
+        node: if hash in BY_NODE && !(NodesSpeakForOthers in FLAWS) { Some(node) } else { None },
+    }
+}
+
+impl State {
+    action init() -> State {
+        State {
+            memory: {},
+            filter: {},
+            running: {},
+            saved: {},
+            wait: {n -> 0 for n: Node},
+            #since: {},
+            #reasons: {},
+            #event: Nothing,
+        }
+    }
+
+    // ---- What the memory answers
+
+    fn failures(self, k: Key) -> Nat {
+        if k in self.memory.keys() { self.memory[k].failures } else { 0 }
+    }
+
+    fn has_rest_left(self, k: Key) -> Bool {
+        k in self.memory.keys() && self.memory[k].rest > 0
+    }
+
+    fn rests(self, hash: Hash, node: Node) -> Bool {
+        let k = key(hash, node);
+        if RefusesEverything in FLAWS {
+            true
+        } else if hash in AS_BEFORE || NeverRests in FLAWS {
+            false
+        } else {
+            self.has_rest_left(k)
+            || FullSaysAllRest in FLAWS
+            && !(k in self.memory.keys())
+            && self.memory.keys().len() >= ROOM
+        }
+    }
+
+    // ---- What it remembers
+
+    action remembers(self, k: Key, entry: Entry) -> State {
+        let ends_first = {
+            old for old in self.memory.keys() if all other in self.memory.keys() {
+                if TheLongestMakesRoom in FLAWS {
+                    self.memory[other].rest <= self.memory[old].rest
+                } else {
+                    self.memory[old].rest <= self.memory[other].rest
+                }
+            }
+        };
+        if k in self.memory.keys() || self.memory.keys().len() < ROOM {
+            Self {
+                ..self,
+                memory: self.memory.update(k, entry),
+                #since: self.#since.update(k, 0),
+            }
+        } else if FullForgetsTheNew in FLAWS {
+            self
+        } else {
+            let old = one_of(ends_first);
+            Self {
+                ..self,
+                memory: self.memory.remove(old).update(k, entry),
+                #since: self.#since.remove(old).update(k, 0),
+            }
+        }
+    }
+
+    // A failure that ends during a rest is of a lookup that began before it.
+    action failed(self, hash: Hash, node: Node) -> State {
+        let k = key(hash, node);
+        let before = self.failures(k);
+        if self.rests(hash, node) {
+            if FailureInARestCounts in FLAWS && k in self.memory.keys() {
+                Self {
+                    ..self,
+                    memory: self.memory.update(k, self.after_a_failure(before)),
+                }
+            } else {
+                self
+            }
+        } else {
+            self.remembers(k, self.after_a_failure(before))
+        }
+    }
+
+    fn after_a_failure(self, before: Nat) -> Entry {
+        Entry {
+            failures: least(before + 1, RESTS.len()),
+            rest:
+                if RestsDoubleWithoutLimit in FLAWS && before >= RESTS.len() {
+                    LIMIT * 2
+                } else {
+                    rest_after(before)
+                },
+        }
+    }
+
+    // It takes the longest rest at once, and after that too.
+    action was_unreadable(self, hash: Hash, node: Node) -> State {
+        if UnreadableIsAFailure in FLAWS {
+            self.failed(hash, node)
+        } else if self.rests(hash, node) {
+            self
+        } else {
+            self.remembers(key(hash, node), Entry { failures: RESTS.len(), rest: LIMIT })
+        }
+    }
+
+    action was_busy(self, hash: Hash, node: Node) -> State {
+        let k = key(hash, node);
+        if BusyIsAFailure in FLAWS {
+            self.failed(hash, node)
+        } else if self.rests(hash, node) {
+            self
+        } else {
+            self.remembers(k, Entry { failures: self.failures(k), rest: PAUSE })
+        }
+    }
+
+    // ---- The steps
+
+    action time_passes(self, by: Nat) -> State {
+        let still = {h for h in self.filter.keys() if self.filter[h] > by};
+        Self {
+            ..self,
+            memory:
+                self.memory.map_values(
+                    fn(e) {
+                        Entry {
+                            ..e,
+                            rest: if RestsForEver in FLAWS { e.rest } else { less(e.rest, by) },
+                        }
+                    }
+                ),
+            filter: {h -> less(self.filter[h], by) for h in still},
+            wait: self.wait.map_values(fn(w) { less(w, by) }),
+            #since: self.#since.map_values(fn(t) { least(t + by, LIMIT) }),
+            #event: TimePassed,
+        }
+    }
+
+    fn passes(self, hash: Hash, node: Node) -> Bool {
+        !(hash in self.filter.keys()) && (RestingTakeASlot in FLAWS || !self.rests(hash, node))
+    }
+
+    // Nobody has tried it: it isn't saved, and no failure is known.
+    fn is_untried(self, hash: Hash, node: Node) -> Bool {
+        !(hash in self.saved) && !(key(hash, node) in self.memory.keys())
+    }
+
+    // We go through a sample in some order, until enough of its hashes pass.
+    fn looked_at(self, node: Node, order: Seq<Hash>) -> Set<Hash> {
+        {
+            order[i] for i in 0..order.len() if {
+                k for k in 0..i if self.passes(order[k], node)
+            }.len() < TAKES
+        }
+    }
+
+    fn picked(self, node: Node, order: Seq<Hash>) -> Set<Hash> {
+        {h for h in self.looked_at(node, order) if self.passes(h, node)}
+    }
+
+    action sample(self, node: Node, order: Seq<Hash>) -> State {
+        require self.wait[node] == 0;
+        let given = self.looked_at(node, order);
+        let picked = self.picked(node, order);
+        let taken = {h for h in picked if !self.rests(h, node)};
+        let renewed = {
+            h for h in given if h in self.filter.keys() && (h in AS_BEFORE || FilterRenews in FLAWS)
+        };
+        let soon = if NeverSoon in FLAWS {
+            false
+        } else if SoonForTheSame in FLAWS {
+            taken != {}
+        } else {
+            exists h in taken {
+                self.is_untried(h, node)
+            }
+        };
+        let memory = if SkipsRenewTheRest in FLAWS {
+            {
+                k -> if self.memory[k].rest > 0
+                && exists h in given {
+                    k == key(h, node)
+                } {
+                    Entry {
+                        ..self.memory[k],
+                        rest: LIMIT,
+                    }
+                } else {
+                    self.memory[k]
+                } for k in self.memory.keys()
+            }
+        } else {
+            self.memory
+        };
+        Self {
+            ..self,
+            memory,
+            filter:
+                {
+                    h -> if h in picked | renewed {
+                        REMEMBERS
+                    } else {
+                        self.filter[h]
+                    } for h in self.filter.keys() | picked
+                },
+            running: self.running | {Lookup { hash: h, node } for h in taken if !(h in self.saved)},
+            wait: self.wait.update(node, if soon { SOON } else { LATER }),
+            #event: Sampled { node, taken },
+        }
+    }
+
+    action ends(self, lookup: Lookup, end: End) -> State {
+        require lookup in self.running;
+        let Lookup { hash, node } = lookup;
+        let over = Self {
+            ..self,
+            running: self.running - {lookup},
+            #reasons:
+                if end in {Failed, Unreadable, Busy} {
+                    self.#reasons | {lookup}
+                } else {
+                    self.#reasons
+                },
+            #event: Ended { lookup, end },
+        };
+        match end {
+            Failed => over.failed(hash, node),
+            Unreadable => over.was_unreadable(hash, node),
+            Busy => over.was_busy(hash, node),
+            NoAnswer => if SilenceIsAFailure in FLAWS { over.failed(hash, node) } else { over },
+            // It may come again at once.
+            NoRoom => Self {
+                ..over,
+                filter: over.filter.remove(hash),
+            },
+            Found => Self {
+                ..over,
+                saved: over.saved | {hash},
+                memory: over.memory.remove(key(hash, node)),
+                #since: over.#since.remove(key(hash, node)),
+            },
+        }
+    }
+
+    action any_step(self) -> State {
+        any {
+            any by in TIMES { self.time_passes(by), },
+            any node: Node,
+            order in GIVES[node] { self.sample(node, order), },
+            any lookup in self.running,
+            end: End { self.ends(lookup, end), },
+        }
+    }
+
+    // ---- Rules. They say again what is right, without the flaws.
+
+    fn is_held_back(self, hash: Hash, node: Node) -> Bool {
+        self.rests(hash, node) && !(hash in self.filter.keys())
+    }
+
+    // From the failure that began it, whatever happens in between.
+    fn nobody_rests_longer_than_the_limit(self) -> Bool {
+        all k in self.memory.keys() {
+            self.memory[k].rest > 0 ==> self.#since[k] < LIMIT
+        }
+    }
+
+    // A hash that nobody has tried goes on at once, also if the memory is full.
+    fn who_rests_was_tried(self) -> Bool {
+        all h: Hash,
+        n: Node {
+            self.rests(h, n)
+            ==> exists by: Node {
+                Lookup { hash: h, node: by } in self.#reasons
+            }
+        }
+    }
+
+    // For the hashes that rest by node.
+    fn a_node_speaks_for_itself(self) -> Bool {
+        all h: Hash,
+        n: Node {
+            self.rests(h, n) ==> Lookup { hash: h, node: n } in self.#reasons
+        }
+    }
+
+    fn the_memory_has_a_limit(self) -> Bool {
+        self.memory.keys().len() <= ROOM
+    }
+
+    fn those_to_compare_with_never_rest(self) -> Bool {
+        all h in AS_BEFORE,
+        n: Node {
+            !self.rests(h, n)
+        }
+    }
+
+    // Asking changes nothing.
+    fn only_the_end_of_a_lookup_is_remembered(self, next: State) -> Bool {
+        match next.#event {
+            Sampled { .. } => next.memory == self.memory,
+            TimePassed => next.memory.keys() == self.memory.keys()
+            && all k in self.memory.keys() {
+                next.memory[k].failures == self.memory[k].failures
+            },
+            Ended { lookup,.. } => all k in next.memory.keys() - {key(lookup.hash, lookup.node)} {
+                k in self.memory.keys() && next.memory[k] == self.memory[k]
+            },
+            Nothing => true,
+        }
+    }
+
+    fn each_end_counts_as_it_should(self, next: State) -> Bool {
+        match next.#event {
+            Ended { lookup, end } => {
+                let k = key(lookup.hash, lookup.node);
+                let before = self.failures(k);
+                let same = (k in next.memory.keys()) == (k in self.memory.keys())
+                && (k in self.memory.keys() ==> next.memory[k] == self.memory[k]);
+                let counts = self.has_rest_left(k) && !(lookup.hash in AS_BEFORE);
+                match end {
+                    Found => !(k in next.memory.keys()),
+                    Failed => if counts {
+                        same
+                    } else {
+                        k in next.memory.keys()
+                        && next.memory[k] == Entry {
+                            failures: least(before + 1, RESTS.len()),
+                            rest: rest_after(before),
+                        }
+                    },
+                    Unreadable => if counts {
+                        same
+                    } else {
+                        k in next.memory.keys()
+                        && next.memory[k] == Entry { failures: RESTS.len(), rest: LIMIT }
+                    },
+                    Busy => if counts {
+                        same
+                    } else {
+                        k in next.memory.keys()
+                        && next.memory[k] == Entry { failures: before, rest: PAUSE }
+                    },
+                    NoAnswer => same,
+                    NoRoom => same,
+                }
+            },
+            _ => true,
+        }
+    }
+
+    fn who_makes_room_ends_first(self, next: State) -> Bool {
+        match next.#event {
+            Ended { end,.. } => {
+                let gone = self.memory.keys() - next.memory.keys();
+                end == Found
+                || gone.len() <= 1
+                && (
+                    all k in gone,
+                    other in self.memory.keys() {
+                        self.memory[k].rest <= self.memory[other].rest
+                    }
+                )
+            },
+            _ => true,
+        }
+    }
+
+    // As many go on as may, and none that rests.
+    fn a_sample_is_used(self, next: State) -> Bool {
+        match next.#event {
+            Sampled { node, taken } => {
+                let right = {
+                    h for h in hashes_of(node) if !(h in self.filter.keys())
+                    && (h in AS_BEFORE || !self.has_rest_left(key(h, node)))
+                };
+                taken <= right && taken.len() == least(right.len(), TAKES)
+            },
+            _ => true,
+        }
+    }
+
+    fn a_node_is_asked_soon_for_new_hashes_only(self, next: State) -> Bool {
+        match next.#event {
+            Sampled { node, taken } => {
+                let new = {h for h in taken if self.is_untried(h, node)};
+                next.wait[node] == if new == {} { LATER } else { SOON }
+            },
+            _ => true,
+        }
+    }
+
+    // ---- Progress: a hash that keeps turning up is looked up again and again, until it is found.
+
+    fn is_looked_up(self, hash: Hash) -> Bool {
+        exists l in self.running {
+            l.hash == hash
+        }
+    }
+
+    fn who_keeps_coming_is_looked_up_again() -> Temporal {
+        all h in {h for h: Hash if !(h in AS_BEFORE)} {
+            leads_to(
+                fn(s: State) {
+                    !s.is_looked_up(h)
+                },
+                fn(s: State) {
+                    s.is_looked_up(h) || h in s.saved
+                }
+            )
+        }
+    }
+
+    action a_sample_takes(self, hash: Hash) -> State {
+        any node: Node,
+        order in GIVES[node] {
+            {
+                require hash in self.picked(node, order) && !self.rests(hash, node);
+                self.sample(node, order)
+            },
+        }
+    }
+
+    action a_lookup_ends(self, hash: Hash) -> State {
+        any lookup in self.running,
+        end: End {
+            {
+                require lookup.hash == hash;
+                self.ends(lookup, end)
+            },
+        }
+    }
+
+    fn without_the_event(self) -> State {
+        Self {
+            ..self,
+            #event: Nothing,
+        }
+    }
+
+    // For the model that is only there for the tests on the real code. `spock check` then takes all states for one
+    // and stops, but a test doesn't.
+    fn is_only_for_tests(self) -> Bool {
+        true
+    }
+}
+
+model rests {
+    type Hash = {g, h};
+    type Node = {a, b};
+    const GIVES = {a -> {[g, h], [h, g]}, b -> {[h]}};
+    const RESTS = [2, 3, 4];
+    const PAUSE = 1;
+    const ROOM = 2;
+    const REMEMBERS = 1;
+    const TAKES = 1;
+    const SOON = 1;
+    const LATER = 2;
+    const TIMES = {1};
+    const BY_NODE = {};
+    const AS_BEFORE = {};
+    const FLAWS = {};
+    init = State::init;
+    next = State::any_step;
+    invariants = [
+        State::nobody_rests_longer_than_the_limit,
+        State::who_rests_was_tried,
+        State::the_memory_has_a_limit,
+    ];
+    step_properties = [
+        State::only_the_end_of_a_lookup_is_remembered,
+        State::each_end_counts_as_it_should,
+        State::who_makes_room_ends_first,
+        State::a_sample_is_used,
+        State::a_node_is_asked_soon_for_new_hashes_only,
+    ];
+    view = State::without_the_event;
+    deadlock = false;
+}
+
+// Too little room: there is always one that has to go.
+model full {
+    ..rests;
+    const ROOM = 1;
+}
+
+// One hash rests only for the node that gave it to us, and the other one is as before.
+model groups {
+    ..rests;
+    const RESTS = [2, 3];
+    const BY_NODE = {h};
+    const AS_BEFORE = {g};
+    invariants = [
+        State::nobody_rests_longer_than_the_limit,
+        State::who_rests_was_tried,
+        State::the_memory_has_a_limit,
+        State::those_to_compare_with_never_rest,
+        State::a_node_speaks_for_itself,
+    ];
+}
+
+// With a filter that forgets later than a node is asked again.
+model progress {
+    ..rests;
+    const RESTS = [1, 2];
+    const REMEMBERS = 3;
+    invariants = [];
+    step_properties = [];
+    properties = [State::who_keeps_coming_is_looked_up_again];
+    fairness = [
+        weakly_fair(fn(s: State) { s.time_passes(1) }),
+        all h: Hash {
+            strongly_fair(fn(s: State) { s.a_sample_takes(h) })
+        },
+        all h: Hash {
+            weakly_fair(fn(s: State) { s.a_lookup_ends(h) })
+        },
+    ];
+}
+
+// ---- What it does without the setting, or also with it
+
+model bug_never_rests {
+    ..rests;
+    const FLAWS = {NeverRests};
+    expect = step_property(State::a_sample_is_used);
+}
+
+model bug_filter_renews {
+    ..progress;
+    const FLAWS = {FilterRenews};
+    expect = property(State::who_keeps_coming_is_looked_up_again);
+}
+
+model bug_soon_for_the_same {
+    ..rests;
+    const FLAWS = {SoonForTheSame};
+    expect = step_property(State::a_node_is_asked_soon_for_new_hashes_only);
+}
+
+// ---- Others that are wrong, each in one way
+
+model bug_rests_for_ever {
+    ..rests;
+    const FLAWS = {RestsForEver};
+    expect = invariant(State::nobody_rests_longer_than_the_limit);
+}
+
+model bug_never_looks_again {
+    ..progress;
+    const FLAWS = {RestsForEver};
+    expect = property(State::who_keeps_coming_is_looked_up_again);
+}
+
+model bug_skips_renew_the_rest {
+    ..rests;
+    const FLAWS = {SkipsRenewTheRest};
+    step_properties = [];
+    expect = invariant(State::nobody_rests_longer_than_the_limit);
+}
+
+model bug_asking_is_remembered {
+    ..rests;
+    const FLAWS = {SkipsRenewTheRest};
+    invariants = [];
+    expect = step_property(State::only_the_end_of_a_lookup_is_remembered);
+}
+
+model bug_rests_double_without_limit {
+    ..rests;
+    const FLAWS = {RestsDoubleWithoutLimit};
+    step_properties = [];
+    expect = invariant(State::nobody_rests_longer_than_the_limit);
+}
+
+model bug_failure_in_a_rest_counts {
+    ..rests;
+    const FLAWS = {FailureInARestCounts};
+    step_properties = [];
+    expect = invariant(State::nobody_rests_longer_than_the_limit);
+}
+
+model bug_busy_is_a_failure {
+    ..rests;
+    const FLAWS = {BusyIsAFailure};
+    expect = step_property(State::each_end_counts_as_it_should);
+}
+
+model bug_unreadable_is_a_failure {
+    ..rests;
+    const FLAWS = {UnreadableIsAFailure};
+    expect = step_property(State::each_end_counts_as_it_should);
+}
+
+model bug_silence_is_a_failure {
+    ..rests;
+    const FLAWS = {SilenceIsAFailure};
+    invariants = [];
+    expect = step_property(State::each_end_counts_as_it_should);
+}
+
+model bug_full_forgets_the_new {
+    ..full;
+    const FLAWS = {FullForgetsTheNew};
+    expect = step_property(State::each_end_counts_as_it_should);
+}
+
+model bug_full_says_all_rest {
+    ..full;
+    const FLAWS = {FullSaysAllRest};
+    step_properties = [];
+    expect = invariant(State::who_rests_was_tried);
+}
+
+model bug_the_longest_makes_room {
+    ..rests;
+    type Hash = {g, h, i};
+    const GIVES = {a -> {[g, h, i], [h, i, g], [i, g, h]}, b -> {[]}};
+    const FLAWS = {TheLongestMakesRoom};
+    expect = step_property(State::who_makes_room_ends_first);
+}
+
+model bug_resting_take_a_slot {
+    ..rests;
+    const FLAWS = {RestingTakeASlot};
+    expect = step_property(State::a_sample_is_used);
+}
+
+model bug_refuses_everything {
+    ..rests;
+    const FLAWS = {RefusesEverything};
+    invariants = [];
+    expect = step_property(State::a_sample_is_used);
+}
+
+model bug_never_soon {
+    ..rests;
+    const FLAWS = {NeverSoon};
+    expect = step_property(State::a_node_is_asked_soon_for_new_hashes_only);
+}
+
+model bug_nodes_speak_for_others {
+    ..groups;
+    const FLAWS = {NodesSpeakForOthers};
+    step_properties = [];
+    expect = invariant(State::a_node_speaks_for_itself);
+}
+
+// ---- The real code takes the steps
+
+// A tick is ten minutes, and the rests are those of the crawler. One hash rests for everybody, one only for the node
+// that gave it to us, and one is as before.
+model driven {
+    ..groups;
+    type Hash = {g, h, i};
+    const GIVES = {
+        a -> {[g, h, i], [g, i, h], [h, g, i], [h, i, g], [i, g, h], [i, h, g]},
+        b -> {[h, i], [i, h]},
+    };
+    const RESTS = [6, 12, 24, 36];
+    const REMEMBERS = 3;
+    const TAKES = 2;
+    const TIMES = {1, 5, 30};
+    invariants = [];
+    step_properties = [];
+    view = State::is_only_for_tests;
+}
+
+// The Rust crawler still asks a node sooner for any hash that goes on, also for one that failed before.
+model driven_rust {
+    ..driven;
+    const FLAWS = {SoonForTheSame};
+}
+
+test rust_crawler {
+    model = driven_rust;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-hash-rest-rust.sh";
+    args = ["right"];
+    seeds = 100;
+    steps = 60;
+    disabled_every = 5;
+}
+
+// The crawler without the setting.
+test bug_rust_crawler_never_rests {
+    ..rust_crawler;
+    args = ["never-rests"];
+    expect = diverges;
+}
+
+test bug_rust_crawler_refuses_everything {
+    ..rust_crawler;
+    args = ["refuses-everything"];
+    expect = diverges;
+}
+
+test bug_rust_crawler_busy_is_a_failure {
+    ..rust_crawler;
+    args = ["busy-is-a-failure"];
+    expect = diverges;
+}
+
+test bug_rust_crawler_unreadable_is_a_failure {
+    ..rust_crawler;
+    args = ["unreadable-is-a-failure"];
+    expect = diverges;
+}
+
+test bug_rust_crawler_silence_is_a_failure {
+    ..rust_crawler;
+    args = ["silence-is-a-failure"];
+    expect = diverges;
+}
+
+test bug_rust_crawler_skips_renew_the_rest {
+    ..rust_crawler;
+    args = ["skips-renew-the-rest"];
+    expect = diverges;
+}
+
+test bug_rust_crawler_filter_renews {
+    ..rust_crawler;
+    args = ["filter-renews"];
+    expect = diverges;
+}
+
+// The memory has room for two, so this also shows that the runs get there.
+test bug_rust_crawler_full_forgets_the_new {
+    ..rust_crawler;
+    args = ["full-forgets-the-new"];
+    expect = diverges;
+}
+
+// The model says how it should be, so the crawler as it is can't follow it.
+test bug_rust_crawler_soon_for_the_same {
+    ..rust_crawler;
+    model = driven;
+    expect = diverges;
+}

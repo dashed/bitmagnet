@@ -41,6 +41,14 @@ struct Server {
 
 impl Server {
     async fn start(connections: u32) -> Self {
+        Self::with(connections, |options| options).await
+    }
+
+    /// The reads connect with the options that `change` makes of those of the test.
+    async fn with(
+        connections: u32,
+        change: impl FnOnce(PgConnectOptions) -> PgConnectOptions,
+    ) -> Self {
         static SERVERS: AtomicUsize = AtomicUsize::new(0);
         let alone = ONE_AT_A_TIME.lock().await;
         ENDS.lock().unwrap().clear();
@@ -52,7 +60,7 @@ impl Server {
         let name = format!("racer_pg_{}_{number}", std::process::id());
         let pool = PgPoolOptions::new()
             .max_connections(connections)
-            .connect_with(options.clone().application_name(&name))
+            .connect_with(change(options.clone().application_name(&name)))
             .await
             .expect("connect");
         let mut admin = PgConnection::connect_with(&options).await.expect("connect");
@@ -90,6 +98,9 @@ impl Server {
             .racer
             .fetch_all(until, statement(first), statement(second));
         let (rows, snapshot) = answer.await?;
+        // As a search does, which asks for more about its rows.
+        let more = snapshot.fetch_all(sqlx::query("SELECT 1")).await;
+        let (_, snapshot) = more.expect("the snapshot is still there");
         snapshot.end().await?;
         Ok(rows[0].get("answer"))
     }
@@ -178,11 +189,38 @@ async fn a_loser_that_ignores_a_cancel_keeps_no_connection() {
         (IGNORES_A_CANCEL, ANSWERS, 1),
         ("SELECT 2 AS answer FROM pg_sleep(0.5)", IGNORES_A_CANCEL, 2),
     ] {
-        let read = server.read(SOON, first, second).await;
+        // An endless cancel can spend the deadline either before or just after the winner
+        // gets its snapshot back. Check the whole read before that deadline.
+        let read = tokio::time::timeout(SOON, server.read(SOON * 2, first, second))
+            .await
+            .expect("cancel held up the read");
         assert_eq!(read.expect("an answer"), answer);
         let next = server.read(SOON, TAKES_LONG, ANSWERS).await;
         assert_eq!(next.expect("the next answer"), 1);
         let since = Real::now();
+        while !server.busy().await.is_empty() {
+            assert!(since.elapsed() < SOON, "{:?}", server.busy().await);
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// PostgreSQL looks at who logged in. So a superuser who then takes a smaller role on may not cancel
+/// what their own other connection does. Then that connection is closed, and the answer stays.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn a_cancel_that_is_refused_takes_no_answer_away() {
+    let smaller = |options: PgConnectOptions| options.options([("role", "pg_monitor")]);
+    let mut server = Server::with(2, smaller).await;
+    let slow_answer = "SELECT 2 AS answer FROM pg_sleep(0.5)";
+    for (first, second, answer, end) in [
+        (TAKES_LONG, ANSWERS, 1, Second::Won),
+        (slow_answer, TAKES_LONG, 2, Second::Lost),
+    ] {
+        let since = Real::now();
+        let read = server.read(SOON, first, second).await;
+        assert_eq!(read.expect("the answer"), answer);
+        assert_eq!(server.end_of_the_second(), Some(end));
         while !server.busy().await.is_empty() {
             assert!(since.elapsed() < SOON, "{:?}", server.busy().await);
             sleep(Duration::from_millis(20)).await;

@@ -26,7 +26,7 @@ edits = [
   { old = "let snapshot = end(*backend, over, snapshot).await?;", new = "let _ = (backend, over);" },
 ]
 caught_by = [
-  { program = "racer", driver = "the_racer", ends = "diverges", at = "answers_it" },
+  { program = "racer", driver = "a_second_statement_loses", ends = "diverges", at = "answers_it" },
   { program = "left_behind", test = "both_connections_come_back", message = "pg_sleep(0.5), SELECT 1 AS answer FROM pg_sleep(600): [(" },
 ]
 
@@ -77,7 +77,7 @@ edits = [
 ''' },
 ]
 caught_by = [
-  { program = "racer", driver = "the_racer", ends = "diverges", at = "gets_late" },
+  { program = "racer", driver = "a_second_statement_fails", ends = "diverges", at = "fails" },
 ]
 
 [[bugs]]
@@ -117,7 +117,17 @@ edits = [
   { old = "const CANCELS: usize = 20;", new = "const CANCELS: usize = usize::MAX;" },
 ]
 caught_by = [
-  { program = "left_behind", test = "a_loser_that_ignores_a_cancel_keeps_no_connection", message = "an answer: TimedOut" },
+  { program = "left_behind", test = "a_loser_that_ignores_a_cancel_keeps_no_connection", message = "cancel held up the read: Elapsed(())" },
+]
+
+[[bugs]]
+name = "a cancel that PostgreSQL refuses takes the answer away"
+file = "crates/bitmagnet-db/src/racer.rs"
+edits = [
+  { old = "let (answer, still) = winner.attempt(cancel).await?;", new = "let (answer, still) = winner.fetch_all(cancel).await.map(|(rows, still)| (Ok::<_, sqlx::Error>(rows), still))?;" },
+]
+caught_by = [
+  { program = "left_behind", test = "a_cancel_that_is_refused_takes_no_answer_away", message = "permission denied to cancel query" },
 ]
 
 [[bugs]]
@@ -133,7 +143,7 @@ edits = [
 ''' },
 ]
 caught_by = [
-  { program = "racer", driver = "the_racer", ends = "diverges", at = "answers_it" },
+  { program = "racer", driver = "a_second_statement_loses", ends = "diverges", at = "answers_it" },
   { program = "left_behind", test = "both_connections_come_back", message = "pg_sleep(0.5), SELECT 1 AS answer FROM pg_sleep(600)" },
 ]
 

@@ -12,6 +12,7 @@ mod health;
 mod input;
 mod json;
 mod measure;
+mod metrics;
 mod queue;
 mod search;
 mod tags;
@@ -33,7 +34,7 @@ pub use endpoint::Api;
 pub struct Server {
     /// Finds torrents.
     pub torrents: Arc<dyn TorrentSearch>,
-    /// Knows all about one torrent, the tags, and the jobs of the queues.
+    /// Knows all about one torrent, the tags, the jobs of the queues, and how many there were.
     pub catalog: Catalog,
     /// Makes what a user changes. Without it, the server refuses every change.
     pub changes: Option<Changes>,
@@ -56,6 +57,8 @@ impl Api {
             .add::<torrent::ListTorrentFiles>()
             .add::<tags::SuggestTags>()
             .add::<queue::ListQueueJobs>()
+            .add::<metrics::GetQueueMetrics>()
+            .add::<metrics::GetTorrentMetrics>()
             .add::<health::GetHealth>()
             .add::<Change<change::ChangeTags>>()
             .add::<Change<change::ReprocessTorrents>>()

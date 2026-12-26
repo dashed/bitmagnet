@@ -111,9 +111,9 @@ export function QueueAdminSection() {
         message: t("queue.admin.purgeSuccess"),
       });
     },
-    onUnknown: () => {
+    onUnclear: (outcome) => {
       setPurgeDialogOpen(false);
-      notify({ message: t("changes.unknown"), tone: "error" });
+      notify({ message: t(`changes.${outcome}`), tone: "error" });
     },
   });
   const reprocess = useChange("reprocessMany", {
@@ -131,9 +131,9 @@ export function QueueAdminSection() {
         message: t("queue.admin.reprocessSuccess"),
       });
     },
-    onUnknown: () => {
+    onUnclear: (outcome) => {
       setReprocessDialogOpen(false);
-      notify({ message: t("changes.unknown"), tone: "error" });
+      notify({ message: t(`changes.${outcome}`), tone: "error" });
     },
   });
 

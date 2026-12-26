@@ -1,8 +1,9 @@
 //! The part of the crawler that saves torrents: the real
 //! [`DhtPersistTorrentWorker`] with its real PostgreSQL adapters.
 //!
-//! All its connections go through [`CommitProxy`], which holds each `BEGIN` until
-//! the test lets it go, and each `COMMIT` until the test says how it ends.
+//! The connections of its writer go through [`CommitProxy`], which holds each `BEGIN`
+//! until the test lets it go, and each `COMMIT` until the test says how it ends. What it
+//! asks before it saves goes through a [`Proxy`] that can fall silent.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroUsize;
@@ -12,12 +13,13 @@ use std::time::{Duration, Instant};
 use bitmagnet_db::PgPool;
 use bitmagnet_dht::{dht_scrape_channel, DhtScrapeReceiver, Id20};
 use bitmagnet_dht_crawler::{
-    dht_persist_torrent_channel, DhtPersistTorrentInput, DhtPersistTorrentRequest,
-    DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig, DhtPersistTorrentWorkerExit,
-    DhtPersistTorrentWorkerStats, DhtPersistTorrentWorkerStatsHandle, DhtTorrentPlanConfig,
-    PgDhtTorrentBatchWriter, PgDhtTorrentV2Lookup, PgSaveLimits,
+    dht_persist_torrent_channel, DhtInfoHashBlockFilter, DhtLookupError, DhtPersistTorrentInput,
+    DhtPersistTorrentRequest, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
+    DhtPersistTorrentWorkerExit, DhtPersistTorrentWorkerStats, DhtPersistTorrentWorkerStatsHandle,
+    DhtSaveFilter, DhtTorrentPlanConfig, PgBlockedTorrents, PgDhtTorrentBatchWriter,
+    PgDhtTorrentTriageLookup, PgDhtTorrentV2Lookup, PgSaveLimits,
 };
-use bitmagnet_metainfo::parse_info_bytes;
+use bitmagnet_metainfo::CheckedInfo;
 use sha1::{Digest as _, Sha1};
 use sqlx::postgres::{PgPoolOptions, PgSslMode};
 use tokio::sync::oneshot;
@@ -25,8 +27,11 @@ use tokio::task::JoinHandle;
 
 use super::commit_proxy::{Begin, CommitProxy, Fate, Held};
 use super::database::{hex, Database};
+use super::proxy::Proxy;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
+/// How long it waits for the answer to a question. An answer that takes longer only costs time.
+const ANSWER_WITHIN: Duration = Duration::from_millis(500);
 
 /// The crawler lists at most this many files of a torrent.
 pub(super) const FILES: u64 = 3;
@@ -92,6 +97,8 @@ pub(super) struct Crawler {
     /// As PostgreSQL knows it.
     pub(super) name: String,
     proxy: CommitProxy,
+    /// What it asks goes through here.
+    questions: Arc<Proxy>,
     held: Option<Held>,
     begin: Option<Begin>,
     input: DhtPersistTorrentInput,
@@ -110,13 +117,7 @@ pub(super) struct Crawler {
 impl Crawler {
     /// A crawler that saves as soon as it has this many requests, and has all the time of the test for it.
     pub(super) async fn start(database: &Database, name: &str, batch_limit: usize) -> Self {
-        let limits = PgSaveLimits {
-            work: 10 * TIMEOUT,
-            lock: 10 * TIMEOUT,
-            answer: 10 * TIMEOUT,
-        };
-        let set = |writer: PgDhtTorrentBatchWriter| writer.with_limits(limits);
-        Self::start_with(database, name, batch_limit, set).await
+        Self::start_with(database, name, batch_limit, with_time).await
     }
 
     /// As [`Self::start`], with another setting of its writer.
@@ -126,17 +127,49 @@ impl Crawler {
         batch_limit: usize,
         set: impl FnOnce(PgDhtTorrentBatchWriter) -> PgDhtTorrentBatchWriter,
     ) -> Self {
+        Self::start_as(database, name, batch_limit, false, set).await
+    }
+
+    /// As [`Self::start`], with a mistake: it takes no answer for a good one.
+    pub(super) async fn start_that_goes_on(
+        database: &Database,
+        name: &str,
+        batch_limit: usize,
+    ) -> Self {
+        Self::start_as(database, name, batch_limit, true, with_time).await
+    }
+
+    async fn start_as(
+        database: &Database,
+        name: &str,
+        batch_limit: usize,
+        goes_on: bool,
+        set: impl FnOnce(PgDhtTorrentBatchWriter) -> PgDhtTorrentBatchWriter,
+    ) -> Self {
+        let (questions, options) = Proxy::start(database.options.clone()).await;
+        let asks = PgPoolOptions::new()
+            .max_connections(2)
+            .connect_lazy_with(options);
+        let blocked =
+            Arc::new(PgBlockedTorrents::new(asks.clone()).with_answer_within(ANSWER_WITHIN));
+        let saved = PgDhtTorrentTriageLookup::new(asks.clone()).with_answer_within(ANSWER_WITHIN);
+        let filter: Arc<dyn DhtInfoHashBlockFilter> = if goes_on {
+            Arc::new(GoesOn(blocked.clone()))
+        } else {
+            blocked.clone()
+        };
+        let lookup = PgDhtTorrentV2Lookup::new(asks).with_answer_within(ANSWER_WITHIN);
         let proxy = CommitProxy::before_transactions(server(database).await).await;
         let name = format!("crawler {name}");
         let pool = pool_through(&proxy, database, &name);
-        let writer = PgDhtTorrentBatchWriter::new(pool.clone());
+        let writer = PgDhtTorrentBatchWriter::new(pool);
         let (input, requests) = dht_persist_torrent_channel();
         let (scrape, scrapes) = dht_scrape_channel();
         let (worker, stats) = DhtPersistTorrentWorker::with_config(
             requests,
             scrape,
-            database.save_filter.clone(),
-            Arc::new(PgDhtTorrentV2Lookup::new(pool)),
+            DhtSaveFilter::new(filter, blocked, Arc::new(saved)),
+            Arc::new(lookup),
             Arc::new(set(writer)),
             DhtPersistTorrentWorkerConfig {
                 batch_limit: NonZeroUsize::new(batch_limit).expect("a batch"),
@@ -153,6 +186,7 @@ impl Crawler {
         Self {
             name,
             proxy,
+            questions,
             held: None,
             begin: None,
             input,
@@ -185,6 +219,11 @@ impl Crawler {
         database: &Database,
         torrents: &[DhtPersistTorrentRequest],
     ) {
+        self.give(torrents).await;
+        assert_eq!(self.go_on(database).await, Stop::Rests, "before it begins");
+    }
+
+    async fn give(&mut self, torrents: &[DhtPersistTorrentRequest]) {
         assert!(self.held.is_none(), "it has a batch already");
         assert!((1..=self.batch_limit).contains(&torrents.len()));
         (self.batch, self.before) = (torrents.len(), Counted::of(&self.stats.snapshot()));
@@ -195,7 +234,33 @@ impl Crawler {
                 .await
                 .expect("the crawler takes requests");
         }
+    }
+
+    /// Hands it a batch, and gives no answer to what it asks about it. Returns whether it asks again.
+    pub(super) async fn save_unanswered(&mut self, torrents: &[DhtPersistTorrentRequest]) -> bool {
+        self.questions.hold_after(0);
+        let before = self.stats.snapshot().asked_again;
+        self.give(torrents).await;
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Some(begin) = self.proxy.begin() {
+                self.begin = Some(begin);
+                return false;
+            }
+            if self.stats.snapshot().asked_again > before {
+                return true;
+            }
+            assert!(!self.task.is_finished(), "the crawler has ended");
+            assert!(Instant::now() < deadline, "the crawler does not give up");
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+    }
+
+    /// Now it gets its answer, and runs until it stops.
+    pub(super) async fn answered(&mut self, database: &Database) -> Stop {
+        self.questions.open();
         assert_eq!(self.go_on(database).await, Stop::Rests, "before it begins");
+        self.again(database).await
     }
 
     /// Lets it begin the next attempt, and run until a trigger puts it to sleep.
@@ -297,6 +362,28 @@ impl Crawler {
     }
 }
 
+/// All the time of the test.
+fn with_time(writer: PgDhtTorrentBatchWriter) -> PgDhtTorrentBatchWriter {
+    writer.with_limits(PgSaveLimits {
+        work: 10 * TIMEOUT,
+        lock: 10 * TIMEOUT,
+        answer: 10 * TIMEOUT,
+    })
+}
+
+/// The filter of a crawler that takes no answer for a good one.
+struct GoesOn(Arc<PgBlockedTorrents>);
+
+#[async_trait::async_trait]
+impl DhtInfoHashBlockFilter for GoesOn {
+    async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, DhtLookupError> {
+        match self.0.filter(info_hashes).await {
+            Err(DhtLookupError::NoAnswer { .. }) => Ok(info_hashes.to_vec()),
+            answer => answer,
+        }
+    }
+}
+
 /// Saves one batch without a proxy, and returns what the crawler counted.
 pub(super) async fn save_directly(
     database: &Database,
@@ -374,8 +461,9 @@ pub(super) fn request_as(hash: [u8; 20], raw_info: &[u8]) -> DhtPersistTorrentRe
         info_hash: Id20::from_slice(&hash).expect("20 bytes"),
         source_node_addr: SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 6_881)),
         meta_info: Arc::new(
-            parse_info_bytes(hash, raw_info)
-                .expect("valid metainfo")
+            CheckedInfo::new(hash, raw_info)
+                .and_then(CheckedInfo::admit)
+                .expect("a torrent that may be saved")
                 .into(),
         ),
     }

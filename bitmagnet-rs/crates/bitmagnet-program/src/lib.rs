@@ -17,6 +17,8 @@
 //! The program ends within its limit whatever its work, a client or a closer does. There is one
 //! bound to that: tokio must get to run. If the work blocks every thread of it, nobody hears a
 //! signal either.
+//!
+//! A command that does one thing and then ends by itself has [`run_command`] instead.
 
 mod frame;
 mod grpc;
@@ -414,6 +416,57 @@ where
     Ended { is_clean }
 }
 
+/// Runs a command that does one thing and then ends by itself, such as an import.
+///
+/// `work` has to end soon after [`Stop::asked`]. At [`Stop::time_is_up`] it has to say what it has not
+/// done. If it is still there a little later, it is dropped, and that is an error. The time of `limit`
+/// begins with the first signal, and a second one means that it is over.
+///
+/// `work` runs in a task of its own. So the limit holds also if it blocks its thread, as when nobody
+/// reads what it prints.
+///
+/// # Errors
+///
+/// What `work` returns, or that it was dropped or panicked. Or the command could not start, because
+/// it would hear no signal.
+///
+/// ```no_run
+/// use bitmagnet_program::{run_command, StopLimit};
+///
+/// fn main() -> anyhow::Result<()> {
+///     let limit = StopLimit::Whole(std::time::Duration::from_secs(20));
+///     let counted = run_command(limit, |stop| async move {
+///         let mut asked = Box::pin(stop.asked());
+///         let mut counted = 0_u64;
+///         loop {
+///             tokio::select! {
+///                 () = &mut asked => return Ok(counted),
+///                 () = tokio::task::yield_now() => counted += 1,
+///             }
+///         }
+///     })?;
+///     println!("{counted}");
+///     Ok(())
+/// }
+/// ```
+pub fn run_command<T, W>(limit: StopLimit, work: impl FnOnce(Stop) -> W) -> anyhow::Result<T>
+where
+    T: Send + 'static,
+    W: Future<Output = anyhow::Result<T>> + Send + 'static,
+{
+    let runtime = ImpatientRuntime::new()?;
+    runtime.get().block_on(async {
+        let signals = Signals::install().context("could not install the signal handlers")?;
+        let stop = Stop::new(Times::new(Duration::ZERO, limit));
+        let _hears_signals = frame::hear(signals, &stop);
+        let mut work = Task::spawn(work(stop.clone()));
+        let ended = work.ends_before(stop.time_to_drop()).await;
+        ended
+            .context("the command did not end in time after a signal, and was dropped")?
+            .context("the command panicked")?
+    })
+}
+
 fn try_run<H, F>(program: Program<H>, start: F) -> anyhow::Result<(Report, usize)>
 where
     H: Http,
@@ -502,6 +555,9 @@ impl Drop for ImpatientRuntime {
     }
 }
 
+#[cfg(test)]
+#[path = "../../bitmagnet-common/tests/support/address.rs"]
+mod address;
 #[cfg(test)]
 mod drive;
 #[cfg(test)]

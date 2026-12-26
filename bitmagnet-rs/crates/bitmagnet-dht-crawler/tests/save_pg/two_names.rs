@@ -6,8 +6,7 @@
 //! which hashes are blocked. The driver itself is the nodes that name hashes, the peers
 //! that have every torrent, and somebody who deletes torrents.
 
-use std::collections::BTreeMap;
-use std::error::Error;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -16,19 +15,19 @@ use std::time::Duration;
 use anyhow::{bail, ensure, Context as _, Result};
 use async_trait::async_trait;
 use bitmagnet_blocking::delete_and_block;
-use bitmagnet_db::PgPool;
+use bitmagnet_db::{PgPool, Reader};
 use bitmagnet_dht::{
     dht_get_peers_channel, dht_info_hash_triage_channel, dht_scrape_channel,
     DhtInfoHashTriageRequest, Id20,
 };
 use bitmagnet_dht_crawler::{
-    dht_persist_torrent_channel, DhtInfoHashBlockFilter, DhtInfoHashTriageWorker,
+    dht_persist_torrent_channel, DhtInfoHashBlockFilter, DhtInfoHashTriageWorker, DhtLookupError,
     DhtPersistTorrentRequest, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
     DhtPersistTorrentWorkerExit, DhtPersistTorrentWorkerStatsHandle, DhtSaveFilter,
-    DhtTorrentTriageLookup, PgBlockedTorrents, PgDhtTorrentBatchWriter, PgDhtTorrentTriageLookup,
-    PgDhtTorrentV2Lookup,
+    DhtTorrentTriageLookup, DhtTorrentTriageRow, PgBlockedTorrents, PgDhtTorrentBatchWriter,
+    PgDhtTorrentTriageLookup, PgDhtTorrentV2Lookup,
 };
-use bitmagnet_metainfo::parse_info_bytes;
+use bitmagnet_metainfo::CheckedInfo;
 use bitmagnet_model::InfoHash;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -79,10 +78,7 @@ struct Filter {
 
 #[async_trait]
 impl DhtInfoHashBlockFilter for Filter {
-    async fn filter(
-        &self,
-        info_hashes: &[Id20],
-    ) -> Result<Vec<Id20>, Box<dyn Error + Send + Sync>> {
+    async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, DhtLookupError> {
         let blocked = PgBlockedTorrents::new(self.pool.clone());
         let mut allowed = blocked.filter(info_hashes).await?;
         allowed.retain(|hash| !self.wrong_about.lock().unwrap().contains(hash));
@@ -91,13 +87,34 @@ impl DhtInfoHashBlockFilter for Filter {
             Mistake::BlocksAlthoughThereIsARow => {
                 for (asked_for, all) in &self.asked_for {
                     if !all.iter().all(|hash| allowed.contains(hash)) {
-                        delete_and_block(&self.pool, &[model_hash(*asked_for)]).await?;
+                        delete_and_block(&self.pool, &[model_hash(*asked_for)])
+                            .await
+                            .map_err(|error| DhtLookupError::Unusable {
+                                source: error.into(),
+                            })?;
                     }
                 }
             }
             _ => {}
         }
         Ok(allowed)
+    }
+}
+
+/// The real lookup, but it doesn't know that a torrent can have another hash.
+struct KnowsOneName(PgDhtTorrentTriageLookup);
+
+#[async_trait]
+impl DhtTorrentTriageLookup for KnowsOneName {
+    async fn lookup(
+        &self,
+        info_hashes: &[Id20],
+    ) -> Result<Vec<DhtTorrentTriageRow>, DhtLookupError> {
+        self.0.lookup(info_hashes).await
+    }
+
+    async fn saved_under_other_hash(&self, _: &[Id20]) -> Result<HashSet<Id20>, DhtLookupError> {
+        Ok(HashSet::new())
     }
 }
 
@@ -335,11 +352,6 @@ impl Drive {
             return Ok(false);
         }
         let pool = &self.database.pool;
-        // Then the triage can't find the other hash, and goes on as it did before.
-        if self.mistake == Mistake::TriageKnowsOneName {
-            let sql = "ALTER TABLE torrents RENAME info_hash_v1 TO hidden";
-            sqlx::query(sql).execute(pool).await?;
-        }
         let (input, requests) = dht_info_hash_triage_channel(1.try_into()?);
         let (get_peers, mut asked_for) = dht_get_peers_channel();
         let (scrape, _scrapes) = dht_scrape_channel();
@@ -349,7 +361,11 @@ impl Drive {
             mistake: Mistake::None,
             asked_for: Vec::new(),
         });
-        let lookup = Arc::new(PgDhtTorrentTriageLookup::new(pool.clone()));
+        let lookup = PgDhtTorrentTriageLookup::new(pool.clone());
+        let lookup: Arc<dyn DhtTorrentTriageLookup> = match self.mistake {
+            Mistake::TriageKnowsOneName => Arc::new(KnowsOneName(lookup)),
+            _ => Arc::new(lookup),
+        };
         let (worker, _stats) =
             DhtInfoHashTriageWorker::new(requests, get_peers, scrape, filter, lookup);
         let request = DhtInfoHashTriageRequest {
@@ -359,10 +375,6 @@ impl Drive {
         input.send(request).await?;
         drop(input);
         tokio::time::timeout(TIMEOUT, worker.run(std::future::pending())).await?;
-        if self.mistake == Mistake::TriageKnowsOneName {
-            let sql = "ALTER TABLE torrents RENAME hidden TO info_hash_v1";
-            sqlx::query(sql).execute(pool).await?;
-        }
         if asked_for.try_recv().is_ok() {
             self.waiting.push(hash);
         }
@@ -497,8 +509,9 @@ impl Drive {
     /// The hashes that are blocked for every process.
     async fn blocked(&self) -> Result<Vec<Hash>> {
         let hashes: Vec<_> = all().map(|hash| model_hash(self.id(&hash))).collect();
-        let mut connection = self.database.pool.acquire().await?;
-        let blocked = bitmagnet_blocking::blocked(&mut connection, &hashes).await?;
+        let soon = tokio::time::Instant::now() + Duration::from_secs(60);
+        let reader = Reader::until(&self.database.pool, soon);
+        let blocked = bitmagnet_blocking::blocked(reader, &hashes).await?;
         Ok(all()
             .filter(|hash| blocked.contains(&model_hash(self.id(hash))))
             .collect())
@@ -517,11 +530,11 @@ impl Drive {
 
     fn torrent(&self, hash: &Hash) -> DhtPersistTorrentRequest {
         let (info_hash, raw) = (self.id(hash), self.info(&hash.torrent));
-        let info = parse_info_bytes(*info_hash.as_bytes(), raw.as_bytes());
+        let info = CheckedInfo::new(*info_hash.as_bytes(), raw.as_bytes());
         DhtPersistTorrentRequest {
             info_hash,
             source_node_addr: SocketAddr::from(SOURCE),
-            meta_info: Arc::new(info.expect("a hybrid").into()),
+            meta_info: Arc::new(info.and_then(CheckedInfo::admit).expect("a hybrid").into()),
         }
     }
 
@@ -534,7 +547,7 @@ impl Drive {
             "p".repeat(20),
         );
         format!(
-            "d9:file treed{name}d0:d6:lengthi1e11:pieces root32:{root}eee6:lengthi1e\
+            "d9:file treed{name}d0:d6:lengthi1024e11:pieces root32:{root}eee6:lengthi1024e\
              12:meta versioni2e4:name{name}12:piece lengthi16384e6:pieces20:{piece}e"
         )
     }

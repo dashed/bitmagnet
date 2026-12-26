@@ -5,9 +5,9 @@ HTTP, with one endpoint for each thing the app does. Go keeps `/graphql` until G
 stays the reference for what an answer contains.
 
 The API is `bitmagnet-rs/crates/bitmagnet-api`. It answers `Version`, `TorrentContentSearch`,
-`TorrentDetail`, `TorrentFiles`, `TorrentSuggestTags`, `QueueJobs` and `HealthCheck` so far. It has no
-image, and no user: the React app still sends GraphQL. The tables below were read from the code at
-`62570c98`.
+`TorrentDetail`, `TorrentFiles`, `TorrentSuggestTags`, `QueueJobs`, `QueueMetrics`, `TorrentMetrics`
+and `HealthCheck` so far. It has no image, and no user: the React app still sends GraphQL. The tables
+below were read from the code at `62570c98`.
 
 ## What the React app reads
 
@@ -20,8 +20,8 @@ The 12 queries are in `webui-react/src/graphql/operations/`. The Rust files are 
 | `TorrentDetail`        | torrent page, for one info hash                  | the same search, by info hash, always from PostgreSQL. Four fields of `content` stay empty, see below. The JSON API: `catalog/detail.rs` | `POST /api/torrents/detail`                                  |
 | `TorrentFiles`         | torrent page, for one info hash                  | `catalog/stored_files.rs` in `bitmagnet-service`, for both APIs                                                                          | `POST /api/torrents/files`                                   |
 | `TorrentSuggestTags`   | tag editor                                       | `catalog.rs` in `bitmagnet-service`, for both APIs, at most 10                                                                           | `POST /api/torrents/tags/suggest`                            |
-| `TorrentMetrics`       | dashboard                                        | `schema/metrics.rs` and `schema/torrent_sources.rs`, PostgreSQL                                                                          | `GET /api/torrents/metrics`                                  |
-| `QueueMetrics`         | dashboard, queue page                            | `schema/metrics.rs`, PostgreSQL                                                                                                          | `GET /api/queue/metrics`                                     |
+| `TorrentMetrics` | dashboard | `catalog/metrics.rs` in `bitmagnet-service`, for both APIs | `POST /api/torrents/metrics` |
+| `QueueMetrics` | dashboard, queue page | the same | `POST /api/queue/metrics` |
 | `QueueJobs` | dashboard, queue page | `catalog/queue_jobs.rs` in `bitmagnet-service`, for both APIs | `POST /api/queue/jobs` |
 | `FileSearch`           | search page, "files" mode                        | `schema/search_resolvers.rs`: the path index, or the `filesearch` service                                                                | `POST /api/files/search`                                     |
 | `PathTypeahead`        | search page, "paths" mode                        | `schema/search_resolvers.rs`: suggest, the path index, or the `filesearch` service, in this order                                        | `GET /api/paths`                                             |
@@ -179,6 +179,32 @@ but for this, which is meant:
 A job that has not run counts as the latest if the list is ordered by `ranAt`, in Go too. This read
 changes nothing, so there is no Spock model of it.
 
+## How many jobs and torrents there were
+
+`Catalog::job_metrics` and `Catalog::torrent_metrics` count by minute, hour or day. A bucket is named by
+its first moment, and a day begins at midnight UTC. A bucket in which nothing happened is not in the
+answer. An answer that would have more than 50,000 buckets is refused, since a part of it would look like
+all of it. The answer about torrents also lists every source, as the dashboard shows both together.
+
+`go_parity/metrics.rs` compares the answers with Go's. They are equal but for the form of one value: how
+long jobs waited is a number of seconds (`waitedSeconds`), where Go writes `PT1M11.5S`.
+
+The time of a job is when it ran, or when it was made if it is `pending`. With a start or an end, Go
+used to count jobs of any time, queue and status, because its conditions with `OR` had no parentheses.
+That is repaired in Go too.
+
+**Torrents are counted for eight days at once at the most.** This differs from Go, which counts them from
+the beginning if a request has no start time. Each torrent of that time is read, so on a large database all
+of them would take longer than a request may, and every such request would end without an answer. The API
+refuses it at once and says why. The longest time that the dashboard needs is a week. To count all of them,
+the database would have to keep a number for each day.
+
+One request at a time counts torrents, as PostgreSQL can work on a week for seconds. Another one waits for a
+quarter of the time limit, and then gets `busy`. A count whose request has ended keeps its turn until
+PostgreSQL has finished, so asking again and again does not start several.
+
+These reads change nothing, so there is no Spock model of them.
+
 ## What a server says about its health
 
 `Health` in `bitmagnet-service` asks PostgreSQL every 30 seconds, and gives it 5 seconds for an answer.
@@ -324,6 +350,37 @@ The Rust GraphQL server uses the same code. It differs from Go in this:
   `SEARCH_PATHSEARCH_SLOT_WAIT` is set.
 - Go checks how far the index is behind only if `SEARCH_PATHSEARCH_MAX_WATERMARK_LAG` is set. Rust
   checks by default, and an index that does not say how far it is counts as too far behind.
+
+### PostgreSQL has two ways to a page
+
+PostgreSQL can follow an index that has the order, and stop when the page is full. That is fast for a
+word in many torrents. Or it can collect all hits and sort them, which is fast for a word in few. It
+guesses which is better, and where the guess is wrong, a search can take minutes.
+
+So a page that is not found after a quarter of a second gets a second statement, which collects all hits
+first. The first answer counts, and the other statement is ended in PostgreSQL. Both are made of the
+same conditions, the same order and the same window, so they find the same page.
+
+- **It only starts if it can help:** the search has words, a filter or a facet that leaves something
+  out, and the first thing it sorts by is not relevance. For relevance, the first statement has to look
+  at all hits too. Without any condition, all torrents are hits.
+- **Why a quarter of a second** (`SEARCH_SECOND_AFTER`): Go gives its statement as long before it
+  starts another one for a search with words. Most pages are found much sooner, and need no second
+  statement. The others lose no more than that.
+- **Pages have connections of their own** (`SEARCH_PAGE_CONNECTIONS`, 6), so no page waits for
+  another search that counts. One of the six is for second statements, so five pages are looked for at
+  once. More searches wait for their turn, which counts for their time limit. If several pages take
+  long, their second statements run one after the other.
+- `bitmagnet_search_slow_pages_total` counts the pages that took longer, by what became of the second
+  statement: `won`, `lost`, `not_started` or `no_answer`.
+
+A server of the JSON API has up to 16 connections for reading: these, and the 10 of
+`BITMAGNET_POSTGRES_MAX_CONNECTIONS` for everything else. If it can change something, it has 4 more with
+the other role.
+
+Go starts up to three statements for a page: the plain one, after a quarter of a second the same
+without sequential scans, and for some searches at once one that collects all hits first. That one gives
+up if there are 50,000 or more, and ours has no such bound. Go has no bound for all searches together.
 
 ## Torrents with an equal value are in the order of their `id`
 

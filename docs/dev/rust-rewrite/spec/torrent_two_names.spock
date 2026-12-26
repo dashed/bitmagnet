@@ -513,6 +513,7 @@ test real_crawler {
 test real_crawler_with_a_wrong_filter {
     ..real_crawler;
     model = wrong_filter;
+    disabled_every = 8;
     seeds = 200;
     steps = 15;
 }

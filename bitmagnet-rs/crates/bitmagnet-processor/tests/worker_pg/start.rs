@@ -8,9 +8,9 @@ use tokio::process::{Child, Command};
 use super::roles::Roles;
 use super::*;
 
-const PATIENCE: Duration = Duration::from_secs(60);
+pub(super) const PATIENCE: Duration = Duration::from_secs(60);
 
-fn start(postgres_dsn: &str) -> Child {
+pub(super) fn start(postgres_dsn: &str) -> Child {
     let digest = bitmagnet_classifier::core_config_digest().expect("the classifier's digest");
     Command::new(env!("CARGO_BIN_EXE_bitmagnet-process-torrent-worker"))
         .args(["--postgres-dsn", postgres_dsn])

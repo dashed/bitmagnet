@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	q "github.com/bitmagnet-io/bitmagnet/internal/database/query"
 	dbsearch "github.com/bitmagnet-io/bitmagnet/internal/database/search"
@@ -492,5 +493,32 @@ func TestPathTypeahead_FlagOnSuggestErrorFallsBackToAdapter(t *testing.T) {
 
 	if l2.pathTypeaheadCalls != 0 {
 		t.Fatalf("candidate adapter served fallback, L2 calls=%d want 0", l2.pathTypeaheadCalls)
+	}
+}
+
+// A torrent with two contents has a row for each. The one that was saved last goes with the file.
+func TestHydrateFileSearchResult_TakesTheContentSavedLast(t *testing.T) {
+	t.Parallel()
+
+	saved := func(id string, at int64) dbsearch.TorrentContentResultItem {
+		row := fileRouteItem(1, "movie.mkv", 1)
+		row.ID = id
+		row.UpdatedAt = time.Unix(at, 0)
+
+		return row
+	}
+	searcher := &fileRoutePG{result: dbsearch.TorrentContentResult{
+		Items: []dbsearch.TorrentContentResultItem{saved("last", 2), saved("first", 1)},
+	}}
+
+	result, err := hydrateFileSearchResult(context.Background(), searcher, filesearch.FileSearchResult{
+		Items: []filesearch.FileSearchItem{{InfoHash: fileRouteID(1), Path: "movie.mkv"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := result.Items[0].TorrentContent.ID; got != "last" {
+		t.Errorf("the file has the content %q", got)
 	}
 }

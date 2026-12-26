@@ -41,10 +41,12 @@ use std::time::Duration;
 use bitmagnet_blocking::blocked;
 use bitmagnet_campaign::prelude::*;
 use bitmagnet_campaign::{assert_seen, run, Refusal, Seen};
+use bitmagnet_classifier::ContentResolver;
 use bitmagnet_commit_trace::observer::Observer;
 use bitmagnet_commit_trace::process_torrent::{PRODUCER, WORKER};
 use bitmagnet_commit_trace::reader::Checker;
 use bitmagnet_content_search::PgContentSearch;
+use bitmagnet_db::Reader;
 use bitmagnet_live_parity::oracle::GoProcess;
 use bitmagnet_model::InfoHash;
 use bitmagnet_processor::{Materializer, ProcessTorrentWorker, ProcessTorrentWorkerConfig};
@@ -70,7 +72,9 @@ struct Sides {
     go: Mutex<GoProcess>,
     go_db: PgPool,
     /// The worker beside Go, and the one that is alone.
-    rust: [ProcessTorrentWorker; 2],
+    rust: [Mutex<ProcessTorrentWorker>; 2],
+    /// Both workers ask it, and those that come after them.
+    resolver: Arc<dyn ContentResolver>,
     rust_db: PgPool,
     /// What queues the jobs there. The observer tells it from the worker.
     producer: PgPool,
@@ -100,6 +104,25 @@ fn lines(error: &str) -> Vec<String> {
     let mut lines: Vec<String> = error.lines().map(str::to_owned).collect();
     lines.sort();
     lines
+}
+
+fn new_worker(
+    runtime: &Runtime,
+    db: &PgPool,
+    resolver: &Arc<dyn ContentResolver>,
+    sole: bool,
+) -> ProcessTorrentWorker {
+    ProcessTorrentWorker::new(
+        QueueStore::new(db.clone()),
+        Materializer::from_core_with_resolver(Arc::clone(resolver), runtime.handle().clone())
+            .expect("compile the classifier"),
+        ProcessTorrentWorkerConfig {
+            organic_max_priority: Some(20),
+            max_excluded: 1_000_000,
+            sole,
+            ..ProcessTorrentWorkerConfig::default()
+        },
+    )
 }
 
 impl Sides {
@@ -135,32 +158,19 @@ impl Sides {
             rate_limit: Duration::ZERO,
             ..TmdbConfig::new("test")
         };
-        let resolver = Arc::new(LiveContentResolver::new(
+        let resolver: Arc<dyn ContentResolver> = Arc::new(LiveContentResolver::new(
             Arc::new(PgContentSearch::with_associations(rust_db.clone())),
             Arc::new(TmdbClient::new(config).expect("a TMDB client")),
         ));
-        let rust = [false, true].map(|sole| {
-            ProcessTorrentWorker::new(
-                QueueStore::new(rust_db.clone()),
-                Materializer::from_core_with_resolver(
-                    Arc::clone(&resolver) as _,
-                    runtime.handle().clone(),
-                )
-                .expect("compile the classifier"),
-                ProcessTorrentWorkerConfig {
-                    organic_max_priority: Some(20),
-                    max_excluded: 1_000_000,
-                    sole,
-                    ..ProcessTorrentWorkerConfig::default()
-                },
-            )
-        });
+        let rust =
+            [false, true].map(|sole| Mutex::new(new_worker(&runtime, &rust_db, &resolver, sole)));
         Self {
             runtime,
             tmdb,
             go: Mutex::new(go),
             go_db,
             rust,
+            resolver,
             rust_db,
             producer,
             rust_url,
@@ -168,6 +178,13 @@ impl Sides {
             observer: Mutex::default(),
             models: settlement::checkers(),
         }
+    }
+
+    /// Puts a new worker in the place of one, as if its program had started again.
+    /// It knows nothing of the jobs that the old one leaves alone.
+    fn restart(&self, sole: bool) {
+        let new = new_worker(&self.runtime, &self.rust_db, &self.resolver, sole);
+        *self.rust[usize::from(sole)].lock().expect("the worker") = new;
     }
 
     /// Queues a job with exactly this payload, as Go would. Returns its id.
@@ -278,8 +295,8 @@ impl Sides {
                 .filter(|hash| !has_torrent(&committed, hash))
                 .map(|hash| hash.parse().expect("an info hash"))
                 .collect();
-            let mut connection = self.rust_db.acquire().await.expect("a connection");
-            let blocked = blocked(&mut connection, &gone)
+            let soon = tokio::time::Instant::now() + Duration::from_secs(60);
+            let blocked = blocked(Reader::until(&self.rust_db, soon), &gone)
                 .await
                 .expect("ask the filter");
             (gone.iter())
