@@ -7,7 +7,7 @@ set -euo pipefail
 
 # Somebody has only asked for some crates by hand, see campaigns.py. Go's tests run all the same, because those in Rust
 # need what they write.
-if [[ -n "${ONLY_FOR:-}" && -n "${CARGO_PKG_NAME:-}" && " $ONLY_FOR " != *" $CARGO_PKG_NAME "* ]]; then
+if [[ -n "${ONLY_FOR:-}" && -n "${CARGO_PKG_NAME:-}" && " ${ONLY_FOR//[[:space:]]/ } " != *" $CARGO_PKG_NAME "* ]]; then
   echo "LEFT OUT: $CARGO_PKG_NAME, because somebody has only asked for $ONLY_FOR"
   exit 0
 fi
@@ -36,5 +36,9 @@ fi
 if ((code == 0)) && ! grep -qE "$ran" "$printed"; then
   echo "NO TEST RAN in $name with: ${*:2}"
   code=1
+elif ((code == 0)) && [[ "$name" != *.test && -n "${ONLY_FOR:-}" && -n "${CARGO_PKG_NAME:-}" ]]; then
+  # Only Rust tests that actually passed count toward a manual selection.
+  mkdir -p "$CAMPAIGNS/passed"
+  touch "$CAMPAIGNS/passed/$CARGO_PKG_NAME"
 fi
 exit "$code"

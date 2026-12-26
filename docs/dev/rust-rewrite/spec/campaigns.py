@@ -1097,9 +1097,11 @@ def verdict(job, directory):
                     yield result
 
     more, why = collect(recorded())
-    if (only := only_for()) and not (any(name.startswith("driver ") for name, *_ in results) or any(
-            not file.name.endswith(".test.txt") for file in directory.glob("tests/*.txt"))):
-        broken.append(f"nothing ran for {' '.join(sorted(only))}, so ask for another job or for other names")
+    if only := only_for():
+        driven = {name.removeprefix("driver ").partition("::")[0] for name, *_ in results if name.startswith("driver ")}
+        passed = {file.name for file in directory.glob("passed/*") if file.is_file()}
+        if not only.intersection(driven | passed):
+            broken.append(f"nothing ran for {' '.join(sorted(only))}, so ask for another job or for other names")
     print(f"{job} at {os.environ.get('GITHUB_SHA', 'this revision')}")
     return compare(job, wanted, results + more, broken + why)
 
