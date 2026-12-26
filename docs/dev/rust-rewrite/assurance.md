@@ -76,7 +76,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [Folding layers of the file search never changes an answer, and a deleted torrent never comes back](#parquet-layers) | none | L3 | P1 |
 | Search and storage | [Each search for torrents or files gets one answer in time, an error is never an empty page, and a path index that recovered is asked again](#search-answers) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [The list of the queue jobs has each job that was asked for once, in the order that was asked for, and counts those of every queue](#queue-job-list) | L3 | L3 | P2 |
-| Search and storage | [How many jobs and torrents the API says there were in a minute, an hour or a day is what the database has](#counts-over-time) | none | L3 | P2 |
+| Search and storage | [How many jobs and torrents the API says there were in a minute, an hour or a day is what the database has](#counts-over-time) | L3 | L3 | P2 |
 | Search and storage | [A search for files or paths shows what the indexes and the database have, each file once and in the order that was asked for, and says so if more files match than it can show](#file-search) | none | L3 | P2 |
 | Search and storage | [A server says `up` only of what was up a short time ago, and answers in time, whatever PostgreSQL and the other servers do](#server-health) | L1, L2, L3 | L3 | P2 |
 | Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes, and they are the same on both ways to them](#search-pages) | L3 | L3 | P2 |
@@ -1075,7 +1075,7 @@ How many jobs and torrents the API says there were in a minute, an hour or a day
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/catalog/metrics.rs`
 - **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
 - **Ways around it:** none known
-- **Now:** none. The real server and Go's give the same answers. **That gives no level 3 yet**, because the list `planted/metrics.toml` has not run.
+- **Now:** L3. The real server and Go's give the same answers, and all 12 bugs in `planted/metrics.toml` are noticed.
 - **Evidence:** `generated metrics_parity`, `test go_parity::metrics::both_count_the_same`
 - **Asks the real server for:** `POST /api/queue/metrics`, `POST /api/torrents/metrics`
 - **Refused:** 10 bugs planted in the code by [`planted/metrics.toml`](spec/planted/metrics.toml), when somebody starts them
