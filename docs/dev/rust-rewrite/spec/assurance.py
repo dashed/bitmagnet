@@ -22,7 +22,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 import evidence
-from campaigns import split
+from campaigns import entries
 from evidence import CRATES, ROOT, SPEC, built_from
 
 RULES = ROOT / "bitmagnet-rs" / ".semguard" / "rules"
@@ -50,12 +50,8 @@ TEXTS = ("id", "part", "promise", "priority", "missing", "change", "technique", 
 def campaigns():
     """Each line of campaigns.txt, and whether it holds, was refused, or says neither."""
     lines = {}
-    for line in (SPEC / "campaigns.txt").read_text().splitlines():
-        line = line.partition(" #")[0].rstrip()
-        # An indented line says more about the one above it.
-        if line and not line.startswith(("#", "[", " ")):
-            campaign, ended, _ = split(line)
-            lines[campaign] = evidence.judged(campaign, ended)
+    for _, campaign, ended, _ in entries((SPEC / "campaigns.txt").read_text()):
+        lines[campaign] = evidence.judged(campaign, ended)
     return lines
 
 
@@ -464,7 +460,7 @@ SAY_NOTHING = {
     "model a::known_limit_b": "invariant State::rule",
     "model a::b": "ok in only 63 states",
     "driver a::known_limit_b": "diverges at State::step in field",
-    "driver a::b": "refused_enabled before its first step",
+    "driver a::b": "error: `refused_enabled` with 0 of 7 actions",
     "driver a::c": "diverges at State::init in field",
     "driver a::d": "ok in 0 runs",
     "driver a::e": "ok in 30 runs, 0 of 7 actions",
