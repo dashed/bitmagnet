@@ -603,7 +603,7 @@ impl Drive for Deletes {
     /// A new run. Its seed picks what each torrent is, so 27 of them have every mix.
     async fn reset(&mut self) -> Result<()> {
         self.release_worker().await?;
-        sqlx::raw_sql("TRUNCATE queue_jobs, torrents, deleted_torrents CASCADE")
+        sqlx::raw_sql("TRUNCATE queue_jobs, queue_job_starts, torrents, deleted_torrents CASCADE")
             .execute(&self.pool)
             .await?;
         self.run += 1;

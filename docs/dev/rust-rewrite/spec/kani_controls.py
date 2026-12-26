@@ -40,6 +40,7 @@ COURSE = "bitmagnet-dht-crawler", "src/course.rs", "course::proofs"
 ERRORS = "bitmagnet-queue", "src/cleanup.rs", "cleanup::proofs"
 SWEEP = "bitmagnet-queue", "src/cleanup/sweep.rs", "cleanup::sweep::proofs"
 SETTLEMENT = "bitmagnet-queue", "src/settlement.rs", "settlement::proofs"
+PAUSE = "bitmagnet-queue", "src/pause.rs", "pause::proofs"
 ADMISSION = "bitmagnet-queue", "src/admission.rs", "admission::proofs"
 TIMES = "bitmagnet-program", "src/stop.rs", "stop::proofs"
 REQUESTS = "bitmagnet-program", "src/lib.rs", "stop::proofs"
@@ -710,21 +711,21 @@ CONTROLS = {
          ("            } => Self::FlagsOffOrOn,\n", "            } => Self::FlagsOff,\n")),
     ],
     SETTLEMENT: [
-        ("a late job runs if it has been tried before", "a_job_runs_unless_it_is_late_or_miscounted", "!seen.expired",
+        ("a late job runs if it has been tried before", "a_job_runs_unless_it_is_late_or_miscounted_or_was_lost", "!seen.expired",
          ("        if self.expired {\n", "        if self.expired && self.status == Waiting::Pending {\n")),
-        ("no job runs", "a_job_runs_unless_it_is_late_or_miscounted", "seen.expired || is_miscounted(seen)",
+        ("no job runs", "a_job_runs_unless_it_is_late_or_miscounted_or_was_lost", "seen.expired || is_miscounted(seen)",
          ("        if self.expired {\n", "        if self.expired || self.retries >= 0 {\n")),
-        ("a job that is late is counted as tried", "a_job_runs_unless_it_is_late_or_miscounted",
+        ("a job that is late is counted as tried", "a_job_runs_unless_it_is_late_or_miscounted_or_was_lost",
          "settlement == Settlement::Failed",
          ("                retries: self.retries,\n", "                retries: self.retries.saturating_add(1),\n")),
-        ("the first run counts as a retry", "a_job_runs_unless_it_is_late_or_miscounted",
+        ("the first run counts as a retry", "a_job_runs_unless_it_is_late_or_miscounted_or_was_lost",
          "i64::from(attempt.retries()) == seen.retries + retried",
          ("Waiting::Pending => self.retries,", "Waiting::Pending => self.retries.saturating_add(1),")),
         ("a retry is not counted", "every_retry_leaves_one_run_less", "runs_left(next) == runs_left(seen) - 1",
          ("Waiting::Retry => self.retries.saturating_add(1),", "Waiting::Retry => self.retries,")),
-        ("a count of -1 becomes a zero", "a_job_runs_unless_it_is_late_or_miscounted", "!is_miscounted(seen)",
-         ("match (count(self.retries), count(retries),", "match (Some(0_u32), count(retries),")),
-        ("a count can be one more than the column holds", "a_job_runs_unless_it_is_late_or_miscounted",
+        ("a count of -1 becomes a zero", "a_job_runs_unless_it_is_late_or_miscounted_or_was_lost", "!is_miscounted(seen)",
+         ("(count(self.retries), count(retries),", "(Some(0_u32), count(retries),")),
+        ("a count can be one more than the column holds", "a_job_runs_unless_it_is_late_or_miscounted_or_was_lost",
          "!is_miscounted(seen)", ("LARGEST_COUNT: i64 = i32::MAX as i64;", "LARGEST_COUNT: i64 = i32::MAX as i64 + 1;")),
         ("a job gets one try too many", "the_answer_of_the_handler_settles_the_job", "settlement == expected",
          ("Said::Again if self.retries < self.max_retries", "Said::Again if self.retries <= self.max_retries")),
@@ -738,6 +739,24 @@ CONTROLS = {
           "Said::Leave => Settlement::Retry { retries, wait_seconds: 0 },")),
         ("a job waits as after one try less", "the_answer_of_the_handler_settles_the_job", "settlement == expected",
          ("jitter.wait_seconds(self.retries)", "jitter.wait_seconds(self.retries.saturating_sub(1))")),
+        ("a job whose claim was lost runs again at once", "a_job_runs_unless_it_is_late_or_miscounted_or_was_lost",
+         "seen.lost.is_none()", ("match self.lost {", "match self.lost.filter(|_| false) {")),
+        ("a late job pauses if its claim was lost", "a_job_runs_unless_it_is_late_or_miscounted_or_was_lost",
+         "!seen.expired && !is_miscounted(seen)",
+         ("        if self.expired {\n", "        if self.expired && self.lost.is_none() {\n")),
+        ("the first pause is as long as the second", "a_job_runs_unless_it_is_late_or_miscounted_or_was_lost",
+         "settlement == Settlement::Pause",
+         ("pause::seconds(pauses)", "pause::seconds(pauses.saturating_add(1))")),
+    ],
+    PAUSE: [
+        ("there is no pause", "a_pause_takes_ten_minutes_to_a_day", "TEN_MINUTES <= pause && pause <= A_DAY",
+         ("const FIRST: u32 = 600;", "const FIRST: u32 = 0;")),
+        ("a pause can take longer than a day", "a_pause_takes_ten_minutes_to_a_day",
+         "TEN_MINUTES <= pause && pause <= A_DAY", ("const DOUBLINGS: u32 = 8;", "const DOUBLINGS: u32 = 9;")),
+        ("the pause stays short", "each_pause_is_twice_the_last_up_to_a_day", "next == expected",
+         ("FIRST << pauses", "FIRST")),
+        ("a pause is a day too early", "each_pause_is_twice_the_last_up_to_a_day", "next == expected",
+         ("const DOUBLINGS: u32 = 8;", "const DOUBLINGS: u32 = 7;")),
     ],
 }
 

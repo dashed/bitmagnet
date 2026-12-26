@@ -4,8 +4,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use bitmagnet_program::{run, Ended, Program, Start, StopLimit, Work};
-use bitmagnet_queue::worker::{work_until, Pace, QueueWork, WorkerCounts};
-use bitmagnet_queue::{Claim, Cleanup, DequeuedJob, JobVerdict, QueueStore, PROCESS_TORRENT_BATCH};
+use bitmagnet_queue::worker::{work_until, Event, Pace, QueueWork, WorkerCounts};
+use bitmagnet_queue::{
+    AdmittedConsumeOutcome, Claim, Cleanup, DequeuedJob, JobVerdict, QueueStore,
+    PROCESS_TORRENT_BATCH,
+};
 use clap::Parser;
 use futures::FutureExt as _;
 use sqlx::postgres::PgPoolOptions;
@@ -50,28 +53,32 @@ impl QueueWork for Batch {
     }
 
     async fn handle(&self, job: DequeuedJob) -> JobVerdict {
-        match self
-            .store
-            .handle_process_torrent_batch_payload(&job.payload)
-            .await
-        {
-            Ok(report) => {
-                tracing::info!(
-                    job_id = %job.id,
-                    selected = report.selected,
-                    child_jobs = report.child_jobs,
-                    already_active = report.already_active,
-                    continued = report.continued,
-                    max_info_hash = %report.max_info_hash.to_hex(),
-                    done = report.done,
-                    "Rust batch job planned and enqueued"
-                );
-                JobVerdict::Complete
-            }
+        match self.store.plan_process_torrent_batch(&job.payload).await {
+            Ok(batch) => JobVerdict::Enqueue(batch),
             Err(error) => {
                 tracing::error!(job_id = %job.id, %error, "Rust batch job failed");
                 JobVerdict::Fail(error.to_string())
             }
+        }
+    }
+
+    fn seen(&self, event: Event<'_>) {
+        if let Event::Polled(Ok(AdmittedConsumeOutcome::Enqueued {
+            job,
+            report,
+            already_active,
+        })) = event
+        {
+            tracing::info!(
+                job_id = %job.id,
+                selected = report.selected,
+                child_jobs = report.child_jobs,
+                already_active,
+                continued = report.continued,
+                max_info_hash = %report.max_info_hash.to_hex(),
+                done = report.done,
+                "Rust batch job planned and enqueued"
+            );
         }
     }
 }

@@ -40,6 +40,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | Yes, both programs do. See [below](#one-loop-for-the-queue-workers) |
 | `silent_claims.spock` | If PostgreSQL falls silent on the connections of a queue worker in the middle of a job, does the worker get on, and does every job still get done? | Yes, with three connections and three jobs, however often it happens. See [below](#a-worker-whose-connections-fall-silent) |
 | `refused_settles.spock` | PostgreSQL never lets a worker settle a job, and that job comes first. Do the others get done, and this one after the repair? | Yes, while the worker has a place for each such job, and has tried them all before the first one is back |
+| `lost_claims.spock` | A process dies during a job, and the row is as it was. Do the others get their turn, and does nothing else make a job pause? | Yes, with a note that is committed before the handler runs, and a pause that doubles. A process that dies after its session has ended goes unseen |
 | `queue_cleanup.spock` | Do exactly the finished jobs go whose time is up, whoever cleans up, and is there always somebody who does? | Yes. **Before #33 not in every part.** See [below](#cleaning-up-finished-jobs) |
 | `cleanup_owner.spock` | Does the worker that cleans up get to it, with jobs all the time and with none, and do its jobs get their turn? | Yes, if every job ends. See [below](#cleaning-up-finished-jobs) |
 | `import_saves.spock` | Does our own importer say of each line what has become of it, and does a line that is saved again undo nothing? | Yes, with 2 importers and 2 torrents. It says so of a lost reply as well, and doesn't save those lines again. See [below](#what-our-own-importer-saves) |
@@ -222,6 +223,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | Deletions | `bitmagnet-processor` | `delete_jobs.spock`, jobs in `worker_pg/deletes.rs` | `drive-delete-worker.sh`, `delete_drive.rs`, `worker_pg/deletes.rs` | `campaigns.py drivers`, `cargo test --test worker_pg` |
 | Blocked hashes | `bitmagnet-blocking`, `bitmagnet-bloom`, and Go's `internal/blocking` | `shared_filter.spock`, filters in `bitmagnet-bloom` | `drive-shared-filter.sh`, `shared_filter_drive.rs`, `filter_pg.rs`, `partial.rs` | `campaigns.py drivers`, `cargo test --test filter_pg`, `cargo test -p bitmagnet-bloom` |
 | A job that PostgreSQL doesn't let a worker settle | `bitmagnet-queue`, `bitmagnet-processor` | `refused_settles.spock` | `drive-refused-settles.sh`, `refused_drive.rs`, `worker_pg/refused_settles.rs` | `campaigns.py drivers`, `cargo test --test worker_pg` |
+| A job whose process dies | `bitmagnet-queue` and migration 46, `bitmagnet-processor` | `lost_claims.spock` | `drive-lost-claims.sh`, `queue_worker_drive/lost_claims.rs`, `queue_pg/lost_claims.rs` | `campaigns.py drivers`, `cargo test --test queue_pg` |
 | When a queue worker claims, waits and stops | `bitmagnet-queue`, `bitmagnet-processor` and its two programs | `queue_worker.spock` | `drive-queue-worker.sh`, `queue_worker_drive.rs` | `campaigns.py drivers` |
 | The cleanup of finished jobs, and its switch from Go to Rust | `internal/queue/server`, `bitmagnet-queue`, `queue_delete_overdue_jobs()` | `queue_cleanup.spock`, `cleanup_owner.spock`, jobs in `cleanup_parity.rs` | `drive-queue-cleanup.sh`, `spock_cleanup_drive_integration_test.go`, `cleanup_drive.rs`, `cleanup_parity.rs`, `queue_pg.rs` | `campaigns.py drivers`, `cargo test --test cleanup_parity`, `--test queue_pg` |
 | Batches | `bitmagnet-queue`, migrations 37 to 39, and `internal/processor/batch/queue` | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs`, `handler_integration_test.go` | `campaigns.py drivers`, `go test` |
@@ -458,6 +460,10 @@ Neither worker's code is changed for this. Go waits before its handler starts, a
 the classifier first asks for content, so both can be in the middle of a job at once. From there a
 step can let the job end, let it fail, cut the claim's connection, or kill the Rust process with
 SIGKILL.
+
+After a kill the driver checks that the same job is free and unchanged, then removes only the
+killed claim's start so the job can run again at once. `lost_claims.spock` separately drives the
+pause that a real worker gives the job after a kill.
 
 After every step the database must match the model. The driver asks PostgreSQL which rows are locked,
 which torrents have their content row, and each job's status, retries and `run_after`. Only two
@@ -3278,6 +3284,10 @@ time or memory.
 - `refused_settles.spock` has two jobs that can't be settled and one that can, and one worker. It counts all time
   in polls. The driver takes single polls, so that the loop doesn't pause in between is only tested, in
   `worker_pg::refused_settles`. So is a server that is in trouble itself.
+- `lost_claims.spock` has three jobs and two workers, and counts a pause in claims of others. A note that is
+  on its way when a stop comes arrives before it is taken back. In reality it can arrive afterwards, and
+  then its job pauses once for nothing. The driver has two real workers, and moves `run_after` instead of
+  the clock. It does no other step while a worker waits for its note, and it has no worker in Go.
 - `batch_queue.spock` has two batches over the same four pages, one batch worker, and at most two page
   jobs that run at once. Its driven runs kill the worker between its insert and its settle, not in the
   middle of a statement.

@@ -1100,7 +1100,7 @@ target = 5
 needs = ["[#247](https://github.com/dashed/bitmagnet/issues/247)", "[#248](https://github.com/dashed/bitmagnet/issues/248)"]
 
 [guarantee.only_in]
-'JobVerdict::(Complete|Split)\b' = ["bitmagnet-processor/src/bin/bitmagnet-process-torrent-batch.rs", "bitmagnet-queue/src/claim.rs", "bitmagnet-queue/src/plan_verdict.rs"]
+'JobVerdict::(Complete|Split)\b' = ["bitmagnet-queue/src/claim.rs", "bitmagnet-queue/src/plan_verdict.rs"]
 
 [guarantee.states]
 "proof bitmagnet_job_plan.nothing_is_lost_after_a_write" = "After a write each name in the job has one fate. It is saved, deleted or gone exactly if the worker saw that, and any other is in exactly one job that follows, or in the job itself"
@@ -1197,7 +1197,8 @@ owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/batch_pg.rs"]
 spec = ["docs/dev/rust-rewrite/spec/batch_queue.spock"]
 programs = ["bitmagnet-processor"]
 levels = [1, 2, 3]
-evidence = ["model batch_queue::*", "driver batch_queue::*"]
+evidence = ["model batch_queue::*", "driver batch_queue::*", "test queue_pg::batch_settles::*"]
+state = "The Rust worker adds the jobs in the transaction that settles the batch job, so either all of it is there or nothing. If PostgreSQL refuses a job, that counts as a try. Go adds them in a transaction of their own, which commits before that, and `jobs_commit_first` is about that."
 bounds = "Two batches of a few pages. 12 histories for each setup. No check would notice if a next chunk that already runs got a second job: one batch worker can't get there, and with two it would cost extra work, at worst the rest of the batch once more, and lose nothing."
 missing = "A batch job that fails on each of its tries drops its chunk and the later ones. It ends as failed, where the metrics show it."
 change = "None. The batch uses the queue's shared function, in Go too."
@@ -1331,6 +1332,26 @@ target = 5
 "harness bitmagnet_queue::backoff::proofs::every_draw_is_below_its_limit" = "For any reading of the clock, what is drawn for a wait is below its limit"
 
 [[guarantee]]
+id = "lost-claims"
+part = "Queue"
+promise = "A job whose process has died pauses before it runs again, so the others get their turn. No try is counted for it"
+owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/started.rs", "bitmagnet-rs/crates/bitmagnet-queue/src/claim.rs", "migrations/00046_queue_job_starts.sql"]
+spec = ["docs/dev/rust-rewrite/spec/lost_claims.spock"]
+programs = ["bitmagnet-processor"]
+levels = [1, 2, 3]
+evidence = ["model lost_claims::*", "driver lost_claims::*", "test queue_pg::lost_claims::*"]
+planted = ["planted/lost-claims.toml"]
+state = "The two-worker driver covered all 11 actions in 12 runs. A separate failure followed by a stop covered all four steps. The [seven planted faults](https://github.com/dashed/bitmagnet/actions/runs/51932358122/job/160566679686) produced all 13 predicted failures."
+bounds = "Three jobs and two workers. Pauses are counted in claims of others, up to 2, and up to 4 with two jobs that are lost each time."
+missing = "A handler whose session has ended goes on without its row. If its process dies after that, nobody sees it: at most one death for each ended session. If the claim of a living worker fails, it takes back its note on another connection. If it can't, or another worker is faster, or the note arrives only after a stop has taken it back, the job pauses once for nothing. A crash of PostgreSQL empties the table of the notes. The worker in Go writes no notes."
+change = "None."
+technique = "Spock drives the real worker, whose process is ended during a job."
+accept = "The driver agrees with the model, and refuses a worker without the pause, one whose handler doesn't wait for the note, and one that leaves its note at a stop."
+priority = "P0"
+target = 3
+needs = ["worker-loop", "job-settlement"]
+
+[[guarantee]]
 id = "claimed-priorities"
 part = "Queue"
 promise = "The only consumer of process_torrent claims jobs of every priority. Beside Go, a worker claims them up to the bound that is set, and no worker claims what it can't do"
@@ -1356,14 +1377,14 @@ needs = ["[#50](https://github.com/dashed/bitmagnet/issues/50)"]
 [[guarantee]]
 id = "job-settlement"
 part = "Queue"
-promise = "A claimed job runs unless it is late or can't be counted. What its handler says decides how it ends, and each new try leaves one less"
-owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/settlement.rs"]
+promise = "A claimed job runs unless it is late, can't be counted, or its last claim was lost. What its handler says decides how it ends, and each new try leaves one less"
+owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/settlement.rs", "bitmagnet-rs/crates/bitmagnet-queue/src/pause.rs"]
 programs = ["bitmagnet-processor"]
 levels = [5]
 state = "Proven for every row, every answer and every draw. `claim.rs` writes what comes out, and makes no settlement of its own."
-evidence = ["harness bitmagnet_queue::settlement::proofs::*"]
+evidence = ["harness bitmagnet_queue::settlement::proofs::*", "harness bitmagnet_queue::pause::proofs::*"]
 planted = ["kani_controls.py"]
-bounds = "None for the row, the answer and the draw. What PostgreSQL does with the settlement is outside, and so is the clock that says whether the deadline has passed. That it can store each error text is tested, not proven (`ErrorText`). Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
+bounds = "None for the row, the answer and the draw. What PostgreSQL does with the settlement is outside, and so is the clock that says whether the deadline has passed. Whether the last claim was lost is read from the database, see `lost-claims`. That it can store each error text is tested, not proven (`ErrorText`). Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
 missing = "Nothing for level 5. Go decides the same in code of its own, which only the drivers check."
 change = "Done: one function without I/O decides, and `claim.rs` writes what it says."
 technique = "Kani, for every value."
@@ -1371,7 +1392,9 @@ accept = "The harnesses run in CI, and each planted bug is refused."
 priority = "P0"
 target = 5
 [guarantee.states]
-"harness bitmagnet_queue::settlement::proofs::a_job_runs_unless_it_is_late_or_miscounted" = "A job runs exactly if its deadline hasn't passed and its counts can be written back. One that doesn't run fails for good, and its count stays"
+"harness bitmagnet_queue::settlement::proofs::a_job_runs_unless_it_is_late_or_miscounted_or_was_lost" = "A job runs exactly if its deadline hasn't passed, its counts can be written back and its last claim was not lost. One that is late or miscounted fails for good, one that was lost pauses, and its count stays"
+"harness bitmagnet_queue::pause::proofs::a_pause_takes_ten_minutes_to_a_day" = "For any number of pauses before, a job whose claim was lost pauses for ten minutes at least and a day at most"
+"harness bitmagnet_queue::pause::proofs::each_pause_is_twice_the_last_up_to_a_day" = "The first pause takes ten minutes, and each one after it twice as long as the last, up to a day"
 "harness bitmagnet_queue::settlement::proofs::the_answer_of_the_handler_settles_the_job" = "Each answer of the handler leads to its one settlement with the count of this run, and only a job with tries left waits for another"
 "harness bitmagnet_queue::settlement::proofs::every_retry_leaves_one_run_less" = "Each new try leaves one run less, so no job is retried for ever"
 

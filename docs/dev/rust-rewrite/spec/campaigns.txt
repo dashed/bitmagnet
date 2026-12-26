@@ -23,6 +23,9 @@ tool z3          4.8.12
 # spock check. A good model that ends after fewer than 100 states says so here.
 model batch_queue::batch_queue                                            ok
 model batch_queue::inserts_fail                                           ok
+model batch_queue::jobs_commit_first                                      ok
+model batch_queue::a_chunk_is_always_refused                              ok
+model batch_queue::bug_a_refusal_ends_the_settle                          property State::everything_ends
 model batch_queue::bug_a_running_job_is_enough                            invariant State::every_page_is_read_again
 model batch_queue::bug_a_leftover_drops_the_rest                          invariant State::every_page_is_read_again
 model batch_queue::bug_a_redo_fails                                       invariant State::no_batch_job_fails
@@ -49,6 +52,27 @@ model both_workers::bug_unguarded_handoff                                 invari
 model both_workers::driven_alone                                          ok
 model both_workers::driven_handoff                                        ok
 
+model lost_claims::lost_claims                                        ok
+model lost_claims::alone                                              ok
+model lost_claims::sessions_end                                       ok
+model lost_claims::known_limit_a_handler_without_its_row_dies_unseen  invariant State::a_pause_lies_between
+model lost_claims::beside_go                                          ok
+model lost_claims::two_are_lost_each_time                             ok
+model lost_claims::bug_the_pause_stays_short                          property State::every_other_job_is_done
+model lost_claims::bug_no_pause                                       property State::every_other_job_is_done
+model lost_claims::bug_the_other_worker_dies_at_once                  invariant State::a_pause_lies_between
+model lost_claims::bug_the_handler_does_not_wait_for_the_note         property State::every_other_job_is_done
+model lost_claims::bug_the_note_stays                                 invariant State::a_note_has_a_job
+model lost_claims::bug_the_note_of_a_failure_stays                    invariant State::only_a_lost_claim_pauses
+model lost_claims::bug_a_note_is_enough                               invariant State::only_a_lost_claim_pauses
+model lost_claims::bug_it_lets_go_before_the_note_is_gone             invariant State::only_a_lost_claim_pauses
+model lost_claims::bug_it_removes_the_note_of_another                 invariant State::a_handler_has_its_note
+model lost_claims::bug_a_pause_leaves_its_note                        invariant State::only_a_lost_claim_pauses
+model lost_claims::bug_a_note_that_nobody_heard_of_stays              invariant State::only_a_lost_claim_pauses
+model lost_claims::bug_an_old_note_counts                             invariant State::only_a_lost_claim_pauses
+model lost_claims::bug_a_lost_claim_is_a_try                          invariant State::no_other_job_fails
+model lost_claims::driven                                             ok
+model lost_claims::failure_then_stop                                  ok in only 19 states
 model expired_jobs::an_expired_job_fails_for_good                          ok
 model expired_jobs::every_job_ends                                        ok
 model expired_jobs::bug_an_expired_job_is_tried_again                     invariant State::claims_are_bounded
@@ -1149,9 +1173,9 @@ driver maintenance_stop::bug_maintenance_stop_takes_a_closed_queue_for_an_own_en
 driver maintenance_stop::bug_maintenance_stop_is_clean_after_every_signal          works  diverges
 driver maintenance_stop::bug_maintenance_stop_refuses_everything                   works  refused_enabled at State::begin_as_the_stop_comes
 
-driver batch_queue::batch_worker                  waits  ok in 12 runs, 7 of 7 actions
-driver batch_queue::batch_worker_alone            waits  ok in 12 runs, 7 of 7 actions
-driver batch_queue::batch_worker_with_slow_pages  waits  ok in 12 runs, 4 of 4 actions
+driver batch_queue::batch_worker                  waits  ok in 12 runs, 6 of 6 actions
+driver batch_queue::batch_worker_alone            waits  ok in 12 runs, 6 of 6 actions
+driver batch_queue::batch_worker_with_slow_pages  waits  ok in 12 runs, 3 of 3 actions
 driver batch_queue::bug_strict_insert             waits  diverges
 driver batch_queue::bug_skips_running             waits  diverges
 driver batch_queue::bug_resets_active             works  refused_enabled
@@ -1306,6 +1330,12 @@ driver queue_worker::process_torrent_worker_with_a_stalled_claim    waits  ok in
     never State::commit_late, State::grace_ends, State::kill, State::lose_answer, State::lose_connection, State::polls_fail, State::roll_back_late: only a stop and a stall are planned here
 driver queue_worker::bug_process_torrent_waits_for_its_claim        waits  diverges
 driver queue_worker::bug_process_torrent_refuses_everything         waits  refused_enabled
+
+driver lost_claims::process_torrent_workers  waits  ok in 12 runs, 11 of 11 actions
+driver lost_claims::failure_then_stop        waits  ok in 1 runs, 4 of 4 actions
+driver lost_claims::bug_without_notes        waits  diverges at State::note in notes
+driver lost_claims::bug_keeps_its_notes      waits  diverges
+driver lost_claims::bug_refuses_everything   waits  diverges at State::note in at
 
 driver queue_cleanup::cleaners                                    works  ok in 40 runs, 14 of 14 actions
 driver queue_cleanup::cleaners_beside_jobs                        works  ok in 40 runs, 14 of 14 actions
@@ -1555,7 +1585,20 @@ generated newest_pg_large         passed 12 tests, seed 20261225
 # Tests with a verdict of their own. Every test in the module or the Go package of one that is listed
 # needs a line. A skipped one ran no test.
 test queue_pg::rights::the_batch_worker_needs_all_its_rights_and_no_more  ok
+test queue_pg::batch_settles::a_batch_that_is_not_settled_has_added_nothing  ok
+test queue_pg::batch_settles::a_batch_whose_jobs_are_refused_has_had_a_try  ok
+test queue_pg::lost_claims::a_job_whose_claim_was_lost_pauses_and_the_next_one_runs  ok
+test queue_pg::lost_claims::each_pause_is_longer_until_the_job_is_settled  ok
+test queue_pg::lost_claims::a_job_that_a_stop_drops_does_not_pause  ok
+test queue_pg::lost_claims::a_job_whose_settle_failed_does_not_pause  ok
+test queue_pg::lost_claims::a_worker_takes_back_no_note_of_another  ok
+test queue_pg::lost_claims::a_job_that_its_handler_leaves_does_not_pause  ok
+test queue_pg::lost_claims::a_handler_does_not_run_without_its_note  ok
+test queue_pg::lost_claims::a_late_job_fails_also_if_its_claim_was_lost  ok
+test queue_pg::lost_claims::a_note_from_before_the_last_settle_says_nothing  ok
+test queue_pg::lost_claims::the_cleanup_removes_the_notes_of_jobs_that_are_gone  ok
 test queue_pg::rights::a_worker_is_refused_what_is_not_its_own  ok
+test queue_pg::lost_claims::a_custom_queue_uses_the_rights_of_its_caller  ok
 test queue_pg::rights::a_producer_needs_its_rights_and_no_more  ok
 test save_pg::rights::the_crawler_needs_all_its_rights_and_no_more        ok
 test save_pg::rights::a_filter_that_another_role_made_needs_a_grant       ok
@@ -1615,6 +1658,7 @@ test bounded_pg::a_commit_without_an_answer_is_unknown                          
 test bounded_pg::a_transaction_rests_for_longer_than_a_step_may_take                  ok
 test bounded_pg::a_rest_leaves_no_lock_and_no_silent_connection                       ok
 test bounded_pg::a_client_that_falls_silent_does_not_keep_its_locks                   ok
+test bounded_pg::a_savepoint_inherits_the_statement_limit                             ok
 test bounded_pg::too_much_work_is_told_from_a_lock_and_from_silence                   ok
 test bounded_pg::nothing_is_saved_only_if_something_could_be                          ok
 test bounded_pg::work_is_there_as_a_whole_or_not_at_all                               ok
@@ -2447,9 +2491,13 @@ harness bitmagnet_queue::cleanup::sweep::proofs::the_next_batch_follows_at_once_
 harness bitmagnet_queue::admission::proofs::a_worker_claims_only_what_it_can_do           1 covers
 harness bitmagnet_queue::admission::proofs::beside_go_the_bound_is_the_one_that_is_set    3 covers
 harness bitmagnet_queue::admission::proofs::the_only_consumer_leaves_no_priority_out      2 covers
-harness bitmagnet_queue::settlement::proofs::a_job_runs_unless_it_is_late_or_miscounted  5 covers
-harness bitmagnet_queue::settlement::proofs::every_retry_leaves_one_run_less             3 covers
-harness bitmagnet_queue::settlement::proofs::the_answer_of_the_handler_settles_the_job   4 covers
+
+harness bitmagnet_queue::pause::proofs::a_pause_takes_ten_minutes_to_a_day        2 covers
+harness bitmagnet_queue::pause::proofs::each_pause_is_twice_the_last_up_to_a_day  3 covers
+
+harness bitmagnet_queue::settlement::proofs::a_job_runs_unless_it_is_late_or_miscounted_or_was_lost  8 covers
+harness bitmagnet_queue::settlement::proofs::every_retry_leaves_one_run_less                         3 covers
+harness bitmagnet_queue::settlement::proofs::the_answer_of_the_handler_settles_the_job               4 covers
 
 # In webui-react-client.yml.
 [drive-webui]

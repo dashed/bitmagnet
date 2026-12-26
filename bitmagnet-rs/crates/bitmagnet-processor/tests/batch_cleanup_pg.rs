@@ -41,7 +41,7 @@ async fn the_batch_worker_cleans_up_if_it_is_told_to() {
         (Some("true"), &["finished"]),
     ] {
         sqlx::raw_sql(
-            "TRUNCATE queue_jobs; \
+            "TRUNCATE queue_jobs, queue_job_starts; \
              INSERT INTO queue_jobs (id, fingerprint, queue, status, payload, max_retries, \
                run_after, ran_at, archival_duration, created_at) \
              SELECT id, id, queue, status::queue_job_status, '{}', 0, \

@@ -923,7 +923,9 @@ impl ProcessTorrentWorker {
         let refused = notes.refused.get().copied();
         let label = match outcome {
             AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty) => return,
-            AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }) => {
+            AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job })
+            // Only a batch job ends like this.
+            | AdmittedConsumeOutcome::Enqueued { job, .. } => {
                 self.observe_processed(job, notes);
                 "processed"
             }
@@ -1263,7 +1265,8 @@ fn job_outcome(outcome: &AdmittedConsumeOutcome) -> Option<&'static str> {
     match outcome {
         AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty) => None,
         AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { .. })
-        | AdmittedConsumeOutcome::Split { .. } => Some(processed),
+        | AdmittedConsumeOutcome::Split { .. }
+        | AdmittedConsumeOutcome::Enqueued { .. } => Some(processed),
         AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { .. }) => Some(retry),
         AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { .. }) => Some(failed),
         AdmittedConsumeOutcome::Abstained { .. } => Some(abstained),

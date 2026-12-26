@@ -9,6 +9,8 @@
 // silent connections that nobody uses is in silent_connections.spock.
 //
 // A poll is one step here, with the moment at which all connections of that time fall silent.
+// The next poll starts after any pause for a lost claim. The driver takes out that start record,
+// leaving the job row, its lock and the pool alone. lost_claims.spock checks the pause itself.
 
 // How many connections the worker may have.
 const PLACES: Nat;

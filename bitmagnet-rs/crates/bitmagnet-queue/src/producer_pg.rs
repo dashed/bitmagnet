@@ -1,6 +1,6 @@
 //! Strict PostgreSQL insertion for constructed queue jobs.
 
-use bitmagnet_db::BoundedTransaction;
+use bitmagnet_db::{BoundedTransaction, Savepoint};
 use chrono::{DateTime, TimeDelta, Utc};
 use sqlx::postgres::types::PgInterval;
 use sqlx::postgres::PgArguments;
@@ -190,23 +190,39 @@ impl QueueStore {
         Ok(())
     }
 
-    /// Insert the closed output shape of one `process_torrent_batch` plan
-    /// through migration 32's fixed-queue capability, and return how many jobs
-    /// it inserted. Since migration 39 it inserts one for each page that has no
-    /// waiting job, also if one runs.
-    pub(crate) async fn insert_process_torrent_batch_plan(
-        &self,
-        jobs: &[PreparedQueueJob],
-    ) -> Result<u64, QueuePgError> {
-        let mut child_payloads = Vec::new();
-        let mut child_run_afters = Vec::new();
-        let mut child_priorities = Vec::new();
-        let mut continuation_payload = None;
-        let mut continuation_run_after = None;
+    /// Insert constructed jobs in one atomic statement without conflict suppression.
+    ///
+    /// PostgreSQL assigns the UUID. One application-clock `created_at` value is
+    /// shared by the entire insert, while each caller-materialized `run_after`
+    /// remains exact. This mirrors GORM's slice-create timestamp behavior.
+    /// Active-fingerprint conflicts are returned unchanged (normally SQLSTATE
+    /// `23505`), so any conflict rolls back the complete statement.
+    pub async fn insert_jobs_strict(&self, jobs: &[PreparedQueueJob]) -> Result<(), QueuePgError> {
+        insert_jobs_strict_with_executor(self.pool(), jobs).await
+    }
+}
 
-        for (index, prepared) in jobs.iter().enumerate() {
-            let job = &prepared.job;
-            let payload = validate_common_job(job)?;
+/// The jobs of one `process_torrent_batch` job, checked, as migration 32's function
+/// takes them: one for each page, and perhaps one for the next chunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BatchInsert {
+    child_payloads: Vec<String>,
+    child_run_afters: Vec<DateTime<Utc>>,
+    child_priorities: Vec<i32>,
+    continuation: Option<(String, DateTime<Utc>)>,
+}
+
+impl BatchInsert {
+    pub(crate) fn of(jobs: Vec<PreparedQueueJob>) -> Result<Self, QueuePgError> {
+        let mut insert = Self {
+            child_payloads: Vec::new(),
+            child_run_afters: Vec::new(),
+            child_priorities: Vec::new(),
+            continuation: None,
+        };
+        let count = jobs.len();
+        for (index, PreparedQueueJob { job, run_after }) in jobs.into_iter().enumerate() {
+            let payload = validate_common_job(&job)?;
             if !payload.is_object() {
                 return Err(QueuePgError::InvalidProducerJob(
                     "batch plan payload must be a JSON object",
@@ -217,16 +233,15 @@ impl QueueStore {
                     "batch plan max_retries must be two",
                 ));
             }
-            let is_last = index + 1 == jobs.len();
+            let is_last = index + 1 == count;
             match job.queue.as_str() {
                 PROCESS_TORRENT if matches!(job.priority, 4 | 10) => {
-                    child_payloads.push(job.payload.as_str());
-                    child_run_afters.push(prepared.run_after);
-                    child_priorities.push(job.priority);
+                    insert.child_payloads.push(job.payload);
+                    insert.child_run_afters.push(run_after);
+                    insert.child_priorities.push(job.priority);
                 }
                 PROCESS_TORRENT_BATCH if is_last && job.priority == 0 => {
-                    continuation_payload = Some(job.payload.as_str());
-                    continuation_run_after = Some(prepared.run_after);
+                    insert.continuation = Some((job.payload, run_after));
                 }
                 PROCESS_TORRENT => {
                     return Err(QueuePgError::InvalidProducerJob(
@@ -245,40 +260,46 @@ impl QueueStore {
                 }
             }
         }
+        Ok(insert)
+    }
 
-        let inserted: i64 = sqlx::query_scalar(
+    pub(crate) const fn children(&self) -> usize {
+        self.child_payloads.len()
+    }
+
+    pub(crate) const fn continues(&self) -> bool {
+        self.continuation.is_some()
+    }
+
+    /// Adds a job for each page that has none waiting, also if one runs, and the
+    /// one for the next chunk unless it is active. Returns how many it has added.
+    pub(crate) async fn add(&self, claim: &mut Savepoint<'_>) -> Result<u64, QueuePgError> {
+        let (continuation_payload, continuation_run_after) = self
+            .continuation
+            .as_ref()
+            .map(|(payload, run_after)| (payload.as_str(), *run_after))
+            .unzip();
+        let added: i64 = sqlx::query_scalar(
             "SELECT public.process_torrent_batch_enqueue_plan(\
                $1::text[], $2::timestamptz[], $3::integer[], \
                $4::text, $5::timestamptz, $6::timestamptz\
              )",
         )
-        .bind(child_payloads)
-        .bind(child_run_afters)
-        .bind(child_priorities)
+        .bind(&self.child_payloads)
+        .bind(&self.child_run_afters)
+        .bind(&self.child_priorities)
         .bind(continuation_payload)
         .bind(continuation_run_after)
         .bind(Utc::now())
-        .fetch_one(self.pool())
+        .fetch_one(&mut ***claim)
         .await?;
-        match u64::try_from(inserted) {
-            Ok(inserted) if usize::try_from(inserted).is_ok_and(|n| n <= jobs.len()) => {
-                Ok(inserted)
-            }
+        let planned = self.children() + usize::from(self.continues());
+        match u64::try_from(added) {
+            Ok(added) if usize::try_from(added).is_ok_and(|n| n <= planned) => Ok(added),
             _ => Err(QueuePgError::InvalidProducerJob(
                 "batch capability inserted an unexpected row count",
             )),
         }
-    }
-
-    /// Insert constructed jobs in one atomic statement without conflict suppression.
-    ///
-    /// PostgreSQL assigns the UUID. One application-clock `created_at` value is
-    /// shared by the entire insert, while each caller-materialized `run_after`
-    /// remains exact. This mirrors GORM's slice-create timestamp behavior.
-    /// Active-fingerprint conflicts are returned unchanged (normally SQLSTATE
-    /// `23505`), so any conflict rolls back the complete statement.
-    pub async fn insert_jobs_strict(&self, jobs: &[PreparedQueueJob]) -> Result<(), QueuePgError> {
-        insert_jobs_strict_with_executor(self.pool(), jobs).await
     }
 }
 

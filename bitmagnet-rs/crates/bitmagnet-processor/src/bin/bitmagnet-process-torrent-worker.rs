@@ -51,11 +51,11 @@ use clap::Parser;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 
-/// Oldest Goose head the worker runs against: the function that replaces a job by
-/// others (`00045_ensure_process_torrent_jobs_beside_a_claim.sql`). The claims need the partial
+/// Oldest Goose head the worker runs against: the notes of the jobs that run
+/// (`00046_queue_job_starts.sql`). The claims need the partial
 /// indexes of migrations 35 and 36, without which every poll reads the whole
 /// `process_torrent` backlog.
-const MIN_GOOSE_VERSION: i64 = 45;
+const MIN_GOOSE_VERSION: i64 = 46;
 
 /// What it may do in the database, and has to be allowed to.
 const ROLE: &str = include_str!("../../../../../testdata/roles/process_torrent.sql");
