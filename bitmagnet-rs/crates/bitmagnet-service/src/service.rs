@@ -262,7 +262,7 @@ impl SearchRuntime for Service {
 
 #[cfg(test)]
 mod tests {
-    use bitmagnet_search_serve::Reason;
+    use bitmagnet_search_serve::{ClientConfig, Reason};
 
     use super::*;
     use crate::error::Error;
