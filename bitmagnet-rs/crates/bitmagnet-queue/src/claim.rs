@@ -45,6 +45,7 @@ mod held {
 
     use super::SettleSql;
     use crate::error_text::ErrorText;
+    use crate::pg::DequeuedJob;
     use crate::producer_pg::ensure_jobs_beside_claim;
     use crate::settlement::Settlement;
     use crate::{QueueJob, QueuePgError};
@@ -54,17 +55,22 @@ mod held {
     pub(super) struct Held {
         claim: Transaction<'static, Postgres>,
         settle: &'static SettleSql,
-        /// The ID of the claimed job.
         id: String,
+        fingerprint: String,
     }
 
     impl Held {
-        pub(super) const fn new(
+        pub(super) fn new(
             claim: Transaction<'static, Postgres>,
             settle: &'static SettleSql,
-            id: String,
+            job: &DequeuedJob,
         ) -> Self {
-            Self { claim, settle, id }
+            Self {
+                claim,
+                settle,
+                id: job.id.clone(),
+                fingerprint: job.fingerprint.clone(),
+            }
         }
 
         /// Make sure that `children` run in place of the job, write its settlement,
@@ -102,7 +108,7 @@ mod held {
             };
             // Not every worker may call the function for it.
             if !children.is_empty() {
-                ensure_jobs_beside_claim(children, id)?
+                ensure_jobs_beside_claim(children, &self.fingerprint)?
                     .execute(&mut *self.claim)
                     .await?;
             }
@@ -265,7 +271,7 @@ impl Claimed {
             priority: row.try_get("priority")?,
         };
         Ok(Some(Self {
-            held: Held::new(tx, settle, job.id.clone()),
+            held: Held::new(tx, settle, &job),
             job,
             seen,
         }))

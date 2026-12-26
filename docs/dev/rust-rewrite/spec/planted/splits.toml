@@ -20,7 +20,7 @@ edits = [
   { old = """
             // Not every worker may call the function for it.
             if !children.is_empty() {
-                ensure_jobs_beside_claim(children, id)?
+                ensure_jobs_beside_claim(children, &self.fingerprint)?
                     .execute(&mut *self.claim)
                     .await?;
             }
@@ -28,7 +28,7 @@ edits = [
 """, new = """
             statement.execute(&mut *self.claim).await?;
             if !children.is_empty() {
-                ensure_jobs_beside_claim(children, id)?
+                ensure_jobs_beside_claim(children, &self.fingerprint)?
                     .execute(&mut *self.claim)
                     .await?;
             }
@@ -43,7 +43,7 @@ caught_by = [
 name = "a job takes itself for the new one, which is identical"
 file = "crates/bitmagnet-queue/src/producer_pg.rs"
 edits = [
-  { old = "           claimed => $6::text\\\n", new = "           claimed => nullif($6::text, $6::text)\\\n" },
+  { old = "           claimed_fingerprint => $6::text\\\n", new = "           claimed_fingerprint => nullif($6::text, $6::text)\\\n" },
 ]
 caught_by = [
   { program = "ensure_job", test = "cases::a_job_that_puts_itself_back_waits_again", message = "left: [] right: [2]" },

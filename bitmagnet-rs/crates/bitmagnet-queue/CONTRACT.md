@@ -285,7 +285,7 @@ locked rows).
 
 A transaction that has claimed one of the jobs itself has to say so, as the queue can't tell its own
 lock from none. That is the last argument of the function, `claimed`: the job with this ID counts as
-one that runs, so a new one that is the same is a copy. Only `Held::end` passes it, with the ID of the
+one that runs, so a new one that is the same is a copy. Only `Held::end` passes it, with the fingerprint of the
 row that it holds. Whoever leaves it out loses the new job without an error. A claim on another
 connection counts as a job that runs in any case.
 
