@@ -30,6 +30,7 @@ SKIP = "bitmagnet-dht", "src/inbound.rs", "inbound::skip_proofs"
 ANY = "bitmagnet-dht", "src/inbound.rs", "inbound::any_message_proofs"
 LOOP = "bitmagnet-dht", "src/dht_concurrent_supervisor/step.rs", "dht_concurrent_supervisor::step::proofs"
 RECEIVE = "bitmagnet-dht", "src/failed_receive.rs", "failed_receive::proofs"
+ACQUISITION = "bitmagnet-program", "src/acquisition.rs", "acquisition::proofs"
 ORDER = "bitmagnet-program", "src/order.rs", "order::proofs"
 ENDS = "bitmagnet-dht", "src/dht_crawler_maintenance_supervisor/ends.rs", "dht_crawler_maintenance_supervisor::ends::proofs"
 WAIT = "bitmagnet-common", "src/backoff.rs", "backoff::proofs"
@@ -573,6 +574,17 @@ CONTROLS = {
          "with a second for the answer",
          ("Self::OfTheWork(limit.saturating_add(TO_SEND_AN_ANSWER))",
           "Self::Whole(limit.saturating_add(TO_SEND_AN_ANSWER))")),
+    ],
+    ACQUISITION: [
+        ("a failed acquisition registers a closer", "only_an_acquired_resource_gets_a_closer",
+         "no closer after a failed acquisition",
+         ("    let owned = acquired?;\n", "    if acquired.is_err() {\n        add(closers, what, std::future::ready(()));\n    }\n    let owned = acquired?;\n")),
+        ("an acquisition registers two closers", "only_an_acquired_resource_gets_a_closer",
+         "an acquired resource gets just one closer",
+         ("    add(closers, what, close(owned));\n", "    add(closers, what, close(owned));\n    add(closers, what, std::future::ready(()));\n")),
+        ("the acquired handle has no closer", "only_an_acquired_resource_gets_a_closer",
+         "an acquired resource needs a closer",
+         ("    add(closers, what, close(owned));\n", "    drop((what, close(owned)));\n")),
     ],
     BACKOFF: [
         ("the wait has no limit, as it was", "the_wait_is_the_formula_up_to_the_longest_wait",

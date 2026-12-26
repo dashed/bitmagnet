@@ -185,6 +185,87 @@ fn waits_for_its_stop() -> Work {
     )
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_frame_closes_only_the_resource_it_acquired() {
+    #[derive(Clone, Copy)]
+    enum Case {
+        NoPool,
+        LaterFailure,
+        SignalDuringStart,
+        Running,
+    }
+
+    for case in [
+        Case::NoPool,
+        Case::LaterFailure,
+        Case::SignalDuringStart,
+        Case::Running,
+    ] {
+        let pool = Arc::new(());
+        let handle = Arc::clone(&pool);
+        let (closed, observed) = mpsc::channel();
+        let outside = Outside {
+            name: "a program",
+            signals: Once(Some(Duration::from_secs(1))),
+            http: None,
+            metrics: None,
+            measures: Measures::default(),
+        };
+        let report = frame::run(
+            Stop::new(Times::new(LONG, UNHURRIED)),
+            outside,
+            async move |start| {
+                let opened = match case {
+                    Case::NoPool => Err(anyhow::anyhow!("no pool")),
+                    _ => Ok(handle),
+                };
+                let acquired = start.register_acquired("pool", opened, |pool| async move {
+                    closed.send(pool).unwrap();
+                });
+                if matches!(case, Case::NoPool) {
+                    assert!(
+                        start.closers.is_empty(),
+                        "no closer after a failed acquisition"
+                    );
+                } else {
+                    assert!(
+                        !start.closers.is_empty(),
+                        "an acquired resource needs a closer"
+                    );
+                    assert!(
+                        start.closers.len() <= 1,
+                        "an acquired resource gets just one closer"
+                    );
+                }
+                let _pool = acquired?;
+                match case {
+                    Case::NoPool => panic!("a failed acquisition was accepted"),
+                    Case::LaterFailure => anyhow::bail!("a later part could not start"),
+                    Case::SignalDuringStart => std::future::pending().await,
+                    Case::Running => Ok(waits_for_its_stop()),
+                }
+            },
+        )
+        .await;
+
+        assert!(report.not_closed.is_empty(), "{report:?}");
+        let external = Reason::Signal(Signal::Terminate);
+        let expected = match case {
+            Case::NoPool | Case::LaterFailure => (Reason::StartFailed, WorkEnd::NeverBegan, false),
+            Case::SignalDuringStart => (external, WorkEnd::NeverBegan, true),
+            Case::Running => (external, WorkEnd::Ended, true),
+        };
+        assert_eq!((report.reason, report.work, report.is_clean()), expected);
+        if !matches!(case, Case::NoPool) {
+            assert!(Arc::ptr_eq(
+                &observed.try_recv().expect("the pool was closed"),
+                &pool
+            ));
+        }
+        assert!(observed.try_recv().is_err(), "no other resource was closed");
+    }
+}
+
 #[test]
 fn a_program_without_metrics_ends_well() {
     let report = run_with(Duration::ZERO, UNHURRIED, async |start| {

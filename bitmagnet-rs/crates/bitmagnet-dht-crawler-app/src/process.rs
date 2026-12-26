@@ -26,11 +26,13 @@ const ROLE: &str = include_str!("../../../../testdata/roles/dht_crawler.sql");
 pub async fn crawl(projection: DhtCrawlerAppProjection, start: &mut Start) -> anyhow::Result<Work> {
     let database = bitmagnet_db::DbConfig::from_compatible_env()
         .context("could not load compatible PostgreSQL configuration")?;
-    let pool = bitmagnet_db::connect(&database)
-        .await
-        .context("could not connect to PostgreSQL")?;
-    let closes = pool.clone();
-    start.close_at_the_end("the PostgreSQL pool", async move { closes.close().await });
+    let pool = start.register_acquired(
+        "the PostgreSQL pool",
+        bitmagnet_db::connect(&database)
+            .await
+            .context("could not connect to PostgreSQL"),
+        |pool| async move { pool.close().await },
+    )?;
 
     let (supervisor, _) = DhtCrawlerPipelineSupervisor::start(projection, &pool, ROLE).await?;
     tracing::info!(dht_addr = %supervisor.local_addr(), "listening to the DHT");
