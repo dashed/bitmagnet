@@ -111,8 +111,9 @@ pub(crate) fn ask(address: SocketAddr, method_and_path: &str, body: &str) -> Opt
         Err(error) => panic!("{error}"),
     };
     stream.set_read_timeout(Some(PATIENCE)).unwrap();
+    // An answer to HTTP/1.1 may come in chunks, and their lengths stand in the middle of its text.
     let request = format!(
-        "{method_and_path} HTTP/1.1\r\nhost: program\r\nconnection: close\r\n\
+        "{method_and_path} HTTP/1.0\r\nhost: program\r\nconnection: close\r\n\
          content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
         body.len()
     );

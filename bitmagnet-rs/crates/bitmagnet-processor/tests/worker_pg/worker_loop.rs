@@ -179,15 +179,19 @@ impl Recorder {
     }
 
     /// The step a log line of the worker stands for.
-    fn logged(&self, message: &str, job_id: &str) {
-        let action = match message {
+    fn logged(
+        &self,
+        Fields {
+            message,
+            job_id,
+            ends,
+        }: &Fields,
+    ) {
+        let action = match message.as_str() {
             "claimed process_torrent job" => "SawClaim",
             "process_torrent job processed" => "SawSettle",
             "process_torrent job failed; retry scheduled" => "SawFailure",
-            "abstaining from unsupported process_torrent job"
-            | "abstaining from a process_torrent job whose deletion has waited too long for a lock" => {
-                "SawRefusal"
-            }
+            "process_torrent job refused" if ends == "left" => "SawRefusal",
             _ => return,
         };
         let mut state = serde_json::Map::new();
@@ -218,23 +222,28 @@ impl Recorder {
 
     /// The jobs whose torrent has been deleted, and so blocked.
     async fn deleted(&self) -> Value {
-        // Both in one snapshot: a job that was abandoned may still commit.
-        let mut transaction = (self.pool)
-            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
-            .await
-            .expect("begin");
-        let there: Vec<String> =
-            sqlx::query_scalar("SELECT encode(info_hash, 'hex') FROM torrents")
-                .fetch_all(&mut *transaction)
-                .await
-                .expect("read the torrents");
         let banned = |job: usize| self.banned[job].as_ref();
         let jobs = || (0..self.banned.len()).filter(|job| banned(*job).is_some());
         let hash = |job: usize| -> InfoHash { banned(job).unwrap().parse().expect("a hash") };
         let hashes: Vec<InfoHash> = jobs().map(hash).collect();
-        let blocked = blocked(&mut transaction, &hashes)
-            .await
-            .expect("ask the filter");
+        let ask = async || {
+            blocked(soon(&self.pool), &hashes)
+                .await
+                .expect("ask the filter")
+        };
+        // A job that was abandoned may still commit. It deletes and blocks at once, so between two
+        // equal answers nothing was deleted.
+        let mut blocked = ask().await;
+        let there: Vec<String> = loop {
+            let there = sqlx::query_scalar("SELECT encode(info_hash, 'hex') FROM torrents")
+                .fetch_all(&self.pool)
+                .await
+                .expect("read the torrents");
+            let before = std::mem::replace(&mut blocked, ask().await);
+            if before == blocked {
+                break there;
+            }
+        };
         let deleted: Vec<usize> = jobs()
             .filter(|job| !there.contains(banned(*job).unwrap()))
             .collect();
@@ -268,27 +277,38 @@ impl Recorder {
 
 impl<S: tracing::Subscriber> Layer<S> for Recorded {
     fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
-        #[derive(Default)]
-        struct Fields {
-            message: String,
-            job_id: String,
-        }
-        impl tracing::field::Visit for Fields {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                match field.name() {
-                    "message" => self.message = format!("{value:?}"),
-                    "job_id" => self.job_id = format!("{value:?}"),
-                    _ => {}
-                }
-            }
-        }
         let mut fields = Fields::default();
         event.record(&mut fields);
-        self.0.logged(&fields.message, &fields.job_id);
+        self.0.logged(&fields);
     }
 }
 
 struct Recorded(Arc<Recorder>);
+
+/// What a log line says that the recorder needs.
+#[derive(Default)]
+struct Fields {
+    message: String,
+    job_id: String,
+    /// What becomes of a refused job.
+    ends: String,
+}
+
+impl tracing::field::Visit for Fields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        match field.name() {
+            "message" => self.message = format!("{value:?}"),
+            "job_id" => self.job_id = format!("{value:?}"),
+            _ => {}
+        }
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "ends" {
+            value.clone_into(&mut self.ends);
+        }
+    }
+}
 
 async fn seed(pool: &PgPool, jobs: &[Job]) -> (Vec<String>, Vec<Option<String>>) {
     reset(pool).await;

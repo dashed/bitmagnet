@@ -44,6 +44,8 @@ members = [
     "crates/bitmagnet-metainfo",
     "crates/bitmagnet-metadata-rules",
     "crates/bitmagnet-routing-tree",
+    # Which open query has which transaction ID. Arithmetic only, so that it can be proven.
+    "crates/bitmagnet-query-ids",
     "crates/bitmagnet-dht",
     # In which order transactions take locks. Without I/O, so that it can be proven.
     "crates/bitmagnet-lock-order",
@@ -54,6 +56,8 @@ members = [
     # What a crawler stage holds, in numbers. Without I/O, so that it can be proven.
     "crates/bitmagnet-stage-ledger",
     "crates/bitmagnet-stage-places",
+    # Whether a hash rests before its next lookup. Without I/O, so that it can be proven.
+    "crates/bitmagnet-hash-rest",
     # What a peer sends for a torrent. Without I/O too, for the same reason.
     "crates/bitmagnet-metadata-exchange",
     # Test support: a made-up DHT for whole crawlers; see its lib.rs.
@@ -104,6 +108,7 @@ anyhow = "1"
 # Serialization + file-blob format (MessagePack -> ZSTD, mirrors the Go
 # `internal/blobmigration` serializer).
 serde = { version = "1", features = ["derive"] }
+rmp = "0.8"
 rmp-serde = "1"
 zstd = "0.13"
 # JSON — currently test-only (the tokenizer parity fixtures); pinned centrally
@@ -114,7 +119,6 @@ url = "2"
 # Layered config provider-stack selected in
 # docs/dev/rust-rewrite/03-ecosystem-mapping.md §7 (defaults < file < env).
 # The explicit strcase env-key mapping, not Figment, is the compatibility contract.
-figment = { version = "0.10", features = ["yaml", "env"] }
 
 # Database. NOTE: sqlx 0.7+ split the combined `runtime-tokio-rustls` feature
 # into separate `runtime-*` and `tls-*` features. Before 0.9.1, a `BEGIN` that was

@@ -613,8 +613,48 @@ def drive_one(test, end):
         return report, driver(test), test["seeds"]
 
 
+def said_by(blocks, name, field):
+    """Which of these blocks says the field for this one, and what. `..name` takes over all that it doesn't say."""
+    while name in blocks:
+        if said := re.search(rf"^ *{field} = (.+);$", blocks[name], re.M):
+            return name, said[1]
+        built_on = re.search(r"^ *\.\.(\w+);", blocks[name], re.M)
+        name = built_on and built_on[1]
+    if name:
+        raise NoVerdict(f"there is no `{name}` that says `{field}`")
+    return None, None
+
+
+def refused_elsewhere(text):
+    """The driven tests of a spec that take `disabled_every` over from a test whose model has another `next`.
+
+    With `disabled_every = 10`, spock offers a step at every tenth turn that `next` refuses, and the program has to
+    refuse it too. Whoever wrote that knew their own `next`. Another one can have a condition that only keeps it to its
+    path. Then the program may take such a step, and is said to leave a model that it fits. Spock offers nothing that a
+    `next` leaves out altogether, so without such a condition any number is right."""
+    blocks = {"test": {}, "model": {}}
+    for kind, name, body in re.findall(r"^(test|model) (\w+) \{\n(.*?)^\}$", text, re.M | re.S):
+        blocks[kind][name] = body
+    tests, models = blocks["test"], blocks["model"]
+
+    def path(name):
+        return said_by(models, said_by(tests, name, "model")[1], "next")[1]
+
+    for name in tests:
+        owner, number = said_by(tests, name, "disabled_every")
+        if owner is None or said_by(tests, name, "mode")[1] != "drive" or path(owner) == path(name):
+            continue
+        yield (f"the test {name} takes `disabled_every = {number}` over from {owner}, whose model has "
+               f"`next = {path(owner)}`, but its own has `next = {path(name)}`. If this one has a condition only to "
+               "keep to its path, spock offers steps that the real program rightly takes, and then says that it leaves "
+               f"the model. So say it in {name}: 0 with such a condition, or else a number")
+
+
 def drivers():
     time_of = time_of_drivers()
+    if wrong := [f"{file.stem}: {why}" for file in sorted(SPEC.glob("*.spock"))
+                 for why in refused_elsewhere(file.read_text())]:
+        raise NoVerdict("; ".join(wrong))
     yield from version(SPOCK)
     tests = json.loads(run(SPOCK, "test", "--list", "--json", str(SPEC)))
     started = {Path(test["entry"]).name for test in tests}

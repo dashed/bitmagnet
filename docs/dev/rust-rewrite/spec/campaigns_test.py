@@ -20,6 +20,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.dont_write_bytecode = True
+import assurance
 import campaigns
 import evidence
 import kani_controls
@@ -623,6 +624,77 @@ test same {
         self.assertIn("the test waits does not say `expect = diverges;`", broken[0])
         _, broken = drive(ends | {"same": "diverges at State::commit"}, details)
         self.assertIn("the test same does not say `expect = diverges;`", broken[0])
+
+    def test_a_driver_says_itself_how_often_it_offers_what_its_path_refuses(self):
+        spec = """model whole {
+    init = State::init;
+    next = State::next;
+}
+
+model larger {
+    ..whole;
+    const SIZE = 3;
+}
+
+model to_the_end {
+    ..larger;
+    next = State::to_the_end;
+}
+
+model to_a_later_end {
+    ..to_the_end;
+    const SIZE = 4;
+}
+
+test worker {
+    model = whole;
+    mode = drive;
+    disabled_every = 10;
+}
+
+test larger_worker {
+    ..worker;
+    model = larger;
+}
+
+test ends {
+    ..larger_worker;
+    model = to_the_end;
+}
+
+test ends_later {
+    ..ends;
+    model = to_a_later_end;
+}
+"""
+        def wrong(before="", after=""):
+            self.assertIn(before, spec)
+            return [re.match(r"the test (\w+) takes `disabled_every = 10` over from worker,", line)[1]
+                    for line in campaigns.refused_elsewhere(spec.replace(before, after, 1))]
+
+        self.assertEqual(wrong(), ["ends", "ends_later"])
+        for number in 0, 10:
+            says = f"    model = to_the_end;\n    disabled_every = {number};\n"
+            self.assertEqual(wrong("    model = to_the_end;\n", says), [])
+            # What a comment says is no number.
+            self.assertEqual(wrong("    model = to_the_end;\n", says.replace("disabled", "// disabled")),
+                             ["ends", "ends_later"])
+        # No such step is offered if nobody asks for it, and only to a driver.
+        self.assertEqual(wrong("    disabled_every = 10;\n"), [])
+        self.assertEqual(wrong("mode = drive", "mode = dst"), [])
+        with self.assertRaisesRegex(campaigns.NoVerdict, "there is no `larger` that says `next`"):
+            wrong("model larger {", "model another {")
+
+        with tempfile.TemporaryDirectory() as scratch:
+            (Path(scratch) / "s.spock").write_text(spec)
+            with (mock.patch.multiple(campaigns, SPEC=Path(scratch), run=mock.DEFAULT) as fakes,
+                  self.assertRaisesRegex(campaigns.NoVerdict, "s: the test ends takes .* So say it in ends: 0 ")):
+                list(campaigns.drivers())
+        fakes["run"].assert_not_called()
+
+    def test_our_drivers_say_it(self):
+        self.assertEqual([why for file in sorted(campaigns.SPEC.glob("*.spock"))
+                          for why in campaigns.refused_elsewhere(file.read_text())], [])
 
     def test_a_driver_that_can_not_work_refuses_nothing(self):
         """With what spock 0.18.0 says of a driver without its database, of a script that ends at once, of
@@ -1442,7 +1514,7 @@ case "$(cat "$program" "$server")" in
 *three*) fails panicked a::b "it is 3" ;;
 *elsewhere*) fails elsewhere ;;
 *silent*) fails true ;;
-*hangs*) sleep 60 ;;
+*hangs*) exec sleep 60 ;;
 *aborts*) echo "it is 2" ;;
 *nameless*) printf 'test result: ok. 0 passed; 0 failed; 0 ignored\n' ;;
 *) printf 'test a::b ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored\n' ;;
@@ -1699,6 +1771,12 @@ caught_by = [{ program = "p", test = "a::b", message = "it is 2" }, { program = 
             ('[programs.x]\nlimit = 3\n' + bug + edit + caught, "x: it needs either `cargo` or `spec`"),
             (bug + "edits = []\n" + caught, "it needs an edit"),
             (bug + edit + 'caught_by = [{ proof = "a_spec", loses = ["it_adds"] }]\n', "a test has to notice the bug too"),
+            (bug + edit + caught + 'no_test_yet = "no driver gets there yet"\n', "a proof notices and no test"),
+            (bug + edit + caught.replace("[{", '[{ proof = "a_spec", loses = ["it_adds"] }, {') +
+             'no_test_yet = "no driver gets there yet"\n', "a proof notices and no test"),
+            (bug + edit + 'caught_by = []\nno_test_yet = "no driver gets there yet"\n', "a proof notices and no test"),
+            (bug + edit + 'caught_by = [{ proof = "a_spec", loses = ["it_adds"] }]\nno_test_yet = "not yet"\n',
+             "and says why"),
             (bug + edit + caught.replace("[{", '[{ proof = "a_spec", loses = [] }, {'), "and what it `loses`"),
             (bug + edit + caught + 'expect = "x"\n', "unexpected keyword argument 'expect'"),
             (bug + edit, "KeyError: 'caught_by'"),
@@ -1718,8 +1796,19 @@ caught_by = [{ program = "p", test = "a::b", message = "it is 2" }, { program = 
         self.assertEqual(self.plant(*map(str, range(4)), also="bugs_on_a_machine = 2\n", command="parts")[1],
                          '["1/2", "2/2"]\n')
 
+    ONLY_A_PROOF = ('[[bugs]]\nname = "nobody sees it"\nfile = "crates/one/src/lib.rs"\nedits = [{ old = "fine", '
+                    'new = "x" }]\ncaught_by = [{ proof = "a_spec", loses = ["it_adds"] }]\n'
+                    'no_test_yet = "no driver gets there yet"\n')
+
+    def test_what_no_test_notices_yet_does_not_run(self):
+        self.assertEqual(self.plant(*map(str, range(6)), also=self.ONLY_A_PROOF, command="parts")[1], '["1/1"]\n')
+        ended, printed, *_ = self.plant("two", also=self.ONLY_A_PROOF)
+        self.assertEqual(ended, 0, printed)
+        self.assertIn("Each of the 1 was refused", printed)
+
     def test_the_table_misses_what_did_not_run(self):
         bugs = [planted_bugs.Bug(name, "f", [], [planted_bugs.Fails("p", "t", "m")]) for name in ("one", "two")]
+        bugs.append(planted_bugs.Bug("three", "f", [], [], [planted_bugs.Unproven("a", ["b"])], "no driver gets there"))
         ran = [{"bug": "one", "program": "p", "test": "t", "caught": True, "said": "a | b", "build": 8.6, "ran": 0.4},
                {"bug": "two", "program": "p", "test": "t", "caught": False, "said": "the test passes", "ran": 1}]
         for rows, code, line in (
@@ -1734,6 +1823,8 @@ caught_by = [{ program = "p", test = "a::b", message = "it is 2" }, { program = 
                 file.flush()
                 self.assertEqual(planted_bugs.table("some", [file.name]), code)
                 self.assertIn(f"\n{line}\n", printed.getvalue())
+                self.assertEqual("2 bugs, and all 2 tests" in printed.getvalue(), not code)
+                self.assertTrue(printed.getvalue().endswith("only a proof:**\n\n- three: no driver gets there\n"))
 
     def fits(self, lists, code):
         """What `fit` says about these lists and these files of the workspace."""
@@ -1790,15 +1881,53 @@ class Evidence(unittest.TestCase):
         root = Path(scratch.name)
         for name, text in files.items():
             file = root / name.replace("__", "/").replace("_rs", ".rs").replace("_sh", ".sh").replace("_spock", ".spock")
+            file = file.with_name(file.name.replace("_json", ".json"))
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text(text)
         patched = mock.patch.multiple(evidence, ROOT=root, CRATES=root / "bitmagnet-rs/crates", SPEC=root / "spec")
-        cached = evidence.is_in, evidence.module_of, evidence.driven, evidence.built_from
+        cached = (evidence.is_in, evidence.module_of, evidence.driven, evidence.built_from, evidence.behind,
+                  evidence.routes, evidence.test_programs)
         for one in cached:
             one.cache_clear()
             self.addCleanup(one.cache_clear)
         patched.start()
         self.addCleanup(patched.stop)
+
+    WITH_A_TEST = ('[programs.p]\ncargo = "-p one"\n[[bugs]]\nname = "seen"\nfile = "crates/one/src/lib.rs"\n'
+                   'edits = [{ old = "a", new = "b" }]\ncaught_by = [{ program = "p", test = "t", message = "m" }]\n')
+
+    def test_an_assumption_needs_a_test_even_when_a_proof_notices_the_bug(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / "stage.rs").write_text("fn run() {}")
+            lists = root / "planted"
+            lists.mkdir()
+            (lists / "some.toml").write_text(self.WITH_A_TEST + PlantedBugs.ONLY_A_PROOF)
+            evidence.noticed_by_tests.cache_clear()
+            self.addCleanup(evidence.noticed_by_tests.cache_clear)
+            with (mock.patch.multiple(assurance, ROOT=root, SPEC=root),
+                  mock.patch.object(planted_bugs, "LISTS", lists)):
+                watched = ["planted/some.toml: seen"]
+                assumes = [{"what": "Each batch goes to work", "where": "stage.rs::run", "watched": watched}]
+                self.assertEqual(list(assurance.unwatched({"assumes": assumes}, {}, set())), [])
+                watched.append("planted/some.toml: nobody sees it")
+                errors = list(assurance.unwatched({"assumes": assumes}, {}, set()))
+                self.assertEqual(len(errors), 1)
+                self.assertIn(f"`{watched[1]}` does not watch over an assumption", errors[0])
+
+    def test_no_level_5_with_a_bug_that_no_test_notices(self):
+        owner, line = "bitmagnet-rs/crates/one/src/lib.rs", "proof one.it_adds"
+        guarantee = {"owner": [owner], "levels": [1, 5], "states": {line: "Both numbers come out as their sum"}}
+        counted = [(line, "one", True), ("proof one.it_is_wrong", "one", False)]
+        for file, why in (("one", [f"level 5 needs a test that notices each bug planted in {owner}, and "
+                                   "planted/some.toml has none for `nobody sees it`"]), ("two", [])):
+            with (self.subTest(file), tempfile.TemporaryDirectory() as scratch,
+                  mock.patch.object(planted_bugs, "LISTS", Path(scratch))):
+                proof = PlantedBugs.ONLY_A_PROOF.replace("/one/", f"/{file}/")
+                Path(scratch, "some.toml").write_text(self.WITH_A_TEST + proof)
+                evidence.without_a_test.cache_clear()
+                self.addCleanup(evidence.without_a_test.cache_clear)
+                self.assertEqual(list(assurance.without_proof(guarantee, counted, 5)), why)
 
     def test_proofs_in_a_file_of_their_own_belong_to_the_file_that_has_them_for_tests_only(self):
         for says, belongs in {
@@ -1811,6 +1940,66 @@ class Evidence(unittest.TestCase):
             self.repository(**{"bitmagnet-rs__crates__one__src__lib_rs": says,
                                "bitmagnet-rs__crates__one__src__proofs_rs": "fn holds() {}\n"})
             self.assertEqual(evidence.is_in("one::proofs::holds", "bitmagnet-rs/crates/one/src/lib.rs"), belongs, says)
+
+    def test_a_request_counts_only_if_this_test_sends_it_to_the_real_server(self):
+        starts, asks = 'env!("CARGO_BIN_EXE_one");\n', 'ask("/api/jobs");\n'
+        for main, jobs, why in (
+                (starts, asks, None),
+                (starts, 'format!("http://{address}/api/jobs");\n', None),
+                ("", asks, "does not start"),
+                (f"// {starts}", asks, "does not start"),
+                ('env!("CARGO_BIN_EXE_other");\n', asks, "does not start"),
+                # Only another test asks for it.
+                (starts + asks, "", "does not ask"),
+                (starts, f"// {asks}", "does not ask"),
+                (starts, f"other(); // {asks}", "does not ask"),
+                (starts, f"/* It was\n{asks}*/\n", "does not ask"),
+                (starts, 'ask("/api/jobs/old");\n', "does not ask"),
+                (starts, 'ask("/old/api/jobs");\n', "does not ask")):
+            self.repository(**{
+                "bitmagnet-rs__crates__one__openapi_json": '{"paths": {"/api/jobs": {"post": {}}}}',
+                "bitmagnet-rs__crates__one__tests__go__main_rs": f"mod jobs;\n{main}",
+                "bitmagnet-rs__crates__one__tests__go__jobs_rs": f'config("jobs_parity");\n{jobs}'})
+            for line in "generated jobs_parity", "test go::jobs::both":
+                with self.subTest(line=line, main=main, jobs=jobs), mock.patch.object(evidence, "noticed", return_value=1):
+                    said = evidence.not_asked(line, ["POST /api/jobs"], {"owner": [], "planted": ["planted/jobs.toml"]})
+                    self.assertTrue(said is None if why is None else said and why in said, said)
+
+    def test_a_test_runs_what_its_own_crate_needs_for_tests_and_not_what_a_crate_below_needs_for_them(self):
+        def crate(name, **tables):
+            lines = [f'[package]\nname = "{name}"']
+            lines += [f"[{table}]\n" + "\n".join(f'{one} = "1"' for one in names) for table, names in tables.items()]
+            return {f"bitmagnet-rs__crates__{name}__Cargo.toml": "\n".join([*lines, ""]),
+                    f"bitmagnet-rs__crates__{name}__src__lib_rs": ""}
+
+        self.repository(**{
+            **crate("top", dependencies=["below", "serde"], **{"dev-dependencies": ["helper", "tokio"]}),
+            **crate("below", **{"dev-dependencies": ["unseen"]}),
+            **crate("helper", dependencies=["deeper"], **{"dev-dependencies": ["unseen"]}),
+            **crate("deeper"), **crate("unseen"),
+            "bitmagnet-rs__crates__top__tests__whole_rs": 'fn whole() { Config::new().name("whole_runs"); }\n'})
+        for line in ("generated whole_runs", "test whole::whole"):
+            self.assertEqual(evidence.crates_run(line), {"top", "below", "helper", "deeper"}, line)
+        self.assertEqual(evidence.built_from("top"), {"top", "below"})
+        self.assertEqual(evidence.crates_run("generated nobody"), set())
+
+    def test_a_server_answers_with_what_it_is_built_from_and_not_with_what_its_tests_need(self):
+        self.repository(**{
+            "bitmagnet-rs__crates__one__Cargo.toml": """
+[dependencies]
+two = { path = "../two" }
+
+[dev-dependencies]
+three = { path = "../three" }
+""",
+            "bitmagnet-rs__crates__two__Cargo.toml": "", "bitmagnet-rs__crates__three__Cargo.toml": "",
+            "bitmagnet-rs__crates__one__openapi_json": '{"paths": {"/api/jobs": {"post": {}}}}',
+            "bitmagnet-rs__crates__one__tests__go_rs": 'env!("CARGO_BIN_EXE_one"); config("jobs"); ask("/api/jobs");\n'})
+        self.assertEqual(evidence.crates_run("generated jobs"), {"one", "two", "three"})
+        with mock.patch.object(evidence, "noticed", return_value=1):
+            for owner, why in {"two": None, "three": "the program one is built without three"}.items():
+                row = {"owner": [f"bitmagnet-rs/crates/{owner}/src/lib.rs"], "planted": ["planted/jobs.toml"]}
+                self.assertEqual(evidence.not_asked("generated jobs", ["POST /api/jobs"], row), why)
 
     def test_each_driver_says_something_about_the_crates_that_it_starts_itself(self):
         manifest = "[dependencies]\n"
@@ -1945,11 +2134,12 @@ for line in lines:
                 "it has no translation": ("untranslated",),
                 "every proof goes through": ("another way to write it",),
                 "Lean refuses the translation itself: type mismatch": ("add says type mismatch", *self.BREAKS),
-                "at T.add_spec Lean gives no verdict about the proof: (deterministic) timeout at `whnf`":
-                    ("add_spec says (deterministic) timeout at `whnf`", lost),
-                "at T.add_spec Lean gives no verdict about the proof: Unknown constant `one.add`":
-                    ("add_spec says Unknown constant `one.add`", lost),
-                "Lean stops at all_spec: unsolved goals": ("all_spec says unsolved goals", lost),
+                **{f"at one.T.add_spec Lean gives no verdict about the proof: {says}": (f"add_spec says {says}", lost)
+                   for says in ("(deterministic) timeout at `whnf`", "(kernel) deterministic timeout",
+                                "(kernel) excessive memory consumption detected", "(kernel) deep recursion detected",
+                                "(kernel) interrupted", "Unknown constant `one.add`",
+                                "Invalid field `add`: The environment does not contain `one.add`")},
+                "Lean stops at one.all_spec: unsolved goals": ("all_spec says unsolved goals", lost),
                 "still proven: it_adds": ("add_spec says unsolved goals",),
                 "Lean says nothing about it_ends": (*self.BREAKS, "it_ends says nothing"),
         }.items():
@@ -1969,7 +2159,7 @@ for line in lines:
     def test_the_proofs_have_to_go_through_without_a_bug(self):
         self.assertEqual(self.plant({"a bug": self.BREAKS}, code="def add := 2")[0],
                          "Without a bug, One: the translation is not the committed one")
-        for says, why in {"add_spec says unsolved goals": "at T.add_spec Lean says: unsolved goals",
+        for says, why in {"add_spec says unsolved goals": "at one.T.add_spec Lean says: unsolved goals",
                           "it_ends says propext, sorryAx": "no proof for one.it_ends",
                           "it_ends says nothing": "no proof for one.it_ends"}.items():
             always = self.LAKE.replace("said = dict(", f"said = dict([{says.split(' says ')}] + ")
@@ -1985,6 +2175,32 @@ for line in lines:
             self.assertEqual(self.plant({"a bug": self.BREAKS}, catch=catch)[0], why)
         self.assertIn("crates.txt has no Two", self.plant({"a bug": self.BREAKS}, arguments=["Two"])[0])
         self.assertEqual(self.plant({"a bug": self.BREAKS}, arguments=["One"])[0], 0)
+
+    def test_a_name_that_two_theorems_have_needs_its_namespace(self):
+        lemmas = self.FILES["Proof/Lemmas.lean"].replace(
+            "end one", "section\nnamespace U\n\ntheorem add_spec : True :=\n  trivial\n\nend U\nend\n\nend one")
+        with mock.patch.dict(self.FILES, {"Proof/Lemmas.lean": lemmas}):
+            self.assertEqual(self.plant({"a bug": self.BREAKS})[0],
+                             "a bug: One has more than one add_spec: one.T.add_spec, one.U.add_spec")
+            # The stand-in for Lean stops at the last one with this name.
+            for name, ended in (("U.add_spec", 0), ("one.U.add_spec", 0), ("T.add_spec", 1)):
+                with self.subTest(name):
+                    catch = f'proof = "{name}", loses = ["it_adds"]'
+                    self.assertEqual(self.plant({"a bug": self.BREAKS}, catch=catch)[0], ended)
+
+    def test_the_full_name_of_a_theorem(self):
+        text = ("theorem a : x\nnamespace One.Two\nprivate theorem b : x\nsection\n@[simp]\ntheorem c : x\nend\n"
+                "noncomputable section More\ntheorem d : x\nend More\nmutual\ntheorem e : x\nend\ntheorem f : x\n"
+                "end One.Two\ntheorem T.g : x\ninstance : x := y\n")
+        found = [name for line, (_, name) in zip(text.splitlines(), proof_controls.declared(text), strict=True)
+                 if " : " in line]
+        self.assertEqual(found, ["a", "One.Two.b", "One.Two.c", "One.Two.d", "One.Two.e", "One.Two.f", "T.g",
+                                 "instance"])
+
+    def test_a_folder_without_a_bug_is_named(self):
+        test = '{ program = "p", test = "a", message = "b" }'
+        ended, printed = self.plant({"a bug": self.BREAKS}, catch=test[2:-2])
+        self.assertEqual((ended, printed), (0, "One: no list has a bug for these proofs\n"))
 
     def test_only_the_bugs_for_the_proofs_have_to_fit(self):
         test = '{ program = "p", test = "a", message = "b" }'
@@ -2008,7 +2224,7 @@ for line in lines:
         self.assertEqual(where[lines.index("def it := 1")], ("BatchPlan.Translated", "it"))
         self.assertEqual(where[lines.index("@[simp]")], ("BatchPlan.Translated", "other"))
         at = next(number for number, line in enumerate(lines) if line.startswith("theorem page_is_taken_iff"))
-        self.assertEqual(where[at], ("BatchPlan.Promises", "page_is_taken_iff"))
+        self.assertEqual(where[at], ("BatchPlan.Promises", "bitmagnet_batch_plan.page_is_taken_iff"))
 
 
 class PlantedRuns(unittest.TestCase):

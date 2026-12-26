@@ -1,0 +1,17 @@
+% Only the shared way in reads the environment.
+%
+% A program that reads a variable in the middle of its work finds a bad one too late, and nobody sees all that it has.
+% These files are from before this rule. A program that gets all its settings at the start takes its own off.
+door("std::env::var", "crates/bitmagnet-api/src/main.rs").
+door("std::env::var", "crates/bitmagnet-common/src/metrics.rs").
+door("std::env::var", "crates/bitmagnet-db/src/config.rs").
+door("std::env::var", "crates/bitmagnet-graphql/src/main.rs").
+door("std::env::var", "crates/bitmagnet-search/src/bin/bitmagnet-pathsearch-backfill.rs").
+door("std::env::var", "crates/bitmagnet-search/src/pathsearch/query.rs").
+door("std::env::var_os", "crates/bitmagnet-filesearch/src/engine/duck.rs").
+% These read no setting of a program. They belong to tests and to the build.
+door("std::env::var_os", "crates/bitmagnet-campaign/src/everystate.rs").
+door("std::env::var_os", "crates/bitmagnet-commit-trace/src/process_torrent.rs").
+door("std::env::var_os", "crates/bitmagnet-live-parity/src/oracle.rs").
+door("std::env::var", "crates/bitmagnet-proto/build.rs").
+names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)

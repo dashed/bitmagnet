@@ -1,6 +1,7 @@
 //! Entry point for the PostgreSQL-backed Torznab HTTP adapter.
 
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -12,7 +13,7 @@ use bitmagnet_common::go::parse_go_duration;
 use bitmagnet_common::metrics::{register_histogram, register_int_counter};
 use bitmagnet_db::{admit_pg, DbConfig};
 use bitmagnet_program::{run, Ended, Program, Start, StopLimit, Work};
-use bitmagnet_torznab::{pg_router, Config};
+use bitmagnet_torznab::{pg_router, Config, SearchLimits};
 use clap::Parser;
 use prometheus::{Histogram, IntCounter};
 use tracing::info;
@@ -45,6 +46,21 @@ struct Args {
         value_parser = parse_time_limit
     )]
     search_time_limit: Duration,
+
+    /// How many hits a search for words ranks. If there are more, it lists the best among the newest of
+    /// them, and leaves out the older ones.
+    #[arg(long, env = "SEARCH_RANKED_HITS", default_value_t = SearchLimits::RANKED)]
+    search_ranked_hits: NonZeroU32,
+
+    /// If PostgreSQL has not found the hits of a search after this time, it looks for them in another way
+    /// too, and the first answer counts. That takes a second connection, of which one is kept for it.
+    #[arg(
+        long,
+        env = "SEARCH_SECOND_AFTER",
+        default_value = "500ms",
+        value_parser = parse_time_limit
+    )]
+    search_second_after: Duration,
 }
 
 /// Request metrics for the Rust Torznab adapter.
@@ -106,11 +122,12 @@ async fn answer(args: &Args, start: &mut Start) -> Result<Router> {
         goose_version = goose_head.version,
         "goose schema version confirmed"
     );
-    let feeds = pg_router(
-        Config::default().merge_defaults(),
-        pool,
-        args.search_time_limit,
-    );
+    let limits = SearchLimits {
+        time: args.search_time_limit,
+        ranked: args.search_ranked_hits,
+        second_after: args.search_second_after,
+    };
+    let feeds = pg_router(Config::default().merge_defaults(), pool, limits);
     Ok(with_request_metrics(feeds, TorznabMetrics::register()))
 }
 

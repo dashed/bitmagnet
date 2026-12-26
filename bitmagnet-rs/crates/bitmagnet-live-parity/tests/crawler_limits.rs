@@ -1,4 +1,5 @@
-//! The crawler keeps the same limits as Go's, on generated replies and queries.
+//! The crawler keeps the same limits as Go's, on generated replies and queries, and asks one of the
+//! nodes for hashes that Go may ask.
 //!
 //! Needs Go, so every test is ignored by default:
 //!
@@ -11,10 +12,11 @@
 //! Go has a third limit, the time for one hash. That one runs on the real clock there, so here are
 //! only tests of its own.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::future::{ready, Future};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -23,12 +25,12 @@ use bitmagnet_campaign::prelude::*;
 use bitmagnet_campaign::{assert_seen, run, Refusal, Seen};
 use bitmagnet_dht::{
     ByteString, CompactAddr, CryptoTransactionIdIssuer, DatagramSender, DeliveryOutcome,
-    DhtAddressBusy, DhtClient, DhtOutboundRateLimiter, Id20, KrpcMessage, MessageReturn,
-    TransactionRegistry,
+    DhtAddressBusy, DhtClient, DhtOutboundRateLimiter, Id20, KTable, KTableNodeOption, KrpcMessage,
+    MessageReturn, RoutingNode, RoutingPutResult, TransactionRegistry,
 };
 use bitmagnet_live_parity::oracle::GoProcess;
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::runtime::{Builder, Runtime};
 use tokio::time::{sleep_until, Instant};
 
@@ -280,6 +282,134 @@ fn both_refuse_the_same_queries() {
         },
     );
     assert_agreed(&report, &["refused", "nearly refused", "at once"]);
+}
+
+/// A node of the table, as far as it matters for when it's asked for hashes.
+#[derive(Clone, Debug, Serialize)]
+struct NodeOfTable {
+    /// It has just answered something.
+    answered: bool,
+    /// Whether it knows the question, if anybody knows that.
+    samples: Option<bool>,
+    /// In how many seconds it may be asked again, if it was asked before.
+    next: Option<i64>,
+}
+
+fn table_of(nodes: &[NodeOfTable]) -> KTable {
+    let table = KTable::new(Id20::ZERO);
+    let now = std::time::Instant::now();
+    for (number, node) in (1..).zip(nodes) {
+        let mut id = [0; 20];
+        id[19] = number;
+        let place = RoutingNode {
+            id: Id20::from_slice(&id).expect("20 bytes"),
+            addr: (Ipv4Addr::new(192, 0, 2, number), 6_881).into(),
+        };
+        let mut options = Vec::new();
+        if node.answered {
+            options.push(KTableNodeOption::Responded);
+        }
+        options.extend(node.samples.map(KTableNodeOption::Bep51Support));
+        options.extend(node.next.map(|seconds| {
+            let away = Duration::from_secs(seconds.unsigned_abs());
+            KTableNodeOption::SampleInfoHashesResponse {
+                discovered_num: 1,
+                total_num: 1,
+                next_sample_at: if seconds < 0 { now - away } else { now + away },
+            }
+        }));
+        let put = table.put_node_with_options(place, &options);
+        assert_eq!(put, RoutingPutResult::Accepted);
+    }
+    table
+}
+
+/// Go takes them from a map, so only the set can be compared from which it takes them.
+#[test]
+#[ignore = "needs BITMAGNET_LIMITS_ORACLE"]
+fn both_ask_nodes_that_are_due() {
+    #[derive(Serialize)]
+    struct Request {
+        nodes: Vec<NodeOfTable>,
+        limit: usize,
+    }
+    #[derive(Deserialize)]
+    struct Answer {
+        due: Vec<usize>,
+        asked: Vec<usize>,
+    }
+    let node = (
+        gens::bool_with(0.1),
+        gens::pick_from(vec![None, Some(true), Some(true), Some(false)]),
+        gens::pick_from(vec![None, Some(-60), Some(-60), Some(3_600)]),
+    )
+        .map(|(answered, samples, next)| NodeOfTable {
+            answered,
+            samples,
+            next,
+        });
+    // A bucket of the table has room for 80.
+    let nodes = gens::vec(node).len(0..=75);
+    let limit = gens::frequency(vec![
+        (3, BoxGen::new(gens::int(1..=20usize))),
+        (1, BoxGen::new(gens::int(1..=75usize))),
+    ]);
+    let draws = gens::vec(gens::int(0..=74usize)).len(75..=75);
+    let report = run(
+        &config("nodes_that_are_due", 1_000),
+        (nodes, limit, draws),
+        |(nodes, limit, draws): (Vec<NodeOfTable>, usize, Vec<usize>)| {
+            let table = table_of(&nodes);
+            let ask = |limit: usize| -> Vec<usize> {
+                let mut draws = draws.iter();
+                let draw = |_| *draws.next().expect("a draw for each node");
+                let limit = NonZeroUsize::new(limit).expect("one node at least");
+                let asked = table.get_nodes_for_sample_infohashes(limit, draw);
+                let place = |id: Id20| usize::from(id.as_bytes()[19]) - 1;
+                asked.iter().map(|node| place(node.id())).collect()
+            };
+            let (due, asked) = (ask(nodes.len().max(1)), ask(limit));
+            let all = nodes.len();
+            let go: Answer = go(&Request { nodes, limit });
+            let shown = format!(
+                "at most {limit}\ndue in go:   {:?}\ndue in rust: {due:?}\n\
+                 asked by go:   {:?}\nasked by rust: {asked:?}",
+                go.due, go.asked
+            );
+            let refuse = |reason| Err(Refusal::new(reason, &shown));
+            let set = |nodes: &[usize]| nodes.iter().copied().collect::<BTreeSet<_>>();
+            let (may, asks) = (set(&go.due), set(&asked));
+            // First of all, because both lists are drawn in the same way.
+            if set(&due).len() != due.len() || asks.len() != asked.len() {
+                return refuse("a node twice");
+            }
+            if set(&due) != may {
+                return refuse("other nodes are due");
+            }
+            if asked.len() != go.asked.len() {
+                return refuse("another number of nodes");
+            }
+            if !asks.is_subset(&may) || !set(&go.asked).is_subset(&may) {
+                return refuse("a node that isn't due");
+            }
+            let mut seen = Seen::nothing();
+            seen.mark(may.len() < all, "some aren't due");
+            seen.mark(!asks.is_empty() && asks == may, "all that are due");
+            seen.mark(asks.len() < may.len(), "some of those that are due");
+            let lowest = may.iter().take(asks.len()).copied().collect();
+            seen.mark(asks != lowest, "not those with the lowest IDs");
+            Ok(seen)
+        },
+    );
+    assert_agreed(
+        &report,
+        &[
+            "some aren't due",
+            "all that are due",
+            "some of those that are due",
+            "not those with the lowest IDs",
+        ],
+    );
 }
 
 /// Agreement on inputs that never reach the limits shows nothing: each `label` must have come up in

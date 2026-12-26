@@ -16,7 +16,7 @@ use crate::schema::Fields;
 
 /// Build a Tantivy document from a proto [`TorrentDocument`].
 #[must_use]
-pub fn document_to_tantivy(fields: &Fields, doc: &TorrentDocument) -> TantivyDocument {
+pub(crate) fn document_to_tantivy(fields: &Fields, doc: &TorrentDocument) -> TantivyDocument {
     let mut td = TantivyDocument::new();
 
     // Composite identity = the upsert key (see `doc_id`).
@@ -162,7 +162,7 @@ pub fn upsert(writer: &IndexWriter, fields: &Fields, doc: &TorrentDocument) -> t
 
 /// Delete the document with the given info hash, if present. No-op for an empty
 /// hash. Takes effect on the next commit.
-pub fn delete(writer: &IndexWriter, fields: &Fields, info_hash: &[u8]) {
+pub(crate) fn delete(writer: &IndexWriter, fields: &Fields, info_hash: &[u8]) {
     if !info_hash.is_empty() {
         writer.delete_term(Term::from_field_bytes(fields.info_hash, info_hash));
     }

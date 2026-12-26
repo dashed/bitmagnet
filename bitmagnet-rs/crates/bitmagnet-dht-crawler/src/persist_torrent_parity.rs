@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use bitmagnet_metainfo::parse_info_bytes;
+use bitmagnet_metainfo::CheckedInfo;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -12,7 +12,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_persist_torrents.jsonl"
 ));
-const FIXTURE_SHA256: &str = "b255aa6a33e4c328cdbf7b338ce809e367f78e3c10e6b613470126584cd643f5";
+const FIXTURE_SHA256: &str = "c0e5b619d6d2c2b2bb0c22d715eb12a972736ba735f5066eb8b1a58fe56718a3";
 
 const FIXTURE_IDS: [&str; 6] = [
     "production_source_factory_batcher_lifecycle_lookup_dedup_transaction_and_fanout_contract",
@@ -665,7 +665,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 45] = [
     (
         "internal/dhtcrawler/persist.go",
         include_bytes!("../../../../internal/dhtcrawler/persist.go"),
-        "a9d118742ebc41fb9350f7d358bf360f58a44e54700a08f8f38822399bf0f315",
+        "a606d54c325589221fdd3c3ce913e916206fca6bcc15c0869aa935a3dd211a64",
     ),
     (
         "internal/dhtcrawler/request_meta_info.go",
@@ -860,7 +860,7 @@ const PREREQUISITES: [(&str, &[u8], &str); 3] = [
     (
         "testdata/parity/dht/dht_crawler_request_meta_info.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_request_meta_info.jsonl"),
-        "24f4da064873e152fd197155f763122905926c2689021730142cb7c72aa02c83",
+        "89e490e0939cd6750be735590cd47a2eb796ba031677e3f873845a942f8a3edf",
     ),
     (
         "testdata/parity/queue/fingerprints.jsonl",
@@ -1575,7 +1575,8 @@ fn v1_threshold_v2_and_hybrid_rows_pin_hashes_and_go_model_evidence() {
                 .map(|index| u8::from_str_radix(&case.raw_info_hex[index..index + 2], 16).unwrap())
                 .collect::<Vec<_>>();
             assert_eq!(sha256(&raw), case.raw_info_sha256);
-            let parsed = parse_info_bytes(decode_lower_hex(&case.requested_info_hash), &raw)
+            let parsed = CheckedInfo::new(decode_lower_hex(&case.requested_info_hash), &raw)
+                .and_then(CheckedInfo::admit)
                 .unwrap_or_else(|error| panic!("Rust parser rejected {}: {error}", case.label));
             let v1 = parsed.info_hash_v1().map(encode_hex).unwrap_or_default();
             let v2 = parsed.info_hash_v2().map(encode_hex).unwrap_or_default();

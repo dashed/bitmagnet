@@ -11,8 +11,8 @@
 //! A difference doesn't end the test. It goes on with the other parts of the answers, and gives for
 //! each part that differs the shortest search that shows it.
 //!
-//! `reads` does the same for what is known about one torrent, its files and the tags, and `jobs` for
-//! the jobs of the queues.
+//! `reads` does the same for what is known about one torrent, its files and the tags, `jobs` for the
+//! jobs of the queues, and `metrics` for how many jobs and torrents there were.
 //!
 //! The web app's tests get their answers from here as well, see [`recorded`].
 //!
@@ -31,6 +31,7 @@ mod health;
 mod jobs;
 mod library;
 mod lists;
+mod metrics;
 mod reads;
 mod recorded;
 mod request;
@@ -106,11 +107,13 @@ impl Sides {
         let for_go = address.to_string();
         let role = &sides.copy;
         let rights = RIGHTS.replace("bitmagnet_api;", &format!("{role};"));
-        let rights = format!("CREATE ROLE {role}; {rights}");
+        let rights = format!("CREATE ROLE {role} LOGIN PASSWORD '{role}'; {rights}");
         let rights = sqlx::raw_sql(sqlx::AssertSqlSafe(rights));
         sides.runtime.block_on(rights.execute(&sides.pool))?;
-        // As who connects, but with the rights of the role.
-        address.query_pairs_mut().append_pair("options[role]", role);
+        // The role logs in, as in a deployment. A superuser who only takes the role on may not end a
+        // statement of its own other connection, and a search with two statements does that.
+        let named = address.set_username(role).is_ok() && address.set_password(Some(role)).is_ok();
+        ensure!(named, "{TEMPLATE_URL} has no place for a user");
         let as_role: PgConnectOptions = address.as_str().parse()?;
         let who = sides.runtime.block_on(who_is(&as_role))?;
         ensure!(who == *role, "the JSON API would run as {who}");
@@ -142,7 +145,7 @@ impl Drop for Sides {
 
 async fn who_is(options: &PgConnectOptions) -> Result<String> {
     let mut connection = options.connect().await?;
-    let who = sqlx::query_scalar("SELECT current_user::text");
+    let who = sqlx::query_scalar("SELECT session_user::text");
     Ok(who.fetch_one(&mut connection).await?)
 }
 
@@ -588,7 +591,11 @@ fn what_was_found_before_is_equal() {
 #[ignore = "needs BITMAGNET_GO_SERVER and BITMAGNET_SEARCH_TEST_DATABASE_URL"]
 fn the_web_app_has_recorded_answers_of_today() {
     let sides = Sides::start("recorded").expect("start both servers");
-    let check = recorded::check(sides.servers(), &sides.pool);
+    let check = async {
+        // Both know by then how PostgreSQL is.
+        health::both(&sides).await?;
+        recorded::check(sides.servers(), &sides.pool).await
+    };
     sides
         .runtime
         .block_on(check)

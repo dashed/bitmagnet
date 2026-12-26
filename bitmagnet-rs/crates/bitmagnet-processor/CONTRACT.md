@@ -12,9 +12,10 @@ Contract: [`docs/dev/rust-rewrite/phase3-contracts.md`](../../../docs/dev/rust-r
 
 ## Rights in the database
 
-The worker needs these rights and no others. The drivers of `docs/dev/rust-rewrite/spec/` run it
-with a role that has exactly them, from `testdata/roles/process_torrent.sql`, so a statement that
-needs one more fails there. Whoever deploys the worker can take the list from here or from that
+The worker needs these rights and no others. When it starts, it compares its role with
+`testdata/roles/process_torrent.sql` (`bitmagnet_db::check_rights`). If one is missing, it takes no job,
+and ends with a list of all that are. The drivers of `docs/dev/rust-rewrite/spec/` run it
+with a role that has exactly them, from the same file, so a statement that needs one more fails there. Whoever deploys the worker can take the list from here or from that
 file.
 
 | Table | Rights | For |
@@ -31,9 +32,32 @@ file.
 | `bloom_filters` | `SELECT (key, oid)`; and `INSERT`, `UPDATE (oid, updated_at)` if there is no filter yet | the filter of deleted torrents |
 
 It also needs `USAGE` on the schema `public`. The filter is a large object and belongs to the role
-that made it. If that was another role, the worker needs `SELECT` and `UPDATE` on that object too. It
-asks for them when it starts, and ends with the reason if one is missing.
+that made it. If that was another role, the worker needs `SELECT` and `UPDATE` on that object too, and
+the check at the start covers them. Once there is a filter, the worker writes no row of `bloom_filters`,
+and may lack `INSERT` and `UPDATE` there.
 The built-in classifier adds no tags. One that does would need `INSERT` on `torrent_tags`.
+
+Two tests hold this list: `worker_pg/rights.rs` fails if the real worker lacks a right of the file, or
+does not need one, and `queue_pg/rights.rs` has calls that the worker must be refused.
+
+To see whether a deployment still has these rights, and no others, compare what this query says there
+with what it says of a new database with all migrations and the role from the file. It only reads.
+
+```sql
+SELECT coalesce(c.relname, p.oid::regprocedure::text) AS on_what, a.attname AS "column",
+       acl.privilege_type
+FROM (SELECT 'pg_class'::regclass AS class, oid, 0 AS attnum, relacl AS acl FROM pg_class
+      UNION ALL SELECT 'pg_class'::regclass, attrelid, attnum, attacl FROM pg_attribute
+      UNION ALL SELECT 'pg_proc'::regclass, oid, 0, proacl FROM pg_proc) AS o
+CROSS JOIN LATERAL aclexplode(o.acl) AS acl
+LEFT JOIN pg_class AS c ON o.class = 'pg_class'::regclass AND c.oid = o.oid
+LEFT JOIN pg_attribute AS a ON o.attnum > 0 AND a.attrelid = o.oid AND a.attnum = o.attnum
+LEFT JOIN pg_proc AS p ON o.class = 'pg_proc'::regclass AND p.oid = o.oid
+WHERE acl.grantee = 'WORKER'::regrole
+ORDER BY 1, 2 NULLS FIRST, 3;
+```
+
+It leaves out what the role may do as a member of another role, and what everybody may do.
 
 ## Milestone 1: write-set materialization
 
@@ -342,7 +366,9 @@ A database error while claiming or settling (an unreachable server, an
 exhausted pool) never stops the worker. As in Go's `serverHandler`, it is
 logged as `error handling process_torrent job`, the claim transaction rolls
 back, and the worker polls again after one check interval. Each such attempt
-increments `bitmagnet_process_torrent_worker_jobs_total{outcome="error"}`.
+increments `bitmagnet_process_torrent_worker_jobs_total{outcome="error"}`. If
+PostgreSQL has refused the settle, the worker doesn't wait, and leaves that job
+alone for a while (**Abstention reasons**).
 
 The pool keeps `--postgres-min-connections` (`BITMAGNET_POSTGRES_MIN_CONNECTIONS`,
 default 1, at most `--postgres-max-connections`) open while idle. sqlx 0.9
@@ -547,9 +573,9 @@ transport error, a 401, a status whose reason phrase cannot be rebuilt, an
 undecodable body, or a disabled client. Recording it stops the scope, so every
 resolver call in the job that starts later fails without I/O. The
 composition then returns `MaterializeError::ResolverFailed` ahead of any other
-result. The worker logs `abstaining from process_torrent job after a content
-resolver failure` (job ID, info hash, call, error) and abstains: the claim
-rolls back, the row is untouched, and the ID cools off. A TMDB details 404
+result. The worker logs `process_torrent job refused` (job ID, error, reason,
+detail, how the job ends; the error names the info hash and the call) and
+abstains: the claim rolls back, the row is untouched, and the ID cools off. A TMDB details 404
 is not an error: as in Go, the torrent stays unmatched. The engine's own error
 texts are unchanged. Dropping the job future (timeout or shutdown) also stops
 the scope, so an abandoned composition makes no further TMDB or search calls.
@@ -649,7 +675,7 @@ too; it is not treated as unmatched. Once the initialiser has failed, no call
 reaches the network, so the seam knows that an error seen under a failed latch
 is the latched one.
 
-**Retry workflow.** `compose_retry_job` rebuilds the message from Go's four
+**Retry workflow.** `job_of` rebuilds the message from Go's four
 fields, with the workflow Go resolved (`resolved_workflow`: the job's
 workflow, or `default` when it is empty), as Go's
 `NewQueueJob(MessageParams{...})` does. That closes Milestone 7's "Retry
@@ -796,6 +822,15 @@ deletion or the filter of blocked torrents failed, and empty otherwise
 - `conflict`: `WriterLoadError::ConflictingReusableContent`, which no single snapshot produces since Milestone 14's NaN fix;
 - `unsupported`: any other loader or composer limit;
 - `filter`: the deletion waited too long for a lock (Milestone 18).
+
+On `outcome="error"` it is `settle_refused` if PostgreSQL refused to settle the job, for
+example because a right is missing, and empty otherwise. The job is left alone for
+`--abstain-cooloff-seconds` then, also under sole, and comes back until somebody repairs
+the cause. Each time its handler runs again, and only this counter and the log show it.
+The list has 1,024 places. If it is full, the worker pauses and takes the same job again,
+so more such jobs than that hold up those behind them. So do fewer if running them all
+takes longer than the cool-off. The batch worker has no such list. Both series of
+`outcome="error"` are there from the start.
 
 Under organic admission `payload` should stay at 0, because SQL rejects those
 shapes before any claim. A non-zero count there means the SQL predicate and
@@ -1457,7 +1492,7 @@ job cannot be pinned on one torrent: two torrents' content conflicts, or a
 job budget. A loader bound that one torrent trips (its sources, its blob,
 its file count) also refuses the whole load. Under sole a job of more than
 one distinct torrent is then replaced by one job per distinct torrent, in
-request order (`split_jobs`), and settles `processed`. A new job has the shape of
+request order, and settles `processed`. A new job has the shape of
 Go's retry job for its hash, and the priority of the job that it replaces. Each then runs alone: the torrents the job could not
 hold together are persisted, and one that still trips a limit fails now
 with its own error. The jobs are inserted on the claim transaction
@@ -1804,7 +1839,7 @@ others are saved as usual:
   a rematch stays a rematch.
 - It is inserted in the transaction that settles the old one, as the jobs of a split are. If that
   fails, the old job runs again as a whole.
-- It is due after 5 seconds (`PUT_BACK_PAUSE`), so that whoever is writing the torrent is done.
+- It is due after 5 seconds (`Child::pause`), so that whoever is writing the torrent is done.
   Without the pause, the worker would claim it again at once and ask TMDB time and again.
 - That is no failure. It uses up no retry, and the new job starts with all of its own.
 - If an identical job is already waiting, that one does the work. If a worker already has it, that
@@ -1846,8 +1881,12 @@ starts, and `bitmagnet-graphql`'s CONTRACT.md has the exact list.
 queued, the caller gets an error, though the others are saved.
 
 **What to watch.** `bitmagnet_process_torrent_worker_put_back_torrents_total` counts the
-torrents that were put back, and each such job logs one line with their number and its id. A
-steady rise means that something writes the same torrents all the time.
+torrents that were put back, and each such job logs one line with their number and its id. The
+label `reason` is `changed` for a torrent that somebody wrote or was writing, and `scraped` for
+one that was to be deleted while somebody was writing one of its sources. Each of the two should
+rise now and then. A torrent that is put back again and again adds up to 12 a minute, because it
+is left alone for 5 seconds each time. So a steady rise means that something writes the same
+torrents all the time.
 
 **Limits.**
 
@@ -2015,3 +2054,30 @@ wait longer for it. The `op` of a flush that ran out of time, which was `other`,
   one at a time, and `queue_worker_drive.rs` looks for the counter in the program's `/metrics`.
 - `filter_pg.rs` has the first filter, a damaged one, many writers at once and a lock that stays taken.
   `partial.rs` in `bitmagnet-bloom` compares the parts with the whole filter.
+
+## Milestone 19: one plan decides how a job ends
+
+`bitmagnet-job-plan` decides how a `process_torrent` job ends and which jobs do the rest. The worker tells it
+what it saw, and does what the plan says:
+
+| The worker                                                                 | tells the plan                                        |
+| -------------------------------------------------------------------------- | ----------------------------------------------------- |
+| has committed what it wrote                                                | what became of each torrent (`Job::after_write`)      |
+| has written nothing, because something failed that a retry may get past    | `Stop::Transient`                                     |
+| has had an error for an answer to its commit, so it may be written or not  | `Stop::Unknown`                                       |
+| has written nothing, because something else has to end first               | `Stop::NotNow`                                        |
+| has written nothing, because it can't do the job, or not for some torrents | `Stop::Refused`, with those torrents if it knows them |
+
+`UnchangedTorrents::commit` names each torrent that it was given: saved, deleted, changed or gone. A torrent that it
+left out was gone before, and nothing said so. Now the worker tells the plan only what the transaction said. If there
+are two answers about one torrent, that is an error, and the job runs again.
+
+A job settles as `processed` only with a plan, and only the crate can make one. For jobs of any size it is proven
+that each torrent of the job is done or in exactly one job that follows, and that splitting ends
+([`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md#what-becomes-of-a-job)).
+
+**What is new for the outside:** a torrent about which nothing is known counts as failed and runs again. Before, the
+worker asked only which torrents had failed or changed, and any other one counted as done.
+
+**What is not proven:** that what the worker tells is true. `worker_pg` and the specifications above check that, with a
+real database.

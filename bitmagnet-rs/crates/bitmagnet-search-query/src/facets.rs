@@ -491,8 +491,8 @@ async fn fetch_facet_group_grouped(
     values: &BTreeMap<String, String>,
 ) -> Result<Vec<(String, AggregationItem)>> {
     let mut state = BuildState::default();
-    let base_sql = build_base_query(options, ctx, current_facet, None, false, &mut state)?;
-    let base_sql = inline_binds(&base_sql, state.binds());
+    let base = build_base_query(options, ctx, current_facet, None, false, &mut state)?;
+    let base_sql = inline_binds(&base.sql, state.binds());
     let grouped_sql = grouped_facet_sql(column, &base_sql);
 
     let rows = reader
@@ -609,8 +609,8 @@ async fn fetch_facet_item(
         FacetLogic::Or => Criteria::Or(vec![value_criterion]),
     };
     let mut state = BuildState::default();
-    let inner_sql = build_base_query(options, ctx, current_facet, Some(&extra), false, &mut state)?;
-    let inner_sql = inline_binds(&inner_sql, state.binds());
+    let inner = build_base_query(options, ctx, current_facet, Some(&extra), false, &mut state)?;
+    let inner_sql = inline_binds(&inner.sql, state.binds());
     let (count, budget_exceeded) =
         budgeted_count(reader, &inner_sql, options.aggregation_budget).await?;
 
@@ -649,6 +649,13 @@ impl AggregationGroup {
     }
 }
 
+/// The joins and the conditions of a search, with no order or limit.
+pub(crate) struct BaseQuery {
+    pub(crate) sql: String,
+    /// Without a condition, all torrents are hits.
+    pub(crate) has_conditions: bool,
+}
+
 /// Produce the shared GraphQL joins + predicate query, with no order or limit.
 ///
 /// S3 uses this for facet counts; S4 reuses the same base predicate for item
@@ -660,7 +667,7 @@ pub(crate) fn build_base_query(
     extra: Option<&Criteria>,
     require_torrents_for_order: bool,
     state: &mut BuildState,
-) -> Result<String> {
+) -> Result<BaseQuery> {
     let mut required_joins = RequiredJoins::default();
     if require_torrents_for_order {
         required_joins.require_torrents();
@@ -702,11 +709,15 @@ pub(crate) fn build_base_query(
 
     let mut sql = String::from(BASE_SELECT);
     required_joins.append_sql(&mut sql);
-    if !where_conditions.is_empty() {
+    let has_conditions = !where_conditions.is_empty();
+    if has_conditions {
         sql.push_str("\nWHERE ");
         sql.push_str(&where_conditions.join("\n  AND "));
     }
-    Ok(sql)
+    Ok(BaseQuery {
+        sql,
+        has_conditions,
+    })
 }
 
 /// Execute Go's `doCount` query for the fully filtered result set.
@@ -721,8 +732,8 @@ pub(crate) async fn fetch_total_count(
 ) -> Result<(u64, bool)> {
     let ctx = CriteriaCtx::new(config, now);
     let mut state = BuildState::default();
-    let inner_sql = build_base_query(options, &ctx, None, None, false, &mut state)?;
-    let inner_sql = inline_binds(&inner_sql, state.binds());
+    let inner = build_base_query(options, &ctx, None, None, false, &mut state)?;
+    let inner_sql = inline_binds(&inner.sql, state.binds());
     budgeted_count(reader, &inner_sql, options.aggregation_budget).await
 }
 
@@ -1581,15 +1592,15 @@ mod tests {
         let ctx = CriteriaCtx::new(&config, fixed_now());
 
         let mut state = BuildState::default();
-        let sql = build_base_query(&options, &ctx, None, None, false, &mut state).unwrap();
-        let sql = inline_binds(&sql, state.binds());
+        let base = build_base_query(&options, &ctx, None, None, false, &mut state).unwrap();
+        let sql = inline_binds(&base.sql, state.binds());
         assert_eq!(
             sql,
             "SELECT torrent_contents.info_hash\nFROM torrent_contents\nINNER JOIN torrents ON torrent_contents.info_hash = torrents.info_hash\nWHERE torrent_contents.tsv @@ 'foo'::tsquery::tsquery\n  AND torrent_contents.size >= 42\n  AND (torrent_contents.content_type IN ('movie') AND (EXISTS (SELECT 1 FROM torrent_tags WHERE torrent_tags.info_hash = torrents.info_hash AND torrent_tags.name IN ('trusted'))))"
         );
 
         let mut state = BuildState::default();
-        let sql = build_base_query(
+        let base = build_base_query(
             &options,
             &ctx,
             Some(TorrentContentFacet::ContentType.key()),
@@ -1598,7 +1609,7 @@ mod tests {
             &mut state,
         )
         .unwrap();
-        let sql = inline_binds(&sql, state.binds());
+        let sql = inline_binds(&base.sql, state.binds());
         assert!(!sql.contains("content_type IN"));
         assert!(sql.contains("torrent_tags.name IN ('trusted')"));
         assert!(sql.contains("torrent_contents.tsv @@ 'foo'::tsquery::tsquery"));
@@ -1614,7 +1625,7 @@ mod tests {
         let ctx = CriteriaCtx::new(&config, fixed_now());
         let extra = Criteria::Or(vec![Criteria::ContentTypeIn(vec![ContentType::Movie])]);
         let mut state = BuildState::default();
-        let sql = build_base_query(
+        let base = build_base_query(
             &options,
             &ctx,
             Some(TorrentContentFacet::ContentType.key()),
@@ -1623,7 +1634,7 @@ mod tests {
             &mut state,
         )
         .unwrap();
-        let sql = inline_binds(&sql, state.binds());
+        let sql = inline_binds(&base.sql, state.binds());
 
         assert!(!sql.contains('$'));
         assert!(sql.contains("torrent_contents.tsv @@ 'matrix'::tsquery::tsquery"));
@@ -1777,7 +1788,7 @@ mod tests {
             &mut state,
         )
         .unwrap();
-        let base = inline_binds(&base, state.binds());
+        let base = inline_binds(&base.sql, state.binds());
         let sql = grouped_facet_sql("torrent_contents.content_type", &base);
 
         assert!(sql.starts_with(
@@ -1811,7 +1822,7 @@ mod tests {
 
         let mut state = BuildState::default();
         let base = build_base_query(&options, &ctx, None, None, false, &mut state).unwrap();
-        let base = inline_binds(&base, state.binds());
+        let base = inline_binds(&base.sql, state.binds());
         let sql = grouped_facet_sql("torrent_contents.video_source", &base);
 
         assert!(sql.starts_with(

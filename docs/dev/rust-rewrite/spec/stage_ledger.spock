@@ -1,4 +1,5 @@
-// The books of one stage of the crawler: what it holds, and what became of everything else.
+// The books of one stage of the crawler: what it holds, what became of everything else, and what
+// its loop does next.
 //
 // Code: bitmagnet-stage-ledger. Each action here is one of its functions, by the same
 // name. crawler_stages.spock has the six stages together, and follows each hash.
@@ -12,17 +13,28 @@
 // It hands on once the work is through and only waits for somebody else to have room, such as the
 // next stage. Without that, a stage that is held up looks like one that needs more places.
 //
+// After each step the books say what the loop of the stage does: it waits for one of several things,
+// has a batch go to work, closes the stage, or ends. The loop does that, and tells the books what
+// has happened. It decides nothing by itself.
+//
 // `any_size` is proven by induction, for any number of batches, hashes and results and for every
 // limit. Two things are beyond such a proof, and are checked for small numbers only: that the books
-// have what the batches have (`sums_are_right`), and that a closed stage ends.
+// have what the batches have (`sums_are_right`), and that a stage ends.
 
 // The batches that can be at work.
 type Batch;
 
 // How many places there are, for as many batches at once.
 const LIMIT: Int;
-// With how many hashes a batch may say that it is through at once.
+// How many hashes go into a batch.
+const SIZE: Int;
+// How many hashes of a batch may leave at once.
 const DONE: Set<Int>;
+// Nobody closes the stage, and it always has somebody who may send to it.
+const IS_CALM: Bool;
+// The state has what the books say. A proof does without: it follows from the rest, and is too large
+// a part of each step.
+const TELLS: Bool;
 
 type Flaw =
 // The hashes of a batch that is dropped are in no counter.
@@ -49,6 +61,14 @@ type Flaw =
     | WaitsAsWork
     // Whoever says twice that a batch hands on has a second place do so.
     | HandsOnTwice
+    // The loop waits although a batch is ready and a place is free.
+    | AlwaysWaits
+    // The stage ends without its tasks.
+    | EndsBeforeItsTasks
+    // The next batch is due as soon as it has a hash, since the one before was.
+    | StaysDue
+    // A task counts as ended while its batch is at work.
+    | JoinsTooEarly
 
 const FLAWS: Set<Flaw>;
 
@@ -58,11 +78,36 @@ type Place =
     | HeldBack
     | HandsOn
 
+// Why a hash leaves the crawler in this stage. The code has numbers for eight reasons. These are the
+// first and the last one, and one that is too large.
+type Reason =
+    | First
+    | Last
+    | NoSuchReason
+
+// What becomes of the hashes that are left when a batch ends.
 type Ending =
-    | Worked
+    | LeftForFirst
+    | LeftForLast
+    | LeftForNoSuchReason
+    | WentOn
     | GaveUp
     | Dropped
     | Panicked
+
+// What the loop does next. It waits for a hash, for a task, or until the batch that fills up is due,
+// or for more than one of these. Or it does something.
+type Say =
+    | Item
+    | ItemOrTask
+    | ItemOrDue
+    | ItemOrDueOrTask
+    | Task
+    | Start
+    | Close
+    | EndDone
+    | EndTimeIsUp
+    | EndPanicked
 
 struct State {
     // The batches at work. For each its hashes that are not done yet, its results that wait for the
@@ -75,6 +120,18 @@ struct State {
     place: Map<Batch, Place>,
     is_closed: Bool,
 
+    // What the loop has told the books. First the tasks that have begun and that nobody has joined
+    // yet. Each has one batch, which ends before the task does.
+    tasks: Int,
+    // The queue is closed and empty.
+    nobody_sends: Bool,
+    // The batch that fills up has waited long enough.
+    is_due: Bool,
+    is_time_up: Bool,
+    has_panicked: Bool,
+    // What the books say to that.
+    says: Say,
+
     // The books. First the places, and how many batches are through with their work.
     free: Int,
     working: Int,
@@ -84,7 +141,12 @@ struct State {
     taken: Int,
     filling: Int,
     at_work: Int,
+    // Worked on until the end. Each of them went on, or left for a reason.
     worked: Int,
+    went_on: Int,
+    left_for_first: Int,
+    left_for_last: Int,
+    unexplained: Int,
     gave_up: Int,
     dropped: Int,
     // A side effect about them was dropped. It may have taken place or not.
@@ -112,6 +174,12 @@ impl State {
             acts: {b -> false for b: Batch},
             place: {b -> Works for b: Batch},
             is_closed: false,
+            tasks: 0,
+            nobody_sends: false,
+            is_due: false,
+            is_time_up: false,
+            has_panicked: false,
+            says: Item,
             free: LIMIT,
             working: 0,
             held_back: 0,
@@ -121,6 +189,10 @@ impl State {
             filling: 0,
             at_work: 0,
             worked: 0,
+            went_on: 0,
+            left_for_first: 0,
+            left_for_last: 0,
+            unexplained: 0,
             gave_up: 0,
             dropped: 0,
             unsure: 0,
@@ -136,6 +208,128 @@ impl State {
         }
     }
 
+    // ---- What the loop does next.
+
+    fn goes_on(self) -> Bool {
+        !self.is_closed && !self.is_time_up && !self.has_panicked
+    }
+
+    // The batch that fills up can go to work: it is full, or it has a hash that waits no longer.
+    fn is_ready(self) -> Bool {
+        self.filling > 0 && (self.filling >= SIZE || self.is_due || self.nobody_sends)
+    }
+
+    fn has_nothing_left(self) -> Bool {
+        self.nobody_sends && self.filling == 0 && (self.tasks == 0 || EndsBeforeItsTasks in FLAWS)
+    }
+
+    // A hash is taken only while a place is free, so whoever sends has to wait too. Once the stage
+    // is closed, the queue is emptied.
+    fn takes_hashes(self) -> Bool {
+        !self.nobody_sends && (self.is_closed || self.free > 0)
+    }
+
+    fn closes(self) -> Bool {
+        !self.has_nothing_left() && !self.goes_on() && !self.is_closed
+    }
+
+    fn starts(self) -> Bool {
+        !self.has_nothing_left()
+        && self.goes_on()
+        && self.free > 0
+        && self.is_ready()
+        && !(AlwaysWaits in FLAWS)
+    }
+
+    fn waits(self) -> Bool {
+        !self.has_nothing_left() && !self.closes() && !self.starts()
+    }
+
+    fn hears_of_hashes(self) -> Bool {
+        self.waits() && self.takes_hashes()
+    }
+
+    fn waits_until_due(self) -> Bool {
+        self.hears_of_hashes() && self.filling > 0
+    }
+
+    fn hears_of_tasks(self) -> Bool {
+        self.waits() && (self.tasks > 0 || !self.takes_hashes())
+    }
+
+    // All of that in one word.
+    fn decision(self) -> Say {
+        if self.has_nothing_left() {
+            if self.has_panicked {
+                EndPanicked
+            } else if self.goes_on() {
+                EndDone
+            } else {
+                EndTimeIsUp
+            }
+        } else if self.closes() {
+            Close
+        } else if self.starts() {
+            Start
+        } else if self.waits_until_due() {
+            if self.hears_of_tasks() { ItemOrDueOrTask } else { ItemOrDue }
+        } else if self.hears_of_hashes() {
+            if self.hears_of_tasks() { ItemOrTask } else { Item }
+        } else {
+            Task
+        }
+    }
+
+    fn decides(self) -> State {
+        if TELLS {
+            Self {
+                ..self,
+                says: self.decision(),
+            }
+        } else {
+            self
+        }
+    }
+
+    // ---- What the loop tells the books.
+
+    // Nobody can send any more, and the queue is empty.
+    action nobody_sends_any_more(self) -> State {
+        require !IS_CALM;
+        Self {
+            ..self,
+            nobody_sends: true,
+        }.decides()
+    }
+
+    // The batch that fills up has waited long enough. Without one, nothing happens.
+    action has_waited(self) -> State {
+        Self {
+            ..self,
+            is_due: self.is_due || self.filling > 0,
+        }.decides()
+    }
+
+    action time_is_up(self) -> State {
+        require !IS_CALM;
+        Self {
+            ..self,
+            is_time_up: true,
+        }.decides()
+    }
+
+    // A task is joined, whose batch has ended.
+    action task_ended(self, panicked: Bool) -> State {
+        require self.tasks > 0;
+        require self.tasks > LIMIT - self.free || JoinsTooEarly in FLAWS;
+        require !IS_CALM || !panicked;
+        Self {
+            ..self,
+            tasks: self.tasks - 1,
+            has_panicked: self.has_panicked || panicked,
+        }.decides()
+    }
+
     // A hash comes out of the queue.
     action take(self) -> State {
         if self.is_closed && !(TakesWhenClosed in FLAWS) {
@@ -148,15 +342,16 @@ impl State {
                 ..self,
                 taken: self.taken + 1,
                 filling: self.filling + 1,
-            }
+            }.decides()
         }
     }
 
-    // The batch that fills up goes to work.
+    // The batch that fills up goes to work, in a task of its own.
     action start(self, b: Batch) -> State {
         require !(b in self.batches);
-        require !self.is_closed || StartsWhenClosed in FLAWS;
-        require self.free > 0 || IgnoresTheLimit in FLAWS && self.free == 0;
+        require self.starts()
+        || StartsWhenClosed in FLAWS && self.is_closed && self.free > 0
+        || IgnoresTheLimit in FLAWS && !self.is_closed && self.free == 0;
         Self {
             ..self,
             batches: self.batches | {b},
@@ -168,8 +363,10 @@ impl State {
             working: self.working + 1,
             at_work: self.at_work + self.filling,
             filling: 0,
+            is_due: self.is_due && StaysDue in FLAWS,
+            tasks: self.tasks + 1,
             #started: self.#started + 1,
-        }
+        }.decides()
     }
 
     action find(self, b: Batch) -> State {
@@ -243,14 +440,29 @@ impl State {
         }
     }
 
-    // The batch is through with some of its hashes.
-    action done(self, b: Batch, hashes: Int) -> State {
+    // Some of its hashes leave the crawler here, for this reason.
+    action leave(self, b: Batch, hashes: Int, r: Reason) -> State {
         require b in self.batches && 0 <= hashes && hashes <= self.items[b];
+        require r != NoSuchReason;
         Self {
             ..self,
             items: self.items.update(b, self.items[b] - hashes),
             at_work: self.at_work - hashes,
             worked: self.worked + hashes,
+            left_for_first: self.left_for_first + if r == First { hashes } else { 0 },
+            left_for_last: self.left_for_last + if r == Last { hashes } else { 0 },
+        }
+    }
+
+    // The work on one of its hashes is through, and something goes to the next stage for it.
+    action pass(self, b: Batch) -> State {
+        require b in self.batches && self.items[b] > 0;
+        Self {
+            ..self,
+            items: self.items.update(b, self.items[b] - 1),
+            at_work: self.at_work - 1,
+            worked: self.worked + 1,
+            went_on: self.went_on + 1,
         }
     }
 
@@ -282,6 +494,14 @@ impl State {
         let place = if ForgetsWhatItDid in FLAWS { Works } else { self.place[b] };
         let handed_on = place == HandsOn;
         let keeps = handed_on && KeepsItsPlace in FLAWS;
+        let free = self.free + if keeps { 0 } else { 1 };
+        // Of all that changes here, only this is about the loop.
+        let then = Self {
+            ..self,
+            free: free,
+        }.decides();
+        let is_worked = !is_unsure
+        && how in {LeftForFirst, LeftForLast, LeftForNoSuchReason, WentOn};
         Self {
             ..self,
             batches: if stays { self.batches } else { self.batches - {b} },
@@ -289,7 +509,8 @@ impl State {
             waits: self.waits.update(b, 0),
             acts: self.acts.update(b, false),
             place: self.place.update(b, Works),
-            free: self.free + if keeps { 0 } else { 1 },
+            free: free,
+            says: then.says,
             working: self.working - if place == Works { 1 } else { 0 },
             held_back: self.held_back - if place == HeldBack { 1 } else { 0 },
             handing_on: self.handing_on - if handed_on { 1 } else { 0 },
@@ -301,7 +522,14 @@ impl State {
                 self.results_dropped + if ForgetsResults in FLAWS { 0 } else { self.waits[b] },
             unsure: self.unsure + if is_unsure { items } else { 0 },
             acts_dropped: self.acts_dropped + if is_unsure { 1 } else { 0 },
-            worked: self.worked + if !is_unsure && how == Worked { items } else { 0 },
+            worked: self.worked + if is_worked { items } else { 0 },
+            went_on: self.went_on + if is_worked && how == WentOn { items } else { 0 },
+            left_for_first:
+                self.left_for_first + if is_worked && how == LeftForFirst { items } else { 0 },
+            left_for_last:
+                self.left_for_last + if is_worked && how == LeftForLast { items } else { 0 },
+            unexplained:
+                self.unexplained + if is_worked && how == LeftForNoSuchReason { items } else { 0 },
             gave_up: self.gave_up + if !is_unsure && how == GaveUp { items } else { 0 },
             dropped:
                 self.dropped + if !is_unsure && how == Dropped && !is_lost { items } else { 0 },
@@ -311,12 +539,14 @@ impl State {
 
     // Nothing goes to work any more. The batch that fills up is dropped.
     action close(self) -> State {
+        require !IS_CALM;
         Self {
             ..self,
             is_closed: true,
+            is_due: false,
             dropped: self.dropped + self.filling,
             filling: 0,
-        }
+        }.decides()
     }
 
     action next(self) -> State {
@@ -342,8 +572,12 @@ impl State {
                 self.hand_on(b, is_taken)
             },
             any b: Batch,
-            hashes in DONE {
-                self.done(b, hashes)
+            hashes in DONE,
+            r: Reason {
+                self.leave(b, hashes, r)
+            },
+            any b: Batch {
+                self.pass(b)
             },
             any b: Batch {
                 self.act(b)
@@ -352,15 +586,28 @@ impl State {
                 self.has_acted(b)
             },
             any b: Batch,
-            how in {Worked, GaveUp, Dropped, Panicked} {
+            how: Ending {
                 self.end(b, how)
             },
             self.close(),
+            self.nobody_sends_any_more(),
+            self.has_waited(),
+            self.time_is_up(),
+            any panicked in {true, false} {
+                self.task_ended(panicked)
+            },
         }
     }
 
+    // ---- The rules.
+
     fn no_hash_is_lost(self) -> Bool {
         self.taken == self.filling + self.at_work + self.worked + self.gave_up + self.dropped + self.unsure + self.failed
+    }
+
+    // A hash that was worked on went on, or it left for a reason.
+    fn each_hash_has_its_reason(self) -> Bool {
+        self.worked == self.went_on + self.left_for_first + self.left_for_last + self.unexplained
     }
 
     fn no_result_is_lost(self) -> Bool {
@@ -376,6 +623,57 @@ impl State {
     // The work on each batch ends once.
     fn no_work_is_lost(self) -> Bool {
         self.#started == self.working + self.held_back + self.works_ended
+    }
+
+    // So if no place is free, there is a task to wait for.
+    fn a_task_outlives_its_batch(self) -> Bool {
+        self.tasks >= 0 && self.tasks >= LIMIT - self.free
+    }
+
+    fn only_a_batch_is_due(self) -> Bool {
+        self.is_due ==> self.filling > 0
+    }
+
+    fn no_batch_fills_up_once_closed(self) -> Bool {
+        self.is_closed ==> self.filling == 0
+    }
+
+    // It says it after each step that can change it.
+    fn what_it_says_is_up_to_date(self) -> Bool {
+        TELLS ==> self.says == self.decision()
+    }
+
+    // ---- What the books say.
+
+    fn a_ready_batch_goes_to_work(self) -> Bool {
+        self.goes_on() && self.free > 0 && self.is_ready() ==> self.starts()
+    }
+
+    // Whoever sends is heard while a place is free, and once the stage is closed.
+    fn it_takes_what_it_can(self) -> Bool {
+        self.waits()
+        && !self.nobody_sends
+        && (self.is_closed || self.free > 0)
+        ==> self.hears_of_hashes()
+    }
+
+    // It never waits for something that can't happen, and nothing that can happen is missed.
+    fn it_waits_for_what_can_happen(self) -> Bool {
+        (self.hears_of_hashes() ==> !self.nobody_sends)
+        && (self.waits_until_due() ==> !self.is_ready())
+        && (self.waits() ==> self.hears_of_tasks() == (self.tasks > 0))
+        && (self.waits() ==> self.hears_of_hashes() || self.hears_of_tasks())
+    }
+
+    // It ends as soon as nothing is left, and never before.
+    fn the_end_is_the_end(self) -> Bool {
+        self.has_nothing_left() == (self.nobody_sends && self.filling == 0 && self.tasks == 0)
+        && (self.has_nothing_left() ==> self.free >= LIMIT)
+    }
+
+    // Whatever anybody still tells the books. A queue that is closed and empty gives no hash.
+    fn an_end_stays(self, next: State) -> Bool {
+        self.has_nothing_left() && next.filling == self.filling ==> next.has_nothing_left()
     }
 
     fn no_batch_is_negative(self) -> Bool {
@@ -398,6 +696,10 @@ impl State {
     fn no_count_goes_down(self, next: State) -> Bool {
         self.taken <= next.taken
         && self.worked <= next.worked
+        && self.went_on <= next.went_on
+        && self.left_for_first <= next.left_for_first
+        && self.left_for_last <= next.left_for_last
+        && self.unexplained <= next.unexplained
         && self.gave_up <= next.gave_up
         && self.dropped <= next.dropped
         && self.unsure <= next.unsure
@@ -422,6 +724,59 @@ impl State {
         }
     }
 
+    // Only what leads to a batch that ends with hashes in it. By chance that is seldom: a stage closes
+    // early, and most batches are empty or done by then.
+    action ends_with_hashes(self) -> State {
+        any {
+            self.take(),
+            any b: Batch {
+                self.start(b)
+            },
+            any b: Batch {
+                self.act(b)
+            },
+            any b: Batch,
+            how in {
+                LeftForFirst,
+                LeftForLast,
+                LeftForNoSuchReason,
+                WentOn,
+                GaveUp,
+                Dropped,
+                Panicked,
+            } {
+                self.end(b, how)
+            },
+        }
+    }
+
+    // Only what leads to a stage that closes while batches are at work. By chance it mostly closes before
+    // its first one.
+    action closes_at_work(self) -> State {
+        any {
+            self.take(),
+            any b: Batch {
+                self.start(b)
+            },
+            self.time_is_up_at_work(),
+            self.close_after_that(),
+            any b: Batch {
+                self.end(b, Dropped)
+            },
+            self.task_ended(false),
+        }
+    }
+
+    action time_is_up_at_work(self) -> State {
+        require self.tasks > 0;
+        self.time_is_up()
+    }
+
+    action close_after_that(self) -> State {
+        require self.is_time_up;
+        self.close()
+    }
+
     // The books have at work what the batches have.
     fn sums_are_right(self) -> Bool {
         self.working == {b for b in self.batches if self.place[b] == Works}.len()
@@ -431,38 +786,107 @@ impl State {
         && self.waiting == sum(self.waits, self.batches)
     }
 
+    // Enough for the books of two batches, while the stage goes on or once it is closed.
     fn is_small(self) -> Bool {
-        self.taken <= 3 && self.found <= 2 && self.queue_dropped <= 1 && self.#started <= 3
+        self.taken <= 2
+        && self.found <= 2
+        && self.queue_dropped <= 1
+        && self.#started <= 2
+        && self.left_for_last == 0
+        && !self.nobody_sends
+        && !self.is_time_up
+        && !self.has_panicked
     }
 
-    fn is_tiny(self) -> Bool {
-        self.taken <= 2 && self.found <= 1 && self.queue_dropped == 0 && self.#started <= 2
+    // Enough for all that the loop can hear, without results and reasons.
+    fn is_about_the_loop(self) -> Bool {
+        self.taken <= 3
+        && self.found == 0
+        && self.queue_dropped <= 1
+        && self.#started <= 3
+        && self.left_for_first + self.left_for_last + self.unexplained == 0
+        && self.gave_up + self.unsure + self.failed == 0
+        && self.held_back + self.handing_on == 0
     }
 
     fn is_only_for_tests(self) -> Bool {
         true
     }
 
-    action drops_a_batch(self) -> State {
-        require self.is_closed;
-        any b: Batch {
-            self.end(b, Dropped)
+    // ---- A loop that does what the books say.
+
+    // Three hashes come. Then nobody sends any more.
+    action the_loop_goes_on(self) -> State {
+        any {
+            {
+                require self.starts();
+                any b: Batch {
+                    self.start(b)
+                }
+            },
+            {
+                require self.closes();
+                self.close()
+            },
+            {
+                require self.hears_of_hashes() && self.taken + self.queue_dropped < 3;
+                self.take()
+            },
+            {
+                require self.hears_of_hashes() && self.taken + self.queue_dropped == 3;
+                self.nobody_sends_any_more()
+            },
+            {
+                require self.waits_until_due();
+                self.has_waited()
+            },
+            {
+                require self.hears_of_tasks();
+                any panicked in {true, false} {
+                    self.task_ended(panicked)
+                }
+            },
         }
     }
 
-    // If each batch is dropped after the stage is closed, the stage ends, every hash that it ever
-    // took is in a counter, and every place is free.
-    fn a_closed_stage_ends() -> Temporal {
+    // The time is up while it still goes on. The loop hears that once.
+    action the_time_comes(self) -> State {
+        require !self.is_time_up && self.waits();
+        self.time_is_up()
+    }
+
+    // The work on each batch ends, or it is dropped.
+    action a_batch_ends(self) -> State {
+        any b: Batch,
+        how in {WentOn, Dropped} {
+            self.end(b, how)
+        }
+    }
+
+    action obeys(self) -> State {
+        any { self.the_loop_goes_on(), self.the_time_comes(), self.a_batch_ends(), }
+    }
+
+    fn no_batch_is_too_large(self) -> Bool {
+        self.filling <= SIZE
+        && all b: Batch {
+            self.items[b] <= SIZE
+        }
+    }
+
+    // The stage ends, every hash is in a counter, and every place is free.
+    fn it_ends() -> Temporal {
         leads_to(
             fn(s: State) {
-                s.is_closed
+                true
             },
             fn(s: State) {
-                s.batches == {}
-                && s.filling == 0
+                s.has_nothing_left()
+                && s.batches == {}
                 && s.at_work == 0
                 && s.waiting == 0
                 && s.free == LIMIT
+                && s.taken + s.queue_dropped == 3
             }
         )
     }
@@ -480,26 +904,38 @@ fn sum(of: Map<Batch, Int>, batches: Set<Batch>) -> Int {
 }
 
 fn some_batch_may_work() -> Bool {
-    LIMIT >= 1
+    LIMIT >= 1 && SIZE >= 1
 }
 
 // For every number of batches, hashes and results, and every limit.
 model any_size {
     const FLAWS = {};
+    const IS_CALM = false;
+    const TELLS = false;
     assumptions = [some_batch_may_work];
     init = State::init;
     next = State::next;
     invariants = [
         State::no_hash_is_lost,
+        State::each_hash_has_its_reason,
         State::no_result_is_lost,
         State::each_place_does_one_thing,
         State::no_work_is_lost,
+        State::a_task_outlives_its_batch,
+        State::only_a_batch_is_due,
+        State::no_batch_fills_up_once_closed,
+        State::what_it_says_is_up_to_date,
+        State::a_ready_batch_goes_to_work,
+        State::it_takes_what_it_can,
+        State::it_waits_for_what_can_happen,
+        State::the_end_is_the_end,
         State::no_batch_is_negative,
     ];
     step_properties = [
         State::nothing_starts_once_closed,
         State::no_count_goes_down,
         State::is_not_too_sure,
+        State::an_end_stays,
     ];
     deadlock = false;
 }
@@ -508,16 +944,28 @@ model any_size {
 model small {
     type Batch = {A, B};
     const LIMIT = 2;
-    const DONE = {1, 3};
+    const SIZE = 2;
+    const DONE = {1, 2};
+    const IS_CALM = false;
+    const TELLS = true;
     const FLAWS = {};
     init = State::init;
     next = State::next;
     constraints = [State::is_small];
     invariants = [
         State::no_hash_is_lost,
+        State::each_hash_has_its_reason,
         State::no_result_is_lost,
         State::each_place_does_one_thing,
         State::no_work_is_lost,
+        State::a_task_outlives_its_batch,
+        State::only_a_batch_is_due,
+        State::no_batch_fills_up_once_closed,
+        State::what_it_says_is_up_to_date,
+        State::a_ready_batch_goes_to_work,
+        State::it_takes_what_it_can,
+        State::it_waits_for_what_can_happen,
+        State::the_end_is_the_end,
         State::no_batch_is_negative,
         State::sums_are_right,
     ];
@@ -525,6 +973,7 @@ model small {
         State::nothing_starts_once_closed,
         State::no_count_goes_down,
         State::is_not_too_sure,
+        State::an_end_stays,
     ];
     symmetry = [Batch];
     deadlock = false;
@@ -535,15 +984,40 @@ model small_one_at_a_time {
     const LIMIT = 1;
 }
 
-model a_closed_stage_ends {
+// The same for all that a loop can hear.
+model small_loop {
     ..small;
-    const DONE = {1};
-    constraints = [State::is_tiny];
-    invariants = [];
-    step_properties = [];
+    constraints = [State::is_about_the_loop];
+}
+
+// A loop that does what the books say. It ends, whatever comes in between.
+model obedient_loop {
+    ..small;
+    next = State::obeys;
+    constraints = [];
+    invariants = [
+        State::no_hash_is_lost,
+        State::sums_are_right,
+        State::no_batch_is_too_large,
+        State::it_waits_for_what_can_happen,
+        State::the_end_is_the_end,
+    ];
     symmetry = [];
-    properties = [State::a_closed_stage_ends];
-    fairness = [weakly_fair(fn(s: State) { s.drops_a_batch() })];
+    properties = [State::it_ends];
+    fairness = [
+        weakly_fair(fn(s: State) { s.the_loop_goes_on() }),
+        weakly_fair(fn(s: State) { s.a_batch_ends() }),
+    ];
+}
+
+model obedient_loop_one_at_a_time {
+    ..obedient_loop;
+    const LIMIT = 1;
+}
+
+model obedient_loop_without_batches {
+    ..obedient_loop;
+    const SIZE = 1;
 }
 
 model bug_drops_uncounted {
@@ -573,6 +1047,7 @@ model bug_ignores_the_limit {
 model bug_takes_when_closed {
     ..small;
     const FLAWS = {TakesWhenClosed};
+    invariants = [];
     expect = step_property(State::nothing_starts_once_closed);
 }
 
@@ -619,6 +1094,38 @@ model bug_hands_on_twice {
     expect = invariant(State::sums_are_right);
 }
 
+model bug_always_waits {
+    ..small_loop;
+    const FLAWS = {AlwaysWaits};
+    expect = invariant(State::a_ready_batch_goes_to_work);
+}
+
+// The same for the loop: it waits for ever.
+model bug_always_waits_and_never_ends {
+    ..obedient_loop;
+    const FLAWS = {AlwaysWaits};
+    invariants = [];
+    expect = property(State::it_ends);
+}
+
+model bug_ends_before_its_tasks {
+    ..small_loop;
+    const FLAWS = {EndsBeforeItsTasks};
+    expect = invariant(State::the_end_is_the_end);
+}
+
+model bug_stays_due {
+    ..small_loop;
+    const FLAWS = {StaysDue};
+    expect = invariant(State::only_a_batch_is_due);
+}
+
+model bug_joins_too_early {
+    ..small_loop;
+    const FLAWS = {JoinsTooEarly};
+    expect = invariant(State::a_task_outlives_its_batch);
+}
+
 // What the real ledger is checked against below. `spock check` stops at the first state. There is one
 // batch more than may be at work, so that the ledger has to refuse the last one because of the limit.
 model driven {
@@ -632,6 +1139,23 @@ model driven {
 model driven_one_at_a_time {
     ..driven;
     const LIMIT = 1;
+    const SIZE = 1;
+}
+
+// Any of the four steps that end a stage comes soon in a random run. Without them it goes on.
+model driven_undisturbed {
+    ..driven;
+    const IS_CALM = true;
+}
+
+model driven_to_end_with_hashes {
+    ..driven;
+    next = State::ends_with_hashes;
+}
+
+model driven_to_close_at_work {
+    ..driven;
+    next = State::closes_at_work;
 }
 
 // The real ledger. Every fourth step is one that it has to refuse.
@@ -640,7 +1164,7 @@ test real_ledger {
     mode = drive;
     runtime = exec;
     entry = "docs/dev/rust-rewrite/spec/drive-stage-ledger.sh";
-    args = ["limit=2"];
+    args = ["limit=2", "size=2"];
     seeds = 200;
     steps = 60;
     disabled_every = 4;
@@ -651,33 +1175,69 @@ test real_ledger {
 test real_ledger_one_at_a_time {
     ..real_ledger;
     model = driven_one_at_a_time;
-    args = ["limit=1"];
+    args = ["limit=1", "size=1"];
+}
+
+// The driver refuses the steps that end a stage, and so does the model.
+test real_ledger_undisturbed {
+    ..real_ledger;
+    model = driven_undisturbed;
+    args = ["limit=2", "size=2", "is=calm"];
+    coverage = partial;
+}
+
+// Batches still have hashes when they end, in each of the ways to end. The driver counts that, and
+// refuses run 50 if one of the ways was seldom until then.
+test real_ledger_ends_with_hashes {
+    ..real_ledger;
+    model = driven_to_end_with_hashes;
+    args = ["limit=2", "size=2", "ends=5@50"];
+    seeds = 100;
+    disabled_every = 4;
+    coverage = partial;
+}
+
+// The stage closes while batches are at work. The ledger would close earlier too, so it doesn't refuse what
+// this model leaves out.
+test real_ledger_closes_at_work {
+    ..real_ledger;
+    model = driven_to_close_at_work;
+    seeds = 100;
+    disabled_every = 0;
+    coverage = partial;
 }
 
 // Broken on purpose.
 test bug_refuses_everything {
     ..real_ledger;
-    args = ["limit=2", "bug=refuses-everything"];
+    args = ["limit=2", "size=2", "bug=refuses-everything"];
     expect = refused_enabled;
 }
 
 // An entry is lost instead of given back.
 test bug_forgets_a_batch {
     ..real_ledger;
-    args = ["limit=2", "bug=forgets-a-batch"];
+    args = ["limit=2", "size=2", "bug=forgets-a-batch"];
     expect = diverges;
 }
 
 // The ledger lets one batch more go to work than its stage may have.
 test bug_has_a_higher_limit {
     ..real_ledger;
-    args = ["limit=3"];
+    args = ["limit=3", "size=2"];
     expect = diverges;
 }
 
 // And one less. Its first state shows it, by the places that are free.
 test bug_has_a_lower_limit {
     ..real_ledger;
-    args = ["limit=1"];
+    args = ["limit=1", "size=2"];
+    expect = diverges;
+}
+
+// The batches are larger than they may be.
+test bug_waits_for_a_larger_batch {
+    ..real_ledger_one_at_a_time;
+    args = ["limit=1", "size=2"];
     expect = diverges;
 }

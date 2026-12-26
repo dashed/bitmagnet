@@ -232,7 +232,11 @@ async fn actual_go_server_query_matrix_matches_registered_async_send() {
         assert_eq!(fixture.expected.send_calls, 1);
         assert!(!fixture.expected.owned_pending_after);
         let calls = Arc::new(AtomicUsize::new(0));
-        let mut issuer_ids = transaction_ids(&fixture.input.issuer_tids_hex);
+        // Go draws again if an ID is taken, and Rust takes the next one that is free. So Rust gets those that Go used.
+        let mut drawn = fixture.input.issuer_tids_hex.clone();
+        drawn.retain(|id| *id != fixture.input.preexisting_tid_hex);
+        let drawn_again = fixture.input.issuer_tids_hex.len() - drawn.len();
+        let mut issuer_ids = transaction_ids(&drawn);
         if !fixture.input.preexisting_tid_hex.is_empty() {
             issuer_ids.push_front(Ok(TransactionId::from_slice(
                 &hex::decode(&fixture.input.preexisting_tid_hex).unwrap(),
@@ -302,7 +306,7 @@ async fn actual_go_server_query_matrix_matches_registered_async_send() {
 
         assert_eq!(
             calls.load(Ordering::SeqCst) - usize::from(preexisting.is_some()),
-            fixture.expected.issuer_calls,
+            fixture.expected.issuer_calls - drawn_again,
         );
         assert_eq!(
             registry.pending_count(),
@@ -588,17 +592,6 @@ impl TransactionIdIssuer for ConstantIssuer {
     }
 }
 
-struct SequentialIssuer(u32);
-
-impl TransactionIdIssuer for SequentialIssuer {
-    fn issue(&mut self) -> Result<TransactionId, TransactionIdSourceError> {
-        let value = u16::try_from(self.0)
-            .map_err(|_| TransactionIdSourceError::new("sequential issuer exhausted"))?;
-        self.0 += 1;
-        Ok(TransactionId::from(value.to_be_bytes()))
-    }
-}
-
 async fn assert_register_error_sends_nothing<I>(
     registry: &TransactionRegistry<I>,
     expected: RegisterError,
@@ -622,7 +615,7 @@ async fn assert_register_error_sends_nothing<I>(
 }
 
 #[tokio::test]
-async fn closed_issuer_collision_and_full_registration_fail_before_send() {
+async fn closed_issuer_and_full_registration_fail_before_send() {
     let closed = one_id_registry(*b"A1");
     closed.close();
     assert_register_error_sends_nothing(&closed, RegisterError::RegistryClosed).await;
@@ -648,18 +641,7 @@ async fn closed_issuer_collision_and_full_registration_fail_before_send() {
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
-    let collision = TransactionRegistry::new(ConstantIssuer(TransactionId::from(*b"A1")));
-    let occupied = collision
-        .register(
-            "192.0.2.1:1".parse().unwrap(),
-            ByteString::new(b"occupied"),
-            query_args(Id20::ZERO, None),
-        )
-        .unwrap();
-    assert_register_error_sends_nothing(&collision, RegisterError::CollisionRetryExhausted).await;
-    drop(occupied);
-
-    let full = TransactionRegistry::new(SequentialIssuer(0));
+    let full = TransactionRegistry::new(ConstantIssuer(TransactionId::from(*b"A1")));
     let mut registrations = Vec::with_capacity(usize::from(u16::MAX) + 1);
     for _ in 0..=u16::MAX {
         registrations.push(

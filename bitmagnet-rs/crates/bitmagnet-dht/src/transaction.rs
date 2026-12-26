@@ -4,20 +4,16 @@ use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use bitmagnet_query_ids::{Answer, QueryIds, Ticket};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use crate::{ByteString, KrpcError, KrpcMessage, MessageArgs, MessageReturn, WireError};
 
-mod table;
-
-use table::{Answer, NotOpened, Table, Ticket};
-
 /// How long an answer may take, if nobody says anything else.
 pub(crate) const USUAL_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
 
 pub(crate) const TRANSACTION_ID_BYTES: usize = 2;
-const TRANSACTION_ID_SPACE: usize = 1 << (TRANSACTION_ID_BYTES * 8);
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TransactionId([u8; TRANSACTION_ID_BYTES]);
@@ -82,8 +78,8 @@ impl TransactionIdSourceError {
     }
 }
 
-/// Injectable fallible transaction-ID source. Implementations are serialized
-/// with registration so scripted tests can force collisions deterministically.
+/// Where the ID comes from that a new query would like to have. It gets the next one that is free, so the
+/// source is asked once for each query.
 pub trait TransactionIdIssuer: Send {
     fn issue(&mut self) -> Result<TransactionId, TransactionIdSourceError>;
 }
@@ -107,7 +103,7 @@ struct AcceptedResponse {
 }
 
 enum RegistryState {
-    Running(Table<SocketAddr, oneshot::Sender<AcceptedResponse>>),
+    Running(QueryIds<SocketAddr, oneshot::Sender<AcceptedResponse>>),
     Closed,
 }
 
@@ -117,10 +113,15 @@ struct RegistryInner {
 }
 
 impl RegistryInner {
-    /// Since the registry was made.
-    fn now(&self) -> Duration {
-        self.started.elapsed()
+    /// Nanoseconds since the registry was made.
+    fn now(&self) -> u64 {
+        nanoseconds(self.started.elapsed())
     }
+}
+
+/// 584 years fit in there.
+fn nanoseconds(time: Duration) -> u64 {
+    u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// Pure transaction correlation without socket or receive-loop ownership.
@@ -141,15 +142,15 @@ impl<I> Clone for TransactionRegistry<I> {
 impl<I: TransactionIdIssuer> TransactionRegistry<I> {
     #[must_use]
     pub fn new(issuer: I) -> Self {
-        Self::with_ids(issuer, TRANSACTION_ID_SPACE)
+        Self::with_ids_to(issuer, u16::MAX)
     }
 
-    /// Of all IDs, it knows only the first `ids`.
-    fn with_ids(issuer: I, ids: usize) -> Self {
+    /// It gives out only the IDs from 0 to `last`.
+    fn with_ids_to(issuer: I, last: u16) -> Self {
         Self {
             issuer: Arc::new(Mutex::new(issuer)),
             inner: Arc::new(RegistryInner {
-                state: Mutex::new(RegistryState::Running(Table::new(ids))),
+                state: Mutex::new(RegistryState::Running(QueryIds::new(last))),
                 started: Instant::now(),
             }),
         }
@@ -158,6 +159,9 @@ impl<I: TransactionIdIssuer> TransactionRegistry<I> {
     /// Atomically allocate a unique TID and insert its expected source. The
     /// returned typestate owns that registration immediately, before any wire
     /// send can occur.
+    ///
+    /// If each ID belongs to an open query or still rests, the new query gets none. An ID is never given
+    /// out early, since a late answer to the one query could then end the other.
     pub fn register(
         &self,
         remote: SocketAddr,
@@ -165,14 +169,15 @@ impl<I: TransactionIdIssuer> TransactionRegistry<I> {
         args: MessageArgs,
     ) -> Result<RegisteredQuery, RegisterError> {
         let (way, receiver) = oneshot::channel();
+        let first = lock(&self.issuer).issue();
         let ticket = {
-            let mut issuer = lock(&self.issuer);
             let mut state = lock(&self.inner.state);
-            let RegistryState::Running(table) = &mut *state else {
+            let RegistryState::Running(ids) = &mut *state else {
                 return Err(RegisterError::RegistryClosed);
             };
-            let draw = || issuer.issue().map(TransactionId::number);
-            table.open(self.inner.now(), normalize_socket_addr(remote), way, draw)?
+            let (now, asked) = (self.inner.now(), normalize_socket_addr(remote));
+            ids.open(now, asked, way, first?.number())
+                .ok_or(RegisterError::TransactionIdSpaceFull)?
         };
         let transaction_id = TransactionId::from_number(ticket.id());
 
@@ -227,10 +232,10 @@ impl<I: TransactionIdIssuer> TransactionRegistry<I> {
         let id = transaction_id.number();
 
         let mut state = lock(&self.inner.state);
-        let RegistryState::Running(table) = &mut *state else {
+        let RegistryState::Running(ids) = &mut *state else {
             return DeliveryOutcome::RegistryClosed;
         };
-        match table.answer(self.inner.now(), id, source) {
+        match ids.answer(self.inner.now(), id, source) {
             Answer::First(way) => match way.send(AcceptedResponse { source, message }) {
                 Ok(()) => DeliveryOutcome::Delivered,
                 Err(_) => DeliveryOutcome::WaiterGone,
@@ -251,7 +256,7 @@ impl<I: TransactionIdIssuer> TransactionRegistry<I> {
     #[must_use]
     pub fn pending_count(&self) -> usize {
         match &*lock(&self.inner.state) {
-            RegistryState::Running(table) => table.count_open(),
+            RegistryState::Running(ids) => ids.count_open(),
             RegistryState::Closed => 0,
         }
     }
@@ -259,8 +264,9 @@ impl<I: TransactionIdIssuer> TransactionRegistry<I> {
     #[cfg(test)]
     fn is_resting(&self, transaction_id: TransactionId) -> bool {
         match &*lock(&self.inner.state) {
-            RegistryState::Running(table) => {
-                table.is_resting(transaction_id.number(), self.inner.now())
+            RegistryState::Running(ids) => {
+                let id = transaction_id.number();
+                ids.is_taken(self.inner.now(), id) && !ids.is_open(id)
             }
             RegistryState::Closed => false,
         }
@@ -270,7 +276,7 @@ impl<I: TransactionIdIssuer> TransactionRegistry<I> {
     pub fn is_pending(&self, transaction_id: TransactionId) -> bool {
         let id = transaction_id.number();
         match &*lock(&self.inner.state) {
-            RegistryState::Running(table) => table.is_open(id),
+            RegistryState::Running(ids) => ids.is_open(id),
             RegistryState::Closed => false,
         }
     }
@@ -284,7 +290,8 @@ impl Default for TransactionRegistry<CryptoTransactionIdIssuer> {
 
 /// When a query was sent, and how long whoever asked waits for the answer.
 struct Sent {
-    at: Duration,
+    /// As in [`RegistryInner::now`].
+    at: u64,
     timeout: Duration,
 }
 
@@ -293,8 +300,9 @@ impl Sent {
     /// rests until twice the timeout after that.
     ///
     /// With 800 queries a second and a timeout of 4 seconds, up to 6,400 of the 65,536 IDs rest at a time.
-    fn last_answer(&self) -> Duration {
-        self.at.saturating_add(self.timeout.saturating_mul(2))
+    fn last_answer(&self) -> u64 {
+        let rest = nanoseconds(self.timeout.saturating_mul(2));
+        self.at.saturating_add(rest)
     }
 }
 
@@ -318,11 +326,8 @@ impl Drop for RegistrationGuard {
         let Some(ticket) = self.ticket.take() else {
             return;
         };
-        if let RegistryState::Running(table) = &mut *lock(&self.inner.state) {
-            match &self.sent {
-                Some(sent) => table.rest(ticket, sent.last_answer()),
-                None => table.free(ticket),
-            }
+        if let RegistryState::Running(ids) = &mut *lock(&self.inner.state) {
+            ids.end(ticket, self.sent.as_ref().map(Sent::last_answer));
         }
     }
 }
@@ -376,6 +381,12 @@ impl RegisteredQuery {
     }
 }
 
+/// What somebody who waits for an answer sees instead of one.
+enum NoAnswer {
+    TimeIsUp,
+    Closed,
+}
+
 /// Dropping it ends the query.
 pub struct PendingTransaction {
     receiver: oneshot::Receiver<AcceptedResponse>,
@@ -390,19 +401,45 @@ impl PendingTransaction {
 
     /// The timeout is noted here, and not when somebody first polls the answer. That may never happen.
     pub fn wait(mut self, timeout: Duration) -> impl Future<Output = TransactionWaitOutcome> {
+        self.has_until(timeout);
+        self.answer(timeout)
+    }
+
+    fn has_until(&mut self, timeout: Duration) {
         if let Some(sent) = &mut self.guard.sent {
             sent.timeout = timeout;
         }
-        self.answer(timeout)
     }
 
     /// An `async fn` holds all of `self` until its end. An `async` block would take the receiver only, and
     /// the query would end before the wait.
     async fn answer(mut self, timeout: Duration) -> TransactionWaitOutcome {
+        let seen = self.look(timeout).await;
+        self.end(seen)
+    }
+
+    async fn look(&mut self, timeout: Duration) -> Result<AcceptedResponse, NoAnswer> {
         match tokio::time::timeout(timeout, &mut self.receiver).await {
-            Ok(Ok(accepted)) => classify_response(accepted),
-            Ok(Err(_)) => TransactionWaitOutcome::RegistryClosed,
-            Err(_) => TransactionWaitOutcome::Timeout,
+            Ok(accepted) => accepted.map_err(|_| NoAnswer::Closed),
+            Err(_) => Err(NoAnswer::TimeIsUp),
+        }
+    }
+
+    /// The query is open until its end in here. So an answer can come after somebody saw that the time is up,
+    /// and before the end. It was taken for the first one then, and it counts. After the end there can be none.
+    fn end(self, seen: Result<AcceptedResponse, NoAnswer>) -> TransactionWaitOutcome {
+        let Self {
+            mut receiver,
+            guard,
+        } = self;
+        drop(guard);
+        match seen {
+            Ok(accepted) => classify_response(accepted),
+            Err(NoAnswer::Closed) => TransactionWaitOutcome::RegistryClosed,
+            Err(NoAnswer::TimeIsUp) => match receiver.try_recv() {
+                Ok(accepted) => classify_response(accepted),
+                Err(_) => TransactionWaitOutcome::Timeout,
+            },
         }
     }
 
@@ -458,22 +495,10 @@ pub enum DeliveryOutcome {
 pub enum RegisterError {
     #[error("transaction registry is closed")]
     RegistryClosed,
-    #[error("all 65,536 two-byte transaction IDs are registered")]
+    #[error("each of the 65,536 two-byte transaction IDs belongs to an open query or still rests")]
     TransactionIdSpaceFull,
-    #[error("transaction ID source produced only collisions in 65,536 attempts")]
-    CollisionRetryExhausted,
     #[error(transparent)]
     IdSource(#[from] TransactionIdSourceError),
-}
-
-impl From<NotOpened<TransactionIdSourceError>> for RegisterError {
-    fn from(why: NotOpened<TransactionIdSourceError>) -> Self {
-        match why {
-            NotOpened::AllAreOpen => Self::TransactionIdSpaceFull,
-            NotOpened::OnlyTakenIds => Self::CollisionRetryExhausted,
-            NotOpened::NoId(error) => Self::IdSource(error),
-        }
-    }
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -694,7 +719,7 @@ mod tests {
     async fn a_late_answer_ends_no_other_query() {
         const TIMEOUT: Duration = Duration::from_secs(4);
         let remote: SocketAddr = "1.2.3.4:6881".parse().unwrap();
-        let registry = TransactionRegistry::new(scripted([*b"A1", *b"A1", *b"B2", *b"A1"]));
+        let registry = TransactionRegistry::new(ConstantIssuer(tid(*b"A1")));
         let ask = || {
             registry
                 .register(remote, query_name(), query_args())
@@ -704,7 +729,7 @@ mod tests {
 
         assert_eq!(ask().wait(TIMEOUT).await, TransactionWaitOutcome::Timeout);
         let second = ask();
-        assert_eq!(second.transaction_id(), tid(*b"B2"), "A1 still rests");
+        assert_eq!(second.transaction_id(), tid(*b"A2"), "A1 still rests");
         tokio::time::advance(TIMEOUT - Duration::from_millis(1)).await;
         assert_eq!(
             registry.deliver(remote, message(b"A1", b"r", true)),
@@ -719,26 +744,30 @@ mod tests {
         assert_eq!(second.wait(TIMEOUT).await, TransactionWaitOutcome::Timeout);
     }
 
-    /// Both IDs rest, and neither has rested for long enough. The next query isn't refused: it gets the one
-    /// whose rest ends first, whatever the source says. Then the other one goes, and then none is left.
+    /// Both IDs rest. The next query is refused, whatever the source says, until the rest of one ends.
     #[tokio::test(start_paused = true)]
-    async fn if_every_id_rests_the_one_whose_rest_ends_first_is_given_out() {
+    async fn if_every_id_rests_a_new_query_gets_none() {
+        const SECOND: Duration = Duration::from_secs(1);
         let (one, two) = ([0, 0], [0, 1]);
         let remote: SocketAddr = "1.2.3.4:6881".parse().unwrap();
-        let ids = scripted([two, one, one, one, one]);
-        let registry = TransactionRegistry::with_ids(ids, 2);
+        let ids = scripted([two, one, one, two, one]);
+        let registry = TransactionRegistry::with_ids_to(ids, 1);
         let ask = || registry.register(remote, query_name(), query_args());
+        let ask_in_vain = || {
+            let answer = ask().map(|query| query.transaction_id());
+            assert_eq!(answer, Err(RegisterError::TransactionIdSpaceFull));
+        };
 
         drop(ask().unwrap().mark_sent());
-        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::advance(SECOND).await;
         drop(ask().unwrap().mark_sent());
+        ask_in_vain();
+        tokio::time::advance(2 * USUAL_QUERY_TIMEOUT - SECOND - Duration::from_nanos(1)).await;
+        ask_in_vain();
         assert!([one, two].iter().all(|id| registry.is_resting(tid(*id))));
 
-        let first = ask().unwrap();
-        assert_eq!(first.transaction_id(), tid(two), "its rest ends first");
-        let second = ask().unwrap();
-        assert_eq!(second.transaction_id(), tid(one), "only this one rests");
-        assert!(matches!(ask(), Err(RegisterError::TransactionIdSpaceFull)));
+        tokio::time::advance(Duration::from_nanos(1)).await;
+        assert_eq!(ask().unwrap().transaction_id(), tid(two), "it has rested");
     }
 
     #[test]
@@ -794,7 +823,7 @@ mod tests {
     }
 
     #[test]
-    fn bounded_issue_failures_are_distinct() {
+    fn a_failure_of_the_source_and_a_full_table_are_told_apart() {
         let remote: SocketAddr = "1.2.3.4:6881".parse().unwrap();
         let source_registry = TransactionRegistry::new(ScriptedIssuer(VecDeque::from([Err(
             TransactionIdSourceError::new("entropy unavailable"),
@@ -804,25 +833,28 @@ mod tests {
             Err(RegisterError::IdSource(_))
         ));
 
-        let collision_registry = TransactionRegistry::new(ConstantIssuer(tid(*b"A1")));
-        let occupied = collision_registry
-            .register(remote, query_name(), query_args())
-            .unwrap();
-        assert!(matches!(
-            collision_registry.register(remote, query_name(), query_args()),
-            Err(RegisterError::CollisionRetryExhausted)
-        ));
-        drop(occupied);
+        // A source that always says the same is enough for all of them.
+        let registry = TransactionRegistry::with_ids_to(ConstantIssuer(tid([0, 7])), 255);
+        let ask = || registry.register(remote, query_name(), query_args());
+        let all: Vec<_> = (0..=255).map(|_| ask().unwrap()).collect();
+        let ids: Vec<_> = all.iter().map(|q| q.transaction_id().number()).collect();
+        let in_turn: Vec<_> = (7..=255).chain(0..7).collect();
+        assert_eq!(ids, in_turn);
+        assert!(matches!(ask(), Err(RegisterError::TransactionIdSpaceFull)));
+        assert_eq!(registry.pending_count(), all.len());
+    }
 
-        let full_registry = TransactionRegistry::new(CountingIssuer(0));
-        let all: Vec<_> = (0..=u16::MAX)
-            .map(|_| full_registry.register(remote, query_name(), query_args()))
-            .collect();
-        assert!(all.iter().all(Result::is_ok));
-        assert!(matches!(
-            full_registry.register(remote, query_name(), query_args()),
-            Err(RegisterError::TransactionIdSpaceFull)
-        ));
+    #[test]
+    fn each_id_of_two_bytes_is_given_out() {
+        let remote: SocketAddr = "1.2.3.4:6881".parse().unwrap();
+        let ids = (0..=u16::MAX).chain([7]).map(u16::to_be_bytes);
+        let registry = TransactionRegistry::new(scripted(ids));
+        let ask = || registry.register(remote, query_name(), query_args());
+        let all: Vec<_> = (0..=u16::MAX).map(|_| ask().unwrap()).collect();
+        assert_eq!(registry.pending_count(), 65_536);
+        assert!(matches!(ask(), Err(RegisterError::TransactionIdSpaceFull)));
+        drop(all);
+        assert_eq!(registry.pending_count(), 0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -904,6 +936,60 @@ mod tests {
         registry.deliver(remote, message(b"A1", b"r", true));
         let outcome = pending.wait(Duration::ZERO).await;
         assert!(matches!(outcome, TransactionWaitOutcome::Response { .. }));
+    }
+
+    /// An answer comes when its time is up, but its query is still open. The sender is told that it was
+    /// delivered, so whoever asked has to get it.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_between_the_timeout_and_the_end_counts() {
+        const TIMEOUT: Duration = Duration::from_secs(4);
+        let registry = TransactionRegistry::new(scripted([*b"A1", *b"B2"]));
+        let remote: SocketAddr = "1.2.3.4:6881".parse().unwrap();
+        let ask = || {
+            let query = registry.register(remote, query_name(), query_args());
+            query.unwrap().mark_sent()
+        };
+
+        let mut pending = ask();
+        let seen = pending.look(TIMEOUT).await;
+        assert!(matches!(seen, Err(NoAnswer::TimeIsUp)));
+        let outcome = registry.deliver(remote, message(b"A1", b"r", true));
+        assert_eq!(outcome, DeliveryOutcome::Delivered);
+        let end = pending.end(seen);
+        assert!(matches!(end, TransactionWaitOutcome::Response { .. }));
+
+        let mut pending = ask();
+        let seen = pending.look(TIMEOUT).await;
+        assert_eq!(pending.end(seen), TransactionWaitOutcome::Timeout);
+        let outcome = registry.deliver(remote, message(b"B2", b"r", true));
+        assert_eq!(outcome, DeliveryOutcome::Late);
+    }
+
+    /// The same with two threads: whoever sent the answer and whoever asked for it always hear the same.
+    #[test]
+    fn an_answer_and_the_end_at_the_same_time_agree() {
+        let registry = TransactionRegistry::new(ConstantIssuer(tid(*b"A1")));
+        let remote: SocketAddr = "1.2.3.4:6881".parse().unwrap();
+        for _ in 0..2_000 {
+            let query = registry.register(remote, query_name(), query_args());
+            let pending = query.unwrap().mark_sent();
+            let answer = message(pending.transaction_id().as_bytes(), b"r", true);
+            let both = Barrier::new(2);
+            let (said, end) = std::thread::scope(|threads| {
+                let sender = threads.spawn(|| {
+                    both.wait();
+                    registry.deliver(remote, answer)
+                });
+                both.wait();
+                let end = pending.end(Err(NoAnswer::TimeIsUp));
+                (sender.join().unwrap(), end)
+            });
+            match (said, end) {
+                (DeliveryOutcome::Delivered, TransactionWaitOutcome::Response { .. })
+                | (DeliveryOutcome::Late, TransactionWaitOutcome::Timeout) => {}
+                other => panic!("they heard different things: {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]

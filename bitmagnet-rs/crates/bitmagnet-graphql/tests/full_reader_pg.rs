@@ -439,13 +439,29 @@ async fn assert_times_keep_their_fractions(schema: &bitmagnet_graphql::Schema) {
 }
 
 async fn assert_direct_and_queue_reads(schema: &bitmagnet_graphql::Schema) {
+    let unbounded = schema
+        .execute("{ torrent { metrics(input: { bucketDuration: hour }) { buckets { count } } } }")
+        .await;
+    assert_eq!(unbounded.errors.len(), 1, "{:?}", unbounded.errors);
+    assert!(
+        unbounded.errors[0].message.contains("8 days"),
+        "unexpected refusal: {:?}",
+        unbounded.errors
+    );
+
+    // The metrics fixtures have one report just before 01:00 and two more at or after 01:00.
     let response = schema
         .execute(format!(
             r#"{{
               torrent {{
                 listSources {{ sources {{ key name }} }}
                 suggestTags(input: {{ prefix: "parity" }}) {{ suggestions {{ name count }} }}
-                metrics(input: {{ bucketDuration: hour }}) {{
+                metrics(input: {{
+                  bucketDuration: hour
+                  sources: ["graphql_metrics_a"]
+                  startTime: "2099-06-01T00:00:00Z"
+                  endTime: "2099-06-01T00:59:59.999999Z"
+                }}) {{
                   buckets {{ source bucket updated count }}
                 }}
                 files(input: {{
@@ -496,9 +512,15 @@ async fn assert_direct_and_queue_reads(schema: &bitmagnet_graphql::Schema) {
     assert!(data["torrent"]["suggestTags"]["suggestions"]
         .as_array()
         .is_some_and(|suggestions| !suggestions.is_empty()));
-    assert!(data["torrent"]["metrics"]["buckets"]
-        .as_array()
-        .is_some_and(|buckets| !buckets.is_empty()));
+    assert_eq!(
+        data["torrent"]["metrics"]["buckets"],
+        serde_json::json!([{
+            "source": "graphql_metrics_a",
+            "bucket": "2099-06-01T00:00:00Z",
+            "updated": false,
+            "count": 1,
+        }])
+    );
     assert_eq!(data["torrent"]["files"]["totalCount"], 0);
     assert_eq!(data["torrent"]["files"]["hasNextPage"], false);
     assert!(data["queue"]["jobs"]["totalCount"]

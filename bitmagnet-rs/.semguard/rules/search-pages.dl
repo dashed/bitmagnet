@@ -1,6 +1,7 @@
-% Only the two builders of a query give it an order.
+% Only the three builders of a query give it an order.
 %
 % The order ends with a unique column, so that no row is on two pages or on none.
+door("bitmagnet_search_query::order::total_order", "crates/bitmagnet-search-query/src/newest.rs").
 door("bitmagnet_search_query::order::total_order", "crates/bitmagnet-search-query/src/query.rs").
 door("bitmagnet_search_query::order::total_order", "crates/bitmagnet-search-query/src/search.rs").
 names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)

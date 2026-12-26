@@ -344,7 +344,6 @@ catalog to map from.
 | `queue.admin.reprocessLocalSearch`     | Match content by local search                                                            | `torrents.reprocess.match_content_by_local_search`        | exact         |
 | `queue.admin.reprocessOrphansOnly`     | Process orphaned torrents only                                                           | `dashboard.queues.process_orphaned_torrents_only`         | exact         |
 | `queue.admin.reprocessPending`         | Enqueuing jobs                                                                           | `dashboard.queues.jobs_enqueued`                          | corresponding |
-| `queue.admin.reprocessPurge`           | Purge queue jobs                                                                         | `dashboard.queues.purge_queue_jobs`                       | exact         |
 | `queue.admin.reprocessSuccess`         | Torrent processing batch enqueued                                                        | English fallback                                          | fallback      |
 | `queue.admin.statusScope`              | Status scope                                                                             | English fallback                                          | fallback      |
 | `queue.admin.title`                    | Admin                                                                                    | `routes.admin`                                            | exact         |

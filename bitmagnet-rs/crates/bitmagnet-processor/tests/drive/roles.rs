@@ -3,9 +3,7 @@
 //! A superuser may do everything, so a right that the deployed program lacks
 //! does not show when it runs as one.
 
-use std::path::Path;
-
-use anyhow::{Context as _, Result};
+use anyhow::{bail, Context as _, Result};
 use sqlx::{AssertSqlSafe, Connection as _, PgConnection};
 
 /// Roles belong to the whole server, so they are named after the one database
@@ -16,11 +14,19 @@ impl Roles {
     /// Makes the roles of `file` in the database that `url` names, for a
     /// superuser. Also returns the URL that the program connects with.
     pub(crate) async fn make(url: &str, file: &str) -> Result<(Self, String)> {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../testdata/roles")
-            .join(file);
-        let mut sql =
-            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        let mut sql = match file {
+            "api_changes.sql" => {
+                include_str!("../../../../../testdata/roles/api_changes.sql")
+            }
+            "process_torrent.sql" => {
+                include_str!("../../../../../testdata/roles/process_torrent.sql")
+            }
+            "process_torrent_batch.sql" => {
+                include_str!("../../../../../testdata/roles/process_torrent_batch.sql")
+            }
+            _ => bail!("no roles are in {file}"),
+        }
+        .to_owned();
         let mut url = reqwest::Url::parse(url)?;
         let mut admin = PgConnection::connect(url.as_str()).await?;
         let database = url.path().trim_start_matches('/').to_owned();
