@@ -168,6 +168,8 @@ model crawler_save::bug_does_not_divide                                  invaria
 model crawler_save::bug_does_not_ask                                     invariant State::no_torrent_is_lost_while_nothing_can_be_saved
 model crawler_save::bug_asks_before_the_try                              invariant State::no_torrent_is_lost_while_nothing_can_be_saved
 model crawler_save::bug_gives_up_at_once                                 invariant State::no_torrent_is_lost_for_nothing
+model crawler_save::bug_goes_on_without_an_answer                        invariant State::nothing_is_saved_without_an_answer_about_it
+model crawler_save::bug_gives_up_without_an_answer                       invariant State::no_torrent_is_lost_for_nothing
 model crawler_save::driven                                               ok in only 1 states
 model crawler_save::driven_as_before                                     ok in only 1 states
 model crawler_save::driven_with_several_jobs                             ok in only 1 states
@@ -1005,13 +1007,14 @@ driver batch_queue::bug_skips_running             waits  diverges
 driver batch_queue::bug_resets_active             works  refused_enabled
 driver batch_queue::bug_queues_nothing            works  diverges
 
-driver crawler_save::real_crawler                              works  ok in 60 runs, 13 of 13 actions
-driver crawler_save::real_crawler_with_several_jobs            works  ok in 20 runs, 13 of 13 actions
-driver crawler_save::the_crawler_as_before                     works  ok in 60 runs, 13 of 13 actions
+driver crawler_save::real_crawler                              works  ok in 60 runs, 15 of 15 actions
+driver crawler_save::real_crawler_with_several_jobs            works  ok in 20 runs, 15 of 15 actions
+driver crawler_save::the_crawler_as_before                     works  ok in 60 runs, 15 of 15 actions
 driver crawler_save::bug_real_crawler_fails_the_batch          works  diverges
 driver crawler_save::bug_real_crawler_saves_nothing            works  diverges
 driver crawler_save::bug_real_crawler_takes_silence_for_success  works  diverges
 driver crawler_save::bug_real_crawler_takes_success_for_silence  works  diverges
+driver crawler_save::bug_real_crawler_goes_on_without_an_answer  works  diverges at State::save_unanswered in crawler
 
 driver torrent_two_names::real_crawler                                     works  ok in 60 runs, 6 of 6 actions
 driver torrent_two_names::real_crawler_with_a_wrong_filter                 works  ok in 200 runs, 7 of 7 actions
@@ -1379,6 +1382,7 @@ test bounded_pg::a_commit_that_fails_gives_out_the_error                        
 test bounded_pg::a_commit_that_is_answered_with_unknown_is_unknown                    ok
 test bounded_pg::without_a_commit_nothing_is_written                                  ok
 test bounded_pg::a_commit_without_an_answer_is_unknown                                ok
+test bounded_pg::a_client_that_falls_silent_does_not_keep_its_locks                   ok
 test bounded_pg::too_much_work_is_told_from_a_lock_and_from_silence                   ok
 test bounded_pg::nothing_is_saved_only_if_something_could_be                          ok
 test bounded_pg::work_is_there_as_a_whole_or_not_at_all                               ok
