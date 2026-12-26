@@ -5,7 +5,7 @@ exports[`what Go is asked > by a new classification of all torrents of some kind
   "QueueEnqueueReprocessTorrentsBatch": [
     {
       "input": {
-        "apisDisabled": false,
+        "apisDisabled": true,
         "classifierRematch": false,
         "contentTypes": [
           "movie",
