@@ -27,14 +27,18 @@ has no line, ran twice or gave no verdict. `start` does so if a tool is missing 
 SPOCK, EVERYSTATE and LAKE name the binaries.
 """
 
+import contextlib
+import ctypes
 import json
 import os
 import re
 import resource
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -86,6 +90,14 @@ REAL_TIME_AT_ONCE = 3
 # beside the others.
 WORKS, WAITS = "works", "waits"
 WAITING_AT_ONCE = 2
+
+# Whatever takes longer has stopped moving. It is ended and named, because GitHub ends a whole job without a word
+# about what it was doing. In CI the slowest driver has taken 3 minutes, `spock check` for all models 4, and all
+# charts together 11. .github/limits.py compares the first with the limits of the jobs.
+DRIVER_MINUTES = 8
+TOOL_MINUTES = 30
+# Elsewhere a machine does other work beside it.
+PATIENCE = 1 if os.environ.get("CI") else 4
 
 
 class NoVerdict(Exception):
@@ -354,15 +366,75 @@ def from_test_binary(name, text):
 # Running the tools.
 
 
-def run(*command, cwd=SPEC, verdicts=()):
-    """What a tool prints. `verdicts` are the exit codes, other than 0, that come with a report."""
+def within(seconds, command, **around):
+    """What it prints, and its exit code. If it takes longer, it is ended with all that it started."""
+    adopt()
+    running = subprocess.Popen(command, stdout=subprocess.PIPE, text=True, errors="replace",
+                               start_new_session=True, **around)
     try:
-        done = subprocess.run(command, stdout=subprocess.PIPE, text=True, cwd=cwd)
+        return running.communicate(timeout=seconds)[0], running.returncode
+    except subprocess.TimeoutExpired:
+        # First so that a script can clean up behind itself.
+        for sent in (signal.SIGTERM, signal.SIGKILL):
+            end(running.pid, sent)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                running.communicate(timeout=5)
+        clear(running.pid)
+        raise
+
+
+def adopt():
+    """What a program leaves behind when it is killed comes to this script, and not to the first process of the
+    machine, which in a container clears nothing."""
+    if sys.platform == "linux":
+        PR_SET_CHILD_SUBREAPER = 36
+        ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
+
+
+def clear(group):
+    """Waits for all of a group that has been killed. Only for this group: `waitpid(-1)` would also take the exit
+    code of what another thread runs, which then counts as 0."""
+    until = time.monotonic() + 5
+    with contextlib.suppress(ChildProcessError):
+        while time.monotonic() < until:
+            if os.waitpid(-group, os.WNOHANG) == (0, 0):
+                time.sleep(0.01)
+
+
+def end(group, sent):
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(group, sent)
+
+
+def end_all_with_this():
+    """If somebody stops this script, what it has started ends too. By itself it would go on, in its own session."""
+    def stop(number, _):
+        # The system knows them all. A list kept here would lack the one that is just starting.
+        started = [int(child) for thread in Path("/proc/self/task").glob("*/children")
+                   for child in thread.read_text().split()]
+        for child in started:
+            end(child, signal.SIGTERM)
+        for child in started:
+            clear(child)
+        os._exit(128 + number)
+
+    for number in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(number, stop)
+
+
+def run(*command, cwd=SPEC, verdicts=(), minutes=TOOL_MINUTES):
+    """What a tool prints. `verdicts` are the exit codes, other than 0, that come with a report."""
+    called = " ".join(map(str, command))
+    minutes = minutes and minutes * PATIENCE
+    try:
+        printed, code = within(minutes and 60 * minutes, command, cwd=cwd)
     except OSError as error:
         raise NoVerdict(f"{command[0]} did not start: {error.strerror}") from error
-    if done.returncode not in (0, *verdicts) or not done.stdout.strip():
-        raise NoVerdict(f"`{' '.join(map(str, command))}` gave no report (exit {done.returncode})")
-    return done.stdout
+    except subprocess.TimeoutExpired:
+        raise NoVerdict(f"`{called}` stood still: it still ran after {minutes} minutes") from None
+    if code not in (0, *verdicts) or not printed.strip():
+        raise NoVerdict(f"`{called}` gave no report (exit {code})")
+    return printed
 
 
 def version(tool):
@@ -520,14 +592,15 @@ def drive_one(test, end):
     """What `from_spock_test` takes. If the end that the test must have names a place, so does this."""
     run_test = ("--test", test["name"], "--json")
     if " at " not in end.partition("\n")[0]:
-        return run(SPOCK, "test", test["spec"], *run_test, verdicts=(1,)), None, test["seeds"]
+        return run(SPOCK, "test", test["spec"], *run_test, verdicts=(1,), minutes=DRIVER_MINUTES), None, test["seeds"]
     spec = SPEC / test["spec"]
     with tempfile.TemporaryDirectory() as scratch:
         copy = Path(scratch) / spec.name
         copy.write_text(without_end(spec.read_text(), test["name"], end.split()[0]))
         # Spock looks for the script from where the spec is.
         script = f"{test['entry']}={WORKSPACE.parent / test['entry']}"
-        report = run(SPOCK, "test", str(copy), *run_test, "--entry-bin", script, verdicts=(1,))
+        report = run(SPOCK, "test", str(copy), *run_test, "--entry-bin", script, verdicts=(1,),
+                     minutes=DRIVER_MINUTES)
         return report, driver(test), test["seeds"]
 
 
@@ -581,32 +654,39 @@ def drivers():
         raise NoVerdict("; ".join(broken))
 
 
-def built(project, files):
-    """What Theorems.lean reports of a Lean project, after building it."""
+def built(project, parts):
+    """What Theorems.lean reports of a Lean project, after building it. Each list of files is read by itself."""
     # `--wfail`, because a proof with `sorry` in it is only a warning.
     if subprocess.run([LAKE, "build", "--wfail"], cwd=project).returncode != 0:
         raise NoVerdict("`lake build` failed")
-    modules = [".".join(file.relative_to(project).with_suffix("").parts) for file in files]
-    return run(LAKE, "env", "lean", "--run", str(LEAN / "Theorems.lean"), *modules, cwd=project)
+    return "".join(run(LAKE, "env", "lean", "--run", str(LEAN / "Theorems.lean"), *modules_of(project, files),
+                       cwd=project, minutes=5) for files in parts)
+
+
+def modules_of(project, files):
+    return [".".join(file.relative_to(project).with_suffix("").parts) for file in files]
 
 
 def theorems():
     yield "tool lean", run(LAKE, "env", "lean", "--short-version", cwd=LEAN).strip(), ""
-    yield from sorted(from_lean(built(LEAN, LEAN.glob("Bitmagnet/**/*.lean"))))
+    yield from sorted(from_lean(built(LEAN, [LEAN.glob("Bitmagnet/**/*.lean")])))
 
 
 def proofs():
     os.environ.pop("CI", None)  # as in tools.sh there, or Lake compiles Aeneas's library again
     yield "tool lean", run(LAKE, "env", "lean", "--short-version", cwd=PROOFS).strip(), ""
-    files = []
+    # Two crates may each have a type `Next`. Lean refuses to read both translations at once, because Aeneas
+    # puts something of each such type outside the crate's namespace.
+    crates = []
     for line in (PROOFS / "crates.txt").read_text().splitlines():
         if line.strip() and not line.startswith("#"):
             _, folder, *_ = line.split()
-            files += (PROOFS / folder).glob("**/*.lean")
+            files = list((PROOFS / folder).glob("**/*.lean"))
             for name in ("Translated", "Spec", "Promises"):
                 if PROOFS / folder / f"{name}.lean" not in files:
                     raise NoVerdict(f"{folder} has no {name}.lean")
-    yield from sorted(from_proofs(built(PROOFS, files)))
+            crates.append(files)
+    yield from sorted(from_proofs(built(PROOFS, crates)))
 
 
 def kani(crates, *options, workspace=WORKSPACE):
@@ -882,13 +962,15 @@ def start(directory):
     print(f"SPOCK_TRACE_DIR={directory / 'traces'}")
     # Cargo and Go start every test binary through this.
     print(f"CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER={SPEC / 'ran.sh'}")
-    print(f"GOFLAGS=-exec={SPEC / 'ran.sh'}")
+    # With what the workflow says, such as the time that a test may take.
+    print(" ".join([f"GOFLAGS=-exec={SPEC / 'ran.sh'}", *os.environ.get("GOFLAGS", "").split()]))
 
 
 def ignored(workspace=WORKSPACE):
     """`test BINARY::TEST` for each ignored test, with the names that ran.sh keeps."""
+    # Cargo itself says what it compiles.
     built = run("cargo", "test", "--workspace", "--lib", "--bins", "--tests", "--no-run",
-                "--message-format=json", cwd=workspace)
+                "--message-format=json", cwd=workspace, minutes=None)
     binaries = [message["executable"] for message in map(json.loads, built.splitlines())
                 if message.get("executable") and message["profile"]["test"]]
     if not binaries:
@@ -976,6 +1058,7 @@ KINDS = {
 
 
 def main():
+    end_all_with_this()
     command = sys.argv[1] if len(sys.argv) > 1 else ""
     kept = os.environ.get("CAMPAIGNS")
     if command == "start" and len(sys.argv) == 3:

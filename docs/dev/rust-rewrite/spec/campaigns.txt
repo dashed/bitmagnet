@@ -142,6 +142,10 @@ model metadata_admission::bug_blocks_nothing                              invari
 model metadata_admission::bug_blocks_nothing_for_ever                     property State::what_we_do_not_want_is_blocked_at_last
 model metadata_admission::bug_asks_the_next_peer_after_a_refusal          invariant State::nobody_is_asked_for_the_same_again
 model metadata_admission::bug_gives_up_after_one_peer                     invariant State::a_failed_peer_is_not_the_end
+model metadata_admission::bug_asks_one_too_many                           invariant State::no_peer_is_asked_twice
+model metadata_admission::bug_forgets_that_it_lacked_room                 invariant State::each_end_has_its_name
+model metadata_admission::bug_asks_on_when_it_is_too_late                 invariant State::nobody_is_asked_once_it_is_too_late
+model metadata_admission::bug_forgets_the_room_when_it_is_too_late        invariant State::each_end_has_its_name
 model metadata_admission::bug_counts_a_refusal_as_a_failed_peer           invariant State::each_end_has_its_name
 
 model crawler_save::crawler_save                                         ok
@@ -333,6 +337,7 @@ model metadata_exchange::driven_with_one_piece                 ok in only 1 stat
 model metadata_exchange::driven_with_three_pieces              ok in only 1 states
 
 model webui_question::question                                ok
+model webui_question::both_ways                               ok
 model webui_question::every_question_ends                     ok
 model webui_question::bug_never_cancels                       invariant State::waits_for_one_request
 model webui_question::bug_shows_whatever_comes                invariant State::nothing_old_looks_new
@@ -340,6 +345,8 @@ model webui_question::before_a_change_keeps_the_old_request   invariant State::n
 model webui_question::before_only_a_yes_asks_again            invariant State::nothing_old_looks_new
 model webui_question::before_silence_was_a_no                 invariant State::says_what_is_so
 model webui_question::bug_waits_forever                       property State::every_question_ends
+model webui_question::bug_falls_back_to_graphql               invariant State::asks_as_it_was_told
+model webui_question::bug_sends_a_lost_change_the_other_way   invariant State::sends_a_change_once
 model webui_question::driven                                  ok in only 1 states
 
 model stage_ledger::small                                         ok
@@ -392,7 +399,11 @@ inductive stage_tuner::any_size~KeepsAnEqualSplit  refused Decision::keep satisf
 inductive stage_tuner::any_size~NoWarmUp           refused Decision::measure preserves Decision::what_it_knows_is_right#5
 
 model program_frame::program                                              ok
+model program_frame::once_it_works                                        ok
 model program_frame::cuts_a_client                                        ok in only 7 states
+model program_frame::waits_for_who_still_reads                            ok in only 8 states
+model program_frame::waits_for_who_already_reads                          ok in only 8 states
+model program_frame::fails_to_start                                       ok in only 5 states
 model program_frame::stops_during_the_start                               ok in only 5 states
 model program_frame::drops_the_work                                       ok in only 12 states
 model program_frame::loses_its_http_server                                ok in only 7 states
@@ -410,6 +421,8 @@ model program_frame::bug_leaves_no_time_to_count                          invari
 model program_frame::bug_waits_for_the_work                               invariant State::the_work_is_dropped_in_time
 model program_frame::bug_waits_for_clients                                invariant State::a_client_holds_nothing_up_for_long
 model program_frame::bug_cuts_clients_at_once                             step_property State::a_client_has_time
+model program_frame::bug_forgets_who_still_reads                          invariant State::closed_means_that_every_client_has_its_answer
+model program_frame::bug_says_clean_to_who_still_reads                    invariant State::a_clean_report_is_true
 model program_frame::bug_closes_http_first                                invariant State::http_answers_while_the_work_runs
 model program_frame::bug_closes_beside_the_work                           invariant State::nothing_closes_beside_the_work
 model program_frame::bug_closes_in_order                                  invariant State::what_was_opened_last_closes_first
@@ -1011,15 +1024,21 @@ driver stage_ledger::bug_forgets_a_batch                          works  diverge
 driver stage_ledger::bug_has_a_higher_limit                       works  diverges at State::init in free
 driver stage_ledger::bug_has_a_lower_limit                        works  diverges at State::init in free
 
-driver program_frame::frame                                               works  ok in 150 runs, 13 of 13 actions
+driver program_frame::frame                                               works  ok in 150 runs, 13 of 14 actions
+    never State::client_reads: most of its runs end before the work begins, and `frame_once_it_works` gets there
+driver program_frame::frame_once_it_works                                 works  ok in 150 runs, 13 of 13 actions
 driver program_frame::frame_cuts_a_client                                 works  ok in 1 runs, 6 of 6 actions
+driver program_frame::frame_waits_for_who_still_reads                     works  ok in 1 runs, 7 of 7 actions
+driver program_frame::frame_waits_for_who_already_reads                   works  ok in 1 runs, 7 of 7 actions
+driver program_frame::frame_waits_for_who_already_reads_and_stays         works  ok in 1 runs, 7 of 7 actions
+driver program_frame::frame_fails_to_start                                works  ok in 1 runs, 4 of 4 actions
 driver program_frame::frame_stops_during_the_start                        works  ok in 1 runs, 4 of 4 actions
 driver program_frame::frame_drops_the_work                                works  ok in 1 runs, 7 of 7 actions
 driver program_frame::frame_loses_its_http_server                         works  ok in 1 runs, 6 of 6 actions
 driver program_frame::frame_leaves_the_metrics                            works  ok in 1 runs, 4 of 4 actions
-driver program_frame::frame_to_every_corner                               works  ok in 50 runs, 12 of 13 actions
+driver program_frame::frame_to_every_corner                               works  ok in 50 runs, 13 of 14 actions
     never State::dropped_work_goes: its runs do not get there, and those of `frame` do
-driver program_frame::clients_are_the_work_of_the_frame                   works  ok in 100 runs, 10 of 13 actions
+driver program_frame::clients_are_the_work_of_the_frame                   works  ok in 100 runs, 11 of 14 actions
     never State::dropped_work_goes, State::work_asks_for_a_stop, State::work_ends: this work ends as soon as there is a stop
 driver program_frame::bug_frame_misses_the_second_signal                  works  diverges
 driver program_frame::bug_frame_misses_a_signal_during_the_start          works  diverges
@@ -1765,6 +1784,22 @@ proof bitmagnet_import_lines.a_line_comes_out_with_its_newline   Classical.choic
 proof bitmagnet_import_lines.no_more_is_held_than_the_limit      Classical.choice, Quot.sound, propext
 proof bitmagnet_import_lines.the_lines_are_those_of_the_text     Classical.choice, Quot.sound, propext
 proof bitmagnet_import_lines.where_a_piece_ends_does_not_matter  Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.a_child_runs_as_its_reason_says  Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.a_saved_b_failed_c_changed       Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.a_split_is_smaller               Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.again_only_if_all_failed         Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.an_unknown_commit_runs_again     Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.done_leaves_nothing              Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.each_torrent_is_there_once       Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.every_plan_after_a_write         Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.every_plan_without_a_write       Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.fails_only_if_nothing_is_left    Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.nothing_is_lost_after_a_write    Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.nothing_is_lost_without_a_write  Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.splitting_ends                   Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.what_failed_is_smaller           Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.what_is_fine_goes_through        Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.what_nobody_mentions_is_not_done Classical.choice, Quot.sound, propext
 
 proof bitmagnet_lock_order.all_is_the_order           Classical.choice, Quot.sound, propext
 proof bitmagnet_lock_order.may_wait_for_answers       Classical.choice, Quot.sound, propext
@@ -1784,10 +1819,16 @@ proof bitmagnet_metadata_exchange.never_more_than_the_metadata                 C
 proof bitmagnet_metadata_exchange.we_greet_as_the_protocol_says                Classical.choice, Quot.sound, propext
 
 proof bitmagnet_metadata_rules.a_blocked_hash_breaks_one_of_the_three_rules   Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.a_lookup_blocks_only_for_the_metadata          Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.a_lookup_has_one_way                           Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.asks_another_iff                               Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.blocked_iff                                    Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.every_lookup_goes_as_it_should                 Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.every_metadata_ends_as_it_should               Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.no_peer_is_asked_twice                         Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.saved_iff                                      Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.what_one_peer_has_is_saved                     Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.without_metadata_all_have_been_asked           Classical.choice, Quot.sound, propext
 
 proof bitmagnet_routing_tree.admission_rule               Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.all_is_every_member          Classical.choice, Quot.sound, propext
@@ -2021,11 +2062,13 @@ harness bitmagnet_queue::settlement::proofs::the_answer_of_the_handler_settles_t
 
 tool spock  0.18.0
 
-driver webui_question::real_client                                  works  ok in 100 runs, 13 of 13 actions
+driver webui_question::real_client                                  works  ok in 100 runs, 14 of 14 actions
 driver webui_question::bug_never_cancels_a_request                  works  diverges
 driver webui_question::before_an_old_answer_counts_after_a_change   works  diverges
 driver webui_question::before_only_a_yes_asks_again_for_real        works  diverges
 driver webui_question::before_silence_was_a_no_for_real             works  diverges
+driver webui_question::bug_falls_back_to_graphql_for_real           works  diverges
+driver webui_question::bug_sends_a_lost_change_the_other_way_for_real  works  diverges
 driver webui_question::bug_has_no_time_limit                        works  refused_enabled
 driver webui_question::bug_the_last_answer_wins                     works  diverges
-driver webui_question::bug_refuses_everything                       works  refused_enabled at State::ask
+driver webui_question::bug_refuses_everything                       works  refused_enabled at State::load

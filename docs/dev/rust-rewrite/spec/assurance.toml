@@ -39,6 +39,14 @@ next = "The claim. GraphQL's go with [#44](https://github.com/dashed/bitmagnet/i
 guarantees = ["commit-outcome"]
 
 [[abstraction]]
+name = "A batch that is saved in parts"
+owner = "bitmagnet-rs/crates/bitmagnet-db/src/save_in_parts.rs"
+rules_out = "One bad item that costs the others, a batch given up because the database was busy, one that may be saved and is counted as refused, an item that ends twice or never"
+state = "No program uses it yet. What follows from a try is decided in `bitmagnet-save-tries`, which is made so that it can be translated into Lean. `save_error.rs` says what an error means."
+next = "The writers of the importer, with its next pull request for [#40](https://github.com/dashed/bitmagnet/issues/40). Then those of the crawler, with [#230](https://github.com/dashed/bitmagnet/issues/230). They have a loop of their own until then."
+guarantees = ["crawler-save"]
+
+[[abstraction]]
 name = "One order for all locks"
 owner = "bitmagnet-rs/crates/bitmagnet-db/src/write.rs"
 rules_out = "Two transactions that wait for each other, also through a third one or through a second connection of the same program"
@@ -530,8 +538,8 @@ spec = ["docs/dev/rust-rewrite/spec/program_frame.spock"]
 programs = ["bitmagnet-api", "bitmagnet-dht-crawler-app", "bitmagnet-dht-observe", "bitmagnet-filesearch", "bitmagnet-processor", "bitmagnet-search", "bitmagnet-torznab"]
 levels = [1, 2, 3]
 evidence = ["model program_frame::*", "driver program_frame::*"]
-bounds = "3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. The metrics server and the signals are played by the driver. Real signals have a few fixed cases, and so have the gRPC server and the comparison of a request's limit with the stop."
-bypasses = "All other programs, also the `process_torrent` worker of `bitmagnet-processor`. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock. For such a start there is `Start::blocking`. A task that blocks its thread also holds up the one that it woke last, as tokio gives that to no other thread. The frame itself is not such a task."
+bounds = "3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. One client at a time, whose answer is longer than what the kernel takes, so that it is still being written when the stop comes. That is not tried with gRPC, see [#336](https://github.com/dashed/bitmagnet/issues/336). The metrics server and the signals are played by the driver. Real signals have a few fixed cases, and so have the gRPC server and the comparison of a request's limit with the stop."
+bypasses = "All other programs, also the `process_torrent` worker of `bitmagnet-processor`. The metrics: their server ends last and waits for nobody, so whoever asks for them at that moment may get a closed connection. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock. For such a start there is `Start::blocking`. A task that blocks its thread also holds up the one that it woke last, as tokio gives that to no other thread. The frame itself is not such a task."
 state = "Work can't be made without the stop, and `main` can only return an end that the frame has made."
 missing = "For level 5, a proof about the code that decides what the frame does next. How it shares out the time is proven, see `stop-times`."
 change = "What the frame does after a signal, an end or a limit becomes a function without Tokio. The other programs move in one after the other."
@@ -603,18 +611,31 @@ promise = "Metadata from a peer is put together completely and in order, or not 
 owner = ["bitmagnet-rs/crates/bitmagnet-metadata-exchange/src/lib.rs"]
 spec = ["docs/dev/rust-rewrite/spec/metadata_exchange.spock", "bitmagnet-proofs/MetadataExchange/Spec.lean"]
 programs = ["bitmagnet-dht-crawler-app"]
-levels = [2, 3, 4]
+levels = [2, 3, 4, 5]
 evidence = ["model metadata_exchange::*", "driver metadata_exchange::*", "generated metadata_exchange", "proof bitmagnet_metadata_exchange.*"]
+planted = ["planted/metadata-exchange.toml"]
+controls = "CI plants bugs in the Rust code, translates it again, and Lean refuses the proofs. A test of the crate gives a wrong answer for each of them. Among them: a piece behind the ones that come after it, a rejection that is passed over, a limit that is off by one, a hash that isn't compared, and every peer refused."
 state = "All decisions between the first bytes to a peer and the comparison are in one crate without I/O. There are theorems about its translated code, for every size, every message and every order: no panic, no more bytes than the metadata has, each piece in its place, and a peer that sends each piece once is heard. They rest on Charon and Aeneas for the translation, which nothing proves. Recorded answers of Go run through the crate too."
 by_construction = "Each step takes the one before it: the greeting, the offer, the assembly, the complete pieces, the metadata. So nothing goes on after a refusal, only a complete assembly can be joined, and the hash goes with it from the first step to the last. Nobody outside the crate can make one of these but the first."
 bounds = "The theorems have none for the crate. Sockets, time limits, bencode and the length of a message are outside of it, and only driven: metadata with one to three pieces and up to six messages in the model, up to four pieces in the histories."
-missing = "Level 5 is not claimed yet. Lean and the tests of the crate have refused 24 bugs that were planted in it, but only once, and CI does not plant them yet. How many peers are asked for one hash is still decided in `request_meta_info.rs`."
+missing = "Outside of the proof: the socket, the time limits, bencode and the length of a message. How many peers are asked for one hash is still decided in `request_meta_info.rs`."
 change = "The crate is new."
 technique = "Aeneas translates the real code into Lean. Spock drives the real requester with a peer that lies, and Ephyra cuts what the peer sends anywhere."
 accept = "Official Lean accepts the proofs in CI, the translation is made again and compared there, and each planted bug in the Rust code breaks a proof."
 priority = "P1"
 target = 5
 needs = ["[#228](https://github.com/dashed/bitmagnet/issues/228)"]
+
+[guarantee.states]
+"proof bitmagnet_metadata_exchange.every_exchange" = "Whatever a peer sends, no step panics or overflows, and metadata comes out exactly if the specification has some, and then the same"
+"proof bitmagnet_metadata_exchange.metadata_is_for_the_hash_that_was_asked_for" = "Metadata comes only from a peer that answered about the hash that it was asked for, and it goes to the comparison with that hash"
+"proof bitmagnet_metadata_exchange.metadata_is_the_pieces_in_order" = "The metadata is as long as the peer has offered, and each piece of it is what a message brought under that number"
+"proof bitmagnet_metadata_exchange.a_peer_that_has_the_metadata_is_heard" = "A peer that sends each piece once, in any order and with other messages between them, is heard, and exactly its metadata comes out"
+"proof bitmagnet_metadata_exchange.every_message" = "In any state that can be reached, a message is taken exactly if the specification takes it"
+"proof bitmagnet_metadata_exchange.an_offer_begins_with_nothing" = "An offer is taken exactly if its size and its number are allowed, and then nothing has arrived yet"
+"proof bitmagnet_metadata_exchange.never_more_than_the_metadata" = "The pieces that are kept never have more bytes than the metadata, which has less than 10 MiB"
+"proof bitmagnet_metadata_exchange.it_waits_only_while_a_piece_is_missing" = "It waits only while a piece is missing, so it ends at the latest with as many pieces as there are"
+"proof bitmagnet_metadata_exchange.we_greet_as_the_protocol_says" = "Our greeting is the one of the protocol, with the hash that we want"
 
 [[guarantee]]
 id = "torrent-two-names"
@@ -783,8 +804,8 @@ programs = ["bitmagnet-processor"]
 levels = [1, 2, 3]
 evidence = ["model sole_settlement::*", "model lost_replies::*", "driver lost_replies::*", "trace sole_settlement/*", "test worker_pg::committed_effects::*"]
 bounds = "Three torrents, two crashes or three faults."
-missing = "The rule for any number of torrents and faults, and a proof about the code that decides."
-change = "What to do with each torrent of a job is decided by a function without a database, and one place carries it out."
+missing = "The worker doesn't use the crate `bitmagnet-job-plan` yet, which decides what becomes of each torrent. The rule for any number of torrents is proven for that crate alone, see `bitmagnet-proofs/JobPlan`. Nothing is proven about any number of faults."
+change = "The worker asks that crate, and has no other way to call a job done."
 technique = "`spock prove` for every size, then Aeneas or Kani on that function."
 accept = "The decision is a pure function with a proof that its parts are exactly the job's torrents."
 priority = "P1"
@@ -978,7 +999,7 @@ levels = [5]
 state = "Proven for every row, every answer and every draw. `claim.rs` writes what comes out, and makes no settlement of its own."
 evidence = ["harness bitmagnet_queue::settlement::proofs::*"]
 planted = ["kani_controls.py"]
-bounds = "None for the row, the answer and the draw. What PostgreSQL does with the settlement is outside, and so is the clock that says whether the deadline has passed. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
+bounds = "None for the row, the answer and the draw. What PostgreSQL does with the settlement is outside, and so is the clock that says whether the deadline has passed. That it can store each error text is tested, not proven (`ErrorText`). Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
 missing = "Nothing for level 5. Go decides the same in code of its own, which only the drivers check."
 change = "Done: one function without I/O decides, and `claim.rs` writes what it says."
 technique = "Kani, for every value."
@@ -994,6 +1015,7 @@ target = 5
 
 [[guarantee]]
 id = "commit-outcome"
+rules = ["save-outcome"]
 part = "Classification and deletion"
 promise = "A commit whose reply is lost counts as unknown, never as done or as rolled back"
 owner = ["bitmagnet-rs/crates/bitmagnet-db/src/bounded.rs"]
@@ -1386,14 +1408,14 @@ needs = ["[#40](https://github.com/dashed/bitmagnet/issues/40)"]
 id = "webui-answers"
 part = "Web app"
 promise = "A page never shows an old answer as if it were the one to its question, and never waits forever"
-owner = ["webui-react/src/api/client.ts", "webui-react/src/api/questions.ts", "webui-react/src/api/hooks.ts"]
+owner = ["webui-react/src/api/choose.ts", "webui-react/src/api/client.ts", "webui-react/src/api/questions.ts", "webui-react/src/api/hooks.ts"]
 spec = ["docs/dev/rust-rewrite/spec/webui_question.spock"]
 programs = ["webui-react"]
 levels = [1, 2, 3]
-state = "One client asks for all pages, over GraphQL or JSON. It gives up what nobody waits for, has the time limit, and asks again after a change, however that has ended. If the answer to a change is lost, it says that nobody knows."
+state = "One client asks for all pages, over GraphQL or JSON. It gives up what nobody waits for, has the time limit, and asks again after a change, however that has ended. If the answer to a change is lost, it says that nobody knows. Which API each thing goes over is decided once, when the page is loaded, and a change is sent once."
 evidence = ["model webui_question::*", "driver webui_question::*"]
 bypasses = "A page that asks by itself. ESLint refuses `fetch`, React Query and the generated types outside `src/api`, and `src/api/bypass.test.ts` tries each of these. Someone could still switch the rule off for a line."
-bounds = "One page, 3 questions, 4 requests and one change at a time in the model. 100 histories of 40 steps for the real client, with its GraphQL side. What an answer says is not in here."
+bounds = "One page, 3 questions, 4 requests and one change at a time in the model. 3 requests with each list of what goes over JSON. 100 histories of 40 steps for the real client, where questions go over either API and changes only over GraphQL. What an answer says is not in here."
 missing = "Two pages with the same question at once. A change that the server makes only after the app has given up on it and asked again: the page says that this can be, but doesn't show it."
 change = "None."
 technique = "None beyond this."
