@@ -29,6 +29,7 @@ mod id;
 mod job;
 mod message;
 mod pg;
+mod plan_verdict;
 mod process_torrent_pg;
 mod producer_pg;
 mod purge;
@@ -53,6 +54,7 @@ pub use message::{
     CLASSIFY_MODE_REMATCH, PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
 };
 pub use pg::{ConsumeOutcome, DequeuedJob, QueuePgError, QueueStore, PROCESS_TORRENT_SHADOW};
+pub use plan_verdict::verdict_of;
 pub use process_torrent_pg::{
     AdmittedConsumeOutcome, JobVerdict, ADMITTED_FLAGS_ON_PROCESS_TORRENT_CLAIM_SQL,
     ADMITTED_PROCESS_TORRENT_CLAIM_SQL, ORGANIC_PAYLOAD_PREDICATE,
