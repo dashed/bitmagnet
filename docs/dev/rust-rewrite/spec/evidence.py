@@ -400,6 +400,13 @@ def planted(listed):
 
 
 @cache
+def noticed_by_tests(listed):
+    """The bugs of a list that a test notices."""
+    import planted_bugs
+    return {bug.name for bug in planted_bugs.read(Path(listed).stem).bugs if bug.caught_by}
+
+
+@cache
 def without_a_test():
     """[(its file, the bug, its list)] of those that no test notices yet, in any list."""
     import planted_bugs

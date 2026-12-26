@@ -1823,17 +1823,38 @@ class Evidence(unittest.TestCase):
         patched.start()
         self.addCleanup(patched.stop)
 
+    WITH_A_TEST = ('[programs.p]\ncargo = "-p one"\n[[bugs]]\nname = "seen"\nfile = "crates/one/src/lib.rs"\n'
+                   'edits = [{ old = "a", new = "b" }]\ncaught_by = [{ program = "p", test = "t", message = "m" }]\n')
+
+    def test_an_assumption_needs_a_test_even_when_a_proof_notices_the_bug(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / "stage.rs").write_text("fn run() {}")
+            lists = root / "planted"
+            lists.mkdir()
+            (lists / "some.toml").write_text(self.WITH_A_TEST + PlantedBugs.ONLY_A_PROOF)
+            evidence.noticed_by_tests.cache_clear()
+            self.addCleanup(evidence.noticed_by_tests.cache_clear)
+            with (mock.patch.multiple(assurance, ROOT=root, SPEC=root),
+                  mock.patch.object(planted_bugs, "LISTS", lists)):
+                watched = ["planted/some.toml: seen"]
+                assumes = [{"what": "Each batch goes to work", "where": "stage.rs::run", "watched": watched}]
+                self.assertEqual(list(assurance.unwatched({"assumes": assumes}, {}, set())), [])
+                watched.append("planted/some.toml: nobody sees it")
+                errors = list(assurance.unwatched({"assumes": assumes}, {}, set()))
+                self.assertEqual(len(errors), 1)
+                self.assertIn(f"`{watched[1]}` does not watch over an assumption", errors[0])
+
     def test_no_level_5_with_a_bug_that_no_test_notices(self):
         owner, line = "bitmagnet-rs/crates/one/src/lib.rs", "proof one.it_adds"
         guarantee = {"owner": [owner], "levels": [1, 5], "states": {line: "Both numbers come out as their sum"}}
         counted = [(line, "one", True), ("proof one.it_is_wrong", "one", False)]
-        bug = ('[programs.p]\ncargo = "-p one"\n[[bugs]]\nname = "seen"\nfile = "crates/one/src/lib.rs"\n'
-               'edits = [{ old = "a", new = "b" }]\ncaught_by = [{ program = "p", test = "t", message = "m" }]\n')
         for file, why in (("one", [f"level 5 needs a test that notices each bug planted in {owner}, and "
                                    "planted/some.toml has none for `nobody sees it`"]), ("two", [])):
             with (self.subTest(file), tempfile.TemporaryDirectory() as scratch,
                   mock.patch.object(planted_bugs, "LISTS", Path(scratch))):
-                Path(scratch, "some.toml").write_text(bug + PlantedBugs.ONLY_A_PROOF.replace("/one/", f"/{file}/"))
+                proof = PlantedBugs.ONLY_A_PROOF.replace("/one/", f"/{file}/")
+                Path(scratch, "some.toml").write_text(self.WITH_A_TEST + proof)
                 evidence.without_a_test.cache_clear()
                 self.addCleanup(evidence.without_a_test.cache_clear)
                 self.assertEqual(list(assurance.without_proof(guarantee, counted, 5)), why)

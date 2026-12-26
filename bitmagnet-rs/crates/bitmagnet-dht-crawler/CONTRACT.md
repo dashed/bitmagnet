@@ -52,8 +52,9 @@ The crate boundary is intentional. `bitmagnet-dht` owns the typed
 `DhtInfoHashTriageRequest`, its bounded input route, and the bounded get-peers
 and scrape output routes. `bitmagnet-model` supplies the shared `FilesStatus`
 domain enum. `bitmagnet-metainfo` owns verified v1/v2 info-dictionary parsing,
-the parsed metainfo domain, normalized file projection, and default
-side-effect-free banning policy. This crate owns the higher-level batching and
+the parsed metainfo domain and normalized file projection. `bitmagnet-metadata-rules`
+owns which metadata is taken, and which peer is asked next.
+This crate owns the higher-level batching and
 routing decision, the owned get-peers, scrape, request-metainfo, and
 scraped-source-persistence stages, their taskless downstream handoffs, the
 blocking-policy and database-projection seams, and the concrete SQLx lookup,
@@ -182,7 +183,7 @@ memory.
   and returns the hashes that are not blocked, in their order. So it knows a hash
   as soon as the transaction that blocked it is committed. Go's crawler reads the
   whole filter every five minutes and learns of it then.
-- To block a torrent whose metadata is banned, it calls `delete_and_block`, which
+- To block a torrent that we don't want, it calls `delete_and_block`, which
   has committed when it returns. Go hands the hash to its manager, which keeps it
   in memory until the next flush. So a stop has nothing to save, and a kill loses
   nothing.
@@ -222,88 +223,34 @@ integration test, and doctests passed in release mode. All-target checking,
 Clippy with warnings denied, rustdoc with warnings denied, formatting, and diff
 checks also passed. These gates used no database service or live network.
 
-### Request-metainfo handoff route
+### The queues to the stages that fetch and save
 
-`dht_request_meta_info_channel` constructs one taskless bounded Tokio MPSC
-queue with fixed capacity `DHT_REQUEST_META_INFO_ROUTE_CAPACITY = 100`, matching
-the Go request-metainfo input capacity at default scaling. Its cloneable
-`DhtRequestMetaInfoInput` and unique `DhtRequestMetaInfoReceiver` own the queue;
-the final input clone controls drain-then-EOF.
+`routes.rs` has them. Each is a queue of `bitmagnet_dht::queue`, whose contract says what they all have
+in common, and takes as much as Go's: 100 requests to request-metainfo, 1,000 to persist-torrent and
+1,000 to persist-source.
 
-Each `DhtMetaInfoRequest` owns the original `info_hash`, the queried DHT
-`source_node_addr`, and the complete ordered `peers` vector. IPv4 and scoped
-IPv6 addresses, order, and duplicates are preserved. A pending send owns that
-payload outside the queue and is cancellation-safe. Explicit receiver close or
-receiver destruction returns the exact unsent request through
-`DhtRequestMetaInfoInputClosed::into_request`; explicit close retains the
-already committed prefix for draining.
-
-Seven focused route tests freeze the public constant and type traits, payload
-identity, exact hundred-item FIFO and the blocked 101st send, pending-send
-cancellation, clone-controlled EOF, close-and-drain behavior, and receiver-drop
-recovery. At the route checkpoint, all 41 crawler unit tests, the concrete
-composition integration test, and doctests passed in release mode. All-target
-checking, strict Clippy, rustdoc, formatting, and diff checks also passed.
-
-At this route-only checkpoint, the queue did not reproduce Go's 400 concurrent
-request-metainfo callbacks or claim a total-retention bound. It constructed no
-get-peers or metainfo worker and performed no DHT query, TCP request, parsing,
-banning, blocking, persistence, database, classifier, supervisor, or
-application work. Later checkpoints add owned producer and consumer workers;
-the route itself remains taskless and retains exactly the ownership contract
-above.
-
-### Torrent-persistence handoff route
-
-`dht_persist_torrent_channel` constructs one taskless bounded Tokio MPSC queue
-with fixed capacity `DHT_PERSIST_TORRENT_ROUTE_CAPACITY = 1_000`, matching the
-Go persist-torrents input capacity at default scaling. Its cloneable
-`DhtPersistTorrentInput` and unique `DhtPersistTorrentReceiver` own the queue;
-the final input clone controls drain-then-EOF.
-
-Each `DhtPersistTorrentRequest` owns the original requested `info_hash`, the
-supplying DHT `source_node_addr`, and one shared `Arc<ParsedInfo>` containing
-the decoded info domain and verified v1 and optional v2 identities; normalized
-files can be projected fallibly from `Info`. IPv4 and scoped IPv6 source
-addresses are retained. The route does not recompute identity, copy parsed
-metainfo per input clone, or replace the original requested hash with an
-identity parsed from the payload.
-
-A pending `send` owns its exact request outside the queue and is
-cancellation-safe. A successful send is an irrevocable FIFO commit. Explicit
-receiver close or destruction rejects later and pending sends and returns the
-exact unsent request through `DhtPersistTorrentInputClosed::into_request`;
-explicit close retains the committed prefix for draining. Receiver EOF occurs
-only after explicit close or the final input clone is dropped and that prefix
-has drained.
-
-Seven focused tests freeze the public constant and type traits, exact parsed
-payload sharing and route identity, exact thousand-item FIFO and the blocked
-1,001st send, pending-send cancellation, clone-controlled EOF,
-close-and-drain behavior, and receiver-drop recovery. At the route checkpoint,
-all 101 then-registered crawler unit tests, the concrete composition
-integration test, and doctests passed in release mode. Release all-target
-checking, strict Clippy, rustdoc, formatting, and diff checks also passed.
-
-Construction starts no task. The route does not implement Go's maximum-1,000,
-60-second persist-torrents batcher, its output-capacity-one writer boundary,
-database writes, retries, metrics, supervision, or application ownership. The
-separate pure planner implements the bounded deduplication and model projection
-described below without owning this route.
+A request to request-metainfo has the hash, the DHT node that named it, and its peers in the order of the
+answer, also those that are named twice. One to persist-torrent has the parsed metadata in place of the
+peers. One to persist-source has the two filters of a scrape as they came. The stage that saves them
+makes numbers of them.
 
 ### Pure torrent-persistence planner
 
 `DhtTorrentPlanner` accepts one ordered request slice and an already-resolved
 full-v2-to-primary snapshot. It returns inert writer-eligible rows, exact
 classifier groups and queue-job values, deterministic scrape candidates,
-typed projection failures and availability diagnostics, and conservation
-counters. `v2_lookup_keys` supplies the sorted unique full-v2 keys that a later
+the requests whose metadata has another hash, availability diagnostics, and
+conservation counters. `v2_lookup_keys` supplies the sorted unique full-v2 keys that a later
 lookup adapter must resolve.
+
+The metadata of a request is an `Admitted`, which only `CheckedInfo::admit` makes.
+So nothing is checked here again, and nothing in it can make a projection fail. A
+negative piece length is saved, as Go does.
 
 Planning preserves Go's v2-cross-primary filter before exact-primary
 first-wins collapse. An identity-invalid request is never allowed to reserve a
 full-v2 key, but it still reserves its exact requested primary and scrape
-candidate before its typed projection failure. Successful projections preserve
+candidate before it counts as `projection_failed`. Successful projections preserve
 the default limit of 100 files, optional pieces policy, nullable blob and file
 extension semantics, DHT source association, and 100-hash classifier jobs with
 a 60-second delay. Blob encoding failure retains the relational projection and
@@ -549,7 +496,7 @@ The jobs have to be plain `process_torrent` jobs as the planner makes them, whic
 `bitmagnet-queue` checks when it is asked for them.
 
 Prevalidation additionally checks PostgreSQL signed integer bounds, rejects
-negative summary sizes and piece lengths, rejects NUL in writer-owned text and
+negative summary sizes, rejects NUL in writer-owned text and
 extension arrays, and requires both extension arrays to contain only nonempty
 lowercase ASCII letters or digits in strictly sorted unique order. It requires
 meta version 1 or 2 with a primary matching either the v1 identity or truncated
@@ -584,43 +531,6 @@ for that exact plan. It does not establish round-trip
 values for the other written columns, other constraint failures, trigger
 notifications, query plans, cancellation, crash durability, production data compatibility, or affected-row
 accounting.
-
-### Scraped-source handoff route
-
-`dht_persist_source_channel` constructs one taskless bounded Tokio MPSC queue
-with fixed capacity `DHT_PERSIST_SOURCE_ROUTE_CAPACITY = 1_000`, matching Go's
-raw persist-sources input capacity at default scaling. The function returns one
-cloneable `DhtPersistSourceInput` and one unique
-`DhtPersistSourceReceiver`; every input clone shares the same FIFO.
-
-Each `DhtPersistSourceRequest` owns the original `info_hash`, the supplying
-DHT `source_node_addr`, and exact `seeders_bloom` and `peers_bloom`
-`ScrapeBloomFilter` values. IPv4 and scoped IPv6 source addresses are retained.
-The peers filter is the filter the owned persistence worker projects as the DHT
-leecher count, but this route preserves both raw 256-byte filters and performs
-no count projection itself.
-
-A pending `send` owns its exact request outside the queue and is
-cancellation-safe. A successful send is an irrevocable queue commit. Explicit
-`DhtPersistSourceReceiver::close` or receiver destruction rejects pending and
-later sends and returns each exact unsent request through
-`DhtPersistSourceInputClosed::into_request`; explicit close retains the
-already-committed FIFO prefix for draining. `recv` awaits the next FIFO item and
-`try_recv` observes only a currently queued item. Receiver EOF occurs only
-after explicit close or the final input clone is dropped and the committed
-prefix is drained.
-
-Seven focused route tests freeze the public constant and type traits, raw empty
-and patterned filter identity, scoped source identity, exact thousand-item
-FIFO and backpressured 1,001st send, pending-send cancellation,
-clone-controlled drain-then-EOF, close-and-drain recovery, and receiver-drop
-recovery. Construction starts no task. The route does not batch, estimate
-counts, persist sources, access a database, or define worker, supervisor, or
-application ownership.
-
-At the scraped-source route checkpoint, the seven focused route tests and all
-71 crawler unit tests, the concrete-composition integration test, and doctests
-passed in release mode. These tests use no live network or database.
 
 ### Owned scraped-source persistence
 
@@ -975,14 +885,10 @@ or any live service.
 
 `DhtRequestMetaInfoWorker::new` consumes the unique
 `DhtRequestMetaInfoReceiver` and owns the supplied `DhtPersistTorrentInput`,
-`Arc<dyn DhtMetaInfoRequester>`,
-`Arc<dyn DhtMetaInfoBanningChecker>`, and
-`Arc<dyn DhtInfoHashBlocker>`. It returns the unstarted worker and a cloneable,
-sender-free `DhtRequestMetaInfoWorkerStatsHandle`. The requester returns one
-already verified `ParsedInfo`; the checker is synchronous and side-effect-free;
-the blocker receives one hash.
-`DefaultDhtMetaInfoBanningChecker` adapts the default policy from
-`bitmagnet-metainfo` without blocking as a side effect. The separate
+`Arc<dyn DhtMetaInfoRequester>`, and `Arc<dyn DhtInfoHashBlocker>`. It returns the unstarted worker and a cloneable,
+sender-free `DhtRequestMetaInfoWorkerStatsHandle`. The requester returns
+metadata that may be saved, an `Admitted`, or a `DhtMetaInfoFailure` with the
+reason why there is none. The blocker receives one hash. The separate
 `DhtPeerWireMetaInfoRequester` now concretely implements the requester seam;
 tests may continue to inject other implementations. `PgBlockedTorrents` supplies
 `DhtInfoHashBlocker`.
@@ -1000,20 +906,29 @@ run future closes input and aborts children but deliberately produces no typed
 exit; non-graceful drop does not manufacture terminal shutdown counters.
 
 Every task tries peer occurrences sequentially in original order, including
-duplicates. Request errors fall through. The first success stops attempts and
-classifies the complete unattempted suffix as skipped. An empty peer vector is
-dropped as Rust hardening, and an all-failed vector is dropped after retaining
-ordered failure display and cause identity within the worker's private parity
-seam. Neither condition emits a zero-valued `ParsedInfo`.
+duplicates, and then once more those whose address was busy. The worker decides nothing about that: `begin` in
+`bitmagnet-metadata-rules` names the first peer, and after each failure its reason
+says what comes next.
 
-Successful metainfo is checked once. A rejection invokes one block call on the
-exact original requested hash, ignores and counts that
-call's error, emits no persistence request, and never tries the suffix. An
-allowed result emits one `DhtPersistTorrentRequest` with the original hash,
-source address, and `Arc<ParsedInfo>`. Normal torrent-route closure is local to
-that child and counted. The worker does not retry, compare the parsed v1 hash
-with the requested hash, persist blocking state itself, or own the downstream
-receiver.
+| Reason | What it means | What comes next |
+| --- | --- | --- |
+| `Peer` | The peer or the connection failed, or its bytes have another hash | The next peer |
+| `NoRoom` | The memory for what peers send is full | The next peer. If all fail, the hash may have another turn |
+| `Busy` | Too many wait for its address, so it was not asked | The next peer. This one gets a second turn after all others, and no third one |
+| `Unreadable` | The bytes have the right hash, and our parser can't read them | Nobody else is asked, and the hash is not blocked |
+| `Odd` | It can be read, and can't be saved | The same |
+| `Unwanted` | It could be saved, and we don't want it | Nobody else is asked, and the hash is blocked |
+
+Metadata with the right hash ends the attempts, whether it is taken or not, since
+every other peer has the same bytes. The complete unattempted suffix is classified as
+skipped. An empty peer vector is dropped as Rust hardening, and an all-failed vector is
+dropped. Neither condition emits a zero-valued `ParsedInfo`.
+
+Unwanted metadata invokes one block call on the exact original requested hash,
+ignores and counts that call's error, and emits no persistence request. An allowed
+result emits one `DhtPersistTorrentRequest` with the original hash, source address, and
+`Arc<DhtHeldInfo>`. Normal torrent-route closure is local to that child and counted. The
+worker does not retry, persist blocking state itself, or own the downstream receiver.
 
 At quiescent normal EOF, the exact statistics equations are:
 
@@ -1024,10 +939,17 @@ peer_occurrences
   + request_attempts_succeeded
   + peer_occurrences_skipped
   + peer_occurrences_busy
+  + peer_occurrences_too_late
 request_attempts_started
   = request_attempts_failed + request_attempts_succeeded + request_attempts_busy
-request_attempts_succeeded = allowed + banned
-tasks_completed = empty_peers_dropped + all_peers_failed + allowed + banned
+request_attempts_succeeded = allowed + refused + banned
+tasks_completed
+  = empty_peers_dropped
+  + all_peers_failed
+  + out_of_time
+  + allowed
+  + refused
+  + banned
 banned = block_calls_started = block_succeeded + block_failed_ignored
 allowed = persist_queued + persist_closed_dropped
 ```
@@ -1045,6 +967,7 @@ peer_occurrences
   + request_attempts_succeeded
   + peer_occurrences_skipped
   + peer_occurrences_busy
+  + peer_occurrences_too_late
   + shutdown_peer_occurrences_dropped
 request_attempts_started
   = request_attempts_failed
@@ -1053,11 +976,17 @@ request_attempts_started
   + shutdown_request_attempts_cancelled
 request_attempts_succeeded
   = allowed
+  + refused
   + banned
   + shutdown_block_calls_cancelled
   + shutdown_persist_requests_dropped
 block_calls_started = banned + shutdown_block_calls_cancelled
 ```
+
+An attempt succeeds if it gave the metadata, also if we don't take it. `refused`
+counts the hashes whose metadata is unreadable or odd, and `banned` those that we don't
+want. `refusals` says why, with a counter for each of twelve labels. Metadata that breaks
+several rules counts for each of them.
 
 Completed tasks, completed block calls, and completed persistence sends retain
 their normal classification equations. Queued shutdown drops were never
@@ -1067,8 +996,8 @@ its peers are in no counter. No counter ever goes down. The counts of requests,
 results and blocking calls are of one moment in a snapshot. The others are read one
 by one, so their equations are promised only after exit.
 
-Fifteen focused worker tests freeze defaults, type and default-checker shape,
-saturation, empty/all-failed behavior, ordered duplicates and first success,
+The focused worker tests freeze defaults, saturation, empty/all-failed behavior,
+ordered duplicates and first success,
 exact banned and allowed effects, output closure, capacity and EOF joining,
 shutdown during a request, block, and persistence send, pre-ready drain,
 child-panic cleanup, and active-run drop. At the worker checkpoint, all 116
@@ -1380,17 +1309,29 @@ caller can forget it:
   crawler, as after a failed query.
 - `request_first_meta_info` gives all peers of one hash five minutes together, with
   the waits for their turns. After that no other peer is asked, and the hash
-  leaves as `out_of_time`. A peer whose turn would come later than that fails at
-  once.
+  leaves as `out_of_time`, unless there was no memory for what one of the peers sent.
+  A peer whose turn would come later than that fails at once.
 
 Go counts how many peers it has asked for each hash, in the histogram
 `bitmagnet_dht_crawler_peers_asked`. If nobody had the metadata, its result is the
 first of these that fits: `time` if the time was up, `no_room` if there was no
 memory for what one of the peers sent, `busy` if too many waited for the address of
 a peer in both of its turns, and `none`. This port has the sums only. A hash whose
-time was up counts as `out_of_time`, whatever else was in the way, and any other as
-`all_peers_failed`. In both programs, a hash for which there was no memory gets
-another turn, also after its time was up.
+time was up counts as `out_of_time`, and any other as `all_peers_failed`. One for which
+there was no memory counts as `all_peers_failed` also after its time was up, and in both
+programs it gets another turn.
+
+Which torrents are blocked is the same as in Go: a name of less than 8 bytes, less than
+1,024 bytes in all, or a text that is no UTF-8 or has a zero byte. Three things differ:
+
+- Go saves a torrent of version 1 if it was found by the SHA-256 of its metadata, and one
+  of version 2 if it was found by the SHA-1. In the network, such a torrent has another
+  hash than the one that was asked for. This port doesn't save it, and doesn't block the
+  hash. It counts it under the reason `other_hash`.
+- If metadata has the right hash and can't be read, Go asks the next peer. Every other
+  peer has the same bytes, so this port asks nobody else.
+- What can't be saved is not asked if we want it. So a hash is never blocked for metadata
+  that this port may have read wrongly.
 
 The strict consumers replay rows in which none of these limits is reached.
 
@@ -1401,9 +1342,18 @@ The strict consumers replay rows in which none of these limits is reached.
 `DhtTriedInfoHashes` in bitmagnet-dht decides that, and only that. A hash that went on a
 short time ago doesn't go on again. With `DHT_CRAWLER_REST_FAILED_HASHES` a hash whose
 lookup failed rests as well, 1, 2, 4 and then 6 hours after one more failure each, 6
-hours at once if its metadata can't be read, and 10 minutes if too many others waited for
-its peers. The stages of get-peers and of the metadata say how each lookup ends. They say
-nothing of one that the stop of the crawler ends, or of one for which nobody was asked.
+hours at once if its metadata can't be read or can't be saved, and 10 minutes if too many
+others waited for its peers.
+
+How a lookup ends is made from what the stage gives back for its hash, and a stage says
+nothing else about it (`src/lookup_end.rs`). Get-peers and the metadata have one table
+each, from every reason to an end. A new reason doesn't compile until it has a row there.
+Nothing is said of a lookup that the stop of the crawler ends, or of one for which nobody
+was asked. Metadata with the right hash ends the lookup, so what the peers before it did
+no longer counts. If nobody had it, and the peers have failed for different reasons, the
+rules in `bitmagnet-metadata-rules` say which one counts. It is the first of these: there
+was no memory for what a peer sent, the time was up, an address was too busy in both of
+its turns, or none of them.
 
 | Value | Which hashes rest |
 | --- | --- |
@@ -1508,7 +1458,9 @@ documentation has the rules. A stage says what to do with a request or a batch a
 where the results go.
 
 The numbers are in a crate of their own, `bitmagnet-stage-ledger`, which has no I/O,
-no tasks and no clock. Only `stage/books.rs` talks to it. It says what happens, and
+no tasks and no clock. It also has each decision of the loop: `Ledger::next` says what to wait for, when a
+batch goes to work, when the stage closes and when it ends. The loop itself only waits and does what it is
+told. Only `stage/books.rs` talks to the ledger. It says what happens, and
 can't write a number itself. A batch at work can't get into the books of another
 stage: the rest of `stage.rs` can reach neither its entry nor its books. Its model `stage_ledger.spock` is proven for every number of requests.
 
@@ -1534,19 +1486,28 @@ somewhere after it, and that is a stage whose places all work or are held back. 
 stage until you find it. If they work, it needs more places, or shorter work.
 
 A stage whose places are all taken is not yet the brake. It can be just large enough for what arrives, and
-then more places stay empty. It is the brake only if more and more waits in the queue in front of it. No
-metric shows the queues yet.
+then more places stay empty. It is the brake only if the queue in front of it stays full too:
+`bitmagnet_dht_crawler_in_queue` is then as large as `bitmagnet_dht_crawler_queue_limit`, and the stages
+before it wait.
 
 This does not hold while a stage waits for the maintenance, since the brake can be there. That lasts a
 second at most, because the nodes are dropped then.
 
 If many places are held back, more places don't help much.
 
+- **When it ends.** Without a stop, once all who can send to it are gone and it has nothing left. After a
+  stop, it closes its queue, drops its tasks, and ends once the queue is empty and the last task is gone.
+  Whoever sends takes a place in the queue and fills it in one step, so nobody can hold up the end by
+  keeping a place.
 - **The limit** covers a request until its result is in the next route. So the
   results that wait for room there are no more than `max_inflight`.
 - **The counts** are kept where a request or a result leaves the stage, whichever
   way that is. So a request is counted once by construction. A dropped call that
   blocks a hash or writes a batch is counted as such: it may have taken effect.
+- **The reason.** When the work of a stage ends, it gives back what becomes of the requests that are
+  left: they leave the crawler for one of its reasons, a result goes on in their place, or the stop has
+  ended the work. The reasons are an enum of the stage, and the books count each. So work that ends
+  without one does not compile, and a stage can't forget to count.
 - **A panic** in a task closes the route, drops the other tasks as if the stage had
   been told to end, counts them, and goes on in the caller. The supervisor sees
   it and tells the other stages to end. Before, a panic counted nothing. Only the
@@ -1562,15 +1523,19 @@ If many places are held back, more places don't help much.
 | `known_other_name` | It ends here: the database has the torrent under its other hash. |
 | `blocked` | It ends here: nobody may save it, and nobody is asked. |
 
-A batch is sent on in order. So a hash that waits for room in one route holds up those
-behind it, also the ones for the other route.
+A hash that goes on has a reason too: what the database lacks of it. It goes to get-peers if that is the torrent,
+its files, their number, or the files of a torrent that had too many for the limit before. It goes to scrape
+if only the counts are missing or older than the rescrape threshold. If it lacks both, get-peers comes first.
+
+Those that end here do so as soon as that is decided. The others are sent on in order. So a hash
+that waits for room in one route holds up those behind it, also the ones for the other route.
 
 ### How a stage ends early
 
 When the time is up, `DhtInfoHashTriageWorker` drops the batch at work wherever it
 waits: for the filter, the lookup, or room in a route. `queued_dropped` counts what
 was in its queue. `batch_dropped` counts the hashes of the batch without a double, and
-without those that are blocked or have taken their route already.
+without those that are blocked, are known or have taken their route already.
 
 If a route has closed, each hash for it is counted as `route_closed_dropped`, and
 triage goes on. A route closes early only if its stage has ended by itself. Then the
@@ -1980,7 +1945,7 @@ extra, missing, reordered, or duplicated entries fail closed.
 
 The six Rust runtime rows exercise the actual owned worker or its private
 ordered-attempt seam, the real typed routes, the actual Rust parser, and the
-default banning checker:
+rules for metadata:
 
 1. row two proves the empty-peer hardening drop and absence of a zero
    `ParsedInfo` handoff;
@@ -2003,6 +1968,9 @@ observation to owned Rust output cancellation; it is not an exact replay of
 Go's peer sequence. Row eight partitions Go's swallowed manual-lane error from
 Rust's typed `InputClosed` behavior and does not claim that the latter is a Go
 runtime result. The source-only row is never executed as Rust runtime behavior.
+
+Go records its banning check as an event of its own, `ban_check:1`. Here the check belongs
+to the parser, so the consumer takes that event out of Go's list before it compares.
 
 The banned row's scripted parsed v1 hash
 `80b26192d4afd1a76f8a52d1899bc59af904c0b8` intentionally differs from its

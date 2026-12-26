@@ -137,6 +137,9 @@ model ensure_job::bug_no_fixed_order                                      invari
 
 model metadata_admission::metadata_admission                              ok
 model metadata_admission::metadata_admission_and_its_end                  ok
+model metadata_admission::driven                                          ok in only 1 states
+model metadata_admission::driven_one_by_one                               ok in only 1 states
+model metadata_admission::driven_texts                                    ok in only 1 states
 model metadata_admission::bug_refuses_everything                          invariant State::what_comes_gets_what_it_deserves
 model metadata_admission::bug_overlooks_a_short_name                      invariant State::only_what_keeps_all_rules_is_saved
 model metadata_admission::bug_overlooks_a_wrong_text                      invariant State::only_what_keeps_all_rules_is_saved
@@ -157,6 +160,11 @@ model metadata_admission::bug_forgets_that_it_lacked_room                 invari
 model metadata_admission::bug_asks_on_when_it_is_too_late                 invariant State::nobody_is_asked_once_it_is_too_late
 model metadata_admission::bug_forgets_the_room_when_it_is_too_late        invariant State::each_end_has_its_name
 model metadata_admission::bug_counts_a_refusal_as_a_failed_peer           invariant State::each_end_has_its_name
+model metadata_admission::bug_drops_a_busy_peer                           invariant State::a_failed_peer_is_not_the_end
+model metadata_admission::bug_gives_a_third_turn                          invariant State::each_turn_is_in_its_place
+model metadata_admission::bug_asks_a_busy_peer_again_at_once              invariant State::each_turn_is_in_its_place
+model metadata_admission::bug_forgets_that_one_stayed_busy                invariant State::each_end_has_its_name
+model metadata_admission::bug_says_at_once_that_one_stayed_busy           invariant State::each_end_has_its_name
 
 model crawler_save::crawler_save                                         ok
 model crawler_save::a_batch_that_keeps_failing                           ok
@@ -424,7 +432,10 @@ model webui_question::driven_in_parts                         ok in only 1 state
 
 model stage_ledger::small                                         ok
 model stage_ledger::small_one_at_a_time                           ok
-model stage_ledger::a_closed_stage_ends                           ok
+model stage_ledger::small_loop                                    ok
+model stage_ledger::obedient_loop                                 ok
+model stage_ledger::obedient_loop_one_at_a_time                   ok
+model stage_ledger::obedient_loop_without_batches                 ok
 model stage_ledger::bug_drops_uncounted                           invariant State::no_hash_is_lost
 model stage_ledger::bug_forgets_results                           invariant State::no_result_is_lost
 model stage_ledger::bug_ends_twice                                invariant State::sums_are_right
@@ -437,16 +448,23 @@ model stage_ledger::bug_forgets_its_work                          invariant Stat
 model stage_ledger::bug_forgets_what_it_did                       invariant State::sums_are_right
 model stage_ledger::bug_waits_as_work                             invariant State::sums_are_right
 model stage_ledger::bug_hands_on_twice                            invariant State::sums_are_right
+model stage_ledger::bug_always_waits                              invariant State::a_ready_batch_goes_to_work
+model stage_ledger::bug_always_waits_and_never_ends               property State::it_ends
+model stage_ledger::bug_ends_before_its_tasks                     invariant State::the_end_is_the_end
+model stage_ledger::bug_stays_due                                 invariant State::only_a_batch_is_due
+model stage_ledger::bug_joins_too_early                           invariant State::a_task_outlives_its_batch
 model stage_ledger::driven                                        ok in only 1 states
 model stage_ledger::driven_one_at_a_time                          ok in only 1 states
+model stage_ledger::driven_undisturbed                            ok in only 1 states
 model stage_ledger::driven_to_end_with_hashes                     ok in only 1 states
+model stage_ledger::driven_to_close_at_work                       ok in only 1 states
 # spock prove, for every size. `~FLAW` puts that flaw into the model, and its proof has to fail.
-inductive stage_ledger::any_size                                  proved 253 obligations
+inductive stage_ledger::any_size                                  proved 668 obligations
 inductive stage_ledger::any_size~DropsUncounted                   refused State::end preserves State::no_hash_is_lost
 inductive stage_ledger::any_size~IgnoresTheLimit                  refused State::start preserves State::each_place_does_one_thing#1
 inductive stage_ledger::any_size~KeepsItsPlace                    refused State::end preserves State::each_place_does_one_thing#2
 inductive stage_ledger::any_size~ForgetsItsWork                   refused State::end preserves State::no_work_is_lost
-inductive stage_ledger::any_size~StartsWhenClosed                 refused State::start satisfies State::nothing_starts_once_closed
+inductive stage_ledger::any_size~StartsWhenClosed                 refused State::start satisfies State::an_end_stays, State::start satisfies State::nothing_starts_once_closed
 
 model stage_gate::places                     ok
 model stage_gate::places_of_three_stages     ok
@@ -1197,13 +1215,26 @@ driver metadata_exchange::bug_metadata_exchange_gives_each_piece_the_next_number
 driver metadata_exchange::bug_metadata_exchange_overlooks_a_rejection             works  diverges
 driver metadata_exchange::bug_metadata_exchange_refuses_everything                works  refused_enabled at State::greets
 
-driver stage_ledger::real_ledger                                  works  ok in 200 runs, 12 of 12 actions
-driver stage_ledger::real_ledger_one_at_a_time                    works  ok in 200 runs, 12 of 12 actions
+driver metadata_admission::real_lookups                              works  ok in 150 runs, 6 of 6 actions
+driver metadata_admission::real_lookups_one_by_one                   works  ok in 150 runs, 6 of 6 actions
+driver metadata_admission::real_lookups_check_texts                  works  ok in 1 runs, 4 of 4 actions
+driver metadata_admission::real_lookups_to_every_corner              works  ok in 60 runs, 6 of 6 actions
+driver metadata_admission::bug_real_lookups_ask_on_after_a_refusal   works  diverges
+driver metadata_admission::bug_real_lookups_block_what_cant_be_saved works  diverges
+driver metadata_admission::bug_real_lookups_count_a_busy_peer_as_a_failed_one works  diverges
+driver metadata_admission::bug_real_lookups_refuse_everything        works  refused_enabled at State::finds
+
+driver stage_ledger::real_ledger                                  works  ok in 200 runs, 17 of 17 actions
+driver stage_ledger::real_ledger_one_at_a_time                    works  ok in 200 runs, 17 of 17 actions
+driver stage_ledger::real_ledger_undisturbed                      works  ok in 200 runs, 14 of 17 actions
+    never State::close, State::nobody_sends_any_more, State::time_is_up: nobody stops this stage
 driver stage_ledger::real_ledger_ends_with_hashes                 works  ok in 100 runs, 4 of 4 actions
+driver stage_ledger::real_ledger_closes_at_work                   works  ok in 100 runs, 6 of 6 actions
 driver stage_ledger::bug_refuses_everything                       works  refused_enabled at State::take
 driver stage_ledger::bug_forgets_a_batch                          works  diverges
 driver stage_ledger::bug_has_a_higher_limit                       works  diverges at State::init in free
 driver stage_ledger::bug_has_a_lower_limit                        works  diverges at State::init in free
+driver stage_ledger::bug_waits_for_a_larger_batch                 works  diverges at State::take in says
 
 driver program_frame::frame                                               works  ok in 150 runs, 13 of 14 actions
     never State::client_reads: most of its runs end before the work begins, and `frame_once_it_works` gets there
@@ -1707,6 +1738,9 @@ generated crawler_histories::only-a-signal-starts-the-clock  failed 2 tests, see
     because the model refuses "stop", Fields({"clock_runs"})
 generated crawler_histories::gives-up-in-doubt               failed 62 tests, seed 20261224
     because the model refuses "halves", Fields({"asks", "ended", "taken", "working"})
+generated metadata_admission                                 passed 1000 tests, seed 20261225
+    reached blocked; blocked by nobody; no_text; nobody has it; other_hash; saved; short_name; small
+    reached unreadable
 generated metadata_exchange                                  passed 1000 tests, seed 20261225
     reached Extensions; Got; ItsLength; ItsNumber; ItsSize; NoSuchPiece; OtherSize; Protocol
     reached Rejected; TimeIsUp; Torrent; Twice; Waits; WrongHash; given up
@@ -1715,6 +1749,7 @@ test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::histories_find_each_broken_crawler                ok
 test bitmagnet_dht_crawler::peer_wire_meta_info_requester::histories::every_conversation_ends_as_it_should                             ok
+test bitmagnet_dht_crawler::request_meta_info::histories::each_hash_gets_what_its_metadata_deserves                              ok
 
 [stores-pg]
 
@@ -2156,10 +2191,12 @@ proof bitmagnet_metadata_rules.asks_another_iff                               Cl
 proof bitmagnet_metadata_rules.blocked_iff                                    Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.every_lookup_goes_as_it_should                 Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.every_metadata_ends_as_it_should               Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.no_peer_gets_a_third_turn                      Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.no_peer_is_asked_twice                         Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.saved_iff                                      Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.what_a_busy_peer_has_is_saved                  Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.what_one_peer_has_is_saved                     Classical.choice, Quot.sound, propext
-proof bitmagnet_metadata_rules.without_metadata_all_have_been_asked           Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.without_metadata_all_have_had_their_turns      Classical.choice, Quot.sound, propext
 
 proof bitmagnet_query_ids.a_query_is_refused_only_if_each_id_is_taken   Classical.choice, Quot.sound, propext
 proof bitmagnet_query_ids.an_id_is_free_after_its_rest                  Classical.choice, Quot.sound, propext
@@ -2210,17 +2247,28 @@ proof bitmagnet_save_tries.what_it_says_is_true                  Classical.choic
 proof bitmagnet_save_tries.what_no_try_saves_is_given_up         Classical.choice, Quot.sound, propext
 proof bitmagnet_save_tries.who_is_not_saved_was_tried_alone      Classical.choice, Quot.sound, propext
 
-proof bitmagnet_stage_ledger.each_place_does_one_thing    Classical.choice, Quot.sound, propext
-proof bitmagnet_stage_ledger.every_history                 Classical.choice, Quot.sound, propext
-proof bitmagnet_stage_ledger.every_place_is_free           propext
-proof bitmagnet_stage_ledger.has_room_is_true              Classical.choice, Quot.sound, propext
-proof bitmagnet_stage_ledger.items_is_what_is_left         Classical.choice, Quot.sound, propext
-proof bitmagnet_stage_ledger.no_item_is_lost               Quot.sound, propext
-proof bitmagnet_stage_ledger.no_result_is_lost             Quot.sound, propext
-proof bitmagnet_stage_ledger.no_work_is_lost               Classical.choice, Quot.sound, propext
-proof bitmagnet_stage_ledger.nothing_is_left               Classical.choice, Quot.sound, propext
-proof bitmagnet_stage_ledger.nothing_starts_after_the_end  Classical.choice, Quot.sound, propext
-proof bitmagnet_stage_ledger.starts_while_there_is_room    Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.each_item_has_one_reason          Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.each_place_does_one_thing         Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.each_reason_is_true               Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.every_history                     Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.every_place_is_free               Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.it_ends                           Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.it_is_never_stuck                 Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.it_says_how_it_ended              Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.it_stops_soon                     Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.it_waits_for_all_that_can_happen  Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.items_is_what_is_left             Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.next_is_true                      Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.no_batch_is_too_large             Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.no_item_is_lost                   Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.no_result_is_lost                 Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.no_work_is_lost                   Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.nothing_is_left                   Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.nothing_is_left_at_the_end        Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.nothing_panics                    Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.nothing_starts_after_the_end      Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.starts_while_there_is_room        Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.there_is_a_way_to_the_end         Classical.choice, Quot.sound, propext
 
 proof StagePlaces.a_rate_limit_is_a_number_of_places                  Classical.choice, Quot.sound, propext
 proof StagePlaces.more_places_change_nothing_iff_another_is_as_tight  Classical.choice, Quot.sound, propext

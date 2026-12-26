@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use bitmagnet_common::metrics::{
-    register_computed_counters, register_computed_gauge, register_computed_gauges,
+    register_computed_counters, register_computed_gauge, register_computed_gauges, GaugeOf,
 };
 use bitmagnet_dht::{
     register_inbound_metrics, register_not_asked_metrics, DhtRuntimeHealthFailure,
@@ -360,8 +360,19 @@ fn register_writer_metrics_from_source(source: WriterSnapshotSource) {
             let requests = requests.snapshot().downstream.request_meta_info;
             [
                 (["full"], requests.request_attempts_no_memory),
-                (["too_large"], requests.request_attempts_too_large),
+                (["too_large"], requests.refusals.too_large()),
             ]
+        },
+    );
+    let requests = source.clone();
+    register_computed_counters(
+        "bitmagnet_meta_info_requester_refused_total",
+        "Total number of times that a peer had the meta info of a torrent and it was not taken. Meta info that breaks several rules counts for each of them. `short_name`, `small` and `no_text` block the torrent's hash, and the others don't. Many of `bencode` or `field` can mean that our parser has a mistake.",
+        ["reason"],
+        move || {
+            let requests = requests.snapshot().downstream.request_meta_info;
+            let refusals = requests.refusals.by_reason();
+            refusals.map(|(reason, count)| ([reason], count))
         },
     );
     register_tried_info_hashes_metrics(&source);
@@ -399,61 +410,68 @@ fn waiting_seconds(waits: Option<Duration>) -> f64 {
     waits.unwrap_or_default().as_secs_f64()
 }
 
-/// For each stage. Its four numbers of places are always as many as it has.
+/// For each stage. Its four numbers of places are always as many as it has, since all numbers of one
+/// scrape are from one moment.
 ///
 /// If all places of a stage hand on, the brake is a stage somewhere after it, and all places of
 /// that one work or are held back. [`DhtCrawlerStagePlaces`] says more.
 fn register_places_metrics(source: &WriterSnapshotSource) {
-    type Value = fn(DhtCrawlerStagePlaces) -> f64;
-    let metrics: [(&str, &str, Value); 8] = [
-        (
-            "bitmagnet_dht_crawler_free_places",
-            "Places of a crawler stage that could take more work. If there are none, the stage can still be just large enough for what arrives.",
-            |places| places.free as f64,
-        ),
-        (
-            "bitmagnet_dht_crawler_working_places",
-            "Places of a crawler stage that work. Waiting for an answer or for a connection to the database is work.",
-            |places| places.working as f64,
-        ),
-        (
-            "bitmagnet_dht_crawler_held_back_places",
-            "Places of a crawler stage that wait for one of the crawler's own rate limits. If many do, more places don't help much.",
-            |places| places.held_back as f64,
-        ),
-        (
-            "bitmagnet_dht_crawler_handing_on_places",
-            "Places of a crawler stage that are through with their work, and wait for somebody else to have room. If all do, some stage after this one is the brake, and there all places work or are held back.",
-            |places| places.handing_on as f64,
-        ),
-        (
-            "bitmagnet_dht_crawler_works_ended",
-            "How often a place of a crawler stage was through with its work, whichever way it ended.",
-            |places| places.works_ended as f64,
-        ),
-        (
-            "bitmagnet_dht_crawler_work_seconds",
-            "How long the places of a crawler stage have worked, all together.",
-            |places| places.work_time.as_secs_f64(),
-        ),
-        (
-            "bitmagnet_dht_crawler_held_back_seconds",
-            "How long the places of a crawler stage have waited for one of the crawler's own rate limits, all together.",
-            |places| places.held_back_time.as_secs_f64(),
-        ),
-        (
-            "bitmagnet_dht_crawler_hand_on_seconds",
-            "How long the places of a crawler stage have waited for somebody else to have room, all together.",
-            |places| places.hand_on_time.as_secs_f64(),
-        ),
+    let metrics: Vec<GaugeOf<DhtCrawlerStagePlaces>> = vec![
+        GaugeOf {
+            name: "bitmagnet_dht_crawler_free_places",
+            help: "Places of a crawler stage that could take more work. If there are none, and the queue in front of it stays full, the brake is here, or after it if its places hand on.",
+            value: |places| places.free as f64,
+        },
+        GaugeOf {
+            name: "bitmagnet_dht_crawler_working_places",
+            help: "Places of a crawler stage that work. Waiting for an answer or for a connection to the database is work.",
+            value: |places| places.working as f64,
+        },
+        GaugeOf {
+            name: "bitmagnet_dht_crawler_held_back_places",
+            help: "Places of a crawler stage that wait for one of the crawler's own rate limits. If many do, more places don't help much.",
+            value: |places| places.held_back as f64,
+        },
+        GaugeOf {
+            name: "bitmagnet_dht_crawler_handing_on_places",
+            help: "Places of a crawler stage that are through with their work, and wait for somebody else to have room. If all do, some stage after this one is the brake, and there all places work or are held back.",
+            value: |places| places.handing_on as f64,
+        },
+        GaugeOf {
+            name: "bitmagnet_dht_crawler_works_ended",
+            help: "How often a place of a crawler stage was through with its work, whichever way it ended.",
+            value: |places| places.works_ended as f64,
+        },
+        GaugeOf {
+            name: "bitmagnet_dht_crawler_work_seconds",
+            help: "How long the places of a crawler stage have worked, all together.",
+            value: |places| places.work_time.as_secs_f64(),
+        },
+        GaugeOf {
+            name: "bitmagnet_dht_crawler_held_back_seconds",
+            help: "How long the places of a crawler stage have waited for one of the crawler's own rate limits, all together.",
+            value: |places| places.held_back_time.as_secs_f64(),
+        },
+        GaugeOf {
+            name: "bitmagnet_dht_crawler_hand_on_seconds",
+            help: "How long the places of a crawler stage have waited for somebody else to have room, all together.",
+            value: |places| places.hand_on_time.as_secs_f64(),
+        },
+        GaugeOf {
+            name: "bitmagnet_dht_crawler_in_queue",
+            help: "What waits in the queue in front of a crawler stage. If the queue is full, the stages before it wait.",
+            value: |places| places.in_queue as f64,
+        },
+        GaugeOf {
+            name: "bitmagnet_dht_crawler_queue_limit",
+            help: "How much the queue in front of a crawler stage has room for.",
+            value: |places| places.queue_limit as f64,
+        },
     ];
-    for (name, help, value) in metrics {
-        let source = source.clone();
-        register_computed_gauges(name, help, "stage", move || {
-            let stages = source.snapshot().downstream.places.by_stage();
-            stages.map(|(stage, places)| (stage, value(places)))
-        });
-    }
+    let source = source.clone();
+    register_computed_gauges(metrics, "stage", move || {
+        source.snapshot().downstream.places.by_stage()
+    });
 }
 
 fn register_snapshot_gauge<F>(source: &WriterSnapshotSource, name: &str, help: &str, value: F)
@@ -562,7 +580,7 @@ mod tests {
     ) -> DhtCrawlerPipelineObservabilitySnapshot {
         let mut downstream = DhtCrawlerPipelineDownstreamObservabilitySnapshot::default();
         downstream.request_meta_info.request_attempts_no_memory = 67;
-        downstream.request_meta_info.request_attempts_too_large = 71;
+        downstream.request_meta_info.refusals.0 = [73, 0, 0, 0, 71, 0, 0, 0, 0, 0, 0, 79];
         DhtCrawlerPipelineObservabilitySnapshot {
             lifecycle,
             runtime: DhtCrawlerPipelineRuntimeObservabilitySnapshot {
@@ -613,6 +631,8 @@ mod tests {
                         work_time: Duration::from_millis(41_500),
                         held_back_time: Duration::from_millis(53_750),
                         hand_on_time: Duration::from_millis(43_250),
+                        in_queue: 59,
+                        queue_limit: 61,
                     },
                     ..DhtCrawlerPipelinePlaces::default()
                 },
@@ -811,6 +831,8 @@ mod tests {
             "bitmagnet_dht_crawler_work_seconds{stage=\"request_meta_info\"} 41.5",
             "bitmagnet_dht_crawler_held_back_seconds{stage=\"request_meta_info\"} 53.75",
             "bitmagnet_dht_crawler_hand_on_seconds{stage=\"request_meta_info\"} 43.25",
+            "bitmagnet_dht_crawler_in_queue{stage=\"request_meta_info\"} 59",
+            "bitmagnet_dht_crawler_queue_limit{stage=\"request_meta_info\"} 61",
             "bitmagnet_dht_crawler_working_places{stage=\"triage\"} 0",
             "bitmagnet_dht_inbound_total{outcome=\"reply_transport_failed\"} 19",
             "bitmagnet_dht_server_limiter_waiting 73",
@@ -823,6 +845,10 @@ mod tests {
             "bitmagnet_meta_info_requester_waits_total 61",
             "bitmagnet_meta_info_requester_no_room_total{reason=\"full\"} 67",
             "bitmagnet_meta_info_requester_no_room_total{reason=\"too_large\"} 71",
+            "bitmagnet_meta_info_requester_refused_total{reason=\"empty\"} 73",
+            "bitmagnet_meta_info_requester_refused_total{reason=\"too_large\"} 71",
+            "bitmagnet_meta_info_requester_refused_total{reason=\"other_hash\"} 0",
+            "bitmagnet_meta_info_requester_refused_total{reason=\"no_text\"} 79",
             "bitmagnet_dht_crawler_sampled_hashes_total{group=\"by_hash\",result=\"rests\"} 73",
             "bitmagnet_dht_crawler_lookups_by_history_total{failures=\"4+\",group=\"by_address\",result=\"failed\"} 79",
         ] {

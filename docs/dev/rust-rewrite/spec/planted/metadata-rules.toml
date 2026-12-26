@@ -39,7 +39,7 @@ edits = [
         Reason::Unwanted(_) => Then::Block,''' },
 ]
 caught_by = [
-  { proof = "lookupFrom_spec", loses = ["every_metadata_ends_as_it_should", "asks_another_iff", "every_lookup_goes_as_it_should", "without_metadata_all_have_been_asked"] },
+  { proof = "lookupFrom_spec", loses = ["every_metadata_ends_as_it_should", "asks_another_iff", "every_lookup_goes_as_it_should", "without_metadata_all_have_had_their_turns"] },
   { program = "crate", test = "tests::without_metadata_another_peer_is_asked_and_only_what_we_do_not_want_is_blocked", message = 'right: Rest' },
 ]
 
@@ -50,7 +50,7 @@ edits = [
   { old = 'facts.name < SHORTEST_NAME', new = 'facts.name <= SHORTEST_NAME' },
 ]
 caught_by = [
-  { proof = "check_spec", loses = ["every_metadata_ends_as_it_should", "saved_iff", "a_blocked_hash_breaks_one_of_the_three_rules", "every_lookup_goes_as_it_should", "what_one_peer_has_is_saved", "a_lookup_blocks_only_for_the_metadata"] },
+  { proof = "check_spec", loses = ["every_metadata_ends_as_it_should", "saved_iff", "a_blocked_hash_breaks_one_of_the_three_rules", "every_lookup_goes_as_it_should", "what_one_peer_has_is_saved", "what_a_busy_peer_has_is_saved", "a_lookup_blocks_only_for_the_metadata"] },
   { program = "crate", test = "tests::what_keeps_all_rules_is_taken_with_its_size", message = 'right: Ok(1024)' },
 ]
 
@@ -72,7 +72,7 @@ edits = [
   { old = 'facts.size < SMALLEST_TORRENT', new = 'facts.size <= SMALLEST_TORRENT' },
 ]
 caught_by = [
-  { proof = "check_spec", loses = ["every_metadata_ends_as_it_should", "saved_iff", "a_blocked_hash_breaks_one_of_the_three_rules", "every_lookup_goes_as_it_should", "what_one_peer_has_is_saved", "a_lookup_blocks_only_for_the_metadata"] },
+  { proof = "check_spec", loses = ["every_metadata_ends_as_it_should", "saved_iff", "a_blocked_hash_breaks_one_of_the_three_rules", "every_lookup_goes_as_it_should", "what_one_peer_has_is_saved", "what_a_busy_peer_has_is_saved", "a_lookup_blocks_only_for_the_metadata"] },
   { program = "crate", test = "tests::what_keeps_all_rules_is_taken_with_its_size", message = 'right: Ok(1024)' },
 ]
 
@@ -107,7 +107,7 @@ edits = [
 ''' },
 ]
 caught_by = [
-  { proof = "is_unwanted_eq", loses = ["every_metadata_ends_as_it_should", "saved_iff", "a_blocked_hash_breaks_one_of_the_three_rules", "every_lookup_goes_as_it_should", "what_one_peer_has_is_saved", "a_lookup_blocks_only_for_the_metadata"] },
+  { proof = "is_unwanted_eq", loses = ["every_metadata_ends_as_it_should", "saved_iff", "a_blocked_hash_breaks_one_of_the_three_rules", "every_lookup_goes_as_it_should", "what_one_peer_has_is_saved", "what_a_busy_peer_has_is_saved", "a_lookup_blocks_only_for_the_metadata"] },
   { program = "crate", test = "tests::what_keeps_all_rules_is_taken_with_its_size", message = 'right: Ok(1024)' },
 ]
 
@@ -118,7 +118,7 @@ edits = [
   { old = 'facts.size > LARGEST_TORRENT', new = 'facts.size >= LARGEST_TORRENT' },
 ]
 caught_by = [
-  { proof = "check_spec", loses = ["every_metadata_ends_as_it_should", "saved_iff", "every_lookup_goes_as_it_should", "what_one_peer_has_is_saved"] },
+  { proof = "check_spec", loses = ["every_metadata_ends_as_it_should", "saved_iff", "every_lookup_goes_as_it_should", "what_one_peer_has_is_saved", "what_a_busy_peer_has_is_saved"] },
   { program = "crate", test = "tests::what_keeps_all_rules_is_taken_with_its_size", message = 'right: Ok(9223372036854775807)' },
 ]
 
@@ -162,7 +162,7 @@ edits = [
   { old = '(facts.has_v1 && facts.is_sha1) || (facts.has_v2 && facts.is_sha256)', new = 'if facts.has_v1 { facts.is_sha1 } else { facts.is_sha256 }' },
 ]
 caught_by = [
-  { proof = "is_its_hash_eq", loses = ["every_metadata_ends_as_it_should", "saved_iff", "every_lookup_goes_as_it_should", "what_one_peer_has_is_saved"] },
+  { proof = "is_its_hash_eq", loses = ["every_metadata_ends_as_it_should", "saved_iff", "every_lookup_goes_as_it_should", "what_one_peer_has_is_saved", "what_a_busy_peer_has_is_saved"] },
   { program = "crate", test = "tests::what_keeps_all_rules_is_taken_with_its_size", message = 'right: Ok(1024)' },
 ]
 
@@ -175,7 +175,7 @@ edits = [
 ''' },
 ]
 caught_by = [
-  { proof = "is_known_eq", loses = ["every_metadata_ends_as_it_should", "saved_iff", "every_lookup_goes_as_it_should", "what_one_peer_has_is_saved"] },
+  { proof = "is_known_eq", loses = ["every_metadata_ends_as_it_should", "saved_iff", "every_lookup_goes_as_it_should", "what_one_peer_has_is_saved", "what_a_busy_peer_has_is_saved"] },
   { program = "crate", test = "tests::what_keeps_all_rules_is_taken_with_its_size", message = 'left: Err(Unreadable(Version))' },
 ]
 
@@ -198,21 +198,25 @@ caught_by = [
 name = "one attempt too many"
 file = "crates/bitmagnet-metadata-rules/src/lookup.rs"
 edits = [
-  { old = 'if peer < peers {', new = 'if peer <= peers {' },
+  { old = '''if turns.first < turns.peers {
+        let peer = turns.first;''', new = '''if turns.first <= turns.peers {
+        let peer = turns.first;''' },
 ]
 caught_by = [
-  { proof = "ask_eq", loses = ["every_lookup_goes_as_it_should", "no_peer_is_asked_twice", "without_metadata_all_have_been_asked", "a_lookup_blocks_only_for_the_metadata"] },
-  { program = "crate", test = "lookup::tests::without_peers_it_is_over_at_once", message = 'left: Ask(Asked { peer: 0, peers: 0, lacked_room: false })' },
+  { proof = "next_some", loses = ["every_lookup_goes_as_it_should", "no_peer_is_asked_twice", "no_peer_gets_a_third_turn", "without_metadata_all_have_had_their_turns", "what_one_peer_has_is_saved", "what_a_busy_peer_has_is_saved", "a_lookup_blocks_only_for_the_metadata"] },
+  { program = "crate", test = "lookup::tests::without_peers_it_is_over_at_once", message = 'left: Ask(Asked { peer: 0, turns: Turns { peers: 0, first: 0,' },
 ]
 
 [[bugs]]
 name = "the last peer is not asked"
 file = "crates/bitmagnet-metadata-rules/src/lookup.rs"
 edits = [
-  { old = 'if peer < peers {', new = 'if peer + 1 < peers {' },
+  { old = '''if turns.first < turns.peers {
+        let peer = turns.first;''', new = '''if turns.first + 1 < turns.peers {
+        let peer = turns.first;''' },
 ]
 caught_by = [
-  { proof = "ask_eq", loses = ["every_lookup_goes_as_it_should", "without_metadata_all_have_been_asked", "what_one_peer_has_is_saved"] },
+  { proof = "next_some", loses = ["every_lookup_goes_as_it_should", "no_peer_gets_a_third_turn", "without_metadata_all_have_had_their_turns", "what_one_peer_has_is_saved", "what_a_busy_peer_has_is_saved"] },
   { program = "crate", test = "lookup::tests::each_peer_is_asked_once_and_in_order", message = 'left: [0, 1]' },
 ]
 
@@ -220,10 +224,10 @@ caught_by = [
 name = "it begins with the second peer"
 file = "crates/bitmagnet-metadata-rules/src/lookup.rs"
 edits = [
-  { old = 'ask(0, peers, false)', new = 'ask(1, peers, false)' },
+  { old = 'first: 0,', new = 'first: 1,' },
 ]
 caught_by = [
-  { proof = "lookupOf_spec", loses = ["every_lookup_goes_as_it_should", "no_peer_is_asked_twice", "without_metadata_all_have_been_asked", "what_one_peer_has_is_saved"] },
+  { proof = "lookupOf_spec", loses = ["every_lookup_goes_as_it_should", "without_metadata_all_have_had_their_turns", "what_one_peer_has_is_saved", "what_a_busy_peer_has_is_saved"] },
   { program = "crate", test = "lookup::tests::each_peer_is_asked_once_and_in_order", message = 'left: [1, 2]' },
 ]
 
@@ -231,21 +235,21 @@ caught_by = [
 name = "a failed peer is asked again and again"
 file = "crates/bitmagnet-metadata-rules/src/lookup.rs"
 edits = [
-  { old = 'ask(self.peer + 1, self.peers, lacked_room)', new = 'ask(self.peer, self.peers, lacked_room)' },
+  { old = 'turns.first += 1;', new = 'turns.first += 0;' },
 ]
 caught_by = [
-  { proof = "failed_spec", loses = ["every_lookup_goes_as_it_should", "no_peer_is_asked_twice", "without_metadata_all_have_been_asked", "what_one_peer_has_is_saved", "a_lookup_blocks_only_for_the_metadata"] },
-  { program = "crate", test = "lookup::tests::each_peer_is_asked_once_and_in_order", message = '[0, 0, 0] and still not over' },
+  { proof = "after_spec", loses = ["every_lookup_goes_as_it_should", "no_peer_is_asked_twice", "no_peer_gets_a_third_turn", "without_metadata_all_have_had_their_turns", "what_one_peer_has_is_saved", "what_a_busy_peer_has_is_saved"] },
+  { program = "crate", test = "lookup::tests::each_peer_is_asked_once_and_in_order", message = 'failed: [0]' },
 ]
 
 [[bugs]]
 name = "every second peer is passed over"
 file = "crates/bitmagnet-metadata-rules/src/lookup.rs"
 edits = [
-  { old = 'ask(self.peer + 1, self.peers, lacked_room)', new = 'ask(self.peer + 2, self.peers, lacked_room)' },
+  { old = 'turns.first += 1;', new = 'turns.first += 2;' },
 ]
 caught_by = [
-  { proof = "failed_spec", loses = ["every_lookup_goes_as_it_should", "no_peer_is_asked_twice", "without_metadata_all_have_been_asked", "what_one_peer_has_is_saved", "a_lookup_blocks_only_for_the_metadata"] },
+  { proof = "after_spec", loses = ["every_lookup_goes_as_it_should", "no_peer_is_asked_twice", "no_peer_gets_a_third_turn", "without_metadata_all_have_had_their_turns", "what_one_peer_has_is_saved", "what_a_busy_peer_has_is_saved", "a_lookup_blocks_only_for_the_metadata"] },
   { program = "crate", test = "lookup::tests::each_peer_is_asked_once_and_in_order", message = 'left: [0, 2]' },
 ]
 
@@ -253,10 +257,10 @@ caught_by = [
 name = "one failed peer is the end"
 file = "crates/bitmagnet-metadata-rules/src/lib.rs"
 edits = [
-  { old = 'Reason::Peer | Reason::NoRoom => Then::AskAnother', new = 'Reason::Peer | Reason::NoRoom => Then::Rest' },
+  { old = 'Reason::Peer | Reason::NoRoom | Reason::Busy => Then::AskAnother', new = 'Reason::Peer | Reason::NoRoom | Reason::Busy => Then::Rest' },
 ]
 caught_by = [
-  { proof = "failed_spec", loses = ["asks_another_iff", "every_lookup_goes_as_it_should", "without_metadata_all_have_been_asked", "what_one_peer_has_is_saved"] },
+  { proof = "lookupFrom_spec", loses = ["asks_another_iff", "every_lookup_goes_as_it_should", "without_metadata_all_have_had_their_turns", "what_one_peer_has_is_saved", "what_a_busy_peer_has_is_saved"] },
   { program = "crate", test = "tests::without_metadata_another_peer_is_asked_and_only_what_we_do_not_want_is_blocked", message = 'left: Rest' },
 ]
 
@@ -264,11 +268,23 @@ caught_by = [
 name = "a lack of room is the end"
 file = "crates/bitmagnet-metadata-rules/src/lib.rs"
 edits = [
-  { old = 'Reason::Peer | Reason::NoRoom => Then::AskAnother', new = '''Reason::NoRoom => Then::Rest,
-        Reason::Peer => Then::AskAnother''' },
+  { old = 'Reason::Peer | Reason::NoRoom | Reason::Busy => Then::AskAnother', new = '''Reason::NoRoom => Then::Rest,
+        Reason::Peer | Reason::Busy => Then::AskAnother''' },
 ]
 caught_by = [
-  { proof = "failed_spec", loses = ["asks_another_iff", "every_lookup_goes_as_it_should", "without_metadata_all_have_been_asked", "what_one_peer_has_is_saved"] },
+  { proof = "lookupFrom_spec", loses = ["asks_another_iff", "every_lookup_goes_as_it_should", "without_metadata_all_have_had_their_turns", "what_one_peer_has_is_saved", "what_a_busy_peer_has_is_saved"] },
+  { program = "crate", test = "tests::without_metadata_another_peer_is_asked_and_only_what_we_do_not_want_is_blocked", message = 'left: Rest' },
+]
+
+[[bugs]]
+name = "a busy peer is the end"
+file = "crates/bitmagnet-metadata-rules/src/lib.rs"
+edits = [
+  { old = 'Reason::Peer | Reason::NoRoom | Reason::Busy => Then::AskAnother', new = '''Reason::Busy => Then::Rest,
+        Reason::Peer | Reason::NoRoom => Then::AskAnother''' },
+]
+caught_by = [
+  { proof = "lookupFrom_spec", loses = ["asks_another_iff", "every_lookup_goes_as_it_should", "without_metadata_all_have_had_their_turns", "what_one_peer_has_is_saved", "what_a_busy_peer_has_is_saved"] },
   { program = "crate", test = "tests::without_metadata_another_peer_is_asked_and_only_what_we_do_not_want_is_blocked", message = 'left: Rest' },
 ]
 
@@ -276,10 +292,12 @@ caught_by = [
 name = "a lack of room is forgotten at the next peer"
 file = "crates/bitmagnet-metadata-rules/src/lookup.rs"
 edits = [
-  { old = 'self.lacked_room || matches!(reason, Reason::NoRoom)', new = 'matches!(reason, Reason::NoRoom)' },
+  { old = '''if matches!(reason, Reason::NoRoom) {
+        turns.lacked_room = true;
+    }''', new = 'turns.lacked_room = matches!(reason, Reason::NoRoom);' },
 ]
 caught_by = [
-  { proof = "failed_spec", loses = ["every_lookup_goes_as_it_should", "without_metadata_all_have_been_asked"] },
+  { proof = "after_spec", loses = ["every_lookup_goes_as_it_should", "without_metadata_all_have_had_their_turns"] },
   { program = "crate", test = "lookup::tests::it_says_if_there_was_no_room_for_any_of_them", message = 'left: Over(Peer)' },
 ]
 
@@ -288,11 +306,11 @@ name = "a lack of room is not said"
 file = "crates/bitmagnet-metadata-rules/src/lookup.rs"
 edits = [
   { old = '''        Reason::NoRoom
-''', new = '''        Reason::Peer
-''' },
+    } else if''', new = '''        Reason::Peer
+    } else if''' },
 ]
 caught_by = [
-  { proof = "without_eq", loses = ["every_lookup_goes_as_it_should", "without_metadata_all_have_been_asked"] },
+  { proof = "without_eq", loses = ["every_lookup_goes_as_it_should", "without_metadata_all_have_had_their_turns"] },
   { program = "crate", test = "lookup::tests::it_says_if_there_was_no_room_for_any_of_them", message = 'left: Over(Peer)' },
 ]
 
@@ -300,21 +318,107 @@ caught_by = [
 name = "a lack of room is forgotten when it is too late"
 file = "crates/bitmagnet-metadata-rules/src/lookup.rs"
 edits = [
-  { old = 'without_metadata(self.lacked_room)', new = 'without_metadata(false)' },
+  { old = 'without_metadata(&self.turns)', new = 'Reason::Peer' },
 ]
 caught_by = [
-  { proof = "lookupFrom_spec", loses = ["every_lookup_goes_as_it_should", "without_metadata_all_have_been_asked"] },
+  { proof = "lookupFrom_spec", loses = ["every_lookup_goes_as_it_should", "without_metadata_all_have_had_their_turns"] },
   { program = "crate", test = "lookup::tests::nobody_is_asked_once_it_is_too_late", message = 'left: ([0, 1], Over(Peer))' },
+]
+
+[[bugs]]
+name = "a busy peer gets no other turn"
+file = "crates/bitmagnet-metadata-rules/src/lookup.rs"
+edits = [
+  { old = 'turns.busy.push(turns.first);', new = 'turns.stayed_busy = true;' },
+]
+caught_by = [
+  { proof = "after_spec", loses = ["every_lookup_goes_as_it_should", "without_metadata_all_have_had_their_turns", "what_one_peer_has_is_saved", "what_a_busy_peer_has_is_saved"] },
+  { program = "crate", test = "lookup::tests::a_busy_peer_gets_one_more_turn_after_the_others", message = 'left: ([0, 1, 2, 3], Over(Busy))' },
+]
+
+[[bugs]]
+name = "a busy peer gets a third turn"
+file = "crates/bitmagnet-metadata-rules/src/lookup.rs"
+edits = [
+  { old = 'turns.second += 1;', new = 'turns.second += if is_busy { 0 } else { 1 };' },
+]
+caught_by = [
+  { proof = "after_spec", loses = ["every_lookup_goes_as_it_should", "no_peer_gets_a_third_turn", "without_metadata_all_have_had_their_turns", "what_one_peer_has_is_saved", "what_a_busy_peer_has_is_saved"] },
+  { program = "crate", test = "lookup::tests::a_peer_that_stays_busy_gets_no_third_turn", message = '[0, 1, 0, 0] and still not over' },
+]
+
+[[bugs]]
+name = "the last of the busy peers is the first to get another turn"
+file = "crates/bitmagnet-metadata-rules/src/lookup.rs"
+edits = [
+  { old = 'turns.busy[turns.second]', new = 'turns.busy[turns.busy.len() - 1 - turns.second]' },
+]
+caught_by = [
+  { proof = "next_some", loses = ["every_lookup_goes_as_it_should", "without_metadata_all_have_had_their_turns", "what_one_peer_has_is_saved"] },
+  { program = "crate", test = "lookup::tests::a_busy_peer_gets_one_more_turn_after_the_others", message = 'left: ([0, 1, 2, 3, 2, 0], Over(Peer))' },
+]
+
+[[bugs]]
+name = "a second turn is taken for a first one"
+file = "crates/bitmagnet-metadata-rules/src/lookup.rs"
+edits = [
+  { old = 'self.turns.first == self.turns.peers', new = 'false' },
+]
+caught_by = [
+  { proof = "lookupFrom_spec", loses = ["every_lookup_goes_as_it_should", "no_peer_gets_a_third_turn", "without_metadata_all_have_had_their_turns", "what_one_peer_has_is_saved", "what_a_busy_peer_has_is_saved"] },
+  { program = "crate", test = "lookup::tests::a_busy_peer_gets_one_more_turn_after_the_others", message = 'failed: [0, 1, 2, 3]' },
+]
+
+[[bugs]]
+name = "a peer that was busy once counts as one that stayed busy"
+file = "crates/bitmagnet-metadata-rules/src/lookup.rs"
+edits = [
+  { old = 'turns.busy.push(turns.first);', new = '''turns.busy.push(turns.first);
+            turns.stayed_busy = true;''' },
+]
+caught_by = [
+  { proof = "after_spec", loses = ["every_lookup_goes_as_it_should", "without_metadata_all_have_had_their_turns"] },
+  { program = "crate", test = "lookup::tests::a_busy_peer_gets_one_more_turn_after_the_others", message = 'left: ([0, 1, 2, 3, 0, 2], Over(Busy))' },
+]
+
+[[bugs]]
+name = "it is not said that a peer stayed busy"
+file = "crates/bitmagnet-metadata-rules/src/lookup.rs"
+edits = [
+  { old = '''        Reason::Busy
+    } else {''', new = '''        Reason::Peer
+    } else {''' },
+]
+caught_by = [
+  { proof = "without_eq", loses = ["every_lookup_goes_as_it_should", "without_metadata_all_have_had_their_turns"] },
+  { program = "crate", test = "lookup::tests::a_peer_that_stays_busy_gets_no_third_turn", message = 'left: Over(Peer)' },
+]
+
+[[bugs]]
+name = "a busy peer is said before a lack of room"
+file = "crates/bitmagnet-metadata-rules/src/lookup.rs"
+edits = [
+  { old = '''if turns.lacked_room {
+        Reason::NoRoom
+    } else if turns.stayed_busy {
+        Reason::Busy''', new = '''if turns.stayed_busy {
+        Reason::Busy
+    } else if turns.lacked_room {
+        Reason::NoRoom''' },
+]
+caught_by = [
+  { proof = "without_eq", loses = ["every_lookup_goes_as_it_should", "without_metadata_all_have_had_their_turns"] },
+  { program = "crate", test = "lookup::tests::a_peer_that_stays_busy_gets_no_third_turn", message = 'left: Over(Busy)' },
 ]
 
 [[bugs]]
 name = "a hash is blocked because no peer has it"
 file = "crates/bitmagnet-metadata-rules/src/lookup.rs"
 edits = [
-  { old = 'Next::Over(without_metadata(lacked_room))', new = 'Next::Block(without_metadata(lacked_room))' },
+  { old = 'Next::Over(without_metadata(&turns))', new = 'Next::Block(without_metadata(&turns))' },
 ]
 caught_by = [
-  { proof = "ask_eq", loses = ["every_lookup_goes_as_it_should", "a_lookup_blocks_only_for_the_metadata"] },
+  { proof = "next_none", loses = ["every_lookup_goes_as_it_should", "a_lookup_blocks_only_for_the_metadata"] },
   { program = "crate", test = "lookup::tests::without_peers_it_is_over_at_once", message = 'left: Block(Peer)' },
 ]
 
@@ -344,9 +448,9 @@ caught_by = [
 name = "another peer is asked after a refusal"
 file = "crates/bitmagnet-metadata-rules/src/lookup.rs"
 edits = [
-  { old = 'Then::Rest => Next::Over(reason)', new = 'Then::Rest => ask(self.peer + 1, self.peers, self.lacked_room)' },
+  { old = 'Then::Rest => Next::Over(reason)', new = 'Then::Rest => next(after(self.turns, reason))' },
 ]
 caught_by = [
-  { proof = "lookupFrom_spec", loses = ["every_lookup_goes_as_it_should", "without_metadata_all_have_been_asked"] },
+  { proof = "lookupFrom_spec", loses = ["every_lookup_goes_as_it_should", "without_metadata_all_have_had_their_turns"] },
   { program = "crate", test = "lookup::tests::nobody_is_asked_after_the_metadata_has_come", message = 'left: ([0, 1, 2], Over(NoRoom))' },
 ]

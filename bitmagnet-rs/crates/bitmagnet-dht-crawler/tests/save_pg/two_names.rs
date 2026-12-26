@@ -27,7 +27,7 @@ use bitmagnet_dht_crawler::{
     DhtTorrentTriageLookup, DhtTorrentTriageRow, PgBlockedTorrents, PgDhtTorrentBatchWriter,
     PgDhtTorrentTriageLookup, PgDhtTorrentV2Lookup,
 };
-use bitmagnet_metainfo::parse_info_bytes;
+use bitmagnet_metainfo::CheckedInfo;
 use bitmagnet_model::InfoHash;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -530,11 +530,11 @@ impl Drive {
 
     fn torrent(&self, hash: &Hash) -> DhtPersistTorrentRequest {
         let (info_hash, raw) = (self.id(hash), self.info(&hash.torrent));
-        let info = parse_info_bytes(*info_hash.as_bytes(), raw.as_bytes());
+        let info = CheckedInfo::new(*info_hash.as_bytes(), raw.as_bytes());
         DhtPersistTorrentRequest {
             info_hash,
             source_node_addr: SocketAddr::from(SOURCE),
-            meta_info: Arc::new(info.expect("a hybrid").into()),
+            meta_info: Arc::new(info.and_then(CheckedInfo::admit).expect("a hybrid").into()),
         }
     }
 
@@ -547,7 +547,7 @@ impl Drive {
             "p".repeat(20),
         );
         format!(
-            "d9:file treed{name}d0:d6:lengthi1e11:pieces root32:{root}eee6:lengthi1e\
+            "d9:file treed{name}d0:d6:lengthi1024e11:pieces root32:{root}eee6:lengthi1024e\
              12:meta versioni2e4:name{name}12:piece lengthi16384e6:pieces20:{piece}e"
         )
     }

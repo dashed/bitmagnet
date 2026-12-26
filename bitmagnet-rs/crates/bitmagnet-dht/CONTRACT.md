@@ -2825,7 +2825,7 @@ The forty-fourth slice, implemented by
 `b98da5ae34524f4b45c1bd0eee2e0d41dbd3128e`, adds the isolated typed
 info-hash triage route that a future sample-infohashes worker can target. The
 crate now publicly re-exports `DhtInfoHashTriageRequest`,
-`DhtInfoHashTriageInput`, `DhtInfoHashTriageInputClosed`,
+`DhtInfoHashTriageInput`,
 `DhtInfoHashTriageReceiver`, `dht_info_hash_triage_channel`, and
 `DHT_INFO_HASH_TRIAGE_DEFAULT_CAPACITY`. No scheduler, producer, worker,
 supervisor, runtime, or application production path constructs the route in
@@ -2859,7 +2859,7 @@ bound. Merely cloning an input adds no queue capacity, although every pending
 send can own one additional request outside the queue.
 
 `DhtInfoHashTriageInput::send(&self, request)` awaits shared capacity and
-returns `Result<(), DhtInfoHashTriageInputClosed>`. Sequential awaited sends
+returns `Result<(), QueueClosed<DhtInfoHashTriageRequest>>`. Sequential awaited sends
 preserve FIFO commit order. Competing sends use Tokio's FIFO capacity-waiter
 registration order, without a source-priority or broader fairness claim.
 Dropping a pending send future commits nothing and loses that waiter's place;
@@ -2872,7 +2872,7 @@ worker received, validated, deduplicated, batched, queried, or persisted it.
 Closing the unique receiver rejects a blocked send and every later send while
 preserving the already committed FIFO prefix for draining. Each rejected send
 returns its exact uncommitted request through
-`DhtInfoHashTriageInputClosed::into_request`; explicit close reaches
+`QueueClosed::into_request`; explicit close reaches
 drain-then-EOF even while input clones remain alive. Dropping the receiver also
 wakes blocked sends and makes later sends recover their exact uncommitted
 request, but already committed queue contents are destroyed rather than made
@@ -2937,7 +2937,7 @@ waiters, close-time prefix draining, exact blocked and later-send recovery,
 receiver-drop recovery, successful-send irrevocability, final-clone EOF,
 cancelled-receive safety, `try_recv` state distinctions, and `Send` futures.
 The implementation checkpoint passed all fourteen focused tests via
-`cargo test -p bitmagnet-dht dht_info_hash_triage::tests`, the package check,
+`cargo test -p bitmagnet-dht dht_info_hash_triage::tests` (today `queue::tests`), the package check,
 strict all-target/all-feature Clippy with warnings denied, rustdoc with
 warnings denied, formatting, and diff whitespace checks.
 
@@ -3676,3 +3676,31 @@ the next datagram, and that is no failure.
 
 `docs/dev/rust-rewrite/spec/dht_loop.spock` is the model of this, and drives the
 real loop. `tests/no_peer_ends_the_loop.rs` does the same things to real sockets.
+
+## The queues between the stages of the crawler
+
+They all have the same type, `queue::QueueInput` and `queue::QueueReceiver`. It says to which
+stage the queue leads, and who sends. `queue::QUEUES` lists all of them, and the compiler
+checks that each leads to a stage with a higher rank:
+
+| From | To |
+|---|---|
+| The maintenance | Triage |
+| Triage | Get-peers, scrape |
+| Get-peers | Request-metainfo |
+| Request-metainfo | Persist-torrent |
+| Persist-torrent | Scrape |
+| Scrape | Persist-source |
+
+So the stages can't wait for each other in a circle. A stage gets a queue only through
+`QueueInput::sent_by`, and a way that is not in the list does not compile.
+
+The nodes that an answer names go back from get-peers and scrape to the maintenance
+(`queue::WAYS_BACK`). `queue::WayBack` waits for room until a given moment, and no longer.
+
+The workers of the maintenance send nodes to each other in a circle, and wait for room without
+an end. They don't lock up, because the scheduler gives a node to any worker that has room, and
+the one that only pings nodes sends nothing on.
+
+A queue starts no task. If a `send` is dropped, nothing is queued. Whoever sends to a closed
+queue gets the request back, and what was queued before stays there for the receiver.

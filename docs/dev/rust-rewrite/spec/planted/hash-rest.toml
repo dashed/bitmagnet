@@ -223,7 +223,7 @@ caught_by = [
 name = "a node that doesn't answer counts as a failed lookup"
 file = "crates/bitmagnet-dht-crawler/src/get_peers.rs"
 edits = [
-  { old = "Asked::NoAnswer => return Some(Lookup::Ended(DhtLookupEnd::NoAnswer)),", new = "Asked::NoAnswer => return Some(Lookup::Ended(DhtLookupEnd::Failed))," },
+  { old = "Self::NoAnswer => Some(DhtLookupEnd::NoAnswer),", new = "Self::NoAnswer => Some(DhtLookupEnd::Failed)," },
 ]
 caught_by = [
   { program = "crawler", test = "get_peers::tests::it_says_how_each_lookup_ends_that_ends_here", message = "left: [([\"as_before\", \"0\", \"failed\"], 1)] right: [([\"as_before\", \"0\", \"no_answer\"], 1)]" },
@@ -233,7 +233,7 @@ caught_by = [
 name = "a lookup without peers says nothing of its end"
 file = "crates/bitmagnet-dht-crawler/src/get_peers.rs"
 edits = [
-  { old = "            return Some(Lookup::Ended(DhtLookupEnd::Failed));", new = "            return Some(Lookup::NotAsked);" },
+  { old = "Self::NoPeers => Some(DhtLookupEnd::Failed),", new = "Self::NoPeers => None," },
 ]
 caught_by = [
   { program = "crawler", test = "get_peers::tests::it_says_how_each_lookup_ends_that_ends_here", message = "left: [] right: [([\"as_before\", \"0\", \"failed\"], 1)]" },
@@ -241,19 +241,20 @@ caught_by = [
 
 [[bugs]]
 name = "metadata with another hash counts as one that can't be read"
-file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
+file = "crates/bitmagnet-metainfo/src/admission.rs"
 edits = [
-  { old = ".is_some_and(|why| *why != ParseInfoError::WrongHash);", new = ".is_some_and(|_: &ParseInfoError| true);" },
+  { old = "Self::WrongHash => return Reason::Peer,", new = "Self::WrongHash => Unreadable::Field," },
 ]
 caught_by = [
-  { program = "crawler", test = "request_meta_info::tests::it_says_how_each_lookup_ends", message = "[1, 2, 5] left: [([\"as_before\", \"0\", \"unreadable\"], 1)] right: [([\"as_before\", \"0\", \"failed\"], 1)]" },
+  { program = "crawler", test = "request_meta_info::tests::metadata_with_another_hash_ends_nothing", message = "the second peer has the torrent" },
+  { program = "crawler", test = "request_meta_info::tests::it_says_how_each_lookup_ends", message = "[1, 2] left: [([\"as_before\", \"0\", \"unreadable\"], 1)] right: [([\"as_before\", \"0\", \"failed\"], 1)]" },
 ]
 
 [[bugs]]
 name = "a hash whose peers were too busy has failed"
 file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
 edits = [
-  { old = "} else if self.was_busy && !self.out_of_time {", new = "} else if self.was_busy && self.out_of_time {" },
+  { old = "Self::Busy => DhtLookupEnd::Busy,", new = "Self::Busy => DhtLookupEnd::Failed," },
 ]
 caught_by = [
   { program = "crawler", test = "request_meta_info::tests::it_says_how_each_lookup_ends", message = "[1, 6] left: [([\"as_before\", \"0\", \"failed\"], 1)] right: [([\"as_before\", \"0\", \"busy\"], 1)]" },

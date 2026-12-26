@@ -91,7 +91,7 @@ func (n busyNetwork) SampleInfoHashes(
 func TestCrawlerAndResponderShareATable(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	network := busyNetwork{hashes: []protocol.ID{protocol.RandomNodeID(), protocol.RandomNodeID()}}
@@ -156,31 +156,30 @@ func TestCrawlerAndResponderShareATable(t *testing.T) {
 	}).Responder
 	answered := map[string]int{}
 
-	for ctx.Err() == nil {
+	ask := func(q string, args dht.MsgArgs) {
 		time.Sleep(5 * time.Millisecond)
 
-		from, hash := someAddr(), network.hashes[rand.Intn(2)]
-		ask := func(q string, args dht.MsgArgs) dht.Return {
-			args.ID = idAt(from)
+		from := someAddr()
+		args.ID = idAt(from)
 
-			ret, err := respond.Respond(ctx, dht.RecvMsg{Msg: dht.Msg{Q: q, A: &args}, From: from})
-			if err == nil {
-				answered[q]++
-			}
-
-			return ret
-		}
-
-		switch rand.Intn(3) {
-		case 0:
-			ask(dht.QFindNode, dht.MsgArgs{Target: protocol.RandomNodeID()})
-		case 1:
-			ask(dht.QSampleInfohashes, dht.MsgArgs{Target: protocol.RandomNodeID()})
-		default:
-			ask(dht.QGetPeers, dht.MsgArgs{InfoHash: hash})
+		if _, err := respond.Respond(ctx, dht.RecvMsg{Msg: dht.Msg{Q: q, A: &args}, From: from}); err == nil {
+			answered[q]++
 		}
 	}
 
+	// Finish a round even if a slow machine has time for only one.
+	until := time.Now().Add(3 * time.Second)
+	for {
+		ask(dht.QFindNode, dht.MsgArgs{Target: protocol.RandomNodeID()})
+		ask(dht.QSampleInfohashes, dht.MsgArgs{Target: protocol.RandomNodeID()})
+		ask(dht.QGetPeers, dht.MsgArgs{InfoHash: network.hashes[rand.Intn(2)]})
+
+		if !time.Now().Before(until) {
+			break
+		}
+	}
+
+	cancel()
 	wait.Wait()
 
 	for _, q := range []string{dht.QFindNode, dht.QSampleInfohashes, dht.QGetPeers} {

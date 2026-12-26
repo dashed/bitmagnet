@@ -1048,6 +1048,7 @@ dependencies = [
  "bitmagnet-db",
  "bitmagnet-dht",
  "bitmagnet-metadata-exchange",
+ "bitmagnet-metadata-rules",
  "bitmagnet-metainfo",
  "bitmagnet-model",
  "bitmagnet-queue",
@@ -1283,6 +1284,7 @@ version = "0.1.0"
 dependencies = [
  "bendy",
  "bitmagnet-campaign",
+ "bitmagnet-metadata-rules",
  "sha1 0.10.7",
  "sha2 0.10.9",
  "thiserror 2.0.18",
