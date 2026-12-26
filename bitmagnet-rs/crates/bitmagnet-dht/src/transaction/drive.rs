@@ -165,6 +165,7 @@ fn number_in(text: &ByteString) -> usize {
         .unwrap()
 }
 
+type Seen = Result<AcceptedResponse, NoAnswer>;
 type Wait = Pin<Box<dyn Future<Output = (PendingTransaction, Seen)>>>;
 
 struct Asked {
@@ -527,7 +528,7 @@ impl Dht {
                 let Some((pending, seen)) = self.look(number) else {
                     return false;
                 };
-                assert!(matches!(seen, Seen::TimeIsUp));
+                assert!(matches!(seen, Err(NoAnswer::TimeIsUp)));
                 let asked = &mut self.queries[number];
                 asked.wait = None;
                 asked.is_up = Some((pending, seen));
