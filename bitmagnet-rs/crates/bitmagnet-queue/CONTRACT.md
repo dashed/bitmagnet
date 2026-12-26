@@ -284,10 +284,10 @@ purge has just deleted, so PostgreSQL ends one of the two, and nothing is lost (
 locked rows).
 
 A transaction that has claimed one of the jobs itself has to say so, as the queue can't tell its own
-lock from none. That is the last argument of the function, `claimed`: the job with this ID counts as
-one that runs, so a new one that is the same is a copy. Only `Held::end` passes it, with the fingerprint of the
-row that it holds. Whoever leaves it out loses the new job without an error. A claim on another
-connection counts as a job that runs in any case.
+lock from none. That is the last argument of the function, `claimed_fingerprint`: the job with this
+fingerprint counts as one that runs, so a new one that is the same is a copy. Only `Held::end` passes
+it, for the row that it holds. Whoever leaves it out loses the new job without an error. A claim on
+another connection counts as a job that runs in any case.
 
 The model is `docs/dev/rust-rewrite/spec/ensure_job.spock`. `tests/ensure_job` and
 `tests/queue_pg/splits.rs` check each sentence above on PostgreSQL. The first also drives the code
