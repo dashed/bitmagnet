@@ -1681,13 +1681,13 @@ generated search_parity  passed 500 tests, seed 20261224
     reached videoResolution filters alone; videoSource counts; videoSource filters
     reached videoSource filters alone
 generated torrent_parity  passed 300 tests, seed 20261225
-    reached a film with links, collections and votes; a page after the last file
-    reached a tag that several torrents have; a torrent with two contents; another page of files
-    reached as many tags as there may be; files by extension; files by index; files by path
-    reached files by size; files on the page; files that are level; files: multi; files: no_info
-    reached files: over_threshold; files: single; more files than are listed; no tag
-    reached nobody has looked at the torrent; nobody knows how many files; tags that are level
-    reached the last page of several
+    reached a film with links, collections and votes; a number that only the list has
+    reached a page after the last file; a tag that several torrents have
+    reached a torrent with two contents; another page of files; as many tags as there may be
+    reached files by extension; files by index; files by path; files by size; files on the page
+    reached files that are level; files: multi; files: no_info; files: over_threshold
+    reached files: single; more files than are listed; no tag; nobody has looked at the torrent
+    reached nobody knows how many files; tags that are level; the last page of several
 test go_parity::both_find_the_same_torrents  ok
 test go_parity::files::both_find_the_same_files  ok
 test go_parity::health::it_passes_on_what_go_says  ok

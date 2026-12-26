@@ -15,7 +15,7 @@ use bitmagnet_campaign::prelude::*;
 use bitmagnet_campaign::{assert_seen, run, Refusal, Seen};
 use serde_json::{json, Map, Value};
 
-use crate::library::{hash, library, page, suggest, Library, Page, Suggest};
+use crate::library::{hash, library, page, suggest, Files, Library, Page, Suggest};
 use crate::{differences, Differences, Sides};
 
 /// What the React app selects, and the `id`.
@@ -184,6 +184,21 @@ impl Asked<'_> {
             differences("rows and list", rows, list, &mut self.found);
             self.compare_page(*at, page, list).await?;
         }
+        for (at, torrent) in library.torrents.iter().enumerate() {
+            let Files { count, stored, .. } = &torrent.files;
+            if count.is_none() && !stored.is_empty() {
+                // Go does not know the number, though it has the list.
+                let rust = self.rust_detail(&hash(at)).await?;
+                let (listed, says) = (json!(stored.len()), &rust["filesCount"]);
+                differences(
+                    "a number that only the list has",
+                    &listed,
+                    says,
+                    &mut self.found,
+                );
+                self.seen.count(true, "a number that only the list has");
+            }
+        }
 
         for suggest in suggest {
             self.compare_tags(suggest).await?;
@@ -275,9 +290,11 @@ impl Asked<'_> {
                 "status": "single", "total": 1, "listed": 1, "items": items, "hasNextPage": false,
             })
         } else {
+            let listed = u64::try_from(files.stored.len())?;
+            let listed = (listed > 0).then_some(listed);
             json!({
                 "status": files.status,
-                "total": files.count,
+                "total": files.count.map(u64::from).or(listed),
                 "listed": go["totalCount"],
                 "items": go["items"],
                 "hasNextPage": go["hasNextPage"],
@@ -436,6 +453,7 @@ const AT_LEAST: &[(&str, u64)] = &[
     ("a page after the last file", 100),
     ("more files than are listed", 100),
     ("nobody knows how many files", 50),
+    ("a number that only the list has", 30),
     ("files by index", 100),
     ("files by path", 100),
     ("files by extension", 100),
