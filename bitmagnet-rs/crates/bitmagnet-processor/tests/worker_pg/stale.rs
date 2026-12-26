@@ -6,7 +6,7 @@
 
 use std::time::Instant;
 
-use bitmagnet_blocking::{input_versions, UnchangedTorrents};
+use bitmagnet_blocking::{input_versions, UnchangedTorrents, Written};
 use sqlx::PgConnection;
 use tokio::sync::oneshot;
 
@@ -441,8 +441,6 @@ async fn only_what_is_written_is_locked_and_no_more_than_it_takes() {
         let held = UnchangedTorrents::begin(&pool, &save, &delete)
             .await
             .expect("lock");
-        let to_save: &[_] = if saves { &[kept] } else { &[] };
-        assert_eq!(held.to_save(), to_save);
 
         for (name, sql) in WRITERS {
             for (info_hash, gets_in) in [(HASH_A, lets_in.contains(&name)), (HASH_B, true)] {
@@ -467,7 +465,17 @@ async fn only_what_is_written_is_locked_and_no_more_than_it_takes() {
                 }
             }
         }
-        assert_eq!(held.commit().await.expect("commit"), [changed]);
+        let (saved, deleted) = if saves {
+            (vec![kept], Vec::new())
+        } else {
+            (Vec::new(), vec![kept])
+        };
+        let written = Written {
+            saved,
+            deleted,
+            changed: vec![changed],
+        };
+        assert_eq!(held.commit().await.expect("commit"), written);
         let left: Vec<_> = (input_versions(&mut connection, &[kept, changed]).await)
             .expect("read the versions")
             .into_keys()
