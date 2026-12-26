@@ -331,11 +331,11 @@ mod tests {
         assert_send_future(object.write_batch(&one));
 
         pool.close().await;
-        adapter.write_batch(&vec![]).await.unwrap();
+        adapter.write_batch(&[]).await.unwrap();
         assert!(!adapter.can_save().await);
 
         let duplicate = adapter
-            .write_batch(&vec![source(4), source(5), source(4)])
+            .write_batch(&[source(4), source(5), source(4)])
             .await
             .unwrap_err();
         assert!(matches!(&duplicate, SaveError::Rejected(_)));
@@ -354,7 +354,7 @@ mod tests {
                 ..source(7)
             },
         ] {
-            let count = adapter.write_batch(&vec![invalid]).await.unwrap_err();
+            let count = adapter.write_batch(&[invalid]).await.unwrap_err();
             assert!(matches!(&count, SaveError::Rejected(_)));
             assert!(matches!(
                 typed_source::<PgDhtSourceBatchWriterError>(&count),

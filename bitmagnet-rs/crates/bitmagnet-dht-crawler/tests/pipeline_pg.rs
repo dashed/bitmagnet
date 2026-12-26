@@ -264,7 +264,7 @@ async fn torrent_writer_commits_all_six_stages() {
 
     let writer = PgDhtTorrentBatchWriter::new(pool.clone());
     writer
-        .write_batch(&vec![torrent_with_all_rows(info_hash)])
+        .write_batch(&[torrent_with_all_rows(info_hash)])
         .await
         .expect("one transaction commits all six writer stages");
 

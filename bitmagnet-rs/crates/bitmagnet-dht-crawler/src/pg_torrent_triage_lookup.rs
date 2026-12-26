@@ -206,7 +206,7 @@ mod tests {
     use std::future::Future;
     use std::sync::Arc;
 
-    use bitmagnet_db::DbError;
+    use bitmagnet_db::{BoundedError, DbError};
     use sqlx::postgres::PgPoolOptions;
 
     use super::*;
@@ -357,9 +357,12 @@ mod tests {
         adapter.pool().close().await;
         assert!(adapter.pool().is_closed());
         let error = object.lookup(&[id(9)]).await.unwrap_err();
-        let database = error
-            .downcast::<DbError>()
-            .expect("adapter errors preserve the database error type");
-        assert!(matches!(*database, DbError::Sqlx(sqlx::Error::PoolClosed)));
+        let DhtLookupError::NoAnswer { source } = error else {
+            panic!("a pool that is closed says nothing about the question: {error:?}");
+        };
+        assert!(matches!(
+            source.downcast_ref(),
+            Some(BoundedError::Database(sqlx::Error::PoolClosed))
+        ));
     }
 }
