@@ -58,7 +58,7 @@ use bitmagnet_queue::{
 use bitmagnet_service::catalog::Catalog;
 use bitmagnet_service::health::{Health, HealthConfig};
 use bitmagnet_service::present::rfc3339;
-use bitmagnet_service::{TorrentAnswer, TorrentQuery, TorrentSearch};
+use bitmagnet_service::Search;
 use chrono::{DateTime, Utc};
 use drive::{Database, Drive};
 use gate::Gate;
@@ -348,12 +348,7 @@ enum Ways {
 /// Nobody searches here.
 struct NoSearch;
 
-#[async_trait]
-impl TorrentSearch for NoSearch {
-    async fn search(&self, _: TorrentQuery) -> bitmagnet_service::Result<TorrentAnswer> {
-        unreachable!("only changes are sent")
-    }
-}
+impl Search for NoSearch {}
 
 /// The changes as the servers have them, with their own way to the database.
 struct Changes {
@@ -373,7 +368,7 @@ impl Changes {
         let endpoints = (ways != Ways::Mutations).then(|| {
             let changes = bitmagnet_service::Changes::new(pool.clone(), TIMEOUT / 2);
             Api::new().serve(Server {
-                torrents: Arc::new(NoSearch),
+                search: Arc::new(NoSearch),
                 catalog: Catalog::new(pool.clone(), TIMEOUT),
                 changes: (ways == Ways::Endpoints).then_some(changes),
                 health,

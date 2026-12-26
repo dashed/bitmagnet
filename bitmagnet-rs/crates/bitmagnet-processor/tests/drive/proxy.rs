@@ -7,7 +7,7 @@
 //! The worker is not changed for it, and cannot tell it from a network and a
 //! server that do this.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -18,6 +18,38 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
+
+/// What a worker writes before the handler of a claimed job runs, and nothing else.
+const NOTE: &[u8] = b"SELECT public.queue_job_start($1, $2::text::uuid)";
+const BATCH_NOTE: &[u8] =
+    b"SELECT public.process_torrent_batch_queue_job_start($1, $2::text::uuid)";
+/// The first statement of the `process_torrent` handler, and of nothing else in that
+/// program.
+const READ: &[u8] = b"BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY;";
+
+/// Statements before which a worker can be stopped.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) enum Place {
+    Claim,
+    Note,
+    Read,
+}
+
+/// How a worker goes on from a [`Place`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Then {
+    /// The server gets the statement.
+    Passes,
+    /// The connection breaks, and the server never gets it.
+    Breaks,
+}
+
+#[derive(Default)]
+struct Stops {
+    on: bool,
+    /// Where a worker waits, and what it has been told since.
+    waiting: BTreeMap<Place, Option<Then>>,
+}
 
 /// What becomes of the next claims.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -34,7 +66,7 @@ pub(crate) enum Claims {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Moment {
     AtTheClaim,
-    /// Something is asked on another connection than the claim's.
+    /// The handler takes its snapshot after its start has committed.
     DuringTheJob,
     AtTheSettle,
     AtTheCommit,
@@ -67,6 +99,7 @@ pub(crate) struct Proxy {
     pub(crate) address: SocketAddr,
     server: SocketAddr,
     claims: watch::Sender<Claims>,
+    stops: watch::Sender<Stops>,
     seen: Mutex<Seen>,
 }
 
@@ -134,6 +167,7 @@ impl Proxy {
             address: listener.local_addr()?,
             server,
             claims: watch::Sender::new(Claims::Pass),
+            stops: watch::Sender::default(),
             seen: Mutex::default(),
         });
         let accepting = Arc::clone(&proxy);
@@ -148,6 +182,52 @@ impl Proxy {
 
     pub(crate) fn set_claims(&self, claims: Claims) {
         self.claims.send_replace(claims);
+    }
+
+    /// From now on a worker stops at each [`Place`].
+    pub(crate) fn stop_everywhere(&self) {
+        self.stops.send_modify(|stops| stops.on = true);
+    }
+
+    /// The places where a worker waits, and has not been told yet how to go on.
+    pub(crate) fn stopped_at(&self) -> Vec<Place> {
+        let stops = self.stops.borrow();
+        let waiting = stops.waiting.iter().filter(|(_, then)| then.is_none());
+        waiting.map(|(place, _)| *place).collect()
+    }
+
+    pub(crate) fn go_on(&self, from: Place, then: Then) {
+        self.stops.send_modify(|stops| {
+            if let Some(told) = stops.waiting.get_mut(&from) {
+                *told = Some(then);
+            }
+        });
+    }
+
+    /// Breaks all connections that wait at a [`Place`], and returns when that is done.
+    pub(crate) async fn break_all(&self) {
+        for place in self.stopped_at() {
+            self.go_on(place, Then::Breaks);
+        }
+        let mut stops = self.stops.subscribe();
+        let _ = stops.wait_for(|stops| stops.waiting.is_empty()).await;
+    }
+
+    /// Whether the connection breaks here.
+    async fn breaks_at(&self, place: Place) -> Result<bool> {
+        let mut stops = self.stops.subscribe();
+        if !stops.borrow().on {
+            return Ok(false);
+        }
+        self.stops.send_modify(|stops| {
+            stops.waiting.insert(place, None);
+        });
+        let told = |stops: &Stops| stops.waiting.get(&place).copied().flatten();
+        let then = told(&*stops.wait_for(|stops| told(stops).is_some()).await?);
+        self.stops.send_modify(|stops| {
+            stops.waiting.remove(&place);
+        });
+        Ok(then == Some(Then::Breaks))
     }
 
     /// How many claims have been sent.
@@ -189,14 +269,14 @@ impl Proxy {
         links.any(|link| link.is_busy())
     }
 
-    /// `at` is the moment that a request on `link` is. Without one it can still be a
-    /// request of the job.
+    /// A handler reads on another connection, after the start record. An earlier
+    /// ping or a request to record the start is not yet a read.
     fn comes_to(&self, at: Option<Moment>, link: &Arc<Link>) {
         let mut seen = self.seen.lock().expect("seen");
         let is_other = !(seen.claimer.as_ref()).is_some_and(|claimer| Arc::ptr_eq(claimer, link));
         let Some(silence) = seen.silence.take_if(|silence| {
-            let at = at.or((silence.claiming && is_other).then_some(Moment::DuringTheJob));
             Some(silence.at) == at
+                && (silence.at != Moment::DuringTheJob || (silence.claiming && is_other))
         }) else {
             return;
         };
@@ -247,7 +327,8 @@ impl Proxy {
             while let Some(message) = next_message(&mut buffer, &mut started) {
                 let request = request(&message, &mut names);
                 let mut moment = match request {
-                    Request::Claim => Some(Moment::AtTheClaim),
+                    Request::At(Place::Claim) => Some(Moment::AtTheClaim),
+                    Request::At(Place::Read) => Some(Moment::DuringTheJob),
                     Request::Settle => Some(Moment::AtTheSettle),
                     Request::End { commits: true } if claiming => Some(Moment::AtTheCommit),
                     _ => None,
@@ -256,7 +337,7 @@ impl Proxy {
                     moment = Some(Moment::OnTheWayBack);
                 }
                 let cut = match request {
-                    Request::Claim => {
+                    Request::At(Place::Claim) => {
                         claiming = true;
                         {
                             let mut seen = self.seen.lock().expect("seen");
@@ -268,13 +349,15 @@ impl Proxy {
                         }
                         let mut claims = self.claims.subscribe();
                         link.held.send_replace(*claims.borrow() == Claims::Hang);
-                        tokio::select! {
+                        let fails = tokio::select! {
                             claims = claims.wait_for(|claims| *claims != Claims::Hang) => {
                                 *claims? == Claims::Fail
                             }
                             _ = flow.wait_for(|flow| *flow >= Flow::Severed) => true,
-                        }
+                        };
+                        fails || self.breaks_at(Place::Claim).await?
                     }
+                    Request::At(place) => self.breaks_at(place).await?,
                     Request::End { commits } => {
                         let ends_claim = std::mem::take(&mut claiming);
                         if ends_claim {
@@ -355,7 +438,8 @@ fn next_message(buffer: &mut Vec<u8>, started: &mut bool) -> Option<Vec<u8>> {
 
 #[derive(Clone, Copy)]
 enum Request {
-    Claim,
+    /// It starts with the statement of this place.
+    At(Place),
     /// The statement that settles the claimed job.
     Settle,
     /// `COMMIT` or `ROLLBACK`.
@@ -381,6 +465,7 @@ fn request(message: &[u8], names: &mut HashMap<Vec<u8>, Request>) -> Request {
             Request::Other
         }
         b'B' => *names.get(second).unwrap_or(&Request::Other),
+        b'Q' if first.starts_with(READ) => Request::At(Place::Read),
         b'Q' if first == b"COMMIT" => Request::End { commits: true },
         b'Q' if first == b"ROLLBACK" => Request::End { commits: false },
         _ => Request::Other,
@@ -388,10 +473,13 @@ fn request(message: &[u8], names: &mut HashMap<Vec<u8>, Request>) -> Request {
 }
 
 fn statement(sql: &[u8]) -> Request {
+    if matches!(sql, NOTE | BATCH_NOTE) {
+        return Request::At(Place::Note);
+    }
     let sql = String::from_utf8_lossy(sql);
     let locks_a_job = sql.contains("FROM queue_jobs") && sql.contains("FOR UPDATE SKIP LOCKED");
     if (locks_a_job && !sql.contains("DELETE")) || sql.contains("process_torrent_batch_claim_job") {
-        Request::Claim
+        Request::At(Place::Claim)
     } else if sql.starts_with("UPDATE queue_jobs") || sql.contains("process_torrent_batch_settle") {
         Request::Settle
     } else {

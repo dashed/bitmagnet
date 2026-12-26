@@ -1,5 +1,6 @@
 //! Requests over HTTP, answered by a search that says what the test wants.
 
+mod files;
 mod outside;
 
 use std::sync::{Arc, Mutex};
@@ -17,14 +18,13 @@ use bitmagnet_service::query::{
     AggregationGroup, AggregationItem, Criteria, FacetLogic, OrderDirection, SearchResult,
     SearchResultItem, TorrentContentFacet, TorrentContentOrderField,
 };
-use bitmagnet_service::{
-    Error, Missing, Reason, Result, Source, TorrentAnswer, TorrentQuery, TorrentSearch,
-};
+use bitmagnet_service::{Error, Missing, Reason, Result, Search, Source, TorrentQuery};
 use outside::Schema;
 use serde_json::{json, Value};
 use tower::ServiceExt as _;
 
-type Answer = fn() -> Result<TorrentAnswer>;
+type Found = bitmagnet_service::Answer<SearchResult>;
+type Answer = fn() -> Result<Found>;
 
 /// Notes each query, and gives the same answer to all. Without one it never answers.
 struct Scripted {
@@ -33,8 +33,8 @@ struct Scripted {
 }
 
 #[async_trait]
-impl TorrentSearch for Scripted {
-    async fn search(&self, query: TorrentQuery) -> Result<TorrentAnswer> {
+impl Search for Scripted {
+    async fn torrents(&self, query: TorrentQuery) -> Result<Found> {
         self.queries.lock().unwrap().push(query);
         match self.answer {
             Some(answer) => answer(),
@@ -48,25 +48,29 @@ fn server(answer: Option<Answer>) -> (Router, Arc<Scripted>) {
         answer,
         queries: Mutex::default(),
     });
+    (serve(torrents.clone()), torrents)
+}
+
+/// A server without a database.
+fn serve(search: Arc<dyn Search>) -> Router {
     let nobody = PgPool::connect_lazy("postgres://127.0.0.1:1/nobody").expect("a valid address");
-    let router = Api::new().serve(Server {
-        torrents: torrents.clone(),
+    Api::new().serve(Server {
+        search,
         catalog: Catalog::new(nobody.clone(), Duration::from_secs(5)),
         changes: None,
         health: Health::start(nobody, HealthConfig::default()),
         version: "1.2.3".to_owned(),
         time_limit: Duration::from_secs(30),
-    });
-    (router, torrents)
+    })
 }
 
-fn nothing(source: Source) -> Result<TorrentAnswer> {
+fn nothing(source: Source) -> Result<Found> {
     let result = SearchResult::default();
-    Ok(TorrentAnswer { result, source })
+    Ok(Found { result, source })
 }
 
-fn from_postgresql() -> Result<TorrentAnswer> {
-    nothing(Source::PostgreSql { fallback: None })
+fn from_postgresql() -> Result<Found> {
+    nothing(Source::Other { fallback: None })
 }
 
 async fn send(router: Router, request: Request<Body>) -> (StatusCode, bool, Value) {
@@ -525,7 +529,13 @@ async fn a_server_that_only_reads_refuses_every_change() {
 
 #[tokio::test]
 async fn a_failure_is_never_an_empty_page() {
-    let cases: [(Answer, u16, &str, bool); 5] = [
+    let cases: [(Answer, u16, &str, bool); 6] = [
+        (
+            || Err(bitmagnet_db::BoundedError::NoConnection.into()),
+            503,
+            "unavailable",
+            true,
+        ),
         (|| Err(Error::Busy), 503, "busy", true),
         (|| Err(Error::TimedOut), 504, "timed_out", false),
         (
@@ -535,7 +545,7 @@ async fn a_failure_is_never_an_empty_page() {
             true,
         ),
         (
-            || Err(Error::NotConfigured("secret")),
+            || Err(Error::NotConfigured("torrent search")),
             503,
             "unavailable",
             false,
@@ -609,12 +619,14 @@ async fn a_database_that_is_away_is_no_empty_answer() {
         ("/api/torrents/metrics", &a_day),
     ] {
         let since = tokio::time::Instant::now();
-        let (status, _, answer) = post(server(None).0, path, body.to_string()).await;
-        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{path}: {answer}");
-        assert_eq!(answer["error"]["code"], "timed_out", "{path}");
-        assert_eq!(answer.as_object().map(serde_json::Map::len), Some(1));
-        // The limit of a read, and not that of the whole request.
+        let (status, retry_after, answer) = post(server(None).0, path, body.to_string()).await;
+        // The wait for a connection ends at the read deadline.
         assert_eq!(since.elapsed().as_secs(), 5, "{path}");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {answer}");
+        assert_eq!(answer["error"]["code"], "unavailable", "{path}");
+        assert_eq!(answer["error"]["temporary"], true, "{path}");
+        assert!(retry_after, "{path}");
+        assert_eq!(answer.as_object().map(serde_json::Map::len), Some(1));
     }
 }
 
@@ -664,8 +676,8 @@ async fn an_answer_says_what_it_lacks() {
     assert!(answer.get("fallback").is_none());
 }
 
-fn fallback(reason: Reason) -> Result<TorrentAnswer> {
-    nothing(Source::PostgreSql {
+fn fallback(reason: Reason) -> Result<Found> {
+    nothing(Source::Other {
         fallback: Some(reason),
     })
 }
@@ -690,8 +702,8 @@ async fn an_item_and_its_torrent_have_their_own_numbers() {
             items: vec![item],
             ..SearchResult::default()
         };
-        let source = Source::PostgreSql { fallback: None };
-        Ok(TorrentAnswer { result, source })
+        let source = Source::Other { fallback: None };
+        Ok(Found { result, source })
     };
     let (_, _, answer) = search(server(Some(answer)).0, "{}").await;
     let item = &answer["items"][0];
@@ -732,8 +744,8 @@ async fn facets_have_the_order_of_their_labels_and_unknown_at_the_end() {
             aggregations: aggregations.into(),
             ..SearchResult::default()
         };
-        let source = Source::PostgreSql { fallback: None };
-        Ok(TorrentAnswer { result, source })
+        let source = Source::Other { fallback: None };
+        Ok(Found { result, source })
     };
     let (_, _, answer) = search(server(Some(answer)).0, "{}").await;
     let values = |facet: &str| {
@@ -773,8 +785,8 @@ async fn a_guessed_number_does_not_look_counted() {
             aggregations: [(TorrentContentFacet::TorrentTag.key().to_owned(), group)].into(),
             ..SearchResult::default()
         };
-        let source = Source::PostgreSql { fallback: None };
-        Ok(TorrentAnswer { result, source })
+        let source = Source::Other { fallback: None };
+        Ok(Found { result, source })
     };
     let (_, _, answer) = search(server(Some(answer)).0, "{}").await;
     assert_eq!(

@@ -31,7 +31,7 @@ pub use config::{
     DEFAULT_REFINE_DECODED_BYTE_BUDGET, DEFAULT_REFINE_FILE_BUDGET, DEFAULT_RETAINED_BYTE_BUDGET,
     DEFAULT_RETAINED_FILE_BUDGET,
 };
-pub use filters::{FileRow, FileRowSort, FileRowsResult, Filters, PathGroup};
+pub use filters::{FileOrder, FileOrderBy, FilePage, FileRow, Filters, PathGroup, PathGroups};
 pub use health::{gate, poll_once, spawn_health_poller_with_metrics, HealthConfig, HealthState};
 pub use metrics::{PathsearchMetrics, ServeMetrics};
 pub use pg::{

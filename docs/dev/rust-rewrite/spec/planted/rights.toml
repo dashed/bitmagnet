@@ -85,3 +85,14 @@ edits = [
 caught_by = [
   { program = "db", test = "rights::tests::what_it_does_not_understand_is_no_right", message = "REVOKE SELECT" },
 ]
+
+[[bugs]]
+name = "a function grant checks only the first signature"
+file = "crates/bitmagnet-db/src/rights.rs"
+edits = [
+  { old = "rights.extend(function_rights(functions));", new = "rights.extend(function_rights(functions).take(1));" },
+]
+caught_by = [
+  { program = "db", test = "rights::tests::each_overload_needs_its_own_grant", message = "a grant must include every signature" },
+  { program = "db", test = "rights::tests::what_it_does_not_understand_is_no_right", message = "GRANT EXECUTE ON FUNCTION public.f(text), public.g" },
+]

@@ -53,6 +53,153 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/files/search": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** One page of the files that match, each with its torrent. */
+    post: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path?: never;
+        cookie?: never;
+      };
+      requestBody: {
+        content: {
+          "application/json": components["schemas"]["FileSearchRequest"];
+        };
+      };
+      responses: {
+        /** @description The answer. */
+        200: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            "application/json": components["schemas"]["FileSearchAnswer"];
+          };
+        };
+        /** @description Why there is none. */
+        default: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            "application/json": components["schemas"]["ErrorAnswer"];
+          };
+        };
+      };
+    };
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/files/paths/search": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** One page of the paths that match, each with the torrents that have it. */
+    post: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path?: never;
+        cookie?: never;
+      };
+      requestBody: {
+        content: {
+          "application/json": components["schemas"]["PathSearchRequest"];
+        };
+      };
+      responses: {
+        /** @description The answer. */
+        200: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            "application/json": components["schemas"]["PathSearchAnswer"];
+          };
+        };
+        /** @description Why there is none. */
+        default: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            "application/json": components["schemas"]["ErrorAnswer"];
+          };
+        };
+      };
+    };
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/files/paths/suggest": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** How a path can go on that begins like this. */
+    post: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path?: never;
+        cookie?: never;
+      };
+      requestBody: {
+        content: {
+          "application/json": components["schemas"]["PathSuggestionsRequest"];
+        };
+      };
+      responses: {
+        /** @description The answer. */
+        200: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            "application/json": components["schemas"]["PathSuggestionsAnswer"];
+          };
+        };
+        /** @description Why there is none. */
+        default: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            "application/json": components["schemas"]["ErrorAnswer"];
+          };
+        };
+      };
+    };
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/torrents/detail": {
     parameters: {
       query?: never;
@@ -920,7 +1067,7 @@ export interface components {
       fileExtensions: string[];
       magnetUri: string;
     };
-    /** @description How many torrents match on all pages together. */
+    /** @description How many match on all pages together, and on those that nobody shows. */
     Total: {
       /** Format: uint64 */
       count: number;
@@ -994,6 +1141,127 @@ export interface components {
       | "torrents_replaced"
       | "outcome_unknown"
       | "internal";
+    /** @description Which files to look for. Without anything it is the largest. */
+    FileSearchRequest: {
+      /** @description A part of the path, with its spaces. It does not matter whether a letter is a capital. */
+      query?: string | null;
+      /** @description Only files with one of these extensions, such as `mkv`. */
+      extension?: string[] | null;
+      size?: components["schemas"]["SizeRange"] | null;
+      /** @description The first page is 1. The pages end after a few hundred files, see `moreMatch`. */
+      page?: number | null;
+      /** @description How many files a page has: 20 if this is left out. */
+      limit?: number | null;
+      /** @description The largest first if this is left out. */
+      order?: components["schemas"]["FileSearchOrder"] | null;
+    };
+    /** @description What comes first. Files that are level always have the same order. */
+    FileSearchOrder: {
+      by: components["schemas"]["FileSearchOrderBy"];
+      /**
+       * @description The largest, the newest or the last in the alphabet first, and not the other way round, as it
+       *     is without this.
+       */
+      descending?: boolean | null;
+    };
+    /** @description All but `size` and `path` belong to the file's torrent, and need a `query`. */
+    FileSearchOrderBy:
+      | ("size" | "path" | "seeders" | "publishedAt" | "updatedAt")
+      | "dhtLastSeenAt";
+    /** @description One page, and what is known about the others. */
+    FileSearchAnswer: {
+      /**
+       * @description An index may still name a file whose torrent is gone, and that is left out. So a page can have
+       *     fewer files than `limit`, or none, and only `hasNextPage` says whether it is the last one.
+       */
+      items: components["schemas"]["FoundFile"][];
+      total: components["schemas"]["Total"];
+      hasNextPage: boolean;
+      /**
+       * @description Files match that no page shows. Only a search for less finds them. If `total` is an estimate,
+       *     only the last page that can be shown says so.
+       */
+      moreMatch: boolean;
+      /** @description What there was no time or no memory for. The rest of the answer is right. */
+      incomplete: components["schemas"]["MissingPart"][];
+      /**
+       * @description Who found the files. If this changes from one page to the next, start again from the first page:
+       *     a file can be on both, or on neither.
+       */
+      backend: components["schemas"]["FileBackend"];
+      /** @description Why the index of files found them, although this search could have used the path index. */
+      fallback?: components["schemas"]["Fallback"] | null;
+    };
+    FoundFile: {
+      infoHash: string;
+      /**
+       * Format: uint32
+       * @description The place in the torrent, from 0 on.
+       */
+      index: number;
+      path: string;
+      /** @description Without a dot, and empty if there is none. */
+      extension: string;
+      /**
+       * Format: uint64
+       * @description Bytes.
+       */
+      size: number;
+      torrent: components["schemas"]["FoundFileTorrent"];
+    };
+    /** @description The torrent of a file. If the classifier took it for several things, this is one of them. */
+    FoundFileTorrent: {
+      name: string;
+      title: string;
+      /** Format: uint32 */
+      seeders?: number | null;
+      /** Format: uint32 */
+      leechers?: number | null;
+      /** Format: int32 */
+      dhtSeenCount: number;
+      dhtLastSeenAt?: string | null;
+      /** @description `null` for a time that has no year of four digits. */
+      publishedAt?: string | null;
+      /** @description `null` as for `publishedAt`. */
+      updatedAt?: string | null;
+      magnetUri: string;
+    };
+    FileBackend: "path_index" | "file_index";
+    PathSearchRequest: {
+      /** @description A part of the path, with its spaces. It does not matter whether a letter is a capital. */
+      query: string;
+      /** @description The first page is 1. */
+      page?: number | null;
+      /** @description How many paths a page has: 20 if this is left out. */
+      limit?: number | null;
+    };
+    PathSearchAnswer: {
+      items: components["schemas"]["FoundPath"][];
+      hasNextPage: boolean;
+      /** @description More torrents match than were looked at, so there can be more paths, and more torrents for these. */
+      moreMatch: boolean;
+      /** @description What there was no time or no memory for. The rest of the answer is right. */
+      incomplete: components["schemas"]["MissingPart"][];
+    };
+    /** @description A path that files of different torrents can have. */
+    FoundPath: {
+      path: string;
+      infoHashes: string[];
+    };
+    PathSuggestionsRequest: {
+      /**
+       * @description What someone has typed. The index refuses one that is too short, usually one of less than three
+       *     letters.
+       */
+      prefix: string;
+      /** @description How many suggestions at most: 10 if this is left out. */
+      limit?: number | null;
+    };
+    PathSuggestionsAnswer: {
+      suggestions: string[];
+      /** @description What there was no time or no memory for. More suggestions are possible then. */
+      incomplete: components["schemas"]["MissingPart"][];
+    };
     TorrentDetailRequest: {
       infoHash: components["schemas"]["InfoHash"];
     };

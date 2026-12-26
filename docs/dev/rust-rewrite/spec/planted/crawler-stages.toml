@@ -684,3 +684,65 @@ edits = [
 caught_by = [
   { program = "crawler", test = "request_meta_info::tests::a_request_whose_question_the_stop_ends_is_given_up_and_not_done", message = "([\"as_before\", \"0\", \"failed\"], 1)" },
 ]
+
+# The answer to the program after a stop.
+
+[[bugs]]
+name = "a crawler that failed tells the frame it ended well"
+file = "crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs"
+edits = [
+  { old = "exit.is_some_and(DhtCrawlerPipelineExit::is_clean_external_shutdown)", new = "exit.is_some()" },
+]
+caught_by = [
+  { program = "crawler", test = "pipeline_supervisor::tests::first_external_trigger_survives_cleanup_panics", message = "a failed exit is still a failure" },
+]
+
+[[bugs]]
+name = "an absent crawler result counts as success"
+file = "crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs"
+edits = [
+  { old = "exit.is_some_and(DhtCrawlerPipelineExit::is_clean_external_shutdown)", new = "exit.is_none_or(DhtCrawlerPipelineExit::is_clean_external_shutdown)" },
+]
+caught_by = [
+  { program = "crawler", test = "pipeline_supervisor::tests::a_clean_exit_needs_a_result_and_no_uncertain_writes", message = "a missing exit is still a failure" },
+]
+
+[[bugs]]
+name = "a clean crawler never succeeds"
+file = "crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs"
+edits = [
+  { old = "exit.is_some_and(DhtCrawlerPipelineExit::is_clean_external_shutdown)", new = "exit.is_some_and(|_| false)" },
+]
+caught_by = [
+  { program = "crawler", test = "pipeline_supervisor::tests::concurrent_start_and_external_staged_drain_are_exact", message = "a clean external exit succeeds" },
+]
+
+[[bugs]]
+name = "a clean drain hides writes without a reply"
+file = "crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs"
+edits = [
+  { old = " && left.is_nothing()", new = "" },
+]
+caught_by = [
+  { program = "crawler", test = "pipeline_supervisor::tests::a_clean_exit_needs_a_result_and_no_uncertain_writes", message = "an uncertain torrent prevents a clean exit" },
+]
+
+[[bugs]]
+name = "a torrent without a reply is forgotten at exit"
+file = "crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs"
+edits = [
+  { old = "torrents_unsure: torrent.shutdown_write_abandoned,", new = "torrents_unsure: 0," },
+]
+caught_by = [
+  { program = "crawler", test = "pipeline_supervisor::tests::a_clean_exit_needs_a_result_and_no_uncertain_writes", message = "an uncertain torrent prevents a clean exit" },
+]
+
+[[bugs]]
+name = "a scrape without a reply is forgotten at exit"
+file = "crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs"
+edits = [
+  { old = "scrapes_unsure: source.shutdown_write_abandoned,", new = "scrapes_unsure: 0," },
+]
+caught_by = [
+  { program = "crawler", test = "pipeline_supervisor::tests::a_clean_exit_needs_a_result_and_no_uncertain_writes", message = "an uncertain scrape prevents a clean exit" },
+]

@@ -49,7 +49,7 @@ under its old name shows only in the diff.
 | `Planner.new`, `selection`, `shouldQuery`, `addPage`, `finalize` | the methods of `BatchPlanner`, which holds a `Chunk`                                        |
 | `BatchMessage`, `apisDisabled`                                   | `ProcessTorrentBatchParams`                                                                 |
 | `jobFor`, `torrentsJob`, `batchJob`                              | `job_for`, `process_torrent_job`, `process_torrent_batch_job`, and the fields of `QueueJob` |
-| `Planner.fill`, `handle`                                         | the loop and the two checks in `handle_process_torrent_batch_payload_with_clock`            |
+| `Planner.fill`, `handle`                                         | the loop and the two checks in `plan_process_torrent_batch_with_clock`                      |
 | `Table.page`                                                     | `process_torrent_batch_select_page` of migration 31                                         |
 | `run`                                                            | the queue, which gives each batch job to the handler                                        |
 

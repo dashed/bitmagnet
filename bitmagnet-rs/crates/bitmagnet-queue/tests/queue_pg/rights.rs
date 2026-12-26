@@ -18,6 +18,11 @@ const BATCH_WORKER_CALLS: &[&str] = &[
        ARRAY['{\"InfoHashes\": [\"01\"]}'], ARRAY[now()], ARRAY[4], '{}', now(), now())",
     "SELECT * FROM public.process_torrent_batch_status_counts()",
     "SELECT * FROM public.queue_delete_overdue_jobs()",
+    "SELECT public.process_torrent_batch_queue_job_start('ends', gen_random_uuid())",
+    "SELECT public.process_torrent_batch_queue_job_lost_claim('ends')",
+    "SELECT public.process_torrent_batch_queue_job_pause('ends', 600)",
+    "SELECT public.process_torrent_batch_queue_job_start_undone('ends', gen_random_uuid())",
+    "SELECT public.process_torrent_batch_queue_job_start_settled('ends')",
 ];
 
 /// Calls everything as the worker. Leaves no trace.
@@ -198,6 +203,50 @@ async fn a_worker_is_refused_what_is_not_its_own() {
                 assert_eq!(code.as_deref(), Some("42501"), "{role}: {call}: {error}");
             }
         }
+    }
+
+    // Each role can use all five calls for its queue. A job of the other
+    // queue looks like no job at all, even if the worker knows its ID.
+    for (role, prefix, own, other) in [
+        (BATCH, "process_torrent_batch_", "batch", "torrents"),
+        (TORRENTS, "", "torrents", "batch"),
+    ] {
+        for (function, arguments) in [
+            ("start", ", gen_random_uuid()"),
+            ("start_undone", ", gen_random_uuid()"),
+            ("start_settled", ""),
+            ("lost_claim", ""),
+            ("pause", ", 600"),
+        ] {
+            let call =
+                |job| format!("SELECT public.{prefix}queue_job_{function}('{job}'{arguments})");
+            call_as(&mut transaction, role, &call(own))
+                .await
+                .expect("the worker's own job");
+            let error = call_as(&mut transaction, role, &call(other))
+                .await
+                .unwrap_err();
+            assert_database_code(error, "P0002");
+        }
+        let granted: Vec<String> = sqlx::query_scalar(
+            "SELECT p.proname::text FROM pg_proc p \
+             WHERE p.pronamespace = 'public'::regnamespace \
+               AND (p.proname LIKE 'queue_job_%' OR p.proname LIKE 'process_torrent_batch_queue_job_%') \
+               AND has_function_privilege($1, p.oid, 'EXECUTE') ORDER BY 1",
+        )
+        .bind(role)
+        .fetch_all(&mut *transaction)
+        .await
+        .unwrap();
+        let wanted = [
+            "lost_claim",
+            "pause",
+            "start",
+            "start_settled",
+            "start_undone",
+        ]
+        .map(|name| format!("{prefix}queue_job_{name}"));
+        assert_eq!(granted, wanted, "{role}");
     }
 
     for settle in [

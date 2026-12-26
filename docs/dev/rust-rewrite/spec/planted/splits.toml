@@ -22,16 +22,23 @@ name = "a job is settled before its new jobs are asked for, as before"
 file = "crates/bitmagnet-queue/src/claim.rs"
 edits = [
   { old = """
-            if let Some(ensure) = ensure {
-                claim = claim.execute(ensure).await?;
-            }
-            Ok(claim.execute(statement).await?.commit().await?)
+                if !children.is_empty() {
+                    tx.execute(ensure_jobs_beside_claim(children, &self.fingerprint)?).await?;
+                }
+                // A pause keeps how often there was one.
+                if !matches!(settlement, Settlement::Pause { .. }) {
+                    tx.execute(forget(self.settle.notes, id)).await?;
+                }
+                tx.execute(statement).await?;
 """, new = """
-            claim = claim.execute(statement).await?;
-            if let Some(ensure) = ensure {
-                claim = claim.execute(ensure).await?;
-            }
-            Ok(claim.commit().await?)
+                // A pause keeps how often there was one.
+                if !matches!(settlement, Settlement::Pause { .. }) {
+                    tx.execute(forget(self.settle.notes, id)).await?;
+                }
+                tx.execute(statement).await?;
+                if !children.is_empty() {
+                    tx.execute(ensure_jobs_beside_claim(children, &self.fingerprint)?).await?;
+                }
 """ },
 ]
 caught_by = [
@@ -58,11 +65,13 @@ caught_by = [
 name = "the jobs that take a job's place are there before it is done"
 file = "crates/bitmagnet-queue/src/claim.rs"
 edits = [
-  { old = "            Ok(claim.execute(statement).await?.commit().await?)\n", new = """
-            for sql in ["COMMIT", "BEGIN"] {
-                claim = claim.execute(sqlx::query(sql)).await?;
-            }
-            Ok(claim.execute(statement).await?.commit().await?)
+  { old = """
+                tx.execute(statement).await?;
+""", new = """
+                for sql in ["COMMIT", "BEGIN"] {
+                    sqlx::query(sql).execute(&mut *tx).await?;
+                }
+                tx.execute(statement).await?;
 """ },
 ]
 caught_by = [

@@ -264,9 +264,11 @@ impl Refused {
 
 impl Drive for Refused {
     async fn reset(&mut self) -> Result<()> {
-        sqlx::raw_sql("TRUNCATE queue_jobs, torrents, drive_job, drive_refused CASCADE")
-            .execute(&self.pool)
-            .await?;
+        sqlx::raw_sql(
+            "TRUNCATE queue_jobs, queue_job_starts, torrents, drive_job, drive_refused CASCADE",
+        )
+        .execute(&self.pool)
+        .await?;
         for (job, _) in JOBS.iter().filter(|(_, refused)| *refused) {
             sqlx::query("INSERT INTO drive_refused VALUES ($1)")
                 .bind(job)

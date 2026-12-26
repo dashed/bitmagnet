@@ -12,7 +12,8 @@
 //! each part that differs the shortest search that shows it.
 //!
 //! `reads` does the same for what is known about one torrent, its files and the tags, `jobs` for the
-//! jobs of the queues, and `metrics` for how many jobs and torrents there were.
+//! jobs of the queues, `metrics` for how many jobs and torrents there were, and `files` for the
+//! searches that ask the index of paths and that of files.
 //!
 //! The web app's tests get their answers from here as well, see [`recorded`].
 //!
@@ -27,7 +28,9 @@
 #[path = "../../../bitmagnet-common/tests/support/address.rs"]
 mod address;
 mod database;
+mod files;
 mod health;
+mod indexes;
 mod jobs;
 mod library;
 mod lists;
@@ -77,7 +80,16 @@ struct Sides {
 
 impl Sides {
     fn start(test: &str) -> Result<Self> {
+        Self::start_with(test, |_| Ok(Vec::new()))
+    }
+
+    /// Gives both servers these settings.
+    fn start_with(
+        test: &str,
+        settings: impl FnOnce(&Runtime) -> Result<Vec<(&'static str, String)>>,
+    ) -> Result<Self> {
         let runtime = Runtime::new()?;
+        let settings = settings(&runtime)?;
         let url = std::env::var(TEMPLATE_URL).with_context(|| format!("{TEMPLATE_URL} not set"))?;
         let template: PgConnectOptions = url.parse()?;
         let from = template.get_database().context("no database is named")?;
@@ -119,7 +131,7 @@ impl Sides {
         ensure!(who == *role, "the JSON API would run as {who}");
 
         sides.for_rust = address.to_string();
-        let servers = Servers::start(&for_go, &sides.for_rust);
+        let servers = Servers::start(&for_go, &sides.for_rust, &settings);
         let servers = sides.runtime.block_on(servers)?;
         sides.servers = Some(servers);
         Ok(sides)

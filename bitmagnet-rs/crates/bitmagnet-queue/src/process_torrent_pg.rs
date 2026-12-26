@@ -49,7 +49,7 @@
 //! [`ProcessTorrentAdmission::Sole`]: crate::ProcessTorrentAdmission::Sole
 
 use crate::pg::{ConsumeOutcome, DequeuedJob};
-use crate::QueueJob;
+use crate::{BatchReport, PlannedBatch, QueueJob};
 
 /// Go's claim with the fixed supported-subset admission predicate.
 ///
@@ -249,6 +249,12 @@ pub enum JobVerdict {
     /// claimed again and no replacement behind. Any admission may use it. Go has
     /// no such verdict.
     Split(Vec<QueueJob>),
+    /// A batch job has planned these jobs, and is done once they are there. The claim
+    /// transaction adds them and then settles the job `processed`, so there are
+    /// neither jobs of a batch job that runs again nor one that is done without
+    /// them. If PostgreSQL refuses them, none is there, and the job has failed as
+    /// with [`Self::Fail`]. Go adds them in a transaction of their own.
+    Enqueue(PlannedBatch),
     /// The handler cannot reproduce Go for this job and has caused no side
     /// effect. Roll back the claim and leave the row to another worker.
     Abstain(String),
@@ -264,6 +270,13 @@ pub enum AdmittedConsumeOutcome {
     /// The handler split the job into `children` others ([`JobVerdict::Split`]),
     /// and it settled `processed`.
     Split { job: DequeuedJob, children: usize },
+    /// The handler planned the jobs in `report` ([`JobVerdict::Enqueue`]). They are
+    /// there, `already_active` of them from before, and the job settled `processed`.
+    Enqueued {
+        job: DequeuedJob,
+        report: BatchReport,
+        already_active: u64,
+    },
 }
 
 #[cfg(test)]

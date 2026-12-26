@@ -3,7 +3,6 @@
 package gqlmodel
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"database/sql"
@@ -158,7 +157,7 @@ func TestGenerateGraphQLMetricsParityPg(t *testing.T) {
 		}
 	}
 
-	reconcileGraphQLMetricsCorpus(t, cases)
+	reconcileCorpus(t, filepath.Join(graphqlMetricsParityDir(t), "corpus.jsonl"), *updateGraphQLMetricsParity, cases)
 }
 
 func graphqlMetricsOracleCases() []graphqlMetricsOracleCase {
@@ -419,37 +418,6 @@ func parseGraphQLMetricsTime(t *testing.T, raw string) time.Time {
 	value, err := time.Parse(time.RFC3339Nano, raw)
 	require.NoError(t, err)
 	return value
-}
-
-func reconcileGraphQLMetricsCorpus(t *testing.T, cases []graphqlMetricsOracleCase) {
-	t.Helper()
-	var actual bytes.Buffer
-	for _, oracle := range cases {
-		require.NoError(t, json.NewEncoder(&actual).Encode(oracle))
-	}
-	path := filepath.Join(graphqlMetricsParityDir(t), "corpus.jsonl")
-	if *updateGraphQLMetricsParity {
-		require.NoError(t, os.WriteFile(path, actual.Bytes(), 0o644))
-		return
-	}
-	expected, err := os.ReadFile(path)
-	require.NoError(t, err, "run with -update-graphql-metrics-parity to regenerate")
-	if bytes.Equal(expected, actual.Bytes()) {
-		return
-	}
-	wantScanner := bufio.NewScanner(bytes.NewReader(expected))
-	gotScanner := bufio.NewScanner(bytes.NewReader(actual.Bytes()))
-	for line := 1; wantScanner.Scan() || gotScanner.Scan(); line++ {
-		if !bytes.Equal(wantScanner.Bytes(), gotScanner.Bytes()) {
-			t.Fatalf(
-				"GraphQL metrics oracle differs at line %d\nwant: %s\n got: %s",
-				line,
-				wantScanner.Bytes(),
-				gotScanner.Bytes(),
-			)
-		}
-	}
-	t.Fatal("GraphQL metrics oracle differs")
 }
 
 func graphqlMetricsParityDir(t *testing.T) string {

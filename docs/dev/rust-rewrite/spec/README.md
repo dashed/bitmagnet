@@ -40,14 +40,15 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | Yes, both programs do. See [below](#one-loop-for-the-queue-workers) |
 | `silent_claims.spock` | If PostgreSQL falls silent on the connections of a queue worker in the middle of a job, does the worker get on, and does every job still get done? | Yes, with three connections and three jobs, however often it happens. See [below](#a-worker-whose-connections-fall-silent) |
 | `refused_settles.spock` | PostgreSQL never lets a worker settle a job, and that job comes first. Do the others get done, and this one after the repair? | Yes, while the worker has a place for each such job, and has tried them all before the first one is back |
+| `lost_claims.spock` | A process dies during a job, and the row is as it was. Do the others get their turn, and does nothing else make a job pause? | Yes, with a note that is committed before the handler runs, and a pause that doubles. A process that dies after its session has ended goes unseen |
 | `queue_cleanup.spock` | Do exactly the finished jobs go whose time is up, whoever cleans up, and is there always somebody who does? | Yes. **Before #33 not in every part.** See [below](#cleaning-up-finished-jobs) |
 | `cleanup_owner.spock` | Does the worker that cleans up get to it, with jobs all the time and with none, and do its jobs get their turn? | Yes, if every job ends. See [below](#cleaning-up-finished-jobs) |
 | `import_saves.spock` | Does our own importer say of each line what has become of it, and does a line that is saved again undo nothing? | Yes, with 2 importers and 2 torrents. It says so of a lost reply as well, and doesn't save those lines again. See [below](#what-our-own-importer-saves) |
 | `test_lists.spock` | Did every ignored test run in a job of `rust.yml`, although GitHub shows a list late, or that of an older attempt? | Yes, if `verified.py` compares the lists of the last attempts and wants one from each job. See [below](#what-ci-has-to-run) |
 | `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
-| `path_pages.spock` | Does a client that reads the path index page by page see each torrent once, although the index writes torrents again and merges its files in between? | Yes, as far as an offset can promise it. **Before #134 no.** See [below](#pages-of-the-path-index) |
-| `search_route.spock` | With an index that is behind, stalls or breaks, does each torrent search get one answer in time, and is an error never shown as "no results"? | Yes in Rust. An index that falls behind can still hide a new torrent until the next health check. See [below](#driving-the-real-torrent-search) |
+| `path_pages.spock` | Does a client that reads the path index or the main index page by page see each torrent once, although the index writes torrents again and merges its files in between? | Yes, as far as an offset can promise it. **Before #134 no,** and for the main index longer. See [below](#pages-of-the-path-index) |
+| `search_route.spock` | With an index that is behind, stalls or breaks, does each search for torrents or files get one answer in time, and is an error never shown as "no results"? | Yes in Rust. A path index that falls behind can still hide a new torrent until the next health check, and an index of files that is behind says nothing. See [below](#driving-the-real-searches-for-torrents-and-files) |
 | `health.spock` | Does a server say `up` only if that was so a short time ago, and does it answer in time, whatever PostgreSQL and the other servers do? | Yes. **Before, neither.** See [below](#driving-the-real-health-check) |
 | `user_changes.spock` | A user deletes a torrent, tags it, has it classified again or purges the queue, while a worker is in the middle of its job. Is each answer true, and does a deleted torrent stay away? | Yes for the changes to come (#36). Today a purge waits for the worker. See [below](#what-a-user-changes) |
 | `parquet_publish.spock` | Is every Parquet file on disk before a name leads to it, and does the watermark only cover what is on disk? | Yes, since only one module names files. See [below](#the-files-of-the-parquet-store) |
@@ -223,6 +224,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | Deletions | `bitmagnet-processor` | `delete_jobs.spock`, jobs in `worker_pg/deletes.rs` | `drive-delete-worker.sh`, `delete_drive.rs`, `worker_pg/deletes.rs` | `campaigns.py drivers`, `cargo test --test worker_pg` |
 | Blocked hashes | `bitmagnet-blocking`, `bitmagnet-bloom`, and Go's `internal/blocking` | `shared_filter.spock`, filters in `bitmagnet-bloom` | `drive-shared-filter.sh`, `shared_filter_drive.rs`, `filter_pg.rs`, `partial.rs` | `campaigns.py drivers`, `cargo test --test filter_pg`, `cargo test -p bitmagnet-bloom` |
 | A job that PostgreSQL doesn't let a worker settle | `bitmagnet-queue`, `bitmagnet-processor` | `refused_settles.spock` | `drive-refused-settles.sh`, `refused_drive.rs`, `worker_pg/refused_settles.rs` | `campaigns.py drivers`, `cargo test --test worker_pg` |
+| A job whose process dies | `bitmagnet-queue` and migration 46, `bitmagnet-processor` | `lost_claims.spock` | `drive-lost-claims.sh`, `queue_worker_drive/lost_claims.rs`, `queue_pg/lost_claims.rs` | `campaigns.py drivers`, `cargo test --test queue_pg` |
 | When a queue worker claims, waits and stops | `bitmagnet-queue`, `bitmagnet-processor` and its two programs | `queue_worker.spock` | `drive-queue-worker.sh`, `queue_worker_drive.rs` | `campaigns.py drivers` |
 | The cleanup of finished jobs, and its switch from Go to Rust | `internal/queue/server`, `bitmagnet-queue`, `queue_delete_overdue_jobs()` | `queue_cleanup.spock`, `cleanup_owner.spock`, jobs in `cleanup_parity.rs` | `drive-queue-cleanup.sh`, `spock_cleanup_drive_integration_test.go`, `cleanup_drive.rs`, `cleanup_parity.rs`, `queue_pg.rs` | `campaigns.py drivers`, `cargo test --test cleanup_parity`, `--test queue_pg` |
 | Batches | `bitmagnet-queue`, migrations 37 to 39, and `internal/processor/batch/queue` | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs`, `handler_integration_test.go` | `campaigns.py drivers`, `go test` |
@@ -243,7 +245,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | The cells of the Bloom filter and of the scrape filter, compact addresses, nodes and IDs, both waits after a failure, the time of a stop, and the hash of metadata, for every value | `bitmagnet-bloom`, `bitmagnet-common`, `bitmagnet-dht`, `bitmagnet-metainfo`, `bitmagnet-program`, `bitmagnet-queue` | none: the harnesses in `proofs.rs` are about [the code itself](#proofs-about-the-rust-code-itself) | none: it is the code | `campaigns.py harnesses`, in `proofs.yml` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
 | The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
-| The order of the path index | `bitmagnet-search` | `path_pages.spock` | `drive-path-pages.sh`, `pages_drive.rs`, `pathsearch_order.rs` | `campaigns.py drivers`, `cargo test --test pathsearch_order` |
+| The order of the path index and of the main index | `bitmagnet-search` | `path_pages.spock` | `drive-path-pages.sh`, `pages_drive.rs`, `pathsearch_order.rs`, `index_order.rs` | `campaigns.py drivers`, `cargo test --test pathsearch_order --test index_order` |
 | The open queries of the DHT | `bitmagnet-dht` | `dht_transactions.spock` | `drive-dht-transactions.sh`, `bitmagnet-dht/src/transaction/drive.rs` | `campaigns.py drivers` |
 | The memory for what peers send | `internal/protocol/untrusted`, `bitmagnet-dht-crawler` | `dht_memory_budget.spock` | `drive-memory-budget.sh`, `spock_budget_drive_integration_test.go`; `drive-memory-budget-rust.sh`, `bitmagnet-dht-crawler/src/budget/drive.rs` | `campaigns.py drivers` |
 | Whom the DHT programs send something to | `bitmagnet-dht` | `dht_addresses.spock` | `drive-dht-addresses.sh`, `bitmagnet-dht/src/outbound_drive.rs` | `campaigns.py drivers`, and Semguard for the ways around it |
@@ -255,7 +257,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | Which metadata is saved | `bitmagnet-metadata-rules`, `bitmagnet-metainfo`, `bitmagnet-dht-crawler` | `metadata_admission.spock`, histories in `request_meta_info/histories.rs` | `drive-metadata-admission.sh`, `request_meta_info/drive.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
 | What whole crawlers find and save | `internal/dhtcrawler`, `bitmagnet-dht-crawler-app` and all that they are made of | worlds of `bitmagnet-crawler-network` | `bitmagnet-dht-crawler-app/tests/whole_crawler/`, which starts both programs | `cargo test --test whole_crawler`, in the job `crawler-network` |
 | The books of one stage | `bitmagnet-stage-ledger` | `stage_ledger.spock` | `drive-stage-ledger.sh`, `bitmagnet-stage-ledger/src/drive.rs` | `campaigns.py models` and `drivers` |
-| How a torrent search picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
+| How a search for torrents or files picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
 | A read with two statements | `Racer` in `bitmagnet-db` | `two_statements.spock` | `drive-two-statements.sh`, `racer_drive.rs`; `racer_pg.rs` for what is left behind | `campaigns.py drivers`, `cargo test --test racer_pg` |
 | A worker whose connections fall silent | the claim in `bitmagnet-queue`, `Resting` in `bitmagnet-db` | `silent_claims.spock` | `drive-silent-claims.sh`, `silent_drive.rs`; `worker_pg/resting.rs` for the limit of its role | `campaigns.py drivers`, `cargo test --test worker_pg` |
 | Connections that fall silent | `Connection` in `bitmagnet-db`, below everything that has a limit | `silent_connections.spock` | `drive-silent-connections.sh`, `connections_drive.rs`; `connections_pg.rs` with ten connections | `campaigns.py drivers`, `cargo test --test connections_pg` |
@@ -459,6 +461,10 @@ Neither worker's code is changed for this. Go waits before its handler starts, a
 the classifier first asks for content, so both can be in the middle of a job at once. From there a
 step can let the job end, let it fail, cut the claim's connection, or kill the Rust process with
 SIGKILL.
+
+After a kill the driver checks that the same job is free and unchanged, then removes only the
+killed claim's start so the job can run again at once. `lost_claims.spock` separately drives the
+pause that a real worker gives the job after a kill.
 
 After every step the database must match the model. The driver asks PostgreSQL which rows are locked,
 which torrents have their content row, and each job's status, retries and `run_after`. Only two
@@ -1437,21 +1443,22 @@ cargo test -p bitmagnet-search --test follow_pg -- --ignored --test-threads=1
 
 `EPHYRA_SEED` picks other histories, and `BITMAGNET_SEARCH_HISTORIES` sets how many.
 
-### Driving the real torrent search
+### Driving the real searches for torrents and files
 
 The `test` blocks in `search_route.spock` have Spock pick what happens, and the real search answer:
 the path index falls behind, a backend breaks or recovers; a health check starts and ends; someone
 searches, leaves or reads the answer; a backend replies or fails; time passes. A backend stalls when
 Spock doesn't pick its reply.
 
-Real are the search service with both clients, the health check, and PostgreSQL with its rows and its
-text search. The path index is a small gRPC server that answers when Spock says so. Between the
+Real are the search service with its clients, the health check, and PostgreSQL with its rows and its
+text search. The path index and the index of files are small gRPC servers that answer when Spock says
+so. Between the
 service and PostgreSQL, a relay holds each statement of a search until Spock lets it go or cuts its
 connection. The service's clock stands still but for the steps in which time passes.
 
-After each step the driver (`bitmagnet-service/src/search_drive`) reads from both networks which
-backend has a question of which search, and how many it got. An answer must have the torrents and the
-facets that the driver wrote. When a search is over, no backend may still work on it.
+After each step the driver (`bitmagnet-service/src/search_drive`) reads from the networks which
+backend has a question of which search, and how many it got. An answer must have the torrents, the
+files and the facets that the driver wrote. When a search is over, no backend may still work on it.
 
 One kind of torrent has 18,000 files, and what people search for is in the path of the last one. The
 real writer cuts PostgreSQL's text of a torrent at a size limit, so only the index finds it.
@@ -1459,9 +1466,10 @@ real writer cuts PostgreSQL's text of a torrent at a size limit, so only the ind
 | Test | The search | Must |
 | --- | --- | --- |
 | `one_search_at_a_time`, `two_searches_at_once`, `two_searches_that_do_not_wait` | As it is | Agree at every step |
+| `one_file_search_at_a_time`, `two_searches_of_both_kinds` | As it is, for files, and for torrents and files at once | Agree at every step |
 | `before_an_overload_is_empty`, `before_late_rows_are_empty` | With no turn or no time to read a row, gives an empty page and no error, as before | Be caught |
 | `before_postgresql_has_no_limit` | Lets PostgreSQL search for as long as it likes, as before | Be caught |
-| `bug_a_failure_is_empty` | Gives an empty page when the index fails | Be caught |
+| `bug_a_failure_is_empty`, `bug_a_failure_of_the_file_index_is_empty` | Gives an empty page when the path index fails, or the index of files | Be caught |
 | `bug_always_falls_back`, `bug_never_trusts_again` | Never asks the index, or not after it has recovered | Be caught |
 | `bug_always_refuses` | Answers every search with an error | Be caught |
 | `bug_hides_the_fallback`, `bug_hides_lost_facets` | Does not say that PostgreSQL stood in, or that the facets are missing | Be caught |
@@ -1651,29 +1659,33 @@ spock test docs/dev/rust-rewrite/spec/health.spock
 For page 3 the server asks the path index for the best three pages and shows the last. Many torrents
 fit a text equally well, and Tantivy lists those by their place in its files. A torrent gets another
 place whenever it is written again, for example because its row was updated, and merges move many.
-So a client could miss torrents, and see others twice.
+So a client could miss torrents, and see others twice. The main index, which gives a page by its
+offset, did the same.
 
-Now the order never depends on the place (`bitmagnet-search/src/pathsearch/best.rs`). Of torrents that
-are equal by relevance or by the chosen field, the newest comes first, then the largest, then the one
-with the smallest info hash. The time is the one when the database got the torrent. The time of the
-last update would bring the bug back, since a torrent that is written again would come to the front.
+Now the order never depends on the place, and both indexes get it from one function
+(`bitmagnet-search/src/best.rs`). Of torrents that are equal by relevance or by the chosen field, the
+newest comes first, then the largest, then the one with the smallest ID. That is the info hash in the
+path index, and `torrent_contents.id` in the main index. The time is the one when the database got the
+torrent, and in the main index `torrent_contents.published_at`. The time of the last update would
+bring the bug back, since a torrent that is written again would come to the front.
 
-Time and size are there because the index has the info hash only in its stored documents, and a text
-such as `mkv` can fit very many torrents equally well. Few of them are equal in time and size too, and
-only their info hashes are read.
+Time and size are there because an index has the ID only in its stored documents, and a text such as
+`mkv` can fit very many torrents equally well. Few of them are equal in time and size too, and only
+the IDs of those are read that can be on the page.
 
 | Test | The index | Must |
 | --- | --- | --- |
 | `by_relevance`, `by_relevance_two_at_a_time`, `by_seeders`, `by_size`, `by_time` | As it is | Agree at every step |
 | `by_a_word_that_all_have` | As it is, with 400 more torrents that have the word in a longer text | Agree at every step |
-| `before_by_place` | Asked through Tantivy's own collector, as before | Be caught |
+| `main_by_…` | The same six for the main index | Agree at every step |
+| `before_by_place`, `before_main_by_place` | Asked through Tantivy's own collector, as before | Be caught |
 | `bug_real_index_by_last_update` | Has the time of the last update | Be caught |
 
 ```sh
 spock test docs/dev/rust-rewrite/spec/path_pages.spock
 ```
 
-Four limits remain:
+Five limits remain:
 
 - A torrent that comes, goes or gets another text moves those behind it, as in every list that is read
   by offset.
@@ -1689,6 +1701,9 @@ Four limits remain:
   stored documents as before, plus all that are equal to its last candidate in score, time and size. Of
   2,000 such torrents it reads all 2,000 info hashes for a page of 100. A unit test in `best.rs` counts
   that. There is no cap, because then the place would decide again which of them are found.
+- Go's worker can write a torrent to the main index itself. It takes the earliest time of all sources,
+  also when the row keeps a later one. So a new source with an earlier time can move a torrent. That is
+  read in the code, not tried.
 
 ## What a user changes
 
@@ -3279,6 +3294,10 @@ time or memory.
 - `refused_settles.spock` has two jobs that can't be settled and one that can, and one worker. It counts all time
   in polls. The driver takes single polls, so that the loop doesn't pause in between is only tested, in
   `worker_pg::refused_settles`. So is a server that is in trouble itself.
+- `lost_claims.spock` has three jobs and two workers, and counts a pause in claims of others. A note that is
+  on its way when a stop comes arrives before it is taken back. In reality it can arrive afterwards, and
+  then its job pauses once for nothing. The driver has two real workers, and moves `run_after` instead of
+  the clock. It does no other step while a worker waits for its note, and it has no worker in Go.
 - `batch_queue.spock` has two batches over the same four pages, one batch worker, and at most two page
   jobs that run at once. Its driven runs kill the worker between its insert and its settle, not in the
   middle of a statement.
@@ -3342,7 +3361,7 @@ time or memory.
   files that are not listed, and takes back nothing: that is for the Spock model. It assumes that a
   merge ends.
 - `path_pages.spock` has four torrents with one text, up to six changes and one client. No torrent comes, goes
-  or gets another text between two pages. The driven index is in memory and is written by the driver. That
+  or gets another text between two pages. The driven indexes are in memory and are written by the driver. That
   the real follower and the backfill give it the time of the creation is a test in `follow_pg/cases.rs`.
 - `crawler_save.spock` has two torrents, and up to three batches with one fault or two with three. The
   tests on the real crawler go up to four batches with six faults, so that every step is common, and that
