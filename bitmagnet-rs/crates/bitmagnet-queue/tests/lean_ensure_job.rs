@@ -5,7 +5,8 @@
 //! meanwhile. Here that definition runs as a program beside the real call, on
 //! generated queues: jobs that wait, that run, that another caller holds, that have
 //! failed once, that have ended, and as many copies as a payload may have. Half of
-//! the calls ask with `due_now`. The limits are small in most of them, by a change of
+//! the calls ask with `due_now`, and some name a job that their own transaction has
+//! claimed. The limits are small in most of them, by a change of
 //! the two constants in the function.
 //!
 //! The other theorems are about calls and workers that take their steps at any
@@ -47,6 +48,8 @@ enum Holder {
     Worker,
     /// It has found the job waiting, and holds it `FOR SHARE`.
     Caller,
+    /// The transaction of the call itself has claimed it, and the call names it. No case has two.
+    Itself,
 }
 
 /// A row of the queue, for one of the payloads.
@@ -80,7 +83,17 @@ struct Case {
 impl Case {
     /// Whether a look passes over what this one has.
     fn is_passed(&self, holder: Holder) -> bool {
-        holder == Holder::Worker || (self.due_now && holder == Holder::Caller)
+        match holder {
+            Holder::Nobody => false,
+            Holder::Worker | Holder::Itself => true,
+            Holder::Caller => self.due_now,
+        }
+    }
+
+    /// The job that the call names.
+    fn named(&self) -> Option<&Row> {
+        let named = |(_, holder): &&(Row, Holder)| *holder == Holder::Itself;
+        self.rows.iter().find(named).map(|(row, _)| row)
     }
 }
 
@@ -183,7 +196,15 @@ fn case(g: &mut Source) -> Case {
             }
         }
     }
-    let asked = (0..g.int(1..=5)).map(|_| g.int(0..=PAYLOADS - 1)).collect();
+    // A worker that puts its own job back asks for the same payload again, so one of those.
+    let asked: Vec<_> = (0..g.int(1..=5)).map(|_| g.int(0..=PAYLOADS - 1)).collect();
+    if g.bool_with(0.3) {
+        let own = *g.pick(&asked);
+        let mut its = (rows.iter_mut()).filter(|(row, _)| row.payload == own && row.is_active());
+        if let Some((_, holder)) = its.next() {
+            *holder = Holder::Itself;
+        }
+    }
     Case {
         copies,
         rounds,
@@ -394,7 +415,33 @@ impl Sessions {
             .execute(&mut *caller)
             .await?;
         let jobs: Vec<_> = case.asked.iter().map(|payload| job(*payload)).collect();
-        let result = if case.due_now {
+        let result = if let Some(row) = case.named() {
+            let id: String = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT id FROM queue_jobs WHERE fingerprint = $1 AND {ACTIVE} FOR UPDATE"
+            )))
+            .bind(numbered(row.payload, row.number))
+            .fetch_one(&mut *caller)
+            .await?;
+            // Only a worker's claim may name a job, and that never asks with `due_now`.
+            // The function takes both, so this calls it directly.
+            sqlx::query(
+                "SELECT public.ensure_process_torrent_jobs(\
+                   $1, array_fill(now(), ARRAY[cardinality($1)]), $2, \
+                   array_fill(2, ARRAY[cardinality($1)]), now(), due_now => $3, claimed => $4)",
+            )
+            .bind(
+                jobs.iter()
+                    .map(|job| job.payload.clone())
+                    .collect::<Vec<_>>(),
+            )
+            .bind(jobs.iter().map(|job| job.priority).collect::<Vec<_>>())
+            .bind(case.due_now)
+            .bind(id)
+            .execute(&mut *caller)
+            .await
+            .map(drop)
+            .map_err(Into::into)
+        } else if case.due_now {
             match ensure_jobs_due_now(&jobs) {
                 Ok(asks) => asks
                     .execute(&mut *caller)
@@ -444,7 +491,7 @@ impl Sessions {
                     let is_locked = case.rows.iter().any(|(row, holder)| {
                         row.payload == *payload
                             && row.is_active()
-                            && *holder != Holder::Worker
+                            && !matches!(holder, Holder::Worker | Holder::Itself)
                             && !free.contains(&(row.payload, row.number))
                     });
                     !is_added && !is_locked
@@ -582,7 +629,7 @@ fn expected_left(case: &Case, answer: &Value) -> Vec<Row> {
     left
 }
 
-const KINDS: [&str; 26] = [
+const KINDS: [&str; 29] = [
     "number 1 is added",
     "number 1 is added beside a copy that waits",
     "number 1 is added beside a copy that runs",
@@ -609,6 +656,9 @@ const KINDS: [&str; 26] = [
     "a copy beside one that a caller holds",
     "one waits, and another caller holds it too",
     "a retry stays where it is",
+    "a copy beside the job that the call names",
+    "a copy that is due now, beside the job that the call names",
+    "the call names a job, and another one waits",
 ];
 
 /// What the call did, which is `outcome`, and what it left in the queue.
@@ -637,6 +687,9 @@ fn kinds_of(case: &Case, outcome: &Value, left: &[Row]) -> BTreeSet<&'static str
             .collect();
         let is_held = active.iter().any(|(_, holder)| *holder == Holder::Caller);
         let highest = active.iter().map(|(row, _)| row.number).max().unwrap_or(0);
+        // One beyond the limit is in no look anyway.
+        let is_named =
+            (case.named()).is_some_and(|row| row.payload == payload && row.number <= case.copies);
         if let Some(number) = number_of(payload) {
             when(number == 1, "number 1 is added");
             when(
@@ -660,6 +713,14 @@ fn kinds_of(case: &Case, outcome: &Value, left: &[Row]) -> BTreeSet<&'static str
                 number > 1 && case.due_now && is_held,
                 "a copy beside one that a caller holds",
             );
+            when(
+                number > 1 && is_named && !case.due_now,
+                "a copy beside the job that the call names",
+            );
+            when(
+                number > 1 && is_named && case.due_now,
+                "a copy that is due now, beside the job that the call names",
+            );
             copies += usize::from(number > 1);
         } else if outcome["adds"].is_array() {
             when(true, "a job that waits is enough");
@@ -669,6 +730,7 @@ fn kinds_of(case: &Case, outcome: &Value, left: &[Row]) -> BTreeSet<&'static str
             );
             when(active.len() > waiting.len(), "one waits, and another runs");
             when(waiting.len() > 1, "several wait");
+            when(is_named, "the call names a job, and another one waits");
             let first = (waiting.iter())
                 .filter(|row| row.number <= case.copies)
                 .min_by_key(|row| row.due_in)

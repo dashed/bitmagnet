@@ -240,3 +240,24 @@ edits = [
 caught_by = [
   { program = "cases", test = "cases::a_role_needs_three_rights_on_the_queue", message = "Ok(()) is no error of PostgreSQL" },
 ]
+
+[[bugs]]
+name = "the look takes the job that the call names for one that waits"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
+edits = [
+  { old = "            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n", new = "          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n" },
+]
+caught_by = [
+  { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the call answers something else", property = "ensure_job" },
+  { program = "cases", test = "cases::a_job_that_puts_itself_back_waits_again", message = "left: [] right: [2]" },
+]
+
+[[bugs]]
+name = "with due_now, the look takes the job that the call names for one that waits"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
+edits = [
+  { old = "            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after\n          LIMIT 1\n          FOR UPDATE SKIP LOCKED\n", new = "          ORDER BY run_after\n          LIMIT 1\n          FOR UPDATE SKIP LOCKED\n" },
+]
+caught_by = [
+  { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the call answers something else", property = "ensure_job" },
+]

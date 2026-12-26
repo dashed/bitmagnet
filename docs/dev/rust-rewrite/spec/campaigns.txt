@@ -1679,13 +1679,14 @@ theorem Bitmagnet.Queue.known_limit_finalize_without_a_page_repeats_the_message 
 theorem Bitmagnet.Queue.known_limit_page_size_zero_selects_nothing               Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Queue.known_limit_the_zero_hash_has_no_job                     Classical.choice, Quot.sound, propext
 
-theorem Bitmagnet.Queue.EnsureJob.a_call_adds_a_copy                              Quot.sound, propext
-theorem Bitmagnet.Queue.EnsureJob.a_call_adds_the_job                             Quot.sound, propext
+theorem Bitmagnet.Queue.EnsureJob.a_call_adds_a_copy                              Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.EnsureJob.a_call_adds_the_job                             Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Queue.EnsureJob.a_call_alone                                    Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Queue.EnsureJob.a_call_locks_a_job_that_waits                   Quot.sound, propext
 theorem Bitmagnet.Queue.EnsureJob.a_call_pulls_a_job_that_waits                   Quot.sound, propext
 theorem Bitmagnet.Queue.EnsureJob.a_copy_is_added_beside_jobs_that_run            Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Queue.EnsureJob.a_job_reads_what_was_committed                  Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.EnsureJob.a_worker_names_its_job_and_adds_a_copy          Quot.sound, propext
 theorem Bitmagnet.Queue.EnsureJob.covers_loses_nothing                            propext
 theorem Bitmagnet.Queue.EnsureJob.known_limit_number_one_is_added_beside_a_copy_that_waits  Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Queue.EnsureJob.known_limit_one_worker_is_enough_to_reach_the_limit  Classical.choice, Quot.sound, propext
@@ -1694,6 +1695,7 @@ theorem Bitmagnet.Queue.EnsureJob.without_a_claim_first_a_change_is_lost        
 theorem Bitmagnet.Queue.EnsureJob.without_a_lock_a_change_is_lost                 Quot.sound, propext
 theorem Bitmagnet.Queue.EnsureJob.without_a_look_a_change_is_lost                 Quot.sound, propext
 theorem Bitmagnet.Queue.EnsureJob.without_the_lock_until_the_end_a_change_is_lost  Quot.sound, propext
+theorem Bitmagnet.Queue.EnsureJob.without_the_name_a_change_is_lost               Quot.sound, propext
 
 theorem Bitmagnet.Blocking.Versions.a_held_torrent_is_as_it_was_read                        Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Blocking.Versions.a_torrent_that_nobody_touches_is_unchanged              Classical.choice, Quot.sound, propext
@@ -1733,8 +1735,10 @@ generated batch_runs     passed 10000 tests, seed 20261224
     reached it names one torrent that comes or goes, and one that stays; nothing matches
     reached one chunk; ten torrents or more; three chunks or more
 generated ensure_job     passed 3000 tests, seed 20261224
-    reached a copy beside one that a caller holds; a copy is added after all others
+    reached a copy beside one that a caller holds; a copy beside the job that the call names
+    reached a copy is added after all others
     reached a copy is added in a gap; a copy is added, of a hundred that there may be
+    reached a copy that is due now, beside the job that the call names
     reached a job becomes due; a job gets a better priority; a job gets its tries back
     reached a job keeps its better priority; a job that is due keeps its time
     reached a job that waits is enough; a payload that comes twice gets one job
@@ -1744,7 +1748,8 @@ generated ensure_job     passed 3000 tests, seed 20261224
     reached number 1 is added beside a copy that waits; of several, the first that is due
     reached one waits and has been tried before; one waits beyond the limit
     reached one waits, and another caller holds it too; one waits, and another runs
-    reached several wait; the limit of copies is reached; the limit of rounds is reached
+    reached several wait; the call names a job, and another one waits
+    reached the limit of copies is reached; the limit of rounds is reached
     reached three copies in one call
 generated versions       passed 1500 tests, seed 20261224
     reached a hint gets into a save

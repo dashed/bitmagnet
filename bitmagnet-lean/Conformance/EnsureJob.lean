@@ -10,7 +10,8 @@ PostgreSQL. It reads one call a line and answers each with one line:
     {"copies": N, "rounds": N, "dueNow": BOOL, "jobs": [JOB, ...], "asked": [[PAYLOAD, AFTER, PRIORITY], ...]}
 
 `jobs` are the active jobs. A `JOB` is `[PAYLOAD, NUMBER, HELD, PENDING, RETRIES, AFTER, PRIORITY]`. `HELD` says
-whether another transaction has it, so that a look passes over it. The answer is `{"raises": "copies"}` or
+whether a look passes over it: another transaction has it, or the call names it as the one that its own has claimed.
+`alone` makes no difference between the two, so it isn't told which one is named. The answer is `{"raises": "copies"}` or
 `{"raises": "rounds"}` or `{"adds": [[PAYLOAD, NUMBER], ...], "jobs": [JOB, ...]}`, with all jobs that are active
 then. A payload is any string, and `AFTER` a number that is not negative. Anything else ends the program with an
 error.
@@ -34,7 +35,7 @@ def readJob (json : Json) : Except String (Job String) := do
 def readAsk (dueNow : Bool) (json : Json) : Except String (Ask String) := do
   match (← json.getArr?).toList with
   | [payload, after, priority] =>
-    return ⟨← payload.getStr?, ← after.getNat?, ← priority.getInt?, dueNow⟩
+    return ⟨← payload.getStr?, ← after.getNat?, ← priority.getInt?, dueNow, none⟩
   | _ => throw "what is asked for has three parts"
 
 def showJob (job : Job String) : Json :=
