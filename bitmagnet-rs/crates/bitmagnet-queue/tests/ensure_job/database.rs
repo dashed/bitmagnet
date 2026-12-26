@@ -176,7 +176,12 @@ impl Database {
                 .fetch_one(&self.pool)
                 .await
                 .expect("read the function");
-        assert!(source.contains(part), "the function has no {part:?}");
+        // Both the lookup and the second check after waiting must change.
+        assert_eq!(
+            source.matches(part).count(),
+            2,
+            "expected the same condition in both lookups: {part:?}"
+        );
         sqlx::raw_sql(AssertSqlSafe(source.replace(part, instead)))
             .execute(&self.pool)
             .await

@@ -301,23 +301,34 @@ impl Silent {
         Ok(())
     }
 
-    /// The next model step takes place after any lost claim's pause. The job
-    /// itself, its lock and all the worker's connections stay as we found them.
-    /// A poll dropped during its read must have committed the start. In a
-    /// silence a live worker may already have taken its own start back.
+    /// One worker runs one poll at a time, starting with no notes. Only a
+    /// poll interrupted after the start may leave one. A live worker may
+    /// already have taken it back, but a poll dropped during its read cannot.
+    /// Pass that pause without touching the job, its lock or the worker pool.
     async fn pass_pause(&self, dropped: bool) -> Result<()> {
+        let lost = matches!(self.met, Some(Moment::DuringTheJob | Moment::AtTheSettle));
+        let starts: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT job_id, claim::text FROM public.queue_job_starts")
+                .fetch_all(&self.pool)
+                .await?;
+        let (id, claim) = match starts.as_slice() {
+            [] if !dropped => return Ok(()),
+            [(id, Some(claim))] if (dropped || lost) && self.jobs.contains_key(id) => (id, claim),
+            _ => bail!("unexpected starts after the poll: {starts:?}"),
+        };
         let start = sqlx::query(
-            "DELETE FROM public.queue_job_starts \
-             WHERE queue = $1 AND claim IS NOT NULL AND pauses = 0 AND job_id = ( \
-               SELECT id FROM public.queue_jobs WHERE queue = $1 AND status = 'pending' \
-               ORDER BY priority LIMIT 1)",
+            "DELETE FROM public.queue_job_starts s USING public.queue_jobs j \
+             WHERE s.job_id = $1 AND s.queue = $2 AND s.claim = $3::text::uuid AND s.pauses = 0 \
+             AND j.id = s.job_id AND j.queue = s.queue AND j.status = 'pending'",
         )
+        .bind(id)
         .bind(PROCESS_TORRENT)
+        .bind(claim)
         .execute(&self.pool)
         .await?;
         ensure!(
-            !dropped || start.rows_affected() == 1,
-            "the dropped job had not started"
+            start.rows_affected() == 1,
+            "the start is not a pending job's"
         );
         Ok(())
     }
@@ -366,10 +377,8 @@ impl Run for Silent {
             _ => return Ok(None),
         }
         self.settle().await?;
-        let dropped = action == "is_dropped";
-        let lost = matches!(self.met, Some(Moment::DuringTheJob | Moment::AtTheSettle));
-        if !self.stuck && (dropped || lost) {
-            self.pass_pause(dropped).await?;
+        if !self.stuck {
+            self.pass_pause(action == "is_dropped").await?;
         }
         Ok(Some(true))
     }

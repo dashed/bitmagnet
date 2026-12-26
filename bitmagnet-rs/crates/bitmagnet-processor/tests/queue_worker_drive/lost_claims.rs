@@ -531,13 +531,11 @@ impl LostClaims {
 }
 
 impl Drive for LostClaims {
-    /// Three jobs, and two workers. Those that have none live on.
+    /// Three jobs and two new workers. Even an idle worker waits at a
+    /// prepared claim, which already holds a table lock that blocks TRUNCATE.
     async fn reset(&mut self) -> Result<()> {
         for worker in WORKERS {
-            let rows = self.rows().await?;
-            if !matches!(self.at(worker, &rows).await?, At::Idle) {
-                self.kill(worker).await?;
-            }
+            self.kill(worker).await?;
         }
         sqlx::raw_sql("TRUNCATE queue_jobs, queue_job_starts")
             .execute(&self.pool)
@@ -559,7 +557,7 @@ impl Drive for LostClaims {
         self.counts.clear();
         self.writers.clear();
         for worker in WORKERS {
-            self.starts_again(worker).await?;
+            self.start(worker).await?;
         }
         Ok(())
     }
