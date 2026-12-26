@@ -83,7 +83,7 @@ use steps::Steps;
 pub enum Stopped {
     /// Somebody else was in the way. Another try can work.
     By(Other),
-    /// It would be the same again.
+    /// Return the error to the caller. A later request may still work.
     For(ChangeError),
 }
 
@@ -111,10 +111,10 @@ impl Other {
 impl From<BoundedError> for Stopped {
     fn from(error: BoundedError) -> Self {
         match error {
-            BoundedError::NoConnection | BoundedError::TimedOut | BoundedError::TooLong => {
-                Self::For(ChangeError::TimedOut)
+            BoundedError::TimedOut | BoundedError::TooLong => Self::For(ChangeError::TimedOut),
+            BoundedError::NoConnection | BoundedError::Database(_) => {
+                sqlx::Error::from(error).into()
             }
-            BoundedError::Database(error) => error.into(),
         }
     }
 }
@@ -266,4 +266,27 @@ fn bytes(torrents: &[InfoHash]) -> Vec<&[u8]> {
 /// For a number of rows, which PostgreSQL counts with a sign.
 fn number(count: i64) -> u64 {
     count.try_into().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_connection_stops_the_change_before_any_statement() {
+        let stopped = Stopped::from(BoundedError::NoConnection);
+        assert!(
+            matches!(
+                stopped,
+                Stopped::For(ChangeError::Failed(sqlx::Error::PoolTimedOut))
+            ),
+            "{stopped:?}"
+        );
+        for error in [BoundedError::TimedOut, BoundedError::TooLong] {
+            assert!(matches!(
+                Stopped::from(error),
+                Stopped::For(ChangeError::TimedOut)
+            ));
+        }
+    }
 }

@@ -70,7 +70,8 @@ impl Catalog {
     ///
     /// # Errors
     ///
-    /// [`Error::TimedOut`] at the limit, [`Error::Unavailable`] if PostgreSQL fails, and
+    /// [`Error::Unavailable`] if no connection is available in time or PostgreSQL fails,
+    /// [`Error::TimedOut`] if a statement takes too long, and
     /// [`Error::Damaged`] if a value in the database makes no sense.
     pub async fn torrent(&self, info_hash: InfoHash) -> Result<Option<TorrentDetail>> {
         detail::read(self.reader(), info_hash).await
@@ -158,12 +159,7 @@ impl Catalog {
 
 impl From<BoundedError> for Error {
     fn from(error: BoundedError) -> Self {
-        match error {
-            BoundedError::NoConnection | BoundedError::TimedOut | BoundedError::TooLong => {
-                Self::TimedOut
-            }
-            BoundedError::Database(error) => error.into(),
-        }
+        bitmagnet_search_query::SearchQueryError::from(error).into()
     }
 }
 
