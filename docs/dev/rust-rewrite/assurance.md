@@ -30,7 +30,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT messages | [After every change, what the map by address names is there, and a hash has at most 50 peers, the ones that were named last](#dht-table) | L1, L2, L3 | L5 | P1 |
 | DHT messages | [Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout](#dht-transactions) | L1, L2, L3 | L5 | P1 |
 | DHT messages | [Queries and connections of our own go only to addresses that somebody on the public network can have. Whoever asks us gets a reply, wherever the query came from](#dht-addresses) | L1, L2, L3 | L5 | P1 |
-| DHT messages | [One address gets no more than its share of our answers and of our queries, and all addresses together have a limit for answers too. A query that is refused uses up nothing](#dht-limits) | L1, L2 | L5 | P2 |
+| DHT messages | [One address gets no more than its share of our answers and of our queries, and all addresses together have a limit for answers too. A query that is refused uses up nothing](#dht-limits) | L1, L2, L3 | L5 | P2 |
 | DHT messages | [Requests that wait for a busy address leave the places of the workers to the others](#dht-busy-address) | L1, L2 | L3 | P2 |
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3 | L5 | P0 |
 | DHT crawler | [Whatever budget and stages it is given, the split stays within the budget, each stage has at least one place and none more than its rate limit, and no other such split is faster](#stage-split) | L1, L5 | L5 | P2 |
@@ -204,7 +204,7 @@ Queries and connections of our own go only to addresses that somebody on the pub
 - **Programs:** `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`
 - **Choke points:** Semguard's rule [`dht-addresses`](../../../bitmagnet-rs/.semguard/rules/dht-addresses.dl); `QueryWayOut::new\(` only in `bitmagnet-dht/src/dht_runtime.rs`; `Door::(new|default)\(` only in `bitmagnet-dht/src/outbound.rs`, `bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs`
 - **Ways around it:** none known
-- **Now:** L1, L2, L3. There are two ways out, both in one file: the sender for a query comes with the address that has passed, and only such an address can be connected to. Both programs count the refused ones. A Semguard rule finds whoever goes around them. Unit tests go through both edges of each range that isn't public, and compare the list with a recording of Go's. The tests and the driver caught four planted bugs, and the compiler refused the fifth.
+- **Now:** L1, L2, L3. There are two ways out, both in one file: the sender for a query comes with the address that has passed, and only such an address can be connected to. Both programs count the refused ones. A Semguard rule finds whoever goes around them. Unit tests go through both edges of each range that isn't public, and compare the list with a recording of Go's. The tests and the driver caught five planted bugs, and the compiler refused the sixth.
 - **Specification:** `docs/dev/rust-rewrite/spec/dht_addresses.spock`
 - **Evidence:** `model dht_addresses::*`, `driver dht_addresses::*`
 - **Refused:** L2: 7 in the same campaigns; L3: 5 in the same campaigns; 1 bugs planted in the code by [`planted/dht-addresses.toml`](spec/planted/dht-addresses.toml), when somebody starts them
@@ -222,7 +222,7 @@ One address gets no more than its share of our answers and of our queries, and a
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** `DhtInboundRateLimiter::new\(` only in `bitmagnet-dht/src/dht_runtime.rs`; `DhtOutboundRateLimiter::new\(` only in `bitmagnet-dht/src/dht_runtime.rs`
 - **Ways around it:** none known
-- **Now:** L1, L2. Both limiters of the real node follow the model, and Go's limiter gives the same answers in a recorded run. No wait is given up in that run: the token is used up in Go then, and Rust gives it back if nobody has asked for a later one.
+- **Now:** L1, L2, L3. Both limiters of the real node follow the model, and Go's limiter gives the same answers in a recorded run. No wait is given up in that run: the token is used up in Go then, and Rust gives it back if nobody has asked for a later one.
 - **Specification:** `docs/dev/rust-rewrite/spec/dht_limits.spock`
 - **Evidence:** `model dht_limits::*`, `driver dht_limits::*`
 - **Refused:** L2: 4 in the same campaigns; L3: 6 in the same campaigns
