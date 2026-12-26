@@ -255,7 +255,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | The stages of the crawler | `bitmagnet-dht-crawler` | `crawler_stages.spock`, histories in `crawler_stages_histories.rs` | `drive-crawler-stages.sh`, `crawler_stages_drive.rs`, `crawler_stages_histories.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
 | Metadata from one peer | `bitmagnet-metadata-exchange`, `bitmagnet-dht-crawler` | `metadata_exchange.spock`, histories in `peer_wire_meta_info_requester/histories.rs` | `drive-metadata-exchange.sh`, `peer_wire_meta_info_requester/drive.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
 | Which metadata is saved | `bitmagnet-metadata-rules`, `bitmagnet-metainfo`, `bitmagnet-dht-crawler` | `metadata_admission.spock`, histories in `request_meta_info/histories.rs` | `drive-metadata-admission.sh`, `request_meta_info/drive.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
-| What whole crawlers find and save | `internal/dhtcrawler`, `bitmagnet-dht-crawler-app` and all that they are made of | worlds of `bitmagnet-crawler-network` | `bitmagnet-dht-crawler-app/tests/whole_crawler/`, which starts both programs | `cargo test --test whole_crawler`, in the job `crawler-network` |
+| What whole crawlers find and save | `internal/dhtcrawler`, `bitmagnet-dht-crawler-app` and all that they are made of | worlds of `bitmagnet-crawler-network` | `bitmagnet-dht-crawler-app/tests/whole_crawler/`, which starts both programs | `cargo test --test whole_crawler`, in `crawler-network` and `crawler-silence` |
 | The books of one stage | `bitmagnet-stage-ledger` | `stage_ledger.spock` | `drive-stage-ledger.sh`, `bitmagnet-stage-ledger/src/drive.rs` | `campaigns.py models` and `drivers` |
 | How a search for torrents or files picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
 | A read with two statements | `Racer` in `bitmagnet-db` | `two_statements.spock` | `drive-two-statements.sh`, `racer_drive.rs`; `racer_pg.rs` for what is left behind | `campaigns.py drivers`, `cargo test --test racer_pg` |
@@ -1076,10 +1076,12 @@ all the same, because others add to it. A deletion that failed is still owed, al
 anything more: `bug_skips_the_write_after_a_failure` only looks for new hashes, and never blocks the old
 ones. Ours has nothing that can wait.
 
-In Rust, `block_and_commit` in `bitmagnet-blocking` is the only way to write the filter. It takes the
-transaction that has deleted the torrents, and commits it. So the filter's lock is always the last one,
-and nobody can delete with it and forget to block. `UnchangedTorrents` in `versions.rs` does that for
-a job. Nothing waits in memory, so there is no flush, on a timer or at the end. A worker that does not
+In Rust, `deletion.rs` in `bitmagnet-blocking` owns the statement that deletes a torrent.
+`delete_and_block` takes the reason a hash should be blocked even if the torrent has changed.
+A job uses `UnchangedTorrents` to compare its input versions. The API uses `delete_seen` to check
+the torrent the user saw. Both take the source locks before deleting the rows they have checked.
+Each path writes the filter last through `block` in the same transaction. The Rust worker has
+nothing to flush at shutdown. A worker that does not
 find a torrent of its job asks the filter: a blocked one is done, and only the others have failed.
 
 Go keeps its buffer. Its own deletions can still be forgotten, and a job that Go takes over after Rust
@@ -2887,14 +2889,14 @@ The other checks of the crawler hold a part of it. `bitmagnet-dht-crawler-app/te
 starts Go's program and ours as they are released. Each crawls a DHT that is made up, saves into a
 database of its own, and has to do the same with every torrent.
 
-**Neither can reach anybody else.** The job `crawler-network` makes a network namespace that has the
-loopback device and no other, with PostgreSQL in it. All addresses of a public range belong to that
-namespace, so each node and peer has one of its own, and the crawlers need no switch that allows
-private addresses. Before a crawler starts, the test looks for other devices, and tries to reach
+**Neither can reach anybody else.** Each of `crawler-network` and `crawler-silence` makes a network
+namespace with PostgreSQL and only the loopback device in it. All addresses of a public range
+belong to that namespace, so each node and peer has its own address. The crawlers need no switch
+that allows private addresses. Before a crawler starts, the test looks for other devices, and tries to reach
 public and private addresses. If one of them can be reached, or if the kernel doesn't count those
-that can't, no crawler starts. At the end, two of the kernel's counts must be what they were: of what
-had no route, and of datagrams to a port where nobody listens. So each datagram went to a node of the
-made-up network, and nobody tried to send anything elsewhere. Without a node to begin with, both
+that can't, no crawler starts. At the end the kernel must have counted no more attempts without a
+route. When all crawlers live to the end it must also have counted no datagrams to a port where
+nobody listens. A crawler that ends early can still get a late reply. Without a node to begin with, both
 programs would ask those of the real network, so a test can't leave that setting out.
 
 A **world** says who is there and what they do, as plain data (`bitmagnet-crawler-network`). `network.rs`
@@ -2988,14 +2990,36 @@ that names all of it. In the model one torrent stands for all those that the sam
 the same jobs name. So a torrent without a job, or with one that came later, is a torrent of its own,
 and no step fits.
 
+### A database that falls silent
+
+The job `crawler-silence` runs each program with a database that accepts connections but stops
+answering. In `silence.rs` that happens during triage, during a batch and just after the first
+`COMMIT`. Rust also loses the answer to the pool's check when it returns that connection. Go
+doesn't make this check. Two more cases drop packets during a batch or after the client's send
+queues have emptied. Empty queues alone say nothing about replies still on their way.
+
+Each silence lasts at least 450 seconds. When packets are dropped, the test waits up to 1,300
+seconds in total to see a connection close. It restores traffic even if it saw none close.
+During a batch there must be torrents at risk. After a `COMMIT` a new session must see saved
+torrents before recovery. In the pool case the test must also see the connection close and
+the pool count a closure.
+
+Both programs must answer other nodes during the silence and save again by themselves afterwards.
+Rust must save every valid torrent that peers had already given it. It may retry a commit whose
+reply never arrived. After recovery the test checks Rust's totals. If fewer torrents count as
+saved than the database had, a batch must count as unknown in the lost reply case. The database
+must have at least as many torrents as Rust counts as saved. Go can give up a batch after three
+tries. The test reads no metrics from Go because it asks its database for them.
+
+`lost_client.rs` asks PostgreSQL alone how long it keeps the locks of a client that it can't reach any more. Which
+of its settings ends that depends on what it was doing.
+
 ### What this doesn't show
 
 - Anything about the real network: who is there, what they send, and how many of them answer.
 - Load, and how fast a crawler is. The worlds are small.
 - How often a crawler asks one node the same. `questions.rs` checks that, but it is switched off: it
   needs a change that comes later.
-- A database that falls silent. One that goes away refuses connections here, so a crawler hears of it
-  at once.
 - How long a crawler takes. In a network of a few nodes, both can take minutes until they ask a node for
   hashes again: only a node that hasn't answered for five seconds is asked, and an answer about its
   neighbours counts too. The campaign waits for that, and prints who was late and what it asked

@@ -16,11 +16,13 @@ mod database;
 mod door;
 mod enclosed;
 mod generated;
+mod lost_client;
 mod network;
 mod peer;
 mod questions;
 mod restarts;
 mod run;
+mod silence;
 mod small;
 #[allow(dead_code)] // Other programs' tests ask over HTTP.
 #[path = "../../../bitmagnet-program/tests/support/mod.rs"]

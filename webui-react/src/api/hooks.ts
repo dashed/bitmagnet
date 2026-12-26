@@ -36,13 +36,14 @@ export function useQuestion<Q extends Question>(
   request: Questions[Q][0],
   { again, enabled, keepPrevious, refreshSeconds }: QuestionOptions = {},
 ) {
-  const { data, dataUpdatedAt, error, isError, isFetching, isPending, isSuccess, refetch } =
-    useQuery({
-      ...questionOptions(useClient(), question, request, again),
-      enabled,
-      placeholderData: keepPrevious ? keepPreviousData : undefined,
-      refetchInterval: refreshSeconds ? refreshSeconds * 1000 : false,
-    });
+  const client = useClient();
+  const result = useQuery({
+    ...questionOptions(client, question, request, again),
+    enabled,
+    placeholderData: keepPrevious ? keepPreviousData : undefined,
+    refetchInterval: refreshSeconds ? refreshSeconds * 1000 : false,
+  });
+  const { data, dataUpdatedAt, error, isError, isFetching, isPending, isSuccess, refetch } = result;
 
   return {
     answer: data?.answer,
@@ -52,7 +53,9 @@ export function useQuestion<Q extends Question>(
     isError,
     isFetching,
     isPending,
+    isPlaceholderData: result.isPlaceholderData,
     isSuccess,
+    lastPage: client.lastPage(question),
     refetch,
     tookMs: data?.tookMs,
   };

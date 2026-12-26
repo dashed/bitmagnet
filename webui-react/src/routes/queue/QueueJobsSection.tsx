@@ -253,6 +253,8 @@ export function QueueJobsSection() {
     isError: isJobsError,
     isFetching: isJobsFetching,
     isPending: isJobsPending,
+    isPlaceholderData,
+    lastPage = Infinity,
     refetch: refetchJobs,
   } = useQuestion("jobs", { filters, limit, order, page }, { keepPrevious: true });
   const jobs = result?.items ?? EMPTY_JOBS;
@@ -271,6 +273,9 @@ export function QueueJobsSection() {
   const totalCount = result?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(totalCount / limit));
   const hasNextPage = result?.hasNextPage ?? page < totalPages;
+  // The rows may still belong to the preceding page. The limit applies to the page we ask for.
+  const advance = (current: number) => Math.min(current + 1, lastPage);
+  const atLimit = advance(page) === page;
   const tableLabels = {
     createdAt: t("queue.jobs.createdAt"),
     error: t("queue.jobs.error"),
@@ -489,6 +494,9 @@ export function QueueJobsSection() {
         </div>
       )}
 
+      {atLimit && !isPlaceholderData && hasNextPage ? (
+        <p role="status">{t("queue.jobs.pageLimit")}</p>
+      ) : null}
       <div className={styles["pagination"]}>
         <label>
           <span>{t("queue.jobs.pageSize")}</span>
@@ -517,8 +525,8 @@ export function QueueJobsSection() {
           </span>
           <button
             className={styles["secondaryButton"]}
-            disabled={!hasNextPage}
-            onClick={() => setPage((current) => current + 1)}
+            disabled={!hasNextPage || atLimit}
+            onClick={() => setPage(advance)}
             type="button"
           >
             {t("queue.jobs.next")}

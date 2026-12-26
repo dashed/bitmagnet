@@ -18,7 +18,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
-use bitmagnet_blocking::{blocked, delete_and_block};
+use bitmagnet_blocking::{blocked, delete_and_block, Doomed};
 use bitmagnet_bloom::{RandomDecrementStartSource, StableBloomFilter, StableBloomGeometry};
 use bitmagnet_db::Reader;
 use bitmagnet_model::InfoHash;
@@ -529,13 +529,13 @@ async fn process(url: &str) -> Result<()> {
             .collect::<Result<Vec<InfoHash>>>()?;
         let done = match mistake.as_str() {
             // The second is a mistake of Go's.
-            "" | "skips-after-a-failure" => delete_and_block(&pool, &hashes)
+            "" | "skips-after-a-failure" => delete_and_block(&pool, Doomed::AskedFor(&hashes))
                 .await
                 .map_err(anyhow::Error::from),
             "refuses-everything" => Err(anyhow!("refused")),
             "keeps-what-failed" => {
                 kept.extend(hashes);
-                let done = delete_and_block(&pool, &kept).await;
+                let done = delete_and_block(&pool, Doomed::AskedFor(&kept)).await;
                 if done.is_ok() {
                     kept.clear();
                 }
@@ -571,7 +571,7 @@ async fn broken(pool: &PgPool, hashes: &[InfoHash], mistake: &str) -> Result<()>
         .await?;
     let Some((oid, bytes)) = read else {
         transaction.rollback().await?;
-        return Ok(delete_and_block(pool, hashes).await?);
+        return Ok(delete_and_block(pool, Doomed::AskedFor(hashes)).await?);
     };
     if mistake == "reads-before-the-wait" {
         sqlx::raw_sql(lock).execute(&mut *transaction).await?;

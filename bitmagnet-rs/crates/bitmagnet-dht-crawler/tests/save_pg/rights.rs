@@ -9,7 +9,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bitmagnet_blocking::delete_and_block;
+use bitmagnet_blocking::{delete_and_block, Doomed};
 use bitmagnet_db::{check_rights, RightsError};
 use bitmagnet_dht::{dht_scrape_channel, ScrapeBloomFilter};
 use bitmagnet_dht_crawler::{
@@ -129,7 +129,11 @@ async fn everything(
         save(database, &torrent).await?;
         save(database, &torrent).await?;
         save_source(database, &torrent).await?;
-        delete_and_block(pool, &[InfoHash::new(*hash.as_bytes())]).await?;
+        delete_and_block(
+            pool,
+            Doomed::CrawlerBlock(&[InfoHash::new(*hash.as_bytes())]),
+        )
+        .await?;
         filter.filter(&[hash]).await?;
     }
     Ok(())
@@ -218,9 +222,12 @@ async fn a_filter_that_another_role_made_needs_a_grant() {
             .expect("change a right");
     };
     let (blocked, other) = (torrent("blocked").info_hash, torrent("other").info_hash);
-    delete_and_block(&database.pool, &[InfoHash::new(*blocked.as_bytes())])
-        .await
-        .expect("another role makes the filter");
+    delete_and_block(
+        &database.pool,
+        Doomed::CrawlerBlock(&[InfoHash::new(*blocked.as_bytes())]),
+    )
+    .await
+    .expect("another role makes the filter");
     let object: i64 = sqlx::query_scalar("SELECT oid::bigint FROM bloom_filters")
         .fetch_one(&database.pool)
         .await
@@ -253,9 +260,12 @@ async fn a_filter_that_another_role_made_needs_a_grant() {
     .await;
     assert_eq!(missing(&database).await, Vec::<String>::new());
     assert_eq!(filter.filter(&[blocked, other]).await.unwrap(), [other]);
-    delete_and_block(&database.crawler_pool, &[InfoHash::new(*other.as_bytes())])
-        .await
-        .expect("block one more");
+    delete_and_block(
+        &database.crawler_pool,
+        Doomed::CrawlerBlock(&[InfoHash::new(*other.as_bytes())]),
+    )
+    .await
+    .expect("block one more");
     assert_eq!(filter.filter(&[blocked, other]).await.unwrap(), []);
     database.drop().await;
 }

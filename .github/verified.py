@@ -103,6 +103,7 @@ COUNTS = {
         "test",
         "which images have changed",
         "whole crawlers on a made-up DHT",
+        "whole crawlers whose database falls silent",
     },
     "schema-migrator.yml": {
         "bounded CLI and dependency contract",
