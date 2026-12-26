@@ -1,4 +1,4 @@
-import type { IncompleteBackend, Operation, OperationName } from "./backend";
+import type { Backend, Choice, OperationName } from "./backend";
 import { ApiError, type EndOfPage, endsPage, IS_A_NO, SIGNED_OUT } from "./failure";
 import type { Change, Changes, Question, Questions } from "./types";
 
@@ -35,7 +35,7 @@ function parse(text: string): unknown {
 }
 
 export function createClient(
-  backend: IncompleteBackend,
+  choice: Choice,
   origin: string,
   send: Send = (url, init) => fetch(url, init),
 ): Client {
@@ -45,16 +45,8 @@ export function createClient(
   async function call(name: OperationName, request: never, signal?: AbortSignal): Promise<unknown> {
     signal?.throwIfAborted();
 
-    const operation = backend.operations[name] as Operation<never, unknown> | undefined;
-
-    if (!operation) {
-      throw new ApiError({
-        message: `The server can't do this yet: ${name}.`,
-        reason: "refused",
-        temporary: false,
-      });
-    }
-
+    const backend = choice[name] as Backend;
+    const operation = backend.operations[name];
     const { body, method, path } = operation.ask(request);
     const stop = new AbortController();
     const cancel = () => stop.abort();

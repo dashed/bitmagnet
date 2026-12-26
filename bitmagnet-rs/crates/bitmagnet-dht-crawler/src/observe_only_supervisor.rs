@@ -215,6 +215,7 @@ impl DhtCrawlerObserveOnlyObservabilityHandle {
                 ping: self.maintenance.ping.snapshot(),
                 find_node: self.maintenance.find_node.snapshot(),
                 sample_infohashes_worker: self.maintenance.sample_infohashes_worker.snapshot(),
+                tried_info_hashes: self.maintenance.tried_info_hashes.counts(),
                 oldest_find: self.maintenance.oldest_find.snapshot(),
                 oldest_ping: self.maintenance.oldest_ping.snapshot(),
                 bootstrap_ping: self.maintenance.bootstrap_ping.snapshot(),
