@@ -147,4 +147,3 @@ edits = [
 caught_by = [
   { program = "worker_pg", test = "torrents_that_a_sole_worker_cannot_reproduce_fail_once_and_alone", message = '("pending", 0, 2, 0)' },
 ]
-
