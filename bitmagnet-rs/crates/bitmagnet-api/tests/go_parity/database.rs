@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use bitmagnet_campaign::prelude::*;
 use bitmagnet_fts::{Tsvector, TsvectorWeight};
-use ephyra::prelude::*;
 use sqlx::PgPool;
 
 /// The words that names and files are made of. Many torrents have one in common, so searches find
