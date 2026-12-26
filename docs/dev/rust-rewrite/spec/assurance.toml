@@ -39,6 +39,14 @@ next = "The claim. GraphQL's go with [#44](https://github.com/dashed/bitmagnet/i
 guarantees = ["commit-outcome"]
 
 [[abstraction]]
+name = "A batch that is saved in parts"
+owner = "bitmagnet-rs/crates/bitmagnet-db/src/save_in_parts.rs"
+rules_out = "One bad item that costs the others, a batch given up because the database was busy, one that may be saved and is counted as refused, an item that ends twice or never"
+state = "No program uses it yet. What follows from a try is decided in `bitmagnet-save-tries`, which is made so that it can be translated into Lean. `save_error.rs` says what an error means."
+next = "The writers of the importer, with its next pull request for [#40](https://github.com/dashed/bitmagnet/issues/40). Then those of the crawler, with [#230](https://github.com/dashed/bitmagnet/issues/230). They have a loop of their own until then."
+guarantees = ["crawler-save"]
+
+[[abstraction]]
 name = "One order for all locks"
 owner = "bitmagnet-rs/crates/bitmagnet-db/src/write.rs"
 rules_out = "Two transactions that wait for each other, also through a third one or through a second connection of the same program"
@@ -530,8 +538,8 @@ spec = ["docs/dev/rust-rewrite/spec/program_frame.spock"]
 programs = ["bitmagnet-api", "bitmagnet-dht-crawler-app", "bitmagnet-dht-observe", "bitmagnet-filesearch", "bitmagnet-processor", "bitmagnet-search", "bitmagnet-torznab"]
 levels = [1, 2, 3]
 evidence = ["model program_frame::*", "driver program_frame::*"]
-bounds = "3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. The metrics server and the signals are played by the driver. Real signals have a few fixed cases, and so have the gRPC server and the comparison of a request's limit with the stop."
-bypasses = "All other programs, also the `process_torrent` worker of `bitmagnet-processor`. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock. For such a start there is `Start::blocking`. A task that blocks its thread also holds up the one that it woke last, as tokio gives that to no other thread. The frame itself is not such a task."
+bounds = "3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. One client at a time, whose answer is longer than what the kernel takes, so that it is still being written when the stop comes. That is not tried with gRPC, see [#336](https://github.com/dashed/bitmagnet/issues/336). The metrics server and the signals are played by the driver. Real signals have a few fixed cases, and so have the gRPC server and the comparison of a request's limit with the stop."
+bypasses = "All other programs, also the `process_torrent` worker of `bitmagnet-processor`. The metrics: their server ends last and waits for nobody, so whoever asks for them at that moment may get a closed connection. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock. For such a start there is `Start::blocking`. A task that blocks its thread also holds up the one that it woke last, as tokio gives that to no other thread. The frame itself is not such a task."
 state = "Work can't be made without the stop, and `main` can only return an end that the frame has made."
 missing = "For level 5, a proof about the code that decides what the frame does next. How it shares out the time is proven, see `stop-times`."
 change = "What the frame does after a signal, an end or a limit becomes a function without Tokio. The other programs move in one after the other."
@@ -796,8 +804,8 @@ programs = ["bitmagnet-processor"]
 levels = [1, 2, 3]
 evidence = ["model sole_settlement::*", "model lost_replies::*", "driver lost_replies::*", "trace sole_settlement/*", "test worker_pg::committed_effects::*"]
 bounds = "Three torrents, two crashes or three faults."
-missing = "The rule for any number of torrents and faults, and a proof about the code that decides."
-change = "What to do with each torrent of a job is decided by a function without a database, and one place carries it out."
+missing = "The worker doesn't use the crate `bitmagnet-job-plan` yet, which decides what becomes of each torrent. The rule for any number of torrents is proven for that crate alone, see `bitmagnet-proofs/JobPlan`. Nothing is proven about any number of faults."
+change = "The worker asks that crate, and has no other way to call a job done."
 technique = "`spock prove` for every size, then Aeneas or Kani on that function."
 accept = "The decision is a pure function with a proof that its parts are exactly the job's torrents."
 priority = "P1"
@@ -1007,6 +1015,7 @@ target = 5
 
 [[guarantee]]
 id = "commit-outcome"
+rules = ["save-outcome"]
 part = "Classification and deletion"
 promise = "A commit whose reply is lost counts as unknown, never as done or as rolled back"
 owner = ["bitmagnet-rs/crates/bitmagnet-db/src/bounded.rs"]
