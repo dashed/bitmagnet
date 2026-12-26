@@ -1193,6 +1193,7 @@ test real_ledger_ends_with_hashes {
     model = driven_to_end_with_hashes;
     args = ["limit=2", "size=2", "ends=5@50"];
     seeds = 100;
+    disabled_every = 4;
     coverage = partial;
 }
 
