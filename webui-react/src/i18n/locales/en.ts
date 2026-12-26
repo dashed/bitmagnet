@@ -474,6 +474,7 @@ const en = {
       next: "Next",
       notRun: "Not run",
       orderBy: "Order by",
+      pageLimit: "More jobs match. Use the filters to narrow the list.",
       pageSize: "Page size",
       pageStatus: "Page {{page}} of {{totalPages}}",
       payload: "Payload",

@@ -43,8 +43,10 @@ function post<Path extends PathsWith<"post">, Request, Answer>(
   path: Path,
   body: (request: Request) => BodyOf<paths[Path]["post"]>,
   read: (answer: AnswerOf<paths[Path]["post"]>) => Answer,
+  limits: Pick<Operation<Request, Answer>, "lastPage"> = {},
 ): Operation<Request, Answer> {
   return {
+    ...limits,
     ask: (request) => ({ body: body(request), method: "POST", path }),
     read: (answer) => read(answer as never),
   };
@@ -407,6 +409,8 @@ export const json: Backend<Ready> = {
         items: items.map(job),
         total,
       }),
+      // QueueJobsRequest.page in OpenAPI. The answer counts the next row even here.
+      { lastPage: 10_000 },
     ),
     pathGroups: post(
       "/api/files/paths/search",

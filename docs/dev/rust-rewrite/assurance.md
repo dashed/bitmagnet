@@ -76,7 +76,8 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Queue | [A claimed job runs unless it is late, can't be counted, or its last claim was lost. What its handler says decides how it ends, and each new try leaves one less](#job-settlement) | L5 | L5 | P0 |
 | Classification and deletion | [A commit whose reply is lost counts as unknown, never as done or as rolled back](#commit-outcome) | L1, L2 | L4 | P0 |
 | Classification and deletion | [Transactions that are written with `Write` never wait for each other in a circle](#lock-order) | L1, L2, L3 | L5 | P1 |
-| Classification and deletion | [A torrent that the classifier deletes goes away, and no other, nor one that changed since it was read](#deletions) | L1, L2, L3 | L4 | P1 |
+| Classification and deletion | [A torrent that the classifier deletes goes away, and no other, nor one that changed since it was read](#deletions) | L1, L2, L3, L4 | L4 | P1 |
+| Classification and deletion | [Only unchanged torrents with the required locks are accepted. Each retry considers fewer hashes and each distinct hash gets one answer.](#version-decision) | L5 | L5 | P1 |
 | Classification and deletion | [A result is saved only for the version of the torrent that it was made from, and one row is left](#fresh-classification) | L1, L2, L3 | L3 | P1 |
 | Classification and deletion | [What a user is told of a deletion, a tag, a reprocess or a purge is true, a refused request changed nothing, and only an import brings a deleted torrent back](#user-changes) | L1, L2, L3 | L4 | P1 |
 | Classification and deletion | [The hash of a deleted torrent is in the filter once the deletion is reported, whoever else writes it and whatever is killed](#blocked-stays-blocked) | L1, L2, L3 | L4 | P1 |
@@ -1070,7 +1071,7 @@ A commit whose reply is lost counts as unknown, never as done or as rolled back.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/bounded.rs`
 - **Programs:** `bitmagnet-processor`
-- **Choke points:** Semguard's rule [`save-outcome`](../../../bitmagnet-rs/.semguard/rules/save-outcome.dl); `\b(pool(\(\))?|connection)\s*\.begin(_with)?\(` only in `bitmagnet-blocking/src/filter.rs`, `bitmagnet-commit-trace/src/observer.rs`, `bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-graphql/src/schema/torrent_tag_mutations.rs`
+- **Choke points:** Semguard's rule [`save-outcome`](../../../bitmagnet-rs/.semguard/rules/save-outcome.dl); `\b(pool(\(\))?|connection)\s*\.begin(_with)?\(` only in `bitmagnet-blocking/src/deletion.rs`, `bitmagnet-commit-trace/src/observer.rs`, `bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-graphql/src/schema/torrent_tag_mutations.rs`
 - **Ways around it:** Everybody who begins a transaction with sqlx: the files under `only_in`. One of them is no program's: `observer.rs` is a tool for tests, and writes only to a test database that is thrown away.
 - **Now:** L1, L2. The drivers lose replies on the commits of the real `process_torrent` worker, and those of `crawler_save.spock` on the crawler's. Both take a lost reply as unknown. The crawler and the worker commit through this owner, the worker's claim too. Two tests of its own lose a reply too, `a_commit_without_an_answer_is_unknown` and `a_write_says_what_became_of_it`.
 - **Specification:** `docs/dev/rust-rewrite/spec/lost_replies.spock`
@@ -1109,34 +1110,54 @@ Transactions that are written with `Write` never wait for each other in a circle
 
 A torrent that the classifier deletes goes away, and no other, nor one that changed since it was read.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs`, `bitmagnet-rs/crates/bitmagnet-blocking/src/filter.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-blocking/src/deletion.rs`, `bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs`, `bitmagnet-rs/crates/bitmagnet-blocking/src/filter.rs`
 - **Programs:** `bitmagnet-processor`
-- **Choke points:** `DELETE FROM (public\.)?torrents\b` only in `bitmagnet-blocking/src/filter.rs`, `bitmagnet-blocking/src/versions.rs`
+- **Choke points:** Semguard's rule [`deletions`](../../../bitmagnet-rs/.semguard/rules/deletions.dl); `DELETE FROM (public\.)?torrents\b` only in `bitmagnet-blocking/src/deletion.rs`; `Doomed::AskedFor\b` only in `bitmagnet-graphql/src/schema/torrent_delete_mutations.rs`; `Doomed::CrawlerBlock\b` only in `bitmagnet-dht-crawler/src/blocked_torrents.rs`
 - **Ways around it:** none known
-- **Now:** L1, L2, L3.
+- **Now:** L1, L2, L3, L4.
 - **Specification:** `docs/dev/rust-rewrite/spec/delete_jobs.spock`, `bitmagnet-lean/Bitmagnet/Blocking/Versions.lean`
 - **Evidence:** `model delete_jobs::*`, `driver delete_jobs::*`, `theorem Bitmagnet.Blocking.Versions.*`, `test bitmagnet_blocking::versions::beside_lean::*`
 - **Runs too, and counts for no level:** `generated deletes`, `test worker_pg::deletes::*`, `generated versions`
 - **Refused:** L2: 6 in the same campaigns; L3: 8 in the same campaigns
 - **About the controls:** In the same campaigns, and bugs planted in the Rust code, one at a time and started by hand: those of [`delete-jobs`](spec/planted/delete-jobs.toml), those of `stale-results` that delete, and those of [`versioned-mutation`](spec/planted/versioned-mutation.toml), in `hold_unchanged` and in the loader that reads the versions
 - **Bounds:** None for the theorems, but they take it that the versions come from the same snapshot as the rows that are classified, and that no transaction number comes back between a read and its comparison, for which 2^32 transactions would have to begin. Three torrents and one job at a time in the model, 27 histories for each setup, 80 generated ones, and 1,500 generated histories of other transactions beside `hold_unchanged`. A torrent of which someone is writing a source is not deleted but classified again. `delete_and_block`, which takes a bare hash, still waits for that, and with a scrape of several torrents the two can deadlock. Then PostgreSQL ends one of them after a second: reproduced with the SQL of both, not with the programs. It is rare and loses no torrent. Either the job has used up one attempt and runs again, or the counts of that scrape are missing ([#230](https://github.com/dashed/bitmagnet/issues/230)).
-- **Missing:** A proof about the SQL itself: the theorems are about a definition in Lean that says what the statements do, and a comparison tries some orders of steps. Types that keep a deletion apart that a user asked for (no version) from one that the classifier decided (with a version).
-- **Architecture:** One statement, whose parameter says who decided.
+- **Missing:** A proof about the SQL itself: the theorems are about a definition in Lean that says what the statements do, and a comparison tries some orders of steps.
+- **Architecture:** Done: one statement, in one file, and a parameter that says who decided.
 - **Way to L4:** Lean proves the rule of versions for any number of writers, about a definition that is compared with the code. Types for the parameter.
 - **Done when:** `DELETE FROM torrents` is left in one file, and a classifier's deletion without a version does not compile.
 - **Depends on:** [#47](https://github.com/dashed/bitmagnet/issues/47), [#101](https://github.com/dashed/bitmagnet/issues/101)
+
+### version-decision
+
+Only unchanged torrents with the required locks are accepted. Each retry considers fewer hashes and each distinct hash gets one answer..
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-unchanged/src/lib.rs`
+- **Programs:** `bitmagnet-processor`
+- **Ways around it:** none known
+- **Now:** L5. The classifier uses the same Rust decision for saves and deletions. A deletion also requires the hint lock. The transaction supplies the versions and the locks each round.
+- **Specification:** `bitmagnet-proofs/Unchanged/Promises.lean`
+- **Evidence:** `proof bitmagnet_unchanged.*`
+- **Proven:** The request lists precisely the hashes still awaiting a decision (`proof bitmagnet_unchanged.it_asks_for_those_that_are_left`); Each reachable round implements the specified decision for the reported locks and current versions (`proof bitmagnet_unchanged.every_round`); Each accepted hash has a current version matching a version read for it, with the locks required for this operation (`proof bitmagnet_unchanged.only_what_was_read_is_written`); The terminal held, changed and gone lists together contain each input hash exactly once (`proof bitmagnet_unchanged.nothing_is_lost`); With no hashes left to ask for, none is held and each input hash occurs once among changed and gone (`proof bitmagnet_unchanged.nothing_is_lost_without_a_lock`); A retry strictly decreases the number of remaining hashes (`proof bitmagnet_unchanged.fewer_each_time`); When all remaining versions and locks satisfy the rule, the round accepts them all (`proof bitmagnet_unchanged.what_is_fine_goes_through`)
+- **Refused:** 10 bugs planted in the code by [`planted/unchanged.toml`](spec/planted/unchanged.toml), when somebody starts them
+- **About the controls:** Ten changes to the decision are checked both by the Rust tests and by translating the changed crate and replaying the proofs.
+- **Bounds:** The proofs cover every reachable round for one fixed operation and any number of inputs. For a repeated hash the first occurrence determines its version. The conclusions concern the supplied values. They rely on the translation by Charon and Aeneas.
+- **Missing:** The SQL that reads versions, takes locks, rolls back and commits remains outside this proof. See fresh-classification and deletions for the database checks and assumptions on writers.
+- **Architecture:** The decision is in a separate Rust crate without dependencies.
+- **Way to L5:** Lean proves safety, accounting and progress for the translated Rust functions.
+- **Done when:** The translation matches the crate. Lean checks the seven results and each planted error breaks a proof and a Rust test.
+- **Depends on:** [#48](https://github.com/dashed/bitmagnet/issues/48)
 
 ### fresh-classification
 
 A result is saved only for the version of the torrent that it was made from, and one row is left.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs`, `bitmagnet-rs/crates/bitmagnet-processor/src/persist.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-unchanged/src/lib.rs`, `bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs`, `bitmagnet-rs/crates/bitmagnet-processor/src/persist.rs`
 - **Programs:** `bitmagnet-processor`
 - **Choke points:** `(INSERT INTO|UPDATE|DELETE FROM) (public\.)?torrent_contents\b` only in `bitmagnet-processor/src/persist.rs`
 - **Ways around it:** Go's worker, for as long as it runs. It adds a row to `torrent_contents` without a lock on the torrent, so if both workers classify a torrent at the same time, both rows can stay: `known_limit_go_leaves_two_rows` shows it with the real workers, and `known_limit_go_adds_an_association` in Lean. Two Rust workers leave one row.
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/stale_results.spock`, `docs/dev/rust-rewrite/spec/same_torrent.spock`, `bitmagnet-lean/Bitmagnet/Blocking/Versions.lean`
-- **Evidence:** `model stale_results::*`, `driver stale_results::*`, `model same_torrent::*`, `driver same_torrent::*`, `theorem Bitmagnet.Blocking.Versions.*`, `test bitmagnet_blocking::versions::beside_lean::*`
+- **Evidence:** `proof bitmagnet_unchanged.*`, `model stale_results::*`, `driver stale_results::*`, `model same_torrent::*`, `driver same_torrent::*`, `theorem Bitmagnet.Blocking.Versions.*`, `test bitmagnet_blocking::versions::beside_lean::*`
 - **Runs too, and counts for no level:** `test worker_pg::stale::*`, `generated versions`, `test writer_load_pg::the_version_is_that_of_the_rows_that_were_loaded`
 - **Refused:** L2: 22 in the same campaigns; L3: 7 in the same campaigns
 - **About the controls:** In the same campaigns, and bugs planted in the Rust code, one at a time and started by hand: those of [`stale-results`](spec/planted/stale-results.toml) and [`versioned-mutation`](spec/planted/versioned-mutation.toml), in `hold_unchanged` and in the loader that reads the versions
@@ -1180,10 +1201,10 @@ The hash of a deleted torrent is in the filter once the deletion is reported, wh
 - **Runs too, and counts for no level:** `generated blocked_histories`
 - **Refused:** L2: 19 in the same campaigns; L3: 5 in the same campaigns
 - **Bounds:** The filter forgets on purpose, so a hash can leave it again after some thousand others. One or two of our processes beside one of Go, and a few hashes.
-- **Missing:** For level 4, a deletion that a user asked for and one of the classifier are two statements. Whoever has the filter's lock can only write the filter and commit already.
-- **Architecture:** One statement, whose parameter says who decided, see `deletions`.
+- **Missing:** For level 4: inside `bitmagnet-blocking`, a deletion that blocks nothing still compiles. Three functions there call the one statement, and each writes the filter afterwards. Whoever has the filter's lock can only write the filter and commit already.
+- **Architecture:** The statement gives back what it has deleted, as a value that only the filter takes.
 - **Way to L4:** Types for the parameter.
-- **Done when:** `DELETE FROM torrents` is left in one file.
+- **Done when:** A deletion that doesn't block does not compile.
 - **Depends on:** [#34](https://github.com/dashed/bitmagnet/issues/34), [#101](https://github.com/dashed/bitmagnet/issues/101)
 
 ### filter-cells

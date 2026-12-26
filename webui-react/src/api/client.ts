@@ -12,6 +12,8 @@ export type Outcome = "done" | "partly" | "unknown";
 
 /** The one way from the app to a server. */
 export type Client = {
+  /** The selected server's page limit for this question, if any. */
+  lastPage: (question: Question) => number | undefined;
   /** Ends with an answer or an `ApiError`, or with the reason of `signal` once that is aborted. */
   ask: <Q extends Question>(
     question: Q,
@@ -45,11 +47,16 @@ export function createClient(
   const listeners = new Set<() => void>();
   let end: EndOfPage | null = null;
 
+  function selected(name: OperationName) {
+    const backend = choice[name] as Backend;
+
+    return { backend, operation: backend.operations[name] };
+  }
+
   async function call(name: OperationName, request: never, signal?: AbortSignal): Promise<unknown> {
     signal?.throwIfAborted();
 
-    const backend = choice[name] as Backend;
-    const operation = backend.operations[name];
+    const { backend, operation } = selected(name);
     const { body, method, path } = operation.ask(request);
     const stop = new AbortController();
     const cancel = () => stop.abort();
@@ -113,6 +120,7 @@ export function createClient(
   }
 
   return {
+    lastPage: (question) => selected(question).operation.lastPage,
     ask: (question, request, signal) => call(question, request as never, signal) as never,
     change: async (change, request) => {
       for (let left = Infinity; ; ) {

@@ -9,6 +9,8 @@ export type HttpRequest = { body?: unknown; method: "GET" | "POST"; path: string
  * so neither can forget its time limit, its end or its errors.
  */
 export type Operation<Request, Answer> = {
+  /** The highest page the server accepts, even if there are more rows. */
+  readonly lastPage?: number;
   ask: (request: Request) => HttpRequest;
   read: (body: unknown, request: Request) => Answer;
 };
