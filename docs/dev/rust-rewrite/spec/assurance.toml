@@ -1506,7 +1506,7 @@ spec = ["docs/dev/rust-rewrite/spec/delete_jobs.spock", "bitmagnet-lean/Bitmagne
 programs = ["bitmagnet-processor"]
 levels = [1, 2, 3, 4]
 evidence = ["model delete_jobs::*", "driver delete_jobs::*", "generated deletes", "test worker_pg::deletes::*", "theorem Bitmagnet.Blocking.Versions.*", "generated versions", "test bitmagnet_blocking::versions::beside_lean::*"]
-by_construction = "The statement is private to `deletion.rs`. The classifier's deletion goes through `UnchangedTorrents`, which takes a version for each torrent, so hashes alone don't compile. `delete_and_block` takes a `Doomed`, which says that a user asked for it or that the metadata is banned, and in the programs only one file makes each of the two. `delete_seen` takes the time at which the user saw that each torrent was created."
+by_construction = "The statement is private to `deletion.rs`. The classifier's deletion goes through `UnchangedTorrents`, which takes a version for each torrent, so hashes alone don't compile. `delete_and_block` takes a `Doomed`, which distinguishes a direct user request from a crawler block. The checks below restrict each constructor to its adapter. They do not prove the reason a caller gives. `delete_seen` takes the time at which the user saw that each torrent was created."
 controls = "In the same campaigns, and bugs planted in the Rust code, one at a time and started by hand: those of [`delete-jobs`](spec/planted/delete-jobs.toml), those of `stale-results` that delete, and those of [`versioned-mutation`](spec/planted/versioned-mutation.toml), in `hold_unchanged` and in the loader that reads the versions"
 bounds = "None for the theorems, but they take it that the versions come from the same snapshot as the rows that are classified, and that no transaction number comes back between a read and its comparison, for which 2^32 transactions would have to begin. Three torrents and one job at a time in the model, 27 histories for each setup, 80 generated ones, and 1,500 generated histories of other transactions beside `hold_unchanged`. A torrent of which someone is writing a source is not deleted but classified again. `delete_and_block`, which takes a bare hash, still waits for that, and with a scrape of several torrents the two can deadlock. Then PostgreSQL ends one of them after a second: reproduced with the SQL of both, not with the programs. It is rare and loses no torrent. Either the job has used up one attempt and runs again, or the counts of that scrape are missing ([#230](https://github.com/dashed/bitmagnet/issues/230))."
 missing = "A proof about the SQL itself: the theorems are about a definition in Lean that says what the statements do, and a comparison tries some orders of steps."
@@ -1519,7 +1519,7 @@ needs = ["[#47](https://github.com/dashed/bitmagnet/issues/47)", "[#101](https:/
 [guarantee.only_in]
 'DELETE FROM (public\.)?torrents\b' = ["bitmagnet-blocking/src/deletion.rs"]
 'Doomed::AskedFor\b' = ["bitmagnet-graphql/src/schema/torrent_delete_mutations.rs"]
-'Doomed::Banned\b' = ["bitmagnet-dht-crawler/src/blocked_torrents.rs"]
+'Doomed::CrawlerBlock\b' = ["bitmagnet-dht-crawler/src/blocked_torrents.rs"]
 
 [[guarantee]]
 id = "fresh-classification"

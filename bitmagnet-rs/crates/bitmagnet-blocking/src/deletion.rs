@@ -13,7 +13,7 @@ use crate::filter::{block, BlockError, LIMITS_SQL};
 const BEGIN_SQL: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 const DELETE_SQL: &str = "DELETE FROM public.torrents WHERE info_hash = ANY($1::bytea[])";
 
-/// Torrents that are to go whatever they are by now, and why that doesn't matter.
+/// A direct request to block hashes and remove any matching torrents.
 ///
 /// A classifier's decision is not among these. It is about what the classifier has read, so it
 /// needs the version of that, and [`UnchangedTorrents`](crate::UnchangedTorrents) asks for it. Hashes
@@ -28,14 +28,15 @@ const DELETE_SQL: &str = "DELETE FROM public.torrents WHERE info_hash = ANY($1::
 pub enum Doomed<'a> {
     /// A user has named these hashes.
     AskedFor(&'a [InfoHash]),
-    /// Their metadata is banned. It never changes, since the info hash is made from it.
-    Banned(&'a [InfoHash]),
+    /// The crawler has requested a block. This covers both a metadata decision
+    /// and a second hash of a torrent the crawler has already filtered out.
+    CrawlerBlock(&'a [InfoHash]),
 }
 
 impl Doomed<'_> {
     /// Each once, and sorted.
     fn info_hashes(self) -> BTreeSet<InfoHash> {
-        let (Self::AskedFor(info_hashes) | Self::Banned(info_hashes)) = self;
+        let (Self::AskedFor(info_hashes) | Self::CrawlerBlock(info_hashes)) = self;
         info_hashes.iter().copied().collect()
     }
 }
