@@ -1047,6 +1047,7 @@ driver metadata_admission::real_lookups                              works  ok i
 driver metadata_admission::real_lookups_to_every_corner              works  ok in 60 runs, 6 of 6 actions
 driver metadata_admission::bug_real_lookups_ask_on_after_a_refusal   works  diverges
 driver metadata_admission::bug_real_lookups_block_what_cant_be_saved works  diverges
+driver metadata_admission::bug_real_lookups_count_a_busy_peer_as_a_failed_one works  diverges
 driver metadata_admission::bug_real_lookups_refuse_everything        works  refused_enabled at State::finds
 
 driver stage_ledger::real_ledger                                  works  ok in 200 runs, 12 of 12 actions

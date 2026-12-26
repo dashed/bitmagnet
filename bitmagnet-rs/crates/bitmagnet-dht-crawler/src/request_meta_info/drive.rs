@@ -35,8 +35,16 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The peer that is being asked, and the way to it.
-type Waiting = Arc<Mutex<Option<(SocketAddr, DuplexStream)>>>;
+/// The peer whose turn it is.
+struct Asked {
+    peer: SocketAddr,
+    /// The way to it.
+    stream: DuplexStream,
+    /// Says that too many wait for its address already.
+    is_busy: oneshot::Sender<()>,
+}
+
+type Waiting = Arc<Mutex<Option<Asked>>>;
 
 /// Whoever leaves takes the question along.
 struct Leaves(Waiting);
@@ -47,7 +55,7 @@ impl Drop for Leaves {
     }
 }
 
-/// The real requester. Its connections lead to the driver.
+/// The real requester. Its connections lead to the driver, who also says if an address is busy.
 struct Network {
     requester: DhtPeerWireMetaInfoRequester,
     waiting: Waiting,
@@ -62,12 +70,24 @@ impl DhtMetaInfoRequester for Network {
         peer: SocketAddr,
     ) -> Result<DhtHeldInfo, DhtMetaInfoFailure> {
         // Both sides have room for a whole conversation.
-        let (ours, theirs) = duplex(1 << 20);
-        *lock(&self.waiting) = Some((peer, theirs));
+        let (ours, stream) = duplex(1 << 20);
+        let (is_busy, busy) = oneshot::channel();
+        *lock(&self.waiting) = Some(Asked {
+            peer,
+            stream,
+            is_busy,
+        });
         let _leaves = Leaves(Arc::clone(&self.waiting));
-        let answer = self.requester.request_through(info_hash, peer, ours).await;
+        let answer = self.requester.request_through(info_hash, peer, ours);
+        let answer = tokio::select! {
+            answer = answer => answer,
+            Ok(()) = busy => Err(DhtMetaInfoFailure::new(Reason::Busy, "its address is busy")),
+        };
         answer.map_err(|failure| match (self.bug.as_deref(), failure.reason()) {
             (Some("asks-on-after-a-refusal"), reason) if then(reason) != Then::AskAnother => {
+                DhtMetaInfoFailure::of_peer(failure)
+            }
+            (Some("counts-a-busy-peer-as-a-failed-one"), Reason::Busy) => {
                 DhtMetaInfoFailure::of_peer(failure)
             }
             (Some("blocks-what-it-cant-save"), Reason::Odd(_)) => {
@@ -114,8 +134,8 @@ impl DhtInfoHashBlocker for Blocker {
 
 struct Lookup {
     peers: Vec<SocketAddr>,
-    /// How many of them have answered.
-    asked: usize,
+    /// Which of them have had their turn so far, from 1 on, and their answers.
+    had: Vec<(usize, String)>,
     in_time: Option<usize>,
     was_stopped: bool,
     /// Once it is over: whether the hash may come again soon.
@@ -207,6 +227,23 @@ impl Lookup {
         self.stage.is_finished()
     }
 
+    /// How many peers have not had a turn yet, and who gets another one after them.
+    fn turns_left(&self) -> (usize, Vec<usize>) {
+        let peers = self.peers.len();
+        let first = &self.had[..self.had.len().min(peers)];
+        let busy = first.iter().filter(|(_, answer)| answer == "IsBusy");
+        let again = busy.skip(self.had.len() - first.len());
+        (
+            peers - first.len(),
+            again.map(|(place, _)| *place).collect(),
+        )
+    }
+
+    fn place_of(&self, peer: SocketAddr) -> usize {
+        let place = self.peers.iter().position(|other| *other == peer);
+        place.expect("one of the peers of this hash") + 1
+    }
+
     /// What the stage has counted it as.
     fn outcome(&self) -> Value {
         let stats = self.stats.snapshot();
@@ -219,6 +256,7 @@ impl Lookup {
         if stats.all_peers_failed + stats.out_of_time > 0 {
             outcomes.push(match self.comes_again {
                 Some(true) => "NoRoom",
+                _ if stats.peer_occurrences_busy > 0 => "StayedBusy",
                 _ => "NoPeer",
             });
         }
@@ -232,7 +270,9 @@ impl Lookup {
                 json!("Unwanted")
             }
             ["Saved"] if left == [0, 0] => json!("Saved"),
-            ["NoPeer" | "NoRoom"] if left == [0, 0] && is_late == self.in_time.is_some() => {
+            ["NoPeer" | "NoRoom" | "StayedBusy"]
+                if left == [0, 0] && is_late == self.in_time.is_some() =>
+            {
                 json!(outcomes[0])
             }
             _ => json!(format!("{outcomes:?}, and it counts {stats:?}")),
@@ -281,15 +321,25 @@ impl Crawler {
         if self.blocker.is_asked() {
             return json!("Blocks");
         }
-        let waiting = lock(&self.waiting);
-        match (&*waiting, lookup.peers.get(lookup.asked)) {
-            (Some((peer, _)), Some(next)) if peer == next => json!({ "Asks": {
-                "left": lookup.peers.len() - lookup.asked,
-                "lacked_room": lookup.stats.snapshot().request_attempts_no_memory > 0,
-            }}),
-            (Some((peer, _)), _) => json!(format!("it asks {peer}, whose turn it isn't")),
-            (None, _) => json!("it waits for nobody"),
+        let Some(asked) = lock(&self.waiting).as_ref().map(|asked| asked.peer) else {
+            return json!("it waits for nobody");
+        };
+        let (left, again) = lookup.turns_left();
+        let next = if left > 0 {
+            Some(lookup.peers.len() - left + 1)
+        } else {
+            again.first().copied()
+        };
+        if next != Some(lookup.place_of(asked)) {
+            return json!(format!("it asks {asked}, whose turn it isn't"));
         }
+        let stats = lookup.stats.snapshot();
+        json!({ "Asks": {
+            "left": left,
+            "again": again,
+            "lacked_room": stats.request_attempts_no_memory > 0,
+            "stayed_busy": stats.peer_occurrences_busy > 0,
+        }})
     }
 
     fn state(&self) -> Value {
@@ -303,8 +353,7 @@ impl Crawler {
             "came": null,
             "times": 0,
             "peers": 0,
-            "asked": 0,
-            "was_full": false,
+            "had": [],
             "in_time": null,
             "was_cut_short": false,
         });
@@ -315,8 +364,9 @@ impl Crawler {
             state["came"] = json!(came);
             state["times"] = json!(stats.request_attempts_succeeded);
             state["peers"] = json!(lookup.peers.len());
-            state["asked"] = json!(lookup.asked);
-            state["was_full"] = json!(stats.request_attempts_no_memory > 0);
+            let had = lookup.had.iter();
+            let had = had.map(|(place, answer)| json!({ "place": place, "answer": answer }));
+            state["had"] = had.collect();
             state["in_time"] = json!(lookup.in_time);
             state["was_cut_short"] = json!(lookup.was_stopped || stats.block_failed_ignored > 0);
         }
@@ -400,7 +450,7 @@ impl Crawler {
         assert!(matches!(sent, Some(Ok(()))), "the queue has room");
         self.lookup = Some(Lookup {
             peers,
-            asked: 0,
+            had: Vec::new(),
             in_time: None,
             was_stopped: false,
             comes_again: None,
@@ -448,12 +498,18 @@ impl Crawler {
     }
 
     fn answer(&mut self, answer: &str) -> bool {
-        let Some((_, mut peer)) = self.waiting_peer() else {
+        let Some(asked) = self.waiting_peer() else {
             return false;
         };
-        if let Some(lookup) = &mut self.lookup {
-            lookup.asked += 1;
+        let lookup = self.lookup.as_mut().expect("somebody asks");
+        let place = lookup.place_of(asked.peer);
+        lookup.had.push((place, answer.to_owned()));
+        if answer == "IsBusy" {
+            asked.is_busy.send(()).expect("the stage waits for it");
+            self.settle();
+            return true;
         }
+        let mut peer = asked.stream;
         let hash = self.torrent.hash();
         let has = self.torrent.conversation();
         match answer {
@@ -491,7 +547,7 @@ impl Crawler {
         true
     }
 
-    fn waiting_peer(&self) -> Option<(SocketAddr, DuplexStream)> {
+    fn waiting_peer(&self) -> Option<Asked> {
         lock(&self.waiting).take()
     }
 
@@ -528,7 +584,7 @@ impl Crawler {
                 let Some(lookup) = self.lookup.as_mut().filter(|_| is_asked) else {
                     return false;
                 };
-                lookup.in_time = Some(lookup.asked);
+                lookup.in_time = Some(lookup.had.len());
                 self.runtime
                     .block_on(tokio::time::advance(TIME_FOR_ONE_HASH));
             }

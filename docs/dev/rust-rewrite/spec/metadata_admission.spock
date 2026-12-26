@@ -803,6 +803,13 @@ test bug_real_lookups_block_what_cant_be_saved {
     expect = diverges;
 }
 
+test bug_real_lookups_count_a_busy_peer_as_a_failed_one {
+    ..real_lookups;
+    args = ["counts-a-busy-peer-as-a-failed-one"];
+    shrink = false;
+    expect = diverges;
+}
+
 test bug_real_lookups_refuse_everything {
     ..real_lookups;
     args = ["refuses-everything"];
