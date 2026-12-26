@@ -1047,7 +1047,7 @@ A connection on which PostgreSQL no longer answers soon loses its place in the p
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/connection.rs`
 - **Programs:** `bitmagnet-api`, `bitmagnet-dht-crawler-app`, `bitmagnet-processor`, `bitmagnet-queue`, `bitmagnet-search-serve`, `bitmagnet-torznab`
 - **Choke points:** `\breturn_to_pool\(` only in `bitmagnet-db/src/connection.rs`
-- **Ways around it:** Whoever takes a connection from sqlx's pool without a transaction of this crate. sqlx asks it without a limit when it comes back.
+- **Ways around it:** Whoever takes a connection from sqlx's pool itself: sqlx asks it without a limit when it comes back, and its place can be lost for good. **The `process_torrent` worker does that for each job**, so this doesn't hold for it yet: its claim in `claim.rs` of `bitmagnet-queue`, its jobs in `producer_pg.rs`, its loads in `load.rs`, `writer_load.rs` and `shadow.rs` of `bitmagnet-processor`, `finish_blocked` in `worker.rs`, and what its classifier asks in `pg.rs` of `bitmagnet-content-search`. Of the worker, only what it saves and deletes goes through the owner, and of the queue the cleanup. The crawler's questions in `blocked_torrents.rs`, `pg_torrent_triage_lookup.rs` and `pg_torrent_v2_lookup.rs` go past it too.
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/silent_connections.spock`
 - **Evidence:** `model silent_connections::*`, `driver silent_connections::*`
