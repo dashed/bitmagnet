@@ -33,6 +33,7 @@
 
 mod agg;
 mod bounded;
+mod changed;
 mod changes;
 mod config;
 mod connection;
@@ -51,16 +52,17 @@ mod write;
 
 pub use agg::{batch_torrent_files_ext_agg, FileExtAgg};
 pub use bounded::{
-    save_nothing, BoundedError, BoundedTransaction, CommitError, OpenTransaction, Savepoint,
-    Working,
+    save_nothing, BoundedError, BoundedTransaction, CommitError, OpenTransaction, Resting,
+    Savepoint, Working,
 };
+pub use changed::Changed;
 pub use changes::{read_changed_torrent_keys, ChangeSource, ChangedTorrentKey};
 pub use config::DbConfig;
 pub use deleted::{deletions_after, prune_deleted_torrents, read_deleted_torrents, DeletionsAfter};
 pub use error::{DbError, Result};
 pub use goose::{
     admit_pg, assert_goose_applied_head, read_goose_applied_head, GooseAppliedHead,
-    GooseHeadMismatch, PgAdmissionError, GOOSE_VERSION_HISTORY_SQL, NEWEST_MIGRATION,
+    GooseHeadMismatch, PgAdmissionError, NEWEST_MIGRATION,
 };
 pub use pauses::Pauses;
 pub use pool::{connect, ping};
@@ -75,7 +77,7 @@ pub use stream::{
     TorrentForIndexPage, TorrentWithBlob,
 };
 
-pub use write::{place, Commit, Write};
+pub use write::{debt, place, Commit, Cover, Write};
 
 /// Re-exported so callers can name the pool type without depending on `sqlx`
 /// directly.

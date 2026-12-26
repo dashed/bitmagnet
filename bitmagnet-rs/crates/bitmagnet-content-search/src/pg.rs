@@ -24,11 +24,17 @@
 //! by the processor, and a stray write here would contaminate the very parity
 //! measurement this crate exists to support.
 
+use std::time::Duration;
+
 use bitmagnet_classifier::{ContentResultItem, ResolveError};
+use bitmagnet_db::{BoundedError, Reader, Snapshot};
 use bitmagnet_fts::Tsquery;
 use bitmagnet_model::{Content, ContentType};
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::postgres::{PgArguments, PgRow};
+use sqlx::query::Query;
+use sqlx::{PgPool, Postgres, Row};
 use tokio::sync::Semaphore;
+use tokio::time::Instant;
 
 use crate::associations::hydrate_associations;
 use crate::{content_from_row, CONTENT_COLUMNS};
@@ -36,6 +42,9 @@ use crate::{content_from_row, CONTENT_COLUMNS};
 /// Go `contentBySearchLimit`. Inlined into the SQL text, never bound — see
 /// [`content_by_search_sql`].
 const CONTENT_BY_SEARCH_LIMIT: u32 = 10;
+
+/// How long one lookup may take, with the wait for its connection. The save of a job has as long.
+const LONGEST_LOOKUP: Duration = Duration::from_secs(300);
 
 /// Go `contentByIDLimit`.
 const CONTENT_BY_ID_LIMIT: u32 = 1;
@@ -136,7 +145,6 @@ impl PgContentSearch {
         let sql = content_by_id_sql(canonical);
 
         let _permit = self.acquire().await;
-        let mut snapshot = self.begin_association_snapshot().await?;
 
         // Only compile-time constants are interpolated into `sql` (the shared
         // select list, the identity ordering, the literal limit); all three
@@ -145,20 +153,14 @@ impl PgContentSearch {
             .bind(content_type.as_str())
             .bind(source)
             .bind(id);
-        let row = match snapshot.as_mut() {
-            Some(tx) => query.fetch_optional(&mut **tx).await,
-            None => query.fetch_optional(&self.pool).await,
-        }
-        .map_err(local_search_error)?;
+        let (rows, snapshot) = self.rows(query).await?;
 
-        let mut content = row
-            .as_ref()
+        let mut content = rows
+            .first()
             .map(content_from_row)
             .transpose()
             .map_err(local_search_error)?;
-        if let Some(tx) = snapshot {
-            finish_association_snapshot(tx, content.as_mut_slice()).await?;
-        }
+        self.finish(snapshot, content.as_mut_slice()).await?;
         Ok(content)
     }
 
@@ -199,7 +201,6 @@ impl PgContentSearch {
         let sql = content_by_search_sql(tsquery.is_some(), range.is_some());
 
         let _permit = self.acquire().await;
-        let mut snapshot = self.begin_association_snapshot().await?;
 
         // Only compile-time constants are interpolated into `sql`: the shared
         // select list, the rank expression, the identity ordering and the
@@ -213,11 +214,7 @@ impl PgContentSearch {
             query = query.bind(start).bind(end);
         }
 
-        let rows = match snapshot.as_mut() {
-            Some(tx) => query.fetch_all(&mut **tx).await,
-            None => query.fetch_all(&self.pool).await,
-        }
-        .map_err(local_search_error)?;
+        let (rows, snapshot) = self.rows(query).await?;
 
         let mut contents = Vec::with_capacity(rows.len());
         let mut ranks = Vec::with_capacity(rows.len());
@@ -228,9 +225,7 @@ impl PgContentSearch {
                     .map_err(local_search_error)?,
             );
         }
-        if let Some(tx) = snapshot {
-            finish_association_snapshot(tx, &mut contents).await?;
-        }
+        self.finish(snapshot, &mut contents).await?;
         Ok(contents
             .into_iter()
             .zip(ranks)
@@ -241,20 +236,34 @@ impl PgContentSearch {
             .collect())
     }
 
-    /// The read-only repeatable-read transaction a hydrating lookup runs in,
-    /// or `None` for a scalar-only one, which reads from the pool as before.
-    async fn begin_association_snapshot(
+    /// The rows of a lookup, and the read-only repeatable-read transaction that has read them.
+    async fn rows(
         &self,
-    ) -> Result<Option<Transaction<'static, Postgres>>, ResolveError> {
-        if !self.associations {
-            return Ok(None);
+        query: Query<'_, Postgres, PgArguments>,
+    ) -> Result<(Vec<PgRow>, Snapshot), ResolveError> {
+        let until = Instant::now() + LONGEST_LOOKUP;
+        let read = async {
+            let snapshot = Reader::until(&self.pool, until).snapshot().await?;
+            snapshot.fetch_all(query).await
+        };
+        read.await.map_err(local_search_error)
+    }
+
+    /// Ends the lookup's snapshot, after it has hydrated `contents` in it if they are to have their
+    /// associations.
+    async fn finish(
+        &self,
+        mut snapshot: Snapshot,
+        contents: &mut [Content],
+    ) -> Result<(), ResolveError> {
+        if self.associations {
+            let hydrated = snapshot.work(async |mut open| {
+                let hydrated = hydrate_associations(&mut open, contents).await;
+                hydrated.map_err(NotHydrated)
+            });
+            ((), snapshot) = hydrated.await.map_err(|NotHydrated(error)| error)?;
         }
-        let mut tx = self.pool.begin().await.map_err(local_search_error)?;
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            .execute(&mut *tx)
-            .await
-            .map_err(local_search_error)?;
-        Ok(Some(tx))
+        snapshot.end().await.map_err(local_search_error)
     }
 
     /// Go's `localSearchSemaphore` gate. Held for the duration of the query and
@@ -267,13 +276,12 @@ impl PgContentSearch {
     }
 }
 
-/// Hydrate `contents` inside the lookup's snapshot, then end it.
-async fn finish_association_snapshot(
-    mut tx: Transaction<'static, Postgres>,
-    contents: &mut [Content],
-) -> Result<(), ResolveError> {
-    hydrate_associations(&mut tx, contents).await?;
-    tx.commit().await.map_err(local_search_error)
+struct NotHydrated(ResolveError);
+
+impl From<BoundedError> for NotHydrated {
+    fn from(error: BoundedError) -> Self {
+        Self(local_search_error(error))
+    }
 }
 
 /// Go's `contentSearchString`: the base title as a **phrase** query.
@@ -416,8 +424,8 @@ fn content_by_search_sql(with_tsquery: bool, with_year: bool) -> String {
 
 /// A backend failure is an error, never an empty answer. See the nullability
 /// convention on [`bitmagnet_classifier::ContentResolver`].
-fn local_search_error(err: sqlx::Error) -> ResolveError {
-    ResolveError::LocalSearch(err.to_string())
+fn local_search_error(err: impl Into<sqlx::Error>) -> ResolveError {
+    ResolveError::LocalSearch(err.into().to_string())
 }
 
 #[cfg(test)]

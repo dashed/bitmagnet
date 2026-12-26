@@ -12,6 +12,10 @@ use tokio::time::{timeout_at, Instant};
 
 use crate::connection::{self, Connection};
 
+pub use self::resting::Resting;
+
+mod resting;
+
 /// How often PostgreSQL looks whether the client of a running query is still there.
 const CONNECTION_CHECK_MILLIS: u32 = 1_000;
 /// The first PostgreSQL that can look.
@@ -35,6 +39,22 @@ pub enum BoundedError {
     /// PostgreSQL, or the way to it, failed.
     #[error(transparent)]
     Database(#[from] sqlx::Error),
+}
+
+impl BoundedError {
+    /// What it means that a statement in a step of [`Write`](crate::Write) has failed.
+    ///
+    /// PostgreSQL has the same limit as this program there, and either can be the first to notice that
+    /// it is reached. That must not make a difference.
+    #[must_use]
+    pub fn in_step(error: sqlx::Error) -> Self {
+        match error {
+            sqlx::Error::Database(error) if error.code().as_deref() == Some(QUERY_CANCELED) => {
+                Self::TimedOut
+            }
+            error => error.into(),
+        }
+    }
 }
 
 impl From<connection::NoConnection> for BoundedError {
@@ -79,8 +99,9 @@ pub enum CommitError {
 /// second or so, and rolls back. If the way between them is gone and it notices nothing, it waits for
 /// the next statement for as long as the transaction had in the beginning, and then rolls back.
 ///
-/// Every step uses the transaction up. After an error there is nothing left to commit, and no step
-/// but the commit gives out rows. [`Self::check`] can look at them before:
+/// Every step uses the transaction up. After an error there is nothing left to commit.
+/// [`Self::check`] can inspect the rows before the commit. [`Self::rest`] gives them out while
+/// keeping the transaction open for a caller that needs its locks. A successful commit confirms the writes.
 ///
 /// ```no_run
 /// # async fn delete(pool: &sqlx::PgPool) -> Result<usize, Box<dyn std::error::Error>> {
@@ -328,7 +349,8 @@ impl<T> BoundedTransaction<T> {
         })
     }
 
-    /// As [`Self::work`], for [`crate::Write`]: `work` also gets what this has returned so far.
+    /// Has `work` run its statements, for [`crate::Write`]. It gets what this has returned so far, and the
+    /// commit gives out what it returns.
     pub(crate) async fn step<U, E: From<BoundedError>>(
         mut self,
         work: impl AsyncFnOnce(OpenTransaction<'_>, T) -> Result<U, E>,

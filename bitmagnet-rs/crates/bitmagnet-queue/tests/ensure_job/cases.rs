@@ -357,7 +357,8 @@ async fn a_transaction_that_is_rolled_back_leaves_no_job() {
 }
 
 /// The transaction of a claim has locked the job itself, which looks to it like
-/// one that waits. So a job that is split into itself is settled first.
+/// one that waits. So it says which job that is. The new one is a copy, since the
+/// old one keeps its fingerprint until it is settled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL"]
 async fn a_job_that_puts_itself_back_waits_again() {
@@ -368,8 +369,7 @@ async fn a_job_that_puts_itself_back_waits_again() {
     assert!(worker.claim(&database, &id).await.unwrap());
     let end = End::Done { left: list(&[A]) };
     worker.end(&database, &id, end).await.unwrap();
-    assert_eq!(active_numbers(&database, &job).await, [1]);
-    assert_ne!(id_of(&database, &job, 1).await, id);
+    assert_eq!(active_numbers(&database, &job).await, [2]);
     database.drop().await;
 }
 
@@ -646,8 +646,8 @@ async fn a_transaction_with_an_old_snapshot_fails() {
     database.drop().await;
 }
 
-/// Who calls it needs `SELECT`, `INSERT` and `UPDATE` on one column of the queue,
-/// and no right on the function. That holds for a caller, and for the owner of a
+/// Who calls it needs `INSERT`, `SELECT` on three columns of the queue and `UPDATE` on
+/// one, and no right on the function. That holds for a caller, and for the owner of a
 /// `SECURITY DEFINER` function that calls it for somebody without any right.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL"]
@@ -662,7 +662,7 @@ async fn a_role_needs_three_rights_on_the_queue() {
     };
     run(format!(
         "CREATE ROLE {caller}; CREATE ROLE {nobody}; \
-         GRANT SELECT, INSERT ON queue_jobs TO {caller}; \
+         GRANT SELECT (fingerprint, run_after, status), INSERT ON queue_jobs TO {caller}; \
          CREATE FUNCTION for_nobody(payload text) RETURNS bigint LANGUAGE sql \
          SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ \
            SELECT public.ensure_process_torrent_jobs(\

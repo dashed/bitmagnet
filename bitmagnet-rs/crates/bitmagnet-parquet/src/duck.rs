@@ -11,6 +11,62 @@ use anyhow::{Context as _, Result};
 /// It needs this much for each thread: with half of it, a merge ended with an error.
 const PER_THREAD: u64 = 1_000_000_000;
 
+/// The most that sorting and merging with DuckDB may take. What isn't set, the process's own
+/// limits decide.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::Args)]
+pub struct SortLimits {
+    /// The most memory for sorting and merging with DuckDB, such as `4GB`. It never takes more
+    /// than half of what this process may use.
+    #[arg(
+        long = "sort-memory",
+        env = "BITMAGNET_SORT_MEMORY",
+        value_parser = memory_in,
+        default_value = "",
+        hide_default_value = true
+    )]
+    memory: Most,
+    /// The most threads for that. It never takes more than its memory is enough for.
+    #[arg(
+        long = "sort-threads",
+        env = "BITMAGNET_SORT_THREADS",
+        value_parser = threads_in,
+        default_value = "",
+        hide_default_value = true
+    )]
+    threads: Most,
+}
+
+/// `None` for an empty text, which means the same as no setting. The name hides the `Option` from
+/// clap, which would want a parser of what is in it.
+type Most = Option<u64>;
+
+fn memory_in(text: &str) -> Result<Most, &'static str> {
+    setting(
+        text,
+        bytes_in,
+        "it has to be a size with its unit, such as 4GB or 512MiB",
+    )
+}
+
+fn threads_in(text: &str) -> Result<Most, &'static str> {
+    setting(
+        text,
+        |text| text.trim().parse().ok(),
+        "it has to be a whole number, such as 2",
+    )
+}
+
+fn setting(
+    text: &str,
+    read: impl Fn(&str) -> Option<u64>,
+    allowed: &'static str,
+) -> Result<Most, &'static str> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    read(text).map(Some).ok_or(allowed)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Limits {
     /// For DuckDB, in bytes.
@@ -21,62 +77,47 @@ pub(crate) struct Limits {
 }
 
 impl Limits {
-    /// What `BITMAGNET_SORT_MEMORY`, such as `4GB`, and `BITMAGNET_SORT_THREADS` say, unless it is
-    /// more than this process can bear.
-    pub(crate) fn find() -> Result<Self> {
-        let variable = |name: &str| std::env::var(name).ok().filter(|text| !text.is_empty());
-        let memory = variable("BITMAGNET_SORT_MEMORY");
-        let threads = variable("BITMAGNET_SORT_THREADS");
-        Self::of(
+    /// What is set, unless it is more than this process can bear.
+    pub(crate) fn within(most: SortLimits) -> Result<Self> {
+        Ok(Self::of(
             memory_of(Path::new("/"))?,
             std::thread::available_parallelism()?.get() as u64,
-            memory.as_deref(),
-            threads.as_deref(),
-        )
+            most,
+        ))
     }
 
-    fn of(
-        memory: u64,
-        processors: u64,
-        most_memory: Option<&str>,
-        most_threads: Option<&str>,
-    ) -> Result<Self> {
+    fn of(memory: u64, processors: u64, most: SortLimits) -> Self {
         let mut lowered = Vec::new();
         // The other half is for what its limit does not cover: the buffers of the Parquet writer
         // and the allocator's own.
         let half = memory / 2;
         let mut memory = half;
-        if let Some(text) = most_memory {
-            let set = bytes_in(text)
-                .with_context(|| format!("BITMAGNET_SORT_MEMORY has no size: {text:?}"))?;
+        if let Some(set) = most.memory {
             memory = half.min(set);
             if set > half {
                 lowered.push(format!(
-                    "BITMAGNET_SORT_MEMORY is {text}, but this process may only use {}",
+                    "BITMAGNET_SORT_MEMORY is {}, but this process may only use {}",
+                    megabytes(set),
                     megabytes(half.saturating_mul(2))
                 ));
             }
         }
         let enough = (memory / PER_THREAD).max(1);
         let mut threads = processors.clamp(1, enough);
-        if let Some(text) = most_threads {
-            let set: u64 = text
-                .trim()
-                .parse()
-                .with_context(|| format!("BITMAGNET_SORT_THREADS has no number: {text:?}"))?;
+        if let Some(set) = most.threads {
             threads = set.clamp(1, enough);
             if set > enough {
                 lowered.push(format!(
-                    "BITMAGNET_SORT_THREADS is {text}, but each thread needs {}",
+                    "BITMAGNET_SORT_THREADS is {set}, but each thread needs {}",
                     megabytes(PER_THREAD)
                 ));
             }
         }
-        Ok(Self {
+        Self {
             memory,
             threads,
             lowered,
-        })
+        }
     }
 
     /// How large the inputs of one fold may be together, compressed as they are.
@@ -169,9 +210,10 @@ fn bytes_in(text: &str) -> Option<u64> {
 #[cfg(feature = "duckdb-sort")]
 pub(crate) fn with_duckdb(
     dir: &Path,
+    most: SortLimits,
     work: impl FnOnce(&duckdb::Connection) -> Result<()>,
 ) -> Result<()> {
-    let limits = Limits::find()?;
+    let limits = Limits::within(most)?;
     for setting in &limits.lowered {
         tracing::warn!("{setting}");
     }
@@ -276,13 +318,20 @@ mod tests {
         assert_eq!(memory_with("version-1-container", &files), 3 * GIB);
     }
 
+    fn most(memory: Option<&str>, threads: Option<&str>) -> SortLimits {
+        SortLimits {
+            memory: memory_in(memory.unwrap_or_default()).unwrap(),
+            threads: threads_in(threads.unwrap_or_default()).unwrap(),
+        }
+    }
+
     /// Memory, threads, and how many settings are lowered.
     fn limits(
         memory: u64,
         set_memory: Option<&str>,
         set_threads: Option<&str>,
     ) -> (u64, u64, usize) {
-        let limits = Limits::of(memory, 4, set_memory, set_threads).unwrap();
+        let limits = Limits::of(memory, 4, most(set_memory, set_threads));
         (limits.memory, limits.threads, limits.lowered.len())
     }
 
@@ -315,20 +364,21 @@ mod tests {
             limits(8 * GIB, Some("2GB"), Some("4")),
             (2_000_000_000, 2, 1)
         );
-        let lowered = Limits::of(4 * GIB, 4, Some("8GB"), Some("8")).unwrap();
+        let lowered = Limits::of(4 * GIB, 4, most(Some("8GB"), Some("8")));
         assert_eq!(
             lowered.lowered,
             [
-                "BITMAGNET_SORT_MEMORY is 8GB, but this process may only use 4294 MB",
+                "BITMAGNET_SORT_MEMORY is 8000 MB, but this process may only use 4294 MB",
                 "BITMAGNET_SORT_THREADS is 8, but each thread needs 1000 MB"
             ]
         );
     }
 
     #[test]
-    fn a_setting_that_says_nothing_is_an_error() {
-        assert!(Limits::of(GIB, 4, Some("a lot"), None).is_err());
-        assert!(Limits::of(GIB, 4, None, Some("all")).is_err());
+    fn a_setting_that_says_nothing_is_an_error_and_an_empty_one_is_none() {
+        assert!(memory_in("a lot").is_err());
+        assert!(threads_in("all").is_err());
+        assert_eq!((memory_in(""), threads_in("")), (Ok(None), Ok(None)));
     }
 
     #[test]

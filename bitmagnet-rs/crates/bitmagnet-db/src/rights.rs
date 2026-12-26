@@ -8,10 +8,11 @@ use std::fmt;
 use std::time::Duration;
 
 use sqlx::postgres::types::Oid;
-use sqlx::{PgPool, Row as _};
+use sqlx::PgPool;
 use tokio::time::Instant;
 
-use crate::{BoundedError, BoundedTransaction};
+use crate::place::Filter;
+use crate::{BoundedError, Commit, OpenTransaction, Write};
 
 const PATIENCE: Duration = Duration::from_secs(30);
 
@@ -68,61 +69,70 @@ pub enum RightsError {
 /// If the file grants something that this doesn't understand.
 pub async fn check_rights(pool: &PgPool, role_file: &str) -> Result<(), RightsError> {
     let needs = granted(role_file);
-    let column = |of: fn(&Right) -> Option<String>| needs.iter().map(of).collect::<Vec<_>>();
-    let (rows, transaction) = BoundedTransaction::begin(pool, Instant::now() + PATIENCE)
+    // PostgreSQL refuses lo_open(INV_WRITE) in a read-only transaction, even if nobody writes.
+    let checked = Write::begin(pool, Instant::now() + PATIENCE)
         .await?
-        .fetch_all(
-            sqlx::query(LACKS_SQL)
-                .bind(column(|need| Some(need.to_string())))
-                .bind(column(|need| Some(need.privilege.clone())))
-                .bind(column(|need| Some(need.object.clone())))
-                .bind(column(|need| need.column.clone())),
-        )
-        .await?
-        .split();
-    let mut missing: Vec<String> = (rows.iter())
-        .map(|row| row.try_get("what"))
-        .collect::<Result<_, _>>()
-        .map_err(BoundedError::from)?;
-
-    let finds_the_filter = named(&needs, Right::finds_the_filter);
-    if finds_the_filter.is_empty() || finds_the_filter.iter().any(|what| missing.contains(what)) {
-        transaction.end_read().await?;
-    } else {
-        let (rows, transaction) = transaction
-            .fetch_all(sqlx::query(FILTER_SQL))
-            .await?
-            .split();
-        if let Some(row) = rows.first() {
-            let object: Oid = row.try_get("oid").map_err(BoundedError::from)?;
-            let not_needed = named(&needs, Right::makes_a_filter);
-            missing.retain(|what| !not_needed.contains(what));
-            match transaction
-                .fetch_all(sqlx::query(OPEN_SQL).bind(object))
-                .await
-            {
-                Ok(transaction) => {
-                    transaction.end_read().await?;
-                }
-                Err(BoundedError::Database(error)) if is_no_right(&error) => {
-                    missing.push(format!("SELECT, UPDATE ON LARGE OBJECT {}", object.0));
-                }
-                Err(error) => return Err(error.into()),
+        .step(Filter, async |transaction, ()| {
+            let missing = missing_rights(transaction, &needs).await?;
+            if missing.is_empty() {
+                return Ok(());
             }
-        } else {
-            transaction.end_read().await?;
-            tracing::info!(
-                "there is no filter of blocked torrents yet: it will belong to the role of the \
-                 program that blocks the first one, and all others need SELECT and UPDATE on it"
-            );
-        }
-    }
+            let role = pool.connect_options().get_username().to_owned();
+            Err(RightsError::Missing { role, missing })
+        })
+        .await?;
 
-    if missing.is_empty() {
-        return Ok(());
+    // The check writes nothing. In either failure case the program has to ask again.
+    match checked.commit().await {
+        Commit::Done(()) => Ok(()),
+        Commit::RolledBack(error) | Commit::Unknown(error) => Err(error.into()),
     }
-    let role = pool.connect_options().get_username().to_owned();
-    Err(RightsError::Missing { role, missing })
+}
+
+async fn missing_rights(
+    mut transaction: OpenTransaction<'_>,
+    needs: &[Right],
+) -> Result<Vec<String>, BoundedError> {
+    let column = |of: fn(&Right) -> Option<String>| needs.iter().map(of).collect::<Vec<_>>();
+    let mut missing: Vec<String> = sqlx::query_scalar(LACKS_SQL)
+        .bind(column(|need| Some(need.to_string())))
+        .bind(column(|need| Some(need.privilege.clone())))
+        .bind(column(|need| Some(need.object.clone())))
+        .bind(column(|need| need.column.clone()))
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(BoundedError::in_step)?;
+
+    let finds_the_filter = named(needs, Right::finds_the_filter);
+    if finds_the_filter.is_empty() || finds_the_filter.iter().any(|what| missing.contains(what)) {
+        return Ok(missing);
+    }
+    let object: Option<Oid> = sqlx::query_scalar(FILTER_SQL)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(BoundedError::in_step)?;
+    let Some(object) = object else {
+        tracing::info!(
+            "there is no filter of blocked torrents yet: it will belong to the role of the \
+             program that blocks the first one, and all others need SELECT and UPDATE on it"
+        );
+        return Ok(missing);
+    };
+
+    let not_needed = named(needs, Right::makes_a_filter);
+    missing.retain(|what| !not_needed.contains(what));
+    let opened = sqlx::query(OPEN_SQL)
+        .bind(object)
+        .execute(&mut *transaction)
+        .await;
+    match opened {
+        Ok(_) => {}
+        Err(error) if is_no_right(&error) => {
+            missing.push(format!("SELECT, UPDATE ON LARGE OBJECT {}", object.0));
+        }
+        Err(error) => return Err(BoundedError::in_step(error)),
+    }
+    Ok(missing)
 }
 
 fn is_no_right(error: &sqlx::Error) -> bool {

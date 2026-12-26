@@ -8,29 +8,25 @@
 //! sent again asks for none.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 
-use bitmagnet_db::{BoundedError, OpenTransaction, SaveError};
-use bitmagnet_queue::{
-    ensure_jobs_statement, process_torrent_job, ProcessTorrentParams, ProtocolId, QueueJobOptions,
-};
+use bitmagnet_db::{Changed, OpenTransaction};
+use bitmagnet_queue::{AfterCommit, QueueJobOptions};
 use chrono::{DateTime, Utc};
-use sqlx::Row as _;
 
 use crate::{Hint, Item};
 
 /// After the torrents that the crawler finds, and before a batch that somebody asks for.
 const PRIORITY: i32 = 20;
 
-type InfoHash = [u8; 20];
-
 /// The rows of a group, each key once.
 pub(crate) struct Rows<'a> {
     /// The first item of a torrent has it, since one that is there keeps its row.
-    torrents: BTreeMap<InfoHash, &'a Item>,
+    torrents: BTreeMap<[u8; 20], &'a Item>,
     /// The last hint of a torrent.
-    hints: BTreeMap<InfoHash, &'a Hint>,
+    hints: BTreeMap<[u8; 20], &'a Hint>,
     /// The last entry of a source for a torrent, with its date.
-    links: BTreeMap<(&'a str, InfoHash), Option<DateTime<Utc>>>,
+    links: BTreeMap<(&'a str, [u8; 20]), Option<DateTime<Utc>>>,
 }
 
 impl<'a> Rows<'a> {
@@ -71,10 +67,7 @@ impl<'a> Rows<'a> {
     ///
     /// The update never happens, but PostgreSQL locks the row for it. Looking first and inserting then
     /// could end in a deadlock.
-    pub(crate) async fn hold_torrents(
-        &self,
-        tx: OpenTransaction<'_>,
-    ) -> sqlx::Result<BTreeSet<InfoHash>> {
+    pub(crate) async fn hold_torrents(&self, mut tx: OpenTransaction<'_>) -> sqlx::Result<Changed> {
         let torrents = || self.torrents.values();
         let query = sqlx::query(
             "INSERT INTO torrents \
@@ -92,20 +85,14 @@ impl<'a> Rows<'a> {
         .bind(Vec::from_iter(torrents().map(|item| item.name.as_str())))
         .bind(Vec::from_iter(torrents().map(|item| item.size)))
         .bind(Vec::from_iter(torrents().map(|item| item.private)));
-        written(query, tx).await
+        Changed::by(query, &mut tx).await
     }
 
     /// Saves the hints that are new or differ, and gives out their torrents.
     ///
     /// A line has no languages. They are written as an empty list, as Go's importer does, so that its
     /// hints don't count as different.
-    pub(crate) async fn save_hints(
-        &self,
-        tx: OpenTransaction<'_>,
-    ) -> sqlx::Result<BTreeSet<InfoHash>> {
-        if self.hints.is_empty() {
-            return Ok(BTreeSet::new());
-        }
+    pub(crate) async fn save_hints(&self, mut tx: OpenTransaction<'_>) -> sqlx::Result<Changed> {
         let hints = || self.hints.values();
         macro_rules! texts {
             ($hint:ident => $text:expr) => {
@@ -168,16 +155,16 @@ impl<'a> Rows<'a> {
         .bind(texts!(hint => hint.video_3d.map(|value| value.as_str())))
         .bind(texts!(hint => hint.video_modifier.map(|value| value.as_str())))
         .bind(texts!(hint => hint.release_group.as_deref()));
-        written(query, tx).await
+        Changed::by(query, &mut tx).await
     }
 
     /// Saves what the sources say of the torrents, if it is new or its date differs, and gives out their
     /// torrents. `import` is the import that has written a row last.
     pub(crate) async fn save_links(
         &self,
-        tx: OpenTransaction<'_>,
+        mut tx: OpenTransaction<'_>,
         import: &str,
-    ) -> sqlx::Result<BTreeSet<InfoHash>> {
+    ) -> sqlx::Result<Changed> {
         let links = || self.links.keys();
         let query = sqlx::query(
             "INSERT INTO torrents_torrent_sources AS old \
@@ -197,39 +184,14 @@ impl<'a> Rows<'a> {
         .bind(Vec::from_iter(links().map(|(source, _)| *source)))
         .bind(Vec::from_iter(links().map(|(_, hash)| hash.as_slice())))
         .bind(Vec::from_iter(self.links.values().copied()));
-        written(query, tx).await
+        Changed::by(query, &mut tx).await
     }
 }
 
-/// The torrents of the rows that `query` has written.
-async fn written(
-    query: sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments>,
-    mut tx: OpenTransaction<'_>,
-) -> sqlx::Result<BTreeSet<InfoHash>> {
-    let rows = query.fetch_all(&mut *tx).await?;
-    rows.iter().map(|row| row.try_get("info_hash")).collect()
-}
-
-/// Asks for one job that reads all of these torrents once the transaction has committed.
-pub(crate) async fn ask_for_a_job(
-    changed: BTreeSet<InfoHash>,
-    mut tx: OpenTransaction<'_>,
-) -> Result<(), SaveError> {
-    if changed.is_empty() {
-        return Ok(());
+/// One job for all torrents that a group has changed.
+pub(crate) fn one_job() -> AfterCommit {
+    AfterCommit {
+        options: QueueJobOptions::default().with_priority(PRIORITY),
+        torrents_per_job: NonZeroUsize::MAX,
     }
-    let params = ProcessTorrentParams {
-        info_hashes: changed.into_iter().map(ProtocolId::from_bytes).collect(),
-        ..ProcessTorrentParams::default()
-    };
-    let options = QueueJobOptions::default().with_priority(PRIORITY);
-    let job =
-        process_torrent_job(&params, options).map_err(|error| SaveError::Failed(error.into()))?;
-    let statement = ensure_jobs_statement(std::slice::from_ref(&job))
-        .map_err(|error| SaveError::Failed(error.into()))?;
-    statement
-        .execute(&mut *tx)
-        .await
-        .map_err(BoundedError::from)?;
-    Ok(())
 }

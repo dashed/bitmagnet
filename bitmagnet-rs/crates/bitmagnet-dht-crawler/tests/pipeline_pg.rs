@@ -216,7 +216,7 @@ async fn writer_graph_admits_the_newest_schema_and_drains_without_writes() {
 
     let time_is_up = || tokio::time::sleep(Duration::from_secs(10));
     let exit = supervisor.run(ready(()), time_is_up).await;
-    let DhtCrawlerPipelineExit::ShutdownBeforeStart { runtime } = exit else {
+    let DhtCrawlerPipelineExit::ShutdownBeforeStart { runtime, .. } = exit else {
         panic!("ready shutdown must win before any writer worker starts: {exit:?}");
     };
     assert!(matches!(runtime, Ok(DhtRuntimeExit::Shutdown)));

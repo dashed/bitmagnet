@@ -21,7 +21,11 @@
 //!
 //! Its metrics listener (`BITMAGNET_METRICS_ADDR`) also serves `GET /livez`:
 //! 200 while the poll loop keeps to its waits' bounds, 503 once a wait
-//! outlives its bound by `--liveness-slack-seconds`.
+//! outlives its bound by `--liveness-slack-seconds`. A `PostgreSQL` that is away
+//! or falls silent doesn't change that: each claim fails in time, the loop goes
+//! on by itself once there is an answer again, and a restart would not bring it
+//! back sooner. What shows it is
+//! `bitmagnet_queue_worker_database_errors_total`, which grows with every poll.
 //!
 //! Its panic hook prints what Rust's default hook does, but each URL without
 //! its query.
@@ -48,10 +52,10 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 
 /// Oldest Goose head the worker runs against: the function that replaces a job by
-/// others (`00038_ensure_process_torrent_jobs.sql`). The claims need the partial
+/// others (`00045_ensure_process_torrent_jobs_beside_a_claim.sql`). The claims need the partial
 /// indexes of migrations 35 and 36, without which every poll reads the whole
 /// `process_torrent` backlog.
-const MIN_GOOSE_VERSION: i64 = 38;
+const MIN_GOOSE_VERSION: i64 = 45;
 
 /// What it may do in the database, and has to be allowed to.
 const ROLE: &str = include_str!("../../../../../testdata/roles/process_torrent.sql");
@@ -125,10 +129,9 @@ struct Args {
     /// `terminationGracePeriodSeconds`.
     #[arg(long, default_value_t = 20)]
     shutdown_grace_seconds: u64,
-    /// What `/livez` allows beyond each wait's own bound (the claim's pool
-    /// acquire timeout, the job timeout, the idle sleep) for the claim and
-    /// settle statements, which have no client-side bound. It then answers 503
-    /// until the loop moves on.
+    /// What `/livez` allows beyond each wait's own bound (45 s for a claim and for
+    /// a settle, the job timeout, the idle sleep). It then answers 503 until the
+    /// loop moves on.
     #[arg(long, default_value_t = 60)]
     liveness_slack_seconds: u64,
     /// Threads that classify one job's torrents. Jobs stay serial; only the
