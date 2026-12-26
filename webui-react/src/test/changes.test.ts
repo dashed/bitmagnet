@@ -26,11 +26,7 @@ const CHANGED: AnyChange[] = [
     "changeTags",
     { change: "set", infoHashes: [torrent(2)], tags: ["new"] },
   ],
-  [
-    "both are classified again",
-    "reprocessTorrents",
-    { infoHashes, lookup: "none", rematch: true },
-  ],
+  ["both are classified again", "reprocessTorrents", { infoHashes, lookup: "none", rematch: true }],
   [
     "all that wait to be classified are forgotten",
     "purgeJobs",

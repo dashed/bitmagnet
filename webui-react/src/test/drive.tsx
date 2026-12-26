@@ -86,7 +86,7 @@ class Server {
       const body = JSON.parse(init.body as string) as {
         filters?: { queue: string[] };
         query?: string;
-        variables?: { input: { queues: string[] } };
+        variables?: { input: { facets: { queue: { filter: string[] } } } };
       };
 
       if (
@@ -105,7 +105,7 @@ class Server {
 
       const request: Server["requests"][number] = {
         isGivenUp: false,
-        of: (body.filters?.queue ?? body.variables?.input.queues)?.[0] ?? "",
+        of: (body.filters?.queue ?? body.variables?.input.facets.queue.filter)?.[0] ?? "",
         timer: this.timer(),
         went,
       };
