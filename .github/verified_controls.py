@@ -1232,6 +1232,8 @@ def wrong_jobs_by_hand(starts, needed):
     if ("\n    uses: ./.github/workflows/rust.yml\n    with:\n      jobs: ${{ needs.names.outputs.jobs }}\n"
             not in starts):
         yield "by-hand.yml does not start the jobs of rust.yml that by_hand.py gives"
+    if re.findall(r"ONLY_FOR.*", needed) != ["ONLY_FOR: ${{ inputs.tests }}"]:
+        yield "rust.yml: only by-hand.yml may ask for less than all tests, and only in one place"
     # GitHub starts nothing at all then.
     order = ["none", "read", "write"]
     gives = dict(rights(starts.partition("\n  rust:\n")[2]))
@@ -1280,7 +1282,8 @@ def control_jobs_by_hand():
             (1, f"    if: {asked('test-pg')}\n", ""), (1, asked("test-pg"), asked("drive-pg")),
             (1, asked("test-pg"), asked("test-pg") + " || true"), (1, asked("test-pg"), "true || " + asked("test-pg")),
             (1, f"{asked('docker')}\n      && ", ""), (1, "\n  test-pg:\n", "\n  test-new:\n"),
-            (1, f"    if: {asked('images')}\n", ""),
+            (1, f"    if: {asked('images')}\n", ""), (1, "ONLY_FOR: ${{ inputs.tests }}", "ONLY_FOR: bitmagnet-db"),
+            (1, "    env:\n", "    env:\n      ONLY_FOR: bitmagnet-db\n"),
             (1, asked("cargo-deny"), asked("cargo-deny") + " && false"),
             (1, "    needs: images\n", ""),
             (1, "      && contains(fromJSON(needs.images.outputs.build), 'dht-crawler')\n", ""),
