@@ -991,7 +991,7 @@ driver dht_table::bug_real_dht_table_refuses_everything          works  diverges
 driver dht_limits::answers                    works  ok in 100 runs, 3 of 3 actions
 driver dht_limits::bug_answers_everybody      works  diverges at Inbound::crowd in decision
 driver dht_limits::bug_answers_nobody         works  diverges at Inbound::query in decision
-driver dht_limits::bug_answers_count_ports    works  diverges at Inbound::query in decision
+driver dht_limits::bug_answers_count_ports    works  diverges at Inbound::crowd in decision
 driver dht_limits::bug_answers_have_no_total  works  diverges at Inbound::crowd in decision
 driver dht_limits::sent_queries               works  ok in 100 runs, 3 of 3 actions
 driver dht_limits::bug_sends_at_once          works  diverges at Outbound::ask in sent
