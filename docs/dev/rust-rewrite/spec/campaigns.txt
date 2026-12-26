@@ -330,6 +330,7 @@ model crawler_stages::bug_waits_for_the_way_back                 property State:
 model crawler_stages::bug_maintenance_waits_for_the_way_back     property State::a_stop_ends
 model crawler_stages::driven                                     ok in only 1 states
 model crawler_stages::driven_with_room_for_two                   ok in only 1 states
+model crawler_stages::driven_out_of_time                         ok in only 1 states
 model crawler_stages::busy                                       ok in only 1 states
 model crawler_stages::busy_with_room_for_two                     ok in only 1 states
 
@@ -1025,6 +1026,7 @@ driver crawler_stages::real_crawler                                     works  o
     never State::move_on, State::time_passes: only models take one move at a time, and a batch of one waits for no timer
 driver crawler_stages::real_crawler_with_room_for_two                   works  ok in 60 runs, 12 of 13 actions
     never State::move_on: only models take one move at a time
+driver crawler_stages::real_crawler_out_of_time                         works  ok in 20 runs, 6 of 6 actions
 driver crawler_stages::busy_crawler                                     works  ok in 60 runs, 9 of 9 actions
 driver crawler_stages::busy_crawler_with_room_for_two                   works  ok in 60 runs, 9 of 9 actions
 driver crawler_stages::bug_refuses_everything                           works  refused_enabled at State::offer
