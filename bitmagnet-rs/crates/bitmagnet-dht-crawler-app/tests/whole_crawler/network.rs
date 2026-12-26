@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::net::{SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,8 +20,9 @@ use tokio::time::{sleep, Instant};
 
 use super::peer;
 
-/// How many hashes a node names at once.
-const SAMPLES: usize = 20;
+/// How many hashes a node names at once, besides [`a_rumour`]. With that they are 20, and a crawler takes no more
+/// new ones from one answer.
+const NAMES: usize = 19;
 const NODES: usize = 8;
 /// A crawler waits for four seconds.
 const LATE: Duration = Duration::from_secs(6);
@@ -38,9 +40,9 @@ const _: () = assert!(COMPANY / 10 > 5 + 1);
 /// What a hash that nobody has starts with.
 const RUMOUR: [u8; 12] = *b"nobody has: ";
 
-/// A hash that no node has named before, and that no peer has. Both crawlers leave a node alone for
-/// more than five minutes after an answer without a new hash. What appears in that time would be found
-/// after the end of the test.
+/// A hash that no node has named before, and that no peer has. It is in every answer about hashes, because both
+/// crawlers leave a node alone for five minutes longer after one without a new hash. What appears in that time
+/// would be found late, or after the end of the test.
 fn a_rumour(node: usize, nth: usize) -> Hash {
     let mut hash = [0; 20];
     hash[..12].copy_from_slice(&RUMOUR);
@@ -114,6 +116,8 @@ pub(crate) struct Played {
     pub(crate) directory: Directory,
     places: Places,
     began: Instant,
+    /// How often each node was asked for hashes.
+    samples: Vec<AtomicUsize>,
     seen: Mutex<Seen>,
 }
 
@@ -137,6 +141,7 @@ impl Network {
         world.nodes.extend(company.world().nodes);
         let played = Arc::new(Played {
             directory: Directory::of(&world),
+            samples: world.nodes.iter().map(|_| AtomicUsize::new(0)).collect(),
             world,
             own_nodes,
             places,
@@ -403,12 +408,13 @@ impl Played {
             let there: Vec<_> = (is.names.iter())
                 .filter(|name| self.world.torrents[name.torrent].appears_at <= now)
                 .collect();
-            let names = (0..SAMPLES.min(there.len())).flat_map(|n| {
+            // Each time the next ones, so that a crawler hears of all.
+            let turn = self.samples[node].fetch_add(1, Ordering::Relaxed);
+            let names = (0..NAMES.min(there.len())).flat_map(|n| {
                 self.directory
-                    .hash(*there[(nth * SAMPLES + n) % there.len()])
+                    .hash(*there[(turn * NAMES + n) % there.len()])
             });
-            let rumour = (there.len() < SAMPLES).then(|| a_rumour(node, nth));
-            let names = names.chain(rumour.into_iter().flatten());
+            let names = names.chain(a_rumour(node, turn));
             answer.push(("samples", Value::Bytes(names.collect())));
             let count = i64::try_from(there.len()).expect("a count");
             answer.push(("num", Value::Number(count)));

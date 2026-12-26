@@ -703,8 +703,9 @@ batch too. Now it asks of each error what that says about the batch:
 | Anything else, such as a connection that breaks | It saves the same batch again. After three times it halves it |
 
 A torrent that is not refused is given up only if PostgreSQL can save something else at that moment. If
-a commit got no reply, the batch may be saved. Then it is not halved, and counts as unknown if no later
-try succeeds.
+a commit got no reply, the batch may be saved. It is tried again and halved like any other, as it makes no
+difference whether a torrent is saved twice. But no later error can say that one of its torrents is not
+saved: it ends as saved, or as unknown.
 
 Before it saves, it asks which torrents of the batch are blocked, and which are there under another hash.
 A question has a minute for its answer. Without one it asks again, for as long as it takes, as nobody can
@@ -736,6 +737,9 @@ by the Rust queue, with a handler that only reads the torrents. What is saved is
 connections. Five `bug_` tests must fail: a crawler that loses its batch to an active job, one that saves
 nothing, one each that takes a missing reply for success and success for a missing reply, and one that
 saves without an answer.
+
+Two `bug_` models are about a batch that may be saved: one forgets that when it is halved, and the other
+gives it up as a whole, so that one refused torrent costs the rest.
 
 Two generated campaigns are beside it. In `crawler_saves` two crawlers, two workers and others who ask
 for jobs run at once on real batches of up to 180 torrents, with failing statements, lost replies, kills,
@@ -1486,8 +1490,11 @@ Four limits remain:
 - Relevance counts how often a word is in the whole index. Torrents that fit nearly equally well can
   change places as it grows.
 - Scores that differ by less than about a thousandth count as equal, because the same text can get
-  another last bit in another file. They are rounded for that, and two such scores can still lie on both
-  sides of a step.
+  another last bit in another file. Tantivy adds up the parts of a score from the rarest one in a file to
+  the most frequent one, and the last bit of such a sum depends on the order. `path_scores` in
+  `pathsearch_order.rs` generates indexes in which that happens. The scores are rounded for it, and two
+  that differ only there can still lie on both sides of a step. For a difference of one bit, that is about
+  one text in 8,000.
 - **Very many torrents that are equal in time and size too make a search slow.** It fetches as many
   stored documents as before, plus all that are equal to its last candidate in score, time and size. Of
   2,000 such torrents it reads all 2,000 info hashes for a page of 100. A unit test in `best.rs` counts
@@ -1909,6 +1916,11 @@ every size. It says nothing about the Rust code: that is what the `test` blocks 
 same steps with the real ledger and compare every number. `any_size~DropsUncounted` is the same proof of a
 model with that flaw. `campaigns.py` puts the flaw in, and the proof has to fail at the step that the line
 names.
+
+**By chance, a batch seldom has hashes when it ends.** The stage closes early, and then only empty steps are
+left. So the driver `real_ledger_ends_with_hashes` takes only the steps that lead there. It counts such batches for
+each way to end, and refuses a run if there were too few before it. Two planted bugs that lose or misjudge these
+hashes got through before.
 
 ## Metadata from one peer
 
@@ -2645,14 +2657,14 @@ counts for one. So they prove nothing about these two kinds for our crawler.
 **Each network has 70 nodes more than its world.** They answer in time and know of no torrent. Both crawlers ask a
 node for hashes only if it has answered nothing for five seconds. By the same rule they ask for its neighbours, ten
 nodes a second, those first that have answered nothing for the longest time. Among ten nodes, that question can
-come first every time. Then nobody is asked for hashes for minutes: Go once took 335 seconds, and once more than
-900. With 80 nodes, their turn for that question comes only every seven or eight seconds, so there is time for the
-other one. What the 70 are asked is not written down. With them, a world still notices a crawler that keeps its
+come first every time, and then nodes are not asked for hashes any more: in one run of Go, nine of ten for almost
+15 minutes. With 80 nodes, their turn for that question comes only every seven or eight seconds, so there is time
+for the other one. What the 70 are asked is not written down. With them, a world still notices a crawler that keeps its
 places, see `planted/crawler-places.toml`.
 
-Both crawlers leave a node alone for more than five minutes after an answer without a new hash, and
-what appears then would be found after the end of the test. So a node that has room for more names in
-its answer adds one that it made up, and that no peer has.
+Both crawlers leave a node alone for five minutes longer after an answer without a new hash, and what appears
+then would be found late, or after the end of the test. So each answer has a hash that the node made up, and that
+no peer has. It names up to 19 others, each time the next ones.
 
 `crowded.rs` is a world with more silent peers than a crawler has places. The good ones appear after
 those, so a crawler that doesn't get its places back saves none of them.
@@ -2669,7 +2681,8 @@ is counted before its commit is noticed. All lives of a crawler have the same da
 - It is killed during a save, before the server gets the commit, and after it.
 - The database refuses connections for about a minute. Go gives up a batch, and the test wants to see that:
   it must be missing after Go's next save. Ours must lose nothing.
-- It does so until ours has failed three times, by its own count. It must still lose nothing.
+- It does so until ours has said for 70 seconds that it can't save, and has failed three times by then. It
+  must still lose nothing.
 
 A last life goes on until every torrent of the world is saved.
 

@@ -40,6 +40,6 @@ static SHOW_SECOND: LazyLock<()> = LazyLock::new(|| {
         "bitmagnet_search_slow_pages_total",
         "Pages of a search whose first statement took long, by what became of the second one.",
         ["second"],
-        || SECOND.each().map(|(name, count)| ([name], count)),
+        || SECOND.each(),
     );
 });

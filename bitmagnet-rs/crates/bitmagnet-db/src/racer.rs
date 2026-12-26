@@ -54,16 +54,16 @@ impl SecondEnds {
         self.0[end as usize].fetch_add(1, Relaxed);
     }
 
-    /// Each end by its name.
+    /// Each end by its name, which is the value of the metric's only label.
     #[must_use]
-    pub fn each(&self) -> [(&'static str, u64); 4] {
+    pub fn each(&self) -> [([&'static str; 1], u64); 4] {
         [
             ("won", Second::Won),
             ("lost", Second::Lost),
             ("not_started", Second::NotStarted),
             ("no_answer", Second::NoAnswer),
         ]
-        .map(|(name, end)| (name, self.0[end as usize].load(Relaxed)))
+        .map(|(name, end)| ([name], self.0[end as usize].load(Relaxed)))
     }
 }
 

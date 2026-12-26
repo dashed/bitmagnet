@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use bitmagnet_db::SaveError;
 use bitmagnet_dht::{
     dht_discovery_channel, dht_get_peers_channel_with_capacity, dht_info_hash_triage_channel,
     dht_scrape_channel_with_capacity, DhtInfoHashTriageRequest, DhtOutboundRateLimiter, Door,
@@ -37,7 +38,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::*;
-use crate::batch_write::{DhtBatchWriteError, DhtBatchWriter};
+use crate::batch_write::DhtBatchWriter;
 use crate::budget::{Budget, DhtHeldInfo, HELD_LIMIT};
 use crate::get_peers::DhtGetPeersWorkerCore;
 use crate::persist_source_route::dht_persist_source_channel_with_capacity;
@@ -50,7 +51,7 @@ use crate::{
     DhtLookupError, DhtMetaInfoBanningChecker, DhtMetaInfoRequester, DhtPersistSourceWorker,
     DhtPersistSourceWorkerConfig, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
     DhtRequestMetaInfoWorker, DhtSaveFilter, DhtScrapeWorkerStatsHandle, DhtSourceWrite,
-    DhtTorrentTransactionPlan, DhtTorrentTriageLookup, DhtTorrentTriageRow, DhtTorrentV2Lookup,
+    DhtTorrentTriageLookup, DhtTorrentTriageRow, DhtTorrentV2Lookup, DhtTorrentWrite,
     SystemDhtInfoHashTriageClock,
 };
 
@@ -289,14 +290,14 @@ struct Writer {
 }
 
 impl Writer {
-    async fn write(&self, items: Vec<usize>, tries: u64) -> Result<(), DhtBatchWriteError> {
+    async fn write(&self, items: Vec<usize>, tries: u64) -> Result<(), SaveError> {
         let source = || Box::new(std::io::Error::other("no database"));
         let is_again = |left: u64| left.checked_sub(1);
         if (self.unheard)
             .try_update(Ordering::Relaxed, Ordering::Relaxed, is_again)
             .is_ok()
         {
-            return Err(DhtBatchWriteError::OutcomeUnknown { source: source() });
+            return Err(SaveError::Unknown(source()));
         }
         let is_refused = {
             let refused = self.refused.lock().unwrap();
@@ -315,11 +316,11 @@ impl Writer {
                     [item] => drop(refused.remove(&item)),
                     _ => refused.extend(items),
                 }
-                Err(DhtBatchWriteError::Rejected { source: source() })
+                Err(SaveError::Rejected(source()))
             }
             Wrote::Unheard => {
                 self.unheard.store(tries - 1, Ordering::Relaxed);
-                Err(DhtBatchWriteError::OutcomeUnknown { source: source() })
+                Err(SaveError::Unknown(source()))
             }
         }
     }
@@ -368,12 +369,9 @@ impl DhtTorrentV2Lookup for Database {
 }
 
 #[async_trait::async_trait]
-impl DhtBatchWriter<DhtTorrentTransactionPlan> for Database {
-    async fn write_batch(
-        &self,
-        plan: &DhtTorrentTransactionPlan,
-    ) -> Result<Vec<Id20>, DhtBatchWriteError> {
-        let items = plan.torrents.iter().map(|row| self.items[&row.info_hash]);
+impl DhtBatchWriter<DhtTorrentWrite> for Database {
+    async fn write_batch(&self, torrents: &[DhtTorrentWrite]) -> Result<Vec<Id20>, SaveError> {
+        let items = torrents.iter().map(|row| self.items[&row.info_hash]);
         self.torrent_writes.write(items.collect(), 3).await?;
         Ok(vec![])
     }
@@ -384,11 +382,8 @@ impl DhtBatchWriter<DhtTorrentTransactionPlan> for Database {
 }
 
 #[async_trait::async_trait]
-impl DhtBatchWriter<Vec<DhtSourceWrite>> for Database {
-    async fn write_batch(
-        &self,
-        rows: &Vec<DhtSourceWrite>,
-    ) -> Result<Vec<Id20>, DhtBatchWriteError> {
+impl DhtBatchWriter<DhtSourceWrite> for Database {
+    async fn write_batch(&self, rows: &[DhtSourceWrite]) -> Result<Vec<Id20>, SaveError> {
         let items = rows.iter().map(|row| self.items[&row.info_hash]);
         self.source_writes.write(items.collect(), 1).await?;
         Ok(vec![])
