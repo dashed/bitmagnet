@@ -174,6 +174,16 @@ impl<T> BoundedTransaction<T> {
         Ok(self)
     }
 
+    /// What is left has to be done in this time, if the transaction doesn't end sooner anyway.
+    ///
+    /// Right before the commit, it says how long that may stay without an answer.
+    pub fn within(self, limit: Duration) -> Self {
+        Self {
+            until: self.until.min(Instant::now() + limit),
+            ..self
+        }
+    }
+
     /// Runs `query`. The commit gives out its rows, and not those of a query before it.
     ///
     /// # Errors

@@ -12,11 +12,8 @@ use std::future::Future;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use bitmagnet_db::BoundedError;
+use bitmagnet_db::{BoundedError, Pauses, SaveError};
 use tokio::time::Instant;
-
-use crate::pauses::Pauses;
-use crate::pg_save::is_refused;
 
 /// How long the database has for an answer. The hashes of a batch are spread over all of an index, so
 /// the first answers after a start can take a while. After that the connection counts as broken.
@@ -51,10 +48,10 @@ impl DhtLookupError {
 
 impl From<BoundedError> for DhtLookupError {
     fn from(error: BoundedError) -> Self {
-        if is_refused(&error) {
-            Self::unusable(error)
-        } else {
-            Self::no_answer(error)
+        match SaveError::from(error) {
+            // PostgreSQL refuses a value of the statement, and would do it again.
+            SaveError::Rejected(source) => Self::unusable(source),
+            error => Self::no_answer(error.into_source()),
         }
     }
 }
