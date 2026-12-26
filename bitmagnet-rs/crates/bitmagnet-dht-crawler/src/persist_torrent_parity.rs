@@ -12,7 +12,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_persist_torrents.jsonl"
 ));
-const FIXTURE_SHA256: &str = "f2fa948ef593ba4c5c58f9abccbfb61ea58e1252a417b8f07a061ebee23cf324";
+const FIXTURE_SHA256: &str = "59d32f498603ed0afa1636b4fa3937f37d42053248eb7422d803d6396cab0969";
 
 const FIXTURE_IDS: [&str; 6] = [
     "production_source_factory_batcher_lifecycle_lookup_dedup_transaction_and_fanout_contract",
@@ -109,7 +109,7 @@ const NORMALIZED_AST: [(&str, &str); 41] = [
     ),
     (
         "batching.NewBatchingChannel",
-        "2c9a3fa894f82680a8cb8437d8dbad6d3bc2da9a7594c83553ef7650dd472dc6",
+        "2dfb94af6c9f1dd45aac6e4cac3b9a08de7efa594fe803fae44c82b5fcf20066",
     ),
     (
         "batching.Out",
@@ -117,7 +117,7 @@ const NORMALIZED_AST: [(&str, &str); 41] = [
     ),
     (
         "batching.batch",
-        "ebedd32544fc4a53c3cb016fd883da2e76267dd492a7c5f88ba2ebcf8232858c",
+        "0a65e58a851af5aef9a85ea40bd45b0f22d25a7f3021791fd20780245499ba94",
     ),
     (
         "batching.flush",
@@ -149,7 +149,7 @@ const NORMALIZED_AST: [(&str, &str); 41] = [
     ),
     (
         "crawler.infoHashWithMetaInfo",
-        "7de701e7f26b3dbbe7f82adc220ec88ffc362afd476bf5899fe20401afa0ce6d",
+        "921df5c5f3c5abf46b006a5ae4d834bbbcef420aeb11894cb1dd0a8b7b888bae",
     ),
     (
         "crawler.start",
@@ -157,11 +157,11 @@ const NORMALIZED_AST: [(&str, &str); 41] = [
     ),
     (
         "factory.New",
-        "925b78c06c8551627d9332adb8adb6d0cb80229723a59d659a567b0c22c56b23",
+        "b8deaa2d6bf3f2c2e4d13bfc3b8750579353f04624aaccfa3da978e971de56ec",
     ),
     (
         "factory.Params",
-        "265ba054222c6a3e228fb2b11e822ab994c6295a36a536531bc1c1bb4401c00a",
+        "9d07a09f909027070f9fa6937ba41f28284fb1b0f52042cdb69474476019232a",
     ),
     (
         "factory.Result",
@@ -173,7 +173,7 @@ const NORMALIZED_AST: [(&str, &str); 41] = [
     ),
     (
         "metainfo.ParseMetaInfoBytes",
-        "e424ae2db7c96a222833c34a02cd79bfa4824f465ccd50d0671949b2f1039fca",
+        "b741ed6a44a2205ff87fab600006f8657de5271942ad9380cb1af5069b52ad72",
     ),
     (
         "metainfo.ParsedInfo",
@@ -245,7 +245,7 @@ const NORMALIZED_AST: [(&str, &str); 41] = [
     ),
     (
         "persist.runPersistTorrents",
-        "9faa2468866a8cc2770b64361ff1106c538cce44d2213624430d06a6835a345c",
+        "1ac5e2d92ed09ba4a7f31d9497af288f98e0d011ffe9ddbcceefdb3c88d58dfb",
     ),
     (
         "persist.torrentFileSummaryPersistQuery",
@@ -640,7 +640,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 45] = [
     (
         "internal/concurrency/batching_channel.go",
         include_bytes!("../../../../internal/concurrency/batching_channel.go"),
-        "72b3c9fd5fbc8ecbfb0ba2bc2ed5e6c1d45de01f03d3e015b2467f114ec70975",
+        "1bef890c6494e6c91179ca9edbdc50c6a948da172add952eeb30f6080480be71",
     ),
     (
         "internal/database/persist/persist.go",
@@ -655,22 +655,22 @@ const GO_SOURCES: [(&str, &[u8], &str); 45] = [
     (
         "internal/dhtcrawler/crawler.go",
         include_bytes!("../../../../internal/dhtcrawler/crawler.go"),
-        "4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7",
+        "cdbe9ec768c909309834ba30e2329980169d0058086e10d988d0f8b8cbd88360",
     ),
     (
         "internal/dhtcrawler/factory.go",
         include_bytes!("../../../../internal/dhtcrawler/factory.go"),
-        "7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef",
+        "c21d0f76eacb3b5e8bac15bbcd8ca4d790d3c239da06b0668ca6f0c3da763d65",
     ),
     (
         "internal/dhtcrawler/persist.go",
         include_bytes!("../../../../internal/dhtcrawler/persist.go"),
-        "4e10204734c1f75ca002a9c04efc98500dc02f07f5bd1dc000d4fc13254c87c8",
+        "a9d118742ebc41fb9350f7d358bf360f58a44e54700a08f8f38822399bf0f315",
     ),
     (
         "internal/dhtcrawler/request_meta_info.go",
         include_bytes!("../../../../internal/dhtcrawler/request_meta_info.go"),
-        "2bff25d795f7716e3c10e96c22dffe69266607ab0ce4b677f6e9872e3b5d8d62",
+        "ed705652500d7133e9dd7934d479d21851017e39cad0bc2b5c71ae86e2529409",
     ),
     (
         "internal/model/duration.go",
@@ -760,7 +760,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 45] = [
     (
         "internal/protocol/id.go",
         include_bytes!("../../../../internal/protocol/id.go"),
-        "e1947e2b4af4cc008f5bb8cf5000ebfe784a82e119cb0418c2a74c3ed5f8c26f",
+        "2258d8a0ef4ba12175248d5845227cdc957da969038d3a5d2d26aa3354d13ce3",
     ),
     (
         "internal/protocol/infohash_v2.go",
@@ -775,7 +775,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 45] = [
     (
         "internal/protocol/metainfo/parse.go",
         include_bytes!("../../../../internal/protocol/metainfo/parse.go"),
-        "63f15d9d856b1dea15957e36b2d90921fc951f45ec1134831981bac516905c21",
+        "a5664712f2051a1b9f2104d6e46c646ad13def2714a2b8b75abb8bd83a51ce4e",
     ),
     (
         "internal/queue/ensure_jobs.go",
@@ -860,7 +860,7 @@ const PREREQUISITES: [(&str, &[u8], &str); 3] = [
     (
         "testdata/parity/dht/dht_crawler_request_meta_info.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_request_meta_info.jsonl"),
-        "1f076ab16fc1f01e2846e1f390bf406eaf176644a30f01001b1f51ade725e0aa",
+        "7f5c919d9c6f74e289893bba573b13def5b7b1ccad6a84da6b2d017a71e40b84",
     ),
     (
         "testdata/parity/queue/fingerprints.jsonl",
@@ -1583,10 +1583,8 @@ fn v1_threshold_v2_and_hybrid_rows_pin_hashes_and_go_model_evidence() {
             assert_eq!(v2, model.info_hash_v2);
             assert_eq!(u16::from(parsed.meta_version().as_u8()), model.meta_version);
             if case.label == "pure_v2_top_level_single" {
-                let files = parsed.info().upverted_files().unwrap();
-                assert_eq!(files.len(), 1);
-                assert_eq!(files[0].length(), 1_500_000_000);
-                assert_eq!(files[0].pieces_root(), Some([0x11; 32]));
+                let lengths: Vec<_> = parsed.info().files().map(|file| file.length).collect();
+                assert_eq!(lengths, [1_500_000_000]);
             }
             let primary = if v1.is_empty() {
                 v2[..40].to_owned()

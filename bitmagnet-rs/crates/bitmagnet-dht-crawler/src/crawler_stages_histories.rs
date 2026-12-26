@@ -9,9 +9,10 @@
 
 use std::ops::ControlFlow;
 
+use bitmagnet_campaign::prelude::gens;
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::{assert_seen, reason_of, Refusal, Seen};
 use bitmagnet_commit_trace::reader::{Checker, Reader, Recording};
-use ephyra::prelude::*;
-use ephyra::{gens, Status, TestResult};
 
 use super::*;
 
@@ -62,6 +63,8 @@ enum Move {
     Answer(usize, How),
     TakeANode,
     PassTime,
+    /// More than all peers of a hash have together.
+    PassMinutes,
     /// The number says which of the `TRIGGERS`.
     Stop(usize),
     Cut,
@@ -88,6 +91,7 @@ fn history(g: &mut Source) -> History {
         (16, BoxGen::new(answer)),
         (2, BoxGen::new(gens::constant(Move::TakeANode))),
         (3, BoxGen::new(gens::constant(Move::PassTime))),
+        (1, BoxGen::new(gens::constant(Move::PassMinutes))),
     ]));
     let mut history = History {
         has_room_for_two: g.bool(),
@@ -204,7 +208,7 @@ struct Run {
     /// that the database refused.
     given: BTreeSet<usize>,
     refused: BTreeSet<usize>,
-    labels: BTreeSet<&'static str>,
+    seen: Seen,
 }
 
 impl Run {
@@ -222,7 +226,7 @@ impl Run {
             looked_up: 0,
             given: BTreeSet::new(),
             refused: BTreeSet::new(),
-            labels: BTreeSet::new(),
+            seen: Seen::nothing(),
         }
     }
 
@@ -244,7 +248,7 @@ impl Run {
     }
 
     /// Takes the step if it is one now.
-    fn take(&mut self, action: &str, args: &Value) -> Result<bool, String> {
+    fn take(&mut self, action: &str, args: &Value) -> Result<bool, Refusal> {
         let before = self.crawler.state();
         let took = self.crawler.attempt(action, args.as_array().unwrap());
         let state = self.crawler.state();
@@ -252,9 +256,9 @@ impl Run {
             return if state == before {
                 Ok(false)
             } else {
-                Err(format!(
-                    "{action} {args} is no step, and changes {before} to {state}"
-                ))
+                let reason = format!("{action} is no step, and changes something");
+                let shown = format!("{args}: from {before} to {state}");
+                Err(Refusal::new(reason, shown))
             };
         }
         self.lines
@@ -262,11 +266,12 @@ impl Run {
         Ok(true)
     }
 
-    fn answer(&mut self, question: Question, how: How) -> Result<(), String> {
+    fn answer(&mut self, question: Question, how: How) -> Result<(), Refusal> {
         let (action, args) = question.answer(how);
         let batch = self.crawler.asks(question.stage);
         if !self.take(action, &args)? {
-            return Err(format!("{question:?} takes no answer"));
+            let reason = format!("a question of {} takes no answer", question.stage);
+            return Err(Refusal::new(reason, format!("{question:?}")));
         }
         let batch = batch.as_array().unwrap();
         if question.stage == "Triage" {
@@ -286,7 +291,7 @@ impl Run {
     /// The crawler has to take the next hash unless it stops, if triage has asked about all
     /// before. The filter and the database know that, so no counter of the crawler has a say in it.
     /// Otherwise one that takes nothing would lose nothing either.
-    fn offer_the_next(&mut self) -> Result<bool, String> {
+    fn offer_the_next(&mut self) -> Result<bool, Refusal> {
         let Some(next) = (0..ITEMS).find(|item| !self.crawler.offered.contains(item)) else {
             return Ok(false);
         };
@@ -296,12 +301,13 @@ impl Run {
         let has_to = has_room && !self.crawler.is_stopped();
         let took = self.take("offer", &json!([next]))?;
         if has_to && !took {
-            return Err(format!("the crawler has room, and refuses the hash {next}"));
+            let reason = "the crawler has room, and refuses a hash";
+            return Err(Refusal::new(reason, next));
         }
         Ok(took)
     }
 
-    fn make(&mut self, step: Move, silent: &BTreeSet<usize>) -> Result<(), String> {
+    fn make(&mut self, step: Move, silent: &BTreeSet<usize>) -> Result<(), Refusal> {
         match step {
             Move::Offer => {
                 self.offer_the_next()?;
@@ -321,24 +327,28 @@ impl Run {
             Move::PassTime => {
                 self.take("time_passes", &json!([]))?;
             }
+            Move::PassMinutes => {
+                let took = self.take("five_minutes_pass", &json!([]))?;
+                self.seen.mark(took, "peers that take too long");
+            }
             Move::Stop(trigger) => {
                 let questions = self.questions();
-                self.note(
-                    questions.iter().any(|q| !q.is_for_the_database()),
-                    "a stop while a node or a peer is asked",
-                );
-                self.note(
-                    self.crawler.torrents_in_a_batch_that_fills() > 0,
-                    "a stop while a torrent waits for its timer",
-                );
-                self.note(trigger != 0, "a stop from inside");
-                self.take("stop", &json!([TRIGGERS[trigger]]))?;
+                let waits = self.crawler.torrents_in_a_batch_that_fills() > 0;
+                if self.take("stop", &json!([TRIGGERS[trigger]]))? {
+                    self.seen.mark(
+                        questions.iter().any(|q| !q.is_for_the_database()),
+                        "a stop while a node or a peer is asked",
+                    );
+                    self.seen
+                        .mark(waits, "a stop while a torrent waits for its timer");
+                    self.seen.mark(trigger != 0, "a stop from inside");
+                }
             }
             Move::Cut => {
                 let questions = self.questions();
                 if self.take("cut", &json!([]))? {
-                    self.note(true, "the time is up");
-                    self.note(
+                    self.seen.mark(true, "the time is up");
+                    self.seen.mark(
                         questions.iter().any(|q| q.stage.starts_with("Save")),
                         "the time is up while the database writes",
                     );
@@ -348,15 +358,9 @@ impl Run {
         Ok(())
     }
 
-    fn note(&mut self, condition: bool, label: &'static str) {
-        if condition {
-            self.labels.insert(label);
-        }
-    }
-
     /// Offers the other hashes, if nobody has stopped the crawler, and answers whatever is
     /// still asked. Then nothing may be left.
-    fn finish(&mut self) -> Result<(), String> {
+    fn finish(&mut self) -> Result<(), Refusal> {
         if !self.crawler.is_stopped() {
             let mut steps = 0;
             loop {
@@ -367,29 +371,29 @@ impl Run {
                 }
                 steps += 1;
                 if steps > MANY {
-                    return Err("the crawler is never through with its hashes".to_owned());
+                    let reason = "the crawler is never through with its hashes";
+                    return Err(Refusal::new(reason, self.crawler.state()));
                 }
             }
             if self.crawler.offered.len() < ITEMS {
-                return Err("the crawler has nothing to do, and room for no hash".to_owned());
+                let reason = "the crawler has nothing to do, and room for no hash";
+                return Err(Refusal::new(reason, self.crawler.state()));
             }
             self.is_counted("without a stop")?;
             self.take("stop", &json!([TRIGGERS[0]]))?;
-            self.note(true, "every hash got through");
+            self.seen.mark(true, "every hash got through");
         }
         let mut steps = 0;
         while self.crawler.exit.is_none() {
             let questions = self.questions();
             let Some(question) = questions.iter().find(|q| q.is_for_the_database()) else {
-                return Err(format!(
-                    "the stop waits, and not for the database: {}",
-                    self.crawler.state()
-                ));
+                let reason = "the stop waits, and not for the database";
+                return Err(Refusal::new(reason, self.crawler.state()));
             };
             self.answer(*question, How::Well)?;
             steps += 1;
             if steps > MANY {
-                return Err("the stop never ends".to_owned());
+                return Err(Refusal::new("the stop never ends", self.crawler.state()));
             }
         }
         self.is_counted("after the stop")?;
@@ -398,15 +402,14 @@ impl Run {
             .filter(|item| !saved.contains(item) && !self.refused.contains(item))
             .collect();
         if !lost.is_empty() && !self.crawler.is_cut_off {
-            return Err(format!(
-                "the torrents {lost:?} are neither saved nor refused"
-            ));
+            let reason = "a torrent is neither saved nor refused";
+            return Err(Refusal::new(reason, format!("{lost:?}")));
         }
         Ok(())
     }
 
     /// Each hash that was offered has left, for one reason.
-    fn is_counted(&self, when: &str) -> Result<(), String> {
+    fn is_counted(&self, when: &str) -> Result<(), Refusal> {
         let state = self.crawler.state();
         let sum = |field: &str| -> u64 {
             let pairs = state[field].as_array().unwrap().iter();
@@ -417,9 +420,9 @@ impl Run {
         if counted == u64::try_from(offered).unwrap() {
             Ok(())
         } else {
-            Err(format!(
-                "{when}, {counted} of {offered} hashes are counted: {state}"
-            ))
+            let reason = format!("{when}, not each hash is counted once");
+            let shown = format!("{counted} of {offered}: {state}");
+            Err(Refusal::new(reason, shown))
         }
     }
 }
@@ -439,11 +442,7 @@ impl Models {
         }))
     }
 
-    fn judge(
-        &self,
-        history: &History,
-        bug: Option<&str>,
-    ) -> Result<BTreeSet<&'static str>, String> {
+    fn judge(&self, history: &History, bug: Option<&str>) -> Result<Seen, Refusal> {
         let mut run = Run::new(history.has_room_for_two, bug);
         for step in &history.moves {
             run.make(*step, &history.silent)?;
@@ -465,16 +464,14 @@ impl Models {
         // `spock trace` says more about these lines.
         let lines = recording.lines.join("\n");
         match refusal {
-            Ok(None) => Ok(run.labels),
+            Ok(None) => Ok(run.seen),
             Ok(Some((line, reason))) => {
                 let line: Value =
                     serde_json::from_str(&recording.lines[line as usize - 1]).unwrap();
-                Err(format!(
-                    "the model refuses {}, {reason:?}\n{lines}",
-                    line["action"]
-                ))
+                let reason = format!("the model refuses {}, {reason:?}", line["action"]);
+                Err(Refusal::new(reason, lines))
             }
-            Err(why) => Err(format!("{why}\n{lines}")),
+            Err(why) => Err(Refusal::from_message(format!("{why}\n{lines}"))),
         }
     }
 }
@@ -496,43 +493,29 @@ fn every_history_of_the_crawler_is_one_of_the_model() {
         number.parse().expect("a number of histories")
     });
     let models = Models::open();
-    let report = check(
+    let report = bitmagnet_campaign::run(
         &config("crawler_histories", histories),
         history.with_shrink(shrink),
-        |history: History| match models.judge(&history, None) {
-            Ok(labels) => {
-                for label in labels {
-                    classify(true, label);
-                }
-                TestResult::Pass
-            }
-            Err(why) => TestResult::fail(why),
-        },
+        |history: History| models.judge(&history, None),
     );
-    println!("{report}");
-    // All counts are printed before anything is asserted.
-    let mut missing = Vec::new();
-    for wanted in [
+    let labels = [
         "every hash got through",
         "a stop while a node or a peer is asked",
         "a stop while a torrent waits for its timer",
         "a stop from inside",
         "the time is up",
         "the time is up while the database writes",
-    ] {
-        let count = report.labels.get(wanted).copied().unwrap_or_default();
-        println!("{count} of {} histories: {wanted}", report.tests);
-        if count == 0 {
-            missing.push(wanted);
-        }
-    }
-    report.assert_passed();
-    assert!(missing.is_empty(), "no history had {missing:?}");
+    ];
+    assert_seen(&report, labels.map(|label| (label, 1)));
 }
 
 /// The driver can break the crawler on purpose. Each of these is found, and for its own
 /// reason. The reasons were written down before the first run, and two of them became others
 /// when triage became a stage with routes: "knows-everything" and "drops-the-crawler".
+///
+/// Two of them are refused for another reason first. If the time is up, a crawler that asks on
+/// ends all the same, and the model refuses its stop. And if the maintenance is what ends, and
+/// waits, the crawler has not stopped yet, and takes no hash.
 #[test]
 fn histories_find_each_broken_crawler() {
     let models = Models::open();
@@ -541,7 +524,7 @@ fn histories_find_each_broken_crawler() {
     for (bug, reason) in [
         (
             "refuses-everything",
-            "the crawler has room, and refuses the hash 0",
+            "the crawler has room, and refuses a hash",
         ),
         (
             "knows-everything",
@@ -566,28 +549,26 @@ fn histories_find_each_broken_crawler() {
             r#"the model refuses "stop", Fields({"clock_runs"})"#,
         ),
     ] {
-        let report = check(
+        let report = bitmagnet_campaign::run_for(
+            reason,
             &config(&format!("crawler_histories::{bug}"), 200),
             history.with_shrink(shrink),
-            |history: History| match models.judge(&history, Some(bug)) {
-                Ok(_) => TestResult::Pass,
-                Err(why) => TestResult::fail(why),
-            },
+            |history: History| models.judge(&history, Some(bug)),
         );
         let Some(failure) = &report.failure else {
             println!("{bug}: not found\n{report}");
             wrong.push(bug);
             continue;
         };
-        let why = failure.message.as_deref().unwrap_or_default();
+        let why = reason_of(&report).unwrap_or("no reason");
         println!(
             "{bug}, after {} histories and {:?}: {}\n  {}",
             report.tests,
             failure.shrink,
             failure.counterexample().debug,
-            why.lines().next().unwrap_or_default()
+            why
         );
-        if report.status != Status::Failed || !why.contains(reason) {
+        if why != reason {
             println!("  wanted: {reason}\n{report}");
             wrong.push(bug);
         }

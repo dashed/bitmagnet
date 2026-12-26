@@ -36,6 +36,57 @@ fn a_server_for_another_schema_does_not_start() {
     assert!(said.contains(&why), "{said}");
 }
 
+/// The setting for a role that may change something, which here is the same one.
+const CHANGES: &str = "BITMAGNET_API_CHANGES_POSTGRES_DSN";
+
+#[test]
+#[ignore = "requires migrated PostgreSQL (set BITMAGNET_SEARCH_TEST_DATABASE_URL)"]
+fn a_server_changes_something_only_with_a_role_for_it() {
+    let purge = |settings: &[(&str, &str)]| {
+        let http = a_free_address();
+        let address = http.to_string();
+        let mut all = vec![("LISTEN_ADDR", address.as_str())];
+        all.extend_from_slice(settings);
+        let mut api = start(NEWEST_MIGRATION, &all);
+        api.runs_until("it answers", || get(http, "/api/version").is_some());
+        let request = r#"{"queues":["there is none"],"statuses":null}"#;
+        let answer = ask(http, "POST /api/queue/purge", request).expect("an answer");
+        let (_, health) = get(http, "/api/health").expect("an answer");
+        api.terminate();
+        (answer, health, api.ends_with(0))
+    };
+
+    let ((status, answer), health, said) = purge(&[]);
+    assert_eq!(status, 403, "{answer}");
+    assert!(answer.contains("read_only"), "{answer}");
+    assert!(health.contains(r#""readOnly":true"#), "{health}");
+    assert!(said.contains("this server only reads"), "{said}");
+
+    let ((status, answer), health, said) = purge(&[(CHANGES, &database())]);
+    assert_eq!(status, 200, "{answer}");
+    assert!(answer.contains(r#""done":true"#), "{answer}");
+    assert!(health.contains(r#""readOnly":false"#), "{health}");
+    assert!(!said.contains(&database()), "{said}");
+}
+
+/// The address of the changes can lead to another database than that of the reads.
+#[test]
+#[ignore = "requires migrated PostgreSQL (set BITMAGNET_SEARCH_TEST_DATABASE_URL)"]
+fn a_server_does_not_start_if_it_could_change_another_database() {
+    let database = database();
+    let (server, _) = database.rsplit_once('/').expect("a database");
+    let address = a_free_address().to_string();
+    let api = start(
+        NEWEST_MIGRATION,
+        &[
+            ("LISTEN_ADDR", &address),
+            (CHANGES, &format!("{server}/postgres")),
+        ],
+    );
+    let said = api.ends_with(1);
+    assert!(said.contains("the database for changes"), "{said}");
+}
+
 /// With the default limits, a search of 21 seconds is nearly the longest that there can be. The
 /// metrics count how it ended.
 #[tokio::test]
@@ -58,7 +109,10 @@ async fn a_stop_waits_for_a_request_that_takes_nearly_its_whole_limit() {
         .execute("BEGIN; LOCK TABLE torrent_contents IN ACCESS EXCLUSIVE MODE")
         .await
         .unwrap();
-    let client = std::thread::spawn(move || ask(http, "POST /api/torrents/search", "{}"));
+    let client = std::thread::spawn(move || {
+        let answer = ask(http, "POST /api/torrents/search", "{}");
+        (answer, Instant::now())
+    });
     let waits = "SELECT EXISTS (SELECT FROM pg_locks \
                  WHERE NOT granted AND relation = 'torrent_contents'::regclass)";
     let is_asked = async {
@@ -76,17 +130,19 @@ async fn a_stop_waits_for_a_request_that_takes_nearly_its_whole_limit() {
 
     let stopped = Instant::now();
     api.terminate();
+    // Only while the search has to wait. Who asks at the program's very end gets no answer.
     let mut page = String::new();
-    while !client.is_finished() {
-        if let Some((200, now)) = get(metrics, "/metrics") {
-            page = now;
-        }
+    while stopped.elapsed() < Duration::from_secs(19) {
+        let (status, now) = get(metrics, "/metrics").expect("it still runs");
+        assert_eq!(status, 200, "{now}");
+        page = now;
         std::thread::sleep(Duration::from_millis(50));
     }
-    let (status, answer) = client.join().unwrap().unwrap();
+    let (answer, answered) = client.join().unwrap();
+    let (status, answer) = answer.unwrap();
     assert_eq!(status, 504, "{answer}");
     assert!(answer.contains("timed_out"), "{answer}");
-    let waited = stopped.elapsed();
+    let waited = answered.duration_since(stopped);
     assert!(waited > Duration::from_secs(19), "{waited:?}");
     assert!(
         page.contains(r#"_duration_seconds_count{path="/api/version",status="200"}"#),

@@ -39,8 +39,12 @@ type server struct {
 	responder        responder.Responder
 	responderTimeout time.Duration
 	idIssuer         IDIssuer
-	responseDropped  *prometheus.CounterVec
-	logger           *zap.SugaredLogger
+	// pass is asked about each address before a query is sent there. Only a test has another than outbound.Door.
+	// Replies to queries go back to where those came from.
+	pass            func(netip.AddrPort) (netip.AddrPort, error)
+	responseDropped *prometheus.CounterVec
+	unreadable      prometheus.Counter
+	logger          *zap.SugaredLogger
 }
 
 // addrMatches reports whether two addresses refer to the same node. Both sides
@@ -108,8 +112,13 @@ func (s *server) read(ctx context.Context) {
 			continue
 		}
 
-		msg, err := unmarshalMsg(buffer[:n])
-		if err != nil {
+		var msg dht.Msg
+
+		if err := untrusted.Unmarshal(buffer[:n], &msg); err != nil {
+			if s.unreadable != nil {
+				s.unreadable.Inc()
+			}
+
 			s.logger.Debugw("could not unmarshal packet data", "error", err)
 			continue
 		}
@@ -126,18 +135,6 @@ func (s *server) read(ctx context.Context) {
 			go s.handleResponse(recvMsg)
 		}
 	}
-}
-
-func unmarshalMsg(packet []byte) (msg dht.Msg, err error) {
-	defer untrusted.Recover(&err)
-
-	if err = untrusted.Check(packet); err != nil {
-		return msg, err
-	}
-
-	err = bencode.Unmarshal(packet, &msg)
-
-	return msg, err
 }
 
 func (s *server) handleQuery(ctx context.Context, msg dht.RecvMsg) {
@@ -219,6 +216,11 @@ func (s *server) Query(
 	q string,
 	args dht.MsgArgs,
 ) (r dht.RecvMsg, err error) {
+	addr, err = s.pass(addr)
+	if err != nil {
+		return
+	}
+
 	ch := make(chan dht.RecvMsg, 1)
 
 	// Issue the transaction ID and register the pending query atomically, with a
