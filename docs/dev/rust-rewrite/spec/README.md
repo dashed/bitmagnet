@@ -1897,6 +1897,7 @@ it, no other peer has anything else to send, since the same bytes have the same 
 | Why                                                                                                                             | What becomes of the hash               |
 | ------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
 | The peer or the connection failed                                                                                               | The next peer is asked                 |
+| There was no room for what it sent                                                                                              | The same. It is counted apart          |
 | Our parser can't read the metadata, or it is of a version that we don't know                                                    | The lookup ends. It may be found again |
 | We can read it, and it can't be saved: it has the hash of its other version, or more bytes or files than fit into their columns | The same. It is counted apart          |
 | We don't want it: the name has fewer than 8 bytes, the files have fewer than 1,024, or a text is no UTF-8 or has a zero byte    | It is blocked for good                 |
@@ -1905,16 +1906,19 @@ So metadata that our parser can't read is asked for once, since every other peer
 the parser loses no torrent for good. Only what Go blocks is blocked, and only if nothing else is wrong with it.
 
 `metadata_admission.spock` has one hash, metadata with any of these defects, and lookups with up to three peers that
-have the metadata or fail. The rules are that only what keeps all rules is saved, that nothing else is blocked than
-what we don't want, that nobody is asked for the same bytes again, that a failed peer isn't the end while others are
-left, and that each lookup is counted under what became of it. As long as the hash is found again and somebody has the
-metadata, a good torrent is saved at last, also if a later version of the parser has to mend a mistake first.
+have the metadata, fail, or send more than there is room for. The rules are that only what keeps all rules is saved,
+that nothing else is blocked than what we don't want, that nobody is asked for the same bytes again, that no peer is
+asked twice, that a failed peer isn't the end while others are left and there is time, that nobody is asked once it is
+too late, and that each lookup is counted under what became of it. As long as the hash is found again and somebody has
+the metadata, a good torrent is saved at last, also if a later version of the parser has to mend a mistake first.
 
 Each `bug_` model breaks one of them, among them one that refuses everything, one that overlooks a name that is one
-byte too short, and one where one reason more blocks a hash.
+byte too short, one where one reason more blocks a hash, one that makes one attempt too many, and one that asks on when
+it is too late.
 
 The decision is in a crate of its own, `bitmagnet-metadata-rules`, and
-[proven](../../../../bitmagnet-proofs/README.md#which-metadata-is-saved) for all facts. **The crawler doesn't use it
+[proven](../../../../bitmagnet-proofs/README.md#which-metadata-is-saved) for all facts. So is the order in which the
+peers are asked, and when that ends, for any number of peers. **The crawler doesn't use it
 yet,** so this says nothing about the crawler that runs. No driver takes these steps in the real code yet either.
 
 ### A split that follows the measurements
@@ -2081,6 +2085,9 @@ an answer, an error or nothing comes, somebody changes a torrent, the page close
 - The app says that a change is done, or that it isn't, only if that is so. If no answer comes, it says that it
   doesn't know: the server may have done it, or may still do it.
 - A late answer changes nothing. One that the page waits for is shown.
+- Each question goes the way that was chosen when the page was loaded, over GraphQL or over JSON, also after
+  an error. A change is sent once, so never both ways. `both_ways` looks at this with every list that a server
+  can deliver the page with, and with 3 requests, in 30,384 states. The way changes nothing about the rest.
 - Each question and each change ends, also if the server never answers (`every_question_ends`, with 2
   questions and 4 requests).
 
@@ -2091,10 +2098,13 @@ answer counted as an error, and the page didn't ask again. So it went on showing
 
 The `test` blocks run the real code, `useQuestion`, `useChange` and the client in `webui-react/src/api`,
 with the real React Query and React, in a page without a browser (`webui-react/src/test/drive.tsx`). The
-server behind `fetch` and the time are the driver's. It reads the state from the page, from what the server
+server behind `fetch`, with both APIs, and the time are the driver's. It reads the state from the page, from what the server
 got and from what React Query remembers. The broken versions are edits in the real source, which
 `webui-react/scripts/drive.mjs` makes while it loads, but for `bug_the_last_answer_wins`: that is a page
 that asks by itself.
+
+A history can begin with a list. The app can't send a change over JSON yet, so the driver also shows that a
+name on the list that this build can't do stays at GraphQL.
 
 Not in here: two pages that ask the same, two changes at once, the pages themselves, and what an answer says.
 If the server makes a change after the app has given up on it and asked again, the page doesn't learn of it.
