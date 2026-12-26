@@ -3,6 +3,7 @@
 use sqlx::postgres::{PgArguments, PgRow};
 use sqlx::query::Query;
 use sqlx::{PgPool, Postgres};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::Instant;
 
 use crate::{BoundedError, BoundedTransaction};
@@ -33,7 +34,10 @@ impl<'a> Reader<'a> {
     pub async fn snapshot(self) -> Result<Snapshot, BoundedError> {
         const BEGIN: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY";
         let transaction = BoundedTransaction::begin_as(BEGIN, self.pool, self.until).await?;
-        Ok(Snapshot(transaction))
+        Ok(Snapshot {
+            transaction,
+            place: None,
+        })
     }
 
     /// All rows of `query`. If they lead to another query, use a [`Snapshot`].
@@ -75,7 +79,11 @@ impl<'a> Reader<'a> {
 /// connection.
 #[must_use = "a snapshot that is dropped closes its connection"]
 #[derive(Debug)]
-pub struct Snapshot(BoundedTransaction);
+pub struct Snapshot {
+    transaction: BoundedTransaction,
+    /// Free again when the connection is, see [`crate::Racer`].
+    place: Option<OwnedSemaphorePermit>,
+}
 
 impl Snapshot {
     /// All rows of `query`, and the snapshot for the next one. PostgreSQL refuses to write.
@@ -87,8 +95,9 @@ impl Snapshot {
         self,
         query: Query<'_, Postgres, PgArguments>,
     ) -> Result<(Vec<PgRow>, Self), BoundedError> {
-        let (rows, transaction) = self.0.fetch_all(query).await?.split();
-        Ok((rows, Self(transaction)))
+        let (rows, transaction) = self.transaction.fetch_all(query).await?.split();
+        let place = self.place;
+        Ok((rows, Self { transaction, place }))
     }
 
     /// Gives the connection back.
@@ -97,6 +106,13 @@ impl Snapshot {
     ///
     /// As [`Reader::fetch_all`].
     pub async fn end(self) -> Result<(), BoundedError> {
-        self.0.end_read().await
+        self.transaction.end_read().await
+    }
+
+    pub(crate) fn in_place(self, place: OwnedSemaphorePermit) -> Self {
+        Self {
+            place: Some(place),
+            ..self
+        }
     }
 }
