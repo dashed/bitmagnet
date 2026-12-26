@@ -19,6 +19,8 @@ Go's behaviour is no specification of a guarantee. Only the parsers and the clas
 
 CI can't tell whether a theorem or a model says what the promise means. So each proof that counts for L5 has a sentence here, for a reader to compare.
 
+**A check counts only as long as it notices planted bugs.** The bugs for the proofs are planted again when the code or the proofs change. Each list in [`planted`](spec/planted) runs in its turn on the main line, about once a week, and [these runs](https://github.com/dashed/bitmagnet/actions/workflows/planted-nightly.yml) are red if one has had no good run in 14 days.
+
 ## Overview
 
 | Part | Guarantee | Now | Target | Priority |
@@ -41,7 +43,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take](#program-end) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [A stop takes no longer than its limit, the work has its share of it, and a pod is asked for a grace period that is enough](#stop-times) | L5 | L5 | P1 |
 | DHT crawler | [A torrent is saved together with a job that will read it, or not at all, and one that can't be saved costs no other](#crawler-save) | L1, L2, L3 | L5 | P0 |
-| DHT crawler | [Metadata from a peer is put together completely and in order, or not at all, and it is compared with the hash that this peer was asked for](#metadata-exchange) | L2, L3, L4 | L5 | P1 |
+| DHT crawler | [Metadata from a peer is put together completely and in order, or not at all, and it is compared with the hash that this peer was asked for](#metadata-exchange) | L2, L3, L4, L5 | L5 | P1 |
 | DHT crawler | [A torrent with two info hashes is saved once, is not asked for again, and does not come back under one hash after it was blocked under the other](#torrent-two-names) | L1, L2, L3 | L3 | P1 |
 | DHT crawler | [Metadata is taken only if it has the hash that was asked for](#crawler-metadata) | L4, L5 | L5 | P1 |
 | DHT crawler | [What all peers together have sent stays within one limit of memory until it is saved, and the requests never all wait for each other](#peer-memory) | L1, L2 | L5 | P1 |
@@ -380,12 +382,12 @@ A program hears every signal, closes what it opened in order, ends within its li
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-program/src/frame.rs`
 - **Programs:** `bitmagnet-api`, `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`, `bitmagnet-filesearch`, `bitmagnet-processor`, `bitmagnet-search`, `bitmagnet-torznab`
 - **Choke points:** Semguard's rule [`program-end`](../../../bitmagnet-rs/.semguard/rules/program-end.dl); `SignalKind::terminate|signal::ctrl_c\(` only in `bitmagnet-common/src/signals.rs`; `hyper(_util)?::server|serve_connection\(` only in `bitmagnet-program/src/http.rs`; `\.accept\(\)|TcpListenerStream|UnixListenerStream|TcpIncoming|\.serve_with_shutdown\(` only in `bitmagnet-common/src/accept.rs`
-- **Ways around it:** All other programs, also the `process_torrent` worker of `bitmagnet-processor`. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock. For such a start there is `Start::blocking`. A task that blocks its thread also holds up the one that it woke last, as tokio gives that to no other thread. The frame itself is not such a task.
+- **Ways around it:** All other programs, also the `process_torrent` worker of `bitmagnet-processor`. The metrics: their server ends last and waits for nobody, so whoever asks for them at that moment may get a closed connection. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock. For such a start there is `Start::blocking`. A task that blocks its thread also holds up the one that it woke last, as tokio gives that to no other thread. The frame itself is not such a task.
 - **Now:** L1, L2, L3. Work can't be made without the stop, and `main` can only return an end that the frame has made.
 - **Specification:** `docs/dev/rust-rewrite/spec/program_frame.spock`
 - **Evidence:** `model program_frame::*`, `driver program_frame::*`
-- **Refused:** L2: 24 in the same campaigns; L3: 3 in the same campaigns
-- **Bounds:** 3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. The metrics server and the signals are played by the driver. Real signals have a few fixed cases, and so have the gRPC server and the comparison of a request's limit with the stop.
+- **Refused:** L2: 26 in the same campaigns; L3: 3 in the same campaigns
+- **Bounds:** 3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. One client at a time, whose answer is longer than what the kernel takes, so that it is still being written when the stop comes. That is not tried with gRPC, see [#336](https://github.com/dashed/bitmagnet/issues/336). The metrics server and the signals are played by the driver. Real signals have a few fixed cases, and so have the gRPC server and the comparison of a request's limit with the stop.
 - **Missing:** For level 5, a proof about the code that decides what the frame does next. How it shares out the time is proven, see `stop-times`.
 - **Architecture:** What the frame does after a signal, an end or a limit becomes a function without Tokio. The other programs move in one after the other.
 - **Way to L5:** A proof about that function. Types for the ways around it. Real signals, sockets and Tokio's clock stay at level 3, with the driver.
@@ -438,13 +440,15 @@ Metadata from a peer is put together completely and in order, or not at all, and
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** Semguard's rule [`metadata-exchange`](../../../bitmagnet-rs/.semguard/rules/metadata-exchange.dl)
 - **Ways around it:** none known
-- **Now:** L2, L3, L4. All decisions between the first bytes to a peer and the comparison are in one crate without I/O. There are theorems about its translated code, for every size, every message and every order: no panic, no more bytes than the metadata has, each piece in its place, and a peer that sends each piece once is heard. They rest on Charon and Aeneas for the translation, which nothing proves. Recorded answers of Go run through the crate too.
+- **Now:** L2, L3, L4, L5. All decisions between the first bytes to a peer and the comparison are in one crate without I/O. There are theorems about its translated code, for every size, every message and every order: no panic, no more bytes than the metadata has, each piece in its place, and a peer that sends each piece once is heard. They rest on Charon and Aeneas for the translation, which nothing proves. Recorded answers of Go run through the crate too.
 - **Specification:** `docs/dev/rust-rewrite/spec/metadata_exchange.spock`, `bitmagnet-proofs/MetadataExchange/Spec.lean`
 - **Evidence:** `model metadata_exchange::*`, `driver metadata_exchange::*`, `proof bitmagnet_metadata_exchange.*`
 - **Runs too, and counts for no level:** `generated metadata_exchange`
-- **Refused:** L2: 12 in the same campaigns; L3: 3 in the same campaigns
+- **Proven:** Whatever a peer sends, no step panics or overflows, and metadata comes out exactly if the specification has some, and then the same (`proof bitmagnet_metadata_exchange.every_exchange`); Metadata comes only from a peer that answered about the hash that it was asked for, and it goes to the comparison with that hash (`proof bitmagnet_metadata_exchange.metadata_is_for_the_hash_that_was_asked_for`); The metadata is as long as the peer has offered, and each piece of it is what a message brought under that number (`proof bitmagnet_metadata_exchange.metadata_is_the_pieces_in_order`); A peer that sends each piece once, in any order and with other messages between them, is heard, and exactly its metadata comes out (`proof bitmagnet_metadata_exchange.a_peer_that_has_the_metadata_is_heard`); In any state that can be reached, a message is taken exactly if the specification takes it (`proof bitmagnet_metadata_exchange.every_message`); An offer is taken exactly if its size and its number are allowed, and then nothing has arrived yet (`proof bitmagnet_metadata_exchange.an_offer_begins_with_nothing`); The pieces that are kept never have more bytes than the metadata, which has less than 10 MiB (`proof bitmagnet_metadata_exchange.never_more_than_the_metadata`); It waits only while a piece is missing, so it ends at the latest with as many pieces as there are (`proof bitmagnet_metadata_exchange.it_waits_only_while_a_piece_is_missing`); Our greeting is the one of the protocol, with the hash that we want (`proof bitmagnet_metadata_exchange.we_greet_as_the_protocol_says`)
+- **Refused:** L2: 12 in the same campaigns; L3: 3 in the same campaigns; 24 bugs planted in the code by [`planted/metadata-exchange.toml`](spec/planted/metadata-exchange.toml), when somebody starts them
+- **About the controls:** CI plants bugs in the Rust code, translates it again, and Lean refuses the proofs. A test of the crate gives a wrong answer for each of them. Among them: a piece behind the ones that come after it, a rejection that is passed over, a limit that is off by one, a hash that isn't compared, and every peer refused.
 - **Bounds:** The theorems have none for the crate. Sockets, time limits, bencode and the length of a message are outside of it, and only driven: metadata with one to three pieces and up to six messages in the model, up to four pieces in the histories.
-- **Missing:** Level 5 is not claimed yet. Lean and the tests of the crate have refused 24 bugs that were planted in it, but only once, and CI does not plant them yet. How many peers are asked for one hash is still decided in `request_meta_info.rs`.
+- **Missing:** Outside of the proof: the socket, the time limits, bencode and the length of a message. How many peers are asked for one hash is still decided in `request_meta_info.rs`.
 - **Architecture:** The crate is new.
 - **Way to L5:** Aeneas translates the real code into Lean. Spock drives the real requester with a peer that lies, and Ephyra cuts what the peer sends anywhere.
 - **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and each planted bug in the Rust code breaks a proof.
@@ -594,8 +598,8 @@ Splitting, a retry, a crash or a lost reply never loses a torrent of a job.
 - **Runs too, and counts for no level:** `test worker_pg::committed_effects::*`
 - **Refused:** L2: 16 in the same campaigns; L3: 23 in the same campaigns
 - **Bounds:** Three torrents, two crashes or three faults.
-- **Missing:** The rule for any number of torrents and faults, and a proof about the code that decides.
-- **Architecture:** What to do with each torrent of a job is decided by a function without a database, and one place carries it out.
+- **Missing:** The worker doesn't use the crate `bitmagnet-job-plan` yet, which decides what becomes of each torrent. The rule for any number of torrents is proven for that crate alone, see `bitmagnet-proofs/JobPlan`. Nothing is proven about any number of faults.
+- **Architecture:** The worker asks that crate, and has no other way to call a job done.
 - **Way to L5:** `spock prove` for every size, then Aeneas or Kani on that function.
 - **Done when:** The decision is a pure function with a proof that its parts are exactly the job's torrents.
 - **Depends on:** [#34](https://github.com/dashed/bitmagnet/issues/34), [#52](https://github.com/dashed/bitmagnet/issues/52)
@@ -745,7 +749,7 @@ A claimed job runs unless it is late or can't be counted. What its handler says 
 - **Evidence:** `harness bitmagnet_queue::settlement::proofs::*`
 - **Proven:** A job runs exactly if its deadline hasn't passed and its counts can be written back. One that doesn't run fails for good, and its count stays (`harness bitmagnet_queue::settlement::proofs::a_job_runs_unless_it_is_late_or_miscounted`); Each answer of the handler leads to its one settlement with the count of this run, and only a job with tries left waits for another (`harness bitmagnet_queue::settlement::proofs::the_answer_of_the_handler_settles_the_job`); Each new try leaves one run less, so no job is retried for ever (`harness bitmagnet_queue::settlement::proofs::every_retry_leaves_one_run_less`)
 - **Refused:** 11 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
-- **Bounds:** None for the row, the answer and the draw. What PostgreSQL does with the settlement is outside, and so is the clock that says whether the deadline has passed. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
+- **Bounds:** None for the row, the answer and the draw. What PostgreSQL does with the settlement is outside, and so is the clock that says whether the deadline has passed. That it can store each error text is tested, not proven (`ErrorText`). Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
 - **Missing:** Nothing for level 5. Go decides the same in code of its own, which only the drivers check.
 - **Architecture:** Done: one function without I/O decides, and `claim.rs` writes what it says.
 - **Way to L5:** Kani, for every value.
@@ -759,7 +763,7 @@ A commit whose reply is lost counts as unknown, never as done or as rolled back.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/bounded.rs`
 - **Programs:** `bitmagnet-processor`
-- **Choke points:** `\b(pool(\(\))?|connection)\s*\.begin(_with)?\(` only in `bitmagnet-blocking/src/filter.rs`, `bitmagnet-commit-trace/src/observer.rs`, `bitmagnet-content-search/src/pg.rs`, `bitmagnet-graphql/src/schema/metrics.rs`, `bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-graphql/src/schema/torrent_tag_mutations.rs`, `bitmagnet-processor/src/load.rs`, `bitmagnet-processor/src/shadow.rs`, `bitmagnet-processor/src/writer_load.rs`, `bitmagnet-queue/src/claim.rs`, `bitmagnet-queue/src/producer_pg.rs`
+- **Choke points:** Semguard's rule [`save-outcome`](../../../bitmagnet-rs/.semguard/rules/save-outcome.dl); `\b(pool(\(\))?|connection)\s*\.begin(_with)?\(` only in `bitmagnet-blocking/src/filter.rs`, `bitmagnet-commit-trace/src/observer.rs`, `bitmagnet-content-search/src/pg.rs`, `bitmagnet-graphql/src/schema/metrics.rs`, `bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-graphql/src/schema/torrent_tag_mutations.rs`, `bitmagnet-processor/src/load.rs`, `bitmagnet-processor/src/shadow.rs`, `bitmagnet-processor/src/writer_load.rs`, `bitmagnet-queue/src/claim.rs`, `bitmagnet-queue/src/producer_pg.rs`
 - **Ways around it:** Everybody who begins a transaction with sqlx: the files under `only_in`. One of them is no program's: `observer.rs` is a tool for tests, and writes only to a test database that is thrown away.
 - **Now:** L1, L2. The drivers lose replies on the commits of the real `process_torrent` worker, and those of `crawler_save.spock` on the crawler's. Both take a lost reply as unknown. The crawler commits through this owner, and the worker saves and deletes through it, but the worker's claim commits with sqlx and keeps the rule by itself. **So that is no level 3 for it.** Two tests of its own lose a reply too, `a_commit_without_an_answer_is_unknown` and `a_write_says_what_became_of_it`.
 - **Specification:** `docs/dev/rust-rewrite/spec/lost_replies.spock`
@@ -1148,14 +1152,14 @@ A line of an import becomes the torrent that Go makes of it, or is refused with 
 
 A page never shows an old answer as if it were the one to its question, and never waits forever.
 
-- **Owner:** `webui-react/src/api/client.ts`, `webui-react/src/api/questions.ts`, `webui-react/src/api/hooks.ts`
+- **Owner:** `webui-react/src/api/choose.ts`, `webui-react/src/api/client.ts`, `webui-react/src/api/questions.ts`, `webui-react/src/api/hooks.ts`
 - **Programs:** `webui-react`
 - **Ways around it:** A page that asks by itself. ESLint refuses `fetch`, React Query and the generated types outside `src/api`, and `src/api/bypass.test.ts` tries each of these. Someone could still switch the rule off for a line.
-- **Now:** L1, L2, L3. One client asks for all pages, over GraphQL or JSON. It gives up what nobody waits for, has the time limit, and asks again after a change, however that has ended. If the answer to a change is lost, it says that nobody knows.
+- **Now:** L1, L2, L3. One client asks for all pages, over GraphQL or JSON. It gives up what nobody waits for, has the time limit, and asks again after a change, however that has ended. If the answer to a change is lost, it says that nobody knows. Which API each thing goes over is decided once, when the page is loaded, and a change is sent once.
 - **Specification:** `docs/dev/rust-rewrite/spec/webui_question.spock`
 - **Evidence:** `model webui_question::*`, `driver webui_question::*`
-- **Refused:** L2: 6 in the same campaigns; L3: 7 in the same campaigns
-- **Bounds:** One page, 3 questions, 4 requests and one change at a time in the model. 100 histories of 40 steps for the real client, with its GraphQL side. What an answer says is not in here.
+- **Refused:** L2: 8 in the same campaigns; L3: 9 in the same campaigns
+- **Bounds:** One page, 3 questions, 4 requests and one change at a time in the model. 3 requests with each list of what goes over JSON. 100 histories of 40 steps for the real client, where questions go over either API and changes only over GraphQL. What an answer says is not in here.
 - **Missing:** Two pages with the same question at once. A change that the server makes only after the app has given up on it and asked again: the page says that this can be, but doesn't show it.
 - **Architecture:** None.
 - **Way to L3:** None beyond this.
@@ -1167,6 +1171,7 @@ A page never shows an old answer as if it were the one to its question, and neve
 | Abstraction | Rules out | Now | Next |
 | --- | --- | --- | --- |
 | **A transaction with a limit and three answers**<br>`bitmagnet-db/src/bounded.rs` | A lost reply taken for success or for a rollback, a read that writes, a statement that hangs, a limit that somebody forgot | In use for reads, in which PostgreSQL refuses to write, for the cleanup of the queue, for both writers of the crawler, and as `Write` for the worker's save and deletion of torrents. Two answers only for `sqlx`, which is why the others have to move. | The claim. GraphQL's go with [#44](https://github.com/dashed/bitmagnet/issues/44). |
+| **A batch that is saved in parts**<br>`bitmagnet-db/src/save_in_parts.rs` | One bad item that costs the others, a batch given up because the database was busy, one that may be saved and is counted as refused, an item that ends twice or never | No program uses it yet. What follows from a try is decided in `bitmagnet-save-tries`, which is made so that it can be translated into Lean. `save_error.rs` says what an error means. | The writers of the importer, with its next pull request for [#40](https://github.com/dashed/bitmagnet/issues/40). Then those of the crawler, with [#230](https://github.com/dashed/bitmagnet/issues/230). They have a loop of their own until then. |
 | **One order for all locks**<br>`bitmagnet-db/src/write.rs` | Two transactions that wait for each other, also through a third one or through a second connection of the same program | The worker saves and deletes classified torrents with it. A step for a lock that comes too early doesn't compile. | The crawler's saves, the other deletions, the claim, and the importer. Then a rule that nobody begins a transaction that writes in another way. |
 | **A job for a change**<br>`bitmagnet-queue/src/producer_pg.rs` | A change that no job reads, a batch that fails because an equal job waits, two programs that disagree on what a duplicate is | One function in the database, so that Go and Rust share it, and rights can enforce it. | Every writer moves to it, and roles lose the right to insert jobs in any other way. |
 | **One loop for all queues**<br>`bitmagnet-queue/src/worker.rs` | A claim after a stop, a retry without a pause, a worker that ends on its first error | The batch worker and the `process_torrent` worker use it. The cleanup is a step of it. | Every new queue worker starts on it. |

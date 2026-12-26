@@ -2,7 +2,7 @@ import { Link, useRouterState } from "@tanstack/react-router";
 import type { PropsWithChildren } from "react";
 import { useTranslation } from "react-i18next";
 
-import { type EndOfPage, useEndOfPage, useQuestion } from "../api";
+import { type EndOfPage, useEndOfPage, useIsTrial, useQuestion } from "../api";
 import { useCommandPalette } from "../commands/CommandPaletteProvider";
 import { LanguageMenu } from "../components/LanguageMenu";
 import { ThemeToggle } from "../components/ThemeToggle";
@@ -67,6 +67,7 @@ export function AppShell({ children }: PropsWithChildren) {
   const { t } = useTranslation();
   const pathname = useRouterState({ select: (state) => state.location.pathname });
   const endOfPage = useEndOfPage();
+  const isTrial = useIsTrial();
   const version = useQuestion("version", null).answer ?? t("app.version");
   const torrentsActive =
     pathname === "/" || pathname === "/torrents" || pathname.startsWith("/torrents/");
@@ -93,6 +94,7 @@ export function AppShell({ children }: PropsWithChildren) {
         </nav>
 
         <div className={styles["actions"]}>
+          {isTrial ? <span className={styles["trial"]}>{t("app.trial")}</span> : null}
           <button
             aria-label={t("palette.open")}
             className={styles["paletteButton"]}
