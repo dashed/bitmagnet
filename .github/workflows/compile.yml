@@ -1,84 +1,122 @@
-name: Compile by hand
-
-# Format, Clippy and the tests that need no database, for a branch that isn't ready for its full run:
-#
-#   gh workflow run compile.yml --ref BRANCH
-#   gh workflow run compile.yml --ref BRANCH -f crates="bitmagnet-queue bitmagnet-processor"
-#
-# The branch needs this file, so it has to contain the main line from the day when this came. It is evidence for
-# nothing: verified.py takes no run that somebody has started by hand.
-on:
-  workflow_dispatch:
-    inputs:
-      crates:
-        description: Names of crates, with spaces between them. None means all.
-        default: ""
-
+name: Stage ledger drivers and queue checks
+on: workflow_dispatch
 permissions:
   contents: read
-
-concurrency:
-  group: compile-${{ github.ref }}
-  cancel-in-progress: true
-
-defaults:
-  run:
-    working-directory: bitmagnet-rs
-
-# The names, the toolchain and the actions of both jobs are those of the same jobs in rust.yml, because the key of
-# the cache is made from them. So each finds the main line's dependencies compiled, if GitHub still has them, and
-# saves nothing itself. verified_controls.py compares them.
 jobs:
-  clippy:
-    name: "by hand: clippy and rustfmt"
+  stages:
     runs-on: ubuntu-latest
-    timeout-minutes: 15 # not measured
+    timeout-minutes: 16 # not measured
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
-      CRATES: ${{ inputs.crates }}
+      # A new version can read the code in another way, so it comes with a change here.
+      VERSION: v0.11
+      ARCHIVE: semguard-x86_64-unknown-linux-musl.tar.gz
+      SHA256: 5689f73c8351928634df1c2d0d3bec90dbe1f6509ef04c1c5a6f7450b4d11148
+      SEMGUARD_SERVER: "off"
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.99.1
-        with:
-          components: clippy, rustfmt
-      - uses: ./.github/actions/protoc
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bitmagnet-rs
+          shared-key: test-pg
           save-if: false
-      - run: cargo fmt --all --check
-      # Each step runs even if one before it is red, so that one run shows everything.
-      - if: ${{ !cancelled() }}
+      - run: npm install --global spock-cli@0.18.0
+      - name: Check each driver against the campaign list
+        working-directory: docs/dev/rust-rewrite/spec
         run: |
-          read -ra crates <<< "$CRATES"
-          cargo clippy --locked "${crates[@]/#/--package=}" --all-targets --keep-going -- -D warnings
-      # Libraries and programs say why they wait, see clippy.toml.
-      - if: ${{ !cancelled() }}
-        run: |
-          read -ra crates <<< "$CRATES"
-          cargo clippy --locked "${crates[@]/#/--package=}" --lib --bins --keep-going -- \
-            -D warnings -D clippy::disallowed_methods
+          python3 -u - <<'PY'
+          import json
+          import campaigns as c
 
-  test:
-    name: "by hand: tests without a database"
-    runs-on: ubuntu-latest
-    timeout-minutes: 35 # not measured
-    env:
-      RUSTUP_TOOLCHAIN: "1.99.1"
-      CRATES: ${{ inputs.crates }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: ./.github/actions/protoc
-      - uses: ./.github/actions/optimised-dependencies
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: bitmagnet-rs
-          save-if: false
-      - run: |
-          read -ra crates <<< "$CRATES"
-          cargo test --locked "${crates[@]/#/--package=}" --no-fail-fast
+          specs = ("stage_ledger",)
+          drivers = tuple(f"driver {name}::" for name in specs)
+          wanted = {name: end for name, end in c.expected("driver").items() if name.startswith(drivers)}
+          if len(wanted) != 10:
+              raise SystemExit(f"Expected 10 drivers, got {len(wanted)}")
+          results = []
+          for name in specs:
+              path = c.SPEC / f"{name}.spock"
+              for why in c.refused_elsewhere(path.read_text()):
+                  raise SystemExit(f"{name}: {why}")
+              tests = json.loads(c.run(c.SPOCK, "test", "--list", "--json", str(path)))
+              for test in tests:
+                  print(c.driver(test))
+                  report = c.drive_one(test, wanted[c.driver(test)])
+                  results.extend(c.from_spock_test(*report))
+          if c.compare("drivers", wanted, results):
+              raise SystemExit(1)
+          import contextlib
+          import io
+
+          campaign = "driver stage_ledger::bug_waits_for_a_larger_batch"
+          counterfeit = {**wanted, campaign: "diverges at State::take in free"}
+          output = io.StringIO()
+          with contextlib.redirect_stdout(output):
+              outcome = c.compare("drivers", counterfeit, results)
+          if outcome != 1 or f"WRONG END   {campaign}" not in output.getvalue():
+              raise SystemExit("A wrong field in the verdict must fail the comparison")
+          print("The wrong field failed the comparison.")
+          PY
+      - name: Check the first item with two batch sizes
+        working-directory: docs/dev/rust-rewrite/spec
+        run: |
+          python3 - <<'PY'
+          import json
+          import subprocess
+
+          requests = [{"op": "reset", "run": 1}, {"op": "step", "action": "take", "args": []}]
+          sent = "".join(json.dumps(one) + "\n" for one in requests)
+          starts, takes = [], []
+          for size in (1, 2):
+              replies = subprocess.check_output(
+                  ["./drive-stage-ledger.sh", "limit=1", f"size={size}"], text=True, input=sent)
+              reset, answer = map(json.loads, replies.splitlines())
+              assert answer["outcome"] == "took"
+              starts.append(reset["state"])
+              takes.append(answer["state"])
+          assert starts[0] == starts[1]
+          expected, actual = takes
+          assert expected["says"] == "Start" and actual["says"] == "ItemOrDue"
+          assert {**actual, "says": "Start"} == expected
+          assert expected["taken"] == expected["filling"] == expected["free"] == 1
+          assert expected["working"] == expected["tasks"] == 0
+          print("The first item starts a batch of one. A batch of two waits.")
+          PY
+      - name: Install Semguard
+        if: ${{ !cancelled() }}
+        working-directory: bitmagnet-rs
+        run: |
+          mkdir "$RUNNER_TEMP/semguard"
+          cd "$RUNNER_TEMP/semguard"
+          curl --fail --silent --show-error --location --retry 3 --output "$ARCHIVE" \
+            "https://github.com/leostera/semguard/releases/download/$VERSION/$ARCHIVE"
+          echo "$SHA256  $ARCHIVE" | sha256sum --check
+          tar --extract --gzip --file "$ARCHIVE" --strip-components=1
+          ./semguard --version
+          echo "$RUNNER_TEMP/semguard" >> "$GITHUB_PATH"
+      - name: The rules hold
+        if: ${{ !cancelled() }}
+        working-directory: bitmagnet-rs
+        run: semguard check --no-server --format github
+      - name: No new public name that nobody uses
+        if: ${{ !cancelled() }}
+        working-directory: bitmagnet-rs
+        run: .semguard/public-names/check.py
+      - name: Each rule finds a bypass
+        if: ${{ !cancelled() }}
+        working-directory: bitmagnet-rs
+        run: .semguard/check.py
+      # Also here, because rust.yml needn't start for a change of only a rule.
+      - name: Each rule belongs to a guarantee
+        if: ${{ !cancelled() }}
+        working-directory: bitmagnet-rs
+        run: ../docs/dev/rust-rewrite/spec/assurance.py check
+      - name: Check that the assurance controls are still caught
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          python3 -B docs/dev/rust-rewrite/spec/assurance.py controls | tee "$RUNNER_TEMP/assurance"
+          grep -Fx 'Each of the 81 planted faults was found, for its own reason.' "$RUNNER_TEMP/assurance"
