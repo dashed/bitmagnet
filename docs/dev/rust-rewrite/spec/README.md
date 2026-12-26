@@ -2095,6 +2095,9 @@ an answer, an error or nothing comes, somebody changes a torrent, the page close
 - The app says that a change is done, or that it isn't, only if that is so. If no answer comes, it says that it
   doesn't know: the server may have done it, or may still do it.
 - A late answer changes nothing. One that the page waits for is shown.
+- Each question goes the way that was chosen when the page was loaded, over GraphQL or over JSON, also after
+  an error. A change is sent once, so never both ways. `both_ways` looks at this with every list that a server
+  can deliver the page with, and with 3 requests, in 30,384 states. The way changes nothing about the rest.
 - Each question and each change ends, also if the server never answers (`every_question_ends`, with 2
   questions and 4 requests).
 
@@ -2105,10 +2108,13 @@ answer counted as an error, and the page didn't ask again. So it went on showing
 
 The `test` blocks run the real code, `useQuestion`, `useChange` and the client in `webui-react/src/api`,
 with the real React Query and React, in a page without a browser (`webui-react/src/test/drive.tsx`). The
-server behind `fetch` and the time are the driver's. It reads the state from the page, from what the server
+server behind `fetch`, with both APIs, and the time are the driver's. It reads the state from the page, from what the server
 got and from what React Query remembers. The broken versions are edits in the real source, which
 `webui-react/scripts/drive.mjs` makes while it loads, but for `bug_the_last_answer_wins`: that is a page
 that asks by itself.
+
+A history can begin with a list. The app can't send a change over JSON yet, so the driver also shows that a
+name on the list that this build can't do stays at GraphQL.
 
 Not in here: two pages that ask the same, two changes at once, the pages themselves, and what an answer says.
 If the server makes a change after the app has given up on it and asked again, the page doesn't learn of it.
