@@ -27,8 +27,7 @@ impl Endpoint for GetHealth {
             status: status.into(),
             checks: checks.into_iter().map(Into::into).collect(),
             workers: workers.into_iter().map(Into::into).collect(),
-            // There is no endpoint yet that changes anything.
-            read_only: true,
+            read_only: server.changes.is_none(),
         })
     }
 }
