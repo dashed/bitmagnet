@@ -833,8 +833,8 @@ async fn deletions_follow_the_model_of_sole_mode() {
     trace.polled(&pool).await;
     assert_eq!(left(HASH_A).await, kept(1));
 
-    // The worker deletes the torrent, and the settle fails. The job runs again, and
-    // finds that it has nothing left to do.
+    // The worker deletes the torrent, and the settle fails. So it leaves the job alone
+    // for a while. The program starts again, and the job finds nothing left to do.
     seed_with_doomed(&pool).await;
     let mut trace = SpecTrace::start(&pool, "delete-redo", &[(HASH_A, "Doomed")]).await;
     let id = enqueue_raw_at(&pool, &payload(&[HASH_A]), 10).await;
@@ -843,8 +843,10 @@ async fn deletions_follow_the_model_of_sole_mode() {
     let registry = prometheus::Registry::new();
     let already_blocked =
         bitmagnet_processor::register_already_blocked_metric(&registry).expect("the counter");
-    let worker = sole_worker(&pool, &half_broken_tmdb())
-        .with_already_blocked_metric(already_blocked.clone());
+    let start = || {
+        sole_worker(&pool, &half_broken_tmdb()).with_already_blocked_metric(already_blocked.clone())
+    };
+    let worker = start();
     let settled = worker.run_once().await;
     allow(&pool).await;
     settled.expect_err("the settle fails");
@@ -852,7 +854,14 @@ async fn deletions_follow_the_model_of_sole_mode() {
     assert_eq!(left(HASH_A).await, DELETED);
     assert_eq!(job_status(&pool, &id).await, "pending");
     assert_eq!(already_blocked.get(), 0);
-    worker.run_once().await.expect("run the job again");
+    // Not recorded: the model knows no worker that leaves a job alone.
+    let polled = worker.run_once().await.expect("poll the queue");
+    assert_eq!(
+        polled,
+        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty)
+    );
+    assert_eq!(job_status(&pool, &id).await, "pending");
+    start().run_once().await.expect("run the job again");
     trace.polled(&pool).await;
     assert_eq!(
         status_and_error(&pool, &id).await,

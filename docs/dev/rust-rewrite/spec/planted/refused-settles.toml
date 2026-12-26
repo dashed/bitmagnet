@@ -4,6 +4,10 @@
 cargo = "-p bitmagnet-processor --test worker_pg"
 databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_processor_writer_load_test" }
 
+[programs.refused_settles]
+spec = "refused_settles"
+databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_refused_settles" }
+
 [[bugs]]
 name = "the worker forgets the job at once"
 file = "crates/bitmagnet-queue/src/worker.rs"
@@ -12,6 +16,7 @@ edits = [
 ]
 caught_by = [
   { program = "worker_pg", test = "refused_settles::a_job_that_cannot_be_settled_lets_the_others_pass", message = "timed out waiting for the other job" },
+  { program = "refused_settles", driver = "process_torrent_worker", ends = "diverges", at = "polls" },
 ]
 
 [[bugs]]
@@ -27,6 +32,7 @@ edits = [
 ]
 caught_by = [
   { program = "worker_pg", test = "refused_settles::a_job_that_could_not_be_settled_is_done_after_the_repair", message = 'left: ("pending", 0) right: ("processed", 0)' },
+  { program = "refused_settles", driver = "process_torrent_worker", ends = "diverges", at = "polls" },
 ]
 
 [[bugs]]
