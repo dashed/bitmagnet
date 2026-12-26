@@ -349,7 +349,7 @@ impl DhtCrawlerPipelineDownstreamObservabilitySnapshot {
 
     /// What peers and nodes had given, and the crawler dropped at its end.
     #[must_use]
-    pub const fn unsaved(&self) -> DhtCrawlerUnsaved {
+    pub(crate) const fn unsaved(&self) -> DhtCrawlerUnsaved {
         let Self {
             request_meta_info: meta_info,
             persist_torrent: torrent,
