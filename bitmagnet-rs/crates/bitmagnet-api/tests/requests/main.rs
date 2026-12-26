@@ -525,7 +525,13 @@ async fn a_server_that_only_reads_refuses_every_change() {
 
 #[tokio::test]
 async fn a_failure_is_never_an_empty_page() {
-    let cases: [(Answer, u16, &str, bool); 5] = [
+    let cases: [(Answer, u16, &str, bool); 6] = [
+        (
+            || Err(bitmagnet_db::BoundedError::NoConnection.into()),
+            503,
+            "unavailable",
+            true,
+        ),
         (|| Err(Error::Busy), 503, "busy", true),
         (|| Err(Error::TimedOut), 504, "timed_out", false),
         (
@@ -609,12 +615,14 @@ async fn a_database_that_is_away_is_no_empty_answer() {
         ("/api/torrents/metrics", &a_day),
     ] {
         let since = tokio::time::Instant::now();
-        let (status, _, answer) = post(server(None).0, path, body.to_string()).await;
-        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{path}: {answer}");
-        assert_eq!(answer["error"]["code"], "timed_out", "{path}");
-        assert_eq!(answer.as_object().map(serde_json::Map::len), Some(1));
-        // The limit of a read, and not that of the whole request.
+        let (status, retry_after, answer) = post(server(None).0, path, body.to_string()).await;
+        // The wait for a connection ends at the read deadline.
         assert_eq!(since.elapsed().as_secs(), 5, "{path}");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {answer}");
+        assert_eq!(answer["error"]["code"], "unavailable", "{path}");
+        assert_eq!(answer["error"]["temporary"], true, "{path}");
+        assert!(retry_after, "{path}");
+        assert_eq!(answer.as_object().map(serde_json::Map::len), Some(1));
     }
 }
 

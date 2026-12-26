@@ -432,12 +432,7 @@ fn pg_error(error: impl std::fmt::Display) -> crate::Error {
 }
 
 fn read_error(error: BoundedError) -> crate::Error {
-    match error {
-        BoundedError::NoConnection | BoundedError::TimedOut | BoundedError::TooLong => {
-            crate::Error::TimedOut
-        }
-        BoundedError::Database(error) => pg_error(error),
-    }
+    bitmagnet_search_query::SearchQueryError::from(error).into()
 }
 
 pub(crate) fn empty_result() -> SearchResult {
@@ -494,6 +489,15 @@ mod tests {
 
     fn info_hash(byte: u8) -> bitmagnet_model::InfoHash {
         bitmagnet_model::InfoHash::new([byte; bitmagnet_model::INFO_HASH_LEN])
+    }
+
+    #[test]
+    fn no_connection_is_a_backend_failure() {
+        let error = read_error(BoundedError::NoConnection);
+        assert!(matches!(error, crate::Error::Pg(_)), "{error:?}");
+        for error in [BoundedError::TimedOut, BoundedError::TooLong] {
+            assert!(matches!(read_error(error), crate::Error::TimedOut));
+        }
     }
 
     #[test]
