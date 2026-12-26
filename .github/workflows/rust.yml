@@ -2326,9 +2326,10 @@ jobs:
 
   crawler-silence:
     name: whole crawlers whose database falls silent
+    if: (!inputs.jobs || contains(inputs.jobs, ',crawler-silence,'))
     runs-on: ubuntu-latest
     # Each silence is longer than every limit of a crawler, so this takes about half an hour.
-    timeout-minutes: 60
+    timeout-minutes: 60 # the longest took 27.6
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
       # The tests only copy it. It exists in the enclosed network and nowhere else.
