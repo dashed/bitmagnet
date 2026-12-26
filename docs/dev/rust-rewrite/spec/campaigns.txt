@@ -755,6 +755,7 @@ model search_route::an_index_that_keeps_up_never_misses                   ok
 model search_route::indexes_that_keep_up_never_miss_a_file                ok
 model search_route::driven_one                                            ok
 model search_route::driven_one_file_search                                ok
+model search_route::driven_one_without_an_answer                          ok in only 97 states
 model search_route::driven_two                                            ok
 model search_route::driven_two_of_both_kinds                              ok
 model search_route::driven_two_that_do_not_wait                           ok
@@ -1584,11 +1585,16 @@ test publish_pg::versions::two_versions_can_take_turns                          
 tool spock  0.18.0
 
 # spock test, with the real torrent search.
-driver search_route::one_search_at_a_time                         works  ok in 40 runs
-driver search_route::one_file_search_at_a_time                    works  ok in 40 runs
-driver search_route::two_searches_at_once                         works  ok in 40 runs
-driver search_route::two_searches_of_both_kinds                   works  ok in 40 runs
-driver search_route::two_searches_that_do_not_wait                works  ok in 40 runs
+driver search_route::one_search_at_a_time                         works  ok in 40 runs, 19 of 22 actions
+    never State::file_index_becomes, State::file_index_fails, State::file_index_replies: a search for torrents never asks the index of files
+driver search_route::one_file_search_at_a_time                    works  ok in 40 runs, 20 of 22 actions
+    never State::facets_arrive, State::facets_fail: files have no facets
+driver search_route::two_searches_at_once                         works  ok in 40 runs, 11 of 17 actions
+    never State::database_fails, State::facets_fail, State::file_index_fails, State::file_index_replies, State::index_fails, State::rows_fail: nothing breaks here, one_search_at_a_time has that, and torrents are not in the index of files
+driver search_route::two_searches_of_both_kinds                   works  ok in 40 runs, 12 of 17 actions
+    never State::database_fails, State::facets_fail, State::file_index_fails, State::index_fails, State::rows_fail: nothing breaks here, and one search at a time has that for both kinds
+driver search_route::two_searches_that_do_not_wait                works  ok in 40 runs, 11 of 17 actions
+    never State::database_fails, State::facets_fail, State::file_index_fails, State::file_index_replies, State::index_fails, State::rows_fail: nothing breaks here, one_search_at_a_time has that, and torrents are not in the index of files
 driver search_route::before_an_overload_is_empty                  works  diverges
 driver search_route::before_late_rows_are_empty                   works  diverges
 driver search_route::before_postgresql_has_no_limit               works  diverges
