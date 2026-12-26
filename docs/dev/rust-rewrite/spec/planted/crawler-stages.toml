@@ -47,7 +47,7 @@ edits = [
 """ },
 ]
 caught_by = [
-  { program = "crawler", test = "stage::tests::an_item_has_its_place_until_its_last_result_is_handed_on", message = "left: [1, 1, 0, 0, 0, 0] right: [3, 3, 0, 0, 0, 0]" },
+  { program = "crawler", test = "stage::tests::an_item_has_its_place_until_its_last_result_is_handed_on", message = "a task has ended, and its batch is still at work" },
 ]
 
 [[bugs]]
@@ -276,7 +276,7 @@ edits = [
 """, new = "" },
 ]
 caught_by = [
-  { program = "crawler", test = "stage::tests::when_the_time_is_up_everything_is_counted", message = "left: [5, 0, 1, 4, 0, 0] right: [3, 0, 1, 2, 0, 2]" },
+  { program = "crawler", test = "stage::tests::when_the_time_is_up_everything_is_counted", message = "the stage waits for a task when none is left" },
 ]
 
 [[bugs]]
@@ -286,8 +286,8 @@ edits = [
   { old = "        self.books.close();\n", new = "" },
 ]
 caught_by = [
-  { program = "crawler", test = "stage::tests::when_the_time_is_up_everything_is_counted", message = "left: [5, 0, 1, 2, 0, 0] right: [3, 0, 1, 2, 0, 2]" },
-  { program = "crawler", test = "stage::tests::when_the_time_is_up_a_batch_that_fills_up_is_counted", message = "left: [2, 0, 0, 0, 0, 0] right: [2, 0, 0, 2, 0, 0]" },
+  { program = "crawler", test = "stage::tests::when_the_time_is_up_everything_is_counted", message = "a stage is asked to close twice" },
+  { program = "crawler", test = "stage::tests::when_the_time_is_up_a_batch_that_fills_up_is_counted", message = "a stage is asked to close twice" },
 ]
 
 # What is counted, and as what.
