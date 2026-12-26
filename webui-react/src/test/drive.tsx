@@ -5,8 +5,10 @@ import { act, createContext, useContext, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 
 import { ApiProvider, type TorrentPage, type TorrentSearch, useChange, useQuestion } from "../api";
+import type { Choice } from "../api/backend";
+import { choose } from "../api/choose";
 import { type Client, createClient } from "../api/client";
-import { graphql } from "../api/graphql";
+import type { components } from "../api/generated/openapi";
 import { createQueryClient, questionOptions } from "../api/questions";
 import { Clock } from "./clock";
 import { searchAnswer } from "./goAnswers";
@@ -19,6 +21,10 @@ const PAUSE_MS = 1000;
 /** Node's: what waits runs first. */
 declare const setImmediate: (run: () => void) => void;
 
+/** What the model calls them. */
+const OPERATIONS = { Asks: "searchTorrents", Changes: "changeTags" };
+
+type Transport = "GraphQl" | "Json";
 type Shown = { nr: number; of: string };
 type End = "Done" | "NotDone" | "Unknown";
 
@@ -32,7 +38,7 @@ const searchFor = (query: string): TorrentSearch => ({
   query,
 });
 
-/** Go's server, as far as a page needs it here. It answers each search when it is told to. */
+/** Both APIs, as far as a page needs them here. They answer each search when they are told to. */
 class Server {
   readonly requests: {
     /** Until the server has answered. */
@@ -41,6 +47,7 @@ class Server {
     of: string;
     /** The time limit of the app. */
     timer: number | undefined;
+    went: Transport;
   }[] = [];
   /** The last one. */
   change?: {
@@ -53,6 +60,8 @@ class Server {
     timer: number | undefined;
   };
   changes = 0;
+  /** How the last one went, once for each time that it was sent. */
+  changeWent: Transport[] = [];
 
   /** `isDeaf`: an answer still arrives after the app has ended its request. */
   constructor(
@@ -68,14 +77,19 @@ class Server {
     return isTaken ? undefined : timer;
   }
 
-  readonly send = (_url: string, init: RequestInit) =>
+  readonly send = (url: string, init: RequestInit) =>
     new Promise<Response>((resolve, reject) => {
+      const went: Transport = url === "/graphql" ? "GraphQl" : "Json";
+      // Over JSON, `query` is what the person looks for.
       const { query, variables } = JSON.parse(init.body as string) as {
         query: string;
         variables: { queryString: string };
       };
 
-      if (query.trimStart().startsWith("mutation")) {
+      if (
+        went === "Json" ? url !== "/api/torrents/search" : query.trimStart().startsWith("mutation")
+      ) {
+        this.changeWent.push(went);
         const tear = () => reject(new TypeError("Failed to fetch"));
         this.changes += 1;
         this.change = { isDone: false, isHere: true, reply: resolve, tear, timer: this.timer() };
@@ -86,8 +100,9 @@ class Server {
 
       const request: Server["requests"][number] = {
         isGivenUp: false,
-        of: variables.queryString,
+        of: went === "Json" ? query : variables.queryString,
         timer: this.timer(),
+        went,
       };
       const nr = this.requests.push(request);
 
@@ -95,9 +110,9 @@ class Server {
         request.end = undefined;
 
         if (how === "answer") {
-          resolve(Response.json({ data: answerWith(request.of, nr) }));
+          resolve(Response.json(ANSWERS[went](request.of, nr)));
         } else if (how === "deny") {
-          resolve(Response.json({ data: null, errors: [{ message: "No." }] }, { status: 422 }));
+          resolve(Response.json(NO[went], { status: 422 }));
         } else if (nr % 2) {
           resolve(new Response("", { status: 503 }));
         } else {
@@ -122,19 +137,38 @@ class Server {
 }
 
 /** The title says what it answers, and the total is the number of the request. */
-function answerWith(of: string, nr: number) {
-  const { search } = searchAnswer.torrentContent;
+const ANSWERS: Record<Transport, (of: string, nr: number) => unknown> = {
+  GraphQl(of, nr) {
+    const { search } = searchAnswer.torrentContent;
+    const items = search.items.slice(0, 1).map((item) => ({ ...item, title: of }));
 
-  return {
-    torrentContent: {
-      search: {
-        ...search,
-        items: search.items.slice(0, 1).map((item) => ({ ...item, title: of })),
-        totalCount: nr,
-      },
-    },
-  };
-}
+    return { data: { torrentContent: { search: { ...search, items, totalCount: nr } } } };
+  },
+  Json: (of, nr) =>
+    ({
+      backend: "postgresql",
+      facets: {},
+      hasNextPage: false,
+      incomplete: [],
+      items: [
+        {
+          dhtSeenCount: 0,
+          id: of,
+          infoHash: "0".repeat(40),
+          title: of,
+          torrent: { fileExtensions: [], magnetUri: "", name: of, singleFile: true, size: 1 },
+        },
+      ],
+      total: { count: nr, isEstimate: false },
+    }) satisfies components["schemas"]["TorrentSearchAnswer"],
+};
+
+const NO: Record<Transport, unknown> = {
+  GraphQl: { data: null, errors: [{ message: "No." }] },
+  Json: {
+    error: { code: "invalid_request", message: "No.", temporary: false },
+  } satisfies components["schemas"]["ErrorAnswer"],
+};
 
 /** How a page would do it by hand: it shows each answer that comes. */
 function useLastAnswer(client: Client, query: string) {
@@ -224,13 +258,26 @@ function App({ client, isByHand }: { client: Client; isByHand: boolean }) {
   );
 }
 
-export async function start(container: HTMLElement, bug?: string) {
+/** `list`: what the page shall ask over JSON, in the words of the model. */
+export async function start(
+  container: HTMLElement,
+  bug?: string,
+  list: (keyof typeof OPERATIONS)[] = [],
+) {
   const clock = new Clock();
   clock.install();
 
   const isByHand = bug === "last-answer-wins";
   const server = new Server(clock, isByHand);
-  const client = createClient({ ...graphql, timeLimitMs: TIME_LIMIT_MS }, "", server.send);
+  const names = list.map((name) => OPERATIONS[name]).join(",");
+  const { choice } = choose(names ? `graphql json=${names}` : "graphql", null);
+  const client = createClient(
+    Object.fromEntries(
+      Object.entries(choice).map(([name, api]) => [name, { ...api, timeLimitMs: TIME_LIMIT_MS }]),
+    ) as Choice,
+    "",
+    server.send,
+  );
   const queryClient = createQueryClient();
   const root = createRoot(container);
   let before: string | null = null;
@@ -320,7 +367,14 @@ export async function start(container: HTMLElement, bug?: string) {
       case "ask":
         return argument !== page() && press(`ask-${String(argument)}`);
       case "again":
+        return press(action);
       case "change":
+        if (isChanging() || page() === null) {
+          return false;
+        }
+
+        server.changeWent = [];
+
         return press(action);
       case "leave":
         return page() !== null && press(action);
@@ -366,7 +420,7 @@ export async function start(container: HTMLElement, bug?: string) {
 
   act(() =>
     root.render(
-      <ApiProvider with={{ client, queryClient }}>
+      <ApiProvider with={{ client, isTrial: false, queryClient }}>
         <App client={client} isByHand={isByHand} />
       </ApiProvider>,
     ),
@@ -374,6 +428,9 @@ export async function start(container: HTMLElement, bug?: string) {
   await settle();
 
   return {
+    /** Another list, instead of this page. */
+    canLoad: () =>
+      bug !== "refuses-everything" && list.length === 0 && server.requests.length === 0,
     async close() {
       act(() => root.unmount());
       await settle();
@@ -389,6 +446,7 @@ export async function start(container: HTMLElement, bug?: string) {
         asked: server.requests.map((request) => request.of),
         at_server: server.change?.isHere ?? false,
         before,
+        change_went: server.changeWent,
         changed_at: changedAt,
         failed: those((state) => state?.status === "error"),
         has_error: find("[role=alert]") !== null,
@@ -397,6 +455,7 @@ export async function start(container: HTMLElement, bug?: string) {
         is_done: server.change?.isDone ?? false,
         known: each((q) => cached(q)?.data?.answer.total.count ?? 0),
         late: server.waiting(true),
+        list,
         open: server.waiting(false),
         page: of,
         pauses: pauses(),
@@ -404,6 +463,7 @@ export async function start(container: HTMLElement, bug?: string) {
         shown: shown(),
         stale: those((state) => state?.isInvalidated === true),
         told: find("aside")?.dataset["told"] ?? null,
+        went: server.requests.map((request) => request.went),
         tried: isWaiting() && !pauses() && (cached(of ?? "")?.fetchFailureCount ?? 0) > 0,
       };
     },
