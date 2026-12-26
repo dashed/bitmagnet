@@ -563,6 +563,9 @@ impl Drop for ImpatientRuntime {
 }
 
 #[cfg(test)]
+#[path = "../../bitmagnet-common/tests/support/address.rs"]
+mod address;
+#[cfg(test)]
 mod drive;
 #[cfg(test)]
 mod tests;

@@ -4,6 +4,9 @@
 [programs.specification]
 cargo = "-p bitmagnet-job-plan --test specification"
 
+[programs.processor]
+cargo = "-p bitmagnet-processor --lib"
+
 [[bugs]]
 name = "a torrent that had changed counts as saved"
 file = "crates/bitmagnet-job-plan/src/lib.rs"
@@ -202,4 +205,20 @@ edits = [
 caught_by = [
   { program = "specification", test = "a_child_runs_as_its_reason_says", message = "left: (AsNamed, 7, 0) right: (AsNamed, 7, 5)" },
   { proof = "a_child_runs_as_its_reason_says", loses = ["a_child_runs_as_its_reason_says"] },
+]
+
+[[bugs]]
+name = "of two answers about a torrent, the worker takes the later one"
+file = "crates/bitmagnet-processor/src/writer_plan.rs"
+edits = [
+  { old = """
+            if all.insert(*torrent.as_bytes(), seen).is_some() {
+                return Err(PersistError::TwoAnswers(torrent));
+            }
+""", new = """
+            all.insert(*torrent.as_bytes(), seen);
+""" },
+]
+caught_by = [
+  { program = "processor", test = "writer_plan::tests::a_torrent_with_two_answers_is_an_error", message = "Ok([" },
 ]

@@ -50,7 +50,7 @@ fn it_passes_on_what_go_says() {
 }
 
 /// What both say while Go says the same before and after, once Go has asked PostgreSQL.
-async fn both(sides: &Sides) -> Result<(Value, Value)> {
+pub(crate) async fn both(sides: &Sides) -> Result<(Value, Value)> {
     for _ in 0..300 {
         let before = go(sides).await?;
         let rust = sides.servers().get("/api/health").await?;

@@ -39,7 +39,7 @@ static SHOW_SECOND: LazyLock<()> = LazyLock::new(|| {
     register_computed_counters(
         "bitmagnet_search_slow_pages_total",
         "Pages of a search whose first statement took long, by what became of the second one.",
-        "second",
+        ["second"],
         || SECOND.each(),
     );
 });
