@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
-use ephyra::Source;
+use bitmagnet_campaign::prelude::Source;
 use serde_json::{json, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -31,12 +31,10 @@ pub(super) enum Verb {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Step {
     Reads,
-    /// [`UnchangedTorrents::begin`], or `hold_unchanged` for a flush, which only
-    /// deletes and waits for others.
+    /// [`UnchangedTorrents::begin`].
     Calls {
         saves: Vec<u8>,
         deletes: Vec<u8>,
-        flush: bool,
     },
     /// The next statement begins, and stops before its first lock.
     Snapshot,
@@ -105,12 +103,9 @@ impl Step {
     pub(super) fn json(&self) -> Value {
         match self {
             Self::Reads => json!(["reads"]),
-            Self::Calls {
-                saves,
-                deletes,
-                flush: false,
-            } => json!(["calls", [["save", saves], ["delete", deletes]]]),
-            Self::Calls { deletes, .. } => json!(["calls", [["deleteOnceFree", deletes]]]),
+            Self::Calls { saves, deletes } => {
+                json!(["calls", [["save", saves], ["delete", deletes]]])
+            }
             Self::Snapshot => json!(["snapshot"]),
             Self::Next => json!(["next"]),
             Self::Finish => json!(["finish"]),
@@ -216,21 +211,16 @@ pub(super) fn case(g: &mut Source) -> Case {
     for _ in 0..g.int(0..=2) {
         others.act(g, &mut steps);
     }
-    let flush = g.bool_with(0.35);
     let (mut saves, mut deletes) = (Vec::new(), Vec::new());
     for torrent in 1..=3 {
         match g.int(0..=4) {
             0 => {}
-            1 | 2 if !flush => saves.push(torrent),
+            1 | 2 => saves.push(torrent),
             _ => deletes.push(torrent),
         }
     }
     let asked = [saves.as_slice(), &deletes].concat();
-    steps.push(Step::Calls {
-        saves,
-        deletes,
-        flush,
-    });
+    steps.push(Step::Calls { saves, deletes });
     for _ in 0..g.int(3..=14) {
         match g.int(0..=9) {
             0..=4 => steps.push(Step::Next),
@@ -338,16 +328,16 @@ pub(super) const RUNS: [(&str, &str, &str); 19] = [
     ),
     // As Go's worker does it, without a lock on the torrent.
     ("reads, save, next, next, next, adds second", "yes", "saved"),
-    // A flush waits for a writer. That one commits while a third transaction holds
-    // the torrent through a foreign key, so the flush waits on, for the third one.
-    (
-        "reads, writes torrent, flush, next, next, next, 3 adds hint, commits",
-        "yes",
-        "changed",
-    ),
     // Whoever holds the torrent `FOR SHARE` is in the way as well.
     (
         "reads, shares torrent, save, next, next, next",
+        "yes",
+        "changed",
+    ),
+    // So is whoever writes an association twice: the second time PostgreSQL locks the
+    // torrent for the foreign key.
+    (
+        "reads, writes first, writes first, delete, next, next, next, commits",
         "yes",
         "changed",
     ),
@@ -381,7 +371,7 @@ pub(super) const RUNS: [(&str, &str, &str); 19] = [
     // Nobody is in the way, so none is passed over.
     ("reads, save both, next, next, next", "yes", "saved"),
     (
-        "reads, flush both, next, next, next, next",
+        "reads, delete both, next, next, next, next",
         "yes",
         "deleted",
     ),
@@ -401,11 +391,7 @@ pub(super) fn step_of(words: &str) -> Step {
         "both" => vec![TORRENT, UNTOUCHED],
         _ => vec![TORRENT],
     };
-    let calls = |saves, deletes, flush| Step::Calls {
-        saves,
-        deletes,
-        flush,
-    };
+    let calls = |saves, deletes| Step::Calls { saves, deletes };
     let part = match part {
         "torrent" => Part::Torrent,
         "hint" => Part::Hint,
@@ -425,9 +411,8 @@ pub(super) fn step_of(words: &str) -> Step {
     };
     match verb {
         "reads" => Step::Reads,
-        "save" => calls(asked, vec![], false),
-        "delete" => calls(vec![], asked, false),
-        "flush" => calls(vec![], asked, true),
+        "save" => calls(asked, vec![]),
+        "delete" => calls(vec![], asked),
         "next" => Step::Next,
         "commits" => Step::Commits(by),
         "locks" => does(Verb::Locks("NO KEY UPDATE")),

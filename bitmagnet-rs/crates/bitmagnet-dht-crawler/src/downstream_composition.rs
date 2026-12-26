@@ -11,21 +11,24 @@ use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use bitmagnet_blocking::BlockingManager;
 use bitmagnet_db::PgPool;
 use bitmagnet_dht::{
     dht_get_peers_channel_with_capacity, dht_info_hash_triage_channel,
     dht_scrape_channel_with_capacity, DhtDiscoverySender, DhtGetPeersInput, DhtGetPeersReceiver,
     DhtInfoHashTriageInput, DhtInfoHashTriageReceiver, DhtRuntimeClient, DhtScrapeInput,
-    DhtScrapeReceiver, Id20, KTable, DHT_CHANNEL_MAX_CAPACITY, DHT_GET_PEERS_ROUTE_CAPACITY,
-    DHT_INFO_HASH_TRIAGE_DEFAULT_CAPACITY, DHT_SCRAPE_ROUTE_CAPACITY,
+    DhtScrapeReceiver, DhtStagePlaces, GetPeersStage, Id20, KTable, RequestMetaInfoStage,
+    DHT_CHANNEL_MAX_CAPACITY, DHT_GET_PEERS_ROUTE_CAPACITY, DHT_INFO_HASH_TRIAGE_DEFAULT_CAPACITY,
+    DHT_SCRAPE_ROUTE_CAPACITY,
 };
 
+use crate::budget::{Budget, HELD_LIMIT};
+use crate::get_peers::DhtGetPeersWorkerConfig;
 use crate::rate_limited_meta_info_requester::DhtRateLimitedMetaInfoRequester;
+use crate::request_meta_info::DhtRequestMetaInfoWorkerConfig;
 use crate::{
     dht_persist_source_channel, dht_persist_torrent_channel,
     dht_request_meta_info_channel_with_capacity, DefaultDhtMetaInfoBanningChecker,
-    DhtGetPeersWorker, DhtGetPeersWorkerConfig, DhtGetPeersWorkerStatsHandle,
+    DhtCrawlerPipelinePlaces, DhtGetPeersWorker, DhtGetPeersWorkerStatsHandle,
     DhtInfoHashBlockFilter, DhtInfoHashBlocker, DhtInfoHashTriageConfig,
     DhtInfoHashTriageStatsHandle, DhtInfoHashTriageWorker, DhtMetaInfoBanningChecker,
     DhtMetaInfoRequester, DhtPeerWireMetaInfoRequester, DhtPeerWireMetaInfoRequesterConfig,
@@ -33,18 +36,19 @@ use crate::{
     DhtPersistSourceWorkerStatsHandle, DhtPersistTorrentInput, DhtPersistTorrentReceiver,
     DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig, DhtPersistTorrentWorkerStatsHandle,
     DhtRequestMetaInfoInput, DhtRequestMetaInfoReceiver, DhtRequestMetaInfoWorker,
-    DhtRequestMetaInfoWorkerConfig, DhtRequestMetaInfoWorkerStatsHandle, DhtScrapeWorker,
-    DhtScrapeWorkerConfig, DhtScrapeWorkerStatsHandle, DhtSourceBatchWriter, DhtTorrentBatchWriter,
-    DhtTorrentTriageLookup, DhtTorrentV2Lookup, PgDhtSourceBatchWriter, PgDhtTorrentBatchWriter,
-    PgDhtTorrentTriageLookup, PgDhtTorrentV2Lookup, SystemDhtInfoHashTriageClock,
-    DHT_REQUEST_META_INFO_ROUTE_CAPACITY,
+    DhtRequestMetaInfoWorkerStatsHandle, DhtSaveFilter, DhtScrapeWorker, DhtScrapeWorkerConfig,
+    DhtScrapeWorkerStatsHandle, DhtSourceBatchWriter, DhtTorrentBatchWriter,
+    DhtTorrentTriageLookup, DhtTorrentV2Lookup, PgBlockedTorrents, PgDhtSourceBatchWriter,
+    PgDhtTorrentBatchWriter, PgDhtTorrentTriageLookup, PgDhtTorrentV2Lookup,
+    SystemDhtInfoHashTriageClock, DHT_REQUEST_META_INFO_ROUTE_CAPACITY,
 };
 
-/// One downstream route budget and its matching owned worker concurrency.
+/// One downstream route budget and its matching owned worker concurrency. A stage that gets its
+/// places out of the budget has `Places` of a type of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DhtCrawlerDownstreamLaneConfig {
+pub struct DhtCrawlerDownstreamLaneConfig<Places = NonZeroUsize> {
     pub route_capacity: NonZeroUsize,
-    pub worker_max_inflight: NonZeroUsize,
+    pub worker_max_inflight: Places,
 }
 
 /// Policy knobs consumed by the concrete downstream crawler composition.
@@ -55,9 +59,10 @@ pub struct DhtCrawlerDownstreamLaneConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DhtCrawlerDownstreamConfig {
     pub root_triage_capacity: NonZeroUsize,
-    pub get_peers_lane: DhtCrawlerDownstreamLaneConfig,
+    pub get_peers_lane: DhtCrawlerDownstreamLaneConfig<DhtStagePlaces<GetPeersStage>>,
     pub scrape_lane: DhtCrawlerDownstreamLaneConfig,
-    pub request_meta_info_lane: DhtCrawlerDownstreamLaneConfig,
+    pub request_meta_info_lane:
+        DhtCrawlerDownstreamLaneConfig<DhtStagePlaces<RequestMetaInfoStage>>,
     pub triage: DhtInfoHashTriageConfig,
     pub persist_torrent: DhtPersistTorrentWorkerConfig,
     pub metainfo_requester: DhtPeerWireMetaInfoRequesterConfig,
@@ -69,7 +74,9 @@ impl Default for DhtCrawlerDownstreamConfig {
             root_triage_capacity: NonZeroUsize::new(DHT_INFO_HASH_TRIAGE_DEFAULT_CAPACITY).unwrap(),
             get_peers_lane: DhtCrawlerDownstreamLaneConfig {
                 route_capacity: NonZeroUsize::new(DHT_GET_PEERS_ROUTE_CAPACITY).unwrap(),
-                worker_max_inflight: DhtGetPeersWorkerConfig::default().max_inflight,
+                worker_max_inflight: DhtStagePlaces::new(
+                    DhtGetPeersWorkerConfig::default().max_inflight,
+                ),
             },
             scrape_lane: DhtCrawlerDownstreamLaneConfig {
                 route_capacity: NonZeroUsize::new(DHT_SCRAPE_ROUTE_CAPACITY).unwrap(),
@@ -77,7 +84,9 @@ impl Default for DhtCrawlerDownstreamConfig {
             },
             request_meta_info_lane: DhtCrawlerDownstreamLaneConfig {
                 route_capacity: NonZeroUsize::new(DHT_REQUEST_META_INFO_ROUTE_CAPACITY).unwrap(),
-                worker_max_inflight: DhtRequestMetaInfoWorkerConfig::default().max_inflight,
+                worker_max_inflight: DhtStagePlaces::new(
+                    DhtRequestMetaInfoWorkerConfig::default().max_inflight,
+                ),
             },
             triage: DhtInfoHashTriageConfig::default(),
             persist_torrent: DhtPersistTorrentWorkerConfig::default(),
@@ -268,19 +277,31 @@ pub struct DhtCrawlerDownstreamStatsHandle {
     pub scrape: DhtScrapeWorkerStatsHandle,
     pub persist_torrent: DhtPersistTorrentWorkerStatsHandle,
     pub persist_source: DhtPersistSourceWorkerStatsHandle,
+    pub(crate) budget: Budget,
+}
+
+impl DhtCrawlerDownstreamStatsHandle {
+    /// What the places of each stage do now. Each stage is looked at by itself.
+    #[must_use]
+    pub(crate) fn places(&self) -> DhtCrawlerPipelinePlaces {
+        DhtCrawlerPipelinePlaces {
+            triage: self.triage.places(),
+            get_peers: self.get_peers.places(),
+            request_meta_info: self.request_meta_info.places(),
+            persist_torrent: self.persist_torrent.places(),
+            scrape: self.scrape.places(),
+            persist_source: self.persist_source.places(),
+        }
+    }
 }
 
 /// Taskless concrete downstream construction result.
 ///
-/// The returned blocking manager is the application finalization capability
-/// shared with triage and request-metainfo. Finalization is not automatic and
-/// should occur only after those workers can no longer enqueue blocked hashes.
 /// No route input is retained outside [`DhtCrawlerDownstreamWorkers`].
-#[must_use = "the workers and blocking finalization capability require application ownership"]
+#[must_use = "the workers require application ownership"]
 pub struct DhtCrawlerDownstreamComposition {
     pub workers: DhtCrawlerDownstreamWorkers,
     pub stats: DhtCrawlerDownstreamStatsHandle,
-    pub blocking_manager: Arc<BlockingManager>,
 }
 
 impl DhtCrawlerDownstreamComposition {
@@ -290,7 +311,7 @@ impl DhtCrawlerDownstreamComposition {
     /// triage route. `discovery` is consumed and cloned exactly once for the
     /// get-peers and scrape workers. The runtime client and table are cloned
     /// only into those workers. The application-owned pool is cloned into the
-    /// shared blocking manager and four concrete PostgreSQL adapters.
+    /// concrete PostgreSQL adapters.
     ///
     /// `metainfo_peer_id` remains stable for the concrete requester's lifetime
     /// and is intentionally distinct from the external DHT runtime node ID.
@@ -377,27 +398,31 @@ impl DhtCrawlerDownstreamComposition {
 
         let scrape_discovery = discovery.clone();
 
-        let blocking_manager = Arc::new(BlockingManager::new(pool.clone()));
-        let block_filter: Arc<dyn DhtInfoHashBlockFilter> = blocking_manager.clone();
-        let blocker: Arc<dyn DhtInfoHashBlocker> = blocking_manager.clone();
+        let blocked = Arc::new(PgBlockedTorrents::new(pool.clone()));
+        let block_filter: Arc<dyn DhtInfoHashBlockFilter> = blocked.clone();
+        let blocker: Arc<dyn DhtInfoHashBlocker> = blocked;
 
         let triage_lookup: Arc<dyn DhtTorrentTriageLookup> =
             Arc::new(PgDhtTorrentTriageLookup::new(pool.clone()));
-        let source_writer: Arc<dyn DhtSourceBatchWriter> =
+        let source_writer: Arc<DhtSourceBatchWriter> =
             Arc::new(PgDhtSourceBatchWriter::new(pool.clone()));
         let torrent_lookup: Arc<dyn DhtTorrentV2Lookup> =
             Arc::new(PgDhtTorrentV2Lookup::new(pool.clone()));
-        let torrent_writer: Arc<dyn DhtTorrentBatchWriter> =
+        let torrent_writer: Arc<DhtTorrentBatchWriter> =
             Arc::new(PgDhtTorrentBatchWriter::new(pool.clone()));
+        let budget = Budget::new(HELD_LIMIT);
         let requester: Arc<dyn DhtMetaInfoRequester> = Arc::new(
             DhtRateLimitedMetaInfoRequester::new(DhtPeerWireMetaInfoRequester::with_config(
                 metainfo_peer_id,
+                budget.clone(),
                 config.metainfo_requester,
             )),
         );
         let checker: Arc<dyn DhtMetaInfoBanningChecker> =
             Arc::new(DefaultDhtMetaInfoBanningChecker);
 
+        let save_filter =
+            DhtSaveFilter::new(block_filter.clone(), blocker.clone(), triage_lookup.clone());
         let (triage, triage_stats) = DhtInfoHashTriageWorker::with_config(
             triage_receiver,
             get_peers_input,
@@ -414,7 +439,7 @@ impl DhtCrawlerDownstreamComposition {
             request_meta_info_input,
             discovery,
             DhtGetPeersWorkerConfig {
-                max_inflight: config.get_peers_lane.worker_max_inflight,
+                max_inflight: config.get_peers_lane.worker_max_inflight.get(),
             },
         );
         let (request_meta_info, request_meta_info_stats) = DhtRequestMetaInfoWorker::with_config(
@@ -424,16 +449,18 @@ impl DhtCrawlerDownstreamComposition {
             checker,
             blocker,
             DhtRequestMetaInfoWorkerConfig {
-                max_inflight: config.request_meta_info_lane.worker_max_inflight,
+                max_inflight: config.request_meta_info_lane.worker_max_inflight.get(),
             },
         );
         let (persist_torrent, persist_torrent_stats) = DhtPersistTorrentWorker::with_config(
             persist_torrent_receiver,
             persist_torrent_scrape_input,
+            save_filter,
             torrent_lookup,
             torrent_writer,
             config.persist_torrent,
         );
+        let persist_torrent = persist_torrent.saving_early(budget.clone());
         let (scrape, scrape_stats) = DhtScrapeWorker::with_config(
             scrape_receiver,
             client.clone(),
@@ -463,8 +490,8 @@ impl DhtCrawlerDownstreamComposition {
                 scrape: scrape_stats,
                 persist_torrent: persist_torrent_stats,
                 persist_source: persist_source_stats,
+                budget,
             },
-            blocking_manager,
         }
     }
 }
@@ -478,7 +505,6 @@ mod tests {
     use std::task::Poll;
     use std::time::Duration;
 
-    use bitmagnet_blocking::{BlockingFinalizeOutcome, BlockingFinalizer};
     use bitmagnet_dht::{
         dht_discovery_channel, dht_info_hash_triage_channel, DhtDiscoveryOffer,
         DhtInfoHashTriageRequest, DhtRuntime, DhtRuntimeConfig, DhtRuntimeExit, RoutingNode,
@@ -490,11 +516,12 @@ mod tests {
 
     use super::*;
     use crate::{
-        DhtGetPeersWorkerExit, DhtGetPeersWorkerStats, DhtInfoHashTriageStats,
-        DhtInfoHashTriageWorkerExit, DhtPersistSourceWorkerExit, DhtPersistSourceWorkerStats,
-        DhtPersistTorrentWorkerExit, DhtPersistTorrentWorkerStats, DhtRequestMetaInfoWorkerExit,
-        DhtRequestMetaInfoWorkerStats, DhtScrapeWorkerExit, DhtScrapeWorkerStats,
-        DHT_PERSIST_SOURCE_ROUTE_CAPACITY, DHT_PERSIST_TORRENT_ROUTE_CAPACITY,
+        DhtCrawlerStagePlaces, DhtGetPeersWorkerExit, DhtGetPeersWorkerStats,
+        DhtInfoHashTriageStats, DhtInfoHashTriageWorkerExit, DhtPersistSourceWorkerExit,
+        DhtPersistSourceWorkerStats, DhtPersistTorrentWorkerExit, DhtPersistTorrentWorkerStats,
+        DhtRequestMetaInfoWorkerExit, DhtRequestMetaInfoWorkerStats, DhtScrapeWorkerExit,
+        DhtScrapeWorkerStats, DHT_PERSIST_SOURCE_ROUTE_CAPACITY,
+        DHT_PERSIST_TORRENT_ROUTE_CAPACITY,
     };
 
     fn peer_id() -> Id20 {
@@ -561,7 +588,7 @@ mod tests {
             defaults.get_peers_lane,
             DhtCrawlerDownstreamLaneConfig {
                 route_capacity: NonZeroUsize::new(100).unwrap(),
-                worker_max_inflight: NonZeroUsize::new(200).unwrap(),
+                worker_max_inflight: DhtStagePlaces::new(NonZeroUsize::new(200).unwrap()),
             }
         );
         assert_eq!(
@@ -575,7 +602,7 @@ mod tests {
             defaults.request_meta_info_lane,
             DhtCrawlerDownstreamLaneConfig {
                 route_capacity: NonZeroUsize::new(100).unwrap(),
-                worker_max_inflight: NonZeroUsize::new(400).unwrap(),
+                worker_max_inflight: DhtStagePlaces::new(NonZeroUsize::new(400).unwrap()),
             }
         );
         assert_eq!(DHT_PERSIST_TORRENT_ROUTE_CAPACITY, 1_000);
@@ -692,7 +719,7 @@ mod tests {
             root_triage_capacity: NonZeroUsize::new(2).unwrap(),
             get_peers_lane: DhtCrawlerDownstreamLaneConfig {
                 route_capacity: NonZeroUsize::new(2).unwrap(),
-                worker_max_inflight: NonZeroUsize::MIN,
+                worker_max_inflight: DhtStagePlaces::new(NonZeroUsize::MIN),
             },
             scrape_lane: DhtCrawlerDownstreamLaneConfig {
                 route_capacity: NonZeroUsize::new(3).unwrap(),
@@ -700,7 +727,7 @@ mod tests {
             },
             request_meta_info_lane: DhtCrawlerDownstreamLaneConfig {
                 route_capacity: NonZeroUsize::new(4).unwrap(),
-                worker_max_inflight: NonZeroUsize::MIN,
+                worker_max_inflight: DhtStagePlaces::new(NonZeroUsize::MIN),
             },
             ..DhtCrawlerDownstreamConfig::default()
         };
@@ -776,6 +803,7 @@ mod tests {
             .unwrap();
         let mut runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: bitmagnet_dht::Reach::Anybody,
             ..DhtRuntimeConfig::default()
         })
         .await
@@ -791,7 +819,7 @@ mod tests {
             root_triage_capacity: NonZeroUsize::new(2).unwrap(),
             get_peers_lane: DhtCrawlerDownstreamLaneConfig {
                 route_capacity: NonZeroUsize::new(3).unwrap(),
-                worker_max_inflight: NonZeroUsize::new(5).unwrap(),
+                worker_max_inflight: DhtStagePlaces::new(NonZeroUsize::new(5).unwrap()),
             },
             scrape_lane: DhtCrawlerDownstreamLaneConfig {
                 route_capacity: NonZeroUsize::new(7).unwrap(),
@@ -799,7 +827,7 @@ mod tests {
             },
             request_meta_info_lane: DhtCrawlerDownstreamLaneConfig {
                 route_capacity: NonZeroUsize::new(13).unwrap(),
-                worker_max_inflight: NonZeroUsize::new(17).unwrap(),
+                worker_max_inflight: DhtStagePlaces::new(NonZeroUsize::new(17).unwrap()),
             },
             triage: DhtInfoHashTriageConfig {
                 save_files_threshold: 500_000,
@@ -837,7 +865,7 @@ mod tests {
         assert_eq!(composition.workers.triage.config_for_test(), config.triage);
         assert_eq!(
             composition.workers.get_peers.config_for_test().max_inflight,
-            config.get_peers_lane.worker_max_inflight
+            config.get_peers_lane.worker_max_inflight.get()
         );
         assert_eq!(
             composition.workers.scrape.config_for_test().max_inflight,
@@ -849,7 +877,7 @@ mod tests {
                 .request_meta_info
                 .config_for_test()
                 .max_inflight,
-            config.request_meta_info_lane.worker_max_inflight
+            config.request_meta_info_lane.worker_max_inflight.get()
         );
         assert_eq!(
             composition.workers.persist_torrent.config_for_test(),
@@ -884,6 +912,7 @@ mod tests {
             .unwrap();
         let runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: bitmagnet_dht::Reach::Anybody,
             ..DhtRuntimeConfig::default()
         })
         .await
@@ -969,6 +998,87 @@ mod tests {
         runtime.shutdown().await.unwrap();
     }
 
+    /// With the real client and its rate limit.
+    #[tokio::test]
+    async fn a_question_that_waits_for_its_turn_is_held_back_and_does_not_work() {
+        let node = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let source_node_addr = node.local_addr().unwrap();
+        let five = NonZeroUsize::new(5).unwrap();
+        for is_scrape in [false, true] {
+            let runtime = DhtRuntime::start(DhtRuntimeConfig {
+                bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+                reach: bitmagnet_dht::Reach::Anybody,
+                query_timeout: Duration::from_secs(60),
+                ..DhtRuntimeConfig::default()
+            })
+            .await
+            .unwrap();
+            let (discovery, _way_back) = dht_discovery_channel(five);
+            let requests = (1..=5).map(|value| DhtInfoHashTriageRequest {
+                source_node_addr,
+                ..triage_request(value)
+            });
+            let places: Box<dyn Fn() -> DhtCrawlerStagePlaces>;
+            let run = if is_scrape {
+                let (input, receiver) = dht_scrape_channel_with_capacity(five);
+                let (persist_source, _) = dht_persist_source_channel();
+                let (worker, stats) = DhtScrapeWorker::with_config(
+                    receiver,
+                    runtime.client(),
+                    runtime.table().clone(),
+                    persist_source,
+                    discovery,
+                    DhtScrapeWorkerConfig { max_inflight: five },
+                );
+                places = Box::new(move || stats.places());
+                for request in requests {
+                    input.send(request).await.unwrap();
+                }
+                tokio::spawn(async move {
+                    let _ = worker.run(pending()).await;
+                })
+            } else {
+                let (input, receiver) = dht_get_peers_channel_with_capacity(five);
+                let (meta_info, _) = dht_request_meta_info_channel_with_capacity(five);
+                let (worker, stats) = DhtGetPeersWorker::with_config(
+                    receiver,
+                    runtime.client(),
+                    runtime.table().clone(),
+                    meta_info,
+                    discovery,
+                    DhtGetPeersWorkerConfig { max_inflight: five },
+                );
+                places = Box::new(move || stats.places());
+                for request in requests {
+                    input.send(request).await.unwrap();
+                }
+                tokio::spawn(async move {
+                    let _ = worker.run(pending()).await;
+                })
+            };
+            let mut heard = [0; 1_500];
+            for _ in 0..4 {
+                node.recv_from(&mut heard).await.unwrap();
+            }
+            // All five were in the queue. So the last one has its place by now.
+            let now = places();
+            assert_eq!(
+                (now.working, now.held_back),
+                (4, 1),
+                "is_scrape {is_scrape}"
+            );
+            node.recv_from(&mut heard).await.unwrap();
+            let now = places();
+            assert_eq!(
+                (now.working, now.held_back),
+                (5, 0),
+                "is_scrape {is_scrape}"
+            );
+            assert!(now.held_back_time > Duration::from_millis(500), "{now:?}");
+            run.abort();
+        }
+    }
+
     #[tokio::test]
     async fn construction_is_offline_and_empty_root_eof_cascades_through_all_six_workers() {
         let pool = PgPoolOptions::new()
@@ -980,6 +1090,7 @@ mod tests {
 
         let mut runtime = DhtRuntime::start(DhtRuntimeConfig {
             bind_addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            reach: bitmagnet_dht::Reach::Anybody,
             ..DhtRuntimeConfig::default()
         })
         .await
@@ -1008,7 +1119,6 @@ mod tests {
         );
 
         assert_eq!(pool.size(), 0, "construction must not acquire PostgreSQL");
-        assert_eq!(Arc::strong_count(&composition.blocking_manager), 3);
         assert_eq!(
             discovery_stats.snapshot(),
             bitmagnet_dht::DhtDiscoveryStats::default()
@@ -1025,7 +1135,6 @@ mod tests {
                     persist_source,
                 },
             stats,
-            blocking_manager,
         } = composition;
 
         // This is the only producer outside the workers. Its destruction must
@@ -1071,17 +1180,10 @@ mod tests {
             stats.persist_source.snapshot(),
             DhtPersistSourceWorkerStats::default()
         );
-        assert_eq!(Arc::strong_count(&blocking_manager), 1);
-        assert_eq!(
-            BlockingFinalizer::finalize(blocking_manager.as_ref())
-                .await
-                .unwrap(),
-            BlockingFinalizeOutcome::NothingPending
-        );
-        assert_eq!(pool.size(), 0, "empty finalization must remain offline");
+        assert_eq!(pool.size(), 0, "an idle end writes nothing");
         assert!(!pool.is_closed());
 
-        drop((stats, blocking_manager, client, table));
+        drop((stats, client, table));
         assert!(matches!(
             runtime.shutdown().await.unwrap(),
             DhtRuntimeExit::Shutdown

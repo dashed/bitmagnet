@@ -25,7 +25,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_sample_infohashes_worker.jsonl"
 ));
-const FIXTURE_SHA256: &str = "4c806704f9e8fb628af275e590bf357bb2402e130e61a02f3292d73c4c9b2f74";
+const FIXTURE_SHA256: &str = "fa1a99e2e32690995ee55bcec247e46de68149ea7f3d95dfbfab1044daee28d4";
 const FIXTURE_IDS: [&str; 5] = [
     "production_source_callback_interval_put_and_fanout_contract",
     "actual_buffered_lane_mutated_interface_node_candidate_skipped",
@@ -91,7 +91,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 17] = [
     (
         "internal/concurrency/batching_channel.go",
         include_bytes!("../../../../internal/concurrency/batching_channel.go"),
-        "72b3c9fd5fbc8ecbfb0ba2bc2ed5e6c1d45de01f03d3e015b2467f114ec70975",
+        "1bef890c6494e6c91179ca9edbdc50c6a948da172add952eeb30f6080480be71",
     ),
     (
         "internal/concurrency/buffered_concurrent_channel.go",
@@ -101,12 +101,12 @@ const GO_SOURCES: [(&str, &[u8], &str); 17] = [
     (
         "internal/dhtcrawler/config.go",
         include_bytes!("../../../../internal/dhtcrawler/config.go"),
-        "b3cac15378cdca0f21c5f21f37aeb0679815d5bacd16bfa0c3bac2af56db87ef",
+        "a3a40dac688addedf02bcceda6f085e314cf2ad90d83a9fef6773aff7f4e34a3",
     ),
     (
         "internal/dhtcrawler/crawler.go",
         include_bytes!("../../../../internal/dhtcrawler/crawler.go"),
-        "4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7",
+        "cdbe9ec768c909309834ba30e2329980169d0058086e10d988d0f8b8cbd88360",
     ),
     (
         "internal/dhtcrawler/discovered_nodes.go",
@@ -116,7 +116,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 17] = [
     (
         "internal/dhtcrawler/factory.go",
         include_bytes!("../../../../internal/dhtcrawler/factory.go"),
-        "7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef",
+        "c21d0f76eacb3b5e8bac15bbcd8ca4d790d3c239da06b0668ca6f0c3da763d65",
     ),
     (
         "internal/dhtcrawler/sample_infohashes.go",
@@ -146,7 +146,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 17] = [
     (
         "internal/protocol/dht/ktable/node.go",
         include_bytes!("../../../../internal/protocol/dht/ktable/node.go"),
-        "93ed9a76a7cd0f50ee3ad255c6e77a8d19e5fe17081edc6238c5efab4983b3c3",
+        "2d70d938c88d4338c89fa01dd63e4b64be52e49feca3c395d66e947bc85dae81",
     ),
     (
         "internal/protocol/dht/ktable/query.go",
@@ -166,7 +166,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 17] = [
     (
         "internal/protocol/id.go",
         include_bytes!("../../../../internal/protocol/id.go"),
-        "e1947e2b4af4cc008f5bb8cf5000ebfe784a82e119cb0418c2a74c3ed5f8c26f",
+        "2258d8a0ef4ba12175248d5845227cdc957da969038d3a5d2d26aa3354d13ce3",
     ),
 ];
 
@@ -174,14 +174,14 @@ const PREREQUISITE_FIXTURES: [(&str, &[u8], &str); 4] = [
     (
         "testdata/parity/dht/dht_crawler_ignore_hashes.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_ignore_hashes.jsonl"),
-        "04611d86655bc844bd41fb9fb9ff4e514008af06416a5cf0cb598b68a5ce7ed7",
+        "13f5eec7e3749d79732f8d2181d65b36ec3b8ebff486240e3aca8e84ad8610b7",
     ),
     (
         "testdata/parity/dht/dht_crawler_sample_infohashes_producer.jsonl",
         include_bytes!(
             "../../../../testdata/parity/dht/dht_crawler_sample_infohashes_producer.jsonl"
         ),
-        "02128783dc7576ee5fd643e4fbc64c6e31ee86ee93ba61d1da90974a6c2d2872",
+        "9598d5946e124cde84722bc5ea60492cf6068cebc7999646daaf983ce903e55c",
     ),
     (
         "testdata/parity/dht/ktable_temporal.jsonl",
@@ -480,6 +480,7 @@ fn assert_shutdown_conservation(stats: DhtSampleInfoHashesWorkerStats) {
         stats
             .sample_hashes_suppressed
             .saturating_add(stats.sample_hashes_novel)
+            .saturating_add(stats.sample_hashes_left_out)
     );
     assert_eq!(
         stats.sample_hashes_novel,
@@ -687,8 +688,8 @@ fn assert_source_contract(source: &Source) {
     assert!(source.response_id_ignored);
     assert!(source.error_drops_advertised_id);
     assert!(source.error_reason_wraps_cause);
-    // Go takes at most 20 new hashes of a reply, in a random order. This port takes all of them, in the
-    // order of the reply.
+    // Go takes at most 20 new hashes of a reply, in a random order. In this port the client puts them in
+    // that order, before the worker sees them.
     assert!(!source.samples_processed_in_response_order);
     assert!(!source.deduper_called_for_every_sample);
     assert!(source.deduper_completes_before_triage);

@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Mutex, PoisonError};
 
-use ephyra::prelude::*;
+use bitmagnet_campaign::prelude::*;
 use serde_json::Value;
 
 struct Lean {
@@ -68,15 +68,7 @@ pub(crate) fn config(name: &str, tests: u64) -> Config {
 
 /// Agreement on inputs that never reach a kind of step shows nothing about it:
 /// each `kind` must have come up in at least one test in a hundred.
-pub(crate) fn assert_agreed(report: &ephyra::Report, kinds: &[&str]) {
-    println!("{report}");
-    report.assert_passed();
-    for kind in kinds {
-        let seen = report.labels.get(*kind).copied().unwrap_or_default();
-        assert!(
-            seen * 100 >= report.tests,
-            "{kind}: {seen} of {} tests",
-            report.tests
-        );
-    }
+pub(crate) fn assert_agreed(report: &bitmagnet_campaign::prelude::Report, kinds: &[&str]) {
+    let one_percent = report.tests.div_ceil(100);
+    bitmagnet_campaign::assert_seen(report, kinds.iter().map(|kind| (kind, one_percent)));
 }

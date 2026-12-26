@@ -1,15 +1,19 @@
 //! The server of the JSON API.
 
+use std::fmt;
 use std::net::SocketAddr;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{ensure, Context as _, Result};
 use bitmagnet_api::{Api, Server};
 use bitmagnet_common::go::parse_go_duration;
-use bitmagnet_db::DbConfig;
+use bitmagnet_db::{admit_pg, DbConfig};
 use bitmagnet_program::{run, Ended, Program, Start, StopLimit, Work};
-use bitmagnet_service::{PathsearchMetrics, Service, Settings};
+use bitmagnet_service::catalog::Catalog;
+use bitmagnet_service::health::{Health, HealthConfig};
+use bitmagnet_service::{Changes, PathsearchMetrics, Service, Settings};
 use clap::{Parser, Subcommand};
 
 /// `bitmagnet-api` — the JSON API of the web app.
@@ -45,9 +49,75 @@ struct Serve {
     )]
     time_limit: Duration,
 
+    /// Other servers to ask how they are, by the address of their GraphQL, with commas between them.
+    #[arg(long, env = "HEALTH_PEER_GRAPHQL_URLS", value_delimiter = ',')]
+    health_peers: Vec<String>,
+
+    /// How long each of them has to answer. All are asked at once.
+    #[arg(
+        long,
+        env = "HEALTH_PEER_TIMEOUT",
+        default_value = "1500ms",
+        value_parser = parse_go_duration
+    )]
+    health_peer_limit: Duration,
+
+    /// The version of the schema that the database must have, as the number of its newest migration.
+    /// A server needs it to start.
+    #[arg(long, env = "BITMAGNET_API_EXPECTED_GOOSE_VERSION")]
+    expected_goose_version: Option<i64>,
+
     #[command(flatten)]
     search: Settings,
+
+    #[command(flatten)]
+    changes: ChangeSettings,
 }
+
+#[derive(Debug, clap::Args)]
+struct ChangeSettings {
+    /// The URL of PostgreSQL for a role that may change what users can change. Without it, this
+    /// server only reads, and refuses every change.
+    #[arg(
+        long,
+        env = "BITMAGNET_API_CHANGES_POSTGRES_DSN",
+        hide_env_values = true
+    )]
+    changes_postgres_dsn: Option<Secret>,
+
+    /// The longest that a change may take. It must be shorter than `BITMAGNET_API_TIME_LIMIT`.
+    #[arg(
+        long,
+        env = "BITMAGNET_API_CHANGE_TIME_LIMIT",
+        default_value = "10s",
+        value_parser = parse_go_duration
+    )]
+    change_time_limit: Duration,
+}
+
+/// Nobody can print it by mistake.
+#[derive(Clone)]
+struct Secret(String);
+
+impl FromStr for Secret {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value.is_empty() {
+            return Err("it is empty. Leave it out for a server that only reads");
+        }
+        Ok(Self(value.to_owned()))
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, to: &mut fmt::Formatter<'_>) -> fmt::Result {
+        to.write_str("<secret>")
+    }
+}
+
+/// How many changes are made at once. The others wait for their turn, within their time limit.
+const CHANGES_AT_ONCE: u32 = 4;
 
 /// PostgreSQL has to answer in this time.
 const START_WITHIN: Duration = Duration::from_secs(30);
@@ -56,9 +126,7 @@ fn main() -> Result<Ended> {
     let Args { command, serve } = Args::parse();
     let api = Api::new();
     if let Some(Command::Describe) = command {
-        println!("{:#}", api.description());
-        // This is no run of the server, so there is no end that the frame could make.
-        std::process::exit(0);
+        return Ok(Ended::after_printing(&format!("{:#}", api.description())));
     }
 
     bitmagnet_common::init_tracing();
@@ -73,26 +141,80 @@ fn main() -> Result<Ended> {
 
 /// Connects to PostgreSQL, and answers the web app from it.
 async fn answer(api: Api, serve: Serve, start: &mut Start) -> Result<Work> {
+    let expected = serve.expected_goose_version.context(
+        "set BITMAGNET_API_EXPECTED_GOOSE_VERSION to the version of the schema that the database has",
+    )?;
     let database = DbConfig::from_compatible_env()?;
     let pool = bitmagnet_db::connect(&database)
         .await
         .context("could not connect to PostgreSQL")?;
     let closes = pool.clone();
     start.close_at_the_end("the PostgreSQL pool", async move { closes.close().await });
+    let schema = admit_pg(&pool, expected).await?;
+    tracing::info!(
+        version = schema.version,
+        "the database has the expected schema"
+    );
     let metrics = Arc::new(PathsearchMetrics::register());
-    let searches = Service::start(pool, &serve.search, metrics)?;
+    let searches = Service::start(pool.clone(), &serve.search, metrics)?;
     let search_limit = searches.time_limit();
     ensure!(
         serve.time_limit > search_limit,
         "BITMAGNET_API_TIME_LIMIT ({:?}) must be longer than SEARCH_TIME_LIMIT ({search_limit:?})",
         serve.time_limit,
     );
+    let changes = start_changes(&serve, expected, start).await?;
     let version =
         std::env::var("BITMAGNET_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned());
+    let health = Health::start(
+        pool.clone(),
+        HealthConfig {
+            peers: serve.health_peers,
+            peer_limit: serve.health_peer_limit,
+            ..HealthConfig::default()
+        },
+    );
     let router = api.serve(Server {
         torrents: Arc::new(searches),
+        catalog: Catalog::new(pool, search_limit),
+        changes,
+        health,
         version,
         time_limit: serve.time_limit,
     });
     Ok(Work::http_only(router, serve.time_limit))
+}
+
+/// What makes the changes, or nothing if this server only reads.
+async fn start_changes(serve: &Serve, expected: i64, start: &mut Start) -> Result<Option<Changes>> {
+    let ChangeSettings {
+        changes_postgres_dsn: Some(Secret(dsn)),
+        change_time_limit,
+    } = &serve.changes
+    else {
+        tracing::info!("this server only reads: BITMAGNET_API_CHANGES_POSTGRES_DSN is not set");
+        return Ok(None);
+    };
+    ensure!(
+        serve.time_limit > *change_time_limit,
+        "BITMAGNET_API_TIME_LIMIT ({:?}) must be longer than BITMAGNET_API_CHANGE_TIME_LIMIT \
+         ({change_time_limit:?})",
+        serve.time_limit,
+    );
+    let database = DbConfig {
+        dsn: dsn.clone(),
+        max_connections: CHANGES_AT_ONCE,
+        ..DbConfig::default()
+    };
+    let pool = bitmagnet_db::connect(&database)
+        .await
+        .context("could not connect to PostgreSQL as the role that changes")?;
+    let closes = pool.clone();
+    start.close_at_the_end("the pool for changes", async move { closes.close().await });
+    // The address is another one than that of the reads, so it can lead to another database.
+    admit_pg(&pool, expected)
+        .await
+        .context("the database for changes")?;
+    tracing::info!("this server changes what users ask it to change");
+    Ok(Some(Changes::new(pool, *change_time_limit)))
 }

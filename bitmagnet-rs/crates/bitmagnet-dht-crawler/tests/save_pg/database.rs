@@ -5,10 +5,12 @@
 
 use std::collections::BTreeMap;
 use std::str::FromStr as _;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bitmagnet_db::PgPool;
 use bitmagnet_dht::Id20;
+use bitmagnet_dht_crawler::{DhtSaveFilter, PgBlockedTorrents, PgDhtTorrentTriageLookup};
 use serde_json::Value;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, Connection as _, PgConnection, Row as _};
@@ -38,6 +40,15 @@ pub(super) struct Database {
     name: String,
     pub(super) options: PgConnectOptions,
     pub(super) pool: PgPool,
+    /// Nothing is blocked here. All crawlers ask the same one, and not through their proxy, because it
+    /// has a transaction of its own.
+    pub(super) save_filter: DhtSaveFilter,
+}
+
+fn save_filter(pool: &PgPool) -> DhtSaveFilter {
+    let blocked = Arc::new(PgBlockedTorrents::new(pool.clone()));
+    let saved = Arc::new(PgDhtTorrentTriageLookup::new(pool.clone()));
+    DhtSaveFilter::new(blocked.clone(), blocked, saved)
 }
 
 /// What a save leaves of one torrent.
@@ -102,7 +113,18 @@ impl Database {
              CREATE FUNCTION public.test_write() RETURNS trigger LANGUAGE plpgsql AS $$ \
              BEGIN INSERT INTO public.test_writes VALUES (NEW.info_hash); RETURN NULL; END $$; \
              CREATE TRIGGER test_write AFTER INSERT OR UPDATE ON public.torrents \
-               FOR EACH ROW EXECUTE FUNCTION public.test_write()",
+               FOR EACH ROW EXECUTE FUNCTION public.test_write(); \
+             CREATE TABLE public.test_refused (info_hash text PRIMARY KEY); \
+             CREATE FUNCTION public.test_refuse_torrent() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               IF EXISTS (SELECT FROM public.test_refused \
+                 WHERE info_hash = encode(NEW.info_hash, 'hex')) THEN \
+                 RAISE EXCEPTION 'test: this torrent is refused' USING ERRCODE = '22021'; \
+               END IF; \
+               RETURN NEW; \
+             END $$; \
+             CREATE TRIGGER test_refuse_torrent BEFORE INSERT ON public.torrents \
+               FOR EACH ROW EXECUTE FUNCTION public.test_refuse_torrent()",
         )
         .execute(&pool)
         .await
@@ -111,6 +133,7 @@ impl Database {
             server,
             name,
             options,
+            save_filter: save_filter(&pool),
             pool,
         };
         database.empty().await;
@@ -127,6 +150,7 @@ impl Database {
             server: self.server.clone(),
             name: self.name.clone(),
             options: self.options.clone(),
+            save_filter: save_filter(&pool),
             pool,
         }
     }
@@ -145,7 +169,8 @@ impl Database {
         .expect("drop the copy");
     }
 
-    /// From now on a statement fails if [`Self::set_fault`] says so.
+    /// From now on a statement fails if [`Self::set_fault`] or [`Self::set_stuck`] says so. This is for
+    /// connections that are made after it.
     pub(super) async fn install_faults(&self) {
         let triggers: String = (STAGES.iter())
             .map(|table| {
@@ -157,33 +182,95 @@ impl Database {
             .collect();
         sqlx::raw_sql(AssertSqlSafe(format!(
             "CREATE TABLE public.test_faults (program text, stage text, code text); \
+             CREATE TABLE public.test_stuck (program text); \
              CREATE FUNCTION public.test_fault() RETURNS trigger LANGUAGE plpgsql AS $$ \
              DECLARE error text; \
              BEGIN \
                SELECT code INTO error FROM public.test_faults \
                WHERE stage = TG_TABLE_NAME AND current_setting('application_name') LIKE program; \
-               IF FOUND THEN \
+               IF NOT FOUND THEN \
+                 SELECT '53100' INTO error FROM public.test_stuck \
+                 WHERE current_setting('application_name') LIKE program \
+                 AND NOT EXISTS (SELECT FROM public.test_faults AS fault \
+                   WHERE current_setting('application_name') LIKE fault.program); \
+               END IF; \
+               IF error IS NOT NULL THEN \
                  RAISE EXCEPTION 'test: this statement fails' USING ERRCODE = error; \
                END IF; \
                RETURN NULL; \
              END $$; \
-             {triggers}"
+             {triggers} \
+             CREATE SCHEMA test_first; \
+             CREATE FUNCTION test_first.pg_logical_emit_message(boolean, text, text) \
+               RETURNS pg_lsn LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               IF EXISTS (SELECT FROM public.test_stuck \
+                 WHERE current_setting('application_name') LIKE program) THEN \
+                 RAISE EXCEPTION 'test: nothing can be saved' USING ERRCODE = '53100'; \
+               END IF; \
+               RETURN pg_catalog.pg_logical_emit_message($1, $2, $3); \
+             END $$; \
+             ALTER DATABASE \"{}\" SET search_path = test_first, pg_catalog, public",
+            self.name
         )))
         .execute(&self.pool)
         .await
         .expect("install the faults");
     }
 
-    /// The program's next insert into the table fails. `passes`: with an error
-    /// that may not come back.
-    pub(super) async fn set_fault(&self, program: &str, stage: &str, passes: bool) {
+    /// From now on PostgreSQL refuses each `COMMIT` of a transaction that has written a source.
+    pub(super) async fn refuse_commits(&self) {
+        sqlx::raw_sql(
+            "CREATE FUNCTION public.test_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               RAISE EXCEPTION 'test: this commit is refused' USING ERRCODE = '23514'; \
+             END $$; \
+             CREATE CONSTRAINT TRIGGER test_refuse \
+               AFTER INSERT OR UPDATE ON public.torrents_torrent_sources \
+               DEFERRABLE INITIALLY DEFERRED \
+               FOR EACH ROW EXECUTE FUNCTION public.test_refuse()",
+        )
+        .execute(&self.pool)
+        .await
+        .expect("refuse commits");
+    }
+
+    /// From now on the program's inserts into the table fail with this code of PostgreSQL.
+    pub(super) async fn set_fault(&self, program: &str, stage: &str, code: &str) {
         sqlx::query("INSERT INTO test_faults VALUES ($1, $2, $3)")
             .bind(program)
             .bind(stage)
-            .bind(if passes { "40P01" } else { "P0001" })
+            .bind(code)
             .execute(&self.pool)
             .await
             .expect("set a fault");
+    }
+
+    /// Whether PostgreSQL can save nothing for the program, as when its disk is full. If there is a fault
+    /// too, that one comes first.
+    pub(super) async fn set_stuck(&self, program: &str, is_stuck: bool) {
+        let sql = if is_stuck {
+            "INSERT INTO test_stuck VALUES ($1)"
+        } else {
+            "DELETE FROM test_stuck WHERE program = $1"
+        };
+        sqlx::query(sql)
+            .bind(program)
+            .execute(&self.pool)
+            .await
+            .expect("set whether anything can be saved");
+    }
+
+    /// From now on PostgreSQL refuses these torrents and no others, whatever they come with.
+    pub(super) async fn refuse(&self, torrents: &[String]) {
+        sqlx::query(
+            "WITH others AS (DELETE FROM test_refused WHERE info_hash <> ALL ($1)) \
+             INSERT INTO test_refused SELECT unnest($1::text[]) ON CONFLICT DO NOTHING",
+        )
+        .bind(torrents)
+        .execute(&self.pool)
+        .await
+        .expect("refuse torrents");
     }
 
     pub(super) async fn clear_fault(&self, program: &str) {
@@ -262,6 +349,26 @@ impl Database {
         jobs.into_iter().map(|job| job.id).collect()
     }
 
+    /// Waits until PostgreSQL has ended every session of the program with this name.
+    pub(super) async fn no_session_of(&self, name: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let is_there: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM pg_stat_activity \
+                 WHERE application_name = $1 AND datname = current_database())",
+            )
+            .bind(name)
+            .fetch_one(&self.pool)
+            .await
+            .expect("ask for sessions");
+            if !is_there {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{name} left a session open");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     /// Waits until PostgreSQL has ended every transaction of the program with this
     /// name. It takes a moment to notice that a connection is gone.
     pub(super) async fn no_transaction_of(&self, name: &str) {
@@ -280,6 +387,37 @@ impl Database {
                 return;
             }
             assert!(Instant::now() < deadline, "{name} left a transaction open");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Waits until a statement of the program with this name sleeps.
+    pub(super) async fn sleeps(&self, name: &str) {
+        self.waits(name, "PgSleep").await;
+    }
+
+    /// Waits until a statement of the program with this name waits for somebody else's transaction.
+    pub(super) async fn is_blocked(&self, name: &str) {
+        self.waits(name, "transactionid").await;
+    }
+
+    async fn waits(&self, name: &str, event: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let waits: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM pg_stat_activity \
+                 WHERE application_name = $1 AND datname = current_database() \
+                 AND wait_event = $2)",
+            )
+            .bind(name)
+            .bind(event)
+            .fetch_one(&self.pool)
+            .await
+            .expect("ask who waits");
+            if waits {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{name} has no {event}");
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }

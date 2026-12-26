@@ -1,4 +1,4 @@
-//! The loop as the server runs it: `spawn_follow_loop`, its clock and its files.
+//! The loop as the server runs it: `Follower::run`, its clock and its files.
 
 use bitmagnet_search::watermark::current_epoch;
 use tracing_subscriber::layer::SubscriberExt;

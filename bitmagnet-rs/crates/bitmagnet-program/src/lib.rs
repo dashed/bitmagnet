@@ -19,11 +19,14 @@
 //! signal either.
 
 mod frame;
+mod grpc;
 mod http;
+mod measures;
 mod stop;
 mod task;
 
 use std::future::Future;
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::process::{ExitCode, Termination};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -32,25 +35,78 @@ use std::time::Duration;
 use anyhow::Context as _;
 use axum::Router;
 use bitmagnet_common::accept::Connections;
-use bitmagnet_common::metrics::maybe_spawn_metrics_server;
+use bitmagnet_common::metrics::maybe_spawn_metrics_server_with_async_gatherer;
 use bitmagnet_common::signals::Signals;
+use prometheus::proto::MetricFamily;
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
 
 pub use stop::{Stop, TimeIsUp};
 
 use frame::{MetricsServer, Outside, Report};
+use measures::Measures;
 use stop::Times;
 use task::{BoxFuture, Task};
 
+/// Where a program answers HTTP requests: an address, or `()` if it has no HTTP server. The metrics
+/// server doesn't count, as every program has one.
+pub trait Http: sealed::Http {
+    /// What the program's work brings for it.
+    type Routes: sealed::Routes;
+}
+
+impl Http for SocketAddr {
+    type Routes = Router;
+}
+
+impl Http for () {
+    type Routes = ();
+}
+
+mod sealed {
+    use super::{Router, SocketAddr};
+
+    pub trait Http {
+        fn address(self) -> Option<SocketAddr>;
+    }
+
+    impl Http for SocketAddr {
+        fn address(self) -> Option<SocketAddr> {
+            Some(self)
+        }
+    }
+
+    impl Http for () {
+        fn address(self) -> Option<SocketAddr> {
+            None
+        }
+    }
+
+    pub trait Routes {
+        fn router(self) -> Option<Router>;
+    }
+
+    impl Routes for Router {
+        fn router(self) -> Option<Router> {
+            Some(self)
+        }
+    }
+
+    impl Routes for () {
+        fn router(self) -> Option<Router> {
+            None
+        }
+    }
+}
+
 /// What differs from program to program before its start.
 #[derive(Clone, Copy, Debug)]
-pub struct Program {
+pub struct Program<H = SocketAddr> {
     /// For the log. It says "`name` started" when the work begins, and "`name` stopped cleanly" at a
     /// good end.
     pub name: &'static str,
-    /// Where the work's HTTP router answers.
-    pub http: SocketAddr,
+    /// Where the work's HTTP router answers, or `()` for a program without one.
+    pub http: H,
     /// The start is given up after this time.
     pub start_within: Duration,
     pub stop: StopLimit,
@@ -66,7 +122,7 @@ pub enum StopLimit {
 }
 
 impl StopLimit {
-    /// For [`Work::http_only`], if a request has its answer within `limit`.
+    /// For [`Work::http_only`], if a request has its answer within `limit`, which is less than a day.
     #[must_use]
     pub fn for_requests_within(limit: Duration) -> Self {
         Self::OfTheWork(limit.saturating_add(TO_SEND_AN_ANSWER))
@@ -89,10 +145,37 @@ const TO_SEND_AN_ANSWER: Duration = Duration::from_secs(1);
 /// use bitmagnet_program::Work;
 /// Work::new(axum::Router::new(), |stop| async move { stop.asked().await }, |_| Ok(()));
 /// ```
+///
+/// A program with an address needs a router, and one without an address can't have any:
+///
+/// ```compile_fail
+/// use bitmagnet_program::{run, Program, StopLimit, Work};
+/// # use std::time::Duration;
+/// let program = Program {
+///     name: "example",
+///     http: (),
+///     start_within: Duration::ZERO,
+///     stop: StopLimit::Whole(Duration::ZERO),
+/// };
+/// run(program, async |_| Ok(Work::new(axum::Router::new(), |_| async {}, |_| Ok(()))));
+/// ```
+///
+/// ```no_run
+/// use bitmagnet_program::{run, Program, StopLimit, Work};
+/// # use std::time::Duration;
+/// let program = Program {
+///     name: "example",
+///     http: (),
+///     start_within: Duration::ZERO,
+///     stop: StopLimit::Whole(Duration::ZERO),
+/// };
+/// run(program, async |_| Ok(Work::new((), |_| async {}, |_| Ok(()))));
+/// ```
 #[must_use]
-pub struct Work {
-    http: Router,
+pub struct Work<R = Router> {
+    http: R,
     clients: Clients,
+    parts: Vec<(&'static str, BoxFuture<()>)>,
     begin: Box<dyn FnOnce(Stop) -> Task<()> + Send>,
     judge: Box<dyn FnOnce() -> anyhow::Result<()> + Send>,
 }
@@ -114,7 +197,8 @@ impl Work {
     /// panics costs only its own connection.
     ///
     /// `limit` is the longest time that the router takes for any request. If a stop leaves less, the
-    /// program doesn't start. [`StopLimit::for_requests_within`] gives one that fits.
+    /// program doesn't start. [`StopLimit::for_requests_within`] gives one that fits, for a limit of
+    /// less than a day.
     pub fn http_only(router: Router, limit: Duration) -> Self {
         let waits = |stop: Stop| async move { stop.asked().await };
         Self {
@@ -122,9 +206,11 @@ impl Work {
             ..Self::new(router, waits, |_| Ok(()))
         }
     }
+}
 
+impl<R: sealed::Routes> Work<R> {
     /// Requests that are allowed to run must not be cut by a stop.
-    fn that_fits(self, times: &Times) -> anyhow::Result<Self> {
+    fn that_fits(self, times: &Times) -> anyhow::Result<Work<Option<Router>>> {
         if let Clients::AreTheWork { limit } = self.clients {
             anyhow::ensure!(
                 limit.saturating_add(TO_SEND_AN_ANSWER) <= times.finish,
@@ -132,7 +218,29 @@ impl Work {
                 times.finish
             );
         }
-        Ok(self)
+        Ok(Work {
+            http: self.http.router(),
+            clients: self.clients,
+            parts: self.parts,
+            begin: self.begin,
+            judge: self.judge,
+        })
+    }
+
+    /// Runs `part` too, if there is one, from when the work begins until a stop is asked for. It is
+    /// dropped then.
+    ///
+    /// If it ends by itself, also by a panic, that is a reason to stop. So nobody goes on with an old
+    /// index because what keeps it up to date is gone. `what` names it in the log.
+    pub fn beside(
+        mut self,
+        what: &'static str,
+        part: Option<impl Future<Output = ()> + Send + 'static>,
+    ) -> Self {
+        if let Some(part) = part {
+            self.parts.push((what, Box::pin(part)));
+        }
+        self
     }
 
     /// `http` answers while the work runs, also during its stop.
@@ -144,7 +252,7 @@ impl Work {
     /// the work ended as it should after a signal, and may log what was lost. The program's exit
     /// code depends on it.
     pub fn new<E, W>(
-        http: Router,
+        http: R,
         run: impl FnOnce(Stop) -> W + Send + 'static,
         judge: impl FnOnce(Option<&E>) -> anyhow::Result<()> + Send + 'static,
     ) -> Self
@@ -157,6 +265,7 @@ impl Work {
         Self {
             http,
             clients: Clients::AfterTheWork,
+            parts: Vec::new(),
             begin: Box::new(|stop| {
                 Task::spawn(async move {
                     let exit = run(stop).await;
@@ -175,6 +284,7 @@ impl Work {
 #[derive(Default)]
 pub struct Start {
     closers: Vec<(&'static str, BoxFuture<()>)>,
+    measures: Measures,
 }
 
 impl Start {
@@ -190,11 +300,34 @@ impl Start {
     ) {
         self.closers.push((what, Box::pin(close)));
     }
+
+    /// Runs something that blocks its thread, such as opening an index. The start needs this for it.
+    /// Without, neither a signal nor the limit of the start could end the program meanwhile.
+    ///
+    /// # Errors
+    /// Returns the error of `block`, or says that it panicked.
+    pub async fn blocking<T: Send + 'static>(
+        &self,
+        block: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let ended = tokio::task::spawn_blocking(block).await;
+        ended.context("a part of the start panicked")?
+    }
+
+    /// Shows what `gather` returns on the page of the metrics, beside the metrics of the process.
+    /// It runs for each request, and not any more when the closers run.
+    pub fn measure<F>(&mut self, gather: impl Fn() -> F + Send + Sync + 'static)
+    where
+        F: Future<Output = anyhow::Result<Vec<MetricFamily>>> + Send + 'static,
+    {
+        self.measures.begin(Arc::new(move || Box::pin(gather())));
+    }
 }
 
 /// The end of a program. `main` returns it, and the process gets its exit code from it.
 ///
-/// Only [`run`] makes one:
+/// [`run`] makes one, and [`Ended::after_printing`] for a command that doesn't run the program. Nobody
+/// else can:
 ///
 /// ```compile_fail
 /// fn main() -> bitmagnet_program::Ended {
@@ -205,6 +338,20 @@ impl Start {
 #[must_use = "`main` has to return it, or the process says that all went well"]
 pub struct Ended {
     is_clean: bool,
+}
+
+impl Ended {
+    /// For a command that only prints something about the program. All went well if somebody got it.
+    pub fn after_printing(text: &str) -> Self {
+        let mut output = std::io::stdout().lock();
+        let printed = writeln!(output, "{text}").and_then(|()| output.flush());
+        if let Err(error) = &printed {
+            eprintln!("could not print it: {error}");
+        }
+        Self {
+            is_clean: printed.is_ok(),
+        }
+    }
 }
 
 impl Termination for Ended {
@@ -227,7 +374,7 @@ impl Termination for Ended {
 /// fn main() -> anyhow::Result<Ended> {
 ///     let program = Program {
 ///         name: "example",
-///         http: "127.0.0.1:3333".parse()?,
+///         http: std::net::SocketAddr::from(([127, 0, 0, 1], 3333)),
 ///         start_within: std::time::Duration::from_secs(20),
 ///         stop: StopLimit::Whole(std::time::Duration::from_secs(20)),
 ///     };
@@ -247,9 +394,10 @@ impl Termination for Ended {
 ///     }))
 /// }
 /// ```
-pub fn run<F>(program: Program, start: F) -> Ended
+pub fn run<H, F>(program: Program<H>, start: F) -> Ended
 where
-    F: AsyncFnOnce(&mut Start) -> anyhow::Result<Work>,
+    H: Http,
+    F: AsyncFnOnce(&mut Start) -> anyhow::Result<Work<H::Routes>>,
 {
     let name = program.name;
     let is_clean = match try_run(program, start) {
@@ -273,22 +421,30 @@ where
     Ended { is_clean }
 }
 
-fn try_run<F>(program: Program, start: F) -> anyhow::Result<(Report, usize)>
+fn try_run<H, F>(program: Program<H>, start: F) -> anyhow::Result<(Report, usize)>
 where
-    F: AsyncFnOnce(&mut Start) -> anyhow::Result<Work>,
+    H: Http,
+    F: AsyncFnOnce(&mut Start) -> anyhow::Result<Work<H::Routes>>,
 {
     let runtime = ImpatientRuntime::new()?;
     let report = runtime.get().block_on(async {
         let signals = Signals::install().context("could not install the signal handlers")?;
-        let listener = TcpListener::bind(program.http)
-            .await
-            .with_context(|| format!("could not listen on {} for HTTP", program.http))?;
-        let http = listener.local_addr()?;
-        let metrics = maybe_spawn_metrics_server()
+        let listener = match program.http.address() {
+            Some(address) => Some(
+                TcpListener::bind(address)
+                    .await
+                    .with_context(|| format!("could not listen on {address} for HTTP"))?,
+            ),
+            None => None,
+        };
+        let http = listener.as_ref().map(TcpListener::local_addr).transpose()?;
+        let measures = Measures::default();
+        let gathers = measures.clone();
+        let metrics = maybe_spawn_metrics_server_with_async_gatherer(move || gathers.gather())
             .await
             .context("could not start the metrics server")?;
         let metrics_address = metrics.as_ref().map(|(_, address)| *address);
-        tracing::info!(%http, metrics = ?metrics_address, "{} is starting", program.name);
+        tracing::info!(?http, metrics = ?metrics_address, "{} is starting", program.name);
         let times = Times::new(program.start_within, program.stop);
         if let Some(seconds) = times.grace_period() {
             tracing::warn!(
@@ -299,8 +455,9 @@ where
         let outside = Outside {
             name: program.name,
             signals,
-            http: Connections::new("http", listener),
+            http: listener.map(|listener| Connections::new("http", listener)),
             metrics: metrics.map(|(server, _)| until_told(Task::of(server))),
+            measures,
         };
         anyhow::Ok(frame::run(Stop::new(times), outside, start).await)
     })?;

@@ -4,9 +4,10 @@ The Rust port has no GraphQL in the end (#35, #36, #44). It answers the React ap
 HTTP, with one endpoint for each thing the app does. Go keeps `/graphql` until Go is retired, and
 stays the reference for what an answer contains.
 
-The API is `bitmagnet-rs/crates/bitmagnet-api`. It has `POST /api/torrents/search` and
-`GET /api/version` so far, no image, and no user: the React app still sends GraphQL. The tables below
-were read from the code at `62570c98`.
+The API is `bitmagnet-rs/crates/bitmagnet-api`. It answers `Version`, `TorrentContentSearch`,
+`TorrentDetail`, `TorrentFiles`, `TorrentSuggestTags`, `QueueJobs` and `HealthCheck` so far. It has no
+image, and no user: the React app still sends GraphQL. The tables below were read from the code at
+`62570c98`.
 
 ## What the React app reads
 
@@ -16,25 +17,25 @@ The 12 queries are in `webui-react/src/graphql/operations/`. The Rust files are 
 | Query                  | Used by                                          | What answers it in Rust today                                                                                                            | Planned endpoint                                             |
 | ---------------------- | ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
 | `TorrentContentSearch` | search page; dashboard, for the count of torrents | `schema/search_resolvers.rs`, then `bitmagnet-search-serve` (path index, and rows from PostgreSQL) or `bitmagnet-search-query` (PostgreSQL) | `POST /api/torrents/search`, this lane                       |
-| `TorrentDetail`        | torrent page, for one info hash                  | the same search, by info hash, always from PostgreSQL. Four fields of `content` stay empty, see below                                    | `GET /api/torrents/{infoHash}`                               |
-| `TorrentFiles`         | torrent page, for one info hash                  | `schema/torrent_files.rs`: decodes the file blob, with limits                                                                            | `GET /api/torrents/{infoHash}/files`                         |
-| `TorrentSuggestTags`   | tag editor                                       | `schema/torrent_tags.rs`, PostgreSQL, at most 10                                                                                         | `GET /api/tags`                                              |
+| `TorrentDetail`        | torrent page, for one info hash                  | the same search, by info hash, always from PostgreSQL. Four fields of `content` stay empty, see below. The JSON API: `catalog/detail.rs` | `POST /api/torrents/detail`                                  |
+| `TorrentFiles`         | torrent page, for one info hash                  | `catalog/stored_files.rs` in `bitmagnet-service`, for both APIs                                                                          | `POST /api/torrents/files`                                   |
+| `TorrentSuggestTags`   | tag editor                                       | `catalog.rs` in `bitmagnet-service`, for both APIs, at most 10                                                                           | `POST /api/torrents/tags/suggest`                            |
 | `TorrentMetrics`       | dashboard                                        | `schema/metrics.rs` and `schema/torrent_sources.rs`, PostgreSQL                                                                          | `GET /api/torrents/metrics`                                  |
 | `QueueMetrics`         | dashboard, queue page                            | `schema/metrics.rs`, PostgreSQL                                                                                                          | `GET /api/queue/metrics`                                     |
-| `QueueJobs`            | dashboard, queue page                            | `schema/queue_jobs.rs`, PostgreSQL                                                                                                       | `POST /api/queue/jobs/search`                                |
+| `QueueJobs` | dashboard, queue page | `catalog/queue_jobs.rs` in `bitmagnet-service`, for both APIs | `POST /api/queue/jobs` |
 | `FileSearch`           | search page, "files" mode                        | `schema/search_resolvers.rs`: the path index, or the `filesearch` service                                                                | `POST /api/files/search`                                     |
 | `PathTypeahead`        | search page, "paths" mode                        | `schema/search_resolvers.rs`: suggest, the path index, or the `filesearch` service, in this order                                        | `GET /api/paths`                                             |
 | `CollapsePaths`        | search page, "paths" mode                        | `schema/search_resolvers.rs`: the path index only                                                                                        | `POST /api/paths/collapse`                                   |
-| `HealthCheck`          | dashboard, health page                           | `health.rs`: PostgreSQL, this process, and other servers that it asks over GraphQL                                                       | `GET /api/health`                                            |
+| `HealthCheck` | dashboard, health page | `health.rs` in `bitmagnet-service`, for both APIs: PostgreSQL, this process, and other servers that it asks over GraphQL | `GET /api/health` |
 | `Version`              | every page                                       | `schema/roots.rs`                                                                                                                        | `GET /api/version`                                           |
 
-Not in the Rust answer to `TorrentDetail`: `releaseDate`, `attributes`, `collections` and
+Not in the answer of the Rust GraphQL server to `TorrentDetail`, but in that of the JSON API: `releaseDate`, `attributes`, `collections` and
 `externalLinks` of `content` (`map_content`). Go fills them. The search page does not ask for them.
 
 ## What the React app changes
 
-The app has 7 mutations, in the same folder. None has an endpoint yet (#36). This table was read from the
-code at `efd879b3`. The Rust server has all of them behind settings that are off by default.
+The app has 7 mutations, in the same folder. [Each has an endpoint now](#how-the-api-changes-something).
+This table was read from the code at `efd879b3`. The Rust server has all of them behind settings that are off by default.
 
 | Mutation                             | Used by                    | What Go does, and Rust's GraphQL server too                                                                                                                                   | Planned endpoint, and what it does differently                                                                                           |
 | ------------------------------------ | -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
@@ -55,7 +56,7 @@ A request names from 1 to 100 torrents, as many as a page of the app can have. O
 | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------- | --------------------------------------------------------------------- |
 | the Angular app (`webui/src/environments`)                                     | the 8 queries of `graphql/queries` and the 7 mutations of `graphql/mutations` | it stays on Go, and goes with it                                      |
 | Go's health check (`internal/gql/resolvers/health_peer.go`)                    | health and workers, to the addresses in `peer_graphql_urls`                   | a Rust process in that list needs `/graphql`, or Go needs another way |
-| Rust's health check (`bitmagnet-graphql/src/health.rs`)                        | the same                                                                      | the same, while it asks a Go process                                  |
+| Rust's health check (`bitmagnet-service/src/health.rs`)                        | the same                                                                      | the same, while it asks a Go process                                  |
 | Go's shadow gate (`internal/search/graphqlshadow`), off by default             | a copy of the torrent searches that it answered, to a Rust server             | goes with the Rust GraphQL server, with its alert rules               |
 | the memory benchmark (`bench/graphql-rss`)                                     | searches, to the Rust GraphQL image                                           | goes with the image, or moves to the JSON API                         |
 | Go tests (`internal/gql`)                                                      | requests to the handler                                                       | stay with Go                                                          |
@@ -100,8 +101,164 @@ it is not up to date, or if a list, text or number of a request has no bound:
 cargo run -p bitmagnet-api -- describe > crates/bitmagnet-api/openapi.json
 ```
 
-A request to change something can only be JSON with its content type. A browser does not send that to
-another site without asking it first, and the API never agrees.
+The server starts only if its database has the schema that `BITMAGNET_API_EXPECTED_GOOSE_VERSION`
+names, as the number of the newest migration, and it answers nothing before that. So `/api/version`
+says that a server is ready, and it asks no database for that. It never migrates one.
+
+With `BITMAGNET_METRICS_ADDR`, `/metrics` there has `bitmagnet_api_request_duration_seconds`: how many
+requests each path had, how long they took, and the status of their answers. `gone` stands for a
+client that did not wait for its answer.
+
+The login of the web app is a cookie, which a browser adds to a request from any page. So the function that
+all requests go through also looks who asks:
+
+- What is in a body needs `Content-Type: application/json`. No form can send that.
+- If there is an `Origin`, it has to name the host that the request is for. Otherwise the error is
+  `foreign_page`, for every endpoint and before anything of the request is read. A browser sends `Origin`
+  with every POST. A program sends none, and is let through.
+
+This needs a proxy that leaves `Host` as it was. A server that people reach without a login has no
+protection from it: a page can give its own name the address of the server, and then the two agree.
+
+## What is known about one torrent
+
+`Catalog` in `bitmagnet-service` reads one torrent, its files, and the tags that a tag editor offers.
+Each read sees the database at one moment and has a time limit, in PostgreSQL too. The JSON API and
+the Rust GraphQL server use the same functions for the files and the tags.
+
+`go_parity/reads.rs` compares the answers with Go's, for generated databases on the real servers. They
+are equal but for this, which is meant:
+
+- **A torrent that the classifier has not looked at has a page.** Go does not find it. `torrent` is
+  `null` only if there is no such torrent. If nobody has looked at it yet, `classified` is `null`, and
+  all that is known without the classifier is there.
+- **A torrent that is a file has itself in its list.** Go's list is empty.
+- **If a torrent has two contents, the one that was saved last is shown.** Go gives any of them.
+- **Sources are in the order of their keys.** Go leaves it to PostgreSQL, so they can change places.
+
+A torrent can have more files than are stored: the crawler has a limit. Then `total` is larger than
+`listed`, the number of files on all pages together. The list can be empty too, with a `total`. That is
+an answer and no error. `total` is `null` if nobody knows the number.
+
+Files are read from the list that is stored with a torrent (`files_data`), and from the rows of
+`torrent_files` if there is no list, as long as that table exists. A list that can't be read is an
+error, not an empty list. One with more than 300,000 files or 64 MiB is refused before it is read.
+
+Each page needs the whole list. So only two lists are in memory at once, in all requests together. That
+is what one needs to know for the memory limit of the server, whatever its processors and the size of
+its pool are. A request waits for its turn for a quarter of its time limit, which is 5 seconds, and then
+gets the error `busy`, with `temporary` and a `Retry-After`. Lists are unpacked beside the threads that
+answer requests. That goes on when the client leaves, and nobody else gets its place until it is done.
+`go_parity/lists.rs` asks the real server twenty times at once for the largest list, and prints how much
+memory that takes and how long somebody else has to wait meanwhile.
+
+`rights.sql` in the crate `bitmagnet-api` has the rights that the API's role needs in PostgreSQL. The
+comparison with Go runs the server with exactly these, so one that is missing there is an error. A role
+that runs the Rust GraphQL server needs `SELECT` on `torrent_files` too.
+
+None of these reads changes anything or depends on an earlier one, so there is no Spock model of them.
+
+## The jobs of the queues
+
+`Catalog::jobs` reads one page of jobs, and how many there are of each queue and each status. All of it
+is from one moment, and has a time limit. PostgreSQL counts the table once for all numbers.
+
+`go_parity/jobs.rs` compares the answers with Go's, for generated tables and requests. They are equal
+but for this, which is meant:
+
+- **Every queue is counted.** Go counts `process_torrent` and `process_torrent_batch`, and does not
+  say that there are others.
+- **Jobs that are level are in the order in which they were made,** and then in that of their `id`. Go
+  leaves it to PostgreSQL, so there a job can be on two pages or on none.
+- **An error shows a URL without its query,** with `?…` in its place, and without a user and a password. Go shows the
+  text as it is.
+- **A job that is kept for days hides no other.** `archival_duration` says how long. Go can't read an
+  interval with days or months, and then answers with an error instead of the list. All writers use
+  hours, as Go's worker can't claim such a job either.
+
+A job that has not run counts as the latest if the list is ordered by `ranAt`, in Go too. This read
+changes nothing, so there is no Spock model of it.
+
+## What a server says about its health
+
+`Health` in `bitmagnet-service` asks PostgreSQL every 30 seconds, and gives it 5 seconds for an answer.
+A request for the health does not wait for PostgreSQL. It gets what the last check said, and the time of
+that check. Other servers (`HEALTH_PEER_GRAPHQL_URLS`) are asked for each request, all at once, and each
+has 1.5 seconds.
+
+- What PostgreSQL said more than 40 seconds ago is not known any more, and the status is `unknown`. So
+  a check that hangs, or a task that has ended, can't look like a database that is up.
+- A server that does not answer is named in the check `status_peer`, which is `down`. So is the whole.
+- If two servers have the same check, the worse one counts.
+- `checkedAt` is `null` if nobody has looked yet. Go says the year 1.
+
+`spec/health.spock` has this as a model, and its [driver](spec/README.md#driving-the-real-health-check)
+compares the code with it. The Rust GraphQL server uses the same code. Before, it asked one server after
+the other, and an `up` that was heard once counted for ever.
+
+## How the API changes something
+
+| Endpoint                     | What it does                                                                    | In place of                                           |
+| ---------------------------- | ------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `POST /api/torrents/tags`      | adds tags to torrents, takes some away, or replaces them                        | `TorrentPutTags`, `TorrentDeleteTags`, `TorrentSetTags` |
+| `POST /api/torrents/delete`    | deletes torrents, and keeps the crawler from bringing them back                 | `TorrentDelete`                                         |
+| `POST /api/torrents/reprocess` | queues a job for each torrent, due now                                          | `TorrentReprocess`                                      |
+| `POST /api/queue/purge`        | deletes up to 10,000 jobs, and says whether there are more                      | `QueuePurgeJobs`                                        |
+| `POST /api/queue/reprocess`    | queues one job that goes through all torrents of some kind                      | `QueueEnqueueReprocessTorrentsBatch`                    |
+
+All of them go one way. An endpoint in `bitmagnet-api/src/change/` turns its request into a change of
+`bitmagnet-service`, and that is all that it can do. `Change` in `change.rs` hands it to
+`Changes::make`, which opens a transaction with a time limit, has the change take its steps, commits and
+only then has an answer. So:
+
+- Each change is there as a whole, or not at all. If one of the torrents is gone, none gets its tag or its
+  job, and the error `torrents_not_found` names it. To take a tag away from a torrent that is gone is no
+  error: it does not have the tag.
+- A deletion names each torrent with its `createdAt`, as the user saw it. Somebody can have deleted that
+  torrent and imported it again since, also between a request and its repetition. Then nothing is deleted,
+  and the error `torrents_replaced` names it. The torrents are compared once they are locked, and
+  `bitmagnet-blocking` blocks their hashes in the same transaction. A torrent that is gone is no error.
+- An answer that says "done" comes after the commit. If the answer to the commit is lost, the error is
+  `outcome_unknown`. Every other error says that nothing has changed.
+- The same request can be sent again after any of them, and does nothing twice. That needs something from
+  three of them. A deletion has `createdAt`. A reprocess finds the job that waits already. If the job has run in the meantime, the torrent
+  is classified once more, with the same result. And for the job that goes through many torrents the
+  client makes an ID, `requestId`, which becomes the ID of the job.
+- A change locks its torrents, in the order of their hashes, before it writes anything of theirs. Whoever
+  writes tags has the torrent alone. So no two changes wait for each other's rows, and none waits like that
+  for a deletion by the worker.
+- If PostgreSQL ends a change all the same, because it and another transaction wait for each other, it starts
+  again, within the same time limit.
+
+A server changes something only if `BITMAGNET_API_CHANGES_POSTGRES_DSN` names a role for it. That role
+needs the rights in `testdata/roles/api_changes.sql`, and the tests run with these and no others. The
+database behind it must have the expected schema as well, or the server doesn't start. Without the
+setting, the server says so once as it starts, and every change is refused with `read_only`. There is one
+place for that, and no endpoint can pass it by: a server that only reads has nothing that could write.
+
+`BITMAGNET_API_CHANGE_TIME_LIMIT` is 10 seconds by default.
+
+The filter of blocked hashes is a large object of PostgreSQL, which has rights of its own. If another role
+has made it, such as Go's, this one needs `SELECT` and `UPDATE` on that object too, or each deletion fails.
+
+### Where this differs from Go
+
+- **A deletion leaves a torrent alone that was imported since the user saw it.** Go deletes whatever has the
+  hash. A torrent that is gone already is not blocked by this request: that was for whoever deleted it.
+- **A reprocess only queues.** Go classifies the torrents while the request waits, beside the worker, and
+  then both write their content. Here the worker stays the only one that writes it. A job of a user is
+  pulled forward: one that failed and waits for its next try is due now, with all its tries
+  ([migration 43](spec/README.md)). So the answer is how many torrents have a job, not what was found.
+- **A purge leaves the job that a worker has,** and does not wait for it. Go's waits until the job is over,
+  or, if it takes all queues, nobody else gets at the queue meanwhile. It also deletes a part with each
+  request, since a request has little time and a queue can have millions of jobs. The client asks again
+  until `done` is true.
+- **A purge needs both of its fields.** `null` means all queues, or all statuses. In Go a list that is left
+  out means all, so a client that forgets a name empties the queue.
+- **There is no option to purge the queue before a reprocess of many torrents.** Those are two changes, and
+  the client can ask for both.
+- **Tags** have the same form as in Go, from 1 to 30 letters, digits and dashes. Go answers a tag for a
+  torrent that is gone with what PostgreSQL said about a foreign key.
 
 ## How a torrent search picks its backend
 

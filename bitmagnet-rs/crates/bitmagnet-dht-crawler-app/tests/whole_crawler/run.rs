@@ -1,0 +1,519 @@
+//! Lets both programs crawl the same worlds, and compares what they have saved.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bitmagnet_crawler_network::{At, Fate, Info, Speaks, World};
+
+use super::commit_proxy::{CommitProxy, Fate as Ending};
+use super::crawlers::Program;
+use super::database::{Database, Everything, Saved};
+use super::enclosed::Enclosed;
+use super::network::{Asks, Event, Network, Seen};
+use super::support::Running;
+use super::{in_the_namespace, runtime};
+
+/// The longest wait of a crawler for a full batch is 60 seconds. After that, nothing more comes.
+const QUIET: Duration = Duration::from_secs(70);
+const BETWEEN_LOOKS: Duration = Duration::from_secs(3);
+/// How long a crawler may take to find everything. Usually it needs five minutes, since it waits for three
+/// batches, one after the other. But in a network of a few nodes, both programs can take minutes until they ask
+/// a node for hashes again, and nothing limits that.
+const PATIENCE: Duration = Duration::from_secs(900);
+/// So long it may take to save what it was given last: 60 seconds for the batch, and then the commit, which
+/// is slow or breaks in some cases. A crawler that is still within this time has lost nothing yet.
+const SAVES_WITHIN: Duration = Duration::from_secs(120);
+/// Also for a crawler that always finds something new.
+const LIMIT: Duration = Duration::from_secs(1_200);
+/// A node is asked again after a minute, and a hash waits 20 seconds for its batch. Whoever takes longer than
+/// this until it asks for a torrent is late.
+const LATE: Duration = Duration::from_secs(150);
+
+/// What the database does to the crawler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Trouble {
+    None,
+    /// Each commit takes seconds.
+    Slow,
+    /// The connection breaks before the first save is committed.
+    RollsBack,
+    /// It breaks after that, and the crawler can't tell whether it was.
+    LosesReply,
+}
+
+#[derive(Clone)]
+pub(crate) struct Case {
+    pub(crate) world: World,
+    pub(crate) trouble: Trouble,
+    /// How much the crawlers do at once. See [`SCALING_FACTOR`].
+    pub(crate) scaling_factor: u8,
+}
+
+/// What both take without a setting.
+pub(crate) const SCALING_FACTOR: u8 = 10;
+
+/// A line for each node and torrent. The IDs and the files follow from the seed.
+impl fmt::Debug for Case {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "a world with {:?} trouble in the database", self.trouble)?;
+        for (number, node) in self.world.nodes.iter().enumerate() {
+            write!(f, "  node {number} answers {:?}", node.speaks)?;
+            let habits = [
+                (node.is_forgetful, "forgets the peers"),
+                (node.is_plain, "has no counts"),
+                (node.asks_too, "asks too"),
+            ];
+            for (_, habit) in habits.iter().filter(|(is_so, _)| *is_so) {
+                write!(f, ", {habit}")?;
+            }
+            if let Some(at) = node.leaves_at {
+                write!(f, ", leaves after {at:?}")?;
+            }
+            let names = (node.names.iter())
+                .map(|hash| format!("{}{}", hash.torrent, if hash.is_second { "b" } else { "" }));
+            writeln!(f, ", names {:?}", names.collect::<Vec<_>>())?;
+        }
+        for (number, torrent) in self.world.torrents.iter().enumerate() {
+            writeln!(
+                f,
+                "  torrent {number} is {:?}, {:?}, of {} bytes, appears after {:?}, has {} and {} peers: {:?}",
+                torrent.at,
+                torrent.info.version,
+                torrent.info.size(),
+                torrent.appears_at,
+                torrent.seeders,
+                torrent.leechers,
+                torrent.peers,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// What one program made of one world.
+pub(crate) struct Outcome {
+    /// How many commits had the trouble of the case.
+    pub(crate) troubled: usize,
+    pub(crate) saved: Everything,
+    pub(crate) seen: Seen,
+    /// Its log.
+    pub(crate) said: String,
+}
+
+impl Outcome {
+    /// The first warnings and errors of its log.
+    fn complaints(&self) -> String {
+        let is_one = |line: &&str| {
+            let line = line.to_ascii_lowercase();
+            line.contains("warn") || line.contains("error")
+        };
+        let lines = self.said.lines().filter(is_one).take(20);
+        lines.map(|line| format!("\n    {line}")).collect()
+    }
+}
+
+/// What the network saw of a torrent, to explain what is wrong with it. Only the nodes that answer in
+/// time matter for that.
+pub(crate) fn story(seen: &Seen, world: &World, torrent: usize) -> String {
+    let answers = |node: usize| world.nodes[node].speaks == Speaks::InTime;
+    let is_about = |event: &Event| match *event {
+        Event::Asked(_, node, about) => {
+            answers(node) && about.is_some_and(|hash| hash.torrent == torrent)
+        }
+        Event::Answers(_) => false,
+        Event::Connects(this, _) | Event::Gave(this, _) => this == torrent,
+    };
+    let events = seen.events.iter().filter(|(_, event)| is_about(event));
+    let mut story: String = events
+        .map(|(at, event)| format!("\n    after {:.1} s: {event:?}", at.as_secs_f64()))
+        .collect();
+
+    let names_it = |node: usize| {
+        let names = &world.nodes[node].names;
+        answers(node) && names.iter().any(|hash| hash.torrent == torrent)
+    };
+    let asked: Vec<_> = (seen.events.iter())
+        .filter_map(|(at, event)| match *event {
+            Event::Asked(asks, node, _) if names_it(node) => Some((*at, node, asks)),
+            _ => None,
+        })
+        .collect();
+    let appears = world.torrents[torrent].appears_at;
+    let samples = asked.iter().filter(|(_, _, asks)| *asks == Asks::Sample);
+    let (before, after): (Vec<_>, Vec<_>) =
+        samples.map(|(at, ..)| *at).partition(|at| *at < appears);
+    // A crawler asks each address once a second, and gives up what would have to wait for more than 20
+    // seconds.
+    let in_a_row = |(from, node, _): &(Duration, usize, Asks)| {
+        let window = *from..*from + Duration::from_secs(20);
+        let is_in =
+            |(at, other, _): &&(Duration, usize, Asks)| other == node && window.contains(at);
+        asked.iter().filter(is_in).count()
+    };
+    story += &format!(
+        "\n    It appears after {appears:.1?}. The nodes that name it and answer in time were asked for \
+         hashes {} times before that, last after {:.1?}, and {} times later, first after {:.1?}. One of \
+         them had at most {:?} questions in 20 seconds.",
+        before.len(),
+        before.last(),
+        after.len(),
+        after.first(),
+        asked.iter().map(in_a_row).max(),
+    );
+    story
+}
+
+/// The torrent for which a crawler took too long, if there is one, and what it asked in all that time. This is
+/// no failure: nothing says how fast a crawler has to be here.
+fn late(seen: &Seen, world: &World) -> Option<String> {
+    let first_asked = |torrent: usize| {
+        let is_it = |event: &Event| matches!(event, Event::Asked(Asks::GetPeers, _, Some(hash)) if hash.torrent == torrent);
+        seen.events
+            .iter()
+            .find(|(_, event)| is_it(event))
+            .map(|(at, _)| *at)
+    };
+    let (took, torrent) = (0..world.torrents.len())
+        .filter(|torrent| wanted(world, *torrent) == Wanted::Saved)
+        .filter_map(|torrent| {
+            let appears = world.torrents[torrent].appears_at;
+            Some((first_asked(torrent)?.saturating_sub(appears), torrent))
+        })
+        .max()?;
+    if took < LATE {
+        return None;
+    }
+    let mut told = format!(
+        "it asked for torrent {torrent} only {} seconds after that had appeared. Questions to all nodes \
+         together, in steps of 20 seconds:",
+        took.as_secs()
+    );
+    for kind in [
+        Asks::Ping,
+        Asks::FindNode,
+        Asks::Sample,
+        Asks::GetPeers,
+        Asks::Scrape,
+    ] {
+        let mut steps = Vec::new();
+        for (at, event) in &seen.events {
+            if matches!(event, Event::Asked(asks, ..) if *asks == kind) {
+                let step = usize::try_from(at.as_secs() / 20).expect("a few steps");
+                steps.resize(steps.len().max(step + 1), 0);
+                steps[step] += 1;
+            }
+        }
+        told += &format!("\n    {kind:?}: {steps:?}");
+    }
+    Some(told)
+}
+
+struct Run {
+    troubled: Arc<AtomicUsize>,
+    names: BTreeMap<String, String>,
+    database: Database,
+    network: Network,
+    crawler: Running,
+}
+
+/// What a crawler makes of a torrent that it finds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wanted {
+    Saved,
+    /// If it hears of it from the right node.
+    Perhaps,
+    Never,
+}
+
+/// The rules of both crawlers: a name of 8 bytes that is text, and 1024 bytes of content.
+pub(crate) fn is_welcome(info: &Info) -> bool {
+    let is_text = |name: &[u8]| std::str::from_utf8(name).is_ok() && !name.contains(&0);
+    info.name.len() >= 8 && is_text(&info.name) && info.size() >= 1024
+}
+
+pub(crate) fn wanted(world: &World, torrent: usize) -> Wanted {
+    let is = &world.torrents[torrent];
+    if is.at != At::New || !is_welcome(&is.info) {
+        return Wanted::Never;
+    }
+    match world.fate_of(torrent) {
+        Fate::Found => Wanted::Saved,
+        Fate::Either => Wanted::Perhaps,
+        Fate::Lost => Wanted::Never,
+    }
+}
+
+/// Runs both programs on each world, all at the same time, until they have nothing more to do. Each
+/// run has a network and a database of its own. The outcomes are in the order of [`Program::BOTH`].
+pub(crate) fn crawl(cases: &[Case]) -> Vec<[Outcome; 2]> {
+    let enclosed = Enclosed::check();
+    let runtime = runtime();
+    let mut runs: Vec<(&World, Run)> = Vec::new();
+    for Case {
+        world,
+        trouble,
+        scaling_factor,
+    } in cases
+    {
+        for program in Program::BOTH {
+            let number = u16::try_from(runs.len()).expect("a few");
+            let database = runtime.block_on(Database::copy(&number.to_string()));
+            let network = Network::start(world.clone(), in_the_namespace(6_881 + number));
+            let network = runtime.block_on(network).expect("the network");
+            let troubled = Arc::new(AtomicUsize::new(0));
+            let address = runtime.block_on(async {
+                database.prepare(world).await;
+                let proxy = CommitProxy::before(database.server()).await;
+                let address = database.address(proxy.address);
+                tokio::spawn(end_commits(proxy, *trouble, troubled.clone()));
+                address
+            });
+            let first_node = network.first_node();
+            let run = Run {
+                troubled,
+                names: names(world),
+                crawler: program.start(
+                    &enclosed,
+                    &address,
+                    first_node,
+                    3_334 + number,
+                    *scaling_factor,
+                ),
+                database,
+                network,
+            };
+            runs.push((world, run));
+        }
+    }
+
+    let began = Instant::now();
+    let (mut saved, mut quiet_since) = (Vec::new(), Instant::now());
+    loop {
+        let next = Instant::now() + BETWEEN_LOOKS;
+        for (_, run) in &mut runs {
+            run.crawler
+                .runs_until("it is time to look", || Instant::now() >= next);
+        }
+        let now: Vec<_> = (runs.iter())
+            .map(|(_, run)| runtime.block_on(run.database.everything(&run.names)))
+            .collect();
+        if now != saved {
+            (saved, quiet_since) = (now, Instant::now());
+        }
+        let mut missing =
+            (runs.iter().zip(&saved)).map(|((world, _), saved)| missing(world, saved));
+        let is_done = missing.all(|missing| missing.is_empty()) && quiet_since.elapsed() > QUIET;
+        let mut idle = runs.iter().filter_map(|(_, run)| run.network.idle_for());
+        let is_saving = idle.any(|idle| idle < SAVES_WITHIN);
+        let is_over = began.elapsed() > PATIENCE && !is_saving;
+        // What is missing then, the comparison says.
+        if is_done || is_over || began.elapsed() > LIMIT {
+            break;
+        }
+    }
+    println!("All is quiet after {} seconds.", began.elapsed().as_secs());
+    enclosed.nobody_tried_to_leave();
+
+    let programs = Program::BOTH.iter().cycle();
+    let mut outcomes =
+        (runs.into_iter().zip(saved).zip(programs)).map(|(((world, run), saved), program)| {
+            let seen = run.network.seen();
+            if let Some(late) = late(&seen, world) {
+                println!("{program:?} was late: {late}");
+            }
+            run.crawler.terminate();
+            let said = run.crawler.ends_with(0);
+            runtime.block_on(run.database.drop());
+            Outcome {
+                troubled: run.troubled.load(Ordering::Relaxed),
+                saved,
+                seen,
+                said,
+            }
+        });
+    let mut pairs = Vec::new();
+    while let (Some(go), Some(rust)) = (outcomes.next(), outcomes.next()) {
+        pairs.push([go, rust]);
+    }
+    pairs
+}
+
+/// Whether a transaction saves torrents. Ours asks for jobs also when it saves only counts, and then
+/// for none. So that says nothing.
+pub(crate) fn is_a_save(statements: &[String]) -> bool {
+    // Go puts the names in quotes.
+    let is_one = |sql: &String| sql.replace('"', "").contains("INSERT INTO torrents (");
+    statements.iter().any(is_one)
+}
+
+#[test]
+fn only_a_batch_with_torrents_is_a_save() {
+    let is_one = |sql: &str| is_a_save(&[sql.to_owned()]);
+    assert!(is_one(
+        r#"INSERT INTO "torrents" ("info_hash","name") VALUES ($1,$2)"#
+    ));
+    assert!(is_one(
+        "INSERT INTO torrents (info_hash, name) VALUES ($1, $2)"
+    ));
+    assert!(!is_one(
+        "INSERT INTO torrents_torrent_sources (source) SELECT 1 FROM torrents"
+    ));
+    assert!(!is_one(
+        "SELECT public.ensure_process_torrent_jobs($1::text[])"
+    ));
+}
+
+/// Lets the commits of a crawler end as the case says.
+async fn end_commits(mut proxy: CommitProxy, trouble: Trouble, troubled: Arc<AtomicUsize>) {
+    loop {
+        let held = proxy.held().await;
+        let saves = is_a_save(&held.statements);
+        let is_first = troubled.load(Ordering::Relaxed) == 0;
+        let ending = match trouble {
+            Trouble::None => Ending::Acknowledged,
+            Trouble::Slow => {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                Ending::Acknowledged
+            }
+            Trouble::RollsBack if saves && is_first => Ending::RolledBack,
+            Trouble::LosesReply if saves && is_first => Ending::ReplyLost,
+            Trouble::RollsBack | Trouble::LosesReply => Ending::Acknowledged,
+        };
+        if trouble == Trouble::Slow || ending != Ending::Acknowledged {
+            troubled.fetch_add(1, Ordering::Relaxed);
+        }
+        held.end(ending).await;
+    }
+}
+
+/// What a crawler still has to do, for each torrent.
+fn missing(world: &World, saved: &Everything) -> BTreeMap<usize, String> {
+    let mut missing = BTreeMap::new();
+    for number in 0..world.torrents.len() {
+        let name = name(number);
+        let is = saved.get(&name);
+        let is_saved = wanted(world, number) == Wanted::Saved;
+        if is_saved && !is.is_some_and(Saved::is_there) {
+            missing.insert(number, name);
+            continue;
+        }
+        let is_old = world.torrents[number].at == At::Old;
+        if (is_saved || is_old) && world.fate_of_counts(number) == Fate::Found {
+            let torrent = &world.torrents[number];
+            let counts = is.and_then(Saved::counts);
+            // They are an estimate, from a filter in which two may look like one.
+            let is_near = |count: u64, is: u8| count.abs_diff(is.into()) <= 3;
+            if !counts.is_some_and(|(seeders, leechers)| {
+                is_near(seeders, torrent.seeders) && is_near(leechers, torrent.leechers)
+            }) {
+                missing.insert(
+                    number,
+                    format!("the counts of {name}, which has {counts:?}"),
+                );
+            }
+        }
+    }
+    missing
+}
+
+/// Whether both programs did what this world wants of them, and the same. If not, everything that is
+/// wrong, with what the network saw of it.
+pub(crate) fn compare(Case { world, .. }: &Case, outcomes: &[Outcome; 2]) -> Result<(), String> {
+    let mut wrong = Vec::new();
+    for (program, outcome) in Program::BOTH.iter().zip(outcomes) {
+        let before = wrong.len();
+        for (number, what) in missing(world, &outcome.saved) {
+            let story = story(&outcome.seen, world, number);
+            wrong.push(format!("{program:?} has not saved {what}{story}"));
+        }
+        for what in &outcome.seen.strange {
+            wrong.push(format!("{program:?} has sent {what}"));
+        }
+        for number in 0..world.torrents.len() {
+            if let Some(what) = misdeed(world, outcome, number) {
+                let story = story(&outcome.seen, world, number);
+                wrong.push(format!("{program:?} has {what}{story}"));
+            }
+        }
+        if wrong.len() > before {
+            wrong.push(format!("{program:?} said{}", outcome.complaints()));
+        }
+    }
+    let [go, rust] = outcomes;
+    for number in 0..world.torrents.len() {
+        let name = name(number);
+        // If only one of them was lucky, there is nothing to compare.
+        let (Some(go), Some(rust)) = (go.saved.get(&name), rust.saved.get(&name)) else {
+            continue;
+        };
+        let by_luck = world.fate_of_counts(number) == Fate::Either;
+        let (go, rust) = (comparable(go, by_luck), comparable(rust, by_luck));
+        if go != rust {
+            wrong.push(format!("{name}\nGo:   {go:?}\nRust: {rust:?}"));
+        }
+    }
+    if wrong.is_empty() {
+        Ok(())
+    } else {
+        Err(wrong.join("\n"))
+    }
+}
+
+/// What no crawler may do with a torrent, if this one did it.
+fn misdeed(world: &World, Outcome { saved, seen, .. }: &Outcome, number: usize) -> Option<String> {
+    let (torrent, name) = (&world.torrents[number], name(number));
+    let asks = [Asks::GetPeers, Asks::Scrape].map(|asks| seen.asked_about(number, asks));
+    if torrent.at == At::Blocked && asks[0] > 0 {
+        return Some(format!("asked for {name}, which is blocked"));
+    }
+    let saved = saved.get(&name)?;
+    // Only what the crawler saves gets a job.
+    let is_before = matches!(torrent.at, At::Known | At::Old);
+    if !saved.is_there() || saved.jobs.len() != usize::from(!is_before) {
+        return Some(format!("{name} like this: {saved:?}"));
+    }
+    if wanted(world, number) == Wanted::Never && !is_before {
+        return Some(format!("saved {name}"));
+    }
+    let is_needless = match torrent.at {
+        At::Known => asks != [0, 0],
+        At::Old => asks[0] > 0,
+        At::New | At::Blocked => false,
+    };
+    is_needless.then(|| format!("asked for {name}, which it has"))
+}
+
+/// Without the counts, if it depends on luck whether a crawler gets them. Then the source is written
+/// once more, and that is counted too.
+fn comparable(saved: &Saved, by_luck: bool) -> Saved {
+    let mut saved = saved.clone();
+    if by_luck {
+        let rows = saved.rows.get_mut("torrents_torrent_sources");
+        for row in rows.into_iter().flatten() {
+            row["seeders"].take();
+            row["leechers"].take();
+            row["seen_count"].take();
+        }
+    }
+    saved
+}
+
+/// What to call each hash of a world, in the way that the database writes it.
+fn names(world: &World) -> BTreeMap<String, String> {
+    let hashes = (world.torrents.iter().enumerate()).flat_map(|(number, torrent)| {
+        let hashes = torrent.info.hashes().into_iter();
+        hashes.map(move |hash| (hex(&hash), name(number)))
+    });
+    hashes.collect()
+}
+
+pub(crate) fn name(torrent: usize) -> String {
+    format!("torrent {torrent}")
+}
+
+pub(crate) fn hex(hash: &[u8]) -> String {
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+}

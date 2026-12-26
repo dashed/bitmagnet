@@ -121,6 +121,13 @@ pub(crate) fn synced(dir: &Path) -> Option<PathBuf> {
         .max_by_key(|path| number_of(Some(path)))
 }
 
+/// Whether a power cut now takes back a commit of the index in `dir`.
+#[allow(dead_code)] // The driver has no use for it.
+pub(crate) fn has_an_unsynced_commit(dir: &Path) -> bool {
+    let commit = |index: PathBuf| std::fs::read(index.join(COMMIT)).ok();
+    commit(dir.join("index")) != synced(dir).and_then(commit)
+}
+
 /// Tantivy lists a new file with a rename, and syncs that together with the file's own
 /// name. A power cut before the sync can keep the file, and not that it is listed. This
 /// makes it so for the files that came with the last sync.

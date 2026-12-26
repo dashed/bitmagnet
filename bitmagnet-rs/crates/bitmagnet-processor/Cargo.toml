@@ -15,6 +15,7 @@ bitmagnet-common = { path = "../bitmagnet-common" }
 bitmagnet-db = { path = "../bitmagnet-db" }
 bitmagnet-fts = { path = "../bitmagnet-fts" }
 bitmagnet-model = { path = "../bitmagnet-model" }
+bitmagnet-program = { path = "../bitmagnet-program" }
 bitmagnet-queue = { path = "../bitmagnet-queue" }
 anyhow.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -47,13 +48,11 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+bitmagnet-campaign = { path = "../bitmagnet-campaign" }
 fastrand.workspace = true
-# Reads the persisted filter of blocked torrents without the manager under test.
-bitmagnet-bloom = { path = "../bitmagnet-bloom" }
 # Records what the worker committed, and checks it against docs/dev/rust-rewrite/spec.
 bitmagnet-commit-trace = { path = "../bitmagnet-commit-trace" }
 # Generates the schedules that worker_pg drives the worker's loop through.
-ephyra = "=0.0.1"
 # A clock that the tests of the loop can stop.
 tokio = { workspace = true, features = ["test-util"] }
 # Captures the abstain guard's log lines, which the parity harness reads.

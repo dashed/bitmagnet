@@ -5,44 +5,28 @@
 //! complete attached-content persistence image is carried separately from the
 //! stable comparison write-set, which deliberately excludes volatile source
 //! snapshots, associations, and FTS vectors. Exact keyset validation happens
-//! before blocking or opening a transaction.
+//! before opening a transaction.
 //!
 //! A torrent is written or deleted only if it is still the one that was
 //! classified ([`UnchangedTorrents`]). The others are left as they are, and the
-//! caller has to classify them again.
+//! caller has to classify them again. The hash of a torrent that is deleted is
+//! blocked in the same transaction.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 
-use bitmagnet_blocking::{
-    input_versions, BlockingError, BlockingStoreOp, DeleteTarget, UnchangedTorrents,
-};
+use bitmagnet_blocking::{BlockError, UnchangedTorrents};
+use bitmagnet_db::BoundedError;
 use bitmagnet_fts::Tsvector;
-use futures::future::BoxFuture;
 use serde_json::{Map, Value};
-use sqlx::{PgPool, Postgres, QueryBuilder};
+use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder};
 
 use bitmagnet_model::{Content, InfoHash};
 
 use super::{infer_id, validate_info_hash, InputVersion, TorrentContentWrite, WriteSet};
 
 const BATCH_SIZE: usize = 100;
-
-/// Error type accepted from a blocking-manager implementation.
-pub type BoxError = Box<dyn Error + Send + Sync + 'static>;
-
-/// The pre-transaction delete blocklist boundary.
-///
-/// Go calls `blockingManager.Block(..., false)` before beginning the persistence
-/// transaction. Implementations may buffer the hashes or flush their backing
-/// bloom filter, but must return only after the block operation has succeeded.
-///
-/// A deletion always names the version that was classified, because a buffered
-/// one can come long after.
-pub trait BlockingManager: Send + Sync {
-    fn block<'a>(&'a self, targets: &'a [DeleteTarget]) -> BoxFuture<'a, Result<(), BoxError>>;
-}
 
 /// Source-derived values intentionally excluded from [`TorrentContentWrite`].
 ///
@@ -122,24 +106,22 @@ impl ContentPersistence {
 /// The transaction order mirrors `internal/processor/persist.go`: upsert new
 /// attached content and its additive associations in batches of 100, delete
 /// stale `torrent_contents`, upsert the classified rows, insert tags with
-/// `ON CONFLICT DO NOTHING`, then delete whole torrents.
+/// `ON CONFLICT DO NOTHING`, then delete whole torrents. Last of all it blocks the
+/// hashes of those. Go does that in a transaction of its own, at once or minutes
+/// later.
 ///
 /// `versions` holds, for exactly the torrents in `write_set`, the version that
 /// was classified. A torrent that was written since, or that someone is writing,
-/// is not blocked, written or deleted, and the others do not wait for it. These
+/// is not written, deleted or blocked, and the others do not wait for it. These
 /// torrents are returned. One that is gone needs nothing, and is not.
 #[must_use = "the returned torrents must be classified again"]
-pub async fn persist_write_set<B>(
+pub async fn persist_write_set(
     pool: &PgPool,
     write_set: &WriteSet,
     persistence: &BTreeMap<String, TorrentContentPersistence>,
     content_persistence: &BTreeMap<ContentPersistenceKey, ContentPersistence>,
     versions: &BTreeMap<String, InputVersion>,
-    blocking_manager: &B,
-) -> Result<BTreeSet<InfoHash>, PersistError>
-where
-    B: BlockingManager + ?Sized,
-{
+) -> Result<BTreeSet<InfoHash>, PersistError> {
     persist_write_set_with_episode_objects(
         pool,
         write_set,
@@ -147,7 +129,6 @@ where
         content_persistence,
         versions,
         &BTreeSet::new(),
-        blocking_manager,
     )
     .await
 }
@@ -155,18 +136,14 @@ where
 /// [`persist_write_set`] for a classifier result that also knows which empty
 /// episode maps Go had allocated: those rows store `{}` instead of `NULL`.
 #[must_use = "the returned torrents must be classified again"]
-pub(crate) async fn persist_write_set_with_episode_objects<B>(
+pub(crate) async fn persist_write_set_with_episode_objects(
     pool: &PgPool,
     write_set: &WriteSet,
     persistence: &BTreeMap<String, TorrentContentPersistence>,
     content_persistence: &BTreeMap<ContentPersistenceKey, ContentPersistence>,
     versions: &BTreeMap<String, InputVersion>,
     empty_episode_objects: &BTreeSet<String>,
-    blocking_manager: &B,
-) -> Result<BTreeSet<InfoHash>, PersistError>
-where
-    B: BlockingManager + ?Sized,
-{
+) -> Result<BTreeSet<InfoHash>, PersistError> {
     let mut prepared =
         PreparedWriteSet::new(write_set, persistence, content_persistence, versions)?;
     for (row, tc) in prepared
@@ -179,78 +156,52 @@ where
         }
     }
 
-    let mut changed = BTreeSet::new();
-    if !prepared.deletes.is_empty() {
-        // The manager deletes them too, now or when it next flushes, whatever
-        // becomes of this job. So look before anything is handed over.
-        changed = changed_since_read(pool, &prepared.deletes).await?;
-        prepared.deletes.retain(|hash, _| !changed.contains(hash));
-        let targets: Vec<_> = (prepared.deletes.iter())
-            .map(|(info_hash, version)| DeleteTarget {
-                info_hash: *info_hash,
-                version: version.clone(),
-            })
-            .collect();
-        if !targets.is_empty() {
-            blocking_manager
-                .block(&targets)
-                .await
-                .map_err(PersistError::Blocking)?;
-        }
-    }
     if prepared.saves.is_empty() && prepared.deletes.is_empty() {
-        return Ok(changed);
+        return Ok(BTreeSet::new());
     }
 
-    let mut unchanged = UnchangedTorrents::begin(pool, &prepared.saves, &prepared.deletes).await?;
-    prepared.keep_only(unchanged.to_save());
-    let saved: Vec<_> = (unchanged.to_save().iter())
-        .map(|info_hash| info_hash.as_slice().to_vec())
-        .collect();
-    let tx = unchanged.transaction();
+    let deletes = !prepared.deletes.is_empty();
+    let unchanged = UnchangedTorrents::begin(pool, &prepared.saves, &prepared.deletes)
+        .await
+        .map_err(|error| PersistError::of(error, deletes))?;
+    let written = unchanged
+        .save(async |mut tx, saves| {
+            prepared.keep_only(saves);
+            let saved: Vec<_> = saves
+                .iter()
+                .map(|info_hash| info_hash.as_slice().to_vec())
+                .collect();
 
-    for chunk in prepared.contents.chunks(BATCH_SIZE) {
-        upsert_content_batch(tx, chunk).await?;
-    }
+            upsert_contents(&mut tx, &prepared.contents).await?;
 
-    if !write_set.delete_ids.is_empty() && !saved.is_empty() {
-        sqlx::query(
-            "DELETE FROM torrent_contents \
-             WHERE id = ANY($1::text[]) AND info_hash = ANY($2::bytea[])",
-        )
-        .bind(&write_set.delete_ids)
-        .bind(&saved)
-        .execute(&mut **tx)
-        .await?;
-    }
+            if !write_set.delete_ids.is_empty() && !saved.is_empty() {
+                sqlx::query(
+                    "DELETE FROM torrent_contents \
+                     WHERE id = ANY($1::text[]) AND info_hash = ANY($2::bytea[])",
+                )
+                .bind(&write_set.delete_ids)
+                .bind(&saved)
+                .execute(&mut *tx)
+                .await?;
+            }
 
-    for chunk in prepared.torrent_contents.chunks(BATCH_SIZE) {
-        upsert_torrent_contents(tx, chunk).await?;
-    }
+            for chunk in prepared.torrent_contents.chunks(BATCH_SIZE) {
+                upsert_torrent_contents(&mut tx, chunk).await?;
+            }
 
-    for chunk in prepared.tags.chunks(BATCH_SIZE) {
-        insert_tags(tx, chunk).await?;
-    }
-
-    changed.extend(unchanged.commit().await?);
-    Ok(changed)
+            for chunk in prepared.tags.chunks(BATCH_SIZE) {
+                insert_tags(&mut tx, chunk).await?;
+            }
+            Ok::<_, PersistError>(())
+        })
+        .await?
+        .commit()
+        .await
+        .map_err(|error| PersistError::of(error, deletes))?;
+    Ok(written.changed.into_iter().collect())
 }
 
-/// Those of these torrents that are no longer the version that was classified.
-async fn changed_since_read(
-    pool: &PgPool,
-    read: &BTreeMap<InfoHash, InputVersion>,
-) -> Result<BTreeSet<InfoHash>, PersistError> {
-    let info_hashes: Vec<_> = read.keys().copied().collect();
-    let current = input_versions(&mut *pool.acquire().await?, &info_hashes).await?;
-    Ok(current
-        .into_iter()
-        .filter(|(info_hash, version)| read[info_hash] != *version)
-        .map(|(info_hash, _)| info_hash)
-        .collect())
-}
-
-/// Run every pure persistence-input check without blocking or touching the DB.
+/// Run every pure persistence-input check without touching the DB.
 pub(crate) fn validate_persistence_input(
     write_set: &WriteSet,
     persistence: &BTreeMap<String, TorrentContentPersistence>,
@@ -304,15 +255,40 @@ pub enum PersistError {
     },
     #[error("the torrents to write do not match the versions that were classified")]
     VersionMismatch,
+    /// The job was to delete torrents, and failed at that. Nothing was written, unless
+    /// it was the commit that failed. The text is Go's.
     #[error("blocking whole-torrent deletes failed")]
-    Blocking(#[source] BoxError),
+    Blocking(#[source] BlockError),
     #[error(transparent)]
     Database(#[from] sqlx::Error),
     #[error(transparent)]
     InvalidInfoHash(#[from] super::MaterializeError),
 }
 
+impl From<BoundedError> for PersistError {
+    fn from(error: BoundedError) -> Self {
+        Self::Database(error.into())
+    }
+}
+
 impl PersistError {
+    /// What failed when a job was written, which `deletes` torrents or doesn't. Both
+    /// kinds go through the same transaction, and one that deletes nothing has not
+    /// failed to delete.
+    fn of(error: BlockError, deletes: bool) -> Self {
+        match error {
+            BlockError::Begin(source)
+            | BlockError::Hold(source)
+            | BlockError::Commit(source)
+            | BlockError::TimedOut(source)
+                if !deletes =>
+            {
+                Self::Database(source)
+            }
+            error => Self::Blocking(error),
+        }
+    }
+
     /// Whether this is about what was to be written, so that a retry meets it again.
     /// PostgreSQL doesn't say which torrent it was.
     pub(crate) fn is_about_the_data(&self) -> bool {
@@ -334,65 +310,28 @@ impl PersistError {
 }
 
 /// The cause of a [`PersistError::Blocking`], which Go's job text
-/// (`blocking whole-torrent deletes failed`) leaves out.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BlockingFailure {
-    /// The part of the PostgreSQL store's commit that failed; `None` when the
-    /// failure came from elsewhere.
-    pub op: Option<BlockingStoreOp>,
-    /// The PostgreSQL SQLSTATE, when the server reported one.
-    pub sqlstate: Option<String>,
-    /// The error chain under the job text, joined by `: `.
-    pub error: String,
-}
-
-impl BlockingFailure {
-    /// The cause of a blocking failure; `None` for any other error.
-    #[must_use]
-    pub fn of(error: &PersistError) -> Option<Self> {
-        let PersistError::Blocking(source) = error else {
-            return None;
-        };
-        Some(Self::of_source(&**source))
-    }
-
-    /// The cause of a failed flush called on the blocking manager directly,
-    /// such as the worker's timed flush.
-    #[must_use]
-    pub fn of_flush(error: &BlockingError) -> Self {
-        Self::of_source(error)
-    }
-
-    fn of_source(source: &(dyn Error + 'static)) -> Self {
-        let op = source
-            .downcast_ref::<BlockingError>()
-            .and_then(BlockingError::store_op);
-        let mut chain = Vec::new();
-        let mut sqlstate = None;
-        let mut next = Some(source);
-        while let Some(error) = next {
-            if let Some(database) = error.downcast_ref::<sqlx::Error>() {
-                // A server error is its message and SQLSTATE: SQLx's text
-                // appends PostgreSQL's source line (` at line N`). Either text
-                // ends the chain, since its source would repeat it.
-                match database.as_database_error() {
-                    Some(server) => {
-                        chain.push(server.message().to_owned());
-                        sqlstate = server.code().map(Cow::into_owned);
-                    }
-                    None => chain.push(database.to_string()),
-                }
-                break;
-            }
-            chain.push(error.to_string());
-            next = error.source();
+/// (`blocking whole-torrent deletes failed`) leaves out: the errors under it,
+/// joined by `: `, and the SQLSTATE if PostgreSQL gave one.
+pub(crate) fn blocking_cause(error: &BlockError) -> (String, Option<String>) {
+    let mut chain = Vec::new();
+    let mut next: Option<&(dyn Error + 'static)> = Some(error);
+    while let Some(error) = next {
+        if let Some(database) = error.downcast_ref::<sqlx::Error>() {
+            // A server error is its message and SQLSTATE: SQLx's text appends
+            // PostgreSQL's source line (` at line N`). Either text ends the chain,
+            // since its source would repeat it.
+            let server = database.as_database_error();
+            chain.push(match server {
+                Some(server) => server.message().to_owned(),
+                None => database.to_string(),
+            });
+            let code = server.and_then(|server| server.code().map(Cow::into_owned));
+            return (chain.join(": "), code);
         }
-        Self {
-            op,
-            sqlstate,
-            error: chain.join(": "),
-        }
+        chain.push(error.to_string());
+        next = error.source();
     }
+    (chain.join(": "), None)
 }
 
 fn attached_content_key(
@@ -815,7 +754,7 @@ fn validate_tag_name(name: &str) -> Result<(), PersistError> {
 }
 
 async fn upsert_content_batch(
-    tx: &mut sqlx::Transaction<'_, Postgres>,
+    tx: &mut PgConnection,
     contents: &[PreparedContent],
 ) -> Result<(), sqlx::Error> {
     let mut query = QueryBuilder::<Postgres>::new(
@@ -861,7 +800,19 @@ async fn upsert_content_batch(
          updated_at = EXCLUDED.updated_at, \
          tsv = EXCLUDED.tsv",
     );
-    query.build().execute(&mut **tx).await?;
+    query.build().execute(&mut *tx).await?;
+    Ok(())
+}
+
+/// Writes all of these, and then what several films can share. The other way round, somebody who has
+/// the next film could wait for a collection of this one.
+async fn upsert_contents(
+    tx: &mut PgConnection,
+    contents: &[PreparedContent],
+) -> Result<(), sqlx::Error> {
+    for chunk in contents.chunks(BATCH_SIZE) {
+        upsert_content_batch(tx, chunk).await?;
+    }
 
     let mut attributes = BTreeMap::new();
     let mut collections = BTreeMap::new();
@@ -913,7 +864,7 @@ async fn upsert_content_batch(
 }
 
 async fn insert_content_attributes(
-    tx: &mut sqlx::Transaction<'_, Postgres>,
+    tx: &mut PgConnection,
     attributes: &[PreparedContentAttribute],
 ) -> Result<(), sqlx::Error> {
     let mut query = QueryBuilder::<Postgres>::new(
@@ -934,12 +885,12 @@ async fn insert_content_attributes(
     // association. They are also conflict-key columns, so DO NOTHING is the
     // same observable operation and deliberately preserves an existing value.
     query.push(" ON CONFLICT DO NOTHING");
-    query.build().execute(&mut **tx).await?;
+    query.build().execute(&mut *tx).await?;
     Ok(())
 }
 
 async fn insert_content_collections(
-    tx: &mut sqlx::Transaction<'_, Postgres>,
+    tx: &mut PgConnection,
     collections: &[PreparedContentCollection],
 ) -> Result<(), sqlx::Error> {
     let mut query = QueryBuilder::<Postgres>::new(
@@ -954,14 +905,14 @@ async fn insert_content_collections(
             .push("NOW()");
     });
     query.push(" ON CONFLICT DO NOTHING");
-    query.build().execute(&mut **tx).await?;
+    query.build().execute(&mut *tx).await?;
     Ok(())
 }
 
 type PreparedContentCollectionLink = (String, String, String, String, String, String);
 
 async fn insert_content_collection_links(
-    tx: &mut sqlx::Transaction<'_, Postgres>,
+    tx: &mut PgConnection,
     links: &[PreparedContentCollectionLink],
 ) -> Result<(), sqlx::Error> {
     let mut query = QueryBuilder::<Postgres>::new(
@@ -978,12 +929,12 @@ async fn insert_content_collection_links(
             .push_bind(&link.5);
     });
     query.push(" ON CONFLICT DO NOTHING");
-    query.build().execute(&mut **tx).await?;
+    query.build().execute(&mut *tx).await?;
     Ok(())
 }
 
 async fn upsert_torrent_contents(
-    tx: &mut sqlx::Transaction<'_, Postgres>,
+    tx: &mut PgConnection,
     rows: &[PreparedTorrentContent],
 ) -> Result<(), sqlx::Error> {
     let mut query = QueryBuilder::<Postgres>::new(
@@ -1039,14 +990,11 @@ async fn upsert_torrent_contents(
          size = EXCLUDED.size, \
          files_count = EXCLUDED.files_count",
     );
-    query.build().execute(&mut **tx).await?;
+    query.build().execute(&mut *tx).await?;
     Ok(())
 }
 
-async fn insert_tags(
-    tx: &mut sqlx::Transaction<'_, Postgres>,
-    tags: &[PreparedTag],
-) -> Result<(), sqlx::Error> {
+async fn insert_tags(tx: &mut PgConnection, tags: &[PreparedTag]) -> Result<(), sqlx::Error> {
     let mut query = QueryBuilder::<Postgres>::new(
         "INSERT INTO torrent_tags (info_hash, name, created_at, updated_at) ",
     );
@@ -1057,7 +1005,7 @@ async fn insert_tags(
             .push("NOW()");
     });
     query.push(" ON CONFLICT DO NOTHING");
-    query.build().execute(&mut **tx).await?;
+    query.build().execute(&mut *tx).await?;
     Ok(())
 }
 
@@ -1122,6 +1070,7 @@ fn parse_number(raw: &str, image: &str) -> Result<u16, PersistError> {
 mod tests {
     use std::collections::BTreeMap;
 
+    use bitmagnet_blocking::{BlockError, BlockStep};
     use bitmagnet_model::{Content, ContentAttribute, ContentCollection, ContentType};
     use serde_json::json;
 
@@ -1133,6 +1082,25 @@ mod tests {
     };
 
     const INFO_HASH: &str = "1111111111111111111111111111111111111111";
+
+    /// A job that deletes nothing can't have failed to delete.
+    #[test]
+    fn only_a_job_that_deletes_fails_to_delete() {
+        type Fails = fn(sqlx::Error) -> BlockError;
+        for (fails, step) in [
+            (BlockError::Begin as Fails, BlockStep::Transaction),
+            (BlockError::Hold, BlockStep::DeleteTorrents),
+            (BlockError::Commit, BlockStep::Transaction),
+            (BlockError::TimedOut, BlockStep::Transaction),
+        ] {
+            let error = fails(sqlx::Error::PoolTimedOut);
+            assert_eq!(error.step(), step);
+            let error = PersistError::of(error, false);
+            assert!(matches!(error, PersistError::Database(_)), "{error:?}");
+            let error = PersistError::of(fails(sqlx::Error::PoolTimedOut), true);
+            assert!(matches!(error, PersistError::Blocking(_)), "{error:?}");
+        }
+    }
 
     fn content(created_at: Option<i64>) -> Content {
         Content {

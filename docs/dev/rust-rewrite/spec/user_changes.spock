@@ -74,6 +74,8 @@ const WORKER: AtTheWrite;
 const CRAWLER_LOOKS_AGAIN: Bool;
 // Whether a deletion adds the hash to that filter in its own transaction.
 const DELETES_AND_BLOCKS: Bool;
+// Whether a worker that finds no torrent asks that filter, and takes a deleted one for done.
+const KNOWS_THE_DELETED: Bool;
 // Whether it leaves a torrent alone that came after the one that the user saw.
 const DELETES_WHAT_WAS_SEEN: Bool;
 // Each of these is wrong.
@@ -338,6 +340,20 @@ impl State {
         }
     }
 
+    // Of the jobs that wait, the one that is due first is enough. If that one waits for its next try,
+    // it does not any more. The tries of several come in the order of their numbers.
+    fn pulled(self) -> Set<Nat> {
+        if self.waiting == self.delayed {
+            {
+                n for n in self.delayed if all m in self.delayed {
+                    n <= m
+                }
+            }
+        } else {
+            {}
+        }
+    }
+
     fn reprocessed(self) -> State {
         let asked = Self {
             ..self,
@@ -347,7 +363,7 @@ impl State {
             IsHeldOrFollowed => Self {
                 ..asked,
                 waiting: self.with_a_job(),
-                delayed: if PULLS_FORWARD { {} } else { self.delayed },
+                delayed: if PULLS_FORWARD { self.delayed - self.pulled() } else { self.delayed },
             },
             IsEnough => Self {
                 ..asked,
@@ -399,7 +415,8 @@ impl State {
         }
     }
 
-    // It writes the content. If it had found no torrent, the job fails, and runs again later.
+    // It writes the content. If it had found no torrent, there is nothing to do for one that was
+    // deleted. Otherwise the job fails, and runs again later.
     action write(self) -> State {
         require let Working { found, read, changed } = self.worker;
         let writes = match WORKER {
@@ -419,6 +436,11 @@ impl State {
             Self {
                 ..self,
                 worker: Settling { puts_back: self.torrent },
+            }
+        } else if !found && self.blocked && KNOWS_THE_DELETED {
+            Self {
+                ..self,
+                worker: Settling { puts_back: false },
             }
         } else {
             self.fail_the_job()
@@ -560,6 +582,19 @@ impl State {
         }
     }
 
+    // The shortest way to a worker that has read one torrent and finds another at its write: after its read,
+    // a user deletes the torrent and someone imports it. Nothing else happens meanwhile.
+    action an_import_comes(self) -> State {
+        match self.worker {
+            Working { found, read, changed } => if self.imports == 0 {
+                any { any r: Request { self.send(r, Delete), self.commit(r), }, self.import(), }
+            } else {
+                self.write()
+            },
+            _ => self.work(),
+        }
+    }
+
     // ---- Rules
 
     // Only an import brings it back.
@@ -615,6 +650,11 @@ impl State {
                 _ => true,
             }
         }
+    }
+
+    // A deletion makes no job fail: only what `fail` stands for does.
+    fn a_job_fails_for_a_reason(self, next: State) -> Bool {
+        next.delayed - self.delayed != {} ==> next.kills > self.kills
     }
 
     // Nothing but its commit shows a request to others, and only the user's requests touch the tag.
@@ -682,6 +722,7 @@ model changes {
     const WORKER = NeedsTheSame;
     const CRAWLER_LOOKS_AGAIN = true;
     const DELETES_AND_BLOCKS = true;
+    const KNOWS_THE_DELETED = true;
     const DELETES_WHAT_WAS_SEEN = true;
     const ANSWERS_BEFORE_THE_COMMIT = false;
     const WRITES_BEFORE_IT_REFUSES = false;
@@ -702,6 +743,7 @@ model changes {
     ];
     step_properties = [
         State::a_refusal_has_a_reason,
+        State::a_job_fails_for_a_reason,
         State::only_a_commit_changes_the_tag,
     ];
     deadlock = false;
@@ -714,7 +756,7 @@ model every_change_gets_done {
     step_properties = [];
     next = State::next_without_failures;
     properties = [State::every_request_is_answered];
-    // A worker can go on forever with a job whose torrent is gone. That must not keep a request.
+    // Nothing is said about the worker: it may stop for good. That must not keep a request.
     fairness = [
         all r: Request {
             weakly_fair(fn(s: State) { s.goes_on(r) })
@@ -728,6 +770,19 @@ model driven {
     symmetry = [];
     const REPEATS = 2;
     const FINDS = 0;
+}
+
+// The endpoints of the JSON API. One request deletes more jobs than there are here. changes_pg.rs has the
+// purge in parts.
+model endpoints {
+    ..driven;
+    const PART = 3;
+}
+
+// In the 30 runs of `endpoints`, chance has never come this way.
+model an_import_meets_a_job {
+    ..endpoints;
+    next = State::an_import_comes;
 }
 
 // The seven changes as they were written after Go. The invariants that are left hold for them.
@@ -771,7 +826,16 @@ model bug_a_crawler_asked_too_early {
 model bug_a_deletion_does_not_block {
     ..changes;
     const DELETES_AND_BLOCKS = false;
+    step_properties = [];
     expect = invariant(State::a_deleted_torrent_stays_away);
+}
+
+// The torrent was deleted before the worker read it. The job failed, and ran again until it had no
+// try left.
+model before_a_deletion_fails_a_job {
+    ..changes;
+    const KNOWS_THE_DELETED = false;
+    expect = step_property(State::a_job_fails_for_a_reason);
 }
 
 // The answer was lost, someone imported the torrent, and the browser sends the request again.
@@ -817,6 +881,7 @@ model before_the_server_classifies_itself {
     ..changes;
     const REPROCESS = ClassifiesItself;
     const WORKER = NeedsTheTorrent;
+    step_properties = [];
     expect = invariant(State::one_content);
 }
 
@@ -858,7 +923,8 @@ test as_before {
     entry = "docs/dev/rust-rewrite/spec/drive-changes.sh";
     // It leaves a file as evidence that each situation came up which this is about.
     args = ["--each-happens"];
-    // The driver can't see what only the rules read.
+    // The driver can't see what only the rules read. No driver takes `ask_again`: it belongs to a purge
+    // that says what is left, and today's takes everything at once.
     coverage = partial;
     seeds = 30;
     steps = 40;
@@ -883,5 +949,32 @@ test a_server_classifies {
     ..as_before;
     args = [];
     model = reprocess_queues;
+    expect = diverges;
+}
+
+// The same with the endpoints of the JSON API in place of the mutations.
+test real_endpoints {
+    ..as_before;
+    args = ["--endpoints", "--each-happens"];
+    model = endpoints;
+}
+
+// The worker puts the torrent back, and does not save what it found of the one that is gone. That some job
+// did is in a file of its own.
+test the_endpoints_beside_an_import {
+    ..as_before;
+    args = ["--endpoints", "--puts-back"];
+    model = an_import_meets_a_job;
+    seeds = 5;
+    steps = 15;
+    // The model refuses most steps only to keep to its way.
+    disabled_every = 0;
+}
+
+// A server without a role for changes says no to each. Its answer is the difference. The worker takes its
+// job before, so there is a step that this server does not spoil.
+test bug_real_endpoints_only_read {
+    ..the_endpoints_beside_an_import;
+    args = ["--endpoints", "--read-only"];
     expect = diverges;
 }

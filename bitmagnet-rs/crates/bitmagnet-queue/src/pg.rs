@@ -92,10 +92,6 @@ pub(crate) fn parse_status(value: &str) -> Result<QueueJobStatus, QueuePgError> 
     }
 }
 
-pub(crate) fn to_u32(field: &'static str, value: i64) -> Result<u32, QueuePgError> {
-    u32::try_from(value).map_err(|_| QueuePgError::InvalidInteger { field, value })
-}
-
 pub(crate) fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> &str {
     payload
         .downcast_ref::<&str>()

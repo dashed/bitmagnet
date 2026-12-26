@@ -73,6 +73,15 @@
   gap: 8px;
 }
 
+.trial {
+  border: 1px solid var(--mantine-color-default-border);
+  border-radius: var(--mantine-radius-sm);
+  color: var(--mantine-color-text);
+  font-size: var(--mantine-font-size-xs);
+  padding: 0 5px;
+  white-space: nowrap;
+}
+
 .desktopNav {
   justify-content: flex-start;
 }
@@ -226,4 +235,14 @@
     box-shadow: inset 0 0 0 1px
       color-mix(in srgb, var(--mantine-primary-color-filled), transparent 62%);
   }
+}
+
+.reloadButton {
+  background: var(--mantine-primary-color-filled);
+  border: 0;
+  border-radius: var(--mantine-radius-sm);
+  color: var(--mantine-color-white);
+  cursor: pointer;
+  min-height: 44px;
+  padding: 0 16px;
 }

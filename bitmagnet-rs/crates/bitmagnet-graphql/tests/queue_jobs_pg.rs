@@ -8,15 +8,13 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use async_graphql::{Request, Variables};
 use bitmagnet_db::{GooseHeadMismatch, PgPool};
-use bitmagnet_graphql::{
-    admit_pg, build_runtime_schema, PgAdmissionError, RuntimeConfig, MAX_QUEUE_JOBS_LIMIT,
-};
+use bitmagnet_graphql::{admit_pg, build_runtime_schema, PgAdmissionError};
+use bitmagnet_service::health::HealthConfig;
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::postgres::PgPoolOptions;
@@ -58,7 +56,7 @@ async fn real_pg_queue_jobs_matches_go_without_mutation() {
     let schema = build_runtime_schema(
         "queue-pg-parity".to_owned(),
         pool.clone(),
-        RuntimeConfig::default(),
+        HealthConfig::default(),
     );
     for case in load_cases(&parity_dir().join("corpus.jsonl")) {
         let response = schema
@@ -163,7 +161,7 @@ async fn assert_exact_select_only_reader(dsn: &str) {
         [
             ("goose_db_version".to_owned(), "SELECT".to_owned()),
             ("queue_jobs".to_owned(), "SELECT".to_owned()),
-            ("torrent_file_summary".to_owned(), "SELECT".to_owned()),
+            ("torrent_files".to_owned(), "SELECT".to_owned()),
             ("torrent_sources".to_owned(), "SELECT".to_owned()),
             ("torrent_tags".to_owned(), "SELECT".to_owned()),
             ("torrents".to_owned(), "SELECT".to_owned()),
@@ -193,10 +191,7 @@ fn assert_sqlstate_42501(error: sqlx::Error, operation: &str) {
 
 async fn assert_input_bounds_fail_closed(schema: &bitmagnet_graphql::Schema) {
     let oversized = schema
-        .execute(format!(
-            "{{ queue {{ jobs(input: {{ limit: {} }}) {{ totalCount }} }} }}",
-            MAX_QUEUE_JOBS_LIMIT + 1
-        ))
+        .execute("{ queue { jobs(input: { limit: 101 }) { totalCount } } }")
         .await;
     assert_eq!(oversized.errors.len(), 1);
     assert!(oversized.errors[0]
@@ -247,7 +242,8 @@ async fn table_fingerprints(pool: &PgPool) -> BTreeMap<String, (i64, String)> {
 }
 
 async fn assert_goose_mismatch_precedes_listener_bind(dsn: &str) {
-    let occupied = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback listener");
+    #[expect(clippy::disallowed_types, reason = "the address stays taken")]
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve a loopback listener");
     let listen_addr = occupied.local_addr().expect("reserved listener address");
     let output = mismatch_process(dsn, &listen_addr.to_string()).await;
     assert!(

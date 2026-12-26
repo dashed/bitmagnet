@@ -172,14 +172,14 @@ fn canonical_yaml(value: &Yaml) -> Result<CanonicalJson, SourceError> {
 
 impl Source {
     /// Parse the embedded `classifier.core.yml`.
-    pub fn load_core() -> Result<Source, SourceError> {
+    pub(crate) fn load_core() -> Result<Source, SourceError> {
         Source::parse(CORE_YAML)
     }
 
     /// Load core plus the private acquisition-only workflows needed to replay
     /// a traced T1 tape. This does not alter [`core_config_digest`]: the plan
     /// workflows are evidence apparatus, not serving classifier configuration.
-    pub fn load_core_with_tape_evidence() -> Result<Source, SourceError> {
+    pub(crate) fn load_core_with_tape_evidence() -> Result<Source, SourceError> {
         let mut core = Source::load_core()?;
         let evidence = Source::parse(TAPE_EVIDENCE_WORKFLOWS_YAML)?;
         for (name, workflow) in evidence.workflows {

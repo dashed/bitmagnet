@@ -11,6 +11,11 @@
 //! A difference doesn't end the test. It goes on with the other parts of the answers, and gives for
 //! each part that differs the shortest search that shows it.
 //!
+//! `reads` does the same for what is known about one torrent, its files and the tags, and `jobs` for
+//! the jobs of the queues.
+//!
+//! The web app's tests get their answers from here as well, see [`recorded`].
+//!
 //! Needs Go's server and a migrated database, which is only copied:
 //!
 //! ```sh
@@ -19,18 +24,26 @@
 //!   cargo test -p bitmagnet-api --test go_parity -- --ignored
 //! ```
 
+#[path = "../../../bitmagnet-common/tests/support/address.rs"]
+mod address;
 mod database;
+mod health;
+mod jobs;
+mod library;
+mod lists;
+mod reads;
+mod recorded;
 mod request;
 mod servers;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
 
-use anyhow::{Context as _, Result};
-use ephyra::prelude::*;
-use ephyra::{Report, TestResult};
+use anyhow::{ensure, Context as _, Result};
+use bitmagnet_campaign::prelude::Report;
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::{assert_seen, reason_of, run, Refusal, Seen};
 use serde_json::{json, Value};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{ConnectOptions as _, PgPool, Row as _};
@@ -41,6 +54,8 @@ use request::{Search, FACETS};
 use servers::Servers;
 
 const TEMPLATE_URL: &str = "BITMAGNET_SEARCH_TEST_DATABASE_URL";
+/// What the role of the JSON API may do. It gets nothing else here either.
+const RIGHTS: &str = include_str!("../../rights.sql");
 /// More than any generated database has.
 const ALL: u32 = 100;
 
@@ -48,7 +63,9 @@ struct Sides {
     runtime: Runtime,
     pool: PgPool,
     servers: Option<Servers>,
-    /// To drop the copy.
+    /// The database for the JSON API, with the rights that it has.
+    for_rust: String,
+    /// To drop the copy, and the role that has its name.
     template: PgConnectOptions,
     /// How many searches both have answered, with every part of the answers looked at.
     compared: AtomicU64,
@@ -78,6 +95,7 @@ impl Sides {
             now,
             runtime,
             servers: None,
+            for_rust: String::new(),
             copy,
             template,
             compared: AtomicU64::new(0),
@@ -85,7 +103,21 @@ impl Sides {
         // The address as it was given. sqlx would add settings of its own, which Go doesn't know.
         let mut address = reqwest::Url::parse(&url)?;
         address.set_path(&format!("/{}", sides.copy));
-        let servers = sides.runtime.block_on(Servers::start(address.as_str()))?;
+        let for_go = address.to_string();
+        let role = &sides.copy;
+        let rights = RIGHTS.replace("bitmagnet_api;", &format!("{role};"));
+        let rights = format!("CREATE ROLE {role}; {rights}");
+        let rights = sqlx::raw_sql(sqlx::AssertSqlSafe(rights));
+        sides.runtime.block_on(rights.execute(&sides.pool))?;
+        // As who connects, but with the rights of the role.
+        address.query_pairs_mut().append_pair("options[role]", role);
+        let as_role: PgConnectOptions = address.as_str().parse()?;
+        let who = sides.runtime.block_on(who_is(&as_role))?;
+        ensure!(who == *role, "the JSON API would run as {who}");
+
+        sides.for_rust = address.to_string();
+        let servers = Servers::start(&for_go, &sides.for_rust);
+        let servers = sides.runtime.block_on(servers)?;
         sides.servers = Some(servers);
         Ok(sides)
     }
@@ -99,10 +131,19 @@ impl Drop for Sides {
     fn drop(&mut self) {
         self.servers = None;
         let drop = format!(r#"DROP DATABASE IF EXISTS "{}" WITH (FORCE)"#, self.copy);
-        if let Err(error) = self.runtime.block_on(run_on_server(&self.template, &drop)) {
-            eprintln!("{} is still there: {error}", self.copy);
+        let role = format!("DROP ROLE IF EXISTS {}", self.copy);
+        for drop in [drop, role] {
+            if let Err(error) = self.runtime.block_on(run_on_server(&self.template, &drop)) {
+                eprintln!("{} is still there: {error}", self.copy);
+            }
         }
     }
+}
+
+async fn who_is(options: &PgConnectOptions) -> Result<String> {
+    let mut connection = options.connect().await?;
+    let who = sqlx::query_scalar("SELECT current_user::text");
+    Ok(who.fetch_one(&mut connection).await?)
 }
 
 async fn run_on_server(template: &PgConnectOptions, statement: &str) -> Result<()> {
@@ -174,7 +215,7 @@ fn differences(part: &str, go: &Value, rust: &Value, found: &mut Differences) {
     }
 }
 
-async fn compare(sides: &Sides, search: &Search) -> Result<Differences> {
+async fn compare(sides: &Sides, search: &Search, seen: &mut Seen) -> Result<Differences> {
     let servers = sides.servers();
     let input = search.graphql(search.page, search.limit);
     let (status, mut rust) = servers
@@ -233,7 +274,7 @@ async fn compare(sides: &Sides, search: &Search) -> Result<Differences> {
     );
 
     let expected: BTreeMap<_, _> = items(&all).iter().map(|item| (id(item), item)).collect();
-    let mut seen = Vec::new();
+    let mut listed = Vec::new();
     for page in 1.. {
         let (_, answer) = servers.rust(&search.json(page, search.limit)).await?;
         for item in items(&answer) {
@@ -241,13 +282,13 @@ async fn compare(sides: &Sides, search: &Search) -> Result<Differences> {
             if let Some(go) = expected.get(id(item)) {
                 differences("item", go, item, &mut found);
             }
-            seen.push(json!(id(item)));
+            listed.push(json!(id(item)));
         }
         if answer["hasNextPage"] != true {
             break;
         }
     }
-    differences("all pages", &ids(&all), &Value::Array(seen), &mut found);
+    differences("all pages", &ids(&all), &Value::Array(listed), &mut found);
 
     // What decides the order before the `id` does.
     let (level, words) = search.level();
@@ -266,45 +307,48 @@ async fn compare(sides: &Sides, search: &Search) -> Result<Differences> {
         .iter()
         .map(|row| (row.get(0), row.get(1)))
         .collect();
-    describe(search, &rust, &keys);
+    describe(search, &rust, &keys, seen);
     sides.compared.fetch_add(1, Ordering::Relaxed);
     Ok(found)
 }
 
-/// Notes what the answers reach.
-fn describe(search: &Search, answer: &Value, keys: &BTreeMap<String, String>) {
+/// Notes what the answer of the JSON API reaches.
+fn describe(search: &Search, answer: &Value, keys: &BTreeMap<String, String>, seen: &mut Seen) {
     let found = answer["total"]["count"].as_u64().expect("a number") as usize;
-    classify(found == 0, "nothing");
-    classify(!items(answer).is_empty(), ON_THE_PAGE);
-    classify(
+    seen.count(found == 0, "nothing");
+    seen.count(!items(answer).is_empty(), ON_THE_PAGE);
+    seen.count(
         found > 0 && items(answer).is_empty(),
         "a page after the end",
     );
-    classify(answer["hasNextPage"] == true, "another page");
-    classify(true, format!("by {}", search.order_name()));
-    classify(
+    seen.count(answer["hasNextPage"] == true, "another page");
+    seen.count(
+        items(answer).len() > 1,
+        format!("several, by {}", search.order_name()),
+    );
+    seen.count(
         search.query.is_some() && found > 0,
         "a query that finds something",
     );
     let filtered = found > 0 && found < keys.len();
     for facet in FACETS {
-        classify(
+        seen.count(
             filtered && search.has_filter(facet),
             format!("{facet} filters"),
         );
-        classify(
+        seen.count(
             filtered && search.has_only(facet),
             format!("{facet} filters alone"),
         );
         let counted = answer["facets"][facet].as_array();
         let counted = counted.is_some_and(|values| !values.is_empty());
-        classify(counted, format!("{facet} counts"));
+        seen.count(counted, format!("{facet} counts"));
     }
-    classify(filtered && search.has_size(), "size filters");
-    classify(filtered && search.has_time(), "publishedAt filters");
+    seen.count(filtered && search.has_size(), "size filters");
+    seen.count(filtered && search.has_time(), "publishedAt filters");
     let mut levels: Vec<_> = items(answer).iter().map(|item| &keys[id(item)]).collect();
     levels.dedup();
-    classify(
+    seen.count(
         levels.len() < items(answer).len(),
         "torrents that are level",
     );
@@ -399,14 +443,19 @@ fn shrink(it: &Scenario, visit: &mut dyn FnMut(Scenario) -> ControlFlow<()>) -> 
 }
 
 /// Where the two answers to the searches differ, but for the parts that are `known` to.
-fn differ(sides: &Sides, it: &Scenario, known: &Differences) -> Result<Differences> {
+fn differ(
+    sides: &Sides,
+    it: &Scenario,
+    known: &BTreeSet<String>,
+    seen: &mut Seen,
+) -> Result<Differences> {
     sides.runtime.block_on(async {
         it.database.write(&sides.pool, &sides.now).await?;
         let mut found = Differences::new();
         for search in &it.searches {
             let body = search.json(search.page, search.limit);
-            for (part, both) in compare(sides, search).await? {
-                if !known.contains_key(&part) {
+            for (part, both) in compare(sides, search, seen).await? {
+                if !known.contains(&part) {
                     found.insert(part, format!("{body}\n{both}"));
                 }
             }
@@ -415,27 +464,22 @@ fn differ(sides: &Sides, it: &Scenario, known: &Differences) -> Result<Differenc
     })
 }
 
-/// Looks for a difference in a part of the answers that is not `known` to differ.
-fn search_for_differences(sides: &Sides, known: &Differences) -> (Report, Differences) {
+/// Looks for a difference in a part of the answers that is not `known` to differ. The part is the
+/// reason, so the shortest search is one that shows it too.
+fn search_for_differences(sides: &Sides, known: &BTreeSet<String>) -> Report {
     let config = Config::default()
         .name("search_parity")
         .seed(20_261_224)
         .tests(DATABASES)
         .no_regressions();
     sides.compared.store(0, Ordering::Relaxed);
-    // Each smaller failure takes the place of the one before.
-    let shortest = Mutex::new(Differences::new());
-    let report = check(&config, scenario.with_shrink(shrink), |it: Scenario| {
-        let found = differ(sides, &it, known).expect("both servers answer");
-        if found.is_empty() {
-            return TestResult::Pass;
-        }
-        let text = found.iter().map(|(part, both)| format!("{part}: {both}"));
-        let text = text.collect::<String>();
-        *shortest.lock().unwrap() = found;
-        TestResult::fail(text)
-    });
-    (report, shortest.into_inner().unwrap())
+    run(&config, scenario.with_shrink(shrink), |it: Scenario| {
+        let mut seen = Seen::nothing();
+        let found = differ(sides, &it, known, &mut seen).expect("both servers answer");
+        let found = found.into_iter();
+        Refusal::of(found.map(|(part, both)| Refusal::new(part, both)))?;
+        Ok(seen)
+    })
 }
 
 /// What the generated searches have found, each as short as it can be.
@@ -530,41 +574,43 @@ fn what_was_found_before_is_equal() {
     let sides = Sides::start("named").expect("start both servers");
     let mut wrong = Vec::new();
     for (name, it) in found_before() {
-        let found = differ(&sides, &it, &Differences::new()).expect("both servers answer");
+        let found = differ(&sides, &it, &BTreeSet::new(), &mut Seen::nothing());
+        let found = found.expect("both servers answer");
         if !found.is_empty() {
             println!("{name}: {found:#?}");
             wrong.push(name);
         }
     }
-    assert!(wrong.is_empty(), "{wrong:?}");
+    assert!(wrong.is_empty(), "Go and Rust differ: {wrong:?}");
+}
+
+#[test]
+#[ignore = "needs BITMAGNET_GO_SERVER and BITMAGNET_SEARCH_TEST_DATABASE_URL"]
+fn the_web_app_has_recorded_answers_of_today() {
+    let sides = Sides::start("recorded").expect("start both servers");
+    let check = recorded::check(sides.servers(), &sides.pool);
+    sides
+        .runtime
+        .block_on(check)
+        .expect("both answer as recorded");
 }
 
 #[test]
 #[ignore = "needs BITMAGNET_GO_SERVER and BITMAGNET_SEARCH_TEST_DATABASE_URL"]
 fn both_find_the_same_torrents() {
     let sides = Sides::start("generated").expect("start both servers");
-    let mut known = Differences::new();
+    let mut known = BTreeSet::new();
     let report = loop {
-        let (report, found) = search_for_differences(&sides, &known);
-        println!("{report}");
-        if report.passed() || found.is_empty() {
+        let report = search_for_differences(&sides, &known);
+        let Some(part) = reason_of(&report) else {
             break report;
-        }
-        known.extend(found);
+        };
+        println!("{report}");
+        known.insert(part.to_owned());
     };
-    let parts: Vec<_> = known.keys().collect();
-    assert!(known.is_empty(), "Go and Rust differ in {parts:?}");
-    report.assert_passed();
+    assert!(known.is_empty(), "Go and Rust differ in {known:?}");
+    assert_seen(&report, AT_LEAST.iter().copied());
     let compared = sides.compared.load(Ordering::Relaxed);
     println!("{compared} searches compared");
     assert_eq!(compared, DATABASES * SEARCHES, "not all were compared");
-    let mut too_few = Vec::new();
-    for (label, at_least) in AT_LEAST {
-        let seen = report.labels.get(*label).copied().unwrap_or_default();
-        println!("{seen:5} {label}, of at least {at_least}");
-        if seen < *at_least {
-            too_few.push(label);
-        }
-    }
-    assert!(too_few.is_empty(), "too few searches with {too_few:?}");
 }

@@ -23,8 +23,8 @@
 //! 200 while the poll loop keeps to its waits' bounds, 503 once a wait
 //! outlives its bound by `--liveness-slack-seconds`.
 //!
-//! Its panic hook prints what Rust's default hook does with every `api_key`
-//! query value redacted, since its stderr goes to the log store.
+//! Its panic hook prints what Rust's default hook does, but each URL without
+//! its query.
 
 use std::fmt;
 use std::num::NonZeroUsize;
@@ -32,14 +32,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use bitmagnet_blocking::BlockingManager as PersistentBlockingManager;
 use bitmagnet_classifier::core_config_digest;
 use bitmagnet_content_search::PgContentSearch;
 use bitmagnet_processor::{
-    install_redacting_panic_hook, register_blocking_failure_metrics, register_progress_metrics,
-    register_put_back_metric, register_sole_metrics, register_tmdb_request_metrics,
-    register_worker_metrics, CountingTransport, Materializer, ProcessTorrentWorker,
-    ProcessTorrentWorkerConfig, SoleMetrics,
+    install_redacting_panic_hook, register_already_blocked_metric,
+    register_blocking_failure_metrics, register_progress_metrics, register_put_back_metric,
+    register_sole_metrics, register_tmdb_request_metrics, register_worker_metrics,
+    CountingTransport, Materializer, ProcessTorrentWorker, ProcessTorrentWorkerConfig, SoleMetrics,
 };
 use bitmagnet_queue::{worker::WorkerCounts, QueueStore, PROCESS_TORRENT};
 use bitmagnet_resolver::LiveContentResolver;
@@ -119,14 +118,14 @@ struct Args {
     #[arg(long, default_value_t = 600)]
     abstain_cooloff_seconds: u64,
     /// How long an in-flight job may run after SIGTERM before it is abandoned
-    /// (0 abandons it at once). Keep it, plus the blocking-manager flush,
-    /// under the pod's `terminationGracePeriodSeconds`.
+    /// (0 abandons it at once). Keep it under the pod's
+    /// `terminationGracePeriodSeconds`.
     #[arg(long, default_value_t = 20)]
     shutdown_grace_seconds: u64,
     /// What `/livez` allows beyond each wait's own bound (the claim's pool
-    /// acquire timeout, the job timeout, the idle sleep, the flush timeout)
-    /// for the claim and settle statements, which have no client-side bound.
-    /// It then answers 503 until the loop moves on.
+    /// acquire timeout, the job timeout, the idle sleep) for the claim and
+    /// settle statements, which have no client-side bound. It then answers 503
+    /// until the loop moves on.
     #[arg(long, default_value_t = 60)]
     liveness_slack_seconds: u64,
     /// Threads that classify one job's torrents. Jobs stay serial; only the
@@ -217,12 +216,18 @@ async fn run() -> Result<()> {
         "Goose migration head is {}; the process_torrent worker requires at least {MIN_GOOSE_VERSION}",
         head.version
     );
+    // Without them, each job would fail that deletes a torrent, or whose torrent is gone.
+    bitmagnet_blocking::check_rights(&pool)
+        .await
+        .context("checking the rights on the filter of deleted torrents")?;
 
     let metrics = register_worker_metrics(bitmagnet_common::metrics::registry())
         .context("registering worker metrics")?;
+    let already_blocked = register_already_blocked_metric(bitmagnet_common::metrics::registry())
+        .context("registering the metric of blocked torrents")?;
     let blocking_failures =
         register_blocking_failure_metrics(bitmagnet_common::metrics::registry())
-            .context("registering blocking-failure metrics")?;
+            .context("registering the blocking-failure metric")?;
     let put_back = register_put_back_metric(bitmagnet_common::metrics::registry())
         .context("registering the put-back metric")?;
     let progress = register_progress_metrics(bitmagnet_common::metrics::registry())
@@ -230,26 +235,19 @@ async fn run() -> Result<()> {
     let counts = WorkerCounts::register(bitmagnet_common::metrics::registry(), PROCESS_TORRENT)
         .context("registering queue worker metrics")?;
 
-    let blocking_manager = PersistentBlockingManager::new(pool.clone());
-    let config = worker_config(&args);
-    let flush_timeout = config.flush_timeout;
     let mut worker = ProcessTorrentWorker::new(
         QueueStore::new(pool.clone()),
         materializer(&args, &pool)?
             .with_classify_parallelism(classify_parallelism(&args)?)
             .context("starting the classify thread pool")?,
-        Arc::new(blocking_manager.clone()),
-        config,
+        worker_config(&args),
     )
     .with_metrics(metrics)
+    .with_already_blocked_metric(already_blocked)
     .with_blocking_failure_metrics(blocking_failures)
     .with_put_back_metric(put_back)
     .with_progress_metrics(progress)
-    .with_queue_counts(counts)
-    .with_blocking_flush(
-        Arc::new(blocking_manager.clone()),
-        blocking_manager.max_flush_wait(),
-    );
+    .with_queue_counts(counts);
     if let Some(sole) = sole_metrics(&args, bitmagnet_common::metrics::registry())? {
         worker = worker.with_sole_metrics(sole);
     }
@@ -276,8 +274,6 @@ async fn run() -> Result<()> {
         job_timeout_seconds = args.job_timeout_seconds,
         shutdown_grace_seconds = args.shutdown_grace_seconds,
         liveness_slack_seconds = args.liveness_slack_seconds,
-        blocking_flush_interval_seconds = blocking_manager.max_flush_wait().as_secs(),
-        blocking_flush_timeout_seconds = flush_timeout.as_secs(),
         "starting persisting Rust process_torrent worker"
     );
     if let (true, Some(max_priority)) = (args.sole, args.organic_max_priority) {
@@ -286,11 +282,11 @@ async fn run() -> Result<()> {
             "--organic-max-priority has no effect with --sole: the queue's only consumer claims every priority"
         );
     }
-    // The flush runs before the pool closes. Its error reads `flushing blocked
-    // info hashes on shutdown`, which the rollback runbook searches for.
     worker
         .run_until(bitmagnet_common::serve::shutdown_signal())
-        .await?;
+        .await;
+    // A worker that was killed leaves no such line.
+    tracing::info!("process_torrent worker stopped");
     Ok(())
 }
 
@@ -901,8 +897,7 @@ mod tests {
     }
 
     /// The runtime `main` runs on comes with the redacting panic hook: in a
-    /// child process this test runs, a panic carrying an API key prints it
-    /// redacted, and never the key.
+    /// child process this test runs, a panic prints a URL without its query.
     #[test]
     fn the_runtime_comes_with_the_redacting_panic_hook() {
         const CHILD: &str = "BITMAGNET_WORKER_PANIC_HOOK_TEST_CHILD";
@@ -925,9 +920,7 @@ mod tests {
         let stderr = String::from_utf8(output.stderr).expect("utf-8 stderr");
         assert!(!output.status.success(), "{stdout}{stderr}");
         assert!(
-            stderr.contains(
-                ":\nTMDB request http://tmdb.invalid/3/configuration?api_key=REDACTED fell over\n"
-            ),
+            stderr.contains(":\nTMDB request http://tmdb.invalid/3/configuration?… fell over\n"),
             "{stderr}"
         );
         assert!(

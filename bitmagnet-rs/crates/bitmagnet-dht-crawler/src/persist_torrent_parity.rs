@@ -12,7 +12,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_persist_torrents.jsonl"
 ));
-const FIXTURE_SHA256: &str = "6d9a14a56954929de153626ca25ea677b16a88e1b0dd0380ea0a82b5a7eb46b8";
+const FIXTURE_SHA256: &str = "b255aa6a33e4c328cdbf7b338ce809e367f78e3c10e6b613470126584cd643f5";
 
 const FIXTURE_IDS: [&str; 6] = [
     "production_source_factory_batcher_lifecycle_lookup_dedup_transaction_and_fanout_contract",
@@ -109,7 +109,7 @@ const NORMALIZED_AST: [(&str, &str); 41] = [
     ),
     (
         "batching.NewBatchingChannel",
-        "2c9a3fa894f82680a8cb8437d8dbad6d3bc2da9a7594c83553ef7650dd472dc6",
+        "2dfb94af6c9f1dd45aac6e4cac3b9a08de7efa594fe803fae44c82b5fcf20066",
     ),
     (
         "batching.Out",
@@ -117,7 +117,7 @@ const NORMALIZED_AST: [(&str, &str); 41] = [
     ),
     (
         "batching.batch",
-        "ebedd32544fc4a53c3cb016fd883da2e76267dd492a7c5f88ba2ebcf8232858c",
+        "0a65e58a851af5aef9a85ea40bd45b0f22d25a7f3021791fd20780245499ba94",
     ),
     (
         "batching.flush",
@@ -149,7 +149,7 @@ const NORMALIZED_AST: [(&str, &str); 41] = [
     ),
     (
         "crawler.infoHashWithMetaInfo",
-        "7de701e7f26b3dbbe7f82adc220ec88ffc362afd476bf5899fe20401afa0ce6d",
+        "921df5c5f3c5abf46b006a5ae4d834bbbcef420aeb11894cb1dd0a8b7b888bae",
     ),
     (
         "crawler.start",
@@ -157,11 +157,11 @@ const NORMALIZED_AST: [(&str, &str); 41] = [
     ),
     (
         "factory.New",
-        "925b78c06c8551627d9332adb8adb6d0cb80229723a59d659a567b0c22c56b23",
+        "b8deaa2d6bf3f2c2e4d13bfc3b8750579353f04624aaccfa3da978e971de56ec",
     ),
     (
         "factory.Params",
-        "265ba054222c6a3e228fb2b11e822ab994c6295a36a536531bc1c1bb4401c00a",
+        "9d07a09f909027070f9fa6937ba41f28284fb1b0f52042cdb69474476019232a",
     ),
     (
         "factory.Result",
@@ -173,7 +173,7 @@ const NORMALIZED_AST: [(&str, &str); 41] = [
     ),
     (
         "metainfo.ParseMetaInfoBytes",
-        "e424ae2db7c96a222833c34a02cd79bfa4824f465ccd50d0671949b2f1039fca",
+        "b741ed6a44a2205ff87fab600006f8657de5271942ad9380cb1af5069b52ad72",
     ),
     (
         "metainfo.ParsedInfo",
@@ -221,7 +221,7 @@ const NORMALIZED_AST: [(&str, &str); 41] = [
     ),
     (
         "persist.createTorrentModel",
-        "2b0048fefb6200d8fdde3de19665f384e29838e3c2b0a26665da82e613cc9cf4",
+        "2ff2a00f2b3d8885870b73dee619f1db02ed434c17bcff45929cfd39ef9401b0",
     ),
     (
         "persist.dropV2Duplicate",
@@ -245,7 +245,7 @@ const NORMALIZED_AST: [(&str, &str); 41] = [
     ),
     (
         "persist.runPersistTorrents",
-        "9faa2468866a8cc2770b64361ff1106c538cce44d2213624430d06a6835a345c",
+        "1ac5e2d92ed09ba4a7f31d9497af288f98e0d011ffe9ddbcceefdb3c88d58dfb",
     ),
     (
         "persist.torrentFileSummaryPersistQuery",
@@ -640,7 +640,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 45] = [
     (
         "internal/concurrency/batching_channel.go",
         include_bytes!("../../../../internal/concurrency/batching_channel.go"),
-        "72b3c9fd5fbc8ecbfb0ba2bc2ed5e6c1d45de01f03d3e015b2467f114ec70975",
+        "1bef890c6494e6c91179ca9edbdc50c6a948da172add952eeb30f6080480be71",
     ),
     (
         "internal/database/persist/persist.go",
@@ -650,27 +650,27 @@ const GO_SOURCES: [(&str, &[u8], &str); 45] = [
     (
         "internal/dhtcrawler/config.go",
         include_bytes!("../../../../internal/dhtcrawler/config.go"),
-        "b3cac15378cdca0f21c5f21f37aeb0679815d5bacd16bfa0c3bac2af56db87ef",
+        "a3a40dac688addedf02bcceda6f085e314cf2ad90d83a9fef6773aff7f4e34a3",
     ),
     (
         "internal/dhtcrawler/crawler.go",
         include_bytes!("../../../../internal/dhtcrawler/crawler.go"),
-        "4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7",
+        "cdbe9ec768c909309834ba30e2329980169d0058086e10d988d0f8b8cbd88360",
     ),
     (
         "internal/dhtcrawler/factory.go",
         include_bytes!("../../../../internal/dhtcrawler/factory.go"),
-        "7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef",
+        "c21d0f76eacb3b5e8bac15bbcd8ca4d790d3c239da06b0668ca6f0c3da763d65",
     ),
     (
         "internal/dhtcrawler/persist.go",
         include_bytes!("../../../../internal/dhtcrawler/persist.go"),
-        "eec1ddb6407260dd442379912974c8a456ecb0443b9df4bcf018fa32b41c2d68",
+        "a9d118742ebc41fb9350f7d358bf360f58a44e54700a08f8f38822399bf0f315",
     ),
     (
         "internal/dhtcrawler/request_meta_info.go",
         include_bytes!("../../../../internal/dhtcrawler/request_meta_info.go"),
-        "2bff25d795f7716e3c10e96c22dffe69266607ab0ce4b677f6e9872e3b5d8d62",
+        "390ebaab4182167a6389a51280a64802177884ccf2f74e468bfaadd1bba35319",
     ),
     (
         "internal/model/duration.go",
@@ -760,7 +760,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 45] = [
     (
         "internal/protocol/id.go",
         include_bytes!("../../../../internal/protocol/id.go"),
-        "e1947e2b4af4cc008f5bb8cf5000ebfe784a82e119cb0418c2a74c3ed5f8c26f",
+        "2258d8a0ef4ba12175248d5845227cdc957da969038d3a5d2d26aa3354d13ce3",
     ),
     (
         "internal/protocol/infohash_v2.go",
@@ -775,7 +775,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 45] = [
     (
         "internal/protocol/metainfo/parse.go",
         include_bytes!("../../../../internal/protocol/metainfo/parse.go"),
-        "63f15d9d856b1dea15957e36b2d90921fc951f45ec1134831981bac516905c21",
+        "a5664712f2051a1b9f2104d6e46c646ad13def2714a2b8b75abb8bd83a51ce4e",
     ),
     (
         "internal/queue/ensure_jobs.go",
@@ -860,7 +860,7 @@ const PREREQUISITES: [(&str, &[u8], &str); 3] = [
     (
         "testdata/parity/dht/dht_crawler_request_meta_info.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_request_meta_info.jsonl"),
-        "49e3e441dfe974c32a99a94ca3ff5551c36a39a8b73ca397e0443b46d4729819",
+        "24f4da064873e152fd197155f763122905926c2689021730142cb7c72aa02c83",
     ),
     (
         "testdata/parity/queue/fingerprints.jsonl",
@@ -1426,7 +1426,7 @@ fn row_metadata_execution_flags_and_optional_key_presence_are_exact() {
     let model_optional_keys = [
         ("v1_single_default", false, false),
         ("exactly_n_files", false, true),
-        ("n_plus_one_files", false, true),
+        ("n_plus_one_files", false, false),
         ("pure_v2_top_level_single", true, false),
         ("pinned_hybrid_discovered_by_v1", true, false),
     ];
@@ -1583,10 +1583,8 @@ fn v1_threshold_v2_and_hybrid_rows_pin_hashes_and_go_model_evidence() {
             assert_eq!(v2, model.info_hash_v2);
             assert_eq!(u16::from(parsed.meta_version().as_u8()), model.meta_version);
             if case.label == "pure_v2_top_level_single" {
-                let files = parsed.info().upverted_files().unwrap();
-                assert_eq!(files.len(), 1);
-                assert_eq!(files[0].length(), 1_500_000_000);
-                assert_eq!(files[0].pieces_root(), Some([0x11; 32]));
+                let lengths: Vec<_> = parsed.info().files().map(|file| file.length).collect();
+                assert_eq!(lengths, [1_500_000_000]);
             }
             let primary = if v1.is_empty() {
                 v2[..40].to_owned()
@@ -1702,25 +1700,24 @@ fn v1_threshold_v2_and_hybrid_rows_pin_hashes_and_go_model_evidence() {
         file_result(2, "media/audio.mp3", 300, "mp3", true),
     ];
     assert_eq!(exact.files.as_ref().unwrap(), &retained);
-    assert_eq!(over.files.as_ref().unwrap(), &retained);
     assert_eq!(exact.decoded_files.as_ref().unwrap(), &decoded);
-    assert_eq!(over.decoded_files.as_ref().unwrap(), &decoded);
-    assert_eq!(
-        (exact.files_data_byte_length, over.files_data_byte_length),
-        (111, 111)
-    );
+    assert_eq!(exact.files_data_byte_length, 111);
     assert_eq!(
         exact.files_data_sha256,
         "96acd62521b68897a5280d07a76710d94309d4b26848af16281c8fc6ae5fd74a"
     );
-    assert_eq!(over.files_data_sha256, exact.files_data_sha256);
     assert!(exact.decoded_files_match_retained_core_fields);
-    assert!(over.decoded_files_match_retained_core_fields);
     assert_eq!(
         exact.file_extensions.as_ref().unwrap(),
         &string_vec(&["mkv", "mp3", "srt"])
     );
-    assert_eq!(over.file_extensions, exact.file_extensions);
+    // Over the limit, a torrent is saved without its list, and not with the first part of it.
+    assert!(over.files.is_none());
+    assert!(over.decoded_files.is_none());
+    assert!(over.file_extensions.is_none());
+    assert!(!over.files_data_present);
+    assert!(over.files_data_nil);
+    assert!(over.summary.is_none());
     assert_eq!(
         (exact.pieces.piece_length, over.pieces.piece_length),
         (32_768, 32_768)
@@ -1730,26 +1727,22 @@ fn v1_threshold_v2_and_hybrid_rows_pin_hashes_and_go_model_evidence() {
         "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627"
     );
     assert_eq!(over.pieces.pieces_hex, exact.pieces.pieces_hex);
-    for (model, summary) in [
-        (exact, exact.summary.as_ref().unwrap()),
-        (over, over.summary.as_ref().unwrap()),
-    ] {
-        assert_eq!(summary.info_hash, model.info_hash);
-        assert_eq!(
-            (
-                summary.file_count,
-                summary.total_size,
-                summary.largest_file_size
-            ),
-            (3, 1_500, 1_000)
-        );
-        assert_eq!(summary.extensions, string_vec(&["mkv", "mp3", "srt"]));
-        assert!(summary.has_video && summary.has_subtitle && summary.has_audio);
-        assert!(summary.compressed_bytes_valid && summary.compressed_bytes_matches_files_data);
-        assert_eq!(summary.compressed_bytes, 111);
-        assert_eq!(summary.created_at, "2027-01-15T08:00:00.123456789Z");
-        assert_eq!(summary.updated_at, summary.created_at);
-    }
+    let summary = exact.summary.as_ref().unwrap();
+    assert_eq!(summary.info_hash, exact.info_hash);
+    assert_eq!(
+        (
+            summary.file_count,
+            summary.total_size,
+            summary.largest_file_size
+        ),
+        (3, 1_500, 1_000)
+    );
+    assert_eq!(summary.extensions, string_vec(&["mkv", "mp3", "srt"]));
+    assert!(summary.has_video && summary.has_subtitle && summary.has_audio);
+    assert!(summary.compressed_bytes_valid && summary.compressed_bytes_matches_files_data);
+    assert_eq!(summary.compressed_bytes, 111);
+    assert_eq!(summary.created_at, "2027-01-15T08:00:00.123456789Z");
+    assert_eq!(summary.updated_at, summary.created_at);
 
     let pure = &rows[3].expected.models[0];
     assert_eq!(

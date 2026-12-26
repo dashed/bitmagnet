@@ -33,7 +33,7 @@ var updateDHTCrawlerFindNodeWorkerParity = flag.Bool(
 	"rewrite the Rust DHT crawler find-node-worker parity fixture",
 )
 
-const crawlerFindNodeWorkerFixtureSHA256 = "0c5a936e5522fa01277d7f6e025e233b77acabd8368e8c7f572a340c5cc7b94e"
+const crawlerFindNodeWorkerFixtureSHA256 = "deaa97fa73db535efb064c52da8eb18899ce273781ee2a88537d118dc5769b22"
 
 var crawlerFindNodeWorkerFixtureIDs = [...]string{
 	"production_factory_producer_and_source_contract",

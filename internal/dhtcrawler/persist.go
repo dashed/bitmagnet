@@ -3,21 +3,30 @@ package dhtcrawler
 import (
 	"context"
 	"database/sql/driver"
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/blobmigration"
+	"github.com/bitmagnet-io/bitmagnet/internal/concurrency"
 	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
 	"github.com/bitmagnet-io/bitmagnet/internal/database/persist"
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
 	"github.com/bitmagnet-io/bitmagnet/internal/processor"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/metainfo"
+	"github.com/bitmagnet-io/bitmagnet/internal/protocol/untrusted"
 	"github.com/bitmagnet-io/bitmagnet/internal/queue"
 	"github.com/prometheus/client_golang/prometheus"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
+
+// newPersistTorrents returns the channel for torrents that wait to be saved, up to a minute. They hold
+// memory of the budget meanwhile, so they don't wait that long when it is filling up.
+func newPersistTorrents(budget *untrusted.Budget) concurrency.BatchingChannel[infoHashWithMetaInfo] {
+	return concurrency.NewHurryingBatchingChannel[infoHashWithMetaInfo](1000, 1000, time.Minute, budget.IsFilling)
+}
 
 // runPersistTorrents waits on the persistTorrents channel, and persists torrents to the database in batches.
 // After persisting each batch it will publish a message to the classifier,
@@ -29,6 +38,10 @@ func (c *crawler) runPersistTorrents(ctx context.Context) {
 			return
 		case is := <-c.persistTorrents.Out():
 			c.persistTorrentsInParts(ctx, c.withoutBlocked(ctx, is))
+
+			for _, i := range is {
+				i.held.Release()
+			}
 		}
 	}
 }
@@ -123,12 +136,13 @@ func (c *crawler) persistTorrentBatch(ctx context.Context, is []infoHashWithMeta
 				//
 				// Staleness note: a summary is written ONLY when this crawl has
 				// files. A re-crawl that transitions a torrent to ZERO files leaves
-				// the torrents row's files_data set to NULL (DoUpdates) but skips
-				// this block, so a prior summary row keeps a stale file_count AND
-				// compressed_bytes. This is a pre-existing staleness class (it
-				// already applied to file_count) and is near-impossible in practice:
-				// the infohash is a deterministic digest of the file set, so the
-				// same infohash re-crawling with a different file set does not occur.
+				// the torrents row's files_data set to NULL (except where
+				// torrentPersistQuery keeps a list) but skips this block, so a prior
+				// summary row keeps a stale file_count AND compressed_bytes. This is
+				// a pre-existing staleness class (it already applied to file_count)
+				// and is near-impossible in practice: the infohash is a deterministic
+				// digest of the file set, so the same infohash re-crawling with a
+				// different file set does not occur.
 				summary := buildTorrentFileSummary(i.infoHash, t.Files, t.FilesData, now)
 				torrentFileSummariesToPersist = append(torrentFileSummariesToPersist, &summary)
 			}
@@ -158,17 +172,7 @@ func (c *crawler) persistTorrentBatch(ctx context.Context, is []infoHashWithMeta
 	flushHashesToClassify()
 
 	save := func(tx *dao.Query) error {
-		if err := tx.WithContext(ctx).Torrent.Clauses(clause.OnConflict{
-			Columns: []clause.Column{{Name: string(c.dao.Torrent.InfoHash.ColumnName())}},
-			DoUpdates: clause.AssignmentColumns([]string{
-				string(c.dao.Torrent.Name.ColumnName()),
-				string(c.dao.Torrent.FilesStatus.ColumnName()),
-				string(c.dao.Torrent.FilesCount.ColumnName()),
-				string(c.dao.Torrent.UpdatedAt.ColumnName()),
-				"files_data",
-				"file_extensions",
-			}),
-		}).CreateInBatches(torrentsToPersist, 100); err != nil {
+		if err := torrentPersistQuery(ctx, tx).CreateInBatches(torrentsToPersist, 100).Error; err != nil {
 			return err
 		}
 
@@ -229,6 +233,29 @@ func (c *crawler) persistBatch(ctx context.Context, save func(tx *dao.Query) err
 	return persist.Transaction(ctx, c.logger, c.dao, save)
 }
 
+// torrentPersistQuery updates a torrent that is there already. If it has its list of files and is now over the
+// limit, it keeps what it has about files. A torrent from before there was a count gets that, so that the
+// triage doesn't ask for it again each time.
+//
+// The status decides, as for whoever reads the torrent: the list may be in torrent_files alone. So a torrent
+// that says `multi` and has no list anywhere stays like that.
+func torrentPersistQuery(ctx context.Context, tx *dao.Query) *gorm.DB {
+	updates := clause.AssignmentColumns([]string{"name", "updated_at"})
+
+	for _, column := range []string{"files_status", "files_count", "files_data", "file_extensions"} {
+		updates = append(updates, clause.Assignment{Column: clause.Column{Name: column}, Value: gorm.Expr(fmt.Sprintf(
+			"CASE WHEN torrents.files_status = 'multi' AND excluded.files_status = 'over_threshold' "+
+				"THEN COALESCE(torrents.%[1]s, excluded.%[1]s) ELSE excluded.%[1]s END", column,
+		))})
+	}
+
+	// tx.Torrent itself refuses any expression in an update.
+	return tx.Torrent.UnderlyingDB().WithContext(ctx).Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "info_hash"}},
+		DoUpdates: updates,
+	})
+}
+
 func torrentFileSummaryPersistQuery(ctx context.Context, tx *dao.Query) *gorm.DB {
 	return tx.Torrent.UnderlyingDB().WithContext(ctx).
 		Table(model.TableNameTorrentFileSummary).
@@ -279,21 +306,24 @@ func createTorrentModel(
 		// (file tree) torrents.
 		upvertedFiles := info.UpvertedFiles()
 
+		count := uint(len(upvertedFiles))
+
 		isV2Single := info.HasV2() &&
-			len(upvertedFiles) == 1 &&
+			count == 1 &&
 			len(upvertedFiles[0].Path) <= 1
 
-		if !isV2Single {
+		switch {
+		case isV2Single:
+		case count > saveFilesThreshold:
+			// Without its list, as everybody expects who reads one: FilesStatus.HasStoredFileList.
+			filesStatus = model.FilesStatusOverThreshold
+			filesCount = model.NewNullUint(count)
+		default:
 			filesStatus = model.FilesStatusMulti
-			filesCount = model.NewNullUint(uint(len(upvertedFiles)))
-			files = make([]model.TorrentFile, 0, min(int(saveFilesThreshold), len(upvertedFiles)))
+			filesCount = model.NewNullUint(count)
+			files = make([]model.TorrentFile, 0, count)
 
 			for i, file := range upvertedFiles {
-				if i >= int(saveFilesThreshold) {
-					filesStatus = model.FilesStatusOverThreshold
-					break
-				}
-
 				files = append(files, model.TorrentFile{
 					InfoHash: hash,
 					Index:    uint(i),

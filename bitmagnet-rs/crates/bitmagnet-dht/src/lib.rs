@@ -24,12 +24,14 @@ mod dht_runtime_health;
 mod dht_sample_infohashes_producer;
 mod dht_sample_infohashes_worker;
 mod dht_send;
+mod dht_stage_places;
 mod failed_receive;
 mod inbound;
 mod krpc;
 mod ktable;
 mod ktable_core;
 mod node_table;
+mod outbound;
 mod query_send;
 mod rate_limit;
 mod receive;
@@ -122,9 +124,9 @@ pub use dht_responder::{
     DhtResponder, DhtResponderError, DhtResponderLookup, DhtResponderSample, DhtResponderTable,
 };
 pub use dht_runtime::{
-    DhtRuntime, DhtRuntimeClient, DhtRuntimeClientError, DhtRuntimeConfig, DhtRuntimeConfigError,
-    DhtRuntimeControlledQueryError, DhtRuntimeExit, DhtRuntimeStartError,
-    DHT_DISCOVERY_QUEUE_CAPACITY,
+    DhtAdmittedQuery, DhtAsked, DhtRuntime, DhtRuntimeClient, DhtRuntimeClientError,
+    DhtRuntimeConfig, DhtRuntimeConfigError, DhtRuntimeControlledQueryError, DhtRuntimeExit,
+    DhtRuntimeStartError, DHT_DISCOVERY_QUEUE_CAPACITY,
 };
 pub use dht_runtime_health::{
     DhtRuntimeHealthFailure, DhtRuntimeHealthHandle, DhtRuntimeHealthSnapshot,
@@ -139,6 +141,9 @@ pub use dht_sample_infohashes_worker::{
     DhtSampleInfoHashesWorkerStats, DhtSampleInfoHashesWorkerStatsHandle,
 };
 pub use dht_send::{send_dht_reply, DatagramSender, DhtSendError};
+pub use dht_stage_places::{
+    DhtStagePlaces, GetPeersStage, RequestMetaInfoStage, SampleInfoHashesStage,
+};
 pub use inbound::{
     InboundError, InboundLimitKind, InboundShapeKind, InboundSyntaxKind,
     MAX_INBOUND_DATAGRAM_BYTES, MAX_INBOUND_NESTING_DEPTH, MAX_INBOUND_VALUES,
@@ -153,9 +158,10 @@ pub use ktable_core::{
     HASH_TABLE_CAPACITY,
 };
 pub use node_table::{NodeTable, RoutingNode, NODE_TABLE_CAPACITY, NODE_TABLE_CLOSEST_LIMIT};
+pub use outbound::{ConnectError, NotPublic, Reach};
 pub use query_send::{register_and_send_query, QuerySendError};
 pub use rate_limit::{
-    DhtInboundRateLimitDenial, DhtInboundRateLimiter, DhtOutboundRateLimiter,
+    DhtAddressBusy, DhtInboundRateLimitDenial, DhtInboundRateLimiter, DhtOutboundRateLimiter,
     DhtOutboundRateLimiterConfigError, DhtRateLimitWaitError,
 };
 pub use receive::{

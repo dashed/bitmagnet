@@ -1,0 +1,107 @@
+# Which torrents are saved with their list of files, that it is the whole list or none, and that a saved one stays.
+
+[programs.crate]
+cargo = "-p bitmagnet-dht-crawler --lib"
+
+[programs.save_pg]
+cargo = "-p bitmagnet-dht-crawler --test save_pg"
+databases = { BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL = "bitmagnet_dht_crawler_test" }
+
+[[bugs]]
+name = "a torrent with as many files as the limit loses its list"
+file = "crates/bitmagnet-dht-crawler/src/persist_torrent.rs"
+edits = [
+  { old = "files <= limit", new = "files < limit" },
+]
+caught_by = [
+  { program = "crate", test = "persist_torrent::tests::a_list_of_files_is_saved_whole_or_not_at_all", message = "1 files, limit 1, v2 false left: OverThreshold right: Multi" },
+  { program = "crate", test = "info_hash_triage::tests::first_duplicate_filter_lookup_and_lazy_decision_matrix_are_exact", message = "192.0.2.2:7002 }] right: [DhtInfoHashTriageRequest" },
+]
+
+[[bugs]]
+name = "the first files of a longer list are saved"
+file = "crates/bitmagnet-dht-crawler/src/persist_torrent.rs"
+edits = [
+  { old = "let listed = if has_list { count } else { 0 };", new = "let listed = count.min(config.save_files_threshold as usize);" },
+]
+caught_by = [
+  { program = "crate", test = "persist_torrent::tests::a_list_of_files_is_saved_whole_or_not_at_all", message = """2 files, limit 1, v2 false left: ["dir/000000.mkv"] right: []""" },
+]
+
+[[bugs]]
+name = "a torrent without its list says that it has one"
+file = "crates/bitmagnet-dht-crawler/src/persist_torrent.rs"
+edits = [
+  { old = "FilesStatus::OverThreshold\n            };", new = "FilesStatus::Multi\n            };" },
+]
+caught_by = [
+  { program = "crate", test = "persist_torrent::tests::a_list_of_files_is_saved_whole_or_not_at_all", message = "1 files, limit 0, v2 false left: Multi right: OverThreshold" },
+]
+
+[[bugs]]
+name = "a torrent without its list has no number of files"
+file = "crates/bitmagnet-dht-crawler/src/persist_torrent.rs"
+edits = [
+  { old = """
+            files_count = Some(count as u32);
+            let has_list = keeps_file_list(count as u64, config.save_files_threshold);
+""", new = """
+            let has_list = keeps_file_list(count as u64, config.save_files_threshold);
+            files_count = has_list.then_some(count as u32);
+""" },
+]
+caught_by = [
+  { program = "crate", test = "persist_torrent::tests::a_list_of_files_is_saved_whole_or_not_at_all", message = "1 files, limit 0, v2 false left: None right: Some(1)" },
+]
+
+[[bugs]]
+name = "the limit holds only for version 1"
+file = "crates/bitmagnet-dht-crawler/src/persist_torrent.rs"
+edits = [
+  { old = "let has_list = keeps_file_list(", new = "let has_list = v2.is_some() || keeps_file_list(" },
+]
+caught_by = [
+  { program = "crate", test = "persist_torrent::tests::a_list_of_files_is_saved_whole_or_not_at_all", message = "1 files, limit 0, v2 true left: Multi right: OverThreshold" },
+]
+
+[[bugs]]
+name = "the triage has a limit of its own"
+file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
+edits = [
+  { old = "keeps_file_list(count, self.config.save_files_threshold)", new = "count < self.config.save_files_threshold" },
+]
+caught_by = [
+  { program = "crate", test = "info_hash_triage::tests::first_duplicate_filter_lookup_and_lazy_decision_matrix_are_exact", message = "192.0.2.2:7002 }] right: [DhtInfoHashTriageRequest" },
+]
+
+# A torrent that has its list already.
+
+[[bugs]]
+name = "a torrent over the limit loses the list that it has"
+file = "crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"
+edits = [
+  { old = "THEN COALESCE(torrents.{column}, EXCLUDED.{column})", new = "THEN EXCLUDED.{column}" },
+]
+caught_by = [
+  { program = "save_pg", test = "cases::a_list_that_is_saved_stays", message = """left: [("list 0", "over_threshold", Some(4), None)""" },
+]
+
+[[bugs]]
+name = "a list that stays gets no count"
+file = "crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"
+edits = [
+  { old = "THEN COALESCE(torrents.{column}, EXCLUDED.{column})", new = "THEN torrents.{column}" },
+]
+caught_by = [
+  { program = "save_pg", test = "cases::a_list_that_is_saved_stays", message = """left: [("list 0", "multi", None, Some([""" },
+]
+
+[[bugs]]
+name = "a list stays only if it is packed"
+file = "crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"
+edits = [
+  { old = "{column} = CASE WHEN torrents.files_status = 'multi'", new = "{column} = CASE WHEN torrents.files_data IS NOT NULL" },
+]
+caught_by = [
+  { program = "save_pg", test = "cases::a_list_that_is_saved_stays", message = """("list 1", "over_threshold", Some(4), None)""" },
+]

@@ -1,0 +1,57 @@
+# Whom the DHT programs send something to: which addresses pass, and that each query and connection is checked.
+
+[programs.dht]
+cargo = "-p bitmagnet-dht --lib"
+
+[programs.addresses]
+spec = "dht_addresses"
+
+[[bugs]]
+name = "all addresses pass"
+file = "crates/bitmagnet-dht/src/outbound.rs"
+edits = [
+  { old = "to.filter(|to| self == Self::Anybody || is_public(*to))", new = "to.filter(|to| self == Self::Anybody || is_public(*to) || to.port() != 0)" },
+]
+caught_by = [
+  { program = "dht", test = "outbound::tests::the_edges_of_every_range", message = "left: Ok(0.0.0.0:6881) right: Err(NotPublic(0.0.0.0:6881))" },
+]
+
+[[bugs]]
+name = "a range ends too early"
+file = "crates/bitmagnet-dht/src/outbound.rs"
+edits = [
+  { old = "(Ipv4Addr::new(10, 0, 0, 0), 8),", new = "(Ipv4Addr::new(10, 0, 0, 0), 9)," },
+]
+caught_by = [
+  { program = "dht", test = "outbound::tests::the_edges_of_every_range", message = "left: Ok(10.255.255.255:6881) right: Err(NotPublic(10.255.255.255:6881))" },
+]
+
+[[bugs]]
+name = "a query isn't checked"
+file = "crates/bitmagnet-dht/src/outbound.rs"
+edits = [
+  { old = "let to = self.reach.pass(addr)?;", new = "let to = Reach::Anybody.pass(addr)?;" },
+]
+caught_by = [
+  { program = "addresses", driver = "real_dht_addresses", ends = "diverges", at = "ask" },
+]
+
+[[bugs]]
+name = "a connection isn't checked"
+file = "crates/bitmagnet-dht/src/outbound.rs"
+edits = [
+  { old = "let peer = self.pass(peer)?;", new = "let peer = Self::Anybody.pass(peer)?;" },
+]
+caught_by = [
+  { program = "addresses", driver = "real_dht_addresses", ends = "diverges", at = "connect" },
+]
+
+[[bugs]]
+name = "a method takes the sender without an address that has passed"
+file = "crates/bitmagnet-dht/src/dht_runtime.rs"
+edits = [
+  { old = "let (sender, remote) = self.client.way_out.to(self.remote)?;", new = "let (sender, remote) = (self.client.way_out.sender.clone(), self.remote);" },
+]
+caught_by = [
+  { program = "dht", refused = "field `sender` of struct `outbound::QueryWayOut` is private" },
+]

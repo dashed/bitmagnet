@@ -4,7 +4,7 @@
 // do.
 //
 // What a job writes is not in here: see sole_settlement.spock and batch_queue.spock. The order of
-// the timed flush, the exclusion list and the last flush is in worker_loop/WorkerLoop.tla.
+// the exclusion list is in worker_loop/WorkerLoop.tla.
 
 type Job;
 
@@ -277,7 +277,7 @@ impl State {
         }
     }
 
-    // The time that a stop gives is over.
+    // The time that a stop gives is over, or a second signal has ended it.
     action grace_ends(self) -> State {
         require self.alive() && self.stopping && !WAITS_FOR_ITS_JOB;
         Self {
@@ -367,6 +367,25 @@ impl State {
             any job in self.unanswered() {
                 self.commit_late(job)
             },
+            self.start(),
+        }
+    }
+
+    // Only the steps to one end, which chance hardly ever finds: it has a job at each stop, and keeps it
+    // until the time for that is over.
+    action next_keeps_its_job(self) -> State {
+        any {
+            any job in {j for j: Job} {
+                self.enqueue(job)
+            },
+            any job in self.waiting() {
+                self.claim(job)
+            },
+            {
+                require self.its_job() != {};
+                self.stop()
+            },
+            self.grace_ends(),
             self.start(),
         }
     }
@@ -507,6 +526,13 @@ model one_loop_with_a_stalled_claim {
     const ERRORS = 0;
 }
 
+model keeps_its_job {
+    ..one_loop_with_stops;
+    type Job = {a};
+    const STOPS = 2;
+    next = State::next_keeps_its_job;
+}
+
 // Every COMMIT is still on its way when the worker is told to stop, and its grace ends.
 model one_loop_with_hanging_commits {
     ..one_loop_with_stops;
@@ -564,7 +590,9 @@ test batch_worker {
     steps = 20;
     strategy = random;
     disabled_every = 10;
-    // A few short runs do not get to every action. Those of all its tests together do.
+    // A few short runs do not get to every action. Those of all tests of this program together do.
+    // Those of process_torrent do not: only batch_worker_with_hanging_commits takes `roll_back_late`,
+    // a COMMIT without an answer that is rolled back after its worker has gone.
     coverage = partial;
 }
 
@@ -594,6 +622,17 @@ test batch_worker_with_hanging_commits {
     steps = 28;
 }
 
+// It has an hour for its job after a stop, but a second signal ends that at once. It refuses other steps
+// only to keep to its path, and the real worker is right to take them.
+test batch_worker_told_twice {
+    ..batch_worker;
+    model = keeps_its_job;
+    args = ["batch", "stops=2", "kills=0", "polls=0", "errors=0", "stalls=0", "told-twice"];
+    seeds = 1;
+    steps = 10;
+    disabled_every = 0;
+}
+
 // With a grace of an hour it goes on with its job after a stop, as it did before #53:
 test bug_batch_waits_for_its_job {
     ..batch_worker_with_stops;
@@ -612,7 +651,7 @@ test bug_batch_is_restarted_at_once {
     expect = diverges;
 }
 
-// The same loop with the other program, which also flushes, and may leave a job to Go.
+// The same loop with the other program, which may also leave a job to Go.
 test process_torrent_worker {
     ..batch_worker;
     args = ["process-torrent", "stops=2", "kills=1", "polls=1", "errors=2", "stalls=1"];

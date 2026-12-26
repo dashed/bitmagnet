@@ -15,11 +15,6 @@ on:
 permissions:
   contents: read
 
-# One list at a time, so that the checks of pull requests keep most of the machines. The others wait.
-concurrency:
-  group: planted-bugs
-  queue: max
-
 env:
   LIST: ${{ inputs.list }}
 
@@ -27,10 +22,11 @@ jobs:
   divide:
     name: divide the list
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10 # the longest took 0.8
     outputs:
       parts: ${{ steps.divide.outputs.parts }}
       helpers: ${{ steps.divide.outputs.helpers }}
+      places: ${{ steps.divide.outputs.places }}
     steps:
       - uses: actions/checkout@v4
       # Also fails if a bug no longer fits the code.
@@ -38,7 +34,9 @@ jobs:
         run: |
           parts="$(docs/dev/rust-rewrite/spec/planted_bugs.py parts "$LIST")"
           helpers="$(docs/dev/rust-rewrite/spec/planted_bugs.py helpers "$LIST")"
-          printf '%s\n' "parts=$parts" "helpers=$helpers" >> "$GITHUB_OUTPUT"
+          # A list begins two places after the one before it, so that short ones don't wait for the same.
+          places="$(jq -cn --argjson run "$GITHUB_RUN_NUMBER" '[range(6) | (. + 2 * $run) % 6 + 1]')"
+          printf '%s\n' "parts=$parts" "helpers=$helpers" "places=$places" >> "$GITHUB_OUTPUT"
       # What the tests of this list start, once for all machines. HELPERS in planted_bugs.py has the names.
       - if: ${{ contains(steps.divide.outputs.helpers, '"go-') }}
         uses: actions/setup-go@v5
@@ -63,7 +61,12 @@ jobs:
     name: plant ${{ matrix.part }}
     needs: divide
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30 # the longest took 13.2
+    # Six places for all lists together, so that the checks of pull requests keep most of the machines. The limit
+    # is not on the lists: each part runs for a few minutes and waits much longer for its machine.
+    concurrency:
+      group: planted-bugs-${{ fromJSON(needs.divide.outputs.places)[strategy.job-index] }}
+      queue: max
     strategy:
       fail-fast: false
       max-parallel: 6
@@ -136,7 +139,7 @@ jobs:
     needs: [divide, plant]
     if: ${{ !cancelled() && needs.divide.result == 'success' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10 # the longest took 1.6
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0

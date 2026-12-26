@@ -12,14 +12,16 @@ permissions:
   contents: read
 
 concurrency:
-  group: semguard-${{ github.ref }}
+  # Each commit of the main line keeps its own run. In one group, GitHub cancels a run that waits as soon as
+  # the next one does.
+  group: semguard-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   semguard:
     name: Semguard, guarded places
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 10 # the longest took 2.7
     defaults:
       run:
         working-directory: bitmagnet-rs
@@ -43,6 +45,8 @@ jobs:
           echo "$RUNNER_TEMP/semguard" >> "$GITHUB_PATH"
       - name: The rules hold
         run: semguard check --no-server --format github
+      - name: No new public name that nobody uses
+        run: .semguard/public-names/check.py
       - name: Each rule finds a bypass
         run: .semguard/check.py
       # Also here, because rust.yml needn't start for a change of only a rule.

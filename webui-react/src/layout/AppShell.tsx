@@ -1,13 +1,11 @@
 import { Link, useRouterState } from "@tanstack/react-router";
-import { useQuery } from "@tanstack/react-query";
 import type { PropsWithChildren } from "react";
 import { useTranslation } from "react-i18next";
 
+import { type EndOfPage, useEndOfPage, useIsTrial, useQuestion } from "../api";
 import { useCommandPalette } from "../commands/CommandPaletteProvider";
 import { LanguageMenu } from "../components/LanguageMenu";
 import { ThemeToggle } from "../components/ThemeToggle";
-import { execute } from "../graphql/client";
-import { VersionDocument } from "../graphql/generated/graphql";
 import styles from "./AppShell.module.css";
 
 function preloadCommandPalette() {
@@ -45,15 +43,32 @@ function NavLink({
   );
 }
 
+/** Once and here, since no request of this page can work any more. */
+function OutdatedPage({ reason }: { reason: EndOfPage }) {
+  const { t } = useTranslation();
+
+  return (
+    <div className="route-state" role="alert">
+      <h1>{t("outdated.title")}</h1>
+      <p>{t(reason === "signed_out" ? "outdated.signedOut" : "outdated.body")}</p>
+      <button
+        className={styles["reloadButton"]}
+        onClick={() => window.location.reload()}
+        type="button"
+      >
+        {t("outdated.reload")}
+      </button>
+    </div>
+  );
+}
+
 export function AppShell({ children }: PropsWithChildren) {
   const { open: openCommandPalette } = useCommandPalette();
   const { t } = useTranslation();
   const pathname = useRouterState({ select: (state) => state.location.pathname });
-  const { data: versionData } = useQuery({
-    queryFn: () => execute(VersionDocument, {}),
-    queryKey: ["version"],
-  });
-  const version = versionData?.version ?? t("app.version");
+  const endOfPage = useEndOfPage();
+  const isTrial = useIsTrial();
+  const version = useQuestion("version", null).answer ?? t("app.version");
   const torrentsActive =
     pathname === "/" || pathname === "/torrents" || pathname.startsWith("/torrents/");
   const dashboardActive = pathname === "/dashboard";
@@ -79,6 +94,7 @@ export function AppShell({ children }: PropsWithChildren) {
         </nav>
 
         <div className={styles["actions"]}>
+          {isTrial ? <span className={styles["trial"]}>{t("app.trial")}</span> : null}
           <button
             aria-label={t("palette.open")}
             className={styles["paletteButton"]}
@@ -95,7 +111,9 @@ export function AppShell({ children }: PropsWithChildren) {
         </div>
       </header>
 
-      <main className={styles["main"]}>{children}</main>
+      <main className={styles["main"]}>
+        {endOfPage ? <OutdatedPage reason={endOfPage} /> : children}
+      </main>
 
       <nav aria-label="Primary mobile" className={styles["bottomNav"]}>
         <NavLink active={torrentsActive} to="/">

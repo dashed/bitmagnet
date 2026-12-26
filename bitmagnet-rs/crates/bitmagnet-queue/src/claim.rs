@@ -6,64 +6,102 @@
 //! the only place that does so in Rust. A consumer chooses what to claim
 //! ([`Claim`]) and what its handler's answer means; it cannot change the rest.
 //!
+//! What becomes of the job is decided in [`settlement`](crate::settlement),
+//! from what the claim has read and what the handler said. This module reads,
+//! runs and writes.
+//!
 //! The order of the steps is in the types. [`Claimed`] owns the open
-//! transaction, [`Claimed::run`] turns it into [`Ran`], and each way to end a
-//! job takes [`Ran`] by value:
+//! transaction in [`Held`], whose only way out is [`Held::end`]. That takes it
+//! by value, with a settlement, and a settlement takes a run of the handler or
+//! a job that must not run:
 //!
 //! - a job that was not claimed, or whose handler has not run, cannot be
 //!   settled;
-//! - a job cannot be settled twice, or settled after it was released;
-//! - dropping either value rolls back, so the row keeps its status, retries and
-//!   error, and another consumer can claim it.
+//! - a job cannot be settled twice, or settled after it was given back;
+//! - dropping a claimed job rolls back, so the row keeps its status, retries
+//!   and error, and another consumer can claim it.
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
+use std::time::Duration;
 
 use futures::FutureExt;
 use sqlx::postgres::PgArguments;
 use sqlx::query::Query;
-use sqlx::{PgPool, Postgres, Row, Transaction};
+use sqlx::{PgPool, Postgres, Row};
 
 use self::held::Held;
-use crate::backoff::calculate_backoff;
-use crate::pg::{panic_message, parse_status, to_u32, ConsumeOutcome, DequeuedJob};
-use crate::producer_pg::ensure_jobs_after_commit;
+use crate::backoff::Jitter;
+use crate::error_text::ErrorText;
+use crate::pg::{panic_message, parse_status, ConsumeOutcome, DequeuedJob};
+use crate::settlement::{Begun, Refused, Said, Seen, Settlement, Waiting};
 use crate::{
-    AdmittedConsumeOutcome, JobVerdict, ProcessTorrentAdmission, QueueJob, QueueJobStatus,
-    QueuePgError, PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
+    AdmittedConsumeOutcome, JobVerdict, ProcessTorrentAdmission, QueueJobStatus, QueuePgError,
+    PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
 };
 
 mod held {
-    use sqlx::postgres::PgArguments;
-    use sqlx::query::Query;
     use sqlx::{Postgres, Transaction};
 
-    /// The transaction of a claim, as long as its job is still active.
-    ///
-    /// It gives out the transaction only once the job is marked. Until then,
-    /// [`ensure_jobs_after_commit`] would take the claimed job for one that
-    /// waits, since it cannot tell this transaction's own lock from none. The
-    /// job would end, and nobody would do what it left.
-    ///
-    /// [`ensure_jobs_after_commit`]: crate::ensure_jobs_after_commit
-    pub(super) struct Held(Transaction<'static, Postgres>);
+    use super::SettleSql;
+    use crate::error_text::ErrorText;
+    use crate::producer_pg::ensure_jobs_after_commit;
+    use crate::settlement::Settlement;
+    use crate::{QueueJob, QueuePgError};
+
+    /// The transaction of a claim. It gives out nothing: whatever happens in it
+    /// after the claim happens in [`Held::end`].
+    pub(super) struct Held {
+        claim: Transaction<'static, Postgres>,
+        settle: &'static SettleSql,
+    }
 
     impl Held {
-        pub(super) const fn new(claim: Transaction<'static, Postgres>) -> Self {
-            Self(claim)
+        pub(super) const fn new(
+            claim: Transaction<'static, Postgres>,
+            settle: &'static SettleSql,
+        ) -> Self {
+            Self { claim, settle }
         }
 
-        /// Give the job the status that it has once the transaction commits.
-        pub(super) async fn mark(
+        /// Write the settlement of the job `id`, make sure that `children` run in
+        /// its place, and commit all of it at once.
+        ///
+        /// The job is marked first. Until then, [`ensure_jobs_after_commit`] would
+        /// take it for one that waits, since it cannot tell this transaction's own
+        /// lock from none. The job would end, and nobody would do what it left.
+        pub(super) async fn end(
             mut self,
-            statement: Query<'_, Postgres, PgArguments>,
-        ) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
-            statement.execute(&mut *self.0).await?;
-            Ok(self.0)
-        }
-
-        pub(super) async fn release(self) -> Result<(), sqlx::Error> {
-            self.0.rollback().await
+            id: &str,
+            settlement: Settlement,
+            error: &ErrorText,
+            children: &[QueueJob],
+        ) -> Result<(), QueuePgError> {
+            let error = error.as_str();
+            let statement = match settlement {
+                Settlement::Processed { retries } => {
+                    sqlx::query(self.settle.processed).bind(id).bind(retries)
+                }
+                Settlement::Retry {
+                    retries,
+                    wait_seconds,
+                } => sqlx::query(self.settle.retry)
+                    .bind(id)
+                    .bind(retries)
+                    .bind(error)
+                    .bind(i64::try_from(wait_seconds).unwrap_or(i64::MAX)),
+                Settlement::Failed { retries } => sqlx::query(self.settle.failed)
+                    .bind(id)
+                    .bind(retries)
+                    .bind(error),
+                Settlement::Unchanged => return Ok(self.claim.rollback().await?),
+            };
+            statement.execute(&mut *self.claim).await?;
+            // Not every worker may call the function for it.
+            if !children.is_empty() {
+                ensure_jobs_after_commit(&mut self.claim, children).await?;
+            }
+            Ok(self.claim.commit().await?)
         }
     }
 }
@@ -172,31 +210,12 @@ impl<'a> Claim<'a> {
     }
 }
 
-/// How a job ends when it is settled.
-#[derive(Debug)]
-enum End {
-    Processed,
-    /// Failed with this error: tried again later while it has retries left.
-    Failed(String),
-    /// Failed with this error, whatever retries it has left.
-    FailedForGood(String),
-}
-
 /// A job that is claimed and whose handler has not run yet.
 #[must_use = "dropping a claimed job gives it back to the queue"]
 pub(crate) struct Claimed {
-    ran: Ran,
-    deadline_exceeded: bool,
-}
-
-/// A claimed job whose handler has run, or that was past its deadline.
-#[must_use = "dropping a job without settling it gives it back to the queue"]
-struct Ran {
     held: Held,
     job: DequeuedJob,
-    /// The retry count in the row, before this attempt.
-    stored_retries: u32,
-    settle: &'static SettleSql,
+    seen: Seen,
 }
 
 impl Claimed {
@@ -215,33 +234,43 @@ impl Claimed {
             return Ok(None);
         };
         let status: String = row.try_get("status")?;
-        let stored_retries = to_u32("retries", row.try_get("retries")?)?;
+        let original_status = parse_status(&status)?;
+        let seen = Seen {
+            status: match original_status {
+                QueueJobStatus::Pending => Waiting::Pending,
+                QueueJobStatus::Retry => Waiting::Retry,
+                QueueJobStatus::Processed | QueueJobStatus::Failed => {
+                    return Err(QueuePgError::InvalidStatus(status));
+                }
+            },
+            retries: row.try_get("retries")?,
+            max_retries: row.try_get("max_retries")?,
+            expired: row.try_get("deadline_exceeded")?,
+        };
         let job = DequeuedJob {
             id: row.try_get("id")?,
             fingerprint: row.try_get("fingerprint")?,
             queue: row.try_get("queue")?,
-            original_status: parse_status(&status)?,
+            original_status,
             payload: row.try_get("payload")?,
-            retries: stored_retries,
-            max_retries: to_u32("max_retries", row.try_get("max_retries")?)?,
+            // A job whose counts are none doesn't run, so nobody works with a zero from here.
+            retries: u32::try_from(seen.retries).unwrap_or_default(),
+            max_retries: u32::try_from(seen.max_retries).unwrap_or_default(),
             priority: row.try_get("priority")?,
         };
         Ok(Some(Self {
-            deadline_exceeded: row.try_get("deadline_exceeded")?,
-            ran: Ran {
-                held: Held::new(tx),
-                job,
-                stored_retries,
-                settle,
-            },
+            held: Held::new(tx, settle),
+            job,
+            seen,
         }))
     }
 
     pub(crate) const fn job(&self) -> &DequeuedJob {
-        &self.ran.job
+        &self.job
     }
 
-    /// Run `handler` on the job, and do with the job what it decided.
+    /// Run `handler` on the job if it may run, and do with the job what follows
+    /// from its answer.
     pub(crate) async fn work<H, Fut>(
         self,
         handler: H,
@@ -250,113 +279,88 @@ impl Claimed {
         H: FnOnce(DequeuedJob) -> Fut,
         Fut: Future<Output = JobVerdict>,
     {
-        let (ran, verdict) = self.run(handler).await;
-        let end = match verdict {
-            JobVerdict::Complete => End::Processed,
-            JobVerdict::Fail(error) => End::Failed(error),
-            JobVerdict::FailNow(error) => End::FailedForGood(error),
-            JobVerdict::Split(jobs) => {
-                let job = ran.split(&jobs).await?;
-                return Ok(AdmittedConsumeOutcome::Split {
+        let Self {
+            held,
+            mut job,
+            seen,
+        } = self;
+        let attempt = match seen.begin() {
+            Begun::Runs(attempt) => attempt,
+            Begun::Ends { why, settlement } => {
+                let error = match why {
+                    Refused::Expired => DEADLINE_ERROR.to_owned(),
+                    Refused::Miscounted => format!(
+                        "the job can't be counted: retry {} of {}",
+                        seen.retries, seen.max_retries
+                    ),
+                };
+                let error = ErrorText::new(&error);
+                held.end(&job.id, settlement, &error, &[]).await?;
+                let failed = ConsumeOutcome::Failed {
+                    job,
+                    error: error.into(),
+                };
+                return Ok(AdmittedConsumeOutcome::Settled(failed));
+            }
+        };
+        let stored_retries = job.retries;
+        job.retries = attempt.retries();
+        let (said, text, children) = match answer_of(handler, job.clone()).await {
+            JobVerdict::Complete => (Said::Done, String::new(), None),
+            JobVerdict::Split(jobs) => (Said::Done, String::new(), Some(jobs)),
+            JobVerdict::Fail(error) => (Said::Again, error, None),
+            JobVerdict::FailNow(error) => (Said::Never, error, None),
+            JobVerdict::Abstain(reason) => (Said::Leave, reason, None),
+        };
+        let settlement = attempt.settle(said, Jitter::draw());
+        let error = ErrorText::new(&text);
+        held.end(
+            &job.id,
+            settlement,
+            &error,
+            children.as_deref().unwrap_or_default(),
+        )
+        .await?;
+        Ok(match settlement {
+            Settlement::Processed { .. } => match children {
+                Some(jobs) => AdmittedConsumeOutcome::Split {
                     job,
                     children: jobs.len(),
-                });
+                },
+                None => AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }),
+            },
+            Settlement::Retry { wait_seconds, .. } => {
+                let delay = Duration::from_secs(wait_seconds);
+                AdmittedConsumeOutcome::Settled(ConsumeOutcome::RetryScheduled { job, delay })
             }
-            JobVerdict::Abstain(reason) => {
-                let job = ran.release().await?;
-                return Ok(AdmittedConsumeOutcome::Abstained { job, reason });
+            Settlement::Failed { .. } => {
+                let error = error.into();
+                AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { job, error })
             }
-        };
-        ran.settle(end).await.map(AdmittedConsumeOutcome::Settled)
-    }
-
-    /// Run `handler` on the job, and return what it decided.
-    ///
-    /// A job past its deadline fails without running it, and without counting
-    /// an attempt. A panic fails the job as well: the handler may already have
-    /// caused side effects.
-    async fn run<H, Fut>(self, handler: H) -> (Ran, JobVerdict)
-    where
-        H: FnOnce(DequeuedJob) -> Fut,
-        Fut: Future<Output = JobVerdict>,
-    {
-        let mut ran = self.ran;
-        if self.deadline_exceeded {
-            return (ran, JobVerdict::Fail(DEADLINE_ERROR.to_owned()));
-        }
-        if ran.job.original_status == QueueJobStatus::Retry {
-            ran.job.retries = ran.job.retries.saturating_add(1);
-        }
-        let job = ran.job.clone();
-        let answer = match std::panic::catch_unwind(AssertUnwindSafe(|| handler(job))) {
-            Ok(future) => AssertUnwindSafe(future).catch_unwind().await,
-            Err(payload) => Err(payload),
-        };
-        let answer = answer.unwrap_or_else(|payload| {
-            JobVerdict::Fail(format!("job handler panicked: {}", panic_message(&payload)))
-        });
-        (ran, answer)
+            Settlement::Unchanged => {
+                // As it is in the table.
+                job.retries = stored_retries;
+                AdmittedConsumeOutcome::Abstained {
+                    job,
+                    reason: error.into(),
+                }
+            }
+        })
     }
 }
 
-impl Ran {
-    /// Settle the job and commit.
-    async fn settle(self, end: End) -> Result<ConsumeOutcome, QueuePgError> {
-        let (tx, outcome) = self.mark(end).await?;
-        tx.commit().await?;
-        Ok(outcome)
-    }
-
-    /// Settle the job `processed`, make sure that `children` run in its place,
-    /// and commit all of it at once.
-    async fn split(self, children: &[QueueJob]) -> Result<DequeuedJob, QueuePgError> {
-        let job = self.job.clone();
-        let (mut tx, _) = self.mark(End::Processed).await?;
-        ensure_jobs_after_commit(&mut tx, children).await?;
-        tx.commit().await?;
-        Ok(job)
-    }
-
-    /// Give the job back, unchanged. Returns it as it is in the table.
-    async fn release(self) -> Result<DequeuedJob, QueuePgError> {
-        self.held.release().await?;
-        Ok(DequeuedJob {
-            retries: self.stored_retries,
-            ..self.job
-        })
-    }
-
-    async fn mark(
-        self,
-        end: End,
-    ) -> Result<(Transaction<'static, Postgres>, ConsumeOutcome), QueuePgError> {
-        let job = self.job;
-        let id = job.id.clone();
-        let retries = i64::from(job.retries);
-        let (statement, outcome) = match end {
-            End::Processed => (
-                sqlx::query(self.settle.processed).bind(id).bind(retries),
-                ConsumeOutcome::Processed { job },
-            ),
-            End::Failed(error) if job.retries < job.max_retries => {
-                let delay = calculate_backoff(job.retries);
-                (
-                    sqlx::query(self.settle.retry)
-                        .bind(id)
-                        .bind(retries)
-                        .bind(error)
-                        .bind(i64::try_from(delay.as_secs()).unwrap_or(i64::MAX)),
-                    ConsumeOutcome::RetryScheduled { job, delay },
-                )
-            }
-            End::Failed(error) | End::FailedForGood(error) => (
-                sqlx::query(self.settle.failed)
-                    .bind(id)
-                    .bind(retries)
-                    .bind(error.clone()),
-                ConsumeOutcome::Failed { job, error },
-            ),
-        };
-        Ok((self.held.mark(statement).await?, outcome))
-    }
+/// What the handler decides. A panic fails the job as well: the handler may
+/// already have caused side effects.
+async fn answer_of<H, Fut>(handler: H, job: DequeuedJob) -> JobVerdict
+where
+    H: FnOnce(DequeuedJob) -> Fut,
+    Fut: Future<Output = JobVerdict>,
+{
+    let answer = match std::panic::catch_unwind(AssertUnwindSafe(|| handler(job))) {
+        Ok(future) => AssertUnwindSafe(future).catch_unwind().await,
+        Err(payload) => Err(payload),
+    };
+    answer.unwrap_or_else(|payload| {
+        JobVerdict::Fail(format!("job handler panicked: {}", panic_message(&payload)))
+    })
 }

@@ -1,6 +1,7 @@
 //! The code on PostgreSQL, and those who act beside it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::error::Error as _;
 use std::str::FromStr as _;
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, PoisonError};
@@ -12,7 +13,7 @@ use sqlx::{AssertSqlSafe, Connection as _, PgConnection, PgPool, Row as _};
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 
-use super::super::{hold_unchanged, Hold, InputVersion, UnchangedTorrents, BEGIN_SQL};
+use super::super::{BlockError, InputVersion, UnchangedTorrents};
 use super::gate::Gate;
 use super::histories::{Key, Part, Verb};
 
@@ -129,7 +130,7 @@ impl Database {
             run(&mut admin, copy).await.expect("copy the database");
             let mut copy = database.connect(&database.name).await;
             // No vacuum comes in between. The code runs with a role of its own, because a
-            // policy doesn't stop a superuser.
+            // policy doesn't stop a superuser. It makes a filter of its own.
             let mut setup = format!(
                 "ALTER DATABASE \"{0}\" SET synchronous_commit = off; \
                  CREATE ROLE \"{0}\"; \
@@ -137,6 +138,7 @@ impl Database {
                  GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO \"{0}\"; \
                  INSERT INTO torrent_sources (key, name, created_at, updated_at) \
                    VALUES ('dht', 'DHT', now(), now()) ON CONFLICT DO NOTHING; \
+                 DELETE FROM bloom_filters; \
                  CREATE FUNCTION wait_here() RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN \
                    PERFORM pg_advisory_lock_shared({STOP}); \
                    PERFORM pg_advisory_unlock_shared({STOP}); RETURN true; END $$;",
@@ -176,7 +178,7 @@ impl Database {
     }
 }
 
-type Call = JoinHandle<sqlx::Result<UnchangedTorrents>>;
+type Call = JoinHandle<Result<UnchangedTorrents, BlockError>>;
 
 /// What has become of the call of the code.
 enum Ours {
@@ -213,6 +215,13 @@ pub(super) struct Answers {
     pub(super) deletes: Vec<u8>,
     pub(super) changed: Vec<u8>,
     pub(super) gone: Vec<u8>,
+}
+
+fn with_cause(error: &BlockError) -> String {
+    match error.source() {
+        Some(cause) => format!("{error}: {cause}"),
+        None => error.to_string(),
+    }
 }
 
 fn is_lock_timeout(error: &sqlx::Error) -> bool {
@@ -301,7 +310,7 @@ impl Session {
                     return Ok(());
                 }
                 returned = &mut *call => {
-                    let held = returned.expect("no panic").map_err(|error| error.to_string())?;
+                    let held = returned.expect("no panic").map_err(|error| with_cause(&error))?;
                     self.ours = Ours::Holds(held);
                     self.at = "returned";
                     return Ok(());
@@ -323,7 +332,7 @@ impl Session {
         Err("the code doesn't go on".to_owned())
     }
 
-    pub(super) fn call(&mut self, saves: &[u8], deletes: &[u8], flush: bool) {
+    pub(super) fn call(&mut self, saves: &[u8], deletes: &[u8]) {
         let versions = |torrents: &[u8]| -> BTreeMap<_, _> {
             let there = torrents.iter().map(|torrent| hash(*torrent));
             there
@@ -334,17 +343,7 @@ impl Session {
         self.asked = torrents_of(saves.keys().chain(deletes.keys()));
         let pool = self.pool.clone();
         self.ours = Ours::Runs(tokio::spawn(async move {
-            if !flush {
-                return UnchangedTorrents::begin(&pool, &saves, &deletes).await;
-            }
-            let mut transaction = pool.begin_with(BEGIN_SQL).await?;
-            let held = hold_unchanged(&mut transaction, &deletes, Hold::DeleteOnceFree).await?;
-            Ok(UnchangedTorrents {
-                transaction,
-                saves: Vec::new(),
-                deletes: held.unchanged,
-                changed: held.changed,
-            })
+            UnchangedTorrents::begin(&pool, &saves, &deletes).await
         }));
     }
 
@@ -388,33 +387,33 @@ impl Session {
             }
             self.next().await?;
         }
-        let Ours::Holds(mut held) = std::mem::replace(&mut self.ours, Ours::Nothing) else {
+        let Ours::Holds(held) = std::mem::replace(&mut self.ours, Ours::Nothing) else {
             return Ok(Answers::default());
         };
-        let mut answers = Answers {
-            saves: torrents_of(held.to_save()),
-            deletes: torrents_of(&held.deletes),
-            changed: Vec::new(),
-            gone: Vec::new(),
-        };
-        let write = async {
-            for torrent in &answers.saves {
+        let saved = held.save(async |mut transaction, saves| {
+            for torrent in torrents_of(saves) {
                 for id in [1, 2] {
                     let key = Key {
-                        torrent: *torrent,
+                        torrent,
                         part: Part::Content(id),
                     };
                     let upsert = format!(
                         "{} ON CONFLICT (id) DO UPDATE SET updated_at = now()",
                         key.insert()
                     );
-                    run(held.transaction(), upsert).await?;
+                    run(&mut transaction, upsert).await?;
                 }
             }
-            held.commit().await
+            Ok(())
+        });
+        let saved = (saved.await).map_err(|error: sqlx::Error| error.to_string())?;
+        let written = saved.commit().await.map_err(|error| with_cause(&error))?;
+        let mut answers = Answers {
+            saves: torrents_of(&written.saved),
+            deletes: torrents_of(&written.deleted),
+            changed: torrents_of(&written.changed),
+            gone: Vec::new(),
         };
-        let changed = write.await.map_err(|error| error.to_string())?;
-        answers.changed = torrents_of(&changed);
         let known: BTreeSet<_> = [&answers.saves, &answers.deletes, &answers.changed]
             .into_iter()
             .flatten()

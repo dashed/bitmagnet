@@ -21,6 +21,8 @@
 // echo their module name; the clearer call sites are worth one allow.
 #![allow(clippy::module_name_repetitions)]
 
+use std::time::Duration;
+
 pub mod facets;
 pub mod follow;
 pub mod index;
@@ -39,3 +41,11 @@ pub use bitmagnet_proto::v1 as proto;
 
 pub use schema::Fields;
 pub use server::SearchServer;
+
+/// Both services open an index first, which takes as long as its disk does. So this limit is only for
+/// a start that hangs.
+pub const START_WITHIN: Duration = Duration::from_secs(300);
+
+/// What a stop leaves to the requests that are under way. The backend waits five seconds for a search,
+/// unless somebody sets another limit.
+pub const TIME_FOR_CLIENTS: Duration = Duration::from_secs(20);

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Plants the bugs of a list in the Rust code, one at a time, and runs what has to catch them.
 
+    planted_bugs.py fit                     whether the bugs of all lists still fit the code. Builds nothing
     planted_bugs.py run LIST [K/N] [FILE]   every Nth bug from the Kth on. FILE gets the results
     planted_bugs.py parts LIST              the parts for the machines of planted-bugs.yml, as JSON
     planted_bugs.py helpers LIST [FOLDER]   the programs that its tests start, as JSON, or builds them there
@@ -8,10 +9,13 @@
 
 A list is planted/LIST.toml. It says for each bug what catches it, from before it ran:
 
-    { program = "p", test = "a::b", message = "it is 2" }            a test, and a part of its panic
+    { program = "p", test = "a::b", message = "it is 2" }            a test, and a part of its panic. With
+                                                                     `property` if it runs one for Ephyra
     { program = "p", driver = "t", ends = "diverges", at = "claim" } a driver of a Spock spec, how it ends
                                                                      and at which action
     { program = "p", refused = "is private" }                        the compiler, and a part of its errors
+    { proof = "end_spec", loses = ["no_item_is_lost"] }              the first theorem at which Lean stops, and
+                                                                     promises that have no proof then
 
 Nothing else is good enough, such as another message, a driver that does not start or a test that runs out of
 time. Each test and driver first has to pass without a bug, on the same machine.
@@ -20,6 +24,9 @@ A driver has to leave its model within the first tenth of its runs, or in the fi
 is luck: any change of the model picks other steps. Give such a bug a path of its own, a `test` in the spec
 whose model takes only the steps that lead to it. If it only needs so many runs because of numbers, such as a
 limit that few runs reach, say so in words: `late_because = "…"`.
+
+The last kind is for a crate that Aeneas translates, and proof_controls.py plants those. Here only the tests run.
+A bug with a proof needs a test too: a proof also stops at right code that is written in another way.
 
 A program with a database gets a new one for each run, made from the one in POSTGRES_DSN. HELPERS is the
 folder with the programs that `helpers` built.
@@ -31,7 +38,6 @@ import json
 import os
 import re
 import shlex
-import signal
 import subprocess
 import sys
 import time
@@ -55,6 +61,8 @@ LAKE = 'cd bitmagnet-lean && lake build {0} && cp .lake/build/bin/{0} "$OUT"'
 HELPERS = {
     "go-server": 'CGO_ENABLED=0 go build -o "$OUT" .',
     "go-feed": 'CGO_ENABLED=0 go test -tags integration -c -o "$OUT" ./internal/torznab',
+    "go-jobs": 'CGO_ENABLED=0 go test -tags integration -c -o "$OUT" ./internal/processor/processortest',
+    "go-importer": 'CGO_ENABLED=0 go test -c -o "$OUT" ./internal/importer',
     "lean-batch-planner": LAKE.format("batch-planner"),
     "lean-ensure-job": LAKE.format("ensure-job"),
     "lean-versions": LAKE.format("versions"),
@@ -85,6 +93,8 @@ class Fails(NamedTuple):
     program: str
     test: str
     message: str
+    # Its name in campaigns.txt. The bug is a control for this one, and for no other in the program.
+    property: str | None = None
 
 
 class Leaves(NamedTuple):
@@ -108,6 +118,12 @@ class Refused(NamedTuple):
     test = "the compiler"
 
 
+class Unproven(NamedTuple):
+    """The first theorem at which Lean stops, and promises that lose their proof with it."""
+    proof: str
+    loses: list
+
+
 def as_catch(catch):
     return (Leaves if "driver" in catch else Refused if "refused" in catch else Fails)(**catch)
 
@@ -117,6 +133,8 @@ class Bug(NamedTuple):
     file: str
     edits: list
     caught_by: list
+    # What proof_controls.py checks. In the file these are in `caught_by` too.
+    unproven: list = []
 
 
 class Listed(NamedTuple):
@@ -134,7 +152,8 @@ def read(name):
         listed = tomllib.loads(path.read_text())
         programs = {key: Program(**program) for key, program in listed.pop("programs").items()}
         bugs = [Bug(**bug | {"edits": [Edit(**edit) for edit in bug["edits"]],
-                             "caught_by": [as_catch(catch) for catch in bug["caught_by"]]})
+                             "caught_by": [as_catch(catch) for catch in bug["caught_by"] if "proof" not in catch],
+                             "unproven": [Unproven(**catch) for catch in bug["caught_by"] if "proof" in catch]})
                 for bug in listed.pop("bugs")]
         bugs_on_a_machine = listed.pop("bugs_on_a_machine", BUGS_ON_A_MACHINE)
     except (KeyError, TypeError, tomllib.TOMLDecodeError) as error:
@@ -148,7 +167,11 @@ def read(name):
               for helper in program.helpers.values() if helper not in HELPERS]
     for bug in bugs:
         if not bug.edits or not bug.caught_by:
-            wrong.append(f"{bug.name}: it needs an edit, and something that catches it")
+            wrong.append(f"{bug.name}: it needs an edit, and something that catches it" + (
+                ". A proof also stops at right code that is written in another way, so a test has to notice the "
+                "bug too" if bug.unproven else ""))
+        if len(bug.unproven) > 1 or not all(catch.proof and catch.loses for catch in bug.unproven):
+            wrong.append(f"{bug.name}: name one `proof`, the first that stops, and what it `loses`")
         for catch in bug.caught_by:
             if catch.program not in programs:
                 wrong.append(f"{bug.name}: {catch.program} is not among the programs")
@@ -163,12 +186,41 @@ def read(name):
     return Listed(programs, bugs, bugs_on_a_machine)
 
 
+def has_to_fit(bug):
+    """It says so at once if the bug no longer fits the code."""
+    if not (code := campaigns.WORKSPACE / bug.file).is_file():
+        sys.exit(f"there is no {bug.file}")
+    planted(code.read_text(), bug.edits)
+
+
 def that_fit(name):
-    """The same, if every bug still fits the code. A list that no longer does says so at once."""
+    """The same, if every bug still fits the code."""
     listed = read(name)
     for bug in listed.bugs:
-        planted((campaigns.WORKSPACE / bug.file).read_text(), bug.edits)
+        has_to_fit(bug)
     return listed
+
+
+def fit():
+    """Prints each bug of each list that no longer fits the code. Returns the exit code. Whether a bug is still
+    caught is another question, and only `run` answers it."""
+    lists, bugs, wrong = sorted(LISTS.glob("*")), 0, []
+    for file in lists:
+        try:
+            listed = read(file.name.removesuffix(".toml")).bugs
+        except SystemExit as why:
+            wrong.append(str(why))
+            continue
+        bugs += len(listed)
+        for bug in listed:
+            try:
+                has_to_fit(bug)
+            except SystemExit as why:
+                wrong.append(f"{file.name}: {bug.name}: {why}")
+    if not lists:
+        wrong.append(f"there are no lists in {LISTS}")
+    print(*wrong or [f"All {bugs} bugs of the {len(lists)} lists fit the code."], sep="\n")
+    return 1 if wrong else 0
 
 
 class NotCaught(Exception):
@@ -191,14 +243,9 @@ def short(text):
 
 def output(command, limit, **around):
     """What it prints, if it ends within this many seconds."""
-    running = subprocess.Popen(command, text=True, errors="replace", stdout=subprocess.PIPE,
-                               start_new_session=True, **around)
     try:
-        return running.communicate(timeout=limit)[0]
+        return campaigns.within(limit, command, **around)[0]
     except subprocess.TimeoutExpired:
-        # Also what it started.
-        os.killpg(running.pid, signal.SIGKILL)
-        running.communicate()
         raise NotCaught(f"it still ran after {limit} s") from None
 
 
@@ -466,7 +513,10 @@ def table(name, files):
 
 
 def main():
+    campaigns.end_all_with_this()
     match sys.argv[1:]:
+        case ["fit"]:
+            return fit()
         case ["run", name, *rest] if len(rest) <= 2:
             return run(name, *rest)
         case ["parts", name]:

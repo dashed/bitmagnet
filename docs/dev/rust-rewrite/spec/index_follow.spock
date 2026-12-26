@@ -13,6 +13,10 @@
 // A watermark that is on disk implies that the commits it stands for are on disk. A commit
 // renames a file, and a power cut may undo the rename until the directory is synced. In which
 // order it undoes two renames depends on the filesystem, so nothing here relies on that.
+//
+// `merge-base` prunes old rows of deleted_torrents, and does not know who has read them. So
+// PostgreSQL keeps the time of the newest one that was pruned. A follower whose watermark is
+// earlier has missed a deletion. It says so and stops, until it gets a new index.
 
 const TORRENTS: Nat;
 const LAST: Nat;
@@ -47,10 +51,20 @@ type Design =
     | IgnoresContents
     // Before: the follower goes on without a sync after the commit.
     | SkipsTheSync
+    // Before: the follower does not notice that deletions were pruned.
+    | IgnoresPrunes
+    // It looks when it opens the window, and not again at the end.
+    | LooksFirst
+    // It compares the watermark with the oldest deletion that is left.
+    | TrustsTheOldest
+    // The time of what is pruned is written in a transaction of its own, before the prune.
+    | MarksOutside
 
 const DESIGN: Design;
-// Old rows of deleted_torrents are pruned, however far the index is behind.
+// Old rows of deleted_torrents are pruned, however far the index is behind ..
 const PRUNES: Bool;
+// .. but not before they are this old.
+const MARGIN: Nat;
 
 type Torrent = 0..TORRENTS;
 
@@ -86,6 +100,9 @@ type Phase =
     }
     // A search finds the batch, and a power cut may still take it back.
     | Syncing { since: Time, until: Time, after: Row, rest: Set<Row> }
+    // A backfill builds a new index, which nothing follows yet. `rest` has the torrents that
+    // it has not read.
+    | Building { began: Time, rest: Set<Torrent> }
 
 // How a tick can end early.
 type Failure =
@@ -112,6 +129,9 @@ struct State {
     torrents: Map<Torrent, Write>,
     contents: Map<Torrent, Write>,
     deleted: Map<Torrent, Time>,
+    // The time of the newest row of deleted_torrents that was pruned. PostgreSQL writes it in
+    // the same transaction.
+    pruned: Time,
     // What a search finds.
     index: Map<Torrent, Document>,
     // What a power cut cannot take back.
@@ -120,10 +140,14 @@ struct State {
     // The torrents that the follower has asked the index to refresh.
     asked: Set<Torrent>,
     phase: Phase,
+    // The follower says that it has missed a deletion, and needs a new index.
+    stuck: Bool,
     changes: 0..=CHANGES,
     failures: 0..=FAILURES,
     // The time of each torrent's last change, which pruning does not forget.
     #changed: Map<Torrent, Time>,
+    // The times of all rows that were pruned.
+    #gone: Set<Time>,
 }
 
 fn before(a: Row, b: Row) -> Bool {
@@ -155,21 +179,33 @@ fn is_left(r: Row, after: Option<Row>) -> Bool {
 
 impl State {
     // Every torrent has its documents.
-    action init() -> State {
+    fn start() -> State {
         State {
             now: 0,
             torrents: {t -> (0, 1) for t: Torrent},
             contents: {t -> (0, 1) for t: Torrent},
             deleted: {},
+            pruned: 0,
             index: {t -> (1, if WITH_CONTENTS { 1 } else { 0 }) for t: Torrent},
             on_disk: {t -> (1, if WITH_CONTENTS { 1 } else { 0 }) for t: Torrent},
             watermark: 0,
             asked: {},
             phase: Idle,
+            stuck: false,
             changes: 0,
             failures: 0,
             #changed: {t -> 0 for t: Torrent},
+            #gone: {},
         }
+    }
+
+    action init() -> State {
+        State::start()
+    }
+
+    // A backfill has just begun, and nothing has ever followed.
+    action init_new() -> State {
+        State::start().begin()
     }
 
     // --- What a search should find
@@ -283,11 +319,59 @@ impl State {
         }
     }
 
-    action prune(self, t: Torrent) -> State {
-        require PRUNES && t in self.deleted.keys() && self.deleted[t] < self.now;
+    fn old(self, upto: Time) -> Set<Torrent> {
+        {t for t in self.deleted.keys() if self.deleted[t] <= upto}
+    }
+
+    fn deletion_times(self) -> Set<Time> {
+        {self.deleted[t] for t in self.deleted.keys()}
+    }
+
+    fn may_prune(self, upto: Time) -> Bool {
+        PRUNES && upto + MARGIN <= self.now && self.old(upto) != {}
+    }
+
+    fn mark(self, rows: Set<Torrent>) -> Time {
+        let newest = choose time in {self.deleted[t] for t in rows} {
+            all t in rows {
+                self.deleted[t] <= time
+            }
+        };
+        if newest > self.pruned { newest } else { self.pruned }
+    }
+
+    fn pruned_by(self, rows: Set<Torrent>) -> State {
         Self {
             ..self,
-            deleted: self.deleted.remove(t),
+            deleted: {t -> self.deleted[t] for t in self.deleted.keys() - rows},
+            pruned: self.mark(rows),
+        }
+    }
+
+    // One statement deletes the rows up to a time, whoever sends it.
+    action prune(self, upto: Time) -> State {
+        require self.may_prune(upto);
+        Self {
+            ..self.pruned_by(self.old(upto)),
+            #gone: self.#gone | {self.deleted[t] for t in self.old(upto)},
+        }
+    }
+
+    // It may leave out a row that somebody else is writing, so an older one than the mark can stay.
+    action prune_but(self, upto: Time, left: Torrent) -> State {
+        require self.may_prune(upto) && left in self.old(upto) && self.old(upto) != {left};
+        Self {
+            ..self.pruned_by(self.old(upto) - {left}),
+            #gone: self.#gone | {self.deleted[t] for t in self.old(upto) - {left}},
+        }
+    }
+
+    // The same, and its transaction is rolled back.
+    action prune_in_vain(self, upto: Time) -> State {
+        require self.may_prune(upto);
+        Self {
+            ..self,
+            pruned: if DESIGN == MarksOutside { self.mark(self.old(upto)) } else { self.pruned },
         }
     }
 
@@ -327,20 +411,51 @@ impl State {
         self.now >= LAG && self.now - LAG > self.watermark
     }
 
-    action open(self) -> State {
-        require self.phase == Idle && self.is_behind();
-        let until = self.now - LAG;
-        Self {
-            ..self,
-            phase: Reading { since: self.watermark, until, after: None, rest: {} },
-            watermark: if DESIGN == MovesFirst { until } else { self.watermark },
+    // Whether a deletion after this time may have been pruned.
+    fn has_missed(self, since: Time) -> Bool {
+        if DESIGN == IgnoresPrunes {
+            false
+        } else if DESIGN == TrustsTheOldest {
+            self.deleted.keys() != {}
+            && all t in self.deleted.keys() {
+                self.deleted[t] > since
+            }
+        } else {
+            self.pruned > since
         }
     }
 
-    // Take the next batch, of the next page if this one is done. No page ends the window.
+    // The tick ends, and the watermark stays.
+    fn give_up(self) -> State {
+        Self {
+            ..self,
+            phase: Idle,
+            asked: {},
+            stuck: true,
+        }
+    }
+
+    action open(self) -> State {
+        require self.phase == Idle && self.is_behind();
+        let until = self.now - LAG;
+        if self.has_missed(self.watermark) {
+            self.give_up()
+        } else {
+            Self {
+                ..self,
+                phase: Reading { since: self.watermark, until, after: None, rest: {} },
+                watermark: if DESIGN == MovesFirst { until } else { self.watermark },
+            }
+        }
+    }
+
+    // Take the next batch, of the next page if this one is done. No page ends the window. Rows
+    // can be pruned while the follower reads, so it looks after the last page.
     fn go_on(self, since: Time, until: Time, after: Option<Row>, rest: Set<Row>) -> State {
         let page = if rest == {} { State::page(self.rows(since, until, after)) } else { rest };
-        if page == {} {
+        if page == {} && DESIGN != LooksFirst && self.has_missed(since) {
+            self.give_up()
+        } else if page == {} {
             Self {
                 ..self,
                 phase: Idle,
@@ -435,25 +550,97 @@ impl State {
             ..self,
             phase: Idle,
             asked: {},
+            stuck: false,
             failures: self.failures + 1,
         }
     }
 
+    fn is_building(self) -> Bool {
+        match self.phase {
+            Building { .. } => true,
+            _ => false,
+        }
+    }
+
     action stop(self) -> State {
-        require self.phase != Idle && self.failures < FAILURES;
+        require self.phase != Idle && !self.is_building() && self.failures < FAILURES;
         self.stopped()
     }
 
+    // --- A new index. One that is interrupted is begun again, so it has no failures here.
+
+    fn begin(self) -> State {
+        Self {
+            ..self,
+            index: {},
+            on_disk: {},
+            // It has no watermark file yet.
+            watermark: 0,
+            phase: Building { began: self.now, rest: {t for t: Torrent} },
+            stuck: false,
+        }
+    }
+
+    action rebuild(self) -> State {
+        require self.stuck;
+        self.begin()
+    }
+
+    // It takes its time, and PostgreSQL changes meanwhile.
+    action build(self) -> State {
+        require let Building { began, rest } = self.phase;
+        require rest != {};
+        let t = choose t in rest {
+            all other in rest {
+                t <= other
+            }
+        };
+        let index = if self.has_document(t) {
+            self.index.update(t, self.document(t))
+        } else {
+            self.index
+        };
+        Self {
+            ..self,
+            index,
+            on_disk: index,
+            phase: Building { began, rest: rest - {t} },
+        }
+    }
+
+    // Its watermark lies before its start, for the transactions that were open then.
+    action finish(self) -> State {
+        require let Building { began, rest } = self.phase;
+        require rest == {};
+        Self {
+            ..self,
+            watermark: if began > LAG { began - LAG } else { 0 },
+            phase: Idle,
+        }
+    }
+
     action follow(self) -> State {
-        any { self.open(), self.read(), self.look_up(), self.commit(), self.sync(), self.refuse(), }
+        any {
+            self.open(),
+            self.read(),
+            self.look_up(),
+            self.commit(),
+            self.sync(),
+            self.refuse(),
+            self.rebuild(),
+            self.build(),
+            self.finish(),
+        }
     }
 
     action change(self) -> State {
         any {
             any t: Torrent,
             stamp: Time { self.put(t, stamp), self.classify(t, stamp), self.delete(t, stamp), },
-            any t: Torrent {
-                self.prune(t)
+            any upto: Time { self.prune(upto), self.prune_in_vain(upto), },
+            any upto: Time,
+            left: Torrent {
+                self.prune_but(upto, left)
             },
             self.pass_time(),
         }
@@ -463,10 +650,23 @@ impl State {
         any { self.change(), self.follow(), self.stop(), }
     }
 
+    // An operator begins a new index, with no need. It counts as a failure.
+    action replace(self) -> State {
+        require self.phase == Idle && self.failures < FAILURES;
+        Self {
+            ..self.begin(),
+            failures: self.failures + 1,
+        }
+    }
+
+    action next_or_new(self) -> State {
+        any { self.next(), self.replace(), }
+    }
+
     // The process ends, and what was not synced may be lost: the last commit, and any renames of
     // the watermark file, which the follower never syncs.
     action cut_power(self, keeps_the_commit: Bool, watermark: Time) -> State {
-        require self.failures < FAILURES && watermark <= self.watermark;
+        require self.failures < FAILURES && watermark <= self.watermark && !self.is_building();
         let left = if keeps_the_commit { self.index } else { self.on_disk };
         Self {
             ..self.stopped(),
@@ -491,7 +691,11 @@ impl State {
 
     action take_up(self) -> State {
         require self.phase == Idle && self.is_behind();
-        self.go_on(self.watermark, self.now - LAG, None, {})
+        if self.has_missed(self.watermark) {
+            self.give_up()
+        } else {
+            self.go_on(self.watermark, self.now - LAG, None, {})
+        }
     }
 
     fn with_batch(self, after: Row, is_synced: Bool) -> State {
@@ -513,9 +717,9 @@ impl State {
         require let Asked { since, until, after, rest } = self.phase;
         let is_kept = how in {SyncFails, AnswerLost, SaveFails, KilledAfterCommit};
         let left = if is_kept { self.with_batch(after, how != SyncFails) } else { self };
-        // The file is not written before the last batch.
+        // The file is not written before the last batch, nor if a deletion was missed.
         let next = left.go_on(since, until, Some(after), rest);
-        if how == SaveFails && next.phase != Idle {
+        if how == SaveFails && (next.phase != Idle || next.stuck) {
             Self {
                 ..next,
                 failures: self.failures + 1,
@@ -526,9 +730,13 @@ impl State {
     }
 
     // The process ends between two ticks, and the next one goes on from the same files.
+    // It says nothing before its first tick.
     action restart(self) -> State {
         require self.phase == Idle;
-        self
+        Self {
+            ..self,
+            stuck: false,
+        }
     }
 
     action drive(self) -> State {
@@ -545,6 +753,31 @@ impl State {
                 self.fail(how)
             },
             self.restart(),
+        }
+    }
+
+    action drive_with_prunes(self) -> State {
+        any { self.drive(), any upto: Time { self.prune(upto), self.prune_in_vain(upto), }, }
+    }
+
+    // Only the steps to a prune of what was just read: a window ends at the very time of a
+    // deletion, that row is pruned, and the follower looks again. Chance finds that seldom.
+    action drive_to_the_last_read(self) -> State {
+        any {
+            any t: Torrent {
+                self.delete(t, self.now)
+            },
+            self.take_up(),
+            self.refresh(),
+            any upto: Time {
+                require upto == self.watermark && upto in self.deletion_times();
+                self.prune(upto)
+            },
+            any is_done: Bool {
+                require is_done && self.phase == Idle && !self.is_behind();
+                require !(self.watermark in self.deletion_times());
+                self.pass_time()
+            },
         }
     }
 
@@ -577,8 +810,17 @@ impl State {
 
     // The index has every change up to the watermark.
     fn the_watermark_is_true(self) -> Bool {
-        all t: Torrent {
+        self.is_building()
+        || all t: Torrent {
             self.#changed[t] <= self.watermark ==> self.is_right(t)
+        }
+    }
+
+    // It asks for a new index only if a deletion that it had not read is gone.
+    fn it_is_stuck_for_a_reason(self) -> Bool {
+        self.stuck
+        ==> exists time in self.#gone {
+            time > self.watermark
         }
     }
 
@@ -613,9 +855,13 @@ model pages {
     const WITH_CONTENTS = true;
     const DESIGN = Pages;
     const PRUNES = false;
+    const MARGIN = 2;
     init = State::init;
     next = State::next;
-    invariants = [State::the_watermark_is_true];
+    invariants = [
+        State::the_watermark_is_true,
+        State::it_is_stuck_for_a_reason,
+    ];
     step_properties = [State::it_only_moves_forward];
     properties = [State::the_index_catches_up];
     fairness = [
@@ -713,11 +959,73 @@ model known_limit_a_commit_later_than_the_lag {
     const DESIGN = Pages;
 }
 
-// Rows of deleted_torrents that go before the index has read them leave dead documents.
-model known_limit_pruned_before_it_is_read {
-    ..bug_cuts_a_large_window;
-    const DESIGN = Pages;
+// Deletions are pruned at any moment, and a follower that has missed one gets a new index.
+model a_prune {
+    ..pages;
+    const TORRENTS = 2;
+    const PAGE = 1;
+    const LAST = 6;
     const PRUNES = true;
+    // A new index can have an older watermark than the one before.
+    step_properties = [];
+}
+
+// A new index at any moment. What it has read can be deleted, and that be pruned, before it
+// has a watermark.
+model a_prune_and_a_new_index {
+    ..a_prune;
+    const CHANGES = 2;
+    init = State::init_new;
+    next = State::next_or_new;
+}
+
+// The watermark may go back, behind what was pruned since.
+model a_prune_and_a_power_cut {
+    ..a_prune;
+    const CHANGES = 2;
+    const FAILURES = 2;
+    next = State::next_or_dark;
+}
+
+// As the code was: dead documents stay, and the watermark moves on.
+model bug_ignores_prunes {
+    ..a_prune;
+    const DESIGN = IgnoresPrunes;
+    properties = [];
+    fairness = [];
+    expect = invariant(State::the_watermark_is_true);
+}
+
+model bug_looks_only_first {
+    ..bug_ignores_prunes;
+    const DESIGN = LooksFirst;
+}
+
+model bug_a_new_index_ignores_prunes {
+    ..bug_ignores_prunes;
+    init = State::init_new;
+}
+
+// A prune that is rolled back leaves its mark.
+model bug_marks_outside_the_transaction {
+    ..bug_ignores_prunes;
+    const DESIGN = MarksOutside;
+    expect = invariant(State::it_is_stuck_for_a_reason);
+}
+
+// If all rows were pruned, none is left that says so.
+model bug_trusts_the_oldest_deletion {
+    ..bug_ignores_prunes;
+    const DESIGN = TrustsTheOldest;
+    invariants = [State::the_watermark_is_true];
+}
+
+// Nothing was ever pruned, and the first deletion is later than the watermark.
+model bug_refuses_the_first_deletion {
+    ..bug_ignores_prunes;
+    const DESIGN = TrustsTheOldest;
+    const PRUNES = false;
+    expect = invariant(State::it_is_stuck_for_a_reason);
 }
 
 // The path index, which does not read torrent_contents.
@@ -766,6 +1074,26 @@ model driven_path_cuts {
     ..driven_cuts;
     const BATCH = 2;
     const WITH_CONTENTS = false;
+}
+
+// Deletions are pruned at any moment. A new index is not a step of the driver.
+model driven_prunes {
+    ..driven;
+    const TORRENTS = 2;
+    const PAGE = 1;
+    const PRUNES = true;
+    next = State::drive_with_prunes;
+}
+
+model driven_path_prunes {
+    ..driven_prunes;
+    const WITH_CONTENTS = false;
+}
+
+// A follower that has read all that was pruned goes on.
+model driven_last_read {
+    ..driven_prunes;
+    next = State::drive_to_the_last_read;
 }
 
 model driven_late {
@@ -826,6 +1154,47 @@ test path_follower {
         "changes=3",
         "failures=1",
         "late=1"
+    ];
+}
+
+test main_follower_prunes {
+    ..main_follower;
+    model = driven_prunes;
+    args = [
+        "index=main",
+        "torrents=2",
+        "last=6",
+        "lag=2",
+        "page=1",
+        "batch=1",
+        "changes=3",
+        "failures=1",
+        "late=1",
+        "margin=2"
+    ];
+}
+
+// Refused steps are not tried: this model refuses to let time pass only to keep to its path, and the follower may.
+test main_follower_prunes_what_it_read_last {
+    ..main_follower_prunes;
+    model = driven_last_read;
+    disabled_every = 0;
+}
+
+test path_follower_prunes {
+    ..main_follower;
+    model = driven_path_prunes;
+    args = [
+        "index=path",
+        "torrents=2",
+        "last=6",
+        "lag=2",
+        "page=1",
+        "batch=1",
+        "changes=3",
+        "failures=1",
+        "late=1",
+        "margin=2"
     ];
 }
 
@@ -911,6 +1280,61 @@ test before_the_sync_is_skipped {
         "failures=1",
         "late=1",
         "bug=skips-the-sync"
+    ];
+    expect = diverges;
+}
+
+// Before migration 44, nothing says that a deletion was pruned.
+test before_prunes_are_noticed {
+    ..main_follower_prunes;
+    args = [
+        "index=main",
+        "torrents=2",
+        "last=6",
+        "lag=2",
+        "page=1",
+        "batch=1",
+        "changes=3",
+        "failures=1",
+        "late=1",
+        "margin=2",
+        "bug=cannot-tell"
+    ];
+    expect = diverges;
+}
+
+test bug_trusts_the_oldest {
+    ..main_follower_prunes;
+    args = [
+        "index=main",
+        "torrents=2",
+        "last=6",
+        "lag=2",
+        "page=1",
+        "batch=1",
+        "changes=3",
+        "failures=1",
+        "late=1",
+        "margin=2",
+        "bug=trusts-the-oldest"
+    ];
+    expect = diverges;
+}
+
+test bug_marks_what_was_rolled_back {
+    ..main_follower_prunes;
+    args = [
+        "index=main",
+        "torrents=2",
+        "last=6",
+        "lag=2",
+        "page=1",
+        "batch=1",
+        "changes=3",
+        "failures=1",
+        "late=1",
+        "margin=2",
+        "bug=marks-outside"
     ];
     expect = diverges;
 }

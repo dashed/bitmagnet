@@ -1,0 +1,84 @@
+# What a Rust worker does with a job past its deadline. Go's side of it is in server.go, which these
+# lists can't change: TestHandleJobFailsAnExpiredJobForGood covers it.
+
+[programs.queue_pg]
+cargo = "-p bitmagnet-queue --test queue_pg"
+databases = { BITMAGNET_QUEUE_TEST_DATABASE_URL = "bitmagnet_queue_test" }
+
+[programs.expired_jobs]
+spec = "expired_jobs"
+
+[[bugs]]
+name = "an expired job is tried again, as before"
+file = "crates/bitmagnet-queue/src/settlement.rs"
+edits = [
+  { old = "            return ends(Refused::Expired);\n", new = """
+            return Begun::Ends {
+                why: Refused::Expired,
+                settlement: Settlement::Retry { retries: self.retries, wait_seconds: 26 },
+            };
+""" },
+]
+caught_by = [
+  { program = "queue_pg", test = "an_expired_job_fails_for_good_whichever_way_it_is_claimed", message = 'before its deadline", "failed after 0 retries' },
+  { program = "expired_jobs", driver = "expired_jobs_in_both_workers", ends = "diverges", at = "polls" },
+]
+
+[[bugs]]
+name = "an expired job runs"
+file = "crates/bitmagnet-queue/src/settlement.rs"
+edits = [
+  { old = "        if self.expired {\n", new = "        if false && self.expired {\n" },
+]
+caught_by = [
+  { program = "queue_pg", test = "an_expired_job_fails_for_good_whichever_way_it_is_claimed", message = "the handler of an expired job ran" },
+  { program = "expired_jobs", driver = "expired_jobs_in_both_workers", ends = "diverges", at = "polls" },
+]
+
+[[bugs]]
+name = "an expired job counts as one more try"
+file = "crates/bitmagnet-queue/src/settlement.rs"
+edits = [
+  { old = "            return ends(Refused::Expired);\n", new = """
+            return Begun::Ends {
+                why: Refused::Expired,
+                settlement: Settlement::Failed { retries: self.retries + 1 },
+            };
+""" },
+]
+caught_by = [
+  { program = "queue_pg", test = "an_expired_job_fails_for_good_whichever_way_it_is_claimed", message = "failed after 1 retries: the job did not complete before its deadline" },
+  { program = "expired_jobs", driver = "expired_jobs_in_both_workers", ends = "diverges", at = "polls" },
+]
+
+[[bugs]]
+name = "a job with a deadline counts as expired before it"
+file = "crates/bitmagnet-queue/src/claim.rs"
+edits = [
+  { old = "deadline IS NOT NULL AND deadline < clock_timestamp() AS deadline_exceeded", new = "deadline IS NOT NULL AS deadline_exceeded" },
+]
+caught_by = [
+  { program = "queue_pg", test = "an_expired_job_fails_for_good_whichever_way_it_is_claimed", message = 'right: ["processed after 2 retries", "empty", "empty"]' },
+]
+
+[[bugs]]
+name = "the claim of a worker beside Go does not see the deadline"
+file = "crates/bitmagnet-queue/src/process_torrent_pg.rs"
+edits = [
+  { old = """
+       deadline IS NOT NULL AND deadline < clock_timestamp() AS deadline_exceeded \\
+FROM queue_jobs \\
+WHERE queue = 'process_torrent' AND status IN ('pending','retry') \\
+  AND run_after <= clock_timestamp() \\
+  AND priority <= $2 \\
+""", new = """
+       false AS deadline_exceeded \\
+FROM queue_jobs \\
+WHERE queue = 'process_torrent' AND status IN ('pending','retry') \\
+  AND run_after <= clock_timestamp() \\
+  AND priority <= $2 \\
+""" },
+]
+caught_by = [
+  { program = "queue_pg", test = "an_expired_job_fails_for_good_whichever_way_it_is_claimed", message = "admission: Organic { max_priority: 0 }" },
+]
