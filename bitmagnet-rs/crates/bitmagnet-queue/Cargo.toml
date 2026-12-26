@@ -26,9 +26,9 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+bitmagnet-campaign = { path = "../bitmagnet-campaign" }
 anyhow = { workspace = true }
 # tests/lean_batch_planner: generated calls, for the planner and its Lean definition.
-ephyra = "=0.0.1"
 tokio = { workspace = true, features = ["test-util"] }
 
 # A program that the driver of queue_cleanup.spock starts.

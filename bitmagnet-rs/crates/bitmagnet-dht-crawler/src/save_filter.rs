@@ -192,7 +192,11 @@ pub(crate) mod tests {
         let torrent = DhtPersistTorrentRequest {
             info_hash: v1.into(),
             source_node_addr: SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 6_881)),
-            meta_info: Arc::new(parse_info_bytes(v1, raw.as_bytes()).expect("a hybrid")),
+            meta_info: Arc::new(
+                parse_info_bytes(v1, raw.as_bytes())
+                    .expect("a hybrid")
+                    .into(),
+            ),
         };
         (torrent, v1.into(), v2)
     }
