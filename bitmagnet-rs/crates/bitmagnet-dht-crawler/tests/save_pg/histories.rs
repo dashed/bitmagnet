@@ -64,6 +64,8 @@ struct Save {
     groups: BTreeSet<usize>,
     /// The torrents come in the opposite order.
     is_reversed: bool,
+    /// The batch is only the first of them. No other one gets so small that it can end as unknown.
+    is_one: bool,
     /// The first tries, whichever part of the batch they are about.
     troubles: Vec<Trouble>,
     /// How many milliseconds pass before each commit.
@@ -187,6 +189,7 @@ fn history(g: &mut Source) -> History {
             .map(|_| Save {
                 groups: g.draw(&groups()),
                 is_reversed: g.draw(&gens::bool()),
+                is_one: g.draw(&gens::int(0..=3)) == 0,
                 troubles: if g.draw(&gens::bool()) {
                     g.draw(&gens::vec(trouble()).len(1..=5))
                 } else {
@@ -314,6 +317,9 @@ impl Stage {
         if save.is_reversed {
             batch.reverse();
         }
+        if save.is_one {
+            batch.truncate(1);
+        }
         let mut troubles = save.troubles.iter().copied();
         let mut expected = Counted::default();
         // The next one is the last.
@@ -383,6 +389,9 @@ impl Stage {
                 End::Again => parts.push(part),
                 End::Halved => {
                     happened("a batch is halved");
+                    if part.unheard {
+                        happened("a batch in doubt is halved");
+                    }
                     expected.halved += 1;
                     // The first one is next.
                     parts.extend(part.halves().into_iter().rev());
@@ -579,6 +588,7 @@ fn every_change_is_read_in_the_end() {
         "a crawler waits for the other",
         "a batch is saved",
         "a batch is halved",
+        "a batch in doubt is halved",
         "a torrent is refused",
         "an unknown outcome",
         "a crawler is killed",
