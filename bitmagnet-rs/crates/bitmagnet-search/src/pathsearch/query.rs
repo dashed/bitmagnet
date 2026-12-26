@@ -3,15 +3,14 @@
 use std::collections::HashSet;
 
 use anyhow::Context;
-use tantivy::collector::{Count, MultiCollector};
 use tantivy::query::{BooleanQuery, BoostQuery, EmptyQuery, Occur, Query, TermQuery};
 use tantivy::schema::{Field, IndexRecordOption, Value};
 use tantivy::tokenizer::TokenStream;
-use tantivy::{DocAddress, Index, IndexReader, Order, Searcher, TantivyDocument, Term};
+use tantivy::{Index, IndexReader, TantivyDocument, Term};
 
-use crate::pathsearch::best::{Best, By};
+use crate::best::{self, By};
 use crate::pathsearch::schema::{Fields, PATH_TOKENIZER};
-use crate::proto::{PathCandidate, PathCandidatesRequest, PathCandidatesResponse, SortBy};
+use crate::proto::{PathCandidate, PathCandidatesRequest, PathCandidatesResponse};
 
 const DEFAULT_LIMIT: usize = 50;
 const DEFAULT_OVERSAMPLE: usize = 200;
@@ -63,14 +62,17 @@ pub fn run_path_candidates(
     let query = build_path_query(index, fields, &request.query);
     let searcher = reader.searcher();
     let limit = candidate_limit(request.limit, request.oversample);
-    let (candidates, candidate_total) = if limit == 0 {
-        (Vec::new(), searcher.search(&*query, &Count)? as u64)
-    } else {
-        collect_candidates_and_count(&searcher, fields, &*query, limit, &request.sort)?
-    };
+    let by = By::new(&request.sort, &["seeders", "size", "files_count"]);
+    let info_hash = |torrent: &TantivyDocument| info_hash(fields, torrent);
+    let (hits, total) = best::page(&searcher, &*query, by, 0..limit, info_hash)?;
+    let candidates = hits.into_iter().map(|hit| PathCandidate {
+        info_hash: hit.id,
+        score: hit.score,
+        sort_value: hit.sort_value,
+    });
     Ok(PathCandidatesResponse {
-        candidates,
-        candidate_total,
+        candidates: candidates.collect(),
+        candidate_total: total as u64,
         estimated: true,
     })
 }
@@ -213,63 +215,9 @@ fn candidate_limit(limit: u32, oversample: u32) -> usize {
     limit.saturating_add(oversample).min(MAX_CANDIDATES)
 }
 
-fn order(sort: &[SortBy]) -> By {
-    let Some(first) = sort.first() else {
-        return By::Score;
-    };
-    let order = if first.descending {
-        Order::Desc
-    } else {
-        Order::Asc
-    };
-    match first.field.as_str() {
-        "seeders" => By::U64("seeders", order),
-        "size" => By::U64("size", order),
-        "files_count" => By::U64("files_count", order),
-        "published_at" => By::I64("published_at", order),
-        _ => By::Score,
-    }
-}
-
-/// Collect the ranked page and its matching-document total in one Tantivy
-/// traversal. Running `Count` and [`Best`] through separate `search` calls
-/// evaluates the same ngram query twice; `MultiCollector` preserves both fruits
-/// while sharing the segment walk and scoring work.
-fn collect_candidates_and_count(
-    searcher: &Searcher,
-    fields: &Fields,
-    query: &dyn Query,
-    limit: usize,
-    sort: &[SortBy],
-) -> anyhow::Result<(Vec<PathCandidate>, u64)> {
-    let by = order(sort);
-    let mut collectors = MultiCollector::new();
-    let best = collectors.add_collector(Best { by, limit });
-    let count = collectors.add_collector(Count);
-    let mut fruits = searcher.search(query, &collectors)?;
-    let candidate_total = count.extract(&mut fruits) as u64;
-
-    let mut found = best.extract(&mut fruits);
-    // The index stores neighbours together, and there can be many that are equal to the last.
-    found.sort_unstable_by_key(|it| it.address);
-    let mut found = found
-        .into_iter()
-        .map(|it| Ok((info_hash(searcher, fields, it.address)?, it)))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    found.sort_unstable_by(|(left, a), (right, b)| a.place(left).cmp(&b.place(right)));
-    found.truncate(limit);
-
-    let candidates = found.into_iter().map(|(info_hash, it)| PathCandidate {
-        info_hash,
-        score: it.score,
-        sort_value: it.sort_value(by),
-    });
-    Ok((candidates.collect(), candidate_total))
-}
-
-fn info_hash(searcher: &Searcher, fields: &Fields, addr: DocAddress) -> anyhow::Result<Vec<u8>> {
-    let doc: TantivyDocument = searcher.doc(addr)?;
-    doc.get_first(fields.info_hash)
+fn info_hash(fields: &Fields, torrent: &TantivyDocument) -> anyhow::Result<Vec<u8>> {
+    torrent
+        .get_first(fields.info_hash)
         .and_then(|v| v.as_bytes())
         .map(<[u8]>::to_vec)
         .context("pathsearch hit missing stored info_hash")

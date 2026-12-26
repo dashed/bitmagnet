@@ -90,7 +90,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [A read with two statements gets the first answer that comes and leaves neither running, and slow reads don't take the connections from each other](#second-statement) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [A connection on which PostgreSQL no longer answers soon loses its place in the pool, and whoever waits for one gets on or hears in time that there is none](#silent-connections) | L1, L2, L3 | L4 | P1 |
 | Queue | [Whatever moment of a job PostgreSQL falls silent at, the poll ends, no connection is lost, the job is settled or free again, and the worker says that it is done only if it is](#silent-claims) | L1, L2, L3 | L5 | P2 |
-| Search and storage | [Equal candidates of the path index keep their order when it writes a torrent again or merges its files](#path-index-order) | L1, L3 | L5 | P2 |
+| Search and storage | [Equal torrents keep their order in the path index and in the main index when a torrent is written again or files are merged](#path-index-order) | L1, L3 | L5 | P2 |
 | Search and storage | [Each page of the Torznab feed is right or an error, and pages neither skip nor repeat a torrent while none is added or deleted](#torznab-pages) | none | L3 | P1 |
 | Search and storage | [How many files a torrent has is one answer for all: the number saved with it, else that of its summary, else the length of its list](#file-count) | L3 | L3 | P2 |
 | Search and storage | [If a search for words has more hits than are ranked, all its pages come from the same newest ones, and a page behind them is an error and not the end](#newest-hits) | L1, L2, L3 | L3 | P1 |
@@ -1346,23 +1346,23 @@ Whatever moment of a job PostgreSQL falls silent at, the poll ends, no connectio
 
 ### path-index-order
 
-Equal candidates of the path index keep their order when it writes a torrent again or merges its files.
+Equal torrents keep their order in the path index and in the main index when a torrent is written again or files are merged.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-search/src/pathsearch/best.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-search/src/best.rs`
 - **Programs:** `bitmagnet-search`
-- **Choke points:** Semguard's rule [`path-index-order`](../../../bitmagnet-rs/.semguard/rules/path-index-order.dl); `\bTopDocs\b` only in `bitmagnet-search/src/query.rs`
-- **Ways around it:** The main index still sorts with Tantivy's own collector.
-- **Now:** L1, L3. The drivers run the real path index in memory. No level 2: each case of the model has a few dozen states at most, so that it holds in all of them says little.
+- **Choke points:** Semguard's rule [`path-index-order`](../../../bitmagnet-rs/.semguard/rules/path-index-order.dl); `\bTopDocs\b` only in tests
+- **Ways around it:** none known
+- **Now:** L1, L3. The drivers run both real indexes in memory. No level 2: each case of the model has a few dozen states at most, so that it holds in all of them says little.
 - **Specification:** `docs/dev/rust-rewrite/spec/path_pages.spock`
 - **Evidence:** `model path_pages::*`, `driver path_pages::*`
 - **Evidence from elsewhere:** `generated path_scores`: It searches as the server does, and this owner sorts what is found. The same text comes in the order of the info hashes, although its scores differ in their last bits
 - **Runs too, and counts for no level:** `test follow_pg::cases::a_torrent_that_is_written_again_keeps_its_place_in_the_path_index`
-- **Refused:** L3: 2 in the same campaigns; 3 bugs planted in the code by [`planted/path-order.toml`](spec/planted/path-order.toml), when somebody starts them
+- **Refused:** L3: 3 in the same campaigns; 6 bugs planted in the code by [`planted/path-order.toml`](spec/planted/path-order.toml), when somebody starts them
 - **Bounds:** The drivers have four torrents with one text. 300 generated indexes have the same text in up to eight files, in which other parts of it are frequent. Scores are rounded to about a thousandth, and two of the same text can still lie on both sides of a step. Relevance changes as the index grows. See [the README](spec/README.md#pages-of-the-path-index).
 - **Missing:** The order for every set of documents, sizes and limits. For level 2, a model with more torrents, pages and changes.
 - **Architecture:** Which documents are kept is decided by a function that knows no Tantivy.
 - **Way to L5:** Kani or Aeneas on that function.
-- **Done when:** A limit that is applied before the info hashes are compared is refused by the proof.
+- **Done when:** A limit that is applied before the IDs are compared is refused by the proof.
 
 ### torznab-pages
 

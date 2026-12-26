@@ -1386,6 +1386,13 @@ driver path_pages::by_size                        works  ok in 40 runs, 4 of 4 a
 driver path_pages::by_time                        works  ok in 40 runs, 4 of 4 actions
 driver path_pages::before_by_place                works  diverges at State::write_again in order
 driver path_pages::bug_real_index_by_last_update  works  diverges at State::write_again in order
+driver path_pages::main_by_relevance              works  ok in 40 runs, 4 of 4 actions
+driver path_pages::main_by_relevance_two_at_a_time  works  ok in 40 runs, 4 of 4 actions
+driver path_pages::main_by_a_word_that_all_have   works  ok in 40 runs, 4 of 4 actions
+driver path_pages::main_by_seeders                works  ok in 40 runs, 4 of 4 actions
+driver path_pages::main_by_size                   works  ok in 40 runs, 4 of 4 actions
+driver path_pages::main_by_time                   works  ok in 40 runs, 4 of 4 actions
+driver path_pages::before_main_by_place           works  diverges at State::write_again in order
 
 driver parquet_publish::one_after_another           works  ok in 60 runs, 7 of 7 actions
 driver parquet_publish::sealed_folded_and_merged    works  ok in 60 runs, 7 of 7 actions

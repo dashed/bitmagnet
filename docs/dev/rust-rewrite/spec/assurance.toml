@@ -1698,26 +1698,25 @@ target = 5
 id = "path-index-order"
 rules = ["path-index-order"]
 part = "Search and storage"
-promise = "Equal candidates of the path index keep their order when it writes a torrent again or merges its files"
-owner = ["bitmagnet-rs/crates/bitmagnet-search/src/pathsearch/best.rs"]
+promise = "Equal torrents keep their order in the path index and in the main index when a torrent is written again or files are merged"
+owner = ["bitmagnet-rs/crates/bitmagnet-search/src/best.rs"]
 spec = ["docs/dev/rust-rewrite/spec/path_pages.spock"]
 programs = ["bitmagnet-search"]
 levels = [1, 3]
-state = "The drivers run the real path index in memory. No level 2: each case of the model has a few dozen states at most, so that it holds in all of them says little."
+state = "The drivers run both real indexes in memory. No level 2: each case of the model has a few dozen states at most, so that it holds in all of them says little."
 evidence = ["model path_pages::*", "driver path_pages::*", "generated path_scores", "test follow_pg::cases::a_torrent_that_is_written_again_keeps_its_place_in_the_path_index"]
 planted = ["planted/path-order.toml"]
 bounds = "The drivers have four torrents with one text. 300 generated indexes have the same text in up to eight files, in which other parts of it are frequent. Scores are rounded to about a thousandth, and two of the same text can still lie on both sides of a step. Relevance changes as the index grows. See [the README](spec/README.md#pages-of-the-path-index)."
-bypasses = "The main index still sorts with Tantivy's own collector."
 missing = "The order for every set of documents, sizes and limits. For level 2, a model with more torrents, pages and changes."
 change = "Which documents are kept is decided by a function that knows no Tantivy."
 technique = "Kani or Aeneas on that function."
-accept = "A limit that is applied before the info hashes are compared is refused by the proof."
+accept = "A limit that is applied before the IDs are compared is refused by the proof."
 priority = "P2"
 target = 5
 [guarantee.elsewhere]
 "generated path_scores" = "It searches as the server does, and this owner sorts what is found. The same text comes in the order of the info hashes, although its scores differ in their last bits"
 [guarantee.only_in]
-'\bTopDocs\b' = ["bitmagnet-search/src/query.rs"]
+'\bTopDocs\b' = []
 
 [[guarantee]]
 id = "torznab-pages"
