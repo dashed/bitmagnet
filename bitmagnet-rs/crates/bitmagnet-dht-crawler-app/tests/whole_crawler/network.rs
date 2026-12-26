@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bitmagnet_crawler_network::{
-    filter_of, Directory, Hash, HashOf, PeerDoes, Range, Speaks, Value, World,
+    filter_of, Directory, Hash, HashOf, PeerDoes, Range, Shape, Speaks, Value, World,
 };
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::task::JoinSet;
@@ -24,6 +24,16 @@ const SAMPLES: usize = 20;
 const NODES: usize = 8;
 /// A crawler waits for four seconds.
 const LATE: Duration = Duration::from_secs(6);
+
+/// How many nodes there are besides those of the world. They answer in time, and know of no torrent.
+///
+/// Both crawlers ask a node for hashes only if it has answered nothing for five seconds. By the same rule they
+/// ask for its neighbours, ten nodes a second, those first that have answered nothing for the longest time. Among
+/// a few nodes that question can come first every time. Then nobody is asked for hashes again, for minutes. With
+/// so many it comes to each node only every seven seconds, so there is time for the other one.
+pub(crate) const COMPANY: usize = 70;
+// Five seconds, and one until a crawler looks again.
+const _: () = assert!(COMPANY / 10 > 5 + 1);
 
 /// What a hash that nobody has starts with.
 const RUMOUR: [u8; 12] = *b"nobody has: ";
@@ -97,7 +107,10 @@ pub(crate) struct Places {
 }
 
 pub(crate) struct Played {
+    /// With the [`COMPANY`], which comes last.
     pub(crate) world: World,
+    /// How many nodes the world has without it.
+    own_nodes: usize,
     pub(crate) directory: Directory,
     places: Places,
     began: Instant,
@@ -112,10 +125,20 @@ pub(crate) struct Network {
 
 impl Network {
     /// Everybody listens when this returns.
-    pub(crate) async fn start(world: World, places: Places) -> io::Result<Self> {
+    pub(crate) async fn start(mut world: World, places: Places) -> io::Result<Self> {
+        let own_nodes = world.nodes.len();
+        let company = Shape {
+            // No world has it, so the IDs are others.
+            seed: 70_070,
+            nodes: COMPANY,
+            torrents: 0,
+            ..Shape::default()
+        };
+        world.nodes.extend(company.world().nodes);
         let played = Arc::new(Played {
             directory: Directory::of(&world),
             world,
+            own_nodes,
             places,
             began: Instant::now(),
             seen: Mutex::default(),
@@ -258,7 +281,12 @@ impl Played {
         }
     }
 
+    /// What the company is asked is not written down, because the world says nothing about it.
     fn note(&self, event: Event) {
+        if matches!(event, Event::Asked(_, node, _) | Event::Answers(node) if node >= self.own_nodes)
+        {
+            return;
+        }
         let at = self.began.elapsed();
         self.seen.lock().unwrap().events.push((at, event));
     }

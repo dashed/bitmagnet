@@ -13,6 +13,7 @@ bitmagnet-common = { path = "../bitmagnet-common" }
 # rather than copying the tokenizer.
 bitmagnet-fts = { path = "../bitmagnet-fts" }
 serde.workspace = true
+rmp.workspace = true
 rmp-serde.workspace = true
 zstd.workspace = true
 thiserror.workspace = true
