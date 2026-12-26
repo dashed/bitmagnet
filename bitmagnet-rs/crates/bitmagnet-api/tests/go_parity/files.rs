@@ -18,16 +18,16 @@ use std::ops::ControlFlow;
 use std::time::Duration;
 
 use anyhow::{ensure, Context as _, Result};
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::{assert_seen, run, Refusal, Seen};
 use bitmagnet_proto::v1::{FileFilters, FileHit, FileSortBy};
-use ephyra::prelude::*;
-use ephyra::TestResult;
 use serde_json::{json, Value};
 
 use crate::database::some_of;
 use crate::indexes::{Contents, Indexed, Indexes};
 use crate::library::{files, library, Library};
 use crate::recorded::Request;
-use crate::{differences, reached, Differences, Sides, ALL};
+use crate::{differences, Differences, Sides, ALL};
 
 /// What the React app selects.
 const FILES: &str = "query($input: FileSearchInput!) {
@@ -311,6 +311,7 @@ struct Both<'a> {
     indexes: &'a Indexes,
     it: &'a Scenario,
     found: Differences,
+    seen: Seen,
 }
 
 impl Both<'_> {
@@ -375,7 +376,7 @@ impl Both<'_> {
         let go = self.go(FILES, asked.graphql(asked.offset(), asked.limit));
         let go = go.await?;
         if status != 200 {
-            classify(true, "an order that nobody can give");
+            self.seen.count(true, "an order that nobody can give");
             self.both_refuse("no files", asked, status, &go);
             return Ok(());
         }
@@ -387,23 +388,25 @@ impl Both<'_> {
         let items = list(&rust["items"])?;
         let it = self.it;
         let two_contents = |file: &Value| it.has_two_contents(&file["infoHash"]);
-        classify(!items.is_empty(), "files on the page");
-        classify(rust["total"]["count"] == 0, "no file matches");
-        classify(rust["hasNextPage"] == true, "another page of files");
-        classify(
+        self.seen.count(!items.is_empty(), "files on the page");
+        self.seen
+            .count(rust["total"]["count"] == 0, "no file matches");
+        self.seen
+            .count(rust["hasNextPage"] == true, "another page of files");
+        self.seen.count(
             items.iter().any(two_contents),
             "a file of a torrent with two contents",
         );
         let level = items.windows(2).any(|two| two[0]["size"] == two[1]["size"]);
-        classify(level, "files that have the same size");
+        self.seen.count(level, "files that have the same size");
         let (by, _) = asked.order.unwrap_or(("size", true));
-        classify(true, format!("files by {by}"));
+        self.seen.count(true, format!("files by {by}"));
 
         let all = if rust["backend"] == "path_index" {
-            classify(true, "files from the index of paths");
+            self.seen.count(true, "files from the index of paths");
             self.compare_path_index(asked, go, &rust).await?
         } else {
-            classify(true, "files from the index of files");
+            self.seen.count(true, "files from the index of files");
             self.compare_file_index(asked, go, &rust)?
         };
         // A wrong page may have no last one.
@@ -474,7 +477,7 @@ impl Both<'_> {
             "backend": "file_index",
         });
         if asked.suits_the_index_of_paths() {
-            classify(true, "the index of paths has no answer");
+            self.seen.count(true, "the index of paths has no answer");
             expected["fallback"] = json!("candidates_unreadable");
         }
         self.differ("index of files", &expected, rust);
@@ -489,16 +492,18 @@ impl Both<'_> {
             let more = json!(hits.len() > end);
             self.differ("Go's next page", &go["hasNextPage"], &more);
         }
-        classify(some_are_gone, "a file whose torrent is gone");
-        classify(
+        self.seen
+            .count(some_are_gone, "a file whose torrent is gone");
+        self.seen.count(
             hits.len() > WINDOW && end >= WINDOW,
             "a page at the end of the window, and more match",
         );
-        classify(
+        self.seen.count(
             items.is_empty() && rust["hasNextPage"] == true,
             "an empty page before the last one",
         );
-        classify(!asked.has_a_filter(), "a search without any filter");
+        self.seen
+            .count(!asked.has_a_filter(), "a search without any filter");
         Ok(window.iter().filter(there).map(hit_alone).collect())
     }
 
@@ -526,7 +531,7 @@ impl Both<'_> {
         let page = self.go(PATHS, groups(asked.offset(), asked.limit)).await?;
         let all = self.go(PATHS, groups(0, ALL)).await?;
         let (Ok(page), Ok(all)) = (&page, &all) else {
-            classify(true, "no paths without the index of paths");
+            self.seen.count(true, "no paths without the index of paths");
             self.both_refuse("no paths", asked, status, &page);
             return Ok(());
         };
@@ -539,9 +544,12 @@ impl Both<'_> {
         });
         self.differ("paths", &expected, &rust);
         let shared = |group: &Value| list(&group["infoHashes"]).is_ok_and(|all| all.len() > 1);
-        classify(rust["items"] != json!([]), "paths on the page");
-        classify(rust["hasNextPage"] == true, "another page of paths");
-        classify(all.iter().any(shared), "a path that two torrents have");
+        self.seen
+            .count(rust["items"] != json!([]), "paths on the page");
+        self.seen
+            .count(rust["hasNextPage"] == true, "another page of paths");
+        self.seen
+            .count(all.iter().any(shared), "a path that two torrents have");
         Ok(())
     }
 
@@ -553,18 +561,21 @@ impl Both<'_> {
         let go = go.await?;
         let own = self.indexes.suggestions(text, limit);
         let one_letter = text.chars().count() < 2;
-        classify(own.is_some(), "suggestions of the index itself");
+        self.seen
+            .count(own.is_some(), "suggestions of the index itself");
         if one_letter {
             self.differ("Go and one letter", &json!(true), &json!(go.is_err()));
         } else if status != 200 {
-            classify(true, "no suggestions without the index of paths");
+            self.seen
+                .count(true, "no suggestions without the index of paths");
             self.both_refuse("no suggestions", asked, status, &go);
             return Ok(());
         }
         let suggestions = match (own, go) {
             (Some(own), _) => json!(own),
             (None, Ok(go)) => {
-                classify(go["suggestions"] != json!([]), "suggestions from the files");
+                self.seen
+                    .count(go["suggestions"] != json!([]), "suggestions from the files");
                 go["suggestions"].clone()
             }
             (None, Err(_)) if one_letter => return Ok(()),
@@ -668,25 +679,19 @@ fn both_find_the_same_files() {
         .seed(20_261_225)
         .tests(DATABASES)
         .no_regressions();
-    let report = check(&config, scenario.with_shrink(shrink), |it: Scenario| {
+    let report = run(&config, scenario.with_shrink(shrink), |it: Scenario| {
         let mut both = Both {
             sides: &sides,
             indexes: &indexes,
             it: &it,
             found: Differences::new(),
+            seen: Seen::nothing(),
         };
         let compared = sides.runtime.block_on(both.compare());
         compared.expect("both servers answer");
-        if both.found.is_empty() {
-            return TestResult::Pass;
-        }
-        let text = both
-            .found
-            .iter()
-            .map(|(part, both)| format!("{part}: {both}"));
-        TestResult::fail(text.collect::<String>())
+        let found = both.found.into_iter();
+        Refusal::of(found.map(|(part, both)| Refusal::new(format!("{part}:"), both)))?;
+        Ok(both.seen)
     });
-    println!("{report}");
-    report.assert_passed();
-    reached(&report, AT_LEAST);
+    assert_seen(&report, AT_LEAST.iter().copied());
 }
