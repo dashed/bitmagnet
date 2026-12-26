@@ -323,8 +323,8 @@ one, in the same order.
 | 11. So is one that only a busy peer has, in its second turn, if there is time for two turns of each peer.             | `what_a_busy_peer_has_is_saved`                          |
 | 12. A lookup blocks a hash only if a peer has sent its metadata, and only for that.                                   | `a_lookup_blocks_only_for_the_metadata`                  |
 
-2, 10 and 11 are there so that code that refuses everything, or gives up early, would not pass. `Spec.lean` also shows that
-the specification itself gives each torrent exactly one end, and that some torrent of each version is saved.
+2, 10 and 11 are there so that code that refuses everything, or gives up early, would not pass. `Spec.lean` also shows
+that the specification itself gives each torrent exactly one end, and that some torrent of each version is saved.
 
 **Left out of the translation:** the derived `Debug`.
 
@@ -333,8 +333,9 @@ the specification itself gives each torrent exactly one end, and that some torre
 - **That the facts are true of the metadata** is not proven here: its version, the length of the name, whether all names
   are UTF-8 without a zero byte, the size of all files and their number.
 - **What the crawler does with the answer** is not in the crate: that it saves, asks the next peer or writes the block.
-- **The loop is written by hand** in Lean, with one answer of each peer for each of its turns. In Rust it is in the crawler, with the network
-  in it. When the time is up, and that a lookup breaks off when the crawler stops, belongs there.
+- **The loop is written by hand** in Lean, with one answer of each peer for each of its turns. In Rust it is in the
+  crawler, with the network in it. When the time is up, and that a lookup breaks off when the crawler stops, belongs
+  there.
 - 10 and 11 take for granted that all who have the hash have the same metadata.
 - **That these are the right rules** is no question for a proof. The three that block a hash are those of the Go app.
 
