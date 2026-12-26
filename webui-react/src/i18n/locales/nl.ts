@@ -192,7 +192,6 @@ const nl = {
       reprocessLocalSearch: "Match inhoud via lokale zoekopdracht",
       reprocessOrphansOnly: "Verwerk alleen verweesde torrents",
       reprocessPending: "Taken in wachtrij gezet",
-      reprocessPurge: "Wis wachtrijtaken",
       title: "Beheerder",
     },
     facets: {

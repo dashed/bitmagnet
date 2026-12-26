@@ -1160,6 +1160,7 @@ test path_follower {
 test main_follower_prunes {
     ..main_follower;
     model = driven_prunes;
+    disabled_every = 10;
     args = [
         "index=main",
         "torrents=2",
@@ -1184,6 +1185,7 @@ test main_follower_prunes_what_it_read_last {
 test path_follower_prunes {
     ..main_follower;
     model = driven_path_prunes;
+    disabled_every = 10;
     args = [
         "index=path",
         "torrents=2",
@@ -1201,6 +1203,8 @@ test path_follower_prunes {
 test main_follower_power_cuts {
     ..main_follower;
     model = driven_cuts;
+    // The driver refuses a cut before the first window, too.
+    disabled_every = 10;
     args = [
         "index=main",
         "torrents=2",
@@ -1217,6 +1221,8 @@ test main_follower_power_cuts {
 test path_follower_power_cuts {
     ..main_follower;
     model = driven_path_cuts;
+    // The driver refuses a cut before the first window, too.
+    disabled_every = 10;
     args = [
         "index=path",
         "torrents=2",

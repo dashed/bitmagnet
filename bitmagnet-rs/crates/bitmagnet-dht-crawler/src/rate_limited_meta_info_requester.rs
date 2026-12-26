@@ -7,13 +7,13 @@ use std::future::ready;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bitmagnet_dht::{DhtOutboundRateLimiter, DhtRateLimitWaitError, Id20};
+use bitmagnet_dht::{DhtOutboundRateLimiter, DhtRateLimitWaitError, Id20, NotAsked};
 use bitmagnet_metadata_rules::Reason;
 use tokio::time::Instant;
 
 use crate::budget::DhtHeldInfo;
 use crate::request_meta_info::{DhtMetaInfoAnswer, DhtMetaInfoFailure, TIME_FOR_ONE_HASH};
-use crate::DhtMetaInfoRequester;
+use crate::{DhtMetaInfoRequester, DhtPeerWireMetaInfoRequester};
 
 pub(crate) const METAINFO_RATE_LIMIT_INTERVAL: Duration = Duration::from_millis(500);
 /// A request that waits keeps one of the places of the crawler, so no address has more than two that
@@ -36,6 +36,13 @@ impl<R> DhtRateLimitedMetaInfoRequester<R> {
         )
         .expect("the fixed metainfo limiter is faster than the DHT default");
         Self { requester, limiter }
+    }
+}
+
+impl DhtRateLimitedMetaInfoRequester<DhtPeerWireMetaInfoRequester> {
+    /// Whom this and its clones did not ask.
+    pub(crate) fn not_asked(&self) -> NotAsked {
+        NotAsked::new(&self.limiter, self.requester.door())
     }
 }
 
@@ -88,8 +95,10 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
     use std::sync::{Arc, Mutex};
 
+    use bitmagnet_dht::NotAskedSnapshot;
+
     use super::*;
-    use crate::{DhtPeerWireMetaInfoRequester, DhtPeerWireMetaInfoRequesterError};
+    use crate::DhtPeerWireMetaInfoRequesterError;
 
     #[derive(Clone, Default)]
     struct RecordingRequester {
@@ -345,7 +354,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn limiter_runs_before_the_inner_ipv4_only_check() {
+    async fn the_limiter_comes_before_the_door_and_both_count() {
         let requester =
             DhtRateLimitedMetaInfoRequester::new(DhtPeerWireMetaInfoRequester::new(id(0x20)));
         let peer = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 6_881);
@@ -355,7 +364,7 @@ mod tests {
                 .cause::<DhtPeerWireMetaInfoRequesterError>()
                 .is_some_and(|error| matches!(
                     error,
-                    DhtPeerWireMetaInfoRequesterError::UnsupportedAddressFamily(_)
+                    DhtPeerWireMetaInfoRequesterError::Refused(_)
                 )));
         }
 
@@ -365,16 +374,32 @@ mod tests {
         });
         tokio::task::yield_now().await;
         assert!(!fifth.is_finished());
-        tokio::time::advance(METAINFO_RATE_LIMIT_INTERVAL).await;
+        let counts = |waiting, busy, not_public| NotAskedSnapshot {
+            waiting,
+            busy,
+            not_public,
+        };
+        assert_eq!(requester.not_asked().snapshot(), counts(1, 0, 4));
+        // The sixth has the last place in the line.
+        let sixth = requester.request(id(8), peer);
+        let seventh = async {
+            let error = requester.request(id(9), peer).await.unwrap_err();
+            assert_eq!(error.reason(), Reason::Busy);
+            assert_eq!(
+                error.cause::<DhtRateLimitWaitError>(),
+                Some(&DhtRateLimitWaitError::WouldExceedDeadline)
+            );
+            assert_eq!(requester.not_asked().snapshot(), counts(2, 1, 4));
+        };
+        let (sixth, ()) = tokio::join!(biased; sixth, seventh);
+        sixth.expect_err("the door refuses it");
+        assert_eq!(requester.not_asked().snapshot(), counts(0, 1, 6));
         let error = fifth
             .await
             .expect("fifth IPv6 task")
             .expect_err("inner requester still rejects IPv6");
         assert!(error
             .cause::<DhtPeerWireMetaInfoRequesterError>()
-            .is_some_and(|error| matches!(
-                error,
-                DhtPeerWireMetaInfoRequesterError::UnsupportedAddressFamily(_)
-            )));
+            .is_some_and(|error| matches!(error, DhtPeerWireMetaInfoRequesterError::Refused(_))));
     }
 }

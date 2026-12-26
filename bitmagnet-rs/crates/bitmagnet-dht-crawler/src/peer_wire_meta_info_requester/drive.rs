@@ -13,7 +13,7 @@ use std::io::{BufRead as _, ErrorKind, Write as _};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use bitmagnet_dht::{Id20, Reach};
+use bitmagnet_dht::{Door, Id20, Reach};
 use bitmagnet_metadata_exchange::PIECE_SIZE;
 use bitmagnet_metainfo::ParseInfoError;
 use serde_json::{json, Value};
@@ -162,7 +162,8 @@ impl DhtPeerWireMetaInfoRequester {
             panic!("{address} is not an IPv4 address");
         };
         let connection = async {
-            let opened = Reach::Anybody.connect(address).await;
+            let passed = Door::new(Reach::Anybody).pass(address).unwrap();
+            let opened = passed.connect().await;
             opened.map_err(|source| Error::Connect { peer, source })
         };
         self.request_ipv4_with_connector(info_hash, peer, connection)

@@ -164,7 +164,6 @@ const ca = {
       reprocessLocalSearch: "Fes conicidir a través d'una cerca local",
       reprocessOrphansOnly: "Processa només els torrents orfes",
       reprocessPending: "Tasques encuades",
-      reprocessPurge: "Purga les cues de tasques",
       title: "Administració",
     },
     facets: {

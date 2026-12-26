@@ -697,6 +697,7 @@ mod tests {
         // Twice, so that the table finds it by its address too, see `KTableCore`.
         let _ = table.put_node(node(9));
         let _ = table.put_node(node(9));
+        let _ = table.put_node(node(9));
         let request = DhtInfoHashTriageRequest {
             info_hash: id(7),
             source_node_addr: node(9).addr,

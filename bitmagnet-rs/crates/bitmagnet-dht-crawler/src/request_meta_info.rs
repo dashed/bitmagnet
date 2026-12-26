@@ -1432,57 +1432,124 @@ mod tests {
         }
     }
 
-    /// The first peer fails in this way, and the second takes longer than the time that is left. Only
-    /// a busy address counts for less than the time: the hash had its turn.
+    /// When two peers give different reasons, the higher one in REASONS decides how the
+    /// hash rests. Check that the crawler saw each answer, including a refusal that ends
+    /// the lookup before a busy peer gets another turn.
     #[tokio::test(start_paused = true)]
-    async fn it_says_how_a_lookup_ends_whose_time_is_up() {
+    async fn of_two_reasons_it_gives_the_first() {
         use bitmagnet_dht::DhtWhichHashesRest;
         use DhtPeerWireMetaInfoRequesterError::{Budget, Parse};
 
-        type Fails = fn() -> DhtMetaInfoFailure;
-        // How the lookup ends, and if it counts as late, as failed or as refused.
-        let cases: [(Fails, &str, [u64; 3]); 4] = [
-            (|| peer_failed("peer failed"), "failed", [1, 0, 0]),
-            (busy, "failed", [1, 0, 0]),
-            (|| Budget(BudgetError::NoRoom).into(), "no_room", [0, 1, 0]),
-            // Nobody else is asked then.
-            (
-                || Parse(ParseInfoError::TooLarge).into(),
-                "unreadable",
-                [0, 0, 1],
-            ),
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Peer {
+            /// It has the metadata of the hash, but nobody can read that.
+            Unreadable,
+            /// It can be read but cannot be saved.
+            Refused,
+            /// There is no memory for its metadata.
+            NoRoom,
+            /// It is busy once. In its second turn it says nothing until the time is up.
+            Silent,
+            /// It is busy in both turns.
+            Busy,
+            Fails,
+        }
+        use Peer::{Busy, Fails, NoRoom, Refused, Silent, Unreadable};
+        /// With the end of the lookup.
+        const REASONS: [(Peer, &str); 6] = [
+            (Unreadable, "unreadable"),
+            (Refused, "unreadable"),
+            (NoRoom, "no_room"),
+            // The hash had its turn, so it rests like one whose peers all fail.
+            (Silent, "failed"),
+            (Busy, "busy"),
+            (Fails, "failed"),
         ];
-        for (fails, end, counted) in cases {
+
+        let mut cases = Vec::new();
+        for (at, (first, end)) in REASONS.into_iter().enumerate() {
+            cases.push((vec![first], first, end));
+            for (second, _) in REASONS.into_iter().skip(at + 1) {
+                cases.push((vec![first, second], first, end));
+                cases.push((vec![second, first], first, end));
+            }
+        }
+        // A peer with the metadata ends the lookup at once. A busy peer before it gets
+        // no second turn. The silent peer only falls silent on its second turn, so only
+        // count pairs in which it gets that turn and all earlier answers were noticed.
+        cases.retain(|(peers, ..)| {
+            peers.len() == 1 || !matches!(peers[0], Unreadable | Refused | Silent)
+        });
+        assert_eq!(cases.len(), 6 + 3 * 5);
+
+        for (peers, reason, end) in cases {
+            let answers = peers.clone();
+            let was_silent = AtomicBool::new(false);
             let (input, worker, stats, _output, _) = worker(
                 1,
                 requester(move |_, peer| {
-                    Box::pin(async move {
-                        if peer != addr(1) {
-                            pending::<()>().await;
+                    let peer = answers[usize::from(peer.port() - 10_000)];
+                    let error: DhtMetaInfoFailure = match peer {
+                        Unreadable => Parse(ParseInfoError::TooLarge).into(),
+                        Refused => refused(ParseInfoError::Refused(Reason::Odd(
+                            bitmagnet_metadata_rules::Odd {
+                                hash: true,
+                                size: false,
+                                files: false,
+                            },
+                        ))),
+                        NoRoom => Budget(BudgetError::NoRoom).into(),
+                        Silent if was_silent.swap(true, TestOrdering::Relaxed) => {
+                            return Box::pin(pending());
                         }
-                        Err(fails())
-                    })
+                        Silent | Busy => busy(),
+                        Fails => peer_failed("peer failed"),
+                    };
+                    Box::pin(ready(Err(error)))
                 }),
                 successful_blocker(),
             );
             let tried = DhtTriedInfoHashes::new(Some(DhtWhichHashesRest::Count));
-            input
-                .send(request(1, vec![addr(1), addr(2)]))
-                .await
-                .unwrap();
+            let addrs = (0..).map(addr).take(peers.len()).collect();
+            input.send(request(1, addrs)).await.unwrap();
             drop(input);
+            let began = Instant::now();
             worker
                 .telling(Lookups::heard_by(tried.clone()))
                 .run(pending())
                 .await;
 
-            let case = fails().to_string();
+            let case = format!("{peers:?}");
+            let stats = stats.snapshot();
+            let refused = u64::from(matches!(reason, Unreadable | Refused));
+            let how_many =
+                |of: &[Peer]| peers.iter().filter(|peer| of.contains(peer)).count() as u64;
+            assert_eq!(
+                (
+                    stats.request_attempts_failed,
+                    stats.request_attempts_no_memory,
+                    stats.peer_occurrences_busy,
+                    stats.request_attempts_succeeded,
+                    stats.peer_occurrences_skipped,
+                    began.elapsed() >= TIME_FOR_ONE_HASH,
+                ),
+                (
+                    how_many(&[NoRoom, Silent, Fails]),
+                    how_many(&[NoRoom]),
+                    how_many(&[Busy]) * (1 - refused),
+                    refused,
+                    how_many(&[Busy]) * refused,
+                    peers.contains(&Silent),
+                ),
+                "not all of {case} was noticed"
+            );
             let ends = tried.counts().lookups.into_iter();
             let ends: Vec<_> = ends.filter(|(_, count)| *count > 0).collect();
             assert_eq!(ends, [(["as_before", "0", end], 1)], "{case}");
-            let stats = stats.snapshot();
-            let counts = [stats.out_of_time, stats.all_peers_failed, stats.refused];
-            assert_eq!(counts, counted, "{case}");
+            let is_time = u64::from(reason == Silent);
+            assert_eq!(stats.out_of_time, is_time, "{case}");
+            assert_eq!(stats.refused, refused, "{case}");
+            assert_eq!(stats.all_peers_failed, 1 - is_time - refused, "{case}");
             assert_normal_conservation(stats);
         }
     }

@@ -189,7 +189,7 @@ caught_by = [
 ]
 
 [[bugs]]
-name = "peers are still asked when the time is up"
+name = "the rest of the peers are asked when the time is up"
 file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
 edits = [
   { old = "let is_too_late = || Instant::now() >= until;", new = "let is_too_late = || Instant::now() > until;" },

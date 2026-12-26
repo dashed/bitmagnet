@@ -85,7 +85,7 @@ caught_by = [
 name = "the next part counts as waiting because the last one did"
 file = "crates/bitmagnet-db/src/save_in_parts.rs"
 edits = [
-  { old = "(waits, pauses) = (None, 0);", new = "pauses = 0;" },
+  { old = "(waits, pauses) = (None, Pauses::new(self.first_pause));", new = "pauses = Pauses::new(self.first_pause);" },
 ]
 caught_by = [
   { program = "db", test = "save_in_parts::tests::each_part_starts_with_the_first_pause_and_only_one_that_ends_stops_waiting", message = "left: (Some(0ns), Some(0ns)) right: (Some(0ns), None)" },
@@ -105,7 +105,7 @@ caught_by = [
 name = "a half waits as long as the whole batch did"
 file = "crates/bitmagnet-db/src/save_in_parts.rs"
 edits = [
-  { old = "                    open.push(current.split_off(first as usize));\n                    pauses = 0;\n", new = "                    open.push(current.split_off(first as usize));\n" },
+  { old = "                    open.push(current.split_off(first as usize));\n                    pauses = Pauses::new(self.first_pause);\n", new = "                    open.push(current.split_off(first as usize));\n" },
 ]
 caught_by = [
   { program = "db", test = "save_in_parts::tests::each_part_starts_with_the_first_pause_and_only_one_that_ends_stops_waiting", message = "left: (Some(0ns), Some(0ns)) right: (Some(0ns), None)" },
@@ -313,9 +313,9 @@ caught_by = [
 
 [[bugs]]
 name = "without a pause nobody can stop it between two tries"
-file = "crates/bitmagnet-db/src/save_in_parts.rs"
+file = "crates/bitmagnet-db/src/pauses.rs"
 edits = [
-  { old = "                    yield_now().await;\n", new = "" },
+  { old = "            tokio::task::yield_now().await;\n", new = "" },
 ]
 caught_by = [
   { program = "db", test = "save_in_parts::tests::also_without_a_pause_it_can_be_dropped_between_two_tries", message = "[([0], \"saved\")]" },
