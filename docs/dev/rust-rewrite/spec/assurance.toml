@@ -1499,6 +1499,7 @@ needs = ["[#239](https://github.com/dashed/bitmagnet/issues/239)", "[#52](https:
 
 [[guarantee]]
 id = "deletions"
+rules = ["deletions"]
 part = "Classification and deletion"
 promise = "A torrent that the classifier deletes goes away, and no other, nor one that changed since it was read"
 owner = ["bitmagnet-rs/crates/bitmagnet-blocking/src/deletion.rs", "bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs", "bitmagnet-rs/crates/bitmagnet-blocking/src/filter.rs"]
