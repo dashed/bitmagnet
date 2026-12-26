@@ -7,7 +7,6 @@
 //! that have every torrent, and somebody who deletes torrents.
 
 use std::collections::BTreeMap;
-use std::error::Error;
 use std::io::{BufRead as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -22,7 +21,7 @@ use bitmagnet_dht::{
     DhtInfoHashTriageRequest, Id20,
 };
 use bitmagnet_dht_crawler::{
-    dht_persist_torrent_channel, DhtInfoHashBlockFilter, DhtInfoHashTriageWorker,
+    dht_persist_torrent_channel, DhtInfoHashBlockFilter, DhtInfoHashTriageWorker, DhtLookupError,
     DhtPersistTorrentRequest, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
     DhtPersistTorrentWorkerExit, DhtPersistTorrentWorkerStatsHandle, DhtSaveFilter,
     DhtTorrentTriageLookup, PgBlockedTorrents, PgDhtTorrentBatchWriter, PgDhtTorrentTriageLookup,
@@ -79,10 +78,7 @@ struct Filter {
 
 #[async_trait]
 impl DhtInfoHashBlockFilter for Filter {
-    async fn filter(
-        &self,
-        info_hashes: &[Id20],
-    ) -> Result<Vec<Id20>, Box<dyn Error + Send + Sync>> {
+    async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, DhtLookupError> {
         let blocked = PgBlockedTorrents::new(self.pool.clone());
         let mut allowed = blocked.filter(info_hashes).await?;
         allowed.retain(|hash| !self.wrong_about.lock().unwrap().contains(hash));
@@ -91,7 +87,11 @@ impl DhtInfoHashBlockFilter for Filter {
             Mistake::BlocksAlthoughThereIsARow => {
                 for (asked_for, all) in &self.asked_for {
                     if !all.iter().all(|hash| allowed.contains(hash)) {
-                        delete_and_block(&self.pool, &[model_hash(*asked_for)]).await?;
+                        delete_and_block(&self.pool, &[model_hash(*asked_for)])
+                            .await
+                            .map_err(|error| DhtLookupError::Unusable {
+                                source: error.into(),
+                            })?;
                     }
                 }
             }

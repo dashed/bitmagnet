@@ -197,7 +197,7 @@ impl Recorder {
     }
 
     async fn record_with(
-        mut observer: Observer,
+        observer: Observer,
         run: &str,
         torrents: Vec<Torrent>,
     ) -> Result<Self, RecordError> {
