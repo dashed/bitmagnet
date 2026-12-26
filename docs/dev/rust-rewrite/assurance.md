@@ -1092,7 +1092,7 @@ A search for files or paths shows what the indexes and the database have, each f
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/files.rs`, `bitmagnet-rs/crates/bitmagnet-service/src/file_index.rs`, `bitmagnet-rs/crates/bitmagnet-search-serve/src/composer.rs`
 - **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
 - **Ways around it:** none known
-- **Now:** none. **No level yet**: neither this comparison nor the list `planted/files.toml` has run.
+- **Now:** none. The real server and Go's give the same answers. **That gives no level 3 yet**, because the list `planted/files.toml` has not run.
 - **Evidence:** `generated file_search_parity`, `test go_parity::files::both_find_the_same_files`
 - **Asks the real server for:** `POST /api/files/search`, `POST /api/files/paths/search`, `POST /api/files/paths/suggest`
 - **Refused:** 9 bugs planted in the code by [`planted/files.toml`](spec/planted/files.toml), when somebody starts them
