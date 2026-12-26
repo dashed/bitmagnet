@@ -164,6 +164,8 @@ model crawler_save::bug_saves_nothing                                    invaria
 model crawler_save::bug_takes_silence_for_success                        invariant State::answers_are_true
 model crawler_save::bug_takes_silence_for_failure                        invariant State::answers_are_true
 model crawler_save::bug_forgets_that_it_heard_nothing                    invariant State::answers_are_true
+model crawler_save::bug_the_parts_forget_that_it_heard_nothing           invariant State::answers_are_true
+model crawler_save::bug_a_batch_in_doubt_ends_as_a_whole                 invariant State::no_torrent_is_lost_because_of_another
 model crawler_save::bug_does_not_divide                                  invariant State::no_torrent_is_lost_because_of_another
 model crawler_save::bug_does_not_ask                                     invariant State::no_torrent_is_lost_while_nothing_can_be_saved
 model crawler_save::bug_asks_before_the_try                              invariant State::no_torrent_is_lost_while_nothing_can_be_saved
@@ -1313,7 +1315,7 @@ generated blocked_histories       passed 80 tests, seed 20261224
     reached killed in its commit; killed while it waited; refused
     reached two deletions of one torrent succeed
 generated crawler_saves           passed 60 tests, seed 20261224
-    reached a batch is halved; a batch is saved; a crawler is killed
+    reached a batch in doubt is halved; a batch is halved; a batch is saved; a crawler is killed
     reached a crawler waits for the other; a torrent is refused; an unknown outcome
 generated crawler_rows            passed 200 tests, seed 20261224
     reached a torrent of version 2 is saved; a torrent that is there gets its new name

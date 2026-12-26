@@ -453,15 +453,15 @@ A stop takes no longer than its limit, the work has its share of it, and a pod i
 
 A torrent is saved together with a job that will read it, or not at all, and one that can't be saved costs no other.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/batch_write.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`, `bitmagnet-rs/crates/bitmagnet-db/src/save_in_parts.rs`, `bitmagnet-rs/crates/bitmagnet-db/src/save_error.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/batch_write.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** Semguard's rule [`crawler-save`](../../../bitmagnet-rs/.semguard/rules/crawler-save.dl); `INSERT INTO (public\.)?torrents\b` only in `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`; `(?<!:)\bSaved\(` only in `bitmagnet-dht-crawler/src/batch_write.rs`
+- **Choke points:** Semguard's rule [`save-outcome`](../../../bitmagnet-rs/.semguard/rules/save-outcome.dl); `INSERT INTO (public\.)?torrents\b` only in `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`; `(?<!:)\bSaved\(` only in `bitmagnet-dht-crawler/src/batch_write.rs`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_save.spock`
 - **Evidence:** `model crawler_save::*`, `driver crawler_save::*`
 - **Runs too, and counts for no level:** `generated crawler_saves`, `generated crawler_rows`
-- **Refused:** L2: 15 in the same campaigns; L3: 5 in the same campaigns
+- **Refused:** L2: 17 in the same campaigns; L3: 5 in the same campaigns
 - **Bounds:** Two torrents and up to three batches in the model, so a batch is halved once. The generated runs have batches of up to 180 torrents.
 - **Missing:** For level 5, that function and the proof about it.
 - **Architecture:** What the writer does after each answer of the database becomes a function without a database and without a clock, in a crate of its own.
@@ -1210,7 +1210,7 @@ A page never shows an old answer as if it were the one to its question, and neve
 | Abstraction | Rules out | Now | Next |
 | --- | --- | --- | --- |
 | **A transaction with a limit and three answers**<br>`bitmagnet-db/src/bounded.rs` | A lost reply taken for success or for a rollback, a read that writes, a statement that hangs, a limit that somebody forgot | In use for reads, in which PostgreSQL refuses to write, for the cleanup of the queue, for both writers of the crawler, and as `Write` for the worker's save and deletion of torrents. Two answers only for `sqlx`, which is why the others have to move. | The claim. GraphQL's go with [#44](https://github.com/dashed/bitmagnet/issues/44). |
-| **A batch that is saved in parts**<br>`bitmagnet-db/src/save_in_parts.rs` | One bad item that costs the others, a batch given up because the database was busy, one that may be saved and is counted as refused, an item that ends twice or never | No program uses it yet. What follows from a try is decided in `bitmagnet-save-tries`, which is made so that it can be translated into Lean. `save_error.rs` says what an error means. | The writers of the importer, with its next pull request for [#40](https://github.com/dashed/bitmagnet/issues/40). Then those of the crawler, with [#230](https://github.com/dashed/bitmagnet/issues/230). They have a loop of their own until then. |
+| **A batch that is saved in parts**<br>`bitmagnet-db/src/save_in_parts.rs` | One bad item that costs the others, a batch given up because the database was busy, one that may be saved and is counted as refused, an item that ends twice or never | Both writers of the crawler use it. What follows from a try is decided in `bitmagnet-save-tries`, which is made so that it can be translated into Lean. `save_error.rs` says what an error means. | The writers of the importer, with its next pull request for [#40](https://github.com/dashed/bitmagnet/issues/40). |
 | **One order for all locks**<br>`bitmagnet-db/src/write.rs` | Two transactions that wait for each other, also through a third one or through a second connection of the same program | The worker saves and deletes classified torrents with it. A step for a lock that comes too early doesn't compile. | The crawler's saves, the other deletions, the claim, and the importer. Then a rule that nobody begins a transaction that writes in another way. |
 | **A job for a change**<br>`bitmagnet-queue/src/producer_pg.rs` | A change that no job reads, a batch that fails because an equal job waits, two programs that disagree on what a duplicate is | One function in the database, so that Go and Rust share it, and rights can enforce it. | Every writer moves to it, and roles lose the right to insert jobs in any other way. |
 | **One loop for all queues**<br>`bitmagnet-queue/src/worker.rs` | A claim after a stop, a retry without a pause, a worker that ends on its first error | The batch worker and the `process_torrent` worker use it. The cleanup is a step of it. | Every new queue worker starts on it. |

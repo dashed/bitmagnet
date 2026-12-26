@@ -42,8 +42,8 @@ guarantees = ["commit-outcome"]
 name = "A batch that is saved in parts"
 owner = "bitmagnet-rs/crates/bitmagnet-db/src/save_in_parts.rs"
 rules_out = "One bad item that costs the others, a batch given up because the database was busy, one that may be saved and is counted as refused, an item that ends twice or never"
-state = "No program uses it yet. What follows from a try is decided in `bitmagnet-save-tries`, which is made so that it can be translated into Lean. `save_error.rs` says what an error means."
-next = "The writers of the importer, with its next pull request for [#40](https://github.com/dashed/bitmagnet/issues/40). Then those of the crawler, with [#230](https://github.com/dashed/bitmagnet/issues/230). They have a loop of their own until then."
+state = "Both writers of the crawler use it. What follows from a try is decided in `bitmagnet-save-tries`, which is made so that it can be translated into Lean. `save_error.rs` says what an error means."
+next = "The writers of the importer, with its next pull request for [#40](https://github.com/dashed/bitmagnet/issues/40)."
 guarantees = ["crawler-save"]
 
 [[abstraction]]
@@ -623,10 +623,10 @@ target = 5
 
 [[guarantee]]
 id = "crawler-save"
-rules = ["crawler-save"]
+rules = ["save-outcome"]
 part = "DHT crawler"
 promise = "A torrent is saved together with a job that will read it, or not at all, and one that can't be saved costs no other"
-owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/batch_write.rs"]
+owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs", "bitmagnet-rs/crates/bitmagnet-db/src/save_in_parts.rs", "bitmagnet-rs/crates/bitmagnet-db/src/save_error.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/batch_write.rs"]
 spec = ["docs/dev/rust-rewrite/spec/crawler_save.spock"]
 programs = ["bitmagnet-dht-crawler-app"]
 levels = [1, 2, 3]
@@ -641,7 +641,7 @@ target = 5
 needs = ["[#230](https://github.com/dashed/bitmagnet/issues/230)", "[#231](https://github.com/dashed/bitmagnet/issues/231)", "queue-covers-change", "[#39](https://github.com/dashed/bitmagnet/issues/39)"]
 [guarantee.only_in]
 'INSERT INTO (public\.)?torrents\b' = ["bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"]
-# One place decides what is saved, and a scrape needs that `Saved`. Which answers are unknown is in the rule above.
+# A scrape needs a `Saved`. Semguard sees to it that only a lost commit is an unknown outcome.
 '(?<!:)\bSaved\(' = ["bitmagnet-dht-crawler/src/batch_write.rs"]
 
 [[guarantee]]

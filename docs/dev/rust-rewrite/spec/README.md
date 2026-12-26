@@ -699,8 +699,9 @@ batch too. Now it asks of each error what that says about the batch:
 | Anything else, such as a connection that breaks | It saves the same batch again. After three times it halves it |
 
 A torrent that is not refused is given up only if PostgreSQL can save something else at that moment. If
-a commit got no reply, the batch may be saved. Then it is not halved, and counts as unknown if no later
-try succeeds.
+a commit got no reply, the batch may be saved. It is tried again and halved like any other, as it makes no
+difference whether a torrent is saved twice. But no later error can say that one of its torrents is not
+saved: it ends as saved, or as unknown.
 
 Before it saves, it asks which torrents of the batch are blocked, and which are there under another hash.
 A question has a minute for its answer. Without one it asks again, for as long as it takes, as nobody can
@@ -732,6 +733,9 @@ by the Rust queue, with a handler that only reads the torrents. What is saved is
 connections. Five `bug_` tests must fail: a crawler that loses its batch to an active job, one that saves
 nothing, one each that takes a missing reply for success and success for a missing reply, and one that
 saves without an answer.
+
+Two `bug_` models are about a batch that may be saved: one forgets that when it is halved, and the other
+gives it up as a whole, so that one refused torrent costs the rest.
 
 Two generated campaigns are beside it. In `crawler_saves` two crawlers, two workers and others who ask
 for jobs run at once on real batches of up to 180 torrents, with failing statements, lost replies, kills,
