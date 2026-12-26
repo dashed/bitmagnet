@@ -2,6 +2,7 @@ package dhtcrawler
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,11 +13,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bitmagnet-io/bitmagnet/internal/concurrency"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/dht/ktable"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/time/rate"
 )
 
 // limitsOracleEnv makes the test binary answer questions instead of testing.
@@ -100,24 +101,27 @@ func serveLimitsOracle(in io.Reader, out io.Writer) error {
 	return lines.Err()
 }
 
-// turns asks the library that the server's query limiter uses. Limiter.Wait has the same decision inside,
-// but only for the present.
+// turns asks the limiter that the server has for its queries.
 func turns(request limitsRequest) []*int64 {
-	limiter := rate.NewLimiter(rate.Every(time.Duration(request.Interval)*time.Millisecond), request.Burst)
+	clock := &oracleClock{}
+	limiter := concurrency.NewKeyedLimiterWithClock(
+		clock,
+		time.Duration(request.Interval)*time.Millisecond,
+		request.Burst,
+		time.Duration(request.LongestWait)*time.Millisecond,
+	)
 	start := time.Unix(1_000_000, 0)
 	waits := make([]*int64, len(request.AsksAt))
 
 	for i, at := range request.AsksAt {
-		now := start.Add(time.Duration(at) * time.Millisecond)
-		turn := limiter.ReserveN(now, 1)
-		wait := turn.DelayFrom(now)
+		clock.now = start.Add(time.Duration(at) * time.Millisecond)
+		clock.waited = 0
 
-		if wait > time.Duration(request.LongestWait)*time.Millisecond {
-			turn.CancelAt(now)
+		if limiter.Wait(context.Background(), "192.0.2.1") != nil {
 			continue
 		}
 
-		nanos := wait.Nanoseconds()
+		nanos := clock.waited.Nanoseconds()
 		waits[i] = &nanos
 	}
 
@@ -163,6 +167,20 @@ func nodesThatAreDue(request limitsRequest) nodesToAsk {
 	}
 
 	return nodesToAsk{Due: places(len(request.Nodes)), Asked: places(request.Limit)}
+}
+
+// oracleClock doesn't wait, and only says for how long it would have to.
+type oracleClock struct {
+	now    time.Time
+	waited time.Duration
+}
+
+func (c *oracleClock) Now() time.Time { return c.now }
+
+func (c *oracleClock) Sleep(_ context.Context, wait time.Duration) error {
+	c.waited = wait
+
+	return nil
 }
 
 func TestLimitsOracleAnswers(t *testing.T) {

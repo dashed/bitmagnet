@@ -2,6 +2,8 @@ bitmagnet_blob_consistency_checks_total{}
 bitmagnet_blob_consistency_errors_total{}
 bitmagnet_blob_consistency_last_check_at{}
 bitmagnet_blob_consistency_last_error_at{}
+bitmagnet_dht_server_limiter_refused_total{}
+bitmagnet_dht_server_limiter_waiting{}
 bitmagnet_dht_server_query_concurrency{query}
 bitmagnet_dht_server_query_duration_seconds{query}
 bitmagnet_dht_server_query_error_total{query}
@@ -31,6 +33,8 @@ bitmagnet_meta_info_requester_concurrency{}
 bitmagnet_meta_info_requester_duration_seconds{}
 bitmagnet_meta_info_requester_error_total{}
 bitmagnet_meta_info_requester_held_bytes{}
+bitmagnet_meta_info_requester_limiter_refused_total{}
+bitmagnet_meta_info_requester_limiter_waiting{}
 bitmagnet_meta_info_requester_no_room_total{reason}
 bitmagnet_meta_info_requester_refused_addresses_total{}
 bitmagnet_meta_info_requester_success_total{}

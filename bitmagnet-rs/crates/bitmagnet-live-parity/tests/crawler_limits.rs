@@ -229,15 +229,14 @@ fn both_refuse_the_same_queries() {
         burst: u64,
         longest_wait: u64,
     }
-    // Most of them in the first seconds, so that the line gets long. After 20 seconds, the limiter
-    // forgets an address, and that needs Go's real clock.
+    // Most of them in the first seconds, so that the line gets long.
     let at = gens::frequency(vec![
         (
             3,
             BoxGen::new(gens::int(0..=3u64).map(|second| second * 1_000)),
         ),
         (3, BoxGen::new(gens::int(0..=2_000u64))),
-        (1, BoxGen::new(gens::int(0..=19_999u64))),
+        (1, BoxGen::new(gens::int(0..=59_999u64))),
     ]);
     let report = run(
         &config("turns_to_ask", 1_000),
