@@ -2630,7 +2630,8 @@ is counted before its commit is noticed. All lives of a crawler have the same da
 - It is killed during a save, before the server gets the commit, and after it.
 - The database refuses connections for about a minute. Go gives up a batch, and the test wants to see that:
   it must be missing after Go's next save. Ours must lose nothing.
-- It does so until ours has failed three times, by its own count. It must still lose nothing.
+- It does so until ours has said for 70 seconds that it can't save, and has failed three times by then. It
+  must still lose nothing.
 
 A last life goes on until every torrent of the world is saved.
 
