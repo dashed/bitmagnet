@@ -497,6 +497,7 @@ test bug_keeps_what_failed {
 test go_after_a_failure {
     ..ours_and_go;
     model = driven_after_a_failure;
+    seeds = 10;
 }
 
 // Go does nothing at the interval after a deletion that failed:
