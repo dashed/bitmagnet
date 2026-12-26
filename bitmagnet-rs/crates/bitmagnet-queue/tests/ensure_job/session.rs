@@ -86,6 +86,21 @@ impl Session {
         Ok(())
     }
 
+    /// Breaks just the connection that is stopped, leaving the worker its other
+    /// connection to take back the note of the failed claim.
+    pub(super) async fn kill_stopped(&self, database: &Database) -> Result<()> {
+        let stop = format!("{} #{} ", self.name, self.passed + 1);
+        let killed: Option<bool> = sqlx::query_scalar(
+            "SELECT pg_terminate_backend((SELECT pid FROM pg_stat_activity \
+             WHERE datname = current_database() AND starts_with(application_name, $1)), 10000)",
+        )
+        .bind(&stop)
+        .fetch_one(&database.pool)
+        .await?;
+        ensure!(killed == Some(true), "no connection ended at {stop}");
+        Ok(())
+    }
+
     /// Breaks its connection, wherever it is, and waits until that is over.
     pub(super) async fn kill(&self, database: &Database) -> Result<()> {
         let deadline = Instant::now() + TIMEOUT;
