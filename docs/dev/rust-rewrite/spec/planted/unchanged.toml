@@ -20,7 +20,7 @@ caught_by = [
 name = "a torrent that somebody else has locked is held"
 file = "crates/bitmagnet-unchanged/src/lib.rs"
 edits = [
-  { old = "if is_same(now, &read.1) && is_locked(&locked[place].1, now, hold) {", new = "if is_same(now, &read.1) {" },
+  { old = "if is_same(now, &read.1) && is_locked(&locked[place].1, now, hold) {", new = "if is_same(now, &read.1) && (is_locked(&locked[place].1, now, hold) || true) {" },
 ]
 caught_by = [
   { program = "rounds", test = "a_torrent_is_held_only_if_it_is_locked_and_still_what_was_read", message = "Save, locked [Some([\"7\", \"8\", \"a=9\"]), Some([\"\", \"8\", \"a=9\"])]" },
