@@ -2929,7 +2929,7 @@ mod tests {
                         file(2, "Movies/Zeta/tiny-movie.mkv", "mkv", 100),
                     ],
                 ),
-                item_with_files(2, vec![file(0, "Movies/Other/other.mkv", "mkv", 800)]),
+                item_with_files(2, vec![file(0, "Shows/Other/other.mkv", "mkv", 800)]),
                 item_with_files(3, vec![file(0, "Movies/Alpha/movie.mkv", "", 500)]),
             ],
             HashMap::from([(id(1), 3), (id(2), 1), (id(3), 1)]),
