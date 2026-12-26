@@ -329,3 +329,16 @@ edits = [
 caught_by = [
   { program = "worker_pg", test = "stale::the_new_job_keeps_the_request", message = "priority: 7, pause: 0 }" },
 ]
+
+# A job with a value that PostgreSQL refuses.
+
+[[bugs]]
+name = "a value that PostgreSQL refuses is tried again, with the whole job"
+file = "crates/bitmagnet-processor/src/persist.rs"
+edits = [
+  { old = 'code.starts_with("22")', new = 'code.starts_with("2X")' },
+]
+caught_by = [
+  { program = "worker_pg", test = "a_sole_worker_splits_a_job_only_for_what_no_retry_changes", message = "22021: Settled(RetryScheduled" },
+  { program = "stale_results", driver = "a_split_and_then_each_torrent", ends = "diverges", at = "splits" },
+]

@@ -519,12 +519,15 @@ fail: in its model the queue refuses the job of step 3. `a_worker_that_is_stoppe
 the connection that holds the job, after the worker has written and before the job is done.
 `a_worker_that_is_stopped_beside_a_failure` does that when TMDB has failed for the other torrent of
 the job. No job of its own names that torrent yet, so the old job has to come back. In
-`a_job_that_runs_out_of_time` TMDB does not answer, and the worker drops the run.
+`a_job_that_runs_out_of_time` TMDB does not answer, and the worker drops the run. In
+`a_job_with_a_refused_value` PostgreSQL refuses a value in the middle of a save, and doesn't say whose it
+is. Nothing is saved then, and each torrent gets a job of its own.
 
-Two tests have only one way through, because chance seldom finds what they do. In
+Three tests have only one way through, because chance seldom finds what they do, or not at once. In
 `a_torrent_that_fails_twice` the torrent that failed fails in the second run too, and gets a job of
 its own. In `a_changed_torrent_beside_a_good_one` something writes one of two torrents after the worker
-has read them. The other one is saved, and the first is put back. On these two ways the real worker
+has read them. The other one is saved, and the first is put back. In `a_split_and_then_each_torrent` a job
+is split, and then each torrent is saved on its own. On the first two ways the real worker
 must not fit the models of a worker that forgets what failed, saves everything or puts everything back.
 
 ```sh
@@ -2835,7 +2838,10 @@ time or memory.
   by something else, one new source, one failure of TMDB, one timeout, one split and one crash, not
   all of them in one model. Two models have two failures, and only the steps around a crash. It has no
   pause before a new job, no priorities and no flags, and each commit is one step. `worker_pg/stale.rs`
-  has the pause, the priority and the flags. The driver never splits a job.
+  has the pause, the priority and the flags. The driver splits a job only for a value that PostgreSQL
+  refuses. For the loader, which can refuse any job as a whole, there are tests in `worker_pg.rs`.
+  The end of a job is one step, with the new jobs before it. `job_splits.spock` has the statements one
+  by one, so the two belong together.
 - `delete_jobs.spock` has three torrents and one job at a time. A write is one step, so it can't see
   what another writer commits while it runs. `worker_pg` has a test for that:
   `a_torrent_that_someone_is_writing_is_not_deleted`. The model has no rule for a torrent that comes
