@@ -12,13 +12,17 @@ databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_processor_write
 cargo = "-p bitmagnet-db --test bounded_pg"
 databases = { BITMAGNET_POSTGRES_DSN = "bitmagnet_bounded_test" }
 
+[programs.queue_pg]
+cargo = "-p bitmagnet-queue --test queue_pg"
+databases = { BITMAGNET_QUEUE_TEST_DATABASE_URL = "bitmagnet_queue_test" }
+
 # The worker before this rule: sqlx waits for an answer for as long as it takes.
 
 [[bugs]]
 name = "a claim waits for as long as it takes"
-file = "crates/bitmagnet-queue/src/claim.rs"
+file = "crates/bitmagnet-queue/src/worker.rs"
 edits = [
-  { old = "let claimed = BoundedTransaction::begin(pool, Instant::now() + STEP)", new = "let claimed = BoundedTransaction::begin(pool, Instant::now() + STEP * 1000)" },
+  { old = "let until = Instant::now() + STEP;", new = "let until = Instant::now() + STEP * 1000;" },
 ]
 caught_by = [
   { program = "worker", driver = "three_silences_at_the_claim", ends = "diverges", at = "polls" },
@@ -28,7 +32,7 @@ caught_by = [
 name = "a settle waits for as long as it takes"
 file = "crates/bitmagnet-queue/src/claim.rs"
 edits = [
-  { old = "self.claim.go_on(Instant::now() + STEP)", new = "self.claim.go_on(Instant::now() + STEP * 1000)" },
+  { old = "let until = Instant::now() + STEP;", new = "let until = Instant::now() + STEP * 1000;" },
 ]
 caught_by = [
   { program = "worker", driver = "three_silences_at_the_settle", ends = "diverges", at = "polls" },
@@ -74,4 +78,14 @@ edits = [
 ]
 caught_by = [
   { program = "bounded", test = "a_transaction_rests_for_longer_than_a_step_may_take", message = "it is still open" },
+]
+
+[[bugs]]
+name = "nobody hears that a claim ends"
+file = "crates/bitmagnet-queue/src/claim.rs"
+edits = [
+  { old = "            settles(until);\n", new = "            drop(settles);\n" },
+]
+caught_by = [
+  { program = "queue_pg", test = "the_loop_says_that_it_ends_each_claim", message = "left: 0 right: 2" },
 ]

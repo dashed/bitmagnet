@@ -27,7 +27,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant as Real};
 
 use anyhow::{bail, ensure, Context as _, Result};
-use bitmagnet_processor::{Materializer, ProcessTorrentWorker, ProcessTorrentWorkerConfig};
+use bitmagnet_processor::{
+    Materializer, ProcessTorrentWorker, ProcessTorrentWorkerConfig, WorkerLiveness,
+};
 use bitmagnet_queue::{
     process_torrent_job, ActiveJobInsertReceipt, AdmittedConsumeOutcome, ConsumeOutcome,
     ProcessTorrentParams, ProtocolId, QueueJobOptions, QueueStore,
@@ -46,8 +48,10 @@ const TEMPLATE_URL: &str = "BITMAGNET_PROCESSOR_TEST_DATABASE_URL";
 
 /// Longer than PostgreSQL may take to answer on a connection that nobody uses.
 const TICK: Duration = Duration::from_secs(3);
-/// The limit of a job, and what `/livez` allows beyond it. Kubernetes restarts the worker then.
-const LONGEST: Duration = Duration::from_secs(660);
+/// The time of a claim and of a settle, and a tick for each.
+const STEPS: Duration = Duration::from_secs(96);
+/// What a job has for its reads.
+const READS: Duration = Duration::from_secs(300);
 
 /// How long PostgreSQL may take for a step, in real time.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -138,11 +142,17 @@ async fn nothing_moves(proxy: &Proxy) -> Result<()> {
     Ok(())
 }
 
-/// Lets time pass until the poll has ended. `None` if it still hasn't after [`LONGEST`].
-async fn end_of<T>(proxy: &Proxy, poll: impl Future<Output = T>) -> Result<Option<T>> {
+/// Lets time pass until the poll has ended. `None` if it takes longer than `longest`, or if `/livez` fails
+/// before.
+async fn end_of<T>(
+    proxy: &Proxy,
+    liveness: &WorkerLiveness,
+    longest: Duration,
+    poll: impl Future<Output = T>,
+) -> Result<Option<T>> {
     let mut poll = pin!(poll);
     let began = Instant::now();
-    while began.elapsed() < LONGEST {
+    while began.elapsed() < longest && liveness.check().is_ok() {
         tokio::select! {
             biased;
             ended = &mut poll => return Ok(Some(ended)),
@@ -239,7 +249,12 @@ impl Silent {
         if let Some(at) = at {
             self.proxy.fall_silent(at, true);
         }
-        let ended = end_of(&self.proxy, self.worker.run_once()).await?;
+        let liveness = self.worker.liveness();
+        let longest = match at {
+            Some(Moment::DuringTheJob) => STEPS + READS,
+            _ => STEPS,
+        };
+        let ended = end_of(&self.proxy, &liveness, longest, self.worker.run_once()).await?;
         let has_not_come = self.proxy.call_off();
         self.met = at.filter(|_| !has_not_come);
         self.stuck = ended.is_none();

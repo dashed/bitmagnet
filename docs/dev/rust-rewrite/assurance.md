@@ -1134,7 +1134,7 @@ Whatever moment of a job PostgreSQL falls silent at, the poll ends, no connectio
 - **Specification:** `docs/dev/rust-rewrite/spec/silent_claims.spock`
 - **Evidence:** `model silent_claims::*`, `driver silent_claims::*`
 - **Runs too, and counts for no level:** `test worker_pg::resting::*`
-- **Refused:** L2: 4 in the same campaigns; L3: 2 in the same campaigns; 3 bugs planted in the code by [`planted/silent-claims.toml`](spec/planted/silent-claims.toml), when somebody starts them
+- **Refused:** L2: 4 in the same campaigns; L3: 2 in the same campaigns; 2 bugs planted in the code by [`planted/silent-claims.toml`](spec/planted/silent-claims.toml), when somebody starts them
 - **Bounds:** One worker with three connections, three jobs, and a silence at six moments of a poll that hits all its connections. New connections work. In the driven runs PostgreSQL hears when the worker closes a connection. If it doesn't, the limit of the worker's role ends the claim, and `worker_pg::resting` tests that.
 - **Missing:** The `process_torrent_batch` worker is not driven through a silence. It has the same claim.
 - **Architecture:** What a poll does after each answer or silence is decided by a function without I/O.

@@ -75,10 +75,13 @@ mod held {
         /// other. So a statement after the settlement must not wait for anybody.
         pub(super) async fn end(
             self,
+            settles: impl FnOnce(Instant),
             settlement: Settlement,
             error: &ErrorText,
             children: &[QueueJob],
         ) -> Result<(), QueuePgError> {
+            let until = Instant::now() + STEP;
+            settles(until);
             let id = self.id.as_str();
             let error = error.as_str();
             let statement = match settlement {
@@ -104,7 +107,7 @@ mod held {
                 [] => None,
                 children => Some(ensure_jobs_beside_claim(children, id)?),
             };
-            let mut claim = self.claim.go_on(Instant::now() + STEP).await?;
+            let mut claim = self.claim.go_on(until).await?;
             if let Some(ensure) = ensure {
                 claim = claim.execute(ensure).await?;
             }
@@ -117,9 +120,6 @@ pub(crate) const DEADLINE_ERROR: &str = "the job did not complete before its dea
 
 /// How long a claim may take, with the wait for its connection, and how long a
 /// settle with its commit. While the handler runs, the transaction rests.
-///
-/// It is less than what the check of a worker's loop allows by default beyond the
-/// limit of a job.
 pub(crate) const STEP: Duration = Duration::from_secs(45);
 
 /// A claim or settle that waits on a lock, such as `queue_jobs` held `ACCESS
@@ -235,9 +235,10 @@ impl Claimed {
     pub(crate) async fn next(
         pool: &PgPool,
         claim: Claim<'_>,
+        until: Instant,
     ) -> Result<Option<Self>, QueuePgError> {
         let (claim, settle) = claim.statements();
-        let claimed = BoundedTransaction::begin(pool, Instant::now() + STEP)
+        let claimed = BoundedTransaction::begin(pool, until)
             .await?
             .with_limits(STEP, LOCK)
             .await?
@@ -270,6 +271,7 @@ impl Claimed {
     pub(crate) async fn work<H, Fut>(
         self,
         handler: H,
+        settles: impl FnOnce(Instant),
     ) -> Result<AdmittedConsumeOutcome, QueuePgError>
     where
         H: FnOnce(DequeuedJob) -> Fut,
@@ -291,7 +293,7 @@ impl Claimed {
                     ),
                 };
                 let error = ErrorText::new(&error);
-                held.end(settlement, &error, &[]).await?;
+                held.end(settles, settlement, &error, &[]).await?;
                 let failed = ConsumeOutcome::Failed {
                     job,
                     error: error.into(),
@@ -310,8 +312,8 @@ impl Claimed {
         };
         let settlement = attempt.settle(said, Jitter::draw());
         let error = ErrorText::new(&text);
-        held.end(settlement, &error, children.as_deref().unwrap_or_default())
-            .await?;
+        let children_of = children.as_deref().unwrap_or_default();
+        held.end(settles, settlement, &error, children_of).await?;
         Ok(match settlement {
             Settlement::Processed { .. } => match children {
                 Some(jobs) => AdmittedConsumeOutcome::Split {

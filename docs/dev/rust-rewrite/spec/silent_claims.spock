@@ -47,7 +47,7 @@ struct State {
     locked: Set<Job>,
     // Connections that keep their place although no poll is under way.
     held: 0..=PLACES,
-    // The last poll never ends.
+    // The last poll does not end while the worker's own check of its loop holds.
     stuck: Bool,
     // The silence that the last poll met.
     met: Moment,

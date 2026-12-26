@@ -1507,12 +1507,27 @@ dropped and PostgreSQL doesn't answer to its rollback, its connection is closed.
 `drive-silent-claims.sh` takes the steps with the real `process_torrent` worker, one poll at a time. A proxy
 in front of PostgreSQL falls silent on all connections of the worker when it sees the claim, the first
 question of the job, the settle, the `COMMIT`, or the first request after it. The worker's clock stands
-still, and the driver moves it on while a poll waits, for up to the eleven minutes after which `/livez` would
-fail. After each step it compares which jobs wait, which are settled and which are still locked, how many
+still, and the driver moves it on while a poll waits. A poll that is still not over when `/livez` fails counts
+as one that never ends. After each step it compares which jobs wait, which are settled and which are still locked, how many
 connections are held although nobody works, and whether the worker says that it has done a job.
 
-If the answer to the `COMMIT` is lost, the job is settled and the worker says that the poll has failed. It
-can't know better, and nothing is done twice.
+If the answer to the `COMMIT` is lost, the worker can't know whether the job is settled, and says that the poll
+has failed. It keeps nothing in mind for that job, and pauses. If PostgreSQL has committed, the job is settled
+and nobody takes it again (`three_silences_at_the_commit`). If it hasn't, the job waits as before, and the next
+claim does it again (`lost_replies.spock` drives both).
+
+**`/livez` stays green for as long as PostgreSQL is silent.** Each claim fails in time and the loop goes on, so
+a restart would bring nothing back. What shows such a silence is `bitmagnet_queue_worker_database_errors_total`.
+A poll takes 45 seconds at most and is followed by a pause of 30, so it grows by at least three in five minutes.
+The time of the last poll is no sign: a poll that failed counts there too.
+
+| What the loop does | Takes at most | `/livez` fails after |
+| --- | --- | --- |
+| A claim, with the wait for its connection: 2 s for one that is unused, 2 s for all others, then a new one | 45 s | 105 s |
+| A job | 600 s | 660 s |
+| A settle with its commit, or the settle of a job that is past its deadline | 45 s | 105 s |
+| The rollback of a job that is given back | 2 s | 105 s |
+| The pause | 30 s, and what the jitter adds | 60 s more |
 
 ```sh
 export BITMAGNET_PROCESSOR_TEST_DATABASE_URL=...   # migrated, and used by nothing else
