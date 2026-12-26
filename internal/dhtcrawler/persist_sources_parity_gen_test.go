@@ -33,7 +33,7 @@ var updateDHTCrawlerPersistSourcesParity = flag.Bool(
 	"rewrite the DHT crawler persist-sources parity fixture",
 )
 
-const crawlerPersistSourcesFixtureSHA256 = "456d51e46e46be84619503544d918425134ef50b69fc3f99fbf9dc36e9370cf0"
+const crawlerPersistSourcesFixtureSHA256 = "3a8886c57e072e979904995083f7ee0c795de129cd3946cf993c80a820c4bb7b"
 
 var crawlerPersistSourcesFixtureIDs = [...]string{
 	"production_source_factory_batcher_lifecycle_model_sql_and_schema_contract",
@@ -44,15 +44,15 @@ var crawlerPersistSourcesFixtureIDs = [...]string{
 
 var crawlerPersistSourcesExpectedNormalizedASTSHA256 = map[string]string{
 	"batching.In":                          "f5ef939724dc08bc0fa39e9fa2e0863e45acd1c965609ad91fa7082fd6632b21",
-	"batching.NewBatchingChannel":          "2c9a3fa894f82680a8cb8437d8dbad6d3bc2da9a7594c83553ef7650dd472dc6",
+	"batching.NewBatchingChannel":          "2dfb94af6c9f1dd45aac6e4cac3b9a08de7efa594fe803fae44c82b5fcf20066",
 	"batching.Out":                         "f677733fd65c621331747365d30bc29503cda90a21e5aba68ece706afd5d2e3c",
-	"batching.batch":                       "ebedd32544fc4a53c3cb016fd883da2e76267dd492a7c5f88ba2ebcf8232858c",
+	"batching.batch":                       "0a65e58a851af5aef9a85ea40bd45b0f22d25a7f3021791fd20780245499ba94",
 	"batching.flush":                       "3c72fb1d8c6d52bfed5b60a796d5bfee0e13da3b745c220ac01467a88de1f274",
 	"bloom.FromScrape":                     "7298c86e1af2c667f8ae43775229426e70574a33dd4148ea2a71888bfe66f20b",
 	"crawler.infoHashWithScrape":           "c9f4fdef915a61322eeaab348afd5896744000a5382416f474de44f21a6f835c",
 	"crawler.nodeHasPeersForHash":          "1e2206b038dd5c1b70dff5a29cdf044ad7133b4876db75723081ab37c3d3da58",
 	"crawler.start":                        "d61a318ce626352ee4f5cd5dd48191d767bbfe45b6a9def673cd185eada4f67b",
-	"factory.New":                          "925b78c06c8551627d9332adb8adb6d0cb80229723a59d659a567b0c22c56b23",
+	"factory.New":                          "b8deaa2d6bf3f2c2e4d13bfc3b8750579353f04624aaccfa3da978e971de56ec",
 	"model.NewNullUint":                    "bba8e9dedb19e3e33c3dfed0ad327aa9e11892eaa6a08f3495b31062dfcff33f",
 	"model.TorrentsTorrentSource":          "f71036cb64dfaa18994e0caa7fe63e394a93e3f29cf00312ce7f7d2e2cf358e5",
 	"persist.createTorrentSourceModel":     "288ba786fbb6da0578c1164de0bba17bc5376e387996e3b02c54bdb2774f79f7",
@@ -700,7 +700,7 @@ func crawlerPersistSourcesSourceDigests(t *testing.T) map[string]string {
 func crawlerPersistSourcesPrerequisiteDigests(t *testing.T) map[string]string {
 	t.Helper()
 	want := map[string]string{
-		"testdata/parity/dht/dht_crawler_scrape.jsonl": "a17d135e6e32ba265fb075dabc1a5537c8b4b1cdf1e1a90834202ddb69179cdd",
+		"testdata/parity/dht/dht_crawler_scrape.jsonl": "326c07c3799b5e9dccb91b6d74cfd218712a2f0aaf4155a6c868e3f8af48414c",
 		"testdata/parity/dht/scrape_bloom.jsonl":       "760f868a2cb53d8342e02c84b99ec0335fa20df52d5d2695b00d3f7e2d7ac287",
 	}
 	for path, expected := range want {

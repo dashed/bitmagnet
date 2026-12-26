@@ -1,9 +1,10 @@
-//! What the database has about a torrent, and its tags.
+//! What the database has about a torrent, the tags, and the jobs of the queues.
 //!
 //! Each read sees the database at one moment, changes nothing, and ends at a time limit, in
 //! PostgreSQL too.
 
 mod detail;
+mod queue_jobs;
 mod room;
 mod stored_files;
 
@@ -19,6 +20,7 @@ use crate::torrents::{Error, Result};
 use room::Rooms;
 
 pub use detail::{Classified, ExternalLink, TorrentDetail};
+pub use queue_jobs::{JobOrder, JobOrderBy, JobPage, JobsQuery, QueueJob};
 pub use stored_files::{FileOrder, FileOrderBy, FilePage, StoredFiles};
 
 /// Reads from the database what no index is needed for.
@@ -101,6 +103,15 @@ impl Catalog {
         Ok(tags.collect::<sqlx::Result<_>>()?)
     }
 
+    /// Some of the jobs of the queues, and how many there are of each kind.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::torrent`].
+    pub async fn jobs(&self, query: &JobsQuery) -> Result<JobPage> {
+        queue_jobs::read(self.reader(), query).await
+    }
+
     fn reader(&self) -> Reader<'_> {
         Reader::until(&self.pool, Instant::now() + self.time_limit)
     }
@@ -109,7 +120,7 @@ impl Catalog {
 impl From<BoundedError> for Error {
     fn from(error: BoundedError) -> Self {
         match error {
-            BoundedError::TimedOut => Self::TimedOut,
+            BoundedError::TimedOut | BoundedError::TooLong => Self::TimedOut,
             BoundedError::Database(error) => error.into(),
         }
     }

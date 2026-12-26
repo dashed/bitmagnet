@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 
 use async_graphql::{Request, Variables};
 use bitmagnet_db::PgPool;
-use bitmagnet_graphql::{admit_pg, build_runtime_schema, RuntimeConfig};
+use bitmagnet_graphql::{admit_pg, build_runtime_schema};
+use bitmagnet_service::health::HealthConfig;
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::postgres::PgPoolOptions;
@@ -51,7 +52,7 @@ async fn real_pg_metrics_match_go_without_mutation() {
     let schema = build_runtime_schema(
         "metrics-pg-parity".to_owned(),
         pool.clone(),
-        RuntimeConfig::default(),
+        HealthConfig::default(),
     );
     for case in load_cases(&parity_dir().join("corpus.jsonl")) {
         let (query, expected) = match case.surface.as_str() {
