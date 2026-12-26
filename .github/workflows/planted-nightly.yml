@@ -25,7 +25,7 @@ jobs:
     # A fork would only plant them again.
     if: github.repository == 'dashed/bitmagnet'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 10 # not measured
     permissions:
       contents: read
       actions: write
