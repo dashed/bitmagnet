@@ -108,6 +108,26 @@ fn read_page_by_page(words: &str, sort: &[SortBy]) {
 }
 
 #[test]
+fn two_rows_of_one_torrent_straddle_the_page_boundary() {
+    for order in [[1, 0], [0, 1]] {
+        let mut main = Main::new();
+        main.write(order.map(aurora));
+        let first = main.page("aurora", &[], 0, 1);
+        assert_eq!(
+            first.into_iter().map(id).collect::<Vec<_>>(),
+            [id(aurora(0))]
+        );
+
+        main.write([aurora(0)]);
+        let second = main.page("aurora", &[], 1, 1);
+        assert_eq!(
+            second.into_iter().map(id).collect::<Vec<_>>(),
+            [id(aurora(1))]
+        );
+    }
+}
+
+#[test]
 fn equal_torrents_are_on_one_page_each() {
     read_page_by_page("aurora", &[]);
 }

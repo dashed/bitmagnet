@@ -929,6 +929,20 @@ mod tests {
     use crate::schema::build_schema;
     use tantivy::Index;
 
+    #[test]
+    fn the_tie_breaker_uses_the_whole_row_id() {
+        let fields = Fields::from_schema(&build_schema()).unwrap();
+        let mut doc = TantivyDocument::default();
+        assert!(doc_id(&fields, &doc).is_err());
+        let stored = "0123456789abcdef0123456789abcdef01234567:movie:tmdb:3";
+        doc.add_text(fields.doc_id, stored);
+        assert_eq!(
+            doc_id(&fields, &doc).unwrap(),
+            stored,
+            "a tie needs the complete stored row ID"
+        );
+    }
+
     // ---- Stage 1: app query -> tsquery parity with Go (tsquery_test.go) ----
 
     #[test]

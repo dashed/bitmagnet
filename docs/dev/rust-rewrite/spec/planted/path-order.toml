@@ -168,7 +168,8 @@ edits = [
   { old = "id.map(str::to_owned).context(", new = "id.map(|id| id[..40].to_owned()).context(" },
 ]
 caught_by = [
-  { program = "index_order", test = "equal_torrents_are_on_one_page_each", message = "torrents are on no page, and" },
+  # Both rows can fit on the same page. Check the key even when their order happens to be right.
+  { program = "best", test = "query::tests::the_tie_breaker_uses_the_whole_row_id", message = "a tie needs the complete stored row ID" },
 ]
 
 [[bugs]]
