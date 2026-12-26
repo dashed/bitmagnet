@@ -370,7 +370,8 @@ same conditions, the same order and the same window, so they find the same page.
 - **Pages have connections of their own** (`SEARCH_PAGE_CONNECTIONS`, 6), so no page waits for
   another search that counts. One of the six is for second statements, so five pages are looked for at
   once. More searches wait for their turn, which counts for their time limit. If several pages take
-  long, their second statements run one after the other.
+  long, their second statements run one after the other. A page of the index of files takes one of
+  these connections as well, to read its torrents.
 - `bitmagnet_search_slow_pages_total` counts the pages that took longer, by what became of the second
   statement: `won`, `lost`, `not_started` or `no_answer`.
 
