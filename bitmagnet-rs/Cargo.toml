@@ -67,6 +67,7 @@ members = [
     "crates/bitmagnet-dht-crawler-app",
     "crates/bitmagnet-dht-observe",
     # How the bytes of an import become lines. Without I/O, so that it can be proven.
+    "crates/bitmagnet-hint",
     "crates/bitmagnet-import-lines",
     "crates/bitmagnet-importer",
 ]

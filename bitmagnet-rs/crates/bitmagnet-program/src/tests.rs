@@ -81,6 +81,30 @@ fn a_program_whose_requests_outlast_its_stop_does_not_start() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn streaming_requests_hear_both_notices_of_the_same_stop() {
+    assert!(Start::default().shutdown().is_none());
+    let stop = Stop::new(Times::new(LONG, WITHIN_20));
+    let start = Start {
+        stop: Some(stop.clone()),
+        ..Start::default()
+    };
+    let (asked, up) = start.shutdown().expect("a running program");
+    tokio::pin!(asked, up);
+    let tick = Duration::from_millis(1);
+    assert!(tokio::time::timeout(tick, &mut asked).await.is_err());
+    assert!(tokio::time::timeout(tick, &mut up).await.is_err());
+    stop.hear(Signal::Terminate);
+    tokio::time::timeout(tick, &mut asked)
+        .await
+        .expect("the first signal ends intake");
+    assert!(tokio::time::timeout(tick, &mut up).await.is_err());
+    stop.hear(Signal::Terminate);
+    tokio::time::timeout(tick, &mut up)
+        .await
+        .expect("the second signal ends the grace period");
+}
+
 #[test]
 fn a_long_stop_needs_a_longer_grace_period_than_kubernetes_gives() {
     let needs = |stop| Times::new(LONG, stop).grace_period();

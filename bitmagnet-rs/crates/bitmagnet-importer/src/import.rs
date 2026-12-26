@@ -10,7 +10,7 @@ use std::future::Future;
 use std::io;
 use std::ops::ControlFlow;
 use std::pin::{pin, Pin};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bitmagnet_db::{Ended, SaveError, SavesInParts};
 use bitmagnet_import_lines::{Books, Cutter, End, Line, Read};
@@ -33,6 +33,8 @@ const EVERY: u64 = 1_000;
 pub struct Settings {
     /// The rows of the sources get it as `import_id`.
     pub id: String,
+    /// Only a local command may show the database's own error text.
+    pub show_database_errors: bool,
     /// The lines before this one are passed over. The first line is line 1.
     pub from_line: u64,
     /// So many refused lines are named. The rest is only counted.
@@ -55,11 +57,21 @@ impl Settings {
     /// After so many lines it gives up, unless somebody wants another number.
     pub const GIVES_UP_AFTER: u64 = 1_000;
 
+    /// As in the original importer, the default ID is the number of seconds since 1970.
+    #[must_use]
+    pub fn with_id(id: Option<String>) -> Self {
+        Self::new(id.unwrap_or_else(|| {
+            let since = SystemTime::now().duration_since(UNIX_EPOCH);
+            since.unwrap_or_default().as_secs().to_string()
+        }))
+    }
+
     /// For a whole import, with the numbers above.
     #[must_use]
     pub fn new(id: String) -> Self {
         Self {
             id,
+            show_database_errors: true,
             from_line: 1,
             names: Self::NAMES,
             gives_up_after: Self::GIVES_UP_AFTER,
@@ -188,6 +200,7 @@ impl<'a, U: Future<Output = ()>, F: FnMut(String) + Send> Import<'a, U, F> {
             answer: Answer {
                 books: Books::new(),
                 names: settings.names,
+                show_database_errors: settings.show_database_errors,
                 say,
             },
             settings,
@@ -321,6 +334,7 @@ struct Answer<F> {
     books: Books,
     /// So many more lines are named.
     names: u64,
+    show_database_errors: bool,
     say: F,
 }
 
@@ -352,10 +366,16 @@ impl<F: FnMut(String)> Answer<F> {
             }
             Ended::Refused(error) | Ended::TooSlow(error) => {
                 self.books.end(lines.len(), End::Refused);
-                let why = error
-                    .source()
-                    .map_or_else(|| error.to_string(), ToString::to_string);
                 let is_its_fault = matches!(error, SaveError::Rejected(_));
+                let why = if self.show_database_errors {
+                    error
+                        .source()
+                        .map_or_else(|| error.to_string(), ToString::to_string)
+                } else if is_its_fault {
+                    "the database refused the line".to_owned()
+                } else {
+                    "the database could not save the line in time".to_owned()
+                };
                 for Numbered { line, .. } in lines {
                     if is_its_fault {
                         self.name(format!("line {line} refused: {why}"));

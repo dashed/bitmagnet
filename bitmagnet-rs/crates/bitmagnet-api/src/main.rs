@@ -12,6 +12,7 @@ use anyhow::{ensure, Context as _, Result};
 use bitmagnet_api::{Api, Server};
 use bitmagnet_common::go::parse_go_duration;
 use bitmagnet_db::{admit_pg, DbConfig};
+use bitmagnet_importer::Settings as ImportSettings;
 use bitmagnet_program::{run, Ended, Program, Start, StopLimit, Work};
 use bitmagnet_service::catalog::Catalog;
 use bitmagnet_service::health::{Health, HealthConfig};
@@ -41,7 +42,8 @@ struct Serve {
     #[arg(long, env = "LISTEN_ADDR", default_value = "0.0.0.0:3338")]
     listen_addr: SocketAddr,
 
-    /// The longest that any request may take. It must be longer than `SEARCH_TIME_LIMIT`. A stop
+    /// The limit for an ordinary request or the wait for more input of an import.
+    /// It must be longer than `SEARCH_TIME_LIMIT`. A stop
     /// takes up to six seconds more, and a pod's grace period another two.
     #[arg(
         long,
@@ -77,12 +79,28 @@ struct Serve {
 
     #[command(flatten)]
     changes: ChangeSettings,
+
+    /// The PostgreSQL URL of the import role. Without it this server refuses every import.
+    #[arg(
+        long,
+        env = "BITMAGNET_API_IMPORT_POSTGRES_DSN",
+        hide_env_values = true
+    )]
+    import_postgres_dsn: Option<Secret>,
+
+    /// Name this many refused lines of an import and count the rest.
+    #[arg(long, env = "BITMAGNET_API_IMPORT_NAMES", default_value_t = ImportSettings::NAMES)]
+    import_names: u64,
+
+    /// Stop an import if it begins with this many refusals.
+    #[arg(long, env = "BITMAGNET_API_IMPORT_GIVES_UP_AFTER", default_value_t = ImportSettings::GIVES_UP_AFTER, value_parser = clap::value_parser!(u64).range(1..))]
+    import_gives_up_after: u64,
 }
 
 #[derive(Debug, clap::Args)]
 struct ChangeSettings {
     /// The URL of PostgreSQL for a role that may change what users can change. Without it, this
-    /// server only reads, and refuses every change.
+    /// server refuses every change from the web app.
     #[arg(
         long,
         env = "BITMAGNET_API_CHANGES_POSTGRES_DSN",
@@ -170,6 +188,19 @@ async fn answer(api: Api, serve: Serve, start: &mut Start) -> Result<Work> {
         serve.time_limit,
     );
     let changes = start_changes(&serve, expected, start).await?;
+    let api = match serve.import_postgres_dsn {
+        Some(Secret(dsn)) => {
+            api.with_imports(
+                start,
+                dsn,
+                expected,
+                serve.import_names,
+                serve.import_gives_up_after,
+            )
+            .await?
+        }
+        None => api,
+    };
     let version =
         std::env::var("BITMAGNET_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned());
     let health = Health::start(
@@ -202,7 +233,9 @@ async fn start_changes(serve: &Serve, expected: i64, start: &mut Start) -> Resul
         change_time_limit,
     } = &serve.changes
     else {
-        tracing::info!("this server only reads: BITMAGNET_API_CHANGES_POSTGRES_DSN is not set");
+        if serve.import_postgres_dsn.is_none() {
+            tracing::info!("this server only reads: BITMAGNET_API_CHANGES_POSTGRES_DSN is not set");
+        }
         return Ok(None);
     };
     ensure!(

@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{bail, Context as _, Result};
 use bitmagnet_db::DbConfig;
@@ -87,7 +87,7 @@ fn main() -> Result<ExitCode> {
                 from_line,
                 names,
                 gives_up_after,
-                ..Settings::new(id.unwrap_or_else(now))
+                ..Settings::with_id(id)
             };
             let from = open(&file)?;
             let verdict = run_command(STOPS_WITHIN, |stop| save(from, settings, stop))?;
@@ -108,12 +108,6 @@ fn open(file: &Path) -> Result<Box<dyn Read + Send>> {
     }
     let opened = File::open(file).with_context(|| format!("could not open {}", file.display()))?;
     Ok(Box::new(opened))
-}
-
-/// The seconds since 1970.
-fn now() -> String {
-    let since = SystemTime::now().duration_since(UNIX_EPOCH);
-    since.unwrap_or_default().as_secs().to_string()
 }
 
 async fn save(from: Box<dyn Read + Send>, settings: Settings, stop: Stop) -> Result<Verdict> {
