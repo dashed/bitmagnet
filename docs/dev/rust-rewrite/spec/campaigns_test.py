@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,7 @@ import threading
 import time
 import tomllib
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -22,6 +24,7 @@ import campaigns
 import evidence
 import kani_controls
 import planted_bugs
+import planted_runs
 import proof_controls
 
 LIST = """
@@ -737,6 +740,69 @@ model m  ok
             self.assertIn("driver s::new  works  ok in 300 runs", printed.getvalue())
             self.assertFalse((Path(scratch) / "kept").exists())
 
+    def test_a_driver_that_stands_still_is_ended_and_named(self):
+        listed = json.dumps([{"spec": "s.spock", "name": name, "seeds": 300, "entry": "drive-a.sh"}
+                             for name in ("stands", "goes_on")])
+        passes = json.dumps([json.loads(SPOCK_TEST)[0] | {"spec": "s.spock", "name": "goes_on"}])
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch = Path(scratch)
+            (scratch / "campaigns.txt").write_text(
+                "[job]\ndriver s::stands  works  ok in 300 runs\ndriver s::goes_on  works  ok in 300 runs\n")
+            (scratch / "spock").write_text(f"""#!/bin/sh
+case "$*" in
+  --version) echo spock 0.18.0 ;;
+  *--list*) echo '{listed}' ;;
+  *goes_on*) echo '{passes}' ;;
+  *) trap 'touch "{scratch}/cleaned"; exit' TERM
+     # What it starts has the same output, and doesn't listen.
+     (trap '' TERM; exec sleep 60) & echo $! >"{scratch}/child"; wait ;;
+esac
+""")
+            (scratch / "spock").chmod(0o755)
+            began = time.monotonic()
+            with mock.patch.multiple(campaigns, SPEC=scratch, LIST=scratch / "campaigns.txt", SPOCK=scratch / "spock",
+                                     DRIVER_MINUTES=0.05, PATIENCE=1):
+                results, broken = campaigns.collect(campaigns.drivers())
+            self.assertLess(time.monotonic() - began, 40)
+            self.assertEqual([name for name, *_ in results], ["tool spock", "driver s::goes_on"])
+            self.assertEqual(len(broken), 1, broken)
+            self.assertIn("test s.spock --test stands --json` stood still: it still ran after 0.05 minutes", broken[0])
+            self.assertTrue((scratch / "cleaned").exists())
+            self.assertTrue(self.has_ended(scratch / "child"))
+
+    def test_what_a_stopped_script_has_started_ends_too(self):
+        for sent in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(sent=sent), tempfile.TemporaryDirectory() as scratch:
+                child = Path(scratch) / "child"
+                (Path(scratch) / "spock").write_text(f"#!/bin/sh\nsleep 60 & echo $! >'{child}'; wait\n")
+                (Path(scratch) / "spock").chmod(0o755)
+                script = subprocess.Popen([campaigns.SPEC / "campaigns.py", "models"],
+                                          env=os.environ | {"SPOCK": f"{scratch}/spock"})
+                while not child.exists() or not child.read_text().strip():
+                    time.sleep(0.05)
+                script.send_signal(sent)
+                self.assertEqual(script.wait(timeout=30), 128 + sent)
+                self.assertTrue(self.has_ended(child))
+
+    def has_ended(self, file):
+        for _ in range(100):
+            # One that has ended is still there until somebody has asked for its exit code. In a container
+            # often nobody does, so that counts as not ended.
+            if not Path(f"/proc/{int(file.read_text())}").exists():
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_go_keeps_the_flags_of_the_workflow(self):
+        for flags, kept in (({}, ""), ({"GOFLAGS": "-timeout=5m -v"}, " -timeout=5m -v")):
+            with (tempfile.TemporaryDirectory() as scratch,
+                  mock.patch.dict(os.environ, {"GITHUB_JOB": "none", **flags}),
+                  contextlib.redirect_stdout(io.StringIO()) as printed):
+                if not flags:
+                    os.environ.pop("GOFLAGS", None)
+                campaigns.start(Path(scratch) / "kept")
+            self.assertIn(f"GOFLAGS=-exec={campaigns.SPEC / 'ran.sh'}{kept}\n", printed.getvalue())
+
     def test_everything_is_compiled_before_the_first_driver(self):
         scripts = sorted(campaigns.SPEC.glob("drive-*.sh"))
         with_cargo = [script for script in scripts if "cargo test" in script.read_text()]
@@ -988,7 +1054,7 @@ class Proofs(unittest.TestCase):
 
     def test_each_crate_is_read_by_itself(self):
         """Lean can't read two translations at once that each have a type of the same name."""
-        def run(*command, cwd):
+        def run(*command, cwd, **_):
             if command[-1] == "--short-version":
                 return "4.36.0"
             modules = command[command.index("--run") + 2:]
@@ -1841,6 +1907,142 @@ for line in lines:
         self.assertEqual(where[lines.index("@[simp]")], ("BatchPlan.Translated", "other"))
         at = next(number for number, line in enumerate(lines) if line.startswith("theorem page_is_taken_iff"))
         self.assertEqual(where[at], ("BatchPlan.Promises", "page_is_taken_iff"))
+
+
+class PlantedRuns(unittest.TestCase):
+    NOW = datetime(2027, 1, 20, 21, 47, tzinfo=timezone.utc)
+
+    def at(self, days):
+        return self.NOW - timedelta(days=days)
+
+    def test_the_lists_that_waited_longest_run_tonight(self):
+        def tonight(found):
+            found = {name: [(self.at(days), ended) for days, ended in each] for name, each in found.items()}
+            with mock.patch.object(planted_runs, "NIGHTS", 2):
+                return planted_runs.tonight(["a", "b", "c", "d"], found, self.NOW)
+
+        good, bad = "success", "failure"
+        self.assertEqual(tonight({}), ["a", "b"])
+        self.assertEqual(tonight({"a": [(8, good)], "b": [(9, good)], "c": [(1, good)], "d": [(20, good)]}), ["d", "b"])
+        # One that never ran goes first, and one that fails waits like the others.
+        self.assertEqual(tonight({"a": [(8, good)], "b": [(1, bad), (30, good)], "c": [(9, bad)]}), ["d", "c"])
+        # What was cancelled was no run, and what still waits is one.
+        self.assertEqual(tonight({"a": [(1, "cancelled"), (8, good)], "b": [(0, None), (9, good)], "c": [(2, good)],
+                                  "d": [(3, good)]}), ["a"])
+        # The evening of the same weekday comes a little earlier now and then.
+        self.assertEqual(tonight({name: [(6.9, good)] for name in "abcd"}), ["a", "b"])
+        self.assertEqual(tonight({name: [(6, good)] for name in "abcd"}), [])
+
+    def test_each_list_has_its_turn_before_it_is_late(self):
+        for names in (planted_runs.lists(), ["a"], [f"{number}" for number in range(100)]):
+            with self.subTest(len(names)):
+                self.each_has_its_turn(names)
+
+    def test_a_few_busy_evenings_make_no_list_late(self):
+        for busy in (range(20, 25), range(1, 60, 7), range(0, 60, 3)):
+            with self.subTest(busy):
+                self.each_has_its_turn(planted_runs.lists(), busy, range(6, 11))
+
+    def each_has_its_turn(self, names, busy=(), times=(8, 9, 10)):
+        found, started = {}, []
+        for day in range(60):
+            now = self.NOW + timedelta(days=day)
+            tonight = [] if day in busy else planted_runs.tonight(names, found, now)
+            started.append(len(tonight))
+            # Those of yesterday have ended. Tonight's have only been started when the workflow looks.
+            found = {name: [(at, "success") for at, _ in each] for name, each in found.items()}
+            for name in tonight:
+                found.setdefault(name, []).insert(0, (now, None))
+            with mock.patch.object(planted_runs, "new_ones", lambda names, now: names if day < 14 else ()):
+                self.assertEqual(planted_runs.standing(names, found, now)[1], [])
+        self.assertLessEqual(max(started), len(names) / 6 + 1)
+        self.assertEqual({len(each) for each in found.values()} - set(times), set())
+
+    def ends(self, command, pages, before=0, wait=()):
+        """`before` is how many commits have changed a list more than 14 days ago, and `wait` how many jobs wait in
+        each of the runs that haven't ended."""
+        def gh(arguments, **_):
+            if pages is None:
+                return subprocess.CompletedProcess(arguments, 1, "", "HTTP 403: rate limit exceeded")
+            asked.append(arguments[-1] if arguments[2] == "graphql" else arguments[2])
+            if arguments[2] == "graphql":
+                counts = {f"list{number}": {"totalCount": before} for number in range(asked[-1].count("history("))}
+                answer = {"data": {"repository": {"object": counts}}}
+            elif found := re.search(r"/runs/(\d+)/jobs", asked[-1]):
+                # On two pages, and one job of the run works.
+                jobs = [{"status": "in_progress"}] + wait[int(found[1])] * [{"status": "queued"}]
+                answer = [{"jobs": jobs[:20]}, {"jobs": jobs[20:]}]
+            elif found := re.search(r"/actions/runs\?status=(\w+)", asked[-1]):
+                answer = [{"workflow_runs": [{"id": number} for number in range(len(wait))
+                                             if (number % 2 == 0) == (found[1] == "queued")]}]
+            else:
+                answer = pages
+            return subprocess.CompletedProcess(arguments, 0, json.dumps(answer), "")
+
+        asked = []
+        with tempfile.TemporaryDirectory() as scratch, contextlib.redirect_stdout(io.StringIO()) as printed, \
+                mock.patch.object(planted_runs, "lists", lambda: ["a", "b"]), \
+                mock.patch.object(planted_runs.subprocess, "run", gh), \
+                mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": f"{scratch}/summary"}), \
+                mock.patch.object(sys, "argv", ["planted_runs.py", command]), \
+                contextlib.redirect_stderr(io.StringIO()) as self.beside:
+            try:
+                ended = planted_runs.main()
+            except SystemExit as why:
+                ended = why.code
+            summary = Path(scratch, "summary")
+            return ended, printed.getvalue(), summary.read_text() if summary.exists() else "", asked
+
+    def test_only_a_late_list_fails_and_only_the_nightly_run(self):
+        def run(name, days, ended="success"):
+            date = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            return {"display_title": f"Planted bugs, {name}", "created_at": date, "conclusion": ended}
+
+        fine = [{"workflow_runs": [run("a", 2)]}, {"workflow_runs": [run("b", 13.9)]}]
+        for command in ("late", "fail"):
+            ended, printed, summary, asked = self.ends(command, fine)
+            self.assertEqual((ended, len(asked)), (0, 1))
+            self.assertIn("branch=alberto/my-fork&", asked[0])
+            self.assertIn("| a | 2 days ago | success |  |", printed)
+            self.assertIn("| b | 13 days ago | success |  |", summary)
+            self.assertNotIn("::", printed)
+        # The last one failed, and the good one before it is too old.
+        late = [{"workflow_runs": [run("a", 0.1), run("b", 3, "failure"), run("b", 14.1)]}]
+        for command, code, word in (("late", 0, "::warning"), ("fail", 1, "::error")):
+            ended, printed, summary, _ = self.ends(command, late, 3)
+            self.assertEqual(ended, code)
+            self.assertIn("| b | 14 days ago | failure | **late** |", summary)
+            self.assertIn(f"{word} title=Planted bugs::No good run in the last 14 days", printed)
+            self.assertTrue(printed.endswith("these bugs: b\n"))
+        # Never a good one: late if the list was there 14 days ago, and not if it is new or not merged yet.
+        never = [{"workflow_runs": [run("a", 1), run("b", 3, "failure")]}]
+        for before, code, says in ((1, 1, "none in 14 days"), (0, 0, "none yet, and it is new")):
+            ended, printed, _, asked = self.ends("fail", never, before)
+            self.assertEqual(ended, code)
+            self.assertIn(f"| b | {says} | failure |", printed)
+            until = datetime.fromisoformat(re.search(r'/planted/b\.toml", until: "([^"]+)"', asked[1])[1])
+            self.assertAlmostEqual((datetime.now(timezone.utc) - until) / timedelta(days=1), 14, 2)
+            self.assertNotIn("/a.toml", asked[1])
+        # However many there are, that is one question.
+        self.assertEqual(len(self.ends("fail", [{"workflow_runs": []}])[3]), 2)
+
+    def test_no_list_runs_while_many_jobs_wait(self):
+        never = [{"workflow_runs": []}]
+        for wait, lists in (((), "a\n"), ((40,), "a\n"), ((20, 20), "a\n"), ((41,), ""), ((0, 41), ""), ((30, 11), "")):
+            with self.subTest(wait):
+                self.assertEqual(self.ends("next", never, wait=wait)[:2], (0, lists))
+                self.assertEqual("More than 40 jobs wait" in self.beside.getvalue(), not lists)
+        # Once it's too many it asks no more, and it doesn't ask at all if no list is due.
+        self.assertEqual(len(self.ends("next", never, wait=(1, 41, 1, 1, 1))[3]), 3)
+        ran = [{"display_title": f"Planted bugs, {name}", "conclusion": "success",
+                "created_at": datetime.now(timezone.utc).isoformat()} for name in "ab"]
+        self.assertEqual(len(self.ends("next", [{"workflow_runs": ran}], wait=(41,))[3]), 1)
+
+    def test_without_an_answer_from_github(self):
+        self.assertEqual(self.ends("late", None)[:2], (0, "::warning title=Planted bugs::GitHub gives no answer: "
+                                                          "HTTP 403: rate limit exceeded\n"))
+        for command in ("fail", "next"):
+            self.assertIn("GitHub gives no answer", self.ends(command, None)[0])
 
 
 class TestBinaries(unittest.TestCase):
