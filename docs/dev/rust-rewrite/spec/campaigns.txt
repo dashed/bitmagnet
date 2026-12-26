@@ -97,6 +97,12 @@ model cleanup_owner::bug_sweeps_only_in_a_pause                           proper
 model cleanup_owner::bug_deletes_everything_first                         property Owner::every_job_is_taken
 model cleanup_owner::bug_tries_again_at_once                              invariant Owner::waits_after_an_error
 
+model job_splits::job_splits                                              ok
+model job_splits::two_workers_and_three_jobs                              ok
+model job_splits::the_settle_first_loses_nothing                          ok
+model job_splits::bug_the_settle_comes_first                              invariant State::nobody_waits_in_a_circle
+model job_splits::bug_the_worker_does_not_name_its_job                    invariant State::all_that_is_asked_for_is_there
+
 model test_lists::lists                                                   ok
 model test_lists::a_yes_is_possible                                       invariant Run::nobody_says_yes_to_a_second_attempt
 model test_lists::bug_nobody_compares                                     invariant Run::a_yes_means_that_every_test_ran
@@ -122,7 +128,7 @@ model ensure_job::bug_another_job_beside_one_that_waits                   invari
 model ensure_job::bug_one_more_job_for_each_change                        invariant State::a_number_needs_workers
 model ensure_job::bug_all_before_a_copy_run_at_once                       invariant State::all_before_a_copy_run_at_once
 model ensure_job::bug_no_lock_on_the_job_that_waits                       invariant State::every_change_is_read
-model ensure_job::bug_the_own_job_is_not_marked_first                     invariant State::every_change_is_read
+model ensure_job::bug_a_job_does_not_name_itself                          invariant State::every_change_is_read
 model ensure_job::bug_no_fixed_order                                      invariant State::no_deadlock
 
 model metadata_admission::metadata_admission                              ok
@@ -1210,7 +1216,7 @@ trace sole_settlement/refused-write::traces                                  mat
 trace sole_settlement/retry-key-check-500::traces                            matches all 5 lines
 trace sole_settlement/retry-transport::traces                                matches all 5 lines
 trace sole_settlement/split::traces                                          matches all 6 lines
-trace sole_settlement/split-rollback::traces                                 matches all 7 lines
+trace sole_settlement/split-rollback::traces                                 matches all 8 lines
 trace sole_settlement/transport-error::traces                                matches all 3 lines
 
 trace sole_settlement/split::traces_split_a_single_torrent                   diverges at line 5

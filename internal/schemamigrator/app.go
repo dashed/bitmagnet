@@ -22,7 +22,7 @@ import (
 // was reviewed. UpVersion is the newest migration, and a test fails until a new one is entered here.
 // Nothing else has to change for it: Contract, and with it the image's label, follows from the two.
 const (
-	UpVersion   int64 = 44
+	UpVersion   int64 = 45
 	DownVersion int64 = 36
 
 	versionSchema = "bitmagnet.schema-migrator-version/v2"
