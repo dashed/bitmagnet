@@ -153,8 +153,8 @@ struct Page {
     order: String,
     /// Which rows of that order.
     window: String,
-    /// Whether PostgreSQL can follow an index to the page. Otherwise it has only the other way.
-    can_follow: bool,
+    /// Whether there are two ways to the page: to follow an index, and to collect all hits first.
+    two_ways: bool,
 }
 
 impl Page {
@@ -192,7 +192,9 @@ impl Page {
                 column.expression
             ));
         }
-        let hits = base.replacen(BASE_SELECT, &format!("{select}\nFROM torrent_contents"), 1);
+        let hits = base
+            .sql
+            .replacen(BASE_SELECT, &format!("{select}\nFROM torrent_contents"), 1);
 
         let directions = columns
             .iter()
@@ -212,10 +214,12 @@ impl Page {
             hits: SearchQuery::new(hits, state.binds().to_vec()),
             order,
             window,
-            // There is one for each order but this. Without an order, the newest come first.
-            can_follow: orders
-                .first()
-                .is_none_or(|order| order.field != TorrentContentOrderField::Relevance),
+            // There is an index for each order but this. Without an order, the newest come first. And
+            // to collect all torrents is never faster.
+            two_ways: base.has_conditions
+                && orders
+                    .first()
+                    .is_none_or(|order| order.field != TorrentContentOrderField::Relevance),
         })
     }
 
@@ -258,7 +262,7 @@ impl Page {
             without: &[],
         };
         // All reads share one place for a second statement. So a read has none if it can't help.
-        if !(self.can_follow && self.has_conditions()) {
+        if !self.two_ways {
             return Ok((any_way, None));
         }
         // PostgreSQL plans a query with an `OFFSET` by itself. It knows nothing there of the order
@@ -282,11 +286,6 @@ impl Page {
             },
         };
         Ok((any_way, Some(all_hits)))
-    }
-
-    /// Without one, all torrents are hits, and to collect them all is never faster.
-    fn has_conditions(&self) -> bool {
-        self.hits.sql().contains("\nWHERE ")
     }
 }
 

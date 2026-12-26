@@ -1,6 +1,5 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::error::Error;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -13,11 +12,14 @@ use bitmagnet_dht::{
 use bitmagnet_model::FilesStatus;
 use bitmagnet_stage_ledger::HandedOn;
 
+use crate::batch_write::PAUSE;
 use crate::persist_torrent::keeps_file_list;
+use crate::questions::Questions;
 use crate::stage::{
     self, as_usize, handed_on, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces, Ended, Held,
     Stage,
 };
+use crate::DhtLookupError;
 
 /// Go production's maximum number of requests in one triage batch.
 pub(crate) const DHT_INFO_HASH_TRIAGE_BATCH_LIMIT: usize = 1_000;
@@ -30,9 +32,6 @@ pub(crate) const DHT_INFO_HASH_TRIAGE_SAVE_FILES_THRESHOLD: u64 = 100;
 pub(crate) const DHT_INFO_HASH_TRIAGE_RESCRAPE_THRESHOLD: Duration =
     Duration::from_secs(30 * 24 * 60 * 60);
 
-/// Error type returned by injected blocking-filter and database collaborators.
-pub(crate) type TriageCollaboratorError = Box<dyn Error + Send + Sync + 'static>;
-
 /// Blocking-policy projection needed by info-hash triage.
 #[async_trait]
 pub trait DhtInfoHashBlockFilter: Send + Sync {
@@ -40,7 +39,7 @@ pub trait DhtInfoHashBlockFilter: Send + Sync {
     /// duplicate behavior supplied by the concrete policy implementation.
     /// Every returned hash must occur in `info_hashes`; any foreign hash is a
     /// contract violation that fails the whole batch closed.
-    async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, TriageCollaboratorError>;
+    async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, DhtLookupError>;
 }
 
 /// One database row used by the triage decision matrix.
@@ -62,7 +61,7 @@ pub trait DhtTorrentTriageLookup: Send + Sync {
     async fn lookup(
         &self,
         info_hashes: &[Id20],
-    ) -> Result<Vec<DhtTorrentTriageRow>, TriageCollaboratorError>;
+    ) -> Result<Vec<DhtTorrentTriageRow>, DhtLookupError>;
 
     /// Which of these hashes belong to a torrent that the database has under its other hash. A torrent
     /// of versions 1 and 2 at once has two, and is saved under one of them. It may also return a hash
@@ -70,7 +69,7 @@ pub trait DhtTorrentTriageLookup: Send + Sync {
     async fn saved_under_other_hash(
         &self,
         info_hashes: &[Id20],
-    ) -> Result<HashSet<Id20>, TriageCollaboratorError>;
+    ) -> Result<HashSet<Id20>, DhtLookupError>;
 }
 
 /// Wall-clock seam for strict staleness decisions.
@@ -95,6 +94,9 @@ pub struct DhtInfoHashTriageConfig {
     pub batch_interval: Duration,
     pub save_files_threshold: u64,
     pub rescrape_threshold: Duration,
+    /// The pause before the database is asked again that has not answered. It is twice as long after each
+    /// further time, up to 30 times.
+    pub pause: Duration,
 }
 
 impl Default for DhtInfoHashTriageConfig {
@@ -104,6 +106,7 @@ impl Default for DhtInfoHashTriageConfig {
             batch_interval: DHT_INFO_HASH_TRIAGE_BATCH_INTERVAL,
             save_files_threshold: DHT_INFO_HASH_TRIAGE_SAVE_FILES_THRESHOLD,
             rescrape_threshold: DHT_INFO_HASH_TRIAGE_RESCRAPE_THRESHOLD,
+            pause: PAUSE,
         }
     }
 }
@@ -111,8 +114,8 @@ impl Default for DhtInfoHashTriageConfig {
 /// Where triage's work on a hash ends. The Go crawler counts its hashes under the same
 /// names.
 ///
-/// Some hashes leave without a route: a double in the batch, those of a batch whose
-/// filter or lookup fails, and what is left at a stop.
+/// Some hashes leave without a route: a double in the batch, those of a batch for which the
+/// filter or the lookup gives an answer that can't be used, and what is left at a stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Route {
     /// To get-peers, for its torrent.
@@ -167,13 +170,15 @@ impl TriageCounts {
 pub struct DhtInfoHashTriageStatsHandle {
     items: Books,
     counts: Arc<TriageCounts>,
+    questions: Arc<Questions>,
 }
 
 /// The counters of triage.
 ///
 /// Once the worker has ended, `dequeued` is the sum of the five routes, the doubles, what
 /// the filter's and the lookup's failures dropped, and what was left at the stop. What was
-/// dropped in the queue is counted beside it.
+/// dropped in the queue is counted beside it. A failure is an answer that can't be used. If there is
+/// none, the batch waits, and the same is asked again.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DhtInfoHashTriageStats {
     pub dequeued: u64,
@@ -204,6 +209,10 @@ pub struct DhtInfoHashTriageStats {
     pub route_closed_dropped: u64,
     pub shutdown_queued_dropped: u64,
     pub shutdown_batch_dropped: u64,
+    /// How often the filter or the database gave no answer.
+    pub asked_again: u64,
+    /// How long a batch has been waiting for an answer, since the first time that none came.
+    pub no_answer_for: Option<Duration>,
 }
 
 impl DhtInfoHashTriageStatsHandle {
@@ -215,6 +224,7 @@ impl DhtInfoHashTriageStatsHandle {
     #[must_use]
     pub fn snapshot(&self) -> DhtInfoHashTriageStats {
         let (items, counts) = (self.items.counts(), &self.counts);
+        let questions = self.questions.counts();
         DhtInfoHashTriageStats {
             dequeued: items.taken,
             batches: counts.batches.get(),
@@ -238,6 +248,8 @@ impl DhtInfoHashTriageStatsHandle {
             shutdown_queued_dropped: items.queue_dropped,
             // A hash is either not decided yet, or on its way.
             shutdown_batch_dropped: items.dropped + items.results_dropped,
+            asked_again: questions.asked_again,
+            no_answer_for: questions.no_answer_since.map(|since| since.elapsed()),
         }
     }
 }
@@ -256,8 +268,10 @@ pub enum DhtInfoHashTriageWorkerExit {
 
 /// Owned sequential info-hash triage worker.
 ///
-/// Input duplicates use the first request. Filter and lookup failures drop only
-/// the current batch and continue. Lookup duplicates use the final row. Rust
+/// Input duplicates use the first request. While the filter or the database gives no
+/// answer, the batch waits and the same is asked again (`questions.rs`). Go drops the batch
+/// then. An answer that can't be used drops only the current batch. Lookup duplicates use the
+/// final row. Rust
 /// routes the first occurrence of each filtered hash deterministically; Go's
 /// map iteration order is deliberately not reproduced.
 ///
@@ -284,6 +298,7 @@ struct Triage {
     clock: Arc<dyn DhtInfoHashTriageClock>,
     config: DhtInfoHashTriageConfig,
     counts: Arc<TriageCounts>,
+    questions: Arc<Questions>,
     before_hand_on: Option<BeforeHandOn>,
 }
 
@@ -339,6 +354,7 @@ impl DhtInfoHashTriageWorker {
                     clock,
                     config,
                     counts: Arc::clone(&stats.counts),
+                    questions: Arc::clone(&stats.questions),
                     before_hand_on: None,
                 },
                 items: stats.items.clone(),
@@ -410,12 +426,14 @@ impl Stage for Triage {
         held.done(doubles);
 
         counts.filter_calls.one();
-        let filtered = match self.filter.filter(&hashes).await {
+        let pause = self.config.pause;
+        let filtered = self.questions.ask(pause, || self.filter.filter(&hashes));
+        let filtered = match filtered.await {
             Ok(filtered) => filtered,
             Err(error) => {
                 counts.filter_failures.one();
                 counts.filter_failure_dropped.add(hashes.len());
-                tracing::warn!(%error, "DHT info-hash blocking filter failed; dropping batch");
+                tracing::warn!(%error, "the filter of blocked torrents gave no usable answer; dropping batch");
                 return Some(());
             }
         };
@@ -445,12 +463,13 @@ impl Stage for Triage {
         }
 
         counts.lookup_calls.one();
-        let rows = match self.lookup.lookup(&filtered).await {
+        let rows = self.questions.ask(pause, || self.lookup.lookup(&filtered));
+        let rows = match rows.await {
             Ok(rows) => rows,
             Err(error) => {
                 counts.lookup_failures.one();
                 counts.lookup_failure_dropped.add(allowed.len());
-                tracing::warn!(%error, "DHT torrent triage lookup failed; dropping batch");
+                tracing::warn!(%error, "the lookup of torrents gave no usable answer; dropping batch");
                 return Some(());
             }
         };
@@ -502,7 +521,8 @@ impl Triage {
         if unknown.is_empty() {
             return HashSet::new();
         }
-        match self.lookup.saved_under_other_hash(&unknown).await {
+        let question = || self.lookup.saved_under_other_hash(&unknown);
+        match self.questions.ask(self.config.pause, question).await {
             Ok(saved) => saved,
             Err(error) => {
                 self.counts.other_hash_lookup_failures.one();
@@ -563,7 +583,6 @@ mod parity_tests;
 mod tests {
     use std::collections::VecDeque;
     use std::future::pending;
-    use std::io;
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
     use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
     use std::sync::Mutex;
@@ -578,7 +597,10 @@ mod tests {
 
     enum Step<T> {
         Ok(T),
+        /// It can't be used.
         Err(&'static str),
+        /// There is none.
+        Silent,
     }
 
     struct ScriptFilter {
@@ -601,7 +623,7 @@ mod tests {
 
     #[async_trait]
     impl DhtInfoHashBlockFilter for ScriptFilter {
-        async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, TriageCollaboratorError> {
+        async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, DhtLookupError> {
             self.calls.lock().unwrap().push(info_hashes.to_vec());
             let step = self
                 .steps
@@ -611,7 +633,8 @@ mod tests {
                 .expect("scripted filter step");
             match step {
                 Step::Ok(value) => Ok(value),
-                Step::Err(message) => Err(Box::new(io::Error::other(message)) as _),
+                Step::Err(message) => Err(DhtLookupError::unusable(message)),
+                Step::Silent => Err(DhtLookupError::no_answer("no answer")),
             }
         }
     }
@@ -651,7 +674,7 @@ mod tests {
         async fn lookup(
             &self,
             info_hashes: &[Id20],
-        ) -> Result<Vec<DhtTorrentTriageRow>, TriageCollaboratorError> {
+        ) -> Result<Vec<DhtTorrentTriageRow>, DhtLookupError> {
             self.calls.lock().unwrap().push(info_hashes.to_vec());
             let step = self
                 .steps
@@ -661,20 +684,22 @@ mod tests {
                 .expect("scripted lookup step");
             match step {
                 Step::Ok(value) => Ok(value),
-                Step::Err(message) => Err(Box::new(io::Error::other(message)) as _),
+                Step::Err(message) => Err(DhtLookupError::unusable(message)),
+                Step::Silent => Err(DhtLookupError::no_answer("no answer")),
             }
         }
 
         async fn saved_under_other_hash(
             &self,
             info_hashes: &[Id20],
-        ) -> Result<HashSet<Id20>, TriageCollaboratorError> {
+        ) -> Result<HashSet<Id20>, DhtLookupError> {
             let mut calls = self.other_hash_calls.lock().unwrap();
             calls.push(info_hashes.to_vec());
             match self.other_hash_steps.lock().unwrap().pop_front() {
                 None => Ok(HashSet::new()),
                 Some(Step::Ok(value)) => Ok(value.into_iter().collect()),
-                Some(Step::Err(message)) => Err(Box::new(io::Error::other(message)) as _),
+                Some(Step::Err(message)) => Err(DhtLookupError::unusable(message)),
+                Some(Step::Silent) => Err(DhtLookupError::no_answer("no answer")),
             }
         }
     }
@@ -695,10 +720,7 @@ mod tests {
 
     #[async_trait]
     impl DhtInfoHashBlockFilter for BlockingFilter {
-        async fn filter(
-            &self,
-            _info_hashes: &[Id20],
-        ) -> Result<Vec<Id20>, TriageCollaboratorError> {
+        async fn filter(&self, _info_hashes: &[Id20]) -> Result<Vec<Id20>, DhtLookupError> {
             self.entered.notify_one();
             pending().await
         }
@@ -713,7 +735,7 @@ mod tests {
         async fn lookup(
             &self,
             _info_hashes: &[Id20],
-        ) -> Result<Vec<DhtTorrentTriageRow>, TriageCollaboratorError> {
+        ) -> Result<Vec<DhtTorrentTriageRow>, DhtLookupError> {
             self.entered.notify_one();
             pending().await
         }
@@ -721,7 +743,7 @@ mod tests {
         async fn saved_under_other_hash(
             &self,
             _: &[Id20],
-        ) -> Result<HashSet<Id20>, TriageCollaboratorError> {
+        ) -> Result<HashSet<Id20>, DhtLookupError> {
             unreachable!("the lookup before it never ends")
         }
     }
@@ -791,6 +813,7 @@ mod tests {
             batch_interval: Duration::from_secs(60 * 60),
             save_files_threshold: 100,
             rescrape_threshold: Duration::from_micros(100),
+            pause: Duration::ZERO,
         }
     }
 
@@ -1117,7 +1140,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn collaborator_errors_drop_only_the_batch_and_continue_to_eof() {
+    async fn an_answer_that_cannot_be_used_drops_only_its_batch() {
         let filter = ScriptFilter::new([
             Step::Err("filter"),
             Step::Ok(vec![id(11)]),
@@ -1173,13 +1196,115 @@ mod tests {
         assert_dequeued_is_conserved(snapshot);
     }
 
+    /// One hash is blocked, one is new, and one is there under its other hash.
+    #[tokio::test]
+    async fn without_an_answer_the_same_is_asked_again_and_nothing_is_dropped() {
+        let filter = ScriptFilter::new([
+            Step::Silent,
+            Step::Silent,
+            Step::Ok(vec![id(11), id(12)]),
+            Step::Ok(vec![id(13)]),
+        ]);
+        let lookup = ScriptLookup::with_other_hashes(
+            [Step::Silent, Step::Ok(Vec::new()), Step::Ok(Vec::new())],
+            [Step::Silent, Step::Ok(vec![id(12)])],
+        );
+        let (input, receiver) = dht_info_hash_triage_channel(NonZeroUsize::new(4).unwrap());
+        let (get_peers, mut get_peers_receiver) = dht_get_peers_channel();
+        let (scrape, _scrape_receiver) = dht_scrape_channel();
+        let (worker, stats) = DhtInfoHashTriageWorker::with_config(
+            receiver,
+            get_peers,
+            scrape,
+            filter.clone(),
+            lookup.clone(),
+            FixedClock::new(1_000),
+            config(3),
+        );
+        for value in 10..=13 {
+            input.send(request(value, value)).await.unwrap();
+        }
+        drop(input);
+
+        let exit = worker.run(pending()).await;
+        assert_eq!(exit, DhtInfoHashTriageWorkerExit::InputClosed);
+        let first = [id(10), id(11), id(12)].to_vec();
+        let calls = [first.clone(), first.clone(), first, vec![id(13)]];
+        assert_eq!(filter.calls(), calls);
+        let allowed = [id(11), id(12)].to_vec();
+        assert_eq!(lookup.calls(), [allowed.clone(), allowed, vec![id(13)]]);
+        assert_eq!(
+            drain_get_peers(&mut get_peers_receiver),
+            [request(11, 11), request(13, 13)]
+        );
+        let snapshot = stats.snapshot();
+        assert_eq!(
+            snapshot,
+            DhtInfoHashTriageStats {
+                dequeued: 4,
+                batches: 2,
+                filter_calls: 2,
+                filter_hashes_returned: 3,
+                blocked: 1,
+                lookup_calls: 2,
+                new: 2,
+                known_other_name: 1,
+                asked_again: 4,
+                ..DhtInfoHashTriageStats::default()
+            }
+        );
+        assert_dequeued_is_conserved(snapshot);
+    }
+
+    /// The batch stays, and nothing of it is counted as lost before the time is up.
+    #[tokio::test(start_paused = true)]
+    async fn as_long_as_no_answer_comes_the_batch_waits_and_the_counters_say_so() {
+        const HOUR: Duration = Duration::from_secs(3_600);
+        let (input, receiver) = dht_info_hash_triage_channel(NonZeroUsize::new(3).unwrap());
+        let (get_peers, _get_peers_receiver) = dht_get_peers_channel();
+        let (scrape, _scrape_receiver) = dht_scrape_channel();
+        let (worker, stats) = DhtInfoHashTriageWorker::with_config(
+            receiver,
+            get_peers,
+            scrape,
+            ScriptFilter::new(std::iter::repeat_with(|| Step::Silent).take(1_000)),
+            ScriptLookup::new([]),
+            FixedClock::new(1_000),
+            DhtInfoHashTriageConfig {
+                pause: PAUSE,
+                ..config(2)
+            },
+        );
+        for value in 1..=3 {
+            input.send(request(value, value)).await.unwrap();
+        }
+        let during = stats.clone();
+        let exit = worker.run(async move {
+            tokio::time::sleep(HOUR).await;
+            let stats = during.snapshot();
+            assert_eq!((stats.dequeued, stats.shutdown_batch_dropped), (2, 0));
+            // The pauses are 1, 2, 4, 8 and 16 seconds, and then half a minute each.
+            assert!((120..=125).contains(&stats.asked_again), "{stats:?}");
+            let waits = stats.no_answer_for.expect("a batch waits");
+            assert!((HOUR - Duration::from_secs(1)..=HOUR).contains(&waits));
+        });
+        assert_eq!(
+            exit.await,
+            DhtInfoHashTriageWorkerExit::Shutdown {
+                queued_dropped: 1,
+                batch_dropped: 2,
+            }
+        );
+        assert_dequeued_is_conserved(stats.snapshot());
+    }
+
     #[tokio::test]
     async fn a_torrent_saved_under_its_other_hash_is_not_asked_for() {
         const FRESH: i64 = 1_000;
         for (other_hash, asked_for) in [
             (Step::Ok(vec![id(2)]), &[1, 3][..]),
-            // After an error it asks for more than it has to, and not for less.
-            (Step::Err("no answer"), &[1, 2, 3]),
+            // If the answer can't be used, it asks for more than it has to, and not for less.
+            (Step::Err("no hash"), &[1, 2, 3]),
         ] {
             let failures = u64::from(matches!(other_hash, Step::Err(_)));
             let all = [1, 2, 3, 4, 5].map(id).to_vec();

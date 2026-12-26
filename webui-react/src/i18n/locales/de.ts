@@ -192,7 +192,6 @@ const de = {
       reprocessLocalSearch: "Inhalte durch lokale Suche zuordnen",
       reprocessOrphansOnly: "Nur verwaiste Torrents verarbeiten",
       reprocessPending: "Jobs eingereiht",
-      reprocessPurge: "Warteschlangen-Jobs bereinigen",
       title: "Admin",
     },
     facets: {
