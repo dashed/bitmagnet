@@ -15,7 +15,7 @@ cargo = "-p bitmagnet-search-query --lib"
 spec = "torznab_feed"
 databases = { BITMAGNET_SEARCH_TEST_DATABASE_URL = "feed" }
 
-# One of the five newest torrents has no type. Go lists it as Unknown, and it is the item that is missing.
+# Five untyped torrents in Other. The ordinary first page still has torrents.
 [[bugs]]
 name = "a torrent without a type is left out of the page"
 file = "crates/bitmagnet-torznab/src/result_map.rs"
@@ -23,7 +23,7 @@ edits = [
   { old = "rows.iter().map(to_item)", new = "rows.iter().filter(|row| row.content_type.is_some()).map(to_item)" },
 ]
 caught_by = [
-  { program = "feed", test = "go_and_rust_answer_the_same", message = "Rust leaves an item out /torznab?t=search&limit=5" },
+  { program = "feed", test = "go_and_rust_answer_the_same", message = "Rust dropped every untyped torrent for /torznab/api?t=search&cat=8000&limit=5" },
 ]
 
 # The only fixed requests that fail are those that the feed refuses before it asks PostgreSQL. In the driver,
@@ -55,7 +55,7 @@ edits = [
   { old = ".filter(|offset| i64::try_from(*offset).is_ok())", new = ".filter(|offset| i64::try_from(*offset).is_ok() && *offset > u64::from(limit))" },
 ]
 caught_by = [
-  { program = "feed", test = "go_and_rust_answer_the_same", message = "another text /torznab/api?t=search&limit=100&offset=100" },
+  { program = "feed", test = "go_and_rust_answer_the_same", message = "Rust repeated the entire first page for /torznab/api?t=search&limit=100&offset=100" },
   { program = "driver", driver = "the_feed_changes", ends = "diverges", at = "ask" },
 ]
 
@@ -67,7 +67,7 @@ edits = [
 ]
 caught_by = [
   { program = "texts", test = "mapping::tests::a_torrent_has_to_be_in_one_of_the_categories", message = "all three requested categories reach the filter" },
-  { program = "feed", test = "go_and_rust_answer_the_same", property = "feed_parity", message = "/torznab/api?t=search&cat=" },
+  { program = "feed", test = "go_and_rust_answer_the_same", property = "feed_parity", message = "an extra cat parameter changes only the Go page" },
 ]
 
 # One of the five newest torrents has a quote in the name of its team: `&#34;` from Go, and `"` with the bug.
@@ -115,7 +115,7 @@ edits = [
 ]
 caught_by = [
   { program = "query", test = "query::tests::builds_browse_query_without_joins", message = 'ORDER BY torrent_contents.published_at DESC\nLIMIT 100' },
-  { program = "feed", test = "go_and_rust_answer_the_same", message = "another text" },
+  { program = "feed", test = "go_and_rust_answer_the_same", message = "Rust reordered the same torrents on the newest date" },
   { program = "driver", driver = "the_feed_changes", ends = "diverges", at = "ask" },
 ]
 
