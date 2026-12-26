@@ -209,3 +209,13 @@ edits = [
 caught_by = [
   { program = "api_description", test = "a_description_that_nobody_gets_is_a_failure", message = "right: Some(1)" },
 ]
+
+[[bugs]]
+name = "a client that was cut hides a part that is still there"
+file = "crates/bitmagnet-program/src/order.rs"
+edits = [
+  { old = "            is_gone,\n            http,\n", new = "            is_gone: is_gone || http == HttpEnd::Cut,\n            http,\n" },
+]
+caught_by = [
+  { program = "frame", test = "tests::a_client_that_is_cut_does_not_hide_a_part_that_is_still_there", message = "work_is_gone: true" },
+]
