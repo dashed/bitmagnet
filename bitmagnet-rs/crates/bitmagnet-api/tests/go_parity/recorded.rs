@@ -14,14 +14,16 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{anyhow, ensure, Context as _, Result};
 use bitmagnet_model::{serialize_files, BlobFile};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::PgPool;
 
 use crate::database::Database;
+use crate::indexes::{Contents, Indexed, Indexes};
 use crate::servers::Servers;
+use crate::Sides;
 
 const RECORD: &str = "BITMAGNET_RECORD";
 
@@ -81,7 +83,8 @@ fn count_until_then(asked: &mut Asked) {
     }
 }
 
-async fn ask(servers: &Servers) -> Result<Recording> {
+/// Only searches for files and paths go to the servers with the indexes. The others find everything without.
+async fn ask(servers: &Servers, with_indexes: &Servers) -> Result<Recording> {
     let requests = file("requests.json");
     let requests = std::fs::read_to_string(&requests)
         .with_context(|| format!("read {}", requests.display()))?;
@@ -89,6 +92,12 @@ async fn ask(servers: &Servers) -> Result<Recording> {
     requests.values_mut().for_each(count_until_then);
     let mut answers = BTreeMap::new();
     for (name, asked) in &requests {
+        let is_for_an_index = asked.json.path.starts_with("/api/files/");
+        let servers = if is_for_an_index {
+            with_indexes
+        } else {
+            servers
+        };
         let mut both = Answers {
             graphql: servers.send_to_go(&asked.graphql).await?,
             json: servers.send_to_rust(&asked.json).await?,
@@ -140,15 +149,15 @@ const MORE: &str = "
         ) AS jobs (id, queue, status, priority, retries, ran_at, error, made_at);
 ";
 
-/// Keeps the files of a torrent as one list too, as the crawler does today: that is where Go looks for them.
-/// The rows stay, because Go still reads the kinds of files from them.
-async fn store_files_as_lists(pool: &PgPool) -> Result<()> {
+type FilesOfTorrents = BTreeMap<Vec<u8>, Vec<BlobFile>>;
+
+async fn files_of_torrents(pool: &PgPool) -> Result<FilesOfTorrents> {
     let rows: Vec<(Vec<u8>, i64, String, i64)> = sqlx::query_as(
         "SELECT info_hash, index::bigint, path, size FROM torrent_files ORDER BY info_hash, index",
     )
     .fetch_all(pool)
     .await?;
-    let mut lists: BTreeMap<Vec<u8>, Vec<BlobFile>> = BTreeMap::new();
+    let mut lists = FilesOfTorrents::new();
     for (info_hash, index, path, size) in rows {
         lists.entry(info_hash).or_default().push(BlobFile {
             index: index.try_into()?,
@@ -158,7 +167,13 @@ async fn store_files_as_lists(pool: &PgPool) -> Result<()> {
             size: size.try_into()?,
         });
     }
-    for (info_hash, files) in lists {
+    Ok(lists)
+}
+
+/// Keeps the files of a torrent as one list too, as the crawler does today: that is where Go looks for them.
+/// The rows stay, because Go still reads the kinds of files from them.
+async fn store_files_as_lists(pool: &PgPool) -> Result<()> {
+    for (info_hash, files) in files_of_torrents(pool).await? {
         sqlx::query("UPDATE torrents SET files_data = $2 WHERE info_hash = $1")
             .bind(info_hash)
             .bind(serialize_files(&files)?)
@@ -166,6 +181,39 @@ async fn store_files_as_lists(pool: &PgPool) -> Result<()> {
             .await?;
     }
     Ok(())
+}
+
+/// What both indexes know if they have read this database.
+async fn contents(pool: &PgPool) -> Result<Contents> {
+    let mut files = files_of_torrents(pool).await?;
+    let torrents: Vec<(Vec<u8>, String, bool)> = sqlx::query_as(
+        "SELECT info_hash, name, files_status = 'single' FROM torrents ORDER BY info_hash",
+    )
+    .fetch_all(pool)
+    .await?;
+    let torrents = torrents.into_iter().map(|(info_hash, name, is_file)| {
+        let files = files.remove(&info_hash).unwrap_or_default().into_iter();
+        Ok(Indexed {
+            info_hash: info_hash
+                .try_into()
+                .map_err(|other| anyhow!("{other:?} is no info hash"))?,
+            files: files.map(|file| (file.path, file.size)).collect(),
+            name: is_file.then_some(name),
+            for_every_text: false,
+        })
+    });
+    let torrents: Vec<Indexed> = torrents.collect::<Result<_>>()?;
+    let paths = torrents.iter().flat_map(|torrent| &torrent.files);
+    Ok(Contents {
+        suggestions: Some(paths.map(|(path, _)| path.clone()).collect()),
+        torrents,
+    })
+}
+
+async fn fill(pool: &PgPool) -> Result<()> {
+    Database::fixed().write(pool, "NULL::timestamptz").await?;
+    sqlx::raw_sql(MORE).execute(pool).await?;
+    store_files_as_lists(pool).await
 }
 
 /// The time of a check is another one each day. That it never ran stays as it is.
@@ -188,11 +236,12 @@ fn without_check_times(answer: &mut Value) {
 }
 
 /// Asks both servers, and compares the answers with the recorded ones, or records them.
-pub(crate) async fn check(servers: &Servers, pool: &PgPool) -> Result<()> {
-    Database::fixed().write(pool, "NULL::timestamptz").await?;
-    sqlx::raw_sql(MORE).execute(pool).await?;
-    store_files_as_lists(pool).await?;
-    let now = serde_json::to_string_pretty(&ask(servers).await?)? + "\n";
+pub(crate) async fn check(sides: &Sides, (with_indexes, indexes): &(Sides, Indexes)) -> Result<()> {
+    fill(&sides.pool).await?;
+    fill(&with_indexes.pool).await?;
+    indexes.contain(contents(&with_indexes.pool).await?);
+    let recording = ask(sides.servers(), with_indexes.servers()).await?;
+    let now = serde_json::to_string_pretty(&recording)? + "\n";
     let path = file("answers.json");
     if std::env::var_os(RECORD).is_some() {
         std::fs::write(&path, &now)?;
