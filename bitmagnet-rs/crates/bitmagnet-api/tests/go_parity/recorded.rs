@@ -66,11 +66,27 @@ fn file(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// The app asks for the jobs and torrents up to now. In its test this is now, and the servers get it as the
+/// end, so that they always count the same.
+const NOW: &str = "2024-03-03T00:00:00Z";
+
+fn count_until_then(asked: &mut Asked) {
+    let json = asked.json.body.as_mut();
+    let go = asked.graphql.body.as_mut();
+    let json = json.filter(|body| body.get("bucket").is_some());
+    let go = go.and_then(|body| body.pointer_mut("/variables/input"));
+    if let (Some(json), Some(go)) = (json, go) {
+        json["until"] = NOW.into();
+        go["endTime"] = NOW.into();
+    }
+}
+
 async fn ask(servers: &Servers) -> Result<Recording> {
     let requests = file("requests.json");
     let requests = std::fs::read_to_string(&requests)
         .with_context(|| format!("read {}", requests.display()))?;
-    let requests: BTreeMap<String, Asked> = serde_json::from_str(&requests)?;
+    let mut requests: BTreeMap<String, Asked> = serde_json::from_str(&requests)?;
+    requests.values_mut().for_each(count_until_then);
     let mut answers = BTreeMap::new();
     for (name, asked) in &requests {
         let mut both = Answers {
@@ -92,9 +108,11 @@ async fn ask(servers: &Servers) -> Result<Recording> {
 }
 
 /// No time in it depends on now, and one film has everything that the page of a torrent can show. The jobs
-/// are of the two queues that Go counts.
+/// are of the two queues that Go counts. One torrent is new for a source, and all others were there before.
 const MORE: &str = "
     UPDATE torrents SET created_at = '2024-03-01 00:00:00.123456+00';
+    UPDATE torrents_torrent_sources SET created_at = updated_at
+        WHERE source = 'b' AND info_hash = decode(repeat('0d', 20), 'hex');
     UPDATE content SET original_title = 'Le film', original_language = 'fr', overview = 'About it.',
         release_date = '1999-03-31', release_year = 1999, vote_average = 7.5, vote_count = 12
         WHERE id = '1';

@@ -9,7 +9,7 @@ function bucket(overrides: Partial<QueueMetricsBucket>): QueueMetricsBucket {
   return {
     count: 1,
     createdAtBucket: "2026-07-04T11:00:00.000Z",
-    latency: null,
+    waitedSeconds: null,
     queue: "process_torrent",
     ranAtBucket: null,
     status: "pending",
@@ -259,7 +259,7 @@ describe("normalizeQueueMetrics", () => {
         bucket({
           count: 2,
           createdAtBucket: "2026-07-04T10:00:00.000Z",
-          latency: "PT10S",
+          waitedSeconds: 10,
           ranAtBucket: "2026-07-04T11:00:00.000Z",
           status: "processed",
         }),

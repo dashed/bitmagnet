@@ -37,5 +37,7 @@ type Rules = {
   timeLimitMs: number;
 };
 
+export const secondsAgo = (seconds: number) => new Date(Date.now() - seconds * 1000).toISOString();
+
 /** For the app, an empty list means all. The servers want no list then. */
 export const unlessEmpty = <T>(list: T[]) => (list.length > 0 ? list : undefined);

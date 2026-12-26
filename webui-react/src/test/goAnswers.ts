@@ -87,7 +87,7 @@ export const queueMetricsAnswer = {
         {
           count: 1,
           createdAtBucket: "2026-07-10T11:00:00Z",
-          latency: "1.25",
+          latency: null,
           queue: "process_torrent",
           ranAtBucket: null,
           status: "pending",
