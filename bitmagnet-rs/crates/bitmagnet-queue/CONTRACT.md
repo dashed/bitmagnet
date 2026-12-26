@@ -339,6 +339,12 @@ run on it.
   `bitmagnet_queue_worker_database_errors_total{queue}`, which is what shows an
   outage now that the program no longer restarts. A program that cannot connect when
   it starts still exits with 1.
+- When PostgreSQL refuses a settle, the claim rolls back, and the job is back as it was,
+  in front of the others. The loop asks the queue to remember it, as after an abstention
+  (`QueueWork::refused`), and goes on with the next one at once. No try is counted. It
+  does not ask if PostgreSQL gave no answer, ended the session (`FATAL`) or lacks
+  something itself (SQLSTATE class 53, but for 53400): the next job would fare no
+  better, so the loop pauses. Its log line has the job's ID and the SQLSTATE.
 - After a stop a job has the grace left, for its handler and its settle. Then the
   claim rolls back. The worker logs a warning with the job's ID, counts it in
   `bitmagnet_queue_worker_dropped_jobs_total{queue}`, and exits with 0. The process

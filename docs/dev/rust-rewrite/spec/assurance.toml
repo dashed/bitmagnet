@@ -60,7 +60,7 @@ owner = "bitmagnet-rs/crates/bitmagnet-queue/src/worker.rs"
 rules_out = "A claim after a stop, a retry without a pause, a worker that ends on its first error"
 state = "The batch worker and the `process_torrent` worker use it. The cleanup is a step of it."
 next = "Every new queue worker starts on it."
-guarantees = ["worker-loop", "queue-cleanup", "cleanup-sweep", "queue-one-owner"]
+guarantees = ["worker-loop", "refused-settles", "queue-cleanup", "cleanup-sweep", "queue-one-owner"]
 
 [[abstraction]]
 name = "One stage of the crawler"
@@ -725,7 +725,7 @@ programs = ["bitmagnet-processor"]
 levels = [1, 2, 3]
 evidence = ["model both_workers::*", "model queue_ownership::*", "model queue_standby::*", "model expired_jobs::*", "driver both_workers::*", "driver queue_standby::*", "driver expired_jobs::*"]
 bounds = "Up to three jobs in the model, 100 histories with both real programs, and 50 with deadlines."
-missing = "Nothing for level 3. Types keep a job from being settled twice, but nothing says so here yet."
+missing = "Nothing for level 3. Types keep a job from being settled twice, but nothing says so here yet. A job whose process dies is not counted as tried."
 change = "All claims go through one function. `process_torrent_pg.rs` still brings four statements of its own."
 technique = "One statement with the admission as its parameter. `Held` is used up by the settle."
 accept = "`SKIP LOCKED` on jobs is left in one file, and a second settle does not compile."
@@ -856,6 +856,27 @@ needs = ["[#53](https://github.com/dashed/bitmagnet/issues/53)"]
 [guarantee.only_in]
 # One poll without the loop. Only tests call it, and as a method, which Semguard doesn't see.
 '\brun_once\(' = ["bitmagnet-processor/src/worker.rs"]
+
+[[guarantee]]
+id = "refused-settles"
+part = "Queue"
+promise = "A job that PostgreSQL doesn't let the `process_torrent` worker settle holds up no other, and is done once the cause is repaired"
+owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/worker.rs", "bitmagnet-rs/crates/bitmagnet-processor/src/worker.rs"]
+spec = ["docs/dev/rust-rewrite/spec/refused_settles.spock"]
+programs = ["bitmagnet-processor"]
+levels = [1, 2]
+evidence = ["model refused_settles::*", "test worker_pg::refused_settles::*"]
+planted = ["planted/refused-settles.toml"]
+bounds = "Two jobs that can't be settled, one that can, and one worker in the model. The tests have one job that can't be settled, and a server that is in trouble itself."
+missing = "For level 3, a driver: no run steers the real worker through the model yet. The worker leaves at most 1,024 jobs alone, for ten minutes each. If more of them come first, the others wait. The batch worker takes such a job again and again, as its claim can't skip one, and so does Go."
+change = "None."
+technique = "A Spock driver that lets PostgreSQL refuse a settle, repairs the cause, and polls step by step."
+accept = "The driver agrees with the model, and refuses a worker that forgets the job at once, leaves it alone for ever, or gives it up."
+priority = "P1"
+target = 3
+needs = ["worker-loop", "queue-one-owner"]
+[guarantee.runs]
+"test worker_pg::refused_settles::*" = "ProcessTorrentWorker"
 
 [[guarantee]]
 id = "batch-plan"

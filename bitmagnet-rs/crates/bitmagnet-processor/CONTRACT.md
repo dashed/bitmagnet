@@ -797,6 +797,14 @@ deletion or the filter of blocked torrents failed, and empty otherwise
 - `unsupported`: any other loader or composer limit;
 - `filter`: the deletion waited too long for a lock (Milestone 18).
 
+On `outcome="error"` it is `settle_refused` if PostgreSQL refused to settle the job, for
+example because a right is missing, and empty otherwise. The job is left alone for
+`--abstain-cooloff-seconds` then, also under sole, and comes back until somebody repairs
+the cause. Each time its handler runs again, and only this counter and the log show it.
+The list has 1,024 places. If it is full, the worker pauses and takes the same job again,
+so more such jobs than that hold up those behind them. So do fewer if running them all
+takes longer than the cool-off. The batch worker has no such list.
+
 Under organic admission `payload` should stay at 0, because SQL rejects those
 shapes before any claim. A non-zero count there means the SQL predicate and
 the validator disagree. Under the explicit admissions it need not be 0
@@ -1847,8 +1855,12 @@ starts, and `bitmagnet-graphql`'s CONTRACT.md has the exact list.
 queued, the caller gets an error, though the others are saved.
 
 **What to watch.** `bitmagnet_process_torrent_worker_put_back_torrents_total` counts the
-torrents that were put back, and each such job logs one line with their number and its id. A
-steady rise means that something writes the same torrents all the time.
+torrents that were put back, and each such job logs one line with their number and its id. The
+label `reason` is `changed` for a torrent that somebody wrote or was writing, and `scraped` for
+one that was to be deleted while somebody was writing one of its sources. Each of the two should
+rise now and then. A torrent that is put back again and again adds up to 12 a minute, because it
+is left alone for 5 seconds each time. So a steady rise means that something writes the same
+torrents all the time.
 
 **Limits.**
 

@@ -1,0 +1,194 @@
+// A job that PostgreSQL never lets a worker settle, in front of others.
+//
+// Code: Worker::poll in bitmagnet-rs/crates/bitmagnet-queue/src/worker.rs, and the list of jobs that
+// the worker leaves alone in bitmagnet-rs/crates/bitmagnet-processor/src/worker.rs.
+//
+// When PostgreSQL refuses the settle, the claim rolls back. So the job waits as before, with no try
+// counted, and comes first again. A worker that takes it again at once never gets to the others.
+//
+// A poll is one step here, and all time is counted in polls.
+
+type Job;
+
+// Whose settle PostgreSQL refuses, until somebody repairs the cause.
+const REFUSED: Set<Job>;
+// How many jobs the worker can leave alone at the same time.
+const PLACES: Nat;
+// For how many polls it leaves one alone.
+const POLLS_ALONE: Nat;
+// It never takes such a job again.
+const FOR_EVER: Bool;
+// It ends such a job in some other way, so that nobody does its work.
+const GIVES_UP: Bool;
+
+struct State {
+    refused: Set<Job>,
+    waiting: Set<Job>,
+    settled: Set<Job>,
+    // The jobs that the worker leaves alone, and for how many polls from now.
+    alone: Map<Job, 1..=POLLS_ALONE>,
+}
+
+impl State {
+    action init() -> State {
+        State { refused: REFUSED, waiting: {}, settled: {}, alone: {}, }
+    }
+
+    // The claim takes a job that is refused first, if there is one. That is the worst order.
+    fn first(self) -> Set<Job> {
+        let seen = {j for j in self.waiting if !(j in self.alone.keys())};
+        let refused = seen & self.refused;
+        if refused == {} { seen } else { refused }
+    }
+
+    // Those that are left alone one poll later.
+    fn later(self) -> Map<Job, 1..=POLLS_ALONE> {
+        if FOR_EVER {
+            self.alone
+        } else {
+            let still = {j for j in self.alone.keys() if self.alone[j] > 1};
+            {j -> self.alone[j] - 1 for j in still}
+        }
+    }
+
+    action enqueue(self, j: Job) -> State {
+        require !(j in self.waiting) && !(j in self.settled);
+        Self {
+            ..self,
+            waiting: self.waiting | {j},
+        }
+    }
+
+    // For example, somebody grants the right that was missing.
+    action repair(self) -> State {
+        require self.refused != {};
+        Self {
+            ..self,
+            refused: {},
+        }
+    }
+
+    action polls(self) -> State {
+        let first = self.first();
+        let after = Self {
+            ..self,
+            alone: self.later(),
+        };
+        if first == {} {
+            after
+        } else {
+            let j = one_of(first);
+            if j in self.refused { after.is_refused(j) } else { after.settles(j) }
+        }
+    }
+
+    fn settles(self, j: Job) -> State {
+        Self {
+            ..self,
+            waiting: self.waiting - {j},
+            settled: self.settled | {j},
+        }
+    }
+
+    // With no place left, the next poll takes the job again.
+    fn is_refused(self, j: Job) -> State {
+        if GIVES_UP {
+            Self {
+                ..self,
+                waiting: self.waiting - {j},
+            }
+        } else if self.alone.keys().len() < PLACES {
+            Self {
+                ..self,
+                alone: self.alone.update(j, POLLS_ALONE),
+            }
+        } else {
+            self
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any j: Job {
+                self.enqueue(j)
+            },
+            self.repair(),
+            self.polls(),
+        }
+    }
+
+    // Whatever happens to its neighbours. A job that was refused counts from the repair on.
+    fn whoever_can_be_settled_is() -> Temporal {
+        all j: Job {
+            leads_to(
+                fn(s: State) {
+                    j in s.waiting && !(j in s.refused)
+                },
+                fn(s: State) {
+                    j in s.settled
+                },
+            )
+        }
+    }
+
+    fn a_refused_job_waits(self, next: State) -> Bool {
+        all j in self.waiting {
+            j in next.waiting || j in next.settled
+        }
+    }
+
+    fn only_so_many_are_left_alone(self) -> Bool {
+        self.alone.keys().len() <= PLACES
+    }
+}
+
+model others_get_done {
+    type Job = {bad1, bad2, good};
+    const REFUSED = {bad1, bad2};
+    const PLACES = 2;
+    const POLLS_ALONE = 2;
+    const FOR_EVER = false;
+    const GIVES_UP = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::only_so_many_are_left_alone];
+    step_properties = [State::a_refused_job_waits];
+    properties = [State::whoever_can_be_settled_is];
+    fairness = [weakly_fair(fn(s: State) { s.polls() })];
+    deadlock = false;
+}
+
+// The worker before this rule: the next poll takes the same job again.
+model bug_forgets_it_at_once {
+    ..others_get_done;
+    const REFUSED = {bad1};
+    const PLACES = 0;
+    expect = property(State::whoever_can_be_settled_is);
+}
+
+model bug_leaves_it_alone_for_ever {
+    ..others_get_done;
+    const FOR_EVER = true;
+    expect = property(State::whoever_can_be_settled_is);
+}
+
+model bug_gives_it_up {
+    ..others_get_done;
+    const GIVES_UP = true;
+    properties = [];
+    expect = step_property(State::a_refused_job_waits);
+}
+
+// More such jobs than places. If all of them come before the others, the others wait.
+model known_limit_more_than_the_places {
+    ..others_get_done;
+    const PLACES = 1;
+    expect = property(State::whoever_can_be_settled_is);
+}
+
+// The first one is back before the last one was taken.
+model known_limit_more_than_the_polls {
+    ..others_get_done;
+    const POLLS_ALONE = 1;
+    expect = property(State::whoever_can_be_settled_is);
+}

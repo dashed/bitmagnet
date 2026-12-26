@@ -52,6 +52,8 @@ mod consume;
 mod deletes;
 #[path = "worker_pg/lost_replies.rs"]
 mod lost_replies;
+#[path = "worker_pg/refused_settles.rs"]
+mod refused_settles;
 #[path = "drive/roles.rs"]
 mod roles;
 #[path = "worker_pg/stale.rs"]
@@ -5527,11 +5529,28 @@ fn sole_config() -> ProcessTorrentWorkerConfig {
 
 /// The binary's sole worker over `tmdb`, without the key check's waits.
 fn sole_worker(pool: &PgPool, tmdb: &Arc<FakeTmdb>) -> ProcessTorrentWorker {
+    sole_worker_with(pool, tmdb, sole_config())
+}
+
+/// The same, but its next poll takes a job again that it would leave alone for a while.
+fn forgetful_sole_worker(pool: &PgPool, tmdb: &Arc<FakeTmdb>) -> ProcessTorrentWorker {
+    let config = ProcessTorrentWorkerConfig {
+        abstain_cooloff: Duration::ZERO,
+        ..sole_config()
+    };
+    sole_worker_with(pool, tmdb, config)
+}
+
+fn sole_worker_with(
+    pool: &PgPool,
+    tmdb: &Arc<FakeTmdb>,
+    config: ProcessTorrentWorkerConfig,
+) -> ProcessTorrentWorker {
     tmdb_worker_retrying(
         pool,
         tmdb,
         1,
-        sole_config(),
+        config,
         Some(KeyCheckRetry {
             initial: Duration::ZERO,
             max: Duration::ZERO,
@@ -6237,7 +6256,7 @@ async fn torrents_that_a_sole_worker_cannot_reproduce_fail_once_and_alone() {
         let before = (job_row(&pool, &id).await, live_image(&pool).await);
         let tmdb = FakeTmdb::new(found_answers());
         let (metrics, sole, registry) = sole_metrics();
-        let worker = sole_worker(&pool, &tmdb)
+        let worker = forgetful_sole_worker(&pool, &tmdb)
             .with_metrics(metrics.clone())
             .with_sole_metrics(sole);
 
@@ -6680,7 +6699,7 @@ async fn a_split_commits_with_its_settle_or_not_at_all() {
         ("/movie/42", answer(200, None, DETAILS_42)),
     ]);
     let (metrics, sole, registry) = sole_metrics();
-    let worker = sole_worker(&pool, &tmdb)
+    let worker = forgetful_sole_worker(&pool, &tmdb)
         .with_metrics(metrics.clone())
         .with_sole_metrics(sole);
     let before = job_row(&pool, &id).await;
@@ -6711,7 +6730,8 @@ async fn a_split_commits_with_its_settle_or_not_at_all() {
     assert!(error.contains("crash after the settle"), "{error}");
     assert_eq!(job_row(&pool, &id).await, before);
     assert_eq!(queue_job_count(&pool).await, 1);
-    assert_eq!(metrics.with_label_values(&["error", ""]).get(), 1);
+    let refused = metrics.with_label_values(&["error", "settle_refused"]);
+    assert_eq!(refused.get(), 1);
     assert_eq!(sole_counts(&registry), BTreeMap::new());
     sqlx::raw_sql("DROP TRIGGER fail_split ON queue_jobs; DROP FUNCTION fail_split();")
         .execute(&pool)
