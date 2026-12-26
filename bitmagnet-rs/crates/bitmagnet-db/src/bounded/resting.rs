@@ -56,6 +56,9 @@ impl Resting {
     pub async fn go_on(mut self, until: Instant) -> Result<BoundedTransaction, BoundedError> {
         let mut connection = self.connection();
         let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(BoundedError::TimedOut);
+        }
         let settings = settings(left, connection.server_version_num());
         run(&mut connection, until, sqlx::AssertSqlSafe(settings)).await?;
         Ok(BoundedTransaction {

@@ -122,6 +122,7 @@ struct Silent {
     worker: ProcessTorrentWorker,
     /// The model's number of each job, and its row as it was at first.
     jobs: BTreeMap<String, (i64, String)>,
+    /// The last poll did not end, or it was to be dropped while its job reads, and the job read nothing.
     stuck: bool,
     met: Option<Moment>,
     says_done: bool,
@@ -255,6 +256,8 @@ impl Silent {
             _ => STEPS,
         };
         let ended = end_of(&self.proxy, &liveness, longest, self.worker.run_once()).await?;
+        // The connection goes back only after the poll.
+        nothing_moves(&self.proxy).await?;
         let has_not_come = self.proxy.call_off();
         self.met = at.filter(|_| !has_not_come);
         self.stuck = ended.is_none();
@@ -275,17 +278,17 @@ impl Silent {
         let since = Real::now();
         let proxy = &self.proxy;
         let reads = async {
-            while proxy.is_waiting_for_silence() {
-                ensure!(since.elapsed() < PATIENCE, "the job reads nothing");
+            while proxy.is_waiting_for_silence() && since.elapsed() < PATIENCE {
                 spawn_blocking(|| std::thread::sleep(Duration::from_millis(3))).await?;
             }
-            Ok(())
+            anyhow::Ok(())
         };
         tokio::select! {
-            ended = self.worker.run_once() => bail!("the poll has ended: {ended:?}"),
+            _ = self.worker.run_once() => {}
             reads = reads => reads?,
         }
-        self.met = silent.then_some(Moment::DuringTheJob);
+        self.stuck = self.proxy.call_off();
+        self.met = (silent && !self.stuck).then_some(Moment::DuringTheJob);
         Ok(())
     }
 

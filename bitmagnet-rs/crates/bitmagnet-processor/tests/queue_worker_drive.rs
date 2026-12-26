@@ -19,6 +19,7 @@
 //! stopped, killed, failed and stalled the worker.
 
 mod drive;
+#[allow(dead_code)] // Its other user needs more of it.
 #[path = "drive/proxy.rs"]
 mod proxy;
 
