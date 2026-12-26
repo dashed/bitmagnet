@@ -51,12 +51,19 @@ def judge(ended, chosen):
     """What is wrong if the tests, by (package, name), ended like this. `chosen` if only some were asked for."""
     if not ended:
         yield "no test ran"
+    # A test that only starts a driver is allowed to skip, but it cannot be the
+    # only evidence that the selected package ran.
+    only_drivers = {package for package, _ in ended}
     for (package, test), how in sorted(ended.items()):
         may_skip = test in ELSEWHERE.get(package, {})
+        if how != "skip" or not may_skip:
+            only_drivers.discard(package)
         if how == "skip" and not may_skip:
             yield f"{package}: {test} skipped itself. If something else starts it, name that in ELSEWHERE"
         if how != "skip" and may_skip:
             yield f"{package}: {test} is in ELSEWHERE, and ran here"
+    for package in sorted(only_drivers):
+        yield f"{package}: only drivers were selected and no test ran"
     for package in sorted({package for package, _ in ended} if not chosen else ()):
         for test in ELSEWHERE.get(package, {}):
             if (package, test) not in ended:
@@ -121,6 +128,9 @@ CASES = [
     ("one is gone, or was not built", {("internal/queue", "TestA"): "pass"}, False, "isn't there"),
     ("others were chosen", {("internal/queue", "TestA"): "pass"}, True, None),
     ("nothing ran", {}, True, "no test ran"),
+    ("only the driver", {("internal/queue", "TestEnsureJobCaller"): "skip"}, True, "no test ran"),
+    ("only drivers in one package", {("internal/queue", "TestEnsureJobCaller"): "skip",
+                                      ("internal/a", "TestA"): "pass"}, False, "internal/queue: only drivers"),
 ]
 COMMANDS = [
     ("go test ./a", False), ("go test -run X ./a", True), ("go test -run=X ./a", True), ("go test -race ./a", False),

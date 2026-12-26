@@ -70,3 +70,24 @@ func TestComposer_SearchFileRows_ListsEachFileOnce(t *testing.T) {
 		}
 	}
 }
+
+func TestOneRowForEachTorrentKeepsOrderAndBreaksTiesByID(t *testing.T) {
+	t.Parallel()
+
+	row := func(hash byte, id string, saved int64) search.TorrentContentResultItem {
+		result := item(hash)
+		result.ID = id
+		result.UpdatedAt = time.Unix(saved, 0)
+
+		return result
+	}
+	for _, rows := range [][]search.TorrentContentResultItem{
+		{row(2, "c", 2), row(1, "z", 1), row(2, "b", 2), row(2, "a", 1)},
+		{row(2, "a", 1), row(2, "b", 2), row(1, "z", 1), row(2, "c", 2)},
+	} {
+		got := OneRowForEachTorrent(rows)
+		if len(got) != 2 || got[0].ID != "b" || got[1].ID != "z" {
+			t.Fatalf("want two torrents in order b, z, got %v", got)
+		}
+	}
+}
