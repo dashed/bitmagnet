@@ -226,6 +226,7 @@ const SECONDS = {
   time: { H: 3600, M: 60, S: 1 },
 };
 
+<<<<<<< HEAD
 /** To the microsecond, as the database has it. */
 function seconds(duration: string): number {
   const [date = "", time = ""] = duration.split("T");
@@ -238,6 +239,8 @@ function seconds(duration: string): number {
   return Math.round((sum(date, SECONDS.date) + sum(time, SECONDS.time)) * 1e6) / 1e6;
 }
 
+=======
+>>>>>>> feat/react-json-torrent
 const lookup = (where: ContentLookup) => ({
   apisDisabled: where !== "apis",
   localSearchDisabled: where === "none",
