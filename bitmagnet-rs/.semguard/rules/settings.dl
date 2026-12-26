@@ -9,9 +9,7 @@ door("std::env::var", "crates/bitmagnet-graphql/src/main.rs").
 door("std::env::var", "crates/bitmagnet-search/src/bin/bitmagnet-pathsearch-backfill.rs").
 door("std::env::var", "crates/bitmagnet-search/src/pathsearch/query.rs").
 door("std::env::var_os", "crates/bitmagnet-filesearch/src/engine/duck.rs").
-% These read no setting of a program: the shared way in only says which variable isn't text, and the others belong to
-% tests and to the build.
-door("std::env::var_os", "crates/bitmagnet-common/src/settings.rs").
+% These read no setting of a program. They belong to tests and to the build.
 door("std::env::var_os", "crates/bitmagnet-campaign/src/everystate.rs").
 door("std::env::var_os", "crates/bitmagnet-commit-trace/src/process_torrent.rs").
 door("std::env::var_os", "crates/bitmagnet-live-parity/src/oracle.rs").

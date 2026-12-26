@@ -9,6 +9,7 @@ import {
   QueueJobsDocument,
   QueueMetricsDocument,
   QueuePurgeJobsDocument,
+  TorrentContentCountDocument,
   TorrentContentSearchDocument,
   TorrentDeleteDocument,
   TorrentDeleteTagsDocument,
@@ -276,8 +277,8 @@ export const graphql: Backend = {
       }),
     ),
     countTorrents: operation(
-      TorrentContentSearchDocument,
-      () => ({ cached: true, hasNextPage: false, limit: 1, page: 1, totalCount: true }),
+      TorrentContentCountDocument,
+      () => ({}),
       ({ torrentContent: { search } }) => ({
         count: search.totalCount,
         isEstimate: search.totalCountIsEstimate,

@@ -23,6 +23,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `stale_results.spock` | Two Rust workers have jobs that share torrents. Does each torrent end with the row for what it is now, without running the others again? | Yes, with 2 torrents, up to 3 jobs from outside and a crash. See [below](#two-jobs-for-one-torrent). |
 | `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, so that a job reads it after the request? | Yes, unless its insert fails three times in a row. See [below](#a-batch-that-meets-an-active-job) |
 | `job_due_now.spock` | If a user asks for a job, is one due after the commit, also if the crawler or a worker holds the one that waits for its next try? | Yes, with 2 users beside the crawler. In two statements, no. See [below](#a-job-that-is-due-now) |
+| `job_splits.spock` | Two workers replace their jobs by others while somebody adds the same ones. Can they wait for each other, or lose one? | No, since a worker settles its job last and names it, with 3 transactions and 2 jobs, or 2 and 3. Until migration 45 they waited for each other. See [below](#a-job-that-is-replaced-by-others) |
 | `ensure_job.spock` | If a transaction changes a torrent and asks for a job, does a job read the change, also if one for the same torrents waits, runs or ends just then? | Yes, with 2 torrents, 2 transactions at a time and 3 in all. See [below](#a-job-for-a-change) |
 | `metadata_admission.spock` | A peer has sent metadata with the right hash. Is the torrent saved, left for another time, or is its hash blocked for good? | It is saved exactly if it keeps the rules, and blocked only if we don't want it. The crawler doesn't use this decision yet. See [below](#which-metadata-is-saved) |
 | `crawler_save.spock` | Are the torrents that the crawler takes saved with a job that reads them, whatever happens to the save, and does one that can't be saved cost no other? | Yes, with 2 crawlers and 2 torrents. See [below](#what-the-crawler-saves) |
@@ -223,6 +224,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | The cleanup of finished jobs, and its switch from Go to Rust | `internal/queue/server`, `bitmagnet-queue`, `queue_delete_overdue_jobs()` | `queue_cleanup.spock`, `cleanup_owner.spock`, jobs in `cleanup_parity.rs` | `drive-queue-cleanup.sh`, `spock_cleanup_drive_integration_test.go`, `cleanup_drive.rs`, `cleanup_parity.rs`, `queue_pg.rs` | `campaigns.py drivers`, `cargo test --test cleanup_parity`, `--test queue_pg` |
 | Batches | `bitmagnet-queue`, migrations 37 to 39, and `internal/processor/batch/queue` | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs`, `handler_integration_test.go` | `campaigns.py drivers`, `go test` |
 | A job for each change | `bitmagnet-queue` and migration 38, beside itself and beside `internal/queue/server` | `ensure_job.spock` | `drive-ensure-job.sh`, `bitmagnet-queue/tests/ensure_job/`, `ensure_job_worker_integration_test.go` | `campaigns.py drivers`, `cargo test --test ensure_job` |
+| A job that is replaced by others, beside another one and the crawler's call | `bitmagnet-queue` and migration 45 | `job_splits.spock` | `drive-job-splits.sh`, `bitmagnet-queue/tests/ensure_job/splits_drive.rs`, `queue_pg/splits.rs` | `campaigns.py drivers`, `cargo test --test queue_pg` |
 | A job that is due now | `bitmagnet-queue` and migration 43, beside the crawler's call in Rust or Go | `job_due_now.spock` | `drive-job-due-now.sh`, `bitmagnet-queue/tests/ensure_job/due_now.rs`, `ensure_jobs_integration_test.go` | `campaigns.py drivers`, `cargo test --test ensure_job` |
 | A job for each change, with any number of callers and workers | migration 38 | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md) | `lean_ensure_job.rs`, for a call that nobody disturbs; for the steps in between, `drive-ensure-job.sh` | `campaigns.py theorems`, `cargo test --test lean_ensure_job`, in the job `lean` |
 | What the crawler saves | `bitmagnet-dht-crawler`, beside itself and beside the worker of `bitmagnet-queue` | `crawler_save.spock`, histories and rows in `save_pg/` | `drive-crawler-save.sh`, `save_pg/`, `persist_rows_integration_test.go` | `campaigns.py drivers`, `cargo test --test save_pg` |
@@ -545,12 +547,15 @@ fail: in its model the queue refuses the job of step 3. `a_worker_that_is_stoppe
 the connection that holds the job, after the worker has written and before the job is done.
 `a_worker_that_is_stopped_beside_a_failure` does that when TMDB has failed for the other torrent of
 the job. No job of its own names that torrent yet, so the old job has to come back. In
-`a_job_that_runs_out_of_time` TMDB does not answer, and the worker drops the run.
+`a_job_that_runs_out_of_time` TMDB does not answer, and the worker drops the run. In
+`a_job_with_a_refused_value` PostgreSQL refuses a value in the middle of a save, and doesn't say whose it
+is. Nothing is saved then, and each torrent gets a job of its own.
 
-Two tests have only one way through, because chance seldom finds what they do. In
+Three tests have only one way through, because chance seldom finds what they do, or not at once. In
 `a_torrent_that_fails_twice` the torrent that failed fails in the second run too, and gets a job of
 its own. In `a_changed_torrent_beside_a_good_one` something writes one of two torrents after the worker
-has read them. The other one is saved, and the first is put back. On these two ways the real worker
+has read them. The other one is saved, and the first is put back. In `a_split_and_then_each_torrent` a job
+is split, and then each torrent is saved on its own. On the first two ways the real worker
 must not fit the models of a worker that forgets what failed, saves everything or puts everything back.
 
 ```sh
@@ -642,7 +647,7 @@ the transaction that makes the change:
 with jobs that are claimed, end, fail, and put back what they did not do. The look is one statement,
 but PostgreSQL reads the queue first and locks the rows afterwards, one by one. So it is several steps
 too, and workers go on in between. Each `bug_` model leaves out one thing: the look, the lock, the
-fixed order of the jobs, or settling a job before its own transaction asks for the same one again.
+fixed order of the jobs, or saying which job is its own when a job asks for the same one again.
 `bug_all_before_a_copy_run_at_once` is a rule that asks too much instead. One worker that ends number 1
 and claims number 2 during a look gets the caller to add number 3.
 
@@ -672,6 +677,28 @@ workers. It must fail.
 export BITMAGNET_QUEUE_TEST_DATABASE_URL=...   # migrated, and used by nothing else
 spock test docs/dev/rust-rewrite/spec/ensure_job.spock
 ```
+
+### A job that is replaced by others
+
+A worker that can't do its job in one go asks for others in its place, in the transaction that ends
+it. An insert waits for a transaction that has ended the same job and is still open. The worker used to
+end its job first, because the look would have found the job itself, which seems to wait: a transaction
+doesn't notice its own lock. So two workers that replaced their jobs by each other's waited for each
+other, until PostgreSQL ended one of them with a deadlock.
+
+Now the new jobs come first and the end of the job last, and the worker says which job is its own
+(migration 45). `job_splits.spock` has the statements one by one, and its two `bug_` models are the old
+order, and the new one without the name of the job. `tests/queue_pg/splits.rs` in `bitmagnet-queue`
+brings the real worker into both circles that were possible, beside another worker and beside a save of
+the crawler: a third transaction holds a job that both want, until both wait for it.
+
+`spock test` also picks each statement of two real workers and of the crawler's call. PostgreSQL stops them
+before every insert, before the end of a job and before the commit, and says who has added, claimed, ended
+or held which job. An insert that would wait for somebody is one that the model doesn't allow. So before
+one goes on, the driver tries the same insert in another session. If that one has to wait for a third, the
+driver refuses the step. `before_with_the_settle_first` takes the old order through the same steps:
+somebody waits exactly where the model says so, and `before_two_wait_for_each_other_for_real` gets two
+workers into the circle.
 
 ### A job that is due now
 
@@ -3121,6 +3148,9 @@ time or memory.
   waits, however long that takes. When a job puts torrents back, that and its end are one step, with
   the look in it. The limits of 100 copies and 1,000 rounds are not in the model, but in the cases of
   `tests/ensure_job`.
+- `job_splits.spock` lets each transaction run once, from any set of jobs that wait at the start, with up to
+  two copies of each. The look is one step with the insert before it. In the driven runs, what a worker
+  does with its job takes no time: they are about the statements from its claim to its commit.
 - `job_due_now.spock` has one torrent, one crawler, two users and one failure. A look is one step. Due
   is yes or no, so priorities and the order of the claims are not in it, but in a case of
   `tests/ensure_job/due_now.rs`.
@@ -3141,7 +3171,10 @@ time or memory.
   by something else, one new source, one failure of TMDB, one timeout, one split and one crash, not
   all of them in one model. Two models have two failures, and only the steps around a crash. It has no
   pause before a new job, no priorities and no flags, and each commit is one step. `worker_pg/stale.rs`
-  has the pause, the priority and the flags. The driver never splits a job.
+  has the pause, the priority and the flags. The driver splits a job only for a value that PostgreSQL
+  refuses. For the loader, which can refuse any job as a whole, there are tests in `worker_pg.rs`.
+  The end of a job is one step, with the new jobs before it. `job_splits.spock` has the statements one
+  by one, so the two belong together.
 - `delete_jobs.spock` has three torrents and one job at a time. A write is one step, so it can't see
   what another writer commits while it runs. `worker_pg` has a test for that:
   `a_torrent_that_someone_is_writing_is_not_deleted`. The model has no rule for a torrent that comes

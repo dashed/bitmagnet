@@ -2,6 +2,7 @@
 // on the same database: `bitmagnet-rs/crates/bitmagnet-api/tests/go_parity/recorded.rs` sends them, and
 // CI does that again to see whether the answers are still these.
 
+import { parse, visit } from "graphql";
 import { describe, expect, it, vi } from "vitest";
 
 import { choose } from "../api/choose";
@@ -173,6 +174,33 @@ const clientWith = (api: Api, { body, status }: Answer) =>
   );
 
 describe("the two servers", () => {
+  it("asks Go for the count without picking an arbitrary torrent", async () => {
+    const { body } = await requestOf("graphql", ASKED["all torrents, counted"]);
+    const fields: string[] = [];
+
+    visit(parse((body as { query: string }).query), {
+      Field({ name }) {
+        fields.push(name.value);
+      },
+    });
+
+    expect(fields.sort()).toEqual([
+      "search",
+      "torrentContent",
+      "totalCount",
+      "totalCountIsEstimate",
+    ]);
+    expect(
+      await clientWith("graphql", answers["all torrents, counted"].graphql).ask(
+        "countTorrents",
+        null,
+      ),
+    ).toEqual({
+      count: 13,
+      isEstimate: false,
+    });
+  });
+
   it("are asked what was recorded", async () => {
     const requests = Object.fromEntries(
       await Promise.all(

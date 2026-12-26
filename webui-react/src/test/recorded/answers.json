@@ -125,43 +125,6 @@
           "data": {
             "torrentContent": {
               "search": {
-                "aggregations": {
-                  "contentType": null,
-                  "genre": null,
-                  "language": null,
-                  "releaseYear": null,
-                  "torrentFileType": null,
-                  "torrentSource": null,
-                  "torrentTag": null,
-                  "videoResolution": null,
-                  "videoSource": null
-                },
-                "hasNextPage": false,
-                "items": [
-                  {
-                    "contentType": "movie",
-                    "dhtFirstSeenAt": null,
-                    "dhtLastSeenAt": null,
-                    "dhtSeenCount": 0,
-                    "id": "0101010101010101010101010101010101010101:movie:tmdb:0",
-                    "infoHash": "0101010101010101010101010101010101010101",
-                    "leechers": null,
-                    "publishedAt": "2024-01-01T00:00:00Z",
-                    "seeders": 0,
-                    "title": "Film 0",
-                    "torrent": {
-                      "createdAt": "2024-03-01T00:00:00.123456Z",
-                      "fileExtensions": [
-                        "mkv"
-                      ],
-                      "filesCount": null,
-                      "magnetUri": "magnet:?xt=urn:btih:0101010101010101010101010101010101010101&dn=a.mkv&xl=0",
-                      "name": "a.mkv",
-                      "singleFile": true,
-                      "size": 0
-                    }
-                  }
-                ],
                 "totalCount": 13,
                 "totalCountIsEstimate": false
               }
