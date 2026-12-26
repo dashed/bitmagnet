@@ -1227,7 +1227,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             || id(44),
             |_, _| ready(DhtAsked::<SampleInfoHashesResult>::NotSent),
-            |_| panic!("there is no sample"),
+            |_, _| panic!("there is no sample"),
             Instant::now,
             || tokio::time::Instant::now() + Duration::from_secs(60),
             |_, _| {},

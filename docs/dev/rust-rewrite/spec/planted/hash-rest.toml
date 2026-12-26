@@ -175,7 +175,7 @@ edits = [
 ]
 caught_by = [
   { program = "dht", test = "dht_tried_info_hashes::tests::a_hash_rests_for_everybody_or_for_one_address", message = "left: [true, false, false] right: [true, false, true]" },
-  { program = "model", driver = "rust_crawler", ends = "diverges" },
+  { program = "model", driver = "rust_crawler", ends = "diverges", at = "sample" },
 ]
 
 [[bugs]]
@@ -196,7 +196,7 @@ edits = [
 ]
 caught_by = [
   { program = "dht", test = "dht_tried_info_hashes::tests::a_hash_that_turns_up_often_has_its_turn_once_the_filter_has_forgotten_it", message = "left: 1000 right: 90" },
-  { program = "model", driver = "rust_crawler", ends = "diverges" },
+  { program = "model", driver = "rust_crawler", ends = "diverges", at = "sample" },
 ]
 
 [[bugs]]
@@ -208,16 +208,6 @@ edits = [
 caught_by = [
   { program = "dht", test = "dht_tried_info_hashes::tests::a_hash_goes_on_after_its_rest_and_not_before", message = "assertion failed: !tried.goes_on(id(last), node(1))" },
   { program = "model", driver = "rust_crawler", ends = "diverges", at = "ends" },
-]
-
-[[bugs]]
-name = "hashes that rest take places of a sample"
-file = "crates/bitmagnet-dht/src/dht_sample_infohashes_worker.rs"
-edits = [
-  { old = "samples.filter_map(goes_on).take(most).collect()", new = "samples.take(most).filter_map(goes_on).collect()" },
-]
-caught_by = [
-  { program = "model", driver = "rust_crawler", ends = "diverges", at = "sample" },
 ]
 
 [[bugs]]

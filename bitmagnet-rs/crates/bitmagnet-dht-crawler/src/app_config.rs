@@ -921,7 +921,7 @@ mod tests {
     use bitmagnet_dht::{
         DhtBootstrapPingProducerConfig, DhtBootstrapPingProducerConfigError,
         DhtCrawlerMaintenanceConfig, DhtCrawlerMaintenanceConfigError, DhtRuntimeConfig,
-        DhtRuntimeConfigError, DhtStagePlaces, DHT_CHANNEL_MAX_CAPACITY,
+        DhtRuntimeConfigError, DhtStagePlaces, DhtWhichHashesRest, DHT_CHANNEL_MAX_CAPACITY,
     };
     use clap::{CommandFactory, FromArgMatches, Parser};
 

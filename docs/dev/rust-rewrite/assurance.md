@@ -33,6 +33,8 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3, L4 | L5 | P0 |
 | DHT crawler | [Whatever budget and stages it is given, the split stays within the budget, each stage has at least one place and none more than its rate limit, and no other such split is faster](#stage-split) | L1, L5 | L5 | P2 |
 | DHT crawler | [If a budget is set, the crawler's three stages have the places that the split gives them, for the proportions 1 : 2 : 4](#stage-places) | none | L3 | P2 |
+| DHT crawler | [A hash rests only if its last lookup has failed, for six hours at most, and what is remembered of one hash changes nothing for another, unless its place is needed](#hash-rests) | L1, L2 | L5 | P2 |
+| DHT crawler | [If failed hashes are set to rest, each end of a lookup is remembered for the hash that it was about, and a hash of a sample goes on only if it doesn't rest](#hash-rests-in-the-crawler) | L1, L2, L3 | L4 | P2 |
 | DHT crawler | [The books of a stage count each hash and each result once, and what each of its places does](#stage-books) | L1, L2, L3, L4 | L5 | P0 |
 | DHT crawler | [A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off](#crawler-stop) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [One reply gives no more than 200 peers, and a sample no more than 20 new hashes, both chosen at random. A query waits for its turn no longer than 20 seconds, and a node that was not asked stays in the table. The peers of one hash have five minutes together](#crawler-limits) | L3 | L4 | P1 |
@@ -272,6 +274,45 @@ If a budget is set, the crawler's three stages have the places that the split gi
 - **Way to L3:** A driver that builds the crawler's configuration from settings, and compares the places of each stage with the proven split.
 - **Done when:** The driver runs in CI, and two stages that get each other's part, a wrong proportion and a budget that is ignored are each refused.
 - **Depends on:** [#225](https://github.com/dashed/bitmagnet/issues/225), [#235](https://github.com/dashed/bitmagnet/issues/235)
+
+### hash-rests
+
+A hash rests only if its last lookup has failed, for six hours at most, and what is remembered of one hash changes nothing for another, unless its place is needed.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-hash-rest/src/lib.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Ways around it:** none known
+- **Now:** L1, L2. CI checks theorems about the translated code, for any number of lookups of any hashes in one bucket, however few places it has: a hash rests only for a reason, no rest is longer than six hours, whoever has to make room is the one whose rest is over first, and with a place for each hash nothing is forgotten. **There is no level 5 yet**, because the planted bugs have not run. The proofs rest on Charon and Aeneas, which nothing proves.
+- **Specification:** `docs/dev/rust-rewrite/spec/hash_rest.spock`, `bitmagnet-proofs/HashRest/Spec.lean`
+- **Evidence:** `model hash_rest::*`, `proof bitmagnet_hash_rest.*`
+- **Refused:** L2: 19 in the same campaigns; 13 bugs planted in the code by [`planted/hash-rest.toml`](spec/planted/hash-rest.toml), when somebody starts them
+- **About the controls:** The model has 19 variants with a mistake, and Spock refuses each. The list of planted bugs has 13 in this crate, each with the proof that has to break and the test that has to notice it. They have not run yet.
+- **Bounds:** The first two years of a process, less a few hours, but for the longest rest, which holds at any time. The code tells hashes apart by 41 bits of a mark, so two hashes with the same bits are one to it. The model has a few hashes and nodes.
+- **Missing:** For level 5, the planted bugs. Outside of the proof: that the mark comes from the hash, which bucket a hash has, and that each end of a lookup is told, see the next row. Nothing here says that rests bring more torrents.
+- **Architecture:** Done: the rule and what is remembered are a crate of its own without a clock, input or output, and without dependencies.
+- **Way to L5:** Aeneas on that crate.
+- **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and planted bugs in the crate each break a proof and a test.
+- **Depends on:** [#121](https://github.com/dashed/bitmagnet/issues/121)
+
+### hash-rests-in-the-crawler
+
+If failed hashes are set to rest, each end of a lookup is remembered for the hash that it was about, and a hash of a sample goes on only if it doesn't rest.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/dht_tried_info_hashes.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Choke points:** Semguard's rule [`resting-hashes`](../../../bitmagnet-rs/.semguard/rules/resting-hashes.dl)
+- **Ways around it:** none known
+- **Now:** L1, L2, L3. A driver takes the real memory, and what chooses the hashes of a sample, through histories from the model. Semguard finds whoever looks into the memory without this module, or makes a second one. It is off by default, and then nothing is remembered but what the crawler already did.
+- **Specification:** `docs/dev/rust-rewrite/spec/hash_rest.spock`
+- **Evidence:** `model hash_rest::*`, `driver hash_rest::*`
+- **Refused:** L2: 19 in the same campaigns; L3: 9 in the same campaigns
+- **About the controls:** The driver runs the real code with nine mistakes planted, and Spock notices each. The list [`hash-rest`](spec/planted/hash-rest.toml) has 10 more in the code around the crate, each with the test that has to notice it. They have not run yet.
+- **Bounds:** 100 histories with a few hashes, with a clock that the driver sets.
+- **Missing:** That the stages tell each end is only tested, and so is which end an error counts as. The filter for hashes that went on a short time ago may take a new hash for a known one.
+- **Architecture:** The work of a stage ends with a result or a reason, see `crawler-stages`. Then the reason says how the lookup has ended, and no stage can forget it.
+- **Way to L4:** Types, as in `crawler-stages`.
+- **Done when:** A stage whose work on a hash ends without saying how doesn't compile.
+- **Depends on:** hash-rests, crawler-stages
 
 ### stage-books
 
