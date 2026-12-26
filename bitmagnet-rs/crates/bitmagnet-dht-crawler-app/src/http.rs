@@ -345,9 +345,28 @@ fn register_writer_metrics_from_source(source: WriterSnapshotSource) {
             ]
         },
     );
+    register_tried_info_hashes_metrics(&source);
     register_places_metrics(&source);
     register_items_metrics(&source);
     register_inbound_metrics(move || source.snapshot().runtime.inbound);
+}
+
+/// They are empty as long as no hash can rest.
+fn register_tried_info_hashes_metrics(source: &WriterSnapshotSource) {
+    let sampled = source.clone();
+    register_computed_counters(
+        "bitmagnet_dht_crawler_sampled_hashes_total",
+        "Total number of hashes that nodes have named, by how they rest, and by whether they go on.",
+        ["group", "result"],
+        move || sampled.snapshot().maintenance.tried_info_hashes.sampled,
+    );
+    let lookups = source.clone();
+    register_computed_counters(
+        "bitmagnet_dht_crawler_lookups_by_history_total",
+        "Total number of lookups, by how the hash rests, by how many of its lookups have failed before, and by how they end.",
+        ["group", "failures", "result"],
+        move || lookups.snapshot().maintenance.tried_info_hashes.lookups,
+    );
 }
 
 fn not_saved_seconds(waits: Option<Duration>) -> f64 {
@@ -560,7 +579,9 @@ mod tests {
     use axum::body::{to_bytes, Body};
     use axum::http::Request;
     use bitmagnet_common::metrics::gather_text;
-    use bitmagnet_dht::{DhtInboundStatsSnapshot, DhtRuntimeHealthSnapshot};
+    use bitmagnet_dht::{
+        DhtInboundStatsSnapshot, DhtRuntimeHealthSnapshot, DhtTriedInfoHashesCounts,
+    };
     use bitmagnet_dht_crawler::{
         DhtBudgetStats, DhtCrawlerPipelineDownstreamObservabilitySnapshot,
         DhtCrawlerPipelineMaintenanceObservabilitySnapshot,
@@ -589,7 +610,13 @@ mod tests {
                 },
                 ..DhtCrawlerPipelineRuntimeObservabilitySnapshot::default()
             },
-            maintenance: DhtCrawlerPipelineMaintenanceObservabilitySnapshot::default(),
+            maintenance: DhtCrawlerPipelineMaintenanceObservabilitySnapshot {
+                tried_info_hashes: DhtTriedInfoHashesCounts {
+                    sampled: vec![(["by_hash", "rests"], 73)],
+                    lookups: vec![(["by_address", "4+", "failed"], 79)],
+                },
+                ..DhtCrawlerPipelineMaintenanceObservabilitySnapshot::default()
+            },
             downstream: DhtCrawlerPipelineDownstreamObservabilitySnapshot {
                 triage: DhtInfoHashTriageStats {
                     dequeued: 17,
@@ -831,6 +858,8 @@ mod tests {
             "bitmagnet_meta_info_requester_waits_total 61",
             "bitmagnet_meta_info_requester_no_room_total{reason=\"full\"} 67",
             "bitmagnet_meta_info_requester_no_room_total{reason=\"too_large\"} 71",
+            "bitmagnet_dht_crawler_sampled_hashes_total{group=\"by_hash\",result=\"rests\"} 73",
+            "bitmagnet_dht_crawler_lookups_by_history_total{failures=\"4+\",group=\"by_address\",result=\"failed\"} 79",
         ] {
             assert!(metrics.lines().any(|line| line == expected), "{expected}");
         }

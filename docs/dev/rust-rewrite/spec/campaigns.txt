@@ -142,6 +142,10 @@ model metadata_admission::bug_blocks_nothing                              invari
 model metadata_admission::bug_blocks_nothing_for_ever                     property State::what_we_do_not_want_is_blocked_at_last
 model metadata_admission::bug_asks_the_next_peer_after_a_refusal          invariant State::nobody_is_asked_for_the_same_again
 model metadata_admission::bug_gives_up_after_one_peer                     invariant State::a_failed_peer_is_not_the_end
+model metadata_admission::bug_asks_one_too_many                           invariant State::no_peer_is_asked_twice
+model metadata_admission::bug_forgets_that_it_lacked_room                 invariant State::each_end_has_its_name
+model metadata_admission::bug_asks_on_when_it_is_too_late                 invariant State::nobody_is_asked_once_it_is_too_late
+model metadata_admission::bug_forgets_the_room_when_it_is_too_late        invariant State::each_end_has_its_name
 model metadata_admission::bug_counts_a_refusal_as_a_failed_peer           invariant State::each_end_has_its_name
 
 model crawler_save::crawler_save                                         ok
@@ -269,6 +273,32 @@ model dht_table::bug_a_peer_too_many_stays                     invariant State::
 model dht_table::bug_a_hash_is_still_known_where_its_peer_was  invariant State::a_hash_known_at_an_address_has_a_peer_there
 model dht_table::bug_an_empty_address_stays                    invariant State::each_known_address_has_a_node_or_a_peer
 
+model hash_rest::rests                           ok
+model hash_rest::full                            ok
+model hash_rest::groups                          ok
+model hash_rest::progress                        ok
+model hash_rest::bug_never_rests                 step_property State::a_sample_is_used
+model hash_rest::bug_filter_renews               property State::who_keeps_coming_is_looked_up_again
+model hash_rest::bug_soon_for_the_same           step_property State::a_node_is_asked_soon_for_new_hashes_only
+model hash_rest::bug_rests_for_ever              invariant State::nobody_rests_longer_than_the_limit
+model hash_rest::bug_never_looks_again           property State::who_keeps_coming_is_looked_up_again
+model hash_rest::bug_skips_renew_the_rest        invariant State::nobody_rests_longer_than_the_limit
+model hash_rest::bug_asking_is_remembered        step_property State::only_the_end_of_a_lookup_is_remembered
+model hash_rest::bug_rests_double_without_limit  invariant State::nobody_rests_longer_than_the_limit
+model hash_rest::bug_failure_in_a_rest_counts    invariant State::nobody_rests_longer_than_the_limit
+model hash_rest::bug_busy_is_a_failure           step_property State::each_end_counts_as_it_should
+model hash_rest::bug_unreadable_is_a_failure     step_property State::each_end_counts_as_it_should
+model hash_rest::bug_silence_is_a_failure        step_property State::each_end_counts_as_it_should
+model hash_rest::bug_full_forgets_the_new        step_property State::each_end_counts_as_it_should
+model hash_rest::bug_full_says_all_rest          invariant State::who_rests_was_tried
+model hash_rest::bug_the_longest_makes_room      step_property State::who_makes_room_ends_first
+model hash_rest::bug_resting_take_a_slot         step_property State::a_sample_is_used
+model hash_rest::bug_refuses_everything          step_property State::a_sample_is_used
+model hash_rest::bug_never_soon                  step_property State::a_node_is_asked_soon_for_new_hashes_only
+model hash_rest::bug_nodes_speak_for_others      invariant State::a_node_speaks_for_itself
+model hash_rest::driven                          ok
+model hash_rest::driven_rust                     ok
+
 model maintenance_stop::maintenance                              ok
 model maintenance_stop::bug_takes_a_closed_queue_for_an_own_end  invariant State::a_stop_from_outside_is_a_good_end
 model maintenance_stop::bug_is_clean_after_every_signal          invariant State::a_good_end_is_true
@@ -334,6 +364,7 @@ model metadata_exchange::driven_with_one_piece                 ok in only 1 stat
 model metadata_exchange::driven_with_three_pieces              ok in only 1 states
 
 model webui_question::question                                ok
+model webui_question::both_ways                               ok
 model webui_question::every_question_ends                     ok
 model webui_question::bug_never_cancels                       invariant State::waits_for_one_request
 model webui_question::bug_shows_whatever_comes                invariant State::nothing_old_looks_new
@@ -341,6 +372,8 @@ model webui_question::before_a_change_keeps_the_old_request   invariant State::n
 model webui_question::before_only_a_yes_asks_again            invariant State::nothing_old_looks_new
 model webui_question::before_silence_was_a_no                 invariant State::says_what_is_so
 model webui_question::bug_waits_forever                       property State::every_question_ends
+model webui_question::bug_falls_back_to_graphql               invariant State::asks_as_it_was_told
+model webui_question::bug_sends_a_lost_change_the_other_way   invariant State::sends_a_change_once
 model webui_question::driven                                  ok in only 1 states
 
 model stage_ledger::small                                         ok
@@ -951,6 +984,17 @@ driver dht_table::bug_real_dht_table_loses_the_newest_peer       works  diverges
 driver dht_table::bug_real_dht_table_keeps_a_peer_too_many       works  diverges
 driver dht_table::bug_real_dht_table_has_one_more_place          works  diverges
 driver dht_table::bug_real_dht_table_refuses_everything          works  diverges at State::put_node in nodes
+
+driver hash_rest::rust_crawler                              works  ok in 100 runs, 3 of 3 actions
+driver hash_rest::bug_rust_crawler_never_rests              works  diverges
+driver hash_rest::bug_rust_crawler_refuses_everything       works  diverges
+driver hash_rest::bug_rust_crawler_busy_is_a_failure        works  diverges
+driver hash_rest::bug_rust_crawler_unreadable_is_a_failure  works  diverges
+driver hash_rest::bug_rust_crawler_silence_is_a_failure     works  diverges
+driver hash_rest::bug_rust_crawler_skips_renew_the_rest     works  diverges
+driver hash_rest::bug_rust_crawler_filter_renews            works  diverges
+driver hash_rest::bug_rust_crawler_full_forgets_the_new     works  diverges
+driver hash_rest::bug_rust_crawler_soon_for_the_same        works  diverges
 
 driver maintenance_stop::maintenance_stop                                          works  ok in 300 runs, 10 of 10 actions
 driver maintenance_stop::maintenance_stop_to_every_corner                          works  ok in 50 runs, 10 of 10 actions
@@ -1774,6 +1818,12 @@ proof bitmagnet_batch_plan.page_becomes_one_plan                     Classical.c
 proof bitmagnet_batch_plan.page_is_taken_iff                         Classical.choice, Quot.sound, propext
 proof bitmagnet_batch_plan.the_first_different_byte_decides          Classical.choice, Quot.sound, propext
 
+proof bitmagnet_hash_rest.a_rest_has_a_reason                              Classical.choice, Quot.sound, propext
+proof bitmagnet_hash_rest.no_rest_is_longer_than_six_hours                 Classical.choice, Quot.sound, propext
+proof bitmagnet_hash_rest.the_last_two_bits_decide                         Classical.choice, Quot.sound, propext
+proof bitmagnet_hash_rest.whose_rest_is_over_first_makes_room              Classical.choice, Quot.sound, propext
+proof bitmagnet_hash_rest.with_a_place_for_each_hash_nothing_is_forgotten  Classical.choice, Quot.sound, propext
+
 proof Bitmagnet.Import.every_text_has_one_cut                    Quot.sound, propext
 proof bitmagnet_import_lines.a_line_comes_out_with_its_newline   Classical.choice, Quot.sound, propext
 proof bitmagnet_import_lines.no_more_is_held_than_the_limit      Classical.choice, Quot.sound, propext
@@ -1798,10 +1848,16 @@ proof bitmagnet_metadata_exchange.never_more_than_the_metadata                 C
 proof bitmagnet_metadata_exchange.we_greet_as_the_protocol_says                Classical.choice, Quot.sound, propext
 
 proof bitmagnet_metadata_rules.a_blocked_hash_breaks_one_of_the_three_rules   Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.a_lookup_blocks_only_for_the_metadata          Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.a_lookup_has_one_way                           Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.asks_another_iff                               Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.blocked_iff                                    Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.every_lookup_goes_as_it_should                 Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.every_metadata_ends_as_it_should               Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.no_peer_is_asked_twice                         Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.saved_iff                                      Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.what_one_peer_has_is_saved                     Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.without_metadata_all_have_been_asked           Classical.choice, Quot.sound, propext
 
 proof bitmagnet_routing_tree.admission_rule               Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.all_is_every_member          Classical.choice, Quot.sound, propext
@@ -2025,11 +2081,13 @@ harness bitmagnet_queue::settlement::proofs::the_answer_of_the_handler_settles_t
 
 tool spock  0.18.0
 
-driver webui_question::real_client                                  works  ok in 100 runs, 13 of 13 actions
+driver webui_question::real_client                                  works  ok in 100 runs, 14 of 14 actions
 driver webui_question::bug_never_cancels_a_request                  works  diverges
 driver webui_question::before_an_old_answer_counts_after_a_change   works  diverges
 driver webui_question::before_only_a_yes_asks_again_for_real        works  diverges
 driver webui_question::before_silence_was_a_no_for_real             works  diverges
+driver webui_question::bug_falls_back_to_graphql_for_real           works  diverges
+driver webui_question::bug_sends_a_lost_change_the_other_way_for_real  works  diverges
 driver webui_question::bug_has_no_time_limit                        works  refused_enabled
 driver webui_question::bug_the_last_answer_wins                     works  diverges
-driver webui_question::bug_refuses_everything                       works  refused_enabled at State::ask
+driver webui_question::bug_refuses_everything                       works  refused_enabled at State::load

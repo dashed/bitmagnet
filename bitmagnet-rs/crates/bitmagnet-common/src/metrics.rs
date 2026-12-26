@@ -55,18 +55,18 @@ where
 }
 
 /// Counts that somebody else keeps, as one metric.
-struct ComputedCounters<F, const N: usize> {
+struct ComputedCounters<F, const LABELS: usize> {
     /// For its description only.
     empty: prometheus::IntCounterVec,
     opts: prometheus::Opts,
-    labels: [&'static str; N],
+    labels: [&'static str; LABELS],
     counts: F,
 }
 
-impl<F, C, V, const N: usize> prometheus::core::Collector for ComputedCounters<F, N>
+impl<F, C, V, const LABELS: usize> prometheus::core::Collector for ComputedCounters<F, LABELS>
 where
     F: Fn() -> C + Send + Sync,
-    C: IntoIterator<Item = ([V; N], u64)>,
+    C: IntoIterator<Item = ([V; LABELS], u64)>,
     V: AsRef<str> + Debug,
 {
     fn desc(&self) -> Vec<&prometheus::core::Desc> {
@@ -215,20 +215,20 @@ where
         });
 }
 
-/// Create and register one counter for each count that `counts` returns, with the value of each of the
+/// Create and register one counter for each count that `counts` returns, with a value for each of
 /// `labels`. `counts` is called for each scrape, and no count may ever fall.
 ///
 /// # Panics
 ///
 /// Panics when the metric is invalid or conflicts with a registered collector.
-pub fn register_computed_counters<F, C, V, const N: usize>(
+pub fn register_computed_counters<F, C, V, const LABELS: usize>(
     name: &str,
     help: &str,
-    labels: [&'static str; N],
+    labels: [&'static str; LABELS],
     counts: F,
 ) where
     F: Fn() -> C + Send + Sync + 'static,
-    C: IntoIterator<Item = ([V; N], u64)>,
+    C: IntoIterator<Item = ([V; LABELS], u64)>,
     V: AsRef<str> + Debug,
 {
     let opts = prometheus::Opts::new(name, help);

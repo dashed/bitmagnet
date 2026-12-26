@@ -99,8 +99,9 @@ pub fn register_inbound_metrics(
          replies by how sending them ended, and receives that failed.",
         ["outcome"],
         move || {
-            let outcomes = snapshot().by_outcome().into_iter();
-            outcomes.map(|(outcome, count)| ([outcome], count))
+            snapshot()
+                .by_outcome()
+                .map(|(outcome, count)| ([outcome], count))
         },
     );
 }

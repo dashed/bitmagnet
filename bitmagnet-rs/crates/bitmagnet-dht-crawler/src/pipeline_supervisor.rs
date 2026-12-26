@@ -39,7 +39,8 @@ use bitmagnet_dht::{
     DhtDiscoveryStatsHandle, DhtInboundStats, DhtInboundStatsSnapshot, DhtInfoHashTriageInput,
     DhtOldestNodeFindProducerStats, DhtOldestNodePingProducerStats, DhtRuntime, DhtRuntimeClient,
     DhtRuntimeExit, DhtRuntimeHealthHandle, DhtRuntimeHealthSnapshot, DhtRuntimeHealthStatus,
-    DhtRuntimeStartError, DhtSampleInfoHashesProducerStats, DhtSampleInfoHashesWorkerStats, KTable,
+    DhtRuntimeStartError, DhtSampleInfoHashesProducerStats, DhtSampleInfoHashesWorkerStats,
+    DhtTriedInfoHashesCounts, KTable,
 };
 use bitmagnet_program::Stop;
 use tokio::sync::{mpsc, watch};
@@ -49,6 +50,7 @@ use crate::course::{
     Course, DhtCrawlerPipelineDownstreamChild, DhtCrawlerPipelineLifecycle,
     DhtCrawlerPipelineTrigger, Happened, Orders, Part,
 };
+use crate::lookup_end::Lookups;
 use crate::search::{Search, SearchEnd};
 use crate::time_left::{Deadline, TimeLeft};
 use crate::{
@@ -305,6 +307,7 @@ pub struct DhtCrawlerPipelineMaintenanceObservabilitySnapshot {
     pub ping: DhtDiscoveredNodePingStats,
     pub find_node: DhtDiscoveredNodeFindStats,
     pub sample_infohashes_worker: DhtSampleInfoHashesWorkerStats,
+    pub tried_info_hashes: DhtTriedInfoHashesCounts,
     pub oldest_find: DhtOldestNodeFindProducerStats,
     pub oldest_ping: DhtOldestNodePingProducerStats,
     pub bootstrap_ping: DhtBootstrapPingProducerStats,
@@ -458,6 +461,7 @@ impl DhtCrawlerPipelineObservabilityHandle {
                 ping: self.maintenance.ping.snapshot(),
                 find_node: self.maintenance.find_node.snapshot(),
                 sample_infohashes_worker: self.maintenance.sample_infohashes_worker.snapshot(),
+                tried_info_hashes: self.maintenance.tried_info_hashes.counts(),
                 oldest_find: self.maintenance.oldest_find.snapshot(),
                 oldest_ping: self.maintenance.oldest_ping.snapshot(),
                 bootstrap_ping: self.maintenance.bootstrap_ping.snapshot(),
@@ -853,10 +857,9 @@ impl PipelineFactories {
             observability: _,
         } = supervisor;
         let (search, search_end) = Search::new();
-        let get_peers = get_peers.searching(search.clone());
-        let request_meta_info = request_meta_info
-            .searching(search.clone())
-            .giving_another_turn(maintenance.tried_info_hashes());
+        let lookups = Lookups::heard_by(maintenance.tried_info_hashes());
+        let get_peers = get_peers.searching(search.clone()).telling(lookups.clone());
+        let request_meta_info = request_meta_info.searching(search.clone()).telling(lookups);
         let scrape = scrape.searching(search);
         (
             Self {
@@ -3007,6 +3010,7 @@ mod tests {
                     ping: DhtDiscoveredNodePingStats::default(),
                     find_node: DhtDiscoveredNodeFindStats::default(),
                     sample_infohashes_worker: DhtSampleInfoHashesWorkerStats::default(),
+                    tried_info_hashes: DhtTriedInfoHashesCounts::default(),
                     oldest_find: DhtOldestNodeFindProducerStats::default(),
                     oldest_ping: DhtOldestNodePingProducerStats::default(),
                     bootstrap_ping: DhtBootstrapPingProducerStats::default(),

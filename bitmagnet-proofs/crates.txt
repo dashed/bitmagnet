@@ -1,6 +1,7 @@
 # CRATE of bitmagnet-rs     FOLDER here with its translation and its proofs
 # A third word is the one public function that can't be translated, and the one that it calls and that is.
 bitmagnet-batch-plan        BatchPlan
+bitmagnet-hash-rest         HashRest
 bitmagnet-import-lines      ImportLines
 bitmagnet-lock-order        LockOrder
 bitmagnet-routing-tree      RoutingTree
