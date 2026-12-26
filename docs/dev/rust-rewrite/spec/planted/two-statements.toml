@@ -117,7 +117,7 @@ edits = [
   { old = "const CANCELS: usize = 20;", new = "const CANCELS: usize = usize::MAX;" },
 ]
 caught_by = [
-  { program = "left_behind", test = "a_loser_that_ignores_a_cancel_keeps_no_connection", message = "an answer: TimedOut" },
+  { program = "left_behind", test = "a_loser_that_ignores_a_cancel_keeps_no_connection", message = "cancel held up the read: Elapsed(())" },
 ]
 
 [[bugs]]

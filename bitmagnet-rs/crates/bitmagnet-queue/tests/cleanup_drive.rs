@@ -16,7 +16,7 @@
 use std::time::Duration;
 
 use anyhow::{bail, Context as _, Result};
-use bitmagnet_queue::worker::{work, Pace, QueueWork, Refused, WorkerCounts};
+use bitmagnet_queue::worker::{work, Pace, QueueWork, Refused, RefusedBy, WorkerCounts};
 use bitmagnet_queue::{Claim, Cleanup, DequeuedJob, JobVerdict, PROCESS_TORRENT_BATCH};
 use prometheus::{Registry, TextEncoder};
 use sqlx::postgres::PgPoolOptions;
@@ -52,7 +52,7 @@ impl QueueWork for GivesBack {
     }
 
     /// Which is not true, so the loop takes it again at once.
-    fn refused(&self, _job: &DequeuedJob) -> Refused {
+    fn refused(&self, _job_id: &str, _by: RefusedBy) -> Refused {
         Refused::Remembered
     }
 }

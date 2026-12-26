@@ -208,7 +208,8 @@ where Torznab hits them" resolves to: it doesn't. Recorded as a deviation.)
   saved with the torrent (`torrents.files_count`), else that of its summary (`torrent_file_summary`), else
   the length of its list (`torrents.files_data`). A 0 says nothing, as no torrent has 0 files. If none of them
   says anything, the number is unknown. `SearchResultItem::number_of_files` has it for a search, and
-  `numbers_of_files` for torrents by their hash.
+  `numbers_of_files` for torrents by their hash. It finishes the caller's snapshot so the count and
+  the torrent come from the same point in time.
 
   **This differs from Go on purpose.** Go's feed shows the length of the list, and nothing without one.
   The crawler counts the files before it saves the list, and older lists lack some: they were cut at a limit,

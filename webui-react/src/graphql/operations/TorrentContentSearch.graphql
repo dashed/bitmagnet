@@ -36,6 +36,7 @@ query TorrentContentSearch(
         dhtLastSeenAt
         publishedAt
         torrent {
+          createdAt
           fileExtensions
           filesCount
           magnetUri

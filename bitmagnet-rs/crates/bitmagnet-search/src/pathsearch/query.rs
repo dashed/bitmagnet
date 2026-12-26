@@ -104,7 +104,7 @@ pub fn run_path_candidates(
 /// At most [`MAX_RECALL_WORDS`] per-word clauses are built; excess words are
 /// dropped from recall (keeping the most-selective, i.e. gram-richest, words).
 /// This only widens recall, so refine downstream keeps precision intact.
-pub fn build_path_query(index: &Index, fields: &Fields, raw: &str) -> Box<dyn Query> {
+pub(crate) fn build_path_query(index: &Index, fields: &Fields, raw: &str) -> Box<dyn Query> {
     // Gram set of every recallable word, in first-occurrence order.
     let mut words: Vec<Vec<String>> = raw
         .split_whitespace()

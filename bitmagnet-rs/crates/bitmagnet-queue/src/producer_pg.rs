@@ -1,11 +1,14 @@
 //! Strict PostgreSQL insertion for constructed queue jobs.
 
+use bitmagnet_db::BoundedTransaction;
 use chrono::{DateTime, TimeDelta, Utc};
 use sqlx::postgres::types::PgInterval;
 use sqlx::postgres::PgArguments;
 use sqlx::query::Query;
 use sqlx::{Postgres, QueryBuilder, Transaction};
+use tokio::time::Instant;
 
+use crate::pg::STEP;
 use crate::{
     fingerprint, QueueJob, QueueJobStatus, QueuePgError, QueueStore, DEFAULT_ARCHIVAL_DURATION,
     PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
@@ -177,9 +180,13 @@ impl QueueStore {
     /// Those of [`ensure_jobs_after_commit`]. If the commit fails, the jobs may be
     /// there or not. To call this again does no harm.
     pub async fn ensure_jobs(&self, jobs: &[QueueJob]) -> Result<(), QueuePgError> {
-        let mut transaction = self.pool().begin().await?;
-        ensure_jobs_after_commit(&mut transaction, jobs).await?;
-        transaction.commit().await?;
+        let statement = ensure_jobs_statement(jobs)?;
+        BoundedTransaction::begin(self.pool(), Instant::now() + STEP)
+            .await?
+            .execute(statement)
+            .await?
+            .commit()
+            .await?;
         Ok(())
     }
 
@@ -379,7 +386,7 @@ where
 ///   this takes the one that is due first
 /// - if one runs, this adds a copy: the same job under a fingerprint of its own
 ///
-/// The rule is in PostgreSQL, in `ensure_process_torrent_jobs` of migration 43, so
+/// The rule is in PostgreSQL, in `ensure_process_torrent_jobs` of migration 45, so
 /// that Go and other functions in the database follow it too.
 ///
 /// It does not wait for a job that runs. So two jobs for one torrent can run at
@@ -398,7 +405,7 @@ where
 /// - It must not have claimed one of these jobs itself. A transaction does not
 ///   notice its own lock, so the job would count as one that waits. Nobody can do
 ///   this by accident: a handler has no access to the transaction of its claim,
-///   and [`JobVerdict::Split`](crate::JobVerdict::Split) settles the job first. A
+///   and [`JobVerdict::Split`](crate::JobVerdict::Split) names the claimed job. A
 ///   job that is claimed on another connection counts as running.
 /// - An insert waits for a transaction that has added the same job and is still
 ///   open. Therefore this takes the jobs in a fixed order. A caller that needs
@@ -441,6 +448,25 @@ pub fn ensure_jobs_statement(
            $1::text[], $2::timestamptz[], $3::integer[], $4::integer[], $5::timestamptz\
          )",
     )
+}
+
+/// The statement of [`ensure_jobs_after_commit`] for a transaction that has claimed
+/// the job with this fingerprint, and settles it afterwards. That job counts as one
+/// that runs, so a new one that is the same gets a copy. Needs migration 45.
+///
+/// Only the claim itself calls it, because it knows which job it holds.
+pub(crate) fn ensure_jobs_beside_claim<'q>(
+    jobs: &'q [QueueJob],
+    claimed_fingerprint: &'q str,
+) -> Result<Query<'q, Postgres, PgArguments>, QueuePgError> {
+    let statement = statement(
+        jobs,
+        "SELECT public.ensure_process_torrent_jobs(\
+           $1::text[], $2::timestamptz[], $3::integer[], $4::integer[], $5::timestamptz, \
+           claimed_fingerprint => $6::text\
+         )",
+    )?;
+    Ok(statement.bind(claimed_fingerprint))
 }
 
 /// The statement of [`ensure_jobs_after_commit`] for somebody who waits for the

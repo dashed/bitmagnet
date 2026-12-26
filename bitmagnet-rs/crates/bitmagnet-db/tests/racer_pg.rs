@@ -189,7 +189,11 @@ async fn a_loser_that_ignores_a_cancel_keeps_no_connection() {
         (IGNORES_A_CANCEL, ANSWERS, 1),
         ("SELECT 2 AS answer FROM pg_sleep(0.5)", IGNORES_A_CANCEL, 2),
     ] {
-        let read = server.read(SOON, first, second).await;
+        // An endless cancel can spend the deadline either before or just after the winner
+        // gets its snapshot back. Check the whole read before that deadline.
+        let read = tokio::time::timeout(SOON, server.read(SOON * 2, first, second))
+            .await
+            .expect("cancel held up the read");
         assert_eq!(read.expect("an answer"), answer);
         let next = server.read(SOON, TAKES_LONG, ANSWERS).await;
         assert_eq!(next.expect("the next answer"), 1);

@@ -118,7 +118,8 @@ the lane work was produced.
 **C5 status:** `watermark_epoch` is already complete in source and live. C5 is
 blocked only on search-quality evidence; the 2026-07-13 production snapshot is far
 below every agreement threshold, so it remains dormant regardless of the formal
-2026-07-16 evaluation date.
+2026-07-16 evaluation date. Its settings and its placeholder have left
+`bitmagnet-search-serve`, as nothing read them. They come back with the router.
 
 ### Integration verification at `3addfd5c` (2026-07-13)
 
@@ -722,7 +723,7 @@ pieces are Go→Rust policy and embedded-shadow configuration.
   `SearchOptions` input + `GenericResult` output + full `Criteria`/order enums.
   Lanes C (hydrate/fallback) and G (resolvers) both code against it. Frozen at S1.
 - **`bitmagnet-search-serve` resolver trait + config (Lane C, C1 — commit EARLY).**
-  The `TorrentContent(...) -> (result, served)` entry + `ComposerConfig`/`ServeConfig`.
+  The `TorrentContent(...) -> (result, served)` entry + `ComposerConfig`.
   Lane G codes against it; stub behind a feature flag until C1 lands (Phase-1 Lane-T
   pattern).
 - **`bitmagnet-fts` crate API (pre-lane P0-2).** The tokenizer `tokenize`/

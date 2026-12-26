@@ -82,6 +82,13 @@ export type FacetCount = Count & {
   value: string | null;
 };
 
+/** A torrent as the person sees it. One that was deleted and came back has another time. */
+export type SeenTorrent = {
+  /** Exactly as the server wrote it, to the microsecond. A `Date` would lose a part of it. */
+  createdAt: string | null;
+  infoHash: string;
+};
+
 export type TorrentItem = {
   contentType: ContentType | null;
   dhtFirstSeenAt: string | null;
@@ -95,6 +102,7 @@ export type TorrentItem = {
   seeders: number | null;
   title: string;
   torrent: {
+    createdAt: SeenTorrent["createdAt"];
     fileExtensions: string[];
     filesCount: number | null;
     magnetUri: string;
@@ -137,6 +145,7 @@ export type TorrentDetail = {
     languages: NamedLanguage[];
     title: string;
   } | null;
+  createdAt: SeenTorrent["createdAt"];
   dhtFirstSeenAt: string | null;
   dhtLastSeenAt: string | null;
   dhtSeenCount: number;
@@ -168,7 +177,8 @@ export type TorrentFile = {
   size: number;
 };
 
-export type TorrentFiles = { hasNextPage: boolean; items: TorrentFile[]; total: number };
+/** `listed`: how many are kept. The torrent can have many more, and then `filesCount` says how many. */
+export type TorrentFiles = { items: TorrentFile[]; listed: number };
 
 export type TagSuggestion = { count: number; name: string };
 
@@ -304,12 +314,10 @@ export type Questions = {
 /** Everything that the app changes. The answer only says that it is done. */
 export type Changes = {
   changeTags: { change: "delete" | "put" | "set"; infoHashes: string[]; tags: string[] };
-  deleteTorrents: { infoHashes: string[] };
+  deleteTorrents: { torrents: SeenTorrent[] };
   purgeJobs: JobFilters;
   reprocessMany: {
     lookup: ContentLookup;
-    /** Go first empties the whole queue, also of jobs of other kinds and those that a worker has. */
-    purge: boolean;
     rematch: boolean;
     /** `null` in the list is "unknown". */
     torrents: "all" | "orphans" | (ContentType | null)[];

@@ -1,0 +1,17 @@
+% Only DhtTriedInfoHashes decides which hashes of a sample go on.
+%
+% The proofs say when a hash rests, for one memory that hears how every lookup ends. Whoever looks into that memory
+% himself, or has a second one, goes around them. The worker for samples makes the one that there is, and gives it to
+% the stages in which a lookup can end.
+%
+% How a lookup ends is made from the reason that a stage gives for the hash. Each of the two stages has one match for
+% that, over all its reasons. `lookup_end` tells the memory, and the supervisor connects the two.
+door("bitmagnet_hash_rest::known", "crates/bitmagnet-dht/src/dht_tried_info_hashes.rs").
+door("bitmagnet_hash_rest::ended", "crates/bitmagnet-dht/src/dht_tried_info_hashes.rs").
+door("bitmagnet_hash_rest::group_of", "crates/bitmagnet-dht/src/dht_tried_info_hashes.rs").
+door("bitmagnet_hash_rest::Entry", "crates/bitmagnet-dht/src/dht_tried_info_hashes.rs").
+door("bitmagnet_hash_rest::Key", "crates/bitmagnet-dht/src/dht_tried_info_hashes.rs").
+door("bitmagnet_dht::dht_info_hash_deduper::DhtInfoHashDeduper", "crates/bitmagnet-dht/src/dht_tried_info_hashes.rs").
+door("bitmagnet_dht::dht_tried_info_hashes::DhtTriedInfoHashes::new", "crates/bitmagnet-dht/src/dht_sample_infohashes_worker.rs").
+door("bitmagnet_dht_crawler::lookup_end::Lookups::heard_by", "crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs").
+names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)

@@ -17,17 +17,20 @@
 //! dequeue/settlement transaction, the poll-only worker loop ([`worker`]), and
 //! the admitted `process_torrent` claim used by the persisting Rust worker.
 
+mod admission;
 pub mod backoff;
 mod batch;
 mod batch_handler;
 mod batch_pg;
 mod claim;
 mod cleanup;
+mod cover;
 mod error_text;
 mod id;
 mod job;
 mod message;
 mod pg;
+mod plan_verdict;
 mod process_torrent_pg;
 mod producer_pg;
 mod purge;
@@ -35,10 +38,12 @@ mod settlement;
 mod status_pg;
 pub mod worker;
 
+pub use admission::{Abilities, ProcessTorrentAdmission};
 pub use batch::{BatchPlan, BatchPlanError, BatchPlanner, BatchSelection};
 pub use batch_handler::{BatchHandleError, BatchHandleReport};
 pub use claim::Claim;
 pub use cleanup::Cleanup;
+pub use cover::{AfterCommit, NotCovered};
 pub use error_text::without_url_queries;
 pub use id::ProtocolId;
 pub use job::{
@@ -51,10 +56,11 @@ pub use message::{
     CLASSIFY_MODE_REMATCH, PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
 };
 pub use pg::{ConsumeOutcome, DequeuedJob, QueuePgError, QueueStore, PROCESS_TORRENT_SHADOW};
+pub use plan_verdict::verdict_of;
 pub use process_torrent_pg::{
-    AdmittedConsumeOutcome, JobVerdict, ProcessTorrentAdmission,
-    ADMITTED_FLAGS_ON_PROCESS_TORRENT_CLAIM_SQL, ADMITTED_PROCESS_TORRENT_CLAIM_SQL,
-    ORGANIC_PAYLOAD_PREDICATE, ORGANIC_PROCESS_TORRENT_CLAIM_SQL, SOLE_PROCESS_TORRENT_CLAIM_SQL,
+    AdmittedConsumeOutcome, JobVerdict, ADMITTED_FLAGS_ON_PROCESS_TORRENT_CLAIM_SQL,
+    ADMITTED_PROCESS_TORRENT_CLAIM_SQL, ORGANIC_PAYLOAD_PREDICATE,
+    ORGANIC_PROCESS_TORRENT_CLAIM_SQL, SOLE_PROCESS_TORRENT_CLAIM_SQL,
 };
 pub use producer_pg::{
     ensure_jobs_after_commit, ensure_jobs_due_now, ensure_jobs_statement,

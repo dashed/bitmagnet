@@ -1,0 +1,79 @@
+# Who changes a torrent, and who asks for its job
+
+A torrent gets its content from a `process_torrent` job. So whoever changes something that this job reads has to ask for one, in the same transaction. Otherwise a torrent can stay as it was classified before the change, and nobody looks for it. This is the guarantee [`every-change-asks`](assurance.md#every-change-asks), and part of [#252](https://github.com/dashed/bitmagnet/issues/252).
+
+**What the job reads:** all columns of `torrents` (the list of files is in `files_data`), `torrent_hints`, and `torrents_torrent_sources`. It doesn't read `torrent_tags`, `torrent_files`, `torrent_file_summary` or `torrent_pieces`.
+
+**How a program asks:** with the function `ensure_process_torrent_jobs` in PostgreSQL. In Go that is `queue.EnsureJobsAfterCommit`, in Rust `bitmagnet-queue`. An insert into `queue_jobs` isn't enough: an equal job may have read the torrent already, and still be running.
+
+**How each writer is checked** on PostgreSQL
+
+- Go's crawler: `TestATorrentWithoutItsJobIsNotSaved` lets each insert of a job fail.
+- Go's importer: the drivers of [`import_stream.spock`](spec/import_stream.spock) have storage that writes everything but the job.
+- Rust's crawler: the generated runs `crawler_saves` let the statement for any table fail, also the one for the jobs.
+- The Rust importer driver for [`import_saves.spock`](spec/import_saves.spock) reads back the torrents and their jobs after each step. The tests in `import_pg` check that changing a hint or source date also asks for a job.
+
+## Changes without a job
+
+These are all that there are. Each has a reason, or an end.
+
+| Who | What it changes | What follows | Until when |
+| --- | --- | --- | --- |
+| The scrape, in both crawlers | seeders, leechers, `published_at` in `torrents_torrent_sources` | A content row shows the counts of its last processing. The built-in workflow doesn't look at them. A workflow of one's own can, and then decides with old counts until the torrent is processed again | On purpose: each scrape would add a job |
+| Go's blob migration | `files_data` and `file_extensions`, from `torrent_files` | A torrent whose list was only in `torrent_files` keeps the content that it got without its files | Go's app is gone. `reprocess` does it by hand |
+| Go's `extfix` | the extensions inside `files_data` | A torrent keeps the content that it got without them | Go's app is gone. `reprocess` does it by hand |
+| Go's live check of the blob migration | takes `files_data` away if it doesn't fit to `torrent_files`, for the migration to write it again. Only with the repair switched on | A job right then would see a torrent without files, so it would be wrong. The migration that follows doesn't ask for one either, see above | Go's app is gone |
+
+## Go
+
+`TestEachPlaceThatWritesIsInTheInventory` counts what in each Go file may write to the database, which are calls by the names of their methods, and texts in SQL. It compares the numbers with this table. So a new one has to be written down here first.
+
+| File | Places | What they change | Transaction | Job |
+| --- | --- | --- | --- | --- |
+| `internal/dhtcrawler/persist.go` | 7 | `torrents`, `torrent_files`, `torrent_file_summary`, sources, pieces. One place is the scrape | one for each batch. The scrape has its own | in the same transaction. If a job can't be made, nothing is saved. None for the scrape |
+| `internal/importer/importer.go` | 4 | sources, `torrents` (new ones only), `torrent_hints`, `torrents_torrent_sources` | one for each group | in the same transaction |
+| `internal/blobmigration/queue/handler.go` | 7 | `torrents.files_data`, `file_extensions`, the summary, its own progress and its next job | one for each chunk | **none** |
+| `internal/blobmigration/extfix/extfix.go` | 4 | `torrents.files_data`, the summary | one for each chunk | **none** |
+| `internal/blobmigration/consistency/live_checker.go` | 2 | `torrents.files_data` to nothing, the summary | one for each torrent | **none** |
+| `internal/blobmigration/bytesfill/bytesfill.go` | 2 | a number in the summary | one for each chunk | none, nobody reads it for the content |
+| `internal/app/cmd/blobmigrationcmd/command.go` | 7 | the migration's jobs and progress. Drops `torrent_files` if somebody asks for it | none | none |
+| `internal/processor/persist.go` | 5 | `content`, `torrent_contents`, tags, and deletes torrents | one for each job | none, this is the result of one |
+| `internal/processor/processor.go` | 1 | a job for the torrents that failed | its own, before the result is saved | is one. It changes no torrent, so an equal job that already runs is enough |
+| `internal/processor/batch/queue/handler.go` | 1 | the next chunk of a batch | together with the jobs of its pages | the pages, in the same transaction |
+| `internal/blocking/manager.go` | 10 | deletes torrents, writes the filter of blocked ones, and limits its own session | its own | none, there is nothing left to read |
+| `internal/database/dao/torrent_tags.go` | 4 | tags, for the web UI | one for each request | none, the classifier doesn't read them |
+| `internal/queue/ensure_jobs.go` | 1 | the function that asks for the job | the caller's | is one |
+| `internal/queue/manager/enqueue_reprocess_torrents_batch.go` | 1 | a batch job. If somebody asks for it, `purge_jobs.go` empties the queue first | its own, together with the purge | is one. It changes no torrent |
+| `internal/queue/manager/purge_jobs.go` | 4 | deletes jobs, if somebody asks for it, and limits how long that takes | its own, or that of the batch job | takes them away. A torrent whose job was deleted needs `reprocess` |
+| `internal/queue/server/server.go` | 5 | the state of jobs, and deletes old ones | one for each job | none |
+| `internal/gql/resolvers/mutation.resolvers.go` | 1 | tags, through `torrent_tags.go` | one for each request | none |
+| `internal/app/cmd/reprocesscmd/command.go` | 1 | a batch job | none | is one. It changes no torrent |
+| `internal/database/postgres/silence.go` | 1 | a setting of each new connection | none | none |
+| `internal/database/query/query.go` | 1 | a setting for one read | the reader's | none |
+| `internal/database/databasetest/databasetest.go` | 3 | databases for tests | none | none |
+| `internal/protocol/dht/server/health_collector.go` | 2 | numbers in memory, not the database | none | none |
+
+## Migrations
+
+No function and no trigger in the database changes what a job reads. But a migration can do it while it runs, and then it has to ask for the jobs itself, or somebody has to run `reprocess` after it. The same test compares this table with the migrations.
+
+| File | Places | What they change |
+| --- | --- | --- |
+| `migrations/00002_files_status.sql` | 2 | fills the new `files_status` from `single_file`, and back |
+| `migrations/00014_content_types.sql` | 2 | names the type `book` in the hints `ebook`, and back |
+| `migrations/00023_v2_infohash.sql` | 1 | fills the new `info_hash_v1` and `meta_version` |
+
+## Rust
+
+Here the patterns under `every-change-asks` in [`assurance.toml`](spec/assurance.toml) name the files, and CI refuses another one.
+
+| File in `bitmagnet-rs/crates` | What it changes | Job |
+| --- | --- | --- |
+| `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs` | `torrents`, `torrent_files`, `torrent_file_summary`, sources, pieces | in the same transaction |
+| `bitmagnet-dht-crawler/src/pg_source_batch_writer.rs` | the scrape | none, on purpose |
+| `bitmagnet-importer/src/rows.rs` | new torrents, sources, source dates and hints | in the same transaction |
+| `bitmagnet-processor/src/persist.rs` | `content` and what belongs to it, `torrent_contents`, tags | none, this is the result of one. If a job is split, its parts are asked for in the same transaction |
+| `bitmagnet-blocking/src/filter.rs`, `versions.rs` | deletes torrents, and writes the filter of blocked ones | none, there is nothing left to read |
+| `bitmagnet-queue/src/producer_pg.rs`, `claim.rs`, `cleanup.rs`, `purge.rs` | jobs. The last two delete some | the function that asks for them is called in `producer_pg.rs` alone. A torrent whose job somebody purged needs `reprocess` |
+| `bitmagnet-service/src/changes`, for the JSON API | tags. Deletes, purges and batch jobs go through the two crates above | none for tags, the classifier doesn't read them. A reprocess asks for jobs and changes no torrent |
+| `bitmagnet-graphql/src/schema` | tags and jobs, as in Go | none. It goes with [#44](https://github.com/dashed/bitmagnet/issues/44) |

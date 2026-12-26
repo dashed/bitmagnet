@@ -1,12 +1,14 @@
 //! Which addresses we send something to on our own.
 //!
 //! All that we ask are nodes and peers that others have named, and only those at a public address
-//! count. A node can also move. So the address is checked
-//! when something is sent, and not when it is named. Queries leave through [`QueryWayOut`], and
-//! connections are opened by [`Reach::connect`].
+//! count. A node can also move. So the address passes a [`Door`] when something is sent, and not
+//! when it is named. Queries leave through [`QueryWayOut`], and only an address that has [`Passed`]
+//! gets a connection.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use thiserror::Error;
 use tokio::net::{TcpSocket, TcpStream};
@@ -35,15 +37,6 @@ const NOT_PUBLIC: [(Ipv4Addr, u32); 11] = [
 #[error("{0} is not an address of the public network")]
 pub struct NotPublic(pub SocketAddr);
 
-/// Why there is no connection.
-#[derive(Debug, Error)]
-pub enum ConnectError {
-    #[error("no connection was opened: {0}")]
-    Refused(#[from] NotPublic),
-    #[error("{0}")]
-    Io(#[from] io::Error),
-}
-
 /// Whom we send something to.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Reach {
@@ -56,8 +49,8 @@ pub enum Reach {
 }
 
 impl Reach {
-    /// The address to send to. We only have sockets for IPv4, so no other address passes.
-    pub fn pass(self, addr: SocketAddr) -> Result<SocketAddrV4, NotPublic> {
+    /// We only have sockets for IPv4, so no other address passes.
+    fn pass(self, addr: SocketAddr) -> Result<SocketAddrV4, NotPublic> {
         let ip = match addr {
             SocketAddr::V4(v4) => Some(*v4.ip()),
             SocketAddr::V6(v6) => v6.ip().to_ipv4_mapped(),
@@ -67,21 +60,61 @@ impl Reach {
         to.filter(|to| self == Self::Anybody || is_public(*to))
             .ok_or(NotPublic(addr))
     }
+}
 
-    /// Opens a connection to a peer. It has `TCP_NODELAY`, and whoever drops it ends it at once.
-    pub async fn connect(self, peer: SocketAddr) -> Result<TcpStream, ConnectError> {
-        self.connect_from(TcpSocket::new_v4()?, peer).await
+/// What an address has to pass before something is sent to it. It counts those that it refuses, and
+/// so do its clones, all together.
+#[derive(Clone, Debug, Default)]
+pub struct Door {
+    reach: Reach,
+    refused: Arc<AtomicU64>,
+}
+
+impl Door {
+    /// It has refused nobody yet.
+    #[must_use]
+    pub fn new(reach: Reach) -> Self {
+        Self {
+            reach,
+            refused: Arc::default(),
+        }
     }
 
-    async fn connect_from(
-        self,
-        socket: TcpSocket,
-        peer: SocketAddr,
-    ) -> Result<TcpStream, ConnectError> {
-        let peer = self.pass(peer)?;
+    /// The address to send to.
+    pub fn pass(&self, addr: SocketAddr) -> Result<Passed, NotPublic> {
+        let to = self.reach.pass(addr);
+        if to.is_err() {
+            self.refused.fetch_add(1, Ordering::Relaxed);
+        }
+        to.map(Passed)
+    }
+
+    /// How many were refused.
+    #[must_use]
+    pub fn refused(&self) -> u64 {
+        self.refused.load(Ordering::Relaxed)
+    }
+}
+
+/// An address that has passed a [`Door`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Passed(SocketAddrV4);
+
+impl Passed {
+    #[must_use]
+    pub const fn addr(self) -> SocketAddrV4 {
+        self.0
+    }
+
+    /// Opens a connection to it. It has `TCP_NODELAY`, and whoever drops it ends it at once.
+    pub async fn connect(self) -> io::Result<TcpStream> {
+        self.connect_from(TcpSocket::new_v4()?).await
+    }
+
+    async fn connect_from(self, socket: TcpSocket) -> io::Result<TcpStream> {
         socket.set_nodelay(true)?;
         socket.set_zero_linger()?;
-        Ok(socket.connect(peer.into()).await?)
+        socket.connect(self.0.into()).await
     }
 }
 
@@ -89,12 +122,17 @@ impl Reach {
 #[derive(Clone, Debug)]
 pub(crate) struct QueryWayOut {
     sender: TokioIpv4UdpWeakSender,
-    reach: Reach,
+    door: Door,
 }
 
 impl QueryWayOut {
-    pub(crate) const fn new(sender: TokioIpv4UdpWeakSender, reach: Reach) -> Self {
-        Self { sender, reach }
+    pub(crate) fn new(sender: TokioIpv4UdpWeakSender, reach: Reach) -> Self {
+        let door = Door::new(reach);
+        Self { sender, door }
+    }
+
+    pub(crate) const fn door(&self) -> &Door {
+        &self.door
     }
 
     pub(crate) const fn local_addr(&self) -> SocketAddrV4 {
@@ -106,8 +144,8 @@ impl QueryWayOut {
         &self,
         addr: SocketAddr,
     ) -> Result<(TokioIpv4UdpWeakSender, SocketAddr), NotPublic> {
-        let to = self.reach.pass(addr)?;
-        Ok((self.sender.clone(), to.into()))
+        let to = self.door.pass(addr)?;
+        Ok((self.sender.clone(), to.addr().into()))
     }
 }
 
@@ -194,6 +232,24 @@ mod tests {
         }
         let ours = NOT_PUBLIC.map(|(first, bits)| format!("{first}/{bits}"));
         assert_eq!(ours[..], theirs[..]);
+    }
+
+    #[test]
+    fn a_door_and_its_clones_count_together_whom_they_refuse() {
+        let door = Door::default();
+        let public = address("192.0.2.1", 6881);
+        assert_eq!(
+            door.pass(public).map(Passed::addr),
+            Ok(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 6881))
+        );
+        assert_eq!(door.refused(), 0);
+        for ip in ["127.0.0.1", "::ffff:127.0.0.1", "::1"] {
+            let here = address(ip, 6881);
+            assert_eq!(door.clone().pass(here), Err(NotPublic(here)));
+        }
+        assert!(door.pass(address("192.0.2.1", 0)).is_err());
+        assert_eq!(door.refused(), 4);
+        assert_eq!(Door::default().refused(), 0);
     }
 
     #[test]

@@ -3,11 +3,11 @@
 use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
-use bitmagnet_db::PgPool;
+use bitmagnet_db::{PgPool, SaveError};
 use bitmagnet_dht::Id20;
 use sqlx::{Postgres, QueryBuilder, Row as _};
 
-use crate::batch_write::{DhtBatchWriteError, DhtBatchWriter};
+use crate::batch_write::DhtBatchWriter;
 use crate::pg_save::{Insert, PgSaveLimits, PgSaver};
 use crate::DhtSourceWrite;
 
@@ -90,15 +90,13 @@ impl PgDhtSourceBatchWriter {
 }
 
 #[async_trait]
-impl DhtBatchWriter<Vec<DhtSourceWrite>> for PgDhtSourceBatchWriter {
-    async fn write_batch(
-        &self,
-        sources: &Vec<DhtSourceWrite>,
-    ) -> Result<Vec<Id20>, DhtBatchWriteError> {
+impl DhtBatchWriter<DhtSourceWrite> for PgDhtSourceBatchWriter {
+    async fn write_batch(&self, sources: &[DhtSourceWrite]) -> Result<Vec<Id20>, SaveError> {
         if sources.is_empty() {
             return Ok(vec![]);
         }
-        let prepared = prepare_sources(sources).map_err(DhtBatchWriteError::rejected)?;
+        let prepared =
+            prepare_sources(sources).map_err(|error| SaveError::Rejected(error.into()))?;
         let insert = Insert {
             table: TABLE,
             rows: 0..prepared.len(),
@@ -208,12 +206,12 @@ mod tests {
         drop(future);
     }
 
-    fn typed_source<E: std::error::Error + 'static>(error: &DhtBatchWriteError) -> &E {
-        let (DhtBatchWriteError::Busy { source }
-        | DhtBatchWriteError::Rejected { source }
-        | DhtBatchWriteError::TooMuch { source }
-        | DhtBatchWriteError::Failed { source }
-        | DhtBatchWriteError::OutcomeUnknown { source }) = error;
+    fn typed_source<E: std::error::Error + 'static>(error: &SaveError) -> &E {
+        let (SaveError::Busy(source)
+        | SaveError::Rejected(source)
+        | SaveError::TooMuch(source)
+        | SaveError::Failed(source)
+        | SaveError::Unknown(source)) = error;
         source
             .downcast_ref()
             .expect("adapter preserves its typed source error")
@@ -333,14 +331,14 @@ mod tests {
         assert_send_future(object.write_batch(&one));
 
         pool.close().await;
-        adapter.write_batch(&vec![]).await.unwrap();
+        adapter.write_batch(&[]).await.unwrap();
         assert!(!adapter.can_save().await);
 
         let duplicate = adapter
-            .write_batch(&vec![source(4), source(5), source(4)])
+            .write_batch(&[source(4), source(5), source(4)])
             .await
             .unwrap_err();
-        assert!(matches!(&duplicate, DhtBatchWriteError::Rejected { .. }));
+        assert!(matches!(&duplicate, SaveError::Rejected(_)));
         assert!(matches!(
             typed_source::<PgDhtSourceBatchWriterError>(&duplicate),
             PgDhtSourceBatchWriterError::DuplicateInfoHash { .. }
@@ -356,8 +354,8 @@ mod tests {
                 ..source(7)
             },
         ] {
-            let count = adapter.write_batch(&vec![invalid]).await.unwrap_err();
-            assert!(matches!(&count, DhtBatchWriteError::Rejected { .. }));
+            let count = adapter.write_batch(&[invalid]).await.unwrap_err();
+            assert!(matches!(&count, SaveError::Rejected(_)));
             assert!(matches!(
                 typed_source::<PgDhtSourceBatchWriterError>(&count),
                 PgDhtSourceBatchWriterError::CountOutOfRange { .. }
@@ -365,7 +363,7 @@ mod tests {
         }
 
         let begin = object.write_batch(&one).await.unwrap_err();
-        assert!(matches!(&begin, DhtBatchWriteError::Busy { .. }));
+        assert!(matches!(&begin, SaveError::Busy(_)));
         assert!(matches!(
             typed_source::<PgSaveError>(&begin),
             PgSaveError::Begin(BoundedError::Database(sqlx::Error::PoolClosed))

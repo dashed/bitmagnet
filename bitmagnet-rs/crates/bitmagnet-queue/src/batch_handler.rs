@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, Utc};
 
+use crate::message::MOST_TORRENTS_PER_JOB;
 use crate::{
     BatchPlanError, BatchPlanner, PreparedQueueJob, ProcessTorrentBatchParams, ProtocolId,
     QueuePgError, QueueStore,
@@ -59,7 +60,7 @@ impl QueueStore {
     where
         C: FnMut() -> DateTime<Utc>,
     {
-        let message: ProcessTorrentBatchParams =
+        let mut message: ProcessTorrentBatchParams =
             serde_json::from_str(payload).map_err(BatchHandleError::Decode)?;
         if message.batch_size == 0 {
             return Err(QueuePgError::InvalidBatchPayload(
@@ -74,6 +75,8 @@ impl QueueStore {
             .into());
         }
 
+        // Whoever asks for larger jobs gets more jobs instead, and no torrent is left out.
+        message.batch_size = message.batch_size.min(MOST_TORRENTS_PER_JOB);
         let mut planner = BatchPlanner::new(message);
         let mut materialized_at = Vec::new();
         let mut selected = 0_u64;

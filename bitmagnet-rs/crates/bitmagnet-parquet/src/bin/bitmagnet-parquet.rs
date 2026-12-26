@@ -24,7 +24,7 @@ use bitmagnet_parquet::export;
 use bitmagnet_parquet::generation::Layout;
 use bitmagnet_parquet::publish::Keep;
 use bitmagnet_parquet::seal::{self, SealOutcome};
-use bitmagnet_parquet::SortMode;
+use bitmagnet_parquet::{SortLimits, SortMode};
 use clap::{Parser, Subcommand, ValueEnum};
 use tracing::{error, info};
 
@@ -33,7 +33,7 @@ use tracing::{error, info};
     name = "bitmagnet-parquet",
     about = "L2 Parquet export/refresh for bitmagnet file search"
 )]
-struct Cli {
+struct Settings {
     /// Generation root (the `{base,delta}/…` tree + watermark).
     #[arg(
         long,
@@ -41,6 +41,8 @@ struct Cli {
         default_value = "/var/lib/bitmagnet/parquet"
     )]
     root: PathBuf,
+    #[command(flatten)]
+    sort_limits: SortLimits,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -52,17 +54,17 @@ enum SortArg {
     /// Buffer + sort by (extension, size) in memory (bounded inputs ONLY).
     Memory,
     /// Spilling DuckDB post-pass sort (full-corpus safe; production image only
-    /// — needs the `duckdb-sort` feature). BITMAGNET_SORT_MEMORY and
-    /// BITMAGNET_SORT_THREADS can lower what it takes.
+    /// — needs the `duckdb-sort` feature). `--sort-memory` and `--sort-threads`,
+    /// before the command, can lower what it takes.
     External,
 }
 
-impl From<SortArg> for SortMode {
-    fn from(s: SortArg) -> Self {
-        match s {
-            SortArg::None => SortMode::None,
-            SortArg::Memory => SortMode::InMemory,
-            SortArg::External => SortMode::External,
+impl SortArg {
+    fn within(self, limits: SortLimits) -> SortMode {
+        match self {
+            Self::None => SortMode::None,
+            Self::Memory => SortMode::InMemory,
+            Self::External => SortMode::External(limits),
         }
     }
 }
@@ -256,11 +258,12 @@ fn now_epoch() -> i64 {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let settings: Settings = bitmagnet_common::settings::read();
     bitmagnet_common::init_tracing();
-    let cli = Cli::parse();
-    let layout = Layout::new(cli.root);
+    let layout = Layout::new(settings.root);
+    let limits = settings.sort_limits;
 
-    match cli.cmd {
+    match settings.cmd {
         Cmd::Delta {
             dsn,
             watermark,
@@ -339,7 +342,7 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Fold { tier } => {
-            let folded = seal::run_fold(&layout, tier)?;
+            let folded = seal::run_fold(&layout, tier, limits)?;
             if folded.is_empty() {
                 println!("fold: acted=false");
             }
@@ -359,7 +362,7 @@ async fn main() -> Result<()> {
             dsn,
             prune_margin_secs,
         } => {
-            match seal::run_merge_base(&layout)? {
+            match seal::run_merge_base(&layout, limits)? {
                 None => println!("merge-base: acted=false"),
                 Some(merged) => println!(
                     "merge-base: acted=true input_count={} base=v{} cut={} manifest_mver={}",
@@ -412,7 +415,7 @@ async fn main() -> Result<()> {
                 &pool,
                 &layout,
                 now_epoch() - export::CARVE_LAG_SECS,
-                sort.into(),
+                sort.within(limits),
                 page_size,
             )
             .await?;
@@ -454,7 +457,7 @@ async fn main() -> Result<()> {
             sort,
             fail_on_decode_error,
         } => {
-            let stats = export::run_from_hex(&layout, &input, sort.into())?;
+            let stats = export::run_from_hex(&layout, &input, sort.within(limits))?;
             report("from-hex", &stats);
             if fail_on_decode_error && !stats.is_clean() {
                 anyhow::bail!(

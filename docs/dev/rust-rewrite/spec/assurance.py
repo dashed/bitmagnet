@@ -180,7 +180,7 @@ def vague(text):
 
 def sorted_out(guarantee, lines):
     """The lines that count for the guarantee, as (line, what it is about, whether it holds), those that do
-    not and why, and what is wrong with `evidence`, `elsewhere` and `runs`."""
+    not and why, and what is wrong with `evidence`, `elsewhere`, `runs` and `asks`."""
     counted, others, wrong = [], {}, []
     patterns, elsewhere = guarantee.get("evidence", []), guarantee.get("elsewhere", {})
     for pattern in patterns:
@@ -208,10 +208,11 @@ def sorted_out(guarantee, lines):
             wrong.append(f"`{pattern}` is in `elsewhere`, but not in `evidence`, or it is about this")
         if vague(why):
             wrong.append(f"`elsewhere` has to say why `{pattern}` counts here")
-    for pattern in guarantee.get("runs", {}):
-        why = "it is in `runs`, but not in `evidence`" if pattern not in patterns else others.get(pattern)
-        if why:
-            wrong.append(f"`{pattern}` does not count: {why}")
+    for field in ("runs", "asks"):
+        for pattern in guarantee.get(field, {}):
+            why = f"it is in `{field}`, but not in `evidence`" if pattern not in patterns else others.get(pattern)
+            if why:
+                wrong.append(f"`{pattern}` does not count: {why}")
     return counted, others, wrong
 
 
@@ -252,6 +253,28 @@ def without_proof(guarantee, counted, level):
     for path, bug, listed in evidence.without_a_test():
         if path in guarantee["owner"]:
             yield f"level {level} needs a test that notices each bug planted in {path}, and {listed} has none for `{bug}`"
+
+
+def unwatched(guarantee, lines, rules):
+    """What a proof takes for granted has to stand somewhere, and something has to notice if it is not so."""
+    for one in guarantee.get("assumes", []):
+        what, (path, _, item) = one.get("what", ""), one.get("where", "").partition("::")
+        if vague(what):
+            yield "`assumes` has to say `what`"
+        elif not (ROOT / path).is_file() or not re.search(rf"\b(fn|struct|enum|trait|type) {re.escape(item) or '$'}\b",
+                                                         (ROOT / path).read_text()):
+            yield f"it assumes that {what}, and {one.get('where')} does not exist"
+        elif not one.get("watched"):
+            yield f"it assumes that {what}, and nothing watches over it"
+        for watch in one.get("watched", []):
+            listed, _, bug = watch.partition(".toml: ")
+            if bug:
+                holds = (SPEC / f"{listed}.toml").is_file() and bug in evidence.noticed_by_tests(listed)
+            else:
+                holds = watch.removeprefix("rule ") in rules if watch.startswith("rule ") else lines.get(watch)
+            if not holds:
+                yield (f"`{watch}` does not watch over an assumption: it is no line of campaigns.txt that holds, "
+                       "no `rule` of Semguard, and no bug of a list that a test notices")
 
 
 def has_control(guarantee, counted, level):
@@ -350,6 +373,7 @@ def problems(guarantees, abstractions, lines, sources, spare, calls, rules):
 
         counted, _, wrong = sorted_out(guarantee, lines)
         yield from (f"{name}: {one}" for one in [*wrong, *without_evidence(guarantee, counted)])
+        yield from (f"{name}: {one}" for one in unwatched(guarantee, lines, rules))
         if guarantee["target"] not in LEVELS or guarantee["target"] < max(guarantee.get("levels", []), default=0):
             yield f"{name}: its target is below what it has"
 
@@ -432,11 +456,15 @@ def page(guarantees, abstractions, spare, lines):
             ("Specification", ", ".join(f"`{path}`" for path in guarantee.get("spec", []))),
             ("Evidence", named(line for line in guarantee.get("evidence", [])
                                if line not in others and line not in elsewhere) or "none that gives a level"),
+            ("Asks the real server for", named(dict.fromkeys(
+                route for asked in guarantee.get("asks", {}).values() for route in asked))),
             ("Evidence from elsewhere", "; ".join(f"`{line}`: {why}" for line, why in elsewhere.items())),
             ("Runs too, and counts for no level", named(others)),
             ("Proven", "; ".join(f"{says} (`{line}`)" for line, says in guarantee.get("states", {}).items())),
             ("Not proven", "; ".join(
                 f"`{path}`: {why}" for path, why in guarantee.get("unproven", {}).items())),
+            ("Assumed", "; ".join(f"{one['what']} (`{one['where']}`, watched by {named(one['watched'])})"
+                                  for one in guarantee.get("assumes", []))),
             ("Refused", "; ".join(refusals(guarantee, counted)) or "nothing yet"),
             ("About the controls", guarantee.get("controls", "")),
             ("Bounds", guarantee.get("bounds", "")),
@@ -496,7 +524,8 @@ def faults(lines, sources):
         """The entry with these claims, and with none of those that it has today: they must not hide a fault."""
         def plant(at):
             one = next(one for one in at["guarantee"] if one["id"] == name)
-            for claim in ("levels", "evidence", "controls", "planted", "states", "unproven", "elsewhere", "runs"):
+            for claim in ("levels", "evidence", "controls", "planted", "states", "unproven", "elsewhere", "runs",
+                          "asks"):
                 one.pop(claim, None)
             one.update(claims)
         return plant
@@ -514,6 +543,26 @@ def faults(lines, sources):
     lost = "docs/dev/rust-rewrite/spec/lost_replies.spock"
     skipped = next(line for line in lines if line.startswith("test ") and lines[line] is None)
     theorem = next(line for line in lines if line.startswith("proof bitmagnet_routing_tree."))
+
+    # What a proof takes for granted.
+    def assumes(**claims):
+        return lambda at: next(one for one in at["guarantee"] if one["id"] == "stage-books").update(assumes=[{
+            "what": "The loop makes the call that belongs to the answer",
+            "where": "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs::run", "watched": ["rule stage-books"],
+            **claims}])
+
+    yield "`assumes` has to say `what`", assumes(what="It works")
+    yield "stage.rs::walk does not exist", assumes(where="bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs::walk")
+    yield "stage.rs does not exist", assumes(where="bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs")
+    yield "nothing watches over it", assumes(watched=[])
+    yield "does not watch over an assumption", assumes(watched=["rule stage-loops"])
+    yield "does not watch over an assumption", assumes(watched=["driver crawler_stages::the_real_crawler"])
+    # This one ran and was refused.
+    yield "does not watch over an assumption", assumes(watched=["driver crawler_stages::bug_knows_everything"])
+    yield "does not watch over an assumption", assumes(watched=["planted/crawler-stages.toml: a stage ends"])
+    # A good rule cannot stand in for a missing list beside it.
+    yield "does not watch over an assumption", assumes(
+        watched=["rule stage-books", "planted/nobody.toml: a batch goes missing"])
 
     # A level without evidence, or with the wrong kind of it.
     yield "level 1 needs a `spec`", decoder(levels=[1])
@@ -551,6 +600,40 @@ def faults(lines, sources):
                       "PgDhtTorrentBatchWriter": "does not use `PgDhtTorrentBatchWriter`"}.items():
         yield why, on("crawler-save", levels=[3], evidence=["generated crawler_histories"],
                       runs={"generated crawler_histories": item})
+
+    # A comparison over HTTP that says nothing about its owner.
+    listed, real = "generated queue_jobs_parity", "POST /api/queue/jobs"
+
+    def over_http(*asked, line=listed, **claims):
+        def plant(at):
+            at["lines"].setdefault(line, True)
+            on("queue-job-list", **{"levels": [3], "evidence": [line], "asks": {line: list(asked)},
+                                    "planted": ["planted/jobs.toml"], **claims})(at)
+        return plant
+    # No route table has the path, or it has it for another method.
+    for route in "POST /api/queue/nothing", "GET /api/queue/jobs":
+        yield f"bitmagnet-api has no `{route}`", over_http(real, route)
+    yield "`asks` names no request", over_http()
+    # Another test of the same program asks for this one.
+    yield "the file with this test does not ask for `/api/torrents/files`", over_http(
+        real, "POST /api/torrents/files")
+    # It has the routes of the crate, but the answers are made up.
+    yield "`requests` does not start the program bitmagnet-api", over_http(
+        real, line="test requests::an_empty_request_is_for_the_newest_torrents")
+    # No bug, those in a file of another owner, and those that only another test has noticed.
+    unnoticed = "that this very line notices"
+    yield unnoticed, over_http(real, planted=[])
+    yield unnoticed, over_http(real, owner=["bitmagnet-rs/crates/bitmagnet-service/src/health.rs"])
+    yield unnoticed, over_http(real, line="test go_parity::jobs::a_job_that_is_kept_for_days_hides_no_other")
+    yield "it is in `asks`, but not in `evidence`", over_http(real, evidence=[])
+
+    # The API tests use the campaign crate directly. Only the tests of the search query crate
+    # need bitmagnet-diff, so a passing API comparison cannot cover it.
+    comparison = "test go_parity::both_find_the_same_torrents"
+    yield "level 3 says nothing about bitmagnet-diff", on(
+        "crawler-save", levels=[3], evidence=[comparison], runs={comparison: "Refusal"},
+        owner=["bitmagnet-rs/crates/bitmagnet-campaign/src/lib.rs",
+               "bitmagnet-rs/crates/bitmagnet-diff/src/lib.rs"])
 
     # Reasons that are none.
     borrowed = "driver lost_replies::real_worker"
@@ -638,6 +721,10 @@ def controls(file, lines, sources):
 
     before = found({**file, "sources": sources, "lines": lines, "calls": forbidden()})
     yield from (f"Without a planted fault: {one}" for one in before)
+    whole = "test whole_crawler::both_crawlers_save_the_same_torrents"
+    for crate in ("bitmagnet-crawler-network", "bitmagnet-commit-trace"):
+        if crate not in evidence.crates_run(whole):
+            yield f"{whole} is missing its direct test dependency {crate}"
     for campaign, ended in SAY_NOTHING.items():
         if evidence.judged(campaign, ended) is not None:
             yield f"PLANTED AND NOT FOUND: `{campaign}  {ended}` counts for something"

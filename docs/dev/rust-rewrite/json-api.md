@@ -5,9 +5,9 @@ HTTP, with one endpoint for each thing the app does. Go keeps `/graphql` until G
 stays the reference for what an answer contains.
 
 The API is `bitmagnet-rs/crates/bitmagnet-api`. It answers `Version`, `TorrentContentSearch`,
-`TorrentDetail`, `TorrentFiles`, `TorrentSuggestTags`, `QueueJobs` and `HealthCheck` so far. It has no
-image, and no user: the React app still sends GraphQL. The tables below were read from the code at
-`62570c98`.
+`TorrentDetail`, `TorrentFiles`, `TorrentSuggestTags`, `QueueJobs`, `QueueMetrics`, `TorrentMetrics`
+and `HealthCheck` so far. It has no image, and no user: the React app still sends GraphQL. The tables
+below were read from the code at `62570c98`.
 
 ## What the React app reads
 
@@ -20,8 +20,8 @@ The 12 queries are in `webui-react/src/graphql/operations/`. The Rust files are 
 | `TorrentDetail`        | torrent page, for one info hash                  | the same search, by info hash, always from PostgreSQL. Four fields of `content` stay empty, see below. The JSON API: `catalog/detail.rs` | `POST /api/torrents/detail`                                  |
 | `TorrentFiles`         | torrent page, for one info hash                  | `catalog/stored_files.rs` in `bitmagnet-service`, for both APIs                                                                          | `POST /api/torrents/files`                                   |
 | `TorrentSuggestTags`   | tag editor                                       | `catalog.rs` in `bitmagnet-service`, for both APIs, at most 10                                                                           | `POST /api/torrents/tags/suggest`                            |
-| `TorrentMetrics`       | dashboard                                        | `schema/metrics.rs` and `schema/torrent_sources.rs`, PostgreSQL                                                                          | `GET /api/torrents/metrics`                                  |
-| `QueueMetrics`         | dashboard, queue page                            | `schema/metrics.rs`, PostgreSQL                                                                                                          | `GET /api/queue/metrics`                                     |
+| `TorrentMetrics` | dashboard | `catalog/metrics.rs` in `bitmagnet-service`, for both APIs | `POST /api/torrents/metrics` |
+| `QueueMetrics` | dashboard, queue page | the same | `POST /api/queue/metrics` |
 | `QueueJobs` | dashboard, queue page | `catalog/queue_jobs.rs` in `bitmagnet-service`, for both APIs | `POST /api/queue/jobs` |
 | `FileSearch`           | search page, "files" mode                        | `schema/search_resolvers.rs`: the path index, or the `filesearch` service                                                                | `POST /api/files/search`                                     |
 | `PathTypeahead`        | search page, "paths" mode                        | `schema/search_resolvers.rs`: suggest, the path index, or the `filesearch` service, in this order                                        | `GET /api/paths`                                             |
@@ -179,6 +179,32 @@ but for this, which is meant:
 A job that has not run counts as the latest if the list is ordered by `ranAt`, in Go too. This read
 changes nothing, so there is no Spock model of it.
 
+## How many jobs and torrents there were
+
+`Catalog::job_metrics` and `Catalog::torrent_metrics` count by minute, hour or day. A bucket is named by
+its first moment, and a day begins at midnight UTC. A bucket in which nothing happened is not in the
+answer. An answer that would have more than 50,000 buckets is refused, since a part of it would look like
+all of it. The answer about torrents also lists every source, as the dashboard shows both together.
+
+`go_parity/metrics.rs` compares the answers with Go's. They are equal but for the form of one value: how
+long jobs waited is a number of seconds (`waitedSeconds`), where Go writes `PT1M11.5S`.
+
+The time of a job is when it ran, or when it was made if it is `pending`. With a start or an end, Go
+used to count jobs of any time, queue and status, because its conditions with `OR` had no parentheses.
+That is repaired in Go too.
+
+**Torrents are counted for eight days at once at the most.** This differs from Go, which counts them from
+the beginning if a request has no start time. Each torrent of that time is read, so on a large database all
+of them would take longer than a request may, and every such request would end without an answer. The API
+refuses it at once and says why. The longest time that the dashboard needs is a week. To count all of them,
+the database would have to keep a number for each day.
+
+One request at a time counts torrents, as PostgreSQL can work on a week for seconds. Another one waits for a
+quarter of the time limit, and then gets `busy`. A count whose request has ended keeps its turn until
+PostgreSQL has finished, so asking again and again does not start several.
+
+These reads change nothing, so there is no Spock model of them.
+
 ## What a server says about its health
 
 `Health` in `bitmagnet-service` asks PostgreSQL every 30 seconds, and gives it 5 seconds for an answer.
@@ -224,11 +250,14 @@ only then has an answer. So:
   three of them. A deletion has `createdAt`. A reprocess finds the job that waits already. If the job has run in the meantime, the torrent
   is classified once more, with the same result. And for the job that goes through many torrents the
   client makes an ID, `requestId`, which becomes the ID of the job.
-- A change locks its torrents, in the order of their hashes, before it writes anything of theirs. Whoever
-  writes tags has the torrent alone. So no two changes wait for each other's rows, and none waits like that
-  for a deletion by the worker.
-- If PostgreSQL ends a change all the same, because it and another transaction wait for each other, it starts
-  again, within the same time limit.
+- A change waits for its locks in the order that all our transactions have, and one that doesn't is not
+  compiled (`bitmagnet_db::Write`). First come its torrents, in the order of their hashes, and whoever writes
+  tags or deletes has them alone. So no two of our transactions wait for each other in a circle.
+- Go's transactions have orders of their own. If PostgreSQL ends a change because it and another one wait for
+  each other, it starts again after a short, random pause, within the same time limit. So it does if a crawler
+  is writing the seeders of a torrent to delete: a deletion waits for none of those rows.
+  `bitmagnet_changes_started_again_total` counts both. Its `circle` has to stay at 0 once Go writes nothing
+  any more.
 
 A server changes something only if `BITMAGNET_API_CHANGES_POSTGRES_DSN` names a role for it. That role
 needs the rights in `testdata/roles/api_changes.sql`, and the tests run with these and no others. The

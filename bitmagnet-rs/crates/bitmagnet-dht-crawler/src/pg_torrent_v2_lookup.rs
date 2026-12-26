@@ -1,10 +1,13 @@
 //! PostgreSQL adapter for existing full-v2 torrent identity lookup.
 
 use async_trait::async_trait;
-use bitmagnet_db::{DbError, PgPool, Result as DbResult};
+use bitmagnet_db::{DbError, PgPool, Reader, Result as DbResult};
 use bitmagnet_dht::Id20;
+use sqlx::FromRow as _;
+use tokio::time::{Duration, Instant};
 
-use crate::{DhtExistingV2Row, DhtTorrentV2Lookup, PersistTorrentCollaboratorError};
+use crate::questions::ANSWER_WITHIN;
+use crate::{DhtExistingV2Row, DhtLookupError, DhtTorrentV2Lookup};
 
 /// Existing primary/full-v2 rows for one worker-owned lookup chunk.
 ///
@@ -23,31 +26,46 @@ struct RawExistingV2Row {
 /// PostgreSQL-backed [`DhtTorrentV2Lookup`].
 ///
 /// The adapter owns a cheap clone of an application-owned [`PgPool`]. It does
-/// not create or close the pool, start tasks, open a transaction, chunk input,
-/// retry, canonicalize duplicate rows, or impose a statement timeout. The
-/// worker supplies sorted, unique, nonempty chunks no longer than its configured
-/// lookup limit; an empty direct call still short-circuits without pool access.
+/// not create or close the pool, start tasks, chunk input, retry, or canonicalize
+/// duplicate rows. Each call has one time limit, for a connection and the answer
+/// ([`Reader`]). The worker supplies sorted, unique, nonempty chunks no longer than its
+/// configured lookup limit; an empty direct call still short-circuits without pool access.
 ///
 /// Full-v2 hashes are bound directly as 32 raw bytes in one PostgreSQL
 /// `bytea[]`, rather than as hexadecimal text. Returned primary and full-v2
 /// values must decode to exactly 20 and 32 bytes respectively. One malformed
-/// row fails the whole call with [`DbError::Decode`], allowing the worker to
-/// apply its chunk-level fail-open policy.
+/// row makes the whole answer [unusable](DhtLookupError::Unusable), allowing the
+/// worker to apply its chunk-level fail-open policy. Without an answer it asks again.
 ///
-/// Dropping an in-flight lookup future stops awaiting SQLx. It does not claim
-/// that PostgreSQL synchronously cancelled server-side work. Offline tests
+/// Offline tests
 /// freeze SQL, bindings, decoding, and error identity; they do not claim live
 /// PostgreSQL array-codec, schema/index-plan, or cancellation evidence.
 #[derive(Clone, Debug)]
 #[must_use = "the adapter must be installed as a DHT torrent v2 lookup collaborator"]
 pub struct PgDhtTorrentV2Lookup {
     pool: PgPool,
+    answer_within: Duration,
 }
 
 impl PgDhtTorrentV2Lookup {
     /// Wrap an already configured, application-owned pool.
     pub const fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            answer_within: ANSWER_WITHIN,
+        }
+    }
+
+    /// The database has less time for an answer.
+    pub fn with_answer_within(self, answer_within: Duration) -> Self {
+        Self {
+            answer_within,
+            ..self
+        }
+    }
+
+    fn reader(&self) -> Reader<'_> {
+        Reader::until(&self.pool, Instant::now() + self.answer_within)
     }
 
     /// Access the shared pool used by this adapter.
@@ -56,17 +74,22 @@ impl PgDhtTorrentV2Lookup {
         &self.pool
     }
 
-    async fn lookup_db(&self, info_hashes_v2: &[[u8; 32]]) -> DbResult<Vec<DhtExistingV2Row>> {
+    async fn lookup_db(
+        &self,
+        info_hashes_v2: &[[u8; 32]],
+    ) -> Result<Vec<DhtExistingV2Row>, DhtLookupError> {
         if info_hashes_v2.is_empty() {
             return Ok(Vec::new());
         }
 
         let bindings = lookup_bindings(info_hashes_v2);
-        let rows = sqlx::query_as::<_, RawExistingV2Row>(LOOKUP_SQL)
-            .bind(bindings)
-            .fetch_all(&self.pool)
-            .await?;
-        decode_rows(rows)
+        let query = sqlx::query(LOOKUP_SQL).bind(bindings);
+        let rows = self.reader().fetch_all(query).await?;
+        let rows = rows.iter().map(RawExistingV2Row::from_row);
+        let rows: Vec<_> = rows
+            .collect::<Result<_, _>>()
+            .map_err(DhtLookupError::unusable)?;
+        decode_rows(rows).map_err(DhtLookupError::unusable)
     }
 }
 
@@ -75,10 +98,8 @@ impl DhtTorrentV2Lookup for PgDhtTorrentV2Lookup {
     async fn lookup_existing_v2(
         &self,
         info_hashes_v2: &[[u8; 32]],
-    ) -> Result<Vec<DhtExistingV2Row>, PersistTorrentCollaboratorError> {
-        self.lookup_db(info_hashes_v2)
-            .await
-            .map_err(|error| Box::new(error) as PersistTorrentCollaboratorError)
+    ) -> Result<Vec<DhtExistingV2Row>, DhtLookupError> {
+        self.lookup_db(info_hashes_v2).await
     }
 }
 
@@ -117,6 +138,7 @@ mod tests {
     use std::future::Future;
     use std::sync::Arc;
 
+    use bitmagnet_db::BoundedError;
     use sqlx::postgres::PgPoolOptions;
 
     use super::*;
@@ -241,9 +263,12 @@ mod tests {
         adapter.pool().close().await;
         assert!(adapter.pool().is_closed());
         let error = object.lookup_existing_v2(&[[0x55; 32]]).await.unwrap_err();
-        let database = error
-            .downcast::<DbError>()
-            .expect("adapter errors preserve the database error type");
-        assert!(matches!(*database, DbError::Sqlx(sqlx::Error::PoolClosed)));
+        let DhtLookupError::NoAnswer { source } = error else {
+            panic!("a pool that is closed says nothing about the question: {error:?}");
+        };
+        assert!(matches!(
+            source.downcast_ref(),
+            Some(BoundedError::Database(sqlx::Error::PoolClosed))
+        ));
     }
 }

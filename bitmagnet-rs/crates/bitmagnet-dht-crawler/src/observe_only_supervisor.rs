@@ -18,7 +18,7 @@ use bitmagnet_dht::{
     DhtCrawlerMaintenanceStatsHandle, DhtCrawlerMaintenanceSupervisor,
     DhtCrawlerMaintenanceSupervisorExit, DhtCrawlerMaintenanceWithConfigError, DhtInboundStats,
     DhtRuntime, DhtRuntimeConfig, DhtRuntimeConfigError, DhtRuntimeExit, DhtRuntimeHealthHandle,
-    DhtRuntimeHealthStatus, DhtRuntimeStartError, DHT_CHANNEL_MAX_CAPACITY,
+    DhtRuntimeHealthStatus, DhtRuntimeStartError, NotAsked, DHT_CHANNEL_MAX_CAPACITY,
 };
 use tokio::sync::{oneshot, watch};
 use tokio::task::{JoinError, JoinSet};
@@ -195,6 +195,7 @@ pub struct DhtCrawlerObserveOnlyObservabilityHandle {
     lifecycle: DhtCrawlerPipelineLifecycleHandle,
     runtime_health: DhtRuntimeHealthHandle,
     runtime_inbound: DhtInboundStats,
+    nodes_not_asked: NotAsked,
     maintenance: DhtCrawlerMaintenanceStatsHandle,
     observation: DhtInfoHashObservationStatsHandle,
 }
@@ -208,6 +209,7 @@ impl DhtCrawlerObserveOnlyObservabilityHandle {
             runtime: DhtCrawlerPipelineRuntimeObservabilitySnapshot {
                 health: self.runtime_health.snapshot(),
                 inbound: self.runtime_inbound.snapshot(),
+                not_asked: self.nodes_not_asked.snapshot(),
                 discovery: self.maintenance.discovery.snapshot(),
             },
             maintenance: DhtCrawlerPipelineMaintenanceObservabilitySnapshot {
@@ -215,6 +217,7 @@ impl DhtCrawlerObserveOnlyObservabilityHandle {
                 ping: self.maintenance.ping.snapshot(),
                 find_node: self.maintenance.find_node.snapshot(),
                 sample_infohashes_worker: self.maintenance.sample_infohashes_worker.snapshot(),
+                tried_info_hashes: self.maintenance.tried_info_hashes.counts(),
                 oldest_find: self.maintenance.oldest_find.snapshot(),
                 oldest_ping: self.maintenance.oldest_ping.snapshot(),
                 bootstrap_ping: self.maintenance.bootstrap_ping.snapshot(),
@@ -272,6 +275,7 @@ impl DhtCrawlerObserveOnlySupervisor {
         let local_addr = runtime.local_addr();
         let runtime_health = runtime.health();
         let runtime_inbound = runtime.inbound_stats();
+        let nodes_not_asked = runtime.not_asked();
         let client = runtime.client();
         let table = runtime.table().clone();
         let discovery = runtime
@@ -305,6 +309,7 @@ impl DhtCrawlerObserveOnlySupervisor {
             lifecycle: lifecycle_handle,
             runtime_health,
             runtime_inbound,
+            nodes_not_asked,
             maintenance: maintenance_stats,
             observation: observation_stats,
         };
