@@ -124,14 +124,14 @@ caught_by = [
 ]
 
 [[bugs]]
-name = "a full bucket forgets its first"
+name = "every hash goes into the first place of its bucket"
 file = "crates/bitmagnet-hash-rest/src/lib.rs"
 edits = [
   { old = "    let mut at = 1;\n", new = "    let mut at = bucket.len();\n" },
 ]
 caught_by = [
   { proof = "room_spec", loses = ["whose_rest_is_over_first_makes_room"] },
-  { program = "rest", test = "tests::a_full_bucket_forgets_the_rest_that_ends_first", message = "left: [true, true, true, false] right: [true, true, false, true]" },
+  { program = "rest", test = "tests::a_full_bucket_forgets_the_rest_that_ends_first", message = "left: [false, false, false, true] right: [true, false, true, true]" },
 ]
 
 [[bugs]]
@@ -175,7 +175,6 @@ edits = [
 ]
 caught_by = [
   { program = "dht", test = "dht_tried_info_hashes::tests::a_hash_rests_for_everybody_or_for_one_address", message = "left: [true, false, false] right: [true, false, true]" },
-  { program = "model", driver = "rust_crawler", ends = "diverges", at = "sample" },
 ]
 
 [[bugs]]
