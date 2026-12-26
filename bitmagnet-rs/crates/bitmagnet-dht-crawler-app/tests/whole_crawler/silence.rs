@@ -15,7 +15,7 @@ use bitmagnet_crawler_network::{Shape, World};
 use tokio::runtime::Runtime;
 
 use super::commit_proxy::{CommitProxy, Fate};
-use super::crawlers::Program;
+use super::crawlers::{Crawler, Program};
 use super::database::{Database, Saved};
 use super::door::Door;
 use super::enclosed::{connected_to, Enclosed};
@@ -33,8 +33,8 @@ const SILENCE: Duration = Duration::from_secs(450);
 const SAVES_WITHIN: Duration = Duration::from_secs(700);
 /// The kernel repeats 15 times what nobody acknowledges, and gives up after about 15 minutes.
 const GIVEN_UP: Duration = Duration::from_secs(1_300);
-/// After this time a crawler is connected to the database and waits for its next batch.
-const IDLE: Duration = Duration::from_secs(43);
+/// Let the crawler connect before looking for a quiet send queue.
+const WARM_UP: Duration = Duration::from_secs(43);
 /// A crawler asks each node again after a minute, and waits for three batches: 20, 60 and 60 seconds.
 const PATIENCE: Duration = Duration::from_secs(420);
 
@@ -69,7 +69,7 @@ enum Silence {
     GivesBack,
     /// All packets get lost while the crawler waits for an answer about its batch.
     CutInTheMiddle,
-    /// All packets get lost while no question is open. So the next one never arrives.
+    /// All packets get lost after the client has sent everything it had queued.
     CutBefore,
 }
 
@@ -97,6 +97,47 @@ impl Silence {
     const fn is_a_cut(self) -> bool {
         matches!(self, Self::CutInTheMiddle | Self::CutBefore)
     }
+
+    /// Check the interruption before a successful retry can hide what happened.
+    fn check_interruption(
+        self,
+        interrupted: usize,
+        saved: usize,
+        noticed: Option<Duration>,
+        closed: Option<u64>,
+    ) -> Result<(), &'static str> {
+        match self {
+            Self::Batch | Self::CutInTheMiddle if interrupted == 0 => {
+                Err("no torrent was waiting to be saved")
+            }
+            Self::Commit | Self::GivesBack if saved == 0 => Err("the first save never committed"),
+            Self::GivesBack if noticed.is_none() => Err("the silent connection is still open"),
+            Self::GivesBack if closed.unwrap_or(0) == 0 => {
+                Err("the pool counted no silent connection")
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[test]
+fn the_interruption_itself_needs_evidence() {
+    let observed = Some(Duration::ZERO);
+    let check = |when: Silence, pending, saved| when.check_interruption(pending, saved, None, None);
+    for when in [Silence::Batch, Silence::CutInTheMiddle] {
+        assert!(check(when, 0, 0).is_err());
+        assert!(check(when, 1, 0).is_ok());
+    }
+    assert!(check(Silence::Commit, 0, 0).is_err());
+    assert!(check(Silence::Commit, 0, 1).is_ok());
+
+    let returned = |rows, noticed, closed| {
+        Silence::GivesBack.check_interruption(0, rows, noticed, Some(closed))
+    };
+    assert!(returned(0, observed, 1).is_err());
+    assert!(returned(1, None, 1).is_err());
+    assert!(returned(1, observed, 0).is_err());
+    assert!(returned(1, observed, 1).is_ok());
 }
 
 /// What became of one crawler.
@@ -224,7 +265,7 @@ fn outlast(
         (silence == Silence::GivesBack).then_some(1),
     );
     let (start, mut asked, mut next_ping) = (Instant::now(), Vec::new(), Instant::now());
-    let mut look = || {
+    let mut look = |crawler: &mut Crawler| {
         let next = Instant::now() + BETWEEN_LOOKS;
         (crawler.running).runs_until("it is time to look", || Instant::now() >= next);
         if next_ping <= next && runtime.block_on(network.ping(ASKER)) {
@@ -236,7 +277,7 @@ fn outlast(
     let mut cut = None;
     // The connection on which it waits. If nobody knows which one that is, any of those that it has.
     let waits_on = loop {
-        look();
+        look(&mut crawler);
         match (silence, door.heard()) {
             (Silence::Triage | Silence::Batch | Silence::GivesBack, Some(port)) => {
                 door.fall_silent();
@@ -257,11 +298,13 @@ fn outlast(
                 door.go_on();
                 break vec![client];
             }
-            (Silence::CutBefore, _) if start.elapsed() >= IDLE => {
+            (Silence::CutBefore, _) if start.elapsed() >= WARM_UP => {
                 let clients = connected_to(port);
-                assert!(!clients.is_empty(), "{program:?} has no connection");
-                cut = Some(enclosed.cut(port));
-                break clients.into_keys().collect();
+                // Everything sent was acknowledged. A reply can still be on its way.
+                if !clients.is_empty() && clients.values().all(|bytes| *bytes == 0) {
+                    cut = Some(enclosed.cut(port));
+                    break clients.into_keys().collect();
+                }
             }
             _ => {}
         }
@@ -290,7 +333,7 @@ fn outlast(
     while began.elapsed() < SILENCE
         || (silence.is_a_cut() && noticed.is_none() && began.elapsed() < GIVEN_UP)
     {
-        look();
+        look(&mut crawler);
         let connected = connected_to(port);
         let waits: Vec<_> = (waits_on.iter())
             .filter_map(|port| connected.get(port))
@@ -304,35 +347,40 @@ fn outlast(
     }
     let silent_to = network.age();
     let had = runtime.block_on(database.torrents());
+    let is_ours = program == Program::Rust;
+    // Go asks its database for metrics. Ours keeps its own counts.
+    let closed = is_ours.then(|| crawler.says_it_closed().expect("the metrics"));
+    println!(
+        "{program:?}, {silence:?}: before reopening, {had} torrents, \
+         silent connections closed by the pool: {closed:?}."
+    );
+    let interruption = silence.check_interruption(interrupted.len(), had, noticed, closed);
     door.open();
     drop(cut);
 
     let (back, lasted) = (Instant::now(), began.elapsed());
     let (mut saved_again, mut kept_first) = (None, 0);
     while saved_again.is_none() && back.elapsed() < SAVES_WITHIN {
-        look();
+        look(&mut crawler);
         if runtime.block_on(database.torrents()) > had {
             saved_again = Some(back.elapsed());
             kept_first = kept();
         }
     }
     // What had not come into a batch yet comes with a later one.
-    let is_ours = program == Program::Rust;
     while is_ours && kept() < interrupted.len() && back.elapsed() < SAVES_WITHIN {
-        look();
+        look(&mut crawler);
     }
     let kept_last = kept();
     let had = runtime.block_on(database.torrents()) as u64;
     // A batch counts only after its commit.
-    look();
-    // Go would ask the database for its metrics, and that may still wait for an answer.
-    let counts = (program == Program::Rust).then(|| {
+    look(&mut crawler);
+    // A batch whose commit went unanswered can still be retried until recovery.
+    let counts = is_ours.then(|| {
         let says = crawler.says_it_saved().expect("the metrics");
         let has = runtime.block_on(database.torrents()) as u64;
         assert!(has >= says, "it says that it saved {says}, and has {has}");
         let unknown = crawler.says_it_does_not_know().expect("the metrics");
-        let closed = crawler.says_it_closed().expect("the metrics");
-        println!("{program:?}, {silence:?}: it says that it closed {closed} silent connections.");
         (unknown, says, had)
     });
     let during = |at: &Duration| (silent_from..silent_to).contains(at);
@@ -373,6 +421,9 @@ fn outlast(
         complaints: said,
     };
     println!("{outcome}");
+    if let Err(why) = interruption {
+        panic!("{program:?}, {silence:?}: {why}");
+    }
     outcome
 }
 
