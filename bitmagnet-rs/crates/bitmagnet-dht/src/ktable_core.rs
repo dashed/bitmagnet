@@ -340,7 +340,8 @@ mod drive;
 mod tests {
     use std::net::IpAddr;
 
-    use ephyra::prelude::*;
+    use bitmagnet_campaign::prelude::*;
+    use bitmagnet_campaign::{assert_seen, Refusal, Seen};
 
     use super::*;
 
@@ -467,7 +468,8 @@ mod tests {
             .seed(20_261_225)
             .tests(3_000)
             .no_regressions();
-        let report = check(&config, case, |Case { limit, puts }| {
+        let report = bitmagnet_campaign::run(&config, case, |Case { limit, puts }| {
+            let mut seen = Seen::nothing();
             let mut core = KTableCore::with_max_peers(Id20::ZERO, limit);
             let mut want: HashMap<u8, Vec<Told>> = HashMap::new();
             for (hash, told) in puts {
@@ -481,15 +483,21 @@ mod tests {
                     .collect();
                 core.put_hash(id(hash), &peers);
                 let list = want.entry(hash).or_default();
-                classify(told.len() > limit, "more than the limit at once");
-                classify(!list.is_empty(), "a hash with peers");
+                let had_some = !list.is_empty();
                 one_by_one(list, &told, limit);
+                let kept = core.hashes.get(id(hash)).unwrap().iter().count();
+                seen.mark(kept < told.len(), "fewer kept than it was told");
+                seen.mark(had_some && kept > 0, "a hash that had peers");
 
                 let mut known: HashMap<u32, HashSet<Id20>> = HashMap::new();
                 for (hash, list) in &want {
                     let peers = core.hashes.get(id(*hash)).unwrap().iter();
                     let peers = peers.map(|peer| (host_of(peer), peer.addr.port()));
-                    assert_eq!(peers.collect::<Vec<_>>(), *list);
+                    let peers: Vec<_> = peers.collect();
+                    if peers != *list {
+                        let shown = format!("{peers:?}, not {list:?}");
+                        return Err(Refusal::new("a hash has other peers", shown));
+                    }
                     for (host, _) in list {
                         known.entry(*host).or_default().insert(id(*hash));
                     }
@@ -501,12 +509,15 @@ mod tests {
                 }
                 core.assert_invariants();
             }
+            Ok(seen)
         });
-        println!("{report}");
-        report.assert_passed();
-        for label in ["more than the limit at once", "a hash with peers"] {
-            assert!(report.labels.contains_key(label), "no test had {label}");
-        }
+        assert_seen(
+            &report,
+            [
+                ("fewer kept than it was told", 1),
+                ("a hash that had peers", 1),
+            ],
+        );
     }
 
     #[test]

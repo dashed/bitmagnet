@@ -40,6 +40,11 @@ tokio = { workspace = true }
 tonic = { workspace = true, features = ["transport"] }
 tracing.workspace = true
 
+[dev-dependencies]
+# tests/changes_drive drives its changes beside the mutations of this crate.
+bitmagnet-api = { path = "../bitmagnet-api" }
+tower = { version = "0.5", features = ["util"] }
+
 [[test]]
 name = "changes_drive"
 path = "tests/changes_drive/main.rs"
