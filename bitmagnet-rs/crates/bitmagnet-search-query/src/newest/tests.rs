@@ -115,21 +115,23 @@ impl Case {
         params
     }
 
-    /// Each page of the search, in small cases, and in large ones those around the last hit that is
-    /// ranked. Then all in one page.
+    /// All in one page, because that says best what is wrong. Then each page of the search, in small
+    /// cases, and in large ones those around the last hit that is ranked.
     fn pages(&self) -> Vec<(u32, u32)> {
         let end = self.count.max(self.ranked) + 2 * self.limit;
         let of_the_row: Vec<u32> = (0..end).step_by(self.limit as usize).collect();
         let near = of_the_row.len().saturating_sub(5);
-        let mut pages: Vec<(u32, u32)> = (of_the_row[near..].iter())
-            .map(|offset| (self.limit, *offset))
-            .collect();
+        let mut pages = vec![(ALL, 0)];
+        pages.extend(
+            of_the_row[near..]
+                .iter()
+                .map(|offset| (self.limit, *offset)),
+        );
         pages.extend([
             (self.limit, 0),
             (self.limit, self.offset),
             (self.limit, self.ranked - 1),
             (self.limit, self.ranked),
-            (ALL, 0),
         ]);
         pages
     }
@@ -286,10 +288,6 @@ async fn check(pool: &PgPool, racers: &Racers, case: &Case) -> Result<Seen, Refu
             return Err(Refusal::new("is an error", place));
         };
         let wanted = &listed[start.min(listed.len())..end.min(listed.len())];
-        if left_out != some_are_left_out {
-            let what = format!("says of hits left out: {left_out}");
-            return Err(Refusal::new(what, place));
-        }
         if !items.iter().eq(wanted.iter().copied()) {
             let of_other_hits = items.iter().any(|item| !listed.contains(&item));
             let what = if of_other_hits {
@@ -305,6 +303,10 @@ async fn check(pool: &PgPool, racers: &Racers, case: &Case) -> Result<Seen, Refu
             let got = sizes(&items.iter().collect::<Vec<_>>());
             let shown = format!("{place}: {got:?}, not {:?}", sizes(wanted));
             return Err(Refusal::new(what, shown));
+        }
+        if left_out != some_are_left_out {
+            let what = format!("says of hits left out: {left_out}");
+            return Err(Refusal::new(what, place));
         }
         seen.mark(some_are_left_out && end > ranked, "a page that ends early");
     }

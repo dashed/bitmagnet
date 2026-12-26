@@ -72,7 +72,7 @@ edits = [
   { old = "let both = [new(Way::AllHits)?, new(Way::ByDate)?];", new = "let both = [new(Way::AllHits)?, Self::new(params, order, u32::MAX - 1, Way::ByDate)?];" },
 ]
 caught_by = [
-  { program = "beside_the_uncut", test = "newest::tests::only_the_hits_behind_the_newest_are_left_out", message = "says of hits left out: false" },
+  { program = "beside_the_uncut", test = "newest::tests::only_the_hits_behind_the_newest_are_left_out", message = "has a hit that does not count" },
 ]
 
 [[bugs]]
