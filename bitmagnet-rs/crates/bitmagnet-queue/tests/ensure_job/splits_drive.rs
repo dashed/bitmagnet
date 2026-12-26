@@ -139,6 +139,48 @@ async fn drive() {
     drive.database.drop().await;
 }
 
+/// A rollback leaves the job free for the next worker. A lost process
+/// and the pause after it are covered by `lost_claims.spock`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL"]
+async fn a_rolled_back_split_can_be_claimed_again() -> Result<()> {
+    let settings = Settings::read("jobs=2 copies=2 crawler")?;
+    let mut drive = Drive::start(settings).await;
+    drive.reset(62).await?;
+    let waiting = drive.database.active_jobs().await;
+    assert_eq!(waiting.len(), 1);
+    let two = json!(["two", [1, 1], [2]]);
+    assert!(drive.step("claims", &json!(["one", [1, 1], [2]])).await?);
+    assert!(!drive.step("claims", &two).await?);
+
+    // Check this even if the worker could reconnect in time to undo its note.
+    let options = drive.database.options.clone().application_name("split one");
+    let mut spare = PgConnection::connect_with(&options).await?;
+    assert!(drive.step("rolls_back", &json!(["one"])).await?);
+    spare
+        .ping()
+        .await
+        .context("the other connection was lost")?;
+    spare.close().await?;
+    assert_eq!(drive.database.active_jobs().await, waiting);
+    let noted: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM queue_job_starts WHERE job_id = $1 AND claim IS NOT NULL)",
+    )
+    .bind(&waiting[0].id)
+    .fetch_one(&drive.database.pool)
+    .await?;
+    assert!(!noted);
+    assert!(drive.step("claims", &two).await?);
+    for action in ["asks", "settles", "commits"] {
+        assert!(drive.step(action, &json!(["two"])).await?);
+    }
+    let left = drive.database.active_jobs().await;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].fingerprint, numbered(&drive.jobs[1], 1));
+    drive.database.drop().await;
+    Ok(())
+}
+
 /// The real worker claims the job that is due, and replaces it by `children`.
 async fn split(options: PgConnectOptions, children: Vec<QueueJob>) -> Result<bool> {
     let pool = PgPoolOptions::new()
@@ -355,7 +397,7 @@ impl Drive {
         else {
             unreachable!("it runs");
         };
-        running.session.kill(&self.database).await?;
+        running.session.kill_stopped(&self.database).await?;
         let ended = running.task.await?;
         ensure!(ended.is_err(), "{name} has ended before its connection did");
         Ok(true)

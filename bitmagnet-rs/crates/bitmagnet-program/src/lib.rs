@@ -20,6 +20,7 @@
 //!
 //! A command that does one thing and then ends by itself has [`run_command`] instead.
 
+mod acquisition;
 mod frame;
 mod grpc;
 mod http;
@@ -286,7 +287,7 @@ impl<R: sealed::Routes> Work<R> {
 /// What the start of a program can ask for.
 #[derive(Default)]
 pub struct Start {
-    closers: Vec<(&'static str, BoxFuture<()>)>,
+    closers: acquisition::Closers,
     measures: Measures,
 }
 
@@ -301,7 +302,7 @@ impl Start {
         what: &'static str,
         close: impl Future<Output = ()> + Send + 'static,
     ) {
-        self.closers.push((what, Box::pin(close)));
+        acquisition::add(&mut self.closers, what, close);
     }
 
     /// Runs something that blocks its thread, such as opening an index. The start needs this for it.
