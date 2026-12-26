@@ -58,8 +58,11 @@
 
 mod aggregations;
 mod criteria;
+mod decode;
 mod facets;
+mod files;
 mod natural;
+mod newest;
 mod options;
 mod order;
 mod params;
@@ -73,7 +76,9 @@ pub use criteria::{
     VideoCodec, VideoModifier, VideoResolution, VideoSource,
 };
 pub use facets::{fetch_aggregations, fetch_aggregations_grouped_for_candidates};
+pub use files::{number_of_files, numbers_of_files};
 pub use natural::natural_cmp;
+pub use newest::{search_newest, NewestPage};
 pub use options::{FacetRequest, SearchBuildConfig, SearchOptions, TorrentContentFacet};
 pub use order::{OrderDirection, TorrentContentOrder, TorrentContentOrderField};
 pub use params::TorznabSearchParams;
@@ -85,7 +90,7 @@ pub use result::{derive_title, SearchResult, SearchResultItem, TorrentSourceInfo
 pub use search::{build_search_query, search, search_candidates};
 
 // Re-exported so that callers can name where a search reads from.
-pub use bitmagnet_db::Reader;
+pub use bitmagnet_db::{Racer, Reader};
 
 // Re-exported so Lane T and tests can name these without a direct
 // `bitmagnet-model` dependency.
