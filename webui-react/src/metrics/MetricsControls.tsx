@@ -6,7 +6,6 @@ import { formatRelativeTime } from "../utils/relativeTime";
 import {
   metricAutoRefreshIntervals,
   metricBucketDurations,
-  metricTimeframes,
   type MetricAutoRefreshInterval,
   type MetricBucketMultiplier,
   type MetricTimeframe,
@@ -15,7 +14,7 @@ import type { MetricsBucketDuration } from "../api";
 
 import styles from "./MetricsControls.module.css";
 
-export type MetricsControlsProps = {
+export type MetricsControlsProps<Timeframe extends MetricTimeframe> = {
   autoRefresh: MetricAutoRefreshInterval;
   bucketDuration: MetricsBucketDuration;
   bucketMultiplier?: MetricBucketMultiplier;
@@ -28,10 +27,10 @@ export type MetricsControlsProps = {
   onBucketDurationChange: (value: MetricsBucketDuration) => void;
   onBucketMultiplierChange?: (value: MetricBucketMultiplier) => void;
   onRefresh?: () => void;
-  onTimeframeChange: (value: MetricTimeframe) => void;
+  onTimeframeChange: (value: Timeframe) => void;
   scopeFilter?: MetricsFilterProps;
-  timeframe: MetricTimeframe;
-  timeframes?: readonly MetricTimeframe[];
+  timeframe: Timeframe;
+  timeframes: readonly Timeframe[];
 };
 
 export type MetricsFilterProps = {
@@ -45,7 +44,7 @@ export type MetricsFilterProps = {
   value: string | null;
 };
 
-export function MetricsControls({
+export function MetricsControls<Timeframe extends MetricTimeframe>({
   autoRefresh,
   bucketDuration,
   bucketMultiplier,
@@ -61,8 +60,8 @@ export function MetricsControls({
   onTimeframeChange,
   scopeFilter,
   timeframe,
-  timeframes = metricTimeframes,
-}: MetricsControlsProps) {
+  timeframes,
+}: MetricsControlsProps<Timeframe>) {
   const { i18n, t } = useTranslation();
   const bucketMultiplierId = useId();
   const timeframeOptions = useMemo(

@@ -4,8 +4,8 @@ import { useTranslation } from "react-i18next";
 import { type MetricsBucketDuration, type TorrentMetricsBucket, useQuestion } from "../../api";
 import { MetricsControls } from "../../metrics/MetricsControls";
 import {
-  getTimeframeSeconds,
   metricAutoRefreshSeconds,
+  metricTimeframeSeconds,
   normalizeTorrentMetrics,
   type MetricAutoRefreshInterval,
   type MetricBucketMultiplier,
@@ -21,6 +21,7 @@ const TimelineChart = lazy(() =>
 );
 
 const EMPTY_TORRENT_METRIC_BUCKETS: TorrentMetricsBucket[] = [];
+/** Without "all": the server would have to read every torrent for that. */
 const TORRENT_METRIC_TIMEFRAMES = [
   "minutes_15",
   "minutes_30",
@@ -45,7 +46,7 @@ function getErrorMessage(error: unknown) {
 
 export function TorrentMetricsSection() {
   const { t } = useTranslation();
-  const [timeframe, setTimeframe] = useState<MetricTimeframe>("hours_1");
+  const [timeframe, setTimeframe] = useState<(typeof TORRENT_METRIC_TIMEFRAMES)[number]>("hours_1");
   const [bucketDuration, setBucketDuration] = useState<MetricsBucketDuration>("minute");
   const [bucketMultiplier, setBucketMultiplier] = useState<MetricBucketMultiplier>(1);
   const [selectedSource, setSelectedSource] = useState<string | null>(null);
@@ -61,7 +62,7 @@ export function TorrentMetricsSection() {
     refetch: refetchMetrics,
   } = useQuestion(
     "torrentMetrics",
-    { bucketDuration, lastSeconds: getTimeframeSeconds(timeframe), source: selectedSource },
+    { bucketDuration, lastSeconds: metricTimeframeSeconds[timeframe], source: selectedSource },
     { keepPrevious: true, refreshSeconds: metricAutoRefreshSeconds[autoRefresh] },
   );
   const metricsUpdatedAt = answeredAt > 0 ? answeredAt : undefined;
