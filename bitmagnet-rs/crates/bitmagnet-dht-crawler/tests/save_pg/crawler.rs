@@ -236,9 +236,20 @@ impl Crawler {
     ) {
         assert_eq!(self.batch, 0, "the first batch");
         self.take(database, torrents).await;
-        if self.proxy.statements().contains("BEGIN READ ONLY") {
+        // The driver sends the transaction limits in the same message as BEGIN.
+        let began = |this: &Self, begin: &str| {
+            this.proxy
+                .statements()
+                .iter()
+                .any(|sql| sql.split(';').next() == Some(begin))
+        };
+        if began(self, "BEGIN READ ONLY") {
             assert_eq!(self.again(database).await, Stop::Rests, "before the write");
         }
+        assert!(
+            began(self, "BEGIN ISOLATION LEVEL READ COMMITTED"),
+            "the first write is waiting"
+        );
     }
 
     async fn give(&mut self, torrents: &[DhtPersistTorrentRequest]) {
