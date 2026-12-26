@@ -223,7 +223,6 @@ const offset = (page: number, limit: number) => Math.max(0, page - 1) * limit;
 const startTime = (lastSeconds: number | null) =>
   lastSeconds === null ? undefined : new Date(Date.now() - lastSeconds * 1000).toISOString();
 
-
 const lookup = (where: ContentLookup) => ({
   apisDisabled: where !== "apis",
   localSearchDisabled: where === "none",
