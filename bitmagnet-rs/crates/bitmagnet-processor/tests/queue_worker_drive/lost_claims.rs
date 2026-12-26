@@ -245,6 +245,8 @@ impl LostClaims {
             match proxy.stopped_at().as_slice() {
                 [] => {}
                 [place] => return Ok(*place),
+                // It has not waited for its note.
+                [Place::Note, Place::Read] => return Ok(Place::Read),
                 places => bail!("{worker} is at several places: {places:?}"),
             }
             ensure!(

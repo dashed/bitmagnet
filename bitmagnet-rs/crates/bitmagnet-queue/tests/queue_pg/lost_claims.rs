@@ -53,6 +53,17 @@ where
     (queue.did(), outcome)
 }
 
+async fn end_the_claims_session(pool: &PgPool) {
+    let ended: Vec<bool> = sqlx::query_scalar(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+         WHERE datname = current_database() AND state = 'idle in transaction'",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("end the session of the claim");
+    assert_eq!(ended, [true]);
+}
+
 fn completes(_: DequeuedJob) -> std::future::Ready<JobVerdict> {
     std::future::ready(JobVerdict::Complete)
 }
@@ -161,14 +172,7 @@ async fn a_job_whose_settle_failed_does_not_pause() {
     let pool = connect().await;
     seed_loop_jobs(&pool, &["first"]).await;
     let ends_the_session = |_| async {
-        let ended: Vec<bool> = sqlx::query_scalar(
-            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-             WHERE datname = current_database() AND state = 'idle in transaction'",
-        )
-        .fetch_all(&pool)
-        .await
-        .expect("end the session of the claim");
-        assert_eq!(ended, [true]);
+        end_the_claims_session(&pool).await;
         JobVerdict::Complete
     };
 
@@ -179,6 +183,24 @@ async fn a_job_whose_settle_failed_does_not_pause() {
     assert_eq!(noted(&pool, "first").await, None);
     is_given_back(&pool, "first").await;
     assert_eq!(poll(&pool, completes).await.0.len(), 2, "it runs at once");
+}
+
+/// By then another worker can have found the job and started it again. Its note stays.
+#[tokio::test]
+#[ignore = "requires the disposable migrated PostgreSQL database"]
+async fn a_worker_takes_back_no_note_of_another() {
+    let pool = connect().await;
+    seed_loop_jobs(&pool, &["first"]).await;
+    let loses_the_job = |_| async {
+        end_the_claims_session(&pool).await;
+        lose(&pool, "first").await;
+        JobVerdict::Complete
+    };
+
+    let (_, outcome) = poll(&pool, loses_the_job).await;
+
+    outcome.expect_err("nothing is settled");
+    assert_eq!(noted(&pool, "first").await, Some((true, 0)));
 }
 
 /// A handler that leaves its job has not died either.
