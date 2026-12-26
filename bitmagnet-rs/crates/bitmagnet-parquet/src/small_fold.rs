@@ -11,7 +11,7 @@ use arrow::datatypes::{UInt32Type, UInt64Type};
 use bitmagnet_model::BlobFile;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
-use crate::duck::Limits;
+use crate::duck::{Limits, SortLimits};
 use crate::export::Sinks;
 use crate::fact::SortMode;
 use crate::generation::Layer;
@@ -21,13 +21,13 @@ use crate::schema::col;
 const MAX_BYTES: u64 = 64 << 20;
 
 /// How many a fold takes at once.
-pub(crate) fn most_bytes() -> Result<u64> {
-    Ok(Limits::find()?.fold_inputs().min(MAX_BYTES))
+pub(crate) fn most_bytes(most: SortLimits) -> Result<u64> {
+    Ok(Limits::within(most)?.fold_inputs().min(MAX_BYTES))
 }
 
 /// The oldest layer comes first. A layer hides what older ones say of each torrent in its
 /// tombstones. Without a base among them, the result has all tombstones.
-pub(crate) fn merge(layers: &[Layer], out_dir: &Path) -> Result<()> {
+pub(crate) fn merge(layers: &[Layer], out_dir: &Path, _: SortLimits) -> Result<()> {
     let mut bytes = 0;
     for layer in layers {
         bytes += layer.size()?;

@@ -192,7 +192,6 @@ const es = {
       reprocessLocalSearch: "Coincidir contenido por búsqueda local",
       reprocessOrphansOnly: "Procesar solo torrents huérfanos",
       reprocessPending: "Trabajos encolados",
-      reprocessPurge: "Purgar trabajos de la cola",
       title: "Admin",
     },
     facets: {

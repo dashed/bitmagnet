@@ -1,6 +1,7 @@
 //! The real service as a server puts it together, and the bugs that `bug=` puts in its place.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -10,17 +11,23 @@ use anyhow::{bail, Context as _, Result};
 use async_trait::async_trait;
 use bitmagnet_search_query::{SearchBuildConfig, SearchOptions, SearchResult};
 use bitmagnet_search_serve::{
-    ClientConfig, ComposerConfig, HealthConfig, Missing, PathAnswer, PathsearchMetrics, Reason,
+    ClientConfig, ComposerConfig, FilePage, HealthConfig, Missing, PathAnswer, PathsearchMetrics,
+    Reason,
 };
 use sqlx::PgPool;
 use tokio::time::Instant;
 
 use super::{torrents, Setup, UNIT};
 use crate::backends::{Backends, Connections, PathRequest};
+use crate::error::Error;
+use crate::file_index::{FileIndex, FileIndexSettings, Hits};
+use crate::files::{self, FileQuery};
 use crate::pages::PageSettings;
-use crate::service::{connect, Health, PathIndexSettings};
+use crate::route::{Answer, Source};
+use crate::service::{connect, Health};
+use crate::settings::PathIndexSettings;
 use crate::times::SearchTimes;
-use crate::torrents::{search, Error, Rules, Source, TorrentAnswer, TorrentQuery};
+use crate::torrents::{search, Rules, TorrentQuery};
 
 /// What the service must not do. The first three are what the Rust code did before.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -29,6 +36,7 @@ pub(super) enum Bug {
     LateRowsAreEmpty,
     DatabaseHasNoLimit,
     FailureIsEmpty,
+    FileIndexFailureIsEmpty,
     AlwaysFallsBack,
     AlwaysRefuses,
     NeverTrustsAgain,
@@ -45,6 +53,7 @@ impl std::str::FromStr for Bug {
             Self::LateRowsAreEmpty,
             Self::DatabaseHasNoLimit,
             Self::FailureIsEmpty,
+            Self::FileIndexFailureIsEmpty,
             Self::AlwaysFallsBack,
             Self::AlwaysRefuses,
             Self::NeverTrustsAgain,
@@ -63,6 +72,7 @@ pub(super) fn service(
     setup: &Setup,
     pool: &PgPool,
     index: SocketAddr,
+    files: SocketAddr,
 ) -> Result<(Watched, Health)> {
     let whole = if setup.bug == Some(Bug::DatabaseHasNoLimit) {
         Duration::from_secs(3_600)
@@ -87,6 +97,7 @@ pub(super) fn service(
         bounds: ComposerConfig {
             min_query_length: torrents::SHORTEST,
             typeahead_enabled: true,
+            file_search_route_text: true,
             // Each of the two torrents is read by itself, so that time can pass between them.
             max_chunk_torrents: 1,
             route_timeout: times.index(),
@@ -103,7 +114,13 @@ pub(super) fn service(
         second_after: Duration::from_secs(86_400),
     };
     let racer = pages.racer(pool);
-    let (backends, health) = connect(pool.clone(), racer, build, Some(index), &metrics)?;
+    let (mut backends, health) = connect(pool.clone(), racer, build, Some(index), &metrics)?;
+    backends.files = Some(FileIndex::connect(FileIndexSettings {
+        address: files.to_string(),
+        // The search has its own limit.
+        time_limit: Duration::ZERO,
+        window: 0,
+    })?);
     let watched = Watched {
         backends,
         rules: Rules {
@@ -138,21 +155,59 @@ impl Watched {
         self.notes().remove(request);
     }
 
+    pub(super) async fn torrents(
+        &self,
+        query: TorrentQuery,
+    ) -> Result<Answer<SearchResult>, Error> {
+        self.shown(search(self, self.rules, query).await)
+    }
+
+    pub(super) async fn files(&self, query: FileQuery) -> Result<Answer<FilePage>, Error> {
+        self.shown(files::search(self, self.rules.times.deadline(), query).await)
+    }
+
     /// What the service answers, unless a bug hides something in it.
-    pub(super) async fn search(&self, query: TorrentQuery) -> Result<TorrentAnswer, Error> {
-        let answer = search(self, self.rules, query).await;
+    fn shown<T>(&self, answer: Result<Answer<T>, Error>) -> Result<Answer<T>, Error> {
         if self.bug == Some(Bug::AlwaysRefuses) {
             return Err(Error::Unavailable("no".to_owned()));
         }
         let mut answer = answer?;
         match (self.bug, &mut answer.source) {
-            (Some(Bug::HidesTheFallback), Source::PostgreSql { fallback }) => *fallback = None,
+            (Some(Bug::HidesTheFallback), Source::Other { fallback }) => *fallback = None,
             (Some(Bug::HidesLostFacets), Source::PathIndex { missing }) => {
                 missing.remove(&Missing::Facets);
             }
             _ => {}
         }
         Ok(answer)
+    }
+
+    /// The path index's answer to a search for `text`, unless a bug makes another one of it.
+    async fn ask_the_path_index<T: Default + Send>(
+        &self,
+        text: String,
+        answer: impl Future<Output = Result<PathAnswer<T>, Error>> + Send,
+    ) -> Result<PathAnswer<T>, Error> {
+        let answer = if self.bug == Some(Bug::AlwaysFallsBack) {
+            Ok(PathAnswer::Declined(Reason::IndexUnavailable))
+        } else {
+            answer.await
+        };
+        let empty = Ok(PathAnswer::Served {
+            result: T::default(),
+            missing: Default::default(),
+        });
+        let answer = match (self.bug, answer) {
+            (Some(Bug::OverloadIsEmpty), Err(Error::Busy))
+            | (Some(Bug::LateRowsAreEmpty), Err(Error::TimedOut))
+            | (Some(Bug::FailureIsEmpty), Ok(PathAnswer::Declined(Reason::IndexFailed))) => empty,
+            (_, answer) => answer,
+        };
+        let asker = torrents::request_of(text.as_bytes());
+        if let (Some(asker), Ok(PathAnswer::Declined(reason))) = (asker, &answer) {
+            self.notes().insert(asker, *reason);
+        }
+        answer
     }
 }
 
@@ -163,26 +218,26 @@ impl Backends for Watched {
     }
 
     async fn path_index(&self, request: PathRequest) -> Result<PathAnswer<SearchResult>, Error> {
-        let asker = torrents::request_of(request.filters.query.as_bytes());
-        let answer = if self.bug == Some(Bug::AlwaysFallsBack) {
-            Ok(PathAnswer::Declined(Reason::IndexUnavailable))
-        } else {
-            self.backends.path_index(request).await
-        };
-        let empty = Ok(PathAnswer::Served {
-            result: SearchResult::default(),
-            missing: Default::default(),
-        });
-        let answer = match (self.bug, answer) {
-            (Some(Bug::OverloadIsEmpty), Err(Error::Busy))
-            | (Some(Bug::LateRowsAreEmpty), Err(Error::TimedOut))
-            | (Some(Bug::FailureIsEmpty), Ok(PathAnswer::Declined(Reason::IndexFailed))) => empty,
-            (_, answer) => answer,
-        };
-        if let (Some(asker), Ok(PathAnswer::Declined(reason))) = (asker, &answer) {
-            self.notes().insert(asker, *reason);
+        let text = request.filters.query.clone();
+        self.ask_the_path_index(text, self.backends.path_index(request))
+            .await
+    }
+
+    async fn paths_of_files(&self, query: &FileQuery) -> Result<PathAnswer<FilePage>, Error> {
+        let text = query.filters.query.clone();
+        self.ask_the_path_index(text, self.backends.paths_of_files(query))
+            .await
+    }
+
+    fn has_file_index(&self) -> bool {
+        self.backends.has_file_index()
+    }
+
+    async fn file_index(&self, query: &FileQuery) -> Result<Hits, Error> {
+        match self.backends.file_index(query).await {
+            Err(_) if self.bug == Some(Bug::FileIndexFailureIsEmpty) => Ok(Hits::default()),
+            answer => answer,
         }
-        answer
     }
 
     async fn postgresql(

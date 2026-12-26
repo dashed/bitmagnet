@@ -10,6 +10,9 @@ from queue import SimpleQueue
 
 import campaigns
 
+# The rights of the programs in the database. A bug can be in them too.
+ROLES = campaigns.WORKSPACE.parent / "testdata/roles"
+
 
 def planted(text, edits):
     for old, new in edits:
@@ -32,7 +35,8 @@ def with_bug(path, edits):
 
 @contextmanager
 def copies(count, *builds):
-    """Copies of the workspace, with these folders of `target`, beside all else that the repository has."""
+    """Copies of the workspace, with these folders of `target`, and of the roles, beside links to all else
+    that the repository has."""
     def other_builds(folder, names):
         return set(names) - set(builds) if Path(folder) == campaigns.WORKSPACE / "target" else ()
 
@@ -42,8 +46,13 @@ def copies(count, *builds):
             here = Path(scratch) / str(number)
             here.mkdir()
             for entry in campaigns.WORKSPACE.parent.iterdir():
-                if entry != campaigns.WORKSPACE:
+                if entry != campaigns.WORKSPACE and entry.name != ROLES.parent.name:
                     (here / entry.name).symlink_to(entry)
+            (here / ROLES.parent.name).mkdir()
+            for entry in ROLES.parent.iterdir():
+                if entry != ROLES:
+                    (here / ROLES.parent.name / entry.name).symlink_to(entry)
+            shutil.copytree(ROLES, here / ROLES.parent.name / ROLES.name)
             made.append(shutil.copytree(campaigns.WORKSPACE, here / campaigns.WORKSPACE.name,
                                         symlinks=True, ignore=other_builds))
         yield made

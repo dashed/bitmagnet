@@ -84,7 +84,7 @@ impl UnchangedTorrents {
             .await
             .map_err(|error| BlockError::Begin(error.into()))?;
         // It holds torrents and their contents too, and the hints come last in the order.
-        let hold = write.step(Hints, async |mut transaction, ()| {
+        let hold = write.without_a_job(Hints, async |mut transaction, ()| {
             let saves = hold_unchanged(&mut transaction, save, Hold::Save)
                 .await
                 .map_err(BlockError::Hold)?;
@@ -127,27 +127,13 @@ where
         let deleted = self
             .0
             .step(Deletions, async |mut transaction, mut held: Written| {
-                if !held.deleted.is_empty() {
-                    let busy = lock_sources(&mut transaction, &held.deleted)
-                        .await
-                        .map_err(BlockError::Hold)?;
-                    held.deleted.retain(|info_hash| !busy.contains(info_hash));
-                    held.scraped = busy.len();
-                    held.changed.extend(busy);
-                }
-                if !held.deleted.is_empty() {
-                    // Nobody has anything that goes with these torrents. If that is ever
-                    // wrong, it doesn't wait for long.
-                    sqlx::query(LOCK_LIMIT_SQL)
-                        .execute(&mut *transaction)
-                        .await
-                        .map_err(BlockError::delete)?;
-                    sqlx::query(DELETE_SQL)
-                        .bind(raw(&held.deleted))
-                        .execute(&mut *transaction)
-                        .await
-                        .map_err(BlockError::delete)?;
-                }
+                let busy = lock_sources(&mut transaction, &held.deleted)
+                    .await
+                    .map_err(BlockError::Hold)?;
+                held.deleted.retain(|info_hash| !busy.contains(info_hash));
+                held.scraped = busy.len();
+                held.changed.extend(busy);
+                delete_held(&mut transaction, &held.deleted).await?;
                 Ok::<_, BlockError>(held)
             });
         let blocked = deleted.await?.step(Filter, async |mut transaction, held| {
@@ -237,7 +223,6 @@ const fn lock_sql(hold: Hold) -> LockSql {
 /// Whoever has set a limit for the session keeps it.
 const LOCK_LIMIT_SQL: &str = "SELECT pg_catalog.set_config('lock_timeout', '5s', true) \
      WHERE pg_catalog.current_setting('lock_timeout') = '0'";
-const DELETE_SQL: &str = "DELETE FROM public.torrents WHERE info_hash = ANY($1::bytea[])";
 const LOCK_SOURCES_SQL: &str = "SELECT info_hash, source FROM public.torrents_torrent_sources \
      WHERE info_hash = ANY($1::bytea[]) ORDER BY info_hash, source FOR UPDATE SKIP LOCKED";
 const OTHER_SOURCES_SQL: &str = "SELECT DISTINCT info_hash FROM public.torrents_torrent_sources \
@@ -314,10 +299,13 @@ async fn hold_unchanged(
 /// A crawler updates the seeders without a lock on the torrent, and Go's in the order in
 /// which they arrived. Whoever waits for one of its rows can be waited for, in any order.
 /// So this waits for none. Nobody adds a source to a torrent that is held to delete it.
-async fn lock_sources(
+pub(crate) async fn lock_sources(
     transaction: &mut PgConnection,
     info_hashes: &[InfoHash],
 ) -> Result<BTreeSet<InfoHash>, sqlx::Error> {
+    if info_hashes.is_empty() {
+        return Ok(BTreeSet::new());
+    }
     let locked = sqlx::query_as::<_, (Vec<u8>, String)>(LOCK_SOURCES_SQL)
         .bind(raw(info_hashes))
         .fetch_all(&mut *transaction)
@@ -332,6 +320,23 @@ async fn lock_sources(
         .iter()
         .map(info_hash)
         .collect()
+}
+
+/// Deletes torrents that are locked `FOR UPDATE`, and their sources by [`lock_sources`].
+pub(crate) async fn delete_held(
+    transaction: &mut PgConnection,
+    info_hashes: &[InfoHash],
+) -> Result<(), BlockError> {
+    if info_hashes.is_empty() {
+        return Ok(());
+    }
+    // Nobody has anything that goes with these torrents. If that is ever wrong, it doesn't wait for
+    // long.
+    sqlx::query(LOCK_LIMIT_SQL)
+        .execute(&mut *transaction)
+        .await
+        .map_err(BlockError::delete)?;
+    crate::deletion::delete(transaction, info_hashes).await
 }
 
 /// Locks what it can of these torrents, and returns the versions of the rows that it holds.

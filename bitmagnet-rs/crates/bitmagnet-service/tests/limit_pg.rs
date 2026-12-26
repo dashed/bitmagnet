@@ -11,7 +11,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bitmagnet_service::{Error, PathsearchMetrics, Service, Settings, TorrentQuery, TorrentSearch};
+use bitmagnet_service::{Error, PathsearchMetrics, Search, Service, Settings, TorrentQuery};
 use clap::Parser as _;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection as _, PgConnection, PgPool};
@@ -65,18 +65,26 @@ async fn after_the_answer_no_search_still_runs() {
     let options = database();
     let mut admin = PgConnection::connect_with(&options).await.expect("connect");
     let mut owner = PgConnection::connect_with(&options).await.expect("connect");
-    // The client of the second search leaves long before its time is over.
-    for (limit, client_leaves) in [("3s", false), ("10m", true)] {
+    // The client of the second search leaves long before its time is over. The third one should
+    // ask a path index, which is not there.
+    for (limit, client_leaves, path_index) in [
+        ("3s", false, false),
+        ("10m", true, false),
+        ("3s", false, true),
+    ] {
         let pool = PgPoolOptions::new()
             .connect_with(options.clone().application_name("limit_pg"))
             .await
             .expect("connect");
-        let settings = [
+        let mut settings = vec![
             "--search-time-limit",
             limit,
             "--pathsearch-route-timeout=500ms",
             "--search-second-after=50ms",
         ];
+        if path_index {
+            settings.extend(["--pathsearch-enabled", "--pathsearch-address=127.0.0.1:1"]);
+        }
         let service = Arc::new(start(pool, &settings));
 
         // Nobody can read the table, so each statement waits until somebody ends it.
@@ -90,7 +98,7 @@ async fn after_the_answer_no_search_still_runs() {
             text: Some("nebula".to_owned()),
             ..TorrentQuery::default()
         };
-        let search = tokio::spawn(async move { searches.search(query).await });
+        let search = tokio::spawn(async move { searches.torrents(query).await });
         let since = Instant::now();
         while waiting(&mut admin, FIRST).await == 0 || waiting(&mut admin, SECOND).await == 0 {
             assert!(
@@ -142,6 +150,88 @@ async fn a_page_is_found_while_all_other_connections_are_busy() {
         total_count: false,
         ..TorrentQuery::default()
     };
-    let answer = tokio::time::timeout(SOON, service.search(query)).await;
+    let answer = tokio::time::timeout(SOON, service.torrents(query)).await;
     answer.expect("in time").expect("a page");
+}
+
+/// Change both fields while the detail query is reading. A new count paired with
+/// the old name is an answer that never existed, even for an instant.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_SEARCH_TEST_DATABASE_URL)"]
+async fn the_name_and_file_count_are_from_one_snapshot() {
+    use bitmagnet_model::InfoHash;
+    use bitmagnet_service::catalog::Catalog;
+
+    let _alone = ONE_AT_A_TIME.lock().await;
+    let options = database();
+    let mut admin = PgConnection::connect_with(&options).await.expect("connect");
+    let mut owner = PgConnection::connect_with(&options).await.expect("connect");
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options.application_name("limit_pg"))
+        .await
+        .expect("connect");
+    // This view is local to the reader. Its subquery waits only after PostgreSQL
+    // has taken the snapshot for the name. The counts use the ordinary tables.
+    sqlx::query(
+        "CREATE TEMP VIEW metadata_sources AS SELECT 'key' AS key, 'name' AS name \
+         FROM pg_advisory_xact_lock(383, 1)",
+    )
+    .execute(&pool)
+    .await
+    .expect("gate the first query");
+    let hash = InfoHash::from_slice(&[0x83; 20]).expect("a hash");
+    sqlx::query(
+        "WITH added AS (INSERT INTO torrents \
+            (info_hash, name, size, private, files_status, created_at, updated_at) \
+            VALUES ($1, 'before', 1, false, 'multi', now(), now()) RETURNING info_hash) \
+         INSERT INTO torrent_file_summary (info_hash, file_count) SELECT info_hash, 3 FROM added",
+    )
+    .bind(hash.as_slice())
+    .execute(&mut admin)
+    .await
+    .expect("a count in the summary");
+    let mut write = owner.begin().await.expect("begin");
+    sqlx::query("SELECT pg_advisory_xact_lock(383, 1)")
+        .execute(&mut *write)
+        .await
+        .expect("close the gate");
+    let catalog = Catalog::new(pool, SOON);
+    let reading = catalog.clone();
+    let first = tokio::spawn(async move { reading.torrent(hash).await });
+    let since = Instant::now();
+    while waiting(&mut admin, ANY).await == 0 {
+        assert!(
+            !first.is_finished() && since.elapsed() < SOON,
+            "no waiting read"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let changed =
+        sqlx::query("UPDATE torrents SET name = 'after', files_count = 11 WHERE info_hash = $1")
+            .bind(hash.as_slice())
+            .execute(&mut *write)
+            .await
+            .expect("change both");
+    assert_eq!(changed.rows_affected(), 1);
+    write.commit().await.expect("open the gate");
+    let before = first.await.expect("joined");
+    let after = catalog.torrent(hash).await;
+    let removed = sqlx::query("DELETE FROM torrents WHERE info_hash = $1")
+        .bind(hash.as_slice())
+        .execute(&mut admin)
+        .await
+        .expect("remove the torrent");
+    assert_eq!(removed.rows_affected(), 1);
+    assert!(catalog.torrent(hash).await.expect("third read").is_none());
+    let before = before.expect("first read").expect("present");
+    let after = after.expect("second read").expect("present");
+    assert_eq!(
+        (after.name.as_str(), after.files_count),
+        ("after", Some(11))
+    );
+    assert_eq!(
+        (before.name.as_str(), before.files_count),
+        ("before", Some(3))
+    );
 }

@@ -8,7 +8,7 @@ use std::future::Future;
 use std::str::FromStr as _;
 use std::time::{Duration, Instant};
 
-use bitmagnet_blocking::{blocked, delete_and_block, BlockError, BlockStep};
+use bitmagnet_blocking::{blocked, delete_and_block, BlockError, BlockStep, Doomed};
 use bitmagnet_bloom::{StableBloomCodecError, StableBloomFilter, StableBloomGeometry};
 use bitmagnet_db::Reader;
 use bitmagnet_model::InfoHash;
@@ -153,7 +153,9 @@ async fn deletes_and_blocks_at_once() {
 
         // One of them twice, and one that no torrent has.
         let banned = [hash(4), hash(2), hash(2), hash(77)];
-        delete_and_block(&pool, &banned).await.expect("block");
+        delete_and_block(&pool, Doomed::AskedFor(&banned))
+            .await
+            .expect("block");
         let expected = [hash(2), hash(4), hash(77)];
         let mut asked = all.clone();
         asked.push(hash(77));
@@ -165,7 +167,9 @@ async fn deletes_and_blocks_at_once() {
         }
 
         // Nothing to do is no reason to touch the filter.
-        delete_and_block(&pool, &[]).await.expect("nothing");
+        delete_and_block(&pool, Doomed::AskedFor(&[]))
+            .await
+            .expect("nothing");
         assert_eq!(are_blocked(&pool, &[]).await, []);
     })
     .await;
@@ -184,7 +188,9 @@ async fn makes_the_first_filter() {
             sql(&pool, "DELETE FROM bloom_filters").await;
             sql(&pool, row).await;
             assert_eq!(are_blocked(&pool, &[hash(1)]).await, []);
-            delete_and_block(&pool, &[hash(1)]).await.expect("block");
+            delete_and_block(&pool, Doomed::AskedFor(&[hash(1)]))
+                .await
+                .expect("block");
             assert_eq!(are_blocked(&pool, &[hash(1), hash(2)]).await, [hash(1)]);
             assert!(whole(&pool).await.test(hash(1).as_slice()));
             let length: i32 = sqlx::query_scalar("SELECT length(lo_get($1))")
@@ -211,7 +217,7 @@ async fn many_at_once_make_one_filter_and_lose_nothing() {
                 mine.reverse();
             }
             let pool = pool.clone();
-            tokio::spawn(async move { delete_and_block(&pool, &mine).await })
+            tokio::spawn(async move { delete_and_block(&pool, Doomed::AskedFor(&mine)).await })
         });
         for done in futures::future::join_all(tasks).await {
             done.expect("a task").expect("block");
@@ -234,16 +240,20 @@ async fn many_at_once_make_one_filter_and_lose_nothing() {
 async fn a_failed_deletion_is_forgotten() {
     with_database("failed", |pool| async move {
         refuse_a_deletion(&pool).await;
-        let error = delete_and_block(&pool, &[hash(9), hash(1)])
+        let error = delete_and_block(&pool, Doomed::AskedFor(&[hash(9), hash(1)]))
             .await
             .unwrap_err();
         assert!(matches!(error, BlockError::Delete(_)), "{error:?}");
         assert!(full(&error).contains("refused"));
 
         // The database still refuses that one, and only that one.
-        delete_and_block(&pool, &[hash(2)]).await.expect("block");
+        delete_and_block(&pool, Doomed::AskedFor(&[hash(2)]))
+            .await
+            .expect("block");
         sql(&pool, "DROP TRIGGER refuse ON torrents").await;
-        delete_and_block(&pool, &[hash(3)]).await.expect("block");
+        delete_and_block(&pool, Doomed::AskedFor(&[hash(3)]))
+            .await
+            .expect("block");
 
         assert_eq!(there(&pool).await, [hash(1)]);
         let asked = [hash(1), hash(2), hash(3), hash(9)];
@@ -273,7 +283,9 @@ async fn refuse_a_deletion(pool: &PgPool) {
 async fn a_damaged_filter_stops_everything() {
     with_database("damaged", |pool| async move {
         seed(&pool, &[hash(1), hash(2)]).await;
-        delete_and_block(&pool, &[hash(1)]).await.expect("block");
+        delete_and_block(&pool, Doomed::AskedFor(&[hash(1)]))
+            .await
+            .expect("block");
         let object = object(&pool).await;
         type Fits = fn(&BlockError) -> bool;
         let damages: [(&str, Fits); 4] = [
@@ -319,7 +331,9 @@ async fn a_damaged_filter_stops_everything() {
             assert_eq!(are_blocked(&pool, &[hash(1)]).await, [hash(1)]);
 
             sql(&pool, damage).await;
-            let error = delete_and_block(&pool, &[hash(2)]).await.unwrap_err();
+            let error = delete_and_block(&pool, Doomed::AskedFor(&[hash(2)]))
+                .await
+                .unwrap_err();
             assert!(fits(&error), "{damage}: {error:?}");
             assert!(full(&error).contains("the filter of blocked torrents"));
             assert_eq!(torrents(&pool).await, 1, "{damage}");
@@ -341,7 +355,9 @@ async fn a_lock_that_stays_taken_ends_the_wait() {
         lock(&mut other).await;
 
         let started = Instant::now();
-        let error = delete_and_block(&pool, &[hash(1)]).await.unwrap_err();
+        let error = delete_and_block(&pool, Doomed::AskedFor(&[hash(1)]))
+            .await
+            .unwrap_err();
         assert!(
             matches!(
                 error,
@@ -358,7 +374,9 @@ async fn a_lock_that_stays_taken_ends_the_wait() {
         assert_eq!(are_blocked(&pool, &[hash(1)]).await, []);
 
         other.rollback().await.expect("let go");
-        delete_and_block(&pool, &[hash(1)]).await.expect("block");
+        delete_and_block(&pool, Doomed::AskedFor(&[hash(1)]))
+            .await
+            .expect("block");
         assert_eq!(torrents(&pool).await, 0);
         assert_eq!(are_blocked(&pool, &[hash(1)]).await, [hash(1)]);
     })
@@ -372,7 +390,9 @@ async fn a_lock_that_stays_taken_ends_the_wait() {
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL"]
 async fn keeps_what_was_written_during_the_wait() {
     with_database("wait", |pool| async move {
-        delete_and_block(&pool, &[hash(1)]).await.expect("block");
+        delete_and_block(&pool, Doomed::AskedFor(&[hash(1)]))
+            .await
+            .expect("block");
         // Another cell on each page that hash 2 is on, as Go's whole rewrite leaves it.
         let cells = bitmagnet_bloom::hash_indices(
             hash(2).as_slice(),
@@ -388,7 +408,7 @@ async fn keeps_what_was_written_during_the_wait() {
         lock(&mut other).await;
         let ours = tokio::spawn({
             let pool = pool.clone();
-            async move { delete_and_block(&pool, &[hash(2)]).await }
+            async move { delete_and_block(&pool, Doomed::AskedFor(&[hash(2)])).await }
         });
         while waiting_for_locks(&pool).await == 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;

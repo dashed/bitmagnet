@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::str::FromStr as _;
 
-use bitmagnet_blocking::delete_and_block;
+use bitmagnet_blocking::{delete_and_block, Doomed};
+use bitmagnet_commit_trace::observer::Observer;
 use bitmagnet_crawler_network::{At, World};
 use bitmagnet_model::{deserialize_files, InfoHash};
 use serde_json::{json, Value};
@@ -84,6 +85,12 @@ impl Database {
         (sqlx::raw_sql(AssertSqlSafe(sql)).execute(&mut admin).await).expect("copy or drop it");
     }
 
+    /// Writes down every commit from now on.
+    pub(crate) async fn observe(&self, tables: &[&str]) -> Observer {
+        let observer = Observer::start(&self.address(self.server()), &self.name, tables).await;
+        observer.expect("watch the commits")
+    }
+
     /// The server that all databases of the test are on.
     pub(crate) fn server(&self) -> SocketAddr {
         let ip = self
@@ -143,7 +150,7 @@ impl Database {
             .expect("its counts");
         }
         if !blocked.is_empty() {
-            (delete_and_block(&pool, &blocked).await).expect("block them");
+            (delete_and_block(&pool, Doomed::AskedFor(&blocked)).await).expect("block them");
         }
         pool.close().await;
     }

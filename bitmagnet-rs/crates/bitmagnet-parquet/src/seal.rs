@@ -8,6 +8,7 @@ use bitmagnet_db::{stream_changed_torrents, PgPool};
 
 #[cfg(any(feature = "duckdb-sort", test))]
 use crate::duck::text_of;
+use crate::duck::SortLimits;
 use crate::export::{changes, BuildStats, CARVE_LAG_SECS};
 #[cfg(feature = "duckdb-sort")]
 use crate::generation::artifact;
@@ -150,8 +151,12 @@ async fn count_changed_torrents_up_to(
 /// Merges the segments of `tier`, the oldest first, as many at once as fit in memory, until at
 /// most one is left. One that is too large to be merged only gets the next tier. Each step is
 /// published by itself, so a run that is killed leaves less to do for the next.
-pub fn run_fold(layout: &Layout, tier: u8) -> Result<Vec<Merged<SegmentEntry>>> {
-    let most = most_bytes_to_fold()?;
+pub fn run_fold(
+    layout: &Layout,
+    tier: u8,
+    limits: SortLimits,
+) -> Result<Vec<Merged<SegmentEntry>>> {
+    let most = most_bytes_to_fold(limits)?;
     let mut names = layout.begin()?;
     let mut done = Vec::new();
     loop {
@@ -170,7 +175,7 @@ pub fn run_fold(layout: &Layout, tier: u8) -> Result<Vec<Merged<SegmentEntry>>> 
         } else {
             let layers: Vec<Layer> = inputs.iter().map(|entry| layout.segment(entry)).collect();
             let draft = layout.draft(Kind::Segment)?;
-            write_merged(&layers, draft.dir())?;
+            write_merged(&layers, draft.dir(), limits)?;
             let output = draft.finish()?;
             Change::Fold { inputs, output }
         };
@@ -208,7 +213,7 @@ fn next_to_fold(
 }
 
 /// Makes a new base out of the base and all segments. `None` if there are no segments.
-pub fn run_merge_base(layout: &Layout) -> Result<Option<Merged<BaseEntry>>> {
+pub fn run_merge_base(layout: &Layout, limits: SortLimits) -> Result<Option<Merged<BaseEntry>>> {
     let names = layout.begin()?;
     if names.segments().is_empty() {
         return Ok(None);
@@ -219,7 +224,7 @@ pub fn run_merge_base(layout: &Layout) -> Result<Option<Merged<BaseEntry>>> {
         ..names.clone()
     });
     let draft = layout.draft(Kind::Base)?;
-    write_merged(&layers, draft.dir())?;
+    write_merged(&layers, draft.dir(), limits)?;
     let names = layout.publish(Change::Merge {
         base: draft.finish()?,
         found: names,
@@ -364,8 +369,8 @@ fn copy_tombstones_sql(layers: &[Layer], out: &Path) -> Result<String> {
 
 /// Without a base among the layers, the result has all tombstones.
 #[cfg(feature = "duckdb-sort")]
-fn write_merged(layers: &[Layer], dir: &Path) -> Result<()> {
-    crate::duck::with_duckdb(dir, |duckdb| {
+fn write_merged(layers: &[Layer], dir: &Path, limits: SortLimits) -> Result<()> {
+    crate::duck::with_duckdb(dir, limits, |duckdb| {
         let run = |sql: String, what| duckdb.execute_batch(&sql).context(what);
         run(
             copy_fact_sql(layers, &dir.join(artifact::FACT))?,
@@ -386,8 +391,8 @@ fn write_merged(layers: &[Layer], dir: &Path) -> Result<()> {
 }
 
 #[cfg(feature = "duckdb-sort")]
-fn most_bytes_to_fold() -> Result<u64> {
-    Ok(crate::duck::Limits::find()?.fold_inputs())
+fn most_bytes_to_fold(most: SortLimits) -> Result<u64> {
+    Ok(crate::duck::Limits::within(most)?.fold_inputs())
 }
 
 #[cfg(not(feature = "duckdb-sort"))]
@@ -647,7 +652,7 @@ mod tests {
 
         let folded = root.join("folded");
         fs::create_dir_all(&folded).unwrap();
-        write_merged(&segments, &folded).unwrap();
+        write_merged(&segments, &folded, SortLimits::default()).unwrap();
         assert_eq!(
             read_sorted(&folded.join(artifact::FACT), &["info_hash", "path"]),
             [["cc", "c/s3.mkv"], ["dd", "d/s1.mkv"]]
@@ -660,7 +665,12 @@ mod tests {
 
         let merged = root.join("merged");
         fs::create_dir_all(&merged).unwrap();
-        write_merged(&[&[base], &segments[..]].concat(), &merged).unwrap();
+        write_merged(
+            &[&[base], &segments[..]].concat(),
+            &merged,
+            SortLimits::default(),
+        )
+        .unwrap();
         assert_eq!(
             read_sorted(&merged.join(artifact::FACT), &["info_hash", "path"]),
             [["bb", "b/base.mkv"], ["cc", "c/s3.mkv"], ["dd", "d/s1.mkv"]]

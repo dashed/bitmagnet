@@ -71,7 +71,7 @@ impl DhtSampleInfoHashesProducerStatsHandle {
 /// Owned periodic producer of retained KTable sample-infohashes candidates.
 ///
 /// The first limit-sixty query is immediate. Returned generation-specific
-/// handles follow the KTable's deterministic ID order and are sent sequentially
+/// handles are drawn from those that are due, and are sent in that order
 /// through the scheduler's existing shared sample route without projection or
 /// a second eligibility check. The route's internal work tag retains their
 /// producer provenance. A completed round is followed by one fresh,
@@ -116,19 +116,23 @@ impl DhtSampleInfoHashesProducer {
     where
         F: Future<Output = ()>,
     {
-        self.run_with(shutdown, tokio::time::sleep, |_, _| {}).await
+        let draw = |left| fastrand::usize(..left);
+        self.run_with(shutdown, tokio::time::sleep, draw, |_, _| {})
+            .await
     }
 
-    async fn run_with<F, D, DF, B>(
+    async fn run_with<F, D, DF, W, B>(
         self,
         shutdown: F,
         mut delay: D,
+        mut draw: W,
         mut before_send: B,
     ) -> DhtSampleInfoHashesProducerExit
     where
         F: Future<Output = ()>,
         D: FnMut(Duration) -> DF,
         DF: Future<Output = ()>,
+        W: FnMut(usize) -> usize,
         B: FnMut(usize, &KTableNodeHandle),
     {
         tokio::pin!(shutdown);
@@ -139,7 +143,7 @@ impl DhtSampleInfoHashesProducer {
                 () = &mut shutdown => return self.finish_shutdown(0),
                 () = self.input.closed() => return self.finish_input_closed(0),
                 handles = async {
-                    self.table.get_nodes_for_sample_infohashes(QUERY_LIMIT)
+                    self.table.get_nodes_for_sample_infohashes(QUERY_LIMIT, &mut draw)
                 } => handles,
             };
             increment_saturating(&self.stats.inner.table_queries);
@@ -344,6 +348,7 @@ mod tests {
                 .run_with(
                     ready(()),
                     |_| ready(()),
+                    |_| 0,
                     |_, _| panic!("ready shutdown reached send"),
                 )
                 .await,
@@ -371,6 +376,7 @@ mod tests {
                 .run_with(
                     pending(),
                     |_| ready(()),
+                    |_| 0,
                     |_, _| panic!("preclosed input reached send"),
                 )
                 .await,
@@ -401,6 +407,7 @@ mod tests {
                 let _ = shutdown_rx.await;
             },
             |_| pending(),
+            |_| 0,
             move |index, _| attempted_for_hook.lock().unwrap().push(index),
         );
         tokio::pin!(run);
@@ -453,6 +460,7 @@ mod tests {
                 let _ = shutdown_rx.await;
             },
             |_| pending(),
+            |_| 0,
             |_, _| {},
         );
         tokio::pin!(run);
@@ -488,7 +496,7 @@ mod tests {
             .collect::<Vec<_>>();
         let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(2);
         let (producer, stats) = DhtSampleInfoHashesProducer::new(table, input);
-        let run = producer.run_with(pending(), |_| pending(), |_, _| {});
+        let run = producer.run_with(pending(), |_| pending(), |_| 0, |_, _| {});
         tokio::pin!(run);
 
         poll_once_pending(run.as_mut()).await;
@@ -530,6 +538,7 @@ mod tests {
                 let _ = shutdown_rx.await;
             },
             |_| pending(),
+            |_| 0,
             |_, _| {},
         );
         tokio::pin!(run);
@@ -560,6 +569,34 @@ mod tests {
         );
         assert!(receiver.recv_work().await.is_none());
         assert_conservation(stats.snapshot());
+    }
+
+    #[tokio::test]
+    async fn the_nodes_that_are_due_come_in_no_particular_order() {
+        fastrand::seed(20_261_226);
+        let table = KTable::new(Id20::ZERO);
+        for value in 1..=70 {
+            retained(&table, node(value, 1000));
+        }
+        let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(100);
+        let (producer, stats) = DhtSampleInfoHashesProducer::new(table, input);
+        let mut run = Box::pin(producer.run(pending()));
+        poll_once_pending(run.as_mut()).await;
+        drop(run);
+        assert_eq!(stats.snapshot().queued, 60);
+
+        let mut asked = Vec::new();
+        while let Some(DhtDiscoveredNodeSampleInfoHashesWork::Retained(handle)) =
+            receiver.recv_work().await
+        {
+            asked.push(handle.id());
+        }
+        assert_eq!(asked.len(), 60);
+        assert!(!asked.is_sorted(), "in the order of their IDs");
+        asked.sort_unstable();
+        asked.dedup();
+        assert_eq!(asked.len(), 60, "one of them twice");
+        assert_ne!(asked.last(), Some(&node(60, 1000).id), "the first 60");
     }
 
     #[tokio::test(start_paused = true)]
@@ -615,6 +652,7 @@ mod tests {
                     drops: Arc::clone(&drops_for_delay),
                 }
             },
+            |_| 0,
             |_, _| {},
         );
         tokio::pin!(run);
@@ -653,6 +691,7 @@ mod tests {
                     drops: Arc::clone(&drops_for_delay),
                 }
             },
+            |_| 0,
             |_, _| {},
         );
         tokio::pin!(run);
@@ -696,7 +735,7 @@ mod tests {
             .collect::<Vec<_>>();
         let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(2);
         let (producer, stats) = DhtSampleInfoHashesProducer::new(table, input);
-        let mut run = Box::pin(producer.run_with(pending(), |_| pending(), |_, _| {}));
+        let mut run = Box::pin(producer.run_with(pending(), |_| pending(), |_| 0, |_, _| {}));
 
         poll_once_pending(run.as_mut()).await;
         drop(run);

@@ -110,6 +110,10 @@ valid, else `AddSeason(season)`. Maps to [`Criteria::Episodes`] →
 - season+episode(s): `torrent_contents.episodes #> '{<season>}' @> '{"<ep>":{}}'::jsonb`
 - multiple seasons AND-combined.
 
+Migration 42 drops the B-tree index on the whole episodes value. The predicates above inspect fields
+inside that value. A name or an ID can narrow the candidates. A search for a rare episode alone may
+have to scan many rows. If the Torznab search reaches its deadline, the server returns a search error.
+
 ### 2.5 IDs `imdbid=` / `tmdbid=`
 
 Content type for the id predicate: `Movie` unless `t=tvsearch` (then `TvShow`);
@@ -203,7 +207,8 @@ where Torznab hits them" resolves to: it doesn't. Recorded as a deviation.)
   saved with the torrent (`torrents.files_count`), else that of its summary (`torrent_file_summary`), else
   the length of its list (`torrents.files_data`). A 0 says nothing, as no torrent has 0 files. If none of them
   says anything, the number is unknown. `SearchResultItem::number_of_files` has it for a search, and
-  `numbers_of_files` for torrents by their hash.
+  `numbers_of_files` for torrents by their hash. It finishes the caller's snapshot so the count and
+  the torrent come from the same point in time.
 
   **This differs from Go on purpose.** Go's feed shows the length of the list, and nothing without one.
   The crawler counts the files before it saves the list, and older lists lack some: they were cut at a limit,

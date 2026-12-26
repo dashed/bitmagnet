@@ -117,7 +117,7 @@ pub(crate) mod tests {
     use std::sync::Mutex;
 
     use async_trait::async_trait;
-    use bitmagnet_metainfo::parse_info_bytes;
+    use bitmagnet_metainfo::CheckedInfo;
     use bitmagnet_model::FilesStatus;
     use sha1::Sha1;
     use sha2::{Digest, Sha256};
@@ -193,9 +193,9 @@ pub(crate) mod tests {
     /// A torrent of both versions, and its two hashes.
     fn hybrid(name: &str) -> (DhtPersistTorrentRequest, Id20, Id20) {
         let length = name.len();
-        let mut raw = format!("d9:file treed{length}:{name}d0:d6:lengthi1e11:pieces root32:");
+        let mut raw = format!("d9:file treed{length}:{name}d0:d6:lengthi1024e11:pieces root32:");
         raw.push_str(&"r".repeat(32));
-        raw.push_str("eee6:lengthi1e12:meta versioni2e4:name");
+        raw.push_str("eee6:lengthi1024e12:meta versioni2e4:name");
         raw.push_str(&format!("{length}:{name}12:piece lengthi16384e6:pieces20:"));
         raw.push_str(&"p".repeat(20));
         raw.push('e');
@@ -206,7 +206,8 @@ pub(crate) mod tests {
             info_hash: v1.into(),
             source_node_addr: SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 6_881)),
             meta_info: Arc::new(
-                parse_info_bytes(v1, raw.as_bytes())
+                CheckedInfo::new(v1, raw.as_bytes())
+                    .and_then(CheckedInfo::admit)
                     .expect("a hybrid")
                     .into(),
             ),

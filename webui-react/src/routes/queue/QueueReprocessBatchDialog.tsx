@@ -10,9 +10,6 @@ import styles from "../QueuePage.module.css";
 type ContentTypeSelection = ContentType | "null";
 type ContentTypeScope = "all" | ContentTypeSelection[];
 
-/** It deletes every job there is, so a person has to ask for it. */
-const PURGES_BY_DEFAULT = false;
-
 type QueueReprocessBatchDialogProps = {
   error: unknown;
   isPending: boolean;
@@ -104,7 +101,6 @@ export function QueueReprocessBatchDialog({
 }: QueueReprocessBatchDialogProps) {
   const { t } = useTranslation();
   const [acknowledged, setAcknowledged] = useState(false);
-  const [purge, setPurge] = useState(PURGES_BY_DEFAULT);
   const [lookup, setLookup] = useState<ContentLookup>("none");
   const [rematch, setRematch] = useState(false);
   const [orphans, setOrphans] = useState(false);
@@ -117,7 +113,6 @@ export function QueueReprocessBatchDialog({
     }
 
     setAcknowledged(false);
-    setPurge(PURGES_BY_DEFAULT);
     setLookup("none");
     setRematch(false);
     setOrphans(false);
@@ -131,7 +126,6 @@ export function QueueReprocessBatchDialog({
   function confirm() {
     onConfirm({
       lookup,
-      purge,
       rematch,
       torrents: orphans
         ? "orphans"
@@ -166,22 +160,6 @@ export function QueueReprocessBatchDialog({
         </p>
 
         <div className={styles["dialogForm"]}>
-          <label className={styles["checkboxRow"]}>
-            <input
-              aria-describedby="queue-reprocess-batch-dialog-purge"
-              checked={purge}
-              disabled={isPending}
-              onChange={(event) => setPurge(event.target.checked)}
-              type="checkbox"
-            />
-            <span>{t("queue.admin.reprocessPurge")}</span>
-          </label>
-          <p
-            className={styles[purge ? "warningText" : "panelText"]}
-            id="queue-reprocess-batch-dialog-purge"
-          >
-            {t("queue.admin.reprocessPurgeWarning")}
-          </p>
           <label className={styles["checkboxRow"]}>
             <input
               checked={lookup !== "none"}

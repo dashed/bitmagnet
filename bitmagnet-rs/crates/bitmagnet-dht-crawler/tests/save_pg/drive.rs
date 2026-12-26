@@ -82,14 +82,21 @@ struct Failed {
     unheard: bool,
 }
 
+impl Failed {
+    /// Nobody has tried to save these torrents by themselves.
+    fn none(unheard: bool) -> Self {
+        Self { times: 0, unheard }
+    }
+}
+
 struct Driven {
     crawler: Crawler,
     /// How many torrents stand for each of the model's.
     size: usize,
     phase: Phase,
     failed: Failed,
-    /// The other half of its batch.
-    later: Batch,
+    /// The other half of its batch, and whether a `COMMIT` for the whole got no reply.
+    later: (Batch, bool),
     /// What it has counted when it stopped last.
     counted: Counted,
     answer: BTreeMap<String, &'static str>,
@@ -300,7 +307,7 @@ impl Drive {
             size: self.settings.size,
             phase: Phase::Idle,
             failed: Failed::default(),
-            later: Batch::new(),
+            later: Default::default(),
             counted: Counted::default(),
             answer: BTreeMap::new(),
             saved,
@@ -884,13 +891,15 @@ impl Driven {
             );
             let each = batch.iter().map(|torrent| (torrent.clone(), answer));
             self.answer.extend(each);
-            self.failed = Failed::default();
-            next = std::mem::take(&mut self.later);
+            let unheard;
+            (next, unheard) = std::mem::take(&mut self.later);
+            self.failed = Failed::none(unheard);
         } else if new.halved > 0 {
             ensure!(new.halved == 1 && batch.len() == 2, "{new:?} for {batch:?}");
-            self.failed = Failed::default();
+            let unheard = self.failed.unheard;
+            self.failed = Failed::none(unheard);
             let second = next.last().expect("two").clone();
-            self.later = next.split_off(&second);
+            self.later = (next.split_off(&second), unheard);
         } else if new.busy == 0 {
             self.failed.times += 1;
         }

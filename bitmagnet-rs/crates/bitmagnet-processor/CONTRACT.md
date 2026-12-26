@@ -12,9 +12,10 @@ Contract: [`docs/dev/rust-rewrite/phase3-contracts.md`](../../../docs/dev/rust-r
 
 ## Rights in the database
 
-The worker needs these rights and no others. The drivers of `docs/dev/rust-rewrite/spec/` run it
-with a role that has exactly them, from `testdata/roles/process_torrent.sql`, so a statement that
-needs one more fails there. Whoever deploys the worker can take the list from here or from that
+The worker needs these rights and no others. When it starts, it compares its role with
+`testdata/roles/process_torrent.sql` (`bitmagnet_db::check_rights`). If one is missing, it takes no job,
+and ends with a list of all that are. The drivers of `docs/dev/rust-rewrite/spec/` run it
+with a role that has exactly them, from the same file, so a statement that needs one more fails there. Whoever deploys the worker can take the list from here or from that
 file.
 
 | Table | Rights | For |
@@ -31,9 +32,32 @@ file.
 | `bloom_filters` | `SELECT (key, oid)`; and `INSERT`, `UPDATE (oid, updated_at)` if there is no filter yet | the filter of deleted torrents |
 
 It also needs `USAGE` on the schema `public`. The filter is a large object and belongs to the role
-that made it. If that was another role, the worker needs `SELECT` and `UPDATE` on that object too. It
-asks for them when it starts, and ends with the reason if one is missing.
+that made it. If that was another role, the worker needs `SELECT` and `UPDATE` on that object too, and
+the check at the start covers them. Once there is a filter, the worker writes no row of `bloom_filters`,
+and may lack `INSERT` and `UPDATE` there.
 The built-in classifier adds no tags. One that does would need `INSERT` on `torrent_tags`.
+
+Two tests hold this list: `worker_pg/rights.rs` fails if the real worker lacks a right of the file, or
+does not need one, and `queue_pg/rights.rs` has calls that the worker must be refused.
+
+To see whether a deployment still has these rights, and no others, compare what this query says there
+with what it says of a new database with all migrations and the role from the file. It only reads.
+
+```sql
+SELECT coalesce(c.relname, p.oid::regprocedure::text) AS on_what, a.attname AS "column",
+       acl.privilege_type
+FROM (SELECT 'pg_class'::regclass AS class, oid, 0 AS attnum, relacl AS acl FROM pg_class
+      UNION ALL SELECT 'pg_class'::regclass, attrelid, attnum, attacl FROM pg_attribute
+      UNION ALL SELECT 'pg_proc'::regclass, oid, 0, proacl FROM pg_proc) AS o
+CROSS JOIN LATERAL aclexplode(o.acl) AS acl
+LEFT JOIN pg_class AS c ON o.class = 'pg_class'::regclass AND c.oid = o.oid
+LEFT JOIN pg_attribute AS a ON o.attnum > 0 AND a.attrelid = o.oid AND a.attnum = o.attnum
+LEFT JOIN pg_proc AS p ON o.class = 'pg_proc'::regclass AND p.oid = o.oid
+WHERE acl.grantee = 'WORKER'::regrole
+ORDER BY 1, 2 NULLS FIRST, 3;
+```
+
+It leaves out what the role may do as a member of another role, and what everybody may do.
 
 ## Milestone 1: write-set materialization
 
@@ -1766,7 +1790,8 @@ Without it on `torrents`, every job does (Milestone 16). All its rights are list
 [Rights in the database](#rights-in-the-database).
 
 Go's manager, and the worker before this, deleted and blocked whatever had the hash by
-then. `delete_and_block`, which takes a bare hash, still does. `torrent.delete`
+then. `delete_and_block`, which takes no version, still does. So its parameter says who decided (`Doomed`),
+and a classifier is not among them. `torrent.delete`
 and the crawler's ban of a torrent's metadata use it, and mean the hash itself.
 
 **A failed deletion** fails the attempt, whatever step fails. The job is retried,
@@ -1959,8 +1984,8 @@ torrent at once, but its hash waited in memory for a flush, for up to five minut
 - If the settle failed after the deletion, the job ran again, missed the torrent, and failed.
 
 **The rule.** The transaction that deletes a torrent also writes its hash into the filter. Both
-happen or neither. `block_and_commit` in `bitmagnet-blocking` is the only code that writes the filter.
-It takes the transaction, and commits it as its last act:
+happen or neither. `block` in `bitmagnet-blocking` is the only code that writes the filter.
+It is the last thing that the transaction does before its commit:
 
 1. It takes the advisory lock that Go's manager takes. The lock is the last one of the transaction,
    because Go deletes its torrents first too. The other way round, the two could wait for each other.

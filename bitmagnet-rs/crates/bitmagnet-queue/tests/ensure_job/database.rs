@@ -15,11 +15,11 @@ static COPIES: AtomicU32 = AtomicU32::new(0);
 /// `test_changes` has a line for each change of a torrent that somebody has to
 /// read. It locks nothing, so only the jobs can hold up a transaction.
 ///
-/// A caller stops after each insert, whether the queue took the job or not. Its
-/// `application_name` says where it is, which others see before it commits, and
-/// so do the locks for the jobs that it has added. It goes on once `test_gate`
-/// lets it pass its nth insert. The trigger runs with the search path of
-/// `ensure_process_torrent_jobs`, which has no `public`.
+/// `test_stop` holds a [`Session`](super::session::Session) at a place. A caller stops
+/// after each insert, whether the queue took the job or not. A session that splits
+/// stops before each insert, before it settles its job, and before its commit. The
+/// locks for the jobs that a session has added say so before it commits. The triggers
+/// run with the search path of `ensure_process_torrent_jobs`, which has no `public`.
 ///
 /// `test_left` has the torrents that a job puts back when it ends. They are
 /// changes too, which commit with the end of the job.
@@ -29,11 +29,23 @@ CREATE TABLE test_changes (torrent text NOT NULL);
 CREATE TABLE test_left (job text NOT NULL, torrent text NOT NULL);
 CREATE TABLE test_gate (caller text PRIMARY KEY, passes integer NOT NULL);
 
+CREATE FUNCTION test_stop(own text, nth integer, place text) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM set_config('test.nth', nth::text, false);
+  PERFORM set_config('application_name', format('%s #%s %s', own, nth, place), false);
+  WHILE NOT EXISTS (SELECT FROM public.test_gate WHERE caller = own AND passes >= nth) LOOP
+    PERFORM pg_sleep(0.001);
+  END LOOP;
+END $$;
+CREATE FUNCTION test_passed() RETURNS integer LANGUAGE sql AS $$
+  SELECT coalesce(nullif(current_setting('test.nth', true), ''), '0')::integer
+$$;
+
 CREATE FUNCTION test_insert() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
   who text := current_setting('application_name');
   own text := split_part(who, ' #', 1);
-  nth integer := coalesce(nullif(current_setting('test.nth', true), ''), '0')::integer;
+  nth integer := public.test_passed();
 BEGIN
   IF who NOT LIKE 'caller %' THEN
     RETURN NEW;
@@ -46,16 +58,36 @@ BEGIN
     PERFORM pg_advisory_xact_lock(1, ('x' || left(NEW.fingerprint, 8))::bit(32)::integer);
     PERFORM set_config('application_name', replace(who, 'inserts', 'added'), false);
   ELSE
-    PERFORM set_config('application_name', replace(who, 'inserts', 'refused'), false);
-    WHILE NOT EXISTS (SELECT FROM public.test_gate WHERE caller = own AND passes >= nth) LOOP
-      PERFORM pg_sleep(0.001);
-    END LOOP;
+    PERFORM public.test_stop(own, nth,
+      replace(split_part(who, format(' #%s ', nth), 2), 'inserts', 'refused'));
   END IF;
   RETURN NEW;
 END $$;
 CREATE TRIGGER test_1 BEFORE INSERT ON queue_jobs FOR EACH ROW EXECUTE FUNCTION test_insert();
 CREATE TRIGGER test_2 AFTER INSERT ON queue_jobs FOR EACH ROW EXECUTE FUNCTION test_insert();
 CREATE TRIGGER test_3 AFTER INSERT ON queue_jobs FOR EACH STATEMENT EXECUTE FUNCTION test_insert();
+
+CREATE FUNCTION test_split() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+  own text := split_part(current_setting('application_name'), ' #', 1);
+BEGIN
+  IF own NOT LIKE 'split %' THEN
+    RETURN NEW;
+  END IF;
+  IF TG_ARGV[0] = 'added' THEN
+    PERFORM pg_advisory_xact_lock(1, ('x' || left(NEW.fingerprint, 8))::bit(32)::integer);
+  ELSE
+    PERFORM public.test_stop(own, public.test_passed() + 1,
+      format('%s %s', TG_ARGV[0], left(NEW.fingerprint, 16)));
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER test_4 BEFORE INSERT ON queue_jobs FOR EACH ROW EXECUTE FUNCTION test_split('asks');
+CREATE TRIGGER test_5 AFTER INSERT ON queue_jobs FOR EACH ROW EXECUTE FUNCTION test_split('added');
+CREATE TRIGGER test_6 BEFORE UPDATE ON queue_jobs FOR EACH ROW
+  WHEN (NEW.status = 'processed') EXECUTE FUNCTION test_split('settles');
+CREATE CONSTRAINT TRIGGER test_7 AFTER UPDATE ON queue_jobs DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW WHEN (NEW.status = 'processed') EXECUTE FUNCTION test_split('commits');
 
 CREATE FUNCTION test_end() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -64,22 +96,6 @@ BEGIN
 END $$;
 CREATE TRIGGER test_end AFTER UPDATE ON queue_jobs FOR EACH ROW
   WHEN (NEW.status = 'processed') EXECUTE FUNCTION test_end();
-";
-
-/// Holds a look where it has read the queue and locked nothing yet, for as long
-/// as somebody has the lock 2.
-const PAUSE: &str = r"
-DO $do$
-DECLARE
-  source text := pg_get_functiondef('ensure_process_torrent_jobs'::regproc);
-  before text := 'WHERE fingerprint = ANY (copies)';
-BEGIN
-  IF strpos(source, before) = 0 THEN
-    RAISE 'the look is another one';
-  END IF;
-  EXECUTE replace(source, before,
-    'WHERE pg_advisory_xact_lock_shared(2) IS NOT NULL AND fingerprint = ANY (copies)');
-END $do$;
 ";
 
 pub(super) struct Database {
@@ -94,6 +110,9 @@ pub(super) struct Database {
 pub(super) struct Job {
     pub(super) id: String,
     pub(super) fingerprint: String,
+    /// The sessions that have locked it, and how. The mode of a lock begins with
+    /// `For`, and that of a change that is not committed doesn't.
+    pub(super) locks: BTreeMap<String, String>,
     /// The callers that have locked it.
     pub(super) held_by: BTreeSet<String>,
     /// Someone else has locked it.
@@ -149,12 +168,34 @@ impl Database {
         database
     }
 
-    /// Adds [`PAUSE`]. A call that has begun before goes on without it.
-    pub(super) async fn pause_looks(&self) {
-        sqlx::raw_sql(PAUSE)
+    /// Puts `instead` in the place of a part of `ensure_process_torrent_jobs`. A call
+    /// that has begun before goes on without it.
+    pub(super) async fn change_ensure_jobs(&self, part: &str, instead: &str) {
+        let source: String =
+            sqlx::query_scalar("SELECT pg_get_functiondef('ensure_process_torrent_jobs'::regproc)")
+                .fetch_one(&self.pool)
+                .await
+                .expect("read the function");
+        // Both the lookup and the second check after waiting must change.
+        assert_eq!(
+            source.matches(part).count(),
+            2,
+            "expected the same condition in both lookups: {part:?}"
+        );
+        sqlx::raw_sql(AssertSqlSafe(source.replace(part, instead)))
             .execute(&self.pool)
             .await
-            .expect("add the pause");
+            .expect("change the function");
+    }
+
+    /// Holds a look where it has read the queue and locked nothing yet, for as long
+    /// as somebody has the lock 2.
+    pub(super) async fn pause_looks(&self) {
+        self.change_ensure_jobs(
+            "WHERE fingerprint = ANY (copies)",
+            "WHERE pg_advisory_xact_lock_shared(2) IS NOT NULL AND fingerprint = ANY (copies)",
+        )
+        .await;
     }
 
     /// Takes the lock that holds every look from now on.
@@ -248,24 +289,29 @@ impl Database {
 
     /// The jobs that wait or run, and who has locked them.
     pub(super) async fn active_jobs(&self) -> Vec<Job> {
-        let rows: Vec<(String, String, Vec<String>)> = sqlx::query_as(
-            "SELECT id, fingerprint, \
-               ARRAY(SELECT split_part(application_name, ' #', 1) FROM pg_stat_activity \
-                     WHERE pid = ANY (locks.pids)) \
-             FROM queue_jobs \
+        let rows: Vec<(String, String, Vec<String>, Vec<String>)> = sqlx::query_as(
+            "SELECT id, fingerprint, holders, kinds FROM queue_jobs \
              LEFT JOIN pgrowlocks('public.queue_jobs') AS locks ON locked_row = queue_jobs.ctid \
+             CROSS JOIN LATERAL ( \
+               SELECT coalesce(array_agg(split_part(application_name, ' #', 1)), '{}') AS holders, \
+                      coalesce(array_agg(mode), '{}') AS kinds \
+               FROM unnest(locks.pids, locks.modes) AS one(pid, mode) \
+               JOIN pg_stat_activity USING (pid) \
+             ) AS held \
              WHERE status IN ('pending', 'retry') ORDER BY created_at, id",
         )
         .fetch_all(&self.pool)
         .await
         .expect("read the jobs");
         rows.into_iter()
-            .map(|(id, fingerprint, by)| {
+            .map(|(id, fingerprint, holders, modes)| {
+                let locks: BTreeMap<_, _> = holders.into_iter().zip(modes).collect();
                 let (held_by, others): (BTreeSet<_>, BTreeSet<_>) =
-                    by.into_iter().partition(|name| name.starts_with("caller "));
+                    (locks.keys().cloned()).partition(|name| name.starts_with("caller "));
                 Job {
                     id,
                     fingerprint,
+                    locks,
                     held_by,
                     is_claimed: !others.is_empty(),
                 }

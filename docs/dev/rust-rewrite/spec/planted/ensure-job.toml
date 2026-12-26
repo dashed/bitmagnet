@@ -1,0 +1,273 @@
+# Bugs in `ensure_process_torrent_jobs` itself. Each changes the function in the database of the test.
+#
+# `comparison` is the real function beside its definition in Lean, on 3,000 queues. `cases` are its tests one by one.
+# Some bugs only show if somebody else does something meanwhile, or in a queue that the comparison doesn't make.
+# They have a case and no comparison.
+#
+# If a newer migration defines the function, the script refuses the list: then `file` has to name that one.
+
+[programs.comparison]
+cargo = "-p bitmagnet-queue --test lean_ensure_job"
+databases = { BITMAGNET_QUEUE_TEST_DATABASE_URL = "bitmagnet_queue_test" }
+helpers = { BITMAGNET_LEAN_ENSURE_JOB = "lean-ensure-job" }
+limit = 900
+
+[programs.cases]
+cargo = "-p bitmagnet-queue --test ensure_job"
+databases = { BITMAGNET_QUEUE_TEST_DATABASE_URL = "bitmagnet_queue_test" }
+
+[[bugs]]
+name = "the look gives its lock back at once"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
+edits = [
+  { old = "        -- Of several that wait, the one that is due first.\n        WITH waiting AS (\n          SELECT\n          FROM public.queue_jobs\n          WHERE fingerprint = ANY (copies)\n            AND status IN ('pending', 'retry')\n            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n        )\n        SELECT\n          EXISTS (SELECT FROM waiting),\n          (\n            SELECT copy.fingerprint\n            FROM pg_catalog.unnest(copies) WITH ORDINALITY\n              AS copy(fingerprint, number)\n            WHERE NOT EXISTS (\n              SELECT\n              FROM public.queue_jobs AS active\n              WHERE active.fingerprint = copy.fingerprint\n                AND active.status IN ('pending', 'retry')\n            )\n            ORDER BY copy.number\n            LIMIT 1\n          )\n        INTO one_waits, next_fingerprint;\n", new = "        BEGIN\n        -- Of several that wait, the one that is due first.\n        WITH waiting AS (\n          SELECT\n          FROM public.queue_jobs\n          WHERE fingerprint = ANY (copies)\n            AND status IN ('pending', 'retry')\n            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n        )\n        SELECT\n          EXISTS (SELECT FROM waiting),\n          (\n            SELECT copy.fingerprint\n            FROM pg_catalog.unnest(copies) WITH ORDINALITY\n              AS copy(fingerprint, number)\n            WHERE NOT EXISTS (\n              SELECT\n              FROM public.queue_jobs AS active\n              WHERE active.fingerprint = copy.fingerprint\n                AND active.status IN ('pending', 'retry')\n            )\n            ORDER BY copy.number\n            LIMIT 1\n          )\n        INTO one_waits, next_fingerprint;\n        RAISE EXCEPTION 'undo' USING ERRCODE = 'UE001';\n        EXCEPTION WHEN SQLSTATE 'UE001' THEN NULL;\n        END;\n" },
+]
+caught_by = [
+  { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "a payload has no job that can be claimed", property = "ensure_job" },
+  { program = "cases", test = "cases::a_job_that_waits_is_held_until_the_commit", message = "it was claimed" },
+]
+
+[[bugs]]
+name = "the look takes no lock, so a job that runs counts as one that waits"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
+edits = [
+  { old = "            AND status IN ('pending', 'retry')\n            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n", new = "            AND status IN ('pending', 'retry')\n            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after\n          LIMIT 1\n" },
+]
+caught_by = [
+  { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "a payload has no job that can be claimed", property = "ensure_job" },
+  { program = "cases", test = "cases::a_job_that_runs_gets_a_copy_and_the_next_caller_finds_it", message = "assertion `left == right` failed" },
+]
+
+[[bugs]]
+name = "the look waits for the job that runs"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
+edits = [
+  { old = "            AND status IN ('pending', 'retry')\n            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n", new = "            AND status IN ('pending', 'retry')\n            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE\n" },
+]
+caught_by = [
+  { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the call answers something else", property = "ensure_job" },
+]
+
+[[bugs]]
+name = "a job that runs is enough"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
+edits = [
+  { old = "      EXIT WHEN one_waits;\n", new = "      EXIT;\n" },
+]
+caught_by = [
+  { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the call answers something else", property = "ensure_job" },
+  { program = "cases", test = "cases::a_job_that_runs_gets_a_copy_and_the_next_caller_finds_it", message = "assertion `left == right` failed" },
+]
+
+[[bugs]]
+name = "there is a copy although a job waits"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
+edits = [
+  { old = "      EXIT WHEN one_waits;\n", new = "" },
+]
+caught_by = [
+  { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the call answers something else", property = "ensure_job" },
+  { program = "cases", test = "cases::a_job_that_waits_is_held_until_the_commit", message = "assertion `left == right` failed" },
+]
+
+[[bugs]]
+name = "a job that has failed does not count as one that waits"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
+edits = [
+  { old = "            AND status IN ('pending', 'retry')\n            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n", new = "            AND status IN ('pending')\n            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n" },
+]
+caught_by = [
+  { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the call answers something else", property = "ensure_job" },
+]
+
+[[bugs]]
+name = "the same for a job that is due now"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
+edits = [
+  { old = "            AND status IN ('pending', 'retry')\n            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after\n          LIMIT 1\n          FOR UPDATE SKIP LOCKED\n", new = "            AND status IN ('pending')\n            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after\n          LIMIT 1\n          FOR UPDATE SKIP LOCKED\n" },
+]
+caught_by = [
+  { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the call answers something else", property = "ensure_job" },
+  { program = "cases", test = "due_now::a_job_that_has_failed_becomes_like_a_new_one", message = "assertion `left == right` failed" },
+]
+
+[[bugs]]
+name = "every call gives a job a new turn, also the crawler's"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
+edits = [
+  { old = "      IF due_now THEN\n", new = "      IF true THEN\n" },
+]
+caught_by = [
+  { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the call answers something else", property = "ensure_job" },
+  { program = "cases", test = "due_now::the_crawler_leaves_a_job_as_it_is", message = "assertion `left == right` failed" },
+]
+
+[[bugs]]
+name = "a job that is due now keeps the state retry"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
+edits = [
+  { old = "          SET status = 'pending',\n              retries = 0,\n", new = "          SET retries = 0,\n" },
+]
+caught_by = [
+  { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the queue has other jobs", property = "ensure_job" },
+  { program = "cases", test = "due_now::a_job_that_has_failed_becomes_like_a_new_one", message = "assertion `left == right` failed" },
+]
+
+[[bugs]]
+name = "a job that is due now keeps its used-up tries"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
+edits = [
+  { old = "              retries = 0,\n", new = "" },
+]
+caught_by = [
+  { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the queue has other jobs", property = "ensure_job" },
+  { program = "cases", test = "due_now::a_job_that_has_failed_becomes_like_a_new_one", message = "assertion `left == right` failed" },
+]
+
+[[bugs]]
+name = "a call with due_now can make a job later"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
+edits = [
+  { old = "LEAST(one.run_after, job.run_after)", new = "job.run_after" },
+]
+caught_by = [
+  { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the queue has other jobs", property = "ensure_job" },
+  { program = "cases", test = "due_now::a_job_that_waits_never_gets_later", message = "assertion `left == right` failed" },
+]
+
+[[bugs]]
+name = "a call with due_now can give a job a worse priority"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
+edits = [
+  { old = "LEAST(one.priority, job.priority)", new = "job.priority" },
+]
+caught_by = [
+  { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the queue has other jobs", property = "ensure_job" },
+  { program = "cases", test = "due_now::a_job_that_waits_never_gets_later", message = "assertion `left == right` failed" },
+]
+
+[[bugs]]
+name = "of several that wait, due_now takes the last"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
+edits = [
+  { old = "            AND status IN ('pending', 'retry')\n            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after\n          LIMIT 1\n          FOR UPDATE SKIP LOCKED\n", new = "            AND status IN ('pending', 'retry')\n            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after DESC\n          LIMIT 1\n          FOR UPDATE SKIP LOCKED\n" },
+]
+caught_by = [
+  { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the queue has other jobs", property = "ensure_job" },
+]
+
+[[bugs]]
+name = "of several that wait, the look holds the last"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
+edits = [
+  { old = "            AND status IN ('pending', 'retry')\n            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n", new = "            AND status IN ('pending', 'retry')\n            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after DESC\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n" },
+]
+caught_by = [
+  { program = "cases", test = "cases::of_several_that_wait_the_first_that_is_due_is_held", message = "assertion `left == right` failed" },
+]
+
+[[bugs]]
+name = "at the limit of copies, the call succeeds and adds nothing"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
+edits = [
+  { old = "      IF next_fingerprint IS NULL THEN\n        RAISE EXCEPTION\n", new = "      EXIT WHEN next_fingerprint IS NULL;\n      IF false THEN\n        RAISE EXCEPTION\n" },
+]
+caught_by = [
+  { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the call answers something else", property = "ensure_job" },
+  { program = "cases", test = "cases::there_is_a_limit_to_the_copies", message = "Ok(()) is no error of PostgreSQL" },
+]
+
+[[bugs]]
+name = "the limit is one copy lower"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
+edits = [
+  { old = "generate_series(1, max_copies) AS copy(number)", new = "generate_series(1, max_copies - 1) AS copy(number)" },
+]
+caught_by = [
+  { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the call answers something else", property = "ensure_job" },
+  { program = "cases", test = "cases::there_is_a_limit_to_the_copies", message = "53400" },
+]
+
+[[bugs]]
+name = "at the limit of rounds, the call succeeds and adds nothing"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
+edits = [
+  { old = "      IF rounds = max_rounds THEN\n", new = "      EXIT WHEN rounds = max_rounds;\n      IF false THEN\n" },
+]
+caught_by = [
+  { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the call answers something else", property = "ensure_job" },
+  { program = "cases", test = "cases::an_insert_that_is_dropped_is_an_error", message = "Ok(()) is no error of PostgreSQL" },
+]
+
+[[bugs]]
+name = "all jobs of a call share the limit of rounds"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
+edits = [
+  { old = "    rounds := 0;\n", new = "" },
+  { old = "  rounds integer;\n", new = "  rounds integer := 0;\n" },
+]
+caught_by = [
+  { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the call answers something else", property = "ensure_job" },
+  { program = "cases", test = "cases::more_jobs_that_run_than_rounds_get_a_copy_each", message = "QJ001" },
+]
+
+[[bugs]]
+name = "the jobs are taken in no fixed order"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
+edits = [
+  { old = "    ORDER BY fingerprint\n  LOOP", new = "  LOOP" },
+]
+caught_by = [
+  { program = "cases", test = "cases::callers_with_the_same_jobs_do_not_deadlock", message = "assertion `left == right` failed" },
+]
+
+[[bugs]]
+name = "the fingerprint is that of the payload as PostgreSQL writes it"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
+edits = [
+  { old = "'process_torrent' || wanted.payload,", new = "'process_torrent' || wanted.payload::jsonb::text," },
+]
+caught_by = [
+  { program = "cases", test = "cases::the_fingerprint_is_that_of_the_text", message = "assertion `left == right` failed" },
+]
+
+[[bugs]]
+name = "it runs with the rights of its owner"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
+edits = [
+  { old = "SECURITY INVOKER", new = "SECURITY DEFINER" },
+]
+caught_by = [
+  { program = "cases", test = "cases::a_role_needs_three_rights_on_the_queue", message = "Ok(()) is no error of PostgreSQL" },
+]
+
+[[bugs]]
+name = "the look takes the job that the call names for one that waits"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
+edits = [
+  { old = "            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n", new = "          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n" },
+]
+caught_by = [
+  { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the call answers something else", property = "ensure_job" },
+  { program = "cases", test = "cases::a_job_that_puts_itself_back_waits_again", message = "left: [] right: [2]" },
+]
+
+[[bugs]]
+name = "with due_now, the look takes the job that the call names for one that waits"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
+edits = [
+  { old = "            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after\n          LIMIT 1\n          FOR UPDATE SKIP LOCKED\n", new = "          ORDER BY run_after\n          LIMIT 1\n          FOR UPDATE SKIP LOCKED\n" },
+]
+caught_by = [
+  { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the call answers something else", property = "ensure_job" },
+]
+
+[[bugs]]
+name = "a user makes both tied copies due"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
+edits = [
+  { old = "LIMIT 1\n          FOR UPDATE SKIP LOCKED", new = "LIMIT 2\n          FOR UPDATE SKIP LOCKED" },
+]
+caught_by = [
+  { program = "cases", test = "due_now::a_user_makes_one_of_two_tied_copies_due", message = "a tie must make exactly one job due" },
+]

@@ -19,7 +19,7 @@ pub struct Fixture {
 ///
 /// Blank lines are ignored, while read and parse errors include their
 /// one-based line number.
-pub fn load_jsonl<R: BufRead>(reader: R) -> Result<Vec<Fixture>> {
+fn load_jsonl<R: BufRead>(reader: R) -> Result<Vec<Fixture>> {
     let mut fixtures = Vec::new();
 
     for (index, line) in reader.lines().enumerate() {

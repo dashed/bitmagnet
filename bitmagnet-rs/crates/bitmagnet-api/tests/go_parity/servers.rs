@@ -107,7 +107,11 @@ impl Drop for Server {
 
 impl Servers {
     /// Both work on the same database. The address for Rust can name another role.
-    pub(crate) async fn start(for_go: &str, for_rust: &str) -> Result<Self> {
+    pub(crate) async fn start(
+        for_go: &str,
+        for_rust: &str,
+        settings: &[(&str, String)],
+    ) -> Result<Self> {
         let go = std::env::var_os(GO)
             .with_context(|| format!("set {GO} to the output of `go build -o PATH .`"))?;
         let mut go = Command::new(go);
@@ -119,7 +123,8 @@ impl Servers {
             // Its files are the list that is stored with a torrent, as in production.
             .env("SEARCH_FEATURES_FILE_BROWSER_FROM_BLOB", "true")
             // Each test has another database under the same name.
-            .env("GORM_CACHE_CACHE_ENABLED", "false");
+            .env("GORM_CACHE_CACHE_ENABLED", "false")
+            .envs(settings.iter().cloned());
         let go = Server::start(&mut go, "HTTP_SERVER_LOCAL_ADDRESS")?;
         let mut rust = Command::new(env!("CARGO_BIN_EXE_bitmagnet-api"));
         rust.env("BITMAGNET_POSTGRES_DSN", for_rust)
@@ -131,7 +136,8 @@ impl Servers {
                 bitmagnet_db::NEWEST_MIGRATION.to_string(),
             )
             // Go's is empty, as nobody gives this build a tag.
-            .env("BITMAGNET_VERSION", "v0-rust");
+            .env("BITMAGNET_VERSION", "v0-rust")
+            .envs(settings.iter().cloned());
         let mut servers = Self {
             http: Client::builder().timeout(Duration::from_secs(30)).build()?,
             go,

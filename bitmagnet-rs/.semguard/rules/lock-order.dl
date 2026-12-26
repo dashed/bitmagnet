@@ -1,0 +1,12 @@
+% Writers use Write, whose types enforce the order of locks.
+%
+% Reader starts a read-only transaction. A claim keeps its locks while the worker runs.
+% The crawler, claims, cleanup and the queue producer still start their own transactions.
+door("bitmagnet_db::bounded::BoundedTransaction", "crates/bitmagnet-db/src/bounded/resting.rs").
+door("bitmagnet_db::bounded::BoundedTransaction", "crates/bitmagnet-db/src/reader.rs").
+door("bitmagnet_db::bounded::BoundedTransaction", "crates/bitmagnet-db/src/write.rs").
+door("bitmagnet_db::bounded::BoundedTransaction", "crates/bitmagnet-dht-crawler/src/pg_save.rs").
+door("bitmagnet_db::bounded::BoundedTransaction", "crates/bitmagnet-queue/src/claim.rs").
+door("bitmagnet_db::bounded::BoundedTransaction", "crates/bitmagnet-queue/src/cleanup.rs").
+door("bitmagnet_db::bounded::BoundedTransaction", "crates/bitmagnet-queue/src/producer_pg.rs").
+names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)

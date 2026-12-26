@@ -585,6 +585,7 @@ test a_change {
 test a_second_run {
     ..a_change;
     model = a_second_run;
+    disabled_every = 0;
     seeds = 1;
 }
 

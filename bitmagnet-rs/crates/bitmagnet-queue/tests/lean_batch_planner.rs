@@ -553,7 +553,7 @@ fn page(table: &[ProtocolId], selection: &BatchSelection) -> Vec<ProtocolId> {
         .collect()
 }
 
-/// Chunk by chunk as `handle_process_torrent_batch_payload` does it, with the
+/// Chunk by chunk as `plan_process_torrent_batch` does it, with the
 /// payload that the chunk before it left. The loop is a copy of the one there,
 /// which asks PostgreSQL.
 fn run(batch: &Batch, chunks: usize) -> Value {

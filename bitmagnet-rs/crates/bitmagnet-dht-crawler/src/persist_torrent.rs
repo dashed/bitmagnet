@@ -5,23 +5,19 @@
 //! ordered request slice and an already-resolved v2 snapshot into inert write,
 //! classifier, and scrape values for later owned stages.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::error::Error;
-use std::fmt;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use bitmagnet_dht::{DhtInfoHashTriageRequest, Id20};
-use bitmagnet_metainfo::ParsedInfo;
-use bitmagnet_model::{
-    file_extension_from_path, serialize_files, BlobFile, FileType, FilesStatus, InfoHash,
-    TorrentFileSummary,
-};
+use bitmagnet_metainfo::Admitted;
+use bitmagnet_model::{file_extension_from_path, serialize_files, BlobFile, FileType, FilesStatus};
 use bitmagnet_queue::{
-    process_torrent_job, ProcessTorrentParams, ProtocolId, QueueJob, QueueJobOptions,
+    process_torrent_job, JobError, ProcessTorrentParams, ProtocolId, QueueJob, QueueJobOptions,
 };
 use bitmagnet_save_plan::{is_a_name_of, Batch, Found, Verdict};
 
-use crate::batch_write::{Saved, SavedTogether};
+use crate::batch_write::{OfTorrent, Saved};
 use crate::chunks::chunks;
 use crate::DhtPersistTorrentRequest;
 
@@ -100,22 +96,20 @@ impl DhtTorrentPlanner {
         requests: &[DhtPersistTorrentRequest],
         existing_v2: &DhtResolvedExistingV2,
     ) -> DhtTorrentPersistPlan {
-        plan_with(
-            requests,
-            existing_v2,
-            self.config,
-            &mut |files| serialize_files(files).map_err(|error| error.to_string()),
-            &mut build_classifier_job,
-        )
+        plan_with(requests, existing_v2, self.config, &mut |files| {
+            serialize_files(files).map_err(|error| error.to_string())
+        })
     }
 }
 
-/// One parent `torrents` row without writer-owned timestamps.
+/// One torrent, with everything that is saved of it.
 ///
-/// This crawler-local DTO deliberately preserves Go's nullable
-/// `file_extensions`: `None` means no blob was produced, while a successful
-/// nonempty blob has `Some(sorted_extensions)`, including `Some(Vec::new())`
-/// when no retained file has a recognized extension.
+/// Its files, its summary and its pieces have no hash of their own, so none of them can go to another
+/// torrent. That it was found in the DHT and that a job has to read it goes without saying: the writer
+/// makes both from the torrent.
+///
+/// As in Go, `file_extensions` is `None` if there is no `files_data`, and otherwise the sorted extensions,
+/// also if no file has one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DhtTorrentWrite {
     pub info_hash: Id20,
@@ -129,36 +123,35 @@ pub struct DhtTorrentWrite {
     pub files_count: Option<u32>,
     pub files_data: Option<Vec<u8>>,
     pub file_extensions: Option<Vec<String>>,
+    pub files: Vec<DhtTorrentFileWrite>,
+    pub summary: Option<DhtTorrentFileSummaryWrite>,
+    pub pieces: Option<DhtTorrentPiecesWrite>,
 }
 
-/// One retained `torrent_files` row. Its extension remains database-generated;
-/// blob and summary extensions are independently derived from `path`.
+/// One row of `torrent_files`. PostgreSQL makes its extension.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DhtTorrentFileWrite {
-    pub info_hash: Id20,
     pub index: u32,
     pub path: String,
     pub size: u64,
 }
 
-/// One file-summary write without writer-owned timestamps.
+/// The row of `torrent_file_summary`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DhtTorrentFileSummaryWrite {
-    pub summary: TorrentFileSummary,
+    pub file_count: u32,
+    pub total_size: i64,
+    pub largest_file_size: i64,
+    pub extensions: Vec<String>,
+    pub has_video: bool,
+    pub has_subtitle: bool,
+    pub has_audio: bool,
     pub compressed_bytes: Option<u64>,
 }
 
-/// One DHT source association without writer-owned timestamps.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DhtTorrentSourceLinkWrite {
-    pub source: String,
-    pub info_hash: Id20,
-}
-
-/// One optional pieces row without its writer-owned creation timestamp.
+/// The row of `torrent_pieces`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DhtTorrentPiecesWrite {
-    pub info_hash: Id20,
     pub piece_length: i64,
     pub pieces: Vec<u8>,
 }
@@ -172,93 +165,14 @@ pub(crate) enum DhtTorrentPlanDiagnostic {
         info_hash: Id20,
         error: String,
     },
-    /// A classifier group remains planned even when its inert job could not be
-    /// constructed. Real `ProcessTorrentParams` serialization is infallible.
-    QueueConstructionFailed { group_index: u64, error: String },
 }
 
-/// A request that could not be safely projected.
-#[derive(Debug)]
+/// A request to save metadata under a hash that is not its own.
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct DhtTorrentProjectionFailure {
     pub input_index: u64,
     pub info_hash: Id20,
-    pub error: DhtTorrentProjectionError,
 }
-
-/// Checked failures that Go currently relies on upstream validation or native
-/// integer behavior to avoid.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum DhtTorrentProjectionError {
-    IdentityMismatch,
-    InvalidNameUtf8,
-    NameContainsNul,
-    InvalidPathUtf8 {
-        file_index: u64,
-        component_index: u64,
-    },
-    PathComponentContainsNul {
-        file_index: u64,
-        component_index: u64,
-    },
-    PathContainsNul {
-        file_index: u64,
-    },
-    FileCountOutOfRange(usize),
-    FileIndexOutOfRange(usize),
-    SummaryFileCountOutOfRange(usize),
-    SummaryTotalSizeOutOfRange,
-    InvalidPieceLength(i64),
-}
-
-impl fmt::Display for DhtTorrentProjectionError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::IdentityMismatch => formatter.write_str(
-                "requested primary hash is neither the v1 identity nor truncated v2 identity",
-            ),
-            Self::InvalidNameUtf8 => formatter.write_str("torrent name is not valid UTF-8"),
-            Self::NameContainsNul => {
-                formatter.write_str("torrent name contains a PostgreSQL-incompatible NUL")
-            }
-            Self::InvalidPathUtf8 {
-                file_index,
-                component_index,
-            } => write!(
-                formatter,
-                "torrent file {file_index} path component {component_index} is not valid UTF-8"
-            ),
-            Self::PathComponentContainsNul {
-                file_index,
-                component_index,
-            } => write!(
-                formatter,
-                "torrent file {file_index} path component {component_index} contains a PostgreSQL-incompatible NUL"
-            ),
-            Self::PathContainsNul { file_index } => write!(
-                formatter,
-                "torrent file {file_index} joined path contains a PostgreSQL-incompatible NUL"
-            ),
-            Self::FileCountOutOfRange(count) => {
-                write!(formatter, "torrent file count {count} exceeds PostgreSQL integer range")
-            }
-            Self::FileIndexOutOfRange(index) => {
-                write!(formatter, "torrent file index {index} exceeds PostgreSQL integer range")
-            }
-            Self::SummaryFileCountOutOfRange(count) => write!(
-                formatter,
-                "retained file-summary count {count} exceeds PostgreSQL integer range"
-            ),
-            Self::SummaryTotalSizeOutOfRange => formatter.write_str(
-                "retained file-summary size exceeds PostgreSQL bigint range",
-            ),
-            Self::InvalidPieceLength(length) => {
-                write!(formatter, "torrent piece length {length} is negative")
-            }
-        }
-    }
-}
-
-impl Error for DhtTorrentProjectionError {}
 
 /// Exact planner conservation counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -271,11 +185,6 @@ pub(crate) struct DhtTorrentPlanCounts {
 }
 
 impl DhtTorrentPlanCounts {
-    /// Those that the transaction does not have.
-    pub(crate) const fn left_out(self) -> u64 {
-        self.input - self.projected
-    }
-
     /// Every input has exactly one terminal planner disposition.
     #[must_use]
     pub(crate) const fn conserves(self) -> bool {
@@ -292,68 +201,13 @@ impl DhtTorrentPlanCounts {
     }
 }
 
-/// Writer-eligible rows that a future adapter may persist as one transaction.
-///
-/// This type makes no writer, transaction-execution, retry, or commit claim.
-#[derive(Debug, Default)]
-pub struct DhtTorrentTransactionPlan {
-    pub torrents: Vec<DhtTorrentWrite>,
-    pub files: Vec<DhtTorrentFileWrite>,
-    pub file_summaries: Vec<DhtTorrentFileSummaryWrite>,
-    pub sources: Vec<DhtTorrentSourceLinkWrite>,
-    pub pieces: Vec<DhtTorrentPiecesWrite>,
-    pub queue_jobs: Vec<QueueJob>,
-}
-
-impl SavedTogether for DhtTorrentTransactionPlan {
+impl OfTorrent for DhtTorrentWrite {
     /// The rows are the same, and a job that waits already is not added once more.
-    const MAY_BE_SAVED_TWICE: bool = true;
+    const TWICE_IS_THE_SAME: bool = true;
 
-    fn torrents(&self) -> Vec<Id20> {
-        self.torrents.iter().map(|row| row.info_hash).collect()
+    fn torrent(&self) -> Id20 {
+        self.info_hash
     }
-
-    /// Each half has jobs of its own. If one can't be made, the writer refuses the half.
-    fn halves(mut self) -> (Self, Self) {
-        let second = self.torrents.split_off(self.torrents.len() / 2);
-        let first: HashSet<_> = self.torrents.iter().map(|row| row.info_hash).collect();
-        let (files, other_files) = split(self.files, |row| first.contains(&row.info_hash));
-        let (summaries, other_summaries) = split(self.file_summaries, |row| {
-            Id20::from_slice(row.summary.info_hash.as_slice())
-                .is_ok_and(|info_hash| first.contains(&info_hash))
-        });
-        let (sources, other_sources) = split(self.sources, |row| first.contains(&row.info_hash));
-        let (pieces, other_pieces) = split(self.pieces, |row| first.contains(&row.info_hash));
-        (
-            Self {
-                queue_jobs: jobs_for(&self.torrents),
-                torrents: self.torrents,
-                files,
-                file_summaries: summaries,
-                sources,
-                pieces,
-            },
-            Self {
-                queue_jobs: jobs_for(&second),
-                torrents: second,
-                files: other_files,
-                file_summaries: other_summaries,
-                sources: other_sources,
-                pieces: other_pieces,
-            },
-        )
-    }
-}
-
-fn split<T>(rows: Vec<T>, is_first: impl FnMut(&T) -> bool) -> (Vec<T>, Vec<T>) {
-    rows.into_iter().partition(is_first)
-}
-
-fn jobs_for(torrents: &[DhtTorrentWrite]) -> Vec<QueueJob> {
-    let hashes: Vec<_> = torrents.iter().map(|row| row.info_hash).collect();
-    let jobs = classifier_groups(&hashes).into_iter();
-    jobs.filter_map(|group| build_classifier_job(&group).ok())
-        .collect()
 }
 
 /// A torrent to scrape once its batch is saved.
@@ -367,8 +221,7 @@ struct Scrape {
 /// All inert outputs of one pure planning call.
 #[derive(Debug, Default)]
 pub(crate) struct DhtTorrentPersistPlan {
-    pub transaction: DhtTorrentTransactionPlan,
-    pub classifier_groups: Vec<Vec<Id20>>,
+    pub torrents: Vec<DhtTorrentWrite>,
     /// Deterministic first-primary input order. Go sends the same set through
     /// map iteration, whose order is unspecified. The way to them is [`Scrapes::of`].
     pub scrapes: Scrapes,
@@ -395,19 +248,16 @@ impl Scrapes {
 }
 
 type BlobEncoder<'a> = dyn FnMut(&[BlobFile]) -> Result<Vec<u8>, String> + 'a;
-type QueueBuilder<'a> = dyn FnMut(&[Id20]) -> Result<QueueJob, String> + 'a;
 
 fn plan_with(
     requests: &[DhtPersistTorrentRequest],
     existing_v2: &DhtResolvedExistingV2,
     config: DhtTorrentPlanConfig,
     encode_blob: &mut BlobEncoder<'_>,
-    build_job: &mut QueueBuilder<'_>,
 ) -> DhtTorrentPersistPlan {
     let mut plan = DhtTorrentPersistPlan::default();
     plan.counts.input = u64::try_from(requests.len()).expect("usize fits in u64");
     let mut batch = Batch::empty();
-    let mut hashes_to_classify = Vec::with_capacity(DHT_TORRENT_CLASSIFIER_BATCH_LIMIT);
 
     for (input_index, request) in requests.iter().enumerate() {
         let primary = request.info_hash;
@@ -437,54 +287,17 @@ fn plan_with(
             plan.projection_failures.push(DhtTorrentProjectionFailure {
                 input_index,
                 info_hash: primary,
-                error: DhtTorrentProjectionError::IdentityMismatch,
             });
             plan.counts.projection_failed += 1;
             continue;
         }
-        match project_request(input_index, request, config, encode_blob) {
-            Ok((projection, diagnostic)) => {
-                if let Some(diagnostic) = diagnostic {
-                    plan.diagnostics.push(diagnostic);
-                }
-                plan.transaction.files.extend(projection.files);
-                if let Some(summary) = projection.summary {
-                    plan.transaction.file_summaries.push(summary);
-                }
-                plan.transaction.sources.push(projection.source);
-                if let Some(pieces) = projection.pieces {
-                    plan.transaction.pieces.push(pieces);
-                }
-                plan.transaction.torrents.push(projection.torrent);
-                if let Some(scrape) = plan.scrapes.0.last_mut() {
-                    scrape.is_planned = true;
-                }
-                hashes_to_classify.push(primary);
-                plan.counts.projected += 1;
-            }
-            Err(error) => {
-                plan.projection_failures.push(DhtTorrentProjectionFailure {
-                    input_index,
-                    info_hash: primary,
-                    error,
-                });
-                plan.counts.projection_failed += 1;
-            }
+        let (torrent, diagnostic) = project_request(input_index, request, config, encode_blob);
+        plan.diagnostics.extend(diagnostic);
+        plan.torrents.push(torrent);
+        if let Some(scrape) = plan.scrapes.0.last_mut() {
+            scrape.is_planned = true;
         }
-    }
-    plan.classifier_groups = classifier_groups(&hashes_to_classify);
-
-    for (group_index, group) in plan.classifier_groups.iter().enumerate() {
-        match build_job(group) {
-            Ok(job) => plan.transaction.queue_jobs.push(job),
-            Err(error) => {
-                plan.diagnostics
-                    .push(DhtTorrentPlanDiagnostic::QueueConstructionFailed {
-                        group_index: u64::try_from(group_index).expect("usize fits in u64"),
-                        error,
-                    })
-            }
-        }
+        plan.counts.projected += 1;
     }
     debug_assert!(plan.counts.conserves());
     debug_assert_eq!(
@@ -518,40 +331,37 @@ fn is_its_metadata(request: &DhtPersistTorrentRequest) -> bool {
     )
 }
 
-fn classifier_groups(hashes: &[Id20]) -> Vec<Vec<Id20>> {
-    chunks(hashes, DHT_TORRENT_CLASSIFIER_BATCH_LIMIT)
-        .map(|(_, group)| group.to_vec())
+/// The jobs that read the torrents: each torrent is in one of them.
+pub(crate) fn classifier_jobs(torrents: &[DhtTorrentWrite]) -> Result<Vec<QueueJob>, JobError> {
+    chunks(torrents, DHT_TORRENT_CLASSIFIER_BATCH_LIMIT)
+        .map(|(_, group)| {
+            let hashes = group.iter().map(|torrent| *torrent.info_hash.as_bytes());
+            let params = ProcessTorrentParams {
+                info_hashes: hashes.map(ProtocolId::from_bytes).collect(),
+                ..ProcessTorrentParams::default()
+            };
+            let options = QueueJobOptions::default().with_delay(DHT_TORRENT_CLASSIFIER_DELAY);
+            process_torrent_job(&params, options)
+        })
         .collect()
 }
 
-struct Projection {
-    torrent: DhtTorrentWrite,
-    files: Vec<DhtTorrentFileWrite>,
-    summary: Option<DhtTorrentFileSummaryWrite>,
-    source: DhtTorrentSourceLinkWrite,
-    pieces: Option<DhtTorrentPiecesWrite>,
-}
-
+/// The rows of a torrent. Its metadata is admitted, so its names are text, and its numbers fit into their columns.
 fn project_request(
     input_index: u64,
     request: &DhtPersistTorrentRequest,
     config: DhtTorrentPlanConfig,
     encode_blob: &mut BlobEncoder<'_>,
-) -> Result<(Projection, Option<DhtTorrentPlanDiagnostic>), DhtTorrentProjectionError> {
-    let parsed: &ParsedInfo = &request.meta_info;
+) -> (DhtTorrentWrite, Option<DhtTorrentPlanDiagnostic>) {
+    let parsed: &Admitted = &request.meta_info;
     let primary = request.info_hash;
     let v1 = parsed.info_hash_v1().map(|hash| {
         Id20::from_slice(&hash).expect("ParsedInfo v1 identity is statically twenty bytes")
     });
     let v2 = parsed.info_hash_v2();
     let info = parsed.info();
-    let name = std::str::from_utf8(info.name())
-        .map_err(|_| DhtTorrentProjectionError::InvalidNameUtf8)?
-        .to_owned();
-    if name.contains('\0') {
-        return Err(DhtTorrentProjectionError::NameContainsNul);
-    }
-    let size = info.total_length();
+    let name = text(info.name()).into_owned();
+    let size = parsed.size();
 
     let mut files_status = FilesStatus::Single;
     let mut files_count = None;
@@ -562,10 +372,7 @@ fn project_request(
         let count = info.files().count();
         let v2_single = v2.is_some() && count == 1 && info.files().all(|file| file.path.len() <= 1);
         if !v2_single {
-            if count > i32::MAX as usize {
-                return Err(DhtTorrentProjectionError::FileCountOutOfRange(count));
-            }
-            files_count = Some(count as u32);
+            files_count = Some(u32::try_from(count).expect("the rules allow fewer files"));
             let has_list = keeps_file_list(count as u64, config.save_files_threshold);
             files_status = if has_list {
                 FilesStatus::Multi
@@ -573,41 +380,16 @@ fn project_request(
                 FilesStatus::OverThreshold
             };
             let listed = if has_list { count } else { 0 };
-            for (index, file) in info.files().take(listed).enumerate() {
-                let index_u64 = u64::try_from(index).expect("usize fits in u64");
-                if index > i32::MAX as usize {
-                    return Err(DhtTorrentProjectionError::FileIndexOutOfRange(index));
-                }
-                let text: usize = file.path.iter().map(|component| component.len() + 1).sum();
-                let mut path = String::with_capacity(text);
+            for (index, file) in (0..).zip(info.files().take(listed)) {
+                let length: usize = file.path.iter().map(|component| component.len() + 1).sum();
+                let mut path = String::with_capacity(length);
                 for (component_index, component) in file.path.iter().enumerate() {
-                    let component_index =
-                        u64::try_from(component_index).expect("usize fits in u64");
-                    let component = std::str::from_utf8(component).map_err(|_| {
-                        DhtTorrentProjectionError::InvalidPathUtf8 {
-                            file_index: index_u64,
-                            component_index,
-                        }
-                    })?;
-                    if component.contains('\0') {
-                        return Err(DhtTorrentProjectionError::PathComponentContainsNul {
-                            file_index: index_u64,
-                            component_index,
-                        });
-                    }
                     if component_index > 0 {
                         path.push('/');
                     }
-                    path.push_str(component);
+                    path.push_str(&text(component));
                 }
-                if path.contains('\0') {
-                    return Err(DhtTorrentProjectionError::PathContainsNul {
-                        file_index: index_u64,
-                    });
-                }
-                let index = index as u32;
                 file_writes.push(DhtTorrentFileWrite {
-                    info_hash: primary,
                     index,
                     path: path.clone(),
                     size: file.length,
@@ -622,17 +404,16 @@ fn project_request(
         }
     }
 
-    let model_hash = InfoHash::new(*primary.as_bytes());
     let mut files_data = None;
     let mut file_extensions = None;
     let mut diagnostic = None;
     let mut summary = None;
     if !blob_files.is_empty() {
-        let base_summary = checked_file_summary(model_hash, &blob_files)?;
-        let compressed_bytes = match encode_blob(&blob_files) {
+        let mut counted = file_summary(size, &blob_files);
+        counted.compressed_bytes = match encode_blob(&blob_files) {
             Ok(blob) => {
                 let length = u64::try_from(blob.len()).expect("usize fits in u64");
-                file_extensions = Some(base_summary.extensions.clone());
+                file_extensions = Some(counted.extensions.clone());
                 files_data = Some(blob);
                 Some(length)
             }
@@ -645,12 +426,17 @@ fn project_request(
                 None
             }
         };
-        summary = Some(DhtTorrentFileSummaryWrite {
-            summary: base_summary,
-            compressed_bytes,
-        });
+        summary = Some(counted);
     }
 
+    let pieces = if config.save_pieces {
+        Some(DhtTorrentPiecesWrite {
+            piece_length: info.piece_length(),
+            pieces: info.pieces().to_vec(),
+        })
+    } else {
+        None
+    };
     let torrent = DhtTorrentWrite {
         info_hash: primary,
         info_hash_v1: v1,
@@ -663,53 +449,25 @@ fn project_request(
         files_count,
         files_data,
         file_extensions,
+        files: file_writes,
+        summary,
+        pieces,
     };
-    let pieces = if config.save_pieces {
-        let piece_length = info.piece_length();
-        if piece_length < 0 {
-            return Err(DhtTorrentProjectionError::InvalidPieceLength(piece_length));
-        }
-        Some(DhtTorrentPiecesWrite {
-            info_hash: primary,
-            piece_length,
-            pieces: info.pieces().to_vec(),
-        })
-    } else {
-        None
-    };
-    Ok((
-        Projection {
-            torrent,
-            files: file_writes,
-            summary,
-            source: DhtTorrentSourceLinkWrite {
-                source: DHT_TORRENT_SOURCE.to_owned(),
-                info_hash: primary,
-            },
-            pieces,
-        },
-        diagnostic,
-    ))
+    (torrent, diagnostic)
 }
 
-fn checked_file_summary(
-    info_hash: InfoHash,
-    files: &[BlobFile],
-) -> Result<TorrentFileSummary, DhtTorrentProjectionError> {
-    let file_count = u32::try_from(files.len())
-        .map_err(|_| DhtTorrentProjectionError::SummaryFileCountOutOfRange(files.len()))?;
-    let mut total_size = 0_u64;
-    let mut largest_file_size = 0_u64;
-    for file in files {
-        total_size = total_size
-            .checked_add(file.size)
-            .ok_or(DhtTorrentProjectionError::SummaryTotalSizeOutOfRange)?;
-        largest_file_size = largest_file_size.max(file.size);
-    }
-    let total_size = i64::try_from(total_size)
-        .map_err(|_| DhtTorrentProjectionError::SummaryTotalSizeOutOfRange)?;
-    let largest_file_size = i64::try_from(largest_file_size)
-        .map_err(|_| DhtTorrentProjectionError::SummaryTotalSizeOutOfRange)?;
+/// A name of admitted metadata, which is text already.
+fn text(name: &[u8]) -> Cow<'_, str> {
+    String::from_utf8_lossy(name)
+}
+
+/// The summary of all files of a torrent, which has `size` bytes.
+fn file_summary(size: u64, files: &[BlobFile]) -> DhtTorrentFileSummaryWrite {
+    let fits = "the rules allow fewer bytes";
+    let file_count = u32::try_from(files.len()).expect("the rules allow fewer files");
+    let largest = files.iter().map(|file| file.size).max().unwrap_or(0);
+    let total_size = i64::try_from(size).expect(fits);
+    let largest_file_size = i64::try_from(largest).expect(fits);
 
     let extensions: Vec<_> = files
         .iter()
@@ -726,8 +484,7 @@ fn checked_file_summary(
     let has_audio = extensions
         .iter()
         .any(|extension| FileType::from_extension(extension) == Some(FileType::Audio));
-    Ok(TorrentFileSummary {
-        info_hash,
+    DhtTorrentFileSummaryWrite {
         file_count,
         total_size,
         largest_file_size,
@@ -735,19 +492,8 @@ fn checked_file_summary(
         has_video,
         has_subtitle,
         has_audio,
-    })
-}
-
-fn build_classifier_job(hashes: &[Id20]) -> Result<QueueJob, String> {
-    let params = ProcessTorrentParams {
-        info_hashes: hashes
-            .iter()
-            .map(|hash| ProtocolId::from_bytes(*hash.as_bytes()))
-            .collect(),
-        ..ProcessTorrentParams::default()
-    };
-    let options = QueueJobOptions::default().with_delay(DHT_TORRENT_CLASSIFIER_DELAY);
-    process_torrent_job(&params, options).map_err(|error| error.to_string())
+        compressed_bytes: None,
+    }
 }
 
 #[cfg(test)]
@@ -759,7 +505,7 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
     use std::sync::Arc;
 
-    use bitmagnet_metainfo::parse_info_bytes;
+    use bitmagnet_metainfo::CheckedInfo;
     use bitmagnet_model::{deserialize_files, FileType};
     use bitmagnet_queue::{QueueJobStatus, DEFAULT_ARCHIVAL_DURATION};
     use serde_json::Value;
@@ -824,7 +570,8 @@ mod tests {
     fn fixture_request(case: &Value, source_node_addr: SocketAddr) -> DhtPersistTorrentRequest {
         let raw = decode_hex(text(case, "rawInfoHex"));
         let info_hash = id(text(case, "requestedInfoHash"));
-        let parsed = parse_info_bytes(*info_hash.as_bytes(), &raw)
+        let parsed = CheckedInfo::new(*info_hash.as_bytes(), &raw)
+            .and_then(CheckedInfo::admit)
             .unwrap_or_else(|error| panic!("fixture metainfo must parse: {error}"));
         DhtPersistTorrentRequest {
             info_hash,
@@ -877,14 +624,12 @@ mod tests {
         assert!(plan.counts.conserves());
         assert!(plan.projection_failures.is_empty());
         assert!(plan.diagnostics.is_empty());
-        assert_eq!(plan.transaction.torrents.len(), expected.len());
-        assert_eq!(plan.transaction.sources.len(), expected.len());
+        assert_eq!(plan.torrents.len(), expected.len());
         assert_eq!(plan.scrapes.0.len(), expected.len());
-        assert_eq!(plan.classifier_groups.len(), 1);
-        assert_eq!(plan.transaction.queue_jobs.len(), 1);
+        assert_eq!(classifier_jobs(&plan.torrents).unwrap().len(), 1);
 
         for (index, model) in expected.iter().enumerate() {
-            let torrent = &plan.transaction.torrents[index];
+            let torrent = &plan.torrents[index];
             let expected_hash = id(text(model, "infoHash"));
             assert_eq!(torrent.info_hash, expected_hash);
             assert_eq!(torrent.info_hash_v1, optional_id(text(model, "infoHashV1")));
@@ -907,12 +652,7 @@ mod tests {
             assert_eq!(torrent.files_count, expected_count);
 
             let expected_files = model["files"].as_array();
-            let actual_files: Vec<_> = plan
-                .transaction
-                .files
-                .iter()
-                .filter(|file| file.info_hash == expected_hash)
-                .collect();
+            let actual_files = &torrent.files;
             match expected_files {
                 None => assert!(actual_files.is_empty()),
                 Some(files) => {
@@ -945,20 +685,13 @@ mod tests {
                 .map(|_| strings(&model["fileExtensions"]));
             assert_eq!(torrent.file_extensions, expected_extensions);
 
-            let source = &plan.transaction.sources[index];
-            assert_eq!(source.info_hash, expected_hash);
-            assert_eq!(source.source, DHT_TORRENT_SOURCE);
             assert_eq!(plan.scrapes.0[index].request.info_hash, expected_hash);
             assert_eq!(
                 plan.scrapes.0[index].request.source_node_addr,
                 source_node_addr
             );
 
-            let pieces = plan
-                .transaction
-                .pieces
-                .iter()
-                .find(|pieces| pieces.info_hash == expected_hash);
+            let pieces = torrent.pieces.as_ref();
             if model["pieces"]["present"]
                 .as_bool()
                 .expect("pieces present marker")
@@ -976,10 +709,7 @@ mod tests {
                 assert!(pieces.is_none());
             }
 
-            let summary =
-                plan.transaction.file_summaries.iter().find(|summary| {
-                    summary.summary.info_hash.as_bytes() == expected_hash.as_bytes()
-                });
+            let summary = torrent.summary.as_ref();
             if let Some(expected_decoded) = model["decodedFiles"]
                 .as_array()
                 .filter(|files| !files.is_empty())
@@ -1002,38 +732,30 @@ mod tests {
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect();
+                assert_eq!(u64::from(summary.file_count), expected_decoded.len() as u64);
+                assert_eq!(summary.total_size, i64::try_from(derived_total).unwrap());
                 assert_eq!(
-                    u64::from(summary.summary.file_count),
-                    expected_decoded.len() as u64
-                );
-                assert_eq!(
-                    summary.summary.total_size,
-                    i64::try_from(derived_total).unwrap()
-                );
-                assert_eq!(
-                    summary.summary.largest_file_size,
+                    summary.largest_file_size,
                     i64::try_from(derived_largest).unwrap()
                 );
-                assert_eq!(summary.summary.extensions, derived_extensions);
+                assert_eq!(summary.extensions, derived_extensions);
                 assert_eq!(
-                    summary.summary.has_video,
+                    summary.has_video,
                     summary
-                        .summary
                         .extensions
                         .iter()
                         .any(|extension| FileType::from_extension(extension)
                             == Some(FileType::Video))
                 );
                 assert_eq!(
-                    summary.summary.has_subtitle,
-                    summary.summary.extensions.iter().any(|extension| {
+                    summary.has_subtitle,
+                    summary.extensions.iter().any(|extension| {
                         FileType::from_extension(extension) == Some(FileType::Subtitles)
                     })
                 );
                 assert_eq!(
-                    summary.summary.has_audio,
+                    summary.has_audio,
                     summary
-                        .summary
                         .extensions
                         .iter()
                         .any(|extension| FileType::from_extension(extension)
@@ -1050,40 +772,27 @@ mod tests {
                     model.get("summary").filter(|value| !value.is_null())
                 {
                     assert_eq!(
-                        u64::from(summary.summary.file_count),
+                        u64::from(summary.file_count),
                         number(expected_summary, "fileCount")
                     );
                     assert_eq!(
-                        summary.summary.total_size,
+                        summary.total_size,
                         expected_summary["totalSize"].as_i64().unwrap()
                     );
                     assert_eq!(
-                        summary.summary.largest_file_size,
+                        summary.largest_file_size,
                         expected_summary["largestFileSize"].as_i64().unwrap()
                     );
-                    assert_eq!(
-                        summary.summary.extensions,
-                        strings(&expected_summary["extensions"])
-                    );
-                    assert_eq!(summary.summary.has_video, expected_summary["hasVideo"]);
-                    assert_eq!(
-                        summary.summary.has_subtitle,
-                        expected_summary["hasSubtitle"]
-                    );
-                    assert_eq!(summary.summary.has_audio, expected_summary["hasAudio"]);
+                    assert_eq!(summary.extensions, strings(&expected_summary["extensions"]));
+                    assert_eq!(summary.has_video, expected_summary["hasVideo"]);
+                    assert_eq!(summary.has_subtitle, expected_summary["hasSubtitle"]);
+                    assert_eq!(summary.has_audio, expected_summary["hasAudio"]);
                 }
             } else {
                 assert!(summary.is_none());
             }
         }
 
-        let projected: Vec<_> = plan
-            .transaction
-            .torrents
-            .iter()
-            .map(|torrent| torrent.info_hash)
-            .collect();
-        assert_eq!(plan.classifier_groups[0], projected);
         plan
     }
 
@@ -1109,15 +818,15 @@ mod tests {
     }
 
     fn raw_multi(path_component: &[u8]) -> Vec<u8> {
-        let mut raw = b"d5:filesld6:lengthi1e4:pathl".to_vec();
+        let mut raw = b"d5:filesld6:lengthi1024e4:pathl".to_vec();
         append_bytes(&mut raw, path_component);
-        raw.extend_from_slice(b"eee4:name4:root12:piece lengthi16384e6:pieces20:");
+        raw.extend_from_slice(b"eee4:name9:some root12:piece lengthi16384e6:pieces20:");
         raw.extend_from_slice(&[0x33; 20]);
         raw.push(b'e');
         raw
     }
 
-    /// A torrent of version 1 or 2, with so many files of one byte in a directory. By itself, one file of
+    /// A torrent of version 1 or 2, with so many files of 1 KiB in a directory. By itself, one file of
     /// version 2 would be no list.
     fn request_with_files(count: u64, is_v2: bool) -> DhtPersistTorrentRequest {
         let source = SocketAddr::from((Ipv4Addr::LOCALHOST, 6881));
@@ -1125,11 +834,11 @@ mod tests {
         if !is_v2 {
             let mut raw = b"d5:filesl".to_vec();
             for name in names {
-                raw.extend_from_slice(b"d6:lengthi1e4:pathl3:dir");
+                raw.extend_from_slice(b"d6:lengthi1024e4:pathl3:dir");
                 append_bytes(&mut raw, name.as_bytes());
                 raw.extend_from_slice(b"ee");
             }
-            raw.extend_from_slice(b"e4:name4:root12:piece lengthi16384e6:pieces20:");
+            raw.extend_from_slice(b"e4:name9:some root12:piece lengthi16384e6:pieces20:");
             raw.extend_from_slice(&[0x33; 20]);
             raw.push(b'e');
             return request_from_raw(raw, source);
@@ -1137,18 +846,19 @@ mod tests {
         let mut raw = b"d9:file treed3:dird".to_vec();
         for name in names {
             append_bytes(&mut raw, name.as_bytes());
-            raw.extend_from_slice(b"d0:d6:lengthi1e11:pieces root32:");
+            raw.extend_from_slice(b"d0:d6:lengthi1024e11:pieces root32:");
             raw.extend_from_slice(&[0x11; 32]);
             raw.extend_from_slice(b"ee");
         }
-        raw.extend_from_slice(b"ee12:meta versioni2e4:name4:root12:piece lengthi16384ee");
+        raw.extend_from_slice(b"ee12:meta versioni2e4:name9:some root12:piece lengthi16384ee");
         let info_hash: [u8; 20] = Sha256::digest(&raw)[..20].try_into().unwrap();
         DhtPersistTorrentRequest {
             info_hash: Id20::from_slice(&info_hash).unwrap(),
             source_node_addr: source,
             meta_info: Arc::new(
-                parse_info_bytes(info_hash, &raw)
-                    .expect("metainfo parses")
+                CheckedInfo::new(info_hash, &raw)
+                    .and_then(CheckedInfo::admit)
+                    .expect("a torrent that may be saved")
                     .into(),
             ),
         }
@@ -1156,7 +866,9 @@ mod tests {
 
     fn request_from_raw(raw: Vec<u8>, source_node_addr: SocketAddr) -> DhtPersistTorrentRequest {
         let requested: [u8; 20] = Sha1::digest(&raw).into();
-        let parsed = parse_info_bytes(requested, &raw).expect("test metainfo parses");
+        let parsed = CheckedInfo::new(requested, &raw)
+            .and_then(CheckedInfo::admit)
+            .expect("a torrent that may be saved");
         DhtPersistTorrentRequest {
             info_hash: Id20::from_slice(&requested).unwrap(),
             source_node_addr,
@@ -1175,7 +887,7 @@ mod tests {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<DhtTorrentPlanner>();
         assert_send_sync::<DhtTorrentPersistPlan>();
-        assert_send_sync::<DhtTorrentTransactionPlan>();
+        assert_send_sync::<DhtTorrentWrite>();
 
         let planner = DhtTorrentPlanner::default();
         assert_eq!(
@@ -1193,13 +905,8 @@ mod tests {
         let plan = planner.plan(&[], &DhtResolvedExistingV2::new());
         assert_eq!(plan.counts, DhtTorrentPlanCounts::default());
         assert!(plan.counts.conserves());
-        assert!(plan.transaction.torrents.is_empty());
-        assert!(plan.transaction.files.is_empty());
-        assert!(plan.transaction.file_summaries.is_empty());
-        assert!(plan.transaction.sources.is_empty());
-        assert!(plan.transaction.pieces.is_empty());
-        assert!(plan.transaction.queue_jobs.is_empty());
-        assert!(plan.classifier_groups.is_empty());
+        assert!(plan.torrents.is_empty());
+        assert!(classifier_jobs(&plan.torrents).unwrap().is_empty());
         assert!(plan.scrapes.0.is_empty());
         assert!(plan.projection_failures.is_empty());
         assert!(plan.diagnostics.is_empty());
@@ -1280,7 +987,8 @@ mod tests {
     #[test]
     fn failed_first_is_reserved_scraped_and_suppresses_later_primary() {
         let source = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 6881, 19, 7));
-        let request = request_from_raw(raw_single(b"bad\0name"), source);
+        let mut request = request_from_raw(raw_single(b"some name"), source);
+        request.info_hash = Id20::ZERO;
         let plan = DhtTorrentPlanner::default()
             .plan(&[request.clone(), request], &DhtResolvedExistingV2::new());
 
@@ -1296,37 +1004,28 @@ mod tests {
         assert!(plan.counts.conserves());
         assert_eq!(plan.scrapes.0.len(), 1);
         assert_eq!(plan.scrapes.0[0].request.source_node_addr, source);
-        assert_eq!(plan.projection_failures.len(), 1);
-        assert_eq!(
-            plan.projection_failures[0].error,
-            DhtTorrentProjectionError::NameContainsNul
-        );
-        assert!(plan.transaction.torrents.is_empty());
-        assert!(plan.classifier_groups.is_empty());
+        let failure = DhtTorrentProjectionFailure {
+            input_index: 0,
+            info_hash: Id20::ZERO,
+        };
+        assert_eq!(plan.projection_failures, [failure]);
+        assert!(plan.torrents.is_empty());
     }
 
     #[test]
     fn fixture_row_six_classifier_groups_and_jobs_are_exact() {
         let rows = fixture_rows();
         let expected = &rows[5]["expected"]["classifier"];
-        let hashes: Vec<_> = (1..=101).map(id_from_number).collect();
-        let groups = classifier_groups(&hashes);
-        let expected_groups = expected["classifierGroups"].as_array().unwrap();
-        assert_eq!(groups.len(), 2);
-        for (actual, expected) in groups.iter().zip(expected_groups) {
-            let expected: Vec<_> = expected
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|value| id(value.as_str().unwrap()))
-                .collect();
-            assert_eq!(*actual, expected);
+        let torrents: Vec<_> = (1..=101)
+            .map(|number| torrent(id_from_number(number)))
+            .collect();
+        let jobs = classifier_jobs(&torrents).unwrap();
+        assert_eq!(jobs.len(), 2);
+        let groups = expected["classifierGroups"].as_array().unwrap();
+        for (job, group) in jobs.iter().zip(groups) {
+            assert_eq!(hashes_of(job), strings(group));
         }
 
-        let jobs: Vec<_> = groups
-            .iter()
-            .map(|group| build_classifier_job(group).unwrap())
-            .collect();
         for (actual, expected) in jobs.iter().zip(expected["queueJobs"].as_array().unwrap()) {
             assert_eq!(actual.queue, text(expected, "queue"));
             assert_eq!(actual.payload, text(expected, "payload"));
@@ -1364,53 +1063,21 @@ mod tests {
             &DhtResolvedExistingV2::new(),
             fixture_config(case),
             &mut encoder,
-            &mut build_classifier_job,
         );
 
-        assert_eq!(plan.transaction.torrents.len(), 1);
-        assert_eq!(plan.transaction.files.len(), 3);
-        assert_eq!(plan.transaction.sources.len(), 1);
-        assert_eq!(plan.transaction.pieces.len(), 1);
-        assert_eq!(plan.transaction.file_summaries.len(), 1);
-        assert!(plan.transaction.torrents[0].files_data.is_none());
-        assert!(plan.transaction.torrents[0].file_extensions.is_none());
-        assert_eq!(plan.transaction.file_summaries[0].compressed_bytes, None);
-        assert_eq!(plan.classifier_groups.len(), 1);
-        assert_eq!(plan.transaction.queue_jobs.len(), 1);
+        assert_eq!(plan.torrents.len(), 1);
+        let torrent = &plan.torrents[0];
+        assert_eq!(torrent.files.len(), 3);
+        assert!(torrent.pieces.is_some());
+        assert!(torrent.files_data.is_none());
+        assert!(torrent.file_extensions.is_none());
+        assert_eq!(torrent.summary.as_ref().unwrap().compressed_bytes, None);
+        assert_eq!(classifier_jobs(&plan.torrents).unwrap().len(), 1);
         assert_eq!(plan.counts.projected, 1);
         assert!(matches!(
             &plan.diagnostics[..],
             [DhtTorrentPlanDiagnostic::BlobEncodingFailed { error, .. }]
                 if error == "scripted encoder failure"
-        ));
-    }
-
-    #[test]
-    fn queue_failure_omits_only_job_and_records_diagnostic() {
-        let rows = fixture_rows();
-        let case = &rows[1]["input"]["cases"][0];
-        let request = fixture_request(case, "127.0.0.1:6881".parse().unwrap());
-        let mut encoder =
-            |files: &[BlobFile]| serialize_files(files).map_err(|error| error.to_string());
-        let mut jobs = |_hashes: &[Id20]| Err("scripted queue failure".to_owned());
-        let plan = plan_with(
-            &[request],
-            &DhtResolvedExistingV2::new(),
-            DhtTorrentPlanConfig::default(),
-            &mut encoder,
-            &mut jobs,
-        );
-
-        assert_eq!(plan.transaction.torrents.len(), 1);
-        assert_eq!(plan.transaction.sources.len(), 1);
-        assert_eq!(plan.classifier_groups.len(), 1);
-        assert!(plan.transaction.queue_jobs.is_empty());
-        assert!(matches!(
-            &plan.diagnostics[..],
-            [DhtTorrentPlanDiagnostic::QueueConstructionFailed {
-                group_index: 0,
-                error,
-            }] if error == "scripted queue failure"
         ));
     }
 
@@ -1421,45 +1088,12 @@ mod tests {
             SocketAddr::from((Ipv4Addr::LOCALHOST, 6881)),
         );
         let plan = DhtTorrentPlanner::default().plan(&[request], &BTreeMap::new());
-        assert_eq!(plan.transaction.files.len(), 1);
-        assert!(plan.transaction.torrents[0].files_data.is_some());
-        assert_eq!(
-            plan.transaction.torrents[0].file_extensions,
-            Some(Vec::new())
-        );
-        assert!(plan.transaction.file_summaries[0]
-            .summary
-            .extensions
-            .is_empty());
-    }
-
-    #[test]
-    fn checked_identity_utf8_and_postgres_nul_failures_are_typed() {
-        let source = SocketAddr::from((Ipv4Addr::LOCALHOST, 6881));
-        let valid = request_from_raw(raw_single(b"valid-name"), source);
-        let mut mismatched = valid.clone();
-        mismatched.info_hash = Id20::ZERO;
-        let invalid_utf8 = request_from_raw(raw_single(&[0xff]), source);
-        let nul_path = request_from_raw(raw_multi(b"bad\0path"), source);
-
-        let cases = [
-            (mismatched, DhtTorrentProjectionError::IdentityMismatch),
-            (invalid_utf8, DhtTorrentProjectionError::InvalidNameUtf8),
-            (
-                nul_path,
-                DhtTorrentProjectionError::PathComponentContainsNul {
-                    file_index: 0,
-                    component_index: 0,
-                },
-            ),
-        ];
-        for (request, expected) in cases {
-            let plan = DhtTorrentPlanner::default().plan(&[request], &BTreeMap::new());
-            assert_eq!(plan.counts.projection_failed, 1);
-            assert_eq!(plan.projection_failures[0].error, expected);
-            assert_eq!(plan.scrapes.0.len(), 1);
-            assert!(plan.transaction.torrents.is_empty());
-        }
+        let torrent = &plan.torrents[0];
+        assert_eq!(torrent.files.len(), 1);
+        assert!(torrent.files_data.is_some());
+        assert_eq!(torrent.file_extensions, Some(Vec::new()));
+        let summary = torrent.summary.as_ref().unwrap();
+        assert!(summary.extensions.is_empty());
     }
 
     #[test]
@@ -1469,7 +1103,8 @@ mod tests {
         let source = "[fe80::1%7]:6881".parse().unwrap();
         let valid = fixture_request(case, source);
         let mut invalid = valid.clone();
-        invalid.info_hash = id("0101010101010101010101010101010101010101");
+        let another_hash = id("0101010101010101010101010101010101010101");
+        invalid.info_hash = another_hash;
 
         let planner = DhtTorrentPlanner::default();
         assert!(planner
@@ -1492,52 +1127,56 @@ mod tests {
         );
         assert!(plan.counts.conserves());
         assert_eq!(plan.counts.v2_dropped, 0);
-        assert_eq!(plan.projection_failures.len(), 1);
-        assert_eq!(
-            plan.projection_failures[0].error,
-            DhtTorrentProjectionError::IdentityMismatch
-        );
-        assert_eq!(plan.transaction.torrents.len(), 1);
-        assert_eq!(plan.transaction.torrents[0].info_hash, valid.info_hash);
+        let failure = DhtTorrentProjectionFailure {
+            input_index: 0,
+            info_hash: another_hash,
+        };
+        assert_eq!(plan.projection_failures, [failure]);
+        assert_eq!(plan.torrents.len(), 1);
+        assert_eq!(plan.torrents[0].info_hash, valid.info_hash);
         assert_eq!(plan.scrapes.0.len(), 2);
         assert_eq!(plan.scrapes.0[0].request.source_node_addr, source);
         assert_eq!(plan.scrapes.0[1].request.source_node_addr, source);
     }
 
-    /// So a half has all rows of its torrents, no others, and jobs that read just them.
+    fn torrent(info_hash: Id20) -> DhtTorrentWrite {
+        DhtTorrentWrite {
+            info_hash,
+            info_hash_v1: Some(info_hash),
+            info_hash_v2: None,
+            meta_version: 1,
+            name: String::new(),
+            size: 0,
+            private: false,
+            files_status: FilesStatus::Single,
+            files_count: None,
+            files_data: None,
+            file_extensions: None,
+            files: vec![],
+            summary: None,
+            pieces: None,
+        }
+    }
+
+    /// The hashes that a job reads, as text.
+    fn hashes_of(job: &QueueJob) -> Vec<String> {
+        let payload: Value = serde_json::from_str(&job.payload).unwrap();
+        strings(&payload["InfoHashes"])
+    }
+
     #[test]
-    fn the_halves_of_a_batch_are_what_the_planner_makes_of_them() {
-        let source = SocketAddr::from((Ipv4Addr::LOCALHOST, 6881));
-        // One job is for 100 torrents. Those with a single file have no row for it.
-        let requests: Vec<_> = (0..205)
-            .map(|n| {
-                let name = format!("half {n}");
-                let raw = match n % 3 {
-                    2 => raw_single(name.as_bytes()),
-                    _ => raw_multi(name.as_bytes()),
-                };
-                request_from_raw(raw, source)
-            })
-            .collect();
-        let planner = DhtTorrentPlanner::new(DhtTorrentPlanConfig {
-            save_pieces: true,
-            ..DhtTorrentPlanConfig::default()
-        });
-        let plan = |requests: &[_]| planner.plan(requests, &BTreeMap::new()).transaction;
-        for count in [2, 3, 205] {
-            let (first, second) = plan(&requests[..count]).halves();
-            let requests = requests[..count].split_at(count / 2);
-            for (name, half, requests) in
-                [("first", first, requests.0), ("second", second, requests.1)]
-            {
-                let expected = plan(requests);
-                assert_eq!(expected.torrents.len(), requests.len());
-                assert!(!expected.files.is_empty() && !expected.queue_jobs.is_empty());
-                assert!(
-                    format!("{half:?}") == format!("{expected:?}"),
-                    "the {name} half of {count}"
-                );
-            }
+    fn each_torrent_is_in_one_job_and_they_keep_their_order() {
+        for count in [0, 1, 99, 100, 101, 205] {
+            let torrents: Vec<_> = (0..count).map(id_from_number).map(torrent).collect();
+            let hashes = |torrents: &[DhtTorrentWrite]| -> Vec<_> {
+                let hashes = torrents.iter().map(|torrent| torrent.info_hash);
+                hashes.map(|hash| hash.to_string()).collect()
+            };
+            let read = |torrents: &[DhtTorrentWrite]| -> Vec<_> {
+                let jobs = classifier_jobs(torrents).unwrap();
+                jobs.iter().flat_map(hashes_of).collect()
+            };
+            assert_eq!(read(&torrents), hashes(&torrents), "{count}");
         }
     }
 
@@ -1555,18 +1194,14 @@ mod tests {
 
         assert_eq!(plan.counts.projected, 1);
         assert!(plan.counts.conserves());
-        assert_eq!(plan.transaction.torrents.len(), 1);
-        assert_eq!(
-            plan.transaction.torrents[0].files_status,
-            FilesStatus::OverThreshold
-        );
-        assert_eq!(plan.transaction.torrents[0].files_count, Some(1));
-        assert!(plan.transaction.files.is_empty());
-        assert!(plan.transaction.file_summaries.is_empty());
-        assert!(plan.transaction.torrents[0].files_data.is_none());
-        assert!(plan.transaction.torrents[0].file_extensions.is_none());
-        assert_eq!(plan.transaction.sources.len(), 1);
-        assert_eq!(plan.classifier_groups.len(), 1);
+        assert_eq!(plan.torrents.len(), 1);
+        let torrent = &plan.torrents[0];
+        assert_eq!(torrent.files_status, FilesStatus::OverThreshold);
+        assert_eq!(torrent.files_count, Some(1));
+        assert!(torrent.files.is_empty());
+        assert!(torrent.summary.is_none());
+        assert!(torrent.files_data.is_none());
+        assert!(torrent.file_extensions.is_none());
     }
 
     /// Over the limit, a torrent has no list of files, and not the first part of one. The rest is as for any
@@ -1583,18 +1218,15 @@ mod tests {
             for count in [below, limit.max(1), limit + 1, limit + 2, 10 * limit + 100] {
                 let case = format!("{count} files, limit {limit}, v2 {is_v2}");
                 let plan = planner.plan(&[request_with_files(count, is_v2)], &BTreeMap::new());
-                let saved = plan.transaction;
-                let [torrent] = &saved.torrents[..] else {
+                let [torrent] = &plan.torrents[..] else {
                     panic!("{case}: {:?}", plan.projection_failures);
                 };
                 assert_eq!(
                     (torrent.name.as_str(), torrent.size),
-                    ("root", count),
+                    ("some root", 1_024 * count),
                     "{case}"
                 );
                 assert_eq!(torrent.files_count.map(u64::from), Some(count), "{case}");
-                assert_eq!(saved.sources.len(), 1, "{case}");
-                assert_eq!(saved.queue_jobs.len(), 1, "{case}");
                 assert_eq!(plan.scrapes.0.len(), 1, "{case}");
 
                 let is_over = count > limit;
@@ -1606,7 +1238,8 @@ mod tests {
                 let list: Vec<_> = (0..if is_over { 0 } else { count })
                     .map(|n| format!("dir/{n:06}.mkv"))
                     .collect();
-                let files: Vec<_> = saved.files.iter().map(|file| file.path.clone()).collect();
+                let files = torrent.files.iter().map(|file| file.path.clone());
+                let files: Vec<_> = files.collect();
                 assert_eq!(files, list, "{case}");
                 let data = torrent.files_data.as_deref().map(|data| {
                     let files = deserialize_files(data).expect("the list unpacks");
@@ -1615,17 +1248,14 @@ mod tests {
                 assert_eq!(data, (!is_over).then_some(list), "{case}");
                 let extensions = (!is_over).then(|| vec!["mkv".to_owned()]);
                 assert_eq!(torrent.file_extensions, extensions, "{case}");
-                let summaries = saved.file_summaries.iter();
-                let counts: Vec<_> = summaries
-                    .map(|it| u64::from(it.summary.file_count))
-                    .collect();
-                assert_eq!(counts, if is_over { vec![] } else { vec![count] }, "{case}");
+                let counted = torrent.summary.as_ref().map(|it| u64::from(it.file_count));
+                assert_eq!(counted, (!is_over).then_some(count), "{case}");
             }
         }
     }
 
     #[test]
-    fn save_pieces_keeps_empty_bytes_and_rejects_negative_piece_length() {
+    fn save_pieces_keeps_empty_bytes_and_any_piece_length() {
         let source = SocketAddr::from((Ipv4Addr::LOCALHOST, 6881));
         let config = DhtTorrentPlanConfig {
             save_pieces: true,
@@ -1634,24 +1264,19 @@ mod tests {
         let empty = request_from_raw(raw_single_fields(b"empty-pieces", 0, &[]), source);
         let plan = DhtTorrentPlanner::new(config).plan(&[empty], &BTreeMap::new());
         assert_eq!(plan.counts.projected, 1);
-        assert_eq!(plan.transaction.pieces.len(), 1);
-        assert_eq!(plan.transaction.pieces[0].piece_length, 0);
-        assert!(plan.transaction.pieces[0].pieces.is_empty());
+        let pieces = plan.torrents[0].pieces.as_ref().unwrap();
+        assert_eq!(pieces.piece_length, 0);
+        assert!(pieces.pieces.is_empty());
 
         let negative =
             request_from_raw(raw_single_fields(b"negative-piece-length", -1, &[]), source);
         let plan =
             DhtTorrentPlanner::default().plan(std::slice::from_ref(&negative), &BTreeMap::new());
         assert_eq!(plan.counts.projected, 1);
-        assert!(plan.transaction.pieces.is_empty());
+        assert!(plan.torrents[0].pieces.is_none());
 
         let plan = DhtTorrentPlanner::new(config).plan(&[negative], &BTreeMap::new());
-        assert_eq!(plan.counts.projection_failed, 1);
-        assert_eq!(
-            plan.projection_failures[0].error,
-            DhtTorrentProjectionError::InvalidPieceLength(-1)
-        );
-        assert_eq!(plan.scrapes.0.len(), 1);
-        assert!(plan.transaction.torrents.is_empty());
+        assert_eq!(plan.counts.projected, 1);
+        assert_eq!(plan.torrents[0].pieces.as_ref().unwrap().piece_length, -1);
     }
 }
