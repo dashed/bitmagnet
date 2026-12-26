@@ -21,6 +21,8 @@
 //! * [`Reader`] and [`BoundedTransaction`] — reads and writes with a time limit that
 //!   PostgreSQL keeps too.
 //! * [`Racer`] — reads with a second statement, for when the first one takes long.
+//! * [`SavesInParts`] — saves a batch so that one bad item costs no other, and a database that
+//!   can't save for a while costs nothing. [`SaveError`] says what an error means for that.
 //!
 //! All queries use the runtime [`sqlx::query()`] API (not the compile-time
 //! `query!` macros), so the crate builds and tests green without a live
@@ -39,6 +41,8 @@ mod pool;
 mod racer;
 mod reader;
 mod rights;
+mod save_error;
+mod save_in_parts;
 mod stream;
 mod write;
 
@@ -59,6 +63,8 @@ pub use pool::{connect, ping};
 pub use racer::{Racer, Second, Statement};
 pub use reader::{Reader, Snapshot};
 pub use rights::{check_rights, RightsError};
+pub use save_error::SaveError;
+pub use save_in_parts::{CanSave, Ended, InTheWay, SaveInParts, SavesInParts};
 pub use stream::{
     read_torrents_with_files, stream_changed_torrents, stream_torrents_for_index,
     stream_torrents_for_index_info_hashes, stream_torrents_with_files, TorrentForIndex,
