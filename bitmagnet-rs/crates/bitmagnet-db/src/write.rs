@@ -209,16 +209,16 @@ pub trait Cover {
 /// # use bitmagnet_db::{BoundedError, Commit, Cover, OpenTransaction, Write};
 /// # use bitmagnet_model::InfoHash;
 /// # use std::collections::BTreeSet;
-/// # type Written = Result<BTreeSet<InfoHash>, BoundedError>;
-/// # async fn write_torrents(_: OpenTransaction<'_>) -> Written { Ok(BTreeSet::new()) }
-/// # async fn write_hints(_: OpenTransaction<'_>) -> Written { Ok(BTreeSet::new()) }
+/// # type Changed = Result<(BTreeSet<InfoHash>, ()), BoundedError>;
+/// # async fn write_torrents(_: OpenTransaction<'_>) -> Changed { Ok((BTreeSet::new(), ())) }
+/// # async fn write_hints(_: OpenTransaction<'_>) -> Changed { Ok((BTreeSet::new(), ())) }
 /// # async fn save(write: Write, jobs: impl Cover<Error = BoundedError>) -> Result<Commit<()>, BoundedError> {
 /// use bitmagnet_db::place::{Hints, Torrents};
 ///
 /// let commit = write
-///     .change(Torrents, async |tx, ()| Ok((write_torrents(tx).await?, ())))
+///     .change(Torrents, async |tx, ()| write_torrents(tx).await)
 ///     .await?
-///     .change(Hints, async |tx, ()| Ok((write_hints(tx).await?, ())))
+///     .change(Hints, async |tx, ()| write_hints(tx).await)
 ///     .await?
 ///     .cover(jobs)
 ///     .await?
