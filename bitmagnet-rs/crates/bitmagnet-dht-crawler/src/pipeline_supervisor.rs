@@ -335,9 +335,28 @@ impl DhtCrawlerPipelinePlaces {
 }
 
 impl DhtCrawlerPipelineDownstreamObservabilitySnapshot {
+    /// An orderly external stop succeeds only with no drops or abandoned writes at shutdown.
+    ///
+    /// # Errors
+    ///
+    /// Returns what was left unsaved or uncertain, even if the pipeline panicked or timed out.
+    /// A failed or missing exit is an error even when all counts are zero.
+    pub fn check_exit(
+        &self,
+        exit: Option<&DhtCrawlerPipelineExit>,
+    ) -> Result<(), DhtCrawlerUnsaved> {
+        let left = self.unsaved();
+        if exit.is_some_and(DhtCrawlerPipelineExit::is_clean_external_shutdown) && left.is_nothing()
+        {
+            Ok(())
+        } else {
+            Err(left)
+        }
+    }
+
     /// What peers and nodes had given, and the crawler dropped at its end.
     #[must_use]
-    pub const fn unsaved(&self) -> DhtCrawlerUnsaved {
+    pub(crate) const fn unsaved(&self) -> DhtCrawlerUnsaved {
         let Self {
             request_meta_info: meta_info,
             persist_torrent: torrent,
@@ -1364,6 +1383,9 @@ where
     exit
 }
 
+#[cfg(kani)]
+mod exit_proofs;
+
 #[cfg(test)]
 #[path = "crawler_stages_drive.rs"]
 mod crawler_stages_drive;
@@ -1954,6 +1976,12 @@ mod tests {
 
         let exit = run_bounded(gate.wait_for(8), factories).await;
         assert!(exit.is_clean_external_shutdown());
+        let empty = DhtCrawlerPipelineDownstreamObservabilitySnapshot::default();
+        assert_eq!(
+            empty.check_exit(Some(&exit)),
+            Ok(()),
+            "a clean external exit succeeds"
+        );
         let exit = completed(exit);
 
         assert_eq!(
@@ -2380,6 +2408,12 @@ mod tests {
 
         let exit = run_bounded(gate.wait_for(8), factories).await;
         assert!(!exit.is_clean_external_shutdown());
+        let empty = DhtCrawlerPipelineDownstreamObservabilitySnapshot::default();
+        assert_eq!(
+            empty.check_exit(Some(&exit)),
+            Err(DhtCrawlerUnsaved::default()),
+            "a failed exit is still a failure"
+        );
         let exit = completed(exit);
 
         assert_eq!(
@@ -2392,6 +2426,44 @@ mod tests {
             .persist_source
             .is_err_and(|error| error.is_panic()));
         assert!(matches!(exit.runtime, Ok(DhtRuntimeExit::Shutdown)));
+    }
+
+    #[test]
+    fn a_clean_exit_needs_a_result_and_no_uncertain_writes() {
+        let exit = DhtCrawlerPipelineExit::ShutdownBeforeStart {
+            runtime: Ok(DhtRuntimeExit::Shutdown),
+            is_clean: true,
+        };
+        let mut last = DhtCrawlerPipelineDownstreamObservabilitySnapshot::default();
+        assert_eq!(
+            last.check_exit(Some(&exit)),
+            Ok(()),
+            "a clean external exit succeeds"
+        );
+        assert_eq!(
+            last.check_exit(None),
+            Err(DhtCrawlerUnsaved::default()),
+            "a missing exit is still a failure"
+        );
+        last.persist_torrent.shutdown_write_abandoned = 1;
+        assert_eq!(
+            last.check_exit(Some(&exit)),
+            Err(DhtCrawlerUnsaved {
+                torrents_unsure: 1,
+                ..DhtCrawlerUnsaved::default()
+            }),
+            "an uncertain torrent prevents a clean exit"
+        );
+        last.persist_torrent.shutdown_write_abandoned = 0;
+        last.persist_source.shutdown_write_abandoned = 1;
+        assert_eq!(
+            last.check_exit(Some(&exit)),
+            Err(DhtCrawlerUnsaved {
+                scrapes_unsure: 1,
+                ..DhtCrawlerUnsaved::default()
+            }),
+            "an uncertain scrape prevents a clean exit"
+        );
     }
 
     #[tokio::test]

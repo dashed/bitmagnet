@@ -252,3 +252,13 @@ edits = [
 caught_by = [
   { program = "command", test = "it_hears_a_signal_that_comes_before_the_work_has_begun", message = 'left: None right: Some("done")' },
 ]
+
+[[bugs]]
+name = "a client that was cut hides a part that is still there"
+file = "crates/bitmagnet-program/src/order.rs"
+edits = [
+  { old = "            is_gone,\n            http,\n", new = "            is_gone: is_gone || http == HttpEnd::Cut,\n            http,\n" },
+]
+caught_by = [
+  { program = "frame", test = "tests::a_client_that_is_cut_does_not_hide_a_part_that_is_still_there", message = "work_is_gone: true" },
+]
