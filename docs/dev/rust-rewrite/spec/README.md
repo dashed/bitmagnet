@@ -53,6 +53,8 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `dht_memory_budget.spock` | Do the infos that all peers together have sent stay within one limit until they are saved, also if peers are slow or the database is? | Yes, and the requests never all wait for each other. See [below](#the-memory-for-what-peers-send) |
 | `dht_transactions.spock` | Does each query to another node end once, with that node's answer or error or because its time is up? | Yes, with two known limits. See [below](#the-open-queries-of-the-dht) |
 | `dht_addresses.spock` | Do our own queries and connections go to public addresses only, whatever others name, and does whoever asks us get a reply? | Yes. See [below](#whom-the-dht-programs-send-something-to) |
+| `dht_limits.spock` | Does one address get no more than its share of what we answer and ask, and do all together have a limit? | Yes. See [below](#how-often-the-dht-programs-answer-and-ask-an-address) |
+| `dht_busy_address.spock` | Do requests for a busy address leave the places of the workers to the others? | Yes, since a request that would wait for longer than the limiter allows is refused at once. See [below](#how-often-the-dht-programs-answer-and-ask-an-address) |
 | `dht_table.spock` | Is every node and hash that the map by address names there, after every change, and does a hash keep the last 50 peers? | Yes. See [below](#the-table-of-the-dht) |
 | `maintenance_stop.spock` | Does the crawler's maintenance tell a stop from a child that ended by itself, whoever hears the stop first? | Yes. See [below](#the-end-of-the-crawlers-maintenance) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
@@ -226,6 +228,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | The open queries of the DHT | `bitmagnet-dht` | `dht_transactions.spock` | `drive-dht-transactions.sh`, `bitmagnet-dht/src/transaction/drive.rs` | `campaigns.py drivers` |
 | The memory for what peers send | `internal/protocol/untrusted`, `bitmagnet-dht-crawler` | `dht_memory_budget.spock` | `drive-memory-budget.sh`, `spock_budget_drive_integration_test.go`; `drive-memory-budget-rust.sh`, `bitmagnet-dht-crawler/src/budget/drive.rs` | `campaigns.py drivers` |
 | Whom the DHT programs send something to | `bitmagnet-dht` | `dht_addresses.spock` | `drive-dht-addresses.sh`, `bitmagnet-dht/src/outbound_drive.rs` | `campaigns.py drivers`, and Semguard for the ways around it |
+| How often the DHT programs answer and ask an address | `bitmagnet-dht` | `dht_limits.spock` | `drive-dht.sh`, `bitmagnet-dht/tests/dht_drive.rs` | `campaigns.py drivers` |
 | The table of the DHT | `bitmagnet-dht` | `dht_table.spock` | `drive-dht-table.sh`, `bitmagnet-dht/src/ktable_core_drive.rs` | `campaigns.py drivers` |
 | The stages of the crawler | `bitmagnet-dht-crawler` | `crawler_stages.spock`, histories in `crawler_stages_histories.rs` | `drive-crawler-stages.sh`, `crawler_stages_drive.rs`, `crawler_stages_histories.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
 | Metadata from one peer | `bitmagnet-metadata-exchange`, `bitmagnet-dht-crawler` | `metadata_exchange.spock`, histories in `peer_wire_meta_info_requester/histories.rs` | `drive-metadata-exchange.sh`, `peer_wire_meta_info_requester/drive.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
@@ -1269,6 +1272,7 @@ committed, as only the path server did.
 | --- | --- | --- |
 | `main_follower`, `main_follower_longer`, `path_follower` | As it is | Agree at every step |
 | `main_follower_prunes`, `path_follower_prunes` | As it is. Deletions are pruned at any moment, or a prune is rolled back | Agree at every step |
+| `main_follower_prunes_what_it_read_last` | As it is. Each deletion is read in a window that ends at its very time, and pruned right after | Agree at every step |
 | `main_follower_power_cuts`, `path_follower_power_cuts` | As it is, with two failures or power cuts in a run | Agree at every step |
 | `before_a_large_window_is_refused` | Fails a window with more deletions than a page, as before | Be caught |
 | `before_a_classification_is_ignored` | Does not read `torrent_contents`, as before | Be caught |
@@ -2223,6 +2227,41 @@ sockets of tokio, and not those of the standard library.
 spock test docs/dev/rust-rewrite/spec/dht_addresses.spock     # needs no database
 ```
 
+## How often the DHT programs answer and ask an address
+
+An address gets a few answers or queries at once, and then one for each interval:
+
+| What | At once | Then | Longest wait |
+| --- | --- | --- | --- |
+| Queries that we answer, for each address | 10 | one a second | none: refused at once |
+| Queries that we answer, for all together | 20 | 50 a second | none: refused at once |
+| Queries that we send, for each address | 4 | one a second | 20 seconds |
+| Requests for metadata, for each address | 4 | two a second | one second |
+
+Ports don't count: all of an address have one share. The limiter keeps a bucket of tokens for each address, as
+one point in time, when it is full again. Only a full bucket is dropped, since there is nothing to remember. So an
+address gets a new burst only when its bucket is full again, and the limiter only knows addresses that got a token within twice
+the time that it takes to fill a bucket. A query that is refused uses up nothing.
+
+A request that waits keeps the place of a worker. So the limiter also has a longest wait. Whoever would wait for
+longer is refused at once (`DhtAddressBusy`, and `ErrBusy` in Go), and nobody was asked. That says nothing about the node, so
+it stays in the table. A peer that is busy gets a second turn after the other peers of the torrent. The two limiters
+of Go count how many wait and how many were refused: `limiter_waiting` and `limiter_refused_total`.
+
+- **`dht_limits.spock`** has two addresses that ask, a crowd of others, and the queries that wait. The rules hold
+  from any moment on: an address gets a burst, and one for each interval since. The `test` blocks run both limiters
+  of Rust on a clock that only the driver moves.
+- **`dht_busy_address.spock`** has the places of the workers. A busy address never has more of them than may wait
+  for it, and the one that asks it. All others are for the rest, whenever time goes on. In Go,
+  `TestBusyAddressTakesNoPlacesFromOthers` runs 400 workers for half an hour on a clock of its own.
+
+Go and Rust give the same answers: Go records what its limiter says to 1,000 random uses and how long each waits,
+and Rust's has to agree with every one (`dht_rate_limit_parity.rs`).
+
+```sh
+spock test docs/dev/rust-rewrite/spec/dht_limits.spock     # needs no database
+```
+
 ## The table of the DHT
 
 `KTableCore` holds the nodes that we know, and the peers that we have heard of for each hash. Nodes and hashes
@@ -2887,6 +2926,9 @@ time or memory.
   the driven runs, or eight in the generated histories. A hash comes only once, a batch fails or
   succeeds as a whole, and no stage panics. The nine tasks of the maintenance are one object there, and
   so are the routing table and the blocking filter, which never fail.
+- `dht_limits.spock` has two addresses, and a share is for one address.
+- `dht_busy_address.spock` has seven places and two busy addresses, and each request takes one tick. The limit is
+  for each address.
 - `stage_ledger.spock` has integers without a largest value, and the code has 64 bits. It assumes fewer
   than 2^64 hashes and results, and that a batch goes back to the ledger that it came from. The driven
   runs have two batches and 60 steps.
