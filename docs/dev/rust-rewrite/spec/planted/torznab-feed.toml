@@ -1,0 +1,143 @@
+# The Torznab feed beside Go's: status, content type and text of each answer. The first requests of the test
+# are fixed, and the others are generated. And the real server in the steps of ../torznab_feed.spock.
+
+[programs.feed]
+cargo = "-p bitmagnet-live-parity --test feed_parity"
+helpers = { BITMAGNET_FEED_ORACLE = "go-feed" }
+
+[programs.texts]
+cargo = "-p bitmagnet-torznab --lib"
+
+[programs.query]
+cargo = "-p bitmagnet-search-query --lib"
+
+[programs.driver]
+spec = "torznab_feed"
+databases = { BITMAGNET_SEARCH_TEST_DATABASE_URL = "feed" }
+
+# Five untyped torrents in Other. The ordinary first page still has torrents.
+[[bugs]]
+name = "a torrent without a type is left out of the page"
+file = "crates/bitmagnet-torznab/src/result_map.rs"
+edits = [
+  { old = "rows.iter().map(to_item)", new = "rows.iter().filter(|row| row.content_type.is_some()).map(to_item)" },
+]
+caught_by = [
+  { program = "feed", test = "go_and_rust_answer_the_same", message = "Rust dropped every untyped torrent for /torznab/api?t=search&cat=8000&limit=5" },
+]
+
+# The only fixed requests that fail are those that the feed refuses before it asks PostgreSQL. In the driver,
+# `cut_off` ends a query with an error. The client then reads an empty page, and the model has an error.
+[[bugs]]
+name = "a failed search is an empty feed"
+file = "crates/bitmagnet-torznab/src/service.rs"
+edits = [
+  { old = '''
+        Err(error) => {
+            return plain_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to search: {error}"),
+            );
+        }
+''', new = '''
+        Err(_) => Vec::new(),
+''' },
+]
+caught_by = [
+  { program = "feed", test = "go_and_rust_answer_the_same", property = "feed_parity", message = "Go answers 500, and Rust 200" },
+  { program = "driver", driver = "a_failure_is_an_error", ends = "diverges", at = "cut_off" },
+]
+
+[[bugs]]
+name = "the second page is the first one again"
+file = "crates/bitmagnet-torznab/src/mapping.rs"
+edits = [
+  { old = ".filter(|offset| i64::try_from(*offset).is_ok())", new = ".filter(|offset| i64::try_from(*offset).is_ok() && *offset > u64::from(limit))" },
+]
+caught_by = [
+  { program = "feed", test = "go_and_rust_answer_the_same", message = "Rust repeated the entire first page for /torznab/api?t=search&limit=100&offset=100" },
+  { program = "driver", driver = "the_feed_changes", ends = "diverges", at = "ask" },
+]
+
+[[bugs]]
+name = "the third category of a request is left out"
+file = "crates/bitmagnet-torznab/src/mapping.rs"
+edits = [
+  { old = "ids.iter().map(|id| category_criteria", new = "ids.iter().take(2).map(|id| category_criteria" },
+]
+caught_by = [
+  { program = "texts", test = "mapping::tests::a_torrent_has_to_be_in_one_of_the_categories", message = "all three requested categories reach the filter" },
+  { program = "feed", test = "go_and_rust_answer_the_same", property = "feed_parity", message = "an extra cat parameter changes only the Go page" },
+]
+
+# One of the five newest torrents has a quote in the name of its team: `&#34;` from Go, and `"` with the bug.
+[[bugs]]
+name = "a quote is written as it is"
+file = "crates/bitmagnet-torznab/src/xml/writer.rs"
+edits = [
+  { old = '''
+        '"' => "&#34;",
+''', new = "" },
+]
+caught_by = [
+  { program = "texts", test = "xml::writer::tests::text_is_escaped_as_go_escapes_it", message = '&gt;"&#39;' },
+  { program = "feed", test = "go_and_rust_answer_the_same", message = "another text /torznab?t=search&limit=5" },
+]
+
+[[bugs]]
+name = "control characters are written as they are"
+file = "crates/bitmagnet-torznab/src/xml/writer.rs"
+edits = [
+  { old = '''
+        '\0'..='\x1f' | '\u{fffe}' | '\u{ffff}' => "\u{fffd}",
+''', new = "" },
+]
+caught_by = [
+  { program = "texts", test = "xml::writer::tests::a_parser_reads_back_every_character", message = "a document: NonXmlChar" },
+  { program = "texts", test = "xml::tests::a_strict_parser_reads_back_every_text_of_a_feed", property = "feed_text", message = "no strict parser reads the feed" },
+  { program = "feed", test = "go_and_rust_answer_the_same", message = "another text /torznab/api?t=search&offset=-1" },
+]
+
+[[bugs]]
+name = "torrents of one date are in any order"
+file = "crates/bitmagnet-search-query/src/order.rs"
+edits = [
+  { old = '''
+    columns.push(OrderColumn {
+        expression: "torrent_contents.id".to_owned(),
+        direction,
+    });
+    columns
+''', new = '''
+    let _ = direction;
+    columns
+''' },
+]
+caught_by = [
+  { program = "query", test = "query::tests::builds_browse_query_without_joins", message = 'ORDER BY torrent_contents.published_at DESC\nLIMIT 100' },
+  { program = "feed", test = "go_and_rust_answer_the_same", message = "Rust reordered the same torrents on the newest date" },
+  { program = "driver", driver = "the_feed_changes", ends = "diverges", at = "ask" },
+]
+
+# -1 is 2^64 - 1 to Go, which leaves out such an offset, so it answers with the first page. 2^32 - 1 is an
+# offset like any other, behind the last torrent, so that page is empty.
+[[bugs]]
+name = "an offset has 32 bits"
+file = "crates/bitmagnet-torznab/src/request.rs"
+edits = [
+  { old = ".map(|value| value as u64);", new = ".map(|value| u64::from(value as u32));" },
+]
+caught_by = [
+  { program = "feed", test = "go_and_rust_answer_the_same", message = "Rust leaves an item out /torznab/api?t=search&offset=-1" },
+]
+
+# Go reads a page like this. Only a change between its queries shows it, so the comparison can't.
+[[bugs]]
+name = "a page is read from several moments"
+file = "crates/bitmagnet-db/src/reader.rs"
+edits = [
+  { old = 'const BEGIN: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY";', new = 'const BEGIN: &str = "BEGIN ISOLATION LEVEL READ COMMITTED, READ ONLY";' },
+]
+caught_by = [
+  { program = "driver", driver = "a_torrent_goes_away_under_way", ends = "diverges", at = "speed_up" },
+]
