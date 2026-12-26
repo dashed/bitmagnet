@@ -60,7 +60,7 @@ impl DhtInfoHashBlockFilter for PgBlockedTorrents {
 #[async_trait]
 impl DhtInfoHashBlocker for PgBlockedTorrents {
     async fn block(&self, id: Id20) -> Result<(), RequestMetaInfoCollaboratorError> {
-        Ok(delete_and_block(&self.pool, Doomed::Banned(&[info_hash(id)])).await?)
+        Ok(delete_and_block(&self.pool, Doomed::CrawlerBlock(&[info_hash(id)])).await?)
     }
 }
 

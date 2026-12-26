@@ -129,7 +129,11 @@ async fn everything(
         save(database, &torrent).await?;
         save(database, &torrent).await?;
         save_source(database, &torrent).await?;
-        delete_and_block(pool, Doomed::Banned(&[InfoHash::new(*hash.as_bytes())])).await?;
+        delete_and_block(
+            pool,
+            Doomed::CrawlerBlock(&[InfoHash::new(*hash.as_bytes())]),
+        )
+        .await?;
         filter.filter(&[hash]).await?;
     }
     Ok(())
@@ -220,7 +224,7 @@ async fn a_filter_that_another_role_made_needs_a_grant() {
     let (blocked, other) = (torrent("blocked").info_hash, torrent("other").info_hash);
     delete_and_block(
         &database.pool,
-        Doomed::Banned(&[InfoHash::new(*blocked.as_bytes())]),
+        Doomed::CrawlerBlock(&[InfoHash::new(*blocked.as_bytes())]),
     )
     .await
     .expect("another role makes the filter");
@@ -258,7 +262,7 @@ async fn a_filter_that_another_role_made_needs_a_grant() {
     assert_eq!(filter.filter(&[blocked, other]).await.unwrap(), [other]);
     delete_and_block(
         &database.crawler_pool,
-        Doomed::Banned(&[InfoHash::new(*other.as_bytes())]),
+        Doomed::CrawlerBlock(&[InfoHash::new(*other.as_bytes())]),
     )
     .await
     .expect("block one more");

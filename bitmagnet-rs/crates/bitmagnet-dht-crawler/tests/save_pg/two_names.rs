@@ -87,11 +87,14 @@ impl DhtInfoHashBlockFilter for Filter {
             Mistake::BlocksAlthoughThereIsARow => {
                 for (asked_for, all) in &self.asked_for {
                     if !all.iter().all(|hash| allowed.contains(hash)) {
-                        delete_and_block(&self.pool, Doomed::Banned(&[model_hash(*asked_for)]))
-                            .await
-                            .map_err(|error| DhtLookupError::Unusable {
-                                source: error.into(),
-                            })?;
+                        delete_and_block(
+                            &self.pool,
+                            Doomed::CrawlerBlock(&[model_hash(*asked_for)]),
+                        )
+                        .await
+                        .map_err(|error| DhtLookupError::Unusable {
+                            source: error.into(),
+                        })?;
                     }
                 }
             }
@@ -468,7 +471,7 @@ impl Drive {
         }
         let hashes: Vec<_> = rows.iter().map(|row| model_hash(self.id(row))).collect();
         // As the crawler, since the filter belongs to whoever makes it.
-        delete_and_block(&self.database.crawler_pool, Doomed::Banned(&hashes)).await?;
+        delete_and_block(&self.database.crawler_pool, Doomed::CrawlerBlock(&hashes)).await?;
         Ok(true)
     }
 

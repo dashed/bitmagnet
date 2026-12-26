@@ -1111,7 +1111,7 @@ A torrent that the classifier deletes goes away, and no other, nor one that chan
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-blocking/src/deletion.rs`, `bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs`, `bitmagnet-rs/crates/bitmagnet-blocking/src/filter.rs`
 - **Programs:** `bitmagnet-processor`
-- **Choke points:** `DELETE FROM (public\.)?torrents\b` only in `bitmagnet-blocking/src/deletion.rs`; `Doomed::AskedFor\b` only in `bitmagnet-graphql/src/schema/torrent_delete_mutations.rs`; `Doomed::Banned\b` only in `bitmagnet-dht-crawler/src/blocked_torrents.rs`
+- **Choke points:** Semguard's rule [`deletions`](../../../bitmagnet-rs/.semguard/rules/deletions.dl); `DELETE FROM (public\.)?torrents\b` only in `bitmagnet-blocking/src/deletion.rs`; `Doomed::AskedFor\b` only in `bitmagnet-graphql/src/schema/torrent_delete_mutations.rs`; `Doomed::CrawlerBlock\b` only in `bitmagnet-dht-crawler/src/blocked_torrents.rs`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3, L4.
 - **Specification:** `docs/dev/rust-rewrite/spec/delete_jobs.spock`, `bitmagnet-lean/Bitmagnet/Blocking/Versions.lean`
