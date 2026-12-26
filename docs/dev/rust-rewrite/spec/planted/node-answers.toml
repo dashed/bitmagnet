@@ -11,7 +11,7 @@ edits = [
   { old = "Becomes::GoesOn(found(question, answer.knows))\n            };", new = "Becomes::GoesOn(found(Question { hash: answer.id, node: question.node }, answer.knows))\n            };" },
 ]
 caught_by = [
-  { program = "answers", refused = "expected type parameter `H`, found type parameter `I`" },
+  { program = "answers", refused = "expected `Becomes<H, A, Vec<A>, NoPeer>`, found `Becomes<I, A, Vec<A>, NoPeer>`" },
 ]
 
 [[bugs]]

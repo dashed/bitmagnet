@@ -114,7 +114,7 @@ class Leaves(NamedTuple):
 
 
 class Refused(NamedTuple):
-    """The compiler has to refuse the program. Each of its errors has this in it."""
+    """The compiler has to refuse the program. Each of its errors has this in it, in the headline or below."""
     program: str
     refused: str
     test = "the compiler"
@@ -237,8 +237,18 @@ class NotCaught(Exception):
 
 class DoesNotBuild(NotCaught):
     def __init__(self, errors):
-        super().__init__(f"it does not build: {errors[0] if errors else 'cargo says no more'}")
+        super().__init__(f"it does not build: {headline(errors[0]) if errors else 'cargo says no more'}")
         self.errors = errors
+
+
+def headline(error):
+    return error.split("\n")[0]
+
+
+def errors_in(printed):
+    """All that the compiler says about each error, but not those that only count the others."""
+    said = re.split(r"^(?=(?:error|warning)\b)", printed, flags=re.M)
+    return [each for each in said if re.match(r"error(?!: could not compile |: aborting due to )", each)]
 
 
 def in_one_line(text):
@@ -290,8 +300,7 @@ def build(cargo, workspace):
                           cwd=workspace, capture_output=True, text=True)
     if done.returncode:
         print(done.stderr[-4000:], flush=True)
-        # But not those that only count the others.
-        raise DoesNotBuild(re.findall(r"^error(?!: could not compile |: aborting due to ).*", done.stderr, re.M))
+        raise DoesNotBuild(errors_in(done.stderr))
     made = {message["executable"]: message["profile"]["test"] for message in map(json.loads, done.stdout.splitlines())
             if message.get("executable")}
     if (tests := sum(made.values())) != 1:
@@ -430,8 +439,9 @@ def refusal(catch, cargo, workspace):
     except DoesNotBuild as why:
         for error in why.errors or [str(why)]:
             if catch.refused not in error:
-                raise NotCaught(f"the compiler says something else: {short(error)}") from None
-        return short(why.errors[0])
+                raise NotCaught(f"the compiler says something else: {short(headline(error))}") from None
+        first = short(headline(why.errors[0]))
+        return first if catch.refused in first else f"{first} … {catch.refused}"
     raise NotCaught("the compiler takes it")
 
 
