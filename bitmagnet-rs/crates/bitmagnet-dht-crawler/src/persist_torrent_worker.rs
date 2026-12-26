@@ -1124,7 +1124,7 @@ mod tests {
                 ..DhtPersistTorrentWorkerConfig::default()
             },
         );
-        let exit = worker.run(async {
+        let exit = worker.run(async move {
             while stats.snapshot().writer_busy == 0 {
                 tokio::task::yield_now().await;
             }

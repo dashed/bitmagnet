@@ -398,7 +398,7 @@ impl Drive {
     /// batch that the database doesn't refuse is lost in no other way.
     async fn loses(&self, batch: Vec<DhtPersistTorrentRequest>) -> Result<()> {
         let (worker, stats) = self.worker(&self.gone, batch).await?;
-        let it_waits = async {
+        let it_waits = async move {
             while stats.snapshot().not_saving_for.is_none() {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
