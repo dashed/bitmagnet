@@ -18,25 +18,10 @@ helpers = { BITMAGNET_JOB_ORACLE = "go-jobs" }
 # Those that lose a torrent.
 
 [[bugs]]
-name = "a torrent that is refused is in no new job"
-file = "crates/bitmagnet-processor/src/worker.rs"
-edits = [
-  { old = "        Ok(jobs) if jobs.len() > 1 => {\n", new = """
-        Ok(mut jobs) if jobs.len() > 1 => {
-            if reason == AbstainReason::Hint {
-                jobs.remove(0);
-            }
-""" },
-]
-caught_by = [
-  { program = "worker_pg", test = "torrents_that_a_sole_worker_cannot_reproduce_fail_once_and_alone", message = "children: 1 }" },
-]
-
-[[bugs]]
 name = "a torrent that failed gets no new job"
 file = "crates/bitmagnet-processor/src/writer_plan.rs"
 edits = [
-  { old = "jobs: (retry.into_iter())", new = "jobs: (None.into_iter())" },
+  { old = "(info_hashes.as_slice(), Seen::Missing)", new = "(info_hashes.as_slice(), Seen::Gone)" },
 ]
 caught_by = [
   { program = "worker_pg", test = "a_partial_failure_queues_gos_retry_job_and_persists_the_rest", message = "AdmittedConsumeOutcome::Split { children: 1, .. }" },
@@ -46,13 +31,11 @@ caught_by = [
 name = "only the first of two new jobs is queued"
 file = "crates/bitmagnet-processor/src/worker.rs"
 edits = [
-  { old = """
-                } else {
-                    JobVerdict::Split(jobs)
-""", new = """
-                } else {
-                    JobVerdict::Split(jobs.into_iter().take(1).collect())
-""" },
+  { old = "verdict_of(&ended, text, job_of)", new = """
+match verdict_of(&ended, text, job_of) {
+                    JobVerdict::Split(jobs) => JobVerdict::Split(jobs.into_iter().take(1).collect()),
+                    verdict => verdict,
+                }""" },
 ]
 caught_by = [
   { program = "worker_pg", test = "stale::the_new_job_keeps_the_request", message = "not two new jobs, but [Queued {" },
@@ -63,8 +46,10 @@ name = "a job is done although PostgreSQL refused to save its only torrent"
 file = "crates/bitmagnet-processor/src/worker.rs"
 edits = [
   { old = "                let reason = AbstainReason::Unsupported;\n", new = """
-                if params.info_hashes.len() == 1 {
-                    return Ok(JobVerdict::Complete);
+                if let [torrent] = &params.info_hashes[..] {
+                    let saved = [(*torrent.as_bytes(), bitmagnet_job_plan::Seen::Saved)];
+                    let ended = job_plan(params, job.priority).after_write(&saved);
+                    return Ok((ended, plan.failures().clone()));
                 }
                 let reason = AbstainReason::Unsupported;
 """ },
@@ -87,7 +72,7 @@ edits = [
 """ },
 ]
 caught_by = [
-  { program = "job_parity", test = "controls::a_deletion_does_not_depend_on_its_neighbours", message = 'alone: the model refuses line 5: Fields({"blocked"})' },
+  { program = "job_parity", test = "controls::a_deletion_does_not_depend_on_its_neighbours", message = 'alone: [ Refusal { reason: "the model refuses it: Fields({\"blocked\"})"' },
   { program = "delete_jobs", driver = "a_second_run", ends = "diverges", at = "write" },
 ]
 
@@ -99,8 +84,8 @@ caught_by = [
 name = "a deletion that fails is not tried again"
 file = "crates/bitmagnet-processor/src/worker.rs"
 edits = [
-  { old = "Err(PersistWriterPlanError::Persist(PersistError::Blocking(error))) => {", new = "Err(PersistWriterPlanError::Persist(PersistError::Blocking(error))) if !sole => {" },
-  { old = "if sole && error.is_about_the_data() => {", new = "if sole => {" },
+  { old = "Err(PersistError::Blocking(error)) => {", new = "Err(PersistError::Blocking(error)) if consumer == Consumer::Shared => {" },
+  { old = "if consumer == Consumer::Sole && error.is_about_the_data() => {", new = "if consumer == Consumer::Sole => {" },
 ]
 caught_by = [
   { program = "worker_pg", test = "deletes::a_failed_deletion_is_tried_again_and_then_reported", message = 'left: ("failed", 0, "job failed to process: unsupported process_torrent job: blocking whole-torrent deletes failed")' },
@@ -130,23 +115,24 @@ caught_by = [
 name = "a job is tried again as a whole after PostgreSQL refused to save it"
 file = "crates/bitmagnet-processor/src/worker.rs"
 edits = [
-  { old = "if sole && error.is_about_the_data()", new = "if sole && error.is_about_the_data() && false" },
+  { old = "if consumer == Consumer::Sole && error.is_about_the_data()", new = "if consumer == Consumer::Sole && error.is_about_the_data() && false" },
 ]
 caught_by = [
   { program = "worker_pg", test = "a_sole_worker_splits_a_job_that_postgresql_refuses_to_save", message = "Settled(RetryScheduled { job: DequeuedJob {" },
 ]
 
 [[bugs]]
-name = "the job for what failed is queued before the others are written"
-file = "crates/bitmagnet-processor/src/writer_plan.rs"
+name = "the job for what failed is queued before the old one settles"
+file = "crates/bitmagnet-processor/src/worker.rs"
 edits = [
-  { old = "    let retry = retry_job(request, plan)?;\n", new = """
-    let retry = retry_job(request, plan)?;
-    if let Some(job) = &retry {
-        QueueStore::new(pool.clone()).ensure_jobs(std::slice::from_ref(job)).await?;
-    }
-""" },
-  { old = "jobs: (retry.into_iter())", new = "jobs: (None.into_iter())" },
+  { old = "        Ok((ended, plan.failures().clone()))", new = """
+        if let Verdict::Done(children) = ended.verdict() {
+            for child in children {
+                let job = job_of(child, ended.options()).map_err(|error| Stopped::for_now(&error))?;
+                self.store.ensure_jobs(&[job]).await.map_err(|error| Stopped::for_now(&error))?;
+            }
+        }
+        Ok((ended, plan.failures().clone()))""" },
 ]
 caught_by = [
   { program = "worker_pg", test = "lost_replies::each_commit_can_fail_or_go_unheard", message = "left: [Persist, Persist, Settle] right: [Persist, Settle]" },
@@ -156,23 +142,8 @@ caught_by = [
 name = "the jobs that replace a job have the default priority"
 file = "crates/bitmagnet-processor/src/writer_plan.rs"
 edits = [
-  { old = ".map(|group| republish_job(params, group, priority))", new = ".map(|group| republish_job(params, group, priority * 0))" },
+  { old = ".with_priority(child.priority())", new = ".with_priority(0)" },
 ]
 caught_by = [
   { program = "worker_pg", test = "torrents_that_a_sole_worker_cannot_reproduce_fail_once_and_alone", message = '("pending", 0, 2, 0)' },
-]
-
-[[bugs]]
-name = "the job for what failed has the priority of the old job, unlike in Go"
-file = "crates/bitmagnet-processor/src/writer_plan.rs"
-edits = [
-  { old = "    let retry = retry_job(request, plan)?;\n", new = """
-    let retry = retry_job(request, plan)?.map(|mut job| {
-        job.priority = priority;
-        job
-    });
-""" },
-]
-caught_by = [
-  { program = "worker_pg", test = "organic_retry_jobs_carry_the_resolved_workflow_and_the_mode_and_flags", message = "left: 10 right: 0" },
 ]

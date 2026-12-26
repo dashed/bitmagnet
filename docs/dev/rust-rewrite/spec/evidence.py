@@ -7,6 +7,7 @@ something ran and was refused.
 """
 
 import json
+import posixpath
 import re
 import tomllib
 from fnmatch import fnmatchcase
@@ -379,7 +380,8 @@ def bugs_for_tests(name):
         for catch in bug.unproven:
             folder = proof_controls.folder_of(bug)
             lines |= {f"proof {proof_controls.promises(folder)[name]}" for name in catch.loses}
-        yield f"bitmagnet-rs/{bug.file}", lines
+        # A role is beside the workspace.
+        yield posixpath.normpath(f"bitmagnet-rs/{bug.file}"), lines
 
 
 @cache
@@ -395,6 +397,15 @@ def planted(listed):
     except SystemExit as why:
         return (), str(why)
     return (bugs, None) if bugs else ((), "it is empty")
+
+
+@cache
+def without_a_test():
+    """[(its file, the bug, its list)] of those that no test notices yet, in any list."""
+    import planted_bugs
+    return [(f"bitmagnet-rs/{bug.file}", bug.name, f"planted/{path.name}")
+            for path in sorted(planted_bugs.LISTS.glob("*.toml")) for bug in planted_bugs.read(path.stem).bugs
+            if bug.no_test_yet]
 
 
 def noticed(listed, files, lines):

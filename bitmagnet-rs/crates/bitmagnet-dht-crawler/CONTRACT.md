@@ -75,20 +75,20 @@ Rust-consumer checkpoint is `7c49c4be0a5d8465d234b4c63d2ac5bf190572ca`.
 The scraped-source route checkpoint is
 `a76591e92430ceb65fc7eb62af4ffbbaa791dad7`. The frozen Go scrape-oracle
 checkpoint is `c6b365ab0a62000351baf76ec78cfca38506b5ee`, and its fixture SHA-256
-is `326c07c3799b5e9dccb91b6d74cfd218712a2f0aaf4155a6c868e3f8af48414c`.
+is `67f18a4f6dc7be5fd9bfd12735475e076bedca342937cd43f6a438fe4eaaa25b`.
 The owned scrape-worker checkpoint is
 `c9921be38a9d68a9812d4647bf1c33b74812ad5f`, and its strict Rust-consumer
 checkpoint is `6f45f7b6eeb29b0c3d41c327246d9a27df0f5ac5`.
 The frozen Go request-metainfo oracle checkpoint is
 `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`, and its fixture SHA-256 is
-`7f5c919d9c6f74e289893bba573b13def5b7b1ccad6a84da6b2d017a71e40b84`.
+`24f4da064873e152fd197155f763122905926c2689021730142cb7c72aa02c83`.
 The executable Go peer-wire requester oracle checkpoint is
 `7fa9c4ad6da0aa2188b185a0f02c2501b73facee`, and
 `testdata/parity/dht/metainfo_requester.jsonl` has SHA-256
 `759df1c66a6501a09f8e3bda9879ecbe7c2a88cfa9d7e2d077bc263d640a51ff`.
 The frozen Go source-persistence oracle checkpoint is
 `445385c62be25e221dfb8b8f3efe9a25abd0b364`, and its fixture SHA-256 is
-`3a8886c57e072e979904995083f7ee0c795de129cd3946cf993c80a820c4bb7b`.
+`eb373bbca1d36a5c0418b5803fe817a6cdcb5059d3448483289e764d9659e1e7`.
 Its recorded contract checkpoint is
 `ad4b62c4d699fb6cd601f69fe289d00c2574f2da`. The owned source-persistence
 worker checkpoint is `600e8e7e4eeff4c8427130c8bd1f1566834ad883`, and its strict
@@ -144,15 +144,25 @@ filter-produced duplicates remain visible to the lookup. It returns
 `DhtTorrentTriageRow` values containing the info hash, `FilesStatus`, optional
 file count, optional DHT seeder and leecher counts, and an optional DHT update
 timestamp in Unix microseconds. Duplicate rows are accepted and the final row
-for a hash wins. Both async collaborators return
-`TriageCollaboratorError = Box<dyn Error + Send + Sync + 'static>`.
+for a hash wins.
+
+**An error of either says which of two things it is** (`DhtLookupError`):
+
+- `NoAnswer`: the database is silent, out of reach, too slow, lacks a right, or its
+  filter is damaged. That says nothing about the question. The worker asks the same
+  again (`questions.rs`), after a pause of one second that doubles up to 30, for as
+  long as it takes. The batch waits, the queues before it fill up, and `no_answer_for`
+  says for how long. Nothing is dropped. Go drops the batch.
+- `Unusable`: the answer would be the same the next time, such as a row that can't be
+  read. The batch is dropped and counted, as in Go.
 
 A torrent of versions 1 and 2 at once has two info hashes, and the DHT knows it
 under both. `DhtTorrentTriageLookup::saved_under_other_hash` is asked once for each
 batch, about the hashes that `lookup` has found no row for. The torrents that it
 names are neither asked for nor scraped, also if their files are missing: what
 comes for the other hash would not be saved. They count as `known_other_name`.
-After an error nothing is left out, and `other_hash_lookup_failures` counts it. The
+After an unusable answer nothing is left out, and `other_hash_lookup_failures` counts
+it. The
 rules are in `docs/dev/rust-rewrite/spec/torrent_two_names.spock`, and
 `drive-two-names-rust.sh` holds the triage and the save against them.
 
@@ -177,7 +187,9 @@ memory.
   in memory until the next flush. So a stop has nothing to save, and a kill loses
   nothing.
 
-An error of either goes to the worker as the collaborator's error.
+The question has one time limit, for a connection and the answer: 60 seconds. After any
+error of the filter nobody can say which hashes are blocked, so it is always `NoAnswer`.
+An error of the deletion goes to the worker as it is.
 
 ### Offline concrete composition proof
 
@@ -343,9 +355,12 @@ The stage itself has four steps:
 2. **Lookup.** It asks which v2 hashes of the batch the database has, in calls
    of up to 1,000 sorted hashes without repeats. The v2 index of the database is
    not unique, so one hash can have several rows. The smallest info hash counts
-   then, while Go takes the row that happens to come last. After an error, or an
-   answer with a hash that nobody asked for, that answer is thrown away and the
+   then, while Go takes the row that happens to come last. After an unusable answer,
+   or one with a hash that nobody asked for, that answer is thrown away and the
    remaining calls are left out. What is not known counts as new.
+   While there is no answer at all, it asks the same again and the batch waits, as in
+   [triage](#public-rust-boundary). That goes for the filter of blocked torrents too:
+   nothing is saved of which nobody knows whether it is blocked.
 3. **Write.** The writer tries to save the batch, also when no torrent of it can
    be saved. If that fails, the batch is tried again or halved, as below.
 4. **Scrape.** Once the writer has said that a part is saved, its torrents go
@@ -354,8 +369,10 @@ The stage itself has four steps:
    saved. If the next stage has ended, that is counted, and the batches after it
    are saved all the same.
 
-`batch_write.rs` has what the writer's answer means, for this stage and the one
-that saves sources. The writer tries once, and says why that has failed:
+Whether a batch is saved again, halved or given up is the business of
+`SavesInParts` in `bitmagnet-db`. `batch_write.rs` has the crawler's side of it, for
+this stage and the one that saves sources: the books and the counters. The writer
+tries once, and says why that has failed (`SaveError`):
 
 | Answer           | What it means                             | What the stage does                                                                            |
 | ---------------- | ----------------------------------------- | ---------------------------------------------------------------------------------------------- |
@@ -363,15 +380,15 @@ that saves sources. The writer tries once, and says why that has failed:
 | `Rejected`       | it has something that can't be saved      | halves it. One item by itself is rejected                                                      |
 | `TooMuch`        | it needs more time or memory than it gets | halves it. One item by itself is given up                                                      |
 | `Failed`         | says little about the batch               | tries the same again. After the third time it is halved, or rejected if it is one item         |
-| `OutcomeUnknown` | all of it is saved, or nothing            | as after `Failed`, but the batch stays whole and ends as unknown, whatever a later answer says |
+| `Unknown`        | all of it is saved, or nothing            | as after `Failed`, but no torrent of it is rejected or given up any more: it ends as unknown   |
 
 - **Before a torrent is given up that the database hasn't refused, the database
   has to save something else** (`can_save`). If it can't, the failure doesn't
   count, and the batch waits as after `Busy`. This is asked after the try, so a
   database that has just got stuck is noticed.
 - **Meanwhile the stage takes no new batch.** Its queue fills up, and
-  `not_saving_for` says for how long nothing could be saved.
-- **Sources are not saved again after `OutcomeUnknown`.** Each time counts as
+  `not_saving_for` says for how long nothing could be saved, or no answer came.
+- **Sources are not saved again after `Unknown`.** Each time counts as
   one more time that the torrent was seen.
 - The pause before the next try is one second, then twice as long each time, up to
   30 seconds.
@@ -379,7 +396,7 @@ that saves sources. The writer tries once, and says why that has failed:
 A stage can't scrape without a confirmed save, as the plan gives out its scrapes
 only for a `Saved`, which only that module makes. It can't count wrong either: the
 number of torrents comes from the books of the stage. PostgreSQL's answers become
-the five above in one place, `pg_save.rs`.
+the five above in one place, `save_error.rs` in `bitmagnet-db`.
 
 When the time is up, everything is dropped where it waits, and counted by what was
 known by then:
@@ -387,7 +404,7 @@ known by then:
 | Where the batch was                                                 | Its torrents count as                                                                      |
 | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
 | filling up, or being looked up                                      | `shutdown_preplan_dropped`, without the blocked ones if they are known                     |
-| being written, or waiting for the next try after an unknown outcome | `shutdown_write_abandoned`: they may be saved or not                                       |
+| being written, or waiting for the next try, and some may be saved   | `shutdown_write_abandoned`: they may be saved or not                                       |
 | waiting for the next try                                            | `shutdown_preplan_dropped`                                                                 |
 | saved, waiting for room at the scrapes                              | `projected_persisted`. Only the scrapes that are left count as `shutdown_scrape_abandoned` |
 
@@ -429,7 +446,8 @@ as 32 raw bytes. This array bind is a Rust SQL-construction delta from Go's
 dynamic `IN` list with the same intended non-null membership behavior.
 
 The query deliberately has no `ORDER BY`, `DISTINCT`, grouping, limiting,
-canonicalization, chunking, retry, or explicit transaction. It returns every
+canonicalization, chunking, or retry. It is a read with one time limit of 60 seconds,
+for a connection and the answer (`bitmagnet_db::Reader`). It returns every
 matching table row; `info_hash_v2` has a deliberately non-unique plain index.
 The worker remains responsible for deterministic duplicate collapse,
 foreign-row validation, partial-prefix fail-open behavior, suffix skipping, and
@@ -471,7 +489,7 @@ until the commit, and one that runs gets a copy.
 - `lock`, for each lock that somebody else has. The answer is `Busy`.
 - `answer`, for how much later than it should an answer may come. Then the
   connection is closed, not used again. After a statement that is `Failed`, and
-  after the `COMMIT` it is `OutcomeUnknown`. So is an answer of `40003` to the
+  after the `COMMIT` it is `Unknown`. So is an answer of `40003` to the
   `COMMIT`, "statement completion unknown".
 
 **What PostgreSQL's code says about the batch:**
@@ -640,8 +658,8 @@ cancels that future and classifies its unique projected records as
 writer that completed with an explicitly unknown outcome because dropping a
 future cannot establish what a remote backend did.
 
-`DhtBatchWriteError::Rejected` proves that no writer-eligible effect from the
-batch committed. `OutcomeUnknown` preserves atomic no-proper-subset
+`SaveError::Rejected` proves that no writer-eligible effect from the
+batch committed. `Unknown` preserves atomic no-proper-subset
 semantics but means none or all eligible effects may have committed, for
 example when a remote `COMMIT` succeeds before its acknowledgement is lost.
 `Ok` confirms the transaction, and names the torrents whose sources were left out
@@ -690,7 +708,7 @@ state.
 
 The strict consumer pins
 `testdata/parity/dht/dht_crawler_persist_sources.jsonl` at SHA-256
-`3a8886c57e072e979904995083f7ee0c795de129cd3946cf993c80a820c4bb7b`,
+`eb373bbca1d36a5c0418b5803fe817a6cdcb5059d3448483289e764d9659e1e7`,
 requires exactly four LF-terminated rows in order, and recursively denies
 unknown fields across all twenty fixture schema shapes. Its execution
 partition is one `SOURCE_ONLY` row, two `RUNTIME_EXACT` rows, and one
@@ -742,7 +760,7 @@ PostgreSQL may also write the rows in the order of `torrents`, where two scrapes
 deadlock. The torrents are locked in the order in which the adapter sends them, which
 is that of the info hashes too.
 
-The transaction and its limits are the same as for torrents. After `OutcomeUnknown`
+The transaction and its limits are the same as for torrents. After `Unknown`
 the sources are not saved again, since each time counts `seen_count` up, and the next
 scrape brings the numbers anyway.
 
@@ -808,7 +826,7 @@ At quiescent normal EOF, the exact statistics equations are:
 
 ```text
 dequeued = queries_started = tasks_completed
-queries_started = queries_succeeded + queries_failed
+queries_started = queries_succeeded + queries_failed + queries_not_sent
 put_node_commands = queries_succeeded
 drop_addr_commands = queries_failed
 queries_succeeded = responses_without_peers + responses_with_peers
@@ -894,7 +912,7 @@ At quiescent normal EOF, the exact statistics equations are:
 
 ```text
 dequeued = queries_started = tasks_completed
-queries_started = queries_succeeded + queries_failed
+queries_started = queries_succeeded + queries_failed + queries_not_sent
 put_node_commands = queries_succeeded
 drop_addr_commands = queries_failed
 recursive_nodes
@@ -1005,8 +1023,9 @@ peer_occurrences
   = request_attempts_failed
   + request_attempts_succeeded
   + peer_occurrences_skipped
+  + peer_occurrences_busy
 request_attempts_started
-  = request_attempts_failed + request_attempts_succeeded
+  = request_attempts_failed + request_attempts_succeeded + request_attempts_busy
 request_attempts_succeeded = allowed + banned
 tasks_completed = empty_peers_dropped + all_peers_failed + allowed + banned
 banned = block_calls_started = block_succeeded + block_failed_ignored
@@ -1025,10 +1044,12 @@ peer_occurrences
   = request_attempts_failed
   + request_attempts_succeeded
   + peer_occurrences_skipped
+  + peer_occurrences_busy
   + shutdown_peer_occurrences_dropped
 request_attempts_started
   = request_attempts_failed
   + request_attempts_succeeded
+  + request_attempts_busy
   + shutdown_request_attempts_cancelled
 request_attempts_succeeded
   = allowed
@@ -1076,18 +1097,23 @@ connect or I/O and starts no retry or detached task.
 
 The taskless downstream composition installs one shared outer rate-limiting
 decorator in front of this requester. It keys on the remote IP string without
-the port, starts each key with a burst of four, refills one token every 500
-milliseconds, bounds the lazy cache at 1,000 keys, and replaces entries after
-a fixed 20-second insertion TTL. The wait occurs before IPv4 validation and
-before the inner six-second request timeout begins, matching Go's wrapper
-order. Clones share the cache; separate compositions do not. Dropping a blocked
-request cancels its pending reservation as far as later reservations permit,
-and lazy expiry owns no cleanup task.
+the port, and admits four requests at once and one every 500 milliseconds. An
+address is remembered until it has all its tokens again. A request that would have
+to wait for longer than a second is refused at once with
+`DhtRateLimitWaitError::WouldExceedDeadline`, so an address never keeps more than two places of
+workers with waiting. The wait occurs before IPv4 validation and before the inner
+six-second request timeout begins, matching Go's wrapper order. Clones share the
+limiter; separate compositions do not. Dropping a blocked request gives its place
+back, unless somebody else has asked for a later one.
 
-The requester accepts only `SocketAddr::V4`; IPv6 is rejected before socket
-construction. `Reach::Public.connect` in `bitmagnet-dht` opens the connection.
-It refuses an address that isn't public, enables `TCP_NODELAY` and zero linger,
-and only then connects, within the time for that. The requester does not
+A busy peer was not asked. It gets a second turn after the other peers of the
+torrent, and if it is busy then too, it counts as `peer_occurrences_busy`, and not
+as a failed request.
+
+Every peer has to pass the requester's `Door` of `bitmagnet-dht`. It refuses IPv6
+and each address that isn't public before there is a socket, and counts them. Only
+an address that has passed gets a connection, with `TCP_NODELAY` and zero linger,
+within the time for that. The requester does not
 resolve DNS. Every wire write uses `write_all`, so partial writes are
 completed and actual I/O failure is typed without reproducing Go's controlled
 short-writer panic.
@@ -1147,9 +1173,9 @@ identity, or transport fragmentation scheduling.
 
 `PgDhtTorrentTriageLookup::new` wraps a cheap clone of an already configured,
 application-owned `PgPool` and implements `DhtTorrentTriageLookup`. It neither
-creates nor closes the pool, starts tasks, retries queries, opens an explicit
-transaction, nor imposes a statement timeout. An empty input returns without
-accessing the pool.
+creates nor closes the pool, starts tasks, nor retries queries. Each query is a read
+with one time limit of 60 seconds, for a connection and the answer
+(`bitmagnet_db::Reader`). An empty input returns without accessing the pool.
 
 The static query projects the six Go triage columns. It keeps source `dht` in
 the `LEFT JOIN` predicate so torrents without a DHT source row remain visible,
@@ -1171,8 +1197,8 @@ lengths and negative counts is intentional fail-closed Rust hardening: Go's
 scanners copy hash bytes and cast signed counts more permissively. Missing
 left-joined counts and timestamp remain `None`; the worker treats a missing
 timestamp as scrape-eligible, while the strict Go oracle does not cover that
-nullable timestamp path. SQLx and decode failures remain typed `DbError`
-values behind the collaborator error boundary.
+nullable timestamp path. A row that can't be decoded makes the answer `Unusable`. So
+does a value that PostgreSQL refuses. After any other error there is no answer.
 
 The adapter tests freeze the exact SQL string, source and array binding model,
 occurrence preservation, enum/count/hash/timestamp conversion, nullable join
@@ -1279,7 +1305,7 @@ retains the whole vector.
 
 The eight-line fixture is
 `testdata/parity/dht/dht_crawler_get_peers.jsonl`, with SHA-256
-`742ac43be446d14665028737df2fc7f9a84c2a3e364f87843ef57df0cc2c6ad7`.
+`fb04c22b2aabeed7a33c6a87425cb28ecec862ee765e75bdaa5354787b13b6c8`.
 It fixes one source-only row, three exact runtime rows, three deliberate
 Rust-owned-shutdown-delta rows, and one Go-only lane-error row. Runtime rows
 execute the actual `runGetPeers` and `requestPeersForHash` through a manual
@@ -1315,7 +1341,8 @@ It deliberately differs at the surrounding ownership boundary:
   SQLx lookup and persistent-manager adapters, and proves their public
   construction in an offline test, but not a live PostgreSQL or production
   application composition;
-- collaborator failures are counted, drop only the current batch, and continue
+- a database that doesn't answer is asked again, and the batch waits, while Go drops
+  the batch. Unusable answers are counted, drop only the current batch, and continue
   without claiming Go log delivery;
 - shutdown, input EOF, and both downstream closures have typed results and
   exact suffix accounting;
@@ -1357,11 +1384,44 @@ caller can forget it:
   once.
 
 Go counts how many peers it has asked for each hash, in the histogram
-`bitmagnet_dht_crawler_peers_asked`. This port has the sums only.
+`bitmagnet_dht_crawler_peers_asked`. If nobody had the metadata, its result is the
+first of these that fits: `time` if the time was up, `no_room` if there was no
+memory for what one of the peers sent, `busy` if too many waited for the address of
+a peer in both of its turns, and `none`. This port has the sums only. A hash whose
+time was up counts as `out_of_time`, whatever else was in the way, and any other as
+`all_peers_failed`. In both programs, a hash for which there was no memory gets
+another turn, also after its time was up.
 
 The strict consumers replay rows in which none of these limits is reached.
 
 ## Lifecycle, cancellation, and accounting
+
+### Which hashes of a sample are looked up
+
+`DhtTriedInfoHashes` in bitmagnet-dht decides that, and only that. A hash that went on a
+short time ago doesn't go on again. With `DHT_CRAWLER_REST_FAILED_HASHES` a hash whose
+lookup failed rests as well, 1, 2, 4 and then 6 hours after one more failure each, 6
+hours at once if its metadata can't be read, and 10 minutes if too many others waited for
+its peers. The stages of get-peers and of the metadata say how each lookup ends. They say
+nothing of one that the stop of the crawler ends, or of one for which nobody was asked.
+
+| Value | Which hashes rest |
+| --- | --- |
+| `none` | None. This is the default, and nothing more is remembered |
+| `count` | None, but failures are remembered and counted |
+| `half` | One quarter for everybody and one for the address that named them, by the last two bits of the hash |
+| `all` | All, whoever names them |
+| `all_by_address` | All, but only for the address that has named them |
+
+What is remembered takes 128 MiB, however many hashes there are. If a bucket of it is
+full, the hash whose rest is over first is forgotten, and is only looked up sooner.
+
+`bitmagnet_dht_crawler_sampled_hashes_total` counts hashes of samples by group and by what
+became of them, and `bitmagnet_dht_crawler_lookups_by_history_total` counts lookups by
+group, earlier failures and end. Neither has a value without the setting.
+
+This crawler still asks a node again soon if any of its hashes goes on, also one that
+failed before.
 
 ### How many places the stages have
 
@@ -1646,7 +1706,7 @@ whitespace checks. Those gates use no live PostgreSQL instance.
 
 Go oracle checkpoint `c6b365ab0a62000351baf76ec78cfca38506b5ee`
 generated `testdata/parity/dht/dht_crawler_scrape.jsonl` with SHA-256
-`326c07c3799b5e9dccb91b6d74cfd218712a2f0aaf4155a6c868e3f8af48414c`.
+`67f18a4f6dc7be5fd9bfd12735475e076bedca342937cd43f6a438fe4eaaa25b`.
 It contains exactly eight ordered rows:
 
 1. `production_source_factory_and_lifecycle_contract` (`SOURCE_ONLY`) pins the
@@ -1725,7 +1785,7 @@ the oracle checkpoint.
 Go oracle checkpoint `445385c62be25e221dfb8b8f3efe9a25abd0b364`
 generated `testdata/parity/dht/dht_crawler_persist_sources.jsonl` with
 SHA-256
-`3a8886c57e072e979904995083f7ee0c795de129cd3946cf993c80a820c4bb7b`.
+`eb373bbca1d36a5c0418b5803fe817a6cdcb5059d3448483289e764d9659e1e7`.
 It contains exactly four ordered, recursively strict-ready rows:
 
 1. `production_source_factory_batcher_lifecycle_model_sql_and_schema_contract`
@@ -1824,7 +1884,7 @@ documented above. They do not retroactively execute Go `runPersistSources`.
 Go oracle checkpoint `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`
 generated `testdata/parity/dht/dht_crawler_request_meta_info.jsonl` with
 SHA-256
-`7f5c919d9c6f74e289893bba573b13def5b7b1ccad6a84da6b2d017a71e40b84`.
+`24f4da064873e152fd197155f763122905926c2689021730142cb7c72aa02c83`.
 It contains exactly eight ordered rows:
 
 1. `production_source_factory_and_lifecycle_contract` (`SOURCE_ONLY`) pins the

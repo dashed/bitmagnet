@@ -1,6 +1,6 @@
 % Only a lost commit says that an outcome is unknown.
 %
 % Whoever gets that answer must not try again as if nothing was saved. So the error is made in one place, from what
-% the transaction says.
-door("bitmagnet_db::save_error::SaveError::Unknown", "nobody").
+% the transaction says. The crawler only looks at it.
+door("bitmagnet_db::save_error::SaveError::Unknown", "crates/bitmagnet-dht-crawler/src/batch_write.rs").
 names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)

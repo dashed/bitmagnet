@@ -8,7 +8,7 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response as AxumResponse};
 use axum::routing::get;
 use axum::Router;
-use bitmagnet_search_query::{SearchQueryError, SearchResultItem, TorznabSearchParams};
+use bitmagnet_search_query::{NewestPage, SearchQueryError, TorznabSearchParams};
 
 use crate::config::{Config, Profile};
 use crate::mapping::to_search_params;
@@ -23,10 +23,7 @@ const XML_CONTENT_TYPE: &str = "application/xml; charset=utf-8";
 /// handler tests use an in-memory implementation.
 #[async_trait]
 pub(crate) trait SearchClient: Send + Sync + 'static {
-    async fn search(
-        &self,
-        params: TorznabSearchParams,
-    ) -> Result<Vec<SearchResultItem>, SearchQueryError>;
+    async fn search(&self, params: TorznabSearchParams) -> Result<NewestPage, SearchQueryError>;
 }
 
 struct ServiceState<C> {
@@ -110,7 +107,16 @@ where
         Err(error) => return xml_response(error.to_xml()),
     };
     let rows = match state.client.search(params).await {
-        Ok(rows) => rows,
+        Ok(NewestPage::Items { items, .. }) => items,
+        Ok(NewestPage::Behind) => {
+            let behind = TorznabError {
+                code: 201,
+                description: "incorrect parameter (offset): this page is behind the newest hits, \
+                              and a search for words lists no others"
+                    .to_owned(),
+            };
+            return xml_response(behind.to_xml());
+        }
         Err(error) => {
             return plain_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -149,7 +155,7 @@ mod tests {
     use axum::body::{to_bytes, Body};
     use axum::http::{header, Request, StatusCode};
     use bitmagnet_search_query::{
-        ContentRef, ContentType, Criteria, Episodes, SearchQueryError, SearchResultItem,
+        ContentRef, ContentType, Criteria, Episodes, NewestPage, SearchQueryError,
         TorrentContentAttribute, TorznabSearchParams, VideoResolution,
     };
     use tower::ServiceExt;
@@ -177,12 +183,15 @@ mod tests {
         async fn search(
             &self,
             params: TorznabSearchParams,
-        ) -> Result<Vec<SearchResultItem>, SearchQueryError> {
+        ) -> Result<NewestPage, SearchQueryError> {
             self.calls
                 .lock()
                 .expect("mock call lock is not poisoned")
                 .push(params);
-            Ok(Vec::new())
+            Ok(NewestPage::Items {
+                items: Vec::new(),
+                left_out: false,
+            })
         }
     }
 
@@ -193,8 +202,20 @@ mod tests {
         async fn search(
             &self,
             _params: TorznabSearchParams,
-        ) -> Result<Vec<SearchResultItem>, SearchQueryError> {
+        ) -> Result<NewestPage, SearchQueryError> {
             Err(SearchQueryError::TimedOut)
+        }
+    }
+
+    struct FarBehind;
+
+    #[async_trait]
+    impl SearchClient for FarBehind {
+        async fn search(
+            &self,
+            _params: TorznabSearchParams,
+        ) -> Result<NewestPage, SearchQueryError> {
+            Ok(NewestPage::Behind)
         }
     }
 
@@ -385,6 +406,21 @@ mod tests {
             assert_eq!(body, expected.to_xml().expect("error XML renders"), "{uri}");
             assert!(client.calls().is_empty(), "{uri}");
         }
+    }
+
+    /// To a client, an empty feed would say that there is nothing more.
+    #[tokio::test]
+    async fn a_page_behind_the_hits_that_are_ranked_is_an_error() {
+        let uri = "/torznab/?t=search&q=a&offset=10000";
+        let (status, headers, body) = get(uri, Arc::new(FarBehind)).await;
+        assert_eq!(status, StatusCode::OK);
+        let content_type = headers
+            .get(header::CONTENT_TYPE)
+            .map(|value| value.as_bytes());
+        assert_eq!(content_type, Some(XML_CONTENT_TYPE.as_bytes()));
+        let body = String::from_utf8(body).expect("text");
+        assert!(body.contains("<error error=\"201\""), "{body}");
+        assert!(!body.contains("<channel>"), "{body}");
     }
 
     #[tokio::test]

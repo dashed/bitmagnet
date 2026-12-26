@@ -683,6 +683,7 @@ mod tests {
     async fn a_node_that_was_not_asked_stays_in_the_table() {
         let (input, mut core, stats, table, _, _persist_receiver, _discovery_receiver) = core(1, 1);
         let _ = table.put_node(node(9));
+        let _ = table.put_node(node(9));
         let request = DhtInfoHashTriageRequest {
             info_hash: id(7),
             source_node_addr: node(9).addr,
