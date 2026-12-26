@@ -489,7 +489,7 @@ fn expected_ast_digests() -> BTreeMap<String, String> {
             ),
             (
                 "blocking.manager.flush",
-                "99dc42caddbf85a0dcb3ff138a107446b55169da26e5447e67a99c151137310d",
+                "34b1ea88d5ba8c16170614a9bbec744c5c3623efc4592137939835476fe05858",
             ),
             (
                 "blocking.manager.shouldFlush",
