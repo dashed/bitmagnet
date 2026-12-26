@@ -35,7 +35,7 @@ type PathEntry =
     };
 
 const EMPTY_PATH_GROUPS: PathGroup[] = [];
-/** The servers suggest nothing for less, and nobody types more. */
+/** Start at three characters and stop at the API limit. */
 const SUGGESTED_LENGTHS = { max: 128, min: 3 };
 
 function normalizePrefix(value: string) {
@@ -213,9 +213,9 @@ export default function PathBrowseView() {
     navigateToPrefix(nextPrefix);
   }
 
-  const canSuggest =
-    normalizedDebouncedPrefix.length >= SUGGESTED_LENGTHS.min &&
-    normalizedDebouncedPrefix.length <= SUGGESTED_LENGTHS.max;
+  // The API counts Unicode code points. A character can take two UTF-16 code units.
+  const length = Array.from(normalizedDebouncedPrefix).length;
+  const canSuggest = length >= SUGGESTED_LENGTHS.min && length <= SUGGESTED_LENGTHS.max;
   const {
     answer: suggested,
     isError: isTypeaheadError,
