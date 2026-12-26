@@ -2522,7 +2522,8 @@ and with all packets lost, either during a batch or while no question is open.
 
 Both crawlers must save again by themselves afterwards, and answer other nodes in the meantime. After a silence
 that begins right behind the `COMMIT`, "saved" and "unknown" are both right, and "not saved" is wrong. What a
-crawler called saved must be in the database.
+crawler called saved must be in the database. Ours must also save everything that peers had given it before. Go
+may give up a batch after three tries.
 
 `lost_client.rs` asks PostgreSQL alone how long it keeps the locks of a client that it can't reach any more. Which
 of its settings ends that depends on what it was doing.
