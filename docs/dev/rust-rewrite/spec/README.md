@@ -1389,6 +1389,7 @@ has its second statement at a time. They get on one after the other, and not all
 In the `test` blocks, Spock picks who asks, who gets late, which statement answers or fails, and who
 leaves. The driver has a real `Racer` do it on PostgreSQL. The statements wait for locks that the driver
 holds. After each step it reads from `pg_stat_activity` what runs, and compares that with the model.
+Two of the blocks only have the few steps that lead to a second statement that loses or fails.
 `racer_pg.rs` has what the model leaves out: the time limit, a statement that ignores the request to
 end, and that the next read finds the connections as they were.
 

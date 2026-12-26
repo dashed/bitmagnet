@@ -625,6 +625,8 @@ model lock_order::driven_by_three                     ok
 model two_statements::two_statements                          ok
 model two_statements::two_statements_with_two_connections     ok
 model two_statements::two_statements_with_one_connection      ok
+model two_statements::a_second_loses                          ok
+model two_statements::a_second_fails                          ok
 model two_statements::bug_only_if_one_is_free                 invariant State::whoever_is_late_gets_help
 model two_statements::bug_waits_in_front_of_others            invariant State::a_read_waits_only_for_reads
 model two_statements::bug_never_a_second                      invariant State::whoever_is_late_gets_help
@@ -1128,6 +1130,8 @@ driver lock_order::bug_real_claim_is_forgotten             works  diverges
 driver two_statements::the_racer                       works  ok in 40 runs, 5 of 5 actions
 driver two_statements::the_racer_with_one_connection   works  ok in 10 runs, 5 of 5 actions
 driver two_statements::the_racer_with_two_connections  works  ok in 10 runs, 5 of 5 actions
+driver two_statements::a_second_statement_loses        works  ok in 3 runs, 3 of 3 actions
+driver two_statements::a_second_statement_fails        works  ok in 3 runs, 3 of 3 actions
 
 driver lost_replies::real_worker                                  works  ok in 54 runs, 10 of 10 actions
 driver lost_replies::real_worker_after_a_deletion                     works  ok in 54 runs, 7 of 7 actions
