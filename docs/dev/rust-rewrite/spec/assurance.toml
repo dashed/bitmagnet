@@ -1031,7 +1031,6 @@ needs = ["[#52](https://github.com/dashed/bitmagnet/issues/52)"]
   "bitmagnet-blocking/src/filter.rs",
   "bitmagnet-commit-trace/src/observer.rs",
   "bitmagnet-content-search/src/pg.rs",
-  "bitmagnet-graphql/src/schema/metrics.rs",
   "bitmagnet-graphql/src/schema/queue_mutations.rs",
   "bitmagnet-graphql/src/schema/torrent_tag_mutations.rs",
   "bitmagnet-processor/src/load.rs",

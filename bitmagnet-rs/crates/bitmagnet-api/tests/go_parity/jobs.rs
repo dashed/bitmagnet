@@ -30,12 +30,12 @@ const JOBS: &str = "query($input: QueueJobsQueryInput!) {
 }";
 
 /// How long Go, Rust and the triggers let a job be kept.
-const AS_ALL_JOBS: &str = "168 hours";
+pub(crate) const AS_ALL_JOBS: &str = "168 hours";
 
 /// Those that Go counts.
 const KNOWN: [&str; 2] = ["process_torrent", "process_torrent_batch"];
-const QUEUES: &[&str] = &["process_torrent", "process_torrent_batch", "other", "é a"];
-const STATUSES: &[&str] = &["pending", "retry", "failed", "processed"];
+pub(crate) const QUEUES: &[&str] = &["process_torrent", "process_torrent_batch", "other", "é a"];
+pub(crate) const STATUSES: &[&str] = &["pending", "retry", "failed", "processed"];
 #[rustfmt::skip]
 const PAYLOADS: &[&str] = &[
     "{}", "[]", "null", r#"{"b":1,"a":[1.50,"é\u0001\"\\"],"b":2}"#, r#"{"InfoHashes":["0101"]}"#,
@@ -49,18 +49,18 @@ const MOMENTS: &[i64] = &[
 ];
 
 #[derive(Debug, Clone, PartialEq)]
-struct Job {
-    id: String,
-    queue: &'static str,
-    status: &'static str,
+pub(crate) struct Job {
+    pub(crate) id: String,
+    pub(crate) queue: &'static str,
+    pub(crate) status: &'static str,
     payload: &'static str,
     priority: i32,
     retries: i32,
     max_retries: i32,
-    run_after: i64,
-    ran_at: Option<i64>,
+    pub(crate) run_after: i64,
+    pub(crate) ran_at: Option<i64>,
     error: Option<&'static str>,
-    created_at: i64,
+    pub(crate) created_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -90,7 +90,7 @@ fn scenario(g: &mut Source) -> Scenario {
     Scenario { jobs, asked }
 }
 
-fn job(g: &mut Source) -> Job {
+pub(crate) fn job(g: &mut Source) -> Job {
     Job {
         id: format!("{:03}", g.int(0..=999_u32)),
         queue: g.pick(QUEUES),
@@ -155,7 +155,7 @@ impl Job {
     }
 
     /// `kept` is an interval of PostgreSQL. For it, seven days are not the same as 168 hours.
-    async fn write(&self, pool: &PgPool, kept: &str) -> sqlx::Result<()> {
+    pub(crate) async fn write(&self, pool: &PgPool, kept: &str) -> sqlx::Result<()> {
         sqlx::query(
             "INSERT INTO queue_jobs (id, fingerprint, queue, status, payload, priority, retries, \
              max_retries, run_after, ran_at, error, created_at, archival_duration) \
