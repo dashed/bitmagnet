@@ -333,7 +333,8 @@ fn line(source: &str, line: &Value) -> Result<Vec<u8>> {
         .position(|name| torrent == Some(&json!(name)));
     let index = index.context("a torrent of the model")?;
     let mut fields = json!({
-        "infoHash": format!("{index:040x}"),
+        // One of zeros would be none.
+        "infoHash": format!("01{index:038x}"),
         "name": format!("torrent {index}"),
         "size": 1,
         "source": source,

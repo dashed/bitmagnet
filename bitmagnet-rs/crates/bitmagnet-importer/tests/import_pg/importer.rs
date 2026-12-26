@@ -220,8 +220,10 @@ impl Importer {
 
     /// Ends it as `SIGKILL` would: at once, with all its connections.
     pub(super) async fn kill(self, database: &Database) {
-        self.task.abort();
-        let _ = self.task.await;
+        if self.verdict.is_none() {
+            self.task.abort();
+            let _ = self.task.await;
+        }
         self.proxy.cut().await;
         database.no_transaction_of(&self.name).await;
     }
