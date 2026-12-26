@@ -451,6 +451,13 @@ impl Sides {
         let mut objections = Vec::new();
         if around.commit_fails && split {
             self.fail_a_commit(&mut recorder, poll, &mut objections);
+            // With another job waiting, the worker would take that one.
+            if !around.child_waits {
+                // Not recorded: the model knows no worker that leaves a job alone.
+                // `refused_settles.spock` is about that.
+                let polled = poll().expect("poll the queue");
+                assert!(polled.is_none(), "it took a job again at once: {polled:?}");
+            }
             self.restart(scenario.job.sole);
         }
 
@@ -585,10 +592,6 @@ impl Sides {
         if *recorder.image() != before {
             objections.push(Objection::Job(vec!["written by a rollback".to_owned()]));
         }
-        // Not recorded: the model knows no worker that leaves a job alone.
-        // `refused_settles.spock` is about that.
-        let polled = poll().expect("poll the queue");
-        assert!(polled.is_none(), "it took a job again at once: {polled:?}");
     }
 
     /// Changes the worker's database, on a connection of its own.
