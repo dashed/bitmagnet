@@ -23,10 +23,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use bitmagnet_db::SaveError;
 use bitmagnet_dht::{
     dht_discovery_channel, dht_get_peers_channel_with_capacity, dht_info_hash_triage_channel,
-    dht_scrape_channel_with_capacity, DhtInfoHashTriageRequest, GetPeersResult,
-    GetPeersScrapeResult, Id20, RoutingNode, ScrapeBloomFilter,
+    dht_scrape_channel_with_capacity, DhtInfoHashTriageRequest, DhtOutboundRateLimiter, Door,
+    GetPeersResult, GetPeersScrapeResult, Id20, NotAsked, RoutingNode, ScrapeBloomFilter,
 };
 use bitmagnet_metainfo::{parse_info_bytes, Info, ParsedInfo};
 use bitmagnet_model::FilesStatus;
@@ -37,7 +38,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::*;
-use crate::batch_write::{DhtBatchWriteError, DhtBatchWriter};
+use crate::batch_write::DhtBatchWriter;
 use crate::budget::{Budget, DhtHeldInfo, HELD_LIMIT};
 use crate::get_peers::DhtGetPeersWorkerCore;
 use crate::persist_source_route::dht_persist_source_channel_with_capacity;
@@ -47,10 +48,10 @@ use crate::scrape::DhtScrapeWorkerCore;
 use crate::{
     dht_request_meta_info_channel_with_capacity, DhtGetPeersWorkerStatsHandle,
     DhtInfoHashBlockFilter, DhtInfoHashBlocker, DhtInfoHashTriageConfig, DhtInfoHashTriageWorker,
-    DhtMetaInfoBanningChecker, DhtMetaInfoRequester, DhtPersistSourceWorker,
+    DhtLookupError, DhtMetaInfoBanningChecker, DhtMetaInfoRequester, DhtPersistSourceWorker,
     DhtPersistSourceWorkerConfig, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
     DhtRequestMetaInfoWorker, DhtSaveFilter, DhtScrapeWorkerStatsHandle, DhtSourceWrite,
-    DhtTorrentTransactionPlan, DhtTorrentTriageLookup, DhtTorrentTriageRow, DhtTorrentV2Lookup,
+    DhtTorrentTriageLookup, DhtTorrentTriageRow, DhtTorrentV2Lookup, DhtTorrentWrite,
     SystemDhtInfoHashTriageClock,
 };
 
@@ -263,7 +264,7 @@ struct Database {
     blocked: BTreeSet<usize>,
     /// How many of these triage asked the filter about.
     turned_away: Arc<AtomicUsize>,
-    lookups: Desk<Vec<usize>, Result<Vec<DhtTorrentTriageRow>, AnyError>>,
+    lookups: Desk<Vec<usize>, Result<Vec<DhtTorrentTriageRow>, DhtLookupError>>,
     torrent_writes: Writer,
     source_writes: Writer,
     torrents: Arc<Mutex<BTreeSet<usize>>>,
@@ -289,14 +290,14 @@ struct Writer {
 }
 
 impl Writer {
-    async fn write(&self, items: Vec<usize>, tries: u64) -> Result<(), DhtBatchWriteError> {
+    async fn write(&self, items: Vec<usize>, tries: u64) -> Result<(), SaveError> {
         let source = || Box::new(std::io::Error::other("no database"));
         let is_again = |left: u64| left.checked_sub(1);
         if (self.unheard)
             .try_update(Ordering::Relaxed, Ordering::Relaxed, is_again)
             .is_ok()
         {
-            return Err(DhtBatchWriteError::OutcomeUnknown { source: source() });
+            return Err(SaveError::Unknown(source()));
         }
         let is_refused = {
             let refused = self.refused.lock().unwrap();
@@ -315,11 +316,11 @@ impl Writer {
                     [item] => drop(refused.remove(&item)),
                     _ => refused.extend(items),
                 }
-                Err(DhtBatchWriteError::Rejected { source: source() })
+                Err(SaveError::Rejected(source()))
             }
             Wrote::Unheard => {
                 self.unheard.store(tries - 1, Ordering::Relaxed);
-                Err(DhtBatchWriteError::OutcomeUnknown { source: source() })
+                Err(SaveError::Unknown(source()))
             }
         }
     }
@@ -327,7 +328,7 @@ impl Writer {
 
 #[async_trait::async_trait]
 impl DhtInfoHashBlockFilter for Database {
-    async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, AnyError> {
+    async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, DhtLookupError> {
         let is_blocked = |hash: &Id20| self.blocked.contains(&self.items[hash]);
         let (blocked, others): (Vec<_>, Vec<_>) = info_hashes.iter().copied().partition(is_blocked);
         self.turned_away.fetch_add(blocked.len(), Ordering::Relaxed);
@@ -337,12 +338,15 @@ impl DhtInfoHashBlockFilter for Database {
 
 #[async_trait::async_trait]
 impl DhtTorrentTriageLookup for Database {
-    async fn lookup(&self, info_hashes: &[Id20]) -> Result<Vec<DhtTorrentTriageRow>, AnyError> {
+    async fn lookup(
+        &self,
+        info_hashes: &[Id20],
+    ) -> Result<Vec<DhtTorrentTriageRow>, DhtLookupError> {
         let items = info_hashes.iter().map(|hash| self.items[hash]).collect();
         self.lookups.ask(items).await
     }
 
-    async fn saved_under_other_hash(&self, _: &[Id20]) -> Result<HashSet<Id20>, AnyError> {
+    async fn saved_under_other_hash(&self, _: &[Id20]) -> Result<HashSet<Id20>, DhtLookupError> {
         Ok(HashSet::new())
     }
 }
@@ -359,18 +363,15 @@ impl DhtTorrentV2Lookup for Database {
     async fn lookup_existing_v2(
         &self,
         _: &[[u8; 32]],
-    ) -> Result<Vec<crate::DhtExistingV2Row>, AnyError> {
+    ) -> Result<Vec<crate::DhtExistingV2Row>, DhtLookupError> {
         unreachable!("no torrent here has a v2 hash")
     }
 }
 
 #[async_trait::async_trait]
-impl DhtBatchWriter<DhtTorrentTransactionPlan> for Database {
-    async fn write_batch(
-        &self,
-        plan: &DhtTorrentTransactionPlan,
-    ) -> Result<Vec<Id20>, DhtBatchWriteError> {
-        let items = plan.torrents.iter().map(|row| self.items[&row.info_hash]);
+impl DhtBatchWriter<DhtTorrentWrite> for Database {
+    async fn write_batch(&self, torrents: &[DhtTorrentWrite]) -> Result<Vec<Id20>, SaveError> {
+        let items = torrents.iter().map(|row| self.items[&row.info_hash]);
         self.torrent_writes.write(items.collect(), 3).await?;
         Ok(vec![])
     }
@@ -381,11 +382,8 @@ impl DhtBatchWriter<DhtTorrentTransactionPlan> for Database {
 }
 
 #[async_trait::async_trait]
-impl DhtBatchWriter<Vec<DhtSourceWrite>> for Database {
-    async fn write_batch(
-        &self,
-        rows: &Vec<DhtSourceWrite>,
-    ) -> Result<Vec<Id20>, DhtBatchWriteError> {
+impl DhtBatchWriter<DhtSourceWrite> for Database {
+    async fn write_batch(&self, rows: &[DhtSourceWrite]) -> Result<Vec<Id20>, SaveError> {
         let items = rows.iter().map(|row| self.items[&row.info_hash]);
         self.source_writes.write(items.collect(), 1).await?;
         Ok(vec![])
@@ -746,6 +744,7 @@ impl Crawler {
                 persist_torrent: torrent_stats,
                 persist_source: source_stats,
                 budget: Budget::new(HELD_LIMIT),
+                peers_not_asked: NotAsked::new(&DhtOutboundRateLimiter::new(), &Door::default()),
             },
             over,
             lifecycle,
@@ -950,7 +949,8 @@ impl Crawler {
                 if well {
                     Ok(items.iter().filter_map(row).collect())
                 } else {
-                    Err(failed("no database"))
+                    // Without an answer it would ask again, which is no step of the model.
+                    Err(DhtLookupError::unusable(failed("no rows")))
                 }
             },
         )
@@ -1181,6 +1181,7 @@ impl Crawler {
             scrape: self.stats.scrape.snapshot(),
             persist_source: self.stats.persist_source.snapshot(),
             budget: self.stats.budget.stats(),
+            peers_not_asked: self.stats.peers_not_asked.snapshot(),
             places: self.stats.places(),
         }
     }

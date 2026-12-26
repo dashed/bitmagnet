@@ -192,7 +192,6 @@ const zh = {
       reprocessLocalSearch: "通过本地搜索匹配内容",
       reprocessOrphansOnly: "仅处理孤立的种子",
       reprocessPending: "加入队列的任务",
-      reprocessPurge: "清除队列任务",
       title: "管理员",
     },
     facets: {

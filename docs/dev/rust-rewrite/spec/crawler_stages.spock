@@ -11,6 +11,9 @@
 // for the torrent, and SaveTorrent saves it. Scrape asks a node for the seeders of that torrent, or of
 // one whose counts are old, and SaveSource saves them.
 //
+// If the database gives Triage or SaveTorrent no answer, they ask again (`questions.rs`). That is no step
+// here: the batch stays where it is, and the stop still ends it.
+//
 // Triage sends a batch on in order. So a hash that waits for room in the queue of GetPeers holds up
 // those behind it, also the ones for Scrape. That is meant so. Go's triage waits in the same way, in an
 // order that is left to chance.
@@ -884,6 +887,20 @@ impl State {
         }
     }
 
+    // For the driven runs: every hash gets to its peers, none has the torrent, and five minutes pass.
+    action runs_out_of_time(self) -> State {
+        any {
+            any i: Item {
+                self.offer(i),
+                self.answered(GetPeers, i, true, false),
+                self.peer_failed(i),
+            },
+            self.looked_up(true),
+            self.time_passes(),
+            self.five_minutes_pass(),
+        }
+    }
+
     action stops_late(self) -> State {
         require self.offered.len() * 2 >= ITEMS;
         any {
@@ -1335,6 +1352,11 @@ model driven_with_room_for_two {
     const PEERS = 2;
 }
 
+model driven_out_of_time {
+    ..driven_with_room_for_two;
+    next = State::runs_out_of_time;
+}
+
 model busy {
     ..driven;
     const ITEMS = 24;
@@ -1391,6 +1413,15 @@ test real_crawler_with_room_for_two {
         "batch=2",
         "peers=2"
     ];
+}
+
+// Chance seldom lets the time run out while a hash is at its peers. Here that is all that happens.
+test real_crawler_out_of_time {
+    ..real_crawler_with_room_for_two;
+    model = driven_out_of_time;
+    seeds = 20;
+    // This path has no condition of its own, so the crawler refuses whatever the path refuses.
+    disabled_every = 10;
 }
 
 // In these the queues fill. The model has a step that the crawler takes too, an early stop, so none is

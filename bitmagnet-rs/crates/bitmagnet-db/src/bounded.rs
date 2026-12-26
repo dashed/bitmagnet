@@ -62,7 +62,8 @@ pub enum CommitError {
 /// Dropping the future of a query does not end the query: PostgreSQL works on, and the pool waits
 /// for it before it gives the connection to anybody else. So PostgreSQL is told how much time is
 /// left, and a transaction that is dropped closes its connection. PostgreSQL notices that within a
-/// second or so, and rolls back.
+/// second or so, and rolls back. If the way between them is gone and it notices nothing, it waits for
+/// the next statement for as long as the transaction had in the beginning, and then rolls back.
 ///
 /// Every step uses the transaction up. After an error there is nothing left to commit, and no step
 /// but the commit gives out rows. [`Self::check`] can look at them before:
@@ -157,6 +158,16 @@ impl<T> BoundedTransaction<T> {
         .await?;
         self.canceled = || BoundedError::TooLong;
         Ok(self)
+    }
+
+    /// What is left has to be done in this time, if the transaction doesn't end sooner anyway.
+    ///
+    /// Right before the commit, it says how long that may stay without an answer.
+    pub fn within(self, limit: Duration) -> Self {
+        Self {
+            until: self.until.min(Instant::now() + limit),
+            ..self
+        }
     }
 
     /// Runs `query`. The commit gives out its rows, and not those of a query before it.
@@ -491,7 +502,13 @@ fn millis(limit: Duration) -> u128 {
 
 /// Settings that end with the transaction.
 fn settings(left: Duration, server_version: Option<u32>) -> String {
-    let mut sql = format!("SET LOCAL statement_timeout = {}", millis(left));
+    let limit = millis(left);
+    // The second one is for a client that PostgreSQL never hears of again. Without it the transaction
+    // would stay open, with its locks.
+    let mut sql = format!(
+        "SET LOCAL statement_timeout = {limit}; \
+         SET LOCAL idle_in_transaction_session_timeout = {limit}"
+    );
     if server_version.is_some_and(|version| version >= CHECKS_THE_CONNECTION) {
         sql.push_str(&format!(
             "; SET LOCAL client_connection_check_interval = {CONNECTION_CHECK_MILLIS}"
@@ -540,15 +557,18 @@ mod tests {
     fn a_limit_is_never_sent_as_none() {
         assert_eq!(
             settings(Duration::from_nanos(1), None),
-            "SET LOCAL statement_timeout = 1"
+            "SET LOCAL statement_timeout = 1; \
+             SET LOCAL idle_in_transaction_session_timeout = 1"
         );
         assert_eq!(
             settings(Duration::MAX, Some(130_011)),
-            "SET LOCAL statement_timeout = 2147483647"
+            "SET LOCAL statement_timeout = 2147483647; \
+             SET LOCAL idle_in_transaction_session_timeout = 2147483647"
         );
         assert_eq!(
             settings(Duration::from_millis(20_000), Some(160_009)),
             "SET LOCAL statement_timeout = 20000; \
+             SET LOCAL idle_in_transaction_session_timeout = 20000; \
              SET LOCAL client_connection_check_interval = 1000"
         );
     }

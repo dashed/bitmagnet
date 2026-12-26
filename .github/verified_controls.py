@@ -1123,6 +1123,15 @@ def jobs_of(text):
     return {part.split(":")[0].strip(): part for part in parts[1:]}
 
 
+def with_cache(part):
+    """A job, with the steps of our own actions in place of those that bring a cache with them."""
+    def steps(uses):
+        text = (verified.ROOT / ".github/actions" / uses[1] / "action.yml").read_text()
+        return re.sub(r"(?m)^(?=.)", "  ", text.partition("\n  steps:\n")[2]) if "rust-cache@" in text else uses[0]
+
+    return re.sub(r"(?m)^      - uses: \./\.github/actions/([\w-]+)\n", steps, part)
+
+
 def wrong_shared(jobs, savers):
     """Each job with a `shared-key` reads what the job of that name saves in rust.yml. A difference in the toolchain or
     in the settings for dependencies makes another key, and then the job compiles everything without a word."""
@@ -1133,6 +1142,7 @@ def wrong_shared(jobs, savers):
                           r"\./\.github/actions/optimised-dependencies))$", before)
 
     for name, part in jobs.items():
+        part = with_cache(part)
         if not (key := re.search(r"(?m)^ +shared-key: (.*)$", part)):
             continue
         saver = savers.get(key[1], "")
@@ -1150,6 +1160,8 @@ def control_shared():
     savers = jobs_of(texts[verified.LISTS])
     for name, text in texts.items():
         yield from (f"{name}, {wrong}" for wrong in wrong_shared(jobs_of(text), savers))
+    if "shared-key: test-pg" not in with_cache(savers["crawler-network"]):
+        yield "crawler-network: nobody looks at the cache in the action whole-crawlers"
     good = savers["stores-pg"]
     for before, after in (("shared-key: drive-pg", "shared-key: nobody"), ("shared-key: drive-pg", "shared-key: lean"),
                           ("shared-key: drive-pg", "shared-key: clippy"), ("save-if: false", "save-if: true"),

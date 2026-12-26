@@ -1,0 +1,35 @@
+name: Whole crawlers
+description: >-
+  What the tests in `whole_crawler` need: the enclosed network with a migrated PostgreSQL, Go's program at
+  $RUNNER_TEMP/bitmagnet, and the tests themselves, built. The job must set
+  BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL. Whoever compiles may use the network, and whoever runs a crawler
+  may not, so only `enclosed` may run what is built here.
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v5
+      with:
+        go-version: "1.23.6"
+    - uses: ./.github/actions/enclosed-network
+    - name: Apply goose migrations (the Go schema is the source of truth), and build Go's program
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        CGO_ENABLED: "0"
+      run: |
+        go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
+        enclosed "$(go env GOPATH)/bin/goose" -dir migrations postgres \
+          "$BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL?sslmode=disable" up
+        go build -o "$RUNNER_TEMP/bitmagnet" .
+    - uses: dtolnay/rust-toolchain@1.99.1
+    - uses: ./.github/actions/protoc
+    - uses: ./.github/actions/optimised-dependencies
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: bitmagnet-rs
+        shared-key: test-pg
+        save-if: false
+    - name: Build the crawler and its tests
+      shell: bash
+      working-directory: ${{ github.workspace }}/bitmagnet-rs
+      run: cargo test --locked -p bitmagnet-dht-crawler-app --test whole_crawler --no-run

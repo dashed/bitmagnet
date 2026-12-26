@@ -450,6 +450,7 @@ test batch_worker_alone {
 test batch_worker_with_slow_pages {
     ..batch_worker;
     model = driven_slow_pages;
+    disabled_every = 10;
     args = ["kills=0", "failures=0", "runners=2"];
     // No kill and no failure to see.
     coverage = partial;

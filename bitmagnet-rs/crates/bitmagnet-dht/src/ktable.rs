@@ -547,22 +547,21 @@ impl KTable {
         nodes
     }
 
-    /// Return eligible BEP-51 nodes using one clock read per visited candidate.
+    /// At most `limit` of the nodes that are due for a BEP-51 sample, in no particular order, as in
+    /// Go. `draw` decides which ones: see [`drawn`]. Each node takes one clock read.
     #[must_use]
-    pub fn get_nodes_for_sample_infohashes(&self, limit: NonZeroUsize) -> Vec<KTableNodeHandle> {
-        let state = self.read();
-        let mut ordered = state.node_handles.values().cloned().collect::<Vec<_>>();
-        ordered.sort_by_key(KTableNodeHandle::id);
-        let mut candidates = Vec::with_capacity(limit.get());
-        for handle in ordered {
-            if handle.is_sample_infohashes_candidate_at(self.clock.now()) {
-                candidates.push(handle);
-                if candidates.len() == limit.get() {
-                    break;
-                }
-            }
-        }
-        candidates
+    pub fn get_nodes_for_sample_infohashes(
+        &self,
+        limit: NonZeroUsize,
+        draw: impl FnMut(usize) -> usize,
+    ) -> Vec<KTableNodeHandle> {
+        let mut due = (self.read().node_handles.values())
+            .filter(|handle| handle.is_sample_infohashes_candidate_at(self.clock.now()))
+            .cloned()
+            .collect::<Vec<_>>();
+        // The map has another order in each process. From this one, the same draws take the same nodes.
+        due.sort_by_key(KTableNodeHandle::id);
+        drawn(due, limit, draw)
     }
 
     /// Apply Go's 20-hash then `40 - selected_hashes`-node sampling policy.
@@ -598,9 +597,24 @@ impl KTable {
     }
 }
 
+/// `limit` of these, or all if there are no more than that, in the order in which they are drawn. None
+/// comes twice.
+///
+/// `draw` hears how many are left, and its answer is the place of the next one among them. If each place
+/// is as likely as the others, so is each choice. A number that is too high counts from the start again.
+fn drawn<T>(mut from: Vec<T>, limit: NonZeroUsize, mut draw: impl FnMut(usize) -> usize) -> Vec<T> {
+    let taken = limit.get().min(from.len());
+    for place in 0..taken {
+        let left = from.len() - place;
+        from.swap(place, place + draw(left) % left);
+    }
+    from.truncate(taken);
+    from
+}
+
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
+    use std::collections::{HashSet, VecDeque};
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Barrier, Mutex};
@@ -757,7 +771,7 @@ mod tests {
             let _ = table.get_oldest_nodes(Instant::now(), None);
         });
         assert_panics(|| {
-            let _ = table.get_nodes_for_sample_infohashes(NonZeroUsize::new(1).unwrap());
+            let _ = table.get_nodes_for_sample_infohashes(NonZeroUsize::new(1).unwrap(), |_| 0);
         });
         assert_panics(|| {
             let _ = table.sample_hashes_and_nodes();
@@ -869,7 +883,7 @@ mod tests {
     }
 
     #[test]
-    fn candidates_use_strict_boundaries_and_one_clock_read_per_visited_node() {
+    fn candidates_use_strict_boundaries_and_one_clock_read_per_node() {
         let now = Instant::now();
         let clock = Arc::new(ScriptedClock::new([now, now, now]));
         let table = KTable::with_clock(Id20::ZERO, clock.clone());
@@ -879,13 +893,15 @@ mod tests {
         );
         assert_eq!(table.put_node(node(2)), RoutingPutResult::Accepted);
         assert_eq!(table.put_node(node(3)), RoutingPutResult::Accepted);
-        let candidates = table.get_nodes_for_sample_infohashes(NonZeroUsize::new(2).unwrap());
+        // The last one that is left, each time.
+        let candidates =
+            table.get_nodes_for_sample_infohashes(NonZeroUsize::new(2).unwrap(), |left| left - 1);
         assert_eq!(
             candidates
                 .iter()
                 .map(KTableNodeHandle::id)
                 .collect::<Vec<_>>(),
-            vec![id(2), id(3)]
+            vec![id(3), id(2)]
         );
         assert_eq!(clock.calls(), 3);
 
@@ -904,6 +920,33 @@ mod tests {
         assert!(!handle.is_sample_infohashes_candidate_at(now));
         handle.write().next_sample_infohashes_at = Some(now - Duration::from_nanos(1));
         assert!(handle.is_sample_infohashes_candidate_at(now));
+    }
+
+    #[test]
+    fn each_choice_comes_from_one_way_to_draw() {
+        for all in 0..=5_usize {
+            for limit in 1..=6 {
+                let taken = limit.min(all);
+                // The first draw has `all` answers, the next one fewer, and so on.
+                let ways: usize = (0..taken).map(|place| all - place).product();
+                let mut choices = HashSet::new();
+                for way in 0..ways {
+                    let mut rest = way;
+                    let draw = |left| {
+                        let place = rest % left;
+                        rest /= left;
+                        place
+                    };
+                    let choice = drawn((0..all).collect(), NonZeroUsize::new(limit).unwrap(), draw);
+                    assert_eq!(choice.len(), taken);
+                    let different: HashSet<_> = choice.iter().collect();
+                    assert_eq!(different.len(), taken, "{choice:?}");
+                    assert!(choice.iter().all(|one| *one < all));
+                    choices.insert(choice);
+                }
+                assert_eq!(choices.len(), ways, "{limit} of {all}");
+            }
+        }
     }
 
     #[test]
