@@ -397,6 +397,15 @@ def planted(listed):
     return (bugs, None) if bugs else ((), "it is empty")
 
 
+@cache
+def without_a_test():
+    """[(its file, the bug, its list)] of those that no test notices yet, in any list."""
+    import planted_bugs
+    return [(f"bitmagnet-rs/{bug.file}", bug.name, f"planted/{path.name}")
+            for path in sorted(planted_bugs.LISTS.glob("*.toml")) for bug in planted_bugs.read(path.stem).bugs
+            if bug.no_test_yet]
+
+
 def noticed(listed, files, lines):
     """How many bugs of a list are in one of these files, and noticed by one of these lines."""
     return sum(file in files and bool(by & set(lines)) for file, by in planted(listed)[0])
