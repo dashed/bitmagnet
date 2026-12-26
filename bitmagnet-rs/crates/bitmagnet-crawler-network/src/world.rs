@@ -44,6 +44,8 @@ pub struct Node {
     pub leaves_at: Option<Duration>,
     /// It names a hash, but no peer for it.
     pub is_forgetful: bool,
+    /// It doesn't answer questions about a hash.
+    pub is_mute: bool,
     /// It knows nothing of the counts of a torrent (BEP 33).
     pub is_plain: bool,
     /// It asks the crawler as well, once the crawler has asked it.
@@ -61,6 +63,7 @@ impl Node {
             speaks: Speaks::InTime,
             leaves_at: None,
             is_forgetful: false,
+            is_mute: false,
             is_plain: false,
             asks_too: false,
             names,
@@ -179,7 +182,9 @@ impl World {
     #[must_use]
     pub fn fate_of(&self, torrent: usize) -> Fate {
         let has_a_giver = self.torrents[torrent].peers.contains(&PeerDoes::Gives);
-        self.fate(torrent, |node| has_a_giver && !node.is_forgetful)
+        self.fate(torrent, |node| {
+            has_a_giver && !node.is_forgetful && !node.is_mute
+        })
     }
 
     /// Whether the crawler learns how many have the torrent. It asks the node that has named it.
@@ -435,6 +440,7 @@ impl Shape {
             speaks: if is_first { Speaks::InTime } else { speaks },
             leaves_at: (leaves && !is_first).then_some(leaves_at),
             is_forgetful: is_one_of(&mut random, self.forgetful_nodes),
+            is_mute: false,
             is_plain: is_one_of(&mut random, self.plain_nodes),
             asks_too: is_one_of(&mut random, self.asking_nodes),
             names: Vec::new(),

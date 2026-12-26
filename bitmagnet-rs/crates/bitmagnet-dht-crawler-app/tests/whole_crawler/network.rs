@@ -342,6 +342,9 @@ impl Played {
                     transaction,
                 } = question;
                 self.note(Event::Asked(asks, node, about));
+                if about.is_some() && self.world.nodes[node].is_mute {
+                    return None;
+                }
                 let reply = self.answer(node, asks, about, &target);
                 let y = Value::bytes("r");
                 Some(Value::dictionary([
@@ -461,7 +464,7 @@ impl Played {
         if let Some(about) = about.filter(|about| is.names.contains(about)) {
             answer.push(("token", Value::bytes("token")));
             let torrent = &self.world.torrents[about.torrent];
-            if !is.is_forgetful {
+            if !is.is_forgetful && !torrent.peers.is_empty() {
                 let peers = (0..torrent.peers.len())
                     .map(|peer| Value::bytes(compact(self.address_of(about.torrent, peer))));
                 answer.push(("values", Value::List(peers.collect())));

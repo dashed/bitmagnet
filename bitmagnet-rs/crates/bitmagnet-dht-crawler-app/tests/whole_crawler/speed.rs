@@ -141,23 +141,100 @@ impl Questions {
     }
 }
 
-/// A node names `names` hashes at once, and `new` of them are new.
-fn world(names: usize, new: usize) -> World {
-    let mut world = Shape {
-        seed: 20_261_228,
-        nodes: 6_000,
-        torrents: 300_000,
-        copies: 1,
-        peers: 1,
-        interval: Duration::from_secs(30),
-        ..Shape::default()
+/// What a run asks for: `NOBODY MUTE SEED`, such as `50 25 1`.
+const WANTED: &str = "BITMAGNET_CRAWLER_SPEED";
+
+/// A world with several kinds of torrents and nodes. The shares are round numbers that this test has picked.
+/// They say nothing about the real network.
+#[derive(Clone, Copy, Debug)]
+struct Kinds {
+    /// Of 100 torrents, so many have no peer.
+    nobody: usize,
+    /// Of 100 nodes, so many don't answer questions about a hash.
+    mute: usize,
+    seed: u64,
+}
+
+impl Kinds {
+    fn wanted() -> Self {
+        let wanted = std::env::var(WANTED).unwrap_or_else(|_| panic!("set {WANTED}"));
+        let numbers: Vec<u64> = (wanted.split_whitespace())
+            .map(|number| number.parse().expect("a number"))
+            .collect();
+        let [nobody, mute, seed] = numbers[..] else {
+            panic!("{WANTED} has three numbers, and not {wanted:?}");
+        };
+        assert!(nobody <= 100 && mute <= 100, "{wanted:?} has shares of 100");
+        let share = |number| usize::try_from(number).expect("at most 100");
+        Self {
+            nobody: share(nobody),
+            mute: share(mute),
+            seed,
+        }
     }
-    .world();
-    (world.names_at_once, world.new_at_once) = (names, new);
-    world.hosts = NonZeroUsize::new(400);
-    world.node_takes = Duration::from_millis(100);
-    world.peer_takes = Duration::from_secs(1);
-    world
+
+    /// A node names ten hashes at once, and five of them are others after ten seconds.
+    fn world(self) -> World {
+        let mut world = Shape {
+            seed: self.seed,
+            nodes: 6_000,
+            torrents: 600_000,
+            copies: 1,
+            peers: 1,
+            interval: Duration::from_secs(10),
+            ..Shape::default()
+        }
+        .world();
+        // Spread over all of them, and exactly so many of each hundred.
+        let is_one = |number: usize, share: usize| number * 37 % 100 < share;
+        for (number, torrent) in world.torrents.iter_mut().enumerate() {
+            if is_one(number, self.nobody) {
+                torrent.peers.clear();
+            }
+        }
+        for (number, node) in world.nodes.iter_mut().enumerate() {
+            node.is_mute = number > 0 && is_one(number, self.mute);
+        }
+        (world.names_at_once, world.new_at_once) = (10, 5);
+        world.hosts = NonZeroUsize::new(400);
+        world.node_takes = Duration::from_millis(100);
+        world.peer_takes = Duration::from_secs(1);
+        world
+    }
+}
+
+/// A node that has answered isn't asked for hashes for so long. Both programs do that.
+const AFTER_AN_ANSWER: Duration = Duration::from_secs(5);
+
+/// The nodes that have named hashes by `now`, and those of them that may be asked for others: their interval
+/// is over, and they haven't just answered something. The network knows that, for both programs alike. It
+/// doesn't know whether the crawler has forgotten some of them.
+fn due(seen: &Seen, world: &World, now: Duration) -> (usize, usize) {
+    let (mut named, mut answered) = (HashMap::new(), HashMap::new());
+    for (at, event) in seen.events.iter().take_while(|(at, _)| *at <= now) {
+        let Event::Asked(asks, node, about) = event else {
+            continue;
+        };
+        if about.is_some() && world.nodes[*node].is_mute {
+            continue;
+        }
+        answered.insert(node, *at);
+        if *asks == Asks::Sample {
+            named.insert(node, *at);
+        }
+    }
+    let is_due = |(node, at): &(&&usize, &Duration)| {
+        now.saturating_sub(**at) >= world.interval
+            && now.saturating_sub(answered[**node]) > AFTER_AN_ANSWER
+    };
+    (named.len(), named.iter().filter(is_due).count())
+}
+
+/// How many places of a stage are free now, as ours says.
+fn free_places(metrics: &str, stage: &str) -> String {
+    let name = format!("bitmagnet_dht_crawler_free_places{{stage=\"{stage}\"}} ");
+    let line = metrics.lines().find_map(|line| line.strip_prefix(&name));
+    line.unwrap_or_else(|| panic!("no {name}")).to_owned()
 }
 
 /// The processor time of some programs, and how long their threads were ready to run and had no processor.
@@ -239,7 +316,11 @@ fn measure(enclosed: &Enclosed, world: &World, program: Program) -> Speed {
     let began = Instant::now();
     let look = |saved| (Instant::now(), saved, times(), machine(), network.age());
     let (mut before, mut saves) = (0, Vec::new());
+    let mut stages = Vec::new();
     while began.elapsed() < WARM_UP + MEASURED {
+        if stages.is_empty() && began.elapsed() >= WARM_UP + MEASURED / 2 {
+            stages.push((network.age(), crawler.metrics().expect("the metrics")));
+        }
         let next = Instant::now() + BETWEEN_LOOKS;
         (crawler.running).runs_until("it is time to look", || Instant::now() >= next);
         let saved = runtime.block_on(database.torrents());
@@ -248,16 +329,23 @@ fn measure(enclosed: &Enclosed, world: &World, program: Program) -> Speed {
         }
         before = saved;
     }
-    // Only ours says what its stages did.
-    let places = crawler.metrics().expect("the metrics");
-    for line in places.lines().filter(|line| line.contains("{stage=")) {
-        println!("    {line}");
-    }
+    stages.push((network.age(), crawler.metrics().expect("the metrics")));
     crawler.running.terminate();
     crawler.running.ends_with(0);
     let seen = network.seen();
     assert_eq!(seen.strange, [""; 0], "{program:?}");
     runtime.block_on(database.drop());
+    for (when, (now, metrics)) in ["in the middle", "at the end"].into_iter().zip(&stages) {
+        let (named, due) = due(&seen, world, *now);
+        println!("    {program:?} {when}: {named} nodes have named hashes, and {due} are due.");
+        // Go doesn't say what its places do.
+        if program == Program::Rust {
+            for stage in ["get_peers", "request_meta_info", "scrape"] {
+                let free = free_places(metrics, stage);
+                println!("        {stage}: {free} places are free.");
+            }
+        }
+    }
     let [first, .., last] = &saves[..] else {
         panic!("{program:?} has saved less than twice");
     };
@@ -279,32 +367,16 @@ fn measure(enclosed: &Enclosed, world: &World, program: Program) -> Speed {
     }
 }
 
-fn compare(names: usize, new: usize) {
-    let _alone = alone();
-    let (enclosed, world) = (Enclosed::check(), world(names, new));
-    for program in Program::BOTH {
-        measure(&enclosed, &world, program).show();
-    }
-    enclosed.nobody_had_a_way_out();
-}
-
 /// It needs a namespace without a way out, with addresses in 45.0.0.0/8, and a machine for itself.
 #[test]
 #[ignore = "requires a network namespace, BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL and BITMAGNET_GO_PROGRAM"]
-fn how_fast_the_crawlers_are_with_a_few_new_names_at_once() {
-    compare(10, 3);
-}
-
-/// It needs the same.
-#[test]
-#[ignore = "requires a network namespace, BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL and BITMAGNET_GO_PROGRAM"]
-fn how_fast_the_crawlers_are_with_one_new_name_at_once() {
-    compare(1, 1);
-}
-
-/// The most that an answer has. It needs the same.
-#[test]
-#[ignore = "requires a network namespace, BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL and BITMAGNET_GO_PROGRAM"]
-fn how_fast_the_crawlers_are_with_many_new_names_at_once() {
-    compare(20, 20);
+fn how_fast_the_crawlers_are() {
+    let _alone = alone();
+    let (enclosed, kinds) = (Enclosed::check(), Kinds::wanted());
+    let world = kinds.world();
+    for program in Program::BOTH {
+        println!("{kinds:?}");
+        measure(&enclosed, &world, program).show();
+    }
+    enclosed.nobody_had_a_way_out();
 }
