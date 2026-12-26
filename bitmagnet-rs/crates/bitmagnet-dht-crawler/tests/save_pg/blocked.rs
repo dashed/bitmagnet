@@ -147,7 +147,7 @@ impl<T: Send + 'static> Program<T> {
     }
 
     /// Ends it as `SIGKILL` would.
-    async fn is_killed(self, database: &Database) {
+    async fn kill(self, database: &Database) {
         self.task.abort();
         self.proxy.cut().await;
         database.no_transaction_of(&self.name).await;
@@ -289,7 +289,7 @@ async fn a_deletion_finds_what_was_not_committed_when_it_came() -> Result<()> {
     assert!(!saved.contains_key(&hex(gone)));
     assert_eq!(blocked(&database, &[gone]).await?, [gone]);
 
-    deletion.is_killed(&database).await;
+    deletion.kill(&database).await;
     crawler.kill(&database).await;
     database.drop().await;
     Ok(())
@@ -322,7 +322,7 @@ async fn a_save_waits_for_a_deletion_that_has_the_filter() -> Result<()> {
     assert_eq!((counted.saved, counted.left_out), (2, 1), "{counted:?}");
     assert!(!database.torrents().await.contains_key(&hex(gone)));
 
-    deletion.is_killed(&database).await;
+    deletion.kill(&database).await;
     crawler.kill(&database).await;
     database.drop().await;
     Ok(())
@@ -395,8 +395,8 @@ async fn a_deletion_that_gives_up_has_done_nothing() -> Result<()> {
         assert!(database.torrents().await.is_empty());
         assert_eq!(blocked(&database, &hashes).await?, hashes);
 
-        given_up.is_killed(&database).await;
-        done.is_killed(&database).await;
+        given_up.kill(&database).await;
+        done.kill(&database).await;
     }
     database.drop().await;
     Ok(())
@@ -549,10 +549,10 @@ impl Drive {
 
     async fn ends(&mut self) {
         for (_, save) in std::mem::take(&mut self.saves) {
-            save.program.is_killed(&self.database).await;
+            save.program.kill(&self.database).await;
         }
         for (_, (deletion, _)) in std::mem::take(&mut self.deletions) {
-            deletion.is_killed(&self.database).await;
+            deletion.kill(&self.database).await;
         }
     }
 
