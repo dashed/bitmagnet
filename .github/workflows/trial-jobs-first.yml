@@ -1,0 +1,168 @@
+# Only for the branch trial/jobs-first: what records the commits of a settle, on its own. Never merged. The first steps are
+# those of test-pg in rust.yml, and it saves no cache.
+name: "Trial: jobs before the settle"
+
+on:
+  push:
+    branches: [trial/jobs-first]
+
+permissions:
+  contents: read
+
+env:
+  GOFLAGS: -timeout=5m
+
+defaults:
+  run:
+    working-directory: bitmagnet-rs
+
+jobs:
+  test-pg:
+    name: live-PG integration (db + queue + processor + DHT + GraphQL reads/mutations + Torznab)
+    runs-on: ubuntu-latest
+    # That was with a cache. Without one it compiles for 6 minutes more, and for 9 on a slow machine.
+    timeout-minutes: 70 # the longest took 25.4
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: bitmagnet
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
+      # sslmode=disable: the alpine PG service speaks plaintext on localhost, and
+      # goose (lib/pq) otherwise defaults to sslmode=require.
+      BITMAGNET_POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
+      BITMAGNET_QUEUE_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_queue_test?sslmode=disable
+      BITMAGNET_PROCESSOR_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
+      BITMAGNET_PROCESSOR_WRITER_LOAD_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
+      BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_writer_gate?sslmode=disable
+      BITMAGNET_GRAPHQL_TEST_DATABASE_URL: postgres://bitmagnet_graphql_reader_ci:graphql-reader-ci-only@localhost:5432/bitmagnet?sslmode=disable
+      BITMAGNET_GRAPHQL_MUTATION_TEST_ADMIN_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_graphql_mutation_test?sslmode=disable
+      BITMAGNET_GRAPHQL_MUTATION_TEST_DATABASE_URL: postgres://bitmagnet_graphql_tag_writer_ci:graphql-tag-writer-ci-only@localhost:5432/bitmagnet_graphql_mutation_test?sslmode=disable
+      BITMAGNET_GRAPHQL_QUEUE_MUTATION_TEST_ADMIN_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_graphql_queue_mutation_test?sslmode=disable
+      BITMAGNET_GRAPHQL_QUEUE_MUTATION_TEST_DATABASE_URL: postgres://bitmagnet_graphql_queue_writer_ci:graphql-queue-writer-ci-only@localhost:5432/bitmagnet_graphql_queue_mutation_test?sslmode=disable
+      BITMAGNET_GRAPHQL_TORRENT_DELETE_TEST_ADMIN_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_graphql_torrent_delete_test?sslmode=disable
+      BITMAGNET_GRAPHQL_TORRENT_DELETE_TEST_GO_DATABASE_URL: postgres://bitmagnet_graphql_torrent_delete_go_writer_ci:graphql-torrent-delete-go-writer-ci-only@localhost:5432/bitmagnet_graphql_torrent_delete_test?sslmode=disable
+      BITMAGNET_GRAPHQL_TORRENT_DELETE_TEST_DATABASE_URL: postgres://bitmagnet_graphql_torrent_delete_writer_ci:graphql-torrent-delete-writer-ci-only@localhost:5432/bitmagnet_graphql_torrent_delete_test?sslmode=disable
+      BITMAGNET_GRAPHQL_TORRENT_REPROCESS_TEST_ADMIN_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_graphql_torrent_reprocess_test?sslmode=disable
+      BITMAGNET_GRAPHQL_TORRENT_REPROCESS_TEST_DATABASE_URL: postgres://bitmagnet_graphql_torrent_reprocess_writer_ci:graphql-torrent-reprocess-writer-ci-only@localhost:5432/bitmagnet_graphql_torrent_reprocess_test?sslmode=disable
+      BITMAGNET_GRAPHQL_METRICS_TEST_DATABASE_URL: postgres://bitmagnet_graphql_metrics_reader_ci:graphql-metrics-reader-ci-only@localhost:5432/bitmagnet?sslmode=disable
+      BITMAGNET_GRAPHQL_FULL_READER_TEST_DATABASE_URL: postgres://bitmagnet_graphql_full_reader_ci:graphql-full-reader-ci-only@localhost:5432/bitmagnet?sslmode=disable
+      BITMAGNET_TORZNAB_TEST_DATABASE_URL: postgres://bitmagnet_torznab_reader_ci:torznab-reader-ci-only@localhost:5432/bitmagnet?sslmode=disable
+      POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The last step compares campaigns.txt with the base of a pull request.
+          fetch-depth: 2
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.6"
+      - uses: ./.github/actions/postgres-without-disk
+      - name: Apply goose migrations (the Go schema is the source of truth)
+        working-directory: ${{ github.workspace }}
+        run: |
+          go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
+          "$(go env GOPATH)/bin/goose" -dir migrations postgres "$BITMAGNET_POSTGRES_DSN" up
+          psql -X 'postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable' \
+            -v ON_ERROR_STOP=1 \
+            -c 'CREATE DATABASE bitmagnet_writer_gate' \
+            -c 'CREATE DATABASE bitmagnet_drives' \
+            -c 'CREATE DATABASE bitmagnet_processor_writer_load_test' \
+            -c 'CREATE DATABASE bitmagnet_queue_test' \
+            -c 'CREATE DATABASE bitmagnet_graphql_mutation_test' \
+            -c 'CREATE DATABASE bitmagnet_graphql_queue_mutation_test' \
+            -c 'CREATE DATABASE bitmagnet_graphql_torrent_delete_test' \
+            -c 'CREATE DATABASE bitmagnet_graphql_torrent_reprocess_test'
+          "$(go env GOPATH)/bin/goose" -dir migrations postgres \
+            "$BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL" up
+          "$(go env GOPATH)/bin/goose" -dir migrations postgres \
+            "$BITMAGNET_PROCESSOR_TEST_DATABASE_URL" up
+          "$(go env GOPATH)/bin/goose" -dir migrations postgres \
+            "$BITMAGNET_QUEUE_TEST_DATABASE_URL" up
+          "$(go env GOPATH)/bin/goose" -dir migrations postgres \
+            "$BITMAGNET_GRAPHQL_MUTATION_TEST_ADMIN_DATABASE_URL" up
+          "$(go env GOPATH)/bin/goose" -dir migrations postgres \
+            "$BITMAGNET_GRAPHQL_TORRENT_DELETE_TEST_ADMIN_DATABASE_URL" up
+          "$(go env GOPATH)/bin/goose" -dir migrations postgres \
+            'postgres://postgres:postgres@localhost:5432/bitmagnet_drives?sslmode=disable' up
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: ./.github/actions/protoc
+      - uses: ./.github/actions/optimised-dependencies
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bitmagnet-rs
+          save-if: false
+      # `start` fails at once if one of them is missing. spock proves with z3.
+      - name: Install what checks the models and the charts
+        working-directory: ${{ github.workspace }}
+        env:
+          Z3: z3-4.8.12-x64-glibc-2.31
+          Z3_SHA256: 648e8a7afb57445440ad711b733bd675e3888da2767c14ae5122582c924d8d52
+        run: |
+          npm install --global --ignore-scripts everystate@0.4.6
+          npm install --global spock-cli@0.18.0
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 --output "$Z3.zip" \
+            "https://github.com/Z3Prover/z3/releases/download/z3-4.8.12/$Z3.zip"
+          echo "$Z3_SHA256  $Z3.zip" | sha256sum --check
+          unzip -q "$Z3.zip" "$Z3/bin/z3"
+          echo "$RUNNER_TEMP/$Z3/bin" >> "$GITHUB_PATH"
+      # From here on, a test binary in which no test runs fails its step.
+      - name: Start the record of what runs
+        working-directory: ${{ github.workspace }}
+        run: |
+          docs/dev/rust-rewrite/spec/campaigns_test.py
+          docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
+      - name: Compile
+        id: ready
+        run: |
+          cargo test --no-run -p bitmagnet-processor --test worker_pg
+          cargo test --no-run -p bitmagnet-commit-trace --test recorded
+          cargo test --no-run -p bitmagnet-live-parity --test job_parity
+          cd ..
+          CGO_ENABLED=0 go test -tags integration -c -o "$RUNNER_TEMP/joboracle" ./internal/processor/processortest
+      - name: Generated jobs in Go and in the worker
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: |
+          BITMAGNET_JOB_ORACLE="$RUNNER_TEMP/joboracle" \
+            cargo test -p bitmagnet-live-parity --test job_parity -- --ignored --nocapture
+      - name: The tests of the queue
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: cargo test -p bitmagnet-queue --test queue_pg --test ensure_job -- --ignored --test-threads=1
+      - name: The worker's tests
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: cargo test -p bitmagnet-processor --test worker_pg -- --ignored --test-threads=1
+      - name: The reader of recorded runs
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: cargo test --no-fail-fast -p bitmagnet-commit-trace --test recorded -- --include-ignored --test-threads=1
+      - name: The recorded runs of sole_settlement
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        working-directory: ${{ github.workspace }}
+        run: |
+          python3 -B - <<'PY'
+          import sys
+          sys.path.insert(0, "docs/dev/rust-rewrite/spec")
+          import campaigns as c
+          about = "trace sole_settlement/"
+          wanted = {k: v for k, v in c.expected("trace").items() if k.startswith(about)}
+          results, broken = c.collect(c.traces())
+          ended = {name: end for name, end, *_ in results if name.startswith(about)}
+          red = 0
+          for name in sorted(wanted.keys() | ended.keys()):
+              end = ended.get(name, "NOT RECORDED")
+              same = name in wanted and name in ended and not c.difference(end, wanted[name])
+              red += not same
+              print("as listed" if same else f"WRONG END, listed: {wanted.get(name)}", "|", name, "|", end)
+          print(f"{len(ended)} of {len(wanted)} recorded runs, {red} wrong; broken: {broken}")
+          sys.exit(bool(red))
+          PY
