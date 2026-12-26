@@ -193,9 +193,9 @@ caught_by = [
 
 [[bugs]]
 name = "without a pause nobody else gets a turn between two tries"
-file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
+file = "crates/bitmagnet-dht-crawler/src/pauses.rs"
 edits = [
-  { old = "                    tokio::task::yield_now().await;\n", new = "" },
+  { old = "            tokio::task::yield_now().await;\n", new = "" },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::also_without_a_pause_between_the_tries_the_stage_ends_when_its_time_is_up", message = "left: InputClosed right: Shutdown { queued_dropped: 0, preplan_dropped: 1," },
@@ -203,9 +203,9 @@ caught_by = [
 
 [[bugs]]
 name = "the pause between two tries stays short"
-file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
+file = "crates/bitmagnet-dht-crawler/src/pauses.rs"
 edits = [
-  { old = "doubled(first, tries, longest)", new = "doubled(first, 1, longest)" },
+  { old = "doubled(self.first, self.failures, longest)", new = "doubled(self.first, 1, longest)" },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::while_the_database_can_save_nothing_the_batch_waits_and_the_counters_say_so", message = "left: InputClosed right: Shutdown { queued_dropped: 0, preplan_dropped: 3," },
@@ -346,20 +346,93 @@ caught_by = [
 name = "the program is ready although nothing is saved for minutes"
 file = "crates/bitmagnet-dht-crawler-app/src/http.rs"
 edits = [
-  { old = "database_reachable && is_saving;", new = "database_reachable; let _ = is_saving;" },
+  { old = "database_reachable && goes_on;", new = "database_reachable; let _ = goes_on;" },
 ]
 caught_by = [
-  { program = "app", test = "http::tests::a_batch_that_waits_for_long_makes_the_writer_not_ready_and_leaves_it_alive", message = "failed: 300 0 left: 200 right: 503" },
+  { program = "app", test = "http::tests::a_batch_that_waits_for_long_makes_the_writer_not_ready_and_leaves_it_alive", message = "failed: 300 0 0 left: 200 right: 503" },
 ]
 
 [[bugs]]
-name = "only torrents that wait make the program not ready"
+name = "the program is ready although no source is saved for minutes"
 file = "crates/bitmagnet-dht-crawler-app/src/http.rs"
 edits = [
-  { old = "[torrents.not_saving_for, sources.not_saving_for]", new = "[torrents.not_saving_for, None]" },
+  { old = "            sources.not_saving_for,\n        ]\n", new = "        ]\n" },
 ]
 caught_by = [
-  { program = "app", test = "http::tests::a_batch_that_waits_for_long_makes_the_writer_not_ready_and_leaves_it_alive", message = "failed: 0 300 left: 200 right: 503" },
+  { program = "app", test = "http::tests::a_batch_that_waits_for_long_makes_the_writer_not_ready_and_leaves_it_alive", message = "failed: 0 0 300 left: 200 right: 503" },
+]
+
+[[bugs]]
+name = "the program is ready although the triage has no answer for minutes"
+file = "crates/bitmagnet-dht-crawler-app/src/http.rs"
+edits = [
+  { old = "            triage.no_answer_for,\n            torrents.not_saving_for,\n", new = "            torrents.not_saving_for,\n" },
+]
+caught_by = [
+  { program = "app", test = "http::tests::a_batch_that_waits_for_long_makes_the_writer_not_ready_and_leaves_it_alive", message = "failed: 300 0 0 left: 200 right: 503" },
+]
+
+# What a stage asks the database before it goes on.
+
+[[bugs]]
+name = "a batch is dropped because no answer comes"
+file = "crates/bitmagnet-dht-crawler/src/questions.rs"
+edits = [
+  { old = "Err(DhtLookupError::Unusable { source }) => Err(source),", new = "Err(DhtLookupError::Unusable { source } | DhtLookupError::NoAnswer { source }) => Err(source)," },
+]
+caught_by = [
+  { program = "crate", test = "info_hash_triage::tests::without_an_answer_the_same_is_asked_again_and_nothing_is_dropped", message = "left: [[" },
+  { program = "crate", test = "persist_torrent_worker::tests::without_an_answer_the_same_is_asked_again_and_nothing_is_saved_meanwhile", message = "left: [" },
+]
+
+[[bugs]]
+name = "nobody sees that a question has no answer"
+file = "crates/bitmagnet-dht-crawler/src/questions.rs"
+edits = [
+  { old = "                        counts.no_answer_since.get_or_insert_with(Instant::now);\n", new = "" },
+]
+caught_by = [
+  { program = "crate", test = "info_hash_triage::tests::as_long_as_no_answer_comes_the_batch_waits_and_the_counters_say_so", message = "a batch waits" },
+]
+
+[[bugs]]
+name = "the filter has a year for its answer"
+file = "crates/bitmagnet-dht-crawler/src/blocked_torrents.rs"
+edits = [
+  { old = "Instant::now() + self.answer_within", new = "Instant::now() + self.answer_within.max(Duration::from_secs(31_536_000))" },
+]
+caught_by = [
+  { program = "crate", test = "questions::tests::every_question_gives_up_on_a_database_that_never_answers", message = "each gives up" },
+]
+
+[[bugs]]
+name = "the lookup of the triage has a year for its answer"
+file = "crates/bitmagnet-dht-crawler/src/pg_torrent_triage_lookup.rs"
+edits = [
+  { old = "Instant::now() + self.answer_within", new = "Instant::now() + self.answer_within.max(Duration::from_secs(31_536_000))" },
+]
+caught_by = [
+  { program = "crate", test = "questions::tests::every_question_gives_up_on_a_database_that_never_answers", message = "each gives up" },
+]
+
+[[bugs]]
+name = "the lookup of the second hash has a year for its answer"
+file = "crates/bitmagnet-dht-crawler/src/pg_torrent_v2_lookup.rs"
+edits = [
+  { old = "Instant::now() + self.answer_within", new = "Instant::now() + self.answer_within.max(Duration::from_secs(31_536_000))" },
+]
+caught_by = [
+  { program = "crate", test = "questions::tests::every_question_gives_up_on_a_database_that_never_answers", message = "each gives up" },
+]
+
+[[bugs]]
+name = "a client that falls silent keeps its locks"
+file = "crates/bitmagnet-db/src/bounded.rs"
+edits = [
+  { old = "         SET LOCAL idle_in_transaction_session_timeout = {limit}\"\n", new = "         SET LOCAL idle_in_transaction_session_timeout = {limit}0000\"\n" },
+]
+caught_by = [
+  { program = "bounded_pg", test = "a_client_that_falls_silent_does_not_keep_its_locks", message = "PostgreSQL has not ended it" },
 ]
 
 # What the writer says about its transaction.

@@ -23,6 +23,7 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use axum::Router;
 use bitmagnet_api::{Api, Server};
+use bitmagnet_db::Reader;
 use bitmagnet_service::catalog::Catalog;
 use bitmagnet_service::health::{Health, HealthConfig};
 use bitmagnet_service::{Changes, TorrentAnswer, TorrentQuery, TorrentSearch};
@@ -586,9 +587,10 @@ async fn tags_are_added_beside_a_request_that_sets_them() -> Result<()> {
 
 /// Which of the torrents are blocked, by the last digit of their hash.
 async fn blocked(world: &World) -> Vec<u32> {
-    let mut connection = world.admin.acquire().await.expect("a connection");
+    let soon = tokio::time::Instant::now() + Duration::from_secs(60);
+    let reader = Reader::until(&world.admin, soon);
     let all: Vec<_> = (1..=3).map(|n| hash(n).parse().expect("a hash")).collect();
-    let blocked = bitmagnet_blocking::blocked(&mut connection, &all).await;
+    let blocked = bitmagnet_blocking::blocked(reader, &all).await;
     let blocked = blocked.expect("the filter");
     (1..=3)
         .filter(|&n| blocked.contains(&all[n as usize - 1]))
