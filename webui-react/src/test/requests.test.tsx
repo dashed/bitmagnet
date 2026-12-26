@@ -153,6 +153,8 @@ describe("what Go is asked", () => {
 
   it("by the paths", async () => {
     await open("/app/?mode=paths&query=movies/&page=2");
+    // Let the page ask for its initial prefix before the input changes.
+    await requests("CollapsePaths", "PathTypeahead");
     fireEvent.change(await screen.findByRole("combobox", { name: "Browse paths" }), {
       target: { value: "movies/act" },
     });
