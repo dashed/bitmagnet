@@ -13,13 +13,23 @@ use super::crawlers::{Crawler, Program};
 use super::database::{Database, Everything, Saved};
 use super::enclosed::Enclosed;
 use super::network::{Asks, Event, Network, Seen};
-use super::{in_the_namespace, runtime};
+use super::{in_the_namespace, questions, runtime};
 
 /// The longest wait of a crawler for a full batch is 60 seconds. After that, nothing more comes.
 const QUIET: Duration = Duration::from_secs(70);
 const BETWEEN_LOOKS: Duration = Duration::from_secs(3);
-/// It waits for three batches, one after the other: 20, 60 and 60 seconds.
-const PATIENCE: Duration = Duration::from_secs(300);
+/// How long a crawler may take to find everything. Usually it needs five minutes, since it waits for three
+/// batches, one after the other. But in a network of a few nodes, both programs can take minutes until they ask
+/// a node for hashes again, and nothing limits that.
+const PATIENCE: Duration = Duration::from_secs(900);
+/// So long it may take to save what it was given last: 60 seconds for the batch, and then the commit, which
+/// is slow or breaks in some cases. A crawler that is still within this time has lost nothing yet.
+const SAVES_WITHIN: Duration = Duration::from_secs(120);
+/// Also for a crawler that always finds something new.
+const LIMIT: Duration = Duration::from_secs(1_200);
+/// A node is asked again after a minute, and a hash waits 20 seconds for its batch. Whoever takes longer than
+/// this until it asks for a torrent is late.
+const LATE: Duration = Duration::from_secs(150);
 
 /// What the database does to the crawler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,6 +163,51 @@ pub(crate) fn story(seen: &Seen, world: &World, torrent: usize) -> String {
     story
 }
 
+/// The torrent for which a crawler took too long, if there is one, and what it asked in all that time. This is
+/// no failure: nothing says how fast a crawler has to be here.
+fn late(seen: &Seen, world: &World) -> Option<String> {
+    let first_asked = |torrent: usize| {
+        let is_it = |event: &Event| matches!(event, Event::Asked(Asks::GetPeers, _, Some(hash)) if hash.torrent == torrent);
+        seen.events
+            .iter()
+            .find(|(_, event)| is_it(event))
+            .map(|(at, _)| *at)
+    };
+    let (took, torrent) = (0..world.torrents.len())
+        .filter(|torrent| wanted(world, *torrent) == Wanted::Saved)
+        .filter_map(|torrent| {
+            let appears = world.torrents[torrent].appears_at;
+            Some((first_asked(torrent)?.saturating_sub(appears), torrent))
+        })
+        .max()?;
+    if took < LATE {
+        return None;
+    }
+    let mut told = format!(
+        "it asked for torrent {torrent} only {} seconds after that had appeared. Questions to all nodes \
+         together, in steps of 20 seconds:",
+        took.as_secs()
+    );
+    for kind in [
+        Asks::Ping,
+        Asks::FindNode,
+        Asks::Sample,
+        Asks::GetPeers,
+        Asks::Scrape,
+    ] {
+        let mut steps = Vec::new();
+        for (at, event) in &seen.events {
+            if matches!(event, Event::Asked(asks, ..) if *asks == kind) {
+                let step = usize::try_from(at.as_secs() / 20).expect("a few steps");
+                steps.resize(steps.len().max(step + 1), 0);
+                steps[step] += 1;
+            }
+        }
+        told += &format!("\n    {kind:?}: {steps:?}");
+    }
+    Some(told)
+}
+
 struct Run {
     troubled: Arc<AtomicUsize>,
     names: BTreeMap<String, String>,
@@ -247,26 +302,34 @@ pub(crate) fn crawl(cases: &[Case]) -> Vec<[Outcome; 2]> {
         let mut missing =
             (runs.iter().zip(&saved)).map(|((world, _), saved)| missing(world, saved));
         let is_done = missing.all(|missing| missing.is_empty()) && quiet_since.elapsed() > QUIET;
+        let mut idle = runs.iter().filter_map(|(_, run)| run.network.idle_for());
+        let is_saving = idle.any(|idle| idle < SAVES_WITHIN);
+        let is_over = began.elapsed() > PATIENCE && !is_saving;
         // What is missing then, the comparison says.
-        if is_done || began.elapsed() > PATIENCE + QUIET {
+        if is_done || is_over || began.elapsed() > LIMIT {
             break;
         }
     }
     println!("All is quiet after {} seconds.", began.elapsed().as_secs());
     enclosed.nobody_tried_to_leave();
 
-    let mut outcomes = (runs.into_iter().zip(saved)).map(|((_, run), saved)| {
-        let seen = run.network.seen();
-        run.crawler.running.terminate();
-        let said = run.crawler.running.ends_with(0);
-        runtime.block_on(run.database.drop());
-        Outcome {
-            troubled: run.troubled.load(Ordering::Relaxed),
-            saved,
-            seen,
-            said,
-        }
-    });
+    let programs = Program::BOTH.iter().cycle();
+    let mut outcomes =
+        (runs.into_iter().zip(saved).zip(programs)).map(|(((world, run), saved), program)| {
+            let seen = run.network.seen();
+            if let Some(late) = late(&seen, world) {
+                println!("{program:?} was late: {late}");
+            }
+            run.crawler.running.terminate();
+            let said = run.crawler.running.ends_with(0);
+            runtime.block_on(run.database.drop());
+            Outcome {
+                troubled: run.troubled.load(Ordering::Relaxed),
+                saved,
+                seen,
+                said,
+            }
+        });
     let mut pairs = Vec::new();
     while let (Some(go), Some(rust)) = (outcomes.next(), outcomes.next()) {
         pairs.push([go, rust]);
@@ -364,6 +427,11 @@ pub(crate) fn compare(Case { world, .. }: &Case, outcomes: &[Outcome; 2]) -> Res
         }
         for what in &outcome.seen.strange {
             wrong.push(format!("{program:?} has sent {what}"));
+        }
+        if questions::IS_CHECKED {
+            for what in questions::too_early(world, &outcome.seen) {
+                wrong.push(format!("{program:?} {what}"));
+            }
         }
         for number in 0..world.torrents.len() {
             if let Some(what) = misdeed(world, outcome, number) {

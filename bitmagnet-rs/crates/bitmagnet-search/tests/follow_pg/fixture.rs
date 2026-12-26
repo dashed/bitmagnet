@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bitmagnet_search::follow::{spawn_follow_loop, FollowConfig};
+use bitmagnet_search::follow::{FollowConfig, Follower};
 use bitmagnet_search::pathsearch::watermark::{read_watermark, write_watermark};
 use bitmagnet_search::proto::search_service_server::SearchService;
 use bitmagnet_search::proto::{Pagination, SearchRequest, TorrentDocument};
@@ -254,9 +254,10 @@ pub(crate) async fn start(dir: &Path, cap: usize) -> Running {
         watermark_file: dir.join("watermark"),
         ..FollowConfig::default()
     };
-    let task = spawn_follow_loop(config, server.clone())
+    let follower = Follower::connect(config, server.clone())
         .await
         .expect("start the follow loop");
+    let task = tokio::spawn(follower.run());
     Running { server, task }
 }
 

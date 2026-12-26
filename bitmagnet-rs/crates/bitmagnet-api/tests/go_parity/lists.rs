@@ -1,12 +1,13 @@
 //! What the largest lists of files do to the server: to its memory, and to the others who ask it.
 
+use std::cell::Cell;
 use std::pin::pin;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Result};
 use bitmagnet_model::{serialize_files, BlobFile};
-use futures::future::join_all;
+use futures::future::try_join_all;
 use reqwest::Client;
 use serde_json::{json, Value};
 
@@ -15,6 +16,9 @@ use crate::Sides;
 
 const MIB: u64 = 1024 * 1024;
 const AT_ONCE: usize = 20;
+/// How long all of them may take together. There is room for two lists at a time, and on a slow machine
+/// each can take ten seconds, so ten pairs need up to 100.
+const FOR_ALL: Duration = Duration::from_secs(240);
 /// What the server may need above what it has when it is idle, for the lists that it has room for.
 const MOST_MEMORY: u64 = 700 * MIB;
 /// As many as one torrent may have.
@@ -65,6 +69,21 @@ async fn ask(http: &Client, server: &Server, request: &Value) -> Result<(u16, Va
     Ok((answer.status().as_u16(), answer.json().await?))
 }
 
+/// Asks for the list until it comes, and says how often there was no room for it.
+async fn ask_until_it_comes(http: &Client, server: &Server, request: &Value) -> Result<u32> {
+    let mut busy = 0;
+    loop {
+        let (status, answer) = ask(http, server, request).await?;
+        let error = &answer["error"];
+        match status {
+            200 if answer["files"]["listed"] == FILES => return Ok(busy),
+            503 if error["code"] == "busy" && error["temporary"] == true => busy += 1,
+            _ => bail!("{status} {answer}\n{}", server.last_words()),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// How long somebody waits who only wants to know the version.
 async fn small_question(http: &Client, server: &Server) -> Result<Duration> {
     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -79,7 +98,11 @@ async fn on_two_processors(sides: &Sides, http: &Client) -> Result<Server> {
     let mut command = Command::new("taskset");
     command
         .args(["--cpu-list", "0,1", env!("CARGO_BIN_EXE_bitmagnet-api")])
-        .env("BITMAGNET_POSTGRES_DSN", &sides.for_rust);
+        .env("BITMAGNET_POSTGRES_DSN", &sides.for_rust)
+        .env(
+            "BITMAGNET_API_EXPECTED_GOOSE_VERSION",
+            bitmagnet_db::NEWEST_MIGRATION.to_string(),
+        );
     let server = Server::start(&mut command, "LISTEN_ADDR")?;
     for _ in 0..300 {
         if small_question(http, &server).await.is_ok() {
@@ -115,42 +138,45 @@ async fn many_at_once(sides: &Sides) -> Result<()> {
     let more = (server.peak_memory()? - idle) / MIB;
     println!("one request takes {alone:?} and {more} MiB more");
 
+    // Whoever waits for room is told after five seconds that the server is busy. On a slow machine no list is
+    // done by then, so how many get theirs at the first try says nothing. All of them ask until they have it.
+    let listed = Cell::new(0);
+    let all = (0..AT_ONCE).map(async |_| {
+        let busy = ask_until_it_comes(&http, &server, &request).await?;
+        listed.set(listed.get() + 1);
+        anyhow::Ok(busy)
+    });
+    let began = Instant::now();
+    let mut all = pin!(tokio::time::timeout(FOR_ALL, try_join_all(all)));
     let mut slowest = Duration::ZERO;
-    let mut requests = pin!(join_all(
-        (0..AT_ONCE).map(|_| ask(&http, &server, &request))
-    ));
-    let answers = loop {
+    let ended = loop {
         tokio::select! {
-            answers = &mut requests => break answers,
+            ended = &mut all => break ended,
             waited = small_question(&http, &server) => slowest = slowest.max(waited?),
         }
     };
-    let (mut listed, mut busy) = (0, 0);
-    for answer in answers {
-        let (status, answer) = answer?;
-        let error = &answer["error"];
-        match status {
-            200 if answer["files"]["listed"] == FILES => listed += 1,
-            503 if error["code"] == "busy" && error["temporary"] == true => busy += 1,
-            _ => bail!("{status} {answer}\n{}", server.last_words()),
-        }
-    }
     let more = server.peak_memory()? - idle;
     println!(
-        "of {AT_ONCE} requests at once {listed} got the list and {busy} were told that it is busy. \
-         They took {} MiB more. A small question waited {slowest:?} at most",
+        "{} of {AT_ONCE} requests at once have the list after {:?}. They took {} MiB more. \
+         A small question waited {slowest:?} at most",
+        listed.get(),
+        began.elapsed(),
         more / MIB
     );
-    ensure!(
-        listed > 2,
-        "the room was given to nobody else: {listed} lists"
-    );
-    ensure!(busy > 0, "it was not too much for the server");
+    let Ok(ended) = ended else {
+        bail!(
+            "nobody gives the room back: {} of {AT_ONCE} have the list after {FOR_ALL:?}",
+            listed.get()
+        );
+    };
+    let busy: u32 = ended?.iter().sum();
+    println!("they were told {busy} times that it is busy");
     ensure!(more < MOST_MEMORY, "too much memory: {} MiB", more / MIB);
     ensure!(
         slowest < alone / 2,
         "a small question waited for the lists: {slowest:?}"
     );
+    ensure!(busy > 0, "it was not too much for the server");
     Ok(())
 }
 
