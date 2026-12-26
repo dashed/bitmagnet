@@ -7,7 +7,8 @@
                          clippy.toml lacks a line of the one for all, if the crawler decides something and nothing
                          says where that is proven, or if ../assurance.md is out of date.
   assurance.py write     Writes ../assurance.md.
-  assurance.py controls  Plants one wrong thing of each kind, and fails if one of them gets through.
+  assurance.py controls  Plants one wrong thing of each kind, and fails if one of them gets through, or if a
+                         harmless change doesn't.
   assurance.py decisions Prints each module of the crawler that decides something, with the row or the issue for it.
 
 It runs nothing. What it takes for evidence are the lines of campaigns.txt, and campaigns.py fails
@@ -560,6 +561,48 @@ NOT_THE_WEB_APP = [
 ]
 
 
+FORK = "pub fn whither(way: u8) -> u8 {\n    match way {\n        1 => 2,\n        way => way,\n    }\n}\n"
+STRAIGHT = "pub fn whither(way: u8) -> u8 {\n    way\n}\n"
+ISSUE = "[#216](https://github.com/dashed/bitmagnet/issues/216)"
+
+
+def module(text, **more):
+    """A new module of the crawler, which one that it has already uses."""
+    def plant(at):
+        at["sources"]["bitmagnet-dht-crawler/src/new_route.rs"] = text
+        at["sources"]["bitmagnet-dht-crawler/src/stage.rs"] += "\nfn more() { new_route::whither(1) }\n"
+        for kind, says in more.items():
+            at["decisions"][kind]["bitmagnet-dht-crawler/src/new_route.rs"] = says
+    return plant
+
+
+def moved(old, new):
+    """A file of the crawler gets another name, and whatever names it here follows."""
+    def plant(at):
+        at["sources"][new] = at["sources"].pop(old)
+        for kind in ("open", "nothing"):
+            if old in at["decisions"][kind]:
+                at["decisions"][kind][new] = at["decisions"][kind].pop(old)
+    return plant
+
+
+def straightened(file):
+    """A module of the crawler has nothing left to decide, and its line is gone."""
+    def plant(at):
+        at["sources"][file] = "\n".join(f"pub fn {name}() {{}}" for name in FUNCTION.findall(at["sources"][file]))
+        del at["decisions"]["open"][file]
+    return plant
+
+
+def harmless():
+    """Changes that nobody may be stopped from, and what they are."""
+    yield "a new module that decides something, with an issue", module(FORK, open=f"Where a hash goes next: {ISSUE}.")
+    yield "a new module that decides nothing", module(STRAIGHT)
+    yield "a file with an open decision gets another name", moved(
+        "bitmagnet-dht-crawler/src/get_peers.rs", "bitmagnet-dht-crawler/src/who_has_it.rs")
+    yield "a module has nothing left to decide", straightened("bitmagnet-dht/src/dht_crawler_target.rs")
+
+
 def faults(lines, sources):
     """(why it has to be refused, what is changed) for each planted fault."""
     def on(name, **claims):
@@ -586,25 +629,14 @@ def faults(lines, sources):
     theorem = next(line for line in lines if line.startswith("proof bitmagnet_routing_tree."))
 
     # A decision of the crawler that nobody answers for.
-    def module(name, text, **more):
-        """A new module of the crawler, which one that it has already uses."""
-        def plant(at):
-            at["sources"][f"bitmagnet-dht-crawler/src/{name}.rs"] = text
-            at["sources"]["bitmagnet-dht-crawler/src/stage.rs"] += f"\nfn more() {{ {name}::whither(1) }}\n"
-            for kind, says in more.items():
-                at["decisions"][kind][f"bitmagnet-dht-crawler/src/{name}.rs"] = says
-        return plant
-
-    fork = "pub fn whither(way: u8) -> u8 {\n    match way {\n        1 => 2,\n        way => way,\n    }\n}\n"
-    straight, issue = "pub fn whither(way: u8) -> u8 {\n    way\n}\n", "[#216](https://github.com/dashed/bitmagnet/issues/216)"
-    yield "new_route.rs: bitmagnet-dht-crawler-app decides something here, in whither", module("new_route", fork)
+    yield "new_route.rs: bitmagnet-dht-crawler-app decides something here, in whither", module(FORK)
     yield "new_route.rs is under [decisions], but bitmagnet-dht-crawler-app decides nothing there", module(
-        "new_route", straight, open=f"Where a hash goes next: {issue}.")
-    yield "has to say what is decided there, and then the issue", module("new_route", fork, open="Where a hash goes next.")
-    yield "has to say what is decided there, and then the issue", module("new_route", fork, open=f"Later: {issue}.")
-    yield "has to say why there is nothing to prove", module("new_route", fork, nothing="It is fine")
+        STRAIGHT, open=f"Where a hash goes next: {ISSUE}.")
+    yield "has to say what is decided there, and then the issue", module(FORK, open="Where a hash goes next.")
+    yield "has to say what is decided there, and then the issue", module(FORK, open=f"Later: {ISSUE}.")
+    yield "has to say why there is nothing to prove", module(FORK, nothing="It is fine")
     yield "new_route.rs is under [decisions.nothing], but it has a row or an issue", module(
-        "new_route", fork, open=f"Where a hash goes next: {issue}.", nothing="It only has to do with other programs.")
+        FORK, open=f"Where a hash goes next: {ISSUE}.", nothing="It only has to do with other programs.")
     # A row that is gone, or no longer about this program.
     yield "bitmagnet-metadata-exchange/src/lib.rs: bitmagnet-dht-crawler-app decides something here", lambda at: at.update(
         guarantee=[one for one in at["guarantee"] if one["id"] != "metadata-exchange"])
@@ -727,7 +759,7 @@ def faults(lines, sources):
 
 
 def controls(file, lines, sources):
-    """Yields what a planted fault should have been called and was not."""
+    """Yields what a planted fault should have been called and was not, and what is said about a harmless change."""
     def found(at):
         return list(problems(at["guarantee"], at["abstraction"], at["lines"], at["sources"], at["unused"],
                              at["decisions"], at["calls"], semguard()))
@@ -746,6 +778,10 @@ def controls(file, lines, sources):
         now = found(planted)
         if not any(reason in one for one in now):
             yield f"PLANTED AND NOT FOUND: {reason}. It said {now or 'nothing'}"
+    for what, change in harmless():
+        changed = {**deepcopy(file), "sources": dict(sources), "lines": dict(lines), "calls": forbidden()}
+        change(changed)
+        yield from (f"REFUSED, ALTHOUGH IT IS HARMLESS: {what}. It said {one}" for one in found(changed))
 
 
 def main():
@@ -758,7 +794,8 @@ def main():
     if command == "controls":
         missed = list(controls(file, lines, sources))
         count = len(SAY_NOTHING) + len(NOT_THE_WEB_APP) + len(list(faults(lines, sources)))
-        print(*(missed or [f"Each of the {count} planted faults was found, for its own reason."]), sep="\n")
+        print(*(missed or [f"Each of the {count} planted faults was found, for its own reason, and none of the "
+                           f"{len(list(harmless()))} harmless changes was refused."]), sep="\n")
         return 1 if missed else 0
     if command == "decisions":
         print(*every_decision(guarantees, file["decisions"], sources), sep="\n")

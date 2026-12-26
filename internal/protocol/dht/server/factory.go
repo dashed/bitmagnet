@@ -13,7 +13,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/fx"
 	"go.uber.org/zap"
-	"golang.org/x/time/rate"
 )
 
 type Params struct {
@@ -35,6 +34,7 @@ type Result struct {
 	ResponseDroppedTotal prometheus.Collector                    `group:"prometheus_collectors"`
 	UnreadableTotal      prometheus.Collector                    `group:"prometheus_collectors"`
 	RefusedAddresses     prometheus.Collector                    `group:"prometheus_collectors"`
+	Limiter              prometheus.Collector                    `group:"prometheus_collectors"`
 }
 
 const (
@@ -46,6 +46,9 @@ func New(p Params) Result {
 	lastResponses := &concurrency.AtomicValue[LastResponses]{}
 	collector := newPrometheusCollector()
 	door := outbound.NewDoor(namespace, subsystem)
+	// One sample has up to 20 hashes, and we ask the same node for the peers of each. So the last of them has
+	// to wait for about as many seconds.
+	limiter := concurrency.NewKeyedLimiter(time.Second, 4, 20*time.Second)
 	ls := lazy.New(func() (Server, error) {
 		s := queryLimiter{
 			server: prometheusServerWrapper{
@@ -71,8 +74,7 @@ func New(p Params) Result {
 					lastResponses: lastResponses,
 				},
 			},
-			queryLimiter: concurrency.NewKeyedLimiter(rate.Every(time.Second), 4, 1000, time.Second*20),
-			maxWait:      time.Second * 20,
+			queryLimiter: limiter,
 		}
 		if err := s.start(); err != nil {
 			return nil, fmt.Errorf("could not start server: %w", err)
@@ -99,5 +101,6 @@ func New(p Params) Result {
 		ResponseDroppedTotal: collector.responseDroppedTotal,
 		UnreadableTotal:      collector.unreadableTotal,
 		RefusedAddresses:     door.Collector(),
+		Limiter:              limiter.Collector(namespace, subsystem),
 	}
 }
