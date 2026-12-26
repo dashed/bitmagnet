@@ -190,7 +190,7 @@ impl Refused {
             classifier_flags: Some(BTreeMap::from(
                 ["apis_enabled", "local_search_enabled", "tmdb_enabled"].map(off),
             )),
-            info_hashes: vec![ProtocolId::from_hex(&hash)?],
+            info_hashes: vec![ProtocolId::from_hex(&hash)?].into(),
             ..ProcessTorrentParams::default()
         };
         // The worst order: whoever is refused comes first.
