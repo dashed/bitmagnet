@@ -345,9 +345,6 @@ impl Crawler {
             }
             let now = self.state();
             if now == before {
-                if self.is_idle() {
-                    assert_eq!(self.budget.stats().held, 0, "nobody needs it any more");
-                }
                 return;
             }
             before = now;
@@ -497,6 +494,15 @@ impl Crawler {
 
     /// Does what the step says, or refuses it if it can't be.
     fn step(&mut self, action: &str, args: &[Value]) -> bool {
+        let took = self.take(action, args);
+        // Only now, since the driver itself fills the room for `MoreThanFits`.
+        if self.is_idle() {
+            assert_eq!(self.budget.stats().held, 0, "nobody needs it any more");
+        }
+        took
+    }
+
+    fn take(&mut self, action: &str, args: &[Value]) -> bool {
         if self.bug.as_deref() == Some("refuses-everything") {
             return false;
         }
@@ -596,6 +602,60 @@ fn a_driven_torrent_has_the_defects_of_its_name() {
             assert!(checked.admit().is_ok(), "{number}");
         }
     }
+}
+
+/// So a mistake of the driver shows without Spock too.
+#[test]
+fn the_driver_takes_each_step() {
+    let mut crawler = Crawler::start(None);
+    let mut step = |action: &str, args: &[Value], phase: &str, counted: Value| {
+        assert!(crawler.step(action, args), "{action} {args:?}");
+        let state = crawler.state();
+        let is = match &state["phase"] {
+            Value::Object(phase) => phase.keys().next().map(String::as_str),
+            phase => phase.as_str(),
+        };
+        assert_eq!(is, Some(phase), "{action} {args:?}: {state}");
+        assert_eq!(state["counted"], counted, "{action} {args:?}: {state}");
+        state
+    };
+    let nobody = Value::Null;
+    let lookups: [(&[&str], &str); 5] = [
+        (&["TheMetadata"], "Saved"),
+        (&["NothingOfUse"], "NoPeer"),
+        (&["MoreThanFits"], "NoRoom"),
+        (&["MoreThanFits", "NothingOfUse"], "NoRoom"),
+        (&["NothingOfUse", "MoreThanFits", "TheMetadata"], "Saved"),
+    ];
+    let good = [json!([]), json!(false)];
+    for (answers, counted) in lookups {
+        step("finds", &[json!(answers.len())], "Asks", nobody.clone());
+        let (last, others) = answers.split_last().unwrap();
+        for answer in others {
+            step("asks", &[json!(answer)], "Asks", nobody.clone());
+        }
+        step("asks", &[json!(last)], "Idle", json!(counted));
+        step("another_hash", &good, "Idle", nobody.clone());
+    }
+
+    step("finds", &[json!(2)], "Asks", nobody.clone());
+    step("asks", &[json!("MoreThanFits")], "Asks", nobody.clone());
+    let late = step("time_runs_out", &[], "Idle", json!("NoRoom"));
+    assert_eq!(late["in_time"], 1);
+
+    step("finds", &[json!(1)], "Asks", nobody.clone());
+    let stopped = step("stops", &[], "Idle", nobody.clone());
+    assert_eq!(stopped["was_cut_short"], true);
+
+    let short = [json!(["ShortName"]), json!(false)];
+    step("another_hash", &short, "Idle", nobody.clone());
+    step("finds", &[json!(1)], "Asks", nobody);
+    step("asks", &[json!("TheMetadata")], "Blocks", json!("Unwanted"));
+    let blocked = step("blocks", &[json!(true)], "Idle", json!("Unwanted"));
+    assert_eq!(
+        (&blocked["is_blocked"], &blocked["is_saved"]),
+        (&json!(true), &json!(false))
+    );
 }
 
 const REPLIES: &str = "SPOCK_DRIVE_REPLIES";
