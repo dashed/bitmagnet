@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.dont_write_bytecode = True
+import assurance
 import campaigns
 import evidence
 import kani_controls
@@ -739,6 +741,69 @@ model m  ok
             self.assertIn("driver s::new  works  ok in 300 runs", printed.getvalue())
             self.assertFalse((Path(scratch) / "kept").exists())
 
+    def test_a_driver_that_stands_still_is_ended_and_named(self):
+        listed = json.dumps([{"spec": "s.spock", "name": name, "seeds": 300, "entry": "drive-a.sh"}
+                             for name in ("stands", "goes_on")])
+        passes = json.dumps([json.loads(SPOCK_TEST)[0] | {"spec": "s.spock", "name": "goes_on"}])
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch = Path(scratch)
+            (scratch / "campaigns.txt").write_text(
+                "[job]\ndriver s::stands  works  ok in 300 runs\ndriver s::goes_on  works  ok in 300 runs\n")
+            (scratch / "spock").write_text(f"""#!/bin/sh
+case "$*" in
+  --version) echo spock 0.18.0 ;;
+  *--list*) echo '{listed}' ;;
+  *goes_on*) echo '{passes}' ;;
+  *) trap 'touch "{scratch}/cleaned"; exit' TERM
+     # What it starts has the same output, and doesn't listen.
+     (trap '' TERM; exec sleep 60) & echo $! >"{scratch}/child"; wait ;;
+esac
+""")
+            (scratch / "spock").chmod(0o755)
+            began = time.monotonic()
+            with mock.patch.multiple(campaigns, SPEC=scratch, LIST=scratch / "campaigns.txt", SPOCK=scratch / "spock",
+                                     DRIVER_MINUTES=0.05, PATIENCE=1):
+                results, broken = campaigns.collect(campaigns.drivers())
+            self.assertLess(time.monotonic() - began, 40)
+            self.assertEqual([name for name, *_ in results], ["tool spock", "driver s::goes_on"])
+            self.assertEqual(len(broken), 1, broken)
+            self.assertIn("test s.spock --test stands --json` stood still: it still ran after 0.05 minutes", broken[0])
+            self.assertTrue((scratch / "cleaned").exists())
+            self.assertTrue(self.has_ended(scratch / "child"))
+
+    def test_what_a_stopped_script_has_started_ends_too(self):
+        for sent in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(sent=sent), tempfile.TemporaryDirectory() as scratch:
+                child = Path(scratch) / "child"
+                (Path(scratch) / "spock").write_text(f"#!/bin/sh\nsleep 60 & echo $! >'{child}'; wait\n")
+                (Path(scratch) / "spock").chmod(0o755)
+                script = subprocess.Popen([campaigns.SPEC / "campaigns.py", "models"],
+                                          env=os.environ | {"SPOCK": f"{scratch}/spock"})
+                while not child.exists() or not child.read_text().strip():
+                    time.sleep(0.05)
+                script.send_signal(sent)
+                self.assertEqual(script.wait(timeout=30), 128 + sent)
+                self.assertTrue(self.has_ended(child))
+
+    def has_ended(self, file):
+        for _ in range(100):
+            # One that has ended is still there until somebody has asked for its exit code. In a container
+            # often nobody does, so that counts as not ended.
+            if not Path(f"/proc/{int(file.read_text())}").exists():
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_go_keeps_the_flags_of_the_workflow(self):
+        for flags, kept in (({}, ""), ({"GOFLAGS": "-timeout=5m -v"}, " -timeout=5m -v")):
+            with (tempfile.TemporaryDirectory() as scratch,
+                  mock.patch.dict(os.environ, {"GITHUB_JOB": "none", **flags}),
+                  contextlib.redirect_stdout(io.StringIO()) as printed):
+                if not flags:
+                    os.environ.pop("GOFLAGS", None)
+                campaigns.start(Path(scratch) / "kept")
+            self.assertIn(f"GOFLAGS=-exec={campaigns.SPEC / 'ran.sh'}{kept}\n", printed.getvalue())
+
     def test_everything_is_compiled_before_the_first_driver(self):
         scripts = sorted(campaigns.SPEC.glob("drive-*.sh"))
         with_cargo = [script for script in scripts if "cargo test" in script.read_text()]
@@ -990,7 +1055,7 @@ class Proofs(unittest.TestCase):
 
     def test_each_crate_is_read_by_itself(self):
         """Lean can't read two translations at once that each have a type of the same name."""
-        def run(*command, cwd):
+        def run(*command, cwd, **_):
             if command[-1] == "--short-version":
                 return "4.36.0"
             modules = command[command.index("--run") + 2:]
@@ -1533,6 +1598,12 @@ caught_by = [{ program = "p", test = "a::b", message = "it is 2" }, { program = 
             ('[programs.x]\nlimit = 3\n' + bug + edit + caught, "x: it needs either `cargo` or `spec`"),
             (bug + "edits = []\n" + caught, "it needs an edit"),
             (bug + edit + 'caught_by = [{ proof = "a_spec", loses = ["it_adds"] }]\n', "a test has to notice the bug too"),
+            (bug + edit + caught + 'no_test_yet = "no driver gets there yet"\n', "a proof notices and no test"),
+            (bug + edit + caught.replace("[{", '[{ proof = "a_spec", loses = ["it_adds"] }, {') +
+             'no_test_yet = "no driver gets there yet"\n', "a proof notices and no test"),
+            (bug + edit + 'caught_by = []\nno_test_yet = "no driver gets there yet"\n', "a proof notices and no test"),
+            (bug + edit + 'caught_by = [{ proof = "a_spec", loses = ["it_adds"] }]\nno_test_yet = "not yet"\n',
+             "and says why"),
             (bug + edit + caught.replace("[{", '[{ proof = "a_spec", loses = [] }, {'), "and what it `loses`"),
             (bug + edit + caught + 'expect = "x"\n', "unexpected keyword argument 'expect'"),
             (bug + edit, "KeyError: 'caught_by'"),
@@ -1552,8 +1623,19 @@ caught_by = [{ program = "p", test = "a::b", message = "it is 2" }, { program = 
         self.assertEqual(self.plant(*map(str, range(4)), also="bugs_on_a_machine = 2\n", command="parts")[1],
                          '["1/2", "2/2"]\n')
 
+    ONLY_A_PROOF = ('[[bugs]]\nname = "nobody sees it"\nfile = "crates/one/src/lib.rs"\nedits = [{ old = "fine", '
+                    'new = "x" }]\ncaught_by = [{ proof = "a_spec", loses = ["it_adds"] }]\n'
+                    'no_test_yet = "no driver gets there yet"\n')
+
+    def test_what_no_test_notices_yet_does_not_run(self):
+        self.assertEqual(self.plant(*map(str, range(6)), also=self.ONLY_A_PROOF, command="parts")[1], '["1/1"]\n')
+        ended, printed, *_ = self.plant("two", also=self.ONLY_A_PROOF)
+        self.assertEqual(ended, 0, printed)
+        self.assertIn("Each of the 1 was refused", printed)
+
     def test_the_table_misses_what_did_not_run(self):
         bugs = [planted_bugs.Bug(name, "f", [], [planted_bugs.Fails("p", "t", "m")]) for name in ("one", "two")]
+        bugs.append(planted_bugs.Bug("three", "f", [], [], [planted_bugs.Unproven("a", ["b"])], "no driver gets there"))
         ran = [{"bug": "one", "program": "p", "test": "t", "caught": True, "said": "a | b", "build": 8.6, "ran": 0.4},
                {"bug": "two", "program": "p", "test": "t", "caught": False, "said": "the test passes", "ran": 1}]
         for rows, code, line in (
@@ -1568,6 +1650,8 @@ caught_by = [{ program = "p", test = "a::b", message = "it is 2" }, { program = 
                 file.flush()
                 self.assertEqual(planted_bugs.table("some", [file.name]), code)
                 self.assertIn(f"\n{line}\n", printed.getvalue())
+                self.assertEqual("2 bugs, and all 2 tests" in printed.getvalue(), not code)
+                self.assertTrue(printed.getvalue().endswith("only a proof:**\n\n- three: no driver gets there\n"))
 
     def fits(self, lists, code):
         """What `fit` says about these lists and these files of the workspace."""
@@ -1633,6 +1717,21 @@ class Evidence(unittest.TestCase):
             self.addCleanup(one.cache_clear)
         patched.start()
         self.addCleanup(patched.stop)
+
+    def test_no_level_5_with_a_bug_that_no_test_notices(self):
+        owner, line = "bitmagnet-rs/crates/one/src/lib.rs", "proof one.it_adds"
+        guarantee = {"owner": [owner], "levels": [1, 5], "states": {line: "Both numbers come out as their sum"}}
+        counted = [(line, "one", True), ("proof one.it_is_wrong", "one", False)]
+        bug = ('[programs.p]\ncargo = "-p one"\n[[bugs]]\nname = "seen"\nfile = "crates/one/src/lib.rs"\n'
+               'edits = [{ old = "a", new = "b" }]\ncaught_by = [{ program = "p", test = "t", message = "m" }]\n')
+        for file, why in (("one", [f"level 5 needs a test that notices each bug planted in {owner}, and "
+                                   "planted/some.toml has none for `nobody sees it`"]), ("two", [])):
+            with (self.subTest(file), tempfile.TemporaryDirectory() as scratch,
+                  mock.patch.object(planted_bugs, "LISTS", Path(scratch))):
+                Path(scratch, "some.toml").write_text(bug + PlantedBugs.ONLY_A_PROOF.replace("/one/", f"/{file}/"))
+                evidence.without_a_test.cache_clear()
+                self.addCleanup(evidence.without_a_test.cache_clear)
+                self.assertEqual(list(assurance.without_proof(guarantee, counted, 5)), why)
 
     def test_proofs_in_a_file_of_their_own_belong_to_the_file_that_has_them_for_tests_only(self):
         for says, belongs in {
@@ -1779,11 +1878,12 @@ for line in lines:
                 "it has no translation": ("untranslated",),
                 "every proof goes through": ("another way to write it",),
                 "Lean refuses the translation itself: type mismatch": ("add says type mismatch", *self.BREAKS),
-                "at T.add_spec Lean gives no verdict about the proof: (deterministic) timeout at `whnf`":
-                    ("add_spec says (deterministic) timeout at `whnf`", lost),
-                "at T.add_spec Lean gives no verdict about the proof: Unknown constant `one.add`":
-                    ("add_spec says Unknown constant `one.add`", lost),
-                "Lean stops at all_spec: unsolved goals": ("all_spec says unsolved goals", lost),
+                **{f"at one.T.add_spec Lean gives no verdict about the proof: {says}": (f"add_spec says {says}", lost)
+                   for says in ("(deterministic) timeout at `whnf`", "(kernel) deterministic timeout",
+                                "(kernel) excessive memory consumption detected", "(kernel) deep recursion detected",
+                                "(kernel) interrupted", "Unknown constant `one.add`",
+                                "Invalid field `add`: The environment does not contain `one.add`")},
+                "Lean stops at one.all_spec: unsolved goals": ("all_spec says unsolved goals", lost),
                 "still proven: it_adds": ("add_spec says unsolved goals",),
                 "Lean says nothing about it_ends": (*self.BREAKS, "it_ends says nothing"),
         }.items():
@@ -1803,7 +1903,7 @@ for line in lines:
     def test_the_proofs_have_to_go_through_without_a_bug(self):
         self.assertEqual(self.plant({"a bug": self.BREAKS}, code="def add := 2")[0],
                          "Without a bug, One: the translation is not the committed one")
-        for says, why in {"add_spec says unsolved goals": "at T.add_spec Lean says: unsolved goals",
+        for says, why in {"add_spec says unsolved goals": "at one.T.add_spec Lean says: unsolved goals",
                           "it_ends says propext, sorryAx": "no proof for one.it_ends",
                           "it_ends says nothing": "no proof for one.it_ends"}.items():
             always = self.LAKE.replace("said = dict(", f"said = dict([{says.split(' says ')}] + ")
@@ -1819,6 +1919,32 @@ for line in lines:
             self.assertEqual(self.plant({"a bug": self.BREAKS}, catch=catch)[0], why)
         self.assertIn("crates.txt has no Two", self.plant({"a bug": self.BREAKS}, arguments=["Two"])[0])
         self.assertEqual(self.plant({"a bug": self.BREAKS}, arguments=["One"])[0], 0)
+
+    def test_a_name_that_two_theorems_have_needs_its_namespace(self):
+        lemmas = self.FILES["Proof/Lemmas.lean"].replace(
+            "end one", "section\nnamespace U\n\ntheorem add_spec : True :=\n  trivial\n\nend U\nend\n\nend one")
+        with mock.patch.dict(self.FILES, {"Proof/Lemmas.lean": lemmas}):
+            self.assertEqual(self.plant({"a bug": self.BREAKS})[0],
+                             "a bug: One has more than one add_spec: one.T.add_spec, one.U.add_spec")
+            # The stand-in for Lean stops at the last one with this name.
+            for name, ended in (("U.add_spec", 0), ("one.U.add_spec", 0), ("T.add_spec", 1)):
+                with self.subTest(name):
+                    catch = f'proof = "{name}", loses = ["it_adds"]'
+                    self.assertEqual(self.plant({"a bug": self.BREAKS}, catch=catch)[0], ended)
+
+    def test_the_full_name_of_a_theorem(self):
+        text = ("theorem a : x\nnamespace One.Two\nprivate theorem b : x\nsection\n@[simp]\ntheorem c : x\nend\n"
+                "noncomputable section More\ntheorem d : x\nend More\nmutual\ntheorem e : x\nend\ntheorem f : x\n"
+                "end One.Two\ntheorem T.g : x\ninstance : x := y\n")
+        found = [name for line, (_, name) in zip(text.splitlines(), proof_controls.declared(text), strict=True)
+                 if " : " in line]
+        self.assertEqual(found, ["a", "One.Two.b", "One.Two.c", "One.Two.d", "One.Two.e", "One.Two.f", "T.g",
+                                 "instance"])
+
+    def test_a_folder_without_a_bug_is_named(self):
+        test = '{ program = "p", test = "a", message = "b" }'
+        ended, printed = self.plant({"a bug": self.BREAKS}, catch=test[2:-2])
+        self.assertEqual((ended, printed), (0, "One: no list has a bug for these proofs\n"))
 
     def test_only_the_bugs_for_the_proofs_have_to_fit(self):
         test = '{ program = "p", test = "a", message = "b" }'
@@ -1842,7 +1968,7 @@ for line in lines:
         self.assertEqual(where[lines.index("def it := 1")], ("BatchPlan.Translated", "it"))
         self.assertEqual(where[lines.index("@[simp]")], ("BatchPlan.Translated", "other"))
         at = next(number for number, line in enumerate(lines) if line.startswith("theorem page_is_taken_iff"))
-        self.assertEqual(where[at], ("BatchPlan.Promises", "page_is_taken_iff"))
+        self.assertEqual(where[at], ("BatchPlan.Promises", "bitmagnet_batch_plan.page_is_taken_iff"))
 
 
 class PlantedRuns(unittest.TestCase):
