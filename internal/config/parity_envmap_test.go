@@ -45,9 +45,9 @@ const configEnvMapGoldenRel = "testdata/parity/config-env-map.golden"
 
 // Pass back only the public names and counts. Settings and errors may contain secrets.
 type envMap struct {
-	Specs int
-	Roots int
-	Lines []string
+	Specs int      `json:"specs"`
+	Roots int      `json:"roots"`
+	Lines []string `json:"lines"`
 }
 
 const (
