@@ -19,7 +19,7 @@ cargo = "-p bitmagnet-graphql --lib"
 cargo = "-p bitmagnet-service --test limit_pg"
 databases = { BITMAGNET_SEARCH_TEST_DATABASE_URL = "limit_pg" }
 
-# Only Spock's driver sees these three.
+# Spock drives the route through both backends.
 [programs.route]
 spec = "search_route"
 databases = { BITMAGNET_SEARCH_TEST_DATABASE_URL = "search_route" }
@@ -128,7 +128,7 @@ edits = [
   { old = "is there twice\"),\n                Some(field),", new = "is there twice\"),\n                None," },
 ]
 caught_by = [
-  { program = "api_requests", test = "nothing_outside_the_description_is_taken", message = "left: None right: Some(\"limit\")" },
+  { program = "api_requests", test = "nothing_outside_the_description_is_taken", message = "left: Ok(None) right: Ok(Some(\"limit\"))" },
 ]
 
 [[bugs]]
@@ -324,7 +324,7 @@ edits = [
   { old = ".unwrap_or(Err(Error::TimedOut))", new = ".unwrap_or_else(|_| Ok(Answer { result: T::default(), source: Source::Other { fallback: None } }))" },
 ]
 caught_by = [
-  { program = "route", driver = "one_search_at_a_time", ends = "diverges", at = "pass_time" },
+  { program = "service", test = "route::tests::a_timeout_while_waiting_for_the_fallback_is_not_an_empty_page", message = "expected the fallback to time out, got Ok(Answer { result: 0" },
 ]
 
 [[bugs]]

@@ -70,3 +70,28 @@ where
         .await
         .unwrap_or(Err(Error::TimedOut))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::future::{pending, ready};
+    use std::time::Duration;
+
+    use super::{first_the_path_index, Error, Instant, PathAnswer, Source};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timeout_while_waiting_for_the_fallback_is_not_an_empty_page() {
+        let until = Instant::now() + Duration::from_secs(1);
+        let path = || Some(ready(Ok(PathAnswer::<usize>::Unsuited)));
+        let timely = first_the_path_index(until, path(), |_| ready(Ok(3)))
+            .await
+            .expect("the fallback answered in time");
+        assert_eq!(timely.result, 3);
+        assert_eq!(timely.source, Source::Other { fallback: None });
+
+        let late = first_the_path_index(until, path(), |_| pending()).await;
+        assert!(
+            matches!(late, Err(Error::TimedOut)),
+            "expected the fallback to time out, got {late:?}"
+        );
+    }
+}

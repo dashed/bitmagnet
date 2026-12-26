@@ -99,7 +99,36 @@ fn scenario(g: &mut Source) -> Scenario {
     let here = library.torrents.iter().map(|torrent| &torrent.files.stored);
     let paths = here.chain(&gone).flatten().map(|(path, _)| path.as_str());
     let paths: Vec<_> = paths.collect();
-    let asked = (0..4).map(|_| asked(g, &paths)).collect();
+    let mut asked: Vec<_> = (0..4).map(|_| asked(g, &paths)).collect();
+    // Keep the four generated questions. Ask for the last page of the file window
+    // and the first path of a shared folder whenever the data allow it.
+    if paths.len() > WINDOW {
+        asked.push(Asked {
+            text: None,
+            extensions: Vec::new(),
+            min: Some(1),
+            max: None,
+            order: Some(("size", false)),
+            page: 2,
+            limit: u32::try_from(WINDOW / 2).expect("a small window"),
+        });
+    }
+    if paths
+        .iter()
+        .filter(|p| p.starts_with(SHARED_FOLDER))
+        .count()
+        > 1
+    {
+        asked.push(Asked {
+            text: Some(SHARED_FOLDER.to_owned()),
+            extensions: Vec::new(),
+            min: None,
+            max: None,
+            order: None,
+            page: 1,
+            limit: 1,
+        });
+    }
     Scenario {
         library,
         gone,
@@ -122,11 +151,13 @@ fn copy_a_list(library: &mut Library) {
     }
 }
 
+const SHARED_FOLDER: &str = "Season 1/";
+
 /// All files are in one folder, so many paths have the same text.
 fn share_a_folder(library: &mut Library) {
     for torrent in &mut library.torrents {
         for (path, _) in &mut torrent.files.stored {
-            path.insert_str(0, "Season 1/");
+            path.insert_str(0, SHARED_FOLDER);
         }
     }
 }
