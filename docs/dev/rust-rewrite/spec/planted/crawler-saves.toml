@@ -566,3 +566,19 @@ edits = [
 caught_by = [
   { program = "save_pg", test = "cases::a_commit_without_a_reply_costs_nothing", message = "failed: ReplyLost left: 0 right: 1" },
 ]
+
+[[bugs]]
+name = "the COMMIT may take as long as all statements"
+file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
+edits = [
+  { old = """
+        transaction = transaction.execute(jobs).await.map_err(PgSaveError::Jobs)?;
+        Ok(transaction.within(self.limits.answer).commit().await?)
+""", new = """
+        transaction = transaction.execute(jobs).await.map_err(PgSaveError::Jobs)?;
+        Ok(transaction.commit().await?)
+""" },
+]
+caught_by = [
+  { program = "save_pg", test = "cases::a_lock_and_silence_end_a_try_and_not_the_batch", message = "the crawler does not go on" },
+]

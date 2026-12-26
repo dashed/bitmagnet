@@ -18,7 +18,8 @@ pub struct PgSaveLimits {
     pub work: Duration,
     /// For each lock that somebody else has. The batch is not to blame, and waits.
     pub lock: Duration,
-    /// How much later than it should an answer may come. After that the connection counts as broken.
+    /// How much later than it should an answer may come, and how long the `COMMIT` may take. After that the
+    /// connection counts as broken.
     pub answer: Duration,
 }
 
@@ -179,7 +180,7 @@ impl PgSaver {
         in_time()?;
         let jobs = ensure_jobs_statement(jobs).map_err(PgSaveError::InvalidJob)?;
         transaction = transaction.execute(jobs).await.map_err(PgSaveError::Jobs)?;
-        Ok(transaction.commit().await?)
+        Ok(transaction.within(self.limits.answer).commit().await?)
     }
 
     async fn attempt_at_once(&self, insert: Insert) -> Result<Vec<PgRow>, PgSaveError> {
@@ -197,7 +198,7 @@ impl PgSaver {
                 rows,
                 source,
             })?;
-        Ok(transaction.commit().await?)
+        Ok(transaction.within(self.limits.answer).commit().await?)
     }
 }
 

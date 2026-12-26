@@ -183,9 +183,9 @@ async fn a_lock_and_silence_end_a_try_and_not_the_batch() {
     commit(&database, &mut crawler, &batch).await;
     crawler.kill(&database).await;
 
-    // The connection dies with the COMMIT, and nobody says so.
+    // The connection dies with the COMMIT, and nobody says so. For that the time of the work doesn't count.
     let limits = PgSaveLimits {
-        work: Duration::from_secs(1),
+        work: 2 * TIMEOUT,
         lock: TIMEOUT,
         answer: Duration::from_secs(2),
     };
