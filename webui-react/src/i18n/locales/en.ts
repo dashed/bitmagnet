@@ -68,6 +68,7 @@ const en = {
   },
   app: {
     title: "bitmagnet",
+    trial: "API trial",
     version: "v0.0.0",
   },
   changes: {
@@ -440,6 +441,8 @@ const en = {
       reprocessOrphansOnly: "Process orphaned torrents only",
       reprocessPending: "Enqueuing jobs",
       reprocessPurge: "Purge queue jobs",
+      reprocessPurgeWarning:
+        "This empties the whole queue first: all jobs of every kind, also those that are running.",
       reprocessSuccess: "Torrent processing batch enqueued",
       statusScope: "Status scope",
       title: "Admin",
