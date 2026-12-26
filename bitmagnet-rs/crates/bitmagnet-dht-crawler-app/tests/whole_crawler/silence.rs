@@ -50,6 +50,10 @@ const AMID_THE_BATCH: &[&str] = &[
     "INSERT INTO torrents_torrent_sources",
 ];
 
+/// Once it has the answer to its `COMMIT`, our program asks whether the connection is still good, and gives it
+/// back to the others. That question is only the message with which the protocol ends one.
+const GIVES_BACK: &[&str] = &["INSERT INTO torrents (", "COMMIT", "S\0\0\0\u{4}"];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Silence {
     /// Somebody between the two keeps the connections open and passes nothing on, as a proxy does that
@@ -60,6 +64,9 @@ enum Silence {
     Batch,
     /// Once the `COMMIT` has been sent. The database commits.
     Commit,
+    /// Once the answer to the `COMMIT` has come. This crawler has a single connection, and gives it back.
+    /// Go doesn't ask anything then.
+    GivesBack,
     /// All packets get lost while the crawler waits for an answer about its batch.
     CutInTheMiddle,
     /// All packets get lost while no question is open. So the next one never arrives.
@@ -67,10 +74,11 @@ enum Silence {
 }
 
 impl Silence {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Triage,
         Self::Batch,
         Self::Commit,
+        Self::GivesBack,
         Self::CutInTheMiddle,
         Self::CutBefore,
     ];
@@ -80,6 +88,7 @@ impl Silence {
         match self {
             Self::Triage => Some(TRIAGE),
             Self::Batch => Some(AMID_THE_BATCH),
+            Self::GivesBack => Some(GIVES_BACK),
             Self::Commit | Self::CutInTheMiddle => Some(BATCH),
             Self::CutBefore => None,
         }
@@ -212,6 +221,7 @@ fn outlast(
         first_node,
         3_334 + number,
         SCALING_FACTOR,
+        (silence == Silence::GivesBack).then_some(1),
     );
     let (start, mut asked, mut next_ping) = (Instant::now(), Vec::new(), Instant::now());
     let mut look = || {
@@ -228,7 +238,7 @@ fn outlast(
     let waits_on = loop {
         look();
         match (silence, door.heard()) {
-            (Silence::Triage | Silence::Batch, Some(port)) => {
+            (Silence::Triage | Silence::Batch | Silence::GivesBack, Some(port)) => {
                 door.fall_silent();
                 break vec![port];
             }
@@ -321,6 +331,8 @@ fn outlast(
         let has = runtime.block_on(database.torrents()) as u64;
         assert!(has >= says, "it says that it saved {says}, and has {has}");
         let unknown = crawler.says_it_does_not_know().expect("the metrics");
+        let closed = crawler.says_it_closed().expect("the metrics");
+        println!("{program:?}, {silence:?}: it says that it closed {closed} silent connections.");
         (unknown, says, had)
     });
     let during = |at: &Duration| (silent_from..silent_to).contains(at);
@@ -386,10 +398,12 @@ fn both_crawlers_save_again_after_a_silence() {
     }
     world.nodes[ASKER].asks_too = true;
     let all = Program::BOTH.map(|program| Silence::ALL.map(|silence| (program, silence)));
+    let all =
+        (all.as_flattened().iter()).filter(|life| **life != (Program::Go, Silence::GivesBack));
     let outcomes: Vec<_> = std::thread::scope(|scope| {
         let (enclosed, runtime, world) = (&enclosed, &runtime, &world);
         let lives: Vec<_> = (0..)
-            .zip(all.as_flattened())
+            .zip(all)
             .map(|(number, &(program, silence))| {
                 scope.spawn(move || outlast(enclosed, runtime, number, program, world, silence))
             })

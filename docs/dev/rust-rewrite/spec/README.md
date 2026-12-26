@@ -2524,8 +2524,9 @@ and no step fits.
 
 One that goes away refuses connections, so a crawler hears of it at once. One that falls silent takes
 them and answers nothing. In `silence.rs` that lasts for 450 seconds, longer than every limit of ours, and it
-begins at one of five moments: while the triage asks, in the middle of a batch, right after a `COMMIT`,
-and with all packets lost, either during a batch or while no question is open.
+begins at one of six moments: while the triage asks, in the middle of a batch, right after a `COMMIT`,
+when the connection is given back after the answer to it, and with all packets lost, either during a batch or
+while no question is open.
 
 Both crawlers must save again by themselves afterwards, and answer other nodes in the meantime. After a silence
 that begins right behind the `COMMIT`, "saved" and "unknown" are both right, and "not saved" is wrong. What a

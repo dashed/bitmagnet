@@ -278,6 +278,7 @@ pub(crate) fn crawl(cases: &[Case]) -> Vec<[Outcome; 2]> {
                     first_node,
                     3_334 + number,
                     *scaling_factor,
+                    None,
                 ),
                 database,
                 network,

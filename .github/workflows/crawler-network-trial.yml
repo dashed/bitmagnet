@@ -3,13 +3,13 @@ name: Whole crawlers whose database falls silent (trial)
 # Only for the branch on which the whole crawlers are tried out. It is never merged.
 on:
   push:
-    branches: [try/crawler-silence]
+    branches: ['try/crawler-silence*']
 
 permissions:
   contents: read
 
 concurrency:
-  group: crawler-silence-trial
+  group: crawler-silence-trial-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
