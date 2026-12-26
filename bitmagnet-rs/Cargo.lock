@@ -1209,6 +1209,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitmagnet-job-plan"
+version = "0.1.0"
+
+[[package]]
 name = "bitmagnet-live-parity"
 version = "0.1.0"
 dependencies = [
