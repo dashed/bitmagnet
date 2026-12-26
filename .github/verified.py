@@ -14,7 +14,8 @@ that isn't on the main line, for `line`.
 
 A workflow that should have started and didn't is a no, and so is a check that is cancelled or still
 runs. A skipped one needs a reason: changed.py has left it out and says so in a notice, or it stands in
-ELSEWHERE. On the main line the jobs that only publish something don't count, see PUBLISHES.
+ELSEWHERE. On the main line the jobs that only publish something don't count, see PUBLISHES. GitHub also
+says "cancelled" of a job that its time limit has ended. That one has failed: something in it stood still.
 
 A head that only takes in the main line needs no run of its own if git makes the same merge without
 help. Then the commit before it counts, unless something has failed on the merge itself.
@@ -55,6 +56,8 @@ WORKFLOWS = ".github/workflows/"
 NAME = "verified"
 # The title of the notice in which changed.py says what it has left out.
 RECORD = "left out"
+# How GitHub's own notice begins on a job that has reached its `timeout-minutes`.
+AT_ITS_LIMIT = "The job has exceeded the maximum execution time"
 # The jobs that ask changed.py, and so can have such a notice.
 DECIDERS = {"which checks have to run", "which images have changed", "which languages to analyze",
             "which proofs have to run"}
@@ -261,7 +264,8 @@ def judge_end(name, it, good=("success",)):
         yield "waiting", f"{name} is {it['status']}"
     elif it["conclusion"] not in good:
         failed = it["conclusion"] not in ("cancelled", "skipped", "stale")
-        yield "failed" if failed else "missing", f"{name}: {it['conclusion']}"
+        how = "ended by its time limit" if it["conclusion"] == "timed_out" else it["conclusion"]
+        yield "failed" if failed else "missing", f"{name}: {how}"
 
 
 def spare(name, event):
@@ -407,24 +411,31 @@ class GitHub:
                 # GitHub doesn't know a merge that isn't pushed yet.
                 for suite in ((page["data"]["repository"]["object"] or {}).get("checkSuites") or {}).get("nodes", ()):
                     its_run, its_checks = read_suite(suite, commit)
+                    self.read_notices(suite["id"], its_run, its_checks)
                     runs += its_run
                     checks += its_checks
-                    self.read_notices(suite["id"], [check for check in its_checks if check["name"] in DECIDERS
-                                                    and check["conclusion"] == "success"])
             self.known[commit] = runs, checks
         return self.known[commit]
 
-    def read_notices(self, suite, checks):
-        """What these jobs of one workflow have left out. They have ended, so that can't change any more."""
-        if not checks:
+    def read_notices(self, suite, runs, checks):
+        """What the jobs of one workflow have left out, and which of them its limit has ended. Those that this asks
+        about have ended, so it can't change any more."""
+        decided = [check for check in checks if check["name"] in DECIDERS and check["conclusion"] == "success"]
+        cancelled = [check for check in checks if check["conclusion"] == "cancelled"]
+        if not decided and not cancelled:
             return
         said = {}
         for page in answers("graphql", "--paginate", "-f", f"suite={suite}", "-f", f"query={NOTICES}"):
             for check in page["data"]["node"]["checkRuns"]["nodes"]:
                 said.setdefault(execution(check), []).extend(check["annotations"]["nodes"])
-        for check in checks:
+        for check in decided:
             self.records[check["id"]] = [json.loads(note["message"]) for note in said.get(check["execution"], ())
                                          if note["title"] == RECORD]
+        # GitHub calls it cancelled, as if somebody only had to ask again.
+        late = [check for check in cancelled if any(note["message"].startswith(AT_ITS_LIMIT)
+                                                    for note in said.get(check["execution"], ()))]
+        for it in late and late + [run for run in runs if run["conclusion"] == "cancelled"]:
+            it["conclusion"] = "timed_out"
 
     def record(self, check):
         return self.records[check]
