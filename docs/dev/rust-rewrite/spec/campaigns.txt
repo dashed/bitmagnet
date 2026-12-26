@@ -99,6 +99,14 @@ model cleanup_owner::bug_sweeps_only_in_a_pause                           proper
 model cleanup_owner::bug_deletes_everything_first                         property Owner::every_job_is_taken
 model cleanup_owner::bug_tries_again_at_once                              invariant Owner::waits_after_an_error
 
+model job_splits::job_splits                                              ok
+model job_splits::two_workers_and_three_jobs                              ok
+model job_splits::the_settle_first_loses_nothing                          ok
+model job_splits::a_job_in_its_own_place                                  ok in only 19 states
+model job_splits::before_two_wait_for_each_other                          invariant State::nobody_waits_in_a_circle
+model job_splits::bug_the_settle_comes_first                              invariant State::nobody_waits_in_a_circle
+model job_splits::bug_the_worker_does_not_name_its_job                    invariant State::all_that_is_asked_for_is_there
+
 model test_lists::lists                                                   ok
 model test_lists::a_yes_is_possible                                       invariant Run::nobody_says_yes_to_a_second_attempt
 model test_lists::bug_nobody_compares                                     invariant Run::a_yes_means_that_every_test_ran
@@ -124,7 +132,7 @@ model ensure_job::bug_another_job_beside_one_that_waits                   invari
 model ensure_job::bug_one_more_job_for_each_change                        invariant State::a_number_needs_workers
 model ensure_job::bug_all_before_a_copy_run_at_once                       invariant State::all_before_a_copy_run_at_once
 model ensure_job::bug_no_lock_on_the_job_that_waits                       invariant State::every_change_is_read
-model ensure_job::bug_the_own_job_is_not_marked_first                     invariant State::every_change_is_read
+model ensure_job::bug_a_job_does_not_name_itself                          invariant State::every_change_is_read
 model ensure_job::bug_no_fixed_order                                      invariant State::no_deadlock
 
 model metadata_admission::metadata_admission                              ok
@@ -579,6 +587,8 @@ model stale_results::a_change_beside_a_good_one                           ok in 
 model stale_results::a_slow_run                                           ok
 model stale_results::a_slow_write                                         ok
 model stale_results::a_split                                              ok
+model stale_results::a_refused_value                                      ok
+model stale_results::only_a_refused_value                                 ok in only 12 states
 model stale_results::one_more_job                                         ok
 model stale_results::every_job_ends                                       ok
 model stale_results::the_strong_lock                                      ok
@@ -994,16 +1004,20 @@ driver stale_results::a_worker_that_is_stopped_before_it_ends     works  ok in 3
 driver stale_results::a_worker_that_is_stopped_beside_a_failure   works  ok in 5 runs, 6 of 6 actions
 driver stale_results::a_job_that_runs_out_of_time                 waits  ok in 30 runs, 9 of 14 actions
     never State::crashes_before_it_ends, State::fails, State::source_comes, State::source_is_there, State::splits: a timeout is all that this model adds
+driver stale_results::a_job_with_a_refused_value                  works  ok in 30 runs, 8 of 14 actions
+    never State::crashes_before_it_ends, State::fails, State::reads_and_is_slow, State::runs_out_of_time, State::source_comes, State::source_is_there: a split is all that this model adds
 driver stale_results::a_job_that_fails_runs_again                 works  ok in 30 runs, 8 of 14 actions
     never State::crashes_before_it_ends, State::reads_and_is_slow, State::runs_out_of_time, State::source_comes, State::source_is_there, State::splits: a retry is all that this model adds
 driver stale_results::a_job_beside_a_running_one                  works  ok in 3 runs, 5 of 5 actions
 driver stale_results::a_torrent_that_fails_twice                  works  ok in 1 runs, 6 of 6 actions
 driver stale_results::a_changed_torrent_beside_a_good_one         works  ok in 1 runs, 6 of 6 actions
+driver stale_results::a_split_and_then_each_torrent               works  ok in 1 runs, 6 of 6 actions
 driver stale_results::compares                                    works  diverges at State::commits in rows
 driver stale_results::is_not_refused_in_silence                   works  diverges
 driver stale_results::puts_back_only_what_changed                 works  diverges at State::compares in step
 driver stale_results::queues_what_failed                          works  diverges at State::ends in jobs
 driver stale_results::bug_saves_nothing                           works  diverges
+driver stale_results::bug_a_refused_value_fails_the_job          works  diverges at State::splits in jobs
 
 driver dht_loop::dht_loop                                  works  ok in 150 runs, 7 of 7 actions
 driver dht_loop::dht_loop_to_every_corner                  works  ok in 50 runs, 7 of 7 actions
@@ -1197,6 +1211,16 @@ driver job_due_now::bug_real_pull_after_the_look           works  diverges at St
 driver job_due_now::bug_real_call_without_due_now          works  diverges at State::looks in caller
 driver job_due_now::bug_real_refuses_everything            works  refused_enabled at State::looks
 
+driver job_splits::real_splits                                 works  ok in 80 runs, 6 of 6 actions
+driver job_splits::real_splits_of_three_jobs                   works  ok in 40 runs, 5 of 6 actions
+    never State::saves: the model has no crawler
+driver job_splits::a_real_split_into_the_same_job              works  ok in 4 runs, 4 of 4 actions
+driver job_splits::before_with_the_settle_first                works  ok in 80 runs, 6 of 6 actions
+driver job_splits::before_two_wait_for_each_other_for_real     works  invariant(State::nobody_waits_in_a_circle)
+driver job_splits::bug_real_split_settles_first                works  refused_enabled at State::asks
+driver job_splits::bug_real_split_does_not_name_its_job        works  diverges at State::asks in tx
+driver job_splits::bug_real_split_refuses_everything           works  refused_enabled at State::claims
+
 driver queue_worker::batch_worker                                   waits  ok in 4 runs, 14 of 16 actions
     never State::lose_answer, State::roll_back_late: too few runs, and the tests with errors and with hanging commits get there
 driver queue_worker::batch_worker_with_errors                       waits  ok in 2 runs, 8 of 16 actions
@@ -1347,6 +1371,7 @@ trace sole_settlement/retry-key-check-500::traces                            mat
 trace sole_settlement/retry-transport::traces                                matches all 5 lines
 trace sole_settlement/split::traces                                          matches all 6 lines
 trace sole_settlement/split-rollback::traces                                 matches all 7 lines
+trace sole_settlement/split-rollback-at-settle::traces                       matches all 7 lines
 trace sole_settlement/transport-error::traces                                matches all 3 lines
 
 trace sole_settlement/split::traces_split_a_single_torrent                   diverges at line 5

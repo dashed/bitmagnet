@@ -34,6 +34,8 @@ mod errors;
 mod rights;
 #[path = "rights/mod.rs"]
 mod rights_of;
+#[path = "queue_pg/splits.rs"]
+mod splits;
 
 const TEST_DATABASE_NAME: &str = "bitmagnet_queue_test";
 

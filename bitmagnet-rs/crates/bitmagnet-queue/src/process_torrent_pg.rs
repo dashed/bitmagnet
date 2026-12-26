@@ -240,10 +240,11 @@ pub enum JobVerdict {
     /// process. Go's have no such verdict. Every claim, in Go too, ends a job
     /// past its deadline this way, without its handler.
     FailNow(String),
-    /// The job is replaced by these jobs. The claim transaction settles the job
-    /// `processed`, and then makes sure that each of them runs
-    /// ([`ensure_jobs_after_commit`](crate::ensure_jobs_after_commit)): one that
-    /// waits already does, and one that runs now, or is the job itself, does not.
+    /// The job is replaced by these jobs. The claim transaction makes sure that
+    /// each of them runs, as
+    /// [`ensure_jobs_after_commit`](crate::ensure_jobs_after_commit) does, and then
+    /// settles the job `processed`. One that waits already does run, and one that
+    /// runs now, or is the job itself, does not, so there is a copy.
     /// All of it commits together or not at all, so a crash leaves the job to be
     /// claimed again and no replacement behind. Any admission may use it. Go has
     /// no such verdict.
