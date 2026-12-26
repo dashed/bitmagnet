@@ -380,14 +380,15 @@ fn both_ask_nodes_that_are_due() {
             let refuse = |reason| Err(Refusal::new(reason, &shown));
             let set = |nodes: &[usize]| nodes.iter().copied().collect::<BTreeSet<_>>();
             let (may, asks) = (set(&go.due), set(&asked));
+            // First of all, because both lists are drawn in the same way.
+            if set(&due).len() != due.len() || asks.len() != asked.len() {
+                return refuse("a node twice");
+            }
             if set(&due) != may {
                 return refuse("other nodes are due");
             }
             if asked.len() != go.asked.len() {
                 return refuse("another number of nodes");
-            }
-            if asks.len() != asked.len() {
-                return refuse("a node twice");
             }
             if !asks.is_subset(&may) || !set(&go.asked).is_subset(&may) {
                 return refuse("a node that isn't due");
