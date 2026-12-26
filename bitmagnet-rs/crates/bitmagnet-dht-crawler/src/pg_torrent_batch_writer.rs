@@ -630,10 +630,10 @@ mod tests {
     use std::future::Future;
     use std::sync::Arc;
 
+    use bitmagnet_campaign::prelude::*;
+    use bitmagnet_campaign::{assert_seen, Refusal, Seen};
     use bitmagnet_db::BoundedError;
     use bitmagnet_model::FilesStatus;
-    use ephyra::prelude::*;
-    use ephyra::{gens, TestResult};
     use serde_json::Value;
     use sqlx::postgres::PgPoolOptions;
     use sqlx::{Arguments, Execute, Type, TypeInfo};
@@ -1195,8 +1195,7 @@ mod tests {
     }
 
     /// The info hashes that the jobs read, and those of the torrents that are written, both sorted.
-    fn read_and_written(torrents: &[DhtTorrentWrite]) -> (Vec<String>, Vec<String>) {
-        let prepared = Prepared::of(torrents).unwrap();
+    fn read_and_written(prepared: &Prepared<'_>) -> (Vec<String>, Vec<String>) {
         let hashes = |job: &QueueJob| -> Vec<String> {
             let payload: Value = serde_json::from_str(&job.payload).unwrap();
             serde_json::from_value(payload["InfoHashes"].clone()).unwrap()
@@ -1219,24 +1218,29 @@ mod tests {
             .seed(20_261_225)
             .tests(300)
             .no_regressions();
-        let report = check(
+        let report = bitmagnet_campaign::run(
             &config,
             (numbers, gens::int(0..=250usize)),
             |(mut numbers, cut): (Vec<usize>, usize)| {
-                let mut seen = std::collections::HashSet::new();
-                numbers.retain(|number| seen.insert(*number));
+                let mut known = std::collections::HashSet::new();
+                numbers.retain(|number| known.insert(*number));
                 let torrents: Vec<_> = numbers.into_iter().map(torrent).collect();
                 let (first, second) = torrents.split_at(cut.min(torrents.len()));
+                let mut seen = Seen::nothing();
                 for part in [&torrents[..], first, second] {
-                    let (read, written) = read_and_written(part);
+                    let prepared = Prepared::of(part).unwrap();
+                    let (read, written) = read_and_written(&prepared);
                     if read != written || written.len() != part.len() {
-                        return TestResult::fail(format!("read {read:?}, written {written:?}"));
+                        let shown = format!("read {read:?}, written {written:?}");
+                        return Err(Refusal::new("the jobs read other torrents", shown));
                     }
+                    seen.mark(prepared.jobs.len() == 1, "one job");
+                    seen.mark(prepared.jobs.len() > 1, "several jobs");
                 }
-                TestResult::Pass
+                Ok(seen)
             },
         );
-        report.assert_passed();
+        assert_seen(&report, [("one job", 1), ("several jobs", 1)]);
     }
 
     #[tokio::test]
@@ -1261,7 +1265,7 @@ mod tests {
 
         let mut invalid = torrent(1);
         invalid.size = i64::MAX as u64 + 1;
-        let error = adapter.write_batch(&vec![invalid]).await.unwrap_err();
+        let error = adapter.write_batch(&[invalid]).await.unwrap_err();
         assert!(matches!(&error, SaveError::Rejected(_)));
         assert!(matches!(
             typed_source::<PgDhtTorrentBatchWriterError>(&error),
