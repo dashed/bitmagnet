@@ -97,7 +97,10 @@ async fn after_the_answer_no_search_still_runs() {
                 since.elapsed() < SOON,
                 "a statement hasn't reached PostgreSQL"
             );
-            assert!(!search.is_finished(), "the search has ended too early");
+            assert!(
+                !search.is_finished(),
+                "the search has ended, and not both of its statements ran"
+            );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 

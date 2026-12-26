@@ -72,7 +72,7 @@ edits = [
   { old = "(any_way, Some(all_hits)) => racer.fetch_all(until, any_way, all_hits).await?,", new = "(any_way, Some(_)) => racer.snapshot(until).await?.fetch_all(any_way.query).await?," },
 ]
 caught_by = [
-  { program = "limit", test = "after_the_answer_no_search_still_runs", message = "a statement hasn't reached PostgreSQL" },
+  { program = "limit", test = "after_the_answer_no_search_still_runs", message = "the search has ended, and not both of its statements ran" },
 ]
 
 [[bugs]]
