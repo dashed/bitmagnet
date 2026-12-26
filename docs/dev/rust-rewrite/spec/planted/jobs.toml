@@ -12,7 +12,7 @@ cargo = "-p bitmagnet-service --lib"
 name = "an error is shown as it was written"
 file = "crates/bitmagnet-service/src/catalog/queue_jobs.rs"
 edits = [
-  { old = "error: row.error.as_deref().map(without_queries),", new = "error: row.error.as_deref().map(str::to_owned)," },
+  { old = "error: row.error.as_deref().map(without_url_queries),", new = "error: row.error.as_deref().map(str::to_owned)," },
 ]
 caught_by = [
   { program = "service", test = "catalog::queue_jobs::tests::an_error_shows_a_url_without_its_query", message = "http://a/b?SECRET" },
@@ -82,7 +82,7 @@ caught_by = [
 name = "nobody hears why a job failed"
 file = "crates/bitmagnet-service/src/catalog/queue_jobs.rs"
 edits = [
-  { old = "error: row.error.as_deref().map(without_queries),", new = "error: row.error.as_deref().map(without_queries).filter(|_| false)," },
+  { old = "error: row.error.as_deref().map(without_url_queries),", new = "error: row.error.as_deref().map(without_url_queries).filter(|_| false)," },
 ]
 caught_by = [
   { program = "go_parity", test = "jobs::both_list_the_same_jobs", message = "jobs:" },

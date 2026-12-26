@@ -19,6 +19,7 @@
 //!   and [`read_torrents_with_files`] then read what they are now.
 //! * [`Reader`] and [`BoundedTransaction`] — reads and writes with a time limit that
 //!   PostgreSQL keeps too.
+//! * [`Racer`] — reads with a second statement, for when the first one takes long.
 //! * [`SavesInParts`] — saves a batch so that one bad item costs no other, and a database that
 //!   can't save for a while costs nothing. [`SaveError`] says what an error means for that.
 //!
@@ -36,6 +37,7 @@ mod deleted;
 mod error;
 mod goose;
 mod pool;
+mod racer;
 mod reader;
 mod save_error;
 mod save_in_parts;
@@ -56,6 +58,7 @@ pub use goose::{
     GooseHeadMismatch, PgAdmissionError, GOOSE_VERSION_HISTORY_SQL, NEWEST_MIGRATION,
 };
 pub use pool::{connect, ping};
+pub use racer::{Racer, Second, Statement};
 pub use reader::{Reader, Snapshot};
 pub use save_error::SaveError;
 pub use save_in_parts::{CanSave, Ended, InTheWay, SaveInParts, SavesInParts};

@@ -142,6 +142,10 @@ model metadata_admission::bug_blocks_nothing                              invari
 model metadata_admission::bug_blocks_nothing_for_ever                     property State::what_we_do_not_want_is_blocked_at_last
 model metadata_admission::bug_asks_the_next_peer_after_a_refusal          invariant State::nobody_is_asked_for_the_same_again
 model metadata_admission::bug_gives_up_after_one_peer                     invariant State::a_failed_peer_is_not_the_end
+model metadata_admission::bug_asks_one_too_many                           invariant State::no_peer_is_asked_twice
+model metadata_admission::bug_forgets_that_it_lacked_room                 invariant State::each_end_has_its_name
+model metadata_admission::bug_asks_on_when_it_is_too_late                 invariant State::nobody_is_asked_once_it_is_too_late
+model metadata_admission::bug_forgets_the_room_when_it_is_too_late        invariant State::each_end_has_its_name
 model metadata_admission::bug_counts_a_refusal_as_a_failed_peer           invariant State::each_end_has_its_name
 
 model crawler_save::crawler_save                                         ok
@@ -344,6 +348,7 @@ model metadata_exchange::driven_with_one_piece                 ok in only 1 stat
 model metadata_exchange::driven_with_three_pieces              ok in only 1 states
 
 model webui_question::question                                ok
+model webui_question::both_ways                               ok
 model webui_question::every_question_ends                     ok
 model webui_question::bug_never_cancels                       invariant State::waits_for_one_request
 model webui_question::bug_shows_whatever_comes                invariant State::nothing_old_looks_new
@@ -351,6 +356,8 @@ model webui_question::before_a_change_keeps_the_old_request   invariant State::n
 model webui_question::before_only_a_yes_asks_again            invariant State::nothing_old_looks_new
 model webui_question::before_silence_was_a_no                 invariant State::says_what_is_so
 model webui_question::bug_waits_forever                       property State::every_question_ends
+model webui_question::bug_falls_back_to_graphql               invariant State::asks_as_it_was_told
+model webui_question::bug_sends_a_lost_change_the_other_way   invariant State::sends_a_change_once
 model webui_question::driven                                  ok in only 1 states
 
 model stage_ledger::small                                         ok
@@ -625,6 +632,20 @@ model lock_order::bug_what_did_not_wait_is_forgotten  invariant State::nobody_wa
 model lock_order::bug_the_claim_is_forgotten          invariant State::nobody_waits_in_a_circle
 model lock_order::driven                              ok
 model lock_order::driven_by_three                     ok
+
+model two_statements::two_statements                          ok
+model two_statements::two_statements_with_two_connections     ok
+model two_statements::two_statements_with_one_connection      ok
+model two_statements::bug_only_if_one_is_free                 invariant State::whoever_is_late_gets_help
+model two_statements::bug_waits_in_front_of_others            invariant State::a_read_waits_only_for_reads
+model two_statements::bug_never_a_second                      invariant State::whoever_is_late_gets_help
+model two_statements::bug_a_second_at_once                    invariant State::a_second_has_a_reason
+model two_statements::bug_the_loser_goes_on                   invariant State::nothing_runs_for_nobody
+model two_statements::bug_an_error_of_the_first_ends_it       invariant State::an_error_has_a_reason
+model two_statements::bug_an_error_of_the_second_ends_it      invariant State::an_error_has_a_reason
+model two_statements::bug_keeps_the_place_of_a_failed_one     invariant State::whoever_is_late_gets_help
+model two_statements::bug_nothing_but_errors                  invariant State::an_error_has_a_reason
+model two_statements::bug_says_that_the_first_one_won         invariant State::what_is_counted_is_true
 
 model stable_filter::stable_filter                                        ok
 model stable_filter::known_limit_a_hash_that_was_added_is_forgotten       invariant State::a_hash_that_was_added_is_found
@@ -1106,6 +1127,10 @@ driver lock_order::three_transactions_in_order             works  ok in 40 runs,
 driver lock_order::bug_real_statement_sorts_the_other_way  works  diverges
 driver lock_order::bug_real_claim_is_forgotten             works  diverges
 
+driver two_statements::the_racer                       works  ok in 40 runs, 5 of 5 actions
+driver two_statements::the_racer_with_one_connection   works  ok in 10 runs, 5 of 5 actions
+driver two_statements::the_racer_with_two_connections  works  ok in 10 runs, 5 of 5 actions
+
 driver lost_replies::real_worker                                  works  ok in 54 runs, 10 of 10 actions
 driver lost_replies::real_worker_after_a_deletion                     works  ok in 54 runs, 7 of 7 actions
 driver lost_replies::bug_real_worker_takes_silence_for_success    works  diverges
@@ -1331,6 +1356,13 @@ test reader_pg::a_snapshot_sees_one_moment                                      
 test reader_pg::the_limit_is_for_the_whole_snapshot                                   ok
 test reader_pg::a_read_cannot_write                                                   ok
 test reader_pg::a_commit_that_fails_is_an_error                                       ok
+
+# racer_pg is bitmagnet-db's too.
+test racer_pg::both_connections_come_back                         ok
+test racer_pg::both_statements_have_one_limit                     ok
+test racer_pg::a_loser_that_ignores_a_cancel_keeps_no_connection  ok
+test racer_pg::a_pool_of_one_connection_has_no_second_statement   ok
+test racer_pg::a_setting_is_off_for_one_read_only                 ok
 
 # prune_pg is bitmagnet-db's too.
 test prune_pg::a_prune_and_a_deletion_never_wait_in_a_circle  ok
@@ -1583,6 +1615,19 @@ test program_pg::a_stop_waits_for_a_request_that_takes_nearly_its_whole_limit  o
 
 # Go's crawler and ours, as whole programs, on the same made-up DHT.
 test whole_crawler::both_crawlers_save_the_same_torrents  ok
+generated whole_crawler  passed 1 tests, seed 20261225
+    reached a commit that is rolled back; a commit whose reply is lost; a hash from two nodes
+    reached a hybrid under both hashes; a node that answers late
+    reached a node that asks the crawler; a node that has left; a node that never answers
+    reached a node that says that something went wrong; a node that sends no message
+    reached a node without counts; a node without the peers of a hash that it named
+    reached a peer that breaks off; a peer that closes at once; a peer that lies
+    reached a peer that refuses; a peer that rejects; a peer that says nothing
+    reached a peer where nobody is; a peer with another torrent; a peer with too much
+    reached a slow database; a sudden load; a torrent of version 2
+    reached a torrent that appears later; a torrent that is blocked; a torrent that is known
+    reached a torrent that is unwelcome; a torrent with metadata in two parts
+    reached a torrent with old counts; a torrent with too many files
 
 [live-go-parity]
 
@@ -1765,10 +1810,16 @@ proof bitmagnet_metadata_exchange.never_more_than_the_metadata                 C
 proof bitmagnet_metadata_exchange.we_greet_as_the_protocol_says                Classical.choice, Quot.sound, propext
 
 proof bitmagnet_metadata_rules.a_blocked_hash_breaks_one_of_the_three_rules   Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.a_lookup_blocks_only_for_the_metadata          Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.a_lookup_has_one_way                           Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.asks_another_iff                               Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.blocked_iff                                    Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.every_lookup_goes_as_it_should                 Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.every_metadata_ends_as_it_should               Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.no_peer_is_asked_twice                         Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.saved_iff                                      Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.what_one_peer_has_is_saved                     Classical.choice, Quot.sound, propext
+proof bitmagnet_metadata_rules.without_metadata_all_have_been_asked           Classical.choice, Quot.sound, propext
 
 proof bitmagnet_routing_tree.admission_rule               Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.all_is_every_member          Classical.choice, Quot.sound, propext
@@ -1990,11 +2041,13 @@ harness bitmagnet_queue::settlement::proofs::the_answer_of_the_handler_settles_t
 
 tool spock  0.18.0
 
-driver webui_question::real_client                                  works  ok in 100 runs, 13 of 13 actions
+driver webui_question::real_client                                  works  ok in 100 runs, 14 of 14 actions
 driver webui_question::bug_never_cancels_a_request                  works  diverges
 driver webui_question::before_an_old_answer_counts_after_a_change   works  diverges
 driver webui_question::before_only_a_yes_asks_again_for_real        works  diverges
 driver webui_question::before_silence_was_a_no_for_real             works  diverges
+driver webui_question::bug_falls_back_to_graphql_for_real           works  diverges
+driver webui_question::bug_sends_a_lost_change_the_other_way_for_real  works  diverges
 driver webui_question::bug_has_no_time_limit                        works  refused_enabled
 driver webui_question::bug_the_last_answer_wins                     works  diverges
-driver webui_question::bug_refuses_everything                       works  refused_enabled at State::ask
+driver webui_question::bug_refuses_everything                       works  refused_enabled at State::load
