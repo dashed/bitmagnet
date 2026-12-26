@@ -581,32 +581,39 @@ def drivers():
         raise NoVerdict("; ".join(broken))
 
 
-def built(project, files):
-    """What Theorems.lean reports of a Lean project, after building it."""
+def built(project, parts):
+    """What Theorems.lean reports of a Lean project, after building it. Each list of files is read by itself."""
     # `--wfail`, because a proof with `sorry` in it is only a warning.
     if subprocess.run([LAKE, "build", "--wfail"], cwd=project).returncode != 0:
         raise NoVerdict("`lake build` failed")
-    modules = [".".join(file.relative_to(project).with_suffix("").parts) for file in files]
-    return run(LAKE, "env", "lean", "--run", str(LEAN / "Theorems.lean"), *modules, cwd=project)
+    return "".join(run(LAKE, "env", "lean", "--run", str(LEAN / "Theorems.lean"), *modules_of(project, files),
+                       cwd=project) for files in parts)
+
+
+def modules_of(project, files):
+    return [".".join(file.relative_to(project).with_suffix("").parts) for file in files]
 
 
 def theorems():
     yield "tool lean", run(LAKE, "env", "lean", "--short-version", cwd=LEAN).strip(), ""
-    yield from sorted(from_lean(built(LEAN, LEAN.glob("Bitmagnet/**/*.lean"))))
+    yield from sorted(from_lean(built(LEAN, [LEAN.glob("Bitmagnet/**/*.lean")])))
 
 
 def proofs():
     os.environ.pop("CI", None)  # as in tools.sh there, or Lake compiles Aeneas's library again
     yield "tool lean", run(LAKE, "env", "lean", "--short-version", cwd=PROOFS).strip(), ""
-    files = []
+    # Two crates may each have a type `Next`. Lean refuses to read both translations at once, because Aeneas
+    # puts something of each such type outside the crate's namespace.
+    crates = []
     for line in (PROOFS / "crates.txt").read_text().splitlines():
         if line.strip() and not line.startswith("#"):
             _, folder, *_ = line.split()
-            files += (PROOFS / folder).glob("**/*.lean")
+            files = list((PROOFS / folder).glob("**/*.lean"))
             for name in ("Translated", "Spec", "Promises"):
                 if PROOFS / folder / f"{name}.lean" not in files:
                     raise NoVerdict(f"{folder} has no {name}.lean")
-    yield from sorted(from_proofs(built(PROOFS, files)))
+            crates.append(files)
+    yield from sorted(from_proofs(built(PROOFS, crates)))
 
 
 def kani(crates, *options, workspace=WORKSPACE):
