@@ -9,12 +9,12 @@ publish = false
 description = "Loads torrents from outside, such as the dump of another tracker."
 
 [dependencies]
-bitmagnet-common = { path = "../bitmagnet-common" }
 bitmagnet-db = { path = "../bitmagnet-db" }
 bitmagnet-import-lines = { path = "../bitmagnet-import-lines" }
 bitmagnet-model = { path = "../bitmagnet-model" }
 # The worker's own reader of hints, so that none is saved which it can't read.
 bitmagnet-processor = { path = "../bitmagnet-processor" }
+bitmagnet-program = { path = "../bitmagnet-program" }
 bitmagnet-queue = { path = "../bitmagnet-queue" }
 bitmagnet-release = { path = "../bitmagnet-release" }
 anyhow.workspace = true
