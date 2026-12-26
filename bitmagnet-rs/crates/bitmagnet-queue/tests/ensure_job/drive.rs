@@ -7,7 +7,6 @@
 //! was asked to do, what a job has read, and how many steps of a kind it took.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead as _, Write as _};
 
 use anyhow::{bail, ensure, Context as _, Result};
 use serde_json::{json, Value};
@@ -15,10 +14,10 @@ use serde_json::{json, Value};
 use super::caller::{job, Asks, Caller, Insert, Stop};
 use super::cases::numbered;
 use super::database::{Changes, Database, Job};
+use super::talk::{self, Steps};
 use super::worker::{End, Worker};
 
 const DRIVE: &str = "SPOCK_DRIVE_ENSURE_JOB";
-const REPLIES: &str = "SPOCK_DRIVE_REPLIES";
 
 const CALLERS: [&str; 2] = ["one", "two"];
 /// More copies than a run can have at once.
@@ -95,35 +94,13 @@ struct Drive {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "started by docs/dev/rust-rewrite/spec/drive-ensure-job.sh"]
 async fn drive() {
-    let Ok(settings) = std::env::var(DRIVE) else {
-        println!("{DRIVE} is not set, run by spock test");
+    let Some(settings) = talk::settings(DRIVE) else {
         return;
     };
-    let replies = std::env::var_os(REPLIES).expect("the way back to spock");
-    let mut replies = std::fs::OpenOptions::new()
-        .write(true)
-        .open(replies)
-        .expect("open the way back to spock");
     let settings = Settings::read(&settings).expect("the settings");
     let mut drive = Drive::start(settings).await.expect("start the driver");
-    for line in std::io::stdin().lock().lines() {
-        let request: Value = serde_json::from_str(&line.expect("a request")).expect("JSON");
-        let taken = match request["op"].as_str() {
-            Some("quit") => break,
-            Some("reset") => drive.reset().await.map(|()| true),
-            Some("step") => drive.step(&request).await,
-            _ => panic!("unknown request {request}"),
-        };
-        let reply = match taken {
-            Ok(took) => (drive.state().await).map(
-                |state| json!({ "outcome": if took { "took" } else { "refused" }, "state": state }),
-            ),
-            Err(error) => Err(error),
-        };
-        let reply = reply.unwrap_or_else(|error| json!({ "error": format!("{error:#}") }));
-        writeln!(replies, "{reply}").expect("answer spock");
-    }
-    drive.reset().await.expect("end what is open");
+    talk::answer(&mut drive).await;
+    drive.reset(0).await.expect("end what is open");
     drop(drive.worker);
     drive.database.drop().await;
 }
@@ -164,22 +141,6 @@ impl Drive {
         })
     }
 
-    async fn reset(&mut self) -> Result<()> {
-        // One that waits for another goes last.
-        let (blocked, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.callers)
-            .into_values()
-            .partition(Asking::is_blocked);
-        for asking in others.into_iter().chain(blocked) {
-            asking.caller.kill(&self.database).await?;
-        }
-        self.worker.abandon().await?;
-        self.database.empty().await;
-        self.running.clear();
-        self.read.clear();
-        self.taken.clear();
-        Ok(())
-    }
-
     /// Takes one more of these, if the model allows it.
     fn takes(&mut self, name: &'static str) -> bool {
         let taken = self.taken.entry(name).or_default();
@@ -203,92 +164,6 @@ impl Drive {
             }
         }
         Ok(None)
-    }
-
-    /// Takes spock's step. `false` if that isn't possible now.
-    async fn step(&mut self, request: &Value) -> Result<bool> {
-        let args = &request["args"];
-        let action = request["action"].as_str().unwrap_or_default();
-        let caller = || {
-            (CALLERS.into_iter())
-                .find(|name| args[0] == **name)
-                .context("a caller")
-        };
-        let torrents = || -> Result<Torrents> { Ok(serde_json::from_value(args[1].clone())?) };
-        match action.rsplit("::").next().unwrap_or_default() {
-            "calls" => self.call(caller()?, torrents()?).await,
-            "goes_on" => {
-                let Some(asking) = self.callers.get_mut(caller()?) else {
-                    return Ok(false);
-                };
-                if asking.is_blocked() || asking.stop == Stop::Commits {
-                    return Ok(false);
-                }
-                asking.stop = asking.caller.go_on(&self.database).await?;
-                self.has_begun(caller()?)?;
-                Ok(true)
-            }
-            "commit" => {
-                let name = caller()?;
-                match self.callers.remove(name) {
-                    Some(asking) if asking.stop == Stop::Commits => asking.caller.commit().await?,
-                    Some(asking) => {
-                        self.callers.insert(name, asking);
-                        return Ok(false);
-                    }
-                    None => return Ok(false),
-                }
-                self.let_others_go_on().await?;
-                Ok(true)
-            }
-            "roll_back" => {
-                let name = caller()?;
-                let is_open = self.callers.get(name).is_some_and(|it| !it.is_blocked());
-                if !is_open || !self.takes("faults") {
-                    return Ok(false);
-                }
-                let asking = self.callers.remove(name).expect("it is open");
-                asking.caller.kill(&self.database).await?;
-                self.let_others_go_on().await?;
-                Ok(true)
-            }
-            "claim" => {
-                let Some(job) = self
-                    .active_job(&serde_json::from_value(args[0].clone())?)
-                    .await?
-                else {
-                    return Ok(false);
-                };
-                if !self.worker.claim(&self.database, &job.id).await? {
-                    return Ok(false);
-                }
-                // The job runs now, and reads its torrents.
-                let changes = self.database.changes().await;
-                self.running.insert(job.id, changes);
-                Ok(true)
-            }
-            "finish" => {
-                self.finish(serde_json::from_value(args[0].clone())?, torrents()?)
-                    .await
-            }
-            "fail" => {
-                let job = self
-                    .active_job(&serde_json::from_value(args[0].clone())?)
-                    .await?;
-                let Some(job) = job.filter(|job| self.running.contains_key(&job.id)) else {
-                    return Ok(false);
-                };
-                if !self.takes("failures") {
-                    return Ok(false);
-                }
-                self.running.remove(&job.id);
-                self.worker
-                    .end(&self.database, &job.id, End::Failed)
-                    .await?;
-                Ok(true)
-            }
-            other => bail!("the driver has no step {other}"),
-        }
     }
 
     async fn call(&mut self, name: &'static str, changes: Torrents) -> Result<bool> {
@@ -375,8 +250,110 @@ impl Drive {
             .await?;
         Ok(true)
     }
+}
 
-    async fn state(&self) -> Result<Value> {
+impl Steps for Drive {
+    async fn reset(&mut self, _seed: u64) -> Result<()> {
+        // One that waits for another goes last.
+        let (blocked, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.callers)
+            .into_values()
+            .partition(Asking::is_blocked);
+        for asking in others.into_iter().chain(blocked) {
+            asking.caller.kill(&self.database).await?;
+        }
+        self.worker.abandon().await?;
+        self.database.empty().await;
+        self.running.clear();
+        self.read.clear();
+        self.taken.clear();
+        Ok(())
+    }
+
+    /// Takes spock's step. `false` if that isn't possible now.
+    async fn step(&mut self, action: &str, args: &Value) -> Result<bool> {
+        let caller = || {
+            (CALLERS.into_iter())
+                .find(|name| args[0] == **name)
+                .context("a caller")
+        };
+        let torrents = || -> Result<Torrents> { Ok(serde_json::from_value(args[1].clone())?) };
+        match action {
+            "calls" => self.call(caller()?, torrents()?).await,
+            "goes_on" => {
+                let Some(asking) = self.callers.get_mut(caller()?) else {
+                    return Ok(false);
+                };
+                if asking.is_blocked() || asking.stop == Stop::Commits {
+                    return Ok(false);
+                }
+                asking.stop = asking.caller.go_on(&self.database).await?;
+                self.has_begun(caller()?)?;
+                Ok(true)
+            }
+            "commit" => {
+                let name = caller()?;
+                match self.callers.remove(name) {
+                    Some(asking) if asking.stop == Stop::Commits => asking.caller.commit().await?,
+                    Some(asking) => {
+                        self.callers.insert(name, asking);
+                        return Ok(false);
+                    }
+                    None => return Ok(false),
+                }
+                self.let_others_go_on().await?;
+                Ok(true)
+            }
+            "roll_back" => {
+                let name = caller()?;
+                let is_open = self.callers.get(name).is_some_and(|it| !it.is_blocked());
+                if !is_open || !self.takes("faults") {
+                    return Ok(false);
+                }
+                let asking = self.callers.remove(name).expect("it is open");
+                asking.caller.kill(&self.database).await?;
+                self.let_others_go_on().await?;
+                Ok(true)
+            }
+            "claim" => {
+                let Some(job) = self
+                    .active_job(&serde_json::from_value(args[0].clone())?)
+                    .await?
+                else {
+                    return Ok(false);
+                };
+                if !self.worker.claim(&self.database, &job.id).await? {
+                    return Ok(false);
+                }
+                // The job runs now, and reads its torrents.
+                let changes = self.database.changes().await;
+                self.running.insert(job.id, changes);
+                Ok(true)
+            }
+            "finish" => {
+                self.finish(serde_json::from_value(args[0].clone())?, torrents()?)
+                    .await
+            }
+            "fail" => {
+                let job = self
+                    .active_job(&serde_json::from_value(args[0].clone())?)
+                    .await?;
+                let Some(job) = job.filter(|job| self.running.contains_key(&job.id)) else {
+                    return Ok(false);
+                };
+                if !self.takes("failures") {
+                    return Ok(false);
+                }
+                self.running.remove(&job.id);
+                self.worker
+                    .end(&self.database, &job.id, End::Failed)
+                    .await?;
+                Ok(true)
+            }
+            other => bail!("the driver has no step {other}"),
+        }
+    }
+
+    async fn state(&mut self) -> Result<Value> {
         let of_each = |torrents: &mut dyn Iterator<Item = &String>, count: &Changes| -> Value {
             torrents
                 .map(|name| json!([name, count.get(&self.torrents[name]).copied().unwrap_or(0)]))

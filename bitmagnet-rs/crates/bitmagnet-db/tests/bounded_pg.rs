@@ -81,10 +81,12 @@ impl Table {
             .expect("read the table")
     }
 
+    async fn try_begin(&self, limit: Duration) -> Result<BoundedTransaction, BoundedError> {
+        BoundedTransaction::begin(&self.pool, Instant::now() + limit).await
+    }
+
     async fn begin(&self, limit: Duration) -> BoundedTransaction {
-        BoundedTransaction::begin(&self.pool, Instant::now() + limit)
-            .await
-            .expect("begin")
+        self.try_begin(limit).await.expect("begin")
     }
 
     async fn drop(self) {
@@ -119,6 +121,37 @@ async fn a_commit_gives_out_what_it_has_written() {
     assert_eq!(rows.len(), 1, "the rows of the last query");
     assert_eq!(rows[0].get::<i32, _>(0), 1);
     assert_eq!(table.numbers().await, [2]);
+    table.drop().await;
+}
+
+/// Another crate's statements are part of the transaction, and an error of theirs ends it.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn work_is_there_as_a_whole_or_not_at_all() {
+    let table = Table::new("bounded_work").await;
+    for fails in [true, false] {
+        let insert = table.sql("INSERT INTO NAME VALUES (1)");
+        let worked = table
+            .begin(SOON)
+            .await
+            .work::<&str, BoundedError>(move |mut transaction| {
+                Box::pin(async move {
+                    sqlx::query(insert).execute(&mut *transaction).await?;
+                    if fails {
+                        return Err(BoundedError::TimedOut);
+                    }
+                    Ok("done")
+                })
+            })
+            .await;
+        assert!(table.numbers().await.is_empty(), "there is no commit yet");
+        match worked {
+            Ok(transaction) => assert_eq!(transaction.commit().await.expect("commit"), "done"),
+            // The pool has room for the next one, or this test would end here.
+            Err(error) => assert!(fails, "{error}"),
+        }
+    }
+    assert_eq!(table.numbers().await, [1]);
     table.drop().await;
 }
 
@@ -222,6 +255,87 @@ async fn without_a_commit_nothing_is_written() {
         .execute(&table.admin)
         .await
         .expect("no transaction is left");
+    assert!(table.numbers().await.is_empty());
+    table.drop().await;
+}
+
+/// While its caller works, PostgreSQL would otherwise end it at the limit of its last step.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn a_transaction_rests_for_longer_than_a_step_may_take() {
+    let table = Table::new("bounded_rest").await;
+    let limit = Duration::from_secs(2);
+    let insert = table.sql("INSERT INTO NAME VALUES (1) RETURNING number");
+    let written = table.begin(limit).await.fetch_all(sqlx::query(insert));
+    let (rows, resting) = written.await.expect("insert").rest().await.expect("rest");
+    assert_eq!(rows.len(), 1);
+    tokio::time::sleep(limit + Duration::from_millis(500)).await;
+
+    // It has a limit again.
+    let goes_on = resting.go_on(Instant::now() + limit).await;
+    let (setting, transaction) = goes_on
+        .expect("it is still open")
+        .fetch_all(sqlx::query(
+            "SELECT setting::int FROM pg_settings \
+             WHERE name IN ('statement_timeout', 'idle_in_transaction_session_timeout')",
+        ))
+        .await
+        .expect("read its limits")
+        .rest()
+        .await
+        .expect("rest");
+    let limits: Vec<i32> = setting.iter().map(|row| row.get(0)).collect();
+    assert!(
+        limits.len() == 2 && limits.iter().all(|limit| (1..=2_000).contains(limit)),
+        "{limits:?}"
+    );
+    let goes_on = transaction.go_on(Instant::now() + SOON).await;
+    goes_on.expect("go on").commit().await.expect("commit");
+    assert_eq!(table.numbers().await, [1]);
+
+    // Too late for a step, and not for the connection.
+    let (_, resting) = table.begin(SOON).await.rest().await.expect("rest");
+    let late = resting.go_on(Instant::now()).await;
+    assert!(matches!(late, Err(BoundedError::TimedOut)), "{late:?}");
+    table.begin(SOON).await.commit().await.expect("commit");
+    table.drop().await;
+}
+
+/// Its caller leaves, or rolls it back. PostgreSQL answers, or it doesn't.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn a_rest_leaves_no_lock_and_no_silent_connection() {
+    let table = Table::new("bounded_rest_ends").await;
+    for (is_dropped, answers) in [(true, true), (false, true), (true, false), (false, false)] {
+        let case = format!("dropped: {is_dropped}, PostgreSQL answers: {answers}");
+        let insert = sqlx::query(table.sql("INSERT INTO NAME VALUES (1)"));
+        let written = table.begin(SOON).await.fetch_all(insert).await;
+        let (_, resting) = written.expect("insert").rest().await.expect("rest");
+        let before = table.proxy.connections();
+        if !answers {
+            table.proxy.silence();
+        }
+        if is_dropped {
+            drop(resting);
+        } else {
+            let rolled_back = resting.roll_back().await;
+            assert_eq!(rolled_back.is_ok(), answers, "{case}: {rolled_back:?}");
+        }
+
+        let lock = "SET lock_timeout = '10s'; LOCK TABLE NAME IN ACCESS EXCLUSIVE MODE";
+        sqlx::raw_sql(table.sql(&format!("BEGIN; {lock}; COMMIT")))
+            .execute(&table.admin)
+            .await
+            .unwrap_or_else(|error| panic!("{case}: its lock is still there: {error}"));
+        // A ROLLBACK whose reply went missing frees the lock. The one pool slot must be free too.
+        let next = table
+            .try_begin(SOON)
+            .await
+            .unwrap_or_else(|error| panic!("{case}: cannot begin after rollback: {error:?}"));
+        next.commit().await.expect("commit");
+        let opened = table.proxy.connections() - before;
+        assert_eq!(opened, usize::from(!answers), "{case}");
+    }
     assert!(table.numbers().await.is_empty());
     table.drop().await;
 }

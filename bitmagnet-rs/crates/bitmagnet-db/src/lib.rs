@@ -50,7 +50,8 @@ mod write;
 
 pub use agg::{batch_torrent_files_ext_agg, FileExtAgg};
 pub use bounded::{
-    save_nothing, BoundedError, BoundedTransaction, CommitError, OpenTransaction, Savepoint,
+    save_nothing, BoundedError, BoundedTransaction, CommitError, OpenTransaction, Resting,
+    Savepoint, Working,
 };
 pub use changed::Changed;
 pub use changes::{read_changed_torrent_keys, ChangeSource, ChangedTorrentKey};

@@ -32,11 +32,3 @@ pub use schema::{
     EnqueueReprocessTorrentsBatchRequest, PgQueueMutationsRuntime, PurgeJobsRequest,
     QueueMutationsError, QueueMutationsRuntime, QueueMutationsRuntimeData,
 };
-pub use schema::{
-    MetricsBucket, MetricsError, MetricsRuntime, MetricsRuntimeData, PgMetricsRuntime,
-    QueueMetricsRecord, QueueMetricsRequest, TorrentMetricsRecord, TorrentMetricsRequest,
-};
-pub use schema::{
-    PgTorrentSourcesRuntime, TorrentSourceRecord, TorrentSourcesError, TorrentSourcesRuntime,
-    TorrentSourcesRuntimeData, MAX_TORRENT_SOURCES,
-};

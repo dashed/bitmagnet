@@ -187,8 +187,13 @@ Nothing in the table keeps a count from being negative or full. Without the seco
 of the first rule, no claim could settle such a job, and it would come first again each
 time.
 
-The transaction starts with `SET LOCAL lock_timeout = '30s'`, as a statement of
-its own, so the claim SQL is unchanged. A claim or settle that waits on a lock
+The transaction starts with `SET LOCAL` statements of its own, so the claim SQL is
+unchanged. A claim takes at most 45 s, with the wait for its connection, and so does a
+settle with its commit, whether PostgreSQL answers or not. While the handler runs, the
+transaction has no limit but the `idle_in_transaction_session_timeout` of the worker's
+role. `silent_claims.spock` has what that is for.
+
+The lock timeout is 30 s. A claim or settle that waits on a lock
 longer, as behind `queue_jobs` held `ACCESS EXCLUSIVE`, fails as a database error
 (SQLSTATE `55P03`) and rolls back, instead of waiting for as long as the lock is
 held. Go's claim sets no lock timeout. The setting ends with the transaction, so
@@ -200,9 +205,9 @@ consumer: Go's claim, bounded by `priority <= $2`, with no payload predicate,
 so it takes every due row in Go's order on `queue_jobs_claim_idx`. Its handler
 may return `JobVerdict::FailNow`, which settles the row `failed` with its
 text whatever retries it has left; the claim's retry increment still applies.
-It may also return `JobVerdict::Split(jobs)`: the claim transaction settles the
-row `processed`, and then makes sure of each job (`ensure_jobs_after_commit`,
-below). All of it commits together (`AdmittedConsumeOutcome::Split`), so a crash
+It may also return `JobVerdict::Split(jobs)`: the claim transaction makes sure of
+each job (`ensure_jobs_beside_claim`, below), and then settles the row
+`processed`. All of it commits together (`AdmittedConsumeOutcome::Split`), so a crash
 in between leaves the row to be claimed again and no job behind; a failed insert
 is a database error and rolls the claim back. Go has neither verdict, and no other
 admission's worker returns them. The processor's Milestone 14 says when the
@@ -242,8 +247,8 @@ Two `process_torrent` jobs for the same torrents are the same only if both name 
 order and as often. In Rust a job names each once: `ProcessTorrentParams::info_hashes` is a
 `JobTorrents`, which drops repeats, also those of a job that Go queued. The order stays.
 
-The rule is one function in PostgreSQL, `ensure_process_torrent_jobs` of migrations 38 and 43, which
-Go and the functions of the batch queue can call too. It is only for the queue
+The rule is one function in PostgreSQL, `ensure_process_torrent_jobs` of migrations 38, 43 and 45,
+which Go and the functions of the batch queue can call too. It is only for the queue
 `process_torrent`, and takes the payload as text, since the fingerprint comes from the text. It
 runs with the rights of its caller, who needs `SELECT`, `INSERT` and `UPDATE` on at least one
 column of `queue_jobs`. Everyone may execute it. `queue_pg` takes these rights away one at a time.
@@ -275,20 +280,28 @@ try (see [below](#a-job-that-is-due-now)), and that only one job has a torrent. 
 ended while a copy waits, the next caller adds number 1 once more, which costs a run and nothing
 else.
 
-Two transactions can still deadlock. An insert also waits for a worker that has settled the same
-job and has not committed yet. So a worker that has settled B and asks for A, and a call for A and
-B that has added A, wait for each other. The settle comes before the worker's call, and no order of
-the jobs prevents that. It takes two payloads that share torrents, one of them split into the other.
-PostgreSQL ends one of the two with `40P01`, and that transaction has to be tried again as a whole.
-The crawler, in Go and in Rust, and Go's importer do so.
+Calls don't deadlock with each other, nor with a worker of this crate. An insert waits for a
+transaction that has added the same job, or has settled it, and is still open. Every call takes its
+jobs in the order of their fingerprints, and the copies of each in the order of their numbers. And a
+worker settles its job last, right before the commit, so it waits for nobody once others can wait for
+it. A worker from before migration 45 settles first. Two such workers that split their jobs into
+each other's can wait for each other, as can one such worker and a call that has added one of its
+new jobs (`docs/dev/rust-rewrite/spec/job_splits.spock`). A split that includes the worker's own job
+can still deadlock with a worker that settles first. PostgreSQL aborts one transaction and that job
+can run again. A purge in Go or in `bitmagnet-graphql` can deadlock too:
+its `DELETE` waits for the job that a worker has claimed, and that worker may want to add one that the
+purge has just deleted, so PostgreSQL ends one of the two, and nothing is lost (`purge.rs` passes over
+locked rows).
 
-A transaction that has claimed one of the jobs itself must not call it, as the queue can't
-tell its own lock from none. `Held::end` therefore marks the job of the claim before it calls it,
-and nobody else has that transaction. A claim on another connection counts as a job that runs.
+A transaction that has claimed one of the jobs itself has to say so, as the queue can't tell its own
+lock from none. That is the last argument of the function, `claimed_fingerprint`: the job with this
+fingerprint counts as one that runs, so a new one that is the same is a copy. Only `Held::end` passes
+it, for the row that it holds. Whoever leaves it out loses the new job without an error. A claim on
+another connection counts as a job that runs in any case.
 
-The model is `docs/dev/rust-rewrite/spec/ensure_job.spock`. `tests/ensure_job` checks each
-sentence above on PostgreSQL, and drives the code through the steps of the model with this
-queue or Go's as the one that runs the jobs.
+The model is `docs/dev/rust-rewrite/spec/ensure_job.spock`. `tests/ensure_job` and
+`tests/queue_pg/splits.rs` check each sentence above on PostgreSQL. The first also drives the code
+through the steps of the model, with this queue or Go's as the one that runs the jobs.
 
 ### A job that is due now
 

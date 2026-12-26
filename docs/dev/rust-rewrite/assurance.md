@@ -42,7 +42,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [The books of a stage count each hash and each result once, and what each of its places does](#stage-books) | L1, L2, L3, L4, L5 | L5 | P0 |
 | DHT crawler | [A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off](#crawler-stop) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [One reply gives no more than 200 peers, and a sample no more than 20 new hashes, both chosen at random. A query waits for its turn no longer than 20 seconds, and a node that was not asked stays in the table. The peers of one hash have five minutes together. A node is only asked for hashes if it is due, and chance decides which 60 of them are next](#crawler-limits) | L3 | L4 | P1 |
-| DHT crawler | [The crawler is ready only while all its parts run. What ends it first starts the one clock of its stop, nothing is closed while a part may need it, and whatever still runs has been told to end](#crawler-order) | L1, L2, L3, L5 | L5 | P0 |
+| DHT crawler | [The crawler is ready only while all its parts run. What ends it first starts the one clock of its stop, nothing is closed while a part may need it, and whatever still runs has been told to end. It says that the end was clean only if somebody asked for it and everything ended well](#crawler-order) | L1, L2, L3, L5 | L5 | P0 |
 | DHT crawler | [A stop from outside is a good end for the crawler's maintenance, in whatever order its tasks hear it. A task that had ended by itself, failed or panicked is reported](#maintenance-end) | L1, L2, L3, L5 | L5 | P2 |
 | DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take](#program-end) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [A stop takes no longer than its limit, the work has its share of it, and a pod is asked for a grace period that is enough](#stop-times) | L5 | L5 | P1 |
@@ -81,11 +81,13 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [What the manifest names is complete and on disk, whenever the power fails](#parquet-publish) | L1, L2, L3, L4 | L4 | P1 |
 | Search and storage | [Folding layers of the file search never changes an answer, and a deleted torrent never comes back](#parquet-layers) | none | L3 | P1 |
 | Search and storage | [Each torrent search gets one answer in time, an error is never an empty page, and a path index that recovered is asked again](#search-answers) | L1, L2, L3 | L5 | P2 |
-| Search and storage | [The list of the queue jobs has each job that was asked for once, in the order that was asked for, and counts those of every queue](#queue-job-list) | none | L3 | P2 |
+| Search and storage | [The list of the queue jobs has each job that was asked for once, in the order that was asked for, and counts those of every queue](#queue-job-list) | L3 | L3 | P2 |
+| Search and storage | [How many jobs and torrents the API says there were in a minute, an hour or a day is what the database has](#counts-over-time) | L3 | L3 | P2 |
 | Search and storage | [A server says `up` only of what was up a short time ago, and answers in time, whatever PostgreSQL and the other servers do](#server-health) | L1, L2, L3 | L3 | P2 |
 | Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes, and they are the same on both ways to them](#search-pages) | L3 | L3 | P2 |
 | Search and storage | [A read with two statements gets the first answer that comes and leaves neither running, and slow reads don't take the connections from each other](#second-statement) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [A connection on which PostgreSQL no longer answers soon loses its place in the pool, and whoever waits for one gets on or hears in time that there is none](#silent-connections) | L1, L2, L3 | L4 | P1 |
+| Queue | [Whatever moment of a job PostgreSQL falls silent at, the poll ends, no connection is lost, the job is settled or free again, and the worker says that it is done only if it is](#silent-claims) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [Equal candidates of the path index keep their order when it writes a torrent again or merges its files](#path-index-order) | L1, L3 | L5 | P2 |
 | Search and storage | [Each page of the Torznab feed is right or an error, and pages neither skip nor repeat a torrent while none is added or deleted](#torznab-pages) | none | L3 | P1 |
 | Search and storage | [How many files a torrent has is one answer for all: the number saved with it, else that of its summary, else the length of its list](#file-count) | L3 | L3 | P2 |
@@ -95,6 +97,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Importer | [A line of an import becomes the torrent that Go makes of it, or is refused with a reason that names the field](#import-record) | none | L3 | P1 |
 | Importer | [Each line of an import ends as saved, as refused with its reason, or as unknown because no reply came to the commit, and whoever goes on from the line that the importer names loses none](#import-saves) | none | L3 | P1 |
 | Web app | [A page never shows an old answer as if it were the one to its question, and never waits forever](#webui-answers) | L1, L2, L3 | L3 | P2 |
+| Every program | [A program takes all its settings at the start, or ends there and names one that is bad, without showing its value](#settings) | L1, L2, L3 | L3 | P2 |
 
 ## DHT messages
 
@@ -429,16 +432,16 @@ One reply gives no more than 200 peers, and a sample no more than 20 new hashes,
 
 ### crawler-order
 
-The crawler is ready only while all its parts run. What ends it first starts the one clock of its stop, nothing is closed while a part may need it, and whatever still runs has been told to end.
+The crawler is ready only while all its parts run. What ends it first starts the one clock of its stop, nothing is closed while a part may need it, and whatever still runs has been told to end. It says that the end was clean only if somebody asked for it and everything ended well.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/course.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Ways around it:** The proofs believe what the supervisor says has happened. That it says so, and that an order does what its name says, is only driven and tested. The order of the stages comes from their queues: each ends once the one before has let go of its queue, see `crawler-stages`.
-- **Now:** L1, L2, L3, L5. The decisions are a machine without tokio. It hears what has happened and answers with orders, and the supervisor has one loop that carries them out. The proofs are about every state that the machine can be in, so they hold for a history of any length and in any order.
+- **Now:** L1, L2, L3, L5. The decisions are a machine without tokio. It hears what has happened and answers with orders, and the supervisor has one loop that carries them out. It also says whether the end was clean, and the exit of the program is that. The proofs are about every state that the machine can be in, so they hold for a history of any length and in any order.
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`
 - **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `harness bitmagnet_dht_crawler::course::proofs::*`
-- **Proven:** The crawler is ready if and only if all parts have started and nothing has ended it (`harness bitmagnet_dht_crawler::course::proofs::it_is_ready_exactly_while_all_parts_have_started_and_none_has_ended`); Whatever ends the crawler first gives the order to start the clock, and nothing after it does so again (`harness bitmagnet_dht_crawler::course::proofs::a_stop_begins_once_with_the_first_thing_that_ends_the_crawler`); No order is given twice (`harness bitmagnet_dht_crawler::course::proofs::each_order_is_given_once`); The first queue is closed once the maintenance has ended, and not before (`harness bitmagnet_dht_crawler::course::proofs::the_first_queue_is_closed_exactly_when_the_maintenance_has_ended`); The network is told to end once all parts have ended, and not before (`harness bitmagnet_dht_crawler::course::proofs::the_network_is_told_to_end_exactly_after_all_parts_have`); The maintenance is dropped only once the time is up. The stages drop their work only then, or after something in the crawler has failed (`harness bitmagnet_dht_crawler::course::proofs::nothing_is_dropped_without_a_reason`); In a stop, whatever has not ended has been told all that it needs to end (`harness bitmagnet_dht_crawler::course::proofs::whatever_still_runs_has_been_told_to_end`); The crawler is over if and only if everything in it has ended (`harness bitmagnet_dht_crawler::course::proofs::it_is_over_exactly_when_everything_has_ended`); All of this is proven for the states that the invariant allows, and each step from one of them leads to another one (`harness bitmagnet_dht_crawler::course::proofs::whatever_happens_leads_to_a_possible_state`); The first state is one of them, and no order has been given in it (`harness bitmagnet_dht_crawler::course::proofs::a_course_begins_in_a_possible_state_and_has_told_nothing`)
-- **Refused:** L2: 18 in the same campaigns; L3: 8 in the same campaigns; 20 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
+- **Proven:** The crawler is ready if and only if all parts have started and nothing has ended it (`harness bitmagnet_dht_crawler::course::proofs::it_is_ready_exactly_while_all_parts_have_started_and_none_has_ended`); Whatever ends the crawler first gives the order to start the clock, and nothing after it does so again (`harness bitmagnet_dht_crawler::course::proofs::a_stop_begins_once_with_the_first_thing_that_ends_the_crawler`); No order is given twice (`harness bitmagnet_dht_crawler::course::proofs::each_order_is_given_once`); The first queue is closed once the maintenance has ended, and not before (`harness bitmagnet_dht_crawler::course::proofs::the_first_queue_is_closed_exactly_when_the_maintenance_has_ended`); The network is told to end once all parts have ended, and not before (`harness bitmagnet_dht_crawler::course::proofs::the_network_is_told_to_end_exactly_after_all_parts_have`); The maintenance is dropped only once the time is up. The stages drop their work only then, or after something in the crawler has failed (`harness bitmagnet_dht_crawler::course::proofs::nothing_is_dropped_without_a_reason`); In a stop, whatever has not ended has been told all that it needs to end (`harness bitmagnet_dht_crawler::course::proofs::whatever_still_runs_has_been_told_to_end`); The crawler is over if and only if everything in it has ended (`harness bitmagnet_dht_crawler::course::proofs::it_is_over_exactly_when_everything_has_ended`); All of this is proven for the states that the invariant allows, and each step from one of them leads to another one (`harness bitmagnet_dht_crawler::course::proofs::whatever_happens_leads_to_a_possible_state`); The first state is one of them, and no order has been given in it (`harness bitmagnet_dht_crawler::course::proofs::a_course_begins_in_a_possible_state_and_has_told_nothing`); The end is clean if and only if somebody asked for it and everything in the crawler ended well (`harness bitmagnet_dht_crawler::course::proofs::an_end_is_clean_exactly_if_somebody_asked_for_it_and_everything_ended_well`)
+- **Refused:** L2: 18 in the same campaigns; L3: 8 in the same campaigns; 23 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
 - **About the controls:** Bugs in the supervisor that carries the orders out are in the registry: `planted/crawler-stages.toml`.
 - **Bounds:** None for the decisions. The supervisor around them is driven with 60 histories for each setup, a paused clock and one stop for each.
 - **Missing:** Nothing for the decisions. Whether what was at work counts as saved, lost or unsure when the time is up belongs to the books of the stages.
@@ -470,19 +473,20 @@ A stop from outside is a good end for the crawler's maintenance, in whatever ord
 
 A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-program/src/frame.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-program/src/frame.rs`, `bitmagnet-rs/crates/bitmagnet-program/src/order.rs`
 - **Programs:** `bitmagnet-api`, `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`, `bitmagnet-filesearch`, `bitmagnet-importer`, `bitmagnet-processor`, `bitmagnet-search`, `bitmagnet-torznab`
 - **Choke points:** Semguard's rule [`program-end`](../../../bitmagnet-rs/.semguard/rules/program-end.dl); `SignalKind::terminate|signal::ctrl_c\(` only in `bitmagnet-common/src/signals.rs`; `hyper(_util)?::server|serve_connection\(` only in `bitmagnet-program/src/http.rs`; `\.accept\(\)|TcpListenerStream|UnixListenerStream|TcpIncoming|\.serve_with_shutdown\(` only in `bitmagnet-common/src/accept.rs`
 - **Ways around it:** All other programs, also the `process_torrent` worker of `bitmagnet-processor`. The metrics: their server ends last and waits for nobody, so whoever asks for them at that moment may get a closed connection. Work that blocks every thread of tokio, and a start that blocks its own thread, stop the clock. For such a start there is `Start::blocking`. A task that blocks its thread also holds up the one that it woke last, as tokio gives that to no other thread. The frame itself is not such a task.
-- **Now:** L1, L2, L3. Work can't be made without the stop, and `main` can only return an end that the frame has made.
+- **Now:** L1, L2, L3. Work can't be made without the stop, and `main` can only return an end that the frame has made. What comes after what is decided in `order.rs`, without tokio: each step can be answered once, and only its answer leads on. Kani proves those decisions for every answer, with each change. That doesn't count as level 5 yet, see what is missing.
 - **Specification:** `docs/dev/rust-rewrite/spec/program_frame.spock`
 - **Evidence:** `model program_frame::*`, `driver program_frame::*`
-- **Refused:** L2: 26 in the same campaigns; L3: 3 in the same campaigns
+- **Refused:** L2: 26 in the same campaigns; L3: 3 in the same campaigns; 5 bugs planted in the code by [`planted/paths.toml`](spec/planted/paths.toml), when somebody starts them
+- **About the controls:** Bugs that plain tests notice are in the registry too: `planted/programs.toml`.
 - **Bounds:** 3 signals, 2 closers and 2 stops that the work asks for, with a paused clock and real sockets for HTTP. One client at a time, whose answer is longer than what the kernel takes, so that it is still being written when the stop comes. That is not tried with gRPC, see [#336](https://github.com/dashed/bitmagnet/issues/336). The metrics server and the signals are played by the driver. Real signals have a few fixed cases, and so have the gRPC server and the comparison of a request's limit with the stop. `run_command`, for a command that ends by itself, has tests with real processes, and is neither in the model nor driven.
-- **Missing:** For level 5, a proof about the code that decides what the frame does next. How it shares out the time is proven, see `stop-times`.
-- **Architecture:** What the frame does after a signal, an end or a limit becomes a function without Tokio. The other programs move in one after the other.
-- **Way to L5:** A proof about that function. Types for the ways around it. Real signals, sockets and Tokio's clock stay at level 3, with the driver.
-- **Done when:** A proof for every order of signals, ends and limits: the program closes what it opened in order, and says that all went well only if that is true. Planted bugs are refused.
+- **Missing:** For level 5, a list in which each planted bug is refused as predicted. When the decisions moved to `order.rs`, one bug of `planted/programs.toml` was planted in a way that no run can show, so it is out. A bug that hides a part that is still there behind a client that was cut has to come back. That the frame gives the right answers, such as whether a closer panicked, is only driven.
+- **Architecture:** Done for the decisions. The other programs move in one after the other.
+- **Way to L5:** Types for the ways around it, and Kani for the decisions. Real signals, sockets and Tokio's clock stay at level 3, with the driver.
+- **Done when:** The proofs hold, and a frame that hides a loss is refused: all bugs of `kani_controls.py`, `planted/paths.toml` and `planted/programs.toml`, each as predicted.
 - **Depends on:** stop-times, [#233](https://github.com/dashed/bitmagnet/issues/233)
 
 ### stop-times
@@ -665,16 +669,16 @@ Each job settles once, whoever fails, disconnects or dies, with Go beside it, th
 
 After a change of a torrent whose transaction calls `ensure_process_torrent_jobs`, a job reads it.
 
-- **Owner:** `migrations/00043_ensure_process_torrent_jobs_due_now.sql`, `bitmagnet-rs/crates/bitmagnet-queue/src/producer_pg.rs`
-- **Programs:** `bitmagnet-processor`, `bitmagnet-dht-crawler-app`
-- **Choke points:** `ensure_process_torrent_jobs\(` only in `bitmagnet-queue/src/producer_pg.rs`; `ensure_jobs_due_now\(` only in `bitmagnet-queue/src/producer_pg.rs`, `bitmagnet-service/src/changes/reprocess.rs`
+- **Owner:** `migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql`, `bitmagnet-rs/crates/bitmagnet-queue/src/producer_pg.rs`
+- **Programs:** `bitmagnet-api`, `bitmagnet-dht-crawler-app`, `bitmagnet-importer`, `bitmagnet-processor`
+- **Choke points:** `ensure_process_torrent_jobs\(` only in `bitmagnet-queue/src/producer_pg.rs`; `ensure_jobs_beside_claim\(` only in `bitmagnet-queue/src/claim.rs`; `ensure_jobs_due_now\(` only in `bitmagnet-queue/src/producer_pg.rs`, `bitmagnet-service/src/changes/reprocess.rs`
 - **Ways around it:** none known
-- **Now:** L1, L2, L3. The `process_torrent` worker calls it when it splits a job, and so do the batch job, Go's importer, and the crawlers of Go and Rust when they save torrents. That every program does is `every-change-asks`. With `due_now`, the job is due at the commit too, which only the JSON API's reprocess asks for ([#36](https://github.com/dashed/bitmagnet/issues/36)).
-- **Specification:** `docs/dev/rust-rewrite/spec/ensure_job.spock`, `docs/dev/rust-rewrite/spec/job_due_now.spock`, `bitmagnet-lean/Bitmagnet/Queue/EnsureJob.lean`
-- **Evidence:** `model ensure_job::*`, `driver ensure_job::*`, `model job_due_now::*`, `driver job_due_now::*`, `theorem Bitmagnet.Queue.EnsureJob.*`
+- **Now:** L1, L2, L3. The crawlers and importers of Go and Rust call it when they save torrents. The batch job calls it too. When the `process_torrent` worker splits a job it passes the fingerprint of the job it holds, so a child with the same fingerprint gets its own job ([#356](https://github.com/dashed/bitmagnet/pull/356)). Only the JSON API asks for `due_now`, when a user reprocesses individual torrents ([#36](https://github.com/dashed/bitmagnet/issues/36)). The jobs are then due at the commit. The list of writers is in `every-change-asks`.
+- **Specification:** `docs/dev/rust-rewrite/spec/ensure_job.spock`, `docs/dev/rust-rewrite/spec/job_splits.spock`, `docs/dev/rust-rewrite/spec/job_due_now.spock`, `bitmagnet-lean/Bitmagnet/Queue/EnsureJob.lean`
+- **Evidence:** `model ensure_job::*`, `driver ensure_job::*`, `model job_splits::*`, `driver job_splits::*`, `model job_due_now::*`, `driver job_due_now::*`, `theorem Bitmagnet.Queue.EnsureJob.*`
 - **Runs too, and counts for no level:** `generated ensure_job`
-- **Refused:** L2: 11 in the same campaigns; L3: 7 in the same campaigns
-- **Bounds:** None for the theorems. Two torrents and three transactions in the model, 60 runs of the driver in each of three setups, and 3,000 generated calls that nobody disturbs. For a job that is due now, one torrent, two users and the crawler.
+- **Refused:** L2: 14 in the same campaigns; L3: 11 in the same campaigns
+- **Bounds:** None for the theorems. Two torrents and three transactions in the model, 60 runs of the driver in each of three setups, and 3,000 generated calls that nobody disturbs. For a job that is replaced by others, 80, 40 and 4 runs of two real workers, the first ones beside the call of the crawler, with up to three jobs. The program no longer has the order of statements from before migration 45, so a copy of them in the test takes it. For a job that is due now, one torrent, two users and the crawler.
 - **Missing:** A proof about the function itself. It is written in PL/pgSQL, and the theorems are about a definition in Lean.
 - **Architecture:** None. One function in the database adds a job, or holds one that waits.
 - **Way to L3:** Spock drives the real function. Lean proves the rule for any number of jobs, workers and changes, about a definition that is compared with the function.
@@ -684,11 +688,11 @@ After a change of a torrent whose transaction calls `ensure_process_torrent_jobs
 
 Every program that changes a torrent calls `ensure_process_torrent_jobs` in the same transaction.
 
-- **Owner:** `migrations/00043_ensure_process_torrent_jobs_due_now.sql`
+- **Owner:** `migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql`
 - **Programs:** `bitmagnet-dht-crawler-app`, `bitmagnet-importer`
-- **Choke points:** `INSERT INTO (public\.)?queue_jobs` only in `bitmagnet-queue/src/producer_pg.rs`; `(INSERT INTO|UPDATE) (public\.)?(torrents|torrent_hints|torrent_files)\b` only in `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`, `bitmagnet-importer/src/rows.rs`; `(INSERT INTO|UPDATE) (public\.)?torrents_torrent_sources\b` only in `bitmagnet-importer/src/rows.rs`, `bitmagnet-dht-crawler/src/pg_source_batch_writer.rs`, `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`
-- **Ways around it:** Go's blob migration and its `extfix` write `files_data` without a job, and both can change what the classifier sees: the one gives a torrent the list of files that stood only in `torrent_files`, the other fills in missing extensions. The switch to Rust ends both. A reprocess, from the command line or the web UI, changes no torrent, but inserts its batch job itself.
-- **Now:** none. Go's crawler and importer do ([#117](https://github.com/dashed/bitmagnet/pull/117)), and so do Rust's crawler ([#89](https://github.com/dashed/bitmagnet/pull/89)) and our own importer. Only the Rust programs are searched for new writers. New counts of seeders and leechers ask for no job on purpose: the built-in workflow doesn't look at them, and each scrape would add a job. So a content row shows the counts of its last processing, as with Go. A workflow of one's own could look at them.
+- **Choke points:** Semguard's rule [`every-change-asks`](../../../bitmagnet-rs/.semguard/rules/every-change-asks.dl); `INSERT INTO (public\.)?queue_jobs` only in `bitmagnet-queue/src/producer_pg.rs`; `(?i)\b(INSERT\s+INTO|UPDATE|MERGE\s+INTO|COPY)[\s\\]+(ONLY[\s\\]+)?(public\.)?[\\"]*(torrents|torrent_hints|torrent_files)\b` only in `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`, `bitmagnet-importer/src/rows.rs`; `(?i)\b(INSERT\s+INTO|UPDATE|MERGE\s+INTO|COPY)[\s\\]+(ONLY[\s\\]+)?(public\.)?[\\"]*torrents_torrent_sources\b` only in `bitmagnet-dht-crawler/src/pg_source_batch_writer.rs`, `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`, `bitmagnet-importer/src/rows.rs`; `(?i)\b(INSERT\s+INTO|UPDATE|MERGE\s+INTO|COPY)[\s\\]+(ONLY[\s\\]+)?(public\.)?[\\"]*\{` only in tests
+- **Ways around it:** Go's blob migration, its `extfix` and its live check write `files_data` without a job, and all three can change what the classifier sees: the first gives a torrent the list of files that stood only in `torrent_files`, the second fills in missing extensions, and the third takes a list away that has to be written again. The switch to Rust ends all three. A reprocess, from the command line or the web UI, changes no torrent, but inserts its batch job itself.
+- **Now:** none. Go's crawler and importer do ([#117](https://github.com/dashed/bitmagnet/pull/117)), and so do Rust's crawler ([#89](https://github.com/dashed/bitmagnet/pull/89)) and our own importer. [The list of all writers](torrent-writers.md) says what each changes, and in which transaction. A test counts the places in Go that can write, and the patterns here find those in Rust, so a new one is noticed. For both crawlers and Go's importer, a test lets the job fail and checks that no torrent is saved. The Rust importer tests read back the torrents and their jobs after each commit. New counts of seeders and leechers ask for no job on purpose: the built-in workflow doesn't look at them, and each scrape would add a job. So a content row shows the counts of its last processing, as with Go. A workflow of one's own could look at them.
 - **Evidence:** none that gives a level
 - **Refused:** nothing yet
 - **Missing:** Roles that can't insert into `queue_jobs`: `ensure_process_torrent_jobs` runs with the rights of its caller, so that takes a function around it that runs with those of its owner, as the batch job has one.
@@ -930,9 +934,9 @@ A commit whose reply is lost counts as unknown, never as done or as rolled back.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/bounded.rs`
 - **Programs:** `bitmagnet-processor`
-- **Choke points:** Semguard's rule [`save-outcome`](../../../bitmagnet-rs/.semguard/rules/save-outcome.dl); `\b(pool(\(\))?|connection)\s*\.begin(_with)?\(` only in `bitmagnet-blocking/src/filter.rs`, `bitmagnet-commit-trace/src/observer.rs`, `bitmagnet-content-search/src/pg.rs`, `bitmagnet-graphql/src/schema/metrics.rs`, `bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-graphql/src/schema/torrent_tag_mutations.rs`, `bitmagnet-processor/src/load.rs`, `bitmagnet-processor/src/shadow.rs`, `bitmagnet-processor/src/writer_load.rs`, `bitmagnet-queue/src/claim.rs`, `bitmagnet-queue/src/producer_pg.rs`
+- **Choke points:** Semguard's rule [`save-outcome`](../../../bitmagnet-rs/.semguard/rules/save-outcome.dl); `\b(pool(\(\))?|connection)\s*\.begin(_with)?\(` only in `bitmagnet-blocking/src/filter.rs`, `bitmagnet-commit-trace/src/observer.rs`, `bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-graphql/src/schema/torrent_tag_mutations.rs`
 - **Ways around it:** Everybody who begins a transaction with sqlx: the files under `only_in`. One of them is no program's: `observer.rs` is a tool for tests, and writes only to a test database that is thrown away.
-- **Now:** L1, L2. The drivers lose replies on the commits of the real `process_torrent` worker, and those of `crawler_save.spock` on the crawler's. Both take a lost reply as unknown. The crawler commits through this owner, and the worker saves and deletes through it, but the worker's claim commits with sqlx and keeps the rule by itself. **So that is no level 3 for it.** Two tests of its own lose a reply too, `a_commit_without_an_answer_is_unknown` and `a_write_says_what_became_of_it`.
+- **Now:** L1, L2. The drivers lose replies on the commits of the real `process_torrent` worker, and those of `crawler_save.spock` on the crawler's. Both take a lost reply as unknown. The crawler and the worker commit through this owner, the worker's claim too. Two tests of its own lose a reply too, `a_commit_without_an_answer_is_unknown` and `a_write_says_what_became_of_it`.
 - **Specification:** `docs/dev/rust-rewrite/spec/lost_replies.spock`
 - **Evidence:** `model lost_replies::*`, `driver lost_replies::*`
 - **Evidence from elsewhere:** `driver crawler_save::*`: The real crawler loses replies on its commits here, and they go through this owner
@@ -951,7 +955,7 @@ Transactions that are written with `Write` never wait for each other in a circle
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/write.rs`, `bitmagnet-rs/crates/bitmagnet-lock-order/src/lib.rs`
 - **Programs:** `bitmagnet-api`, `bitmagnet-importer`, `bitmagnet-processor`
-- **Choke points:** `\bBoundedTransaction::begin\(` only in `bitmagnet-db/src/write.rs`, `bitmagnet-dht-crawler/src/pg_save.rs`, `bitmagnet-queue/src/cleanup.rs`
+- **Choke points:** Semguard's rule [`lock-order`](../../../bitmagnet-rs/.semguard/rules/lock-order.dl); `\bBoundedTransaction::begin\(` only in `bitmagnet-db/src/write.rs`, `bitmagnet-dht-crawler/src/pg_save.rs`, `bitmagnet-queue/src/claim.rs`, `bitmagnet-queue/src/cleanup.rs`, `bitmagnet-queue/src/producer_pg.rs`
 - **Ways around it:** Everybody who begins a transaction in another way: the files under `only_in` here, but for `write.rs` itself, and those of `commit-outcome`. Go's transactions have orders of their own: it writes the sources of a batch of scrapes in the order in which they arrived, without a lock on the torrents. A deletion by the worker or by a user waits for none of those rows. But the first source of a torrent waits for its deletion, by the foreign key, and then the batch fails. Go's importer has no lock on the torrents whose hints it writes, so a user's deletion can still wait for it in a circle (`known_limit_an_importer_of_go`). Against that importer, torrents first is no better than hints first, only different. PostgreSQL ends one of the two after a second, and either of them starts again, Go's importer at most twice.
 - **Now:** L1, L2, L3. The driver takes the steps of the model with real transactions, and reads from PostgreSQL who has what and who waits for whom. Lean accepts the theorem for any number of transactions about the translation of `bitmagnet-lock-order`. **That is no level 5 yet**, because CI doesn't plant bugs that the proof has to refuse.
 - **Specification:** `docs/dev/rust-rewrite/spec/lock_order.spock`, `docs/dev/rust-rewrite/spec/deletion_locks.spock`, `bitmagnet-proofs/LockOrder/Spec.lean`
@@ -998,7 +1002,7 @@ A result is saved only for the version of the torrent that it was made from, and
 - **Specification:** `docs/dev/rust-rewrite/spec/stale_results.spock`, `docs/dev/rust-rewrite/spec/same_torrent.spock`, `bitmagnet-lean/Bitmagnet/Blocking/Versions.lean`
 - **Evidence:** `model stale_results::*`, `driver stale_results::*`, `model same_torrent::*`, `driver same_torrent::*`, `theorem Bitmagnet.Blocking.Versions.*`, `test bitmagnet_blocking::versions::beside_lean::*`
 - **Runs too, and counts for no level:** `test worker_pg::stale::*`, `generated versions`, `test writer_load_pg::the_version_is_that_of_the_rows_that_were_loaded`
-- **Refused:** L2: 22 in the same campaigns; L3: 6 in the same campaigns
+- **Refused:** L2: 22 in the same campaigns; L3: 7 in the same campaigns
 - **About the controls:** In the same campaigns, and bugs planted in the Rust code, one at a time and started by hand: those of [`stale-results`](spec/planted/stale-results.toml) and [`versioned-mutation`](spec/planted/versioned-mutation.toml), in `hold_unchanged` and in the loader that reads the versions
 - **Bounds:** None for the theorems, but they take it that whoever adds a row to `torrent_contents` has locked the torrent, that the versions come from the same snapshot as the rows that are classified, and that no transaction number comes back between a read and its comparison, for which 2^32 transactions would have to begin. Two workers, two torrents and up to three requests in the model. 30 histories for each setup on PostgreSQL, and 1,500 generated ones of other transactions beside `hold_unchanged`.
 - **Missing:** A proof about the SQL itself, and a save without a comparison that does not compile.
@@ -1038,7 +1042,7 @@ The hash of a deleted torrent is in the filter once the deletion is reported, wh
 - **Specification:** `docs/dev/rust-rewrite/spec/blocked_hashes.spock`, `docs/dev/rust-rewrite/spec/deletion_locks.spock`, `docs/dev/rust-rewrite/spec/shared_filter.spock`, `docs/dev/rust-rewrite/spec/stable_filter.spock`
 - **Evidence:** `model blocked_hashes::*`, `model deletion_locks::*`, `model shared_filter::*`, `driver shared_filter::*`
 - **Runs too, and counts for no level:** `generated blocked_histories`
-- **Refused:** L2: 18 in the same campaigns; L3: 4 in the same campaigns
+- **Refused:** L2: 19 in the same campaigns; L3: 5 in the same campaigns
 - **Bounds:** The filter forgets on purpose, so a hash can leave it again after some thousand others. One or two of our processes beside one of Go, and a few hashes.
 - **Missing:** For level 4, a deletion that a user asked for and one of the classifier are two statements. Whoever has the filter's lock can only write the filter and commit already.
 - **Architecture:** One statement, whose parameter says who decided, see `deletions`.
@@ -1183,15 +1187,32 @@ The list of the queue jobs has each job that was asked for once, in the order th
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/catalog/queue_jobs.rs`
 - **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
 - **Ways around it:** none known
-- **Now:** none. The real server and Go's give the same answers, and all 8 bugs in `planted/jobs.toml` are noticed. **That gives no level 3 yet**: the comparison asks over HTTP, and a line counts only if its test uses a public item of the owner.
-- **Evidence:** none that gives a level
-- **Evidence from elsewhere:** `generated queue_jobs_parity`: The real server answers over HTTP, and all that it says of the jobs is from this file; `test go_parity::jobs::both_list_the_same_jobs`: The test that makes these databases and requests, and reads the answers of the real server
+- **Now:** L3. The real server and Go's give the same answers, and all 8 bugs in `planted/jobs.toml` are noticed.
+- **Evidence:** `generated queue_jobs_parity`, `test go_parity::jobs::both_list_the_same_jobs`
+- **Asks the real server for:** `POST /api/queue/jobs`
 - **Refused:** 7 bugs planted in the code by [`planted/jobs.toml`](spec/planted/jobs.toml), when somebody starts them
 - **Bounds:** 300 generated databases with up to 12 jobs and 1,200 requests, on the real servers, beside Go's. Nothing changes between two pages.
-- **Missing:** For level 3, a line that counts for the owner although its test asks over HTTP. No model, because this only reads. Pages while jobs come and go: a job that changes its place can be on two pages or on none.
+- **Missing:** No model, because this only reads. Pages while jobs come and go: a job that changes its place can be on two pages or on none.
 - **Architecture:** None.
 - **Way to L3:** Ephyra, against Go's server.
 - **Done when:** The bugs in `planted/jobs.toml` are noticed.
+
+### counts-over-time
+
+How many jobs and torrents the API says there were in a minute, an hour or a day is what the database has.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/catalog/metrics.rs`
+- **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
+- **Ways around it:** none known
+- **Now:** L3. The real server and Go's give the same answers, and all 12 bugs in `planted/metrics.toml` are noticed.
+- **Evidence:** `generated metrics_parity`, `test go_parity::metrics::both_count_the_same`
+- **Asks the real server for:** `POST /api/queue/metrics`, `POST /api/torrents/metrics`
+- **Refused:** 10 bugs planted in the code by [`planted/metrics.toml`](spec/planted/metrics.toml), when somebody starts them
+- **Bounds:** 300 generated databases with up to 12 jobs and 12 torrents, and 1,200 requests for each of the two, on the real servers, beside Go's. Torrents are counted for eight days at the most, which Go does not limit, and for one request at a time. Whoever waits too long for that hears `busy`.
+- **Missing:** No model, because this only reads. That torrents are counted for one request at a time is checked by unit tests only.
+- **Architecture:** None.
+- **Way to L3:** Ephyra, against Go's server.
+- **Done when:** The bugs in `planted/metrics.toml` are noticed.
 
 ### server-health
 
@@ -1252,7 +1273,7 @@ A connection on which PostgreSQL no longer answers soon loses its place in the p
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/connection.rs`
 - **Programs:** `bitmagnet-api`, `bitmagnet-dht-crawler-app`, `bitmagnet-processor`, `bitmagnet-queue`, `bitmagnet-search-serve`, `bitmagnet-torznab`
 - **Choke points:** `\breturn_to_pool\(` only in `bitmagnet-db/src/connection.rs`
-- **Ways around it:** Whoever takes a connection from sqlx's pool itself: sqlx asks it without a limit when it comes back, and its place can be lost for good. **The `process_torrent` worker does that for each job**, so this doesn't hold for it yet: its claim in `claim.rs` of `bitmagnet-queue`, its jobs in `producer_pg.rs`, its loads in `load.rs`, `writer_load.rs` and `shadow.rs` of `bitmagnet-processor`, `finish_blocked` in `worker.rs`, and what its classifier asks in `pg.rs` of `bitmagnet-content-search`. Of the worker, only what it saves and deletes goes through the owner, and of the queue the cleanup.
+- **Ways around it:** Whoever takes a connection from sqlx's pool itself: sqlx asks it without a limit when it comes back, and its place can be lost for good. `bitmagnet-rs/checks/pool_calls.txt` lists them, among them `delete_and_block` of `bitmagnet-blocking`.
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/silent_connections.spock`
 - **Evidence:** `model silent_connections::*`, `driver silent_connections::*`
@@ -1264,6 +1285,29 @@ A connection on which PostgreSQL no longer answers soon loses its place in the p
 - **Way to L4:** The compiler: sqlx takes no `Pool` in place of its own.
 - **Done when:** Outside of `bitmagnet-db` no program names `PgPool`.
 - **Depends on:** [#304](https://github.com/dashed/bitmagnet/issues/304)
+
+## Queue
+
+### silent-claims
+
+Whatever moment of a job PostgreSQL falls silent at, the poll ends, no connection is lost, the job is settled or free again, and the worker says that it is done only if it is.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/claim.rs`, `bitmagnet-rs/crates/bitmagnet-db/src/bounded/resting.rs`
+- **Programs:** `bitmagnet-processor`, `bitmagnet-queue`
+- **Choke points:** `\.rest\(\)` only in `bitmagnet-queue/src/claim.rs`
+- **Ways around it:** none known
+- **Now:** L1, L2, L3.
+- **Specification:** `docs/dev/rust-rewrite/spec/silent_claims.spock`
+- **Evidence:** `model silent_claims::*`, `driver silent_claims::*`
+- **Runs too, and counts for no level:** `test worker_pg::resting::*`
+- **Refused:** L2: 4 in the same campaigns; L3: 2 in the same campaigns; 2 bugs planted in the code by [`planted/silent-claims.toml`](spec/planted/silent-claims.toml), when somebody starts them
+- **Bounds:** One worker with three connections, three jobs, and six cases for a poll. PostgreSQL either answers throughout or falls silent on all connections at one of five points. New connections work. In the driven runs PostgreSQL hears when the worker closes a connection. If it doesn't, the limit of the worker's role ends the claim, and `worker_pg::resting` tests that.
+- **Missing:** The `process_torrent_batch` worker is not driven through a silence. It has the same claim.
+- **Architecture:** What a poll does after each answer or silence is decided by a function without I/O.
+- **Way to L5:** Lean or Aeneas on that function.
+- **Done when:** A design that keeps the claim's connection after a silence is refused by the proof.
+
+## Search and storage
 
 ### path-index-order
 
@@ -1433,6 +1477,27 @@ A page never shows an old answer as if it were the one to its question, and neve
 - **Done when:** It holds now, for one page.
 - **Depends on:** [#41](https://github.com/dashed/bitmagnet/issues/41)
 
+## Every program
+
+### settings
+
+A program takes all its settings at the start, or ends there and names one that is bad, without showing its value.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-common/src/settings.rs`
+- **Programs:** `bitmagnet-parquet`
+- **Choke points:** Semguard's rule [`settings`](../../../bitmagnet-rs/.semguard/rules/settings.dl)
+- **Ways around it:** All other programs. The rule in `.semguard/rules/settings.dl` names the files that still read the environment by themselves.
+- **Now:** L1, L2, L3.
+- **Specification:** `docs/dev/rust-rewrite/spec/program_settings.spock`
+- **Evidence:** `model program_settings::*`, `driver program_settings::*`
+- **Refused:** L2: 6 in the same campaigns; L3: 2 in the same campaigns
+- **Bounds:** Two settings, each with five kinds of values, as a variable and as a flag. The driver starts the real program. What it then does with a good value is in tests of its own.
+- **Missing:** The other programs. A parser of clap may repeat a bad value of up to three characters.
+- **Architecture:** The other programs move in one after the other, each with the list of its settings.
+- **Way to L3:** The same model and driver for each program.
+- **Done when:** The rule names no file but the owner's, and the driver runs with every program.
+- **Depends on:** [#272](https://github.com/dashed/bitmagnet/issues/272)
+
 ## One abstraction for each class of defects
 
 | Abstraction | Rules out | Now | Next |
@@ -1454,6 +1519,4 @@ A page never shows an old answer as if it were the one to its question, and neve
 
 CI fails if there is another one, or if one of these is wired up or gone.
 
-- `bitmagnet-common/src/config.rs`: Settings in layers, from the first days of the port. Each program reads its environment by itself. To be used by the one program of [#41](https://github.com/dashed/bitmagnet/issues/41) and [#59](https://github.com/dashed/bitmagnet/issues/59), or deleted there.
-- `bitmagnet-common/src/strcase.rs`: Goes with `config.rs`.
 - `bitmagnet-graphql/src/normalize.rs`: For one test. Goes with GraphQL, see [#44](https://github.com/dashed/bitmagnet/issues/44).

@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
+use std::pin::Pin;
 use std::time::Duration;
 
 use sqlx::postgres::{PgArguments, PgDatabaseError, PgRow, PgSeverity};
@@ -10,6 +11,10 @@ use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use tokio::time::{timeout_at, Instant};
 
 use crate::connection::{self, Connection};
+
+pub use self::resting::Resting;
+
+mod resting;
 
 /// How often PostgreSQL looks whether the client of a running query is still there.
 const CONNECTION_CHECK_MILLIS: u32 = 1_000;
@@ -94,8 +99,9 @@ pub enum CommitError {
 /// second or so, and rolls back. If the way between them is gone and it notices nothing, it waits for
 /// the next statement for as long as the transaction had in the beginning, and then rolls back.
 ///
-/// Every step uses the transaction up. After an error there is nothing left to commit, and no step
-/// but the commit gives out rows:
+/// Every step uses the transaction up. After an error there is nothing left to commit.
+/// [`Self::check`] can inspect the rows before the commit. [`Self::rest`] gives them out while
+/// keeping the transaction open for a caller that needs its locks. A successful commit confirms the writes.
 ///
 /// ```no_run
 /// # async fn delete(pool: &sqlx::PgPool) -> Result<usize, Box<dyn std::error::Error>> {
@@ -227,6 +233,57 @@ impl<T> BoundedTransaction<T> {
                 Err(sqlx::Error::Database(error).into())
             }
             Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Has `work` run its statements, such as those of another crate. The commit gives out what it
+    /// returns.
+    ///
+    /// # Errors
+    ///
+    /// What `work` says, or that the time is over. The transaction is rolled back.
+    pub async fn work<U, E: From<BoundedError>>(
+        mut self,
+        work: impl for<'c> FnOnce(OpenTransaction<'c>) -> Working<'c, U, E>,
+    ) -> Result<BoundedTransaction<U>, E> {
+        let done = timeout_at(self.until, work(OpenTransaction(&mut self.connection)))
+            .await
+            .map_err(|_| BoundedError::TimedOut)?;
+        match done {
+            Ok(returned) => Ok(BoundedTransaction {
+                connection: self.connection,
+                until: self.until,
+                canceled: self.canceled,
+                returned,
+            }),
+            Err(error) => {
+                roll_back(self.connection, self.until).await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Looks at what the last query returned, and says what the commit gives out in its place, or
+    /// why there is none.
+    ///
+    /// # Errors
+    ///
+    /// What `check` says. The transaction is rolled back.
+    pub async fn check<U, E>(
+        self,
+        check: impl FnOnce(T) -> Result<U, E>,
+    ) -> Result<BoundedTransaction<U>, E> {
+        match check(self.returned) {
+            Ok(returned) => Ok(BoundedTransaction {
+                connection: self.connection,
+                until: self.until,
+                canceled: self.canceled,
+                returned,
+            }),
+            Err(refused) => {
+                roll_back(self.connection, self.until).await;
+                Err(refused)
+            }
         }
     }
 
@@ -404,6 +461,9 @@ impl DerefMut for OpenTransaction<'_> {
         self.0
     }
 }
+
+/// What [`BoundedTransaction::work`] waits for.
+pub type Working<'c, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'c>>;
 
 /// Gives the connection back if it still works, and closes it otherwise.
 async fn roll_back(mut connection: Connection, until: Instant) {

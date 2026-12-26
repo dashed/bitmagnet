@@ -1,0 +1,477 @@
+// A worker that replaces its job by others, statement by statement.
+//
+// A worker ends its job and asks for the jobs that take its place in one transaction. Others add jobs
+// meanwhile: a second worker that does the same, and the crawler, which has saved a torrent. Whoever adds
+// a job waits for a transaction that
+//
+//   has added the same job and is still open, or
+//   has settled the same job and is still open.
+//
+// Nobody waits for a job that only runs: its row is locked, but it keeps its place in the queue.
+//
+// So the order of the two statements matters. If the settle comes first, two workers that replace their
+// jobs by each other's wait for each other, and PostgreSQL ends one of them. If it comes last, a worker
+// has nothing to wait for once others can wait for it. But then it has to say which job is its own:
+// to itself, that looks like one that waits.
+//
+// ensure_job.spock has the rules for one call. There, a worker ends in one step, so it can't show this.
+//
+// Code: bitmagnet-queue claim.rs (Held::end) and migration 45. `spock test` picks the steps, and the real
+// code takes them on PostgreSQL, one statement at a time. More tests are in queue_pg/splits.rs.
+
+type Tx;
+
+// Those that claim jobs. The others only add some.
+const WORKERS: Set<Tx>;
+// The jobs have numbers, which are the order in which everybody asks for them.
+const JOBS: Nat;
+// How many copies of a job may wait at the start.
+const COPIES: Nat;
+
+type Settles =
+    | BeforeNewJobs
+    | AfterNewJobs
+
+const SETTLES: Settles;
+// Whether a worker tells the function in PostgreSQL which job it has claimed.
+const NAMES_ITS_JOB: Bool;
+
+// What a job does, and its copy. The first one is number 1.
+type Job = (Nat, Nat);
+
+type Row =
+    | Waiting
+    | Runs { by: Tx }
+    // Not committed yet.
+    | Added { by: Tx }
+    | Settled { by: Tx }
+
+type Own =
+    | Nothing
+    | Claimed { job: Job }
+
+// Each transaction runs once. After its end only jobs that wait are left of it, and those are there from
+// the start in some run. So a program that begins another one shows nothing new.
+type Phase =
+    | Idle
+    | Ended
+    // `todo` is what it has not asked for yet, and `copy` the number that it tries for the first of them.
+    | Works {
+        own: Own,
+        settled: Bool,
+        wants: Set<Nat>,
+        todo: Set<Nat>,
+        copy: Nat,
+        holds: Set<Job>,
+    }
+
+struct State {
+    rows: Map<Job, Row>,
+    tx: Map<Tx, Phase>,
+    // Someone has committed, and no job waits for something that it asked for.
+    #lost: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any jobs in {(n, copy) for n in 1..=JOBS, copy in 1..=COPIES}.subsets() {
+            State {
+                rows: {job -> Waiting for job in jobs},
+                tx: {t -> Idle for t: Tx},
+                #lost: false,
+            }
+        }
+    }
+
+    // What it tries to add next.
+    fn target(self, t: Tx) -> Set<Job> {
+        match self.tx[t] {
+            Works { todo, copy,.. } if todo != {} => ({(todo.min(), copy)}),
+            _ => ({}),
+        }
+    }
+
+    // Whose end it waits for. That is one transaction or none.
+    fn waits_for(self, t: Tx) -> Set<Tx> {
+        {
+            other for other: Tx if other != t
+            && exists job in self.target(t) {
+                job in self.rows.keys()
+                && (
+                    self.rows[job] == Added { by: other }
+                    || self.rows[job] == Settled { by: other }
+                )
+            }
+        }
+    }
+
+    fn is_held(self, job: Job) -> Bool {
+        exists t: Tx {
+            match self.tx[t] {
+                Works { holds,.. } => job in holds,
+                _ => false,
+            }
+        }
+    }
+
+    // A worker claims a job, and will replace it by these. If there are none, the job is done.
+    action claims(self, t: Tx, job: Job, wants: Set<Nat>) -> State {
+        require t in WORKERS && self.tx[t] == Idle;
+        require job in self.rows.keys() && self.rows[job] == Waiting && !self.is_held(job);
+        Self {
+            ..self,
+            rows: self.rows.update(job, Runs { by: t }),
+            tx:
+                self.tx.update(
+                    t,
+                    Works {
+                        own: Claimed { job },
+                        settled: false,
+                        wants,
+                        todo: wants,
+                        copy: 1,
+                        holds: {},
+                    }
+                ),
+        }
+    }
+
+    // The crawler has saved torrents, and asks for their jobs.
+    action saves(self, t: Tx, wants: Set<Nat>) -> State {
+        require !(t in WORKERS) && self.tx[t] == Idle && wants != {};
+        Self {
+            ..self,
+            tx:
+                self.tx.update(
+                    t,
+                    Works { own: Nothing, settled: true, wants, todo: wants, copy: 1, holds: {}, }
+                ),
+        }
+    }
+
+    action settles(self, t: Tx) -> State {
+        require let Works { own, settled, wants, todo, copy, holds } = self.tx[t];
+        require let Claimed { job } = own;
+        require !settled;
+        require match SETTLES {
+            BeforeNewJobs => true,
+            AfterNewJobs => todo == {},
+        };
+        Self {
+            ..self,
+            rows: self.rows.update(job, Settled { by: t }),
+            tx: self.tx.update(t, Works { own, settled: true, wants, todo, copy, holds }),
+        }
+    }
+
+    // One insert, and the look if the queue refuses it.
+    action asks(self, t: Tx) -> State {
+        require let Works { own, settled, wants, todo, copy, holds } = self.tx[t];
+        require todo != {} && self.waits_for(t) == {};
+        require SETTLES == AfterNewJobs || settled;
+        let wanted = todo.min();
+        let at = (wanted, copy);
+        // To itself, a job that it has settled is gone.
+        let is_free = !(at in self.rows.keys()) || self.rows[at] == (Settled { by: t });
+        if is_free {
+            Self {
+                ..self,
+                rows: self.rows.update(at, Added { by: t }),
+                tx:
+                    self.tx.update(
+                        t,
+                        Works { own, settled, wants, todo: todo - {wanted}, copy: 1, holds }
+                    ),
+            }
+        } else {
+            // What it sees: neither the jobs that others have added, nor its own if that is settled.
+            let seen = {
+                job for job in self.rows.keys() if job.0 == wanted
+                && match self.rows[job] {
+                    Waiting => true,
+                    Runs { by } => true,
+                    Added { by } => by == t,
+                    Settled { by } => by != t,
+                }
+            };
+            let waiting = {
+                job.1 for job in seen if self.rows[job] == Waiting
+                || !NAMES_ITS_JOB && self.rows[job] == Runs { by: t }
+            };
+            if waiting != {} {
+                Self {
+                    ..self,
+                    tx:
+                        self.tx.update(
+                            t,
+                            Works {
+                                own,
+                                settled,
+                                wants,
+                                todo: todo - {wanted},
+                                copy: 1,
+                                holds: holds | {(wanted, waiting.min())},
+                            }
+                        ),
+                }
+            } else {
+                let free = {n for n in 1..=seen.len() + 1 if !((wanted, n) in seen)};
+                Self {
+                    ..self,
+                    tx:
+                        self.tx.update(
+                            t,
+                            Works { own, settled, wants, todo, copy: free.min(), holds }
+                        ),
+                }
+            }
+        }
+    }
+
+    action commits(self, t: Tx) -> State {
+        require let Works { own, settled, wants, todo, copy, holds } = self.tx[t];
+        require settled && todo == {};
+        let left = {job for job in self.rows.keys() if self.rows[job] != Settled { by: t }};
+        let rows = {
+            job -> if self.rows[job] == (Added { by: t }) {
+                Waiting
+            } else {
+                self.rows[job]
+            } for job in left
+        };
+        Self {
+            ..self,
+            rows,
+            tx: self.tx.update(t, Ended),
+            #lost:
+                self.#lost
+                || exists wanted in wants {
+                    all job in rows.keys() {
+                        job.0 != wanted || rows[job] != Waiting
+                    }
+                },
+        }
+    }
+
+    // Its program dies, or something else fails. Its job waits again.
+    action rolls_back(self, t: Tx) -> State {
+        require let Works { own, settled, wants, todo, copy, holds } = self.tx[t];
+        let mine = match own {
+            Nothing => ({}),
+            Claimed { job } => ({job}),
+        };
+        let left = {
+            job for job in self.rows.keys() if job in mine || self.rows[job] != Added { by: t }
+        };
+        Self {
+            ..self,
+            rows: {job -> if job in mine { Waiting } else { self.rows[job] } for job in left},
+            tx: self.tx.update(t, Ended),
+        }
+    }
+
+    action next(self) -> State {
+        any t: Tx {
+            any wants in (1..=JOBS).subsets() {
+                any job in self.rows.keys() {
+                    self.claims(t, job, wants)
+                },
+                self.saves(t, wants),
+            },
+            self.settles(t),
+            self.asks(t),
+            self.commits(t),
+            self.rolls_back(t),
+        }
+    }
+
+    // Two workers replace their jobs by each other's, and nobody asks for one before both have settled.
+    action next_of_two_splits(self) -> State {
+        if exists t: Tx {
+            self.tx[t] == Idle
+        } {
+            any t: Tx {
+                any job in self.rows.keys() {
+                    self.claims(t, job, (1..=JOBS) - {job.0})
+                }
+            }
+        } else {
+            any t: Tx {
+                self.settles(t)
+            }
+        }
+    }
+
+    // Whoever has a job asks for all.
+    action next_for_all(self) -> State {
+        any t: Tx {
+            any job in self.rows.keys() {
+                self.claims(t, job, 1..=JOBS)
+            },
+            self.asks(t),
+            self.settles(t),
+            self.commits(t),
+        }
+    }
+
+    // In any group, somebody waits for nobody of the group. PostgreSQL would end one of them.
+    fn nobody_waits_in_a_circle(self) -> Bool {
+        all group in {t for t: Tx}.subsets() {
+            group == {}
+            || exists t in group {
+                self.waits_for(t) & group == {}
+            }
+        }
+    }
+
+    // Whoever has settled its job only has to commit.
+    fn who_has_settled_waits_for_nobody(self) -> Bool {
+        all t: Tx {
+            match self.tx[t] {
+                Works { own: Claimed { job }, settled,.. } => !settled || self.waits_for(t) == {},
+                _ => true,
+            }
+        }
+    }
+
+    fn all_that_is_asked_for_is_there(self) -> Bool {
+        !self.#lost
+    }
+}
+
+// Two workers and the crawler.
+model job_splits {
+    type Tx = {one, two, crawler};
+    const WORKERS = {one, two};
+    const JOBS = 2;
+    const COPIES = 2;
+    const SETTLES = AfterNewJobs;
+    const NAMES_ITS_JOB = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::nobody_waits_in_a_circle,
+        State::who_has_settled_waits_for_nobody,
+        State::all_that_is_asked_for_is_there,
+    ];
+    deadlock = false;
+}
+
+// Three jobs, so that each worker can also want one that nobody runs.
+model two_workers_and_three_jobs {
+    ..job_splits;
+    type Tx = {one, two};
+    const JOBS = 3;
+    const COPIES = 1;
+}
+
+// As it was. Nothing is lost, but two wait for each other.
+model bug_the_settle_comes_first {
+    ..job_splits;
+    const SETTLES = BeforeNewJobs;
+    invariants = [State::nobody_waits_in_a_circle];
+    expect = invariant(State::nobody_waits_in_a_circle);
+}
+
+// The worker takes its own job for one that waits, and ends it.
+model bug_the_worker_does_not_name_its_job {
+    ..job_splits;
+    const NAMES_ITS_JOB = false;
+    expect = invariant(State::all_that_is_asked_for_is_there);
+}
+
+// With the settle first there is no need to name it.
+model the_settle_first_loses_nothing {
+    ..job_splits;
+    const SETTLES = BeforeNewJobs;
+    const NAMES_ITS_JOB = false;
+    invariants = [State::all_that_is_asked_for_is_there];
+}
+
+// A worker asks for the job that it has, as it does if the torrents have changed since it read them.
+model a_job_in_its_own_place {
+    ..job_splits;
+    type Tx = {one, two};
+    const JOBS = 1;
+    const COPIES = 1;
+    next = State::next_for_all;
+}
+
+// Both workers have settled their jobs, and each waits for the other.
+model before_two_wait_for_each_other {
+    ..the_settle_first_loses_nothing;
+    type Tx = {one, two};
+    const COPIES = 1;
+    next = State::next_of_two_splits;
+    invariants = [State::nobody_waits_in_a_circle];
+    expect = invariant(State::nobody_waits_in_a_circle);
+}
+
+// The real code on PostgreSQL. It takes about one step in five that must be refused, such as an insert
+// that would wait for somebody. The seeds take every set of jobs that can wait at the start.
+test real_splits {
+    model = job_splits;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-job-splits.sh";
+    args = ["jobs=2", "copies=2", "crawler"];
+    seeds = 80;
+    steps = 30;
+    strategy = random;
+    disabled_every = 5;
+}
+
+test real_splits_of_three_jobs {
+    ..real_splits;
+    model = two_workers_and_three_jobs;
+    args = ["jobs=3", "copies=1"];
+    // It has no crawler.
+    coverage = partial;
+    seeds = 40;
+}
+
+test a_real_split_into_the_same_job {
+    ..real_splits;
+    model = a_job_in_its_own_place;
+    args = ["jobs=1", "copies=1"];
+    seeds = 4;
+    disabled_every = 0;
+}
+
+// With the statements as they were, somebody waits exactly where the model says so ...
+test before_with_the_settle_first {
+    ..real_splits;
+    model = the_settle_first_loses_nothing;
+    args = ["jobs=2", "copies=2", "crawler", "settles-first"];
+}
+
+// ... and so two of them wait for each other.
+test before_two_wait_for_each_other_for_real {
+    ..real_splits;
+    model = before_two_wait_for_each_other;
+    args = ["jobs=2", "copies=1", "settles-first"];
+    seeds = 4;
+    disabled_every = 0;
+    expect = invariant(State::nobody_waits_in_a_circle);
+}
+
+// Broken on purpose, so the tests must fail. A worker that settles its job first:
+test bug_real_split_settles_first {
+    ..real_splits;
+    args = ["jobs=2", "copies=2", "crawler", "settles-first"];
+    disabled_every = 0;
+    expect = refused_enabled;
+}
+
+// One that doesn't say which job is its own:
+test bug_real_split_does_not_name_its_job {
+    ..a_real_split_into_the_same_job;
+    args = ["jobs=1", "copies=1", "does-not-name-its-job"];
+    expect = diverges;
+}
+
+test bug_real_split_refuses_everything {
+    ..real_splits;
+    args = ["jobs=2", "copies=2", "crawler", "refuses-everything"];
+    expect = refused_enabled;
+}
