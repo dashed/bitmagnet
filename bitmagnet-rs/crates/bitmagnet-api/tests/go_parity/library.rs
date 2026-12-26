@@ -232,7 +232,7 @@ fn kept(g: &mut Source, films: usize) -> Kept {
     }
 }
 
-fn files(g: &mut Source) -> Files {
+pub(crate) fn files(g: &mut Source) -> Files {
     let mut stored: Vec<(String, u64)> = Vec::new();
     for _ in 0..*g.pick(&[1, 2, 3, 5, 9]) {
         let folder = *g.pick(&["", "", "a/", "A/", "a.b/", "é/"]);

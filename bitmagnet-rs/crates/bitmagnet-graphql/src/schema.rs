@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use async_graphql::EmptySubscription;
 use bitmagnet_service::catalog::Catalog;
-use bitmagnet_service::files::SearchRuntime;
+use bitmagnet_service::Search;
 
 use bitmagnet_service::health::{Health, HealthConfig};
 
@@ -83,7 +83,7 @@ pub fn build_schema(version: String) -> Schema {
 
 /// Build the GraphQL schema with a search runtime attached.
 #[must_use]
-pub fn build_search_schema(version: String, search: std::sync::Arc<dyn SearchRuntime>) -> Schema {
+pub fn build_search_schema(version: String, search: std::sync::Arc<dyn Search>) -> Schema {
     async_graphql::Schema::build(Query, Mutation, EmptySubscription)
         .data(Version(version))
         .data(SearchRuntimeData::new(search))
@@ -121,7 +121,7 @@ pub fn build_runtime_search_schema(
     version: String,
     pool: bitmagnet_db::PgPool,
     config: HealthConfig,
-    search: std::sync::Arc<dyn SearchRuntime>,
+    search: std::sync::Arc<dyn Search>,
 ) -> Schema {
     build_runtime_search_schema_with_tag_mutations(
         version,
@@ -141,7 +141,7 @@ pub fn build_runtime_search_schema_with_tag_mutations(
     version: String,
     pool: bitmagnet_db::PgPool,
     config: HealthConfig,
-    search: std::sync::Arc<dyn SearchRuntime>,
+    search: std::sync::Arc<dyn Search>,
     tag_mutations: TorrentTagMutationsRuntimeData,
 ) -> Schema {
     build_runtime_search_schema_with_mutations(
@@ -166,7 +166,7 @@ pub fn build_runtime_search_schema_with_mutations(
     version: String,
     pool: bitmagnet_db::PgPool,
     config: HealthConfig,
-    search: std::sync::Arc<dyn SearchRuntime>,
+    search: std::sync::Arc<dyn Search>,
     tag_mutations: TorrentTagMutationsRuntimeData,
     queue_mutations: QueueMutationsRuntimeData,
     torrent_delete_mutations: TorrentDeleteMutationsRuntimeData,
@@ -193,30 +193,28 @@ mod tests {
     use async_trait::async_trait;
 
     use super::{build_runtime_schema, build_runtime_search_schema, build_schema};
-    use bitmagnet_service::files::SearchRuntime;
     use bitmagnet_service::health::HealthConfig;
     use bitmagnet_service::query::SearchResult;
-    use bitmagnet_service::{Result, Source, TorrentAnswer, TorrentQuery, TorrentSearch};
+    use bitmagnet_service::Search;
+    use bitmagnet_service::{Answer, Result, Source, TorrentQuery};
 
     struct FakeSearchRuntime {
         called: Arc<AtomicBool>,
     }
 
     #[async_trait]
-    impl TorrentSearch for FakeSearchRuntime {
-        async fn search(&self, _query: TorrentQuery) -> Result<TorrentAnswer> {
+    impl Search for FakeSearchRuntime {
+        async fn torrents(&self, _query: TorrentQuery) -> Result<Answer<SearchResult>> {
             self.called.store(true, Ordering::Relaxed);
-            Ok(TorrentAnswer {
+            Ok(Answer {
                 result: SearchResult {
                     total_count: 17,
                     ..SearchResult::default()
                 },
-                source: Source::PostgreSql { fallback: None },
+                source: Source::Other { fallback: None },
             })
         }
     }
-
-    impl SearchRuntime for FakeSearchRuntime {}
 
     #[tokio::test]
     async fn build_schema_injects_version_into_query_resolver() {
@@ -280,7 +278,7 @@ mod tests {
             .connect_lazy("postgres://localhost/bitmagnet")
             .expect("lazy postgres pool");
         let called = Arc::new(AtomicBool::new(false));
-        let search: Arc<dyn SearchRuntime> = Arc::new(FakeSearchRuntime {
+        let search: Arc<dyn Search> = Arc::new(FakeSearchRuntime {
             called: Arc::clone(&called),
         });
         let response =

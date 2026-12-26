@@ -6,8 +6,8 @@ use bitmagnet_common::go::{parse_go_bool, parse_go_duration};
 use bitmagnet_search_query::SearchBuildConfig;
 use bitmagnet_search_serve::{ClientConfig, ComposerConfig, HealthConfig};
 
-use crate::file_search_client::FileSearchClientConfig;
-use crate::files::SearchFeatures;
+use crate::file_index::FileIndexSettings;
+use crate::files::Offers;
 use crate::service::{PathIndexSettings, StartError, Wiring};
 use crate::times::SearchTimes;
 use crate::torrents::Rules;
@@ -325,15 +325,15 @@ impl Settings {
                 aggregation_budget: self.aggregation_budget,
             },
             path_index: self.pathsearch_enabled.then(|| self.path_index(times)),
-            features: SearchFeatures {
-                file_search_enabled: self.features_file_search_enabled,
-                file_search_facets_enabled: self.features_file_search_facets_enabled,
-                file_search_typeahead_rpc_enabled: self.features_file_search_typeahead_rpc_enabled,
+            offers: Offers {
+                files: self.features_file_search_enabled,
+                extensions: self.features_file_search_facets_enabled,
+                suggestions: self.features_file_search_typeahead_rpc_enabled,
             },
-            file_index: self.file_search_enabled.then(|| {
-                let address = self.file_search_address.clone();
-                FileSearchClientConfig::new(address, self.file_search_timeout)
-                    .with_max_rows(self.file_search_max_rows)
+            file_index: self.file_search_enabled.then(|| FileIndexSettings {
+                address: self.file_search_address.clone(),
+                time_limit: self.file_search_timeout,
+                window: self.file_search_max_rows,
             }),
         })
     }
@@ -418,7 +418,7 @@ mod tests {
         assert_same(&wiring.rules, &Rules::default());
         assert!(wiring.path_index.is_none());
         assert!(wiring.file_index.is_none());
-        assert_same(&wiring.features, &SearchFeatures::default());
+        assert_eq!(wiring.offers, Offers::default());
     }
 
     #[test]
@@ -440,14 +440,12 @@ mod tests {
             ..ComposerConfig::default()
         };
         assert_same(&index.bounds, &bounds);
-        let files = FileSearchClientConfig::new(
-            "bitmagnet-filesearch.bitmagnet.svc:50052",
-            Duration::from_secs(5),
-        );
-        assert_same(
-            &wiring.file_index.expect("switched on"),
-            &files.with_max_rows(500),
-        );
+        let files = FileIndexSettings {
+            address: "bitmagnet-filesearch.bitmagnet.svc:50052".to_owned(),
+            time_limit: Duration::from_secs(5),
+            window: 500,
+        };
+        assert_eq!(wiring.file_index, Some(files));
     }
 
     #[test]
@@ -499,13 +497,18 @@ mod tests {
         assert!(wiring.rules.build.file_extensions_jsonb);
         assert!(wiring.rules.build.popularity_sort_default);
         assert_eq!(wiring.rules.aggregation_budget, 123.5);
-        assert!(wiring.features.file_search_enabled);
-        assert!(wiring.features.file_search_facets_enabled);
-        assert!(!wiring.features.file_search_typeahead_rpc_enabled);
-        assert_same(
-            &wiring.file_index.expect("switched on"),
-            &FileSearchClientConfig::new("files.test:15052", Duration::ZERO).with_max_rows(321),
-        );
+        let offers = Offers {
+            files: true,
+            extensions: true,
+            suggestions: false,
+        };
+        assert_eq!(wiring.offers, offers);
+        let files = FileIndexSettings {
+            address: "files.test:15052".to_owned(),
+            time_limit: Duration::ZERO,
+            window: 321,
+        };
+        assert_eq!(wiring.file_index, Some(files));
         assert_same(
             &wiring.path_index.expect("switched on"),
             &PathIndexSettings {

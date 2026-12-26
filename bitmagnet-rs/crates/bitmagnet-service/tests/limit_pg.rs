@@ -11,7 +11,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bitmagnet_service::{Error, PathsearchMetrics, Service, Settings, TorrentQuery, TorrentSearch};
+use bitmagnet_service::{Error, PathsearchMetrics, Search, Service, Settings, TorrentQuery};
 use clap::Parser as _;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection as _, PgConnection};
@@ -64,7 +64,7 @@ async fn after_the_answer_no_search_still_runs() {
         .await
         .expect("lock");
     let search = tokio::spawn(async move {
-        let answer = service.search(TorrentQuery::default()).await;
+        let answer = service.torrents(TorrentQuery::default()).await;
         // It goes on living, as it does in a server.
         (answer, service)
     });

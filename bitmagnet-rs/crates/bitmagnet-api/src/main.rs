@@ -175,7 +175,7 @@ async fn answer(api: Api, serve: Serve, start: &mut Start) -> Result<Work> {
         },
     );
     let router = api.serve(Server {
-        torrents: Arc::new(searches),
+        search: Arc::new(searches),
         catalog: Catalog::new(pool, search_limit),
         changes,
         health,
