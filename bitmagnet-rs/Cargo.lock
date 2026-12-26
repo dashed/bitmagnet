@@ -1392,6 +1392,7 @@ dependencies = [
  "bitmagnet-batch-plan",
  "bitmagnet-campaign",
  "bitmagnet-db",
+ "bitmagnet-model",
  "chrono",
  "fastrand",
  "futures",

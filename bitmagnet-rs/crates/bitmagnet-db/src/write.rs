@@ -1,12 +1,16 @@
 //! Transactions that write, and never wait for each other in a circle.
 
+use std::collections::BTreeSet;
+use std::future::Future;
 use std::marker::PhantomData;
 
+use bitmagnet_model::InfoHash;
 use sqlx::PgPool;
 use tokio::time::Instant;
 
 use crate::bounded::{BoundedError, BoundedTransaction, CommitError, OpenTransaction};
-use place::{After, Nothing, Place};
+use debt::{Debt, Free, Owes, Paid};
+use place::{After, Jobs, Nothing, Place};
 
 /// The places in the order in which transactions wait for locks.
 pub mod place {
@@ -79,8 +83,69 @@ pub mod place {
     places!(Claim SourceNames Torrents Hints Sources Films Deletions Filter Jobs Settled);
 }
 
-/// A transaction that writes. It has got to `At` in the order of the locks, and its last step
-/// returned a `T`.
+/// What a transaction has to do before it can commit.
+pub mod debt {
+    use std::collections::BTreeSet;
+
+    use bitmagnet_model::InfoHash;
+
+    mod sealed {
+        pub trait Debt {}
+    }
+
+    /// Whether a transaction owes something.
+    pub trait Debt: sealed::Debt {
+        /// The torrents that it has changed, and that no job covers yet.
+        fn owed(self) -> BTreeSet<InfoHash>;
+    }
+
+    /// Whoever owes nothing can commit.
+    #[diagnostic::on_unimplemented(
+        message = "a transaction that has changed a torrent can't commit before a job covers it",
+        label = "it owes a job",
+        note = "`Write::cover` asks for the job, and the queue has what it takes"
+    )]
+    pub trait Paid: Debt {}
+
+    /// It has changed nothing that a job reads, or a job covers all of it.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Free;
+    impl sealed::Debt for Free {}
+    impl Debt for Free {
+        fn owed(self) -> BTreeSet<InfoHash> {
+            BTreeSet::new()
+        }
+    }
+    impl Paid for Free {}
+
+    /// It has changed these torrents, and what a job has read of them may be old.
+    #[derive(Clone, Debug)]
+    pub struct Owes(pub(super) BTreeSet<InfoHash>);
+    impl sealed::Debt for Owes {}
+    impl Debt for Owes {
+        fn owed(self) -> BTreeSet<InfoHash> {
+            self.0
+        }
+    }
+}
+
+/// Has a job read torrents once the transaction that has changed them is committed.
+///
+/// Only the queue knows how, so nobody else implements this.
+pub trait Cover {
+    /// Why it can't be done. The transaction is rolled back.
+    type Error: From<BoundedError>;
+
+    /// Writes what it takes into the same transaction. There is at least one torrent.
+    fn cover(
+        self,
+        transaction: OpenTransaction<'_>,
+        changed: BTreeSet<InfoHash>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+}
+
+/// A transaction that writes. It has got to `At` in the order of the locks, its last step returned a
+/// `T`, and `D` says whether it owes a job.
 ///
 /// Each step says what it may wait for, and that comes later than everything before it. So two of
 /// these never wait for each other in a circle, however many there are:
@@ -135,14 +200,60 @@ pub mod place {
 /// # }
 /// ```
 ///
-/// **What a step still has to do itself:** wait for nothing but its own kind, and if that is several
-/// rows, lock them in one go with an `ORDER BY` of their key. What never waits, such as `SKIP
-/// LOCKED`, counts as held from then on, so it belongs to the step of its kind too.
+/// # Whoever changes a torrent owes a job
+///
+/// A job classifies a torrent by its row, its hints and its sources. Whoever writes one of them does
+/// that with [`change`](Write::change), and then there is no commit before [`cover`](Write::cover):
+///
+/// ```no_run
+/// # use bitmagnet_db::{BoundedError, Commit, Cover, OpenTransaction, Write};
+/// # use bitmagnet_model::InfoHash;
+/// # use std::collections::BTreeSet;
+/// # type Written = Result<BTreeSet<InfoHash>, BoundedError>;
+/// # async fn write_torrents(_: OpenTransaction<'_>) -> Written { Ok(BTreeSet::new()) }
+/// # async fn write_hints(_: OpenTransaction<'_>) -> Written { Ok(BTreeSet::new()) }
+/// # async fn save(write: Write, jobs: impl Cover<Error = BoundedError>) -> Result<Commit<()>, BoundedError> {
+/// use bitmagnet_db::place::{Hints, Torrents};
+///
+/// let commit = write
+///     .change(Torrents, async |tx, ()| Ok((write_torrents(tx).await?, ())))
+///     .await?
+///     .change(Hints, async |tx, ()| Ok((write_hints(tx).await?, ())))
+///     .await?
+///     .cover(jobs)
+///     .await?
+///     .commit()
+///     .await;
+/// # Ok(commit)
+/// # }
+/// ```
+///
+/// Without it, this doesn't compile:
+///
+/// ```compile_fail,E0277
+/// # use bitmagnet_db::{place::Torrents, BoundedError, Write};
+/// # use std::collections::BTreeSet;
+/// # async fn wrong(write: Write) -> Result<(), BoundedError> {
+/// let nothing = async |_, ()| Ok::<_, BoundedError>((BTreeSet::new(), ()));
+/// let _ = write.change(Torrents, nothing).await?.commit().await;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// **What the type can't see:** a [`step`](Write::step) that changes a torrent and says nothing of it,
+/// and a `change` that leaves out a torrent that it has written.
+///
+/// # What a step still has to do itself
+///
+/// Wait for nothing but its own kind, and if that is several rows, lock them in one go with an `ORDER
+/// BY` of their key. What never waits, such as `SKIP LOCKED`, counts as held from then on, so it belongs
+/// to the step of its kind too.
 #[must_use = "a transaction that is dropped is rolled back"]
 #[derive(Debug)]
-pub struct Write<At = Nothing, T = ()> {
+pub struct Write<At = Nothing, T = (), D = Free> {
     transaction: BoundedTransaction<T>,
     at: PhantomData<At>,
+    debt: D,
 }
 
 impl Write {
@@ -172,11 +283,12 @@ impl<At: Place> Write<At> {
         Ok(Self {
             transaction: BoundedTransaction::begin(pool, until).await?,
             at: PhantomData,
+            debt: Free,
         })
     }
 }
 
-impl<At: Place, T> Write<At, T> {
+impl<At: Place, T, D: Debt> Write<At, T, D> {
     /// Does `work`, which may wait for locks of the kind `next`. It gets what the step before
     /// returned.
     ///
@@ -187,20 +299,80 @@ impl<At: Place, T> Write<At, T> {
         self,
         _: Next,
         work: impl AsyncFnOnce(OpenTransaction<'_>, T) -> Result<U, E>,
-    ) -> Result<Write<Next, U>, E> {
+    ) -> Result<Write<Next, U, D>, E> {
         Ok(Write {
             transaction: self.transaction.step(work).await?,
             at: PhantomData,
+            debt: self.debt,
+        })
+    }
+
+    /// As [`Self::step`], for `work` that changes what a job reads of a torrent. It returns the torrents
+    /// of the rows that it has written, beside what the next step gets. One whose rows it left alone owes
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::step`].
+    pub async fn change<Next: After<At>, U, E: From<BoundedError>>(
+        self,
+        _: Next,
+        work: impl AsyncFnOnce(OpenTransaction<'_>, T) -> Result<(BTreeSet<InfoHash>, U), E>,
+    ) -> Result<Write<Next, U, Owes>, E> {
+        let mut owed = self.debt.owed();
+        let transaction = self.transaction.step(async |transaction, returned| {
+            let (changed, returned) = work(transaction, returned).await?;
+            owed.extend(changed);
+            Ok::<_, E>(returned)
+        });
+        Ok(Write {
+            transaction: transaction.await?,
+            at: PhantomData,
+            debt: Owes(owed),
         })
     }
 
     /// Commits, and says what became of it.
-    pub async fn commit(self) -> Commit<T> {
+    pub async fn commit(self) -> Commit<T>
+    where
+        D: Paid,
+    {
         match self.transaction.commit().await {
             Ok(returned) => Commit::Done(returned),
             Err(CommitError::RolledBack(error)) => Commit::RolledBack(error),
             Err(CommitError::Unknown(error)) => Commit::Unknown(error),
         }
+    }
+}
+
+impl<At: Place, T> Write<At, T, Owes> {
+    /// Has a job read all torrents that this has changed. If there are none, that takes no statement.
+    ///
+    /// The locks of the queue come after all that a change needs, and all jobs are asked for at once. So
+    /// this comes last.
+    ///
+    /// # Errors
+    ///
+    /// What `jobs` says, or that the time is over. The transaction is rolled back.
+    pub async fn cover<C: Cover>(self, jobs: C) -> Result<Write<Jobs, T>, C::Error>
+    where
+        Jobs: After<At>,
+    {
+        let Owes(changed) = self.debt;
+        let transaction = if changed.is_empty() {
+            self.transaction
+        } else {
+            let covered = self.transaction.step(async |transaction, returned| {
+                jobs.cover(transaction, changed).await?;
+                Ok::<_, C::Error>(returned)
+            });
+            covered.await?
+        };
+        Ok(Write {
+            transaction,
+            at: PhantomData,
+            debt: Free,
+        })
     }
 }
 

@@ -46,7 +46,7 @@ caught_by = [
 name = "a new date asks for no job"
 file = "crates/bitmagnet-importer/src/save.rs"
 edits = [
-  { old = "changed.extend(rows.save_links(tx, self.import).await.map_err(refused)?);", new = "changed.extend(rows.save_links(tx, self.import).await.map_err(refused)?.into_iter().take(0));" },
+  { old = "Ok::<_, SaveError>((changed.map_err(refused)?, ()))", new = "Ok::<_, SaveError>((changed.map_err(refused)?.into_iter().take(0).collect(), ()))" },
 ]
 caught_by = [
   { program = "pg", test = "cases::a_torrent_that_is_there_keeps_its_row_and_its_numbers", message = '"jobs": Number(0)' },
@@ -56,7 +56,7 @@ caught_by = [
 name = "a new hint asks for no job"
 file = "crates/bitmagnet-importer/src/save.rs"
 edits = [
-  { old = "changed.extend(rows.save_hints(tx).await.map_err(refused)?);", new = "changed.extend(rows.save_hints(tx).await.map_err(refused)?.into_iter().take(0));" },
+  { old = "Ok::<_, SaveError>((rows.save_hints(tx).await.map_err(refused)?, ()))", new = "Ok::<_, SaveError>((rows.save_hints(tx).await.map_err(refused)?.into_iter().take(0).collect(), ()))" },
 ]
 caught_by = [
   { program = "pg", test = "cases::a_torrent_that_is_there_keeps_its_row_and_its_numbers", message = '"content_type": String("music"), "jobs": Number(0)' },

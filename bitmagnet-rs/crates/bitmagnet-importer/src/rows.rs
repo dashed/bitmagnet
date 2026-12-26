@@ -8,11 +8,11 @@
 //! sent again asks for none.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 
-use bitmagnet_db::{BoundedError, OpenTransaction, SaveError};
-use bitmagnet_queue::{
-    ensure_jobs_statement, process_torrent_job, ProcessTorrentParams, ProtocolId, QueueJobOptions,
-};
+use bitmagnet_db::OpenTransaction;
+use bitmagnet_model::InfoHash;
+use bitmagnet_queue::{AfterCommit, QueueJobOptions};
 use chrono::{DateTime, Utc};
 use sqlx::Row as _;
 
@@ -21,16 +21,14 @@ use crate::{Hint, Item};
 /// After the torrents that the crawler finds, and before a batch that somebody asks for.
 const PRIORITY: i32 = 20;
 
-type InfoHash = [u8; 20];
-
 /// The rows of a group, each key once.
 pub(crate) struct Rows<'a> {
     /// The first item of a torrent has it, since one that is there keeps its row.
-    torrents: BTreeMap<InfoHash, &'a Item>,
+    torrents: BTreeMap<[u8; 20], &'a Item>,
     /// The last hint of a torrent.
-    hints: BTreeMap<InfoHash, &'a Hint>,
+    hints: BTreeMap<[u8; 20], &'a Hint>,
     /// The last entry of a source for a torrent, with its date.
-    links: BTreeMap<(&'a str, InfoHash), Option<DateTime<Utc>>>,
+    links: BTreeMap<(&'a str, [u8; 20]), Option<DateTime<Utc>>>,
 }
 
 impl<'a> Rows<'a> {
@@ -207,29 +205,14 @@ async fn written(
     mut tx: OpenTransaction<'_>,
 ) -> sqlx::Result<BTreeSet<InfoHash>> {
     let rows = query.fetch_all(&mut *tx).await?;
-    rows.iter().map(|row| row.try_get("info_hash")).collect()
+    let hashes = rows.iter().map(|row| row.try_get("info_hash"));
+    hashes.map(|hash| hash.map(InfoHash::new)).collect()
 }
 
-/// Asks for one job that reads all of these torrents once the transaction has committed.
-pub(crate) async fn ask_for_a_job(
-    changed: BTreeSet<InfoHash>,
-    mut tx: OpenTransaction<'_>,
-) -> Result<(), SaveError> {
-    if changed.is_empty() {
-        return Ok(());
+/// One job for all torrents that a group has changed.
+pub(crate) fn one_job() -> AfterCommit {
+    AfterCommit {
+        options: QueueJobOptions::default().with_priority(PRIORITY),
+        torrents_per_job: NonZeroUsize::MAX,
     }
-    let params = ProcessTorrentParams {
-        info_hashes: changed.into_iter().map(ProtocolId::from_bytes).collect(),
-        ..ProcessTorrentParams::default()
-    };
-    let options = QueueJobOptions::default().with_priority(PRIORITY);
-    let job =
-        process_torrent_job(&params, options).map_err(|error| SaveError::Failed(error.into()))?;
-    let statement = ensure_jobs_statement(std::slice::from_ref(&job))
-        .map_err(|error| SaveError::Failed(error.into()))?;
-    statement
-        .execute(&mut *tx)
-        .await
-        .map_err(BoundedError::from)?;
-    Ok(())
 }

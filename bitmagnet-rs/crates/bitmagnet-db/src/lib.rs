@@ -65,7 +65,7 @@ pub use stream::{
     TorrentForIndexPage, TorrentWithBlob,
 };
 
-pub use write::{place, Commit, Write};
+pub use write::{debt, place, Commit, Cover, Write};
 
 /// Re-exported so callers can name the pool type without depending on `sqlx`
 /// directly.
