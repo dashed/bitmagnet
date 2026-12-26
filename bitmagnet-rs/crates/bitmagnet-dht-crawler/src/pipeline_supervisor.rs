@@ -1617,7 +1617,7 @@ mod tests {
 
     fn a_stop_that_has_begun() -> Stop {
         let stop = Stop::for_a_test(Duration::from_secs(5));
-        let _ = stop.begin("the test");
+        drop(stop.begin("the test"));
         stop
     }
 

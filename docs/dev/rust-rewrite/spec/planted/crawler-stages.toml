@@ -436,9 +436,9 @@ caught_by = [
 
 [[bugs]]
 name = "triage takes a new hash for one that only lacks its counts"
-file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
+file = "crates/bitmagnet-triage/src/lib.rs"
 edits = [
-  { old = "return Some(Lacks::Torrent);", new = "return Some(Lacks::Counts);" },
+  { old = "Becomes::GoesOn(Lacks::Torrent)", new = "Becomes::GoesOn(Lacks::Counts)" },
 ]
 caught_by = [
   { program = "crawler", test = "info_hash_triage::tests::a_route_that_has_closed_refuses_each_hash_and_triage_goes_on", message = "left: 0 right: 3" },
@@ -471,9 +471,9 @@ caught_by = [
 
 [[bugs]]
 name = "a hash with new counts is scraped, and one with old counts is not"
-file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
+file = "crates/bitmagnet-triage/src/lib.rs"
 edits = [
-  { old = "i128::from(updated_at) < oldest", new = "i128::from(updated_at) > oldest" },
+  { old = "moment < old_before", new = "moment > old_before" },
 ]
 caught_by = [
   { program = "crawler", test = "info_hash_triage::tests::a_hash_goes_on_for_what_the_database_lacks_of_it", message = "left: Some(NewCounts) right: None" },
@@ -503,7 +503,7 @@ caught_by = [
 name = "a blocked hash waits for the lookup too"
 file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
 edits = [
-  { old = "        held.leave(hashes.len() - allowed.len(), Why::Blocked);\n", new = "" },
+  { old = "        held.leave(asked.count() - allowed.count(), Why::Blocked);\n", new = "" },
 ]
 caught_by = [
   { program = "crawler", test = "info_hash_triage::tests::shutdown_cancels_a_blocked_lookup_dependency_and_accounts_batch", message = "left: 0 right: 1" },

@@ -11,7 +11,7 @@ databases = { BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL = "bitmagnet_dht_crawler_t
 name = "the triage does not look for the other hash"
 file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
 edits = [
-  { old = "        if unknown.is_empty() {\n            return HashSet::new();", new = "        if unknown.len() < 1_000_000 {\n            return HashSet::new();" },
+  { old = "        if without_row.is_empty() {\n            return Vec::new();", new = "        if without_row.len() < 1_000_000 {\n            return Vec::new();" },
 ]
 caught_by = [
   { program = "crawler", test = "info_hash_triage::tests::a_torrent_saved_under_its_other_hash_is_not_asked_for", message = "left: [] right: [[" },
@@ -23,10 +23,10 @@ file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
 edits = [
   { old = """
                 tracing::warn!(%error, "the lookup of torrents under their other hash failed");
-                HashSet::new()
+                Vec::new()
 """, new = """
                 tracing::warn!(%error, "the lookup of torrents under their other hash failed");
-                unknown.iter().copied().collect()
+                without_row.to_vec()
 """ },
 ]
 caught_by = [

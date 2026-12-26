@@ -190,6 +190,20 @@ model torrent_two_names::bug_remembers_before_it_is_saved              invariant
 model torrent_two_names::bug_never_asks_for_more_files                 invariant State::missing_files_are_asked_for
 model torrent_two_names::bug_skips_everything                          invariant State::what_we_do_not_have_is_asked_for
 
+model triage::triage                                ok
+model triage::every_row                             ok
+model triage::hashes_go_to_peers                    invariant State::peers_are_never_asked
+model triage::hashes_go_for_counts                  invariant State::counts_are_never_asked_for
+model triage::bug_new_counts_are_old                invariant State::what_is_complete_is_left_alone
+model triage::bug_old_from_the_last_good_moment_on  invariant State::what_is_complete_is_left_alone
+model triage::bug_blocked_goes_on                   invariant State::what_is_blocked_stays_here
+model triage::bug_a_double_goes_on                  invariant State::only_the_first_of_a_hash_goes_on
+model triage::bug_a_double_hides_another_hash       invariant State::a_new_hash_goes_to_peers
+model triage::bug_counts_before_files               invariant State::missing_files_are_asked_for
+model triage::bug_a_failure_is_an_empty_answer      invariant State::without_an_answer_nothing_goes_on
+model triage::bug_knows_everything                  invariant State::a_new_hash_goes_to_peers
+model triage::driven                                ok in only 1 states
+model triage::driven_with_three_hashes              ok in only 1 states
 model dht_memory_budget::budget                              ok
 model dht_memory_budget::tight                               ok
 model dht_memory_budget::bug_reserves_what_is_claimed        invariant State::only_what_has_come_takes_room
@@ -1038,6 +1052,14 @@ driver torrent_two_names::bug_real_rust_crawler_asks_about_one_name            w
 driver torrent_two_names::bug_real_rust_crawler_blocks_although_there_is_a_row works  diverges
 driver torrent_two_names::bug_real_rust_crawler_refuses_everything             works  refused_enabled at State::starts_again
 
+driver triage::real_triage                                works  ok in 60 runs, 5 of 5 actions
+driver triage::real_triage_with_three_hashes              works  ok in 60 runs, 5 of 5 actions
+driver triage::bug_real_triage_takes_new_counts_for_old   works  diverges
+driver triage::bug_real_triage_lets_blocked_ones_through  works  diverges
+driver triage::bug_real_triage_loses_a_hash_behind_a_double works  diverges
+driver triage::bug_real_triage_knows_everything           works  diverges
+driver triage::bug_real_triage_refuses_everything         works  refused_enabled
+
 driver crawler_stages::real_crawler                                     works  ok in 60 runs, 11 of 13 actions
     never State::move_on, State::time_passes: only models take one move at a time, and a batch of one waits for no timer
 driver crawler_stages::real_crawler_with_room_for_two                   works  ok in 60 runs, 12 of 13 actions
@@ -1308,6 +1330,10 @@ generated blocked_histories       passed 80 tests, seed 20261224
 generated crawler_saves           passed 60 tests, seed 20261224
     reached a batch is halved; a batch is saved; a crawler is killed
     reached a crawler waits for the other; a torrent is refused; an unknown outcome
+generated triage_batches          passed 150 tests, seed 20261225
+    reached a hash comes twice; a hash is blocked; a hash is known; a hash is known elsewhere
+    reached counts are asked for; peers are asked; the filter fails; the filter lies
+    reached the lookup fails; the second lookup fails
 generated crawler_rows            passed 200 tests, seed 20261224
     reached a torrent of version 2 is saved; a torrent that is there gets its new name
     reached too many files, and the list that was there stays
@@ -1918,6 +1944,16 @@ proof bitmagnet_stage_places.none_as_fast_costs_less                  Classical.
 proof bitmagnet_stage_places.places_has_an_answer_iff_there_is_one    Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_places.the_places_save_what_the_budget_allows   Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_places.the_places_stay_within_the_budget        Classical.choice, Quot.sound, propext
+proof bitmagnet_triage.a_batch_has_each_hash_once                           Classical.choice, Quot.sound, propext
+proof bitmagnet_triage.a_foreign_hash_refuses_the_answer                    Classical.choice, Quot.sound, propext
+proof bitmagnet_triage.a_hash_becomes_what_fits                             Classical.choice, Quot.sound, propext
+proof bitmagnet_triage.a_new_hash_goes_on                                   Classical.choice, Quot.sound, propext
+proof bitmagnet_triage.asked_about_those_without_a_row                      Classical.choice, Quot.sound, propext
+proof bitmagnet_triage.every_batch                                          Classical.choice, Quot.sound, propext
+proof bitmagnet_triage.exactly_one_end                                      Classical.choice, Quot.sound, propext
+proof bitmagnet_triage.only_counts_need_no_peer                             Classical.choice, Quot.sound, propext
+proof bitmagnet_triage.only_its_own_row_matters                             Classical.choice, Quot.sound, propext
+proof bitmagnet_triage.the_filter_is_asked_about_each                       Classical.choice, Quot.sound, propext
 
 [kani]
 

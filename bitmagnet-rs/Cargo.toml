@@ -51,6 +51,7 @@ members = [
     # What a crawler stage holds, in numbers. Without I/O, so that it can be proven.
     "crates/bitmagnet-stage-ledger",
     "crates/bitmagnet-stage-places",
+    "crates/bitmagnet-triage",
     # Whether a hash rests before its next lookup. Without I/O, so that it can be proven.
     "crates/bitmagnet-hash-rest",
     # What a peer sends for a torrent. Without I/O too, for the same reason.

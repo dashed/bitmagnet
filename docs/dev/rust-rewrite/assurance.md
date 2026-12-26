@@ -31,6 +31,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT messages | [Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout](#dht-transactions) | L1, L2, L3 | L5 | P1 |
 | DHT messages | [Queries and connections of our own go only to addresses that somebody on the public network can have. Whoever asks us gets a reply, wherever the query came from](#dht-addresses) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3, L4 | L5 | P0 |
+| DHT crawler | [Triage decides about each place of a batch exactly once: the hash goes on for what the database lacks of it, or leaves because it is a double, blocked or known](#crawler-triage) | L1, L2, L3, L5 | L5 | P0 |
 | DHT crawler | [The stages never wait for each other in a circle, and a node on its way back waits for a second at most](#crawler-queues) | L1, L2, L3, L4 | L5 | P1 |
 | DHT crawler | [Whatever budget and stages it is given, the split stays within the budget, each stage has at least one place and none more than its rate limit, and no other such split is faster](#stage-split) | L1, L5 | L5 | P2 |
 | DHT crawler | [If a budget is set, the crawler's three stages have the places that the split gives them, for the proportions 1 : 2 : 4](#stage-places) | none | L3 | P2 |
@@ -236,6 +237,29 @@ Each hash gets through the stages, or leaves for a reason that is counted.
 - **Way to L5:** The books are proven, see `stage-books`. For the loop, a kernel that decides what comes next, without tokio.
 - **Done when:** Each stage uses the module, no stage has a queue or a set of tasks of its own, and a hash that is dropped without a reason does not compile or is counted.
 - **Depends on:** [#226](https://github.com/dashed/bitmagnet/issues/226), [#227](https://github.com/dashed/bitmagnet/issues/227), stage-books, [#38](https://github.com/dashed/bitmagnet/issues/38)
+
+### crawler-triage
+
+Triage decides about each place of a batch exactly once: the hash goes on for what the database lacks of it, or leaves because it is a double, blocked or known.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-triage/src/lib.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/info_hash_triage.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Choke points:** `\bBecomes::` only in `bitmagnet-triage/src/lib.rs`, `bitmagnet-dht-crawler/src/info_hash_triage.rs`
+- **Ways around it:** none known
+- **Now:** L1, L2, L3, L5. The crate `bitmagnet-triage` has all decisions, and nothing else. CI checks theorems about its translation, for every batch, every answer of the filter and any rows, in any order: no panic, each place ends in the one way that the specification allows, and nothing goes on that was not in the batch. CI also plants bugs in the crate, and Lean refuses the proofs. All of this rests on Charon and Aeneas, which nothing proves. The stage around it asks the filter and the database, and sends the hashes where the crate says. `triage.spock` drives it with its real questions to PostgreSQL, rows in both orders, a clock of its own, and questions that fail. Generated batches do the same with more hashes.
+- **Specification:** `docs/dev/rust-rewrite/spec/triage.spock`, `bitmagnet-proofs/Triage/Spec.lean`
+- **Evidence:** `model triage::*`, `driver triage::*`, `proof bitmagnet_triage.*`
+- **Runs too, and counts for no level:** `generated triage_batches`
+- **Proven:** Without a panic, a place of the batch goes on or is known exactly if its hash stands there first and the filter let it through, once, and with the outcome that fits its row. Every other place is a double or blocked (`proof bitmagnet_triage.every_batch`); Each place of a batch has exactly one of these ends (`proof bitmagnet_triage.exactly_one_end`); A hash that comes twice counts where it stands first (`proof bitmagnet_triage.a_batch_has_each_hash_once`); An answer of the filter with a hash that nobody asked about is refused, and any other one lets through what it names (`proof bitmagnet_triage.a_foreign_hash_refuses_the_answer`); What becomes of a hash is what fits its row, and nothing else fits (`proof bitmagnet_triage.a_hash_becomes_what_fits`); A hash that the database doesn't know under any name goes on, and a peer is asked for its torrent (`proof bitmagnet_triage.a_new_hash_goes_on`); The rows of other hashes and the order of the rows change nothing (`proof bitmagnet_triage.only_its_own_row_matters`); The database is asked for other names of exactly the hashes without a row (`proof bitmagnet_triage.asked_about_those_without_a_row`); A peer is asked unless only the counts are missing (`proof bitmagnet_triage.only_counts_need_no_peer`)
+- **Not proven:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/info_hash_triage.rs`: It asks the filter and the database, reads the clock once for a batch, and sends each hash where the crate says. The driver of `triage.spock` covers that, with the real questions to PostgreSQL.
+- **Refused:** L2: 10 in the same campaigns; L3: 5 in the same campaigns; 14 bugs planted in the code by [`planted/triage.toml`](spec/planted/triage.toml), when somebody starts them; 2 bugs planted in the code by [`planted/file-lists.toml`](spec/planted/file-lists.toml), when somebody starts them
+- **About the controls:** CI plants the bugs of these lists that are in the crate, translates it again, and Lean refuses the proofs. By hand, the same bugs and those in the stage and in its question to PostgreSQL go to the tests and the drivers.
+- **Bounds:** The theorems have none but the length of a list in Rust. The test compares with maps and sets for all batches of three hashes, with up to two rows. The model has up to three hashes and batches of up to three places, the driver the same, and the generated batches up to 25 hashes in 60 places.
+- **Missing:** Nothing for the decisions. That the stage asks and sends as the crate says is at level 3. The promise begins when triage takes a hash. The filter in memory before it can suppress a new one, about 1 of 1,000 once it is full: that is calculated and not measured, and `CONTRACT.md` says what follows from it.
+- **Architecture:** None.
+- **Way to L5:** Aeneas on that crate.
+- **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and planted bugs in the crate each break a proof.
+- **Depends on:** [#226](https://github.com/dashed/bitmagnet/issues/226)
 
 ### crawler-queues
 
