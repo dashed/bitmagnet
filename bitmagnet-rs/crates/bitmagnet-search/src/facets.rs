@@ -343,7 +343,7 @@ impl FacetType {
 
     /// The stable string key used by the gRPC and GraphQL APIs.
     #[must_use]
-    pub const fn key(self) -> &'static str {
+    pub(crate) const fn key(self) -> &'static str {
         match self {
             FacetType::ContentType => "content_type",
             FacetType::FilesCount => "files_count",
