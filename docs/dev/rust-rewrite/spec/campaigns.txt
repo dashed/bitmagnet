@@ -174,6 +174,8 @@ model crawler_save::bug_does_not_divide                                  invaria
 model crawler_save::bug_does_not_ask                                     invariant State::no_torrent_is_lost_while_nothing_can_be_saved
 model crawler_save::bug_asks_before_the_try                              invariant State::no_torrent_is_lost_while_nothing_can_be_saved
 model crawler_save::bug_gives_up_at_once                                 invariant State::no_torrent_is_lost_for_nothing
+model crawler_save::bug_goes_on_without_an_answer                        invariant State::nothing_is_saved_without_an_answer_about_it
+model crawler_save::bug_gives_up_without_an_answer                       invariant State::no_torrent_is_lost_for_nothing
 model crawler_save::driven                                               ok in only 1 states
 model crawler_save::driven_as_before                                     ok in only 1 states
 model crawler_save::driven_with_several_jobs                             ok in only 1 states
@@ -469,6 +471,15 @@ model queue_worker::bug_dies_of_a_stop                                    step_p
 model queue_worker::bug_claims_after_a_stop                               invariant State::takes_nothing_after_a_stop
 model queue_worker::bug_polls_at_once                                     invariant State::waits_after_an_error
 model queue_worker::bug_refuses_everything                                property State::every_job_is_processed
+model refused_settles::others_get_done                                    ok
+model refused_settles::bug_forgets_it_at_once                             property State::whoever_can_be_settled_is
+model refused_settles::bug_leaves_it_alone_for_ever                       property State::whoever_can_be_settled_is
+model refused_settles::bug_gives_it_up                                    step_property State::a_refused_job_waits
+model refused_settles::known_limit_more_than_the_places                   property State::whoever_can_be_settled_is
+model refused_settles::known_limit_more_than_the_polls                    property State::whoever_can_be_settled_is
+model refused_settles::driven                                             ok
+model refused_settles::driven_before_the_repair                           ok in only 50 states
+model refused_settles::driven_with_one_place                              ok
 
 model same_torrent::known_limit_two_rows_for_one_torrent                  invariant State::at_most_one_row
 model same_torrent::one_worker_keeps_one_row                              ok in only 59 states
@@ -969,13 +980,14 @@ driver batch_queue::bug_skips_running             waits  diverges
 driver batch_queue::bug_resets_active             works  refused_enabled
 driver batch_queue::bug_queues_nothing            works  diverges
 
-driver crawler_save::real_crawler                              works  ok in 60 runs, 13 of 13 actions
-driver crawler_save::real_crawler_with_several_jobs            works  ok in 20 runs, 13 of 13 actions
-driver crawler_save::the_crawler_as_before                     works  ok in 60 runs, 13 of 13 actions
+driver crawler_save::real_crawler                              works  ok in 60 runs, 15 of 15 actions
+driver crawler_save::real_crawler_with_several_jobs            works  ok in 20 runs, 15 of 15 actions
+driver crawler_save::the_crawler_as_before                     works  ok in 60 runs, 15 of 15 actions
 driver crawler_save::bug_real_crawler_fails_the_batch          works  diverges
 driver crawler_save::bug_real_crawler_saves_nothing            works  diverges
 driver crawler_save::bug_real_crawler_takes_silence_for_success  works  diverges
 driver crawler_save::bug_real_crawler_takes_success_for_silence  works  diverges
+driver crawler_save::bug_real_crawler_goes_on_without_an_answer  works  diverges
 
 driver torrent_two_names::real_crawler                                     works  ok in 60 runs, 6 of 6 actions
 driver torrent_two_names::real_crawler_with_a_wrong_filter                 works  ok in 200 runs, 7 of 7 actions
@@ -1102,6 +1114,13 @@ driver delete_jobs::looks_twice                                   works  diverge
 driver delete_jobs::blocks_only_what_is_gone                      works  diverges
 driver delete_jobs::does_block                                    works  diverges at State::write in filter
 driver delete_jobs::knows_what_it_deleted                         works  diverges at State::write in jobs
+
+driver refused_settles::process_torrent_worker                    works  ok in 40 runs, 3 of 3 actions
+driver refused_settles::before_the_repair                         works  ok in 10 runs, 2 of 2 actions
+driver refused_settles::with_one_place                            works  ok in 20 runs, 3 of 3 actions
+driver refused_settles::bug_forgets_it_at_once                    works  diverges at State::polls in tried
+driver refused_settles::bug_leaves_it_alone_for_ever              works  diverges at State::polls
+driver refused_settles::bug_gives_it_up                           works  diverges at State::polls
 
 driver shared_filter::ours_and_go                                 works  ok in 30 runs, 8 of 8 actions
 driver shared_filter::two_of_ours                                 works  ok in 30 runs, 8 of 8 actions
@@ -1290,6 +1309,10 @@ test writer_load_pg::raw_snapshots_share_the_loaded_keyset_and_preserve_database
 test worker_pg::worker_loop::the_hard_cases_follow_the_model     ok
 test worker_pg::worker_loop::an_altered_run_is_refused           ok
 test worker_pg::worker_loop::the_workers_loop_follows_its_model  ok
+test worker_pg::refused_settles::a_job_that_cannot_be_settled_lets_the_others_pass  ok
+test worker_pg::refused_settles::a_job_that_cannot_be_split_lets_the_others_pass  ok
+test worker_pg::refused_settles::a_job_that_could_not_be_settled_is_done_after_the_repair  ok
+test worker_pg::refused_settles::a_server_in_trouble_puts_no_job_aside  ok
 test worker_pg::committed_effects::every_commit_of_a_split_is_a_step_of_the_model  ok
 test worker_pg::committed_effects::a_job_that_is_given_back_leaves_no_commit  ok
 test worker_pg::committed_effects::an_error_is_no_evidence_of_a_rollback  ok
@@ -1304,6 +1327,7 @@ test worker_pg::deletes::a_torrent_that_changed_since_it_was_read_is_not_deleted
 test worker_pg::deletes::a_torrent_that_comes_back_never_has_a_version_from_before  ok
 test worker_pg::deletes::a_torrent_that_someone_is_writing_is_not_deleted  ok
 test worker_pg::deletes::a_deletion_and_a_scrape_never_wait_for_each_other  ok
+test worker_pg::deletes::a_torrent_that_is_being_scraped_is_put_back  ok
 test worker_pg::deletes::a_deletion_needs_update_on_one_column_of_each_table_that_it_locks  ok
 test worker_pg::deletes::deletions_follow_the_model_of_sole_mode  ok
 test worker_pg::deletes::a_torrent_ends_the_same_in_any_grouping_of_jobs  ok
@@ -1330,6 +1354,7 @@ test bounded_pg::a_commit_that_fails_gives_out_the_error                        
 test bounded_pg::a_commit_that_is_answered_with_unknown_is_unknown                    ok
 test bounded_pg::without_a_commit_nothing_is_written                                  ok
 test bounded_pg::a_commit_without_an_answer_is_unknown                                ok
+test bounded_pg::a_client_that_falls_silent_does_not_keep_its_locks                   ok
 test bounded_pg::too_much_work_is_told_from_a_lock_and_from_silence                   ok
 test bounded_pg::nothing_is_saved_only_if_something_could_be                          ok
 test bounded_pg::work_is_there_as_a_whole_or_not_at_all                               ok

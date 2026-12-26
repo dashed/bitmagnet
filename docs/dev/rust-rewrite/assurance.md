@@ -51,6 +51,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Queue | [Every program that changes a torrent calls `ensure_process_torrent_jobs` in the same transaction](#every-change-asks) | none | L4 | P0 |
 | Queue | [Splitting, a retry, a crash or a lost reply never loses a torrent of a job](#worker-keeps-torrents) | L1, L2, L3 | L5 | P1 |
 | Queue | [A worker outlives errors of the database, waits before it polls again, takes nothing after a stop, and stops in time](#worker-loop) | L1, L2, L3, L4 | L4 | P1 |
+| Queue | [A job that PostgreSQL doesn't let the `process_torrent` worker settle holds up no other, and is done once the cause is repaired](#refused-settles) | L1, L2, L3 | L3 | P1 |
 | Queue | [A batch plans each torrent that it selects exactly once, and ends](#batch-plan) | L1, L3, L5 | L5 | P1 |
 | Queue | [After a batch is requested, a job reads every torrent that it selects, also if equal jobs wait or run](#batch-jobs) | L1, L2, L3 | L3 | P1 |
 | Queue | [Each queue worker does its work with the rights that are listed for it, and no others](#worker-rights) | none | L3 | P1 |
@@ -420,7 +421,7 @@ A torrent is saved together with a job that will read it, or not at all, and one
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_save.spock`
 - **Evidence:** `model crawler_save::*`, `driver crawler_save::*`
 - **Runs too, and counts for no level:** `generated crawler_saves`, `generated crawler_rows`
-- **Refused:** L2: 13 in the same campaigns; L3: 4 in the same campaigns
+- **Refused:** L2: 15 in the same campaigns; L3: 5 in the same campaigns
 - **Bounds:** Two torrents and up to three batches in the model, so a batch is halved once. The generated runs have batches of up to 180 torrents.
 - **Missing:** For level 5, that function and the proof about it.
 - **Architecture:** What the writer does after each answer of the database becomes a function without a database and without a clock, in a crate of its own.
@@ -539,7 +540,7 @@ Each job settles once, whoever fails, disconnects or dies, with Go beside it, th
 - **Evidence from elsewhere:** `driver queue_standby::*`: Here Go's own server stands by, to which the handoff gives the queue back. It runs no Rust
 - **Refused:** L2: 15 in the same campaigns; L3: 9 in the same campaigns
 - **Bounds:** Up to three jobs in the model, 100 histories with both real programs, and 50 with deadlines.
-- **Missing:** Nothing for level 3. Types keep a job from being settled twice, but nothing says so here yet.
+- **Missing:** Nothing for level 3. Types keep a job from being settled twice, but nothing says so here yet. A job whose process dies is not counted as tried.
 - **Architecture:** All claims go through one function. `process_torrent_pg.rs` still brings four statements of its own.
 - **Way to L4:** One statement with the admission as its parameter. `Held` is used up by the settle.
 - **Done when:** `SKIP LOCKED` on jobs is left in one file, and a second settle does not compile.
@@ -619,6 +620,24 @@ A worker outlives errors of the database, waits before it polls again, takes not
 - **Way to L4:** None beyond this.
 - **Done when:** It holds now: a worker with a loop of its own does not compile, as it can't claim.
 - **Depends on:** [#53](https://github.com/dashed/bitmagnet/issues/53)
+
+### refused-settles
+
+A job that PostgreSQL doesn't let the `process_torrent` worker settle holds up no other, and is done once the cause is repaired.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/worker.rs`, `bitmagnet-rs/crates/bitmagnet-processor/src/worker.rs`
+- **Programs:** `bitmagnet-processor`
+- **Ways around it:** none known
+- **Now:** L1, L2, L3.
+- **Specification:** `docs/dev/rust-rewrite/spec/refused_settles.spock`
+- **Evidence:** `model refused_settles::*`, `driver refused_settles::*`, `test worker_pg::refused_settles::*`
+- **Refused:** L2: 3 in the same campaigns; L3: 3 in the same campaigns; 4 bugs planted in the code by [`planted/refused-settles.toml`](spec/planted/refused-settles.toml), when somebody starts them
+- **Bounds:** Two jobs that can't be settled, one that can, and one worker, in the model and in 70 runs of the real one. The driver takes single polls. That the loop doesn't pause between them is only tested, and so is a server that is in trouble itself.
+- **Missing:** Nothing for level 3. The worker leaves at most 1,024 jobs alone, for ten minutes each. If more of them come first, the others wait. The batch worker takes such a job again and again, as its claim can't skip one, and so does Go.
+- **Architecture:** None.
+- **Way to L3:** None beyond this.
+- **Done when:** It holds now: the driver agrees with the model, and refuses a worker that forgets the job at once, leaves it alone for ever, or gives it up.
+- **Depends on:** worker-loop, queue-one-owner
 
 ### batch-plan
 

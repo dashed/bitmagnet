@@ -98,10 +98,7 @@ caught_by = [
 name = "the loop pauses after a job that left another"
 file = "crates/bitmagnet-queue/src/worker.rs"
 edits = [
-  { old = "            Ok(AdmittedConsumeOutcome::Settled(_) | AdmittedConsumeOutcome::Split { .. }) => {\n", new = """
-            Ok(AdmittedConsumeOutcome::Split { .. }) => Turn::Pause,
-            Ok(AdmittedConsumeOutcome::Settled(_)) => {
-""" },
+  { old = "(Some(_), None) if polled.outcome.is_ok() => Turn::GoOn,", new = "(Some(_), None) if matches!(polled.outcome, Ok(AdmittedConsumeOutcome::Settled(_))) => Turn::GoOn," },
 ]
 caught_by = [
   { program = "queue_pg", test = "a_job_that_another_leaves_is_taken_without_a_pause", message = "the loop pauses first, after" },
