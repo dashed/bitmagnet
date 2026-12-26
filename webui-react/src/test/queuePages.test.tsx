@@ -1,3 +1,4 @@
+import { MantineProvider } from "@mantine/core";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { expect, it } from "vitest";
 
@@ -66,7 +67,9 @@ function open(path: typeof JOBS | "/graphql", extra: number, waitOnSecond?: Prom
   const client = createClient(path === JOBS ? bounded : choice, "", send);
   render(
     <ApiProvider with={{ client, isTrial: false, queryClient: createQueryClient() }}>
-      <QueueJobsSection />
+      <MantineProvider>
+        <QueueJobsSection />
+      </MantineProvider>
     </ApiProvider>,
   );
 
