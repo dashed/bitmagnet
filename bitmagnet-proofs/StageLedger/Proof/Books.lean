@@ -106,8 +106,8 @@ def HandedOn.isTaken : HandedOn → Bool
 /-- New books know no reason yet. -/
 theorem no_reasons (r : Nat) : ((Array.repeat 8#usize 0#u64).val[r]!).val = 0 := by
   match r with
-  | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 => first | rfl | simp [Array.repeat]
-  | n + 8 => first | rfl | simp [Array.repeat, List.getElem!_eq_getElem?_getD]
+  | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 => rfl
+  | n + 8 => rfl
 
 theorem with_limit_spec (n m : U64) : Ledger.with_limit n m ⦃ t => Shows n.val m.val t {} ⦄ := by
   unfold Ledger.with_limit
