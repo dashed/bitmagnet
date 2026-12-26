@@ -1295,8 +1295,9 @@ async fn queue_runtime_matches_go_contract() {
         .expect("parse PostgreSQL URL")
         .username("bitmagnet_queue_batch_test")
         .password("queue-batch-test-password");
+    // Below, two jobs are claimed at once, and each needs a second connection for its note.
     let batch_pool = PgPoolOptions::new()
-        .max_connections(2)
+        .max_connections(4)
         .connect_with(batch_options)
         .await
         .expect("connect minimally granted queue batch role");
@@ -1395,7 +1396,12 @@ async fn queue_runtime_matches_go_contract() {
            public.process_torrent_batch_enqueue_plan(\
              text[], timestamptz[], integer[], text, timestamptz, timestamptz\
            ), \
-           public.process_torrent_batch_status_counts() \
+           public.process_torrent_batch_status_counts(), \
+           public.queue_job_start(text, uuid), \
+           public.queue_job_start_undone(text, uuid), \
+           public.queue_job_start_settled(text), \
+           public.queue_job_lost_claim(text), \
+           public.queue_job_pause(text, bigint) \
          TO bitmagnet_queue_batch_test",
     )
     .execute(&pool)
