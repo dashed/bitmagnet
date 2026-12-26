@@ -259,6 +259,10 @@ struct Place<'a> {
 }
 
 impl Place<'_> {
+    #[expect(
+        clippy::mem_forget,
+        reason = "dropping it gives the token back, and it holds nothing else"
+    )]
     fn used(self) {
         std::mem::forget(self);
     }
