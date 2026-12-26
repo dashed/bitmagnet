@@ -98,13 +98,44 @@ async fn connect() -> PgPool {
 }
 
 async fn reset(pool: &PgPool) {
+    // Starts deliberately have no foreign key to jobs. CASCADE leaves them behind.
     sqlx::query(
-        "TRUNCATE queue_jobs, torrent_tags, torrent_contents, torrents, content, \
+        "TRUNCATE queue_jobs, queue_job_starts, torrent_tags, torrent_contents, torrents, content, \
          content_collections, bloom_filters CASCADE",
     )
     .execute(pool)
     .await
     .expect("reset worker fixture tables");
+}
+
+#[tokio::test]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_new_history_can_reuse_a_job_id_after_a_lost_claim() {
+    let pool = connect().await;
+    reset(&pool).await;
+    let id = enqueue_raw(&pool, "{}").await;
+    sqlx::query("SELECT public.queue_job_start($1, gen_random_uuid())")
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .expect("record a start");
+    let lost = || {
+        sqlx::query_scalar::<_, Option<i32>>("SELECT public.queue_job_lost_claim($1)")
+            .bind(&id)
+            .fetch_one(&pool)
+    };
+    assert_eq!(lost().await.unwrap(), Some(0));
+
+    reset(&pool).await;
+    let next = enqueue_raw(&pool, "{}").await;
+    let reused = sqlx::query("UPDATE queue_jobs SET id = $1 WHERE id = $2")
+        .bind(&id)
+        .bind(next)
+        .execute(&pool)
+        .await
+        .expect("reuse the id");
+    assert_eq!(reused.rows_affected(), 1);
+    assert_eq!(lost().await.unwrap(), None, "a start survived reset");
 }
 
 /// A copy of the test database for one driver, so that other tests can use the original.

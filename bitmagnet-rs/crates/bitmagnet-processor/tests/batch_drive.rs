@@ -215,7 +215,7 @@ impl Drive for Worker {
         if !self.locked(PROCESS_TORRENT_BATCH).await?.is_empty() {
             self.kill().await?;
         }
-        sqlx::raw_sql("TRUNCATE queue_jobs, torrents CASCADE")
+        sqlx::raw_sql("TRUNCATE queue_jobs, queue_job_starts, torrents CASCADE")
             .execute(&self.pool)
             .await?;
         for torrent in 1..=TORRENTS {

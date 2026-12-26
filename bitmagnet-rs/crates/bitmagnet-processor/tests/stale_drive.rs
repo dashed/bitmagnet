@@ -777,7 +777,7 @@ impl Drive for Workers {
         let mut connection = self.pool.acquire().await?;
         execute(
             &mut connection,
-            "TRUNCATE queue_jobs, torrents, deleted_torrents CASCADE",
+            "TRUNCATE queue_jobs, queue_job_starts, torrents, deleted_torrents CASCADE",
         )
         .await?;
         self.run += 1;
