@@ -1792,6 +1792,23 @@ proof bitmagnet_import_lines.no_more_is_held_than_the_limit           Classical.
 proof bitmagnet_import_lines.the_lines_are_those_of_the_text          Classical.choice, Quot.sound, propext
 proof bitmagnet_import_lines.where_a_piece_ends_does_not_matter       Classical.choice, Quot.sound, propext
 
+proof bitmagnet_job_plan.a_child_runs_as_its_reason_says  Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.a_saved_b_failed_c_changed       Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.a_split_is_smaller               Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.again_only_if_all_failed         Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.an_unknown_commit_runs_again     Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.done_leaves_nothing              Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.each_torrent_is_there_once       Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.every_plan_after_a_write         Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.every_plan_without_a_write       Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.fails_only_if_nothing_is_left    Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.nothing_is_lost_after_a_write    Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.nothing_is_lost_without_a_write  Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.splitting_ends                   Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.what_failed_is_smaller           Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.what_is_fine_goes_through        Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.what_nobody_mentions_is_not_done Classical.choice, Quot.sound, propext
+
 proof bitmagnet_lock_order.all_is_the_order           Classical.choice, Quot.sound, propext
 proof bitmagnet_lock_order.may_wait_for_answers       Classical.choice, Quot.sound, propext
 proof bitmagnet_lock_order.no_circle                  Classical.choice, Quot.sound, propext

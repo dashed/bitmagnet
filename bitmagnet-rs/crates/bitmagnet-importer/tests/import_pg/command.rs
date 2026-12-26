@@ -10,13 +10,14 @@ use sqlx::ConnectOptions as _;
 use super::database::Database;
 
 fn save(database: &Database, args: &[&str]) -> Child {
+    save_to(database.options.to_url_lossy().as_str(), args)
+}
+
+fn save_to(dsn: &str, args: &[&str]) -> Child {
     Command::new(env!("CARGO_BIN_EXE_bitmagnet-import"))
         .args(["save", "-"])
         .args(args)
-        .env(
-            "BITMAGNET_POSTGRES_DSN",
-            database.options.to_url_lossy().as_str(),
-        )
+        .env("BITMAGNET_POSTGRES_DSN", dsn)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -31,6 +32,14 @@ fn line(torrent: u64) -> String {
 fn send(child: &mut Child, input: &str) {
     let stdin = child.stdin.as_mut().expect("its standard input");
     stdin.write_all(input.as_bytes()).expect("it reads");
+}
+
+fn signal(child: &Child) {
+    let killed = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .expect("send a signal");
+    assert!(killed.success());
 }
 
 /// What it has said, and its exit code.
@@ -79,11 +88,7 @@ async fn a_signal_ends_the_command_and_it_says_where_to_go_on() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let stdin = child.stdin.take();
-    let killed = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .status()
-        .expect("send a signal");
-    assert!(killed.success());
+    signal(&child);
     let said = "import incomplete: 1 saved, 0 refused, 0 unknown; go on from line 2\n";
     assert_eq!(end(child), (said.to_owned(), Some(3)));
     drop(stdin);
@@ -100,4 +105,19 @@ async fn the_command_goes_on_if_nobody_reads_what_it_says() {
     assert_eq!(end(child), (String::new(), Some(3)));
     assert_eq!(database.saved().await.asked, [1].into());
     database.drop().await;
+}
+
+/// This one takes the connection, and says nothing.
+#[test]
+#[expect(clippy::disallowed_types, reason = "the listener is the server")]
+fn a_signal_ends_the_command_while_the_database_is_silent() {
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("an address");
+    let address = silent.local_addr().expect("its address");
+    let child = save_to(&format!("postgres://nobody@{address}/nothing"), &[]);
+    let _connection = silent.accept().expect("the command connects");
+    let began = Instant::now();
+    signal(&child);
+    assert_eq!(end(child), (String::new(), Some(1)));
+    // Work that doesn't look at the stop would be dropped only after 17 seconds.
+    assert!(began.elapsed() < Duration::from_secs(10));
 }
