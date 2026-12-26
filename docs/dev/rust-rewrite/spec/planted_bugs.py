@@ -18,7 +18,8 @@ A list is planted/LIST.toml. It says for each bug what catches it, from before i
     { proof = "end_spec", loses = ["no_item_is_lost"] }              the first theorem at which Lean stops, and
                                                                      promises that have no proof then
 
-The bug is in a file of the Rust workspace, or in a role: `file = "../testdata/roles/process_torrent.sql"`.
+A bug can change a file of the Rust workspace, a migration function or a role such as
+`file = "../testdata/roles/process_torrent.sql"`.
 The test program has to include the role with `include_str!`, or it would be the same as without the bug.
 
 Nothing else is good enough, such as another message, a driver that does not start or a test that runs out of
@@ -38,6 +39,9 @@ folder with the programs that `helpers` built.
 
 A program with `enclosed = true` starts whole crawlers. It runs only where they can reach nobody, by way of
 the command `enclosed` of .github/actions/enclosed-network. There it makes its databases itself.
+
+A bug in a function of the database has the migration as its `file`, which has to be the newest one that creates
+this function. It changes the function in the new database, and the code of the program stays as it is.
 """
 
 import functools
@@ -50,6 +54,7 @@ import subprocess
 import sys
 import time
 import tomllib
+from contextlib import nullcontext
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlsplit
@@ -157,6 +162,11 @@ class Listed(NamedTuple):
     bugs_on_a_machine: int
 
 
+def migration(file):
+    """Only SQL migrations name functions that we replace in a fresh database."""
+    return re.fullmatch(r"\.\./migrations/[0-9]+_\w+\.sql", file) is not None
+
+
 def read(name):
     path = LISTS / f"{name}.toml"
     if not re.fullmatch(r"[a-z0-9-]+", name) or not path.exists():
@@ -181,9 +191,12 @@ def read(name):
     wrong += [f"{key}: {helper} is not among the HELPERS of planted_bugs.py" for key, program in programs.items()
               for helper in program.helpers.values() if helper not in HELPERS]
     for bug in bugs:
-        if ".." in Path(bug.file).parts and not re.fullmatch(r"\.\./testdata/roles/[\w.]+", bug.file):
-            # All else outside of the workspace is a link to the repository, and would keep the bug.
-            wrong.append(f"{bug.name}: a bug can be in the Rust workspace or in ../testdata/roles")
+        source = Path(bug.file)
+        if migration(bug.file):
+            if bug.unproven or any(not programs[c.program].databases for c in bug.caught_by if c.program in programs):
+                wrong.append(f"{bug.name}: a migration needs a test database for each check")
+        elif source.is_absolute() or (".." in source.parts and not re.fullmatch(r"\.\./testdata/roles/\w+\.sql", bug.file)):
+            wrong.append(f"{bug.name}: expected a workspace file, a role or a numbered SQL migration")
         if not bug.edits or not (bug.caught_by or bug.no_test_yet):
             wrong.append(f"{bug.name}: it needs an edit, and something that catches it" + (
                 ". A proof also stops at right code that is written in another way, so a test has to notice the "
@@ -210,6 +223,8 @@ def read(name):
 
 def has_to_fit(bug):
     """It says so at once if the bug no longer fits the code."""
+    if in_the_database(bug):
+        return
     if not (code := campaigns.WORKSPACE / bug.file).is_file():
         sys.exit(f"there is no {bug.file}")
     planted(code.read_text(), bug.edits)
@@ -247,6 +262,25 @@ def fit():
 
 class NotCaught(Exception):
     """What happened instead."""
+
+
+def in_the_database(bug):
+    """The function of a migration with the bug, as SQL, or None if the bug is in Rust."""
+    if not migration(bug.file):
+        return None
+    path = Path(bug.file)
+    if not (campaigns.WORKSPACE / path).is_file():
+        sys.exit(f"{bug.name}: missing {bug.file}")
+    up = (campaigns.WORKSPACE / path).read_text().split("-- +goose Down")[0]
+    created = re.findall(r"^CREATE FUNCTION (\S+?)\(.*?^\$function\$;$", up, re.M | re.S)
+    if len(created) != 1:
+        sys.exit(f"{path.name} creates {len(created)} functions, and a bug needs one")
+    newer = [other.name for other in (campaigns.WORKSPACE / path).parent.glob("*.sql") if other.name > path.name and
+             re.search(rf"FUNCTION {re.escape(created[0])}\(", other.read_text().split("-- +goose Down")[0])]
+    if newer:
+        sys.exit(f"{bug.name}: {created[0]} is another one since {', '.join(sorted(newer))}")
+    function = re.search(r"^CREATE FUNCTION .*?^\$function\$;$", up, re.M | re.S)[0]
+    return planted(function, bug.edits).replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1)
 
 
 class DoesNotBuild(NotCaught):
@@ -337,8 +371,8 @@ def built_helper(name):
     return str(path)
 
 
-def fresh(database):
-    """The address of a new database with this name, a copy of the one in POSTGRES_DSN."""
+def fresh(database, change=None):
+    """The address of a new database with this name, a copy of the one in POSTGRES_DSN with this change."""
     if not (address := os.environ.get("POSTGRES_DSN")):
         sys.exit("POSTGRES_DSN has to name a migrated database, to copy for the tests")
     server = urlsplit(address)
@@ -350,16 +384,19 @@ def fresh(database):
                     "-c", "SET client_min_messages = warning",
                     "-c", f'DROP DATABASE IF EXISTS "{database}" WITH (FORCE)',
                     "-c", f'CREATE DATABASE "{database}" TEMPLATE "{template}"'], check=True)
-    return server._replace(path=f"/{database}").geturl()
+    address = server._replace(path=f"/{database}").geturl()
+    if change:
+        subprocess.run(["psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", address, "-c", change], check=True)
+    return address
 
 
-def printed_by(program, catch, workspace):
-    """What the test or the driver prints on this code."""
+def printed_by(program, catch, workspace, change=None):
+    """What the test or the driver prints on this code, with this change of the database."""
     environment = os.environ | {"RUST_BACKTRACE": "0"}
     for variable, helper in program.helpers.items():
         environment[variable] = built_helper(helper)
     for variable, database in program.databases.items():
-        environment[variable] = fresh(database)
+        environment[variable] = fresh(database, change)
     if isinstance(catch, Leaves):
         repository = workspace.parent
         spec = repository / campaigns.SPEC.relative_to(campaigns.WORKSPACE.parent) / f"{program.spec}.spock"
@@ -477,8 +514,8 @@ def run(name, part="1/1", file=None):
             print(f"passes without a bug: {catch.program} {catch.test}", flush=True)
 
     def caught(bug, workspace):
-        before, seen = len(rows), set()
-        with with_bug(workspace / bug.file, bug.edits):
+        before, seen, change = len(rows), set(), in_the_database(bug)
+        with nullcontext() if change else with_bug(workspace / bug.file, bug.edits):
             for catch in bug.caught_by:
                 row = {"bug": bug.name, "program": catch.program, "test": catch.test, "caught": False}
                 program, began, printed = programs[catch.program], time.monotonic(), ""
@@ -491,12 +528,12 @@ def run(name, part="1/1", file=None):
                         row["build"] = time.monotonic() - began
                         # The first use of this program shows whether the bug is in it: cargo compares only
                         # the times of the files.
-                        if cargo not in seen and which in built[cargo]:
+                        if not change and cargo not in seen and which in built[cargo]:
                             raise NotCaught("the program is the same as without this bug")
                         built[cargo].add(which)
                         seen.add(cargo)
                         began = time.monotonic()
-                        printed = printed_by(program, catch, workspace)
+                        printed = printed_by(program, catch, workspace, change)
                         runs = driver(program.spec, catch.driver)["seeds"] if program.spec else None
                         row["said"] = catch_it(catch, printed, runs)
                     row["caught"] = True

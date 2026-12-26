@@ -7,11 +7,14 @@ import Lean.Data.Json
 It runs `alone`, which `a_call_alone` is about, so that a test can compare it with the function in
 PostgreSQL. It reads one call a line and answers each with one line:
 
-    {"copies": N, "rounds": N, "jobs": [[PAYLOAD, NUMBER, RUNS], ...], "asked": [PAYLOAD, ...]}
+    {"copies": N, "rounds": N, "dueNow": BOOL, "jobs": [JOB, ...], "asked": [[PAYLOAD, AFTER, PRIORITY], ...]}
 
-`jobs` are the active jobs, and `RUNS` says whether another transaction has claimed the job. The answer
-is `{"adds": [[PAYLOAD, NUMBER], ...]}` or `{"raises": "copies"}` or `{"raises": "rounds"}`. A payload is
-any string. Anything else ends the program with an error.
+`jobs` are the active jobs. A `JOB` is `[PAYLOAD, NUMBER, HELD, PENDING, RETRIES, AFTER, PRIORITY]`. `HELD` says
+whether a look passes over it: another transaction has it, or the call names it as the one that its own has claimed.
+`alone` makes no difference between the two, so it isn't told which one is named. The answer is `{"raises": "copies"}` or
+`{"raises": "rounds"}` or `{"adds": [[PAYLOAD, NUMBER], ...], "jobs": [JOB, ...]}`, with all jobs that are active
+then. A payload is any string, and `AFTER` a number that is not negative. Anything else ends the program with an
+error.
 -/
 
 open Lean (Json)
@@ -24,18 +27,31 @@ def readList {α : Type} (read : Json → Except String α) (json : Json) : Exce
 
 def readJob (json : Json) : Except String (Job String) := do
   match (← json.getArr?).toList with
-  | [payload, number, runs] => return ⟨← payload.getStr?, ← number.getNat?, ← runs.getBool?⟩
-  | _ => throw "a job has three parts"
+  | [payload, number, held, pending, retries, after, priority] =>
+    return ⟨← payload.getStr?, ← number.getNat?, ← held.getBool?,
+      ⟨← pending.getBool?, ← retries.getNat?, ← after.getNat?, ← priority.getInt?⟩⟩
+  | _ => throw "a job has seven parts"
+
+def readAsk (dueNow : Bool) (json : Json) : Except String (Ask String) := do
+  match (← json.getArr?).toList with
+  | [payload, after, priority] =>
+    return ⟨← payload.getStr?, ← after.getNat?, ← priority.getInt?, dueNow, none⟩
+  | _ => throw "what is asked for has three parts"
+
+def showJob (job : Job String) : Json :=
+  .arr #[.str job.payload, .num job.number, .bool job.runs, .bool job.turn.isPending, .num job.turn.retries,
+    .num job.turn.runAfter, .num (.fromInt job.turn.priority)]
 
 def answer (line : String) : Except String Json := do
   let json ← Json.parse line
   let limits : Limits :=
     ⟨← (← json.getObjVal? "copies").getNat?, ← (← json.getObjVal? "rounds").getNat?⟩
   let jobs ← readList readJob (← json.getObjVal? "jobs")
-  let asked ← readList Json.getStr? (← json.getObjVal? "asked")
+  let asked ← readList (readAsk (← (← json.getObjVal? "dueNow").getBool?)) (← json.getObjVal? "asked")
   return match alone limits jobs asked with
-    | .ok added => .mkObj [("adds", .arr (added.map fun (payload, number) =>
-        .arr #[.str payload, .num number]).toArray)]
+    | .ok (added, after) => .mkObj [
+        ("adds", .arr (added.map fun (payload, number) => .arr #[.str payload, .num number]).toArray),
+        ("jobs", .arr (after.map showJob).toArray)]
     | .error .copies => .mkObj [("raises", .str "copies")]
     | .error .rounds => .mkObj [("raises", .str "rounds")]
 
