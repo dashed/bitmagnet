@@ -248,7 +248,7 @@ impl Page {
             hits,
             order,
             window,
-            can_follow,
+            ..
         } = self;
         let words = hits.words();
         let rank = words.as_deref().map(rank_column);
@@ -258,7 +258,7 @@ impl Page {
             without: &[],
         };
         // All reads share one place for a second statement. So a read has none if it can't help.
-        if !(can_follow && self.has_conditions()) {
+        if !(self.can_follow && self.has_conditions()) {
             return Ok((any_way, None));
         }
         // PostgreSQL plans a query with an `OFFSET` by itself. It knows nothing there of the order

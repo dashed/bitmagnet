@@ -359,7 +359,7 @@ impl Racers {
     }
 }
 
-async fn check(pool: &PgPool, racers: &Racers, case: &Case) -> Result<Seen, Refusal> {
+async fn check(pool: &PgPool, racers: &Racers, case: &Case) -> std::result::Result<Seen, Refusal> {
     let hits = case.hits(case.store(pool).await);
     let names: Vec<String> = (hits.iter())
         .map(|hit| format!("{} {}", hit.content_type(), hit.info_hash))
