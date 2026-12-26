@@ -10,6 +10,10 @@
 //! none of its limits is over here. The proxy tells PostgreSQL when the worker closes a connection, as no
 //! network has to: without that, the role's own limit ends a claim, for which `worker_pg` has a test.
 
+// This driver keeps the complete worker poll in its paused runtime's future.
+// Computing that layout takes more than the default 128 nested queries.
+#![recursion_limit = "256"]
+
 #[path = "../../bitmagnet-common/tests/support/spock.rs"]
 mod spock;
 
