@@ -2639,14 +2639,14 @@ counts for one. So they prove nothing about these two kinds for our crawler.
 **Each network has 70 nodes more than its world.** They answer in time and know of no torrent. Both crawlers ask a
 node for hashes only if it has answered nothing for five seconds. By the same rule they ask for its neighbours, ten
 nodes a second, those first that have answered nothing for the longest time. Among ten nodes, that question can
-come first every time. Then nobody is asked for hashes for minutes: Go once took 335 seconds, and once more than
-900. With 80 nodes, their turn for that question comes only every seven or eight seconds, so there is time for the
-other one. What the 70 are asked is not written down. With them, a world still notices a crawler that keeps its
+come first every time, and then nodes are not asked for hashes any more: in one run of Go, nine of ten for almost
+15 minutes. With 80 nodes, their turn for that question comes only every seven or eight seconds, so there is time
+for the other one. What the 70 are asked is not written down. With them, a world still notices a crawler that keeps its
 places, see `planted/crawler-places.toml`.
 
-Both crawlers leave a node alone for more than five minutes after an answer without a new hash, and
-what appears then would be found after the end of the test. So a node that has room for more names in
-its answer adds one that it made up, and that no peer has.
+Both crawlers leave a node alone for five minutes longer after an answer without a new hash, and what appears
+then would be found late, or after the end of the test. So each answer has a hash that the node made up, and that
+no peer has. It names up to 19 others, each time the next ones.
 
 `crowded.rs` is a world with more silent peers than a crawler has places. The good ones appear after
 those, so a crawler that doesn't get its places back saves none of them.
