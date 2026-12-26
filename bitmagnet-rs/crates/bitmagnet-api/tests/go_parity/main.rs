@@ -11,8 +11,8 @@
 //! A difference doesn't end the test. It goes on with the other parts of the answers, and gives for
 //! each part that differs the shortest search that shows it.
 //!
-//! `reads` does the same for what is known about one torrent, its files and the tags, and `jobs` for
-//! the jobs of the queues.
+//! `reads` does the same for what is known about one torrent, its files and the tags, `jobs` for the
+//! jobs of the queues, and `metrics` for how many jobs and torrents there were.
 //!
 //! The web app's tests get their answers from here as well, see [`recorded`].
 //!
@@ -31,6 +31,7 @@ mod health;
 mod jobs;
 mod library;
 mod lists;
+mod metrics;
 mod reads;
 mod recorded;
 mod request;

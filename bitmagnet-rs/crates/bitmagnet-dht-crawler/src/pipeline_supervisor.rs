@@ -129,6 +129,8 @@ pub struct DhtCrawlerPipelineCompletedExit {
     pub downstream: DhtCrawlerPipelineDownstreamExits,
     /// Exact owned DHT runtime result after the drain and shutdown request.
     pub runtime: Result<DhtRuntimeExit, JoinError>,
+    /// See [`DhtCrawlerPipelineExit::is_clean_external_shutdown`].
+    pub is_clean: bool,
 }
 
 /// Terminal result of the staged pipeline supervisor.
@@ -141,6 +143,8 @@ pub enum DhtCrawlerPipelineExit {
     ShutdownBeforeStart {
         /// Exact owned DHT runtime result after the shutdown request.
         runtime: Result<DhtRuntimeExit, JoinError>,
+        /// See [`DhtCrawlerPipelineExit::is_clean_external_shutdown`].
+        is_clean: bool,
     },
     /// The pipeline started and retained every task's exact terminal result.
     Completed(Box<DhtCrawlerPipelineCompletedExit>),
@@ -149,45 +153,14 @@ pub enum DhtCrawlerPipelineExit {
 impl DhtCrawlerPipelineExit {
     /// Whether an external request produced a complete canonical drain.
     ///
-    /// A successful outer shutdown classification is not sufficient: every
-    /// nested maintenance and downstream child and the UDP runtime must also
-    /// retain the expected terminal evidence. A shutdown observed before task
-    /// start is clean only when the runtime shutdown completed successfully.
+    /// `Course::is_clean` decides it, from what each part said of its own end: every stage has
+    /// worked off its queue, no child of the maintenance had ended by itself, and the network ended
+    /// because it was told to. A stop before the start is clean if the network ended like that.
     #[must_use]
-    pub fn is_clean_external_shutdown(&self) -> bool {
+    pub const fn is_clean_external_shutdown(&self) -> bool {
         match self {
-            Self::ShutdownBeforeStart { runtime } => {
-                matches!(runtime, Ok(DhtRuntimeExit::Shutdown))
-            }
-            Self::Completed(exit) => {
-                exit.first_trigger == DhtCrawlerPipelineTrigger::ExternalShutdown
-                    && matches!(&exit.maintenance, Ok(exit) if exit.is_clean_shutdown())
-                    && matches!(
-                        &exit.downstream.triage,
-                        Ok(DhtInfoHashTriageWorkerExit::InputClosed)
-                    )
-                    && matches!(
-                        &exit.downstream.get_peers,
-                        Ok(DhtGetPeersWorkerExit::InputClosed)
-                    )
-                    && matches!(
-                        &exit.downstream.request_meta_info,
-                        Ok(DhtRequestMetaInfoWorkerExit::InputClosed)
-                    )
-                    && matches!(
-                        &exit.downstream.persist_torrent,
-                        Ok(DhtPersistTorrentWorkerExit::InputClosed)
-                    )
-                    && matches!(
-                        &exit.downstream.scrape,
-                        Ok(DhtScrapeWorkerExit::InputClosed)
-                    )
-                    && matches!(
-                        &exit.downstream.persist_source,
-                        Ok(DhtPersistSourceWorkerExit::InputClosed)
-                    )
-                    && matches!(&exit.runtime, Ok(DhtRuntimeExit::Shutdown))
-            }
+            Self::ShutdownBeforeStart { is_clean, .. } => *is_clean,
+            Self::Completed(exit) => exit.is_clean,
         }
     }
 }
@@ -980,16 +953,18 @@ struct TaskCollector {
 }
 
 impl TaskCollector {
-    /// Whether a stage ended badly, see [`Happened::Ended`].
+    /// Whether it ended badly, see [`Happened::Ended`].
     fn record(&mut self, part: Part, result: Result<TaskOutput, JoinError>) -> bool {
         match part {
             Part::Maintenance => {
-                self.maintenance = Some(match result {
+                let result = match result {
                     Ok(TaskOutput::Maintenance(exit)) => Ok(exit),
                     Ok(_) => panic!("maintenance task returned a mismatched output"),
                     Err(error) => Err(error),
-                });
-                false
+                };
+                let abnormal = !matches!(&result, Ok(exit) if exit.is_clean_shutdown());
+                self.maintenance = Some(result);
+                abnormal
             }
             Part::Stage(Stage::Triage) => {
                 let result = match result {
@@ -1334,8 +1309,9 @@ where
                 biased;
                 () = &mut shutdown, if runs => Happened::StopAsked,
                 result = runtime.as_mut(), if runtime_result.is_none() => {
+                    let badly = !matches!(&result, Ok(DhtRuntimeExit::Shutdown));
                     runtime_result = Some(result);
-                    Happened::RuntimeEnded
+                    Happened::RuntimeEnded { badly }
                 }
                 happened = controls.time_is_up() => happened,
                 happened = tasks.end(), if !tasks.running.is_empty() => happened,
@@ -1353,8 +1329,9 @@ where
     }
 
     let runtime = runtime_result.expect("the course is over once the runtime has ended");
+    let is_clean = course.is_clean();
     let exit = if is_told_before {
-        DhtCrawlerPipelineExit::ShutdownBeforeStart { runtime }
+        DhtCrawlerPipelineExit::ShutdownBeforeStart { runtime, is_clean }
     } else {
         let (maintenance, downstream) = tasks.ended.finish();
         DhtCrawlerPipelineExit::Completed(Box::new(DhtCrawlerPipelineCompletedExit {
@@ -1362,6 +1339,7 @@ where
             maintenance,
             downstream,
             runtime,
+            is_clean,
         }))
     };
     lifecycle.finish();
@@ -2412,6 +2390,7 @@ mod tests {
             exit,
             DhtCrawlerPipelineExit::ShutdownBeforeStart {
                 runtime: Ok(DhtRuntimeExit::Shutdown),
+                is_clean: true,
             }
         ));
         let events = log.snapshot();
@@ -2862,6 +2841,7 @@ mod tests {
             exit,
             DhtCrawlerPipelineExit::ShutdownBeforeStart {
                 runtime: Ok(DhtRuntimeExit::Shutdown),
+                is_clean: true,
             }
         ));
         assert_eq!(pool.size(), 0);
@@ -3081,6 +3061,7 @@ mod tests {
                 exit,
                 DhtCrawlerPipelineExit::ShutdownBeforeStart {
                     runtime: Ok(DhtRuntimeExit::Shutdown),
+                    is_clean: true,
                 }
             ));
             let stopped = observability.snapshot();

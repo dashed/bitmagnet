@@ -237,7 +237,7 @@ fn small(number: u64) -> i32 {
     i32::try_from(number).unwrap_or(i32::MAX)
 }
 
-fn known(status: QueueJobStatus) -> Status {
+pub(super) fn known(status: QueueJobStatus) -> Status {
     match status {
         QueueJobStatus::Failed => Status::Failed,
         QueueJobStatus::Pending => Status::Pending,
@@ -246,7 +246,7 @@ fn known(status: QueueJobStatus) -> Status {
     }
 }
 
-fn shown(status: Status) -> QueueJobStatus {
+pub(super) fn shown(status: Status) -> QueueJobStatus {
     match status {
         Status::Failed => QueueJobStatus::Failed,
         Status::Pending => QueueJobStatus::Pending,

@@ -13,6 +13,7 @@ mod caller;
 mod cases;
 #[path = "../consume/mod.rs"]
 mod consume;
+mod cover;
 mod database;
 mod drive;
 mod due_drive;

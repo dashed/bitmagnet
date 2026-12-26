@@ -180,7 +180,7 @@ def vague(text):
 
 def sorted_out(guarantee, lines):
     """The lines that count for the guarantee, as (line, what it is about, whether it holds), those that do
-    not and why, and what is wrong with `evidence`, `elsewhere` and `runs`."""
+    not and why, and what is wrong with `evidence`, `elsewhere`, `runs` and `asks`."""
     counted, others, wrong = [], {}, []
     patterns, elsewhere = guarantee.get("evidence", []), guarantee.get("elsewhere", {})
     for pattern in patterns:
@@ -208,10 +208,11 @@ def sorted_out(guarantee, lines):
             wrong.append(f"`{pattern}` is in `elsewhere`, but not in `evidence`, or it is about this")
         if vague(why):
             wrong.append(f"`elsewhere` has to say why `{pattern}` counts here")
-    for pattern in guarantee.get("runs", {}):
-        why = "it is in `runs`, but not in `evidence`" if pattern not in patterns else others.get(pattern)
-        if why:
-            wrong.append(f"`{pattern}` does not count: {why}")
+    for field in ("runs", "asks"):
+        for pattern in guarantee.get(field, {}):
+            why = f"it is in `{field}`, but not in `evidence`" if pattern not in patterns else others.get(pattern)
+            if why:
+                wrong.append(f"`{pattern}` does not count: {why}")
     return counted, others, wrong
 
 
@@ -432,6 +433,8 @@ def page(guarantees, abstractions, spare, lines):
             ("Specification", ", ".join(f"`{path}`" for path in guarantee.get("spec", []))),
             ("Evidence", named(line for line in guarantee.get("evidence", [])
                                if line not in others and line not in elsewhere) or "none that gives a level"),
+            ("Asks the real server for", named(dict.fromkeys(
+                route for asked in guarantee.get("asks", {}).values() for route in asked))),
             ("Evidence from elsewhere", "; ".join(f"`{line}`: {why}" for line, why in elsewhere.items())),
             ("Runs too, and counts for no level", named(others)),
             ("Proven", "; ".join(f"{says} (`{line}`)" for line, says in guarantee.get("states", {}).items())),
@@ -496,7 +499,8 @@ def faults(lines, sources):
         """The entry with these claims, and with none of those that it has today: they must not hide a fault."""
         def plant(at):
             one = next(one for one in at["guarantee"] if one["id"] == name)
-            for claim in ("levels", "evidence", "controls", "planted", "states", "unproven", "elsewhere", "runs"):
+            for claim in ("levels", "evidence", "controls", "planted", "states", "unproven", "elsewhere", "runs",
+                          "asks"):
                 one.pop(claim, None)
             one.update(claims)
         return plant
@@ -551,6 +555,40 @@ def faults(lines, sources):
                       "PgDhtTorrentBatchWriter": "does not use `PgDhtTorrentBatchWriter`"}.items():
         yield why, on("crawler-save", levels=[3], evidence=["generated crawler_histories"],
                       runs={"generated crawler_histories": item})
+
+    # A comparison over HTTP that says nothing about its owner.
+    listed, real = "generated queue_jobs_parity", "POST /api/queue/jobs"
+
+    def over_http(*asked, line=listed, **claims):
+        def plant(at):
+            at["lines"].setdefault(line, True)
+            on("queue-job-list", **{"levels": [3], "evidence": [line], "asks": {line: list(asked)},
+                                    "planted": ["planted/jobs.toml"], **claims})(at)
+        return plant
+    # No route table has the path, or it has it for another method.
+    for route in "POST /api/queue/nothing", "GET /api/queue/jobs":
+        yield f"bitmagnet-api has no `{route}`", over_http(real, route)
+    yield "`asks` names no request", over_http()
+    # Another test of the same program asks for this one.
+    yield "the file with this test does not ask for `/api/torrents/files`", over_http(
+        real, "POST /api/torrents/files")
+    # It has the routes of the crate, but the answers are made up.
+    yield "`requests` does not start the program bitmagnet-api", over_http(
+        real, line="test requests::an_empty_request_is_for_the_newest_torrents")
+    # No bug, those in a file of another owner, and those that only another test has noticed.
+    unnoticed = "that this very line notices"
+    yield unnoticed, over_http(real, planted=[])
+    yield unnoticed, over_http(real, owner=["bitmagnet-rs/crates/bitmagnet-service/src/health.rs"])
+    yield unnoticed, over_http(real, line="test go_parity::jobs::a_job_that_is_kept_for_days_hides_no_other")
+    yield "it is in `asks`, but not in `evidence`", over_http(real, evidence=[])
+
+    # The API tests use the campaign crate directly. Only the tests of the search query crate
+    # need bitmagnet-diff, so a passing API comparison cannot cover it.
+    comparison = "test go_parity::both_find_the_same_torrents"
+    yield "level 3 says nothing about bitmagnet-diff", on(
+        "crawler-save", levels=[3], evidence=[comparison], runs={comparison: "Refusal"},
+        owner=["bitmagnet-rs/crates/bitmagnet-campaign/src/lib.rs",
+               "bitmagnet-rs/crates/bitmagnet-diff/src/lib.rs"])
 
     # Reasons that are none.
     borrowed = "driver lost_replies::real_worker"
@@ -638,6 +676,10 @@ def controls(file, lines, sources):
 
     before = found({**file, "sources": sources, "lines": lines, "calls": forbidden()})
     yield from (f"Without a planted fault: {one}" for one in before)
+    whole = "test whole_crawler::both_crawlers_save_the_same_torrents"
+    for crate in ("bitmagnet-crawler-network", "bitmagnet-commit-trace"):
+        if crate not in evidence.crates_run(whole):
+            yield f"{whole} is missing its direct test dependency {crate}"
     for campaign, ended in SAY_NOTHING.items():
         if evidence.judged(campaign, ended) is not None:
             yield f"PLANTED AND NOT FOUND: `{campaign}  {ended}` counts for something"

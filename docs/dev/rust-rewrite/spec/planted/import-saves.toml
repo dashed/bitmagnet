@@ -44,9 +44,10 @@ caught_by = [
 
 [[bugs]]
 name = "a new date asks for no job"
-file = "crates/bitmagnet-importer/src/save.rs"
+file = "crates/bitmagnet-importer/src/rows.rs"
 edits = [
-  { old = "changed.extend(rows.save_links(tx, self.import).await.map_err(refused)?);", new = "changed.extend(rows.save_links(tx, self.import).await.map_err(refused)?.into_iter().take(0));" },
+  { old = "INSERT INTO torrents_torrent_sources AS old", new = "WITH w AS (INSERT INTO torrents_torrent_sources AS old" },
+  { old = "RETURNING info_hash\",\n        )\n        .bind(import)", new = "RETURNING info_hash) SELECT info_hash FROM w WHERE false\",\n        )\n        .bind(import)" },
 ]
 caught_by = [
   { program = "pg", test = "cases::a_torrent_that_is_there_keeps_its_row_and_its_numbers", message = '"jobs": Number(0)' },
@@ -54,9 +55,10 @@ caught_by = [
 
 [[bugs]]
 name = "a new hint asks for no job"
-file = "crates/bitmagnet-importer/src/save.rs"
+file = "crates/bitmagnet-importer/src/rows.rs"
 edits = [
-  { old = "changed.extend(rows.save_hints(tx).await.map_err(refused)?);", new = "changed.extend(rows.save_hints(tx).await.map_err(refused)?.into_iter().take(0));" },
+  { old = "INSERT INTO torrent_hints AS old", new = "WITH w AS (INSERT INTO torrent_hints AS old" },
+  { old = "RETURNING info_hash\",\n        )\n        .bind(Vec::from_iter(self.hints", new = "RETURNING info_hash) SELECT info_hash FROM w WHERE false\",\n        )\n        .bind(Vec::from_iter(self.hints" },
 ]
 caught_by = [
   { program = "pg", test = "cases::a_torrent_that_is_there_keeps_its_row_and_its_numbers", message = '"content_type": String("music"), "jobs": Number(0)' },

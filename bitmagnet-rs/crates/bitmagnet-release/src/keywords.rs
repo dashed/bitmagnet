@@ -222,7 +222,7 @@ impl KeywordsLexer {
 /// Port of `NewRexTokensFromKeywords`: compile each keyword to its group
 /// pattern, de-duplicating repeated keywords (Go's `usedKeywords` set) while
 /// preserving first-seen order.
-pub fn rex_tokens_from_keywords(kws: &[&str]) -> Result<Vec<String>, KeywordError> {
+pub(crate) fn rex_tokens_from_keywords(kws: &[&str]) -> Result<Vec<String>, KeywordError> {
     if kws.is_empty() {
         return Err(KeywordError::NoKeywords);
     }

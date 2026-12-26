@@ -195,6 +195,7 @@ NO_GO = ["bitmagnet-rs/*", "bitmagnet-lean/*", "bitmagnet-proofs/*", "docs/*",
          ".github/workflows/*", "AGENTS.md", "CLAUDE.md", "FORK_WORKFLOW.md", "README.md"]
 # What they do read there.
 GO_ALL_THE_SAME = [
+    "docs/dev/rust-rewrite/torrent-writers.md",  # internal/queue checks the inventory.
     "bitmagnet-rs/proto/*",  # `generated` makes Go code from it.
     "bitmagnet-rs/crates/bitmagnet-tmdb/src/go_status_text.tsv",  # internal/tmdb tests it.
     "bitmagnet-rs/fixtures/dht_runtime_lifecycle.json",  # tools/parity tests it.
@@ -449,7 +450,9 @@ PATHS = [
     (["bitmagnet-rs/README.md", "go.sum"], GO_JOBS, ["go"]),
     (["migrations/00001_init.sql"], GO_JOBS, ["go"]),
     (["testdata/parity/dht/health.jsonl"], GO_JOBS, ["go"]),
-    # Go reads these three, although they are the Rust port's.
+    # Go also reads these files of the Rust port.
+    (["docs/dev/rust-rewrite/torrent-writers.md"], GO_JOBS, ["go"]),
+    (["docs/dev/rust-rewrite/assurance.md"], [], []),
     (["bitmagnet-rs/proto/bitmagnet/search.proto"], GO_JOBS, ["go"]),
     (["bitmagnet-rs/crates/bitmagnet-tmdb/src/go_status_text.tsv"], GO_JOBS, ["go"]),
     (["bitmagnet-rs/fixtures/dht_runtime_lifecycle.json"], GO_JOBS, ["go"]),

@@ -24,6 +24,7 @@ mod batch_handler;
 mod batch_pg;
 mod claim;
 mod cleanup;
+mod cover;
 mod error_text;
 mod id;
 mod job;
@@ -44,6 +45,7 @@ pub use batch::{BatchPlan, BatchPlanError, BatchPlanner, BatchSelection};
 pub use batch_handler::{BatchHandleError, BatchReport, PlannedBatch};
 pub use claim::Claim;
 pub use cleanup::Cleanup;
+pub use cover::{AfterCommit, NotCovered};
 pub use error_text::without_url_queries;
 pub use id::ProtocolId;
 pub use job::{

@@ -6,32 +6,35 @@
 
 use std::collections::BTreeMap;
 
-use bitmagnet_db::OpenTransaction;
+use bitmagnet_db::place::{Deletions, Filter, Torrents};
+use bitmagnet_db::{BoundedError, OpenTransaction, Write};
 use bitmagnet_model::InfoHash;
 use chrono::{DateTime, Utc};
 use sqlx::Row as _;
 
-use crate::filter::{block, BlockError, DELETE_SQL};
+use crate::filter::{block, BlockError};
+use crate::versions::{delete_held, lock_sources};
 
-/// What became of torrents that a user has seen.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DeletedSeen {
-    /// None of those that the user saw is there any more. This many went with this transaction, and their hashes
-    /// are blocked. The others were gone before, and that was for whoever deleted them.
-    Gone(usize),
-    /// These are there, and are not the ones that the user saw. Nothing was written, for the others
-    /// neither.
+/// Why torrents that a user has seen were not deleted. Nothing was written, for the others neither.
+#[derive(Debug, thiserror::Error)]
+pub enum NotDeleted {
+    /// These are there, and are not the ones that the user saw.
+    #[error("{} torrents are not those that were seen", .0.len())]
     Replaced(Vec<InfoHash>),
+    /// Somebody is writing a source of these. That doesn't take long, so another try can delete them.
+    #[error("a source of {} torrents is being written", .0.len())]
+    Busy(Vec<InfoHash>),
+    /// PostgreSQL, or the way to it, failed.
+    #[error(transparent)]
+    Failed(#[from] BlockError),
 }
 
-/// The torrent comes last, as in [`crate::UnchangedTorrents`]. This waits for whoever writes one: a
-/// user wants it gone, whatever it is.
-const LOCK_SQL: [&str; 2] = [
-    "SELECT FROM public.torrent_contents WHERE info_hash = ANY($1::bytea[]) \
-     ORDER BY info_hash, id FOR UPDATE",
-    "SELECT FROM public.torrent_hints WHERE info_hash = ANY($1::bytea[]) \
-     ORDER BY info_hash FOR UPDATE",
-];
+impl From<BoundedError> for NotDeleted {
+    fn from(error: BoundedError) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
 /// A time can be infinite in PostgreSQL, and then nobody can have seen it.
 const LOCK_AND_COMPARE_SQL: &str = "SELECT t.info_hash, t.created_at = seen.created_at AS is_same \
      FROM public.torrents t \
@@ -39,38 +42,63 @@ const LOCK_AND_COMPARE_SQL: &str = "SELECT t.info_hash, t.created_at = seen.crea
      ORDER BY t.info_hash FOR UPDATE OF t";
 
 /// Deletes these torrents if each is still the one that was created at its time, and blocks their
-/// hashes. It is the last step of `transaction`: whoever has that only commits it, or rolls it back if
-/// a torrent was replaced.
+/// hashes. Whoever commits gets the number of those that went. The others were gone before, and to
+/// block them was for whoever deleted them.
 ///
-/// The transaction must be `READ COMMITTED`. The role needs the rights of a deletion, see
-/// [`crate::BlockStep`].
+/// This waits for whoever writes one of the torrents: a user wants it gone, whatever it is. From then
+/// on nobody else can write what hangs on it, but for its sources, for which it does not wait.
+///
+/// The role needs the rights of a deletion, see [`crate::BlockStep`].
 ///
 /// # Errors
 ///
-/// Nothing may be committed after one.
+/// The transaction is rolled back.
 pub async fn delete_seen(
+    write: Write,
+    seen: &BTreeMap<InfoHash, DateTime<Utc>>,
+) -> Result<Write<Filter, usize>, NotDeleted> {
+    let held = write.without_a_job(Torrents, async |transaction, ()| {
+        lock_and_compare(transaction, seen).await
+    });
+    let deleted = held
+        .await?
+        .step(Deletions, async |mut transaction, held: Vec<InfoHash>| {
+            let busy = lock_sources(&mut transaction, &held)
+                .await
+                .map_err(BlockError::Hold)?;
+            if !busy.is_empty() {
+                return Err(NotDeleted::Busy(busy.into_iter().collect()));
+            }
+            delete_held(&mut transaction, &held).await?;
+            Ok(held)
+        });
+    let blocked = deleted
+        .await?
+        .step(Filter, async |transaction, deleted: Vec<InfoHash>| {
+            if !deleted.is_empty() {
+                block(transaction, &deleted.iter().copied().collect()).await?;
+            }
+            Ok::<_, NotDeleted>(deleted.len())
+        });
+    blocked.await
+}
+
+/// Locks those of these torrents that are there, if each is the one that was seen.
+async fn lock_and_compare(
     mut transaction: OpenTransaction<'_>,
     seen: &BTreeMap<InfoHash, DateTime<Utc>>,
-) -> Result<DeletedSeen, BlockError> {
+) -> Result<Vec<InfoHash>, NotDeleted> {
     let (hashes, created_at): (Vec<&[u8]>, Vec<_>) = seen
         .iter()
         .map(|(hash, created_at)| (hash.as_slice(), *created_at))
         .unzip();
-    for lock in LOCK_SQL {
-        sqlx::query(lock)
-            .bind(&hashes)
-            .execute(&mut *transaction)
-            .await
-            .map_err(BlockError::delete)?;
-    }
     let rows = sqlx::query(LOCK_AND_COMPARE_SQL)
         .bind(&hashes)
         .bind(created_at)
         .fetch_all(&mut *transaction)
         .await
-        .map_err(BlockError::delete)?;
-    let mut same = Vec::new();
-    let mut replaced = Vec::new();
+        .map_err(BlockError::Hold)?;
+    let (mut same, mut replaced) = (Vec::new(), Vec::new());
     for row in rows {
         let hash = InfoHash::from_slice(row.get("info_hash")).expect("a hash that we asked for");
         if row.get("is_same") {
@@ -79,20 +107,9 @@ pub async fn delete_seen(
             replaced.push(hash);
         }
     }
-    if !replaced.is_empty() {
-        return Ok(DeletedSeen::Replaced(replaced));
+    if replaced.is_empty() {
+        Ok(same)
+    } else {
+        Err(NotDeleted::Replaced(replaced))
     }
-    // Only what is locked. Another one with the same hash can be there since.
-    for hash in &same {
-        sqlx::query(DELETE_SQL)
-            .bind(hash.as_slice())
-            .execute(&mut *transaction)
-            .await
-            .map_err(BlockError::delete)?;
-    }
-    let gone = same.len();
-    if gone > 0 {
-        block(transaction, &same.into_iter().collect()).await?;
-    }
-    Ok(DeletedSeen::Gone(gone))
 }

@@ -2,9 +2,11 @@
 
 A line counts for a guarantee only if it is about it: about its specification, or about the code of its
 owner. The name of the line says that. For a test that has no such name, the guarantee says what of the
-owner it runs. A line counts as a control only if something ran and was refused.
+owner it runs, or what it asks a real server that has the owner in it. A line counts as a control only if
+something ran and was refused.
 """
 
+import json
 import posixpath
 import re
 import tomllib
@@ -60,11 +62,15 @@ def built_from(crate):
     """The crates of the workspace that end up in a program, with itself."""
     if crate == WEB:
         return {WEB}
-    manifest = CRATES / crate / "Cargo.toml"
-    if not manifest.exists():
+    if not (CRATES / crate / "Cargo.toml").exists():
         return set()
-    names = tomllib.loads(manifest.read_text()).get("dependencies", {})
-    return {crate}.union(*(built_from(name) for name in names if (CRATES / name).is_dir()))
+    return {crate}.union(*map(built_from, needs(crate, "dependencies")))
+
+
+def needs(crate, table):
+    """The crates of the workspace that a table of its Cargo.toml names."""
+    names = tomllib.loads((CRATES / crate / "Cargo.toml").read_text()).get(table, {})
+    return [name for name in names if (CRATES / name).is_dir()]
 
 
 def crates_of(owner):
@@ -163,26 +169,43 @@ def test_programs():
     return programs
 
 
+def test_module(file):
+    """The module that a Rust file is, as its tests name it, also one in `tests`."""
+    if found := re.fullmatch(r"[\w-]+/tests/(.+)\.rs", str(file.relative_to(CRATES))):
+        return "::".join(part for part in found[1].split("/") if part not in ("main", "mod"))
+    return module_of(file.relative_to(ROOT))
+
+
+def having(campaign, files):
+    """Those of the files that have this test or this property themselves."""
+    kind, _, name = campaign.partition(" ")
+    if kind == "test":
+        return [file for file in files if test_module(file) == name.rpartition("::")[0]]
+    # A property says its name to Ephyra, and `NAME::VARIANT` is the same one for other code.
+    says = rf'(?:\.name|\bconfig)\(\s*"{re.escape(name.partition("::")[0])}"'
+    return [file for file in files if re.search(says, file.read_text())]
+
+
 @cache
 def behind(campaign):
     """(program, crate, files) of a `test` or a `generated` line. In a library, only the file that has it."""
     kind, _, name = campaign.partition(" ")
     found = []
     for program, (crate, files) in test_programs().items():
-        if kind == "test":
-            module = name.rpartition("::")[0]
-            if module.partition("::")[0] != program:
-                continue
-            here = [file for file in files if module_of(file.relative_to(ROOT)) == module]
-        else:
-            # A property says its name to Ephyra, and `NAME::VARIANT` is the same one for other code.
-            says = rf'(?:\.name|\bconfig)\(\s*"{re.escape(name.partition("::")[0])}"'
-            here = [file for file in files if re.search(says, file.read_text())]
+        if kind == "test" and name.partition("::")[0] != program:
+            continue
+        here = having(campaign, files)
         is_library = crate.replace("-", "_") == program
         if here or (kind == "test" and not is_library):
             found.append((program, crate, here if is_library else files))
     # If two have the name, nobody can tell which one ran.
     return found[0] if len(found) == 1 else (None, None, [])
+
+
+def code(files):
+    """What Rust files say, without their comments."""
+    text = "\n".join(re.sub(r"(?:^|\s)//.*", "", line) for file in files for line in file.read_text().splitlines())
+    return re.sub(r"/\*.*?\*/", "", text, flags=re.S)
 
 
 ITEM = re.compile(r"^pub(?:\([a-z]+\))? (?:const |async |unsafe )*"
@@ -199,16 +222,51 @@ def not_run(campaign, item, owner):
         item = Path(item).name
     elif not any(item in ITEM.findall((ROOT / path).read_text()) for path in owner if module_of(path)):
         return f"no file of its `owner` offers `{item}`"
-    text = "\n".join(line for file in files for line in file.read_text().splitlines()
-                     if not line.lstrip().startswith("//"))
     # To name something in a `use` is not to use it.
-    text = re.sub(r"^\s*(?:pub )?use [^;]*;", "", text, flags=re.M)
+    text = re.sub(r"^\s*(?:pub )?use [^;]*;", "", code(files), flags=re.M)
     return None if re.search(rf"\b{re.escape(item)}\b", text) else f"`{program}` does not use `{item}`"
+
+
+@cache
+def routes(crate):
+    """What a server answers, such as `GET /api/version`. The tests of its crate compare this file with the
+    routes of the program."""
+    file = CRATES / crate / "openapi.json"
+    paths = json.loads(file.read_text())["paths"] if file.is_file() else {}
+    return {f"{method.upper()} {path}" for path, methods in paths.items() for method in methods}
+
+
+def not_asked(campaign, asked, guarantee):
+    """Why the test doesn't ask the real server for each of these routes, or why nothing shows that the owner
+    answers there. Many files are behind a route, so that takes a bug in the owner that this very test has
+    noticed."""
+    program, crate, files = behind(campaign)
+    if not files:
+        return "no Rust test has this name, or more than one"
+    if not asked:
+        return "`asks` names no request"
+    for route in asked:
+        if route not in routes(crate):
+            return f"{crate} has no `{route}`"
+    # Cargo gives a test this only for a program of its own crate.
+    if f'"CARGO_BIN_EXE_{crate}"' not in code(files):
+        return f"`{program}` does not start the program {crate}"
+    # What only the tests need is not in it.
+    if without := sorted(crates_of(guarantee["owner"]) - built_from(crate)):
+        return f"the program {crate} is built without {', '.join(without)}"
+    # Another test of the program can ask for it, so the program as a whole says nothing.
+    text = code(having(campaign, files))
+    for path in (route.partition(" ")[2] for route in asked):
+        if not re.search(rf'["}}]{re.escape(path)}"', text):
+            return f"the file with this test does not ask for `{path}`"
+    if not any(noticed(listed, guarantee["owner"], [campaign]) for listed in guarantee.get("planted", [])):
+        return "no list in `planted` has a bug in its `owner` that this very line notices"
+    return None
 
 
 def source(campaign, guarantee):
     """(what the line is about, nothing), or (nothing, why it is not about this guarantee). A control has to
-    be about the same as what it is a control for: a specification, a module, a crate or a test program."""
+    be about the same as what it is a control for: a specification, a module, a crate, a test program or a route."""
     kind, _, name = campaign.partition(" ")
     owner, specs = guarantee["owner"], guarantee.get("spec", [])
     crates, top = crates_of(owner), re.split(r"::|/", name)[0]
@@ -239,7 +297,11 @@ def source(campaign, guarantee):
         if fnmatchcase(campaign, pattern):
             why = not_run(campaign, item, owner)
             return (None, why) if why else (behind(campaign)[0], None)
-    return None, "`runs` does not say what of its `owner` this runs"
+    for pattern, asked in guarantee.get("asks", {}).items():
+        if fnmatchcase(campaign, pattern):
+            why = not_asked(campaign, asked, guarantee)
+            return (None, why) if why else (", ".join(asked), None)
+    return None, "neither `runs` nor `asks` says what of its `owner` this runs"
 
 
 def crates_run(campaign):
@@ -247,7 +309,11 @@ def crates_run(campaign):
     kind, _, name = campaign.partition(" ")
     if kind == "driver":
         return driven(name)
-    return built_from(behind(campaign)[1] or "") if kind in ("generated", "test") else set()
+    if kind not in ("generated", "test") or not (crate := behind(campaign)[1]):
+        return set()
+    # Cargo builds a test with what only the tests of its own crate need, and not with what those of the
+    # crates below need.
+    return built_from(crate).union(*map(built_from, needs(crate, "dev-dependencies")))
 
 
 # Lists of planted bugs. A bug is (its file, the lines that notice it).

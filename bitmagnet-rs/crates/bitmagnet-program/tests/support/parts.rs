@@ -42,7 +42,7 @@ pub(crate) fn the_program_ends_with<F>(
         let ended = ended.recv_timeout(Duration::from_secs(60));
         let (code, log) = ended.expect("the program does not go on without its part");
         assert_eq!(code, ExitCode::FAILURE, "{log}");
-        let reason = format!("reason: PartEnded({what:?})");
+        let reason = format!("reason={what} ended by itself");
         assert!(log.contains(&reason), "panics: {panics}\n{log}");
     }
 }

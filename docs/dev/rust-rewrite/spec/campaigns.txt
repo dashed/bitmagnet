@@ -534,6 +534,14 @@ model program_frame::bug_waits_for_clients_that_are_the_work              invari
 model program_frame::bug_says_clean_for_work_that_it_cut                  invariant State::a_clean_report_is_true
 model program_frame::bug_one_request_ends_all                             invariant State::one_request_ends_no_other
 
+model program_settings::program                                           ok
+model program_settings::bug_runs_with_a_bad_value                         invariant State::it_runs_only_with_good_settings
+model program_settings::bug_shows_the_value                               invariant State::it_shows_no_value
+model program_settings::bug_refuses_everything                            invariant State::it_names_a_bad_setting
+model program_settings::bug_names_another_setting                         invariant State::it_names_a_bad_setting
+model program_settings::bug_takes_empty_for_bad                           invariant State::it_names_a_bad_setting
+model program_settings::bug_prefers_the_variable                          invariant State::it_runs_only_with_good_settings
+
 model queue_ownership::guarded_rollout                                    ok
 model queue_ownership::bug_wrong_order                                    invariant State::queue_is_served
 model queue_ownership::bug_wrong_order_strands_a_job                      property State::every_job_settles
@@ -725,6 +733,10 @@ model deletion_locks::known_limit_go_has_an_order_of_its_own              deadlo
 model deletion_locks::bug_rows_in_any_order                               deadlock
 model deletion_locks::bug_the_filter_before_a_torrent                     deadlock
 model deletion_locks::bug_the_filter_before_a_torrent_beside_go           deadlock
+model deletion_locks::beside_an_importer                                  ok
+model deletion_locks::bug_the_hints_before_the_torrents                   deadlock
+model deletion_locks::bug_the_hints_before_the_torrents_beside_go         deadlock
+model deletion_locks::known_limit_an_importer_of_go                       deadlock
 
 model lock_order::ordered                             ok
 model lock_order::ordered_three_kinds                 ok
@@ -783,7 +795,10 @@ model stable_filter::bug_a_writer_undoes_another                          invari
 
 model shared_filter::shared_filter                                        ok
 model shared_filter::shared_by_two_of_ours                                ok
+model shared_filter::what_can_wait                                        ok
+model shared_filter::driven_after_a_failure                               ok in only 30 states
 model shared_filter::bug_go_deletes_later_what_failed                     invariant State::what_failed_is_left_alone
+model shared_filter::bug_skips_the_write_after_a_failure                  property State::what_can_wait_is_blocked_in_the_end
 model shared_filter::known_limit_a_torrent_is_saved_while_it_is_blocked   step_property State::what_was_blocked_is_gone
 
 model index_follow::pages                                                 ok
@@ -839,6 +854,11 @@ model user_changes::driven                                       ok
 model user_changes::driven_as_before                             ok
 model user_changes::endpoints                                    ok
 model user_changes::an_import_meets_a_job                        ok
+model user_changes::a_tag_is_saved                               ok
+model user_changes::a_failed_job_is_due_again                    ok
+model user_changes::no_job_for_a_missing_torrent                 ok
+model user_changes::no_tag_on_a_missing_torrent                  ok
+model user_changes::an_import_survives_a_repeated_deletion       ok
 model user_changes::purge_skips                                  ok
 model user_changes::reprocess_queues                             ok
 model user_changes::bug_a_worker_writes_blindly                  invariant State::a_deleted_torrent_stays_away
@@ -1237,6 +1257,10 @@ driver ensure_job::bug_real_ensure_job_only_inserts            works  diverges
 driver ensure_job::bug_real_ensure_job_only_inserts_beside_go  works  diverges
 driver ensure_job::bug_real_ensure_job_does_nothing            works  diverges at State::calls in caller
 
+driver program_settings::parquet                                            works  ok in 60 runs, 3 of 3 actions
+driver program_settings::bug_parquet_refuses_everything                     works  diverges
+driver program_settings::bug_parquet_runs_with_anything                     works  diverges
+
 driver job_due_now::real_due_now                           works  ok in 60 runs, 6 of 6 actions
 driver job_due_now::real_due_now_beside_go                 works  ok in 60 runs, 6 of 6 actions
 driver job_due_now::bug_real_pull_before_the_look          works  diverges at State::looks in caller
@@ -1316,11 +1340,14 @@ driver refused_settles::bug_forgets_it_at_once                    works  diverge
 driver refused_settles::bug_leaves_it_alone_for_ever              works  diverges at State::polls in tried
 driver refused_settles::bug_gives_it_up                           works  diverges at State::polls in waiting
 
-driver shared_filter::ours_and_go                                 works  ok in 30 runs, 8 of 8 actions
-driver shared_filter::two_of_ours                                 works  ok in 30 runs, 8 of 8 actions
+driver shared_filter::ours_and_go                                 works  ok in 30 runs, 10 of 10 actions
+driver shared_filter::two_of_ours                                 works  ok in 30 runs, 9 of 10 actions
+    never State::can_wait: ours has nothing that can wait
+driver shared_filter::go_after_a_failure                          works  ok in 10 runs, 5 of 5 actions
 driver shared_filter::bug_reads_before_the_wait                   works  diverges
 driver shared_filter::bug_takes_the_filter_first                  works  diverges
 driver shared_filter::bug_keeps_what_failed                       works  diverges
+driver shared_filter::bug_skips_the_write_after_a_failure         works  diverges
 driver shared_filter::bug_refuses_everything                      works  refused_enabled at State::begin
 
 driver lock_order::transactions_in_order                   works  ok in 40 runs, 4 of 5 actions
@@ -1823,10 +1850,16 @@ driver user_changes::real_endpoints       works  ok in 30 runs, 12 of 15 actions
     never State::ask_again, State::find, State::save: there is no crawler here, and a purge leaves nothing below 10,000 jobs, see changes_pg::a_purge_deletes_what_matches_and_nobody_has
 driver user_changes::the_endpoints_beside_an_import  works  ok in 5 runs, 7 of 9 actions
     never State::ask_again, State::save: there is no crawler here, and nobody purges
+driver user_changes::a_tag_is_saved                          works  ok in 5 runs, 3 of 3 actions
+driver user_changes::a_failed_job_is_due_again               works  ok in 5 runs, 5 of 5 actions
+driver user_changes::no_job_for_a_missing_torrent            works  ok in 5 runs, 3 of 3 actions
+driver user_changes::no_tag_on_a_missing_torrent             works  ok in 5 runs, 3 of 3 actions
+driver user_changes::an_import_survives_a_repeated_deletion  works  ok in 5 runs, 5 of 5 actions
 driver user_changes::bug_real_endpoints_only_read  works  diverges at State::send in requests
 
 # What a search that is over leaves behind in PostgreSQL.
 test limit_pg::after_the_answer_no_search_still_runs  ok
+test limit_pg::the_name_and_file_count_are_from_one_snapshot  ok
 test limit_pg::a_page_is_found_while_all_other_connections_are_busy  ok
 
 # A page of a search has two statements, and both have to find the same.
@@ -1838,8 +1871,11 @@ test bitmagnet_search_query::search::both_ways::both_ways_have_the_same_page  ok
 test bitmagnet_search_query::search::both_ways::only_the_first_way_follows_the_order  ok
 
 # What one change of the web app does alone.
+test changes_pg::a_deletion_and_a_scrape_never_wait_for_each_other  ok
 test changes_pg::a_deletion_takes_the_torrents_that_were_seen_and_blocks_them  ok
 test changes_pg::a_deletion_looks_after_it_has_waited  ok
+test changes_pg::a_deletion_has_no_hint_while_it_waits_for_a_torrent  ok
+test changes_pg::a_deletion_that_meets_an_importer_of_go_starts_again  ok
 test changes_pg::tags_change_on_all_torrents_or_on_none                 ok
 test changes_pg::two_that_set_the_tags_leave_those_of_one               ok
 test changes_pg::a_tag_is_taken_away_beside_a_deletion                 ok
@@ -1853,6 +1889,12 @@ test changes_pg::a_change_that_loses_a_deadlock_starts_again            ok
 test changes_pg::the_web_app_changes_what_it_means_to                   ok
 
 # Ephyra, with the JSON API beside Go's GraphQL server.
+generated metrics_parity  passed 300 tests, seed 20261225
+    reached a torrent that came back after exactly an hour; buckets of one day; buckets of one hour
+    reached buckets of one minute; jobs by time and queue; jobs in several buckets
+    reached jobs that have not run; jobs that waited; new torrents; no job; no torrent
+    reached torrents of a long time; torrents that were there before; torrents until now
+    reached two jobs in a bucket
 generated queue_jobs_parity  passed 300 tests, seed 20261225
     reached a job that has not run; a page after the last job
     reached a queue that is asked for and has no job; another page of jobs; jobs by createdAt
@@ -1873,17 +1915,18 @@ generated search_parity  passed 500 tests, seed 20261224
     reached videoResolution filters alone; videoSource counts; videoSource filters
     reached videoSource filters alone
 generated torrent_parity  passed 300 tests, seed 20261225
-    reached a film with links, collections and votes; a page after the last file
-    reached a tag that several torrents have; a torrent with two contents; another page of files
-    reached as many tags as there may be; files by extension; files by index; files by path
-    reached files by size; files on the page; files that are level; files: multi; files: no_info
-    reached files: over_threshold; files: single; more files than are listed; no tag
-    reached nobody has looked at the torrent; nobody knows how many files; tags that are level
-    reached the last page of several
+    reached a film with links, collections and votes; a number that only the list has
+    reached a page after the last file; a tag that several torrents have
+    reached a torrent with two contents; another page of files; as many tags as there may be
+    reached files by extension; files by index; files by path; files by size; files on the page
+    reached files that are level; files: multi; files: no_info; files: over_threshold
+    reached files: single; more files than are listed; no tag; nobody has looked at the torrent
+    reached nobody knows how many files; tags that are level; the last page of several
 test go_parity::both_find_the_same_torrents  ok
 test go_parity::health::it_passes_on_what_go_says  ok
 test go_parity::jobs::a_job_that_is_kept_for_days_hides_no_other  ok
 test go_parity::jobs::both_list_the_same_jobs  ok
+test go_parity::metrics::both_count_the_same  ok
 test go_parity::reads::both_know_the_same_about_a_torrent  ok
 test go_parity::lists::many_large_lists_at_once_do_not_fill_the_memory  ok
 test go_parity::lists::rows_have_the_limit_in_bytes_as_well  ok
@@ -2350,19 +2393,20 @@ harness bitmagnet_dht::inbound::any_message_proofs::the_text_of_any_number_stays
 harness bitmagnet_dht::scrape::proofs::an_index_sets_its_own_bit_and_no_other        4 covers
 harness bitmagnet_dht::scrape::proofs::only_strings_of_256_bytes_are_scrape_filters  3 covers
 
-harness bitmagnet_dht_crawler::course::proofs::a_course_begins_in_a_possible_state_and_has_told_nothing             1 covers
-harness bitmagnet_dht_crawler::course::proofs::a_course_goes_only_forward                                           2 covers
-harness bitmagnet_dht_crawler::course::proofs::a_stop_begins_once_with_the_first_thing_that_ends_the_crawler        2 covers
-harness bitmagnet_dht_crawler::course::proofs::each_order_is_given_once                                             5 covers
-harness bitmagnet_dht_crawler::course::proofs::it_is_over_exactly_when_everything_has_ended                         2 covers
-harness bitmagnet_dht_crawler::course::proofs::it_is_ready_exactly_while_all_parts_have_started_and_none_has_ended  1 covers
-harness bitmagnet_dht_crawler::course::proofs::it_knows_what_has_happened                                           3 covers
-harness bitmagnet_dht_crawler::course::proofs::nothing_is_dropped_without_a_reason                                  2 covers
-harness bitmagnet_dht_crawler::course::proofs::the_first_queue_is_closed_exactly_when_the_maintenance_has_ended     1 covers
-harness bitmagnet_dht_crawler::course::proofs::the_network_is_told_to_end_exactly_after_all_parts_have              1 covers
-harness bitmagnet_dht_crawler::course::proofs::what_is_said_twice_changes_nothing                                   1 covers
-harness bitmagnet_dht_crawler::course::proofs::whatever_happens_leads_to_a_possible_state                           2 covers
-harness bitmagnet_dht_crawler::course::proofs::whatever_still_runs_has_been_told_to_end                             3 covers
+harness bitmagnet_dht_crawler::course::proofs::a_course_begins_in_a_possible_state_and_has_told_nothing                    1 covers
+harness bitmagnet_dht_crawler::course::proofs::a_course_goes_only_forward                                                  2 covers
+harness bitmagnet_dht_crawler::course::proofs::a_stop_begins_once_with_the_first_thing_that_ends_the_crawler               2 covers
+harness bitmagnet_dht_crawler::course::proofs::an_end_is_clean_exactly_if_somebody_asked_for_it_and_everything_ended_well  2 covers
+harness bitmagnet_dht_crawler::course::proofs::each_order_is_given_once                                                    5 covers
+harness bitmagnet_dht_crawler::course::proofs::it_is_over_exactly_when_everything_has_ended                                2 covers
+harness bitmagnet_dht_crawler::course::proofs::it_is_ready_exactly_while_all_parts_have_started_and_none_has_ended         1 covers
+harness bitmagnet_dht_crawler::course::proofs::it_knows_what_has_happened                                                  3 covers
+harness bitmagnet_dht_crawler::course::proofs::nothing_is_dropped_without_a_reason                                         2 covers
+harness bitmagnet_dht_crawler::course::proofs::the_first_queue_is_closed_exactly_when_the_maintenance_has_ended            1 covers
+harness bitmagnet_dht_crawler::course::proofs::the_network_is_told_to_end_exactly_after_all_parts_have                     1 covers
+harness bitmagnet_dht_crawler::course::proofs::what_is_said_twice_changes_nothing                                          1 covers
+harness bitmagnet_dht_crawler::course::proofs::whatever_happens_leads_to_a_possible_state                                  2 covers
+harness bitmagnet_dht_crawler::course::proofs::whatever_still_runs_has_been_told_to_end                                    3 covers
 
 harness bitmagnet_metainfo::proofs::metadata_is_read_exactly_if_it_has_the_hash_that_was_asked_for    3 covers, finds_nothing for in_whole, any_sha1 for sha1, any_sha256 for sha256
 harness bitmagnet_metainfo::proofs::the_metadata_that_was_compared_is_decoded                         1 covers, finds_nothing for in_whole, any_sha1 for sha1, any_sha256 for sha256
@@ -2375,6 +2419,11 @@ harness bitmagnet_program::stop::proofs::a_stop_takes_its_whole_limit_and_the_wo
 harness bitmagnet_program::stop::proofs::each_part_of_the_end_has_its_share                              1 covers
 harness bitmagnet_program::stop::proofs::the_grace_period_is_the_shortest_that_is_enough                 2 covers
 harness bitmagnet_program::stop::proofs::the_work_can_have_a_time_of_its_own                             1 covers
+
+harness bitmagnet_program::order::proofs::a_program_is_clean_exactly_if_nothing_was_lost                 3 covers
+harness bitmagnet_program::order::proofs::a_start_that_fails_closes_what_it_has_opened                   1 covers
+harness bitmagnet_program::order::proofs::each_closer_comes_after_the_one_that_was_registered_behind_it  3 covers
+harness bitmagnet_program::order::proofs::nothing_is_closed_while_somebody_may_use_it                    3 covers
 
 harness bitmagnet_queue::backoff::proofs::every_draw_is_below_its_limit                   2 covers
 harness bitmagnet_queue::backoff::proofs::every_wait_lies_within_its_envelope             2 covers
