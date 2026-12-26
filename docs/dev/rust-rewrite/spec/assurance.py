@@ -582,13 +582,13 @@ def faults(lines, sources):
     yield unnoticed, over_http(real, line="test go_parity::jobs::a_job_that_is_kept_for_days_hides_no_other")
     yield "it is in `asks`, but not in `evidence`", over_http(real, evidence=[])
 
-    # The test is built with the first crate, which only it needs. The second one is only for the tests of a
-    # crate below.
-    whole = "test whole_crawler::both_crawlers_save_the_same_torrents"
-    yield "level 3 says nothing about bitmagnet-commit-trace", on(
-        "crawler-save", levels=[3], evidence=[whole], runs={whole: "World"},
-        owner=["bitmagnet-rs/crates/bitmagnet-crawler-network/src/world.rs",
-               "bitmagnet-rs/crates/bitmagnet-commit-trace/src/lib.rs"])
+    # The API tests use the campaign crate directly. Only the tests of the search query crate
+    # need bitmagnet-diff, so a passing API comparison cannot cover it.
+    comparison = "test go_parity::both_find_the_same_torrents"
+    yield "level 3 says nothing about bitmagnet-diff", on(
+        "crawler-save", levels=[3], evidence=[comparison], runs={comparison: "Refusal"},
+        owner=["bitmagnet-rs/crates/bitmagnet-campaign/src/lib.rs",
+               "bitmagnet-rs/crates/bitmagnet-diff/src/lib.rs"])
 
     # Reasons that are none.
     borrowed = "driver lost_replies::real_worker"
@@ -676,6 +676,10 @@ def controls(file, lines, sources):
 
     before = found({**file, "sources": sources, "lines": lines, "calls": forbidden()})
     yield from (f"Without a planted fault: {one}" for one in before)
+    whole = "test whole_crawler::both_crawlers_save_the_same_torrents"
+    for crate in ("bitmagnet-crawler-network", "bitmagnet-commit-trace"):
+        if crate not in evidence.crates_run(whole):
+            yield f"{whole} is missing its direct test dependency {crate}"
     for campaign, ended in SAY_NOTHING.items():
         if evidence.judged(campaign, ended) is not None:
             yield f"PLANTED AND NOT FOUND: `{campaign}  {ended}` counts for something"
