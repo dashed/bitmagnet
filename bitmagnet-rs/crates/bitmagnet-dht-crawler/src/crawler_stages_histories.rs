@@ -267,8 +267,13 @@ impl Run {
     }
 
     fn answer(&mut self, question: Question, how: How) -> Result<(), Refusal> {
-        let (action, args) = question.answer(how);
+        let (mut action, mut args) = question.answer(how);
         let batch = self.crawler.asks(question.stage);
+        let are_several = batch.as_array().unwrap().len() > 1;
+        if are_several && (question.stage, how) == ("SaveTorrent", How::Otherwise) {
+            (action, args) = ("halves", json!([]));
+            self.seen.mark(true, "torrents in doubt are halved");
+        }
         if !self.take(action, &args)? {
             let reason = format!("a question of {} takes no answer", question.stage);
             return Err(Refusal::new(reason, format!("{question:?}")));
@@ -505,6 +510,7 @@ fn every_history_of_the_crawler_is_one_of_the_model() {
         "a stop from inside",
         "the time is up",
         "the time is up while the database writes",
+        "torrents in doubt are halved",
     ];
     assert_seen(&report, labels.map(|label| (label, 1)));
 }
@@ -547,6 +553,10 @@ fn histories_find_each_broken_crawler() {
         (
             "only-a-signal-starts-the-clock",
             r#"the model refuses "stop", Fields({"clock_runs"})"#,
+        ),
+        (
+            "gives-up-in-doubt",
+            r#"the model refuses "halves", Fields({"asks", "ended", "taken", "working"})"#,
         ),
     ] {
         let report = bitmagnet_campaign::run_for(

@@ -1846,6 +1846,11 @@ next queue, or it has left for a reason that a counter has. The steps are what h
 an answer, a timer, a stop. In between it does all it can. `one_move_at_a_time` checks that the order
 of its own moves makes no difference.
 
+If no reply comes about several torrents, the crawler halves them and asks about each half by itself. That
+is the step `halves`, and only a single torrent ends as unheard (`only_one_torrent_ends_unheard`). Before,
+the whole batch ended so (`before_several_in_doubt_were_halved`). A batch of sources still does, since
+sources are not saved twice.
+
 **Four things were wrong with the stop:**
 
 | Model | What happened |
@@ -1871,7 +1876,8 @@ itself is only in the tests of `pipeline_supervisor.rs`.
 
 In half of the runs there are 7 hashes and a stop at any time. Few hashes get far there, as every answer
 is as often a failure. In the other half (`busy_crawler`) there are 24, and the stop comes only after
-half of them, so that the queues fill. What needs a certain order, chance finds rarely. So these also have
+half of them, so that the queues fill. In `busy_crawler_in_doubt`, replies about torrents get lost there too.
+What needs a certain order, chance finds rarely. So these also have
 tests of their own beside the driver, step by step and without the model: the second fault above, the
 limits, a maintenance that waits for the way back, and a stop with every queue full, at the sizes of the
 real crawler.
@@ -3067,8 +3073,8 @@ time or memory.
 - `torznab_newest.spock` has four torrents with two dates and two ranks, of which two or three count.
   A torrent that changes ends the search, as nobody promises anything across a change.
 - `crawler_stages.spock` has three hashes and room for one or two of everything, or up to 24 hashes in
-  the driven runs, or eight in the generated histories. A hash comes only once, a batch fails or
-  succeeds as a whole, and no stage panics. The nine tasks of the maintenance are one object there, and
+  the driven runs, or eight in the generated histories. A hash comes only once, a batch is refused or
+  saved as a whole, and no stage panics. At most two torrents are halved. The nine tasks of the maintenance are one object there, and
   so are the routing table and the blocking filter, which never fail.
 - `dht_limits.spock` has two addresses, and a share is for one address.
 - `dht_busy_address.spock` has seven places and two busy addresses, and each request takes one tick. The limit is
