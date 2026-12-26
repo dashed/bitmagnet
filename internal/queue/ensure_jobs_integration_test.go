@@ -82,7 +82,8 @@ func TestEnsureJobsAfterCommit(t *testing.T) {
 }
 
 // The crawler and the importer call the function without its last two arguments, which migrations 43
-// and 45 have added, and with the rights that they had before them. The second call finds the job, and locks it.
+// and 45 have added, and with the rights that they had before them, which can be on single columns.
+// The second call finds the job, and locks it.
 func TestEnsureJobsAfterCommitNeedsNoNewRight(t *testing.T) {
 	db := open(t, databasetest.New(t, "ensure_jobs_role"))
 	// Roles belong to the server, so the name has to be free.
@@ -94,7 +95,8 @@ func TestEnsureJobsAfterCommitNeedsNoNewRight(t *testing.T) {
 		require.NoError(t, db.Exec("DROP ROLE "+role).Error)
 	})
 	require.NoError(t, db.Exec(
-		"GRANT SELECT, INSERT, UPDATE (run_after) ON queue_jobs TO "+role).Error)
+		"GRANT SELECT (fingerprint, run_after, status), INSERT, UPDATE (run_after) ON queue_jobs TO "+
+			role).Error)
 
 	job := newJob(t, []protocol.ID{{1}}, model.QueueJobDelayBy(time.Hour))
 
@@ -154,7 +156,7 @@ func TestEnsureJobsGoesDownAndUp(t *testing.T) {
 		version  int64
 		argument string
 	}{
-		{45, "claimed text DEFAULT NULL"},
+		{45, "claimed_fingerprint text DEFAULT NULL"},
 		{43, "due_now boolean DEFAULT false"},
 		{38, "shared_created_at"},
 	}

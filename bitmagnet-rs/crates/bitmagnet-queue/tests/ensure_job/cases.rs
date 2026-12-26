@@ -640,8 +640,8 @@ async fn a_transaction_with_an_old_snapshot_fails() {
     database.drop().await;
 }
 
-/// Who calls it needs `SELECT`, `INSERT` and `UPDATE` on one column of the queue,
-/// and no right on the function. That holds for a caller, and for the owner of a
+/// Who calls it needs `INSERT`, `SELECT` on three columns of the queue and `UPDATE` on
+/// one, and no right on the function. That holds for a caller, and for the owner of a
 /// `SECURITY DEFINER` function that calls it for somebody without any right.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL"]
@@ -656,7 +656,7 @@ async fn a_role_needs_three_rights_on_the_queue() {
     };
     run(format!(
         "CREATE ROLE {caller}; CREATE ROLE {nobody}; \
-         GRANT SELECT, INSERT ON queue_jobs TO {caller}; \
+         GRANT SELECT (fingerprint, run_after, status), INSERT ON queue_jobs TO {caller}; \
          CREATE FUNCTION for_nobody(payload text) RETURNS bigint LANGUAGE sql \
          SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$ \
            SELECT public.ensure_process_torrent_jobs(\
