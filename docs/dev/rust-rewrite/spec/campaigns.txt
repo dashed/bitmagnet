@@ -1203,6 +1203,7 @@ driver crawler_save::bug_real_crawler_takes_success_for_silence  works  diverges
 driver crawler_save::bug_real_crawler_goes_on_without_an_answer  works  diverges at State::save_unanswered in crawler
 
 driver import_saves::real_importer                                  works  ok in 100 runs, 8 of 8 actions
+driver import_saves::real_importer_when_client_leaves               works  ok in 100 runs, 8 of 8 actions
 driver import_saves::bug_real_importer_refuses_everything           works  diverges
 driver import_saves::bug_real_importer_takes_silence_for_success    works  diverges
 driver import_saves::bug_real_importer_takes_success_for_silence    works  diverges

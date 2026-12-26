@@ -372,6 +372,41 @@ class Verdict(unittest.TestCase):
                     self.assertEqual(campaigns.verdict("job", kept), code, printed.getvalue())
                 self.assertEqual("nothing ran for bitmagnet-queue" in printed.getvalue(), code == 2)
 
+    def test_selected_drivers_leave_their_results_with_the_tests_to_upload(self):
+        drivers = list(campaigns.from_spock_test(SPOCK_TEST))
+        wrong = [drivers[0], (drivers[1][0], "ok", "")]
+        for requested, binary, ran, broken, code in (
+                ("queue_standby", False, drivers, [], 0),
+                ("queue_standby bitmagnet-queue", True, drivers, [], 0),
+                ("bitmagnet-queue", True, [], [], 0),
+                ("queue_standby", False, drivers[:1], [], 2),
+                ("queue_standby bitmagnet-queue", True, [], [], 2),
+                ("queue_standby", False, [], [], 2),
+                ("queue_standby", False, wrong, [], 1),
+                ("queue_standby", False, drivers, ["missing final report"], 2)):
+            with (self.subTest(asked=requested, ran=ran, broken=broken), tempfile.TemporaryDirectory() as scratch,
+                  mock.patch.dict(os.environ, {"ONLY_FOR": requested}), contextlib.redirect_stdout(io.StringIO()) as log):
+                here = Path(scratch)
+                listed = here / "campaigns.txt"
+                listed.write_text(LIST)
+                (here / "drivers.json").write_text(json.dumps({"results": ran, "broken": broken}))
+                output = here / "tests"
+                if binary:
+                    (here / "passed").mkdir()
+                    (here / "passed/bitmagnet-queue").touch()
+                    output.mkdir()
+                    (output / "worker_pg.txt").write_text(WORKER_PG)
+                with mock.patch.multiple(campaigns, LIST=listed, of_no_job=lambda: []):
+                    self.assertEqual(campaigns.verdict("job", here), code, log.getvalue())
+                if binary:
+                    self.assertEqual((output / "worker_pg.txt").read_text(), WORKER_PG)
+                evidence = output / "drivers.json"
+                if code == 0 and ran:
+                    self.assertTrue(evidence.is_file(), "the upload must include the selected drivers")
+                    self.assertEqual(json.loads(evidence.read_text()), list(map(list, drivers)))
+                else:
+                    self.assertFalse(evidence.exists())
+
     def test_other_commands_do_nothing_then(self):
         for command in campaigns.KINDS.keys() - {"drivers"}:
             with (self.subTest(command), mock.patch.dict(os.environ, {"ONLY_FOR": "bitmagnet-queue"}),
@@ -403,6 +438,81 @@ class Verdict(unittest.TestCase):
                                          version=lambda _: ()):
                     _, broken = campaigns.collect(campaigns.drivers())
                 self.assertEqual((sorted(seen), broken), (expected, []))
+
+    def test_only_user_changes_needs_its_final_reports(self):
+        names = ["search_route", "user_changes"]
+        listed = [{"spec": f"{name}.spock", "name": "a", "seeds": 300, "entry": f"drive-{name}.sh"}
+                  for name in names]
+        ways = ("Mutations", "Endpoints", "PutsBack")
+
+        def marker(way):
+            return f"user_changes {way} ok\n".encode()
+
+        def run(_, command, *args, **__):
+            if "--list" in args:
+                return json.dumps(listed)
+            name = Path(args[0]).stem
+            seen.append(name)
+            if name == "user_changes":
+                for way in ways:
+                    if way != bad or replacement is not None:
+                        report(way).write_bytes(replacement if way == bad else marker(way))
+            return json.dumps([json.loads(SPOCK_TEST)[0] | {"spec": args[0], "name": "a"}])
+
+        variants = [(None, None)]
+        for way in ways:
+            other = next(name for name in ways if name != way)
+            wrong = (None, b" \n", b"\xff", marker(way)[:-1], marker(way) + b"x", marker(other))
+            variants += [(way, data) for data in wrong]
+        for asked, selected in (("", names), (" \t ", names), ("user_changes", ["user_changes"]),
+                                ("bitmagnet-api\tuser_changes", ["user_changes"]),
+                                ("search_route", ["search_route"]), ("bitmagnet-api", []),
+                                ("user_changes_more", [])):
+            for bad, replacement in variants if "user_changes" in selected else [(None, None)]:
+                with self.subTest(asked=asked, bad=bad, data=replacement), tempfile.TemporaryDirectory() as scratch:
+                    here = Path(scratch)
+                    seen = []
+                    files = here / "campaigns.txt"
+                    files.write_text("[search-service-pg]\ntool spock  0.18.0\n")
+                    env = {"ONLY_FOR": asked, "GITHUB_JOB": "search-service-pg",
+                           "SPOCK_DRIVE_HAPPENED": str(here / "seen")}
+
+                    def report(way):
+                        return here / f"seen.{way}"
+
+                    if bad:
+                        report(bad).write_bytes(marker(bad))  # A valid report, but from an earlier run.
+                    with (mock.patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()),
+                          mock.patch.multiple(campaigns, SPEC=here, LIST=files, run=run, version=lambda _: ())):
+                        _, broken = campaigns.collect(campaigns.drivers())
+                    self.assertEqual(sorted(seen), selected)
+                    if bad:
+                        self.assertEqual(len(broken), 1)
+                        self.assertIn(report(bad).name, broken[0])
+                    else:
+                        self.assertEqual(broken, [])
+
+    def test_a_missing_model_cannot_waive_the_reports(self):
+        with tempfile.TemporaryDirectory() as scratch, contextlib.redirect_stdout(io.StringIO()):
+            here = Path(scratch)
+            files = here / "campaigns.txt"
+            files.write_text("[search-service-pg]\ntool spock  0.18.0\n")
+            for base, why in (("", "SPOCK_DRIVE_HAPPENED"), (str(here / "seen"), "seen.PutsBack")):
+                env = {"ONLY_FOR": "bitmagnet-api user_changes", "GITHUB_JOB": "search-service-pg",
+                       "SPOCK_DRIVE_HAPPENED": base}
+                with (self.subTest(base=base), mock.patch.dict(os.environ, env),
+                      mock.patch.multiple(campaigns, SPEC=here, LIST=files, run=lambda *_: "[]", version=lambda _: ())):
+                    _, broken = campaigns.collect(campaigns.drivers())
+                    self.assertEqual(len(broken), 1)
+                    self.assertIn(why, broken[0])
+
+    def test_the_service_workflow_leaves_the_report_check_to_the_driver_runner(self):
+        workflow = (campaigns.SPEC.parents[3] / ".github/workflows/rust.yml").read_text()
+        job = workflow.split("\n  search-service-pg:\n")[1]
+        step = job.split("SPOCK_DRIVE_HAPPENED: ", 1)[1].split("\n      - ", 1)[0]
+        commands = [line.strip() for line in step.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+        self.assertEqual(commands, [
+            "${{ runner.temp }}/changes-happened", "run: docs/dev/rust-rewrite/spec/campaigns.py drivers"])
 
     def test_a_missing_tool_is_no_verdict(self):
         results, broken = campaigns.collect(campaigns.version("/nonexistent/spock"))
