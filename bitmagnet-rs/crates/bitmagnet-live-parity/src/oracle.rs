@@ -11,7 +11,7 @@ use serde_json::Value;
 
 /// The environment variable that holds the path of the built test binary of
 /// Go's `internal/classifier`, whose `TestLiveOracle` answers.
-pub const ORACLE_ENV: &str = "BITMAGNET_LIVE_ORACLE";
+const ORACLE_ENV: &str = "BITMAGNET_LIVE_ORACLE";
 
 /// One request, in the shape Go's `liveOracleRequest` decodes.
 #[derive(Debug, Default, Serialize)]

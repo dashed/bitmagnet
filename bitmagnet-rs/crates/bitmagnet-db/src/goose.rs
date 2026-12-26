@@ -18,7 +18,7 @@ use crate::error::{DbError, Result};
 /// `id DESC` matches Goose's own PostgreSQL `ListMigrations` contract. The
 /// newest-row-per-version projection remains explicit Rust logic so rollback
 /// and reapply histories can be tested without a database.
-pub const GOOSE_VERSION_HISTORY_SQL: &str = "SELECT id, version_id, is_applied\
+const GOOSE_VERSION_HISTORY_SQL: &str = "SELECT id, version_id, is_applied\
 \nFROM goose_db_version\
 \nORDER BY id DESC";
 

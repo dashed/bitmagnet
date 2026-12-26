@@ -8,7 +8,7 @@ use tantivy::tokenizer::{LowerCaser, NgramTokenizer, TextAnalyzer};
 use tantivy::Index;
 
 /// Runtime tokenizer name bound to the path-bag field.
-pub const PATH_TOKENIZER: &str = "path_ngram";
+pub(crate) const PATH_TOKENIZER: &str = "path_ngram";
 
 mod name {
     pub(super) const PATH: &str = "path";
@@ -21,7 +21,8 @@ mod name {
 }
 
 /// Field names in declaration order.
-pub const FIELD_NAMES: [&str; 7] = [
+#[cfg(test)]
+const FIELD_NAMES: [&str; 7] = [
     name::PATH,
     name::NAME,
     name::INFO_HASH,

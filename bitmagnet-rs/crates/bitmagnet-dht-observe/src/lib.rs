@@ -4,8 +4,7 @@ mod process;
 
 pub use process::{
     observe, DhtObserveShutdownTimeout, DhtObserveShutdownTimeoutError,
-    DHT_OBSERVE_DEFAULT_SHUTDOWN_TIMEOUT_SECONDS, DHT_OBSERVE_MAX_SHUTDOWN_TIMEOUT_SECONDS,
-    DHT_OBSERVE_START_TIMEOUT,
+    DHT_OBSERVE_DEFAULT_SHUTDOWN_TIMEOUT_SECONDS, DHT_OBSERVE_START_TIMEOUT,
 };
 
 use std::time::Duration;
@@ -35,39 +34,39 @@ const MODE: &str = "observe_only";
 /// This does not expose payloads, peer addresses, database state, or a writer
 /// readiness claim. Counter fields are independently sampled atomics.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct DhtCrawlerObserveOnlyStatusResponse {
-    pub mode: &'static str,
-    pub status: &'static str,
-    pub ready: bool,
-    pub lifecycle: &'static str,
-    pub runtime: DhtCrawlerObserveOnlyRuntimeStatus,
-    pub observations: DhtCrawlerObserveOnlyObservationStatus,
+struct DhtCrawlerObserveOnlyStatusResponse {
+    mode: &'static str,
+    status: &'static str,
+    ready: bool,
+    lifecycle: &'static str,
+    runtime: DhtCrawlerObserveOnlyRuntimeStatus,
+    observations: DhtCrawlerObserveOnlyObservationStatus,
 }
 
 /// Outbound-health portion of the observe-only status response.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct DhtCrawlerObserveOnlyRuntimeStatus {
-    pub active: bool,
-    pub health: &'static str,
+struct DhtCrawlerObserveOnlyRuntimeStatus {
+    active: bool,
+    health: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub health_failure: Option<&'static str>,
+    health_failure: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub running_for_seconds: Option<f64>,
+    running_for_seconds: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_response_ago_seconds: Option<f64>,
+    last_response_ago_seconds: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_success_ago_seconds: Option<f64>,
+    last_success_ago_seconds: Option<f64>,
 }
 
 /// Minimal traffic and discard counters for operator soak admission.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct DhtCrawlerObserveOnlyObservationStatus {
-    pub inbound_admitted: u64,
-    pub discovery_queued: u64,
-    pub sample_queries_started: u64,
-    pub sample_queries_succeeded: u64,
-    pub sample_queries_failed: u64,
-    pub info_hashes_observed: u64,
+struct DhtCrawlerObserveOnlyObservationStatus {
+    inbound_admitted: u64,
+    discovery_queued: u64,
+    sample_queries_started: u64,
+    sample_queries_succeeded: u64,
+    sample_queries_failed: u64,
+    info_hashes_observed: u64,
 }
 
 impl DhtCrawlerObserveOnlyStatusResponse {
@@ -111,7 +110,7 @@ impl DhtCrawlerObserveOnlyStatusResponse {
 }
 
 /// Build the sender-free health surface used by the observe-only executable.
-pub fn observe_only_http_router(handle: DhtCrawlerObserveOnlyObservabilityHandle) -> Router {
+fn observe_only_http_router(handle: DhtCrawlerObserveOnlyObservabilityHandle) -> Router {
     Router::new()
         .route("/livez", get(livez))
         .route("/readyz", get(readyz))
@@ -125,7 +124,7 @@ pub fn observe_only_http_router(handle: DhtCrawlerObserveOnlyObservabilityHandle
 ///
 /// Panics if called more than once in a process or if another collector has
 /// already registered one of these names.
-pub fn register_observe_only_metrics(handle: DhtCrawlerObserveOnlyObservabilityHandle) {
+fn register_observe_only_metrics(handle: DhtCrawlerObserveOnlyObservabilityHandle) {
     register_snapshot_gauge(
         &handle,
         "bitmagnet_dht_observe_ready",
