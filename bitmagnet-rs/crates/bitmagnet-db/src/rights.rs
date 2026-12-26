@@ -85,12 +85,8 @@ pub async fn check_rights(pool: &PgPool, role_file: &str) -> Result<(), RightsEr
         .collect::<Result<_, _>>()
         .map_err(BoundedError::from)?;
 
-    let is_lacking = |need: &Right| missing.contains(&need.to_string());
-    let mut reads_filter = needs
-        .iter()
-        .filter(|need| need.finds_the_filter())
-        .peekable();
-    if reads_filter.peek().is_none() || reads_filter.any(is_lacking) {
+    let finds_the_filter = named(&needs, Right::finds_the_filter);
+    if finds_the_filter.is_empty() || finds_the_filter.iter().any(|what| missing.contains(what)) {
         transaction.end_read().await?;
     } else {
         let (rows, transaction) = transaction
@@ -99,10 +95,7 @@ pub async fn check_rights(pool: &PgPool, role_file: &str) -> Result<(), RightsEr
             .split();
         if let Some(row) = rows.first() {
             let object: Oid = row.try_get("oid").map_err(BoundedError::from)?;
-            let makes_one = |need: &Right| need.object == FILTERS && !need.finds_the_filter();
-            let not_needed: Vec<_> = (needs.iter().filter(|need| makes_one(need)))
-                .map(Right::to_string)
-                .collect();
+            let not_needed = named(&needs, Right::makes_a_filter);
             missing.retain(|what| !not_needed.contains(what));
             match transaction
                 .fetch_all(sqlx::query(OPEN_SQL).bind(object))
@@ -149,6 +142,15 @@ impl Right {
     fn finds_the_filter(&self) -> bool {
         self.object == FILTERS && self.privilege == "SELECT"
     }
+
+    fn makes_a_filter(&self) -> bool {
+        self.object == FILTERS && self.privilege != "SELECT"
+    }
+}
+
+fn named(rights: &[Right], wanted: fn(&Right) -> bool) -> Vec<String> {
+    let wanted = rights.iter().filter(|right| wanted(right));
+    wanted.map(Right::to_string).collect()
 }
 
 impl fmt::Display for Right {
