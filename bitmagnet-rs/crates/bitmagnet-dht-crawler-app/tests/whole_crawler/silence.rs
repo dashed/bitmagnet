@@ -331,6 +331,8 @@ fn outlast(
         let has = runtime.block_on(database.torrents()) as u64;
         assert!(has >= says, "it says that it saved {says}, and has {has}");
         let unknown = crawler.says_it_does_not_know().expect("the metrics");
+        let closed = crawler.says_it_closed().expect("the metrics");
+        println!("{program:?}, {silence:?}: it says that it closed {closed} silent connections.");
         (unknown, says, had)
     });
     let during = |at: &Duration| (silent_from..silent_to).contains(at);

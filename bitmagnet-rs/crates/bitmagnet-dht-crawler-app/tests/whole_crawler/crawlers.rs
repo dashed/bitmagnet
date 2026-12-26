@@ -40,6 +40,12 @@ impl Crawler {
         self.metric("bitmagnet_dht_crawler_torrent_writer_outcomes_unknown")
     }
 
+    /// How many connections it has closed because they gave no answer when they were given back.
+    pub(crate) fn says_it_closed(&self) -> Option<u64> {
+        assert_eq!(self.program, Program::Rust);
+        self.metric("bitmagnet_postgres_silent_connections_total")
+    }
+
     fn metric(&self, name: &str) -> Option<u64> {
         let (status, metrics) = get(self.metrics, "/metrics")?;
         assert_eq!(status, 200, "{metrics}");
