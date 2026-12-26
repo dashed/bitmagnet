@@ -5,6 +5,7 @@ owner. The name of the line says that. For a test that has no such name, the gua
 owner it runs. A line counts as a control only if something ran and was refused.
 """
 
+import posixpath
 import re
 import tomllib
 from fnmatch import fnmatchcase
@@ -103,16 +104,26 @@ def starts_web(text):
             and bool(re.fullmatch(r'exec node (?:--\S+ )*scripts/drive\.mjs "\$@"', code[-1])))
 
 
+def entry_of(spec, test):
+    """The script that a driver of a spec starts: its own, or that of the test that it begins with (`..test`)."""
+    block = re.search(rf"^test {re.escape(test)} \{{\n(.*?)^\}}", (SPEC / f"{spec}.spock").read_text(), re.M | re.S)
+    if not block:
+        return None
+    if own := re.search(r'^ *entry = "([^"]+)"', block[1], re.M):
+        return own[1]
+    other = re.search(r"^ *\.\.(\w+);", block[1], re.M)
+    return entry_of(spec, other[1]) if other else None
+
+
 @cache
-def driven(spec):
-    """The crates that all drivers of a spec are built from."""
-    entries = re.findall(r'^ *entry = "([^"]+)"', (SPEC / f"{spec}.spock").read_text(), re.M)
-    of_each = []
-    for entry in entries:
-        packages = re.findall(r"-p (\S+)", " ".join(campaigns.cargo_builds(ROOT / entry)))
-        web = [WEB] if starts_web((ROOT / entry).read_text()) else []
-        of_each.append(set().union(*map(built_from, packages + web)))
-    return set.intersection(*of_each) if of_each else set()
+def driven(driver):
+    """The crates that a driver, SPEC::TEST, is built from."""
+    spec, _, test = driver.partition("::")
+    if not (entry := entry_of(spec, test)):
+        return set()
+    packages = re.findall(r"-p (\S+)", " ".join(campaigns.cargo_builds(ROOT / entry)))
+    web = [WEB] if starts_web((ROOT / entry).read_text()) else []
+    return set().union(*map(built_from, packages + web))
 
 
 @cache
@@ -208,8 +219,8 @@ def source(campaign, guarantee):
     if kind in ("model", "inductive", "trace", "driver"):
         if top not in {Path(path).stem for path in specs if path.endswith(".spock")}:
             return None, f"{top}.spock is not in its `spec`"
-        if kind == "driver" and not crates & driven(top):
-            return None, f"none of its owner's crates is in what the drivers of {top}.spock start"
+        if kind == "driver" and not crates & driven(name):
+            return None, f"none of its owner's crates is in what {name} starts"
         return top, None
     if kind == "theorem":
         found = [path for path in specs if path.endswith(".lean") and name in theorems(path)]
@@ -235,7 +246,7 @@ def crates_run(campaign):
     """The crates that the line says something about, if it ran real code."""
     kind, _, name = campaign.partition(" ")
     if kind == "driver":
-        return driven(name.partition("::")[0])
+        return driven(name)
     return built_from(behind(campaign)[1] or "") if kind in ("generated", "test") else set()
 
 
@@ -263,11 +274,29 @@ def bugs_for_kani():
             yield path, {f"harness {crate.replace('-', '_')}::{module}::{harness}"}
 
 
+def in_a_job(script):
+    return any(re.search(rf"^[^#\n]*\b{re.escape(script)}", file.read_text(), re.M)
+               for file in campaigns.WORKFLOWS.glob("*.yml"))
+
+
+def runs_property(binary, test, name):
+    """Whether this test of a program says this name to Ephyra."""
+    program, _, files = behind(f"generated {name}")
+    # The test itself, up to its last line.
+    written = rf'(?ms)^( *)(?:async )?fn {test.rpartition("::")[2]}\(.*?^\1}}'
+    return program == binary and any(re.search(f'"{re.escape(name)}"', body[0]) for file in files
+                                     for body in re.finditer(written, file.read_text()))
+
+
 def bugs_for_tests(name):
+    """What notices each bug of a list: tests, drivers, and the promises that lose their proof."""
     import planted_bugs
-    if not any("planted_bugs.py run" in file.read_text() for file in campaigns.WORKFLOWS.glob("*.yml")):
+    import proof_controls
+    if not in_a_job("planted_bugs.py run"):
         raise SystemExit("no workflow plants its bugs")
     programs, bugs, _ = planted_bugs.that_fit(name)
+    if any(bug.unproven for bug in bugs) and not in_a_job("proof_controls.py"):
+        raise SystemExit("no workflow plants its bugs for the proofs")
     for bug in bugs:
         lines = set()
         for catch in bug.caught_by:
@@ -277,9 +306,16 @@ def bugs_for_tests(name):
             elif isinstance(catch, planted_bugs.Fails):
                 named = re.search(r"--test (\S+)", program.cargo)
                 binary = named[1] if named else re.search(r"-p (\S+)", program.cargo)[1].replace("-", "_")
-                # A property has a line by its own name, so there the program has to do.
-                lines |= {f"test {binary}::{catch.test}", f"generated in {binary}"}
-        yield f"bitmagnet-rs/{bug.file}", lines
+                lines.add(f"test {binary}::{catch.test}")
+                if catch.property:
+                    if not runs_property(binary, catch.test, catch.property):
+                        raise SystemExit(f"{catch.test} in {binary} does not run {catch.property}")
+                    lines.add(f"generated {catch.property}")
+        for catch in bug.unproven:
+            folder = proof_controls.folder_of(bug)
+            lines |= {f"proof {proof_controls.promises(folder)[name]}" for name in catch.loses}
+        # A role is beside the workspace.
+        yield posixpath.normpath(f"bitmagnet-rs/{bug.file}"), lines
 
 
 @cache
@@ -297,7 +333,15 @@ def planted(listed):
     return (bugs, None) if bugs else ((), "it is empty")
 
 
+@cache
+def without_a_test():
+    """[(its file, the bug, its list)] of those that no test notices yet, in any list."""
+    import planted_bugs
+    return [(f"bitmagnet-rs/{bug.file}", bug.name, f"planted/{path.name}")
+            for path in sorted(planted_bugs.LISTS.glob("*.toml")) for bug in planted_bugs.read(path.stem).bugs
+            if bug.no_test_yet]
+
+
 def noticed(listed, files, lines):
     """How many bugs of a list are in one of these files, and noticed by one of these lines."""
-    lines = {f"generated in {behind(line)[0]}" if line.startswith("generated ") else line for line in lines}
-    return sum(file in files and bool(by & lines) for file, by in planted(listed)[0])
+    return sum(file in files and bool(by & set(lines)) for file, by in planted(listed)[0])

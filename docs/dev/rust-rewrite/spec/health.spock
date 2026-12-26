@@ -469,6 +469,7 @@ test the_real_health_check {
 test the_real_health_check_without_an_end {
     ..the_real_health_check;
     model = driven_without_an_end;
+    disabled_every = 10;
     args = [
         "peers=a,b",
         "every=3",

@@ -13,6 +13,11 @@ name = "feed_drive"
 path = "tests/feed_drive.rs"
 harness = false
 
+[[test]]
+name = "newest_drive"
+path = "tests/newest_drive.rs"
+harness = false
+
 [dependencies]
 bitmagnet-common = { path = "../bitmagnet-common" }
 bitmagnet-db = { path = "../bitmagnet-db" }
@@ -33,12 +38,12 @@ tokio = { workspace = true }
 tracing.workspace = true
 
 [dev-dependencies]
+bitmagnet-campaign = { path = "../bitmagnet-campaign" }
 # The tests read what the crate writes, and bring it into the form of the goldens (a Rust port of
 # `internal/parity/torznab_xml.go`). The crate writes its XML by hand, byte for byte as Go does.
 quick-xml = "0.39"
 # Unlike quick-xml, it refuses a character that XML 1.0 can't hold.
 roxmltree = "0.21"
-ephyra = "=0.0.1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 tower = { version = "0.5", features = ["util"] }

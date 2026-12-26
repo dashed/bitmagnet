@@ -27,7 +27,7 @@ var updateDHTCrawlerSampleInfoHashesProducerParity = flag.Bool(
 	"rewrite the Rust DHT crawler sample-infohashes-producer parity fixture",
 )
 
-const crawlerSampleInfoHashesProducerFixtureSHA256 = "7e9c2f5512eec3a5ac7d88636d65c05091f132de38b682b8924e3a4714f8c89f"
+const crawlerSampleInfoHashesProducerFixtureSHA256 = "9598d5946e124cde84722bc5ea60492cf6068cebc7999646daaf983ce903e55c"
 
 var crawlerSampleInfoHashesProducerFixtureIDs = [...]string{
 	"production_source_factory_and_lifecycle_contract",

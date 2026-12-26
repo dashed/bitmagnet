@@ -13,8 +13,9 @@ mod consume;
 
 use bitmagnet_queue::worker::{work, Event, Pace, QueueWork, WorkerCounts};
 use bitmagnet_queue::{
-    fingerprint, new_queue_job, ActiveJobInsertReceipt, AdmittedConsumeOutcome, Claim, Cleanup,
-    ConsumeOutcome, DequeuedJob, JobVerdict, PreparedQueueJob, ProcessTorrentAdmission, ProtocolId,
+    ensure_jobs_after_commit, ensure_jobs_due_now, fingerprint, new_queue_job, process_torrent_job,
+    ActiveJobInsertReceipt, AdmittedConsumeOutcome, Claim, Cleanup, ConsumeOutcome, DequeuedJob,
+    JobVerdict, PreparedQueueJob, ProcessTorrentAdmission, ProcessTorrentParams, ProtocolId,
     QueueJobOptions, QueueJobStatus, QueuePgError, QueueStore, PROCESS_TORRENT,
     PROCESS_TORRENT_BATCH, PROCESS_TORRENT_SHADOW,
 };
@@ -22,13 +23,17 @@ use chrono::Utc;
 use consume::{consume_one, consume_process_torrent};
 use prometheus::Encoder as _;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{PgPool, Row};
+use sqlx::{Connection as _, PgPool, Row};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Mutex};
 
+#[path = "queue_pg/errors.rs"]
+mod errors;
 #[path = "queue_pg/rights.rs"]
 mod rights;
+#[path = "rights/mod.rs"]
+mod rights_of;
 
 const TEST_DATABASE_NAME: &str = "bitmagnet_queue_test";
 

@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::future::pending;
-use std::io;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,7 +28,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_info_hash_triage.jsonl"
 ));
-const FIXTURE_SHA256: &str = "75cb4e88f58d26f44c58b5f8ce62fd52b10b3714d09616241663a8d686e418e6";
+const FIXTURE_SHA256: &str = "2a1ab4df1f25a027defae9dbc570c93806bf004c524be5d022dc5f086bc4df03";
 const FIXTURE_IDS: [&str; 7] = [
     "production_source_factory_and_lifecycle_contract",
     "dedup_filter_lookup_and_decision_matrix",
@@ -111,12 +110,12 @@ const GO_SOURCES: [(&str, &[u8], &str); 15] = [
     (
         "internal/blocking/manager.go",
         include_bytes!("../../../../internal/blocking/manager.go"),
-        "5c703293f368e05578bf87e64fce151a487eab0734285fb7ee803c4fcd16088a",
+        "b8c884eb05b4e847f66dca73500623e63f06ae7f74be8c7b76d4b3bfeb988a73",
     ),
     (
         "internal/concurrency/batching_channel.go",
         include_bytes!("../../../../internal/concurrency/batching_channel.go"),
-        "72b3c9fd5fbc8ecbfb0ba2bc2ed5e6c1d45de01f03d3e015b2467f114ec70975",
+        "1bef890c6494e6c91179ca9edbdc50c6a948da172add952eeb30f6080480be71",
     ),
     (
         "internal/concurrency/buffered_concurrent_channel.go",
@@ -141,12 +140,12 @@ const GO_SOURCES: [(&str, &[u8], &str); 15] = [
     (
         "internal/dhtcrawler/crawler.go",
         include_bytes!("../../../../internal/dhtcrawler/crawler.go"),
-        "4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7",
+        "cdbe9ec768c909309834ba30e2329980169d0058086e10d988d0f8b8cbd88360",
     ),
     (
         "internal/dhtcrawler/factory.go",
         include_bytes!("../../../../internal/dhtcrawler/factory.go"),
-        "7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef",
+        "c21d0f76eacb3b5e8bac15bbcd8ca4d790d3c239da06b0668ca6f0c3da763d65",
     ),
     (
         "internal/dhtcrawler/infohash_triage.go",
@@ -181,7 +180,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 15] = [
     (
         "internal/protocol/id.go",
         include_bytes!("../../../../internal/protocol/id.go"),
-        "e1947e2b4af4cc008f5bb8cf5000ebfe784a82e119cb0418c2a74c3ed5f8c26f",
+        "2258d8a0ef4ba12175248d5845227cdc957da969038d3a5d2d26aa3354d13ce3",
     ),
 ];
 
@@ -333,7 +332,7 @@ impl ScriptFilter {
 
 #[async_trait]
 impl DhtInfoHashBlockFilter for ScriptFilter {
-    async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, TriageCollaboratorError> {
+    async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, DhtLookupError> {
         self.calls.lock().unwrap().push(info_hashes.to_vec());
         match self
             .steps
@@ -343,7 +342,8 @@ impl DhtInfoHashBlockFilter for ScriptFilter {
             .expect("scripted filter step")
         {
             Step::Ok(result) => Ok(result),
-            Step::Err(message) => Err(Box::new(io::Error::other(message))),
+            // Go drops the batch after every error. Here that is so after an answer that can't be used.
+            Step::Err(message) => Err(DhtLookupError::unusable(message)),
         }
     }
 }
@@ -371,7 +371,7 @@ impl DhtTorrentTriageLookup for ScriptLookup {
     async fn lookup(
         &self,
         info_hashes: &[Id20],
-    ) -> Result<Vec<DhtTorrentTriageRow>, TriageCollaboratorError> {
+    ) -> Result<Vec<DhtTorrentTriageRow>, DhtLookupError> {
         self.calls.lock().unwrap().push(info_hashes.to_vec());
         match self
             .steps
@@ -381,14 +381,12 @@ impl DhtTorrentTriageLookup for ScriptLookup {
             .expect("scripted lookup step")
         {
             Step::Ok(result) => Ok(result),
-            Step::Err(message) => Err(Box::new(io::Error::other(message))),
+            // Go drops the batch after every error. Here that is so after an answer that can't be used.
+            Step::Err(message) => Err(DhtLookupError::unusable(message)),
         }
     }
 
-    async fn saved_under_other_hash(
-        &self,
-        _: &[Id20],
-    ) -> Result<HashSet<Id20>, TriageCollaboratorError> {
+    async fn saved_under_other_hash(&self, _: &[Id20]) -> Result<HashSet<Id20>, DhtLookupError> {
         Ok(HashSet::new())
     }
 }
@@ -779,6 +777,7 @@ fn worker_config(input: &Input) -> DhtInfoHashTriageConfig {
         rescrape_threshold: Duration::from_secs(
             input.rescrape_threshold_seconds.try_into().unwrap(),
         ),
+        pause: Duration::ZERO,
     }
 }
 
@@ -964,7 +963,7 @@ fn assert_source_contract(source: &Source) {
             ),
             (
                 "factory.New".to_owned(),
-                "925b78c06c8551627d9332adb8adb6d0cb80229723a59d659a567b0c22c56b23".to_owned()
+                "b8deaa2d6bf3f2c2e4d13bfc3b8750579353f04624aaccfa3da978e971de56ec".to_owned()
             ),
             (
                 "infohash.runInfoHashTriage".to_owned(),

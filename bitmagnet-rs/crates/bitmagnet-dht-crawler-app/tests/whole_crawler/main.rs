@@ -33,11 +33,11 @@ use std::net::Ipv4Addr;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
+use bitmagnet_campaign::{Refusal, Seen};
 use bitmagnet_crawler_network::{
     Content, HashOf, Info, Node, PeerDoes, Range, Speaks, Value, Version, World,
 };
 use crawlers::Program;
-use ephyra::TestResult;
 use network::{Asks, Event, Network, Places};
 use run::{Case, Trouble, Wanted, SCALING_FACTOR};
 use tokio::runtime::Runtime;
@@ -68,22 +68,21 @@ fn alone() -> MutexGuard<'static, ()> {
     ALONE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// What a campaign finds wrong with its input. Ephyra runs an input that has failed again, to see whether
-/// it fails in the same way. With whole crawlers that takes minutes, and they never do the same twice. So
-/// it hears the first answer again.
+/// What a campaign says of its input. Ephyra runs an input that has failed again, to see whether it fails
+/// in the same way. With whole crawlers that takes minutes, and they never do the same twice. So it hears
+/// the first answer again.
 #[derive(Default)]
-struct Answer(OnceLock<String>);
+struct Answer(OnceLock<[String; 2]>);
 
 impl Answer {
-    fn of(&self, run: impl FnOnce() -> Vec<String>) -> TestResult {
-        if let Some(wrong) = self.0.get() {
-            return TestResult::fail(wrong.clone());
+    fn of(&self, judge: impl FnOnce() -> Result<Seen, Refusal>) -> Result<Seen, Refusal> {
+        if let Some([reason, shown]) = self.0.get() {
+            return Err(Refusal::new(reason, shown));
         }
-        let wrong = run();
-        if wrong.is_empty() {
-            return TestResult::Pass;
-        }
-        TestResult::fail(self.0.get_or_init(|| wrong.join("\n\n")).clone())
+        judge().inspect_err(|refusal| {
+            let first = [refusal.reason(), refusal.shown()].map(str::to_owned);
+            self.0.set(first).expect("the first answer");
+        })
     }
 }
 
@@ -165,7 +164,11 @@ fn a_node_tells_what_it_knows() {
                 hashes.insert(hash);
             }
         }
-        assert_eq!(asked.len(), network.played.world.nodes.len());
+        let own_nodes = small::world().0.nodes.len();
+        assert_eq!(asked.len(), own_nodes + network::COMPANY);
+        // Only what the nodes of the world were asked is written down.
+        let samples = |event: &Event| matches!(event, Event::Asked(Asks::Sample, ..));
+        assert_eq!(network.seen().count(samples), own_nodes);
         let all = (network.played.world.torrents.iter()).flat_map(|torrent| torrent.info.hashes());
         assert_eq!(hashes, all.collect());
 
@@ -271,6 +274,42 @@ fn a_torrent_appears_at_its_time() {
         assert_eq!(there, 1);
         // Each answer has something new.
         assert_ne!(first, second);
+    });
+}
+
+/// A crawler takes 20 new hashes from one answer, and asks a node for its neighbours in between.
+#[test]
+fn a_node_with_many_torrents_names_all_of_them_in_a_few_answers() {
+    runtime().block_on(async {
+        let many = 50;
+        let torrent = |n| Info::new(&format!("torrent {n}"), Version::One, Content::Single(1));
+        let world = World {
+            nodes: vec![Node::good([1; 20], (0..many).map(HashOf::first).collect())],
+            torrents: (0..many).map(|n| small::torrent(torrent(n))).collect(),
+            ..World::default()
+        };
+        let network = Network::start(world, on_loopback(16_885)).await.unwrap();
+        let target = [("target", Value::bytes([5; 20]))];
+        let mut named = BTreeSet::new();
+        for number in 1..=3 {
+            let answer = client::ask(network.first_node(), "sample_infohashes", &target).await;
+            let answer = answer.unwrap().get("r").unwrap().get("samples").cloned();
+            let samples = answer
+                .unwrap()
+                .as_bytes()
+                .unwrap()
+                .as_chunks::<20>()
+                .0
+                .to_vec();
+            assert_eq!(samples.len(), 20);
+            named.extend(samples);
+            let rumours = named.iter().filter(|hash| network::is_a_rumour(hash));
+            assert_eq!(rumours.count(), number, "each answer has something new");
+            for _ in 0..number {
+                (client::ask(network.first_node(), "find_node", &target).await).unwrap();
+            }
+        }
+        assert_eq!(named.len(), many + 3);
     });
 }
 

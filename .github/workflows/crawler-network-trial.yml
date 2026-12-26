@@ -1,35 +1,46 @@
-name: Crawler network, without crawlers (trial)
+name: Whole crawlers in a network that always has something new (trial)
+
+# Only for the branch on which the whole crawlers are tried out. It is never merged.
 on:
   push:
     branches: [try/crawler-network]
+
 permissions:
   contents: read
+
 concurrency:
   group: crawler-network-trial
   cancel-in-progress: true
+
 jobs:
-  tests:
-    name: tests and lints
+  lives:
+    name: whole crawlers that always hear of something new
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
+      BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/bitmagnet
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.99.1
-        with:
-          components: clippy, rustfmt
-      - uses: ./.github/actions/protoc
-      - uses: ./.github/actions/optimised-dependencies
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: bitmagnet-rs
-          cache-on-failure: true
-      - working-directory: bitmagnet-rs
-        run: |
-          cargo fmt --all --check
-          cargo test --locked -p bitmagnet-crawler-network
-          cargo test --locked -p bitmagnet-dht-crawler-app --test whole_crawler
-      - if: ${{ !cancelled() }}
+      # A trial saves no cache.
+      - run: |
+          sed -i 's/save-if: .*/save-if: false/' .github/actions/whole-crawlers/action.yml
+          grep -c 'save-if: false' .github/actions/whole-crawlers/action.yml
+      - uses: ./.github/actions/whole-crawlers
+      - name: The network alone
         working-directory: bitmagnet-rs
-        run: cargo clippy --locked -p bitmagnet-crawler-network -p bitmagnet-dht-crawler-app --all-targets --keep-going -- -D warnings
+        run: cargo test --locked -p bitmagnet-dht-crawler-app --test whole_crawler
+      - name: Let both crawlers find the same, and outlive their ends
+        working-directory: bitmagnet-rs
+        env:
+          BITMAGNET_GO_PROGRAM: ${{ runner.temp }}/bitmagnet
+          EPHYRA_SEED: "20261226"
+        run: >-
+          enclosed cargo test --locked --offline -p bitmagnet-dht-crawler-app --test whole_crawler
+          -- --ignored --nocapture both_crawlers_save_the_same_torrents restarts::
+      - name: Clippy
+        if: ${{ !cancelled() }}
+        working-directory: bitmagnet-rs
+        run: |
+          rustup component add clippy
+          cargo clippy --locked -p bitmagnet-dht-crawler-app --tests -- -D warnings

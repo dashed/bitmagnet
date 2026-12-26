@@ -678,73 +678,57 @@ The twenty-second bounded source-only slice adds the two production DHT rate
 policies as independent, cloneable values, without wiring either policy into a
 client, responder, driver, supervisor, or socket runtime:
 
-- `DhtInboundRateLimiter::new` and `Default` construct an initially full
-  per-IP one-token-per-second bucket with burst ten, bounded to 1,000 keys with
-  a fixed 20-second lifetime, followed by one shared 50-per-second bucket with
-  burst twenty. `allow(SocketAddr)` consumes the per-IP token before consulting
-  the global bucket, so a later global denial retains the Go production
-  wrapper's consumption; a per-IP denial short-circuits without consuming a
-  global token;
-- `DhtOutboundRateLimiter::new` and `Default` construct initially full
-  per-IP one-token-per-second buckets with burst four and the same 1,000-key,
-  fixed-20-second bound. `wait(SocketAddr)` is the no-deadline/no-cancellation
-  convenience. `wait_until(SocketAddr, Instant)` and `wait_with(SocketAddr,
+- a bucket of tokens is kept as one point in time: when it is full again. A token
+  that is taken moves that on by one interval. A full bucket has nothing to
+  remember and is dropped, and no other is. So an address gets a new burst only
+  when its bucket is full again. Full buckets are looked for once in the time that it takes to fill one, so the table
+  holds the addresses of at most twice that time, and gives the memory of the
+  others back. Go has the same rule in `keyedLimiter`;
+- `DhtInboundRateLimiter::new` and `Default` admit ten queries at once and one a
+  second for each IP, and twenty at once and fifty a second in all.
+  `allow(SocketAddr)` and `admit(SocketAddr)` take a token of both or of neither: a
+  query that is refused uses up nothing. `admit` says which limit refused it;
+- `DhtOutboundRateLimiter::new` and `Default` admit four queries at once and one a
+  second for each IP. Nobody waits for longer than twenty seconds, the longest wait
+  of the limiter: whoever would have to is refused at once, and uses up nothing.
+  `wait(SocketAddr)` says so with `DhtAddressBusy`. A deadline can only shorten the
+  longest wait. `wait_until(SocketAddr, Instant)` and `wait_with(SocketAddr,
   Option<Instant>, Future<Output = ()>)` return the exhaustive
   `DhtRateLimitWaitError::{Cancelled, WouldExceedDeadline}` boundary. All three
-  reserve in bucket lock-acquisition order and await the exact action time
-  without holding either cache or bucket mutex. Clones share the same cache,
-  buckets, reservations, and global inbound state;
+  reserve in lock-acquisition order and await the exact action time without
+  holding the mutex. Clones share the same buckets;
 - keys discard the socket port and IPv6 flow information. IPv4, IPv4-mapped
   IPv6, and native IPv6 remain distinct; nonzero numeric IPv6 scope IDs use
   Go's exact `%N` suffix, so `fe80::1%7` and `fe80::1%8` are distinct public
   Rust keys as well as distinct real-Go oracle observations;
-- cache hits refresh capacity recency but not expiry. Capacity replacement is
-  least-recently-used. An entry remains valid at its exact insertion deadline
-  and is replaced on the first access strictly after 20 seconds with a full
-  bucket. Rust performs this expiry lazily during access and owns no cleanup
-  task. Go's expirable LRU uses `time.Now` and a non-injectable background
-  reaper; its positive-TTL oracle therefore locks only immediate pre-expiry
-  identity. The deterministic Rust boundary and reset are independently
-  locked with Tokio paused time;
-- Rust's generic token-to-duration helper saturates non-finite or
-  greater-than-or-equal-to-MaxInt64 nanosecond results. Go's `x/time/rate`
-  guard uses strict greater-than before its float-to-`time.Duration`
-  conversion, so behavior at that astronomical exact float boundary is not a
-  parity claim. The fixed production one-token intervals cannot reach this
-  delta;
-- dropping an uncompleted outbound wait cancels only the reservation tokens
-  that Go's `x/time/rate` calculation permits. Dropping or aborting the latest
-  wait removes its extra scheduled delay but does not manufacture an immediate
-  token; a replacement still acts at the original next-token instant. An
-  older canceled reservation cannot over-restore across a later reservation,
-  and a completed wait is committed. `wait_with` polls cancellation first, so
-  a pre-ready cancellation wins before cache lookup or deadline validation and
-  a post-reservation cancellation ready alongside admission wins the biased
-  tie; cancellation while sleeping rolls back the eligible reservation. An
-  expired deadline and a reservation strictly after a future deadline return
-  `WouldExceedDeadline` without reserving, while an action exactly at the
-  deadline is accepted. Rust preserves these Go outcome classes as a typed
-  local error instead of exposing Go context and string errors;
-- poisoned internal cache and bucket mutexes recover the protected state
-  instead of cascading another panic. Source-unit poison gates and public
-  high-contention clone gates cover that behavior. Concurrent outbound waits
-  lock reservation order, one completion per one-second refill, task abort,
-  and reuse; and
+- dropping an uncompleted outbound wait gives its place back if nobody has asked
+  for a later one. The later ones keep their time, and a completed wait is
+  committed. `wait_with` polls cancellation first, so a pre-ready cancellation
+  wins before the limiter is asked, and one that is ready together with the
+  admission wins too. An expired deadline and a reservation strictly after a
+  future deadline return `Busy` without reserving, while an action
+  exactly at the deadline is accepted. In Go, a wait that is given up has used its
+  token;
+- a poisoned mutex gives its state back instead of cascading another panic.
+  Concurrent outbound waits lock reservation order, one completion per one-second
+  refill, task abort, and reuse; and
 - four fully typed, unknown-field-denying real-Go JSONL oracles are consumed
-  with fixed row counts and ordered IDs. The four generic token-bucket rows and
-  five generic keyed-LRU rows are exhaustive primitive evidence because the
-  Rust public API intentionally exposes only fixed production policies. Three
-  responder-limiter rows lock production defaults, per-IP-before-global
-  ordering, exact textual keys, denial, and delegate effects. Seven query-
-  limiter rows lock wait-before-delegate ordering, exact wait/delegate error
-  identity, decided cancellation/deadline cases, textual keys, and outbound
-  production defaults. The Rust public-default lifecycle gates separately
-  exercise exact bursts, refill times, ports/flow ignored, mapped/native/scoped
-  address identities, 1,000-key eviction, strict TTL, typed pre-cancellation,
-  expired and insufficient deadlines, in-flight cancellation rollback, simple
-  future drop, abort, clone sharing, and contention. Go responder/query
-  delegate effects remain outer composition evidence because this slice
-  exports policy primitives rather than wrapper types.
+  with fixed row counts and ordered IDs. The five rows of the keyed limiter are
+  lists of uses, one of them random, with what Go answers and how long it lets each
+  wait. The real Rust limiter takes the same steps on a paused clock and has to
+  agree with every one. The four generic token-bucket rows are evidence for the
+  primitive that Go uses for its overall limit. Three responder-limiter rows lock
+  production defaults, what is asked before what, exact textual keys, denial, and
+  delegate effects. Seven query-limiter rows lock wait-before-delegate ordering,
+  exact wait/delegate error identity, decided cancellation/deadline cases, textual
+  keys, and outbound production defaults. The Rust public-default lifecycle gates
+  separately exercise exact bursts, refill times, ports/flow ignored,
+  mapped/native/scoped address identities, typed pre-cancellation, expired and
+  insufficient deadlines, in-flight cancellation rollback, simple future drop,
+  abort, clone sharing, and contention.
+
+`dht_limits.spock` has these rules as a model, and its driver takes the steps of the
+model with the real limiters.
 
 No existing responder, client, query-send, driver, supervisor, transport,
 transaction, or KTable type is wrapped or changed by
@@ -848,9 +832,8 @@ The twenty-fifth slice adds bounded inbound admission and rejection to
   Rust `DhtResponder` or mutates the KTable; when the bounded rejection lane
   accepts it, the query reaches the Go-compatible protocol-error composition;
 - the production `DhtInboundRateLimiter` implementation supplies Go's deployed
-  defaults: one token per second with burst ten for each source-IP identity,
-  a bounded 1,000-key cache with strict twenty-second TTL, followed by a shared
-  fifty-per-second bucket with burst twenty. Ports and IPv6 flow information
+  defaults: one token per second with burst ten for each source-IP identity, and a
+  shared fifty-per-second bucket with burst twenty. Ports and IPv6 flow information
   are excluded from the per-IP key, while IPv4, mapped IPv4, native IPv6, and
   numeric IPv6 zones retain their distinct Go-compatible identities;
 - both a handler-capacity denial and a typed per-IP or global rate denial select
@@ -919,9 +902,10 @@ runtime client without changing its existing convenience surface:
   `get_peers_scrape_with_admission`, and
   `sample_infohashes_with_admission` methods. Each accepts the existing typed
   query arguments followed by an optional Tokio admission deadline and an
-  arbitrary `Future<Output = ()>` admission cancellation. The original five
-  methods call these without a deadline or a cancellation, and return the same
-  error;
+  arbitrary `Future<Output = ()>` admission cancellation. The five methods
+  without a deadline wait for their turn as long as anybody may, and return
+  `DhtAsked`: an answer, no answer, or that the query was not sent. So nobody can
+  take a refused turn for the silence of a node;
 - controlled calls return the exhaustive
   `DhtRuntimeControlledQueryError::{Admission, Refused, Query}` boundary.
   `Refused` means that nothing was sent, because the address isn't public, see
@@ -932,8 +916,7 @@ runtime client without changing its existing convenience surface:
   data and sources. No admission variant was added to the closed generic
   `DhtClientError`;
 - every client clone continues to share the runtime's production outbound
-  limiter: one token per second per exact IP identity, burst four, a
-  1,000-key access-recency bound, and strict twenty-second TTL. A controlled
+  limiter: one token per second per exact IP identity, burst four. A controlled
   method first awaits `wait_with`. Only successful admission clones the weak
   sender and immediately enters the selected `DhtClient` method. That method
   issues and registers its two-byte TID before encode and send, and starts the
@@ -943,7 +926,7 @@ runtime client without changing its existing convenience surface:
 - the supplied deadline and cancellation govern only the outbound admission
   wait. Pre-ready cancellation wins before deadline validation or cache access;
   an expired deadline and a reservation scheduled strictly after its future
-  deadline both project to Rust's typed `WouldExceedDeadline`, while an action
+  deadline both project to Rust's typed `Busy`, while an action
   exactly at the deadline is admitted. Once admission succeeds, its token is
   committed and the supplied cancellation future is dropped. It cannot cancel
   registration, send, or response waiting, and the admission deadline is not a
@@ -952,14 +935,9 @@ runtime client without changing its existing convenience surface:
   it cancels the eligible reservation without registration, while after
   admission it drops the exact registration guard without refunding the
   committed token;
-- Go's production `queryLimiter` obtains or refreshes the keyed limiter before
-  `rate.Limiter.Wait` observes a pre-cancelled or already-expired context. Rust
-  deliberately detects those two decided conditions before keyed-cache lookup,
-  so their error outcomes short-circuit equally but their cache-touch behavior
-  is not a parity claim. A future deadline that cannot accommodate the next
-  reservation reaches the keyed limiter in both implementations; Go reports
-  its `rate: Wait(n=1) would exceed context deadline` string, while Rust groups
-  that case with the already-expired case under `WouldExceedDeadline`;
+- a wait whose context is already over, or whose turn would come after its
+  deadline, takes no token in both. Go tells the two apart, and Rust groups the
+  second with an expired deadline under `Busy`;
 - Go passes the same context through its limiter wrapper into the delegated
   server query, so that context remains able to cancel response waiting. Rust's
   caller-supplied admission future is intentionally phase-local and is dropped
@@ -1226,7 +1204,7 @@ with an owned, bounded query worker:
   after a normal terminal exit; and
 - the strict ping consumer freezes nine ordered real-Go rows, the fixture
   SHA-256
-  `067044fbade4cdc5367714317e4e4ce0805e84e01900e6d6bb98743ae68b6d80`,
+  `966cced72e28e2b4aa605f97cd28dd8421bf7cc040dfbb7bb19f583230d4e719`,
   every nested field and optional shape, and eight embedded Go source digests.
   It executes the five state-free worker rows through the real private Rust
   core, binding each scripted outcome to the exact put/drop decision, query
@@ -1299,7 +1277,7 @@ rotation prerequisite for future find-node and sample-infohashes workers:
   synchronous entropy call after the timer branch has won; and
 - the strict Rust consumer freezes all five ordered sought-target oracle rows,
   fixture SHA-256
-  `7165499a68a84c551ab48e8c8ea6df0ad33472b0944bd76524585a45bafd5d3a`,
+  `68cfd78b8b0d5fda18f4b81a40e11624f679164adb189cce5af827a84f4c6ebe`,
   every nested schema field, the seven explicit Rust hardening classifications,
   and six embedded Go source digests. It replays the four actual Go
   `AtomicValue` rows against the real Rust holder: explicit zero, exact set/get,
@@ -1432,7 +1410,7 @@ The thirty-first slice, landed by `2c7ce48a` and strictly consumed by
   shutdown-abandoned nodes; and
 - the strict child-module consumer freezes all eight ordered real-Go rows and
   fixture SHA-256
-  `3e65ae81958595b7eaf780c7ac1efe10824994fe43ce76ae04eab3cd63c7f847`.
+  `deaa97fa73db535efb064c52da8eb18899ce273781ee2a88537d118dc5769b22`.
   Their classifications, in order, are `SOURCE_ONLY`, `RUNTIME_EXACT`,
   `RUNTIME_WITH_IMMUTABLE_ADDR_DELTA`, `RUNTIME_EXACT`,
   `RUNTIME_WITH_SHUTDOWN_BACKPRESSURE_DELTA`,
@@ -1462,17 +1440,17 @@ source to these thirteen independent SHA-256 anchors:
 - `internal/concurrency/atomic.go`:
   `09cc4842dbdf516f8574f26b411130daba526f69dbf217e1f2867e829f781a4f`;
 - `internal/concurrency/batching_channel.go`:
-  `72b3c9fd5fbc8ecbfb0ba2bc2ed5e6c1d45de01f03d3e015b2467f114ec70975`;
+  `1bef890c6494e6c91179ca9edbdc50c6a948da172add952eeb30f6080480be71`;
 - `internal/concurrency/buffered_concurrent_channel.go`:
   `4be882800ec66d0c1709319fe029d61773c3f4a37bdb409e3a2f7d5d415d954c`;
 - `internal/dhtcrawler/config.go`:
   `a3a40dac688addedf02bcceda6f085e314cf2ad90d83a9fef6773aff7f4e34a3`;
 - `internal/dhtcrawler/crawler.go`:
-  `4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7`;
+  `cdbe9ec768c909309834ba30e2329980169d0058086e10d988d0f8b8cbd88360`;
 - `internal/dhtcrawler/discovered_nodes.go`:
   `22806cabf39173df71010a54d874a4319458f1715308834be828dbdb99767027`;
 - `internal/dhtcrawler/factory.go`:
-  `7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef`;
+  `c21d0f76eacb3b5e8bac15bbcd8ca4d790d3c239da06b0668ca6f0c3da763d65`;
 - `internal/dhtcrawler/find_node.go`:
   `ec0088dc43a917f8907b538ce866d412039dc6bd4b7493e3ffc1ab312ad66468`;
 - `internal/protocol/dht/client/interface.go`:
@@ -1666,7 +1644,7 @@ the strict consumer at `8b888c8751bd7696ebbde4c3630570b51d3bbbb0`:
 The strict child-module consumer denies unknown fields at every fixture level
 and freezes the three ordered rows as `SOURCE_ONLY`, `RUNTIME_EXACT`, and
 `RUNTIME_EXACT`, with fixture SHA-256
-`fe8a8e09a5a33200f2790d1245b74cd0cac1048c5e59718d74866f0934aa9db7`.
+`9b026135e9444045e15dabc48bf3534dd9f2a2bfe4b0ef6a17ea1b4422f5d87f`.
 It consumes every source, oracle, input, output, accessor, event, and optional
 field; binds the fixed Rust cutoff, limit, delay, scheduler find capacity 100,
 and find-worker concurrency 100; and checks these six embedded Go sources:
@@ -1676,9 +1654,9 @@ and find-worker concurrency 100; and checks these six embedded Go sources:
 - `internal/dhtcrawler/config.go`:
   `a3a40dac688addedf02bcceda6f085e314cf2ad90d83a9fef6773aff7f4e34a3`;
 - `internal/dhtcrawler/crawler.go`:
-  `4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7`;
+  `cdbe9ec768c909309834ba30e2329980169d0058086e10d988d0f8b8cbd88360`;
 - `internal/dhtcrawler/factory.go`:
-  `7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef`;
+  `c21d0f76eacb3b5e8bac15bbcd8ca4d790d3c239da06b0668ca6f0c3da763d65`;
 - `internal/dhtcrawler/find_node.go`:
   `ec0088dc43a917f8907b538ce866d412039dc6bd4b7493e3ffc1ab312ad66468`;
   and
@@ -1832,23 +1810,23 @@ This composition adds no new Go oracle or fixture. It binds the existing
 strict component evidence at these exact fixture SHA-256 values:
 
 - shared sought target:
-  `7165499a68a84c551ab48e8c8ea6df0ad33472b0944bd76524585a45bafd5d3a`;
+  `68cfd78b8b0d5fda18f4b81a40e11624f679164adb189cce5af827a84f4c6ebe`;
 - discovered-node scheduler:
-  `94902987c68877ce128c406c578816cd3ec61c25a99bc2be946d97e4b34c2cb3`;
+  `273a52438cf2238f4945d6364163164f94adfe53ca6d5ca45cf077be067ddbf0`;
 - ping worker:
-  `067044fbade4cdc5367714317e4e4ce0805e84e01900e6d6bb98743ae68b6d80`;
+  `966cced72e28e2b4aa605f97cd28dd8421bf7cc040dfbb7bb19f583230d4e719`;
 - `find_node` worker:
-  `3e65ae81958595b7eaf780c7ac1efe10824994fe43ce76ae04eab3cd63c7f847`;
+  `deaa97fa73db535efb064c52da8eb18899ce273781ee2a88537d118dc5769b22`;
   and
 - periodic oldest-node producer:
-  `fe8a8e09a5a33200f2790d1245b74cd0cac1048c5e59718d74866f0934aa9db7`.
+  `9b026135e9444045e15dabc48bf3534dd9f2a2bfe4b0ef6a17ea1b4422f5d87f`.
 
 Those fixtures and their strict Rust consumers remain authoritative only for
 their bounded component contracts. The Go lifecycle evidence in
 `internal/dhtcrawler/crawler.go` at
-`4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7`
+`cdbe9ec768c909309834ba30e2329980169d0058086e10d988d0f8b8cbd88360`
 and `internal/dhtcrawler/factory.go` at
-`7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef`
+`c21d0f76eacb3b5e8bac15bbcd8ca4d790d3c239da06b0668ca6f0c3da763d65`
 shows a materially broader crawler: the factory detaches `go c.start()`,
 `start` detaches its worker goroutines, waits only for `stopped`, and cancels
 their shared context on return without joining those goroutines. Rust's fixed
@@ -2063,7 +2041,7 @@ and freezes the exact ordered row IDs
 `first_timer_ordered_prefix_then_cancel_at_blocked_third_send` with
 classifications `SOURCE_ONLY`, `RUNTIME_EXACT`, and `RUNTIME_EXACT`. The
 fixture SHA-256 is
-`c03a15c6dff24b72af38888ddd962ebe3cbfeca959ef2c01fea336ef373e9ef1`.
+`2dd728691253ea4bfdf13febe425ca72debf50ad83e856e97a42120c9cae5fcb`.
 It consumes every source, oracle, input, result, accessor, event, and optional
 field; binds Rust's fixed delay and threshold, scheduler ping capacity ten,
 and ping-worker concurrency ten; and checks these eight embedded Go sources:
@@ -2073,9 +2051,9 @@ and ping-worker concurrency ten; and checks these eight embedded Go sources:
 - `internal/dhtcrawler/config.go`:
   `a3a40dac688addedf02bcceda6f085e314cf2ad90d83a9fef6773aff7f4e34a3`;
 - `internal/dhtcrawler/crawler.go`:
-  `4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7`;
+  `cdbe9ec768c909309834ba30e2329980169d0058086e10d988d0f8b8cbd88360`;
 - `internal/dhtcrawler/factory.go`:
-  `7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef`;
+  `c21d0f76eacb3b5e8bac15bbcd8ca4d790d3c239da06b0668ca6f0c3da763d65`;
 - `internal/dhtcrawler/ping.go`:
   `a7647eb3a9589e379eb1d2c44502cbcbc3095ef571f8ad2ee8c5729e5ac53307`;
 - `internal/protocol/dht/ktable/node.go`:
@@ -2244,7 +2222,7 @@ supervisor wiring.
 
 This composition adds no new Go oracle or fixture. Slice thirty-eight's strict
 producer fixture at
-`c03a15c6dff24b72af38888ddd962ebe3cbfeca959ef2c01fea336ef373e9ef1`
+`2dd728691253ea4bfdf13febe425ca72debf50ad83e856e97a42120c9cae5fcb`
 remains authoritative only for the producer component, while the existing
 scheduler and ping-worker fixtures remain authoritative for their own bounded
 contracts. The six-task supervisor ownership, common watch signal, complete
@@ -2375,7 +2353,7 @@ the exact ordered row IDs
 `ordered_prefix_then_cancel_at_blocked_third_ping_send`, with classifications
 `SOURCE_ONLY`, `RUNTIME_EXACT`, `RUNTIME_EXACT`, and `RUNTIME_EXACT`. The final
 fixture SHA-256 is
-`8abafd2142fdd9998cde1a0428bb3cfcc814cd5daeac026cfcaa57e987c54181`.
+`8ef2256daa759d5a800d6d68aee52f3269043e42f387c1f27576a5833cd1510a`.
 It consumes every fixture field, fixes the Rust execution partition and the
 Go-only metadata partition, binds the six Rust defaults and fixed 600-second
 delay, checks scheduler ping capacity ten and ping-worker concurrency ten as
@@ -2388,9 +2366,9 @@ surrounding evidence, and verifies these seven embedded Go sources:
 - `internal/dhtcrawler/config.go`:
   `a3a40dac688addedf02bcceda6f085e314cf2ad90d83a9fef6773aff7f4e34a3`;
 - `internal/dhtcrawler/crawler.go`:
-  `4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7`;
+  `cdbe9ec768c909309834ba30e2329980169d0058086e10d988d0f8b8cbd88360`;
 - `internal/dhtcrawler/factory.go`:
-  `7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef`;
+  `c21d0f76eacb3b5e8bac15bbcd8ca4d790d3c239da06b0668ca6f0c3da763d65`;
 - `internal/dhtcrawler/ping.go`:
   `a7647eb3a9589e379eb1d2c44502cbcbc3095ef571f8ad2ee8c5729e5ac53307`;
   and
@@ -2539,7 +2517,7 @@ transmission, response, KTable mutation, public DNS, or an external DHT result.
 
 This composition adds no Go oracle or fixture. Slice forty's strict producer
 fixture at
-`8abafd2142fdd9998cde1a0428bb3cfcc814cd5daeac026cfcaa57e987c54181`
+`8ef2256daa759d5a800d6d68aee52f3269043e42f387c1f27576a5833cd1510a`
 remains authoritative only for the isolated producer contract. The seven-task
 ownership, three-cycle lifecycle, complete collector, and real Rust shared
 route proof are composition evidence rather than an exact Go combined-
@@ -2699,7 +2677,10 @@ cancelled runtime row still calls `GetNodesForSampleInfoHashes(60)` and eagerly
 evaluates the lane `In` operand before cancellation wins.
 
 Each completed Rust query returns generation-specific `KTableNodeHandle`
-values in the table's deterministic ID order. The producer preserves that
+values. If more than sixty nodes are due, chance decides which ones, and their
+order is random too. Go takes them from a map, so in no particular order. The
+producer brings the draw, and `drawn` in `ktable.rs` makes the choice: at most
+sixty, only nodes that are due, and none twice. The producer preserves the
 returned order and sends each exact handle through the direct sample input,
 which wraps it as internal `Retained` work. It performs no `RoutingNode`
 projection, generation replacement, dropped-state or candidate recheck, route
@@ -2741,7 +2722,7 @@ scheduler-owned sender or other direct-input clone survives.
 
 The final three-row oracle fixture is
 `testdata/parity/dht/dht_crawler_sample_infohashes_producer.jsonl`, with
-SHA-256 `7e9c2f5512eec3a5ac7d88636d65c05091f132de38b682b8924e3a4714f8c89f`.
+SHA-256 `9598d5946e124cde84722bc5ea60492cf6068cebc7999646daaf983ce903e55c`.
 Its strict child-module consumer denies unknown fields throughout, consumes
 all thirty-one source-contract fields, and fixes these ordered IDs and
 classifications:
@@ -2770,11 +2751,11 @@ The consumer binds the exact nine source paths and live SHA-256 digests:
 - `internal/dhtcrawler/config.go`:
   `a3a40dac688addedf02bcceda6f085e314cf2ad90d83a9fef6773aff7f4e34a3`;
 - `internal/dhtcrawler/crawler.go`:
-  `4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7`;
+  `cdbe9ec768c909309834ba30e2329980169d0058086e10d988d0f8b8cbd88360`;
 - `internal/dhtcrawler/discovered_nodes.go`:
   `22806cabf39173df71010a54d874a4319458f1715308834be828dbdb99767027`;
 - `internal/dhtcrawler/factory.go`:
-  `7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef`;
+  `c21d0f76eacb3b5e8bac15bbcd8ca4d790d3c239da06b0668ca6f0c3da763d65`;
 - `internal/dhtcrawler/sample_infohashes.go`:
   `3bf0715b5c4d377a9044a474b9d5ef80425abba4967ec2f33ae14713d846b86e`;
 - `internal/protocol/dht/ktable/node.go`:
@@ -3057,7 +3038,7 @@ independent `getrandom` dependency for stable eviction.
 The strict consumer reads the existing two-row fixture
 `testdata/parity/dht/dht_crawler_ignore_hashes.jsonl`, generated in
 `684aedf68d9c07b96a362c470ec3619c0290b4f5`, and pins its SHA-256 as
-`04611d86655bc844bd41fb9fb9ff4e514008af06416a5cf0cb598b68a5ce7ed7`.
+`13f5eec7e3749d79732f8d2181d65b36ec3b8ebff486240e3aca8e84ad8610b7`.
 Every fixture, oracle, input, operation, contention, expected-result,
 expected-contention, and source object denies unknown fields. The consumer
 requires exactly these ordered row IDs and classifications:
@@ -3088,14 +3069,14 @@ The source row fixes these seven path digests:
 - `github.com/tylertreat/BoomFilters@v0.0.0-20210315201527-1a82519a3e43/stable.go`:
   `b2cf136135f9675441b887a552723815d806d58dba24ae2650c3c73469abfa48`;
 - `internal/dhtcrawler/crawler.go`:
-  `4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7`;
+  `cdbe9ec768c909309834ba30e2329980169d0058086e10d988d0f8b8cbd88360`;
 - `internal/dhtcrawler/factory.go`:
-  `7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef`;
+  `c21d0f76eacb3b5e8bac15bbcd8ca4d790d3c239da06b0668ca6f0c3da763d65`;
 - `internal/dhtcrawler/sample_infohashes.go`:
   `3bf0715b5c4d377a9044a474b9d5ef80425abba4967ec2f33ae14713d846b86e`;
   and
 - `internal/protocol/id.go`:
-  `e1947e2b4af4cc008f5bb8cf5000ebfe784a82e119cb0418c2a74c3ed5f8c26f`.
+  `2258d8a0ef4ba12175248d5845227cdc957da969038d3a5d2d26aa3354d13ce3`.
 
 Rust recomputes the four repository-local digests and checks the live
 `go.mod`/`go.sum` requirement and sum lines. It binds the three external
@@ -3311,7 +3292,7 @@ or failed outcome, so the normal query equation is not promised on shutdown.
 
 The final five-row oracle fixture is
 `testdata/parity/dht/dht_crawler_sample_infohashes_worker.jsonl`, with SHA-256
-`2b4da79db2bfabeb88f02c5794548526a26f77cb2e4e214bff4a78d2300bfdfe`.
+`fa1a99e2e32690995ee55bcec247e46de68149ea7f3d95dfbfab1044daee28d4`.
 Its strict child-module consumer denies unknown fields on all twelve fixture
 shapes, consumes all sixty-three source fields, fixes the Rust execution
 partition and both nonclaim ledgers, and requires these ordered IDs and
@@ -3339,17 +3320,17 @@ consumer verifies these seventeen embedded repository sources:
 - `internal/concurrency/atomic.go`:
   `09cc4842dbdf516f8574f26b411130daba526f69dbf217e1f2867e829f781a4f`;
 - `internal/concurrency/batching_channel.go`:
-  `72b3c9fd5fbc8ecbfb0ba2bc2ed5e6c1d45de01f03d3e015b2467f114ec70975`;
+  `1bef890c6494e6c91179ca9edbdc50c6a948da172add952eeb30f6080480be71`;
 - `internal/concurrency/buffered_concurrent_channel.go`:
   `4be882800ec66d0c1709319fe029d61773c3f4a37bdb409e3a2f7d5d415d954c`;
 - `internal/dhtcrawler/config.go`:
   `a3a40dac688addedf02bcceda6f085e314cf2ad90d83a9fef6773aff7f4e34a3`;
 - `internal/dhtcrawler/crawler.go`:
-  `4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7`;
+  `cdbe9ec768c909309834ba30e2329980169d0058086e10d988d0f8b8cbd88360`;
 - `internal/dhtcrawler/discovered_nodes.go`:
   `22806cabf39173df71010a54d874a4319458f1715308834be828dbdb99767027`;
 - `internal/dhtcrawler/factory.go`:
-  `7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef`;
+  `c21d0f76eacb3b5e8bac15bbcd8ca4d790d3c239da06b0668ca6f0c3da763d65`;
 - `internal/dhtcrawler/sample_infohashes.go`:
   `3bf0715b5c4d377a9044a474b9d5ef80425abba4967ec2f33ae14713d846b86e`;
 - `internal/protocol/dht/client/interface.go`:
@@ -3370,13 +3351,13 @@ consumer verifies these seventeen embedded repository sources:
   `a5129736a50eeb47cf955c075bec982a19d1d498c7bb9de6ce130b3c68118e70`;
   and
 - `internal/protocol/id.go`:
-  `e1947e2b4af4cc008f5bb8cf5000ebfe784a82e119cb0418c2a74c3ed5f8c26f`.
+  `2258d8a0ef4ba12175248d5845227cdc957da969038d3a5d2d26aa3354d13ce3`.
 
 The same source row binds four prerequisite fixture SHA-256 values:
 `testdata/parity/dht/dht_crawler_ignore_hashes.jsonl` at
-`04611d86655bc844bd41fb9fb9ff4e514008af06416a5cf0cb598b68a5ce7ed7`,
+`13f5eec7e3749d79732f8d2181d65b36ec3b8ebff486240e3aca8e84ad8610b7`,
 `testdata/parity/dht/dht_crawler_sample_infohashes_producer.jsonl` at
-`7e9c2f5512eec3a5ac7d88636d65c05091f132de38b682b8924e3a4714f8c89f`,
+`9598d5946e124cde84722bc5ea60492cf6068cebc7999646daaf983ce903e55c`,
 `testdata/parity/dht/ktable_temporal.jsonl` at
 `03178e62efbc40519ccc0496204a081469ef49cf6b1a2336cff39b474a745444`,
 and `testdata/parity/dht/peer_sample_client.jsonl` at
@@ -3565,7 +3546,7 @@ sample work need not inspect triage closure.
 No new Go oracle was required for this composition. Producer provenance is
 reused from Go oracle commit
 `602dce3287795bbe2eee89bbcc1e0ebc6f9c7701`, fixture SHA-256
-`7e9c2f5512eec3a5ac7d88636d65c05091f132de38b682b8924e3a4714f8c89f`,
+`9598d5946e124cde84722bc5ea60492cf6068cebc7999646daaf983ce903e55c`,
 and strict Rust consumer
 `407725a92cfaa08545f0b387fa23b1aa23374591`. Its
 `production_source_factory_and_lifecycle_contract` row binds the one
@@ -3573,7 +3554,7 @@ factory-created sample channel, default capacity and concurrency of one
 hundred, shared worker/producer context, producer start, worker consumption,
 and discovered-node send callsite. Worker provenance is reused from Go oracle
 commit `491af314a69158051f37cefa2ea22df4fb25c07b`, fixture SHA-256
-`2b4da79db2bfabeb88f02c5794548526a26f77cb2e4e214bff4a78d2300bfdfe`,
+`fa1a99e2e32690995ee55bcec247e46de68149ea7f3d95dfbfab1044daee28d4`,
 and strict Rust consumer
 `d828ade1c9420d1bd1299170a1138c9609f1fed4`. Its
 `production_source_callback_interval_put_and_fanout_contract` row binds the

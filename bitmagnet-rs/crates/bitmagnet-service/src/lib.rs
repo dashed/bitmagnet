@@ -1,11 +1,15 @@
-//! What the web UI can ask, as functions from a typed request to a typed answer.
+//! What the web UI can ask and change, as functions from a typed request to a typed answer.
 //!
 //! This crate knows neither HTTP nor GraphQL. A transport reads a request, calls [`TorrentSearch`]
 //! and writes the answer. Which backend answers, how long it may take and what happens when one
 //! fails is decided here: a transport cannot choose it, and sees only what the answer says of it.
+//!
+//! [`Changes`] makes what a user wants to change, each in a transaction of its own.
 
 mod backends;
+mod changes;
 mod file_search_client;
+mod pages;
 #[cfg(test)]
 mod search_drive;
 mod service;
@@ -21,7 +25,12 @@ pub mod health;
 pub mod present;
 pub mod query;
 
+pub use bitmagnet_model::ContentType;
 pub use bitmagnet_search_serve::{Missing, PathsearchMetrics, Reason};
+pub use changes::{
+    Change, ChangeError, ChangeTags, Changes, Classify, ContentSearch, DeleteTorrents, JobScope,
+    PurgeQueue, Purged, QueueJobStatus, ReprocessMany, ReprocessTorrents, Tag, TagChange, Which,
+};
 pub use service::{Service, StartError};
 pub use settings::Settings;
 pub use torrents::{Error, PageSize, Result, Source, TorrentAnswer, TorrentQuery, TorrentSearch};

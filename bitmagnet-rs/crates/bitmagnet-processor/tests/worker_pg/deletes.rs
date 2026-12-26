@@ -5,8 +5,9 @@
 //! What a job did is read back over a connection of the test's own.
 
 use bitmagnet_blocking::{input_versions, BlockError, BlockStep, InputVersion, UnchangedTorrents};
-use ephyra::prelude::*;
-use ephyra::{gens, TestResult};
+use bitmagnet_campaign::prelude::gens;
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::{assert_seen, Refusal, Seen};
 use sqlx::PgConnection;
 
 use super::stale::{queued_besides, run_and_change};
@@ -55,11 +56,7 @@ async fn left_of(info_hashes: &[&str]) -> Vec<Left> {
     let hashes: Vec<InfoHash> = (info_hashes.iter())
         .map(|hash| hash.parse().expect("info hash"))
         .collect();
-    let mut connection = pool.acquire().await.expect("a connection");
-    let blocked = blocked(&mut connection, &hashes)
-        .await
-        .expect("ask the filter");
-    drop(connection);
+    let blocked = blocked(soon(&pool), &hashes).await.expect("ask the filter");
     let mut left = Vec::new();
     for info_hash in &hashes {
         let row = sqlx::query(
@@ -585,7 +582,7 @@ async fn a_torrent_that_someone_is_writing_is_not_deleted() {
             } else {
                 writer.rollback().await.expect("take the change back");
             }
-            let changed = held.commit().await.expect("delete the torrents");
+            let changed = held.commit().await.expect("delete the torrents").changed;
 
             // Only the seeders are no part of what the job read.
             let is_spared = change.name != "a source's seeders";
@@ -602,11 +599,119 @@ async fn a_torrent_that_someone_is_writing_is_not_deleted() {
     }
 }
 
-/// A worker's role can have few rights. PostgreSQL asks for `UPDATE` on a column of a
-/// table to lock its rows, though a deletion updates neither of these two.
+/// What Go's crawler sends for a scrape of one torrent, without the values that don't matter
+/// here. It has no lock on the torrent.
+async fn scrape(crawler: &mut PgConnection, info_hash: &str) -> sqlx::Result<u64> {
+    let done = sqlx::query(
+        "INSERT INTO torrents_torrent_sources \
+         (source, info_hash, seeders, leechers, seen_count, created_at, updated_at) \
+         SELECT 'dht', t.info_hash, 8, 4, 1, now(), now() FROM torrents t \
+         WHERE t.info_hash = decode($1, 'hex') \
+         ON CONFLICT (info_hash, source) DO UPDATE SET seeders = excluded.seeders, \
+         seen_count = torrents_torrent_sources.seen_count + 1",
+    )
+    .bind(info_hash)
+    .execute(crawler)
+    .await?;
+    Ok(done.rows_affected())
+}
+
+/// A crawler writes the seeders of many torrents in one transaction, and Go's in the order
+/// in which they arrived. Whatever that order is, neither of the two is a deadlock's victim.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn a_deletion_needs_update_on_one_column_of_torrents_and_of_their_hints() {
+async fn a_deletion_and_a_scrape_never_wait_for_each_other() {
+    let pool = connect().await;
+    let outside = connect().await;
+    for [first, second] in [[HASH_DOOMED, HASH_A], [HASH_A, HASH_DOOMED]] {
+        let name = format!("{first} is scraped first");
+        seed_with_doomed(&pool).await;
+        let read = versions(&pool, &[HASH_A, HASH_DOOMED]).await;
+        let held = UnchangedTorrents::begin(&pool, &BTreeMap::new(), &read)
+            .await
+            .expect("lock the torrents");
+        let mut crawler = outside.begin().await.expect("begin the scrape");
+        let rows = scrape(&mut crawler, first).await.expect("the first one");
+        assert_eq!(rows, 1, "{name}");
+
+        // The scrape goes on when the deletion is over, or waits for it.
+        let over = AtomicBool::new(false);
+        let deletion = async {
+            let written = held.commit().await;
+            over.store(true, Ordering::SeqCst);
+            written
+        };
+        let rest = async {
+            while !over.load(Ordering::SeqCst) && !somebody_waits(&outside).await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let rows = scrape(&mut crawler, second).await?;
+            crawler.commit().await?;
+            Ok::<_, sqlx::Error>(rows)
+        };
+        let (written, scraped) = tokio::join!(deletion, rest);
+
+        let written = written.expect("the deletion is no victim");
+        let rows = scraped.expect("the scrape is no victim");
+        assert_eq!(rows, 0, "{name}: the torrent is gone");
+        let hash = |torrent: &str| torrent.parse::<InfoHash>().expect("info hash");
+        assert_eq!(written.deleted, [hash(second)], "{name}");
+        assert_eq!(written.changed, [hash(first)], "{name}");
+        assert_eq!(written.scraped, 1, "{name}");
+        assert_eq!(left(second).await, DELETED, "{name}");
+        assert!(left(first).await.torrent, "{name}");
+    }
+}
+
+/// The next job deletes it, once the crawler is done with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_torrent_that_is_being_scraped_is_put_back() {
+    let pool = connect().await;
+    let outside = connect().await;
+    seed_with_doomed(&pool).await;
+    let id = enqueue_raw_at(&pool, &payload(&[HASH_A, HASH_DOOMED]), 10).await;
+    let registry = prometheus::Registry::new();
+    let put_back = bitmagnet_processor::register_put_back_metric(&registry).expect("the counter");
+    let counted = || ["changed", "scraped"].map(|why| put_back.with_label_values(&[why]).get());
+    let worker = sole_worker(&pool, &half_broken_tmdb()).with_put_back_metric(put_back.clone());
+    assert_eq!(counted(), [0, 0]);
+
+    let mut crawler = outside.begin().await.expect("begin the scrape");
+    let rows = scrape(&mut crawler, HASH_DOOMED).await.expect("scrape it");
+    assert_eq!(rows, 1);
+    worker.run_once().await.expect("run the job");
+    crawler.commit().await.expect("commit the scrape");
+    assert_eq!(job_status(&pool, &id).await, "processed");
+    assert_eq!(left(HASH_A).await, DELETED);
+    assert_eq!(left(HASH_DOOMED).await, kept(1));
+    assert_eq!(counted(), [0, 1]);
+
+    let again = queued_besides(&pool, &[&id]).await;
+    assert_eq!(again.len(), 1, "{again:?}");
+    assert_eq!(again[0].torrents(), [HASH_DOOMED]);
+    make_ready(&pool, &again[0].id).await;
+    worker.run_once().await.expect("run the new job");
+    assert_eq!(left(HASH_DOOMED).await, DELETED);
+    assert_eq!(counted(), [0, 1]);
+}
+
+/// Whether a transaction in this database waits for another one.
+async fn somebody_waits(outside: &PgPool) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() \
+         AND cardinality(pg_blocking_pids(pid)) > 0)",
+    )
+    .fetch_one(outside)
+    .await
+    .expect("read who waits")
+}
+
+/// A worker's role can have few rights. PostgreSQL asks for `UPDATE` on a column of a
+/// table to lock its rows, though a deletion updates none of these three.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_deletion_needs_update_on_one_column_of_each_table_that_it_locks() {
     let pool = connect().await;
     seed_with_doomed(&pool).await;
     // The filter is there, and the role doesn't own it.
@@ -618,6 +723,8 @@ async fn a_deletion_needs_update_on_one_column_of_torrents_and_of_their_hints() 
         &[
             "GRANT SELECT, DELETE, UPDATE (updated_at) ON torrents TO bitmagnet_blocking_probe",
             "GRANT SELECT, UPDATE (updated_at) ON torrent_hints TO bitmagnet_blocking_probe",
+            "GRANT SELECT, UPDATE (updated_at) ON torrents_torrent_sources \
+             TO bitmagnet_blocking_probe",
             // The worker writes these two for other reasons.
             "GRANT SELECT, UPDATE ON torrent_contents TO bitmagnet_blocking_probe",
             "GRANT SELECT, INSERT, UPDATE ON deleted_torrents TO bitmagnet_blocking_probe",
@@ -627,7 +734,10 @@ async fn a_deletion_needs_update_on_one_column_of_torrents_and_of_their_hints() 
     .await;
     grant_the_filter(&pool).await;
     let doomed = versions(&pool, &[HASH_DOOMED]).await;
-    let begin = async || UnchangedTorrents::begin(&probe, &BTreeMap::new(), &doomed).await;
+    let delete = async || {
+        let held = UnchangedTorrents::begin(&probe, &BTreeMap::new(), &doomed).await?;
+        held.commit().await
+    };
 
     for (table, revoke, grant) in [
         (
@@ -640,9 +750,14 @@ async fn a_deletion_needs_update_on_one_column_of_torrents_and_of_their_hints() 
             "REVOKE UPDATE (updated_at) ON torrent_hints FROM bitmagnet_blocking_probe",
             "GRANT UPDATE (updated_at) ON torrent_hints TO bitmagnet_blocking_probe",
         ),
+        (
+            "torrents_torrent_sources",
+            "REVOKE UPDATE (updated_at) ON torrents_torrent_sources FROM bitmagnet_blocking_probe",
+            "GRANT UPDATE (updated_at) ON torrents_torrent_sources TO bitmagnet_blocking_probe",
+        ),
     ] {
         sqlx::query(revoke).execute(&pool).await.expect("revoke it");
-        let error = begin().await.expect_err("a deletion without it");
+        let error = delete().await.expect_err("a deletion without it");
         sqlx::query(grant).execute(&pool).await.expect("grant it");
         assert_eq!(error.step(), BlockStep::DeleteTorrents);
         let BlockError::Hold(error) = error else {
@@ -657,8 +772,8 @@ async fn a_deletion_needs_update_on_one_column_of_torrents_and_of_their_hints() 
         assert_eq!(left(HASH_DOOMED).await, kept(1), "{table}");
     }
 
-    let held = begin().await.expect("lock the torrent");
-    assert_eq!(held.commit().await.expect("delete the torrent"), []);
+    let written = delete().await.expect("delete the torrent");
+    assert_eq!(written.deleted, Vec::from_iter(doomed.into_keys()));
     assert_eq!(left(HASH_DOOMED).await, DELETED);
     probe.close().await;
     drop_probe_role(&pool).await;
@@ -774,9 +889,8 @@ fn grouping(g: &mut Source) -> Grouping {
     jobs.collect()
 }
 
-/// Runs the jobs until none is left, and says which torrents did not end as
-/// their kind must.
-async fn ends_wrong(torrents: &Grouping) -> Vec<String> {
+/// Runs the jobs until none is left. Each torrent has to end as its kind must.
+async fn end_as_they_must(torrents: &Grouping) -> Result<Seen, Refusal> {
     let pool = connect().await;
     seed_with_doomed(&pool).await;
     let hash = |at: usize| format!("{:02x}{:038x}", 0xe0 + at, at + 1);
@@ -828,6 +942,8 @@ async fn ends_wrong(torrents: &Grouping) -> Vec<String> {
     let hashes: Vec<String> = (0..torrents.len()).map(hash).collect();
     let hashes: Vec<&str> = hashes.iter().map(String::as_str).collect();
     let mut wrong = Vec::new();
+    // What became of the torrents of each job.
+    let mut ended: [Vec<(Left, bool)>; 4] = Default::default();
     for (at, ((kind, job), left)) in torrents.iter().zip(left_of(&hashes).await).enumerate() {
         let gone = Left {
             torrent: false,
@@ -842,11 +958,40 @@ async fn ends_wrong(torrents: &Grouping) -> Vec<String> {
         };
         let actual = (left, failed.contains(hashes[at]));
         if actual != (expected, fails) {
-            wrong.push(format!("{at} {kind:?} in job {job}: {actual:?}"));
+            let reason = format!("a torrent that is {kind:?} ends otherwise");
+            let shown = format!("{at} in job {job}: {actual:?}\n{torrents:?}");
+            wrong.push(Refusal::new(reason, shown));
         }
+        ended[*job].push(actual);
     }
     pool.close().await;
-    wrong
+    Refusal::of(wrong)?;
+
+    let deletes = |job: &[(Left, bool)]| job.iter().any(|(left, _)| *left == DELETED);
+    let fails = |job: &[(Left, bool)]| job.iter().any(|(_, fails)| *fails);
+    let classifies = |job: &[(Left, bool)]| job.iter().any(|(left, _)| *left == kept(1));
+    let mut seen = Seen::nothing();
+    for job in &ended[1..] {
+        let only_deletes = deletes(job) && !fails(job) && !classifies(job);
+        seen.mark(only_deletes, "a job only deletes");
+        seen.mark(
+            deletes(job) && fails(job) && !classifies(job),
+            "a job deletes, and fails for another torrent",
+        );
+        seen.mark(
+            deletes(job) && classifies(job),
+            "a job deletes, and classifies another torrent",
+        );
+    }
+    let without_a_job = torrents.iter().filter(|(_, job)| *job == 0);
+    let stays = without_a_job
+        .zip(&ended[0])
+        .any(|((kind, _), (left, _))| *kind == Kind::Doomed && *left == kept(0));
+    seen.mark(
+        stays,
+        "a torrent without a job stays, which the classifier would delete",
+    );
+    Ok(seen)
 }
 
 /// Whether a torrent is deleted depends on the torrent alone, not on which
@@ -860,52 +1005,19 @@ fn a_torrent_ends_the_same_in_any_grouping_of_jobs() {
         .tests(80)
         .timeout(Duration::from_secs(300))
         .no_regressions();
-    let report = check(&config, grouping, |torrents: Grouping| {
-        let kinds_of = |job: usize| -> Vec<Kind> {
-            let of_job = torrents.iter().filter(|(_, of)| *of == job);
-            of_job.map(|(kind, _)| *kind).collect()
-        };
-        let jobs: Vec<Vec<Kind>> = (1..=3).map(kinds_of).collect();
-        let has = |job: &Vec<Kind>, kind| job.contains(&kind);
-        classify(
-            jobs.iter()
-                .any(|job| !job.is_empty() && job.iter().all(|kind| *kind == Kind::Doomed)),
-            "only deletions",
-        );
-        classify(
-            jobs.iter().any(|job| {
-                has(job, Kind::Doomed)
-                    && !has(job, Kind::Good)
-                    && (has(job, Kind::Missing) || has(job, Kind::Refused))
-            }),
-            "deletions and failures",
-        );
-        classify(
-            jobs.iter()
-                .any(|job| has(job, Kind::Doomed) && has(job, Kind::Good)),
-            "a good neighbour",
-        );
-        classify(
-            torrents.contains(&(Kind::Doomed, 0)),
-            "a bystander the classifier would delete",
-        );
-        let wrong = tokio::runtime::Builder::new_multi_thread()
+    let report = bitmagnet_campaign::run(&config, grouping, |torrents: Grouping| {
+        tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .expect("runtime")
-            .block_on(ends_wrong(&torrents));
-        TestResult::check(wrong.is_empty(), format!("{torrents:?}\n{wrong:#?}"))
+            .block_on(end_as_they_must(&torrents))
     });
-    println!("{report}");
-    report.assert_passed();
-    for common in [
-        "only deletions",
-        "deletions and failures",
-        "a good neighbour",
-        "a bystander the classifier would delete",
-    ] {
-        let seen = report.labels.get(common).copied().unwrap_or_default();
-        assert!(seen >= 5, "{common}: {seen} runs");
-    }
+    let labels = [
+        "a job only deletes",
+        "a job deletes, and fails for another torrent",
+        "a job deletes, and classifies another torrent",
+        "a torrent without a job stays, which the classifier would delete",
+    ];
+    assert_seen(&report, labels.map(|label| (label, 5)));
 }

@@ -16,11 +16,12 @@ use bitmagnet_dht::{
     dht_get_peers_channel_with_capacity, dht_info_hash_triage_channel,
     dht_scrape_channel_with_capacity, DhtDiscoverySender, DhtGetPeersInput, DhtGetPeersReceiver,
     DhtInfoHashTriageInput, DhtInfoHashTriageReceiver, DhtRuntimeClient, DhtScrapeInput,
-    DhtScrapeReceiver, DhtStagePlaces, GetPeersStage, Id20, KTable, RequestMetaInfoStage,
+    DhtScrapeReceiver, DhtStagePlaces, GetPeersStage, Id20, KTable, NotAsked, RequestMetaInfoStage,
     DHT_CHANNEL_MAX_CAPACITY, DHT_GET_PEERS_ROUTE_CAPACITY, DHT_INFO_HASH_TRIAGE_DEFAULT_CAPACITY,
     DHT_SCRAPE_ROUTE_CAPACITY,
 };
 
+use crate::budget::{Budget, HELD_LIMIT};
 use crate::get_peers::DhtGetPeersWorkerConfig;
 use crate::rate_limited_meta_info_requester::DhtRateLimitedMetaInfoRequester;
 use crate::request_meta_info::DhtRequestMetaInfoWorkerConfig;
@@ -276,6 +277,8 @@ pub struct DhtCrawlerDownstreamStatsHandle {
     pub scrape: DhtScrapeWorkerStatsHandle,
     pub persist_torrent: DhtPersistTorrentWorkerStatsHandle,
     pub persist_source: DhtPersistSourceWorkerStatsHandle,
+    pub(crate) budget: Budget,
+    pub(crate) peers_not_asked: NotAsked,
 }
 
 impl DhtCrawlerDownstreamStatsHandle {
@@ -402,18 +405,21 @@ impl DhtCrawlerDownstreamComposition {
 
         let triage_lookup: Arc<dyn DhtTorrentTriageLookup> =
             Arc::new(PgDhtTorrentTriageLookup::new(pool.clone()));
-        let source_writer: Arc<dyn DhtSourceBatchWriter> =
+        let source_writer: Arc<DhtSourceBatchWriter> =
             Arc::new(PgDhtSourceBatchWriter::new(pool.clone()));
         let torrent_lookup: Arc<dyn DhtTorrentV2Lookup> =
             Arc::new(PgDhtTorrentV2Lookup::new(pool.clone()));
-        let torrent_writer: Arc<dyn DhtTorrentBatchWriter> =
+        let torrent_writer: Arc<DhtTorrentBatchWriter> =
             Arc::new(PgDhtTorrentBatchWriter::new(pool.clone()));
-        let requester: Arc<dyn DhtMetaInfoRequester> = Arc::new(
+        let budget = Budget::new(HELD_LIMIT);
+        let requester =
             DhtRateLimitedMetaInfoRequester::new(DhtPeerWireMetaInfoRequester::with_config(
                 metainfo_peer_id,
+                budget.clone(),
                 config.metainfo_requester,
-            )),
-        );
+            ));
+        let peers_not_asked = requester.not_asked();
+        let requester: Arc<dyn DhtMetaInfoRequester> = Arc::new(requester);
         let checker: Arc<dyn DhtMetaInfoBanningChecker> =
             Arc::new(DefaultDhtMetaInfoBanningChecker);
 
@@ -456,6 +462,7 @@ impl DhtCrawlerDownstreamComposition {
             torrent_writer,
             config.persist_torrent,
         );
+        let persist_torrent = persist_torrent.saving_early(budget.clone());
         let (scrape, scrape_stats) = DhtScrapeWorker::with_config(
             scrape_receiver,
             client.clone(),
@@ -485,6 +492,8 @@ impl DhtCrawlerDownstreamComposition {
                 scrape: scrape_stats,
                 persist_torrent: persist_torrent_stats,
                 persist_source: persist_source_stats,
+                budget,
+                peers_not_asked,
             },
         }
     }

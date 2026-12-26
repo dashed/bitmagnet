@@ -4,8 +4,10 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -216,6 +218,90 @@ func TestHandleJobFailsAnExpiredJobForGood(t *testing.T) {
 		if job.Error.Valid != expired || expired && job.Error.String != ErrJobExceededDeadline.Error() {
 			t.Errorf("job %q has the error %q", seeded.id, job.Error.String)
 		}
+	}
+}
+
+// TestHandleJobStoresEveryError has a handler fail with a text that PostgreSQL can't store. A claim that
+// can't write the error settles nothing. Then the job would stay the first in the queue, without a try
+// counted, and the job behind it would never run.
+func TestHandleJobStoresEveryError(t *testing.T) {
+	t.Parallel()
+
+	const maxRetries = 1
+
+	for name, fail := range map[string]func() error{
+		"a zero byte":            func() error { return errors.New("before\x00after") },
+		"a zero byte in a panic": func() error { panic("before\x00after") },
+		"no UTF-8":               func() error { return errors.New("before\xffafter") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			query := newIntegrationQuery(t)
+			db := query.QueueJob.UnderlyingDB()
+			past := time.Now().Add(-time.Hour)
+
+			for priority, id := range []string{"fails", "behind it"} {
+				if err := db.Exec(
+					`INSERT INTO queue_jobs
+					 (id, fingerprint, queue, status, payload, retries, max_retries, run_after, priority,
+					  archival_duration, created_at)
+					 VALUES (?, ?, 'process_torrent', 'pending', '{}', 0, ?, ?, ?, ?, ?)`,
+					id, id, maxRetries, past, priority, model.Duration(7*24*time.Hour), past,
+				).Error; err != nil {
+					t.Fatalf("seed job %q: %v", id, err)
+				}
+			}
+
+			srv := server{
+				query:       query,
+				jobsClaimed: newJobsClaimedTotal(),
+				logger:      zap.NewNop().Sugar(),
+			}
+			h := srv.newServerHandler(handler.New("process_torrent", func(_ context.Context, job model.QueueJob) error {
+				if job.ID == "fails" {
+					return fail()
+				}
+
+				return nil
+			}), nil)
+
+			var claims []string
+
+			for range 5 {
+				id, _, err := h.handleJob(context.Background())
+				if err != nil {
+					id += ": " + err.Error()
+				}
+
+				if id != "" {
+					claims = append(claims, id)
+				}
+
+				if err := db.Exec(
+					"UPDATE queue_jobs SET run_after = ? WHERE status IN ('pending', 'retry')", past,
+				).Error; err != nil {
+					t.Fatalf("end the pause: %v", err)
+				}
+			}
+
+			if want := []string{"fails", "behind it", "fails"}; !reflect.DeepEqual(claims, want) {
+				t.Errorf("claimed %q, want %q", claims, want)
+			}
+
+			var job model.QueueJob
+			if err := db.Where("id = 'fails'").Take(&job).Error; err != nil {
+				t.Fatalf("read the job: %v", err)
+			}
+
+			if job.Status != model.QueueJobStatusFailed || job.Retries != maxRetries {
+				t.Errorf("%s after %d retries, want failed after %d", job.Status, job.Retries, maxRetries)
+			}
+
+			if !strings.HasSuffix(job.Error.String, "before\uFFFDafter") {
+				t.Errorf("the error is %q", job.Error.String)
+			}
+		})
 	}
 }
 

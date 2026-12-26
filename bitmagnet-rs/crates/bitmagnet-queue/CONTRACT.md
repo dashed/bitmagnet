@@ -205,6 +205,22 @@ is a database error and rolls the claim back. Go has neither verdict, and no oth
 admission's worker returns them. The processor's Milestone 14 says when the
 worker uses them.
 
+## What an error of a job shows
+
+`queue_jobs.error` is written together with the job's new status. If PostgreSQL refused the text, the
+job would stay as it was and come first again at the next claim, in front of all others. So a claim
+can only write an `ErrorText`, and there is one way to make one, whatever the handler said and also for
+a panic:
+
+- An error of a job shows a URL without its query, and without a user and a password:
+  `https://u:p@h/3/x?a=1` becomes `https://…@h/3/x?…`.
+- A zero byte, which PostgreSQL's `text` can't hold, becomes `U+FFFD`.
+- A text of more than 8 KiB is cut between two characters and ends in `…`.
+
+`ConsumeOutcome::Failed` and `AdmittedConsumeOutcome::Abstained` have the same text, so a log line
+shows what the row does. `without_url_queries` is the first of these rules alone, for whoever reads a
+row that is older than this.
+
 ## Making sure that a job runs
 
 The queue takes no second active job with the same fingerprint. An insert that skips the
@@ -227,7 +243,7 @@ The rule is one function in PostgreSQL, `ensure_process_torrent_jobs` of migrati
 Go and the functions of the batch queue can call too. It is only for the queue
 `process_torrent`, and takes the payload as text, since the fingerprint comes from the text. It
 runs with the rights of its caller, who needs `SELECT`, `INSERT` and `UPDATE` on at least one
-column of `queue_jobs`. Everyone may execute it.
+column of `queue_jobs`. Everyone may execute it. `queue_pg` takes these rights away one at a time.
 
 `QueueStore::ensure_jobs(jobs)` does the same in a transaction of its own, for changes that
 are committed.
@@ -344,11 +360,11 @@ with PostgreSQL's clock. At the exact moment a job stays. One without a `ran_at`
 hand, counts from the later of `run_after` and `created_at`. A job that somebody has locked is left
 for a later sweep. Go has the same rule in a statement of its own.
 
-**Who still needs one.** No worker. They claim `pending` and `retry` jobs only, and only those keep a
-second job with the same fingerprint out. So a worker that did not hear whether its job was settled
-loses nothing here: the job is either waiting, and stays, or finished. Finished jobs are read by the
-queue's pages and metrics, and by `bitmagnet-writeset-replay`, which can go back as far as they are
-kept.
+**Who still needs one.** No worker. They claim `pending` and `retry` jobs only, and only those keep
+a second job with the same fingerprint out. So a worker that did not hear whether its job was
+settled loses nothing here ([#52](https://github.com/dashed/bitmagnet/issues/52)): the job is either
+waiting, and stays, or finished. Finished jobs are read by the queue's pages and metrics, and by
+`bitmagnet-writeset-replay`, which can go back as far as they are kept.
 
 **Who may.** Rust's rule is in `public.queue_delete_overdue_jobs()`, which takes no arguments and
 deletes at most 1,000 jobs. So the worker's role needs `EXECUTE` on it, and no `DELETE`. The tests run

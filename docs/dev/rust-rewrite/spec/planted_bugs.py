@@ -1,17 +1,25 @@
 #!/usr/bin/env python3
 """Plants the bugs of a list in the Rust code, one at a time, and runs what has to catch them.
 
+    planted_bugs.py fit                     whether the bugs of all lists still fit the code. Builds nothing
     planted_bugs.py run LIST [K/N] [FILE]   every Nth bug from the Kth on. FILE gets the results
     planted_bugs.py parts LIST              the parts for the machines of planted-bugs.yml, as JSON
     planted_bugs.py helpers LIST [FOLDER]   the programs that its tests start, as JSON, or builds them there
+    planted_bugs.py enclosed LIST           whether one of its programs needs the enclosed network
     planted_bugs.py table LIST FILE...      the results of all parts as a table for a pull request
 
 A list is planted/LIST.toml. It says for each bug what catches it, from before it ran:
 
-    { program = "p", test = "a::b", message = "it is 2" }            a test, and a part of its panic
+    { program = "p", test = "a::b", message = "it is 2" }            a test, and a part of its panic. With
+                                                                     `property` if it runs one for Ephyra
     { program = "p", driver = "t", ends = "diverges", at = "claim" } a driver of a Spock spec, how it ends
                                                                      and at which action
     { program = "p", refused = "is private" }                        the compiler, and a part of its errors
+    { proof = "end_spec", loses = ["no_item_is_lost"] }              the first theorem at which Lean stops, and
+                                                                     promises that have no proof then
+
+The bug is in a file of the Rust workspace, or in a role: `file = "../testdata/roles/process_torrent.sql"`.
+The test program has to include the role with `include_str!`, or it would be the same as without the bug.
 
 Nothing else is good enough, such as another message, a driver that does not start or a test that runs out of
 time. Each test and driver first has to pass without a bug, on the same machine.
@@ -21,8 +29,15 @@ is luck: any change of the model picks other steps. Give such a bug a path of it
 whose model takes only the steps that lead to it. If it only needs so many runs because of numbers, such as a
 limit that few runs reach, say so in words: `late_because = "…"`.
 
+The last kind is for a crate that Aeneas translates, and proof_controls.py plants those. Here only the tests run.
+A bug with a proof needs a test too: a proof also stops at right code that is written in another way. If no test
+notices it yet, say why: `no_test_yet = "…"`. Until one does, assurance.py takes no level 5 for the file.
+
 A program with a database gets a new one for each run, made from the one in POSTGRES_DSN. HELPERS is the
 folder with the programs that `helpers` built.
+
+A program with `enclosed = true` starts whole crawlers. It runs only where they can reach nobody, by way of
+the command `enclosed` of .github/actions/enclosed-network. There it makes its databases itself.
 """
 
 import functools
@@ -31,7 +46,6 @@ import json
 import os
 import re
 import shlex
-import signal
 import subprocess
 import sys
 import time
@@ -55,6 +69,8 @@ LAKE = 'cd bitmagnet-lean && lake build {0} && cp .lake/build/bin/{0} "$OUT"'
 HELPERS = {
     "go-server": 'CGO_ENABLED=0 go build -o "$OUT" .',
     "go-feed": 'CGO_ENABLED=0 go test -tags integration -c -o "$OUT" ./internal/torznab',
+    "go-jobs": 'CGO_ENABLED=0 go test -tags integration -c -o "$OUT" ./internal/processor/processortest',
+    "go-limits": 'CGO_ENABLED=0 go test -c -o "$OUT" ./internal/dhtcrawler',
     "go-importer": 'CGO_ENABLED=0 go test -c -o "$OUT" ./internal/importer',
     "lean-batch-planner": LAKE.format("batch-planner"),
     "lean-ensure-job": LAKE.format("ensure-job"),
@@ -74,6 +90,8 @@ class Program(NamedTuple):
     helpers: dict = {}
     # How many seconds a test may take.
     limit: int = 300
+    # Whether it runs in a network without a way out, as it starts whole crawlers.
+    enclosed: bool = False
 
 
 class Edit(NamedTuple):
@@ -86,6 +104,8 @@ class Fails(NamedTuple):
     program: str
     test: str
     message: str
+    # Its name in campaigns.txt. The bug is a control for this one, and for no other in the program.
+    property: str | None = None
 
 
 class Leaves(NamedTuple):
@@ -109,6 +129,12 @@ class Refused(NamedTuple):
     test = "the compiler"
 
 
+class Unproven(NamedTuple):
+    """The first theorem at which Lean stops, and promises that lose their proof with it."""
+    proof: str
+    loses: list
+
+
 def as_catch(catch):
     return (Leaves if "driver" in catch else Refused if "refused" in catch else Fails)(**catch)
 
@@ -118,6 +144,10 @@ class Bug(NamedTuple):
     file: str
     edits: list
     caught_by: list
+    # What proof_controls.py checks. In the file these are in `caught_by` too.
+    unproven: list = []
+    # Why only a proof notices it, if no test does.
+    no_test_yet: str | None = None
 
 
 class Listed(NamedTuple):
@@ -135,7 +165,8 @@ def read(name):
         listed = tomllib.loads(path.read_text())
         programs = {key: Program(**program) for key, program in listed.pop("programs").items()}
         bugs = [Bug(**bug | {"edits": [Edit(**edit) for edit in bug["edits"]],
-                             "caught_by": [as_catch(catch) for catch in bug["caught_by"]]})
+                             "caught_by": [as_catch(catch) for catch in bug["caught_by"] if "proof" not in catch],
+                             "unproven": [Unproven(**catch) for catch in bug["caught_by"] if "proof" in catch]})
                 for bug in listed.pop("bugs")]
         bugs_on_a_machine = listed.pop("bugs_on_a_machine", BUGS_ON_A_MACHINE)
     except (KeyError, TypeError, tomllib.TOMLDecodeError) as error:
@@ -145,11 +176,22 @@ def read(name):
         wrong.append("it needs bugs, each with a name of its own")
     wrong += [f"{key}: it needs either `cargo` or `spec`" for key, program in programs.items()
               if bool(program.cargo) == bool(program.spec)]
+    wrong += [f"{key}: what is enclosed can't be a `spec`, and can't reach the databases of the others"
+              for key, program in programs.items() if program.enclosed and (program.spec or program.databases)]
     wrong += [f"{key}: {helper} is not among the HELPERS of planted_bugs.py" for key, program in programs.items()
               for helper in program.helpers.values() if helper not in HELPERS]
     for bug in bugs:
-        if not bug.edits or not bug.caught_by:
-            wrong.append(f"{bug.name}: it needs an edit, and something that catches it")
+        if ".." in Path(bug.file).parts and not re.fullmatch(r"\.\./testdata/roles/[\w.]+", bug.file):
+            # All else outside of the workspace is a link to the repository, and would keep the bug.
+            wrong.append(f"{bug.name}: a bug can be in the Rust workspace or in ../testdata/roles")
+        if not bug.edits or not (bug.caught_by or bug.no_test_yet):
+            wrong.append(f"{bug.name}: it needs an edit, and something that catches it" + (
+                ". A proof also stops at right code that is written in another way, so a test has to notice the "
+                "bug too, or `no_test_yet` says why none does" if bug.unproven else ""))
+        if bug.no_test_yet and (bug.caught_by or not bug.unproven or len(bug.no_test_yet.split()) < 4):
+            wrong.append(f"{bug.name}: `no_test_yet` is for a bug that a proof notices and no test, and says why")
+        if len(bug.unproven) > 1 or not all(catch.proof and catch.loses for catch in bug.unproven):
+            wrong.append(f"{bug.name}: name one `proof`, the first that stops, and what it `loses`")
         for catch in bug.caught_by:
             if catch.program not in programs:
                 wrong.append(f"{bug.name}: {catch.program} is not among the programs")
@@ -159,17 +201,48 @@ def read(name):
                 wrong.append(f"{bug.name}: say what {catch.test} fails with")
             if isinstance(catch, Leaves) and not re.fullmatch(ENDS, catch.ends):
                 wrong.append(f"{bug.name}: a driver can't end with `{catch.ends}` because of a bug")
+    if bugs and not any(bug.caught_by for bug in bugs):
+        wrong.append("it needs a bug that a test notices")
     if wrong:
         sys.exit("\n".join(f"{path.name}: {one}" for one in wrong))
     return Listed(programs, bugs, bugs_on_a_machine)
 
 
+def has_to_fit(bug):
+    """It says so at once if the bug no longer fits the code."""
+    if not (code := campaigns.WORKSPACE / bug.file).is_file():
+        sys.exit(f"there is no {bug.file}")
+    planted(code.read_text(), bug.edits)
+
+
 def that_fit(name):
-    """The same, if every bug still fits the code. A list that no longer does says so at once."""
+    """The same, if every bug still fits the code."""
     listed = read(name)
     for bug in listed.bugs:
-        planted((campaigns.WORKSPACE / bug.file).read_text(), bug.edits)
+        has_to_fit(bug)
     return listed
+
+
+def fit():
+    """Prints each bug of each list that no longer fits the code. Returns the exit code. Whether a bug is still
+    caught is another question, and only `run` answers it."""
+    lists, bugs, wrong = sorted(LISTS.glob("*")), 0, []
+    for file in lists:
+        try:
+            listed = read(file.name.removesuffix(".toml")).bugs
+        except SystemExit as why:
+            wrong.append(str(why))
+            continue
+        bugs += len(listed)
+        for bug in listed:
+            try:
+                has_to_fit(bug)
+            except SystemExit as why:
+                wrong.append(f"{file.name}: {bug.name}: {why}")
+    if not lists:
+        wrong.append(f"there are no lists in {LISTS}")
+    print(*wrong or [f"All {bugs} bugs of the {len(lists)} lists fit the code."], sep="\n")
+    return 1 if wrong else 0
 
 
 class NotCaught(Exception):
@@ -192,14 +265,9 @@ def short(text):
 
 def output(command, limit, **around):
     """What it prints, if it ends within this many seconds."""
-    running = subprocess.Popen(command, text=True, errors="replace", stdout=subprocess.PIPE,
-                               start_new_session=True, **around)
     try:
-        return running.communicate(timeout=limit)[0]
+        return campaigns.within(limit, command, **around)[0]
     except subprocess.TimeoutExpired:
-        # Also what it started.
-        os.killpg(running.pid, signal.SIGKILL)
-        running.communicate()
         raise NotCaught(f"it still ran after {limit} s") from None
 
 
@@ -255,6 +323,11 @@ def helpers(name, folder=None):
     return 0
 
 
+def enclosed(name):
+    print(json.dumps(any(program.enclosed for program in read(name).programs.values())))
+    return 0
+
+
 def built_helper(name):
     path = Path(os.environ.get("HELPERS", "")).resolve() / name
     if not path.is_file():
@@ -296,6 +369,9 @@ def printed_by(program, catch, workspace):
                    "--entry-bin", f"{script}={repository / script}"]
         return output(command, program.limit, cwd=repository, env=environment)
     command = ["cargo", "test", *shlex.split(program.cargo), "--", "--exact", catch.test, "--include-ignored"]
+    if program.enclosed:
+        # What it needs has been fetched to build it.
+        command = ["enclosed", *command[:2], "--offline", *command[2:]]
     return output(command, program.limit, cwd=workspace, env=environment, stderr=subprocess.STDOUT)
 
 
@@ -378,7 +454,7 @@ def refusal(catch, cargo, workspace):
 
 def run(name, part="1/1", file=None):
     programs, bugs, _ = that_fit(name)
-    mine = part_of(bugs, part)
+    mine = part_of([bug for bug in bugs if bug.caught_by], part)
     os.environ.setdefault("CARGO_TARGET_DIR", str(campaigns.WORKSPACE / "target"))
     # Those without a bug first, for each `cargo test`.
     rows, built = [], {}
@@ -455,28 +531,38 @@ def table(name, files):
             cells = (bug.name, f"`{catch.test}`", ("" if row["caught"] else "**not as predicted:** ") + row["said"],
                      f"{row.get('build', 0):.0f} + {row.get('ran', 0):.0f}")
             lines.append(" | ".join(cell.replace("|", "\\|").replace("<", "&lt;") for cell in cells))
+    only_proofs = [bug for bug in bugs if not bug.caught_by]
     where = os.environ.get("GITHUB_SHA", "this revision")[:9]
     if "GITHUB_RUN_ID" in os.environ:
         where += " in [this run]({GITHUB_SERVER_URL}/{GITHUB_REPOSITORY}/actions/runs/{GITHUB_RUN_ID})".format_map(os.environ)
     print(f"**Planted bugs, list `{name}`,** at {where}: ",
           f"{missed} of {len(lines)} not as predicted." if missed else
-          f"{len(bugs)} bugs, and all {len(lines)} tests that had to fail did, with the predicted message.", sep="")
+          f"{len(bugs) - len(only_proofs)} bugs, and all {len(lines)} tests that had to fail did, with the predicted "
+          "message.", sep="")
     print("", "| bug | test | how it fails | seconds to build + to fail |", "| --- | --- | --- | --- |",
           *(f"| {line} |" for line in lines), sep="\n")
+    if only_proofs:
+        print("", "**No test notices these yet, only a proof:**", "",
+              *(f"- {bug.name}: {bug.no_test_yet}" for bug in only_proofs), sep="\n")
     return 1 if missed else 0
 
 
 def main():
+    campaigns.end_all_with_this()
     match sys.argv[1:]:
+        case ["fit"]:
+            return fit()
         case ["run", name, *rest] if len(rest) <= 2:
             return run(name, *rest)
         case ["parts", name]:
             listed = that_fit(name)
-            machines = min(MACHINES, -(-len(listed.bugs) // listed.bugs_on_a_machine))
+            machines = min(MACHINES, -(-sum(bool(bug.caught_by) for bug in listed.bugs) // listed.bugs_on_a_machine))
             print(json.dumps([f"{number}/{machines}" for number in range(1, machines + 1)]))
             return 0
         case ["helpers", name, *folder] if len(folder) <= 1:
             return helpers(name, *folder)
+        case ["enclosed", name]:
+            return enclosed(name)
         case ["table", name, *files]:
             return table(name, files)
     sys.exit(__doc__)

@@ -1,0 +1,69 @@
+# How many files a torrent has: the number saved with it, else that of its summary, else the length of its list.
+
+[programs.files_pg]
+cargo = "-p bitmagnet-search-query --test files_pg"
+databases = { BITMAGNET_POSTGRES_DSN = "files_pg" }
+
+[programs.search_query]
+cargo = "-p bitmagnet-search-query --lib"
+
+[programs.model]
+cargo = "-p bitmagnet-model --lib"
+
+[programs.feed]
+cargo = "-p bitmagnet-live-parity --test feed_parity"
+helpers = { BITMAGNET_FEED_ORACLE = "go-feed" }
+
+[[bugs]]
+name = "a list without a summary counts for nothing"
+file = "crates/bitmagnet-search-query/src/files.rs"
+edits = [
+  { old = "let start = start.filter(|start| !start.is_empty());", new = "let start = start.filter(|_| false);" },
+]
+caught_by = [
+  { program = "files_pg", test = "all_searches_know_how_many_files_there_are", message = "assertion `left == right` failed: of the hashes" },
+  { program = "feed", test = "go_and_rust_answer_the_same", message = "Rust says another number of files" },
+]
+
+[[bugs]]
+name = "the length of the list wins over the saved number"
+file = "crates/bitmagnet-search-query/src/files.rs"
+edits = [
+  { old = "[saved, in_summary, in_list]\n", new = "[in_list, in_summary, saved]\n" },
+  { old = "let unknown = \"COALESCE(torrents.files_count, 0) = 0\";", new = "let unknown = \"true\";" },
+]
+caught_by = [
+  { program = "search_query", test = "files::tests::the_saved_number_counts_first_and_no_zero_does", message = "Some(35), Some(30), Some(30)" },
+  { program = "feed", test = "go_and_rust_answer_the_same", message = "Rust says another number of files" },
+]
+
+[[bugs]]
+name = "a saved 0 wins over the list"
+file = "crates/bitmagnet-search-query/src/files.rs"
+edits = [
+  { old = ".find(|number| *number > 0)", new = ".next()\n        .filter(|number| *number > 0)" },
+]
+caught_by = [
+  { program = "search_query", test = "files::tests::the_saved_number_counts_first_and_no_zero_does", message = "Some(0), None, Some(4)" },
+  { program = "feed", test = "go_and_rust_answer_the_same", message = "Rust says another number of files" },
+]
+
+[[bugs]]
+name = "the saved number counts for nothing"
+file = "crates/bitmagnet-search-query/src/files.rs"
+edits = [
+  { old = 'let (saved, in_summary) = (number("files_saved")?, number("files_in_summary")?);', new = 'let (saved, in_summary) = (None, number("files_in_summary")?);' },
+]
+caught_by = [
+  { program = "feed", test = "go_and_rust_answer_the_same", message = "Rust says another number of files" },
+]
+
+[[bugs]]
+name = "the whole list is read"
+file = "crates/bitmagnet-search-query/src/files.rs"
+edits = [
+  { old = "substring(torrents.files_data FROM 1 FOR {START_OF_LIST})", new = "torrents.files_data" },
+]
+caught_by = [
+  { program = "files_pg", test = "all_searches_know_how_many_files_there_are", message = "more of a list is read than its start" },
+]

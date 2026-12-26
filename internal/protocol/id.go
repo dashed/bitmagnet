@@ -10,7 +10,7 @@ import (
 	"io"
 	"strings"
 
-	"github.com/anacrolix/torrent/bencode"
+	"github.com/bitmagnet-io/bitmagnet/internal/protocol/untrusted"
 )
 
 // There are 2 main conventions for encoding client and client version information into the client ID,
@@ -157,7 +157,7 @@ func (id ID) MarshalBencode() ([]byte, error) {
 
 func (id *ID) UnmarshalBencode(b []byte) error {
 	var s string
-	if err := bencode.Unmarshal(b, &s); err != nil {
+	if err := untrusted.Unmarshal(b, &s); err != nil {
 		return err
 	}
 

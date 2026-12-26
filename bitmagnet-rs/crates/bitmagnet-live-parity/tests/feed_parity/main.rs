@@ -2,7 +2,7 @@
 //!
 //! Both servers read one database, with torrents that [`store`] makes. Ephyra generates the
 //! requests, and each goes to the real Go server and to the Rust router over HTTP. The status, the
-//! content type and the body must be the same. [`Answer::allows`] has the exceptions.
+//! content type and the body must be the same. [`Answer::allows`] and [`files`] have the exceptions.
 //!
 //! Needs the Go oracle and a PostgreSQL server, where Go creates the database:
 //!
@@ -12,22 +12,25 @@
 //!   cargo test -p bitmagnet-live-parity --test feed_parity -- --ignored
 //! ```
 
+mod files;
 mod request;
 mod store;
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
 use std::net::TcpStream;
 use std::time::Duration;
 
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::{assert_seen, run, Refusal, Seen};
 use bitmagnet_live_parity::oracle::GoProcess;
-use bitmagnet_torznab::{pg_router, Config as FeedConfig, Profile};
-use ephyra::prelude::*;
-use ephyra::TestResult;
+use bitmagnet_torznab::{pg_router, Config as FeedConfig, Profile, SearchLimits};
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
 use tokio::runtime::Runtime;
 
+use files::{without_differences, FilesOf};
 use request::{has_a_broken_path, has_an_id_that_is_no_text, request, target, Request};
 use store::ODD_CODEC;
 
@@ -76,6 +79,7 @@ struct Servers {
     _go: GoProcess,
     go: String,
     rust: String,
+    files_of: FilesOf,
 }
 
 fn profiles() -> Vec<Profile> {
@@ -132,25 +136,27 @@ impl Servers {
         .expect("start the Go oracle");
         let started: BTreeMap<String, String> = go.read().expect("a database and an address");
         let runtime = Runtime::new().expect("a runtime");
-        let rust = runtime.block_on(async {
+        let (rust, files_of) = runtime.block_on(async {
             let pool = PgPoolOptions::new()
                 .max_connections(4)
                 .connect(&started["database"])
                 .await
                 .expect("connect to the database");
-            store::seed(&pool).await;
+            let files_of = store::seed(&pool).await;
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await;
             let listener = listener.expect("a free port");
             let address = listener.local_addr().expect("an address").to_string();
-            let router = pg_router(config.merge_defaults(), pool, Duration::from_secs(60));
+            let limits = SearchLimits::within(Duration::from_secs(60));
+            let router = pg_router(config.merge_defaults(), pool, limits);
             tokio::spawn(async { axum::serve(listener, router).await });
-            address
+            (address, files_of)
         });
         Self {
             _runtime: runtime,
             _go: go,
             go: started["server"].replace("http://", ""),
             rust,
+            files_of,
         }
     }
 
@@ -191,6 +197,51 @@ fn get(address: &str, target: &str) -> Answer {
     }
 }
 
+/// What the answers to `target` are, if they may be these.
+fn judge(target: &str, files_of: &FilesOf, go: Answer, rust: Answer) -> Result<Seen, Refusal> {
+    let mut seen = describe(&rust);
+    let texts = (
+        std::str::from_utf8(&go.body),
+        std::str::from_utf8(&rust.body),
+    );
+    let (go, rust) = match texts {
+        (Ok(of_go), Ok(of_rust)) if go.status == "200" && rust.status == "200" => {
+            let compared = without_differences(of_go, of_rust, files_of, &mut seen);
+            let (of_go, of_rust) = compared.map_err(|refusal| refusal.with(target))?;
+            let with = |answer: Answer, body: String| Answer {
+                body: body.into_bytes(),
+                ..answer
+            };
+            (with(go, of_go), with(rust, of_rust))
+        }
+        _ => (go, rust),
+    };
+    if go.allows(&rust, target) {
+        return Ok(seen);
+    }
+    let reason = if go.status != rust.status {
+        format!("Go answers {}, and Rust {}", go.status, rust.status)
+    } else if go.content_type != rust.content_type {
+        "another content type".to_owned()
+    } else {
+        let items = |answer: &Answer| {
+            String::from_utf8_lossy(&answer.body)
+                .matches("<item>")
+                .count()
+        };
+        match items(&rust).cmp(&items(&go)) {
+            Ordering::Less => "Rust leaves an item out",
+            Ordering::Greater => "Rust has one item more",
+            Ordering::Equal => "another text",
+        }
+        .to_owned()
+    };
+    Err(Refusal::new(
+        reason,
+        format!("{target}{}", difference(&go, &rust)),
+    ))
+}
+
 /// Both answers from where they part.
 fn difference(go: &Answer, rust: &Answer) -> String {
     let same = (go.body.iter().zip(&rust.body))
@@ -213,21 +264,22 @@ fn difference(go: &Answer, rust: &Answer) -> String {
     format!("\n  go:   {}\n  rust: {}", side(go), side(rust))
 }
 
-fn describe(go: &Answer) {
-    let text = String::from_utf8_lossy(&go.body);
+fn describe(rust: &Answer) -> Seen {
+    let text = String::from_utf8_lossy(&rust.body);
     let items = text.matches("<item>").count();
-    classify(items > 1, "several torrents");
-    classify(items == 1, "one torrent");
-    classify(
-        go.status == "200" && text.contains("<channel>") && items == 0,
+    let mut seen = Seen::nothing();
+    seen.mark(items > 1, "several torrents");
+    seen.mark(items == 1, "one torrent");
+    seen.mark(
+        rust.status == "200" && text.contains("<channel>") && items == 0,
         "no torrent",
     );
-    classify(items > 0 && !text.contains("offset=\"0\""), "a later page");
-    classify(text.contains("<error"), "an error of the protocol");
-    classify(text.contains("<caps"), "capabilities");
-    classify(go.status == "404", "no such profile");
-    classify(go.status == "500", "a failure");
-    classify(go.status == "400", "no such path");
+    seen.mark(items > 0 && !text.contains("offset=\"0\""), "a later page");
+    seen.mark(text.contains("<error"), "an error of the protocol");
+    seen.mark(text.contains("<caps"), "capabilities");
+    seen.mark(rust.status == "404", "no such profile");
+    seen.mark(rust.failed(), "a failed search");
+    seen
 }
 
 const REACHED: &[&str] = &[
@@ -238,6 +290,7 @@ const REACHED: &[&str] = &[
     "an error of the protocol",
     "capabilities",
     "no such profile",
+    "another number of files than the list has",
 ];
 
 /// The smallest requests that Go and Rust once answered differently.
@@ -278,30 +331,20 @@ fn go_and_rust_answer_the_same() {
     let servers = Servers::start();
     for target in DIFFERED {
         let (go, rust) = servers.ask(target);
-        assert!(
-            go.allows(&rust, target),
-            "{target}{}",
-            difference(&go, &rust)
-        );
+        if let Err(refusal) = judge(target, &servers.files_of, go, rust) {
+            panic!("{refusal}");
+        }
     }
     let config = Config::default()
         .name("feed_parity")
         .seed(20_261_224)
         .tests(5_000)
         .no_regressions();
-    let report = check(&config, request(), |request: Request| {
+    let report = run(&config, request(), |request: Request| {
         let target = target(&request);
         let (go, rust) = servers.ask(&target);
-        describe(&go);
-        TestResult::check(
-            go.allows(&rust, &target),
-            format!("{target}{}", difference(&go, &rust)),
-        )
+        judge(&target, &servers.files_of, go, rust)
     });
-    println!("{report}");
-    report.assert_passed();
-    for label in REACHED {
-        let seen = report.labels.get(*label).copied().unwrap_or_default();
-        assert!(seen * 100 >= report.tests, "{label}: {seen} requests");
-    }
+    let one_percent = report.tests.div_ceil(100);
+    assert_seen(&report, REACHED.iter().map(|label| (label, one_percent)));
 }

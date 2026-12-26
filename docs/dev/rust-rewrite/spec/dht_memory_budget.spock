@@ -1,0 +1,729 @@
+// How much memory we use for what peers send, when they send it slowly, or much, or only say that they will.
+//
+// Code in Go: untrusted.Budget, readAllPieces (internal/protocol/metainfo/metainforequester/requester.go), and
+// runPersistTorrents (internal/dhtcrawler/persist.go). In Rust: budget.rs, peer_wire_meta_info_requester.rs and stage.rs
+// of bitmagnet-dht-crawler.
+//
+// We ask many peers at once for the info of a torrent. It comes in pieces, and once it is whole it waits until it is
+// saved. All that we hold meanwhile comes out of one budget. A unit is a piece here. In the code it is what a piece and
+// the decoded info take, and decoding is one more step that needs room.
+//
+// Nothing here says that saving is fast, or that it ever comes. So the rules hold with a slow database too.
+
+type Request;
+
+const LIMIT: Nat;
+// How much one request may have.
+const SHARE: Nat;
+// A request with more than this is large, and only grows as long as so much is taken at most.
+const SMALL: Nat;
+const LIMIT_FOR_LARGE: Nat;
+// How long a request may take, all in all, until the info is whole.
+const TIME: Nat;
+// Each of these is wrong.
+const RESERVES_WHAT_IS_CLAIMED: Bool;
+const GOES_ON_WITHOUT_ROOM: Bool;
+const REFUSES_AT_ONCE: Bool;
+const TAKES_IT_FROM_A_WHOLE_ONE: Bool;
+const TAKES_IT_FROM_A_SLOW_ONE: Bool;
+const ALL_WAIT_WITH_THEIR_PIECES: Bool;
+const ONE_WAITS_FOR_ALL: Bool;
+const LARGE_ONES_MAY_TAKE_ALL: Bool;
+const ONE_MAY_TAKE_ALL: Bool;
+const EACH_PIECE_BRINGS_NEW_TIME: Bool;
+const WAITING_TAKES_NO_TIME: Bool;
+const KEEPS_THE_ROOM_OF_A_FAILED_ONE: Bool;
+const GIVES_BACK_BEFORE_IT_IS_SAVED: Bool;
+
+type Phase =
+    | Idle
+    // It waits for the peer.
+    | Reads
+    // It waits for room, and the peer waits for us.
+    | Waits
+    // Nothing is missing, and it waits until it is saved.
+    | Whole
+    | Saved
+    // The peer has ended it, or its time.
+    | Failed
+    // There was no room for it. That says nothing about the peer or the torrent.
+    | NoRoom
+
+struct One {
+    phase: Phase,
+    // What has come and is still here.
+    pieces: Nat,
+    // What it has of the budget.
+    room: Nat,
+    // How much of its time is over.
+    age: Nat,
+}
+
+struct State {
+    requests: Map<Request, One>,
+    // How long a request is open.
+    #since: Map<Request, Nat>,
+    // Who had to wait for room.
+    #waited: Set<Request>,
+    // One was refused before it had anything.
+    #refused_with_empty_hands: Bool,
+}
+
+fn new_one(phase: Phase) -> One {
+    One { phase, pieces: 0, room: 0, age: 0 }
+}
+
+impl One {
+    fn is_open(self) -> Bool {
+        self.phase == Reads || self.phase == Waits
+    }
+
+    // It waits, and what it has already is of no use to anybody meanwhile.
+    fn waits_with_pieces(self) -> Bool {
+        self.phase == Waits && self.pieces > 0
+    }
+
+    // With one more piece it is a large one.
+    fn grows_large(self) -> Bool {
+        self.pieces + 1 > SMALL
+    }
+
+    fn end(self, phase: Phase) -> One {
+        One {
+            ..new_one(phase),
+            room: if KEEPS_THE_ROOM_OF_A_FAILED_ONE { self.room } else { 0 },
+        }
+    }
+}
+
+impl State {
+    action init() -> State {
+        State {
+            requests: {r -> new_one(Idle) for r: Request},
+            #since: {r -> 0 for r: Request},
+            #waited: {},
+            #refused_with_empty_hands: false,
+        }
+    }
+
+    fn with(self, r: Request, one: One) -> State {
+        Self {
+            ..self,
+            requests: self.requests.update(r, one),
+        }
+    }
+
+    // Each unit is one element, so the size of the set is their sum.
+    fn taken(self) -> Nat {
+        {(r, i) for r in self.requests.keys(), i in 0..self.requests[r].room}.len()
+    }
+
+    fn really_held(self) -> Nat {
+        {(r, i) for r in self.requests.keys(), i in 0..self.requests[r].pieces}.len()
+    }
+
+    fn taken_by_large_ones(self) -> Nat {
+        {
+            (r, i) for r in self.requests.keys(),
+            i in 0..self.requests[r].room if self.requests[r].room > SMALL
+        }.len()
+    }
+
+    fn has_room_for(self, r: Request) -> Bool {
+        let one = self.requests[r];
+        let limit = if one.grows_large() && !LARGE_ONES_MAY_TAKE_ALL {
+            LIMIT_FOR_LARGE
+        } else {
+            LIMIT
+        };
+        one.pieces < one.room || self.taken() + 1 <= limit
+    }
+
+    // Somebody who has something waits already, and for the same kind of room.
+    fn one_waits_like(self, r: Request) -> Bool {
+        exists q in self.requests.keys() {
+            self.requests[q].waits_with_pieces()
+            && self.requests[q].grows_large() == self.requests[r].grows_large()
+        }
+    }
+
+    fn one_waits(self) -> Bool {
+        exists q in self.requests.keys() {
+            self.requests[q].waits_with_pieces()
+        }
+    }
+
+    fn takes_the_piece(self, r: Request) -> State {
+        let one = self.requests[r];
+        let pieces = one.pieces + 1;
+        self.with(
+            r,
+            One {
+                ..one,
+                phase: Reads,
+                pieces,
+                room: if pieces > one.room { pieces } else { one.room },
+                age: if EACH_PIECE_BRINGS_NEW_TIME { 0 } else { one.age },
+            }
+        )
+    }
+
+    // ---- What a request goes through
+
+    action asks(self, r: Request) -> State {
+        require self.requests[r].phase in {Idle, Saved, Failed, NoRoom};
+        let claimed = if RESERVES_WHAT_IS_CLAIMED && self.taken() + SHARE <= LIMIT {
+            SHARE
+        } else {
+            0
+        };
+        Self {
+            ..self.with(
+                r,
+                One {
+                    ..new_one(Reads),
+                    room: claimed,
+                }
+            ),
+            #since: self.#since.update(r, 0),
+            #waited: self.#waited - {r},
+        }
+    }
+
+    // A piece has come. Before it is kept there has to be room.
+    action piece_comes(self, r: Request) -> State {
+        let one = self.requests[r];
+        require one.phase == Reads;
+        let next = if one.pieces + 1 > SHARE && !ONE_MAY_TAKE_ALL {
+            self.with(r, one.end(Failed))
+        } else if self.has_room_for(r) || GOES_ON_WITHOUT_ROOM {
+            self.takes_the_piece(r)
+        } else {
+            self.finds_no_room(r)
+        };
+        let phase = next.requests[r].phase;
+        Self {
+            ..next,
+            #waited: if phase == Waits { self.#waited | {r} } else { self.#waited },
+            #refused_with_empty_hands:
+                self.#refused_with_empty_hands || phase == NoRoom && one.pieces == 0,
+        }
+    }
+
+    fn some(self, phase: Phase, age: Nat) -> Bool {
+        exists r in self.requests.keys() {
+            self.requests[r].phase == phase && self.requests[r].age >= age
+        }
+    }
+
+    // All in this phase that are so old.
+    fn throw_out(self, phase: Phase, age: Nat) -> State {
+        Self {
+            ..self,
+            requests:
+                self.requests.map_values(
+                    fn(one) {
+                        if one.phase == phase && one.age >= age { one.end(NoRoom) } else { one }
+                    },
+                ),
+        }
+    }
+
+    // With empty hands it waits. Of those with pieces one small and one large one can wait, and whoever comes second
+    // gives back what it has.
+    fn finds_no_room(self, r: Request) -> State {
+        let one = self.requests[r];
+        let taken = if ONE_WAITS_FOR_ALL { self.one_waits() } else { self.one_waits_like(r) };
+        let waits = one.pieces == 0 || !taken || ALL_WAIT_WITH_THEIR_PIECES;
+        if TAKES_IT_FROM_A_WHOLE_ONE && self.some(Whole, 0) {
+            self.throw_out(Whole, 0)
+        } else if TAKES_IT_FROM_A_SLOW_ONE && self.some(Reads, one.age + 1) {
+            self.throw_out(Reads, one.age + 1)
+        } else if waits && !REFUSES_AT_ONCE {
+            self.with(
+                r,
+                One {
+                    ..one,
+                    phase: Waits,
+                }
+            )
+        } else {
+            self.with(r, one.end(NoRoom))
+        }
+    }
+
+    // Others have given something back.
+    action gets_room(self, r: Request) -> State {
+        require self.requests[r].phase == Waits && self.has_room_for(r);
+        self.takes_the_piece(r)
+    }
+
+    action is_whole(self, r: Request) -> State {
+        let one = self.requests[r];
+        require one.phase == Reads && one.pieces > 0;
+        self.with(
+            r,
+            One {
+                ..one,
+                phase: Whole,
+                room: if GIVES_BACK_BEFORE_IT_IS_SAVED { 0 } else { one.room },
+                age: 0,
+            }
+        )
+    }
+
+    // The peer hangs up, or what it sends is wrong.
+    action fails(self, r: Request) -> State {
+        require self.requests[r].phase == Reads;
+        self.with(r, self.requests[r].end(Failed))
+    }
+
+    action time_is_up(self, r: Request) -> State {
+        let one = self.requests[r];
+        require one.is_open() && one.age >= TIME;
+        self.with(r, one.end(if one.phase == Waits { NoRoom } else { Failed }))
+    }
+
+    action is_saved(self, r: Request) -> State {
+        require self.requests[r].phase == Whole;
+        self.with(r, new_one(Saved))
+    }
+
+    // Time goes on for all of them. Whoever has none left ends first.
+    action time_passes(self) -> State {
+        require all r in self.requests.keys() {
+            self.requests[r].is_open()
+            ==> self.requests[r].age < TIME
+            || WAITING_TAKES_NO_TIME && self.requests[r].phase == Waits
+        };
+        Self {
+            ..self,
+            requests:
+                self.requests.map_values(
+                    fn(one) {
+                        if one.phase == Reads || one.phase == Waits && !WAITING_TAKES_NO_TIME {
+                            One {
+                                ..one,
+                                age: one.age + 1,
+                            }
+                        } else {
+                            one
+                        }
+                    },
+                ),
+            #since:
+                {
+                    r -> self.#since[r] + if self.requests[r].is_open() {
+                        1
+                    } else {
+                        0
+                    } for r: Request
+                },
+        }
+    }
+
+    action any_step(self) -> State {
+        any {
+            any r: Request {
+                self.asks(r),
+                self.piece_comes(r),
+                self.gets_room(r),
+                self.is_whole(r),
+                self.fails(r),
+                self.time_is_up(r),
+                self.is_saved(r),
+            },
+            self.time_passes(),
+        }
+    }
+
+    // Nobody fails by himself, and no time passes. So all is soon taken.
+    action step_in_a_jam(self) -> State {
+        any r: Request {
+            self.asks(r),
+            self.piece_comes(r),
+            self.gets_room(r),
+            self.is_whole(r),
+            self.is_saved(r),
+        }
+    }
+
+    // ---- Rules: when room is taken
+
+    fn all_together_have_a_limit(self) -> Bool {
+        self.really_held() <= LIMIT
+    }
+
+    // Whatever a peer says that it will send, it costs nothing until it has.
+    fn only_what_has_come_takes_room(self) -> Bool {
+        all r in self.requests.keys() {
+            self.requests[r].room <= self.requests[r].pieces
+        }
+    }
+
+    fn all_that_is_held_has_room(self) -> Bool {
+        all r in self.requests.keys() {
+            self.requests[r].pieces <= self.requests[r].room
+        }
+    }
+
+    fn one_has_a_limit(self) -> Bool {
+        all r in self.requests.keys() {
+            self.requests[r].pieces <= SHARE
+        }
+    }
+
+    fn large_ones_leave_room_for_small_ones(self) -> Bool {
+        self.taken_by_large_ones() <= LIMIT_FOR_LARGE
+    }
+
+    // ---- Rules: when all is taken
+
+    // Whoever waits can go on, or somebody else has room who isn't waiting himself. So they never all wait for each
+    // other until their time is up.
+    fn they_do_not_wait_for_each_other(self) -> Bool {
+        all r in self.requests.keys() {
+            self.requests[r].phase == Waits
+            ==> self.has_room_for(r)
+            || (
+                exists q in self.requests.keys() {
+                    self.requests[q].room > 0 && self.requests[q].phase != Waits
+                }
+            )
+        }
+    }
+
+    // So the crawler slows down when nothing is saved, and doesn't run through all hashes in vain.
+    fn whoever_has_nothing_yet_may_wait(self) -> Bool {
+        !self.#refused_with_empty_hands
+    }
+
+    fn a_whole_one_is_saved(self, next: State) -> Bool {
+        all r in self.requests.keys() {
+            self.requests[r].phase == Whole ==> next.requests[r].phase in {Whole, Saved}
+        }
+    }
+
+    // Else a stranger who sends much could throw out the others. Whoever waits has all of its time.
+    fn nobody_ends_for_another(self, next: State) -> Bool {
+        all r in self.requests.keys() {
+            !(self.requests[r].phase in {Failed, NoRoom})
+            && next.requests[r].phase in {Failed, NoRoom}
+            ==> (
+                all q in self.requests.keys() {
+                    q != r ==> self.requests[q] == next.requests[q]
+                }
+            )
+            && (self.requests[r].phase == Waits ==> self.requests[r].age == TIME)
+        }
+    }
+
+    // A small one that has something fails for lack of room only if another small one waits already. That a large one
+    // waits, maybe for a long time, costs it nothing: there is other room for small ones.
+    fn a_large_one_that_waits_costs_no_small_one(self, next: State) -> Bool {
+        all r in self.requests.keys() {
+            self.requests[r].phase == Reads
+            && next.requests[r].phase == NoRoom
+            && !self.requests[r].grows_large()
+            ==> self.one_waits_like(r)
+        }
+    }
+
+    fn a_small_one_that_waits_costs_no_large_one(self, next: State) -> Bool {
+        all r in self.requests.keys() {
+            self.requests[r].phase == Reads
+            && next.requests[r].phase == NoRoom
+            && self.requests[r].grows_large()
+            ==> self.one_waits_like(r)
+        }
+    }
+
+    // It can wait for room, get it, and be saved.
+    fn whoever_waited_is_never_saved(self) -> Bool {
+        all r in self.requests.keys() {
+            self.requests[r].phase == Saved ==> !(r in self.#waited)
+        }
+    }
+
+    // ---- Rules: when a peer is slow
+
+    // However slowly a peer sends, and however long we wait for room.
+    fn no_request_takes_longer(self) -> Bool {
+        all r in self.requests.keys() {
+            self.requests[r].is_open() ==> self.#since[r] <= TIME
+        }
+    }
+}
+
+model budget {
+    type Request = {a, b, c, d};
+    const LIMIT = 5;
+    const SHARE = 3;
+    const SMALL = 2;
+    const LIMIT_FOR_LARGE = 4;
+    const TIME = 2;
+    const RESERVES_WHAT_IS_CLAIMED = false;
+    const GOES_ON_WITHOUT_ROOM = false;
+    const REFUSES_AT_ONCE = false;
+    const TAKES_IT_FROM_A_WHOLE_ONE = false;
+    const TAKES_IT_FROM_A_SLOW_ONE = false;
+    const ALL_WAIT_WITH_THEIR_PIECES = false;
+    const ONE_WAITS_FOR_ALL = false;
+    const LARGE_ONES_MAY_TAKE_ALL = false;
+    const ONE_MAY_TAKE_ALL = false;
+    const EACH_PIECE_BRINGS_NEW_TIME = false;
+    const WAITING_TAKES_NO_TIME = false;
+    const KEEPS_THE_ROOM_OF_A_FAILED_ONE = false;
+    const GIVES_BACK_BEFORE_IT_IS_SAVED = false;
+    init = State::init;
+    next = State::any_step;
+    invariants = [
+        State::all_together_have_a_limit,
+        State::only_what_has_come_takes_room,
+        State::all_that_is_held_has_room,
+        State::one_has_a_limit,
+        State::large_ones_leave_room_for_small_ones,
+        State::they_do_not_wait_for_each_other,
+        State::whoever_has_nothing_yet_may_wait,
+        State::no_request_takes_longer,
+    ];
+    step_properties = [
+        State::a_whole_one_is_saved,
+        State::nobody_ends_for_another,
+        State::a_large_one_that_waits_costs_no_small_one,
+        State::a_small_one_that_waits_costs_no_large_one,
+    ];
+    symmetry = [Request];
+    deadlock = false;
+}
+
+// One more piece makes a large one, and there is less room.
+model tight {
+    ..budget;
+    const LIMIT = 4;
+    const SHARE = 2;
+    const SMALL = 1;
+    const LIMIT_FOR_LARGE = 3;
+}
+
+// ---- When room is taken
+
+model bug_reserves_what_is_claimed {
+    ..budget;
+    const RESERVES_WHAT_IS_CLAIMED = true;
+    expect = invariant(State::only_what_has_come_takes_room);
+}
+
+model bug_gives_back_before_it_is_saved {
+    ..budget;
+    const GIVES_BACK_BEFORE_IT_IS_SAVED = true;
+    expect = invariant(State::all_that_is_held_has_room);
+}
+
+model bug_keeps_the_room_of_a_failed_one {
+    ..budget;
+    const KEEPS_THE_ROOM_OF_A_FAILED_ONE = true;
+    expect = invariant(State::only_what_has_come_takes_room);
+}
+
+model bug_one_may_take_all {
+    ..budget;
+    const ONE_MAY_TAKE_ALL = true;
+    expect = invariant(State::one_has_a_limit);
+}
+
+// In `budget` there is only room for one large one. Two of them fit here.
+model bug_large_ones_may_take_all {
+    ..tight;
+    const LARGE_ONES_MAY_TAKE_ALL = true;
+    expect = invariant(State::large_ones_leave_room_for_small_ones);
+}
+
+// ---- When all is taken
+
+model bug_goes_on_without_room {
+    ..budget;
+    const GOES_ON_WITHOUT_ROOM = true;
+    invariants = [State::all_together_have_a_limit];
+    expect = invariant(State::all_together_have_a_limit);
+}
+
+model bug_refuses_at_once {
+    ..budget;
+    const REFUSES_AT_ONCE = true;
+    step_properties = [];
+    expect = invariant(State::whoever_has_nothing_yet_may_wait);
+}
+
+model bug_takes_it_from_a_whole_one {
+    ..budget;
+    const TAKES_IT_FROM_A_WHOLE_ONE = true;
+    step_properties = [State::a_whole_one_is_saved];
+    expect = step_property(State::a_whole_one_is_saved);
+}
+
+model bug_takes_it_from_a_slow_one {
+    ..budget;
+    const TAKES_IT_FROM_A_SLOW_ONE = true;
+    step_properties = [State::nobody_ends_for_another];
+    expect = step_property(State::nobody_ends_for_another);
+}
+
+model bug_all_wait_with_their_pieces {
+    ..budget;
+    const ALL_WAIT_WITH_THEIR_PIECES = true;
+    expect = invariant(State::they_do_not_wait_for_each_other);
+}
+
+model bug_a_large_one_waits_for_all {
+    ..budget;
+    const ONE_WAITS_FOR_ALL = true;
+    step_properties = [State::a_large_one_that_waits_costs_no_small_one];
+    expect = step_property(State::a_large_one_that_waits_costs_no_small_one);
+}
+
+model bug_a_small_one_waits_for_all {
+    ..budget;
+    const ONE_WAITS_FOR_ALL = true;
+    step_properties = [State::a_small_one_that_waits_costs_no_large_one];
+    expect = step_property(State::a_small_one_that_waits_costs_no_large_one);
+}
+
+// ---- When a peer is slow
+
+model bug_each_piece_brings_new_time {
+    ..budget;
+    const EACH_PIECE_BRINGS_NEW_TIME = true;
+    expect = invariant(State::no_request_takes_longer);
+}
+
+model bug_waiting_takes_no_time {
+    ..budget;
+    const WAITING_TAKES_NO_TIME = true;
+    expect = invariant(State::no_request_takes_longer);
+}
+
+// In the good model one waits for room, gets it, and is saved. If all are refused at once, that never happens.
+model waiting_helps {
+    ..budget;
+    invariants = [State::whoever_waited_is_never_saved];
+    step_properties = [];
+    expect = invariant(State::whoever_waited_is_never_saved);
+}
+
+model bug_waiting_never_helps {
+    ..waiting_helps;
+    const REFUSES_AT_ONCE = true;
+    expect = ok;
+}
+
+// ---- The real budgets, of Go and of Rust
+
+model jam {
+    ..budget;
+    next = State::step_in_a_jam;
+}
+
+// There is room most of the time here, so whoever waits for it is left to the next one.
+test real_budget {
+    model = budget;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-memory-budget.sh";
+    args = ["right"];
+    seeds = 200;
+    steps = 30;
+    disabled_every = 5;
+    coverage = partial;
+}
+
+test real_budget_in_a_jam {
+    ..real_budget;
+    model = jam;
+    disabled_every = 5;
+    seeds = 500;
+    steps = 40;
+    coverage = strict;
+}
+
+test bug_real_budget_refuses_everything {
+    ..real_budget;
+    args = ["refuses-everything"];
+    expect = refused_enabled;
+}
+
+test bug_real_budget_keeps_the_room_of_a_failed_one {
+    ..real_budget;
+    args = ["keeps-the-room-of-a-failed-one"];
+    expect = diverges;
+}
+
+test bug_real_budget_goes_on_without_room {
+    ..real_budget_in_a_jam;
+    args = ["goes-on-without-room"];
+    expect = diverges;
+}
+
+test bug_real_budget_large_ones_may_take_all {
+    ..real_budget_in_a_jam;
+    args = ["large-ones-may-take-all"];
+    expect = diverges;
+}
+
+test bug_real_budget_one_may_take_all {
+    ..real_budget_in_a_jam;
+    args = ["one-may-take-all"];
+    expect = diverges;
+}
+
+test bug_real_budget_nobody_is_small {
+    ..real_budget_in_a_jam;
+    args = ["nobody-is-small"];
+    expect = diverges;
+}
+
+test rust_budget {
+    ..real_budget;
+    entry = "docs/dev/rust-rewrite/spec/drive-memory-budget-rust.sh";
+}
+
+test rust_budget_in_a_jam {
+    ..real_budget_in_a_jam;
+    entry = "docs/dev/rust-rewrite/spec/drive-memory-budget-rust.sh";
+}
+
+test bug_rust_budget_refuses_everything {
+    ..rust_budget;
+    args = ["refuses-everything"];
+    expect = refused_enabled;
+}
+
+test bug_rust_budget_keeps_the_room_of_a_failed_one {
+    ..rust_budget;
+    args = ["keeps-the-room-of-a-failed-one"];
+    expect = diverges;
+}
+
+test bug_rust_budget_goes_on_without_room {
+    ..rust_budget_in_a_jam;
+    args = ["goes-on-without-room"];
+    expect = diverges;
+}
+
+test bug_rust_budget_large_ones_may_take_all {
+    ..rust_budget_in_a_jam;
+    args = ["large-ones-may-take-all"];
+    expect = diverges;
+}
+
+test bug_rust_budget_one_may_take_all {
+    ..rust_budget_in_a_jam;
+    args = ["one-may-take-all"];
+    expect = diverges;
+}
+
+test bug_rust_budget_nobody_is_small {
+    ..rust_budget_in_a_jam;
+    args = ["nobody-is-small"];
+    expect = diverges;
+}

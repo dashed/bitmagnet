@@ -20,12 +20,15 @@ members = [
     "crates/bitmagnet-api",
     "crates/bitmagnet-graphql",
     "crates/bitmagnet-batch-plan",
+    "crates/bitmagnet-job-plan",
     "crates/bitmagnet-queue",
     "crates/bitmagnet-release",
     # Property tests against the running Go code; see its lib.rs.
     "crates/bitmagnet-live-parity",
     # Test support: committed rows, checked against the Spock models; see its lib.rs.
     "crates/bitmagnet-commit-trace",
+    # Test support: generated campaigns whose end is evidence; see its lib.rs.
+    "crates/bitmagnet-campaign",
     "crates/bitmagnet-classifier",
     "crates/bitmagnet-processor",
     # B′-0 seam placeholders. Registered up-front (with stub `lib.rs`es) so the
@@ -42,8 +45,12 @@ members = [
     "crates/bitmagnet-metadata-rules",
     "crates/bitmagnet-routing-tree",
     "crates/bitmagnet-dht",
+    # In which order transactions take locks. Without I/O, so that it can be proven.
+    "crates/bitmagnet-lock-order",
     # Which finds of a batch the crawler saves. Without I/O, so that it can be proven.
     "crates/bitmagnet-save-plan",
+    # What follows from a try to save a batch. Without I/O, so that it can be proven.
+    "crates/bitmagnet-save-tries",
     # What a crawler stage holds, in numbers. Without I/O, so that it can be proven.
     "crates/bitmagnet-stage-ledger",
     "crates/bitmagnet-stage-places",
@@ -97,6 +104,7 @@ anyhow = "1"
 # Serialization + file-blob format (MessagePack -> ZSTD, mirrors the Go
 # `internal/blobmigration` serializer).
 serde = { version = "1", features = ["derive"] }
+rmp = "0.8"
 rmp-serde = "1"
 zstd = "0.13"
 # JSON — currently test-only (the tokenizer parity fixtures); pinned centrally
@@ -189,7 +197,8 @@ md-5 = { version = "0.11", default-features = false }
 # OS entropy for unpredictable two-byte DHT transaction IDs.
 getrandom = "0.3"
 # Per-instance random decrement starts for the process-local stable DHT
-# info-hash deduper. Exact Go math/rand sequences are intentionally not parity.
+# info-hash deduper, and the choice of the peers of a DHT reply. Exact Go math/rand
+# sequences are intentionally not parity.
 fastrand = "2.4.1"
 
 # Lints inherited by every member via `[lints] workspace = true`. Kept at

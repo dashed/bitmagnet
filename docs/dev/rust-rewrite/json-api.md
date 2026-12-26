@@ -34,8 +34,8 @@ Not in the answer of the Rust GraphQL server to `TorrentDetail`, but in that of 
 
 ## What the React app changes
 
-The app has 7 mutations, in the same folder. None has an endpoint yet (#36). This table was read from the
-code at `efd879b3`. The Rust server has all of them behind settings that are off by default.
+The app has 7 mutations, in the same folder. [Each has an endpoint now](#how-the-api-changes-something).
+This table was read from the code at `efd879b3`. The Rust server has all of them behind settings that are off by default.
 
 | Mutation                             | Used by                    | What Go does, and Rust's GraphQL server too                                                                                                                                   | Planned endpoint, and what it does differently                                                                                           |
 | ------------------------------------ | -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
@@ -109,8 +109,16 @@ With `BITMAGNET_METRICS_ADDR`, `/metrics` there has `bitmagnet_api_request_durat
 requests each path had, how long they took, and the status of their answers. `gone` stands for a
 client that did not wait for its answer.
 
-A request to change something can only be JSON with its content type. A browser does not send that to
-another site without asking it first, and the API never agrees.
+The login of the web app is a cookie, which a browser adds to a request from any page. So the function that
+all requests go through also looks who asks:
+
+- What is in a body needs `Content-Type: application/json`. No form can send that.
+- If there is an `Origin`, it has to name the host that the request is for. Otherwise the error is
+  `foreign_page`, for every endpoint and before anything of the request is read. A browser sends `Origin`
+  with every POST. A program sends none, and is let through.
+
+This needs a proxy that leaves `Host` as it was. A server that people reach without a login has no
+protection from it: a page can give its own name the address of the server, and then the two agree.
 
 ## What is known about one torrent
 
@@ -162,7 +170,8 @@ but for this, which is meant:
   say that there are others.
 - **Jobs that are level are in the order in which they were made,** and then in that of their `id`. Go
   leaves it to PostgreSQL, so there a job can be on two pages or on none.
-- **An error shows a URL without its query,** with `?…` in its place. Go shows the text as it is.
+- **An error shows a URL without its query,** with `?…` in its place, and without a user and a password. Go shows the
+  text as it is.
 - **A job that is kept for days hides no other.** `archival_duration` says how long. Go can't read an
   interval with days or months, and then answers with an error instead of the list. All writers use
   hours, as Go's worker can't claim such a job either.
@@ -186,6 +195,70 @@ has 1.5 seconds.
 `spec/health.spock` has this as a model, and its [driver](spec/README.md#driving-the-real-health-check)
 compares the code with it. The Rust GraphQL server uses the same code. Before, it asked one server after
 the other, and an `up` that was heard once counted for ever.
+
+## How the API changes something
+
+| Endpoint                     | What it does                                                                    | In place of                                           |
+| ---------------------------- | ------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `POST /api/torrents/tags`      | adds tags to torrents, takes some away, or replaces them                        | `TorrentPutTags`, `TorrentDeleteTags`, `TorrentSetTags` |
+| `POST /api/torrents/delete`    | deletes torrents, and keeps the crawler from bringing them back                 | `TorrentDelete`                                         |
+| `POST /api/torrents/reprocess` | queues a job for each torrent, due now                                          | `TorrentReprocess`                                      |
+| `POST /api/queue/purge`        | deletes up to 10,000 jobs, and says whether there are more                      | `QueuePurgeJobs`                                        |
+| `POST /api/queue/reprocess`    | queues one job that goes through all torrents of some kind                      | `QueueEnqueueReprocessTorrentsBatch`                    |
+
+All of them go one way. An endpoint in `bitmagnet-api/src/change/` turns its request into a change of
+`bitmagnet-service`, and that is all that it can do. `Change` in `change.rs` hands it to
+`Changes::make`, which opens a transaction with a time limit, has the change take its steps, commits and
+only then has an answer. So:
+
+- Each change is there as a whole, or not at all. If one of the torrents is gone, none gets its tag or its
+  job, and the error `torrents_not_found` names it. To take a tag away from a torrent that is gone is no
+  error: it does not have the tag.
+- A deletion names each torrent with its `createdAt`, as the user saw it. Somebody can have deleted that
+  torrent and imported it again since, also between a request and its repetition. Then nothing is deleted,
+  and the error `torrents_replaced` names it. The torrents are compared once they are locked, and
+  `bitmagnet-blocking` blocks their hashes in the same transaction. A torrent that is gone is no error.
+- An answer that says "done" comes after the commit. If the answer to the commit is lost, the error is
+  `outcome_unknown`. Every other error says that nothing has changed.
+- The same request can be sent again after any of them, and does nothing twice. That needs something from
+  three of them. A deletion has `createdAt`. A reprocess finds the job that waits already. If the job has run in the meantime, the torrent
+  is classified once more, with the same result. And for the job that goes through many torrents the
+  client makes an ID, `requestId`, which becomes the ID of the job.
+- A change locks its torrents, in the order of their hashes, before it writes anything of theirs. Whoever
+  writes tags has the torrent alone. So no two changes wait for each other's rows, and none waits like that
+  for a deletion by the worker.
+- If PostgreSQL ends a change all the same, because it and another transaction wait for each other, it starts
+  again, within the same time limit.
+
+A server changes something only if `BITMAGNET_API_CHANGES_POSTGRES_DSN` names a role for it. That role
+needs the rights in `testdata/roles/api_changes.sql`, and the tests run with these and no others. The
+database behind it must have the expected schema as well, or the server doesn't start. Without the
+setting, the server says so once as it starts, and every change is refused with `read_only`. There is one
+place for that, and no endpoint can pass it by: a server that only reads has nothing that could write.
+
+`BITMAGNET_API_CHANGE_TIME_LIMIT` is 10 seconds by default.
+
+The filter of blocked hashes is a large object of PostgreSQL, which has rights of its own. If another role
+has made it, such as Go's, this one needs `SELECT` and `UPDATE` on that object too, or each deletion fails.
+
+### Where this differs from Go
+
+- **A deletion leaves a torrent alone that was imported since the user saw it.** Go deletes whatever has the
+  hash. A torrent that is gone already is not blocked by this request: that was for whoever deleted it.
+- **A reprocess only queues.** Go classifies the torrents while the request waits, beside the worker, and
+  then both write their content. Here the worker stays the only one that writes it. A job of a user is
+  pulled forward: one that failed and waits for its next try is due now, with all its tries
+  ([migration 43](spec/README.md)). So the answer is how many torrents have a job, not what was found.
+- **A purge leaves the job that a worker has,** and does not wait for it. Go's waits until the job is over,
+  or, if it takes all queues, nobody else gets at the queue meanwhile. It also deletes a part with each
+  request, since a request has little time and a queue can have millions of jobs. The client asks again
+  until `done` is true.
+- **A purge needs both of its fields.** `null` means all queues, or all statuses. In Go a list that is left
+  out means all, so a client that forgets a name empties the queue.
+- **There is no option to purge the queue before a reprocess of many torrents.** Those are two changes, and
+  the client can ask for both.
+- **Tags** have the same form as in Go, from 1 to 30 letters, digits and dashes. Go answers a tag for a
+  torrent that is gone with what PostgreSQL said about a foreign key.
 
 ## How a torrent search picks its backend
 
@@ -251,6 +324,37 @@ The Rust GraphQL server uses the same code. It differs from Go in this:
   `SEARCH_PATHSEARCH_SLOT_WAIT` is set.
 - Go checks how far the index is behind only if `SEARCH_PATHSEARCH_MAX_WATERMARK_LAG` is set. Rust
   checks by default, and an index that does not say how far it is counts as too far behind.
+
+### PostgreSQL has two ways to a page
+
+PostgreSQL can follow an index that has the order, and stop when the page is full. That is fast for a
+word in many torrents. Or it can collect all hits and sort them, which is fast for a word in few. It
+guesses which is better, and where the guess is wrong, a search can take minutes.
+
+So a page that is not found after a quarter of a second gets a second statement, which collects all hits
+first. The first answer counts, and the other statement is ended in PostgreSQL. Both are made of the
+same conditions, the same order and the same window, so they find the same page.
+
+- **It only starts if it can help:** the search has words, a filter or a facet that leaves something
+  out, and the first thing it sorts by is not relevance. For relevance, the first statement has to look
+  at all hits too. Without any condition, all torrents are hits.
+- **Why a quarter of a second** (`SEARCH_SECOND_AFTER`): Go gives its statement as long before it
+  starts another one for a search with words. Most pages are found much sooner, and need no second
+  statement. The others lose no more than that.
+- **Pages have connections of their own** (`SEARCH_PAGE_CONNECTIONS`, 6), so no page waits for
+  another search that counts. One of the six is for second statements, so five pages are looked for at
+  once. More searches wait for their turn, which counts for their time limit. If several pages take
+  long, their second statements run one after the other.
+- `bitmagnet_search_slow_pages_total` counts the pages that took longer, by what became of the second
+  statement: `won`, `lost`, `not_started` or `no_answer`.
+
+A server of the JSON API has up to 16 connections for reading: these, and the 10 of
+`BITMAGNET_POSTGRES_MAX_CONNECTIONS` for everything else. If it can change something, it has 4 more with
+the other role.
+
+Go starts up to three statements for a page: the plain one, after a quarter of a second the same
+without sequential scans, and for some searches at once one that collects all hits first. That one gives
+up if there are 50,000 or more, and ours has no such bound. Go has no bound for all searches together.
 
 ## Torrents with an equal value are in the order of their `id`
 

@@ -186,6 +186,8 @@ impl State {
     }
 
     // The batch is lost, or the database refuses it. Then we have none of it, so asking again is not in vain.
+    // Go loses it whenever the database fails. In Rust it waits for the database, and is only lost if the process ends
+    // meanwhile: that is `crash` in crawler_save.spock, with the rule no_torrent_is_lost_while_nothing_can_be_saved.
     action fails_to_save(self) -> State {
         require self.waiting != {};
         Self {
@@ -511,6 +513,7 @@ test real_crawler {
 test real_crawler_with_a_wrong_filter {
     ..real_crawler;
     model = wrong_filter;
+    disabled_every = 8;
     seeds = 200;
     steps = 15;
 }

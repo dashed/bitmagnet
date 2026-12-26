@@ -10,12 +10,12 @@ description = "Property tests that compare the Rust port with the running Go cod
 
 [dependencies]
 anyhow = { workspace = true }
+bitmagnet-campaign = { path = "../bitmagnet-campaign" }
 bitmagnet-classifier = { path = "../bitmagnet-classifier" }
 bitmagnet-fts = { path = "../bitmagnet-fts" }
 bitmagnet-model = { path = "../bitmagnet-model" }
 bitmagnet-release = { path = "../bitmagnet-release" }
 bitmagnet-textmatch = { path = "../bitmagnet-textmatch" }
-ephyra = "=0.0.1"
 futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -32,6 +32,7 @@ bitmagnet-blocking = { path = "../bitmagnet-blocking" }
 # tests/job_parity records what the worker commits, and gives it to Spock.
 bitmagnet-commit-trace = { path = "../bitmagnet-commit-trace" }
 bitmagnet-content-search = { path = "../bitmagnet-content-search" }
+bitmagnet-db = { path = "../bitmagnet-db" }
 bitmagnet-processor = { path = "../bitmagnet-processor" }
 bitmagnet-queue = { path = "../bitmagnet-queue" }
 bitmagnet-resolver = { path = "../bitmagnet-resolver" }
@@ -40,7 +41,9 @@ prometheus = { workspace = true }
 # tests/feed_parity compares the feed with Go's.
 bitmagnet-torznab = { path = "../bitmagnet-torznab" }
 sqlx = { workspace = true }
-tokio = { workspace = true }
+# tests/crawler_limits.rs lets the crawler wait on a paused clock.
+bitmagnet-dht = { path = "../bitmagnet-dht" }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

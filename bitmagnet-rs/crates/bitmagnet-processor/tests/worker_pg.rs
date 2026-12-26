@@ -17,6 +17,7 @@ use bitmagnet_blocking::{blocked, delete_and_block};
 use bitmagnet_classifier::resolver::tmdb;
 use bitmagnet_classifier::{ContentResolver, ContentResultItem, ResolveError};
 use bitmagnet_content_search::PgContentSearch;
+use bitmagnet_db::Reader;
 use bitmagnet_model::{Content, ContentType, InfoHash};
 use bitmagnet_processor::{
     check_organic_payload, check_payload_key_set, load_writer_plan, persist_writer_plan,
@@ -52,6 +53,10 @@ mod consume;
 mod deletes;
 #[path = "worker_pg/lost_replies.rs"]
 mod lost_replies;
+#[path = "worker_pg/rights.rs"]
+mod rights;
+#[path = "../../bitmagnet-queue/tests/rights/mod.rs"]
+mod rights_of;
 #[path = "drive/roles.rs"]
 mod roles;
 #[path = "worker_pg/stale.rs"]
@@ -1805,17 +1810,18 @@ async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
 const BLOOM_FILTER_LOCK_SQL: &str = "SELECT pg_catalog.pg_advisory_xact_lock(\
     pg_catalog.hashtextextended('bloom_filters:blocked_torrents', 0))";
 
+/// A reader for one question.
+fn soon(pool: &PgPool) -> Reader<'_> {
+    Reader::until(pool, tokio::time::Instant::now() + Duration::from_secs(60))
+}
+
 /// Which of these torrents are blocked, for a connection that has seen nothing before.
 async fn blocked_now(info_hashes: &[&str]) -> Vec<String> {
     let pool = connect().await;
     let hashes: Vec<InfoHash> = (info_hashes.iter())
         .map(|hash| hash.parse().expect("info hash"))
         .collect();
-    let mut connection = pool.acquire().await.expect("a connection");
-    let blocked = blocked(&mut connection, &hashes)
-        .await
-        .expect("ask the filter");
-    drop(connection);
+    let blocked = blocked(soon(&pool), &hashes).await.expect("ask the filter");
     pool.close().await;
     blocked.iter().map(ToString::to_string).collect()
 }
@@ -6773,8 +6779,8 @@ async fn a_split_commits_with_its_settle_or_not_at_all() {
 }
 
 /// A resolver failure the worker beside Go abstains on: the queue's only
-/// consumer fails just the torrent, with Rust's own text and any `api_key`
-/// value redacted, so the job takes Go's retry lifecycle to `failed` at
+/// consumer fails just the torrent, with Rust's own text and the URL without
+/// its query, so the job takes Go's retry lifecycle to `failed` at
 /// max retries. A failed key check is retried on each run, not latched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
@@ -6788,7 +6794,7 @@ async fn a_sole_worker_retries_a_resolver_failure_then_fails_it_at_max_retries()
             "query=Unknown",
             Err(leaked.to_owned()),
             4,
-            "Get \"http://tmdb.invalid/3/search/movie?api_key=REDACTED&query=Unknown\": \
+            "Get \"http://tmdb.invalid/3/search/movie?…\": \
              operation timed out",
         ),
         (
@@ -7194,11 +7200,11 @@ impl Transport for PanickingTmdb {
 }
 
 /// A panic in the job's handler takes Go's retry path with the queue's text,
-/// stored with the API key redacted under every admission: beside Go as
-/// well as under sole.
+/// and shows a URL without its query under every admission: beside Go as well
+/// as under sole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn a_panic_is_stored_with_its_api_key_redacted() {
+async fn a_panic_is_stored_with_a_url_without_its_query() {
     let pool = connect().await;
     for config in [organic_config(0), sole_config()] {
         seed_tmdb_fixture(&pool).await;
@@ -7220,7 +7226,7 @@ async fn a_panic_is_stored_with_its_api_key_redacted() {
             row.error.as_deref(),
             Some(
                 "job handler panicked: TMDB request \
-                 http://tmdb.invalid/3/configuration?api_key=REDACTED&language=en fell over"
+                 http://tmdb.invalid/3/configuration?… fell over"
             )
         );
         assert_eq!(live_image(&pool).await, image_before);
