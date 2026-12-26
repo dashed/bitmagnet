@@ -10,6 +10,7 @@ compare them with the code. `BatchPlan` uses one of those definitions as its spe
 | `bitmagnet-batch-plan`        | Each torrent of a batch is planned once, a chunk is bounded, and a batch ends                              | [`BatchPlan`](BatchPlan) ([below](#the-batch-planner))                     |
 | `bitmagnet-hash-rest`         | A hash that wasn't found rests, for a reason and for six hours at most, and no other hash does             | [`HashRest`](HashRest) ([below](#hashes-that-rest))                        |
 | `bitmagnet-import-lines`      | The bytes of an import become its lines, however they arrive, and no more is held than the limit of a line | [`ImportLines`](ImportLines) ([below](#the-lines-of-an-import))            |
+| `bitmagnet-job-plan`          | Each torrent of a job is done or in one job that follows, and splitting a job ends                         | [`JobPlan`](JobPlan) ([below](#what-becomes-of-a-job))                     |
 | `bitmagnet-lock-order`        | Transactions that take their locks in this order never wait for each other in a circle                     | [`LockOrder`](LockOrder) ([below](#the-order-of-the-locks))                |
 | `bitmagnet-metadata-exchange` | Metadata from a peer is the pieces that it sent, in order, for the torrent that it was asked for           | [`MetadataExchange`](MetadataExchange) ([below](#metadata-from-a-peer))    |
 | `bitmagnet-metadata-rules`    | A torrent is saved exactly if it keeps the rules, and each peer is asked once, until one has the metadata  | [`MetadataRules`](MetadataRules) ([below](#which-metadata-is-saved))       |
@@ -47,7 +48,8 @@ name and not translate.
 3. `./translate.sh` writes `Translated.lean`. If Aeneas can't translate something, write it more plainly in Rust.
    Never edit the translation. The script fails if a function of the crate is not in it. One public function that
    Aeneas can't translate may be named in `crates.txt`, if all it does is call another one that is translated.
-   A translation counts only once Lean has compiled it: Aeneas can report success for code that Lean refuses.
+   A translation counts only once Lean has compiled it: Aeneas can report success for code that Lean refuses. A method that is
+   called `done` is one: Lean takes it for the end of a loop.
    It did so for `ended: self.ended || count < page_size` in a struct literal. A small function of its own for
    the expression helped.
    A function of the standard library also needs a theorem in Aeneas's library, or nothing can be proven about
@@ -252,6 +254,34 @@ each with a newline after it, and then a rest without one. The code gets the tex
 - `pushAll` and `cutAll`, the loop over the bytes, are written by hand in Lean. In Rust that loop is around the
   crate, with the read of the next piece in it. A test starts the real command for that.
 - The `Vec` may take more memory than it holds bytes: up to twice as much, as it grows.
+
+## What becomes of a job
+
+A `process_torrent` job names torrents, and the worker saves, deletes or fails each. The crate says how the job ends
+and which jobs do the rest. Only the crate can make such a `Plan`.
+
+`Spec.lean` says it twice. `Plan.Accounts` is what must hold for any plan. `afterWrite` and `stopped` say which plan it
+is. The code gives exactly that plan, for a job of any length and with any answers of the worker
+(`every_plan_after_a_write`, `every_plan_without_a_write`).
+
+| Promise                                                                                                                                                                                                                                              | Theorems                                                                                                                                                    |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1. Each name in a job has one fate, and it is true. If a child is to do the rest, that one has the torrent once, and no other has. No child has a torrent that the job doesn't name. A torrent about which the worker says nothing counts as failed. | `nothing_is_lost_after_a_write`, `nothing_is_lost_without_a_write`, `done_leaves_nothing`, `each_torrent_is_there_once`, `what_nobody_mentions_is_not_done` |
+| 2. The children of a split have exactly the torrents of the job, and each has fewer than the job. So splitting ends, after at most _n_ − 1 splits in a row.                                                                                          | `a_split_is_smaller`, `splitting_ends`, `what_failed_is_smaller`                                                                                            |
+| 3. It doesn't refuse too much. If all is saved, deleted or gone, the job is done. If A is saved, B has failed and C had changed, there are two jobs, for B and for C. A job fails for good only if nothing is left to split.                         | `what_is_fine_goes_through`, `a_saved_b_failed_c_changed`, `again_only_if_all_failed`, `fails_only_if_nothing_is_left`                                      |
+| 4. If nobody knows whether the commit went through, the job runs again.                                                                                                                                                                              | `an_unknown_commit_runs_again`                                                                                                                              |
+| 5. All children take over the options of the job. Why there is a child decides its workflow, its priority and its pause.                                                                                                                             | `every_plan_after_a_write`, `every_plan_without_a_write`, `a_child_runs_as_its_reason_says`                                                                 |
+
+**What this doesn't say:**
+
+- **That the worker saw what it says.** `Saved` stands for a commit that PostgreSQL has confirmed, and `Changed` for a
+  torrent that somebody has written since it was read. Whether that is so is decided elsewhere.
+- **That a job which runs again ends.** `Again` uses up an attempt, and after the last one the job has failed. The queue
+  counts them.
+- **That the job for torrents that had changed ends.** It can be as large as the job before it, and it comes back for
+  as long as somebody keeps writing them.
+- **Anything about a deadline, a timeout or a panic.** Then there is no plan, and the queue decides.
+- **How long it takes.** Each name is compared with the torrents before it, and each torrent with the answers.
 
 ## The order of the locks
 
