@@ -116,7 +116,7 @@ async fn a_crawler_starts_only_with_its_rights_on_the_filter() {
     )
     .await;
     let said = start(&as_crawler, http, metrics).ends_with(1);
-    let why = format!("the role \"{ROLE}\" lacks: SELECT, UPDATE ON LARGE OBJECT ");
+    let why = format!("the role {ROLE} lacks: SELECT, UPDATE ON LARGE OBJECT ");
     assert!(said.contains(&why), "{said}");
 
     run(format!(

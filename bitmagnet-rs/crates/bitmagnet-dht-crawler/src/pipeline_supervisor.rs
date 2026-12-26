@@ -511,7 +511,7 @@ pub enum DhtCrawlerPipelineStartError {
     GooseRead(#[source] Box<DbError>),
     #[error("database failed the exact Goose migration-head assertion: {0}")]
     GooseHead(#[source] GooseHeadMismatch),
-    #[error("the crawler can't work with its role in the database: {0}")]
+    #[error("the crawler can't work with its role in the database")]
     Rights(#[source] RightsError),
     #[error("could not generate the process-local metainfo peer ID: {0}")]
     MetaInfoPeerId(getrandom::Error),

@@ -41,7 +41,7 @@ const NO_RIGHT: &str = "42501";
 #[derive(Debug, thiserror::Error)]
 pub enum RightsError {
     /// Each is written as in the `GRANT` that would give it.
-    #[error("the role {role:?} lacks: {}", missing.join("; "))]
+    #[error("the role {role} lacks: {}", missing.join("; "))]
     Missing { role: String, missing: Vec<String> },
     /// PostgreSQL gave no answer, or lacks a table or a column that the role should have rights on.
     #[error("could not read the rights of the role")]
