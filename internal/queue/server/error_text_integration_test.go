@@ -43,7 +43,7 @@ func TestTheErrorOfAJobIsSavedAndLoggedWithoutTheQueriesOfItsURLs(t *testing.T) 
 		require.False(t, processed)
 	}
 
-	const shown = `Get "https://a.b/c?…": timeout`
+	const shown = `job failed to process: Get "https://a.b/c?…": timeout`
 
 	var jobs []struct{ ID, Status, Error string }
 
