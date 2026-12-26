@@ -56,11 +56,7 @@ async fn left_of(info_hashes: &[&str]) -> Vec<Left> {
     let hashes: Vec<InfoHash> = (info_hashes.iter())
         .map(|hash| hash.parse().expect("info hash"))
         .collect();
-    let mut connection = pool.acquire().await.expect("a connection");
-    let blocked = blocked(&mut connection, &hashes)
-        .await
-        .expect("ask the filter");
-    drop(connection);
+    let blocked = blocked(soon(&pool), &hashes).await.expect("ask the filter");
     let mut left = Vec::new();
     for info_hash in &hashes {
         let row = sqlx::query(
@@ -661,9 +657,43 @@ async fn a_deletion_and_a_scrape_never_wait_for_each_other() {
         let hash = |torrent: &str| torrent.parse::<InfoHash>().expect("info hash");
         assert_eq!(written.deleted, [hash(second)], "{name}");
         assert_eq!(written.changed, [hash(first)], "{name}");
+        assert_eq!(written.scraped, 1, "{name}");
         assert_eq!(left(second).await, DELETED, "{name}");
         assert!(left(first).await.torrent, "{name}");
     }
+}
+
+/// The next job deletes it, once the crawler is done with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn a_torrent_that_is_being_scraped_is_put_back() {
+    let pool = connect().await;
+    let outside = connect().await;
+    seed_with_doomed(&pool).await;
+    let id = enqueue_raw_at(&pool, &payload(&[HASH_A, HASH_DOOMED]), 10).await;
+    let registry = prometheus::Registry::new();
+    let put_back = bitmagnet_processor::register_put_back_metric(&registry).expect("the counter");
+    let counted = || ["changed", "scraped"].map(|why| put_back.with_label_values(&[why]).get());
+    let worker = sole_worker(&pool, &half_broken_tmdb()).with_put_back_metric(put_back.clone());
+    assert_eq!(counted(), [0, 0]);
+
+    let mut crawler = outside.begin().await.expect("begin the scrape");
+    let rows = scrape(&mut crawler, HASH_DOOMED).await.expect("scrape it");
+    assert_eq!(rows, 1);
+    worker.run_once().await.expect("run the job");
+    crawler.commit().await.expect("commit the scrape");
+    assert_eq!(job_status(&pool, &id).await, "processed");
+    assert_eq!(left(HASH_A).await, DELETED);
+    assert_eq!(left(HASH_DOOMED).await, kept(1));
+    assert_eq!(counted(), [0, 1]);
+
+    let again = queued_besides(&pool, &[&id]).await;
+    assert_eq!(again.len(), 1, "{again:?}");
+    assert_eq!(again[0].torrents(), [HASH_DOOMED]);
+    make_ready(&pool, &again[0].id).await;
+    worker.run_once().await.expect("run the new job");
+    assert_eq!(left(HASH_DOOMED).await, DELETED);
+    assert_eq!(counted(), [0, 1]);
 }
 
 /// Whether a transaction in this database waits for another one.
