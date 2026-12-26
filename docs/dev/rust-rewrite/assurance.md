@@ -73,6 +73,8 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [What the manifest names is complete and on disk, whenever the power fails](#parquet-publish) | L1, L2, L3, L4 | L4 | P1 |
 | Search and storage | [Folding layers of the file search never changes an answer, and a deleted torrent never comes back](#parquet-layers) | none | L3 | P1 |
 | Search and storage | [Each torrent search gets one answer in time, an error is never an empty page, and a path index that recovered is asked again](#search-answers) | L1, L2, L3 | L5 | P2 |
+| Search and storage | [The list of the queue jobs has each job that was asked for once, in the order that was asked for, and counts those of every queue](#queue-job-list) | L3 | L3 | P2 |
+| Search and storage | [A server says `up` only of what was up a short time ago, and answers in time, whatever PostgreSQL and the other servers do](#server-health) | L1, L2, L3 | L3 | P2 |
 | Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes](#search-pages) | none | L3 | P2 |
 | Search and storage | [A read with two statements gets the first answer that comes and leaves neither running, and slow reads don't take the connections from each other](#second-statement) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [Equal candidates of the path index keep their order when it writes a torrent again or merges its files](#path-index-order) | L1, L3 | L5 | P2 |
@@ -1004,6 +1006,40 @@ Each torrent search gets one answer in time, an error is never an empty page, an
 - **Architecture:** The choice becomes a function without I/O, of what the index said and the time that is left.
 - **Way to L5:** Kani on that function, for every answer of the index and every error.
 - **Done when:** The routers that the model refuses are refused by the proof as well.
+
+### queue-job-list
+
+The list of the queue jobs has each job that was asked for once, in the order that was asked for, and counts those of every queue.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/catalog/queue_jobs.rs`
+- **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
+- **Ways around it:** none known
+- **Now:** L3. The real server and Go's give the same answers, and all 8 bugs in `planted/jobs.toml` are noticed.
+- **Evidence:** `generated queue_jobs_parity`, `test go_parity::jobs::both_list_the_same_jobs`
+- **Asks the real server for:** `POST /api/queue/jobs`
+- **Refused:** 7 bugs planted in the code by [`planted/jobs.toml`](spec/planted/jobs.toml), when somebody starts them
+- **Bounds:** 300 generated databases with up to 12 jobs and 1,200 requests, on the real servers, beside Go's. Nothing changes between two pages.
+- **Missing:** No model, because this only reads. Pages while jobs come and go: a job that changes its place can be on two pages or on none.
+- **Architecture:** None.
+- **Way to L3:** Ephyra, against Go's server.
+- **Done when:** The bugs in `planted/jobs.toml` are noticed.
+
+### server-health
+
+A server says `up` only of what was up a short time ago, and answers in time, whatever PostgreSQL and the other servers do.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/health.rs`
+- **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
+- **Ways around it:** none known
+- **Now:** L1, L2, L3.
+- **Specification:** `docs/dev/rust-rewrite/spec/health.spock`
+- **Evidence:** `model health::*`, `driver health::*`
+- **Refused:** L2: 6 in the same campaigns; 6 bugs planted in the code by [`planted/health.toml`](spec/planted/health.toml), when somebody starts them
+- **Bounds:** Two other servers, and up to five faults in a run of 60 steps. The clock stands still while the real code works.
+- **Missing:** The time that the program itself needs, as when the processor is busy.
+- **Architecture:** None.
+- **Way to L3:** Spock takes the steps with the real check, on a real PostgreSQL behind a relay.
+- **Done when:** The bugs in `planted/health.toml` are noticed, those of the old check among them.
 
 ### search-pages
 

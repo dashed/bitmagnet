@@ -1414,6 +1414,8 @@ health check says, for how long, and who still waits.
 | --- | --- | --- |
 | `the_real_health_check` | Can end | Agree at every step |
 | `the_real_health_check_without_an_end` | Goes on | Agree at every step |
+| `the_real_health_check_of_a_silent_database` | Goes on, and PostgreSQL falls silent for good | Agree at every step |
+| `the_real_health_check_after_its_task` | Ends, and all else is up | Agree at every step |
 
 What the driver must catch is planted into the real code: [`planted/health.toml`](planted/health.toml).
 
