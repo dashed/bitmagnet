@@ -284,13 +284,13 @@ A hash rests only after a lookup that did not get its torrent, never for longer 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-hash-rest/src/lib.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Ways around it:** none known
-- **Now:** L1, L2. CI checks theorems about the translated code, for any number of lookups of any hashes in one bucket, however few places it has: a hash rests only for a reason, no rest is longer than six hours, whoever has to make room is the one whose rest is over first, and with a place for each hash nothing is forgotten. **There is no level 5 yet**, because the planted bugs have not run. The proofs rest on Charon and Aeneas, which nothing proves.
+- **Now:** L1, L2. CI checks theorems about the translated code, for any number of lookups of any hashes in one bucket, however few places it has: a hash rests only for a reason, no rest is longer than six hours, whoever has to make room is the one whose rest is over first, and with a place for each hash nothing is forgotten. **There is no level 5 yet**, because the tests have not run against the planted bugs. The proofs rest on Charon and Aeneas, which nothing proves.
 - **Specification:** `docs/dev/rust-rewrite/spec/hash_rest.spock`, `bitmagnet-proofs/HashRest/Spec.lean`
 - **Evidence:** `model hash_rest::*`, `proof bitmagnet_hash_rest.*`
 - **Refused:** L2: 19 in the same campaigns; 13 bugs planted in the code by [`planted/hash-rest.toml`](spec/planted/hash-rest.toml), when somebody starts them
-- **About the controls:** The model has 19 variants with a mistake, and Spock refuses each. The list of planted bugs has 13 in this crate, each with the proof that has to break and the test that has to notice it. They have not run yet.
+- **About the controls:** The model has 19 variants with a mistake, and Spock refuses each. The list of planted bugs has 13 in this crate, each with the proof that has to break and the test that has to notice it. Lean has refused the proofs after each. The tests have not run against them yet.
 - **Bounds:** The first two years of a process, less a few hours, but for the longest rest, which holds at any time. The code tells hashes apart by 41 bits of a mark, so two hashes with the same bits are one to it. The model has a few hashes and nodes.
-- **Missing:** For level 5, the planted bugs. Outside of the proof: that the mark comes from the hash, which bucket a hash has, and that each end of a lookup is told, see the next row. Nothing here says that rests bring more torrents.
+- **Missing:** For level 5, that the tests notice the planted bugs. Outside of the proof: that the mark comes from the hash, which bucket a hash has, and that each end of a lookup is told, see the next row. Nothing here says that rests bring more torrents.
 - **Architecture:** Done: the rule and what is remembered are a crate of its own without a clock, input or output, and without dependencies.
 - **Way to L5:** Aeneas on that crate.
 - **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and planted bugs in the crate each break a proof and a test.
