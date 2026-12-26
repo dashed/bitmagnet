@@ -71,9 +71,6 @@ func New(p Params) (Result, error) {
 					}
 					infoHashes = append(infoHashes, id)
 				}
-				if err != nil {
-					return err
-				}
 				return pr.Process(ctx.Context, processor.MessageParams{
 					ClassifyMode:    processor.ClassifyModeRematch,
 					ClassifierFlags: flags,
