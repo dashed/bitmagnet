@@ -111,6 +111,14 @@ fn serves_the_current_build_only_with_a_directory() {
                 );
             }
         }
+        // The API owns /import with or without the app. No start here has the import role.
+        let (status, reply) = support::ask(http, "POST /import", "{}").expect("an import refusal");
+        assert_eq!(status, 403, "POST /import, mount={mounted}");
+        let failure: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(
+            failure["error"]["code"], "read_only",
+            "POST /import, mount={mounted}"
+        );
         api.terminate();
         api.ends_with(0);
         assert!(get(http, "/api/version").is_none());
