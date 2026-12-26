@@ -10,7 +10,8 @@ use axum::http::uri::Authority;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodFilter, MethodRouter};
-use axum::Router;
+use axum::{Extension, Router};
+use bitmagnet_program::Start;
 use schemars::generate::SchemaSettings;
 use schemars::{JsonSchema, SchemaGenerator};
 use serde::de::DeserializeOwned;
@@ -18,6 +19,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::failure::{Code, ErrorAnswer, Failure};
+use crate::import::{self, Imports};
 use crate::json::Json;
 use crate::measure::Measured;
 use crate::Server;
@@ -125,6 +127,23 @@ impl Api {
         &self.description
     }
 
+    /// Enable imports only with a PostgreSQL address of their own.
+    ///
+    /// # Errors
+    /// The program needs its own stop clock and a connection to the expected database schema.
+    pub async fn with_imports(
+        mut self,
+        start: &mut Start,
+        dsn: String,
+        expected: i64,
+        names: u64,
+        gives_up_after: u64,
+    ) -> anyhow::Result<Self> {
+        let imports = Imports::start(start, dsn, expected, names, gives_up_after).await?;
+        self.router = self.router.layer(Extension(imports));
+        Ok(self)
+    }
+
     /// Answers requests with `server`.
     pub fn serve(self, server: Server) -> Router {
         self.router
@@ -171,6 +190,15 @@ impl Builder {
         operation.insert("responses".to_owned(), answers);
         let path = json!({ E::Request::METHOD_NAME: operation });
         self.paths.insert(E::PATH.to_owned(), path);
+        self
+    }
+
+    /// This POST reads a stream instead of one JSON object. Its preflight errors are the same.
+    pub(crate) fn add_import(mut self) -> Self {
+        self.router = self.router.route(import::PATH, axum::routing::post(upload));
+        let failure = self.describe_answer::<ErrorAnswer>("Why there is none.");
+        self.paths
+            .insert(import::PATH.to_owned(), import::describe(failure));
         self
     }
 
@@ -227,7 +255,31 @@ fn refuse_foreign_page(request: &axum::extract::Request) -> Result<(), Failure> 
     }
 }
 
-/// Reads a request, calls its endpoint and writes the answer. No endpoint has another way.
+/// Every endpoint checks the origin and starts its measurement before it touches the body.
+fn begin(path: &'static str, request: &axum::extract::Request) -> (Measured, Result<(), Failure>) {
+    (Measured::begins(path), refuse_foreign_page(request))
+}
+
+async fn upload(
+    State(server): State<Arc<Server>>,
+    imports: Option<Extension<Imports>>,
+    request: axum::extract::Request,
+) -> Response {
+    let (measured, allowed) = begin(import::PATH, &request);
+    let answer = allowed.and_then(|()| {
+        let Extension(imports) = imports
+            .ok_or_else(|| Failure::new(Code::ReadOnly, "This server cannot import torrents."))?;
+        imports.begin(request, server.time_limit)
+    });
+    match answer {
+        Ok(reply) => reply.respond(measured),
+        Err(failure) => {
+            measured.ends_with(([(header::CACHE_CONTROL, "no-store")], failure).into_response())
+        }
+    }
+}
+
+/// Reads a JSON request, calls its endpoint and writes the answer.
 ///
 /// The time limit holds for all of it, as a client can be slow to send its request. Each request is
 /// measured here.
@@ -235,9 +287,9 @@ async fn answer<E: Endpoint>(
     State(server): State<Arc<Server>>,
     request: axum::extract::Request,
 ) -> Response {
-    let measured = Measured::begins(E::PATH);
+    let (measured, allowed) = begin(E::PATH, &request);
     let answer = async {
-        refuse_foreign_page(&request)?;
+        allowed?;
         let headers = request.headers().clone();
         let body = Bytes::from_request(request, &()).await;
         try_answer::<E>(&server, &headers, body).await

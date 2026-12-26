@@ -829,6 +829,59 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/import": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Import torrents, one JSON object per line. */
+    post: {
+      parameters: {
+        query?: never;
+        header?: {
+          "X-Import-Id"?: string;
+          "X-Import-From-Line"?: number;
+        };
+        path?: never;
+        cookie?: never;
+      };
+      /** @description A stream of lines. The last line may end at EOF. */
+      requestBody?: {
+        content: {
+          "application/x-ndjson": string;
+        };
+      };
+      responses: {
+        /** @description Progress followed by the verdict. Only a final import complete means success. */
+        200: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            "text/plain": string;
+          };
+        };
+        /** @description Why there is none. */
+        default: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            "application/json": components["schemas"]["ErrorAnswer"];
+          };
+        };
+      };
+    };
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {

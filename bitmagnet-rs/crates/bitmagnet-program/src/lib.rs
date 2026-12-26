@@ -287,11 +287,22 @@ impl<R: sealed::Routes> Work<R> {
 /// What the start of a program can ask for.
 #[derive(Default)]
 pub struct Start {
+    stop: Option<Stop>,
     closers: acquisition::Closers,
     measures: Measures,
 }
 
 impl Start {
+    /// The program has been asked to stop, and the time it leaves has run out, in that order.
+    /// A streaming request needs the same two notices as the work, also after its client has gone.
+    /// A standalone `Start::default()` has no program and no clock.
+    #[must_use]
+    pub fn shutdown(&self) -> Option<(impl Future<Output = ()> + Send + 'static, TimeIsUp)> {
+        self.stop
+            .as_ref()
+            .map(|stop| (stop.asked(), stop.time_is_up()))
+    }
+
     /// Runs `close` when the work and the HTTP server are over, also if the start fails later on.
     /// What was registered last runs first. `what` names it in the log.
     ///

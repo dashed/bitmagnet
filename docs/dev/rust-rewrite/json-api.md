@@ -4,10 +4,11 @@ The Rust port has no GraphQL in the end (#35, #36, #44). It answers the React ap
 HTTP, with one endpoint for each thing the app does. Go keeps `/graphql` until Go is retired, and
 stays the reference for what an answer contains.
 
-The API is `bitmagnet-rs/crates/bitmagnet-api`. It answers `Version`, `TorrentContentSearch`,
-`TorrentDetail`, `TorrentFiles`, `TorrentSuggestTags`, `QueueJobs`, `QueueMetrics`, `TorrentMetrics`
-and `HealthCheck` so far. It has no image, and no user: the React app still sends GraphQL. The tables
-below were read from the code at `62570c98`.
+`bitmagnet-api` has a [Dockerfile](../../../bitmagnet-rs/docker/Dockerfile.api) and an
+[OpenAPI description](../../../bitmagnet-rs/crates/bitmagnet-api/openapi.json) that includes the
+[upload stream](#importing-a-file). React
+[chooses a backend for each operation](../../../webui-react/src/api/choose.ts). The tables below
+describe the GraphQL callers at `62570c98`.
 
 ## What the React app reads
 
@@ -72,9 +73,9 @@ does not know is possible.
 "search torrents", which owns the time limit, the choice between the backends, and the report of what
 is missing. `bitmagnet-api` and `bitmagnet-graphql` only translate for it.
 
-Every endpoint goes through one function (`endpoint.rs`): read the request, call the service within
-the time limit, and answer. An endpoint says only its path, its request, its answer and what to call.
-So none can forget a limit, or have errors of its own.
+Every endpoint goes through the origin check and measurement in `endpoint.rs`. For an ordinary JSON
+request, one function reads the body, calls the service within the time limit and answers. The upload
+at `/import` reads a stream and has a limit per line and per wait for input.
 
 A request that makes no sense is refused with status 400 and the name of the field: an unknown field
 or value, a text that is empty or too long, more than 100 values in a list, a page after 10,000, a
@@ -117,13 +118,40 @@ client that did not wait for its answer.
 The login of the web app is a cookie, which a browser adds to a request from any page. So the function that
 all requests go through also looks who asks:
 
-- What is in a body needs `Content-Type: application/json`. No form can send that.
+- The JSON endpoints under `/api/` need `Content-Type: application/json` for their bodies. No form can send that.
 - If there is an `Origin`, it has to name the host that the request is for. Otherwise the error is
   `foreign_page`, for every endpoint and before anything of the request is read. A browser sends `Origin`
   with every POST. A program sends none, and is let through.
 
 This needs a proxy that leaves `Host` as it was. A server that people reach without a login has no
 protection from it: a page can give its own name the address of the server, and then the two agree.
+
+## Importing a file
+
+`POST /import` takes one JSON object per line, as does `bitmagnet-import save`. Existing senders can
+keep their content type. A line has at most 64 KiB. An upload can be much larger than the 256 KiB
+allowed for a single JSON request. `BITMAGNET_API_TIME_LIMIT` limits the wait for more input. A pause of
+half a second saves a group even when it has fewer than 100 lines.
+
+Only a server configured with a separate `BITMAGNET_API_IMPORT_POSTGRES_DSN` accepts imports.
+Otherwise it answers 403 `read_only`, even with the web app's changes enabled. The origin check runs
+first. An invalid header gives 400. Each server takes one upload at a time and answers 503 `busy` until
+both the writer and its answer are done. The API does not provide a login. Keep access restricted.
+
+`X-Import-Id` names the import. Its default is the number of seconds since 1970.
+`X-Import-From-Line` is a positive line number, by default 1. Send each header at most once.
+`BITMAGNET_API_IMPORT_NAMES` limits the number of refusals named. `BITMAGNET_API_IMPORT_GIVES_UP_AFTER`
+ends a file that starts with that many refusals. Both default to 1,000.
+
+Once admitted, an upload gets HTTP 200 and lines of text. Only a final `import complete` means success.
+An incomplete answer reports saved, refused and unknown lines, and the first line to resume from when
+there is one. A missing final line leaves the result uncertain too. If the upload ends abruptly, the
+importer finishes its accepted group and leaves out any unfinished line. A clean end includes a final
+line without a newline. A slow reader that fills the progress buffer stops intake. Space for the final
+answer is separate. A missing reply to a commit stays unknown. The server never retries it blindly.
+
+[The upload tests](spec/README.md#an-http-upload) check the final answer and use a separate
+connection to see what PostgreSQL saved.
 
 ## What is known about one torrent
 

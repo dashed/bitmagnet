@@ -1953,6 +1953,13 @@ test changes_pg::a_purge_deletes_what_matches_and_nobody_has            ok
 test changes_pg::a_change_that_has_to_wait_too_long_changes_nothing     ok
 test changes_pg::a_change_that_loses_a_deadlock_starts_again            ok
 test changes_pg::the_web_app_changes_what_it_means_to                   ok
+test changes_pg::imports::the_http_import_keeps_line_numbers_and_returns_a_verdict  ok
+test changes_pg::imports::the_last_line_waits_for_the_commit_and_preserves_a_missing_reply  ok
+test changes_pg::imports::a_stop_finishes_the_group_and_names_the_next_line  ok
+test changes_pg::imports::a_client_leaves_while_postgresql_has_the_group  ok
+test changes_pg::imports::the_client_can_read_progress_before_ending_the_upload  ok
+test changes_pg::imports::two_servers_import_the_same_torrent_when_one_commit_reply_is_lost  ok
+test changes_pg::imports::an_import_changes_a_hint_beside_a_running_job  ok
 
 # Ephyra, with the JSON API beside Go's GraphQL server.
 generated file_search_parity  passed 300 tests, seed 20261225
@@ -2004,6 +2011,8 @@ generated torrent_parity  passed 300 tests, seed 20261225
 test go_parity::both_find_the_same_torrents  ok
 test go_parity::files::both_find_the_same_files  ok
 test go_parity::health::it_passes_on_what_go_says  ok
+test go_parity::imports::both_import_the_whole_file  ok
+test go_parity::imports::both_keep_the_prefix_of_a_cut_upload  ok
 test go_parity::jobs::a_job_that_is_kept_for_days_hides_no_other  ok
 test go_parity::jobs::both_list_the_same_jobs  ok
 test go_parity::metrics::both_count_the_same  ok

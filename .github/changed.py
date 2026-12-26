@@ -407,6 +407,9 @@ RELEASED = '[profile.release]\nlto = "thin"\n'
 CONTROLS = [
     ("bitmagnet-rs/crates/bitmagnet-common/src/lib.rs", None, ALL),
     ("bitmagnet-rs/crates/bitmagnet-parquet/src/seal.rs", None, ["filesearch"]),
+    # The importer and processor both decode the stored hint. Only the API takes uploads.
+    ("bitmagnet-rs/crates/bitmagnet-hint/src/lib.rs", None, ["api", "graphql", *WORKERS]),
+    ("bitmagnet-rs/crates/bitmagnet-importer/src/record.rs", None, ["api"]),
     # The GraphQL API reprocesses torrents with it.
     ("bitmagnet-rs/crates/bitmagnet-processor/src/persist.rs", None, ["graphql", *WORKERS]),
     ("bitmagnet-rs/crates/bitmagnet-dht-observe/src/main.rs", None, ["dht-observe"]),
