@@ -1,0 +1,271 @@
+# Hashes that rest before their next lookup. First the decision and what is remembered, whose proofs in
+# bitmagnet-proofs/HashRest have to stop too. Then the memory around it, and who tells it how a lookup ends.
+
+[programs.rest]
+cargo = "-p bitmagnet-hash-rest --lib"
+
+[programs.dht]
+cargo = "-p bitmagnet-dht --lib"
+
+[programs.crawler]
+cargo = "-p bitmagnet-dht-crawler --lib"
+
+[programs.model]
+spec = "hash_rest"
+
+[[bugs]]
+name = "a rest is a minute too long"
+file = "crates/bitmagnet-hash-rest/src/lib.rs"
+edits = [
+  { old = "bucket[at].ends(now) > OVER,", new = "bucket[at].ends(now) >= OVER," },
+]
+caught_by = [
+  { proof = "known_spec", loses = ["a_rest_has_a_reason", "with_a_place_for_each_hash_nothing_is_forgotten", "whose_rest_is_over_first_makes_room"] },
+  { program = "rest", test = "tests::each_rest_is_longer_up_to_six_hours", message = "left: Known { failures: 1, rests: true } right: Known { failures: 1, rests: false }" },
+]
+
+[[bugs]]
+name = "a rest that has been over for a while goes on"
+file = "crates/bitmagnet-hash-rest/src/lib.rs"
+edits = [
+  { old = "bucket[at].ends(now) > OVER,", new = "bucket[at].ends(now) != OVER," },
+]
+caught_by = [
+  { proof = "known_spec", loses = ["a_rest_has_a_reason", "no_rest_is_longer_than_six_hours"] },
+  { program = "rest", test = "tests::a_rest_that_is_long_over_stays_over", message = "61 left: Known { failures: 1, rests: true } right: Known { failures: 1, rests: false }" },
+]
+
+[[bugs]]
+name = "the longest rest is eight hours"
+file = "crates/bitmagnet-hash-rest/src/lib.rs"
+edits = [
+  { old = "const LONGEST: u64 = 360;", new = "const LONGEST: u64 = 480;" },
+]
+caught_by = [
+  { proof = "OVER_spec", loses = ["a_rest_has_a_reason", "no_rest_is_longer_than_six_hours"] },
+  { program = "rest", test = "tests::an_unreadable_one_rests_longest_at_once", message = "left: Known { failures: 4, rests: true } right: Known { failures: 4, rests: false }" },
+]
+
+[[bugs]]
+name = "a hash that is there to compare with rests"
+file = "crates/bitmagnet-hash-rest/src/lib.rs"
+edits = [
+  { old = "Group::AsBefore => false,", new = "Group::AsBefore => true," },
+]
+caught_by = [
+  { proof = "may_rest_eq", loses = ["a_rest_has_a_reason", "with_a_place_for_each_hash_nothing_is_forgotten"] },
+  { program = "rest", test = "tests::a_hash_as_before_never_rests_and_its_failures_are_known", message = "left: Known { failures: 1, rests: true } right: Known { failures: 1, rests: false }" },
+]
+
+[[bugs]]
+name = "a failure that ends during a rest counts"
+file = "crates/bitmagnet-hash-rest/src/lib.rs"
+edits = [
+  { old = "        End::Failed => {\n            if before.rests {", new = "        End::Failed => {\n            if before.rests && before.failures == 4 {" },
+]
+caught_by = [
+  { proof = "change_spec", loses = ["with_a_place_for_each_hash_nothing_is_forgotten"] },
+  { program = "rest", test = "tests::during_a_rest_only_a_find_changes_something", message = "Failed left: Known { failures: 2, rests: true } right: Known { failures: 1, rests: true }" },
+]
+
+[[bugs]]
+name = "a find is not heard"
+file = "crates/bitmagnet-hash-rest/src/lib.rs"
+edits = [
+  { old = "End::Found => Change::Forget,", new = "End::Found => Change::Nothing," },
+]
+caught_by = [
+  { proof = "change_spec", loses = ["a_rest_has_a_reason", "with_a_place_for_each_hash_nothing_is_forgotten"] },
+  { program = "rest", test = "tests::during_a_rest_only_a_find_changes_something", message = "Found left: Known { failures: 1, rests: true } right: Known { failures: 0, rests: false }" },
+]
+
+[[bugs]]
+name = "peers that are too busy count as a failure"
+file = "crates/bitmagnet-hash-rest/src/lib.rs"
+edits = [
+  { old = "                    failures: before.failures,", new = "                    failures: before.failures % 4 + 1," },
+]
+caught_by = [
+  { proof = "change_spec", loses = ["with_a_place_for_each_hash_nothing_is_forgotten"] },
+  { program = "rest", test = "tests::a_busy_one_rests_shortly_and_has_not_failed", message = "left: Known { failures: 1, rests: true } right: Known { failures: 0, rests: true }" },
+]
+
+[[bugs]]
+name = "metadata that can't be read is a failure like any other"
+file = "crates/bitmagnet-hash-rest/src/lib.rs"
+edits = [
+  { old = """
+                Change::Rest {
+                    minutes: LONGEST,
+                    failures: MOST_FAILURES,
+                }
+            }
+        }
+        End::Busy""", new = """
+                after_failures(before.failures)
+            }
+        }
+        End::Busy""" },
+]
+caught_by = [
+  { proof = "change_spec", loses = ["with_a_place_for_each_hash_nothing_is_forgotten"] },
+  { program = "rest", test = "tests::an_unreadable_one_rests_longest_at_once", message = "left: Known { failures: 1, rests: false } right: Known { failures: 4, rests: true }" },
+]
+
+[[bugs]]
+name = "a full bucket forgets the longest rest"
+file = "crates/bitmagnet-hash-rest/src/lib.rs"
+edits = [
+  { old = "one.ends(now) < other.ends(now)", new = "one.ends(now) > other.ends(now)" },
+]
+caught_by = [
+  { proof = "leaves_before_spec", loses = ["whose_rest_is_over_first_makes_room"] },
+  { program = "rest", test = "tests::a_full_bucket_forgets_the_rest_that_ends_first", message = "left: [false, false, true, true] right: [true, false, true, true]" },
+]
+
+[[bugs]]
+name = "every hash goes into the first place of its bucket"
+file = "crates/bitmagnet-hash-rest/src/lib.rs"
+edits = [
+  { old = "    let mut at = 1;\n", new = "    let mut at = bucket.len();\n" },
+]
+caught_by = [
+  { proof = "room_spec", loses = ["whose_rest_is_over_first_makes_room"] },
+  { program = "rest", test = "tests::a_full_bucket_forgets_the_rest_that_ends_first", message = "left: [false, false, false, true] right: [true, false, true, true]" },
+]
+
+[[bugs]]
+name = "the end of a rest runs over into the mark"
+file = "crates/bitmagnet-hash-rest/src/lib.rs"
+edits = [
+  { old = "let ends = (now % MINUTES + minutes) % MINUTES;", new = "let ends = now % MINUTES + minutes;" },
+]
+caught_by = [
+  { proof = "new_spec", loses = ["with_a_place_for_each_hash_nothing_is_forgotten"] },
+  { program = "rest", test = "tests::a_busy_one_rests_shortly_and_has_not_failed", message = "left: Known { failures: 0, rests: false } right: Known { failures: 0, rests: true }" },
+]
+
+[[bugs]]
+name = "a free place in front of a hash hides it"
+file = "crates/bitmagnet-hash-rest/src/lib.rs"
+edits = [
+  { old = "(bucket[at].is_free() || bucket[at].print() != print)", new = "(!bucket[at].is_free() && bucket[at].print() != print)" },
+]
+caught_by = [
+  { proof = "place_of_spec", loses = ["a_rest_has_a_reason", "with_a_place_for_each_hash_nothing_is_forgotten", "no_rest_is_longer_than_six_hours", "whose_rest_is_over_first_makes_room"] },
+  { program = "rest", test = "tests::each_rest_is_longer_up_to_six_hours", message = "attempt to subtract with overflow" },
+]
+
+[[bugs]]
+name = "the first bits of a hash decide how it rests"
+file = "crates/bitmagnet-hash-rest/src/lib.rs"
+edits = [
+  { old = "let last = hash[19] % 4;", new = "let last = hash[0] % 4;" },
+]
+caught_by = [
+  { proof = "the_last_two_bits_decide", loses = ["the_last_two_bits_decide"] },
+  { program = "rest", test = "tests::half_of_them_is_two_quarters", message = "left: [256, 0, 0] right: [128, 64, 64]" },
+]
+
+[[bugs]]
+name = "a hash that should rest for one address rests for all"
+file = "crates/bitmagnet-dht/src/dht_tried_info_hashes.rs"
+edits = [
+  { old = "self.key.hash_one((hash, sender.to_canonical()))", new = "self.key.hash_one((hash, sender.is_ipv4()))" },
+]
+caught_by = [
+  { program = "dht", test = "dht_tried_info_hashes::tests::a_hash_rests_for_everybody_or_for_one_address", message = "left: [true, false, false] right: [true, false, true]" },
+]
+
+[[bugs]]
+name = "an address of IPv4 is another one if it is written as IPv6"
+file = "crates/bitmagnet-dht/src/dht_tried_info_hashes.rs"
+edits = [
+  { old = "sender.to_canonical()", new = "sender" },
+]
+caught_by = [
+  { program = "dht", test = "dht_tried_info_hashes::tests::a_hash_rests_for_everybody_or_for_one_address", message = "left: [true, false, true] right: [true, false, false]" },
+]
+
+[[bugs]]
+name = "a hash that turns up often is never looked up again"
+file = "crates/bitmagnet-dht/src/dht_tried_info_hashes.rs"
+edits = [
+  { old = "!rests && resting.lately.test_or_add(info_hash)", new = "!rests && resting.lately.test_and_add(info_hash)" },
+]
+caught_by = [
+  { program = "dht", test = "dht_tried_info_hashes::tests::a_hash_that_turns_up_often_has_its_turn_once_the_filter_has_forgotten_it", message = "left: 1000 right: 90" },
+  { program = "model", driver = "rust_crawler", ends = "diverges", at = "sample" },
+]
+
+[[bugs]]
+name = "the end of a lookup is not remembered"
+file = "crates/bitmagnet-dht/src/dht_tried_info_hashes.rs"
+edits = [
+  { old = "            ended(bucket, key, now, end);\n            before", new = "            if end == DhtLookupEnd::Found {\n                ended(bucket, key, now, end);\n            }\n            before" },
+]
+caught_by = [
+  { program = "dht", test = "dht_tried_info_hashes::tests::a_hash_goes_on_after_its_rest_and_not_before", message = "assertion failed: !tried.goes_on(id(last), node(1))" },
+  { program = "model", driver = "rust_crawler", ends = "diverges", at = "ends" },
+]
+
+[[bugs]]
+name = "the worker for samples does not get the setting"
+file = "crates/bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs"
+edits = [
+  { old = "            rest_failed_hashes: lane_config.rest_failed_hashes,", new = "            rest_failed_hashes: lane_config.rest_failed_hashes.and(None)," },
+]
+caught_by = [
+  { program = "dht", test = "dht_crawler_maintenance_supervisor::tests::default_and_custom_lane_capacities_reach_actual_owned_components", message = "rest_failed_hashes: None } right: DhtSampleInfoHashesWorkerConfig { max_inflight: 40, rest_failed_hashes: Some(Half) }" },
+]
+
+[[bugs]]
+name = "a node that doesn't answer counts as a failed lookup"
+file = "crates/bitmagnet-dht-crawler/src/get_peers.rs"
+edits = [
+  { old = "Self::NoAnswer => Some(DhtLookupEnd::NoAnswer),", new = "Self::NoAnswer => Some(DhtLookupEnd::Failed)," },
+]
+caught_by = [
+  { program = "crawler", test = "get_peers::tests::it_says_how_each_lookup_ends_that_ends_here", message = "left: [([\"as_before\", \"0\", \"failed\"], 1)] right: [([\"as_before\", \"0\", \"no_answer\"], 1)]" },
+]
+
+[[bugs]]
+name = "a lookup without peers says nothing of its end"
+file = "crates/bitmagnet-dht-crawler/src/get_peers.rs"
+edits = [
+  { old = "Self::NoPeers => Some(DhtLookupEnd::Failed),", new = "Self::NoPeers => None," },
+]
+caught_by = [
+  { program = "crawler", test = "get_peers::tests::it_says_how_each_lookup_ends_that_ends_here", message = "left: [] right: [([\"as_before\", \"0\", \"failed\"], 1)]" },
+]
+
+[[bugs]]
+name = "metadata with another hash counts as one that can't be read"
+file = "crates/bitmagnet-metainfo/src/admission.rs"
+edits = [
+  { old = "Self::WrongHash => return Reason::Peer,", new = "Self::WrongHash => Unreadable::Field," },
+]
+caught_by = [
+  { program = "crawler", test = "request_meta_info::tests::metadata_with_another_hash_ends_nothing", message = "the second peer has the torrent" },
+  { program = "crawler", test = "request_meta_info::tests::it_says_how_each_lookup_ends", message = "[1, 2] left: [([\"as_before\", \"0\", \"unreadable\"], 1)] right: [([\"as_before\", \"0\", \"failed\"], 1)]" },
+]
+
+[[bugs]]
+name = "a hash whose peers were too busy has failed"
+file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
+edits = [
+  { old = "Self::Busy => DhtLookupEnd::Busy,", new = "Self::Busy => DhtLookupEnd::Failed," },
+]
+caught_by = [
+  { program = "crawler", test = "request_meta_info::tests::it_says_how_each_lookup_ends", message = "[1, 6] left: [([\"as_before\", \"0\", \"failed\"], 1)] right: [([\"as_before\", \"0\", \"busy\"], 1)]" },
+]
+
+[[bugs]]
+name = "half of the hashes means all of them"
+file = "crates/bitmagnet-dht-crawler/src/app_config.rs"
+edits = [
+  { old = "Self::Half => Some(DhtWhichHashesRest::Half),", new = "Self::Half => Some(DhtWhichHashesRest::All)," },
+]
+caught_by = [
+  { program = "crawler", test = "app_config::tests::no_hash_rests_unless_it_is_set", message = "left: Some(All) right: Some(Half)" },
+]

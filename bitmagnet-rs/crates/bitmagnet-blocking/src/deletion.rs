@@ -65,7 +65,7 @@ pub async fn delete_and_block(pool: &PgPool, doomed: Doomed<'_>) -> Result<(), B
 
 /// Deletes these torrents. If there are several, the transaction must hold them all.
 ///
-/// Whoever calls this blocks their hashes in the same transaction.
+/// Its callers block the hashes before committing the same transaction.
 pub(crate) async fn delete(
     transaction: &mut PgConnection,
     info_hashes: &[InfoHash],

@@ -192,7 +192,6 @@ const tr = {
       reprocessLocalSearch: "Yerel aramayla içeriği eşleştir",
       reprocessOrphansOnly: "Sadece sahipsiz torrentleri işle",
       reprocessPending: "Kuyruğa Alınan İşler",
-      reprocessPurge: "Kuyruk İşlerini Temizle",
       title: "Yönetici",
     },
     facets: {

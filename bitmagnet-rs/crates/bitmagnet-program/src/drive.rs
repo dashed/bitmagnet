@@ -26,6 +26,7 @@ use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::{JoinHandle, LocalSet};
 use tokio::time::Instant;
 
+use crate::address::a_free_address;
 use crate::frame::{self, Ears, Outside, Report};
 use crate::measures::Measures;
 use crate::stop::{Reason, Stop, Times};
@@ -310,10 +311,12 @@ impl Frame {
 
         let inside = runtime.enter();
         shared.see().epoch = Some(Instant::now());
+        // It keeps the port. Otherwise the system may give that to another program once the frame has
+        // closed it, and the probe takes that one for the frame.
+        let http = a_free_address();
         #[expect(clippy::disallowed_types, reason = "the frame gets this listener")]
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = std::net::TcpListener::bind(http).unwrap();
         listener.set_nonblocking(true).unwrap();
-        let http = listener.local_addr().unwrap();
         let listener = tokio::net::TcpListener::from_std(listener).unwrap();
 
         let loses: Box<dyn Fn(usize) -> bool + Send> = if setup.has_bug("misses-the-second-signal")
@@ -717,15 +720,9 @@ fn the_start(
             }
         }));
         loop {
-            match steps.recv().await.expect("the driver is there") {
-                StartStep::Open => {
-                    let mut seen = shared.see();
-                    let closer = seen.closers.len();
-                    seen.closers.push(CloserSeen::Waits);
-                    let ends = closer_ends.next().expect("a closer is left");
-                    start.close_at_the_end("a closer", close(shared.clone(), closer, ends));
-                }
-                StartStep::Fails => anyhow::bail!("on purpose"),
+            let acquired = match steps.recv().await.expect("the driver is there") {
+                StartStep::Open => Ok(shared.see().closers.len()),
+                StartStep::Fails => Err(anyhow::anyhow!("on purpose")),
                 StartStep::Works => {
                     shared.see().has_work = true;
                     if clients_are_the_work {
@@ -733,7 +730,12 @@ fn the_start(
                     }
                     return Ok(the_work(shared, router, work_steps, work_goes));
                 }
-            }
+            };
+            start.register_acquired("a closer", acquired, |closer| {
+                let ends = closer_ends.next().expect("a closer is left");
+                close(shared.clone(), closer, ends)
+            })?;
+            shared.see().closers.push(CloserSeen::Waits);
         }
     }
 }
@@ -789,8 +791,9 @@ fn the_work(
                 }
             }
         },
+        // This says nothing about work that was dropped. So the frame has to know that by itself.
         |ok| {
-            anyhow::ensure!(ok == Some(&true), "the work ended as it should not");
+            anyhow::ensure!(ok != Some(&false), "the work ended as it should not");
             Ok(())
         },
     )
@@ -863,6 +866,20 @@ async fn panics() {
 
 const REPLIES: &str = "SPOCK_DRIVE_REPLIES";
 const SETUP: &str = "SPOCK_DRIVE_PROGRAM_FRAME";
+
+/// Without this, a run fails now and then, because the closed server looks open.
+#[test]
+fn nobody_else_gets_the_port_that_the_frame_has_closed() {
+    let mut frame = Frame::start(Setup::parse("start=1 horizon=1 signals=1"));
+    assert_eq!(frame.http(), json!("Bound"));
+    assert!(frame.step("signal", &[]));
+    assert_eq!(frame.http(), json!("Closed"));
+
+    // Only whoever allows it, as servers do, may have the port as well.
+    let other = tokio::net::TcpSocket::new_v4().unwrap();
+    let refused = other.bind(frame.http).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::AddrInUse);
+}
 
 /// Answers `spock test`. Without it there is nothing to do here.
 #[test]

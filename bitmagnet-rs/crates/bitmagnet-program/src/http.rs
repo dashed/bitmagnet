@@ -37,16 +37,6 @@ pub(crate) enum HttpEnd {
     StillThere,
 }
 
-impl HttpEnd {
-    /// Whether a handler may still use what the program closes at its end.
-    pub(crate) fn may_still_run(self) -> bool {
-        match self {
-            Self::StillThere => true,
-            Self::Closed | Self::Cut | Self::Broken => false,
-        }
-    }
-}
-
 /// Serves until `told` comes with the end of the time that the last clients have. A handler that
 /// panics ends it too, unless the clients are the program's work. No handler runs any more when this
 /// returns.

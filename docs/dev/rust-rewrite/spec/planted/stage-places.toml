@@ -218,5 +218,5 @@ edits = [
   { old = "max_inflight: lane_config.sample_infohashes_places.get(),", new = "max_inflight: lane_config.sample_infohashes_capacity," },
 ]
 caught_by = [
-  { program = "dht", test = "dht_crawler_maintenance_supervisor::tests::default_and_custom_lane_capacities_reach_actual_owned_components", message = "left: 30 right: 40" },
+  { program = "dht", test = "dht_crawler_maintenance_supervisor::tests::default_and_custom_lane_capacities_reach_actual_owned_components", message = "left: DhtSampleInfoHashesWorkerConfig { max_inflight: 30, rest_failed_hashes: Some(Half) } right: DhtSampleInfoHashesWorkerConfig { max_inflight: 40, rest_failed_hashes: Some(Half) }" },
 ]

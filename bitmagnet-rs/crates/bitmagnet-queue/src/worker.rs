@@ -14,15 +14,19 @@
 //!   ([`QueueWork::refused`]). PostgreSQL has refused its settle, so it is back as
 //!   it was, in front of the others. The loop goes on without it, and without a
 //!   pause: with one, a few such jobs would be back before the others had a turn.
+//! - **A job whose process dies holds up no other.** The next claim of the job
+//!   finds the note of the one before and lets the job pause, and the loop goes on
+//!   with the next one ([`started`](crate::started)).
 //! - **A stop that ends.** After a stop a job has [`Pace::stop_grace`] left, for
 //!   its handler and its settle, or as long as whoever stops it says
-//!   ([`work_until`]). Then it is dropped, and the claim rolls back.
+//!   ([`work_until`]). Then it is dropped, and the job is back as it was. That takes
+//!   up to a second more, and a settle that has begun gets half of it.
 //! - **No cleanup beside a job**, if this worker has the [`Cleanup`] of
 //!   finished jobs. A batch that is due runs before the next poll, or during a
 //!   pause, so it needs neither a job nor the lack of one. The worker polls
 //!   between two batches. A stop drops a batch, which PostgreSQL rolls back.
 //!
-//! So a stop takes no longer than the grace. A queue keeps nothing in memory that has
+//! So a stop takes no longer than the grace and a second. A queue keeps nothing in memory that has
 //! to be written at the end: what a job does is in its own transactions. So a process
 //! that is killed loses no more than one that is stopped.
 //!
@@ -35,13 +39,15 @@ use std::pin::{pin, Pin};
 use std::time::Duration;
 
 use futures::FutureExt as _;
-use prometheus::{IntCounter, Opts, Registry};
+use prometheus::{IntCounter, IntGaugeVec, Opts, Registry};
 use sqlx::postgres::{PgDatabaseError, PgSeverity};
 use sqlx::PgPool;
 use tokio::time::Instant;
 
-use crate::claim::{Claim, Claimed};
+use crate::claim::{Claim, Claimed, Worked};
 use crate::cleanup::{batch_limit, Cleanup, Sweeper};
+use crate::pg::STEP;
+use crate::settlement::Settlement;
 use crate::{AdmittedConsumeOutcome, ConsumeOutcome, DequeuedJob, JobVerdict, QueuePgError};
 
 /// What a queue supplies. [`work`] calls these one at a time, never two at once.
@@ -95,11 +101,14 @@ pub enum Refused {
 /// A step of the loop.
 #[derive(Debug)]
 pub enum Event<'a> {
-    /// It polls. The pool's acquire timeout bounds the wait for a connection.
-    /// Nothing bounds the claim itself, but for its lock timeout.
-    Polls,
+    /// It polls. Then the claim has ended, with the wait for its connection, whether
+    /// PostgreSQL answers or not.
+    Polls { until: Instant },
     /// It took this job, whose handler starts now.
     Claimed(&'a DequeuedJob),
+    /// It ends its claim, also of a job whose handler did not run. That is over then,
+    /// whether PostgreSQL answers or not.
+    Settles { until: Instant },
     /// The poll is over, and so is its job if it took one. A job past its deadline
     /// ends without [`Self::Claimed`], as its handler does not run.
     Polled(&'a Result<AdmittedConsumeOutcome, QueuePgError>),
@@ -129,6 +138,7 @@ pub struct Pace {
 pub struct WorkerCounts {
     database_errors: IntCounter,
     dropped_jobs: IntCounter,
+    lost_claims: IntGaugeVec,
 }
 
 impl WorkerCounts {
@@ -140,10 +150,9 @@ impl WorkerCounts {
     /// Never: Prometheus takes these names.
     #[must_use]
     pub fn new(queue: &str) -> Self {
-        let counter = |name: &str, help: &str| {
-            IntCounter::with_opts(Opts::new(name, help).const_label("queue", queue))
-                .expect("a valid name")
-        };
+        let opts = |name: &str, help: &str| Opts::new(name, help).const_label("queue", queue);
+        let counter =
+            |name: &str, help: &str| IntCounter::with_opts(opts(name, help)).expect("a valid name");
         Self {
             database_errors: counter(
                 "bitmagnet_queue_worker_database_errors_total",
@@ -153,6 +162,14 @@ impl WorkerCounts {
                 "bitmagnet_queue_worker_dropped_jobs_total",
                 "Jobs that a Rust queue worker dropped because they were still running when its shutdown grace was over",
             ),
+            lost_claims: IntGaugeVec::new(
+                opts(
+                    "bitmagnet_queue_worker_job_lost_claims",
+                    "How many claims of a job were lost since it was settled last, because their process died or their session with PostgreSQL did; the worker that finds out shows it until it settles the job, which pauses for ten minutes the first time and twice as long each time",
+                ),
+                &["job_id"],
+            )
+            .expect("a valid name"),
         }
     }
 
@@ -164,6 +181,11 @@ impl WorkerCounts {
     /// - `bitmagnet_queue_worker_dropped_jobs_total`: jobs that a stop dropped
     ///   when its grace was over. The process ends soon after, so a scrape can
     ///   miss it. The log line is what stays.
+    /// - `bitmagnet_queue_worker_job_lost_claims{job_id}`: how many claims of this
+    ///   job were lost since it was settled last. The number is from the table, since
+    ///   each new process would count from one. The worker that finds out shows it,
+    ///   until it settles the job. Such a job never fails by itself, so somebody has
+    ///   to look at it if the number grows.
     ///
     /// # Errors
     ///
@@ -172,6 +194,7 @@ impl WorkerCounts {
         let counts = Self::new(queue);
         registry.register(Box::new(counts.database_errors.clone()))?;
         registry.register(Box::new(counts.dropped_jobs.clone()))?;
+        registry.register(Box::new(counts.lost_claims.clone()))?;
         Ok(counts)
     }
 }
@@ -270,10 +293,10 @@ struct Polled {
 
 /// What PostgreSQL answered, if it did.
 fn answer(error: &QueuePgError) -> Option<&PgDatabaseError> {
-    match error {
-        QueuePgError::Database(sqlx::Error::Database(answer)) => answer.try_downcast_ref(),
-        _ => None,
-    }
+    let (QueuePgError::Database(error) | QueuePgError::NotNoted(error)) = error else {
+        return None;
+    };
+    error.as_database_error()?.try_downcast_ref()
 }
 
 /// Whether a refused settle can be the job's fault, so that another job may do better.
@@ -347,30 +370,45 @@ impl<Q: QueueWork> Worker<'_, Q> {
     }
 
     /// Takes one job, if there is one and no stop, and sees it to its end. The
-    /// error is how a stop cut it short.
+    /// error is how a stop cut it short. A job that pauses because its last claim was
+    /// lost is none: another poll follows at once, and there is one job less for it.
     async fn poll<S: Future<Output: Future<Output = ()>>>(
         &self,
         stop: &mut Stop<'_, S>,
     ) -> Result<Polled, Turn> {
-        self.queue.seen(Event::Polls);
-        let claim = self.queue.claim();
-        let queue = claim.queue();
-        let claimed = tokio::select! {
-            biased;
-            () = stop.given() => return Err(Turn::Stopped),
-            claimed = Claimed::next(self.pool, claim) => claimed,
-        };
-        let mut job_id = None;
-        let outcome = match claimed {
-            Ok(Some(claimed)) => {
-                let id = job_id.insert(claimed.job().id.clone());
-                match self.finish(claimed, stop).await {
-                    Some(outcome) => outcome,
-                    None => return Err(self.dropped(queue, id)),
+        let (queue, job_id, outcome) = loop {
+            let until = Instant::now() + STEP;
+            self.queue.seen(Event::Polls { until });
+            let claim = self.queue.claim();
+            let queue = claim.queue();
+            let claimed = tokio::select! {
+                biased;
+                () = stop.given() => return Err(Turn::Stopped),
+                claimed = Claimed::next(self.pool, claim, until) => claimed,
+            };
+            let claimed = match claimed {
+                Ok(Some(claimed)) => claimed,
+                Ok(None) => {
+                    let empty = AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty);
+                    break (queue, None, Ok(empty));
                 }
+                Err(error) => break (queue, None, Err(error)),
+            };
+            let id = claimed.job().id.clone();
+            match self.finish(claimed, stop).await {
+                None => return Err(self.dropped(queue, &id)),
+                Some(Ok(Worked::Paused { pauses, settlement })) => {
+                    self.found_lost(queue, &id, pauses, settlement);
+                }
+                Some(Ok(Worked::Ended(outcome))) => {
+                    if !matches!(outcome, AdmittedConsumeOutcome::Abstained { .. }) {
+                        // An error says that this job has no series, as most have none.
+                        let _ = self.counts.lost_claims.remove_label_values(&[&id]);
+                    }
+                    break (queue, Some(id), Ok(outcome));
+                }
+                Some(Err(error)) => break (queue, Some(id), Err(error)),
             }
-            Ok(None) => Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty)),
-            Err(error) => Err(error),
         };
         if let Err(error) = &outcome {
             let sqlstate = answer(error).map(PgDatabaseError::code);
@@ -384,7 +422,8 @@ impl<Q: QueueWork> Worker<'_, Q> {
     fn after(&self, polled: &Polled) -> Turn {
         let refused_by = match &polled.outcome {
             Ok(AdmittedConsumeOutcome::Abstained { .. }) => Some(RefusedBy::Handler),
-            Ok(_) => None,
+            // Without a note no job could start, so that is about none of them.
+            Ok(_) | Err(QueuePgError::NotNoted(_)) => None,
             Err(error) => {
                 let refuses = answer(error).is_some_and(is_about_the_job);
                 refuses.then_some(RefusedBy::PostgreSql)
@@ -408,19 +447,31 @@ impl<Q: QueueWork> Worker<'_, Q> {
         &self,
         claimed: Claimed,
         stop: &mut Stop<'_, S>,
-    ) -> Option<Result<AdmittedConsumeOutcome, QueuePgError>> {
+    ) -> Option<Result<Worked, QueuePgError>> {
         let limit = self.pace.job_timeout;
-        let mut ends = pin!(claimed.work(|job| async move {
+        let handler = |job: DequeuedJob| async move {
             self.queue.seen(Event::Claimed(&job));
             tokio::time::timeout(limit, self.queue.handle(job))
                 .await
                 .unwrap_or_else(|_| JobVerdict::Fail(self.queue.timed_out(limit)))
-        }));
-        tokio::select! {
-            biased;
-            outcome = &mut ends => Some(outcome),
-            () = stop.time_is_up() => None,
-        }
+        };
+        let settles = |until| self.queue.seen(Event::Settles { until });
+        claimed
+            .work(self.pool, handler, settles, stop.time_is_up())
+            .await
+    }
+
+    /// The claim before has ended without a settle, and nobody else says so.
+    fn found_lost(&self, queue: &str, job_id: &str, pauses: u32, settlement: Settlement) {
+        tracing::error!(
+            queue,
+            job_id,
+            pauses,
+            ?settlement,
+            "the process that ran this {queue} job has died, or its session with PostgreSQL has ended; the job pauses, and no try is counted"
+        );
+        let lost_claims = self.counts.lost_claims.with_label_values(&[job_id]);
+        lost_claims.set(i64::from(pauses) + 1);
     }
 
     fn dropped(&self, queue: &str, job_id: &str) -> Turn {
@@ -532,7 +583,7 @@ mod tests {
 
         fn seen(&self, event: Event<'_>) {
             match event {
-                Event::Polls => self.polls.lock().unwrap().push(Instant::now()),
+                Event::Polls { .. } => self.polls.lock().unwrap().push(Instant::now()),
                 Event::Pauses { .. } => self.pauses.notify_one(),
                 _ => {}
             }

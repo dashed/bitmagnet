@@ -72,15 +72,15 @@ type Ends<C extends Change> = {
   onDone: (request: Changes[C]) => void;
   /** The server says no. */
   onError: (error: ApiError) => void;
-  /** No answer came. The server may have done it, or may still do it. */
-  onUnknown: () => void;
+  /** Nobody can say that all of it is done, or that nothing is. `changes` in `en.ts` says why. */
+  onUnclear: (outcome: Exclude<Outcome, "done">) => void;
 };
 
 /**
- * Changes something on the server. It is never sent twice. However it ends, the pages ask again: also
- * after a no, as Go can have done a part of it.
+ * Changes something on the server. Nothing is sent twice, except if the server asks for that because it
+ * has done only a part. However it ends, the pages ask again: also after a no, as Go can have done a part.
  */
-export function useChange<C extends Change>(change: C, { onDone, onError, onUnknown }: Ends<C>) {
+export function useChange<C extends Change>(change: C, { onDone, onError, onUnclear }: Ends<C>) {
   const client = useClient();
   const queryClient = useQueryClient();
 
@@ -105,7 +105,7 @@ export function useChange<C extends Change>(change: C, { onDone, onError, onUnkn
       if (outcome === "done") {
         onDone(request);
       } else {
-        onUnknown();
+        onUnclear(outcome);
       }
     },
   });

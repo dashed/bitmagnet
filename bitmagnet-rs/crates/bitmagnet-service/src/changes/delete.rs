@@ -2,12 +2,12 @@
 
 use std::collections::BTreeMap;
 
-use bitmagnet_blocking::{delete_seen, BlockError, DeletedSeen};
-use bitmagnet_db::BoundedTransaction;
+use bitmagnet_blocking::{delete_seen, BlockError, NotDeleted};
+use bitmagnet_db::{place::Filter, Write};
 use bitmagnet_model::InfoHash;
 use chrono::{DateTime, Utc};
 
-use super::{Change, ChangeError};
+use super::{ChangeError, Other, Steps, Stopped};
 
 /// Deletes torrents, and keeps the crawler from bringing them back. The answer is how many it deleted.
 ///
@@ -19,47 +19,30 @@ pub struct DeleteTorrents {
     pub seen: BTreeMap<InfoHash, DateTime<Utc>>,
 }
 
-impl Change for DeleteTorrents {
-    type Answer = usize;
+impl Steps for DeleteTorrents {
+    type Told = usize;
+    type End = Filter;
 
-    async fn take(
-        &self,
-        transaction: BoundedTransaction,
-    ) -> Result<BoundedTransaction<usize>, ChangeError> {
-        let seen = self.seen.clone();
-        transaction
-            .work::<DeletedSeen, ChangeError>(move |transaction| {
-                Box::pin(async move { Ok(delete_seen(transaction, &seen).await?) })
-            })
-            .await?
-            .check(|deleted| match deleted {
-                DeletedSeen::Gone(torrents) => Ok(torrents),
-                DeletedSeen::Replaced(torrents) => Err(ChangeError::Replaced(torrents)),
-            })
-            .await
+    async fn take(&self, write: Write) -> Result<Write<Filter, usize>, Stopped> {
+        Ok(delete_seen(write, &self.seen).await?)
     }
 }
 
-/// `lock_not_available`, for a wait that was too long, and `query_canceled`, for the time limit.
-const TOO_LATE: [&str; 2] = ["55P03", "57014"];
-
-impl From<BlockError> for ChangeError {
-    fn from(error: BlockError) -> Self {
-        let source = match error {
-            BlockError::Begin(source)
-            | BlockError::Hold(source)
-            | BlockError::Delete(source)
-            | BlockError::Commit(source)
-            | BlockError::Locked { source, .. }
-            | BlockError::Filter { source, .. } => source,
-            BlockError::Damaged(error) => sqlx::Error::Decode(error.into()),
-            BlockError::TimedOut(_) => return Self::TimedOut,
-        };
-        let code = source.as_database_error().and_then(|error| error.code());
-        if code.is_some_and(|code| TOO_LATE.contains(&&*code)) {
-            Self::TimedOut
-        } else {
-            Self::Failed(source)
+impl From<NotDeleted> for Stopped {
+    fn from(error: NotDeleted) -> Self {
+        match error {
+            NotDeleted::Replaced(torrents) => Self::For(ChangeError::Replaced(torrents)),
+            NotDeleted::Busy(_) => Self::By(Other::Scrape),
+            NotDeleted::Failed(error) => match error {
+                BlockError::Begin(source)
+                | BlockError::Hold(source)
+                | BlockError::Delete(source)
+                | BlockError::Commit(source)
+                | BlockError::Locked { source, .. }
+                | BlockError::Filter { source, .. } => source.into(),
+                BlockError::TimedOut(_) => Self::For(ChangeError::TimedOut),
+                BlockError::Damaged(error) => sqlx::Error::Decode(error.into()).into(),
+            },
         }
     }
 }

@@ -252,9 +252,9 @@ caught_by = [
 
 [[bugs]]
 name = "the loader takes the version from a later snapshot"
-file = "crates/bitmagnet-processor/src/writer_load.rs"
+file = "crates/bitmagnet-db/src/reader.rs"
 edits = [
-  { old = "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY", new = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED READ ONLY" },
+  { old = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY", new = "BEGIN ISOLATION LEVEL READ COMMITTED, READ ONLY" },
 ]
 caught_by = [
   { program = "loader", test = "the_version_is_that_of_the_rows_that_were_loaded", message = "assertion `left == right` failed left: Some(InputVersion {" },

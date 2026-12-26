@@ -59,7 +59,7 @@ caught_by = [
 name = "a page has a second statement although that can't help, and keeps it from others"
 file = "crates/bitmagnet-search-query/src/search.rs"
 edits = [
-  { old = "if !(self.can_follow && self.has_conditions()) {", new = "if false {" },
+  { old = "if !self.two_ways {", new = "if false {" },
 ]
 caught_by = [
   { program = "query", test = "search::both_ways::a_page_has_a_second_way_if_that_can_help", message = "right: None" },

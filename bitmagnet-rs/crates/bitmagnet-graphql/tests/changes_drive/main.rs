@@ -58,7 +58,7 @@ use bitmagnet_queue::{
 use bitmagnet_service::catalog::Catalog;
 use bitmagnet_service::health::{Health, HealthConfig};
 use bitmagnet_service::present::rfc3339;
-use bitmagnet_service::{TorrentAnswer, TorrentQuery, TorrentSearch};
+use bitmagnet_service::Search;
 use chrono::{DateTime, Utc};
 use drive::{Database, Drive};
 use gate::Gate;
@@ -80,6 +80,7 @@ const KILLS: u32 = 1;
 const NAME: &str = "Unknown Picture 2004 720p WEB-DL x264-GRP.mkv";
 const TAG: &str = "favourite";
 const READS_THE_HINTS: &str = "FROM torrent_hints";
+const REPLACES: &str = "claimed_fingerprint =>";
 const SETTLES: &str = "SET status = 'processed'";
 const TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -159,8 +160,9 @@ struct Happened {
     met_an_import: bool,
     /// A reprocess met a job that waits for its next try.
     met_a_delayed_job: bool,
-    /// The worker put a torrent back that had changed.
+    /// The worker settled a changed torrent with a replacement, and a fresh one without.
     put_back: bool,
+    processed: bool,
     /// A job failed because one connection of the worker broke.
     lost_a_connection: bool,
     /// A job failed because the search for films did.
@@ -186,6 +188,7 @@ impl Happened {
                 && self.failed
                 && self.met_an_import
                 && self.met_a_delayed_job
+                && self.processed
                 && (self.put_back || !mutates)
                 && self.lost_a_connection
                 && self.found_no_film,
@@ -345,12 +348,7 @@ enum Ways {
 /// Nobody searches here.
 struct NoSearch;
 
-#[async_trait]
-impl TorrentSearch for NoSearch {
-    async fn search(&self, _: TorrentQuery) -> bitmagnet_service::Result<TorrentAnswer> {
-        unreachable!("only changes are sent")
-    }
-}
+impl Search for NoSearch {}
 
 /// The changes as the servers have them, with their own way to the database.
 struct Changes {
@@ -370,7 +368,7 @@ impl Changes {
         let endpoints = (ways != Ways::Mutations).then(|| {
             let changes = bitmagnet_service::Changes::new(pool.clone(), TIMEOUT / 2);
             Api::new().serve(Server {
-                torrents: Arc::new(NoSearch),
+                search: Arc::new(NoSearch),
                 catalog: Catalog::new(pool.clone(), TIMEOUT),
                 changes: (ways == Ways::Endpoints).then_some(changes),
                 health,
@@ -996,7 +994,7 @@ impl World {
         .execute(&self.pool)
         .await?;
         let (version, read) = (self.version().await?, self.contents().await?);
-        self.gate.hold(&[READS_THE_HINTS, SETTLES]);
+        self.gate.hold(&[READS_THE_HINTS, REPLACES, SETTLES]);
         let worker = Arc::clone(&self.worker);
         let poll = async move { worker.run_once().await.map_err(|error| error.to_string()) };
         let poll = tokio::spawn(poll);
@@ -1046,7 +1044,6 @@ impl World {
         let job = self.job.as_mut().context("a job")?;
         // It has nothing to put back if it found no torrent, whatever was imported since.
         job.puts_back = job.found && before.is_some() && !wrote;
-        self.happened.put_back |= job.puts_back;
         Ok(true)
     }
 
@@ -1138,6 +1135,14 @@ impl World {
     }
 
     async fn settle(&mut self) -> Result<bool> {
+        // Stop before the first statement of settlement. Asking for a replacement
+        // can already lock a waiting copy, which would then look like a second
+        // running job to the observer. Let both statements run in this one step.
+        let replaces = self.gate.held() == Some(REPLACES);
+        if replaces {
+            self.gate.pass();
+            self.run_to_a_stop().await?;
+        }
         if self.gate.held() != Some(SETTLES) {
             return Ok(false);
         }
@@ -1148,9 +1153,12 @@ impl World {
             job.puts_back,
             ended.context("the worker did not end the job")??,
         ) {
-            (false, Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { .. }))) => {}
+            (false, Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { .. }))) => {
+                self.happened.processed |= !replaces;
+            }
             // The new job is due in a few seconds, which the model takes for now.
             (true, Ok(AdmittedConsumeOutcome::Split { .. })) => {
+                self.happened.put_back |= replaces;
                 sqlx::query(
                     "UPDATE queue_jobs SET run_after = now() WHERE status = 'pending' \
                      AND run_after BETWEEN now() AND now() + interval '1 minute'",
@@ -1273,7 +1281,9 @@ impl Drive for World {
                 let changed = job.found && self.version().await? != job.version;
                 json!({ "Working": { "found": job.found, "read": job.read, "changed": changed } })
             }
-            (Some(job), Some(SETTLES)) => json!({ "Settling": { "puts_back": job.puts_back } }),
+            (Some(job), Some(REPLACES | SETTLES)) => {
+                json!({ "Settling": { "puts_back": job.puts_back } })
+            }
             (_, held) => bail!("the worker is held at {held:?}"),
         };
         let requests: Vec<_> = (self.clients.iter())

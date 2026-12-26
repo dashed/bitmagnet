@@ -286,15 +286,29 @@ function TorrentFilesSection({ infoHash, torrent }: { infoHash: string; torrent:
     );
   }
 
+  if (filesResult.listed === 0 && torrent.filesCount) {
+    return (
+      <section className={styles["section"]}>
+        <h2>{t("detail.files")}</h2>
+        <p className={styles["emptyText"]}>
+          {t("detail.filesNotKept", {
+            count: torrent.filesCount,
+            total: torrent.filesCount.toLocaleString(locale),
+          })}
+        </p>
+      </section>
+    );
+  }
+
   const rows = filesResult.items;
   const coveredFiles = Math.min(rows.length, FILES_FETCH_LIMIT).toLocaleString(locale);
-  const totalFiles = filesResult.total.toLocaleString(locale);
+  // Of a torrent with very many files, only some are kept.
+  const totalFiles = Math.max(torrent.filesCount ?? 0, filesResult.listed).toLocaleString(locale);
   const showLimitedFilesNote =
     torrent.filesStatus === "over_threshold" ||
     torrent.filesCount == null ||
     torrent.filesCount > FILES_FETCH_LIMIT ||
-    filesResult.hasNextPage ||
-    filesResult.total > FILES_FETCH_LIMIT;
+    filesResult.listed > FILES_FETCH_LIMIT;
 
   return (
     <FilesList
@@ -705,8 +719,8 @@ export default function TorrentDetailPage() {
       <section className={styles["section"]}>
         <h2>{t("actions.title")}</h2>
         <TorrentMutationActions
-          infoHashes={[item.infoHash]}
           onDeleteSuccess={() => void navigate({ to: "/" })}
+          torrents={[item]}
         />
       </section>
 

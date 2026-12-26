@@ -32,7 +32,14 @@ describe("TorrentMutationActions", () => {
   it("manages focus inside the delete confirmation dialog", async () => {
     const { container } = render(
       <AppProviders>
-        <TorrentMutationActions infoHashes={["0123456789012345678901234567890123456789"]} />
+        <TorrentMutationActions
+          torrents={[
+            {
+              createdAt: "2026-07-09T10:00:00.123456Z",
+              infoHash: "0123456789012345678901234567890123456789",
+            },
+          ]}
+        />
       </AppProviders>,
     );
     const deletePanel = getDeletePanel(container);

@@ -85,11 +85,14 @@ pub(crate) enum Happened {
     Started(Part),
     /// Somebody wants it to end.
     StopAsked,
-    RuntimeEnded,
+    /// `badly`: not because it was told to.
+    RuntimeEnded {
+        badly: bool,
+    },
     /// The maintenance ends by itself, and still has to finish.
     MaintenanceStops,
-    /// `badly`: a stage panicked, or it dropped what it had because it was told to. For the
-    /// maintenance it makes no difference, as nobody needs it after that.
+    /// `badly`: it panicked, was dropped, or a stage dropped what it had because it was told to.
+    /// If the maintenance ends badly, the stages go on all the same, as none of them needs it.
     /// The ends may be said in another order than that of the stages: a stage lets go of the
     /// next queue shortly before its task ends.
     Ended {
@@ -128,6 +131,8 @@ pub(crate) struct Course {
     is_time_up: bool,
     /// A stage has ended that should not have, or not in this way.
     is_broken: bool,
+    /// Something has ended badly.
+    has_failed: bool,
     given: Orders,
 }
 
@@ -146,6 +151,7 @@ impl Course {
             trigger: None,
             is_time_up: false,
             is_broken: false,
+            has_failed: false,
             given: Orders {
                 begin: false,
                 drop_maintenance: false,
@@ -170,8 +176,12 @@ impl Course {
         match happened {
             Happened::Started(part) => self.started = self.started.and(part),
             Happened::StopAsked | Happened::MaintenanceStops => {}
-            Happened::RuntimeEnded => self.runtime_ended = true,
+            Happened::RuntimeEnded { badly } => {
+                self.has_failed |= badly;
+                self.runtime_ended = true;
+            }
             Happened::Ended { part, badly } => {
+                self.has_failed |= badly;
                 if part != Part::Maintenance && (badly || !self.maintenance_ended()) {
                     self.is_broken = true;
                 }
@@ -214,6 +224,15 @@ impl Course {
         self.ended.has_all() && self.runtime_ended
     }
 
+    /// Whether somebody asked for this end, and everything has ended as it should: the queues are
+    /// empty, and nothing was dropped.
+    pub(crate) fn is_clean(&self) -> bool {
+        self.is_over()
+            && self.trigger == Some(DhtCrawlerPipelineTrigger::ExternalShutdown)
+            && !self.is_broken
+            && !self.has_failed
+    }
+
     /// What has to be under way or done by now.
     const fn due(&self) -> Orders {
         let ends = self.has_begun_to_end();
@@ -238,7 +257,7 @@ impl Happened {
         Some(match self {
             Self::Started(_) | Self::TimeIsUp => return None,
             Self::StopAsked => DhtCrawlerPipelineTrigger::ExternalShutdown,
-            Self::RuntimeEnded => DhtCrawlerPipelineTrigger::Runtime,
+            Self::RuntimeEnded { .. } => DhtCrawlerPipelineTrigger::Runtime,
             Self::MaintenanceStops
             | Self::Ended {
                 part: Part::Maintenance,

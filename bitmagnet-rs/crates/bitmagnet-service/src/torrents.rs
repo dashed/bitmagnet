@@ -1,87 +1,17 @@
 //! Torrent search: which backend answers, and with what request.
 
-use std::collections::BTreeSet;
-
-use async_trait::async_trait;
 use bitmagnet_search_query::{
     file_type_extensions, Criteria, FacetRequest, HydrateOptions, OrderDirection,
     SearchBuildConfig, SearchOptions, SearchResult, TorrentContentFacet, TorrentContentOrder,
     TorrentContentOrderField,
 };
-use bitmagnet_search_serve::{Filters, Missing, PathAnswer, QueryOptions, Reason, SearchRequest};
-use tokio::time::{timeout_at, Instant};
+use bitmagnet_search_serve::{Filters, QueryOptions, SearchRequest};
 
 use crate::backends::{Backends, PathRequest};
+use crate::error::Result;
+use crate::query::PageSize;
+use crate::route::{first_the_path_index, Answer};
 use crate::times::SearchTimes;
-
-/// Finds torrents.
-#[async_trait]
-pub trait TorrentSearch: Send + Sync {
-    /// Answers one search, within the time limit that the server was started with.
-    ///
-    /// The path index answers if it can. Otherwise PostgreSQL searches in the time that is left,
-    /// and the answer says why. When the index found torrents and there was no turn or no time to
-    /// read one of them, the search ends with an error: a second search would only add to the load.
-    ///
-    /// # Errors
-    ///
-    /// What the backend that ran reports, and [`Error::TimedOut`] at the limit. No answer is empty
-    /// because something failed.
-    async fn search(&self, query: TorrentQuery) -> Result<TorrentAnswer>;
-}
-
-/// Why a search has no answer.
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-    /// This server was started without what it takes.
-    #[error("{0} is not configured")]
-    NotConfigured(&'static str),
-    /// No backend can answer such a query.
-    #[error("{0}")]
-    Refused(String),
-    /// A backend failed.
-    #[error("{0}")]
-    Unavailable(String),
-    /// Others need the memory at the moment. This one was not tried.
-    #[error("too many large requests at once")]
-    Busy,
-    /// The time was over, and there is nothing to show for it. The same search needs as long again,
-    /// so only one that asks for less can help.
-    #[error("the search reached its time limit")]
-    TimedOut,
-    /// A row that belongs to a result is missing, and will be the next time too.
-    #[error("the database is damaged")]
-    Damaged,
-}
-
-impl Error {
-    /// The same search can work later.
-    #[must_use]
-    pub const fn is_temporary(&self) -> bool {
-        match self {
-            Self::Busy | Self::Unavailable(_) => true,
-            Self::NotConfigured(_) | Self::Refused(_) | Self::TimedOut | Self::Damaged => false,
-        }
-    }
-}
-
-impl From<sqlx::Error> for Error {
-    fn from(error: sqlx::Error) -> Self {
-        use sqlx::Error::{ColumnDecode, ColumnNotFound, Decode, TypeNotFound};
-
-        match error {
-            // PostgreSQL did answer, and the next time it will say the same.
-            ColumnDecode { .. } | ColumnNotFound(_) | Decode(_) | TypeNotFound { .. } => {
-                tracing::error!(%error, "a row of the database can't be read");
-                Self::Damaged
-            }
-            error => Self::Unavailable(format!("PostgreSQL failed: {error}")),
-        }
-    }
-}
-
-/// The answer of a search, or why there is none.
-pub type Result<T> = std::result::Result<T, Error>;
 
 /// One torrent search.
 #[derive(Debug, Clone, PartialEq)]
@@ -107,38 +37,6 @@ pub struct TorrentQuery {
     pub aggregation_budget: Option<f64>,
     /// Give an item of the path index the files that were read for it.
     pub with_files: bool,
-}
-
-/// How many rows a page has, from 1 on. Both backends give as many, so the next page starts where this
-/// ends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PageSize(u32);
-
-impl PageSize {
-    /// The most rows of a page.
-    pub const MOST: u32 = 200;
-
-    /// Nothing if it is 0, or more than [`Self::MOST`].
-    #[must_use]
-    pub const fn new(rows: u32) -> Option<Self> {
-        if 1 <= rows && rows <= Self::MOST {
-            Some(Self(rows))
-        } else {
-            None
-        }
-    }
-
-    /// How many rows.
-    #[must_use]
-    pub const fn rows(self) -> u32 {
-        self.0
-    }
-}
-
-impl Default for PageSize {
-    fn default() -> Self {
-        Self(10)
-    }
 }
 
 impl Default for TorrentQuery {
@@ -202,8 +100,7 @@ impl TorrentQuery {
                 filters: Filters {
                     query: text.clone(),
                     extensions: path_extensions(&self.facets),
-                    min_size: 0,
-                    max_size: 0,
+                    ..Filters::default()
                 },
                 candidates: self.candidates(),
                 limit: self.limit.rows(),
@@ -270,66 +167,24 @@ impl TorrentQuery {
     }
 }
 
-/// The backend that answered a torrent search, and what its answer can lack.
-///
-/// The two find other torrents, and in another order. If the backend changes from one page to the
-/// next, a torrent can be on both or on neither, so a client has to start again from the first page.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Source {
-    /// The path index, and PostgreSQL for the torrents that it named.
-    PathIndex {
-        /// What there was no time or no memory for.
-        missing: BTreeSet<Missing>,
-    },
-    /// PostgreSQL alone.
-    PostgreSql {
-        /// Why the path index did not answer, if this search could have used it. PostgreSQL finds
-        /// less: it knows the names of a torrent's files only up to a size limit, and matches
-        /// whole words. So an empty page here does not mean that there is nothing.
-        fallback: Option<Reason>,
-    },
-}
-
-/// The answer to one torrent search.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TorrentAnswer {
-    /// The page, the count and the facets.
-    pub result: SearchResult,
-    /// Where they come from.
-    pub source: Source,
-}
-
-/// See [`TorrentSearch::search`].
+/// See [`crate::Search::torrents`].
 pub(crate) async fn search(
     backends: &dyn Backends,
     rules: Rules,
     query: TorrentQuery,
-) -> Result<TorrentAnswer> {
+) -> Result<Answer<SearchResult>> {
     let until = rules.times.deadline();
-    timeout_at(until, route(backends, query.plan(rules), until))
-        .await
-        .unwrap_or(Err(Error::TimedOut))
-}
-
-async fn route(backends: &dyn Backends, plan: SearchPlan, until: Instant) -> Result<TorrentAnswer> {
-    let mut fallback = None;
-    if let Some(request) = plan.path_index.filter(|_| backends.asks_path_index()) {
-        fallback = match backends.path_index(request).await? {
-            PathAnswer::Served { result, missing } => {
-                return Ok(TorrentAnswer {
-                    result,
-                    source: Source::PathIndex { missing },
-                });
-            }
-            PathAnswer::Unsuited => None,
-            PathAnswer::Declined(reason) => Some(reason),
-        };
-    }
-
-    Ok(TorrentAnswer {
-        result: backends.postgresql(plan.postgresql, until).await?,
-        source: Source::PostgreSql { fallback },
+    let SearchPlan {
+        path_index,
+        postgresql,
+    } = query.plan(rules);
+    let path_index = path_index
+        .filter(|_| backends.asks_path_index())
+        .map(|request| backends.path_index(request));
+    first_the_path_index(until, path_index, |_| {
+        backends.postgresql(postgresql, until)
     })
+    .await
 }
 
 /// The extensions of the file types that the query keeps.
@@ -348,7 +203,13 @@ fn path_extensions(facets: &[FacetRequest]) -> Vec<String> {
 mod tests {
     use std::sync::Mutex;
 
+    use crate::error::Error;
+    use async_trait::async_trait;
+    use bitmagnet_search_serve::{Missing, PathAnswer, Reason};
+    use tokio::time::Instant;
+
     use super::*;
+    use crate::route::Source;
 
     /// Backends that note what they are asked.
     struct Asked {
@@ -367,7 +228,7 @@ mod tests {
             }
         }
 
-        async fn search(&self, query: TorrentQuery) -> Result<TorrentAnswer> {
+        async fn search(&self, query: TorrentQuery) -> Result<Answer<SearchResult>> {
             search(self, Rules::default(), query).await
         }
 
@@ -429,11 +290,11 @@ mod tests {
         let answer = failed.search(matrix()).await.unwrap();
         assert_eq!(failed.calls(), (1, 1));
         let fallback = Some(Reason::IndexFailed);
-        assert_eq!(answer.source, Source::PostgreSql { fallback });
+        assert_eq!(answer.source, Source::Other { fallback });
 
         for index in [None, Some((|| Ok(PathAnswer::Unsuited)) as fn() -> _)] {
             let answer = Asked::new(index).search(matrix()).await.unwrap();
-            assert_eq!(answer.source, Source::PostgreSql { fallback: None });
+            assert_eq!(answer.source, Source::Other { fallback: None });
         }
     }
 

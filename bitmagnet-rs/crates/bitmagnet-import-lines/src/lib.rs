@@ -1,4 +1,4 @@
-//! How the bytes of an import become lines.
+//! How the bytes of an import become lines, and what has become of each.
 //!
 //! An import can have any size, and its bytes arrive in pieces of any size. [`Cutter`] takes one byte
 //! at a time, so where a piece ends can't make a difference. It never holds more than one line, and
@@ -27,6 +27,8 @@
 //! - What comes after the last newline is a line too, unless it is empty.
 //! - A line that is too long is one line, and the next one begins after its newline.
 //!
+//! [`Books`] then has what became of the lines.
+//!
 //! This has no I/O and no dependencies, so that it can be translated into Lean and proven. The
 //! theorems are in `bitmagnet-proofs/ImportLines`.
 
@@ -36,6 +38,10 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
+
+pub use books::{Books, End, Read};
+
+mod books;
 
 /// One line, without its newline.
 #[derive(Clone, Debug, PartialEq, Eq)]

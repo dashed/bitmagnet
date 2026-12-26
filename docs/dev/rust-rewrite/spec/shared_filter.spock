@@ -13,7 +13,11 @@ type Process;
 const GO: Set<Process>;
 // These keep the hashes of a deletion that failed, and add them to their next one. Go's manager did.
 const KEEPS_WHAT_FAILED: Set<Process>;
+// These do nothing at an interval after a deletion that failed, unless someone brings a hash meanwhile.
+const SKIPS_AFTER_A_FAILURE: Set<Process>;
 const TORRENTS: Set<Nat>;
+// The torrents that someone may hand over to Go without waiting for it. Ours blocks at once.
+const CAN_WAIT: Set<Nat>;
 const FAULTS: Nat;
 const RETURNS: Nat;
 
@@ -40,6 +44,10 @@ struct State {
     refused: Option<Nat>,
     // What each process could not delete, and hasn't been told to delete again.
     failed: Map<Process, Set<Nat>>,
+    // What each process still has to delete and block, with its next deletion or at the interval.
+    owed: Map<Process, Set<Nat>>,
+    // Who does nothing at the next interval. Nobody may.
+    skips: Set<Process>,
     faults: 0..=FAULTS,
     returned: 0..=RETURNS,
 }
@@ -55,6 +63,8 @@ impl State {
             written: None,
             refused: None,
             failed: {p -> {} for p: Process},
+            owed: {p -> {} for p: Process},
+            skips: {},
             faults: 0,
             returned: 0,
         }
@@ -79,10 +89,11 @@ impl State {
         if self.at[p] in {Idle, ToCommit} {
             self
         } else if left != {} && self.is_free(p, left.min()) && self.refused == Some(left.min()) {
-            // The transaction rolls back, and whoever asked for it is told.
+            // The transaction rolls back, and whoever asked for it is told. What could wait still does.
             Self {
                 ..self.stops(p),
-                failed: self.failed.update(p, self.failed[p] | self.wants[p]),
+                failed: self.failed.update(p, self.failed[p] | (self.wants[p] - self.owed[p])),
+                skips: if p in SKIPS_AFTER_A_FAILURE { self.skips | {p} } else { self.skips },
             }
         } else if left != {} && self.is_free(p, left.min()) {
             Self {
@@ -121,23 +132,60 @@ impl State {
 
     action begin(self, p: Process, torrents: Set<Nat>) -> State {
         require self.at[p] == Idle && torrents != {};
-        let wants = if p in KEEPS_WHAT_FAILED { torrents | self.failed[p] } else { torrents };
-        // Go deletes with one statement, whose order of rows PostgreSQL chooses. So here it has one
-        // torrent, or gets all of them at once.
-        require !(p in GO)
-        || torrents.len() == 1
-        && (
-            wants.len() == 1
-            || all t in wants {
-                self.is_free(p, t)
-            }
-        );
+        require !(p in GO) || torrents.len() == 1;
+        require self.can_delete(p, torrents);
+        Self {
+            ..self.deletes(p, torrents),
+            failed: self.failed.update(p, self.failed[p] - torrents),
+        }.all_run()
+    }
+
+    // Someone brings a hash that can wait, and goes on. It may have been told before that this failed.
+    action can_wait(self, p: Process, torrent: Nat) -> State {
+        require p in GO && self.at[p] == Idle;
+        require torrent in CAN_WAIT && !(torrent in self.owed[p]);
+        Self {
+            ..self,
+            owed: self.owed.update(p, self.owed[p] | {torrent}),
+            failed: self.failed.update(p, self.failed[p] - {torrent}),
+            skips: self.skips - {p},
+        }
+    }
+
+    // The interval is over. Whoever owes nothing only reads the filter, and writes nothing.
+    action interval_ends(self, p: Process) -> State {
+        require self.at[p] == Idle;
+        if self.owed[p] == {} || p in self.skips {
+            self
+        } else {
+            require self.can_delete(p, {});
+            self.deletes(p, {}).all_run()
+        }
+    }
+
+    // What it deletes if it is told to delete these.
+    fn with_these(self, p: Process, torrents: Set<Nat>) -> Set<Nat> {
+        torrents | self.owed[p] | if p in KEEPS_WHAT_FAILED { self.failed[p] } else { {} }
+    }
+
+    // Go deletes with one statement, whose order of rows PostgreSQL chooses. So here it has one
+    // torrent, or gets all of them at once.
+    fn can_delete(self, p: Process, torrents: Set<Nat>) -> Bool {
+        let wants = self.with_these(p, torrents);
+        !(p in GO)
+        || wants.len() == 1
+        || all t in wants {
+            self.is_free(p, t)
+        }
+    }
+
+    // No action, or else spock would give its name to the two steps that start with it.
+    fn deletes(self, p: Process, torrents: Set<Nat>) -> State {
         Self {
             ..self,
             at: self.at.update(p, ForATorrent),
-            wants: self.wants.update(p, wants),
-            failed: self.failed.update(p, self.failed[p] - torrents),
-        }.all_run()
+            wants: self.wants.update(p, self.with_these(p, torrents)),
+        }
     }
 
     fn stops(self, p: Process) -> State {
@@ -157,6 +205,7 @@ impl State {
             filter: self.filter | self.wants[p],
             // Who keeps what failed has nothing left to do later.
             failed: self.failed.update(p, self.failed[p] - self.wants[p]),
+            owed: self.owed.update(p, {}),
         }.all_run()
     }
 
@@ -165,8 +214,10 @@ impl State {
         require self.at[p] != Idle && self.faults < FAULTS;
         Self {
             ..self.stops(p),
-            // A new process takes its place.
+            // A new process takes its place, and knows of nothing.
             failed: self.failed.update(p, {}),
+            owed: self.owed.update(p, {}),
+            skips: self.skips - {p},
             faults: self.faults + 1,
         }.all_run()
     }
@@ -227,6 +278,10 @@ impl State {
                 any torrents in TORRENTS.subsets() {
                     self.begin(p, torrents)
                 },
+                any torrent in CAN_WAIT {
+                    self.can_wait(p, torrent)
+                },
+                self.interval_ends(p),
                 self.commit(p),
                 self.is_cut_off(p),
             },
@@ -236,6 +291,23 @@ impl State {
                 self.returns(torrent),
             },
             self.write_ends(),
+            self.refuse_ends(),
+        }
+    }
+
+    // For the driven runs: Go alone, with a hash that can wait and a deletion that may fail.
+    action goes_on_after_a_failure(self) -> State {
+        any {
+            any p in GO {
+                any torrent in CAN_WAIT {
+                    self.can_wait(p, torrent)
+                },
+                self.interval_ends(p),
+                self.commit(p),
+            },
+            any torrent in CAN_WAIT {
+                self.refuse(torrent)
+            },
             self.refuse_ends(),
         }
     }
@@ -260,6 +332,14 @@ impl State {
     fn what_was_blocked_is_gone(self, next: State) -> Bool {
         all p: Process {
             !(self.at[p] == ToCommit && next.at[p] == Idle) || self.wants[p] & next.there == {}
+        }
+    }
+
+    // Also if nobody blocks anything more. Only a process that is cut off loses what it owes.
+    fn what_can_wait_is_blocked_in_the_end() -> Temporal {
+        all p: Process,
+        t in CAN_WAIT {
+            leads_to(fn(s: State) { t in s.owed[p] }, fn(s: State) { !(t in s.owed[p]) })
         }
     }
 
@@ -297,7 +377,9 @@ model shared_filter {
     type Process = {rust, go};
     const GO = {go};
     const KEEPS_WHAT_FAILED = {};
+    const SKIPS_AFTER_A_FAILURE = {};
     const TORRENTS = {0, 1, 2};
+    const CAN_WAIT = {2};
     const FAULTS = 2;
     const RETURNS = 1;
     init = State::init;
@@ -326,6 +408,39 @@ model bug_go_deletes_later_what_failed {
     expect = invariant(State::what_failed_is_left_alone);
 }
 
+model what_can_wait {
+    ..shared_filter;
+    const TORRENTS = {0, 1};
+    const CAN_WAIT = {0, 1};
+    const RETURNS = 0;
+    invariants = [];
+    step_properties = [];
+    properties = [State::what_can_wait_is_blocked_in_the_end];
+    fairness = [
+        all p: Process {
+            strongly_fair(fn(s: State) { s.interval_ends(p) })
+        },
+        all p: Process {
+            weakly_fair(fn(s: State) { s.commit(p) })
+        },
+        weakly_fair(fn(s: State) { s.write_ends() }),
+        weakly_fair(fn(s: State) { s.refuse_ends() }),
+    ];
+}
+
+// A deletion fails, and the next interval has nothing new. Whoever only looks for new hashes then
+// never blocks the old ones.
+model bug_skips_the_write_after_a_failure {
+    ..what_can_wait;
+    const SKIPS_AFTER_A_FAILURE = {go};
+    expect = property(State::what_can_wait_is_blocked_in_the_end);
+}
+
+model driven_after_a_failure {
+    ..shared_filter;
+    next = State::goes_on_after_a_failure;
+}
+
 // A torrent that wasn't there, and is saved while its hash is being blocked, is there and blocked.
 // Whoever saves a torrent doesn't ask the filter in the same transaction.
 model known_limit_a_torrent_is_saved_while_it_is_blocked {
@@ -351,6 +466,8 @@ test two_of_ours {
     ..ours_and_go;
     model = shared_by_two_of_ours;
     args = ["rust2"];
+    // Ours has nothing that can wait.
+    coverage = partial;
 }
 
 // Broken on purpose, so the tests must fail. Whoever has waited for the lock writes the filter as it
@@ -373,6 +490,20 @@ test bug_keeps_what_failed {
     ..ours_and_go;
     model = shared_by_two_of_ours;
     args = ["rust2", "keeps-what-failed"];
+    expect = diverges;
+}
+
+// A deletion failed, and nobody blocks anything more. Chance alone seldom gets there.
+test go_after_a_failure {
+    ..ours_and_go;
+    model = driven_after_a_failure;
+    seeds = 10;
+}
+
+// Go does nothing at the interval after a deletion that failed:
+test bug_skips_the_write_after_a_failure {
+    ..go_after_a_failure;
+    args = ["go", "skips-after-a-failure"];
     expect = diverges;
 }
 

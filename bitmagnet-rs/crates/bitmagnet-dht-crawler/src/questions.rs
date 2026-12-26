@@ -12,11 +12,8 @@ use std::future::Future;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use bitmagnet_db::BoundedError;
+use bitmagnet_db::{BoundedError, Pauses, SaveError};
 use tokio::time::Instant;
-
-use crate::pauses::Pauses;
-use crate::pg_save::is_refused;
 
 /// How long the database has for an answer. The hashes of a batch are spread over all of an index, so
 /// the first answers after a start can take a while. After that the connection counts as broken.
@@ -51,10 +48,10 @@ impl DhtLookupError {
 
 impl From<BoundedError> for DhtLookupError {
     fn from(error: BoundedError) -> Self {
-        if is_refused(&error) {
-            Self::unusable(error)
-        } else {
-            Self::no_answer(error)
+        match SaveError::from(error) {
+            // PostgreSQL refuses a value of the statement, and would do it again.
+            SaveError::Rejected(source) => Self::unusable(source),
+            error => Self::no_answer(error.into_source()),
         }
     }
 }
@@ -142,10 +139,12 @@ mod tests {
             .host(&address.ip().to_string())
             .port(address.port())
             .ssl_mode(PgSslMode::Disable);
-        PgPoolOptions::new().connect_lazy_with(options)
+        PgPoolOptions::new()
+            .acquire_timeout(Duration::from_secs(30))
+            .connect_lazy_with(options)
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn every_question_gives_up_on_a_database_that_never_answers() {
         let pool = silent_database().await;
         let within = Duration::from_millis(20);
@@ -162,7 +161,9 @@ mod tests {
                 v2.lookup_existing_v2(&[[1; 32]]).await.map(drop),
             ]
         };
-        let answers = tokio::time::timeout(Duration::from_secs(60), answers);
+        // All four deadlines must beat this timer, which must beat the pool's own timeout.
+        // Otherwise the pool could give up for us and hide a missing deadline.
+        let answers = tokio::time::timeout(Duration::from_secs(5), answers);
         for answer in answers.await.expect("each gives up") {
             assert!(
                 matches!(answer, Err(DhtLookupError::NoAnswer { .. })),
@@ -175,6 +176,7 @@ mod tests {
     fn only_a_refused_value_would_be_refused_again() {
         let gone = sqlx::Error::Io(std::io::ErrorKind::ConnectionReset.into());
         for error in [
+            BoundedError::NoConnection,
             BoundedError::TimedOut,
             BoundedError::TooLong,
             BoundedError::Database(gone),
