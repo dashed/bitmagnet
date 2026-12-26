@@ -139,6 +139,11 @@ impl<T: Send + 'static> Program<T> {
         matches!(&self.at, At::Statement(held) if held.statement.contains(statement))
     }
 
+    /// It has no transaction, if its last one has gone by now.
+    fn is_outside(&self) -> bool {
+        self.is_before(BEGINS) || self.end().is_some()
+    }
+
     fn end(&self) -> Option<&T> {
         match &self.at {
             At::End(end) => Some(end),
@@ -589,6 +594,19 @@ impl Drive {
             return Ok(saves == [true; 2] && deletions);
         }
         let who = args[0].as_str().context("who")?;
+        let took = self.step_of(who, action, args).await?;
+        let is_outside = match self.deletions.get(who) {
+            Some((deletion, _)) => deletion.is_outside(),
+            None => (self.saves.get(who)).is_some_and(|save| save.program.is_outside()),
+        };
+        if is_outside {
+            self.database.no_transaction_of(who).await;
+        }
+        Ok(took)
+    }
+
+    /// When this is over, the program stands before its next statement, or has ended.
+    async fn step_of(&mut self, who: &str, action: &str, args: &Value) -> Result<bool> {
         if let Some(name) = DELETIONS.into_iter().find(|name| *name == who) {
             return self.step_of_deletion(action, name).await;
         }
@@ -695,14 +713,19 @@ impl Drive {
         Ok(true)
     }
 
-    // ---- Whether somebody else would have to wait now. The locks are given back at once.
+    // ---- Whether somebody else would have to wait now. The locks are given back at once. No program runs
+    // ---- meanwhile, and none is just ending a transaction: `step` waits for that.
 
-    /// All programs are held meanwhile. So whoever has to wait for one waits for ever.
+    /// Only an insert finds a row that another transaction has inserted and not committed. PostgreSQL counts
+    /// this time while it waits for a lock, and at no other time. Whoever has the lock is held, so the
+    /// shortest time is enough. Autovacuum can lock a table for a moment, but not once it is locked here.
     async fn row_is_free(&self) -> Result<bool> {
         let mut transaction = self.database.pool.begin().await?;
-        sqlx::raw_sql("SET LOCAL lock_timeout = '2ms'")
-            .execute(&mut *transaction)
-            .await?;
+        sqlx::raw_sql(
+            "LOCK TABLE torrents, test_writes IN ROW EXCLUSIVE MODE; SET LOCAL lock_timeout = '1ms'",
+        )
+        .execute(&mut *transaction)
+        .await?;
         let saved = save_row(&mut *transaction, self.torrent()).await;
         transaction.rollback().await?;
         is_free(saved)
