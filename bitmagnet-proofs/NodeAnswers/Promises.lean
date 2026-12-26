@@ -19,23 +19,20 @@ open NodeAnswers (Action Why)
 
 namespace bitmagnet_node_answers
 
-/-- An ID as the code has it. -/
-abbrev Id := Array Std.U8 20#usize
-
-variable {A N T K W : Type}
+variable {H I A N T K W : Type}
 
 /-! ## How the types of the code are read -/
 
-def Question.means (question : Question A) : NodeAnswers.Question Id A :=
+def Question.means (question : Question H A) : NodeAnswers.Question H A :=
   ⟨question.hash, question.node⟩
 
-def Asked.means (reads : T → K) : Asked (bitmagnet_node_answers.Answer N T) → NodeAnswers.Asked Id N K
+def Asked.means (reads : T → K) : Asked (bitmagnet_node_answers.Answer I N T) → NodeAnswers.Asked I N K
   | .Answer answer => .answer answer.id answer.nodes.val (reads answer.knows)
   | .NoAnswer => .noAnswer
   | .NotSent => .notSent
   | .Stopped => .stopped
 
-def Learns.actions : Learns A → List (Action Id A N K)
+def Learns.actions : Learns I A → List (Action H I A N K)
   | .Answers id node => [.answers id node]
   | .IsSilent node => [.isSilent node]
   | .Nothing => []
@@ -49,25 +46,25 @@ def NoCounts.means : NoCounts → Why
   | .NoAnswer => .noAnswer
   | .NotSent => .notSent
 
-def Becomes.action (reads : T → K) (why : W → Why) : Becomes A T W → Action Id A N K
+def Becomes.action (reads : T → K) (why : W → Why) : Becomes H A T W → Action H I A N K
   | .GoesOn found => .goesOn found.hash found.node (reads found.knows)
   | .Leaves reason => .leaves (why reason)
   | .IsGivenUp => .isGivenUp
 
-def Ends.actions (reads : T → K) (why : W → Why) (ends : Ends A N T W) : List (Action Id A N K) :=
+def Ends.actions (reads : T → K) (why : W → Why) (ends : Ends H A N T W) : List (Action H I A N K) :=
   ends.nodes.val.map .sendBack ++ [ends.becomes.action reads why]
 
 /-- All that is done after the question who has a torrent. -/
-def allAfterGetPeers (copy : core.marker.Copy A) (question : Question A)
-    (asked : Asked (Answer N (alloc.vec.Vec A))) : Result (List (Action Id A N (List A))) := do
-  let table ← learns copy question.node asked
+def allAfterGetPeers (copyName : core.marker.Copy I) (copyAddress : core.marker.Copy A) (question : Question H A)
+    (asked : Asked (Answer I N (alloc.vec.Vec A))) : Result (List (Action H I A N (List A))) := do
+  let table ← learns copyName copyAddress question.node asked
   let ends ← after_get_peers question asked
   ok (table.actions ++ ends.actions (·.val) NoPeer.means)
 
 /-- All that is done after the question how many have a torrent. -/
-def allAfterScrape (copy : core.marker.Copy A) (question : Question A) (asked : Asked (Answer N T)) :
-    Result (List (Action Id A N T)) := do
-  let table ← learns copy question.node asked
+def allAfterScrape (copyName : core.marker.Copy I) (copyAddress : core.marker.Copy A) (question : Question H A)
+    (asked : Asked (Answer I N T)) : Result (List (Action H I A N T)) := do
+  let table ← learns copyName copyAddress question.node asked
   let ends ← after_scrape question asked
   ok (table.actions ++ ends.actions id NoCounts.means)
 
@@ -77,16 +74,16 @@ private theorem bind_ok {α β : Type} (a : α) (next : α → Result β) : (do 
 
 section Lists
 
-variable (asks : NodeAnswers.Question Id A) (follows : K → Action Id A N K)
+variable (asks : NodeAnswers.Question H A) (follows : K → Action H I A N K)
 
-private theorem about (right : ∀ knows, (follows knows).IsAbout asks) (asked : NodeAnswers.Asked Id N K) :
+private theorem about (right : ∀ knows, (follows knows).IsAbout asks) (asked : NodeAnswers.Asked I N K) :
     ∀ one ∈ NodeAnswers.actions asks follows asked, one.IsAbout asks := by
   cases asked <;> simp_all [NodeAnswers.actions, Action.IsAbout]
   rintro _ (⟨_, _, rfl⟩ | rfl)
   · trivial
   · exact right _
 
-private theorem one_end (right : ∀ knows, (follows knows).isAnEnd = true) (asked : NodeAnswers.Asked Id N K) :
+private theorem one_end (right : ∀ knows, (follows knows).isAnEnd = true) (asked : NodeAnswers.Asked I N K) :
     ∃ before last, NodeAnswers.actions asks follows asked = before ++ [last] ∧ last.isAnEnd = true ∧
       ∀ one ∈ before, one.isAnEnd = false := by
   cases asked with
@@ -96,36 +93,38 @@ private theorem one_end (right : ∀ knows, (follows knows).isAnEnd = true) (ask
   | notSent => exact ⟨[], .leaves .notSent, rfl, rfl, by simp⟩
   | stopped => exact ⟨[], .isGivenUp, rfl, rfl, by simp⟩
 
-private theorem back (right : ∀ knows, (follows knows).sentBack = none) (asked : NodeAnswers.Asked Id N K) :
+private theorem back (right : ∀ knows, (follows knows).sentBack = none) (asked : NodeAnswers.Asked I N K) :
     (NodeAnswers.actions asks follows asked).filterMap Action.sentBack = asked.nodes := by
   cases asked with
   | answer id nodes knows =>
-    have first : (Action.answers id asks.node : Action Id A N K).sentBack = none := rfl
-    have named : nodes.filterMap (fun node => (Action.sendBack node : Action Id A N K).sentBack) = nodes :=
+    have first : (Action.answers id asks.node : Action H I A N K).sentBack = none := rfl
+    have named : nodes.filterMap (fun node => (Action.sendBack node : Action H I A N K).sentBack) = nodes :=
       List.filterMap_some
     simp [NodeAnswers.actions, first, named, right, NodeAnswers.Asked.nodes]
   | _ => rfl
 
 private theorem whoHasIt_is_about (peers : List A) :
-    (NodeAnswers.whoHasIt (Node := N) asks peers).IsAbout asks := by
+    (NodeAnswers.whoHasIt (Name := I) (Node := N) asks peers).IsAbout asks := by
   cases peers <;> simp [NodeAnswers.whoHasIt, Action.IsAbout]
 
-private theorem howMany_is_about (counts : K) : (NodeAnswers.howManyHaveIt (Node := N) asks counts).IsAbout asks :=
+private theorem howMany_is_about (counts : K) :
+    (NodeAnswers.howManyHaveIt (Name := I) (Node := N) asks counts).IsAbout asks :=
   ⟨rfl, rfl⟩
 
-private theorem whoHasIt_ends (peers : List A) : (NodeAnswers.whoHasIt (Node := N) asks peers).isAnEnd = true := by
+private theorem whoHasIt_ends (peers : List A) :
+    (NodeAnswers.whoHasIt (Name := I) (Node := N) asks peers).isAnEnd = true := by
   cases peers <;> rfl
 
 private theorem whoHasIt_sends_none_back (peers : List A) :
-    (NodeAnswers.whoHasIt (Node := N) asks peers).sentBack = none := by
+    (NodeAnswers.whoHasIt (Name := I) (Node := N) asks peers).sentBack = none := by
   cases peers <;> rfl
 
 end Lists
 
 /-- **Who has it.** What is done is what the specification says, whatever became of the question. -/
-theorem get_peers_does_exactly_this (copy : core.marker.Copy A) (question : Question A)
-    (asked : Asked (Answer N (alloc.vec.Vec A))) :
-    allAfterGetPeers copy question asked =
+theorem get_peers_does_exactly_this (copyName : core.marker.Copy I) (copyAddress : core.marker.Copy A) (question : Question H A)
+    (asked : Asked (Answer I N (alloc.vec.Vec A))) :
+    allAfterGetPeers copyName copyAddress question asked =
       ok (NodeAnswers.actions question.means (NodeAnswers.whoHasIt question.means) (asked.means (·.val))) := by
   cases asked with
   | Answer answer =>
@@ -139,8 +138,9 @@ theorem get_peers_does_exactly_this (copy : core.marker.Copy A) (question : Ques
       NoPeer.means, Question.means, Asked.means, NodeAnswers.actions]
 
 /-- **How many have it.** The same for the other question. -/
-theorem scrape_does_exactly_this (copy : core.marker.Copy A) (question : Question A) (asked : Asked (Answer N T)) :
-    allAfterScrape copy question asked =
+theorem scrape_does_exactly_this (copyName : core.marker.Copy I) (copyAddress : core.marker.Copy A)
+    (question : Question H A) (asked : Asked (Answer I N T)) :
+    allAfterScrape copyName copyAddress question asked =
       ok (NodeAnswers.actions question.means (NodeAnswers.howManyHaveIt question.means) (asked.means id)) := by
   cases asked <;>
     simp [allAfterScrape, learns, after_scrape, found, without_nodes, Learns.actions, Ends.actions, Becomes.action,
@@ -152,22 +152,22 @@ Each of these is about both questions. -/
 
 section Meaning
 
-variable (copy : core.marker.Copy A) (question : Question A)
-  (whoHasIt : Asked (Answer N (alloc.vec.Vec A))) (howMany : Asked (Answer N T))
+variable (copyName : core.marker.Copy I) (copyAddress : core.marker.Copy A) (question : Question H A)
+  (whoHasIt : Asked (Answer I N (alloc.vec.Vec A))) (howMany : Asked (Answer I N T))
 
 /-- **The right hash and the right node.** Nothing that is done names another hash or address than the question did. -/
 theorem it_is_about_what_was_asked :
-    allAfterGetPeers copy question whoHasIt ⦃ all => ∀ one ∈ all, one.IsAbout question.means ⦄ ∧
-      allAfterScrape copy question howMany ⦃ all => ∀ one ∈ all, one.IsAbout question.means ⦄ := by
+    allAfterGetPeers copyName copyAddress question whoHasIt ⦃ all => ∀ one ∈ all, one.IsAbout question.means ⦄ ∧
+      allAfterScrape copyName copyAddress question howMany ⦃ all => ∀ one ∈ all, one.IsAbout question.means ⦄ := by
   rw [get_peers_does_exactly_this, scrape_does_exactly_this]
   simp only [spec_ok]
   exact ⟨about _ _ (whoHasIt_is_about _) _, about _ _ (howMany_is_about _) _⟩
 
 /-- **One end.** Each hash is done with exactly once, and that is the last thing. -/
 theorem a_hash_ends_once_and_last :
-    allAfterGetPeers copy question whoHasIt ⦃ all => ∃ before last,
+    allAfterGetPeers copyName copyAddress question whoHasIt ⦃ all => ∃ before last,
         all = before ++ [last] ∧ last.isAnEnd = true ∧ ∀ one ∈ before, one.isAnEnd = false ⦄ ∧
-      allAfterScrape copy question howMany ⦃ all => ∃ before last,
+      allAfterScrape copyName copyAddress question howMany ⦃ all => ∃ before last,
         all = before ++ [last] ∧ last.isAnEnd = true ∧ ∀ one ∈ before, one.isAnEnd = false ⦄ := by
   rw [get_peers_does_exactly_this, scrape_does_exactly_this]
   simp only [spec_ok]
@@ -176,18 +176,19 @@ theorem a_hash_ends_once_and_last :
 /-- **Every node that is named.** Exactly those that the answer names go back, each as often as it is there and in their
 order. Without an answer there are none. -/
 theorem each_named_node_goes_back :
-    allAfterGetPeers copy question whoHasIt
+    allAfterGetPeers copyName copyAddress question whoHasIt
         ⦃ all => all.filterMap Action.sentBack = (whoHasIt.means (·.val)).nodes ⦄ ∧
-      allAfterScrape copy question howMany ⦃ all => all.filterMap Action.sentBack = (howMany.means id).nodes ⦄ := by
+      allAfterScrape copyName copyAddress question howMany
+        ⦃ all => all.filterMap Action.sentBack = (howMany.means id).nodes ⦄ := by
   rw [get_peers_does_exactly_this, scrape_does_exactly_this]
   simp only [spec_ok]
   exact ⟨back _ _ (whoHasIt_sends_none_back _) _, back _ _ (fun _ => rfl) _⟩
 
 /-- **Only an answer goes on.** If something goes on, the node has answered, and that is what it said. -/
 theorem only_an_answer_goes_on :
-    allAfterGetPeers copy question whoHasIt ⦃ all => ∀ hash node peers, .goesOn hash node peers ∈ all →
+    allAfterGetPeers copyName copyAddress question whoHasIt ⦃ all => ∀ hash node peers, .goesOn hash node peers ∈ all →
         ∃ answer, whoHasIt = .Answer answer ∧ peers = answer.knows.val ∧ peers ≠ [] ⦄ ∧
-      allAfterScrape copy question howMany ⦃ all => ∀ hash node counts, .goesOn hash node counts ∈ all →
+      allAfterScrape copyName copyAddress question howMany ⦃ all => ∀ hash node counts, .goesOn hash node counts ∈ all →
         ∃ answer, howMany = .Answer answer ∧ counts = answer.knows ⦄ := by
   rw [get_peers_does_exactly_this, scrape_does_exactly_this]
   simp only [spec_ok]
@@ -203,9 +204,9 @@ theorem only_an_answer_goes_on :
 
 /-- **Only a silent node is reported as silent.** Not one that was not asked, and none because of a stop. -/
 theorem only_silence_is_held_against_a_node :
-    allAfterGetPeers copy question whoHasIt ⦃ all => ∀ node, .isSilent node ∈ all ↔
+    allAfterGetPeers copyName copyAddress question whoHasIt ⦃ all => ∀ node, .isSilent node ∈ all ↔
         whoHasIt = .NoAnswer ∧ node = question.node ⦄ ∧
-      allAfterScrape copy question howMany ⦃ all => ∀ node, .isSilent node ∈ all ↔
+      allAfterScrape copyName copyAddress question howMany ⦃ all => ∀ node, .isSilent node ∈ all ↔
         howMany = .NoAnswer ∧ node = question.node ⦄ := by
   rw [get_peers_does_exactly_this, scrape_does_exactly_this]
   simp only [spec_ok]

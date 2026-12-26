@@ -23,20 +23,21 @@ namespace bitmagnet_node_answers
 /-- [bitmagnet_node_answers::Question]
     Source: 'crates/bitmagnet-node-answers/src/lib.rs', lines 27:0-30:1
     Visibility: public -/
-structure Question (A : Type _) where
-  hash : Array Std.U8 20#usize
+structure Question (H : Type _) (A : Type _) where
+  hash : H
   node : A
 
-/-- [bitmagnet_node_answers::{impl core::clone::Clone for bitmagnet_node_answers::Question<A>}::clone]:
+/-- [bitmagnet_node_answers::{impl core::clone::Clone for bitmagnet_node_answers::Question<H, A>}::clone]:
     Source: 'crates/bitmagnet-node-answers/src/lib.rs', lines 26:9-26:14
     Visibility: public -/
 def Question.Insts.CoreCloneClone.clone
-  {A : Type _} (corecloneCloneInst : core.clone.Clone A) (self : Question A) :
-  Result (Question A)
+  {H : Type _} {A : Type _} (corecloneCloneInst : core.clone.Clone H)
+  (corecloneCloneInst1 : core.clone.Clone A) (self : Question H A) :
+  Result (Question H A)
   := do
-  let a ← core.array.CloneArray.clone core.clone.CloneU8 self.hash
-  let t ← corecloneCloneInst.clone self.node
-  ok { hash := a, node := t }
+  let t ← corecloneCloneInst.clone self.hash
+  let t1 ← corecloneCloneInst1.clone self.node
+  ok { hash := t, node := t1 }
 
 /-- [bitmagnet_node_answers::Asked]
     Source: 'crates/bitmagnet-node-answers/src/lib.rs', lines 33:0-41:1
@@ -51,16 +52,16 @@ inductive Asked (T : Type _) where
 /-- [bitmagnet_node_answers::Answer]
     Source: 'crates/bitmagnet-node-answers/src/lib.rs', lines 44:0-51:1
     Visibility: public -/
-structure Answer (N : Type _) (T : Type _) where
-  id : Array Std.U8 20#usize
+structure Answer (I : Type _) (N : Type _) (T : Type _) where
+  id : I
   nodes : alloc.vec.Vec N
   knows : T
 
 /-- [bitmagnet_node_answers::Found]
     Source: 'crates/bitmagnet-node-answers/src/lib.rs', lines 89:0-94:1
     Visibility: public -/
-structure Found (A : Type _) (T : Type _) where
-  hash : Array Std.U8 20#usize
+structure Found (H : Type _) (A : Type _) (T : Type _) where
+  hash : H
   node : A
   knows : T
 
@@ -68,26 +69,27 @@ structure Found (A : Type _) (T : Type _) where
     Source: 'crates/bitmagnet-node-answers/src/lib.rs', lines 78:0-85:1
     Visibility: public -/
 @[discriminant isize]
-inductive Becomes (A : Type _) (T : Type _) (W : Type _) where
-| GoesOn : Found A T → Becomes A T W
-| Leaves : W → Becomes A T W
-| IsGivenUp : Becomes A T W
+inductive Becomes (H : Type _) (A : Type _) (T : Type _) (W : Type _) where
+| GoesOn : Found H A T → Becomes H A T W
+| Leaves : W → Becomes H A T W
+| IsGivenUp : Becomes H A T W
 
 /-- [bitmagnet_node_answers::Ends]
     Source: 'crates/bitmagnet-node-answers/src/lib.rs', lines 55:0-59:1
     Visibility: public -/
-structure Ends (A : Type _) (N : Type _) (T : Type _) (W : Type _) where
+structure Ends (H : Type _) (A : Type _) (N : Type _) (T : Type _) (W : Type _)
+  where
   nodes : alloc.vec.Vec N
-  becomes : Becomes A T W
+  becomes : Becomes H A T W
 
 /-- [bitmagnet_node_answers::Learns]
     Source: 'crates/bitmagnet-node-answers/src/lib.rs', lines 63:0-74:1
     Visibility: public -/
 @[discriminant isize]
-inductive Learns (A : Type _) where
-| Answers : Array Std.U8 20#usize → A → Learns A
-| IsSilent : A → Learns A
-| Nothing : Learns A
+inductive Learns (I : Type _) (A : Type _) where
+| Answers : I → A → Learns I A
+| IsSilent : A → Learns I A
+| Nothing : Learns I A
 
 /-- [bitmagnet_node_answers::NoPeer]
     Source: 'crates/bitmagnet-node-answers/src/lib.rs', lines 98:0-103:1
@@ -107,12 +109,13 @@ inductive NoCounts where
 | NotSent : NoCounts
 
 /-- [bitmagnet_node_answers::learns]:
-    Source: 'crates/bitmagnet-node-answers/src/lib.rs', lines 113:0-122:1
+    Source: 'crates/bitmagnet-node-answers/src/lib.rs', lines 113:0-125:1
     Visibility: public -/
 def learns
-  {A : Type _} {N : Type _} {T : Type _} (coremarkerCopyInst : core.marker.Copy
-  A) (node : A) (asked : Asked (Answer N T)) :
-  Result (Learns A)
+  {I : Type _} {A : Type _} {N : Type _} {T : Type _} (coremarkerCopyInst :
+  core.marker.Copy I) (coremarkerCopyInst1 : core.marker.Copy A) (node : A)
+  (asked : Asked (Answer I N T)) :
+  Result (Learns I A)
   := do
   match asked with
   | Asked.Answer answer => ok (Learns.Answers answer.id node)
@@ -121,29 +124,30 @@ def learns
   | Asked.Stopped => ok Learns.Nothing
 
 /-- [bitmagnet_node_answers::without_nodes]:
-    Source: 'crates/bitmagnet-node-answers/src/lib.rs', lines 172:0-177:1 -/
+    Source: 'crates/bitmagnet-node-answers/src/lib.rs', lines 175:0-180:1 -/
 def without_nodes
-  {A : Type _} (N : Type _) {T : Type _} {W : Type _} (becomes : Becomes A T W)
-  :
-  Result (Ends A N T W)
+  {H : Type _} {A : Type _} (N : Type _) {T : Type _} {W : Type _}
+  (becomes : Becomes H A T W) :
+  Result (Ends H A N T W)
   := do
   ok { nodes := (alloc.vec.Vec.new N), becomes }
 
 /-- [bitmagnet_node_answers::found]:
-    Source: 'crates/bitmagnet-node-answers/src/lib.rs', lines 164:0-170:1 -/
+    Source: 'crates/bitmagnet-node-answers/src/lib.rs', lines 167:0-173:1 -/
 def found
-  {A : Type _} {T : Type _} (question : Question A) (knows : T) :
-  Result (Found A T)
+  {H : Type _} {A : Type _} {T : Type _} (question : Question H A) (knows : T)
+  :
+  Result (Found H A T)
   := do
   ok { hash := question.hash, node := question.node, knows }
 
 /-- [bitmagnet_node_answers::after_get_peers]:
-    Source: 'crates/bitmagnet-node-answers/src/lib.rs', lines 125:0-145:1
+    Source: 'crates/bitmagnet-node-answers/src/lib.rs', lines 128:0-148:1
     Visibility: public -/
 def after_get_peers
-  {A : Type _} {N : Type _} (question : Question A)
-  (asked : Asked (Answer N (alloc.vec.Vec A))) :
-  Result (Ends A N (alloc.vec.Vec A) NoPeer)
+  {H : Type _} {I : Type _} {A : Type _} {N : Type _} (question : Question H A)
+  (asked : Asked (Answer I N (alloc.vec.Vec A))) :
+  Result (Ends H A N (alloc.vec.Vec A) NoPeer)
   := do
   match asked with
   | Asked.Answer answer =>
@@ -159,12 +163,12 @@ def after_get_peers
   | Asked.Stopped => without_nodes N Becomes.IsGivenUp
 
 /-- [bitmagnet_node_answers::after_scrape]:
-    Source: 'crates/bitmagnet-node-answers/src/lib.rs', lines 149:0-162:1
+    Source: 'crates/bitmagnet-node-answers/src/lib.rs', lines 152:0-165:1
     Visibility: public -/
 def after_scrape
-  {A : Type _} {N : Type _} {T : Type _} (question : Question A)
-  (asked : Asked (Answer N T)) :
-  Result (Ends A N T NoCounts)
+  {H : Type _} {I : Type _} {A : Type _} {N : Type _} {T : Type _}
+  (question : Question H A) (asked : Asked (Answer I N T)) :
+  Result (Ends H A N T NoCounts)
   := do
   match asked with
   | Asked.Answer answer =>
