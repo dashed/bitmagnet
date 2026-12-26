@@ -25,10 +25,10 @@ import evidence
 import kani_controls
 import planted_bugs
 import planted_runs
+import proof_controls
 
 # These tests also run in the jobs that somebody starts by hand for some crates only.
 os.environ.pop("ONLY_FOR", None)
-import proof_controls
 
 LIST = """
 [job]
