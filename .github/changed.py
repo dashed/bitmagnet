@@ -259,7 +259,8 @@ PROOFS = ".github/workflows/proofs.yml"
 ABOUT_LEAN = ["bitmagnet-proofs/*", "bitmagnet-lean/Theorems.lean", "bitmagnet-lean/Bitmagnet/*",
               "bitmagnet-lean/lakefile.toml", MANIFEST, f"{SPEC}/campaigns.py", PROOFS]
 # Their planted bugs also need these.
-ABOUT_LEAN_BUGS = [f"{SPEC}/proof_controls.py", f"{SPEC}/planted_bugs.py", f"{SPEC}/controls.py"]
+ABOUT_LEAN_BUGS = [f"{SPEC}/proof_controls.py", f"{SPEC}/planted_bugs.py", f"{SPEC}/controls.py",
+                   f"{SPEC}/evidence.py", LOCK]
 ABOUT_KANI = [f"{SPEC}/campaigns.py", PROOFS]
 ABOUT_HARNESSES = [MANIFEST]
 ABOUT_PLANTED_BUGS = [f"{SPEC}/kani_controls.py", f"{SPEC}/controls.py"]
@@ -473,7 +474,9 @@ CRATES = "bitmagnet-rs/crates"
 PROOF_PATHS = [
     (["README.md", f"{CRATES}/bitmagnet-graphql/src/lib.rs", "docs/dev/rust-rewrite/spec/README.md"],
      [], False, []),
-    ([".github/workflows/rust.yml", ".github/changed.py", LOCK, f"{SPEC}/batch_queue.spock"], [], False, []),
+    ([".github/workflows/rust.yml", ".github/changed.py", f"{SPEC}/batch_queue.spock"], [], False, []),
+    # The translator compiles a crate with it.
+    ([LOCK], [], True, []),
     ([], ["drive-pg"], False, []),
     ([], ["proofs"], True, []),
     ([], ["kani"], False, ["bitmagnet"]),
@@ -507,6 +510,8 @@ REFUSED_AGAIN = [
     (["bitmagnet-lean/Bitmagnet/Queue/BatchPlan.lean"], ["BatchPlan"]),
     (["bitmagnet-lean/Conformance/Versions.lean", f"{CRATES}/bitmagnet-queue/src/batch.rs"], []),
     ([f"{SPEC}/proof_controls.py"], "all"),
+    ([f"{SPEC}/evidence.py"], "all"),
+    ([LOCK], "all"),
     (["bitmagnet-proofs/tools.sh"], "all"),
     ([PROOFS], "all"),
 ]
