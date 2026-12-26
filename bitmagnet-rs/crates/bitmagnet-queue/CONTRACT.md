@@ -191,10 +191,11 @@ longer, as behind `queue_jobs` held `ACCESS EXCLUSIVE`, fails as a database erro
 held. Go's claim sets no lock timeout. The setting ends with the transaction, so
 the handler's own statements, on other connections, are unaffected.
 
-`ProcessTorrentAdmission::Sole { max_priority }`
-(`SOLE_PROCESS_TORRENT_CLAIM_SQL`) is for a worker that is the queue's only
-consumer: Go's claim, bounded by `priority <= $2`, with no payload predicate,
-so it takes every due row in Go's order on `queue_jobs_claim_idx`. Its handler
+`ProcessTorrentAdmission::Sole` (`SOLE_PROCESS_TORRENT_CLAIM_SQL`) is for a worker
+that is the queue's only consumer: Go's claim, with no payload predicate and no bound
+for the priority, so it takes every due row in Go's order on `queue_jobs_claim_idx`.
+In that order a retry comes after every new job that is due, whatever their
+priorities are. Its handler
 may return `JobVerdict::FailNow`, which settles the row `failed` with its
 text whatever retries it has left; the claim's retry increment still applies.
 It may also return `JobVerdict::Split(jobs)`: the claim transaction makes sure of
