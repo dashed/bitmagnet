@@ -42,6 +42,8 @@ caught_by = [
   { program = "save_pg", test = "rights::a_filter_that_another_role_made_needs_a_grant", message = 'Some("SELECT")' },
 ]
 
+# The check believes that the role may read the filter's table, and reads it. So PostgreSQL refuses that read,
+# by the name of the table. A database that is broken in another way gives another cause.
 [[bugs]]
 name = "the check passes over the rights on columns"
 file = "crates/bitmagnet-db/src/rights.rs"
@@ -49,7 +51,7 @@ edits = [
   { old = "ELSE pg_catalog.has_column_privilege(need.object, need.col, need.privilege)", new = "ELSE true" },
 ]
 caught_by = [
-  { program = "save_pg", test = "rights::the_crawler_needs_all_its_rights_and_no_more", message = "no answer: could not read the rights of the role" },
+  { program = "save_pg", test = "rights::the_crawler_needs_all_its_rights_and_no_more", message = "permission denied for table bloom_filters" },
 ]
 
 [[bugs]]
@@ -62,6 +64,8 @@ caught_by = [
   { program = "save_pg", test = "rights::a_filter_that_another_role_made_needs_a_grant", message = "INSERT ON bloom_filters" },
 ]
 
+# The second column is then taken for a right of its own, `oid)`, and no right has that name. The test asks no
+# database, and this statement is in the test itself.
 [[bugs]]
 name = "the list of columns ends after the first one"
 file = "crates/bitmagnet-db/src/rights.rs"

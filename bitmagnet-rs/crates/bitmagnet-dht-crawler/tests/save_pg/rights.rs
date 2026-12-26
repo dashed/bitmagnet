@@ -103,7 +103,7 @@ async fn missing(database: &Database) -> Vec<String> {
                 .map(|right| right.replace("public.", ""))
                 .collect()
         }
-        Err(error) => panic!("no answer: {error}"),
+        Err(error) => panic!("no answer: {error:?}"),
     }
 }
 
