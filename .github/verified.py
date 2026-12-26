@@ -429,11 +429,12 @@ def its_own(suites):
             if not suite["workflowRun"] or suite["workflowRun"]["event"] in ("push", "pull_request")]
 
 
-def state_seen(suites):
-    """A short name for what GitHub shows. Another run, or another end of one, makes another name."""
+def state_seen(suites, in_the_middle):
+    """A short name for what GitHub shows. Another run, or another end of one, makes another name, and so does the next
+    commit of the main line: whatever was stopped on this one is no fault then."""
     said = sorted([suite["id"], suite["status"], suite["conclusion"] or "", suite["updatedAt"]]
                   for suite in its_own(suites))
-    return sha256(json.dumps(said).encode()).hexdigest()[:16]
+    return sha256(json.dumps([said, in_the_middle]).encode()).hexdigest()[:16]
 
 
 class GitHub:
@@ -848,12 +849,13 @@ def write_status(said, commit, commits):
         wrong = judge_line(commit, commits, lambda at, paths, only: said.judge(at, "push", paths, only))
     else:
         wrong = said.judge(commit, "pull_request", expected_of(commit))
+    in_the_middle = commit in commits[1:]
     # What the judgement has seen, and not what is there by now.
-    seen = state_seen([suite for at in needs(commit, commits) for suite in said.look(at)])
+    seen = state_seen([suite for at in needs(commit, commits) for suite in said.look(at)], in_the_middle)
     # A workflow can be missing only because its turn hasn't come.
     order = [text for wanted in ("failed", "waiting", "missing", "absent") for kind, text in wrong if kind == wanted]
-    state = state_of(wrong, in_the_middle=commit in commits[1:])
-    if state == "pending" and commit in commits[1:]:
+    state = state_of(wrong, in_the_middle)
+    if state == "pending" and in_the_middle:
         return say(commit, state, "has no complete run of its own, a later commit covers it", seen)
     more = f" (and {len(order) - 1} more)" if len(order) > 1 else ""
     return say(commit, state, f"{order[0][:139 - len(more)]}{more}" if order else "all that it needs has passed", seen)
@@ -887,7 +889,7 @@ def write_if_changed(said, commit, commits, status):
     if text := waits_for(said.glance(commit)):
         if (status.get("state"), status.get("description")) != ("PENDING", text):
             say(commit, "pending", text)
-    elif (status.get("targetUrl") or "").rpartition("#")[2] != state_seen(suites):
+    elif (status.get("targetUrl") or "").rpartition("#")[2] != state_seen(suites, commit in commits[1:]):
         write_status(said, commit, commits)
 
 

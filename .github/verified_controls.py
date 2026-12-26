@@ -1064,8 +1064,16 @@ class Queue:
                        self.quiet: [], first: []}
         self.status, self.asked, self.wrote, self.more, self.pulls = {}, 0, {}, 0, 2
         self.after_the_look = self.before = lambda *_: None
+        self.next, self.repository = None, repository
 
     made = 0
+
+    def goes_on(self):
+        """Another commit on the main line."""
+        git("switch", "-q", "line")
+        self.next = self.repository.commit(notes="4")
+        self.repository.push()
+        self.suites[self.next] = [self.suite("always")]
 
     def suite(self, name, event="push", conclusion="SUCCESS"):
         self.made += 1
@@ -1091,6 +1099,8 @@ class Queue:
             self.status[commit] = {"state": said["state"].upper(), "description": said["description"],
                                    "targetUrl": said["target_url"]}
             return [{}]
+        if "suite" in said:  # Whether its limit has ended a job. None has here.
+            return [{"data": {"node": {"checkRuns": {"nodes": []}}}}]
         if commit := said.get("commit"):
             self.before(commit)
             # As it is now, whatever happens to it later.
@@ -1114,7 +1124,7 @@ class Queue:
                 code = verified.main(["status"])
             except (SystemExit, CalledProcessError) as error:
                 code = str(getattr(error, "stderr", None) or error)
-        called = {self.older: "older", self.tip: "tip", self.head: "head"}
+        called = {self.older: "older", self.tip: "tip", self.head: "head", self.next: "next"}
         return {called.get(commit, commit): state for commit, state in self.wrote.items()}, self.asked, code
 
 
@@ -1186,6 +1196,15 @@ def control_queue(folder):
     it.pulls = 101
     if (found := it.run())[0] or "101 pull requests" not in str(found[2]):
         yield f"more pull requests than one answer has: found {found}"
+    it.pulls, it.before = 2, lambda _: None
+    it.end(code, "SUCCESS"), it.run(), it.end(tip, "CANCELLED")
+    if (found := it.run()[0]) != {"tip": "failure"}:
+        yield f"the run of the tip is stopped: found {found}"
+    it.goes_on()
+    if (found := it.run()[0]) != {"next": "success", "tip": "pending"}:
+        yield f"but for the next commit, and that covers it: found {found}"
+    if (found := it.run()) != ({}, 1, 0):
+        yield f"nothing is new after that: found {found}"
     verified.answers = real
 
 
