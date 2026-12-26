@@ -214,6 +214,33 @@ impl State {
         }
     }
 
+    // Seed 2 of process_torrent_worker. The first job leaves a silent idle connection.
+    // The next claim must outlast its ping, reach its job, and give it back when stopped.
+    action next_drop_after_return(self) -> State {
+        any {
+            {
+                require self.waiting == {} && self.settled == {};
+                self.enqueue(1)
+            },
+            {
+                require self.waiting == {1} && self.settled == {};
+                self.enqueue(0)
+            },
+            {
+                require self.waiting == {0, 1};
+                self.polls(OnTheWayBack)
+            },
+            {
+                require self.met == OnTheWayBack;
+                self.is_dropped(true)
+            },
+            {
+                require self.met == DuringTheJob;
+                self.polls(Never)
+            },
+        }
+    }
+
     // --- Rules. They do not ask how the code works.
 
     fn every_poll_ends(self) -> Bool {
@@ -339,6 +366,12 @@ model dropped_in_a_silence {
     next = State::next_dropped_once;
 }
 
+model dropped_after_return {
+    ..driven;
+    const JOBS = 2;
+    next = State::next_drop_after_return;
+}
+
 test process_torrent_worker {
     model = driven;
     mode = drive;
@@ -377,6 +410,12 @@ test a_job_is_dropped_in_a_silence {
     ..three_silences_on_the_way_back;
     model = dropped_in_a_silence;
     steps = 3;
+}
+
+test a_job_is_dropped_after_a_silent_return {
+    ..three_silences_on_the_way_back;
+    model = dropped_after_return;
+    steps = 5;
 }
 
 // Broken on purpose, so the tests must fail. A worker that never gets a connection:

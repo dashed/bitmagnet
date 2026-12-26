@@ -283,11 +283,20 @@ impl Silent {
             }
             anyhow::Ok(())
         };
-        tokio::select! {
-            _ = self.worker.run_once() => {}
-            reads = reads => reads?,
-        }
-        self.stuck = self.proxy.call_off();
+        // The last poll may have left silent idle connections. Their pings must be
+        // able to time out before the next claim can reach the job.
+        let liveness = self.worker.liveness();
+        let dropped = tokio::select! {
+            ended = end_of(proxy, &liveness, STEPS, self.worker.run_once()) => {
+                drop(ended?);
+                false
+            }
+            reads = reads => {
+                reads?;
+                true
+            }
+        };
+        self.stuck = self.proxy.call_off() || !dropped;
         self.met = (silent && !self.stuck).then_some(Moment::DuringTheJob);
         Ok(())
     }
