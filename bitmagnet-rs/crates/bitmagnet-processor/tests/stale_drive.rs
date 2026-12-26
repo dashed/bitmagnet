@@ -96,9 +96,10 @@ enum Step {
     /// In the commit of what it saves, or in the statement that deletes. After that
     /// one it takes the filter of blocked torrents, which the other worker may need.
     Writing,
-    /// In the statement that marks its job, before the row changes.
+    /// Before its first new job. If there is none, in the statement that marks its job,
+    /// before the row changes. So nobody waits yet who wants to add the same one.
     Written,
-    /// The same, for a job that failed.
+    /// In that statement, for a job that failed.
     AllFailed,
 }
 
@@ -121,8 +122,8 @@ END $$; \
 CREATE FUNCTION drive_stop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
   PERFORM public.drive_stop_at(TG_ARGV[0]::int); \
   RETURN NEW; END $$; \
-CREATE TRIGGER drive_retry_job BEFORE INSERT ON queue_jobs \
-  FOR EACH ROW EXECUTE FUNCTION drive_stop(1); \
+CREATE TRIGGER drive_new_job BEFORE INSERT ON queue_jobs \
+  FOR EACH ROW EXECUTE FUNCTION drive_stop(3); \
 CREATE CONSTRAINT TRIGGER drive_save AFTER INSERT OR UPDATE OR DELETE ON torrent_contents \
   DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION drive_stop(2); \
 CREATE TRIGGER drive_delete AFTER DELETE ON torrents \
