@@ -1,5 +1,6 @@
 //! Owned execution of the crawler's peer metainfo-request stage.
 
+use std::collections::VecDeque;
 use std::error::Error;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -158,6 +159,10 @@ struct PeerCounts {
     no_memory: Counter,
     too_large: Counter,
     succeeded: Counter,
+    /// The attempts that asked nobody, because too many waited for the address, and the peers that
+    /// were not asked for that reason.
+    busy_attempts: Counter,
+    busy: Counter,
     /// The peers after the first that gave the torrent.
     skipped: Counter,
     /// The peers that were left when the time for their hash was up.
@@ -184,8 +189,9 @@ pub struct DhtRequestMetaInfoWorkerStatsHandle {
 /// After normal EOF:
 /// `dequeued = tasks_completed`,
 /// `peer_occurrences = request_attempts_failed + request_attempts_succeeded +
-/// peer_occurrences_skipped + peer_occurrences_too_late`,
-/// `request_attempts_started = request_attempts_failed + request_attempts_succeeded`,
+/// peer_occurrences_skipped + peer_occurrences_busy + peer_occurrences_too_late`,
+/// `request_attempts_started = request_attempts_failed + request_attempts_succeeded +
+/// request_attempts_busy`,
 /// `request_attempts_succeeded = allowed + banned`,
 /// `tasks_completed = empty_peers_dropped + all_peers_failed + out_of_time + allowed + banned`,
 /// `banned = block_calls_started = block_succeeded + block_failed_ignored`, and
@@ -198,9 +204,9 @@ pub struct DhtRequestMetaInfoWorkerStatsHandle {
 /// After shutdown, `dequeued = tasks_completed + shutdown_tasks_cancelled`,
 /// `tasks_completed` retains its normal classification equation,
 /// `peer_occurrences = request_attempts_failed +
-/// request_attempts_succeeded + peer_occurrences_skipped +
+/// request_attempts_succeeded + peer_occurrences_skipped + peer_occurrences_busy +
 /// peer_occurrences_too_late + shutdown_peer_occurrences_dropped`, and `request_attempts_started =
-/// request_attempts_failed + request_attempts_succeeded +
+/// request_attempts_failed + request_attempts_succeeded + request_attempts_busy +
 /// shutdown_request_attempts_cancelled`.
 /// A successful request is conserved by `allowed + banned +
 /// shutdown_block_calls_cancelled + shutdown_persist_requests_dropped`;
@@ -222,6 +228,10 @@ pub struct DhtRequestMetaInfoWorkerStats {
     /// Those of them whose answer needs more memory than any torrent gets.
     pub request_attempts_too_large: u64,
     pub request_attempts_succeeded: u64,
+    /// Attempts that asked nobody, because too many waited for the address.
+    pub request_attempts_busy: u64,
+    /// Peers that were busy in both turns.
+    pub peer_occurrences_busy: u64,
     /// Ordered suffix occurrences skipped after the first success.
     pub peer_occurrences_skipped: u64,
     /// The peers that were not asked, because the time for their hash was up.
@@ -281,6 +291,8 @@ impl DhtRequestMetaInfoWorkerStatsHandle {
             request_attempts_no_memory: peers.no_memory.get(),
             request_attempts_too_large: peers.too_large.get(),
             request_attempts_succeeded: peers.succeeded.get(),
+            request_attempts_busy: peers.busy_attempts.get(),
+            peer_occurrences_busy: peers.busy.get(),
             peer_occurrences_skipped: peers.skipped.get(),
             peer_occurrences_too_late: peers.too_late.get(),
             empty_peers_dropped: items.left(Why::NoPeers),
@@ -541,6 +553,9 @@ pub(super) trait RequestMetaInfoAttemptObserver: Send {
     /// Whoever keeps the error keeps it until all peers have been asked.
     fn request_failed(&mut self, error: RequestMetaInfoCollaboratorError);
 
+    /// The address of the peer was too busy. `is_over` if it doesn't get another turn.
+    fn request_busy(&mut self, is_over: bool);
+
     fn request_succeeded(&mut self);
 
     /// Nobody has the torrent so far, and no other peer is asked.
@@ -587,10 +602,16 @@ impl RequestMetaInfoAttemptObserver for Attempts<'_> {
             self.was_unreadable |= cause
                 .downcast_ref::<ParseInfoError>()
                 .is_some_and(|why| *why != ParseInfoError::WrongHash);
-            self.was_busy |= matches!(
-                cause.downcast_ref(),
-                Some(DhtRateLimitWaitError::WouldExceedDeadline)
-            );
+        }
+    }
+
+    fn request_busy(&mut self, is_over: bool) {
+        self.is_running = false;
+        self.counts.busy_attempts.one();
+        if is_over {
+            self.was_busy = true;
+            self.left -= 1;
+            self.counts.busy.one();
         }
     }
 
@@ -642,6 +663,9 @@ impl Drop for Attempts<'_> {
 
 /// Asks the peers one after the other, until one gives the torrent or the time for one hash is
 /// up. The time begins here, so nobody can ask without that limit. `None` means that nobody has it.
+///
+/// Too many others may wait for the address of a peer. Then nobody was asked, and it gets a second
+/// turn after the other peers.
 pub(super) async fn request_first_meta_info(
     requester: &dyn DhtMetaInfoRequester,
     info_hash: Id20,
@@ -650,7 +674,8 @@ pub(super) async fn request_first_meta_info(
 ) -> Option<DhtHeldInfo> {
     let until = Instant::now() + TIME_FOR_ONE_HASH;
     let time_is_up = || Instant::now() >= until;
-    for peer in peers.iter().copied() {
+    let mut turns: VecDeque<_> = peers.iter().map(|peer| (*peer, false)).collect();
+    while let Some((peer, is_second)) = turns.pop_front() {
         if time_is_up() {
             break;
         }
@@ -662,6 +687,12 @@ pub(super) async fn request_first_meta_info(
                 observer.request_succeeded();
                 return Some(meta_info);
             }
+            Ok(Err(error)) if is_busy(&error) => {
+                observer.request_busy(is_second);
+                if !is_second {
+                    turns.push_back((peer, true));
+                }
+            }
             Ok(Err(error)) => observer.request_failed(error),
             Err(elapsed) => observer.request_failed(Box::new(elapsed)),
         }
@@ -670,6 +701,13 @@ pub(super) async fn request_first_meta_info(
         observer.time_is_up();
     }
     None
+}
+
+fn is_busy(error: &RequestMetaInfoCollaboratorError) -> bool {
+    matches!(
+        error.downcast_ref(),
+        Some(DhtRateLimitWaitError::WouldExceedDeadline)
+    )
 }
 
 #[cfg(test)]
@@ -885,11 +923,14 @@ mod tests {
             stats.request_attempts_failed
                 + stats.request_attempts_succeeded
                 + stats.peer_occurrences_skipped
+                + stats.peer_occurrences_busy
                 + stats.peer_occurrences_too_late
         );
         assert_eq!(
             stats.request_attempts_started,
-            stats.request_attempts_failed + stats.request_attempts_succeeded
+            stats.request_attempts_failed
+                + stats.request_attempts_succeeded
+                + stats.request_attempts_busy
         );
         assert_eq!(
             stats.request_attempts_succeeded,
@@ -924,6 +965,7 @@ mod tests {
             stats.request_attempts_failed
                 + stats.request_attempts_succeeded
                 + stats.peer_occurrences_skipped
+                + stats.peer_occurrences_busy
                 + stats.peer_occurrences_too_late
                 + stats.shutdown_peer_occurrences_dropped
         );
@@ -1002,6 +1044,10 @@ mod tests {
                 self.failures.push(error);
             }
 
+            fn request_busy(&mut self, _is_over: bool) {
+                unreachable!("nobody is busy");
+            }
+
             fn request_succeeded(&mut self) {
                 self.succeeded += 1;
             }
@@ -1038,6 +1084,99 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["first", "second", "third"]
         );
+    }
+
+    /// Peer 1 is always busy, peer 2 only the first time, and peer 3 has nothing. Only peer 2 may have
+    /// the torrent.
+    async fn ask_busy_peers(
+        peers: &[u16],
+        is_found: bool,
+    ) -> (Vec<SocketAddr>, DhtRequestMetaInfoWorkerStats) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&calls);
+        let requester = requester(move |_, peer| {
+            let mut calls = observed.lock().unwrap();
+            let is_first = !calls.contains(&peer);
+            calls.push(peer);
+            let answer = if peer == addr(1) || peer == addr(2) && is_first {
+                Err(Box::new(DhtRateLimitWaitError::WouldExceedDeadline)
+                    as RequestMetaInfoCollaboratorError)
+            } else if peer == addr(2) && is_found {
+                Ok(valid_info())
+            } else {
+                Err(boxed_error("no answer"))
+            };
+            Box::pin(ready(answer))
+        });
+        let (input, worker, stats, _output, _) =
+            worker(1, requester, allowing_checker(), successful_blocker());
+        let peers = peers.iter().copied().map(addr).collect();
+        input.send(request(1, peers)).await.unwrap();
+        drop(input);
+        assert_eq!(
+            worker.run(pending()).await,
+            DhtRequestMetaInfoWorkerExit::InputClosed
+        );
+        let snapshot = stats.snapshot();
+        assert_normal_conservation(snapshot);
+        let calls = calls.lock().unwrap().clone();
+        (calls, snapshot)
+    }
+
+    #[tokio::test]
+    async fn a_busy_peer_gets_one_more_turn_after_the_others() {
+        let (calls, stats) = ask_busy_peers(&[1, 2, 3], true).await;
+        assert_eq!(calls, [1, 2, 3, 1, 2].map(addr));
+        assert_eq!(stats.request_attempts_busy, 3);
+        assert_eq!(stats.peer_occurrences_busy, 1);
+        assert_eq!(stats.request_attempts_succeeded, 1);
+
+        let (calls, stats) = ask_busy_peers(&[2, 1, 3], true).await;
+        assert_eq!(calls, [2, 1, 3, 2].map(addr));
+        assert_eq!(stats.peer_occurrences_busy, 0);
+        assert_eq!(stats.peer_occurrences_skipped, 1);
+
+        let (calls, stats) = ask_busy_peers(&[2, 3], false).await;
+        assert_eq!(calls, [2, 3, 2].map(addr));
+        assert_eq!(stats.request_attempts_failed, 2);
+        assert_eq!(stats.all_peers_failed, 1);
+
+        // If all are busy, the torrent is given up.
+        let (calls, stats) = ask_busy_peers(&[1, 1], false).await;
+        assert_eq!(calls, [1; 4].map(addr));
+        assert_eq!(stats.request_attempts_busy, 4);
+        assert_eq!(stats.peer_occurrences_busy, 2);
+        assert_eq!(stats.all_peers_failed, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_peer_gets_no_second_turn_when_the_time_is_up() {
+        let requester = requester(|_, peer| {
+            Box::pin(async move {
+                if peer == addr(1) {
+                    let busy = DhtRateLimitWaitError::WouldExceedDeadline;
+                    return Err(Box::new(busy) as RequestMetaInfoCollaboratorError);
+                }
+                tokio::time::sleep(TIME_FOR_ONE_HASH).await;
+                Err(boxed_error("this peer does not have it"))
+            })
+        });
+        let (input, worker, stats, _output, _) =
+            worker(1, requester, allowing_checker(), successful_blocker());
+        let peers = vec![addr(1), addr(2), addr(3)];
+        input.send(request(1, peers)).await.unwrap();
+        drop(input);
+        assert_eq!(
+            worker.run(pending()).await,
+            DhtRequestMetaInfoWorkerExit::InputClosed
+        );
+        let stats = stats.snapshot();
+        assert_normal_conservation(stats);
+        assert_eq!(stats.request_attempts_busy, 1);
+        assert_eq!(stats.request_attempts_failed, 1);
+        assert_eq!(stats.peer_occurrences_too_late, 2);
+        assert_eq!(stats.peer_occurrences_busy, 0);
+        assert_eq!(stats.out_of_time, 1);
     }
 
     /// Every peer takes some seconds and has nothing. The time counts for the hash, and not for
