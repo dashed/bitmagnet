@@ -263,21 +263,29 @@ async fn without_a_commit_nothing_is_written() {
 async fn a_commit_without_an_answer_is_unknown() {
     let table = Table::new("bounded_unknown").await;
 
-    // PostgreSQL commits, and its answer does not arrive.
-    let written = table
-        .begin(Duration::from_secs(2))
-        .await
-        .fetch_all(sqlx::query(table.sql("INSERT INTO NAME VALUES (1)")))
-        .await
-        .expect("insert");
-    table.proxy.hold_after(0);
-    let committed = written.commit().await;
-    table.proxy.open();
-    assert!(
-        matches!(committed, Err(CommitError::Unknown(BoundedError::TimedOut))),
-        "{committed:?}"
-    );
-    assert_eq!(table.numbers().await, [1]);
+    // PostgreSQL commits, and its answer does not arrive. The commit has the limit of the transaction, or
+    // one of its own.
+    let (soon, late) = (Duration::from_secs(2), Duration::from_secs(120));
+    for (number, limit, of_commit) in [(1, soon, late), (3, late, soon)] {
+        let insert = table.sql(&format!("INSERT INTO NAME VALUES ({number})"));
+        let written = table
+            .begin(limit)
+            .await
+            .fetch_all(sqlx::query(insert))
+            .await
+            .expect("insert");
+        table.proxy.hold_after(0);
+        let committed = tokio::time::timeout(late / 2, written.within(of_commit).commit()).await;
+        table.proxy.open();
+        assert!(
+            matches!(
+                committed,
+                Ok(Err(CommitError::Unknown(BoundedError::TimedOut)))
+            ),
+            "{committed:?}"
+        );
+    }
+    assert_eq!(table.numbers().await, [1, 3]);
 
     // The session ends before the commit.
     let written = table
@@ -302,7 +310,7 @@ async fn a_commit_without_an_answer_is_unknown() {
         ),
         "{committed:?}"
     );
-    assert_eq!(table.numbers().await, [1]);
+    assert_eq!(table.numbers().await, [1, 3]);
     table.drop().await;
 }
 

@@ -81,7 +81,10 @@ normalized payload, selects and plans each page, captures each child timestamp
 at that page boundary, captures the continuation timestamp after finalization,
 and then inserts the plan once. Zero `BatchSize` or `ChunkSize` is
 rejected fail-closed because every supported producer injects those defaults
-before persistence. Migration-backed tests pin chunk overshoot, job order,
+before persistence. A `BatchSize` above 100, which is also the default, counts as
+100: the batch makes more jobs, and no torrent is left out. **Go differs here** and makes
+jobs of any size. A job has ten minutes for all of its torrents, so with 100 there are
+six seconds for each. Migration-backed tests pin chunk overshoot, job order,
 timestamps, a parent that runs again, a leftover job from an earlier batch, and
 the empty-result no-op. An
 activated production consumer remains deliberately absent, so this milestone
@@ -244,7 +247,7 @@ The rule is one function in PostgreSQL, `ensure_process_torrent_jobs` of migrati
 which Go and the functions of the batch queue can call too. It is only for the queue
 `process_torrent`, and takes the payload as text, since the fingerprint comes from the text. It
 runs with the rights of its caller, who needs `SELECT`, `INSERT` and `UPDATE` on at least one
-column of `queue_jobs`. Everyone may execute it.
+column of `queue_jobs`. Everyone may execute it. `queue_pg` takes these rights away one at a time.
 
 `QueueStore::ensure_jobs(jobs)` does the same in a transaction of its own, for changes that
 are committed.
@@ -277,9 +280,11 @@ Calls don't deadlock with each other, nor with a worker of this crate. An insert
 transaction that has added the same job, or has settled it, and is still open. Every call takes its
 jobs in the order of their fingerprints, and the copies of each in the order of their numbers. And a
 worker settles its job last, right before the commit, so it waits for nobody once others can wait for
-it. Until migration 45 the settle came first: two workers that split their jobs into each other's
-waited for each other, and so did a worker and a call that had added one of its new jobs
-(`docs/dev/rust-rewrite/spec/job_splits.spock`). A purge in Go or in `bitmagnet-graphql` still can:
+it. A worker from before migration 45 settles first. Two such workers that split their jobs into
+each other's can wait for each other, as can one such worker and a call that has added one of its
+new jobs (`docs/dev/rust-rewrite/spec/job_splits.spock`). A split that includes the worker's own job
+can still deadlock with a worker that settles first. PostgreSQL aborts one transaction and that job
+can run again. A purge in Go or in `bitmagnet-graphql` can deadlock too:
 its `DELETE` waits for the job that a worker has claimed, and that worker may want to add one that the
 purge has just deleted, so PostgreSQL ends one of the two, and nothing is lost (`purge.rs` passes over
 locked rows).

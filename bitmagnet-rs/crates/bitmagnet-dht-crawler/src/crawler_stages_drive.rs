@@ -23,10 +23,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use bitmagnet_db::SaveError;
 use bitmagnet_dht::{
     dht_discovery_channel, dht_get_peers_channel_with_capacity, dht_info_hash_triage_channel,
-    dht_scrape_channel_with_capacity, DhtInfoHashTriageRequest, GetPeersResult,
-    GetPeersScrapeResult, Id20, RoutingNode, ScrapeBloomFilter,
+    dht_scrape_channel_with_capacity, DhtInfoHashTriageRequest, DhtOutboundRateLimiter, Door,
+    GetPeersResult, GetPeersScrapeResult, Id20, NotAsked, RoutingNode, ScrapeBloomFilter,
 };
 use bitmagnet_metainfo::{parse_info_bytes, Info, ParsedInfo};
 use bitmagnet_model::FilesStatus;
@@ -37,7 +38,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::*;
-use crate::batch_write::{DhtBatchWriteError, DhtBatchWriter};
+use crate::batch_write::DhtBatchWriter;
 use crate::budget::{Budget, DhtHeldInfo, HELD_LIMIT};
 use crate::get_peers::DhtGetPeersWorkerCore;
 use crate::persist_source_route::dht_persist_source_channel_with_capacity;
@@ -50,7 +51,7 @@ use crate::{
     DhtLookupError, DhtMetaInfoBanningChecker, DhtMetaInfoRequester, DhtPersistSourceWorker,
     DhtPersistSourceWorkerConfig, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
     DhtRequestMetaInfoWorker, DhtSaveFilter, DhtScrapeWorkerStatsHandle, DhtSourceWrite,
-    DhtTorrentTransactionPlan, DhtTorrentTriageLookup, DhtTorrentTriageRow, DhtTorrentV2Lookup,
+    DhtTorrentTriageLookup, DhtTorrentTriageRow, DhtTorrentV2Lookup, DhtTorrentWrite,
     SystemDhtInfoHashTriageClock,
 };
 
@@ -270,8 +271,9 @@ struct Database {
     sources: Arc<Mutex<BTreeSet<usize>>>,
 }
 
-/// What the model says becomes of a batch. How often the crawler tries that is not its business
-/// (`crawler_save.spock`), so all tries of a batch end in the same way.
+/// What the model says becomes of a batch, or of a part of one. How often the crawler tries the same part is
+/// not its business (`crawler_save.spock`), so all those tries end in the same way. If several torrents get no
+/// reply, the crawler halves them, and the model is asked about each half.
 #[derive(Clone, Copy)]
 enum Wrote {
     Saved,
@@ -286,17 +288,19 @@ struct Writer {
     refused: Arc<Mutex<BTreeSet<usize>>>,
     /// So many more tries get no reply either.
     unheard: Arc<AtomicU64>,
+    /// A mistake: nor does any later try of a batch in doubt. So the crawler gives up all of it, as it once did.
+    gives_up_in_doubt: bool,
 }
 
 impl Writer {
-    async fn write(&self, items: Vec<usize>, tries: u64) -> Result<(), DhtBatchWriteError> {
+    async fn write(&self, items: Vec<usize>, tries: u64) -> Result<(), SaveError> {
         let source = || Box::new(std::io::Error::other("no database"));
         let is_again = |left: u64| left.checked_sub(1);
         if (self.unheard)
             .try_update(Ordering::Relaxed, Ordering::Relaxed, is_again)
             .is_ok()
         {
-            return Err(DhtBatchWriteError::OutcomeUnknown { source: source() });
+            return Err(SaveError::Unknown(source()));
         }
         let is_refused = {
             let refused = self.refused.lock().unwrap();
@@ -315,11 +319,16 @@ impl Writer {
                     [item] => drop(refused.remove(&item)),
                     _ => refused.extend(items),
                 }
-                Err(DhtBatchWriteError::Rejected { source: source() })
+                Err(SaveError::Rejected(source()))
             }
             Wrote::Unheard => {
-                self.unheard.store(tries - 1, Ordering::Relaxed);
-                Err(DhtBatchWriteError::OutcomeUnknown { source: source() })
+                // Halved down to one, `n` items make `2 * n - 1` parts, and each part gets `tries`.
+                let parts = match items.len() as u64 {
+                    several @ 2.. if self.gives_up_in_doubt => 2 * several - 1,
+                    _ => 1,
+                };
+                self.unheard.store(tries * parts - 1, Ordering::Relaxed);
+                Err(SaveError::Unknown(source()))
             }
         }
     }
@@ -368,12 +377,9 @@ impl DhtTorrentV2Lookup for Database {
 }
 
 #[async_trait::async_trait]
-impl DhtBatchWriter<DhtTorrentTransactionPlan> for Database {
-    async fn write_batch(
-        &self,
-        plan: &DhtTorrentTransactionPlan,
-    ) -> Result<Vec<Id20>, DhtBatchWriteError> {
-        let items = plan.torrents.iter().map(|row| self.items[&row.info_hash]);
+impl DhtBatchWriter<DhtTorrentWrite> for Database {
+    async fn write_batch(&self, torrents: &[DhtTorrentWrite]) -> Result<Vec<Id20>, SaveError> {
+        let items = torrents.iter().map(|row| self.items[&row.info_hash]);
         self.torrent_writes.write(items.collect(), 3).await?;
         Ok(vec![])
     }
@@ -384,11 +390,8 @@ impl DhtBatchWriter<DhtTorrentTransactionPlan> for Database {
 }
 
 #[async_trait::async_trait]
-impl DhtBatchWriter<Vec<DhtSourceWrite>> for Database {
-    async fn write_batch(
-        &self,
-        rows: &Vec<DhtSourceWrite>,
-    ) -> Result<Vec<Id20>, DhtBatchWriteError> {
+impl DhtBatchWriter<DhtSourceWrite> for Database {
+    async fn write_batch(&self, rows: &[DhtSourceWrite]) -> Result<Vec<Id20>, SaveError> {
         let items = rows.iter().map(|row| self.items[&row.info_hash]);
         self.source_writes.write(items.collect(), 1).await?;
         Ok(vec![])
@@ -491,7 +494,10 @@ impl Crawler {
             blocked: setup.blocked.clone(),
             turned_away: Arc::default(),
             lookups: Desk::default(),
-            torrent_writes: Writer::default(),
+            torrent_writes: Writer {
+                gives_up_in_doubt: setup.has_bug("gives-up-in-doubt"),
+                ..Writer::default()
+            },
             source_writes: Writer::default(),
             torrents: Arc::default(),
             sources: Arc::default(),
@@ -749,6 +755,7 @@ impl Crawler {
                 persist_torrent: torrent_stats,
                 persist_source: source_stats,
                 budget: Budget::new(HELD_LIMIT),
+                peers_not_asked: NotAsked::new(&DhtOutboundRateLimiter::new(), &Door::default()),
             },
             over,
             lifecycle,
@@ -849,7 +856,12 @@ impl Crawler {
                 .peers
                 .requests
                 .answer(|(i, _)| *i == item(0), |_| Err(failed("no such torrent"))),
-            "wrote" => self.wrote(word(0), word(1)),
+            // Several torrents without a reply are a step of their own.
+            "wrote" => {
+                let halves = word(0) == "SaveTorrent" && word(1) == "Unheard";
+                !(halves && self.torrents_asked_about() > 1) && self.wrote(word(0), word(1))
+            }
+            "halves" => self.torrents_asked_about() > 1 && self.wrote("SaveTorrent", "Unheard"),
             "time_passes" => {
                 if self.is_cut_off {
                     return false;
@@ -995,6 +1007,10 @@ impl Crawler {
             ),
             _ => false,
         }
+    }
+
+    fn torrents_asked_about(&self) -> usize {
+        self.database.torrent_writes.desk.asked().concat().len()
     }
 
     fn wrote(&self, stage: &str, answer: &str) -> bool {
@@ -1185,6 +1201,7 @@ impl Crawler {
             scrape: self.stats.scrape.snapshot(),
             persist_source: self.stats.persist_source.snapshot(),
             budget: self.stats.budget.stats(),
+            peers_not_asked: self.stats.peers_not_asked.snapshot(),
             places: self.stats.places(),
         }
     }

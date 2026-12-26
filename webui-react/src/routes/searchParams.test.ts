@@ -130,6 +130,12 @@ describe("torrent search params", () => {
     expect(isValidPublishedAtValue("3mo")).toBe(false);
   });
 
+  it("has no more torrents on a page than can be changed at once", () => {
+    const limit = (address: unknown) => parseTorrentSearchParams({ limit: address }).limit;
+
+    expect(["250", 101, "100", 40, "0"].map(limit)).toEqual([100, 100, 100, 40, 20]);
+  });
+
   it("round-trips search modes while eliding the torrent default", () => {
     expect(stringifyTorrentSearchParams(parseTorrentSearchParams({ mode: "torrents" }))).toEqual(
       {},

@@ -16,7 +16,8 @@
 //
 // ensure_job.spock has the rules for one call. There, a worker ends in one step, so it can't show this.
 //
-// Code: bitmagnet-queue claim.rs (Held::end) and migration 45. The tests are in queue_pg/splits.rs.
+// Code: bitmagnet-queue claim.rs (Held::end) and migration 45. `spock test` picks the steps, and the real
+// code takes them on PostgreSQL, one statement at a time. More tests are in queue_pg/splits.rs.
 
 type Tx;
 
@@ -284,6 +285,35 @@ impl State {
         }
     }
 
+    // Two workers replace their jobs by each other's, and nobody asks for one before both have settled.
+    action next_of_two_splits(self) -> State {
+        if exists t: Tx {
+            self.tx[t] == Idle
+        } {
+            any t: Tx {
+                any job in self.rows.keys() {
+                    self.claims(t, job, (1..=JOBS) - {job.0})
+                }
+            }
+        } else {
+            any t: Tx {
+                self.settles(t)
+            }
+        }
+    }
+
+    // Whoever has a job asks for all.
+    action next_for_all(self) -> State {
+        any t: Tx {
+            any job in self.rows.keys() {
+                self.claims(t, job, 1..=JOBS)
+            },
+            self.asks(t),
+            self.settles(t),
+            self.commits(t),
+        }
+    }
+
     // In any group, somebody waits for nobody of the group. PostgreSQL would end one of them.
     fn nobody_waits_in_a_circle(self) -> Bool {
         all group in {t for t: Tx}.subsets() {
@@ -356,4 +386,92 @@ model the_settle_first_loses_nothing {
     const SETTLES = BeforeNewJobs;
     const NAMES_ITS_JOB = false;
     invariants = [State::all_that_is_asked_for_is_there];
+}
+
+// A worker asks for the job that it has, as it does if the torrents have changed since it read them.
+model a_job_in_its_own_place {
+    ..job_splits;
+    type Tx = {one, two};
+    const JOBS = 1;
+    const COPIES = 1;
+    next = State::next_for_all;
+}
+
+// Both workers have settled their jobs, and each waits for the other.
+model before_two_wait_for_each_other {
+    ..the_settle_first_loses_nothing;
+    type Tx = {one, two};
+    const COPIES = 1;
+    next = State::next_of_two_splits;
+    invariants = [State::nobody_waits_in_a_circle];
+    expect = invariant(State::nobody_waits_in_a_circle);
+}
+
+// The real code on PostgreSQL. It takes about one step in five that must be refused, such as an insert
+// that would wait for somebody. The seeds take every set of jobs that can wait at the start.
+test real_splits {
+    model = job_splits;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-job-splits.sh";
+    args = ["jobs=2", "copies=2", "crawler"];
+    seeds = 80;
+    steps = 30;
+    strategy = random;
+    disabled_every = 5;
+}
+
+test real_splits_of_three_jobs {
+    ..real_splits;
+    model = two_workers_and_three_jobs;
+    args = ["jobs=3", "copies=1"];
+    // It has no crawler.
+    coverage = partial;
+    seeds = 40;
+}
+
+test a_real_split_into_the_same_job {
+    ..real_splits;
+    model = a_job_in_its_own_place;
+    args = ["jobs=1", "copies=1"];
+    seeds = 4;
+    disabled_every = 0;
+}
+
+// With the statements as they were, somebody waits exactly where the model says so ...
+test before_with_the_settle_first {
+    ..real_splits;
+    model = the_settle_first_loses_nothing;
+    args = ["jobs=2", "copies=2", "crawler", "settles-first"];
+}
+
+// ... and so two of them wait for each other.
+test before_two_wait_for_each_other_for_real {
+    ..real_splits;
+    model = before_two_wait_for_each_other;
+    args = ["jobs=2", "copies=1", "settles-first"];
+    seeds = 4;
+    disabled_every = 0;
+    expect = invariant(State::nobody_waits_in_a_circle);
+}
+
+// Broken on purpose, so the tests must fail. A worker that settles its job first:
+test bug_real_split_settles_first {
+    ..real_splits;
+    args = ["jobs=2", "copies=2", "crawler", "settles-first"];
+    disabled_every = 0;
+    expect = refused_enabled;
+}
+
+// One that doesn't say which job is its own:
+test bug_real_split_does_not_name_its_job {
+    ..a_real_split_into_the_same_job;
+    args = ["jobs=1", "copies=1", "does-not-name-its-job"];
+    expect = diverges;
+}
+
+test bug_real_split_refuses_everything {
+    ..real_splits;
+    args = ["jobs=2", "copies=2", "crawler", "refuses-everything"];
+    expect = refused_enabled;
 }

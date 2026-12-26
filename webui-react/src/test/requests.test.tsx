@@ -216,11 +216,9 @@ describe("what Go is asked", () => {
     const dialog = within(await screen.findByRole("dialog"));
     click("Movies", dialog);
     click("Unknown", dialog);
-    const boxes = dialog.getAllByRole("checkbox");
-    // Match by local search, and accept.
-    fireEvent.click(boxes[1]);
-    fireEvent.click(boxes.at(-1)!);
-    fireEvent.click(dialog.getAllByRole("button").at(-1)!);
+    fireEvent.click(dialog.getByRole("checkbox", { name: "Match content by local search" }));
+    fireEvent.click(dialog.getByRole("checkbox", { name: /I understand/ }));
+    click("Enqueue jobs", dialog);
 
     expect(await requests("QueueEnqueueReprocessTorrentsBatch")).toMatchSnapshot();
   });
