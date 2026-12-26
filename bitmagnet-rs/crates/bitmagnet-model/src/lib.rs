@@ -22,8 +22,8 @@ mod time;
 mod torrent;
 
 pub use blob::{
-    deserialize_files, deserialize_files_bounded, serialize_files, BlobError, BlobFile,
-    DecodedFiles,
+    deserialize_files, deserialize_files_bounded, length_of_list, serialize_files, BlobError,
+    BlobFile, DecodedFiles, START_OF_LIST,
 };
 pub use content::{Content, ContentAttribute, ContentCollection, ContentRef, Date, TorrentContent};
 pub use enums::{file_extension_from_path, ContentType, FileType, FilesStatus, ParseEnumError};

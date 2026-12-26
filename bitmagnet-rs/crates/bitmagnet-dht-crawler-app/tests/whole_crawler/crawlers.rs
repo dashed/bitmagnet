@@ -2,6 +2,7 @@
 
 use std::net::{SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use bitmagnet_db::NEWEST_MIGRATION;
 
@@ -38,13 +39,18 @@ impl Crawler {
         Some(count.map_or(0, |count| count.parse().expect(count)))
     }
 
-    /// How often it has tried to save torrents, and there was no database, by its own count.
-    pub(crate) fn tries_without_database(&self) -> u64 {
-        assert_eq!(self.program, Program::Rust, "Go doesn't count that");
+    /// How long it has had torrents to save, and the database gave no answer, by its own account. That is
+    /// since its first try failed, whether it asked what may be saved, or saved.
+    pub(crate) fn cannot_save_for(&self) -> Duration {
+        assert_eq!(self.program, Program::Rust, "Go doesn't say that");
         // It answers 503 as long as the database is away.
         let (_, status) = get(self.status, "/status").expect("the crawler's status");
         let status: serde_json::Value = serde_json::from_str(&status).expect(&status);
-        (status["writes"]["torrent_writer_busy"].as_u64()).expect("the tries that failed")
+        let seconds = &status["writes"]["torrents_not_saved_for_seconds"];
+        if seconds.is_null() {
+            return Duration::ZERO;
+        }
+        Duration::from_secs_f64(seconds.as_f64().expect("seconds"))
     }
 }
 

@@ -19,10 +19,6 @@ bitmagnet-db stream_changed_torrents fetch_all
 bitmagnet-db stream_torrents_for_index fetch_all
 bitmagnet-db stream_torrents_for_index_info_hashes fetch_all
 bitmagnet-db stream_torrents_with_files fetch_all
-bitmagnet-dht-crawler blocked_torrents::filter acquire
-bitmagnet-dht-crawler pg_torrent_triage_lookup::lookup_db fetch_all
-bitmagnet-dht-crawler pg_torrent_triage_lookup::other_hash_db fetch_all
-bitmagnet-dht-crawler pg_torrent_v2_lookup::lookup_db fetch_all
 bitmagnet-graphql *  # goes away with https://github.com/dashed/bitmagnet/issues/44
 bitmagnet-parquet bitmagnet-parquet::prune_deleted_torrents_behind_base prune_deleted_torrents
 bitmagnet-processor bitmagnet-localsearch-replay::preflight fetch_all

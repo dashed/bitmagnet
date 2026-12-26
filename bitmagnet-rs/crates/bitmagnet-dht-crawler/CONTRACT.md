@@ -1110,10 +1110,10 @@ A busy peer was not asked. It gets a second turn after the other peers of the
 torrent, and if it is busy then too, it counts as `peer_occurrences_busy`, and not
 as a failed request.
 
-The requester accepts only `SocketAddr::V4`; IPv6 is rejected before socket
-construction. `Reach::Public.connect` in `bitmagnet-dht` opens the connection.
-It refuses an address that isn't public, enables `TCP_NODELAY` and zero linger,
-and only then connects, within the time for that. The requester does not
+Every peer has to pass the requester's `Door` of `bitmagnet-dht`. It refuses IPv6
+and each address that isn't public before there is a socket, and counts them. Only
+an address that has passed gets a connection, with `TCP_NODELAY` and zero linger,
+within the time for that. The requester does not
 resolve DNS. Every wire write uses `write_all`, so partial writes are
 completed and actual I/O failure is typed without reproducing Go's controlled
 short-writer panic.

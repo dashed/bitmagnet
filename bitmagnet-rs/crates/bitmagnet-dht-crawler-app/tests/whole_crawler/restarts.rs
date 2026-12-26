@@ -31,10 +31,12 @@ const A_SAVE_TAKES: Duration = Duration::from_secs(2);
 /// A crawler waits for at most a minute until it saves what it was given. If the database refuses the
 /// connection, Go gives that up within seconds.
 const SHORT: Duration = Duration::from_secs(75);
-/// Ours tries for 30 seconds each time. After this it has failed more than once.
+/// Long enough for several tries of ours.
 const LONG: Duration = Duration::from_secs(190);
-/// How often ours has to fail in the long outage. A crawler that gives up does so by then, as Go does.
-const FAILS: u64 = 3;
+/// How long ours has to say in the long outage that it can't save. It tries for 30 seconds each time, and
+/// waits for one second and then for two in between. So by then it has failed three times. A crawler that
+/// gives up does so by then, as Go does.
+const CANNOT_SAVE: Duration = Duration::from_secs(70);
 /// Something may be on its way for so long.
 const JUST_NOW: Duration = Duration::from_secs(1);
 /// A crawler waits for three batches, one after the other: 20, 60 and 60 seconds. The longest wait is
@@ -52,8 +54,8 @@ enum End {
     /// The server commits, and nobody is left who could hear that.
     KilledAfterCommit,
     /// `after` this time the database goes away, until it has something `overdue`: a torrent that the
-    /// crawler was given so long ago. In the [`LONG`] one, ours has failed [`FAILS`] times by then. Once the
-    /// database is back, the crawler has to save something, and is killed then.
+    /// crawler was given so long ago. In the [`LONG`] one, ours has also said for [`CANNOT_SAVE`] that it
+    /// can't save. Once the database is back, the crawler has to save something, and is killed then.
     LosesDatabase {
         after: Duration,
         overdue: Duration,
@@ -256,7 +258,7 @@ fn live(
                     let has_failed = || {
                         program == Program::Go
                             || overdue == SHORT
-                            || crawler.tries_without_database() >= FAILS
+                            || crawler.cannot_save_for() >= CANNOT_SAVE
                     };
                     match &owes {
                         None if lacks(overdue) && has_failed() => {

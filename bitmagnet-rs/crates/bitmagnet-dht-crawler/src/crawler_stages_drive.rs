@@ -26,8 +26,8 @@ use std::time::Duration;
 use bitmagnet_db::SaveError;
 use bitmagnet_dht::{
     dht_discovery_channel, dht_get_peers_channel_with_capacity, dht_info_hash_triage_channel,
-    dht_scrape_channel_with_capacity, DhtInfoHashTriageRequest, GetPeersResult,
-    GetPeersScrapeResult, Id20, RoutingNode, ScrapeBloomFilter,
+    dht_scrape_channel_with_capacity, DhtInfoHashTriageRequest, DhtOutboundRateLimiter, Door,
+    GetPeersResult, GetPeersScrapeResult, Id20, NotAsked, RoutingNode, ScrapeBloomFilter,
 };
 use bitmagnet_metainfo::{parse_info_bytes, Info, ParsedInfo};
 use bitmagnet_model::FilesStatus;
@@ -744,6 +744,7 @@ impl Crawler {
                 persist_torrent: torrent_stats,
                 persist_source: source_stats,
                 budget: Budget::new(HELD_LIMIT),
+                peers_not_asked: NotAsked::new(&DhtOutboundRateLimiter::new(), &Door::default()),
             },
             over,
             lifecycle,
@@ -1180,6 +1181,7 @@ impl Crawler {
             scrape: self.stats.scrape.snapshot(),
             persist_source: self.stats.persist_source.snapshot(),
             budget: self.stats.budget.stats(),
+            peers_not_asked: self.stats.peers_not_asked.snapshot(),
             places: self.stats.places(),
         }
     }

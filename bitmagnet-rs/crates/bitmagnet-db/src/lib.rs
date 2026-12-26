@@ -34,6 +34,7 @@ mod agg;
 mod bounded;
 mod changes;
 mod config;
+mod connection;
 mod deleted;
 mod error;
 mod goose;
@@ -61,7 +62,7 @@ pub use goose::{
 };
 pub use pauses::Pauses;
 pub use pool::{connect, ping};
-pub use racer::{Racer, Second, Statement};
+pub use racer::{Racer, Second, SecondEnds, Statement};
 pub use reader::{Reader, Snapshot};
 pub use save_error::{Means, SaveError};
 pub use save_in_parts::{CanSave, Ended, InTheWay, SaveInParts, SavesInParts};
