@@ -979,7 +979,7 @@ target = 5
 needs = ["[#247](https://github.com/dashed/bitmagnet/issues/247)", "[#248](https://github.com/dashed/bitmagnet/issues/248)"]
 
 [guarantee.only_in]
-'JobVerdict::(Complete|Split)\b' = ["bitmagnet-processor/src/bin/bitmagnet-process-torrent-batch.rs", "bitmagnet-queue/src/claim.rs", "bitmagnet-queue/src/plan_verdict.rs"]
+'JobVerdict::(Complete|Split)\b' = ["bitmagnet-queue/src/claim.rs", "bitmagnet-queue/src/plan_verdict.rs"]
 
 [guarantee.states]
 "proof bitmagnet_job_plan.nothing_is_lost_after_a_write" = "After a write each name in the job has one fate. It is saved, deleted or gone exactly if the worker saw that, and any other is in exactly one job that follows, or in the job itself"
@@ -1196,10 +1196,12 @@ promise = "A job whose process has died pauses before it runs again, so the othe
 owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/started.rs", "bitmagnet-rs/crates/bitmagnet-queue/src/claim.rs", "migrations/00046_queue_job_starts.sql"]
 spec = ["docs/dev/rust-rewrite/spec/lost_claims.spock"]
 programs = ["bitmagnet-processor"]
-levels = [1, 2]
-evidence = ["model lost_claims::*", "test queue_pg::lost_claims::*"]
+levels = [1, 2, 3]
+evidence = ["model lost_claims::*", "driver lost_claims::*", "test queue_pg::lost_claims::*"]
+planted = ["planted/lost-claims.toml"]
+state = "The two-worker driver covered all 11 actions in 12 runs. A separate failure followed by a stop covered all four steps. The [seven planted faults](https://github.com/dashed/bitmagnet/actions/runs/51932358122/job/160566679686) produced all 13 predicted failures."
 bounds = "Three jobs and two workers. Pauses are counted in claims of others, up to 2, and up to 4 with two jobs that are lost each time."
-missing = "A run of the driver with two real workers (`drive-lost-claims.sh`), for level 3. A handler whose session has ended goes on without its row. If its process dies after that, nobody sees it: at most one death for each ended session. If the claim of a living worker fails, it takes back its note on another connection. If it can't, or another worker is faster, or the note arrives only after a stop has taken it back, the job pauses once for nothing. A crash of PostgreSQL empties the table of the notes. The worker in Go writes no notes."
+missing = "A handler whose session has ended goes on without its row. If its process dies after that, nobody sees it: at most one death for each ended session. If the claim of a living worker fails, it takes back its note on another connection. If it can't, or another worker is faster, or the note arrives only after a stop has taken it back, the job pauses once for nothing. A crash of PostgreSQL empties the table of the notes. The worker in Go writes no notes."
 change = "None."
 technique = "Spock drives the real worker, whose process is ended during a job."
 accept = "The driver agrees with the model, and refuses a worker without the pause, one whose handler doesn't wait for the note, and one that leaves its note at a stop."
