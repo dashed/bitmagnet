@@ -2,9 +2,9 @@
 -- +goose StatementBegin
 
 -- Lets a worker ask for new jobs before it ends the one that it has claimed.
--- ensure_process_torrent_jobs of migration 43 gets a last argument for it: the ID
--- of the claimed job, which counts as one that runs. Without it, the function does
--- what it did.
+-- ensure_process_torrent_jobs of migration 43 gets a last argument for it: the
+-- fingerprint of the claimed job, which counts as one that runs. Without it, the
+-- function does what it did.
 --
 -- A worker that replaces its job had to end it first. Until then the function took
 -- the job for one that waits, because SKIP LOCKED does not pass over a row that its
@@ -18,6 +18,8 @@
 --
 -- The claimed job is only left out of the look for a job that waits. Its
 -- fingerprint is taken, so a new job like it is a copy with another one.
+-- A fingerprint is enough to know it: no two jobs that wait or run have the same.
+-- The ID would do too, but not every caller may read that column.
 --
 -- Whoever has claimed a job and leaves the argument out loses the new job, without
 -- an error. So a worker has to end its job here or name it.
@@ -38,7 +40,7 @@ CREATE FUNCTION public.ensure_process_torrent_jobs(
   job_max_retries integer[],
   shared_created_at timestamptz,
   due_now boolean DEFAULT false,
-  claimed text DEFAULT NULL
+  claimed_fingerprint text DEFAULT NULL
 )
 RETURNS bigint
 LANGUAGE plpgsql
@@ -183,7 +185,7 @@ BEGIN
           FROM public.queue_jobs
           WHERE fingerprint = ANY (copies)
             AND status IN ('pending', 'retry')
-            AND id IS DISTINCT FROM claimed
+            AND fingerprint IS DISTINCT FROM claimed_fingerprint
           ORDER BY run_after
           LIMIT 1
           FOR UPDATE SKIP LOCKED
@@ -221,7 +223,7 @@ BEGIN
           FROM public.queue_jobs
           WHERE fingerprint = ANY (copies)
             AND status IN ('pending', 'retry')
-            AND id IS DISTINCT FROM claimed
+            AND fingerprint IS DISTINCT FROM claimed_fingerprint
           ORDER BY run_after
           LIMIT 1
           FOR SHARE SKIP LOCKED

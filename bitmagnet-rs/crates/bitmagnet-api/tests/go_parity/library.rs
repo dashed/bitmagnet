@@ -242,7 +242,7 @@ fn files(g: &mut Source) -> Files {
         }
     }
     let number = u32::try_from(stored.len()).expect("a few");
-    match g.int(0..=7_u32) {
+    match g.int(0..=8_u32) {
         0 => Files {
             status: "no_info",
             count: None,
@@ -268,6 +268,12 @@ fn files(g: &mut Source) -> Files {
             status: "multi",
             count: Some(number + 1000),
             stored: Vec::new(),
+        },
+        // Only the list says how many there are.
+        5 => Files {
+            status: "multi",
+            count: None,
+            stored,
         },
         _ => Files {
             status: "multi",

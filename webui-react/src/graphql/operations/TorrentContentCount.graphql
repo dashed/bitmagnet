@@ -1,0 +1,8 @@
+query TorrentContentCount {
+  torrentContent {
+    search(input: { cached: true, hasNextPage: false, limit: 1, page: 1, totalCount: true }) {
+      totalCount
+      totalCountIsEstimate
+    }
+  }
+}

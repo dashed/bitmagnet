@@ -135,6 +135,19 @@ pub fn deserialize_files_bounded(
     })
 }
 
+/// How much of a list [`length_of_list`] needs, in bytes: a frame's header of ZSTD, and its first
+/// block with its header. No block is larger than 128 KiB.
+pub const START_OF_LIST: usize = 18 + 3 + 128 * 1024;
+
+/// How many files a list has, from its first [`START_OF_LIST`] bytes. It begins with that number, so
+/// nothing else is unpacked, however long it is. Nothing here checks that so many files follow.
+pub fn length_of_list(start: &[u8]) -> Result<u32, BlobError> {
+    let mut decoder = zstd::stream::read::Decoder::new(start)?;
+    decoder.window_log_max(window_log_for_limit(1))?;
+    let length = rmp::decode::read_array_len(&mut decoder);
+    Ok(length.map_err(rmp_serde::decode::Error::from)?)
+}
+
 fn read_decompressed_bounded<R: Read>(reader: &mut R, limit: usize) -> Result<Vec<u8>, BlobError> {
     const CHUNK_BYTES: usize = 64 * 1024;
 
@@ -326,6 +339,37 @@ mod tests {
         let blob = serialize_files(&sample()).unwrap();
         // Standard ZSTD magic number 0x28B52FFD (little-endian on the wire).
         assert_eq!(&blob[..4], &[0x28, 0xb5, 0x2f, 0xfd]);
+    }
+
+    #[test]
+    fn the_start_of_a_list_says_how_long_it_is() {
+        // The number takes 1, 3 or 5 bytes.
+        for length in [0, 1, 15, 16, 65_535, 65_536, 200_000] {
+            let file = |index| BlobFile {
+                index,
+                // Hardly compressible, so that a long list has many blocks.
+                path: format!(
+                    "{:016x}",
+                    u64::from(index).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ),
+                extension: String::new(),
+                size: 1,
+            };
+            let list = serialize_files(&(0..length).map(file).collect::<Vec<_>>()).unwrap();
+            let start = &list[..list.len().min(START_OF_LIST)];
+            assert_eq!(length_of_list(start).unwrap(), length, "{length} files");
+            assert_eq!(list.len() > START_OF_LIST, length > 15_000, "{length}");
+        }
+    }
+
+    #[test]
+    fn what_is_no_list_has_no_length() {
+        let no_array = zstd::encode_all([0x81, 0xa1].as_slice(), ZSTD_LEVEL).unwrap();
+        // The headers of the frame and of its first block, and nothing of what is in it.
+        let cut = &serialize_files(&sample()).unwrap()[..9];
+        for start in [b"".as_slice(), b"not a zstd frame", &no_array, cut] {
+            assert!(length_of_list(start).is_err(), "{start:?}");
+        }
     }
 
     #[test]

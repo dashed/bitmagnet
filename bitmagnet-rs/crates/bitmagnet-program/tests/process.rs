@@ -1,14 +1,19 @@
 //! Real processes with real signals: what a service manager sees of a program.
 
-use std::io::{BufRead as _, BufReader, Lines};
-use std::net::SocketAddr;
+#[allow(dead_code)] // The program of these tests is the test itself, and `Running` is for others.
+mod support;
+
+use std::io::{BufRead as _, BufReader, Lines, Read as _, Write as _};
+use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use bitmagnet_program::{run, Ended, Program, StopLimit, Work};
+use support::{a_free_address, get};
 
 const KIND: &str = "BITMAGNET_TEST_PROGRAM";
 const HTTP: &str = "BITMAGNET_TEST_PROGRAM_HTTP";
+const METRICS: &str = "BITMAGNET_METRICS_ADDR";
 /// Of a stop. The work has all but five seconds of it.
 const LIMIT: Duration = Duration::from_secs(100);
 
@@ -41,6 +46,18 @@ fn main() -> anyhow::Result<Ended> {
         (
             "without_its_address_a_program_starts_nothing",
             without_its_address_a_program_starts_nothing,
+        ),
+        (
+            "nobody_answers_who_asks_for_the_metrics_at_the_very_end",
+            nobody_answers_who_asks_for_the_metrics_at_the_very_end,
+        ),
+        (
+            "a_connection_that_is_closed_without_a_byte_is_no_answer",
+            a_connection_that_is_closed_without_a_byte_is_no_answer,
+        ),
+        (
+            "a_part_of_an_answer_is_an_error",
+            a_part_of_an_answer_is_an_error,
         ),
     ] {
         test();
@@ -87,14 +104,16 @@ struct Running {
 
 impl Running {
     fn start(kind: &str) -> Self {
-        Self::start_on(kind, "127.0.0.1:0".parse().unwrap())
+        Self::start_with(kind, &[])
     }
 
-    fn start_on(kind: &str, http: SocketAddr) -> Self {
+    fn start_with(kind: &str, more: &[(&str, SocketAddr)]) -> Self {
+        let more = more.iter().map(|(name, value)| (name, value.to_string()));
         let mut child = Command::new(std::env::current_exe().unwrap())
             .env(KIND, kind)
-            .env(HTTP, http.to_string())
-            .env_remove("BITMAGNET_METRICS_ADDR")
+            .env(HTTP, "127.0.0.1:0")
+            .env_remove(METRICS)
+            .envs(more)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -167,6 +186,50 @@ fn work_that_ends_by_itself_fails() {
 #[expect(clippy::disallowed_types, reason = "the address stays taken")]
 fn without_its_address_a_program_starts_nothing() {
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let program = Running::start_on("work-waits", taken.local_addr().unwrap());
+    let program = Running::start_with("work-waits", &[(HTTP, taken.local_addr().unwrap())]);
     assert_eq!(program.exit_code(), Some(1));
+}
+
+/// Its metrics are the last thing that a program ends, and it waits for nobody who reads them.
+fn nobody_answers_who_asks_for_the_metrics_at_the_very_end() {
+    let metrics = a_free_address();
+    let mut program = Running::start_with("work-waits", &[(METRICS, metrics)]);
+    program.says("starting");
+    program.says("working");
+    // It hasn't said anything yet when the end comes, however slow the program is.
+    let mut late = TcpStream::connect(metrics).unwrap();
+    program.signal();
+    assert_eq!(program.exit_code(), Some(0));
+    let mut answer = Vec::new();
+    // It is an error if the program had not even taken the connection yet.
+    let _ = late.read_to_end(&mut answer);
+    assert_eq!(answer, b"");
+}
+
+/// The address of a server that reads one request, says this and closes the connection.
+#[expect(clippy::disallowed_types, reason = "the listener is the server")]
+fn a_server_that_only_says(answer: &'static [u8]) -> SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        // The request comes in one piece.
+        assert!(stream.read(&mut [0; 1024]).unwrap() > 0);
+        stream.write_all(answer).unwrap();
+    });
+    address
+}
+
+fn a_connection_that_is_closed_without_a_byte_is_no_answer() {
+    assert_eq!(get(a_server_that_only_says(b""), "/"), None);
+}
+
+fn a_part_of_an_answer_is_an_error() {
+    let whole = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nwell";
+    let answer = get(a_server_that_only_says(whole), "/");
+    assert_eq!(answer, Some((200, "well".to_owned())));
+    for part in [&whole[..9], &whole[..30], &whole[..whole.len() - 1]] {
+        let address = a_server_that_only_says(part);
+        assert!(std::panic::catch_unwind(|| get(address, "/")).is_err());
+    }
 }

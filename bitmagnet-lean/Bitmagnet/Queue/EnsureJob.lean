@@ -38,8 +38,8 @@ inductive Refusal where
   | copies | rounds
   deriving DecidableEq, Repr
 
-/-- When a job that waits has its turn: whether it is `pending`, which goes before each `retry`, and
-its columns `retries`, `run_after` and `priority`, of which the lowest goes first. -/
+/-- The state of a waiting job. The worker takes due jobs in order of pending before retry,
+then priority and run_after. The retry count records how many tries it has used. -/
 structure Turn where
   isPending : Bool
   retries : Nat
@@ -48,7 +48,8 @@ structure Turn where
   deriving DecidableEq
 
 /-- What a call wants: a job for this payload. With `dueNow`, one that has its turn as early as a new one.
-`claimed` names a job that doesn't count as one that waits. -/
+`claimed` names a job that doesn't count as one that waits. Migration 45 names that row by
+fingerprint while the caller still holds it active. Active fingerprints are unique. -/
 structure Ask (P : Type) where
   payload : P
   runAfter : Nat

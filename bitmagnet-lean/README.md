@@ -107,9 +107,9 @@ copy of the handler's, because the real one asks PostgreSQL. `drive-batch-worker
 
 ## A job reads each change
 
-Whoever changes a torrent calls `ensure_process_torrent_jobs` in the same transaction. The promise is that once
-this transaction has committed, a job reads the change. Workers and other callers go on all the time, so the
-definition has two parts:
+Whoever changes a torrent calls `ensure_process_torrent_jobs` in the same transaction. When it commits, a job
+for each requested payload must be waiting. A worker can claim that job only after the commit. The model
+covers a call both on its own and alongside other transactions.
 
 - `Step` is one statement of any transaction, or a part of one: a call, a worker, or the cleanup. A `Run` is any
   number of steps, by any number of transactions, in any order that the rules of PostgreSQL allow.
@@ -124,9 +124,10 @@ definition has two parts:
   has at the commit what a new one would have: it is pending with all its tries, and due no later and with no
   worse priority than the call said. That stays so until a worker claims it. If the call names the job that its own
   worker has claimed, the one that waits is another.
-- **`only_a_retry_or_due_now_moves_a_job`.** Only two things give a job that is there another turn: the worker that
-  puts it back as `retry`, and a call with `due_now` for its payload. So a call without it leaves a job that failed
-  waiting for as long as its worker said. A call with it never makes a job that waits later.
+- **`only_a_retry_or_due_now_moves_a_job`.** In this model, a worker that returns a claimed job or
+  a call with `due_now` may change an existing turn. The return is `retry` in Lean. It supplies the next
+  turn, which can include a delay with the same status and retry count. A call without `due_now` leaves
+  the turn as the worker set it. A call with it never makes a waiting job later.
 - **It isn't empty.** `a_call_adds_the_job`, `a_call_locks_a_job_that_waits`, `a_call_pulls_a_job_that_waits` and
   `a_call_adds_a_copy` each show a call that commits. In `a_worker_names_its_job_and_adds_a_copy` a worker puts its
   own job back: it adds number 2, and then ends the one that it has claimed.
@@ -145,8 +146,10 @@ definition has two parts:
   numbers active, and that passed over every job it saw. It passes over a job only while another transaction runs
   it or gives it another turn, or when it has ended, or if the call names it. With `due_now`, also while another call
   holds it.
-- **`a_call_alone`.** A call that nobody disturbs adds what `alone` says, or raises the error that it says. The theorem
-  isn't about the turns, only the comparison is.
+- **`a_call_alone`.** Suppose only this call takes steps. No open transaction has added a job or changed a turn.
+  The caller has either claimed no job or named its one unsettled claim. With `due_now`, no other transaction
+  holds a job `FOR SHARE`. If the call returns or raises an error, `alone` predicts the jobs it adds or the error
+  it raises. The comparison also checks the turns.
 
 **Not true**, each shown by a `known_limit_` theorem:
 
@@ -161,8 +164,9 @@ it runs beside the job that was there. `known_limit_the_older_answer_can_win` in
 [`same_torrent.spock`](../docs/dev/rust-rewrite/spec/same_torrent.spock) shows it, and #48 is about the fix.
 One worker that runs one job at a time doesn't have the problem.
 
-**What it says about time: only when a job is due.** No theorem says that a worker ever claims the job. Without
-`due_now`, one that has failed may wait for hours. One that has used up its tries ends as `failed`.
+**When a job is due.** The bound with `due_now` is the requested `run_after`. The job is due by the commit
+if that time has passed on the database clock. No theorem says that a worker ever claims or reads the job.
+Without `due_now`, a job that has failed may wait for hours. One that has used up its tries ends as `failed`.
 
 ### What it assumes
 
@@ -242,7 +246,10 @@ The gaps:
   [`job_splits.spock`](../docs/dev/rust-rewrite/spec/job_splits.spock) is about that. In Lean, a step that would wait
   can't be taken, and no theorem says that a call comes to its end.
 - **Which of several jobs that wait is taken.** The function takes the one that is due first. In `Step` it is any of
-  them. `alone` has the rule, and the comparison checks it.
+  them. The comparison gives copies of a payload distinct times. On a tie for first place, `pull` in `alone`
+  updates every tied job and PostgreSQL updates just one.
+  The PostgreSQL test `a_user_makes_one_of_two_tied_copies_due` checks both allowed winners and
+  requires exactly one reset after commit.
 - **Rights, the most tries that a job may have**, and the count that the function returns.
 - **A deadline.** A job that is past its own ends as `failed` when a worker claims it, and `due_now` doesn't move a
   deadline. No producer sets one, so the theorems are about jobs without. The comparison checks that the function sets
@@ -252,11 +259,16 @@ The gaps:
 
 **The comparison** makes 3,000 queues with Ephyra: up to five copies of four payloads, some of them waiting, some
 claimed by a worker, some held by another caller, some in `retry`, some ended, and now and then the full hundred.
-Half of the calls ask with `due_now`, and some name a job that their own transaction has claimed. Lean's program only
-hears that a look passes over such a job, and not which one it is. In most of them the two limits in the function are lower, which is the only
-change to it. After each call these must be as in Lean: the jobs that it added or the error, and the queue after the
-end, with the state, the tries, the time and the priority of each job. Each payload must also have a job that no other
-session can claim before the commit.
+Half of the calls ask with `due_now`, and some name a job that their own transaction has claimed. For such a call,
+the comparison locks the active row and passes its fingerprint. Among active rows the fingerprint identifies
+one row. The caller keeps its lock and settles the job only after the call. The comparison also tries
+`due_now` while a different caller holds a job `FOR SHARE`, outside the assumptions of `a_call_alone`.
+In both cases the program is told that the look passes over the job.
+
+Most cases lower the two limits in the function, its only change. The comparison checks the added jobs or
+the error, then the state, tries, time in hours and priority of each job after commit or rollback. Before a
+successful commit it also checks that each requested payload has a newly added job or one held against
+another session's claim.
 
 ## A torrent is written only as it was read
 

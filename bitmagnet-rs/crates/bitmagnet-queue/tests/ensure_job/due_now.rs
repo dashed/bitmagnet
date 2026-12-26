@@ -197,6 +197,37 @@ async fn the_crawler_leaves_a_job_as_it_is() {
     database.drop().await;
 }
 
+/// A tie can go either way. Only the chosen copy gets its tries back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL"]
+async fn a_user_makes_one_of_two_tied_copies_due() {
+    let database = Database::copy("due_tie").await;
+    let job = job(&list(&[A]));
+    for number in [1, 2] {
+        add_failed(&database, &job, number).await;
+    }
+    sqlx::query("UPDATE queue_jobs SET run_after = now() + interval '6 hours'")
+        .execute(&database.pool)
+        .await
+        .unwrap();
+
+    let mut transaction = database.pool.begin().await.unwrap();
+    ensure_due_now(&mut transaction, slice::from_ref(&job))
+        .await
+        .unwrap();
+    for number in [1, 2] {
+        assert_eq!(row(&database, &job, number).await, failed());
+    }
+    transaction.commit().await.unwrap();
+    let rows = [row(&database, &job, 1).await, row(&database, &job, 2).await];
+    assert!(
+        rows == [new(), failed()] || rows == [failed(), new()],
+        "a tie must make exactly one job due, got {rows:?}"
+    );
+    assert_eq!(database.active_jobs().await.len(), 2);
+    database.drop().await;
+}
+
 /// A job that is due already, and comes first, does not get behind others.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL"]

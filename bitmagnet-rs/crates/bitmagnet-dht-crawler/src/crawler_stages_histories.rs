@@ -267,11 +267,22 @@ impl Run {
     }
 
     fn answer(&mut self, question: Question, how: How) -> Result<(), Refusal> {
-        let (action, args) = question.answer(how);
+        let (mut action, mut args) = question.answer(how);
         let batch = self.crawler.asks(question.stage);
+        let are_several = batch.as_array().unwrap().len() > 1;
+        if are_several && (question.stage, how) == ("SaveTorrent", How::Otherwise) {
+            (action, args) = ("halves", json!([]));
+        }
         if !self.take(action, &args)? {
             let reason = format!("a question of {} takes no answer", question.stage);
             return Err(Refusal::new(reason, format!("{question:?}")));
+        }
+        if action == "halves" {
+            let asked = self.crawler.asks("SaveTorrent");
+            self.seen.mark(
+                asked.as_array().unwrap().len() == 1,
+                "torrents in doubt are halved",
+            );
         }
         let batch = batch.as_array().unwrap();
         if question.stage == "Triage" {
@@ -505,8 +516,50 @@ fn every_history_of_the_crawler_is_one_of_the_model() {
         "a stop from inside",
         "the time is up",
         "the time is up while the database writes",
+        "torrents in doubt are halved",
     ];
     assert_seen(&report, labels.map(|label| (label, 1)));
+}
+
+const GAVE_UP: &str =
+    r#"the model refuses "halves", Fields({"asks", "ended", "taken", "working"})"#;
+
+/// Ephyra, seed 20261224, history 62. The model used to end both torrents at once.
+/// The same history has to distinguish the two crawlers even if the generator changes.
+#[test]
+fn a_lost_reply_leaves_two_halves_to_ask_about() {
+    use How::{Otherwise, Well};
+    use Move::{Answer, Offer};
+
+    let history = History {
+        has_room_for_two: true,
+        silent: BTreeSet::from([0]),
+        moves: vec![
+            Offer,
+            Offer,
+            Offer,
+            Answer(0, Well),
+            Offer,
+            Answer(0, Well),
+            Answer(0, Well),
+            Answer(0, Well),
+            Answer(0, Well),
+            Offer,
+            Answer(0, Well),
+            Answer(0, Well),
+            Offer,
+            Answer(7, Well),
+            Answer(3, Otherwise),
+        ],
+    };
+    let models = Models::open();
+    models
+        .judge(&history, None)
+        .expect("both halves get a turn");
+    let refusal = models
+        .judge(&history, Some("gives-up-in-doubt"))
+        .expect_err("the crawler gave up both torrents");
+    assert_eq!(refusal.reason(), GAVE_UP, "{}", refusal.shown());
 }
 
 /// The driver can break the crawler on purpose. Each of these is found, and for its own
@@ -548,6 +601,7 @@ fn histories_find_each_broken_crawler() {
             "only-a-signal-starts-the-clock",
             r#"the model refuses "stop", Fields({"clock_runs"})"#,
         ),
+        ("gives-up-in-doubt", GAVE_UP),
     ] {
         let report = bitmagnet_campaign::run_for(
             reason,

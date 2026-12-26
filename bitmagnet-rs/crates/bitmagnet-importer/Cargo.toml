@@ -9,19 +9,26 @@ publish = false
 description = "Loads torrents from outside, such as the dump of another tracker."
 
 [dependencies]
+bitmagnet-db = { path = "../bitmagnet-db" }
 bitmagnet-import-lines = { path = "../bitmagnet-import-lines" }
 bitmagnet-model = { path = "../bitmagnet-model" }
 # The worker's own reader of hints, so that none is saved which it can't read.
 bitmagnet-processor = { path = "../bitmagnet-processor" }
+bitmagnet-program = { path = "../bitmagnet-program" }
+bitmagnet-queue = { path = "../bitmagnet-queue" }
 bitmagnet-release = { path = "../bitmagnet-release" }
 anyhow.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 clap.workspace = true
+futures.workspace = true
 hex.workspace = true
 serde.workspace = true
 # Each value of a line keeps its text until its field is known.
 serde_json = { workspace = true, features = ["raw_value"] }
+sqlx.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
 
 [[bin]]
 name = "bitmagnet-import"

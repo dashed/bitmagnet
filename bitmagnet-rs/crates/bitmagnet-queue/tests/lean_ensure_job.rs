@@ -1,13 +1,14 @@
 //! A call of `ensure_process_torrent_jobs` does what its Lean definition does.
 //!
 //! The theorem `a_call_alone` in `bitmagnet-lean/Bitmagnet/Queue/EnsureJob.lean`
-//! says what a call adds, or which error it raises, if nobody else does anything
-//! meanwhile. Here that definition runs as a program beside the real call, on
+//! predicts added jobs or errors for an isolated call under the assumptions
+//! in that file. Here the definition runs as a program beside the real call on
 //! generated queues: jobs that wait, that run, that another caller holds, that have
 //! failed once, that have ended, and as many copies as a payload may have. Half of
 //! the calls ask with `due_now`, and some name a job that their own transaction has
-//! claimed. The limits are small in most of them, by a change of
-//! the two constants in the function.
+//! claimed. The comparison also tries a case outside the theorem, where a
+//! different caller holds a row FOR SHARE during a due_now call. The look
+//! skips that row. Most cases lower the two limits in the function.
 //!
 //! The other theorems are about calls and workers that take their steps at any
 //! moment. Nothing here compares those. `ensure_job.spock` and its driver do.
@@ -422,8 +423,8 @@ impl Sessions {
             .await?;
         let jobs: Vec<_> = case.asked.iter().map(|payload| job(*payload)).collect();
         let result = if let Some(row) = case.named() {
-            let id: String = sqlx::query_scalar(AssertSqlSafe(format!(
-                "SELECT id FROM queue_jobs WHERE fingerprint = $1 AND {ACTIVE} FOR UPDATE"
+            let claimed: String = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT fingerprint FROM queue_jobs WHERE fingerprint = $1 AND {ACTIVE} FOR UPDATE"
             )))
             .bind(numbered(row.payload, row.number))
             .fetch_one(&mut *caller)
@@ -433,7 +434,7 @@ impl Sessions {
             sqlx::query(
                 "SELECT public.ensure_process_torrent_jobs(\
                    $1, array_fill(now(), ARRAY[cardinality($1)]), $2, \
-                   array_fill(2, ARRAY[cardinality($1)]), now(), due_now => $3, claimed => $4)",
+                   array_fill(2, ARRAY[cardinality($1)]), now(), due_now => $3, claimed_fingerprint => $4)",
             )
             .bind(
                 jobs.iter()
@@ -442,7 +443,7 @@ impl Sessions {
             )
             .bind(jobs.iter().map(|job| job.priority).collect::<Vec<_>>())
             .bind(case.due_now)
-            .bind(id)
+            .bind(claimed)
             .execute(&mut *caller)
             .await
             .map(drop)

@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::str::FromStr as _;
 
 use bitmagnet_blocking::delete_and_block;
+use bitmagnet_commit_trace::observer::Observer;
 use bitmagnet_crawler_network::{At, World};
 use bitmagnet_model::{deserialize_files, InfoHash};
 use serde_json::{json, Value};
@@ -82,6 +83,12 @@ impl Database {
     async fn manage(&self, sql: String) {
         let mut admin = (PgConnection::connect_with(&self.server).await).expect("connect");
         (sqlx::raw_sql(AssertSqlSafe(sql)).execute(&mut admin).await).expect("copy or drop it");
+    }
+
+    /// Writes down every commit from now on.
+    pub(crate) async fn observe(&self, tables: &[&str]) -> Observer {
+        let observer = Observer::start(&self.address(self.server()), &self.name, tables).await;
+        observer.expect("watch the commits")
     }
 
     /// The server that all databases of the test are on.

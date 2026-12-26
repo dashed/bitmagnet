@@ -18,7 +18,7 @@ pub const MANIFEST_FILE_NAME: &str = "manifest.json";
 
 /// Observation outcomes. Exactly one of `response` / `error` is populated.
 pub const OUTCOME_OK: &str = "ok";
-pub const OUTCOME_ERROR: &str = "error";
+pub(crate) const OUTCOME_ERROR: &str = "error";
 
 /// The tape header, written alongside the records.
 #[derive(Clone, Debug, Serialize)]

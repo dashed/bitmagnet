@@ -5,6 +5,10 @@
 cargo = "-p bitmagnet-queue --test lean_batch_planner"
 helpers = { BITMAGNET_LEAN_BATCH_PLANNER = "lean-batch-planner" }
 
+[programs.queue_pg]
+cargo = "-p bitmagnet-queue --test queue_pg"
+databases = { BITMAGNET_QUEUE_TEST_DATABASE_URL = "bitmagnet_queue_test" }
+
 [[bugs]]
 name = "the job of a page is dropped"
 file = "crates/bitmagnet-queue/src/batch.rs"
@@ -102,7 +106,7 @@ page_size: message.chunk_size,
                 chunk_size: message.batch_size,''' },
 ]
 caught_by = [
-  { program = "planner", test = "each_call_does_what_the_lean_definition_does", property = "batch_planner", message = "differs at shouldQuery: " },
+  { program = "planner", test = "each_call_does_what_the_lean_definition_does", property = "batch_planner", message = 'differs at error: "", and in Lean null' },
 ]
 
 [[bugs]]
@@ -193,8 +197,32 @@ caught_by = [
 name = "the default page size is 1,000"
 file = "crates/bitmagnet-queue/src/message.rs"
 edits = [
-  { old = "params.batch_size = 100;", new = "params.batch_size = 1000;" },
+  { old = "params.batch_size = MOST_TORRENTS_PER_JOB;", new = "params.batch_size = 1000;" },
 ]
 caught_by = [
   { program = "planner", test = "each_call_does_what_the_lean_definition_does", property = "batch_planner", message = "differs at wouldMake.jobs[0].payload.batchSize: 1000, and in Lean 100" },
+]
+
+[[bugs]]
+name = "a batch decides how large its jobs are"
+file = "crates/bitmagnet-queue/src/batch_handler.rs"
+edits = [
+  { old = "message.batch_size = message.batch_size.min(MOST_TORRENTS_PER_JOB);", new = "message.batch_size = message.batch_size.max(1);" },
+]
+caught_by = [
+  { program = "queue_pg", test = "a_batch_makes_no_job_with_more_than_100_torrents", message = "left: [250]" },
+]
+
+[[bugs]]
+name = "a batch that asks for larger jobs ends after the first one, and leaves the rest to another batch"
+file = "crates/bitmagnet-queue/src/batch_handler.rs"
+edits = [
+  { old = "message.batch_size = message.batch_size.min(MOST_TORRENTS_PER_JOB);", new = """
+if message.batch_size > MOST_TORRENTS_PER_JOB {
+            message.batch_size = MOST_TORRENTS_PER_JOB;
+            message.chunk_size = MOST_TORRENTS_PER_JOB;
+        }""" },
+]
+caught_by = [
+  { program = "queue_pg", test = "a_batch_makes_no_job_with_more_than_100_torrents", message = "left: [100]" },
 ]

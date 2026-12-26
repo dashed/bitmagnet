@@ -13,16 +13,17 @@ mod consume;
 
 use bitmagnet_queue::worker::{work, Event, Pace, QueueWork, WorkerCounts};
 use bitmagnet_queue::{
-    fingerprint, new_queue_job, ActiveJobInsertReceipt, AdmittedConsumeOutcome, Claim, Cleanup,
-    ConsumeOutcome, DequeuedJob, JobVerdict, PreparedQueueJob, ProcessTorrentAdmission, ProtocolId,
-    QueueJob, QueueJobOptions, QueueJobStatus, QueuePgError, QueueStore, PROCESS_TORRENT,
+    ensure_jobs_after_commit, ensure_jobs_due_now, fingerprint, new_queue_job, process_torrent_job,
+    ActiveJobInsertReceipt, AdmittedConsumeOutcome, Claim, Cleanup, ConsumeOutcome, DequeuedJob,
+    JobVerdict, PreparedQueueJob, ProcessTorrentAdmission, ProcessTorrentParams, ProtocolId,
+    QueueJobOptions, QueueJobStatus, QueuePgError, QueueStore, PROCESS_TORRENT,
     PROCESS_TORRENT_BATCH, PROCESS_TORRENT_SHADOW,
 };
 use chrono::Utc;
 use consume::{consume_one, consume_process_torrent};
 use prometheus::Encoder as _;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{PgPool, Row};
+use sqlx::{Connection as _, PgPool, Row};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Mutex};
@@ -31,6 +32,8 @@ use tokio::sync::{oneshot, Mutex};
 mod errors;
 #[path = "queue_pg/rights.rs"]
 mod rights;
+#[path = "rights/mod.rs"]
+mod rights_of;
 #[path = "queue_pg/splits.rs"]
 mod splits;
 
@@ -477,6 +480,46 @@ async fn a_leftover_job_does_not_stop_the_rest_of_a_batch() {
         .expect("read the leftover"),
         hashes[2..3]
     );
+}
+
+/// A batch that asks for 250 torrents per job gets three jobs, and each torrent is in one of them.
+#[tokio::test]
+#[ignore = "requires BITMAGNET_QUEUE_TEST_DATABASE_URL pointing at a disposable, fully migrated PostgreSQL"]
+async fn a_batch_makes_no_job_with_more_than_100_torrents() {
+    let pool = connect().await;
+    reset(&pool).await;
+    let hashes: Vec<_> = (1..=250).map(|value| format!("{value:040x}")).collect();
+    for hash in &hashes {
+        seed_torrent(&pool, hash).await;
+    }
+    let payload = serde_json::json!({
+        "InfoHashGreaterThan": "0".repeat(40),
+        "UpdatedBefore": "2100-01-01T00:00:00Z",
+        "ChunkSize": 10_000,
+        "BatchSize": 250
+    });
+    let report = QueueStore::new(pool.clone())
+        .handle_process_torrent_batch_payload(&payload.to_string())
+        .await
+        .expect("handle the batch");
+    let payloads = sqlx::query_scalar::<_, String>(
+        "SELECT payload::text FROM queue_jobs WHERE queue = 'process_torrent' \
+         ORDER BY payload->'InfoHashes'->>0",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read the jobs");
+    let jobs: Vec<Vec<String>> = payloads
+        .iter()
+        .map(|payload| {
+            let payload: serde_json::Value = serde_json::from_str(payload).expect("JSON");
+            serde_json::from_value(payload["InfoHashes"].clone()).expect("a list of hashes")
+        })
+        .collect();
+    let sizes: Vec<_> = jobs.iter().map(Vec::len).collect();
+    assert_eq!(sizes, [100, 100, 50]);
+    assert_eq!(jobs.concat(), hashes);
+    assert!(report.done, "{report:?}");
 }
 
 #[tokio::test]
@@ -2250,6 +2293,8 @@ struct Recorded<H> {
     queue: &'static str,
     handle: H,
     did: std::sync::Mutex<Vec<Did>>,
+    /// How often it was told that a claim ends.
+    settles: std::sync::atomic::AtomicUsize,
 }
 
 impl<H> Recorded<H> {
@@ -2258,6 +2303,7 @@ impl<H> Recorded<H> {
             queue: LOOP_QUEUE,
             handle,
             did: std::sync::Mutex::default(),
+            settles: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -2296,6 +2342,10 @@ where
                 | AdmittedConsumeOutcome::Split { job, .. },
             )) => self.note(Did::Ended(job.id.clone())),
             Event::CleansUp => self.note(Did::CleansUp),
+            Event::Settles { .. } => {
+                self.settles
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             _ => {}
         }
     }
@@ -2472,6 +2522,30 @@ async fn a_job_that_another_leaves_is_taken_without_a_pause() {
         ),
         "{did:?}"
     );
+}
+
+/// Also the claim of a job whose handler does not run, as its deadline has passed. Whoever watches the
+/// loop would otherwise count the settle to the claim.
+#[tokio::test]
+#[ignore = "requires the disposable migrated PostgreSQL database"]
+async fn the_loop_says_that_it_ends_each_claim() {
+    let pool = connect().await;
+    seed_loop_jobs(&pool, &["late", "good"]).await;
+    sqlx::query(
+        "UPDATE queue_jobs SET deadline = clock_timestamp() - interval '1 hour' WHERE id = 'late'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let runs = tokio::sync::Notify::new();
+    let queue = Recorded::new(|_| {
+        runs.notify_one();
+        std::future::ready(JobVerdict::Complete)
+    });
+    run_loop(&pool, &queue, &LOOP_PACE, runs.notified()).await;
+    assert_eq!(queue.did(), [ended("late"), claimed("good"), ended("good")]);
+    let settles = queue.settles.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(settles, 2);
 }
 
 /// The job that runs at a stop ends, and the next one is left alone.

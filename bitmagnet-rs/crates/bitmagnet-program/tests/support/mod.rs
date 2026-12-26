@@ -95,12 +95,15 @@ impl Drop for Running {
     }
 }
 
-/// The status and the body, or nothing while nobody listens.
+/// The status and the body, or nothing if nobody answers.
 pub(crate) fn get(address: SocketAddr, path: &str) -> Option<(u16, String)> {
     ask(address, &format!("GET {path}"), "")
 }
 
 /// The same for any `method_and_path`. The body is JSON, if there is one.
+///
+/// Nobody answers if nobody listens, and also if the connection is closed without a byte. A program
+/// does that to whoever asks for its metrics at its very end. A part of an answer is an error.
 pub(crate) fn ask(address: SocketAddr, method_and_path: &str, body: &str) -> Option<(u16, String)> {
     let mut stream = match TcpStream::connect(address) {
         Ok(stream) => stream,
@@ -108,15 +111,40 @@ pub(crate) fn ask(address: SocketAddr, method_and_path: &str, body: &str) -> Opt
         Err(error) => panic!("{error}"),
     };
     stream.set_read_timeout(Some(PATIENCE)).unwrap();
+    // An answer to HTTP/1.1 may come in chunks, and their lengths stand in the middle of its text.
     let request = format!(
-        "{method_and_path} HTTP/1.1\r\nhost: program\r\nconnection: close\r\n\
+        "{method_and_path} HTTP/1.0\r\nhost: program\r\nconnection: close\r\n\
          content-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
         body.len()
     );
-    stream.write_all(request.as_bytes()).unwrap();
-    let mut answer = String::new();
-    stream.read_to_string(&mut answer).unwrap();
+    let mut answer = Vec::new();
+    let asked = stream
+        .write_all(request.as_bytes())
+        .and_then(|()| stream.read_to_end(&mut answer));
+    match asked {
+        Ok(_) if answer.is_empty() => return None,
+        Ok(_) => {}
+        // It was closed before the request was read.
+        Err(error)
+            if answer.is_empty()
+                && matches!(
+                    error.kind(),
+                    ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+                ) =>
+        {
+            return None
+        }
+        Err(error) => panic!("after {} bytes of the answer: {error}", answer.len()),
+    }
+    let answer = String::from_utf8(answer).unwrap();
     let (head, body) = answer.split_once("\r\n\r\n").expect("a head and a body");
-    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-    Some((status, body.to_owned()))
+    let mut lines = head.lines();
+    let status = lines.next().unwrap().split_whitespace().nth(1);
+    let length = lines
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"));
+    if let Some((_, length)) = length {
+        assert_eq!(length.trim(), body.len().to_string(), "the whole body");
+    }
+    Some((status.unwrap().parse().unwrap(), body.to_owned()))
 }

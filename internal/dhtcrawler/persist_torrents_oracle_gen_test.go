@@ -36,7 +36,7 @@ var updateDHTCrawlerPersistTorrentsOracle = flag.Bool(
 	"rewrite the DHT crawler persist-torrents oracle fixture",
 )
 
-const crawlerPersistTorrentsFixtureSHA256 = "59d32f498603ed0afa1636b4fa3937f37d42053248eb7422d803d6396cab0969"
+const crawlerPersistTorrentsFixtureSHA256 = "c0e5b619d6d2c2b2bb0c22d715eb12a972736ba735f5066eb8b1a58fe56718a3"
 
 var crawlerPersistTorrentsFixtureIDs = [...]string{
 	"production_source_factory_batcher_lifecycle_lookup_dedup_transaction_and_fanout_contract",
@@ -700,6 +700,7 @@ func crawlerPersistTorrentsClassifierFixture(t *testing.T) crawlerPersistTorrent
 		ID: crawlerPersistTorrentsFixtureIDs[5], Subsystem: "dht_crawler_persist_torrents",
 		Classification: "RUNTIME_EXACT_TEST_HARNESS", Execution: "SOURCE_PINNED_PRIMARY_DEDUP_AND_CLASSIFIER_GROUPING_HARNESS_ONLY",
 		Oracle: crawlerPersistTorrentsOracle{
+			// The groups are made by classifyJobs now. The recorded name is older.
 			Composition: "source_pinned_exact_primary_hashMap_first_wins_and_flushHashesToClassify_grouping_harness",
 			Determinism: "fixed_ordered_101_unique_hashes_one_exact_primary_duplicate_and_constant_batch_size",
 			Harness:     "source_pinned_loop_harness_not_runPersistTorrents", Database: "not_executed", Clock: "read_but_absolute_run_after_excluded",
@@ -1302,7 +1303,7 @@ func crawlerPersistTorrentsSourceDigests(t *testing.T) map[string]string {
 func crawlerPersistTorrentsPrerequisiteDigests(t *testing.T) map[string]string {
 	t.Helper()
 	want := map[string]string{
-		"testdata/parity/dht/dht_crawler_request_meta_info.jsonl":        "7f5c919d9c6f74e289893bba573b13def5b7b1ccad6a84da6b2d017a71e40b84",
+		"testdata/parity/dht/dht_crawler_request_meta_info.jsonl":        "89e490e0939cd6750be735590cd47a2eb796ba031677e3f873845a942f8a3edf",
 		"internal/dhtcrawler/testdata/bittorrent-v2-hybrid-test.torrent": "8ba7575e64e9046cac74ca6523bff6445ff5c3e369d5d132607a793a1834e93f",
 		"testdata/parity/queue/fingerprints.jsonl":                       "5636896337cf3c27cda78eae4d4315f48bc4c447300beecfef55b35a5f831a8b",
 	}

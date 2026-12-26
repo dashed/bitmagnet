@@ -6,11 +6,13 @@ mod reprocess;
 mod tags;
 
 use std::collections::BTreeSet;
-use std::future::Future;
+use std::sync::LazyLock;
 use std::time::Duration;
 
-use bitmagnet_db::{BoundedError, BoundedTransaction, CommitError, PgPool};
+use bitmagnet_common::backoff::doubled;
+use bitmagnet_db::{BoundedError, Commit, OpenTransaction, PgPool, Write};
 use bitmagnet_model::InfoHash;
+use prometheus::{IntCounterVec, Opts};
 use sqlx::Row as _;
 use tokio::time::Instant;
 
@@ -41,29 +43,106 @@ pub enum ChangeError {
     Unknown(#[source] BoundedError),
 }
 
-impl From<BoundedError> for ChangeError {
-    fn from(error: BoundedError) -> Self {
-        match error {
-            BoundedError::TimedOut | BoundedError::TooLong => Self::TimedOut,
-            BoundedError::Database(error) => Self::Failed(error),
+/// Something that [`Changes::make`] can make, which is the only way to make it.
+///
+/// The same change can be made again, for example by whoever has lost the answer: it does nothing
+/// twice.
+pub trait Change: Steps<Told = <Self as Change>::Answer> {
+    /// What whoever asked for it is told.
+    type Answer: Send;
+}
+impl<T: Steps> Change for T {
+    type Answer = T::Told;
+}
+
+mod steps {
+    use std::future::Future;
+
+    use bitmagnet_db::{place::Place, Write};
+
+    use super::Stopped;
+
+    /// What a change does, for nobody outside.
+    pub trait Steps: Send + Sync {
+        /// As [`super::Change::Answer`].
+        type Told: Send;
+        /// How far it goes in the order of the locks.
+        type End: Place + Send;
+
+        /// Does all of it, and leaves the answer with the transaction. Only the commit gives that out.
+        fn take(
+            &self,
+            write: Write,
+        ) -> impl Future<Output = Result<Write<Self::End, Self::Told>, Stopped>> + Send;
+    }
+}
+use steps::Steps;
+
+/// Why a change did not get to its commit. Nothing has changed.
+#[derive(Debug)]
+pub enum Stopped {
+    /// Somebody else was in the way. Another try can work.
+    By(Other),
+    /// It would be the same again.
+    For(ChangeError),
+}
+
+/// Who was in the way of a change.
+#[derive(Debug, Clone, Copy)]
+pub enum Other {
+    /// Each of the two waited for the other, and PostgreSQL has ended this one.
+    ///
+    /// All our transactions wait for locks in one order, and those of Go don't. So once Go writes nothing
+    /// any more, this can't happen.
+    Circle,
+    /// A crawler that is writing a source of a torrent to delete.
+    Scrape,
+}
+
+impl Other {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Circle => "circle",
+            Self::Scrape => "scrape",
         }
     }
 }
 
-/// Something that [`Changes::make`] can make.
-///
-/// The same change can be made again, for example by whoever has lost the answer: it does nothing
-/// twice.
-pub trait Change: Send + Sync {
-    /// What whoever asked for it is told.
-    type Answer: Send;
-
-    /// Does all of it, and leaves the answer with the transaction. Only the commit gives that out.
-    fn take(
-        &self,
-        transaction: BoundedTransaction,
-    ) -> impl Future<Output = Result<BoundedTransaction<Self::Answer>, ChangeError>> + Send;
+impl From<BoundedError> for Stopped {
+    fn from(error: BoundedError) -> Self {
+        match error {
+            BoundedError::NoConnection | BoundedError::TimedOut | BoundedError::TooLong => {
+                Self::For(ChangeError::TimedOut)
+            }
+            BoundedError::Database(error) => error.into(),
+        }
+    }
 }
+
+impl From<sqlx::Error> for Stopped {
+    fn from(error: sqlx::Error) -> Self {
+        let code = error.as_database_error().and_then(|error| error.code());
+        match code.as_deref() {
+            // A deadlock, which PostgreSQL has ended here, or a serialization failure.
+            Some("40P01" | "40001") => Self::By(Other::Circle),
+            // A wait for a lock that was too long, or the end of the time.
+            Some("55P03" | "57014") => Self::For(ChangeError::TimedOut),
+            _ => Self::For(ChangeError::Failed(error)),
+        }
+    }
+}
+
+static STARTED_AGAIN: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    let options = Opts::new(
+        "bitmagnet_changes_started_again_total",
+        "How often a change by a user started again, by who was in its way.",
+    );
+    let started_again = IntCounterVec::new(options, &["by"]).expect("the names are valid");
+    bitmagnet_common::metrics::registry()
+        .register(Box::new(started_again.clone()))
+        .expect("nothing else has this name");
+    started_again
+});
 
 /// Makes changes, each as a whole or not at all.
 #[derive(Debug, Clone)]
@@ -75,7 +154,11 @@ pub struct Changes {
 impl Changes {
     /// `pool` has the rights to make them. None takes longer than `time_limit`.
     #[must_use]
-    pub const fn new(pool: PgPool, time_limit: Duration) -> Self {
+    pub fn new(pool: PgPool, time_limit: Duration) -> Self {
+        // So both are there from the start, as 0.
+        for other in [Other::Circle, Other::Scrape] {
+            STARTED_AGAIN.with_label_values(&[other.name()]);
+        }
         Self { pool, time_limit }
     }
 
@@ -86,36 +169,41 @@ impl Changes {
     /// Any but [`ChangeError::Unknown`] says that nothing has changed.
     pub async fn make<C: Change>(&self, change: &C) -> Result<C::Answer, ChangeError> {
         let until = Instant::now() + self.time_limit;
+        let mut tries = 0;
         loop {
             match self.try_once(change, until).await {
-                // It has met another transaction, such as one of the crawler. PostgreSQL has ended one
-                // of the two, and this one was it.
-                Err(ChangeError::Failed(error)) if is_collision(&error) => {
-                    tracing::debug!(%error, "a change starts again");
+                Ok(answer) => return Ok(answer),
+                Err(Stopped::For(error)) => return Err(error),
+                Err(Stopped::By(other)) => {
+                    tries += 1;
+                    STARTED_AGAIN.with_label_values(&[other.name()]).inc();
+                    tracing::info!(?other, tries, "a change starts again");
+                    wait_after(tries, until).await;
                 }
-                made => return made,
             }
         }
     }
 
-    async fn try_once<C: Change>(
-        &self,
-        change: &C,
-        until: Instant,
-    ) -> Result<C::Answer, ChangeError> {
-        let transaction = BoundedTransaction::begin(&self.pool, until).await?;
-        let made = change.take(transaction).await?;
-        made.commit().await.map_err(|error| match error {
-            CommitError::RolledBack(error) => error.into(),
-            CommitError::Unknown(error) => ChangeError::Unknown(error),
-        })
+    async fn try_once<C: Change>(&self, change: &C, until: Instant) -> Result<C::Answer, Stopped> {
+        let write = Write::begin(&self.pool, until).await?;
+        match change.take(write).await?.commit().await {
+            Commit::Done(answer) => Ok(answer),
+            Commit::RolledBack(error) => Err(error.into()),
+            Commit::Unknown(error) => Err(Stopped::For(ChangeError::Unknown(error))),
+        }
     }
 }
 
-/// A deadlock, or a serialization failure.
-fn is_collision(error: &sqlx::Error) -> bool {
-    let code = error.as_database_error().and_then(|error| error.code());
-    matches!(code.as_deref(), Some("40P01" | "40001"))
+/// Two that have met wait for different times, so that they don't meet again. After `until`, a try ends
+/// before it begins.
+async fn wait_after(tries: u32, until: Instant) {
+    let longest = doubled(20, tries, 500);
+    let wait = Duration::from_millis(fastrand::u64(longest / 2..=longest));
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "whoever is in the way needs a moment to end"
+    )]
+    tokio::time::sleep_until(until.min(Instant::now() + wait)).await;
 }
 
 /// How others are kept from torrents until the transaction ends.
@@ -139,15 +227,14 @@ enum IfGone {
 
 /// Locks torrents, and says which of them it has.
 ///
-/// This comes before a change writes anything that hangs on a torrent. A deletion has the torrent first
-/// and takes the rest afterwards. Whoever takes a part of the rest first can wait for the deletion while
-/// it waits for them.
+/// This comes before a change writes anything that hangs on a torrent, as everywhere
+/// ([`Torrents`](bitmagnet_db::place::Torrents)).
 async fn lock(
-    transaction: BoundedTransaction,
+    transaction: &mut OpenTransaction<'_>,
     torrents: &[InfoHash],
     lock: Lock,
     if_gone: IfGone,
-) -> Result<(BoundedTransaction, Vec<InfoHash>), ChangeError> {
+) -> Result<Vec<InfoHash>, Stopped> {
     // In one order for all, so that two requests do not wait for each other.
     let query = match lock {
         Lock::Stays => {
@@ -159,25 +246,17 @@ async fn lock(
              ORDER BY info_hash FOR NO KEY UPDATE"
         }
     };
-    let locked = transaction
-        .fetch_all(sqlx::query(query).bind(bytes(torrents)))
-        .await?;
-    let mut there = Vec::new();
-    let transaction = locked
-        .check(|rows| {
-            let locked: BTreeSet<Vec<u8>> = rows.iter().map(|row| row.get(0)).collect();
-            let (found, gone): (Vec<_>, Vec<_>) = torrents
-                .iter()
-                .copied()
-                .partition(|one| locked.contains(one.as_slice()));
-            there = found;
-            match if_gone {
-                IfGone::Refuse if !gone.is_empty() => Err(ChangeError::NotFound(gone)),
-                IfGone::Refuse | IfGone::LeaveOut => Ok(()),
-            }
-        })
-        .await?;
-    Ok((transaction, there))
+    let rows = sqlx::query(query).bind(bytes(torrents));
+    let rows = rows.fetch_all(&mut **transaction).await?;
+    let locked: BTreeSet<Vec<u8>> = rows.iter().map(|row| row.get(0)).collect();
+    let (there, gone): (Vec<_>, Vec<_>) = torrents
+        .iter()
+        .copied()
+        .partition(|one| locked.contains(one.as_slice()));
+    match if_gone {
+        IfGone::Refuse if !gone.is_empty() => Err(Stopped::For(ChangeError::NotFound(gone))),
+        IfGone::Refuse | IfGone::LeaveOut => Ok(there),
+    }
 }
 
 fn bytes(torrents: &[InfoHash]) -> Vec<&[u8]> {

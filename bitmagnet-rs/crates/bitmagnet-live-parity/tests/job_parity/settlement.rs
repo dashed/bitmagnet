@@ -400,7 +400,8 @@ pub(crate) struct Around {
 impl Sides {
     /// One poll of the real worker.
     pub(crate) fn poll(&self, scenario: &Scenario) -> Polled {
-        let worker = &self.rust[usize::from(scenario.job.sole)];
+        let worker = self.rust[usize::from(scenario.job.sole)].lock();
+        let worker = worker.expect("the worker");
         let outcome = self.runtime.block_on(worker.run_once());
         Ok(match outcome.map_err(|error| error.to_string())? {
             AdmittedConsumeOutcome::Settled(outcome) => match outcome {
@@ -450,6 +451,14 @@ impl Sides {
         let mut objections = Vec::new();
         if around.commit_fails && split {
             self.fail_a_commit(&mut recorder, poll, &mut objections);
+            // With another job waiting, the worker would take that one.
+            if !around.child_waits {
+                // Not recorded: the model knows no worker that leaves a job alone.
+                // `refused_settles.spock` is about that.
+                let polled = poll().expect("poll the queue");
+                assert!(polled.is_none(), "it took a job again at once: {polled:?}");
+            }
+            self.restart(scenario.job.sole);
         }
 
         let before = jobs(&recorder);
@@ -559,7 +568,8 @@ impl Sides {
         Some(crate::lines(error))
     }
 
-    /// Polls once while no job can commit as processed. Nothing may come of it.
+    /// Polls while no job can commit as processed. Nothing may come of it, and the
+    /// worker leaves the job alone for a while then.
     fn fail_a_commit(
         &self,
         recorder: &mut Recorder,

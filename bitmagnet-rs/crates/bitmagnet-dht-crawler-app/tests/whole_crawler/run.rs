@@ -9,19 +9,17 @@ use std::time::{Duration, Instant};
 use bitmagnet_crawler_network::{At, Fate, Info, Speaks, World};
 
 use super::commit_proxy::{CommitProxy, Fate as Ending};
-use super::crawlers::Program;
+use super::crawlers::{Crawler, Program};
 use super::database::{Database, Everything, Saved};
 use super::enclosed::Enclosed;
 use super::network::{Asks, Event, Network, Seen};
-use super::support::Running;
-use super::{in_the_namespace, runtime};
+use super::{in_the_namespace, questions, runtime};
 
 /// The longest wait of a crawler for a full batch is 60 seconds. After that, nothing more comes.
 const QUIET: Duration = Duration::from_secs(70);
 const BETWEEN_LOOKS: Duration = Duration::from_secs(3);
 /// How long a crawler may take to find everything. Usually it needs five minutes, since it waits for three
-/// batches, one after the other. But in a network of a few nodes, both programs can take minutes until they ask
-/// a node for hashes again, and nothing limits that.
+/// batches, one after the other.
 const PATIENCE: Duration = Duration::from_secs(900);
 /// So long it may take to save what it was given last: 60 seconds for the batch, and then the commit, which
 /// is slow or breaks in some cases. A crawler that is still within this time has lost nothing yet.
@@ -187,8 +185,8 @@ fn late(seen: &Seen, world: &World) -> Option<String> {
         return None;
     }
     let mut told = format!(
-        "it asked for torrent {torrent} only {} seconds after that had appeared. Questions to all nodes \
-         together, in steps of 20 seconds:",
+        "it asked for torrent {torrent} only {} seconds after that had appeared. Questions to its \
+         nodes together, in steps of 20 seconds:",
         took.as_secs()
     );
     for kind in [
@@ -216,7 +214,7 @@ struct Run {
     names: BTreeMap<String, String>,
     database: Database,
     network: Network,
-    crawler: Running,
+    crawler: Crawler,
 }
 
 /// What a crawler makes of a torrent that it finds.
@@ -294,8 +292,7 @@ pub(crate) fn crawl(cases: &[Case]) -> Vec<[Outcome; 2]> {
     loop {
         let next = Instant::now() + BETWEEN_LOOKS;
         for (_, run) in &mut runs {
-            run.crawler
-                .runs_until("it is time to look", || Instant::now() >= next);
+            (run.crawler.running).runs_until("it is time to look", || Instant::now() >= next);
         }
         let now: Vec<_> = (runs.iter())
             .map(|(_, run)| runtime.block_on(run.database.everything(&run.names)))
@@ -324,8 +321,8 @@ pub(crate) fn crawl(cases: &[Case]) -> Vec<[Outcome; 2]> {
             if let Some(late) = late(&seen, world) {
                 println!("{program:?} was late: {late}");
             }
-            run.crawler.terminate();
-            let said = run.crawler.ends_with(0);
+            run.crawler.running.terminate();
+            let said = run.crawler.running.ends_with(0);
             runtime.block_on(run.database.drop());
             Outcome {
                 troubled: run.troubled.load(Ordering::Relaxed),
@@ -390,7 +387,7 @@ async fn end_commits(mut proxy: CommitProxy, trouble: Trouble, troubled: Arc<Ato
 }
 
 /// What a crawler still has to do, for each torrent.
-fn missing(world: &World, saved: &Everything) -> BTreeMap<usize, String> {
+pub(crate) fn missing(world: &World, saved: &Everything) -> BTreeMap<usize, String> {
     let mut missing = BTreeMap::new();
     for number in 0..world.torrents.len() {
         let name = name(number);
@@ -431,6 +428,11 @@ pub(crate) fn compare(Case { world, .. }: &Case, outcomes: &[Outcome; 2]) -> Res
         }
         for what in &outcome.seen.strange {
             wrong.push(format!("{program:?} has sent {what}"));
+        }
+        if questions::IS_CHECKED {
+            for what in questions::too_early(world, &outcome.seen) {
+                wrong.push(format!("{program:?} {what}"));
+            }
         }
         for number in 0..world.torrents.len() {
             if let Some(what) = misdeed(world, outcome, number) {
@@ -502,7 +504,7 @@ fn comparable(saved: &Saved, by_luck: bool) -> Saved {
 }
 
 /// What to call each hash of a world, in the way that the database writes it.
-fn names(world: &World) -> BTreeMap<String, String> {
+pub(crate) fn names(world: &World) -> BTreeMap<String, String> {
     let hashes = (world.torrents.iter().enumerate()).flat_map(|(number, torrent)| {
         let hashes = torrent.info.hashes().into_iter();
         hashes.map(move |hash| (hex(&hash), name(number)))

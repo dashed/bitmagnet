@@ -12,17 +12,24 @@ concurrency:
   # branch keeps its own.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # A test that stands still is named long before the job reaches its limit.
+  GOFLAGS: -timeout=5m
+
 jobs:
   # A pull request leaves out the jobs that read nothing of what it changes. The main line runs all.
   changes:
     name: which checks have to run
     runs-on: ubuntu-latest
+    timeout-minutes: 10 # the longest took 2.2
     outputs:
       run: ${{ steps.changes.outputs.run }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
+      - run: .github/limits.py
+      - run: .github/go_tests.py
       - run: .github/changed.py controls
       - run: .github/verified.py controls
       - id: changes
@@ -32,6 +39,7 @@ jobs:
 
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 15 # the longest took 5.8
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -61,6 +69,7 @@ jobs:
     if: contains(fromJSON(needs.changes.outputs.run), 'test')
     # The Ubuntu image has been downgraded and pinned for the `test` and `generated` jobs as they are broken on 24.04
     runs-on: ubuntu-22.04
+    timeout-minutes: 15 # the longest took 7.0
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -79,6 +88,7 @@ jobs:
     needs: changes
     if: contains(fromJSON(needs.changes.outputs.run), 'generated')
     runs-on: ubuntu-22.04
+    timeout-minutes: 20 # the longest took 8.7
     services:
       # Label used to access the service container
       postgres:
@@ -127,6 +137,7 @@ jobs:
     if: contains(fromJSON(needs.changes.outputs.run), 'golden-files')
     name: parity golden files
     runs-on: ubuntu-latest
+    timeout-minutes: 10 # the longest took 2.1
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -150,6 +161,7 @@ jobs:
     if: contains(fromJSON(needs.changes.outputs.run), 'corpus')
     name: classifier corpus (Lane C runner)
     runs-on: ubuntu-latest
+    timeout-minutes: 10 # the longest took 2.3
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4

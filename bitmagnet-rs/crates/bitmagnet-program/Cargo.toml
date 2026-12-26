@@ -11,7 +11,10 @@ description = "How a long-running program starts, runs and ends: signals, server
 bitmagnet-common = { path = "../bitmagnet-common" }
 anyhow.workspace = true
 axum = "0.8"
-hyper = { version = "1", features = ["http1", "server"] }
+# Not below 1.11: an older one closes a connection at a stop although a part of its answer is still in
+# hyper's own buffer, and reports no error (hyperium/hyper#4018). `frame_waits_for_who_already_reads` in
+# program_frame.spock fails with it.
+hyper = { version = "1.11", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["service", "tokio"] }
 prometheus.workspace = true
 tokio.workspace = true

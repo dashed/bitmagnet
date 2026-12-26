@@ -199,29 +199,23 @@ The Torznab adapter builds options directly and never traverses gqlmodel, so its
 relevance order is the raw `ts_rank_cd` order above. (The phase-1 ledger's "FIND-2
 where Torznab hits them" resolves to: it doesn't. Recorded as a deviation.)
 
-- **`files` attr matches live Go's `len(Torrent.Files)` (presence-gated summary count), NOT
-  `torrent_contents.files_count`.** Live Go's Torznab serve path does NOT preload the
-  `torrent_files` relation (`TorrentContentDefaultOption` omits `WithFiles`), but
-  `Torrent.AfterFind` (`internal/model/torrents.go`) deserialises the `torrents.files_data` **blob**
-  into `Torrent.Files` whenever the blob is present. The D1 `torrent_files` read-disable gates only
-  the legacy relation, NOT the blob path — so live Go emits `files = len(DeserializeFiles(files_data))`
-  when the blob is present and omits the attr otherwise. (A prior version of this note wrongly
-  claimed live Go omits `files` under D1; the G2 replay disproved it — Go emitted `files` from the
-  blob, diverging from a `torrent_contents.files_count` projection both in value, e.g. 30 vs 35 when
-  the denormalized column disagrees with the blob length, and in presence, e.g. single-file torrents
-  with an empty blob but `files_count = 1`.) The crate therefore derives the `files` attr from
-  `SearchResultItem::files_attr_count`, projected in the id-keyed hydration query as
-  `CASE WHEN octet_length(torrents.files_data) > 0 THEN torrent_file_summary.file_count ELSE NULL END`.
-  `torrent_file_summary.file_count` is co-written with `files_data` from the same file slice
-  (`BuildFileSummary` sets it to `len(files)`; see `dhtcrawler/persist.go` + the blob-migration
-  backfill), so it equals `len(files_data)` **without decoding the heavyweight blob**. The
-  presence gate is `octet_length(files_data) > 0` — the exact mirror of Go's `AfterFind` guard
-  `len(FilesData) > 0` (an empty-but-non-NULL blob is treated as absent by both), and
-  `octet_length` reads the bytea length header WITHOUT detoasting the blob. This is
-  byte-identical to live Go for every row carrying a summary row; the bounded legacy tail of
-  `files_data`-present-but-no-summary rows is closed by a one-shot summary backfill before the
-  route flip. `torrent_contents.files_count` remains projected as `files_count` for ordering and the
-  GraphQL surface, but is NEVER the source of the Torznab `files` attr.
+- **How many files a torrent has: one rule, in `files.rs`, for whoever shows it.** It is the number that is
+  saved with the torrent (`torrents.files_count`), else that of its summary (`torrent_file_summary`), else
+  the length of its list (`torrents.files_data`). A 0 says nothing, as no torrent has 0 files. If none of them
+  says anything, the number is unknown. `SearchResultItem::number_of_files` has it for a search, and
+  `numbers_of_files` for torrents by their hash. It finishes the caller's snapshot so the count and
+  the torrent come from the same point in time.
+
+  **This differs from Go on purpose.** Go's feed shows the length of the list, and nothing without one.
+  The crawler counts the files before it saves the list, and older lists lack some: they were cut at a limit,
+  and lost a path that came twice. A torrent with more files than the limit has no list at all, and its number
+  is known. So where the two disagree, the saved number is the right one. `feed_parity` allows this difference
+  only if ours is what this rule says and Go's is the length of the list.
+
+  Of a list, only the start is read, 128 KiB at most: it begins with its length. So a damaged or a very long
+  list costs no more, and a damaged start is an unknown number and a warning in the log. The list of a torrent
+  with a saved number or a summary is not read at all. `torrent_contents.files_count` is for ordering and
+  GraphQL, and never for this.
 - **Ordered path must be lean (two-query hydration).** Literal LIMIT was necessary but not
   sufficient: a single statement that also carries the hydration LEFT JOINs + correlated
   subselects still plans as a parallel Gather Merge that shuffles equal-rank ties per execution.
@@ -283,6 +277,12 @@ impl SearchQuery {
     pub async fn fetch_with(&self, pool: &PgPool, options: HydrateOptions)
         -> Result<Vec<SearchResultItem>>; // expanded rows; files_data is opt-in
 }
+
+// newest.rs — what Torznab asks: a search for words that ranks only its newest hits
+// Two statements, with one answer: PostgreSQL can't tell beforehand which is faster. `Racer` runs them.
+pub async fn search_newest(params: &TorznabSearchParams, ranked: NonZeroU32, racer: &Racer, until: Instant)
+    -> Result<NewestPage>;
+pub enum NewestPage { Items { items: Vec<SearchResultItem>, left_out: bool }, Behind }
 
 // result.rs — one hydrated row (non_exhaustive); info_hash is the parity key
 pub struct SearchResultItem { pub info_hash: InfoHash, pub name: String, pub size: u64, /* … */ }

@@ -20,6 +20,11 @@ export const DEFAULT_SEARCH_LIMIT = 20;
 export const DEFAULT_SIZE_UNIT = "MiB";
 export const INFO_HASH_PATTERN = /^[0-9a-fA-F]{40}$/;
 export const PAGE_SIZE_OPTIONS = [10, 20, 50, 100] as const;
+/**
+ * Also for an address that somebody has written. The JSON API gives no larger page, and changes no more
+ * torrents at once. As only torrents of the page can be selected, nobody can select too many.
+ */
+const LARGEST_PAGE = Math.max(...PAGE_SIZE_OPTIONS);
 export const SEARCH_MODES = ["torrents", "files", "paths"] as const;
 
 export const SIZE_UNITS = ["KB", "MB", "GB", "TB", "KiB", "MiB", "GiB", "TiB"] as const;
@@ -729,7 +734,7 @@ export function parseTorrentSearchParams(input: unknown): TorrentSearchState {
     contentType,
     descending: requestedDescending ?? getDefaultDescending(order),
     facets: parseFacetSelections(params, contentType),
-    limit: integerValue(params["limit"], 1) ?? DEFAULT_SEARCH_LIMIT,
+    limit: Math.min(integerValue(params["limit"], 1) ?? DEFAULT_SEARCH_LIMIT, LARGEST_PAGE),
     maxSize: integerValue(params["max_size"], 1),
     maxSizeUnit: sizeUnitValue(params["max_size_unit"]),
     minSize: integerValue(params["min_size"], 1),

@@ -72,6 +72,7 @@ const en = {
     version: "v0.0.0",
   },
   changes: {
+    partly: "Only a part of it is done for sure. Look at what is left, and try again.",
     unknown: "No answer came back. The server may have done it, or may still do it.",
   },
   contentTypes: {
@@ -186,6 +187,8 @@ const en = {
     filesLoading: "Loading files",
     filesMatchCount: "{{count}} of {{total}} files match",
     filesNoInfo: "No file information is available for this torrent.",
+    filesNotKept: "This torrent has {{total}} file, and it isn't listed here.",
+    filesNotKept_other: "This torrent has {{total}} files, too many to list them here.",
     fileSortAscending: "Asc",
     fileSortDescending: "Desc",
     filesPage: "Page {{page}} of {{totalPages}}",
@@ -222,6 +225,7 @@ const en = {
     loading: "Loading...",
     notFound: "Not found",
     retry: "Retry",
+    temporary: "Not possible right now. Try again in a moment.",
     title: "Something went wrong",
   },
   facets: {
@@ -440,9 +444,6 @@ const en = {
       reprocessLocalSearch: "Match content by local search",
       reprocessOrphansOnly: "Process orphaned torrents only",
       reprocessPending: "Enqueuing jobs",
-      reprocessPurge: "Purge queue jobs",
-      reprocessPurgeWarning:
-        "This empties the whole queue first: all jobs of every kind, also those that are running.",
       reprocessSuccess: "Torrent processing batch enqueued",
       statusScope: "Status scope",
       title: "Admin",

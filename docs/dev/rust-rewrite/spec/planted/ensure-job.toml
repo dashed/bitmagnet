@@ -20,7 +20,7 @@ databases = { BITMAGNET_QUEUE_TEST_DATABASE_URL = "bitmagnet_queue_test" }
 name = "the look gives its lock back at once"
 file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
-  { old = "        -- Of several that wait, the one that is due first.\n        WITH waiting AS (\n          SELECT\n          FROM public.queue_jobs\n          WHERE fingerprint = ANY (copies)\n            AND status IN ('pending', 'retry')\n            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n        )\n        SELECT\n          EXISTS (SELECT FROM waiting),\n          (\n            SELECT copy.fingerprint\n            FROM pg_catalog.unnest(copies) WITH ORDINALITY\n              AS copy(fingerprint, number)\n            WHERE NOT EXISTS (\n              SELECT\n              FROM public.queue_jobs AS active\n              WHERE active.fingerprint = copy.fingerprint\n                AND active.status IN ('pending', 'retry')\n            )\n            ORDER BY copy.number\n            LIMIT 1\n          )\n        INTO one_waits, next_fingerprint;\n", new = "        BEGIN\n        -- Of several that wait, the one that is due first.\n        WITH waiting AS (\n          SELECT\n          FROM public.queue_jobs\n          WHERE fingerprint = ANY (copies)\n            AND status IN ('pending', 'retry')\n            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n        )\n        SELECT\n          EXISTS (SELECT FROM waiting),\n          (\n            SELECT copy.fingerprint\n            FROM pg_catalog.unnest(copies) WITH ORDINALITY\n              AS copy(fingerprint, number)\n            WHERE NOT EXISTS (\n              SELECT\n              FROM public.queue_jobs AS active\n              WHERE active.fingerprint = copy.fingerprint\n                AND active.status IN ('pending', 'retry')\n            )\n            ORDER BY copy.number\n            LIMIT 1\n          )\n        INTO one_waits, next_fingerprint;\n        RAISE EXCEPTION 'undo' USING ERRCODE = 'UE001';\n        EXCEPTION WHEN SQLSTATE 'UE001' THEN NULL;\n        END;\n" },
+  { old = "        -- Of several that wait, the one that is due first.\n        WITH waiting AS (\n          SELECT\n          FROM public.queue_jobs\n          WHERE fingerprint = ANY (copies)\n            AND status IN ('pending', 'retry')\n            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n        )\n        SELECT\n          EXISTS (SELECT FROM waiting),\n          (\n            SELECT copy.fingerprint\n            FROM pg_catalog.unnest(copies) WITH ORDINALITY\n              AS copy(fingerprint, number)\n            WHERE NOT EXISTS (\n              SELECT\n              FROM public.queue_jobs AS active\n              WHERE active.fingerprint = copy.fingerprint\n                AND active.status IN ('pending', 'retry')\n            )\n            ORDER BY copy.number\n            LIMIT 1\n          )\n        INTO one_waits, next_fingerprint;\n", new = "        BEGIN\n        -- Of several that wait, the one that is due first.\n        WITH waiting AS (\n          SELECT\n          FROM public.queue_jobs\n          WHERE fingerprint = ANY (copies)\n            AND status IN ('pending', 'retry')\n            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n        )\n        SELECT\n          EXISTS (SELECT FROM waiting),\n          (\n            SELECT copy.fingerprint\n            FROM pg_catalog.unnest(copies) WITH ORDINALITY\n              AS copy(fingerprint, number)\n            WHERE NOT EXISTS (\n              SELECT\n              FROM public.queue_jobs AS active\n              WHERE active.fingerprint = copy.fingerprint\n                AND active.status IN ('pending', 'retry')\n            )\n            ORDER BY copy.number\n            LIMIT 1\n          )\n        INTO one_waits, next_fingerprint;\n        RAISE EXCEPTION 'undo' USING ERRCODE = 'UE001';\n        EXCEPTION WHEN SQLSTATE 'UE001' THEN NULL;\n        END;\n" },
 ]
 caught_by = [
   { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "a payload has no job that can be claimed", property = "ensure_job" },
@@ -31,7 +31,7 @@ caught_by = [
 name = "the look takes no lock, so a job that runs counts as one that waits"
 file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
-  { old = "            AND status IN ('pending', 'retry')\n            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n", new = "            AND status IN ('pending', 'retry')\n            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after\n          LIMIT 1\n" },
+  { old = "            AND status IN ('pending', 'retry')\n            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n", new = "            AND status IN ('pending', 'retry')\n            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after\n          LIMIT 1\n" },
 ]
 caught_by = [
   { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "a payload has no job that can be claimed", property = "ensure_job" },
@@ -42,7 +42,7 @@ caught_by = [
 name = "the look waits for the job that runs"
 file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
-  { old = "            AND status IN ('pending', 'retry')\n            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n", new = "            AND status IN ('pending', 'retry')\n            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE\n" },
+  { old = "            AND status IN ('pending', 'retry')\n            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n", new = "            AND status IN ('pending', 'retry')\n            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE\n" },
 ]
 caught_by = [
   { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the call answers something else", property = "ensure_job" },
@@ -74,7 +74,7 @@ caught_by = [
 name = "a job that has failed does not count as one that waits"
 file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
-  { old = "            AND status IN ('pending', 'retry')\n            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n", new = "            AND status IN ('pending')\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n" },
+  { old = "            AND status IN ('pending', 'retry')\n            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n", new = "            AND status IN ('pending')\n            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n" },
 ]
 caught_by = [
   { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the call answers something else", property = "ensure_job" },
@@ -84,7 +84,7 @@ caught_by = [
 name = "the same for a job that is due now"
 file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
-  { old = "            AND status IN ('pending', 'retry')\n            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after\n          LIMIT 1\n          FOR UPDATE SKIP LOCKED\n", new = "            AND status IN ('pending')\n          ORDER BY run_after\n          LIMIT 1\n          FOR UPDATE SKIP LOCKED\n" },
+  { old = "            AND status IN ('pending', 'retry')\n            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after\n          LIMIT 1\n          FOR UPDATE SKIP LOCKED\n", new = "            AND status IN ('pending')\n            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after\n          LIMIT 1\n          FOR UPDATE SKIP LOCKED\n" },
 ]
 caught_by = [
   { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the call answers something else", property = "ensure_job" },
@@ -150,7 +150,7 @@ caught_by = [
 name = "of several that wait, due_now takes the last"
 file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
-  { old = "            AND status IN ('pending', 'retry')\n            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after\n          LIMIT 1\n          FOR UPDATE SKIP LOCKED\n", new = "            AND status IN ('pending', 'retry')\n            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after DESC\n          LIMIT 1\n          FOR UPDATE SKIP LOCKED\n" },
+  { old = "            AND status IN ('pending', 'retry')\n            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after\n          LIMIT 1\n          FOR UPDATE SKIP LOCKED\n", new = "            AND status IN ('pending', 'retry')\n            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after DESC\n          LIMIT 1\n          FOR UPDATE SKIP LOCKED\n" },
 ]
 caught_by = [
   { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the queue has other jobs", property = "ensure_job" },
@@ -160,7 +160,7 @@ caught_by = [
 name = "of several that wait, the look holds the last"
 file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
-  { old = "            AND status IN ('pending', 'retry')\n            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n", new = "            AND status IN ('pending', 'retry')\n            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after DESC\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n" },
+  { old = "            AND status IN ('pending', 'retry')\n            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n", new = "            AND status IN ('pending', 'retry')\n            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after DESC\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n" },
 ]
 caught_by = [
   { program = "cases", test = "cases::of_several_that_wait_the_first_that_is_due_is_held", message = "assertion `left == right` failed" },
@@ -245,7 +245,7 @@ caught_by = [
 name = "the look takes the job that the call names for one that waits"
 file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
-  { old = "            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n", new = "          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n" },
+  { old = "            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n", new = "          ORDER BY run_after\n          LIMIT 1\n          FOR SHARE SKIP LOCKED\n" },
 ]
 caught_by = [
   { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the call answers something else", property = "ensure_job" },
@@ -256,8 +256,18 @@ caught_by = [
 name = "with due_now, the look takes the job that the call names for one that waits"
 file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
 edits = [
-  { old = "            AND id IS DISTINCT FROM claimed\n          ORDER BY run_after\n          LIMIT 1\n          FOR UPDATE SKIP LOCKED\n", new = "          ORDER BY run_after\n          LIMIT 1\n          FOR UPDATE SKIP LOCKED\n" },
+  { old = "            AND fingerprint IS DISTINCT FROM claimed_fingerprint\n          ORDER BY run_after\n          LIMIT 1\n          FOR UPDATE SKIP LOCKED\n", new = "          ORDER BY run_after\n          LIMIT 1\n          FOR UPDATE SKIP LOCKED\n" },
 ]
 caught_by = [
   { program = "comparison", test = "a_call_alone_does_what_the_lean_definition_does", message = "the call answers something else", property = "ensure_job" },
+]
+
+[[bugs]]
+name = "a user makes both tied copies due"
+file = "../migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"
+edits = [
+  { old = "LIMIT 1\n          FOR UPDATE SKIP LOCKED", new = "LIMIT 2\n          FOR UPDATE SKIP LOCKED" },
+]
+caught_by = [
+  { program = "cases", test = "due_now::a_user_makes_one_of_two_tied_copies_due", message = "a tie must make exactly one job due" },
 ]

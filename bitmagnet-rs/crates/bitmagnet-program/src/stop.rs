@@ -115,8 +115,8 @@ struct Asked {
 
 /// Tells the work when to stop.
 ///
-/// Only [`run`](crate::run) makes one, so whoever has one is in a program that listens to signals
-/// and ends in time:
+/// Only [`run`](crate::run) and [`run_command`](crate::run_command) make one, so whoever has one is in a
+/// program that listens to signals and ends in time:
 ///
 /// ```compile_fail
 /// let stop = bitmagnet_program::Stop {};

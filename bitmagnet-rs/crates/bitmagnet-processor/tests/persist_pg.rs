@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
 use bitmagnet_blocking::{blocked, input_versions};
+use bitmagnet_db::Reader;
 use bitmagnet_model::{Content, ContentAttribute, ContentCollection, ContentType, InfoHash};
 use bitmagnet_processor::{
     compare_write_set, load_torrents, load_writer_plan, persist_write_set, read_live_snapshot,
@@ -266,11 +267,10 @@ async fn transaction_order_upserts_tags_deletes_and_rolls_back() {
     // Only the torrent that was deleted is blocked.
     let hashes: [InfoHash; 3] =
         [HASH_A, HASH_B, HASH_C].map(|hash| hash.parse().expect("an info hash"));
-    let mut connection = pool.acquire().await.expect("a connection");
-    let is_blocked = blocked(&mut connection, &hashes)
+    let soon = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let is_blocked = blocked(Reader::until(&pool, soon), &hashes)
         .await
         .expect("ask the filter");
-    drop(connection);
     assert_eq!(is_blocked, BTreeSet::from([hashes[2]]));
 
     let live = sqlx::query(

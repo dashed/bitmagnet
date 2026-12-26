@@ -1,0 +1,32 @@
+# Calls to PostgreSQL from before pool_calls.py, that hand a pool of connections to sqlx or open a connection without
+# one. If PostgreSQL falls silent, they wait for ever, see https://github.com/dashed/bitmagnet/issues/304. A line has
+# the crate, the function and what it calls. `pool_calls.py write` takes a line off once its call is gone.
+
+bitmagnet-blocking delete_and_block begin_with
+bitmagnet-commit-trace observer::history PgConnection::connect_with
+bitmagnet-commit-trace observer::start PgConnection::connect_with
+bitmagnet-db batch_torrent_files_ext_agg fetch_all
+bitmagnet-db deletions_after fetch_optional
+bitmagnet-db pool::ping execute
+bitmagnet-db read_changed_torrent_keys fetch_all
+bitmagnet-db read_goose_applied_head fetch_all
+bitmagnet-db read_torrents_with_files fetch_all
+bitmagnet-db stream_changed_torrents fetch_all
+bitmagnet-db stream_torrents_for_index fetch_all
+bitmagnet-db stream_torrents_for_index_info_hashes fetch_all
+bitmagnet-db stream_torrents_with_files fetch_all
+bitmagnet-graphql *  # goes away with https://github.com/dashed/bitmagnet/issues/44
+bitmagnet-parquet bitmagnet-parquet::prune_deleted_torrents_behind_base prune_deleted_torrents
+bitmagnet-processor bitmagnet-localsearch-replay::preflight fetch_all
+bitmagnet-processor bitmagnet-localsearch-replay::preflight fetch_one
+bitmagnet-processor bitmagnet-writeset-replay::admit_hashes fetch_all
+bitmagnet-processor bitmagnet-writeset-replay::fetch_jobs fetch_all
+bitmagnet-processor bitmagnet-writeset-replay::preflight fetch_all
+bitmagnet-processor bitmagnet-writeset-replay::preflight fetch_one
+bitmagnet-processor bitmagnet-writeset-replay::preflight fetch_one
+bitmagnet-queue batch_pg::select_process_torrent_batch_page fetch_all
+bitmagnet-queue producer_pg::insert_job_idempotent insert_job_idempotent_with_executor
+bitmagnet-queue producer_pg::insert_jobs_strict insert_jobs_strict_with_executor
+bitmagnet-queue producer_pg::insert_process_torrent_batch_plan fetch_one
+bitmagnet-queue status_pg::process_torrent_batch_status_counts fetch_all
+bitmagnet-shadow pg::run fetch_all

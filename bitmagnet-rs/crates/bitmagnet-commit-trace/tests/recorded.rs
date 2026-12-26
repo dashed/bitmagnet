@@ -48,6 +48,7 @@ fn the_reader_agrees_with_the_binary_on_the_recorded_runs() {
         "retry-transport",
         "split",
         "split-rollback",
+        "split-rollback-at-settle",
         "transport-error",
     ] {
         let verdict = model("traces").read(&recorded(run));

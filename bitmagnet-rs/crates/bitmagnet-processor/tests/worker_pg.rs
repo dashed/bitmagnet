@@ -17,6 +17,7 @@ use bitmagnet_blocking::{blocked, delete_and_block};
 use bitmagnet_classifier::resolver::tmdb;
 use bitmagnet_classifier::{ContentResolver, ContentResultItem, ResolveError};
 use bitmagnet_content_search::PgContentSearch;
+use bitmagnet_db::Reader;
 use bitmagnet_model::{Content, ContentType, InfoHash};
 use bitmagnet_processor::{
     check_organic_payload, check_payload_key_set, load_writer_plan, persist_writer_plan,
@@ -52,6 +53,14 @@ mod consume;
 mod deletes;
 #[path = "worker_pg/lost_replies.rs"]
 mod lost_replies;
+#[path = "worker_pg/refused_settles.rs"]
+mod refused_settles;
+#[path = "worker_pg/resting.rs"]
+mod resting;
+#[path = "worker_pg/rights.rs"]
+mod rights;
+#[path = "../../bitmagnet-queue/tests/rights/mod.rs"]
+mod rights_of;
 #[path = "drive/roles.rs"]
 mod roles;
 #[path = "worker_pg/stale.rs"]
@@ -1649,7 +1658,7 @@ fn idles(liveness: &bitmagnet_processor::WorkerLiveness) -> bool {
 
 #[tokio::test]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
+async fn the_liveness_check_spans_a_stalled_job_and_a_claim_that_waits() {
     let pool = connect().await;
     reset(&pool).await;
     seed_fixture_torrents(&pool).await;
@@ -1657,9 +1666,7 @@ async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
     let id = enqueue(&store, &supported_params(&[HASH_A])).await;
     let registry = prometheus::Registry::new();
     let progress = bitmagnet_processor::register_progress_metrics(&registry).unwrap();
-    // The claim's own liveness bound is the time to get a connection. The pool
-    // has all of them before the worker starts, and does not ask the server
-    // again, so no slow answer counts.
+    // The pool has all its connections before the worker starts.
     let bound = Duration::from_millis(100);
     let worker_pool = PgPoolOptions::new()
         .min_connections(4)
@@ -1671,15 +1678,14 @@ async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
         .idle_timeout(None)
         .connect_lazy_with((*pool.connect_options()).clone());
     eventually("the pool's connections", || worker_pool.num_idle() == 4).await;
-    // For the statements of a claim and a settle.
     let slack = Duration::from_secs(1);
     let config = ProcessTorrentWorkerConfig {
         liveness_slack: slack,
         ..fast_config()
     };
 
-    // A job stalled on a table lock past the claim's bound plus the slack, but
-    // within its own timeout, is live throughout: the claim armed it for that.
+    // A job stalled on a table lock for longer than the slack, but within its own
+    // timeout, is live throughout: the claim armed it for that.
     let job_timeout = Duration::from_secs(2);
     let lock = stall_handlers(&pool).await;
     let stalling = worker(
@@ -1757,35 +1763,29 @@ async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
         "{timed} s"
     );
 
-    // A claim that waits on a table lock never ends by itself. Past the
-    // pool's acquire timeout plus the slack it is stale, naming the claim,
-    // and live again once the lock is released.
-    let mut wedge = pool.begin().await.expect("begin lock holder");
+    // A claim that waits on a table lock has more time than the wait for its
+    // connection and the slack, and ends by itself after that. So the check stays
+    // live until the lock is released.
+    let mut lock = pool.begin().await.expect("begin lock holder");
     sqlx::query("LOCK TABLE queue_jobs IN ACCESS EXCLUSIVE MODE")
-        .execute(&mut *wedge)
+        .execute(&mut *lock)
         .await
         .expect("lock queue_jobs");
-    let wedged = worker(&worker_pool, config);
-    let liveness = wedged.liveness();
+    let waits = worker(&worker_pool, config);
+    let liveness = waits.liveness();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let started = tokio::time::Instant::now();
     let observe = async {
-        let first = liveness.check();
         wait_until_a_handler_is_stalled(&pool).await;
-        let mut stale = String::new();
-        eventually("a wedged claim to go stale", || {
-            liveness.check().map_err(|text| stale = text).is_err()
-        })
-        .await;
-        let stale_at = started.elapsed();
-        wedge.rollback().await.expect("release queue_jobs");
+        tokio::time::sleep((bound + slack) * 2).await;
+        let check = liveness.check();
+        lock.rollback().await.expect("release queue_jobs");
         eventually("the loop to go on", || idles(&liveness)).await;
         stop.send(()).expect("worker is still running");
-        (first, stale, stale_at)
+        check
     };
-    let ((), (first, text, at)) = tokio::time::timeout(Duration::from_secs(30), async {
+    let ((), check) = tokio::time::timeout(Duration::from_secs(30), async {
         tokio::join!(
-            wedged.run_until(async {
+            waits.run_until(async {
                 let _ = stopped.await;
             }),
             observe
@@ -1793,17 +1793,22 @@ async fn the_liveness_check_spans_a_stalled_job_and_catches_a_wedged_claim() {
     })
     .await
     .expect("the claim completes once the lock is released");
-    assert!(first.is_ok(), "{first:?}");
     assert!(
-        text.starts_with("stale: claiming, progress overdue by "),
-        "{text}"
+        check
+            .as_ref()
+            .is_ok_and(|text| text.starts_with("ok: claiming, ")),
+        "{check:?}"
     );
-    assert!(at >= bound + slack, "{at:?}");
 }
 
 /// What Go and Rust run before they read the shared filter to change it.
 const BLOOM_FILTER_LOCK_SQL: &str = "SELECT pg_catalog.pg_advisory_xact_lock(\
     pg_catalog.hashtextextended('bloom_filters:blocked_torrents', 0))";
+
+/// A reader for one question.
+fn soon(pool: &PgPool) -> Reader<'_> {
+    Reader::until(pool, tokio::time::Instant::now() + Duration::from_secs(60))
+}
 
 /// Which of these torrents are blocked, for a connection that has seen nothing before.
 async fn blocked_now(info_hashes: &[&str]) -> Vec<String> {
@@ -1811,11 +1816,7 @@ async fn blocked_now(info_hashes: &[&str]) -> Vec<String> {
     let hashes: Vec<InfoHash> = (info_hashes.iter())
         .map(|hash| hash.parse().expect("info hash"))
         .collect();
-    let mut connection = pool.acquire().await.expect("a connection");
-    let blocked = blocked(&mut connection, &hashes)
-        .await
-        .expect("ask the filter");
-    drop(connection);
+    let blocked = blocked(soon(&pool), &hashes).await.expect("ask the filter");
     pool.close().await;
     blocked.iter().map(ToString::to_string).collect()
 }
@@ -5527,11 +5528,28 @@ fn sole_config() -> ProcessTorrentWorkerConfig {
 
 /// The binary's sole worker over `tmdb`, without the key check's waits.
 fn sole_worker(pool: &PgPool, tmdb: &Arc<FakeTmdb>) -> ProcessTorrentWorker {
+    sole_worker_with(pool, tmdb, sole_config())
+}
+
+/// The same, but its next poll takes a job again that it would leave alone for a while.
+fn forgetful_sole_worker(pool: &PgPool, tmdb: &Arc<FakeTmdb>) -> ProcessTorrentWorker {
+    let config = ProcessTorrentWorkerConfig {
+        abstain_cooloff: Duration::ZERO,
+        ..sole_config()
+    };
+    sole_worker_with(pool, tmdb, config)
+}
+
+fn sole_worker_with(
+    pool: &PgPool,
+    tmdb: &Arc<FakeTmdb>,
+    config: ProcessTorrentWorkerConfig,
+) -> ProcessTorrentWorker {
     tmdb_worker_retrying(
         pool,
         tmdb,
         1,
-        sole_config(),
+        config,
         Some(KeyCheckRetry {
             initial: Duration::ZERO,
             max: Duration::ZERO,
@@ -6237,7 +6255,7 @@ async fn torrents_that_a_sole_worker_cannot_reproduce_fail_once_and_alone() {
         let before = (job_row(&pool, &id).await, live_image(&pool).await);
         let tmdb = FakeTmdb::new(found_answers());
         let (metrics, sole, registry) = sole_metrics();
-        let worker = sole_worker(&pool, &tmdb)
+        let worker = forgetful_sole_worker(&pool, &tmdb)
             .with_metrics(metrics.clone())
             .with_sole_metrics(sole);
 
@@ -6652,6 +6670,13 @@ async fn a_sole_worker_splits_a_job_the_loader_refuses_whole() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
 async fn a_split_commits_with_its_settle_or_not_at_all() {
+    // Each is a recorded run of its own, because the model has one crash in a run.
+    a_split_crashes_once("split-rollback", "last job", "INSERT").await;
+    a_split_crashes_once("split-rollback-at-settle", "settle", "UPDATE").await;
+}
+
+/// The worker crashes at `place`, after a `change` of the queue, and runs the job again.
+async fn a_split_crashes_once(run: &str, place: &str, change: &str) {
     let pool = connect().await;
     seed_tmdb_fixture(&pool).await;
     // A found hint whose content the other torrent attaches locally with
@@ -6665,7 +6690,7 @@ async fn a_split_commits_with_its_settle_or_not_at_all() {
     .await;
     let mut trace = SpecTrace::start(
         &pool,
-        "split-rollback",
+        run,
         &[(HASH_LOCAL, "Clashing"), (HASH_FOUND, "Clashing")],
     )
     .await;
@@ -6680,43 +6705,42 @@ async fn a_split_commits_with_its_settle_or_not_at_all() {
         ("/movie/42", answer(200, None, DETAILS_42)),
     ]);
     let (metrics, sole, registry) = sole_metrics();
-    let worker = sole_worker(&pool, &tmdb)
+    let worker = forgetful_sole_worker(&pool, &tmdb)
         .with_metrics(metrics.clone())
         .with_sole_metrics(sole);
     let before = job_row(&pool, &id).await;
     let image_before = live_image(&pool).await;
 
-    for (errors, (place, change)) in (1..).zip([("last job", "INSERT"), ("settle", "UPDATE")]) {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "CREATE FUNCTION fail_split() RETURNS trigger LANGUAGE plpgsql AS $$ \
-             BEGIN \
-               IF (SELECT count(*) FROM public.queue_jobs) = 3 THEN \
-                 RAISE EXCEPTION 'crash at the {place}'; \
-               END IF; \
-               RETURN NEW; \
-             END $$; \
-             CREATE TRIGGER fail_split AFTER {change} ON queue_jobs \
-             FOR EACH ROW EXECUTE FUNCTION fail_split();"
-        )))
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION fail_split() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+           IF (SELECT count(*) FROM public.queue_jobs) = 3 THEN \
+             RAISE EXCEPTION 'crash at the {place}'; \
+           END IF; \
+           RETURN NEW; \
+         END $$; \
+         CREATE TRIGGER fail_split AFTER {change} ON queue_jobs \
+         FOR EACH ROW EXECUTE FUNCTION fail_split();"
+    )))
+    .execute(&pool)
+    .await
+    .expect("install the failure");
+    let error = worker
+        .run_once()
+        .await
+        .expect_err("the split fails")
+        .to_string();
+    trace.polled(&pool).await;
+    assert!(error.contains(&format!("crash at the {place}")), "{error}");
+    assert_eq!(job_row(&pool, &id).await, before);
+    assert_eq!(queue_job_count(&pool).await, 1);
+    let refused = metrics.with_label_values(&["error", "settle_refused"]);
+    assert_eq!(refused.get(), 1);
+    assert_eq!(sole_counts(&registry), BTreeMap::new());
+    sqlx::raw_sql("DROP TRIGGER fail_split ON queue_jobs; DROP FUNCTION fail_split();")
         .execute(&pool)
         .await
-        .expect("install the failure");
-        let error = worker
-            .run_once()
-            .await
-            .expect_err("the split fails")
-            .to_string();
-        trace.polled(&pool).await;
-        assert!(error.contains(&format!("crash at the {place}")), "{error}");
-        assert_eq!(job_row(&pool, &id).await, before);
-        assert_eq!(queue_job_count(&pool).await, 1);
-        assert_eq!(metrics.with_label_values(&["error", ""]).get(), errors);
-        assert_eq!(sole_counts(&registry), BTreeMap::new());
-        sqlx::raw_sql("DROP TRIGGER fail_split ON queue_jobs; DROP FUNCTION fail_split();")
-            .execute(&pool)
-            .await
-            .expect("remove the failure");
-    }
+        .expect("remove the failure");
 
     // One replacement is already pending, as a producer could have queued it.
     let expected = split_children(&[HASH_LOCAL, HASH_FOUND]);

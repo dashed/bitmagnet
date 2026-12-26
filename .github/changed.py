@@ -195,6 +195,7 @@ NO_GO = ["bitmagnet-rs/*", "bitmagnet-lean/*", "bitmagnet-proofs/*", "docs/*",
          ".github/workflows/*", "AGENTS.md", "CLAUDE.md", "FORK_WORKFLOW.md", "README.md"]
 # What they do read there.
 GO_ALL_THE_SAME = [
+    "docs/dev/rust-rewrite/torrent-writers.md",  # internal/queue checks the inventory.
     "bitmagnet-rs/proto/*",  # `generated` makes Go code from it.
     "bitmagnet-rs/crates/bitmagnet-tmdb/src/go_status_text.tsv",  # internal/tmdb tests it.
     "bitmagnet-rs/fixtures/dht_runtime_lifecycle.json",  # tools/parity tests it.
@@ -259,7 +260,8 @@ PROOFS = ".github/workflows/proofs.yml"
 ABOUT_LEAN = ["bitmagnet-proofs/*", "bitmagnet-lean/Theorems.lean", "bitmagnet-lean/Bitmagnet/*",
               "bitmagnet-lean/lakefile.toml", MANIFEST, f"{SPEC}/campaigns.py", PROOFS]
 # Their planted bugs also need these.
-ABOUT_LEAN_BUGS = [f"{SPEC}/proof_controls.py", f"{SPEC}/planted_bugs.py", f"{SPEC}/controls.py"]
+ABOUT_LEAN_BUGS = [f"{SPEC}/proof_controls.py", f"{SPEC}/planted_bugs.py", f"{SPEC}/controls.py",
+                   f"{SPEC}/evidence.py", LOCK]
 ABOUT_KANI = [f"{SPEC}/campaigns.py", PROOFS]
 ABOUT_HARNESSES = [MANIFEST]
 ABOUT_PLANTED_BUGS = [f"{SPEC}/kani_controls.py", f"{SPEC}/controls.py"]
@@ -397,7 +399,7 @@ def proofs_to_run():
 
 
 ALL = ["search", "filesearch", "api", "graphql", "process-torrent-batch", "process-torrent-worker",
-       "dht-observe", "torznab"]
+       "dht-observe", "dht-crawler", "torznab"]
 WORKERS = ["process-torrent-batch", "process-torrent-worker"]
 RELEASED = '[profile.release]\nlto = "thin"\n'
 # A file, what is replaced in it, and the images that this changes. Written by hand, from what each
@@ -408,6 +410,7 @@ CONTROLS = [
     # The GraphQL API reprocesses torrents with it.
     ("bitmagnet-rs/crates/bitmagnet-processor/src/persist.rs", None, ["graphql", *WORKERS]),
     ("bitmagnet-rs/crates/bitmagnet-dht-observe/src/main.rs", None, ["dht-observe"]),
+    ("bitmagnet-rs/crates/bitmagnet-dht-crawler-app/src/main.rs", None, ["dht-crawler"]),
     ("bitmagnet-rs/crates/bitmagnet-torznab/src/service.rs", None, ["torznab"]),
     # The GraphQL API searches with it, too.
     ("bitmagnet-rs/crates/bitmagnet-service/src/lib.rs", None, ["api", "graphql"]),
@@ -448,7 +451,9 @@ PATHS = [
     (["bitmagnet-rs/README.md", "go.sum"], GO_JOBS, ["go"]),
     (["migrations/00001_init.sql"], GO_JOBS, ["go"]),
     (["testdata/parity/dht/health.jsonl"], GO_JOBS, ["go"]),
-    # Go reads these three, although they are the Rust port's.
+    # Go also reads these files of the Rust port.
+    (["docs/dev/rust-rewrite/torrent-writers.md"], GO_JOBS, ["go"]),
+    (["docs/dev/rust-rewrite/assurance.md"], [], []),
     (["bitmagnet-rs/proto/bitmagnet/search.proto"], GO_JOBS, ["go"]),
     (["bitmagnet-rs/crates/bitmagnet-tmdb/src/go_status_text.tsv"], GO_JOBS, ["go"]),
     (["bitmagnet-rs/fixtures/dht_runtime_lifecycle.json"], GO_JOBS, ["go"]),
@@ -473,7 +478,9 @@ CRATES = "bitmagnet-rs/crates"
 PROOF_PATHS = [
     (["README.md", f"{CRATES}/bitmagnet-graphql/src/lib.rs", "docs/dev/rust-rewrite/spec/README.md"],
      [], False, []),
-    ([".github/workflows/rust.yml", ".github/changed.py", LOCK, f"{SPEC}/batch_queue.spock"], [], False, []),
+    ([".github/workflows/rust.yml", ".github/changed.py", f"{SPEC}/batch_queue.spock"], [], False, []),
+    # The translator compiles a crate with it.
+    ([LOCK], [], True, []),
     ([], ["drive-pg"], False, []),
     ([], ["proofs"], True, []),
     ([], ["kani"], False, ["bitmagnet"]),
@@ -507,6 +514,8 @@ REFUSED_AGAIN = [
     (["bitmagnet-lean/Bitmagnet/Queue/BatchPlan.lean"], ["BatchPlan"]),
     (["bitmagnet-lean/Conformance/Versions.lean", f"{CRATES}/bitmagnet-queue/src/batch.rs"], []),
     ([f"{SPEC}/proof_controls.py"], "all"),
+    ([f"{SPEC}/evidence.py"], "all"),
+    ([LOCK], "all"),
     (["bitmagnet-proofs/tools.sh"], "all"),
     ([PROOFS], "all"),
 ]

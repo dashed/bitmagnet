@@ -1,6 +1,6 @@
 use std::error::Error;
 use std::future::{poll_fn, ready, Future};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::pin::Pin;
@@ -10,11 +10,13 @@ use std::thread;
 use std::time::Duration;
 
 use bitmagnet_dht::{
-    DhtInboundRateLimitDenial, DhtInboundRateLimiter, DhtOutboundRateLimiter, DhtRateLimitWaitError,
+    DhtAddressBusy, DhtInboundRateLimitDenial, DhtInboundRateLimiter, DhtOutboundRateLimiter,
+    DhtRateLimitWaitError,
 };
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::{sleep_until, Instant};
 
 const ADDR_A: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 6_881));
 const ADDR_A_OTHER_PORT: SocketAddr =
@@ -77,43 +79,30 @@ struct KeyedLimiterFixture {
     id: String,
     subsystem: String,
     input: KeyedLimiterInput,
-    expected: KeyedLimiterExpected,
+    expected: Vec<KeyedLimiterEvent>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct KeyedLimiterInput {
-    limit_per_second: f64,
-    burst: i64,
-    capacity: i64,
-    ttl_nanos: i64,
+    every_nanos: u64,
+    burst: u32,
     steps: Vec<KeyedLimiterStep>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct KeyedLimiterStep {
-    operation: String,
-    key: String,
+    key: IpAddr,
+    at_nanos: u64,
+    longest_nanos: u64,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct KeyedLimiterExpected {
-    events: Vec<KeyedLimiterEvent>,
-    ttl_clock_injection_available: bool,
-    positive_ttl_boundary_fixture: bool,
-    implementation_limit: String,
-}
-
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct KeyedLimiterEvent {
-    operation: String,
-    key: String,
     allowed: bool,
-    same_instance_as_previous_key: bool,
-    keys_oldest_to_newest: Vec<String>,
+    wait_nanos: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -141,8 +130,6 @@ struct ResponderLimiterDefaults {
     overall_burst: i64,
     per_ip_every_nanos: i64,
     per_ip_burst: i64,
-    per_ip_capacity: i64,
-    per_ip_ttl_nanos: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -202,8 +189,6 @@ struct QueryLimiterRuntime {
 struct QueryLimiterDefaults {
     per_ip_every_nanos: i64,
     per_ip_burst: i64,
-    per_ip_capacity: i64,
-    per_ip_ttl_nanos: i64,
     max_wait_nanos: i64,
 }
 
@@ -402,156 +387,62 @@ fn real_go_token_bucket_fixture_is_strict_exhaustive_primitive_evidence() {
     }
 }
 
-fn keyed_step_projection(step: KeyedLimiterStep) -> String {
-    let KeyedLimiterStep { operation, key } = step;
-    format!("{operation}|{key}")
-}
-
-fn keyed_event_projection(event: KeyedLimiterEvent) -> String {
-    let KeyedLimiterEvent {
-        operation,
-        key,
-        allowed,
-        same_instance_as_previous_key,
-        keys_oldest_to_newest,
-    } = event;
-    format!(
-        "{operation}|{key}|{allowed}|{same_instance_as_previous_key}|{}",
-        keys_oldest_to_newest.join(",")
-    )
-}
-
-#[test]
-fn real_go_keyed_limiter_fixture_is_strict_exhaustive_primitive_evidence() {
+/// Our limiter gives each use the same answer as Go's, and lets it wait for the same time.
+#[tokio::test(start_paused = true)]
+async fn keyed_limiter_decides_as_go_does() {
     let fixtures = read_fixture::<KeyedLimiterFixture>("keyed_limiter.jsonl");
-    assert_eq!(fixtures.len(), 5);
     assert_eq!(
         fixtures
             .iter()
-            .map(|fixture| fixture.id.as_str())
+            .map(|row| row.id.as_str())
             .collect::<Vec<_>>(),
         [
-            "initial_burst_is_independent_per_key",
-            "exact_string_keys_remain_distinct",
-            "get_refreshes_lru_recency_and_capacity_evicts_oldest",
-            "zero_ttl_disables_expiry",
-            "positive_ttl_wall_clock_limit",
+            "burst_then_one_each_interval",
+            "each_key_has_its_own_tokens",
+            "a_refused_wait_takes_no_token",
+            "a_key_is_kept_until_it_has_all_its_tokens",
+            "random_steps",
         ]
     );
-
-    for fixture in fixtures {
-        let KeyedLimiterFixture {
-            id,
-            subsystem,
-            input,
-            expected,
-        } = fixture;
-        assert_eq!(subsystem, "dht_keyed_limiter");
-        let KeyedLimiterInput {
-            limit_per_second,
-            burst,
-            capacity,
-            ttl_nanos,
-            steps,
-        } = input;
-        assert_eq!(limit_per_second, 0.0);
-        let KeyedLimiterExpected {
-            events,
-            ttl_clock_injection_available,
-            positive_ttl_boundary_fixture,
-            implementation_limit,
-        } = expected;
-        assert!(!ttl_clock_injection_available);
-        assert!(!positive_ttl_boundary_fixture);
-        let actual_steps = steps
+    for KeyedLimiterFixture {
+        id,
+        subsystem,
+        input,
+        expected,
+    } in fixtures
+    {
+        assert_eq!((subsystem.as_str(), input.burst), ("dht_keyed_limiter", 4));
+        assert_eq!(input.steps.len(), expected.len(), "{id}");
+        // Each step has its own longest wait.
+        let limiter = DhtOutboundRateLimiter::try_with_interval(
+            Duration::from_nanos(input.every_nanos),
+            Duration::MAX,
+        )
+        .expect("Go's interval");
+        let start = Instant::now();
+        let uses = input.steps.into_iter().map(|step| {
+            let limiter = limiter.clone();
+            let at = start + Duration::from_nanos(step.at_nanos);
+            tokio::spawn(async move {
+                sleep_until(at).await;
+                let deadline = at + Duration::from_nanos(step.longest_nanos);
+                let addr = SocketAddr::new(step.key, 6881);
+                let allowed = limiter.wait_until(addr, deadline).await.is_ok();
+                let wait_nanos = u64::try_from(at.elapsed().as_nanos()).expect("a short wait");
+                KeyedLimiterEvent {
+                    allowed,
+                    wait_nanos,
+                }
+            })
+        });
+        for (step, (got, want)) in uses
+            .collect::<Vec<_>>()
             .into_iter()
-            .map(keyed_step_projection)
-            .collect::<Vec<_>>();
-        let actual_events = events
-            .into_iter()
-            .map(keyed_event_projection)
-            .collect::<Vec<_>>();
-
-        let (expected_shape, expected_steps, expected_events, expected_limit):
-            ((i64, i64, i64), &[&str], &[&str], &str) = match id.as_str() {
-                "initial_burst_is_independent_per_key" => (
-                    (2, 4, 0),
-                    &[
-                        "allow|alpha",
-                        "allow|alpha",
-                        "allow|alpha",
-                        "allow|beta",
-                        "allow|beta",
-                        "allow|beta",
-                    ],
-                    &[
-                        "allow|alpha|true|false|alpha",
-                        "allow|alpha|true|false|alpha",
-                        "allow|alpha|false|false|alpha",
-                        "allow|beta|true|false|alpha,beta",
-                        "allow|beta|true|false|alpha,beta",
-                        "allow|beta|false|false|alpha,beta",
-                    ],
-                    "",
-                ),
-                "exact_string_keys_remain_distinct" => (
-                    (1, 8, 0),
-                    &[
-                        "allow|192.0.2.1",
-                        "allow|::ffff:192.0.2.1",
-                        "allow|fe80::1%7",
-                        "allow|fe80::1%8",
-                        "allow|192.0.2.1",
-                        "allow|::ffff:192.0.2.1",
-                    ],
-                    &[
-                        "allow|192.0.2.1|true|false|192.0.2.1",
-                        "allow|::ffff:192.0.2.1|true|false|192.0.2.1,::ffff:192.0.2.1",
-                        "allow|fe80::1%7|true|false|192.0.2.1,::ffff:192.0.2.1,fe80::1%7",
-                        "allow|fe80::1%8|true|false|192.0.2.1,::ffff:192.0.2.1,fe80::1%7,fe80::1%8",
-                        "allow|192.0.2.1|false|false|::ffff:192.0.2.1,fe80::1%7,fe80::1%8,192.0.2.1",
-                        "allow|::ffff:192.0.2.1|false|false|fe80::1%7,fe80::1%8,192.0.2.1,::ffff:192.0.2.1",
-                    ],
-                    "",
-                ),
-                "get_refreshes_lru_recency_and_capacity_evicts_oldest" => (
-                    (1, 2, 0),
-                    &["get|alpha", "get|beta", "get|alpha", "get|gamma", "get|beta"],
-                    &[
-                        "get|alpha|false|false|alpha",
-                        "get|beta|false|false|alpha,beta",
-                        "get|alpha|false|true|beta,alpha",
-                        "get|gamma|false|false|alpha,gamma",
-                        "get|beta|false|false|gamma,beta",
-                    ],
-                    "",
-                ),
-                "zero_ttl_disables_expiry" => (
-                    (1, 2, 0),
-                    &["get|stable", "get|stable"],
-                    &[
-                        "get|stable|false|false|stable",
-                        "get|stable|false|true|stable",
-                    ],
-                    "",
-                ),
-                "positive_ttl_wall_clock_limit" => (
-                    (1, 2, 20_000_000_000),
-                    &["get|wall-clock", "get|wall-clock"],
-                    &[
-                        "get|wall-clock|false|false|wall-clock",
-                        "get|wall-clock|false|true|wall-clock",
-                    ],
-                    "positive TTL expiry and reset boundaries use time.Now plus a non-injectable \
-                     background reaper; only pre-expiry identity is deterministic without sleeps \
-                     or production changes",
-                ),
-                _ => panic!("unclassified keyed-limiter row {id}"),
-            };
-        assert_eq!((burst, capacity, ttl_nanos), expected_shape, "{id} policy");
-        assert_eq!(actual_steps, expected_steps, "{id} input steps");
-        assert_eq!(actual_events, expected_events, "{id} expected events");
-        assert_eq!(implementation_limit, expected_limit, "{id} limitation");
+            .zip(expected)
+            .enumerate()
+        {
+            assert_eq!(got.await.expect("the use ends"), want, "{id}, step {step}");
+        }
     }
 }
 
@@ -618,8 +509,6 @@ fn real_go_responder_limiter_fixture_locks_wrappers_ordering_keys_and_defaults()
             overall_burst,
             per_ip_every_nanos,
             per_ip_burst,
-            per_ip_capacity,
-            per_ip_ttl_nanos,
         } = production_defaults;
         assert_eq!(
             (
@@ -627,10 +516,8 @@ fn real_go_responder_limiter_fixture_locks_wrappers_ordering_keys_and_defaults()
                 overall_burst,
                 per_ip_every_nanos,
                 per_ip_burst,
-                per_ip_capacity,
-                per_ip_ttl_nanos,
             ),
-            (20_000_000, 20, 1_000_000_000, 10, 1_000, 20_000_000_000)
+            (20_000_000, 20, 1_000_000_000, 10)
         );
         let ResponderLimiterInput {
             layer,
@@ -658,7 +545,8 @@ fn real_go_responder_limiter_fixture_locks_wrappers_ordering_keys_and_defaults()
                 &[
                     "1|192.0.2.1|false|192.0.2.1|1|1|0||0||false|false",
                     "2|192.0.2.1|true|192.0.2.1,192.0.2.1|1|0|0||0||false|false",
-                    "3|192.0.2.1|false|192.0.2.1,192.0.2.1,192.0.2.1|0|0|0||0||false|false",
+                    // Nobody asks for the address when there is no room for anybody.
+                    "3|192.0.2.1|false|192.0.2.1,192.0.2.1|0|0|0||0||false|false",
                 ],
             ),
             "inner_exact_ip_string_keys" => (
@@ -721,7 +609,7 @@ fn real_go_query_limiter_fixture_locks_wait_boundary_errors_keys_and_defaults() 
             .collect::<Vec<_>>(),
         [
             "wait_barrier_precedes_delegate",
-            "wait_error_becomes_addr_busy_before_delegate",
+            "wait_error_identity_before_delegate",
             "delegate_error_identity_after_wait",
             "pre_canceled_actual_keyed_limiter",
             "expired_deadline_actual_keyed_limiter",
@@ -755,19 +643,9 @@ fn real_go_query_limiter_fixture_locks_wait_boundary_errors_keys_and_defaults() 
         let QueryLimiterDefaults {
             per_ip_every_nanos,
             per_ip_burst,
-            per_ip_capacity,
-            per_ip_ttl_nanos,
             max_wait_nanos,
         } = production_defaults;
-        assert_eq!(
-            (
-                per_ip_every_nanos,
-                per_ip_burst,
-                per_ip_capacity,
-                per_ip_ttl_nanos,
-            ),
-            (1_000_000_000, 4, 1_000, 20_000_000_000)
-        );
+        assert_eq!((per_ip_every_nanos, per_ip_burst,), (1_000_000_000, 4));
         // Go refuses a query that would wait longer than this. This port waits.
         assert_eq!(max_wait_nanos, 20_000_000_000);
         let QueryLimiterInput {
@@ -792,30 +670,30 @@ fn real_go_query_limiter_fixture_locks_wait_boundary_errors_keys_and_defaults() 
                 "scripted_barrier|background|192.0.2.11|barrier_then_success|success",
                 &["1|192.0.2.11|192.0.2.11|wait,delegate|1|0|1122000000000000000000000000000000000000||false|false|false|false"],
             ),
-            "wait_error_becomes_addr_busy_before_delegate" => (
+            "wait_error_identity_before_delegate" => (
                 "scripted|background|192.0.2.12|fixed wait error|must_not_run",
-                &["1|192.0.2.12|192.0.2.12|wait|0|0||too many queries to the same address|false|false|false|false"],
+                &["1|192.0.2.12|192.0.2.12|wait|0|0||fixed wait error|true|false|false|false"],
             ),
             "delegate_error_identity_after_wait" => (
                 "scripted|background|192.0.2.13|success|fixed delegate error",
                 &["1|192.0.2.13|192.0.2.13|wait,delegate|1|0|0000000000000000000000000000000000000000|fixed delegate error|false|true|false|false"],
             ),
             "pre_canceled_actual_keyed_limiter" => (
-                "actual_keyed_rate_1_per_hour_burst_1_ttl_0|pre_canceled_then_background|192.0.2.14,192.0.2.14||success",
+                "actual_keyed_rate_1_per_hour_burst_1|pre_canceled_then_background|192.0.2.14,192.0.2.14||success",
                 &[
                     "1|192.0.2.14|||0|0||context canceled|false|false|true|false",
                     "2|192.0.2.14|||1|0|1400000000000000000000000000000000000000||false|false|false|false",
                 ],
             ),
             "expired_deadline_actual_keyed_limiter" => (
-                "actual_keyed_rate_1_per_hour_burst_1_ttl_0|expired_deadline|192.0.2.15||must_not_run",
+                "actual_keyed_rate_1_per_hour_burst_1|expired_deadline|192.0.2.15||must_not_run",
                 &["1|192.0.2.15|||0|0||context deadline exceeded|false|false|false|true"],
             ),
             "future_deadline_rejected_before_delegate" => (
-                "actual_keyed_rate_1_per_hour_burst_1_ttl_0|background_then_1_second_deadline|192.0.2.16,192.0.2.16||first_only",
+                "actual_keyed_rate_1_per_hour_burst_1|background_then_1_second_deadline|192.0.2.16,192.0.2.16||first_only",
                 &[
                     "1|192.0.2.16|||1|0|1600000000000000000000000000000000000000||false|false|false|false",
-                    "2|192.0.2.16|||1|0||too many queries to the same address|false|false|false|false",
+                    "2|192.0.2.16|||1|0||too many wait for the same key|false|false|false|false",
                 ],
             ),
             "exact_ip_string_keys" => (
@@ -834,13 +712,6 @@ fn real_go_query_limiter_fixture_locks_wait_boundary_errors_keys_and_defaults() 
     }
 }
 
-fn generated_addr(index: u32) -> SocketAddr {
-    SocketAddr::V4(SocketAddrV4::new(
-        Ipv4Addr::from(0x0a00_0001_u32 + index),
-        6_881,
-    ))
-}
-
 fn allow_exactly(limiter: &DhtInboundRateLimiter, addr: SocketAddr, count: usize) {
     for index in 0..count {
         assert!(
@@ -852,7 +723,7 @@ fn allow_exactly(limiter: &DhtInboundRateLimiter, addr: SocketAddr, count: usize
 
 async fn wait_exactly(limiter: &DhtOutboundRateLimiter, addr: SocketAddr, count: usize) {
     for _ in 0..count {
-        limiter.wait(addr).await.unwrap();
+        limiter.wait(addr).await.expect("not that busy");
     }
 }
 
@@ -861,7 +732,7 @@ async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
 }
 
 #[tokio::test(start_paused = true)]
-async fn inbound_defaults_lock_bursts_refill_and_per_ip_before_global_consumption() {
+async fn inbound_defaults_lock_bursts_refill_and_what_a_refusal_costs() {
     let limiter = DhtInboundRateLimiter::new();
 
     allow_exactly(&limiter, ADDR_A, 10);
@@ -869,20 +740,21 @@ async fn inbound_defaults_lock_bursts_refill_and_per_ip_before_global_consumptio
     allow_exactly(&limiter, ADDR_B, 10);
     assert_eq!(limiter.admit(ADDR_B), Err(DhtInboundRateLimitDenial::PerIp));
 
-    // The global burst is now empty. Go's short-circuit order still consumes
-    // one fresh C token before rejecting on the global bucket.
+    // The global burst is now empty. A query that is refused uses nothing of
+    // C's own share either.
     assert_eq!(
         limiter.admit(ADDR_C),
         Err(DhtInboundRateLimitDenial::Global)
     );
     tokio::time::advance(Duration::from_millis(200)).await;
 
-    // Ten global tokens refilled, but C has only nine whole tokens because its
-    // rejected request above was consumed. Its per-IP rejection leaves the
-    // tenth global token available for D.
     allow_exactly(&limiter, ADDR_C, 9);
-    assert!(!limiter.allow(ADDR_C));
-    assert!(limiter.allow(ADDR_D));
+    assert!(limiter.allow(ADDR_C));
+    assert_eq!(limiter.admit(ADDR_C), Err(DhtInboundRateLimitDenial::PerIp));
+    assert_eq!(
+        limiter.admit(ADDR_D),
+        Err(DhtInboundRateLimitDenial::Global)
+    );
 
     let defaulted = DhtInboundRateLimiter::default();
     allow_exactly(&defaulted, ADDR_A, 10);
@@ -964,9 +836,9 @@ async fn exact_ip_string_identities_keep_ipv4_mapped_and_native_buckets_distinct
 #[tokio::test(start_paused = true)]
 async fn outbound_defaults_admit_four_immediately_then_wait_exact_seconds() {
     let limiter = DhtOutboundRateLimiter::default();
-    let started = tokio::time::Instant::now();
+    let started = Instant::now();
     wait_exactly(&limiter, ADDR_A, 4).await;
-    assert_eq!(tokio::time::Instant::now(), started);
+    assert_eq!(Instant::now(), started);
 
     let mut fifth = Box::pin(limiter.wait(ADDR_A));
     assert!(poll_once(fifth.as_mut()).await.is_pending());
@@ -974,18 +846,12 @@ async fn outbound_defaults_admit_four_immediately_then_wait_exact_seconds() {
     assert!(poll_once(fifth.as_mut()).await.is_pending());
     tokio::time::advance(Duration::from_millis(1)).await;
     assert!(poll_once(fifth.as_mut()).await.is_ready());
-    assert_eq!(
-        tokio::time::Instant::now() - started,
-        Duration::from_secs(1)
-    );
+    assert_eq!(Instant::now() - started, Duration::from_secs(1));
 
     // The policy is keyed only by IP, so a different address retains its full
     // immediate burst.
     wait_exactly(&limiter, ADDR_B, 4).await;
-    assert_eq!(
-        tokio::time::Instant::now() - started,
-        Duration::from_secs(1)
-    );
+    assert_eq!(Instant::now() - started, Duration::from_secs(1));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1003,7 +869,7 @@ async fn concurrent_outbound_waiters_complete_in_reservation_order() {
         let handle = tokio::spawn(async move {
             start_rx.await.expect("start owner remains alive");
             entered_tx.send(()).expect("test awaits entry");
-            limiter.wait(ADDR_A).await.unwrap();
+            limiter.wait(ADDR_A).await.expect("not that busy");
             done_tx.send(id).expect("test retains completion receiver");
         });
         start_tx.send(()).expect("worker retains start receiver");
@@ -1048,7 +914,7 @@ async fn dropped_and_aborted_latest_waits_restore_only_eligible_reservations() {
         let limiter = abort_limiter.clone();
         async move {
             entered_tx.send(()).expect("test awaits entry");
-            limiter.wait(ADDR_A).await.unwrap();
+            limiter.wait(ADDR_A).await
         }
     });
     entered_rx.await.expect("task reaches the wait call");
@@ -1090,7 +956,7 @@ fn wait_error_class(error: DhtRateLimitWaitError) -> &'static str {
 #[tokio::test(start_paused = true)]
 async fn typed_cancellation_and_deadlines_fail_before_or_rollback_exact_reservations() {
     let pre_cancelled = DhtOutboundRateLimiter::new();
-    let now = tokio::time::Instant::now();
+    let now = Instant::now();
     let expired = now
         .checked_sub(Duration::from_nanos(1))
         .expect("paused Tokio instant has a predecessor");
@@ -1120,7 +986,7 @@ async fn typed_cancellation_and_deadlines_fail_before_or_rollback_exact_reservat
 
     let insufficient = DhtOutboundRateLimiter::new();
     wait_exactly(&insufficient, ADDR_A, 4).await;
-    let scheduled_from = tokio::time::Instant::now();
+    let scheduled_from = Instant::now();
     assert_eq!(
         insufficient
             .wait_until(ADDR_A, scheduled_from + Duration::from_millis(999))
@@ -1176,14 +1042,11 @@ async fn typed_cancellation_and_deadlines_fail_before_or_rollback_exact_reservat
     tokio::task::yield_now().await;
     assert!(!replacement.is_finished());
     tokio::time::advance(Duration::from_secs(1)).await;
-    replacement
-        .await
-        .expect("replacement wait does not panic")
-        .unwrap();
+    assert_eq!(replacement.await.expect("it does not panic"), Ok(()));
 
     let tied = DhtOutboundRateLimiter::new();
     wait_exactly(&tied, ADDR_A, 4).await;
-    let tie_at = tokio::time::Instant::now() + Duration::from_secs(1);
+    let tie_at = Instant::now() + Duration::from_secs(1);
     let tied_wait = tokio::spawn({
         let limiter = tied.clone();
         async move {
@@ -1202,92 +1065,20 @@ async fn typed_cancellation_and_deadlines_fail_before_or_rollback_exact_reservat
     let mut restored_at_tie = Box::pin(tied.wait(ADDR_A));
     assert!(poll_once(restored_at_tie.as_mut()).await.is_ready());
 
-    let exact_now = DhtOutboundRateLimiter::new();
+    // Without a deadline, nobody waits for longer than twenty seconds.
+    let busy = DhtOutboundRateLimiter::new();
+    wait_exactly(&busy, ADDR_A, 4).await;
+    let mut waits: Vec<_> = (0..21).map(|_| Box::pin(busy.wait(ADDR_A))).collect();
+    for wait in &mut waits[..20] {
+        assert!(poll_once(wait.as_mut()).await.is_pending());
+    }
     assert_eq!(
-        exact_now
-            .wait_until(ADDR_A, tokio::time::Instant::now())
-            .await,
-        Ok(())
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn fixed_capacity_uses_access_recency_and_evicts_the_oldest_key() {
-    let retained = DhtInboundRateLimiter::new();
-    allow_exactly(&retained, ADDR_A, 10);
-    for index in 0..999 {
-        let _ = retained.allow(generated_addr(index));
-    }
-    assert!(!retained.allow(ADDR_A)); // refresh A as the most recent key
-    let _ = retained.allow(generated_addr(999));
-    tokio::time::advance(Duration::from_millis(400)).await;
-    assert!(
-        !retained.allow(ADDR_A),
-        "a recently touched exhausted key must not be replaced"
+        poll_once(waits[20].as_mut()).await,
+        Poll::Ready(Err(DhtAddressBusy))
     );
 
-    let evicted = DhtInboundRateLimiter::new();
-    allow_exactly(&evicted, ADDR_A, 10);
-    for index in 0..1_000 {
-        let _ = evicted.allow(generated_addr(index));
-    }
-    tokio::time::advance(Duration::from_millis(400)).await;
-    assert!(
-        evicted.allow(ADDR_A),
-        "the oldest of 1,001 keys must be replaced with a full bucket"
-    );
-
-    let outbound = DhtOutboundRateLimiter::new();
-    wait_exactly(&outbound, ADDR_A, 4).await;
-    for index in 0..999 {
-        outbound.wait(generated_addr(index)).await.unwrap();
-    }
-    let mut touch = Box::pin(outbound.wait(ADDR_A));
-    assert!(poll_once(touch.as_mut()).await.is_pending());
-    drop(touch);
-    outbound.wait(generated_addr(999)).await.unwrap();
-    let mut still_retained = Box::pin(outbound.wait(ADDR_A));
-    assert!(poll_once(still_retained.as_mut()).await.is_pending());
-    drop(still_retained);
-
-    let outbound_evicted = DhtOutboundRateLimiter::new();
-    wait_exactly(&outbound_evicted, ADDR_A, 4).await;
-    for index in 0..1_000 {
-        outbound_evicted.wait(generated_addr(index)).await.unwrap();
-    }
-    let mut fresh = Box::pin(outbound_evicted.wait(ADDR_A));
-    assert!(poll_once(fresh.as_mut()).await.is_ready());
-}
-
-#[tokio::test(start_paused = true)]
-async fn fixed_ttl_keeps_the_deadline_entry_and_resets_strictly_after_twenty_seconds() {
-    let inbound = DhtInboundRateLimiter::new();
-    allow_exactly(&inbound, ADDR_A, 10);
-    tokio::time::advance(Duration::from_secs(19)).await;
-    allow_exactly(&inbound, ADDR_A, 10);
-    tokio::time::advance(Duration::from_secs(1)).await;
-    assert!(inbound.allow(ADDR_A));
-    assert!(
-        !inbound.allow(ADDR_A),
-        "the original bucket remains live at its exact deadline"
-    );
-    tokio::time::advance(Duration::from_nanos(1)).await;
-    allow_exactly(&inbound, ADDR_A, 10);
-    assert!(!inbound.allow(ADDR_A));
-
-    let outbound = DhtOutboundRateLimiter::new();
-    wait_exactly(&outbound, ADDR_B, 4).await;
-    tokio::time::advance(Duration::from_secs(19)).await;
-    wait_exactly(&outbound, ADDR_B, 4).await;
-    tokio::time::advance(Duration::from_secs(1)).await;
-    outbound.wait(ADDR_B).await.unwrap();
-    let mut at_deadline = Box::pin(outbound.wait(ADDR_B));
-    assert!(poll_once(at_deadline.as_mut()).await.is_pending());
-    drop(at_deadline);
-    tokio::time::advance(Duration::from_nanos(1)).await;
-    wait_exactly(&outbound, ADDR_B, 4).await;
-    let mut after_new_burst = Box::pin(outbound.wait(ADDR_B));
-    assert!(poll_once(after_new_burst.as_mut()).await.is_pending());
+    let exact_now = DhtOutboundRateLimiter::new();
+    assert_eq!(exact_now.wait_until(ADDR_A, Instant::now()).await, Ok(()));
 }
 
 #[test]

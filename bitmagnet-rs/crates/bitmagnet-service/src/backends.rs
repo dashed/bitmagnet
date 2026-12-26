@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use bitmagnet_db::PgPool;
+use bitmagnet_db::{PgPool, Racer};
 use bitmagnet_search_query::{
     search, HydrateOptions, Reader, SearchBuildConfig, SearchOptions, SearchQueryError,
     SearchResult,
@@ -42,6 +42,8 @@ pub(crate) trait Backends: Send + Sync {
 /// The real ones.
 pub(crate) struct Connections {
     pub(crate) pool: PgPool,
+    /// Only for [`Backends::postgresql`].
+    pub(crate) pages: Racer,
     pub(crate) build: SearchBuildConfig,
     pub(crate) paths: Arc<dyn SearchServe>,
 }
@@ -67,7 +69,8 @@ impl Backends for Connections {
 
     async fn postgresql(&self, options: SearchOptions, until: Instant) -> Result<SearchResult> {
         let reader = Reader::until(&self.pool, until);
-        Ok(search(reader, &options, &self.build, HydrateOptions::default()).await?)
+        let hydrate = HydrateOptions::default();
+        Ok(search(&self.pages, reader, &options, &self.build, hydrate).await?)
     }
 }
 

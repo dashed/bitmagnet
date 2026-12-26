@@ -323,6 +323,10 @@ impl State {
         {t for t in self.deleted.keys() if self.deleted[t] <= upto}
     }
 
+    fn deletion_times(self) -> Set<Time> {
+        {self.deleted[t] for t in self.deleted.keys()}
+    }
+
     fn may_prune(self, upto: Time) -> Bool {
         PRUNES && upto + MARGIN <= self.now && self.old(upto) != {}
     }
@@ -756,6 +760,27 @@ impl State {
         any { self.drive(), any upto: Time { self.prune(upto), self.prune_in_vain(upto), }, }
     }
 
+    // Only the steps to a prune of what was just read: a window ends at the very time of a
+    // deletion, that row is pruned, and the follower looks again. Chance finds that seldom.
+    action drive_to_the_last_read(self) -> State {
+        any {
+            any t: Torrent {
+                self.delete(t, self.now)
+            },
+            self.take_up(),
+            self.refresh(),
+            any upto: Time {
+                require upto == self.watermark && upto in self.deletion_times();
+                self.prune(upto)
+            },
+            any is_done: Bool {
+                require is_done && self.phase == Idle && !self.is_behind();
+                require !(self.watermark in self.deletion_times());
+                self.pass_time()
+            },
+        }
+    }
+
     // The driver loses what it can, except for the watermark. Before the first window there is
     // nothing to lose, and a cut would use up a failure.
     action drive_with_cuts(self) -> State {
@@ -1065,6 +1090,12 @@ model driven_path_prunes {
     const WITH_CONTENTS = false;
 }
 
+// A follower that has read all that was pruned goes on.
+model driven_last_read {
+    ..driven_prunes;
+    next = State::drive_to_the_last_read;
+}
+
 model driven_late {
     ..driven_longer;
     const LATE = 2;
@@ -1129,6 +1160,7 @@ test path_follower {
 test main_follower_prunes {
     ..main_follower;
     model = driven_prunes;
+    disabled_every = 10;
     args = [
         "index=main",
         "torrents=2",
@@ -1143,9 +1175,17 @@ test main_follower_prunes {
     ];
 }
 
+// Refused steps are not tried: this model refuses to let time pass only to keep to its path, and the follower may.
+test main_follower_prunes_what_it_read_last {
+    ..main_follower_prunes;
+    model = driven_last_read;
+    disabled_every = 0;
+}
+
 test path_follower_prunes {
     ..main_follower;
     model = driven_path_prunes;
+    disabled_every = 10;
     args = [
         "index=path",
         "torrents=2",
@@ -1163,6 +1203,8 @@ test path_follower_prunes {
 test main_follower_power_cuts {
     ..main_follower;
     model = driven_cuts;
+    // The driver refuses a cut before the first window, too.
+    disabled_every = 10;
     args = [
         "index=main",
         "torrents=2",
@@ -1179,6 +1221,8 @@ test main_follower_power_cuts {
 test path_follower_power_cuts {
     ..main_follower;
     model = driven_path_cuts;
+    // The driver refuses a cut before the first window, too.
+    disabled_every = 10;
     args = [
         "index=path",
         "torrents=2",

@@ -1567,7 +1567,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl PgSearchBackend for FakePg {
-        async fn torrent_content(
+        async fn candidate_torrent_content(
             &self,
             request: SearchRequest,
             _until: Instant,

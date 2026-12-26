@@ -7,10 +7,14 @@
 use std::time::Instant;
 
 use bitmagnet_blocking::{input_versions, UnchangedTorrents, Written};
+use bitmagnet_commit_trace::observer::{Commit, Observer};
+use bitmagnet_commit_trace::process_torrent::{TABLES, WORKER};
 use sqlx::PgConnection;
 use tokio::sync::oneshot;
 
-use super::deletes::{changes, half_broken_tmdb, left, seed_before, Change, HASH_DOOMED};
+use super::deletes::{
+    changes, half_broken_tmdb, left, seed_before, seed_with_doomed, Change, HASH_DOOMED,
+};
 use super::*;
 
 /// A torrent like [`HASH_DOOMED`], but with a name that is not banned.
@@ -313,12 +317,13 @@ async fn the_new_job_keeps_the_request() {
     let changed = [HASH_UNKNOWN, HASH_FOUND];
     assert_eq!(again, &queued(&again.id, &changed, 7, 5));
 
-    assert_eq!(put_back.get(), 2);
+    let counted = || ["changed", "scraped"].map(|why| put_back.with_label_values(&[why]).get());
+    assert_eq!(counted(), [2, 0]);
     assert_eq!(
         capture.lines_with("classifies them again"),
         [format!(
             "INFO bitmagnet_processor::worker: torrents changed while their process_torrent job \
-             was running; a new job classifies them again job_id={id} torrents=2"
+             was running; a new job classifies them again job_id={id} torrents=2 scraped=0"
         )]
     );
 
@@ -329,7 +334,121 @@ async fn the_new_job_keeps_the_request() {
         assert_eq!(job_status(&pool, &job.id).await, status);
     }
     assert_eq!(queue_job_count(&pool).await, 3);
-    assert_eq!(put_back.get(), 2);
+    assert_eq!(counted(), [2, 0]);
+}
+
+/// The torrents that `commit` removes, and the others that it writes anything of.
+fn torrents_of(commit: &Commit) -> [BTreeSet<String>; 2] {
+    let of = |row: &String| {
+        let row: Value = serde_json::from_str(row).expect("a row");
+        let info_hash = row["info_hash"].as_str()?;
+        Some(info_hash.trim_start_matches("\\x").to_owned())
+    };
+    let removed: BTreeSet<_> = (commit.writes.iter())
+        .filter(|write| write.relation == "torrents" && write.new.is_none())
+        .filter_map(|write| of(write.old.as_ref()?))
+        .collect();
+    let written = (commit.writes.iter())
+        .filter_map(|write| of(write.new.as_ref().or(write.old.as_ref())?))
+        .filter(|info_hash| !removed.contains(info_hash))
+        .collect();
+    [removed, written]
+}
+
+/// The jobs that `commit` writes: whether each is new, its status, priority and payload.
+fn jobs_of(commit: &Commit) -> Vec<(bool, String, i64, Value)> {
+    let jobs = (commit.writes.iter()).filter(|write| write.relation == "queue_jobs");
+    let mut jobs: Vec<_> = jobs
+        .map(|write| {
+            let row = write.new.as_ref().expect("no job is removed");
+            let row: Value = serde_json::from_str(row).expect("a row");
+            (
+                write.old.is_none(),
+                row["status"].as_str().expect("a status").to_owned(),
+                row["priority"].as_i64().expect("a priority"),
+                row["payload"].clone(),
+            )
+        })
+        .collect();
+    jobs.sort_by_key(|(is_new, _, priority, _)| (*is_new, *priority));
+    jobs
+}
+
+/// One torrent of a job is saved, one is deleted, one fails and one changes meanwhile. The worker
+/// makes two commits. The first is about the first two and nobody else, and the second about the jobs:
+/// this one is done, and each of the other two torrents is in one that follows. If nothing fails or
+/// changes, no job follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn each_torrent_of_a_job_ends_in_one_place() {
+    let outside = connect().await;
+    let url = std::env::var(TEST_DATABASE_URL).expect("checked by connect()");
+    for is_mixed in [true, false] {
+        seed_with_doomed(&outside).await;
+        let mut observer = Observer::start(&url, TEST_DATABASE_NAME, TABLES)
+            .await
+            .expect("start recording");
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with(observer.connect_as(WORKER))
+            .await
+            .expect("connect the worker");
+        // Two of them are named twice.
+        let named: &[&str] = if is_mixed {
+            &[
+                HASH_FOUND,
+                HASH_LOCAL,
+                HASH_A,
+                HASH_UNKNOWN,
+                HASH_LOCAL,
+                HASH_FOUND,
+            ]
+        } else {
+            &[HASH_FOUND, HASH_LOCAL, HASH_LOCAL]
+        };
+        let job = process_torrent_job(&flags_on_params(named), QueueJobOptions::default())
+            .expect("build the job");
+        enqueue_raw_at(&outside, &job.payload, 7).await;
+        let worker = sole_worker(&pool, &half_broken_tmdb());
+
+        run_and_change(&worker, &outside, async |hold| {
+            if is_mixed {
+                touch(hold, &[HASH_FOUND]).await;
+            }
+        })
+        .await;
+
+        let commits = observer.look().await.expect("look").commits;
+        let ours: Vec<_> = (commits.iter())
+            .filter(|commit| commit.author == WORKER)
+            .collect();
+        let [written, settled] = ours[..] else {
+            panic!("not two commits of the worker, but {commits:?}");
+        };
+        let asked: Value = serde_json::from_str(&job.payload).expect("a payload");
+        let new = |priority, torrent| {
+            let mut payload = asked.clone();
+            payload["InfoHashes"] = serde_json::json!([torrent]);
+            (true, "pending".to_owned(), priority, payload)
+        };
+        let set = |torrents: &[&str]| -> BTreeSet<String> {
+            torrents.iter().map(|&one| one.to_owned()).collect()
+        };
+        let (removed, saved, follow) = if is_mixed {
+            let follow = vec![new(0, HASH_UNKNOWN), new(7, HASH_FOUND)];
+            (set(&[HASH_A]), set(&[HASH_LOCAL]), follow)
+        } else {
+            (set(&[]), set(&[HASH_FOUND, HASH_LOCAL]), vec![])
+        };
+        assert_eq!(torrents_of(written), [removed, saved]);
+        assert_eq!(jobs_of(written), []);
+        assert_eq!(torrents_of(settled), [set(&[]), set(&[])]);
+        let done = (false, "processed".to_owned(), 7, asked.clone());
+        assert_eq!(jobs_of(settled), [vec![done], follow].concat());
+        drop(worker);
+        pool.close().await;
+        observer.finish().await.expect("a whole history");
+    }
 }
 
 /// Someone writes a torrent and takes a while to commit. The worker does not ask
@@ -474,6 +593,8 @@ async fn only_what_is_written_is_locked_and_no_more_than_it_takes() {
             saved,
             deleted,
             changed: vec![changed],
+            gone: Vec::new(),
+            scraped: 0,
         };
         assert_eq!(held.commit().await.expect("commit"), written);
         let left: Vec<_> = (input_versions(&mut connection, &[kept, changed]).await)
