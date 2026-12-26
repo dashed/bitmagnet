@@ -263,6 +263,21 @@ model dht_addresses::bug_keeps_who_is_refused                invariant State::wh
 model dht_addresses::bug_checks_replies                      invariant State::who_asks_gets_a_reply
 model dht_addresses::driven                                  ok
 
+model dht_limits::answers                     ok
+model dht_limits::bug_forgets_a_busy_address  invariant Inbound::an_address_gets_its_share
+model dht_limits::bug_no_total                invariant Inbound::all_together_have_a_limit
+model dht_limits::bug_charges_refusals        step_property Inbound::a_refusal_costs_nothing
+model dht_limits::some_are_answered           invariant Inbound::nobody_is_ever_answered
+model dht_limits::bug_refuses_everything      ok in only 57 states
+model dht_limits::queries                     ok
+model dht_limits::driven_answers              ok in only 1 states
+model dht_limits::driven_queries              ok in only 1 states
+
+model dht_busy_address::busy_addresses            ok
+model dht_busy_address::bug_waits_without_limit   invariant State::others_have_the_rest
+model dht_busy_address::bug_nobody_else_is_asked  invariant State::others_get_a_place_in_every_tick
+model dht_busy_address::bug_refuses_everybody     invariant State::who_is_refused_came_too_late
+
 model dht_table::dht_table                                     ok
 model dht_table::more_hashes                                   ok
 model dht_table::more_peers                                    ok
@@ -955,6 +970,15 @@ driver dht_table::bug_real_dht_table_loses_the_newest_peer       works  diverges
 driver dht_table::bug_real_dht_table_keeps_a_peer_too_many       works  diverges
 driver dht_table::bug_real_dht_table_has_one_more_place          works  diverges
 driver dht_table::bug_real_dht_table_refuses_everything          works  diverges at State::put_node in nodes
+
+driver dht_limits::answers                    works  ok in 100 runs, 3 of 3 actions
+driver dht_limits::bug_answers_everybody      works  diverges
+driver dht_limits::bug_answers_nobody         works  diverges at Inbound::query in decision
+driver dht_limits::bug_answers_count_ports    works  diverges
+driver dht_limits::bug_answers_have_no_total  works  diverges
+driver dht_limits::sent_queries               works  ok in 100 runs, 3 of 3 actions
+driver dht_limits::bug_sends_at_once          works  diverges
+driver dht_limits::bug_never_sends            works  diverges at Outbound::ask in sent
 
 driver maintenance_stop::maintenance_stop                                          works  ok in 300 runs, 10 of 10 actions
 driver maintenance_stop::maintenance_stop_to_every_corner                          works  ok in 50 runs, 10 of 10 actions

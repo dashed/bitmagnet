@@ -32,6 +32,8 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT messages | [After every change, what the map by address names is there, and a hash has at most 50 peers, the ones that were named last](#dht-table) | L1, L2, L3 | L5 | P1 |
 | DHT messages | [Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout](#dht-transactions) | L1, L2, L3 | L5 | P1 |
 | DHT messages | [Queries and connections of our own go only to addresses that somebody on the public network can have. Whoever asks us gets a reply, wherever the query came from](#dht-addresses) | L1, L2, L3 | L5 | P1 |
+| DHT messages | [One address gets no more than its share of our answers and of our queries, and all addresses together have a limit for answers too. A query that is refused uses up nothing](#dht-limits) | L1, L2 | L5 | P2 |
+| DHT messages | [Requests that wait for a busy address leave the places of the workers to the others](#dht-busy-address) | L1, L2 | L3 | P2 |
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3 | L5 | P0 |
 | DHT crawler | [Whatever budget and stages it is given, the split stays within the budget, each stage has at least one place and none more than its rate limit, and no other such split is faster](#stage-split) | L1, L5 | L5 | P2 |
 | DHT crawler | [If a budget is set, the crawler's three stages have the places that the split gives them, for the proportions 1 : 2 : 4](#stage-places) | none | L3 | P2 |
@@ -165,7 +167,7 @@ After every change, what the map by address names is there, and a hash has at mo
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** Semguard's rule [`dht-table`](../../../bitmagnet-rs/.semguard/rules/dht-table.dl)
 - **Ways around it:** none known
-- **Now:** L1, L2, L3. Spock drives the real `KTableCore` through all of its changes. Recorded answers of Go beside that. Each tree keeps what belongs to its IDs, so there is no map beside it that could miss a node or a hash. The planted bugs have not run yet.
+- **Now:** L1, L2, L3. Spock drives the real `KTableCore` through all of its changes. Recorded answers of Go beside that. Each tree keeps what belongs to its IDs, so there is no map beside it that could miss a node or a hash. All 10 planted bugs were caught.
 - **Specification:** `docs/dev/rust-rewrite/spec/dht_table.spock`
 - **Evidence:** `model dht_table::*`, `driver dht_table::*`
 - **Refused:** L2: 6 in the same campaigns; L3: 6 in the same campaigns; 10 bugs planted in the code by [`planted/dht-table.toml`](spec/planted/dht-table.toml), when somebody starts them
@@ -204,7 +206,7 @@ Queries and connections of our own go only to addresses that somebody on the pub
 - **Programs:** `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`
 - **Choke points:** Semguard's rule [`dht-addresses`](../../../bitmagnet-rs/.semguard/rules/dht-addresses.dl); `QueryWayOut::new\(` only in `bitmagnet-dht/src/dht_runtime.rs`; `Reach::Public\.connect\(` only in `bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs`
 - **Ways around it:** none known
-- **Now:** L1, L2, L3. There are two ways out, both in one file: the sender for a query comes with the address that has passed, and connections are opened there. A Semguard rule finds whoever goes around them. Unit tests go through both edges of each range that isn't public, and compare the list with a recording of Go's. The planted bugs have not run yet.
+- **Now:** L1, L2, L3. There are two ways out, both in one file: the sender for a query comes with the address that has passed, and connections are opened there. A Semguard rule finds whoever goes around them. Unit tests go through both edges of each range that isn't public, and compare the list with a recording of Go's. The tests and the driver caught four planted bugs, and the compiler refused the fifth.
 - **Specification:** `docs/dev/rust-rewrite/spec/dht_addresses.spock`
 - **Evidence:** `model dht_addresses::*`, `driver dht_addresses::*`
 - **Refused:** L2: 7 in the same campaigns; L3: 5 in the same campaigns; 2 bugs planted in the code by [`planted/dht-addresses.toml`](spec/planted/dht-addresses.toml), when somebody starts them
@@ -213,6 +215,43 @@ Queries and connections of our own go only to addresses that somebody on the pub
 - **Architecture:** Done: `QueryWayOut` and `Reach::connect`.
 - **Way to L5:** Kani for `Reach::pass`: every address and port gets the answer of a definition that is written another way.
 - **Done when:** The harness runs in CI, and a range that ends one address too early is refused.
+- **Depends on:** [#329](https://github.com/dashed/bitmagnet/issues/329)
+
+### dht-limits
+
+One address gets no more than its share of our answers and of our queries, and all addresses together have a limit for answers too. A query that is refused uses up nothing.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/rate_limit.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Choke points:** `DhtInboundRateLimiter::new\(` only in `bitmagnet-dht/src/dht_runtime.rs`; `DhtOutboundRateLimiter::new\(` only in `bitmagnet-dht/src/dht_runtime.rs`
+- **Ways around it:** none known
+- **Now:** L1, L2. Both limiters of the real node follow the model, and Go's limiter gives the same answers in a recorded run. No wait is given up in that run: the token is used up in Go then, and Rust gives it back if nobody has asked for a later one.
+- **Specification:** `docs/dev/rust-rewrite/spec/dht_limits.spock`
+- **Evidence:** `model dht_limits::*`, `driver dht_limits::*`
+- **Refused:** L2: 4 in the same campaigns; L3: 6 in the same campaigns
+- **Bounds:** 2 addresses, a few tokens each, and a paused clock. A share is for one address.
+- **Missing:** Anything about any number of addresses. Rust counts the queries that it did not send, but no metric shows them yet, so nobody would see that an address is refused all the time.
+- **Architecture:** None yet. Both limiters are one table of buckets with different numbers.
+- **Way to L5:** A proof about one bucket, for every rate and every moment. `spock prove` for every number of addresses.
+- **Done when:** Both run in CI, and a table that forgets a busy address and a refusal that costs something are refused.
+- **Depends on:** [#329](https://github.com/dashed/bitmagnet/issues/329)
+
+### dht-busy-address
+
+Requests that wait for a busy address leave the places of the workers to the others.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/rate_limit.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Ways around it:** none known
+- **Now:** L1, L2. The longest wait belongs to the limiter, so no caller can leave it out.
+- **Specification:** `docs/dev/rust-rewrite/spec/dht_busy_address.spock`
+- **Evidence:** `model dht_busy_address::*`
+- **Refused:** L2: 3 in the same campaigns
+- **Bounds:** 7 places, 2 busy addresses, and one tick for each request. The limit is for each address.
+- **Missing:** The model doesn't drive the Rust requester.
+- **Architecture:** None yet.
+- **Way to L3:** Drive the requester with the model.
+- **Done when:** It runs in CI, and a limiter without a longest wait is refused.
 
 ## DHT crawler
 
@@ -328,7 +367,7 @@ One reply gives no more than 200 peers, and a sample no more than 20 new hashes,
 - **Evidence:** `driver crawler_stages::real_crawler*`
 - **Runs too, and counts for no level:** `generated peers_of_a_reply`, `generated turns_to_ask`
 - **Refused:** 2 bugs planted in the code by [`planted/crawler-limits.toml`](spec/planted/crawler-limits.toml), when somebody starts them
-- **Bounds:** 1,000 replies of up to 8,000 peers and 1,000 rows of up to 60 queries to one address within 20 seconds, each compared with Go. The five minutes run on Go's real clock, so they are only in the drivers and in tests of their own.
+- **Bounds:** 1,000 replies of up to 8,000 peers and 1,000 rows of up to 60 queries to one address within a minute, each compared with Go. The five minutes run on Go's real clock, so they are only in the drivers and in tests of their own.
 - **Missing:** For level 2, a model of the line for an address. For level 4, a query that can't be sent without a turn: inside of `bitmagnet-dht` the client can still be called directly.
 - **Architecture:** The client gives its queries out only through `admit`, so that no other code can send one.
 - **Way to L4:** None beyond this.

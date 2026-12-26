@@ -1,0 +1,165 @@
+// Who has the places of the workers that ask peers for the metadata of torrents.
+//
+// Code: KeyedLimiter (internal/concurrency), doRequestMetaInfo (internal/dhtcrawler), and in Rust
+// DhtOutboundRateLimiter (bitmagnet-dht) and request_first_meta_info (bitmagnet-dht-crawler).
+//
+// There are a few places, and always more torrents than places. An address is only asked so often. If more
+// requests come for a busy address, they wait, and keep their places meanwhile. So there is a limit for the wait,
+// and the other places are for the rest.
+//
+// In a tick each request that asks is done, and each busy address gets one turn.
+
+// Addresses for which more requests come than they get turns.
+type Busy;
+
+const PLACES: Nat;
+// Whoever would have to wait for more turns than that is refused at once, and keeps no place.
+const LONGEST: Nat;
+// How many requests for busy addresses can come before there is one for another address.
+const IN_A_ROW: Nat;
+// Each of these is wrong.
+const NO_LIMIT: Bool;
+// Nobody waits, and nobody gets a turn.
+const REFUSES_EVERYBODY: Bool;
+
+struct State {
+    // Requests that wait for a turn at each address.
+    waiting: Map<Busy, Nat>,
+    asking: Set<Busy>,
+    // Places that wait for a busy address or ask it.
+    kept: Nat,
+    // Places that ask other addresses.
+    others: Nat,
+    in_a_row: Nat,
+    refused: Set<Busy>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            waiting: {b -> 0 for b: Busy},
+            asking: {},
+            kept: 0,
+            others: 0,
+            in_a_row: 0,
+            refused: {},
+        }
+    }
+
+    fn free(self) -> Int {
+        PLACES - self.kept - self.others
+    }
+
+    action request_for_a_busy_address(self, to: Busy) -> State {
+        require self.free() > 0 && self.in_a_row < IN_A_ROW;
+        let in_a_row = self.in_a_row + 1;
+        if REFUSES_EVERYBODY || !NO_LIMIT && self.waiting[to] >= LONGEST {
+            Self {
+                ..self,
+                in_a_row,
+                refused: self.refused | {to},
+            }
+        } else {
+            Self {
+                ..self,
+                in_a_row,
+                waiting: self.waiting.update(to, self.waiting[to] + 1),
+                kept: self.kept + 1,
+            }
+        }
+    }
+
+    action request_for_another(self) -> State {
+        require self.free() > 0;
+        Self {
+            ..self,
+            others: self.others + 1,
+            in_a_row: 0,
+        }
+    }
+
+    // There is always more to ask for, so time only goes on when all places are taken.
+    action tick(self) -> State {
+        require self.free() == 0;
+        let turns = {b for b: Busy if self.waiting[b] > 0};
+        Self {
+            ..self,
+            waiting: {b -> if b in turns { self.waiting[b] - 1 } else { 0 } for b: Busy},
+            asking: turns,
+            kept: self.kept - self.asking.len(),
+            others: 0,
+            refused: {},
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any to: Busy {
+                self.request_for_a_busy_address(to)
+            },
+            self.request_for_another(),
+            self.tick(),
+        }
+    }
+
+    // ---- Rules
+
+    // A busy address has as many places as may wait for it, and the one that asks it. All the rest is
+    // for the others, whenever time goes on.
+    fn others_have_the_rest(self) -> Bool {
+        let busy = {b for b: Busy};
+        self.free() == 0 ==> self.others + (LONGEST + 1) * busy.len() >= PLACES
+    }
+
+    fn others_get_a_place_in_every_tick(self) -> Bool {
+        self.free() == 0 ==> self.others > 0
+    }
+
+    // Nobody is refused while there is room to wait.
+    fn who_is_refused_came_too_late(self) -> Bool {
+        all b in self.refused {
+            self.waiting[b] >= LONGEST
+        }
+    }
+}
+
+model busy_addresses {
+    type Busy = {b1, b2};
+    const PLACES = 7;
+    const LONGEST = 2;
+    const IN_A_ROW = 4;
+    const NO_LIMIT = false;
+    const REFUSES_EVERYBODY = false;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::others_have_the_rest,
+        State::others_get_a_place_in_every_tick,
+        State::who_is_refused_came_too_late,
+    ];
+    deadlock = false;
+}
+
+// Every second request is for another address, and still they lose their places.
+model bug_waits_without_limit {
+    ..busy_addresses;
+    type Busy = {b1};
+    const NO_LIMIT = true;
+    const IN_A_ROW = 1;
+    invariants = [State::others_have_the_rest];
+    expect = invariant(State::others_have_the_rest);
+}
+
+// If busy addresses come more often, there is nothing left for the others.
+model bug_nobody_else_is_asked {
+    ..bug_waits_without_limit;
+    const IN_A_ROW = 7;
+    invariants = [State::others_get_a_place_in_every_tick];
+    expect = invariant(State::others_get_a_place_in_every_tick);
+}
+
+model bug_refuses_everybody {
+    ..busy_addresses;
+    const REFUSES_EVERYBODY = true;
+    expect = invariant(State::who_is_refused_came_too_late);
+}
