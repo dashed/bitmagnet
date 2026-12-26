@@ -303,7 +303,9 @@ impl Drive {
     async fn start(settings: Settings) -> Self {
         let database = Database::copy("splits_drive").await;
         if settings.bug == Some(Bug::DoesNotNameItsJob) {
-            (database.change_ensure_jobs("AND id IS DISTINCT FROM claimed", "")).await;
+            database
+                .change_ensure_jobs("AND fingerprint IS DISTINCT FROM claimed_fingerprint", "")
+                .await;
         }
         let mut jobs: Vec<_> = (1..=settings.jobs)
             .map(|digit| job(&[digit.to_string().repeat(40)]))

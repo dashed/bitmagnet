@@ -982,6 +982,7 @@ name = "bitmagnet-content-search"
 version = "0.1.0"
 dependencies = [
  "bitmagnet-classifier",
+ "bitmagnet-db",
  "bitmagnet-fts",
  "bitmagnet-model",
  "sqlx",
@@ -1006,6 +1007,7 @@ dependencies = [
  "bitmagnet-lock-order",
  "bitmagnet-model",
  "bitmagnet-save-tries",
+ "prometheus",
  "reqwest",
  "serde_json",
  "sqlx",
