@@ -575,7 +575,7 @@ state = "`Ledger::next` decides what the loop does. CI checks theorems about its
 evidence = ["model stage_ledger::*", "inductive stage_ledger::*", "driver stage_ledger::*", "driver crawler_stages::*", "proof bitmagnet_stage_ledger.*"]
 planted = ["planted/stage-ledger.toml"]
 controls = "CI plants bugs in the ledger, translates it again, and Lean refuses the proofs. The drivers have to notice the same bugs, see `stage-books`. The bugs in the loop itself, which `assumes` names, are for the tests of `stage.rs`."
-bounds = "Fewer than 2^64 calls. How long a batch takes is not bounded here. A loop that is dropped before its end closes the books and counts what is left, and only `stage-books` is about that."
+bounds = "Fewer than `u64::MAX` calls. For a path to the end after `n` calls, `6 * n + 2 <= u64::MAX`. How long a batch takes is not bounded here. A loop that is dropped before its end closes the books and counts what is left, and only `stage-books` is about that."
 missing = "A proof about the loop itself. It is asynchronous, and `assumes` says what the theorems take for granted about it."
 change = "Done: the ledger says what comes next, without tokio and without a clock. The loop has a `match` on that, and only `stage.rs` and `stage/books.rs` can name the answer."
 technique = "Aeneas translates the ledger into Lean. The theorems are about every order in which the loop, the tasks and whoever sends can go on."
@@ -603,7 +603,7 @@ watched = ["planted/crawler-stages.toml: the loop hears again that its time is u
 "proof bitmagnet_stage_ledger.it_waits_for_all_that_can_happen" = "While it waits, it hears of each task that is left, and of the queue exactly while a place is free or after its end"
 "proof bitmagnet_stage_ledger.there_is_a_way_to_the_end" = "There is a way to the end from everywhere, without a new hash"
 "proof bitmagnet_stage_ledger.it_ends" = "For the hashes that it took, it needs a bounded number of turns, whatever the tasks do"
-"proof bitmagnet_stage_ledger.it_stops_soon" = "Once its time is up or a task has panicked, no batch goes to work any more, and the number of its turns is bounded"
+"proof bitmagnet_stage_ledger.it_stops_soon" = "After the loop hears of a timeout or a task panic, no batch starts. The loop needs at most one turn per outstanding task and per item still to drain, plus three"
 "proof bitmagnet_stage_ledger.nothing_is_left_at_the_end" = "At the end no batch is at work, all places are free, and each hash and each result is in one counter"
 "proof bitmagnet_stage_ledger.it_says_how_it_ended" = "It says truly whether it is done, its time was up or a task has panicked"
 "proof bitmagnet_stage_ledger.no_batch_is_too_large" = "No batch has more hashes than it may have"

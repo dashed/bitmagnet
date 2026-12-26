@@ -529,8 +529,9 @@ driver of `stage_ledger.spock` goes through `new`, with the limits 1 and 2. `cra
 
 **Bounds and assumptions:**
 
-- At most `u64::MAX` calls after `new`. A stage that takes a million items a second needs 584,000 years for that.
-  `there_is_a_way_to_the_end` needs room for the calls that are still to come, so it is about a sixth of that.
+- `every_history` covers at most `u64::MAX` calls after `new`. The loop theorems below need fewer than `u64::MAX`
+  calls. To leave room for a path to the end after `n` calls, `there_is_a_way_to_the_end` assumes
+  `6 * n + 2 <= u64::MAX`.
 - An entry goes back to the ledger that made it, and is not copied. Rust sees to the second: an `Entry` can't be
   cloned or made elsewhere, and `end` takes it. In the crawler nobody outside `stage/books.rs` can
   reach either of them, and there `Held` keeps the two together.
@@ -550,7 +551,7 @@ the theorems are about every history of that kind, for any limit and any size of
 | 5. While it waits, it hears of all that can happen. It takes items exactly while a place is free, or after its end.          | `it_waits_for_all_that_can_happen` |
 | 5. There is a way to the end from everywhere, without a new item.                                                            | `there_is_a_way_to_the_end`        |
 | 6. For `n` items it needs at most `4 n + 3` turns, whatever the tasks do.                                                    | `it_ends`                          |
-| 6. Once its time is up or a task has panicked, no batch goes to work. It has a turn for each task and each item, and 3 more. | `it_stops_soon`                    |
+| 6. After the loop hears of a timeout or panic, no batch starts. It allows at most one turn per task and queued item, plus 3. | `it_stops_soon`                    |
 | 7. At the end no batch is at work, all places are free, and each item and each result is in one counter.                     | `nothing_is_left_at_the_end`       |
 | 7. It says truly whether it is done, its time was up or a task has panicked.                                                 | `it_says_how_it_ended`             |
 | 8. No batch has more items than it may have.                                                                                 | `no_batch_is_too_large`            |
@@ -572,9 +573,9 @@ What watches over each of the three stands under `stage-loop` in [the matrix](..
 A loop that is dropped before its end closes the books and counts what is still in the queue. That is no history of a
 loop which does what `next` says, so only the promises 1 to 3 are about it.
 
-The planted bugs are those of [`stage-ledger.toml`](../docs/dev/rust-rewrite/spec/planted/stage-ledger.toml), see
-[above](#planted-bugs). Its drivers don't notice two of them yet, which the proofs refuse: the items of a dropped batch
-are in no counter, and the books are sure about a side effect that was dropped.
+Each [planted bug](../docs/dev/rust-rewrite/spec/planted/stage-ledger.toml) has both a proof and a driver that
+must catch it. In particular, `real_ledger_ends_with_hashes` catches a dropped batch whose items go uncounted and a
+side effect whose outcome the books claim to know after it was dropped.
 
 ## The places of the crawler's stages
 
