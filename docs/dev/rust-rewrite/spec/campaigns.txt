@@ -1315,8 +1315,9 @@ generated crawler_rows            passed 200 tests, seed 20261224
     reached too many files, and the torrent is saved without them
 generated job_parity              passed 1500 tests, seed 20261223
     reached Go skips a job of deletions; Go skips deletions beside failures
-    reached a flag is off, and nobody asks TMDB; a job inherits an importer's priority
-    reached a match; a new title; a rematch files it elsewhere; a torrent is deleted
+    reached a flag is off, and nobody asks TMDB about a film or a show
+    reached a job inherits an importer's priority; a match; a new title
+    reached a rematch files it elsewhere; a torrent is deleted
     reached another job is queued; asks /find; asks /movie; asks /search; asks /tv
     reached failed for good; filed under the title of its hint
     reached filed under the type of its hint; left to Go; processed; put off; refused in part
@@ -1491,9 +1492,9 @@ generated crawler_histories::knows-everything                failed 0 tests, see
 generated crawler_histories::one-too-many                    failed 0 tests, seed 20261224
     because the model refuses "looked_up", Fields({"asks", "taken", "working"})
 generated crawler_histories::asks-on                         failed 3 tests, seed 20261224
-    because the stop waits, and not for the database
+    because the stop waits for a node or a peer
 generated crawler_histories::maintenance-waits               failed 1 tests, seed 20261224
-    because the stop waits, and not for the database
+    because the stop waits, and nobody is asked anything
 generated crawler_histories::drops-the-crawler               failed 0 tests, seed 20261224
     because the model refuses "cut", Fields({"over"})
 generated crawler_histories::only-a-signal-starts-the-clock  failed 2 tests, seed 20261224

@@ -483,11 +483,15 @@ mod tests {
                     .collect();
                 core.put_hash(id(hash), &peers);
                 let list = want.entry(hash).or_default();
-                let had_some = !list.is_empty();
                 one_by_one(list, &told, limit);
-                let kept = core.hashes.get(id(hash)).unwrap().iter().count();
-                seen.mark(kept < told.len(), "fewer kept than it was told");
-                seen.mark(had_some && kept > 0, "a hash that had peers");
+                let kept = core.hashes.get(id(hash)).unwrap().iter().map(host_of);
+                let kept: HashSet<u32> = kept.collect();
+                seen.mark(kept.len() < told.len(), "fewer kept than it was told");
+                let is_new = |host: &u32| told.iter().any(|(new, _)| new == host);
+                seen.mark(
+                    kept.iter().any(is_new) && !kept.iter().all(is_new),
+                    "a new peer beside one from before",
+                );
 
                 let mut known: HashMap<u32, HashSet<Id20>> = HashMap::new();
                 for (hash, list) in &want {
@@ -515,7 +519,7 @@ mod tests {
             &report,
             [
                 ("fewer kept than it was told", 1),
-                ("a hash that had peers", 1),
+                ("a new peer beside one from before", 1),
             ],
         );
     }

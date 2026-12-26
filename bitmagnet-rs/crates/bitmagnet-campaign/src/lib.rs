@@ -222,7 +222,7 @@ pub fn reason_of(report: &Report) -> Option<&str> {
     message.lines().next().filter(|_| is_refused)
 }
 
-/// Prints the report, and panics unless all runs passed and enough of them got each label. Without a
+/// Prints the report, and panics unless all runs passed and each label was given often enough. Without a
 /// label, or with one that no run needs, the campaign would hold even if the code did nothing.
 pub fn assert_seen<L: AsRef<str>>(report: &Report, wanted: impl IntoIterator<Item = (L, u64)>) {
     println!("{report}");
@@ -233,16 +233,16 @@ pub fn assert_seen<L: AsRef<str>>(report: &Report, wanted: impl IntoIterator<Ite
     for (label, at_least) in wanted {
         let label = label.as_ref();
         assert!(at_least > 0, "no run needs {label:?}");
-        let runs = report.labels.get(label).copied().unwrap_or_default();
+        let times = report.labels.get(label).copied().unwrap_or_default();
         println!(
-            "{runs:6} of {} runs, at least {at_least}: {label}",
+            "{times:6} times in {} runs, at least {at_least}: {label}",
             report.tests
         );
-        if runs < at_least {
+        if times < at_least {
             too_few.push(label.to_owned());
         }
     }
-    assert!(too_few.is_empty(), "too few runs with {too_few:?}");
+    assert!(too_few.is_empty(), "too few of {too_few:?}");
 }
 
 #[cfg(test)]
@@ -375,7 +375,7 @@ mod tests {
         for (wanted, why) in [
             (
                 &[("more than there can be", 1)][..],
-                r#"too few runs with ["more than there can be"]"#,
+                r#"too few of ["more than there can be"]"#,
             ),
             (&[], "no label is wanted"),
             (

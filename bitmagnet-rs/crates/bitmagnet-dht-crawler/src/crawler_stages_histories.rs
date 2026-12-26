@@ -387,7 +387,11 @@ impl Run {
         while self.crawler.exit.is_none() {
             let questions = self.questions();
             let Some(question) = questions.iter().find(|q| q.is_for_the_database()) else {
-                let reason = "the stop waits, and not for the database";
+                let reason = if questions.is_empty() {
+                    "the stop waits, and nobody is asked anything"
+                } else {
+                    "the stop waits for a node or a peer"
+                };
                 return Err(Refusal::new(reason, self.crawler.state()));
             };
             self.answer(*question, How::Well)?;
@@ -534,10 +538,10 @@ fn histories_find_each_broken_crawler() {
             "one-too-many",
             r#"the model refuses "looked_up", Fields({"asks", "taken", "working"})"#,
         ),
-        ("asks-on", "the stop waits, and not for the database"),
+        ("asks-on", "the stop waits for a node or a peer"),
         (
             "maintenance-waits",
-            "the stop waits, and not for the database",
+            "the stop waits, and nobody is asked anything",
         ),
         (
             "drops-the-crawler",

@@ -366,15 +366,17 @@ fn describe(scenario: &Scenario, rust: &Settled, seen: &mut Seen) {
         return;
     }
     let is_off = job.flags[1] == Some(false) || job.flags[2] == Some(false);
-    seen.mark(
-        is_off && run.asked.is_empty(),
-        "a flag is off, and nobody asks TMDB",
-    );
     for (hash, torrent) in scenario.info_hashes().zip(&scenario.torrents) {
         let Some(filed) = settlement::filed(&run.committed, &hash) else {
             continue;
         };
         seen.mark(filed.contains("/tmdb/"), "a match");
+        // For one that nobody can name, an empty list of questions says little.
+        let has_no_title = ["movie/-/-", "tv_show/-/-"].contains(&filed.as_str());
+        seen.mark(
+            is_off && has_no_title && run.asked.is_empty(),
+            "a flag is off, and nobody asks TMDB about a film or a show",
+        );
         let had = torrent.rows.iter().filter_map(|row| match row {
             Row::Matched(id) => Some(format!("/tmdb/{id}")),
             Row::Unmatched(_) => None,
@@ -403,7 +405,7 @@ const REACHED: &[&str] = &[
     "a rematch files it elsewhere",
     "the worker alone processes a job",
     "a job inherits an importer's priority",
-    "a flag is off, and nobody asks TMDB",
+    "a flag is off, and nobody asks TMDB about a film or a show",
     "filed under the title of its hint",
     "filed under the type of its hint",
     "another job is queued",
