@@ -57,6 +57,10 @@ mod lost_replies;
 mod refused_settles;
 #[path = "worker_pg/resting.rs"]
 mod resting;
+#[path = "worker_pg/rights.rs"]
+mod rights;
+#[path = "../../bitmagnet-queue/tests/rights/mod.rs"]
+mod rights_of;
 #[path = "drive/roles.rs"]
 mod roles;
 #[path = "worker_pg/stale.rs"]
@@ -6666,6 +6670,13 @@ async fn a_sole_worker_splits_a_job_the_loader_refuses_whole() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
 async fn a_split_commits_with_its_settle_or_not_at_all() {
+    // Each is a recorded run of its own, because the model has one crash in a run.
+    a_split_crashes_once("split-rollback", "last job", "INSERT").await;
+    a_split_crashes_once("split-rollback-at-settle", "settle", "UPDATE").await;
+}
+
+/// The worker crashes at `place`, after a `change` of the queue, and runs the job again.
+async fn a_split_crashes_once(run: &str, place: &str, change: &str) {
     let pool = connect().await;
     seed_tmdb_fixture(&pool).await;
     // A found hint whose content the other torrent attaches locally with
@@ -6679,7 +6690,7 @@ async fn a_split_commits_with_its_settle_or_not_at_all() {
     .await;
     let mut trace = SpecTrace::start(
         &pool,
-        "split-rollback",
+        run,
         &[(HASH_LOCAL, "Clashing"), (HASH_FOUND, "Clashing")],
     )
     .await;
@@ -6700,38 +6711,36 @@ async fn a_split_commits_with_its_settle_or_not_at_all() {
     let before = job_row(&pool, &id).await;
     let image_before = live_image(&pool).await;
 
-    for (errors, (place, change)) in (1..).zip([("last job", "INSERT"), ("settle", "UPDATE")]) {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "CREATE FUNCTION fail_split() RETURNS trigger LANGUAGE plpgsql AS $$ \
-             BEGIN \
-               IF (SELECT count(*) FROM public.queue_jobs) = 3 THEN \
-                 RAISE EXCEPTION 'crash at the {place}'; \
-               END IF; \
-               RETURN NEW; \
-             END $$; \
-             CREATE TRIGGER fail_split AFTER {change} ON queue_jobs \
-             FOR EACH ROW EXECUTE FUNCTION fail_split();"
-        )))
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION fail_split() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+           IF (SELECT count(*) FROM public.queue_jobs) = 3 THEN \
+             RAISE EXCEPTION 'crash at the {place}'; \
+           END IF; \
+           RETURN NEW; \
+         END $$; \
+         CREATE TRIGGER fail_split AFTER {change} ON queue_jobs \
+         FOR EACH ROW EXECUTE FUNCTION fail_split();"
+    )))
+    .execute(&pool)
+    .await
+    .expect("install the failure");
+    let error = worker
+        .run_once()
+        .await
+        .expect_err("the split fails")
+        .to_string();
+    trace.polled(&pool).await;
+    assert!(error.contains(&format!("crash at the {place}")), "{error}");
+    assert_eq!(job_row(&pool, &id).await, before);
+    assert_eq!(queue_job_count(&pool).await, 1);
+    let refused = metrics.with_label_values(&["error", "settle_refused"]);
+    assert_eq!(refused.get(), 1);
+    assert_eq!(sole_counts(&registry), BTreeMap::new());
+    sqlx::raw_sql("DROP TRIGGER fail_split ON queue_jobs; DROP FUNCTION fail_split();")
         .execute(&pool)
         .await
-        .expect("install the failure");
-        let error = worker
-            .run_once()
-            .await
-            .expect_err("the split fails")
-            .to_string();
-        trace.polled(&pool).await;
-        assert!(error.contains(&format!("crash at the {place}")), "{error}");
-        assert_eq!(job_row(&pool, &id).await, before);
-        assert_eq!(queue_job_count(&pool).await, 1);
-        let refused = metrics.with_label_values(&["error", "settle_refused"]);
-        assert_eq!(refused.get(), errors);
-        assert_eq!(sole_counts(&registry), BTreeMap::new());
-        sqlx::raw_sql("DROP TRIGGER fail_split ON queue_jobs; DROP FUNCTION fail_split();")
-            .execute(&pool)
-            .await
-            .expect("remove the failure");
-    }
+        .expect("remove the failure");
 
     // One replacement is already pending, as a producer could have queued it.
     let expected = split_children(&[HASH_LOCAL, HASH_FOUND]);

@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use bitmagnet_dht::{
     DhtBootstrapPingProducerConfig, DhtCrawlerMaintenanceConfig, DhtCrawlerMaintenanceConfigError,
-    DhtRuntimeConfig, DhtRuntimeConfigError,
+    DhtRuntimeConfig, DhtRuntimeConfigError, DhtWhichHashesRest,
 };
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 
 use crate::stage_places::StagePlaces;
 use crate::{
@@ -154,6 +154,8 @@ impl DhtCrawlerObserveOnlyAppConfig {
             find_node_capacity: checked_scaled_capacity(self.scaling_factor, 10)?,
             sample_infohashes_capacity: checked_scaled_capacity(self.scaling_factor, 10)?,
             sample_infohashes_places: go_places(self.scaling_factor, [None; 3])?.sample_infohashes,
+            // It looks nothing up.
+            rest_failed_hashes: None,
             bootstrap_ping: DhtBootstrapPingProducerConfig {
                 bootstrap_nodes: self.bootstrap_nodes.clone(),
                 reseed_interval: self.reseed_bootstrap_nodes_interval,
@@ -257,6 +259,35 @@ pub enum DhtCrawlerAppProjectionError {
     Downstream(DhtCrawlerDownstreamConfigError),
 }
 
+/// The words of `DHT_CRAWLER_REST_FAILED_HASHES`.
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
+#[value(rename_all = "snake_case")]
+enum RestFailedHashes {
+    /// Nothing rests, and nothing is remembered.
+    None,
+    /// Nothing rests, but failures are remembered and counted.
+    Count,
+    /// To compare: a quarter rests as with `all`, another as with `all_by_address`, and one
+    /// half doesn't.
+    Half,
+    /// Each hash rests, whoever names it.
+    All,
+    /// Each hash rests, but only for the address that has named it.
+    AllByAddress,
+}
+
+impl RestFailedHashes {
+    const fn which(self) -> Option<DhtWhichHashesRest> {
+        match self {
+            Self::None => None,
+            Self::Count => Some(DhtWhichHashesRest::Count),
+            Self::Half => Some(DhtWhichHashesRest::Half),
+            Self::All => Some(DhtWhichHashesRest::All),
+            Self::AllByAddress => Some(DhtWhichHashesRest::AllByAddress),
+        }
+    }
+}
+
 /// Pure application configuration for the first owned DHT crawler process.
 ///
 /// This type only parses values; constructing it performs no database, DNS,
@@ -338,6 +369,16 @@ pub struct DhtCrawlerAppConfig {
         env = "DHT_CRAWLER_REQUEST_META_INFO_PLACES"
     )]
     request_meta_info_places: Option<NonZeroUsize>,
+
+    /// Which hashes rest after a lookup that has failed: one hour, then two, four, and never
+    /// longer than six. Everything but `none` takes 128 MiB of memory.
+    #[arg(
+        long = "dht-crawler-rest-failed-hashes",
+        env = "DHT_CRAWLER_REST_FAILED_HASHES",
+        value_enum,
+        default_value_t = RestFailedHashes::None
+    )]
+    rest_failed_hashes: RestFailedHashes,
 
     /// Ordered, comma-delimited Go bootstrap node list.
     #[arg(
@@ -459,6 +500,7 @@ impl DhtCrawlerAppConfig {
             find_node_capacity: ten_scaling,
             sample_infohashes_capacity: ten_scaling,
             sample_infohashes_places: places.sample_infohashes,
+            rest_failed_hashes: self.rest_failed_hashes.which(),
             bootstrap_ping: DhtBootstrapPingProducerConfig {
                 bootstrap_nodes: self.bootstrap_nodes.clone(),
                 reseed_interval: self.reseed_bootstrap_nodes_interval,
@@ -879,7 +921,7 @@ mod tests {
     use bitmagnet_dht::{
         DhtBootstrapPingProducerConfig, DhtBootstrapPingProducerConfigError,
         DhtCrawlerMaintenanceConfig, DhtCrawlerMaintenanceConfigError, DhtRuntimeConfig,
-        DhtRuntimeConfigError, DhtStagePlaces, DHT_CHANNEL_MAX_CAPACITY,
+        DhtRuntimeConfigError, DhtStagePlaces, DhtWhichHashesRest, DHT_CHANNEL_MAX_CAPACITY,
     };
     use clap::{CommandFactory, FromArgMatches, Parser};
 
@@ -1273,6 +1315,28 @@ mod tests {
     }
 
     #[test]
+    fn no_hash_rests_unless_it_is_set() {
+        let which = |words: &[&str]| {
+            let words = [
+                &["bitmagnet-dht-crawler", "--expected-goose-version", "29"],
+                words,
+            ];
+            let config = parse_without_environment(&words.concat());
+            config.maintenance_config().unwrap().rest_failed_hashes
+        };
+        assert_eq!(which(&[]), None);
+        for (word, expected) in [
+            ("none", None),
+            ("count", Some(DhtWhichHashesRest::Count)),
+            ("half", Some(DhtWhichHashesRest::Half)),
+            ("all", Some(DhtWhichHashesRest::All)),
+            ("all_by_address", Some(DhtWhichHashesRest::AllByAddress)),
+        ] {
+            assert_eq!(which(&["--dht-crawler-rest-failed-hashes", word]), expected);
+        }
+    }
+
+    #[test]
     fn every_cli_field_has_an_explicit_go_compatible_environment_name() {
         let environment_by_id = DhtCrawlerAppConfig::command()
             .get_arguments()
@@ -1328,6 +1392,10 @@ mod tests {
                 (
                     "reseed_bootstrap_nodes_interval".to_owned(),
                     "DHT_CRAWLER_RESEED_BOOTSTRAP_NODES_INTERVAL".to_owned()
+                ),
+                (
+                    "rest_failed_hashes".to_owned(),
+                    "DHT_CRAWLER_REST_FAILED_HASHES".to_owned()
                 ),
                 (
                     "sample_infohashes_places".to_owned(),

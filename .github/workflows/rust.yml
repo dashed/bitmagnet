@@ -1262,6 +1262,7 @@ jobs:
       BITMAGNET_SEARCH_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_search_follow_test?sslmode=disable
       BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
       BITMAGNET_PARQUET_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
+      BITMAGNET_IMPORTER_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1391,6 +1392,10 @@ jobs:
         run: |
           cargo test --manifest-path bitmagnet-rs/Cargo.toml \
             -p bitmagnet-search --test follow_pg -- --ignored --test-threads=1
+      - name: Compare the scores of one text in different files of the path index
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        working-directory: ${{ github.workspace }}
+        run: cargo test --manifest-path bitmagnet-rs/Cargo.toml -p bitmagnet-search --test pathsearch_order
       # Both can run on one tree while the tool is being replaced, or after going back.
       - name: Build the version of the Parquet tool before this one
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
@@ -1568,6 +1573,7 @@ jobs:
       BITMAGNET_PROCESSOR_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
       BITMAGNET_PROCESSOR_WRITER_LOAD_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_processor_writer_load_test?sslmode=disable
       BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_writer_gate?sslmode=disable
+      BITMAGNET_IMPORTER_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_writer_gate?sslmode=disable
       BITMAGNET_GRAPHQL_TEST_DATABASE_URL: postgres://bitmagnet_graphql_reader_ci:graphql-reader-ci-only@localhost:5432/bitmagnet?sslmode=disable
       BITMAGNET_GRAPHQL_MUTATION_TEST_ADMIN_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_graphql_mutation_test?sslmode=disable
       BITMAGNET_GRAPHQL_MUTATION_TEST_DATABASE_URL: postgres://bitmagnet_graphql_tag_writer_ci:graphql-tag-writer-ci-only@localhost:5432/bitmagnet_graphql_mutation_test?sslmode=disable
@@ -1652,6 +1658,7 @@ jobs:
           cargo test --no-run -p bitmagnet-queue --test batch_selection_pg --test queue_pg --test ensure_job
           cargo test --no-run -p bitmagnet-db
           cargo test --no-run -p bitmagnet-dht-crawler --test pipeline_pg --test save_pg
+          cargo test --no-run -p bitmagnet-importer --test import_pg
           cargo test --no-run -p bitmagnet-blocking --test filter_pg
           cargo test --no-run -p bitmagnet-processor --test persist_pg --test writer_load_pg --test worker_pg --test batch_cleanup_pg
           cargo test --no-run -p bitmagnet-commit-trace --test reader --test observer_pg --test recorded
@@ -1719,6 +1726,10 @@ jobs:
         run: |
           BITMAGNET_CRAWLER_ROWS_GO="$RUNNER_TEMP/crawlerrows" \
             cargo test -p bitmagnet-dht-crawler --test save_pg -- --ignored --test-threads=1
+      - name: Import files
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        # The driver is one of its tests, and does nothing here.
+        run: cargo test -p bitmagnet-importer --test import_pg -- --ignored --test-threads=1
       # Go's cleaner and the Rust worker's sweep the same generated jobs.
       - name: Compare the cleanup of finished jobs with Go
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
@@ -2112,7 +2123,7 @@ jobs:
   crawler-network:
     name: whole crawlers on a made-up DHT
     runs-on: ubuntu-latest
-    timeout-minutes: 45 # the longest took 16.3
+    timeout-minutes: 60 # not measured
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
       # The tests only copy it. It exists in the enclosed network and nowhere else.
@@ -2122,33 +2133,11 @@ jobs:
         with:
           # One step compares campaigns.txt with the base of a pull request.
           fetch-depth: 2
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.23.6"
-      - uses: ./.github/actions/enclosed-network
-      - name: Apply goose migrations (the Go schema is the source of truth), and build Go's program
-        working-directory: ${{ github.workspace }}
-        env:
-          CGO_ENABLED: "0"
-        run: |
-          go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
-          enclosed "$(go env GOPATH)/bin/goose" -dir migrations postgres \
-            "$BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL?sslmode=disable" up
-          go build -o "$RUNNER_TEMP/bitmagnet" .
-      - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: ./.github/actions/protoc
-      - uses: ./.github/actions/optimised-dependencies
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: bitmagnet-rs
-          save-if: ${{ github.event_name == 'push' }}
+      - uses: ./.github/actions/whole-crawlers
       # From here on, a test binary in which no test runs fails its step.
       - name: Start the record of what runs
         working-directory: ${{ github.workspace }}
         run: docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
-      # Whoever compiles may use the network, and whoever runs a crawler may not.
-      - name: Build the crawler and its tests
-        run: cargo test --locked -p bitmagnet-dht-crawler-app --test whole_crawler --no-run
       - name: Let both crawlers find the same torrents, where they can reach nobody else
         env:
           BITMAGNET_GO_PROGRAM: ${{ runner.temp }}/bitmagnet

@@ -33,6 +33,7 @@ use sqlx::{PgPool, Postgres, Row};
 use tokio::time::Instant;
 
 use self::held::Held;
+use crate::admission::ClaimSql;
 use crate::backoff::Jitter;
 use crate::error_text::ErrorText;
 use crate::pg::{panic_message, parse_status, ConsumeOutcome, DequeuedJob};
@@ -48,6 +49,7 @@ mod held {
 
     use super::{SettleSql, STEP};
     use crate::error_text::ErrorText;
+    use crate::pg::DequeuedJob;
     use crate::producer_pg::ensure_jobs_beside_claim;
     use crate::settlement::Settlement;
     use crate::{QueueJob, QueuePgError};
@@ -57,13 +59,18 @@ mod held {
     pub(super) struct Held {
         claim: Resting,
         settle: &'static SettleSql,
-        /// The ID of the claimed job.
         id: String,
+        fingerprint: String,
     }
 
     impl Held {
-        pub(super) const fn new(claim: Resting, settle: &'static SettleSql, id: String) -> Self {
-            Self { claim, settle, id }
+        pub(super) fn new(claim: Resting, settle: &'static SettleSql, job: &DequeuedJob) -> Self {
+            Self {
+                claim,
+                settle,
+                id: job.id.clone(),
+                fingerprint: job.fingerprint.clone(),
+            }
         }
 
         /// Make sure that `children` run in place of the job, write its settlement,
@@ -105,7 +112,7 @@ mod held {
             // Not every worker may call the function for it.
             let ensure = match children {
                 [] => None,
-                children => Some(ensure_jobs_beside_claim(children, id)?),
+                children => Some(ensure_jobs_beside_claim(children, &self.fingerprint)?),
             };
             let mut claim = self.claim.go_on(until).await?;
             if let Some(ensure) = ensure {
@@ -211,10 +218,9 @@ impl<'a> Claim<'a> {
                 admission,
                 excluded_ids,
             } => {
-                let claim = sqlx::query(admission.claim_sql()).bind(excluded_ids);
-                let claim = match admission.max_priority() {
-                    Some(max_priority) => claim.bind(max_priority),
-                    None => claim,
+                let claim = match admission.claim() {
+                    ClaimSql::OfAnyPriority(sql) => sqlx::query(sql).bind(excluded_ids),
+                    ClaimSql::UpTo(sql, last) => sqlx::query(sql).bind(excluded_ids).bind(last),
                 };
                 (claim, &SETTLE_TABLE)
             }
@@ -256,7 +262,7 @@ impl Claimed {
         };
         let ((job, seen), claim) = claimed.rest().await?;
         Ok(Some(Self {
-            held: Held::new(claim, settle, job.id.clone()),
+            held: Held::new(claim, settle, &job),
             job,
             seen,
         }))

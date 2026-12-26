@@ -15,6 +15,7 @@ mod app_config;
 mod batch_write;
 mod blocked_torrents;
 mod budget;
+mod causes;
 mod chunks;
 #[cfg(test)]
 mod counted_memory;
@@ -25,7 +26,6 @@ mod info_hash_triage;
 mod node_query;
 mod observe_info_hash;
 mod observe_only_supervisor;
-mod pauses;
 mod peer_wire_meta_info_requester;
 mod persist_source;
 mod persist_source_route;
@@ -73,7 +73,7 @@ pub use app_config::{
     DhtCrawlerAppConfig, DhtCrawlerAppConfigError, DhtCrawlerAppProjection,
     DhtCrawlerObserveOnlyAppConfig,
 };
-pub use batch_write::{DhtBatchWriteError, DhtBatchWriter};
+pub use batch_write::DhtBatchWriter;
 pub use blocked_torrents::PgBlockedTorrents;
 pub use budget::{DhtBudgetStats, DhtHeldInfo};
 pub use course::DhtCrawlerPipelineLifecycle;
@@ -93,8 +93,7 @@ pub use persist_source::{
 pub use persist_source_route::{dht_persist_source_channel, DhtPersistSourceRequest};
 pub use persist_torrent::{
     DhtTorrentFileSummaryWrite, DhtTorrentFileWrite, DhtTorrentPiecesWrite, DhtTorrentPlanConfig,
-    DhtTorrentSourceLinkWrite, DhtTorrentTransactionPlan, DhtTorrentWrite,
-    DHT_TORRENT_CLASSIFIER_BATCH_LIMIT,
+    DhtTorrentWrite, DHT_TORRENT_CLASSIFIER_BATCH_LIMIT,
 };
 pub use persist_torrent_route::{
     dht_persist_torrent_channel, DhtPersistTorrentInput, DhtPersistTorrentRequest,

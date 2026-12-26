@@ -369,8 +369,10 @@ The stage itself has four steps:
    saved. If the next stage has ended, that is counted, and the batches after it
    are saved all the same.
 
-`batch_write.rs` has what the writer's answer means, for this stage and the one
-that saves sources. The writer tries once, and says why that has failed:
+Whether a batch is saved again, halved or given up is the business of
+`SavesInParts` in `bitmagnet-db`. `batch_write.rs` has the crawler's side of it, for
+this stage and the one that saves sources: the books and the counters. The writer
+tries once, and says why that has failed (`SaveError`):
 
 | Answer           | What it means                             | What the stage does                                                                            |
 | ---------------- | ----------------------------------------- | ---------------------------------------------------------------------------------------------- |
@@ -378,7 +380,7 @@ that saves sources. The writer tries once, and says why that has failed:
 | `Rejected`       | it has something that can't be saved      | halves it. One item by itself is rejected                                                      |
 | `TooMuch`        | it needs more time or memory than it gets | halves it. One item by itself is given up                                                      |
 | `Failed`         | says little about the batch               | tries the same again. After the third time it is halved, or rejected if it is one item         |
-| `OutcomeUnknown` | all of it is saved, or nothing            | as after `Failed`, but the batch stays whole and ends as unknown, whatever a later answer says |
+| `Unknown`        | all of it is saved, or nothing            | as after `Failed`, but no torrent of it is rejected or given up any more: it ends as unknown   |
 
 - **Before a torrent is given up that the database hasn't refused, the database
   has to save something else** (`can_save`). If it can't, the failure doesn't
@@ -386,7 +388,7 @@ that saves sources. The writer tries once, and says why that has failed:
   database that has just got stuck is noticed.
 - **Meanwhile the stage takes no new batch.** Its queue fills up, and
   `not_saving_for` says for how long nothing could be saved, or no answer came.
-- **Sources are not saved again after `OutcomeUnknown`.** Each time counts as
+- **Sources are not saved again after `Unknown`.** Each time counts as
   one more time that the torrent was seen.
 - The pause before the next try is one second, then twice as long each time, up to
   30 seconds.
@@ -394,7 +396,7 @@ that saves sources. The writer tries once, and says why that has failed:
 A stage can't scrape without a confirmed save, as the plan gives out its scrapes
 only for a `Saved`, which only that module makes. It can't count wrong either: the
 number of torrents comes from the books of the stage. PostgreSQL's answers become
-the five above in one place, `pg_save.rs`.
+the five above in one place, `save_error.rs` in `bitmagnet-db`.
 
 When the time is up, everything is dropped where it waits, and counted by what was
 known by then:
@@ -402,7 +404,7 @@ known by then:
 | Where the batch was                                                 | Its torrents count as                                                                      |
 | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
 | filling up, or being looked up                                      | `shutdown_preplan_dropped`, without the blocked ones if they are known                     |
-| being written, or waiting for the next try after an unknown outcome | `shutdown_write_abandoned`: they may be saved or not                                       |
+| being written, or waiting for the next try, and some may be saved   | `shutdown_write_abandoned`: they may be saved or not                                       |
 | waiting for the next try                                            | `shutdown_preplan_dropped`                                                                 |
 | saved, waiting for room at the scrapes                              | `projected_persisted`. Only the scrapes that are left count as `shutdown_scrape_abandoned` |
 
@@ -487,7 +489,7 @@ until the commit, and one that runs gets a copy.
 - `lock`, for each lock that somebody else has. The answer is `Busy`.
 - `answer`, for how much later than it should an answer may come. Then the
   connection is closed, not used again. After a statement that is `Failed`, and
-  after the `COMMIT` it is `OutcomeUnknown`. So is an answer of `40003` to the
+  after the `COMMIT` it is `Unknown`. So is an answer of `40003` to the
   `COMMIT`, "statement completion unknown".
 
 **What PostgreSQL's code says about the batch:**
@@ -656,8 +658,8 @@ cancels that future and classifies its unique projected records as
 writer that completed with an explicitly unknown outcome because dropping a
 future cannot establish what a remote backend did.
 
-`DhtBatchWriteError::Rejected` proves that no writer-eligible effect from the
-batch committed. `OutcomeUnknown` preserves atomic no-proper-subset
+`SaveError::Rejected` proves that no writer-eligible effect from the
+batch committed. `Unknown` preserves atomic no-proper-subset
 semantics but means none or all eligible effects may have committed, for
 example when a remote `COMMIT` succeeds before its acknowledgement is lost.
 `Ok` confirms the transaction, and names the torrents whose sources were left out
@@ -758,7 +760,7 @@ PostgreSQL may also write the rows in the order of `torrents`, where two scrapes
 deadlock. The torrents are locked in the order in which the adapter sends them, which
 is that of the info hashes too.
 
-The transaction and its limits are the same as for torrents. After `OutcomeUnknown`
+The transaction and its limits are the same as for torrents. After `Unknown`
 the sources are not saved again, since each time counts `seen_count` up, and the next
 scrape brings the numbers anyway.
 
@@ -1108,10 +1110,10 @@ A busy peer was not asked. It gets a second turn after the other peers of the
 torrent, and if it is busy then too, it counts as `peer_occurrences_busy`, and not
 as a failed request.
 
-The requester accepts only `SocketAddr::V4`; IPv6 is rejected before socket
-construction. `Reach::Public.connect` in `bitmagnet-dht` opens the connection.
-It refuses an address that isn't public, enables `TCP_NODELAY` and zero linger,
-and only then connects, within the time for that. The requester does not
+Every peer has to pass the requester's `Door` of `bitmagnet-dht`. It refuses IPv6
+and each address that isn't public before there is a socket, and counts them. Only
+an address that has passed gets a connection, with `TCP_NODELAY` and zero linger,
+within the time for that. The requester does not
 resolve DNS. Every wire write uses `write_all`, so partial writes are
 completed and actual I/O failure is typed without reproducing Go's controlled
 short-writer panic.
@@ -1393,6 +1395,33 @@ another turn, also after its time was up.
 The strict consumers replay rows in which none of these limits is reached.
 
 ## Lifecycle, cancellation, and accounting
+
+### Which hashes of a sample are looked up
+
+`DhtTriedInfoHashes` in bitmagnet-dht decides that, and only that. A hash that went on a
+short time ago doesn't go on again. With `DHT_CRAWLER_REST_FAILED_HASHES` a hash whose
+lookup failed rests as well, 1, 2, 4 and then 6 hours after one more failure each, 6
+hours at once if its metadata can't be read, and 10 minutes if too many others waited for
+its peers. The stages of get-peers and of the metadata say how each lookup ends. They say
+nothing of one that the stop of the crawler ends, or of one for which nobody was asked.
+
+| Value | Which hashes rest |
+| --- | --- |
+| `none` | None. This is the default, and nothing more is remembered |
+| `count` | None, but failures are remembered and counted |
+| `half` | One quarter for everybody and one for the address that named them, by the last two bits of the hash |
+| `all` | All, whoever names them |
+| `all_by_address` | All, but only for the address that has named them |
+
+What is remembered takes 128 MiB, however many hashes there are. If a bucket of it is
+full, the hash whose rest is over first is forgotten, and is only looked up sooner.
+
+`bitmagnet_dht_crawler_sampled_hashes_total` counts hashes of samples by group and by what
+became of them, and `bitmagnet_dht_crawler_lookups_by_history_total` counts lookups by
+group, earlier failures and end. Neither has a value without the setting.
+
+This crawler still asks a node again soon if any of its hashes goes on, also one that
+failed before.
 
 ### How many places the stages have
 

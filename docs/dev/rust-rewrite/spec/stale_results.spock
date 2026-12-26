@@ -41,7 +41,8 @@ type Step =
     | Asking
     // It has locked and compared the torrents in `good`, and is about to commit.
     | Writing
-    // What it had to write is committed.
+    // What it had to write is committed. The new jobs, the settle and the commit are one step here.
+    // job_splits.spock has them one by one.
     | Written
     // No torrent of the job could be classified.
     | AllFailed
@@ -99,9 +100,17 @@ type Lock =
     | ForUpdate
     | ForNoKeyUpdate
 
+// Which jobs a worker splits.
+type Refused =
+// The loader can refuse any job as a whole.
+    | AnyJob
+    // PostgreSQL refuses a value while the worker saves, and doesn't say whose it is.
+    | OnlyAValue
+
 const MISTAKE: Mistake;
 const INSERT: Insert;
 const LOCK: Lock;
+const REFUSED: Refused;
 // Jobs that come from outside, and how often something else writes a torrent.
 const ASKED: Nat;
 const TOUCHES: Nat;
@@ -450,10 +459,15 @@ impl State {
         }
     }
 
-    // The loader refuses the job as a whole, so each torrent gets a job of its own.
+    // A retry of the job would be refused again, so each torrent gets a job of its own. Nothing is saved.
     action splits(self, w: Worker) -> State {
         require w in self.claimed.keys() && self.step[w] == Asking && !self.work[w].slow;
         require self.splits < SPLITS && self.claimed[w].torrents.len() > 1;
+        let read = self.work[w].read;
+        require REFUSED == AnyJob
+        || exists t in self.good(w, read.keys()) {
+            read[t] != Banned
+        };
         let job = self.claimed[w];
         let left = self.jobs.remove(job);
         let running = self.running() - {job};
@@ -748,6 +762,24 @@ impl State {
         }
     }
 
+    // One history: PostgreSQL refuses a value of the only job. Then each torrent is saved on its own.
+    action next_to_a_refused_value(self) -> State {
+        any {
+            {
+                require self.asked == 0;
+                self.import({t for t: Torrent}, Show)
+            },
+            self.reads(First),
+            self.splits(First),
+            {
+                require self.splits == 1;
+                self.compares(First, {})
+            },
+            self.commits(First),
+            self.ends(First),
+        }
+    }
+
     // No rule: a model breaks it to show that it gets there. One torrent of the only job is saved,
     // the other has failed, and the worker was stopped before it ended the job.
     fn is_never_stopped_beside_a_failure(self) -> Bool {
@@ -804,6 +836,7 @@ model stale_results {
     const MISTAKE = NoMistake;
     const INSERT = ACopy;
     const LOCK = ForNoKeyUpdate;
+    const REFUSED = AnyJob;
     const ASKED = 2;
     const TOUCHES = 1;
     const SOURCES = 1;
@@ -882,6 +915,16 @@ model a_split {
     const SOURCES = 0;
     const FAILURES = 0;
     const SPLITS = 1;
+}
+
+model a_refused_value {
+    ..a_split;
+    const REFUSED = OnlyAValue;
+}
+
+model only_a_refused_value {
+    ..a_refused_value;
+    next = State::next_to_a_refused_value;
 }
 
 model one_more_job {
@@ -1069,6 +1112,11 @@ test a_job_that_runs_out_of_time {
     model = a_slow_run;
 }
 
+test a_job_with_a_refused_value {
+    ..two_rust_workers;
+    model = a_refused_value;
+}
+
 test a_job_that_fails_runs_again {
     ..two_rust_workers;
     model = every_job_ends;
@@ -1081,8 +1129,8 @@ test a_job_beside_a_running_one {
     seeds = 3;
 }
 
-// Chance seldom finds what these two do. There is only one way through each of them, so one run is
-// enough.
+// Chance seldom finds what these three do, or not at once. There is only one way through each of them, but
+// for the order of the two halves, so one run is enough.
 test a_torrent_that_fails_twice {
     ..two_rust_workers;
     model = fails_twice;
@@ -1092,6 +1140,12 @@ test a_torrent_that_fails_twice {
 test a_changed_torrent_beside_a_good_one {
     ..two_rust_workers;
     model = a_change_beside_a_good_one;
+    seeds = 1;
+}
+
+test a_split_and_then_each_torrent {
+    ..two_rust_workers;
+    model = only_a_refused_value;
     seeds = 1;
 }
 
@@ -1125,5 +1179,13 @@ test queues_what_failed {
 test bug_saves_nothing {
     ..two_rust_workers;
     args = ["0", "busy"];
+    expect = diverges;
+}
+
+// PostgreSQL says that the worker was cancelled, and not that a value is wrong. So the job isn't split. It
+// fails, and with it both torrents.
+test bug_a_refused_value_fails_the_job {
+    ..a_split_and_then_each_torrent;
+    args = ["0", "is-cancelled"];
     expect = diverges;
 }

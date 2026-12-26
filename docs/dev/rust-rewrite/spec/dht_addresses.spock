@@ -1,7 +1,7 @@
 // Whom the DHT programs send something to on their own, and whom they answer.
 //
-// Code: bitmagnet-dht, outbound.rs (Reach), and whoever asks it: DhtRuntimeClient before each query, and
-// Reach::connect before each connection.
+// Code: bitmagnet-dht, outbound.rs (Door), and whoever asks it: DhtRuntimeClient before each query, and the
+// metadata requester before each connection.
 //
 // Others name the nodes and peers that we ask, and only those at a public address count. A node can also
 // move, which gives it another address. So the address is checked when something is sent. Whoever asks us gets a reply, wherever the query came from.

@@ -192,7 +192,6 @@ const ar = {
       reprocessLocalSearch: "مطابقة المحتوى من خلال البحث المحلي",
       reprocessOrphansOnly: "معالجة التورنت اليتيم فقط",
       reprocessPending: "الوظائف المدرجة في الطابور",
-      reprocessPurge: "تنظيف وظائف الطابور",
       title: "المسؤول",
     },
     facets: {
