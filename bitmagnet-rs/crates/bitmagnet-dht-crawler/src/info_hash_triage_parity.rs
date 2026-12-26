@@ -1249,9 +1249,6 @@ async fn replay_blocked_route(fixture: &Fixture, expected_route: Route) -> Repla
     let prefix_len = match expected_route {
         Route::New => DHT_GET_PEERS_ROUTE_CAPACITY,
         Route::Scraped => DHT_SCRAPE_ROUTE_CAPACITY,
-        Route::Known | Route::KnownOtherName | Route::Blocked => {
-            unreachable!("nothing holds it up")
-        }
     };
     for index in 0..prefix_len {
         let value = DhtInfoHashTriageRequest {

@@ -35,6 +35,13 @@ type Flaw =
     // It ends then, and does not say that it had no room for what a peer sent.
     | ForgetsTheRoomWhenItIsTooLate
     | CountsARefusalAsAFailedPeer
+    | DropsABusyPeer
+    | GivesAThirdTurn
+    // It asks a busy peer again before the others have had their turn.
+    | AsksABusyPeerAgainAtOnce
+    // One of these does not say that a peer stayed busy, and the other one says it too early.
+    | ForgetsThatOneStayedBusy
+    | SaysAtOnceThatOneStayedBusy
 
 const FLAWS: Set<Flaw>;
 
@@ -57,6 +64,8 @@ const UNWANTED: Set<Defect> = {ShortName, TooSmall, NoText};
 const ODD: Set<Defect> = {HashOfTheOtherVersion, TooLarge};
 const UNREADABLE: Set<Defect> = {NoDictionary, UnknownVersion, OurMistake};
 const DEFECTS: Set<Defect>;
+// What can be wrong with the metadata that the real crawler gets.
+const DRIVEN: Set<Set<Defect>>;
 
 // What a lookup is counted as.
 type Outcome =
@@ -68,16 +77,27 @@ type Outcome =
     | NoPeer
     // The same, but at least once we had no room for what a peer sent. So the hash gets another turn soon.
     | NoRoom
+    // No peer lacked room, and at least one was busy in both of its turns.
+    | StayedBusy
 
 type Answer =
     | TheMetadata
     | NothingOfUse
     // The memory for what peers send is full. That says nothing about this peer.
     | MoreThanFits
+    // Others with its address have had their share for now, so it has not been asked.
+    | IsBusy
+
+// The peer at this place has had its turn.
+struct Turn {
+    place: Nat,
+    answer: Answer,
+}
 
 type Phase =
     | Idle
-    | Asks { left: Nat, lacked_room: Bool }
+    // So many peers have not had a turn yet. Those in `again` were busy and get another one after them.
+    | Asks { left: Nat, again: Seq<Nat>, lacked_room: Bool, stayed_busy: Bool }
     // It has asked the database to block the hash.
     | Blocks
 
@@ -94,12 +114,13 @@ struct State {
     came: Option<Set<Defect>>,
     times: Nat,
     peers: Nat,
-    asked: Nat,
-    // Some peer sent more than there was room for.
-    was_full: Bool,
-    // How many peers had been asked when the time for the hash was up.
+    had: Seq<Turn>,
+    // How many turns there had been when the time for the hash was up.
     in_time: Option<Nat>,
     was_cut_short: Bool,
+    // Its counters fit together, and it asks the peer whose turn it is. In the model that always holds. If the real
+    // crawler breaks it, its driver says in the log what does not add up.
+    adds_up: Bool,
 }
 
 // What cannot be both.
@@ -128,7 +149,35 @@ fn is_for_good(outcome: Outcome) -> Bool {
         Unwanted => !(OnlyLetsItRest in FLAWS),
         Odd => BlocksWhatCantBeSaved in FLAWS,
         Unreadable => BlocksWhatItCantRead in FLAWS,
-        NoPeer | NoRoom => BlocksForAPeer in FLAWS,
+        NoPeer | NoRoom | StayedBusy => BlocksForAPeer in FLAWS,
+    }
+}
+
+fn without_metadata(lacked_room: Bool, stayed_busy: Bool) -> Outcome {
+    if lacked_room {
+        NoRoom
+    } else if stayed_busy && !(ForgetsThatOneStayedBusy in FLAWS) {
+        StayedBusy
+    } else {
+        NoPeer
+    }
+}
+
+fn nobody_has_looked_for_it(defects: Set<Defect>, is_just_allowed: Bool) -> State {
+    State {
+        defects: defects,
+        is_just_allowed: is_just_allowed,
+        phase: Idle,
+        is_saved: false,
+        is_blocked: false,
+        counted: None,
+        came: None,
+        times: 0,
+        peers: 0,
+        had: [],
+        in_time: None,
+        was_cut_short: false,
+        adds_up: true,
     }
 }
 
@@ -139,21 +188,7 @@ impl State {
             require is_possible(defects);
             require is_just_allowed
             ==> defects & {ShortName, TooSmall, TooLarge, NoDictionary} == {};
-            State {
-                defects: defects,
-                is_just_allowed: is_just_allowed,
-                phase: Idle,
-                is_saved: false,
-                is_blocked: false,
-                counted: None,
-                came: None,
-                times: 0,
-                peers: 0,
-                asked: 0,
-                was_full: false,
-                in_time: None,
-                was_cut_short: false,
-            }
+            nobody_has_looked_for_it(defects, is_just_allowed)
         }
     }
 
@@ -164,13 +199,12 @@ impl State {
         require self.phase == Idle && !self.is_saved && !self.is_blocked;
         Self {
             ..self,
-            phase: Asks { left: peers, lacked_room: false },
+            phase: Asks { left: peers, again: [], lacked_room: false, stayed_busy: false },
             counted: None,
             came: None,
             times: 0,
             peers: peers,
-            asked: 0,
-            was_full: false,
+            had: [],
             in_time: None,
             was_cut_short: false,
         }
@@ -205,15 +239,20 @@ impl State {
     }
 
     // This peer has given nothing, and the next one is asked, if there is one.
-    fn goes_on(self, left: Nat, lacked_room: Bool) -> State {
-        let is_last = if AsksOneTooMany in FLAWS { self.asked > self.peers } else { left == 1 };
-        if is_last || GivesUpAfterOnePeer in FLAWS {
-            self.ends(if lacked_room { NoRoom } else { NoPeer })
+    fn goes_on(self, left: Nat, again: Seq<Nat>, lacked_room: Bool, stayed_busy: Bool) -> State {
+        let one_more = AsksOneTooMany in FLAWS && self.had.len() == self.peers;
+        if (left + again.len() == 0 && !one_more) || GivesUpAfterOnePeer in FLAWS {
+            self.ends(without_metadata(lacked_room, stayed_busy))
         } else {
             Self {
                 ..self,
                 phase:
-                    Asks { left: if left == 1 { 1 } else { left - 1 }, lacked_room: lacked_room, },
+                    Asks {
+                        left: if left + again.len() == 0 { 1 } else { left },
+                        again: again,
+                        lacked_room: lacked_room,
+                        stayed_busy: stayed_busy,
+                    },
             }
         }
     }
@@ -221,17 +260,34 @@ impl State {
     action asks(self, answer: Answer) -> State {
         require self.in_time == None || AsksOnWhenItIsTooLate in FLAWS;
         match self.phase {
-            Asks { left, lacked_room } => {
+            Asks { left, again, lacked_room, stayed_busy } => {
+                let is_second = left == 0 || (AsksABusyPeerAgainAtOnce in FLAWS && again.len() > 0);
+                let place = if is_second { again.head() } else { self.peers - left + 1 };
+                let left_then = if is_second { left } else { left - 1 };
+                let again_then = if is_second { again.tail() } else { again };
                 let next = Self {
                     ..self,
-                    asked: self.asked + 1,
-                    was_full: self.was_full || answer == MoreThanFits,
+                    had: self.had.push(Turn { place: place, answer: answer }),
                 };
                 match answer {
                     NothingOfUse => {
-                        next.goes_on(left, lacked_room && !(ForgetsThatItLackedRoom in FLAWS))
+                        let knows_of_it = lacked_room && !(ForgetsThatItLackedRoom in FLAWS);
+                        next.goes_on(left_then, again_then, knows_of_it, stayed_busy)
                     },
-                    MoreThanFits => next.goes_on(left, true),
+                    MoreThanFits => next.goes_on(left_then, again_then, true, stayed_busy),
+                    IsBusy => {
+                        let comes_again = if is_second {
+                            GivesAThirdTurn in FLAWS
+                        } else {
+                            !(DropsABusyPeer in FLAWS)
+                        };
+                        next.goes_on(
+                            left_then,
+                            if comes_again { again_then.push(place) } else { again_then },
+                            lacked_room,
+                            stayed_busy || is_second || SaysAtOnceThatOneStayedBusy in FLAWS
+                        )
+                    },
                     TheMetadata => {
                         let came = Self {
                             ..next,
@@ -239,8 +295,10 @@ impl State {
                             times: self.times + 1,
                         };
                         let outcome = self.judges();
-                        if AsksTheNextPeerAfterARefusal in FLAWS && outcome != Saved && left > 1 {
-                            came.goes_on(left, lacked_room)
+                        if AsksTheNextPeerAfterARefusal in FLAWS
+                        && outcome != Saved
+                        && left_then + again_then.len() > 0 {
+                            came.goes_on(left_then, again_then, lacked_room, stayed_busy)
                         } else {
                             came.ends(outcome)
                         }
@@ -258,7 +316,7 @@ impl State {
         require self.in_time == None && !(self.phase in {Idle, Blocks});
         Self {
             ..self,
-            in_time: Some(self.asked),
+            in_time: Some(self.had.len()),
         }
     }
 
@@ -266,14 +324,9 @@ impl State {
     action is_too_late(self) -> State {
         require self.in_time != None;
         match self.phase {
-            Asks { left, lacked_room } => {
-                self.ends(
-                    if lacked_room && !(ForgetsTheRoomWhenItIsTooLate in FLAWS) {
-                        NoRoom
-                    } else {
-                        NoPeer
-                    }
-                )
+            Asks { left, again, lacked_room, stayed_busy } => {
+                let knows_of_it = lacked_room && !(ForgetsTheRoomWhenItIsTooLate in FLAWS);
+                self.ends(without_metadata(knows_of_it, stayed_busy))
             },
             _ => {
                 require false;
@@ -329,6 +382,73 @@ impl State {
         }
     }
 
+    // ---- The same for the real crawler, one hash after the other
+
+    action init_driven() -> State {
+        nobody_has_looked_for_it({}, false)
+    }
+
+    action another_hash(self, defects: Set<Defect>, is_just_allowed: Bool) -> State {
+        require self.phase == Idle && (self.counted != None || self.was_cut_short);
+        require is_possible(defects);
+        require is_just_allowed ==> defects & {ShortName, TooSmall, NoDictionary} == {};
+        // Metadata of no version that we know has no file either.
+        require UnknownVersion in defects ==> TooSmall in defects;
+        nobody_has_looked_for_it(defects, is_just_allowed)
+    }
+
+    // `time_is_up` and `is_too_late` are one step there: the question to a peer ends with the time for the hash.
+    action time_runs_out(self) -> State {
+        match self.phase {
+            Asks { left, again, lacked_room, stayed_busy } => {
+                let late = Self {
+                    ..self,
+                    in_time: Some(self.had.len()),
+                };
+                late.ends(without_metadata(lacked_room, stayed_busy))
+            },
+            _ => {
+                require false;
+                self
+            },
+        }
+    }
+
+    action next_driven(self) -> State {
+        any {
+            any defects in DRIVEN,
+            is_just_allowed: Bool {
+                self.another_hash(defects, is_just_allowed)
+            },
+            any peers in 1..=PEERS {
+                self.finds(peers)
+            },
+            any answer: Answer {
+                self.asks(answer)
+            },
+            self.time_runs_out(),
+            any works: Bool {
+                self.blocks(works)
+            },
+            self.stops(),
+        }
+    }
+
+    // The first hash can be saved. All the others must be blocked. With one answer for each
+    // and no stops, every lookup finishes before the next one starts.
+    action reads_texts(self) -> State {
+        any {
+            self.finds(1),
+            self.asks(TheMetadata),
+            self.blocks(true),
+            self.another_hash({NoText}, true),
+        }
+    }
+
+    fn is_only_for_tests(self) -> Bool {
+        true
+    }
+
     // ---- What has to hold
 
     fn has_ended(self) -> Bool {
@@ -337,6 +457,11 @@ impl State {
 
     fn only_what_keeps_all_rules_is_saved(self) -> Bool {
         self.is_saved ==> self.defects == {}
+    }
+
+    // No step here can break it. So a driver that says otherwise differs at the step where it happens.
+    fn everything_adds_up(self) -> Bool {
+        self.adds_up
     }
 
     // Never for a peer, for what we can't read or can't save, or for more than one reason if one of them is ours.
@@ -360,26 +485,60 @@ impl State {
         self.times <= 1 && (self.came != None ==> self.phase in {Idle, Blocks})
     }
 
-    fn a_failed_peer_is_not_the_end(self) -> Bool {
-        self.has_ended() && self.came == None ==> self.asked == self.peers || self.in_time != None
+    fn answers_of(self, place: Nat) -> Seq<Answer> {
+        self.had.filter(fn(turn) { turn.place == place }).map(fn(turn) { turn.answer })
     }
 
+    // Each has had its turn then, and whoever was busy another one.
+    fn a_failed_peer_is_not_the_end(self) -> Bool {
+        self.has_ended()
+        && self.came == None
+        && self.in_time == None
+        ==> all place in 1..=self.peers {
+            let answers = self.answers_of(place);
+            answers.len() == 2 || (answers.len() == 1 && answers.head() != IsBusy)
+        }
+    }
+
+    // Whoever is busy has not been asked.
     fn no_peer_is_asked_twice(self) -> Bool {
-        self.asked <= self.peers
+        all place in 1..=self.peers {
+            self.answers_of(place).filter(fn(answer) { answer != IsBusy }).len() <= 1
+        }
+    }
+
+    // First all peers in their order, and then those of them that were busy. So nobody has a third turn.
+    fn each_turn_is_in_its_place(self) -> Bool {
+        all n in 0..self.had.len() {
+            let place = self.had[n].place;
+            if n < self.peers {
+                place == n + 1
+            } else {
+                place in 1..=self.peers
+                && self.had[place - 1].answer == IsBusy
+                && (n > self.peers ==> self.had[n - 1].place < place)
+            }
+        }
     }
 
     fn nobody_is_asked_once_it_is_too_late(self) -> Bool {
         match self.in_time {
             None => true,
-            Some(asked) => self.asked == asked,
+            Some(turns) => self.had.len() == turns,
         }
     }
 
     fn each_end_has_its_name(self) -> Bool {
+        let was_full = self.had.filter(fn(turn) { turn.answer == MoreThanFits }).len() > 0;
+        let one_stayed_busy = exists place in 1..=self.peers {
+            self.answers_of(place) == [IsBusy, IsBusy]
+        };
         self.has_ended()
         ==> self.counted == Some(
             match self.came {
-                None => if self.was_full { NoRoom } else { NoPeer },
+                None => {
+                    if was_full { NoRoom } else if one_stayed_busy { StayedBusy } else { NoPeer }
+                },
                 Some(defects) => right_outcome(defects),
             }
         )
@@ -405,6 +564,7 @@ impl State {
 model metadata_admission {
     const PEERS = 3;
     const DEFECTS = UNWANTED | ODD | UNREADABLE;
+    const DRIVEN = {};
     const FLAWS = {};
     init = State::init;
     next = State::next;
@@ -415,8 +575,10 @@ model metadata_admission {
         State::nobody_is_asked_for_the_same_again,
         State::a_failed_peer_is_not_the_end,
         State::no_peer_is_asked_twice,
+        State::each_turn_is_in_its_place,
         State::nobody_is_asked_once_it_is_too_late,
         State::each_end_has_its_name,
+        State::everything_adds_up,
     ];
     deadlock = false;
 }
@@ -580,4 +742,135 @@ model bug_counts_a_refusal_as_a_failed_peer {
     const FLAWS = {CountsARefusalAsAFailedPeer};
     invariants = [State::each_end_has_its_name];
     expect = invariant(State::each_end_has_its_name);
+}
+
+model bug_drops_a_busy_peer {
+    ..metadata_admission;
+    const FLAWS = {DropsABusyPeer};
+    invariants = [State::a_failed_peer_is_not_the_end];
+    expect = invariant(State::a_failed_peer_is_not_the_end);
+}
+
+model bug_gives_a_third_turn {
+    ..metadata_admission;
+    const FLAWS = {GivesAThirdTurn};
+    invariants = [State::each_turn_is_in_its_place];
+    expect = invariant(State::each_turn_is_in_its_place);
+}
+
+model bug_asks_a_busy_peer_again_at_once {
+    ..metadata_admission;
+    const FLAWS = {AsksABusyPeerAgainAtOnce};
+    invariants = [State::each_turn_is_in_its_place];
+    expect = invariant(State::each_turn_is_in_its_place);
+}
+
+model bug_forgets_that_one_stayed_busy {
+    ..metadata_admission;
+    const FLAWS = {ForgetsThatOneStayedBusy};
+    invariants = [State::each_end_has_its_name];
+    expect = invariant(State::each_end_has_its_name);
+}
+
+model bug_says_at_once_that_one_stayed_busy {
+    ..metadata_admission;
+    const FLAWS = {SaysAtOnceThatOneStayedBusy};
+    invariants = [State::each_end_has_its_name];
+    expect = invariant(State::each_end_has_its_name);
+}
+
+// ---- The real crawler
+
+// What it is checked against below. `spock check` stops at the first state.
+//
+// Two defects are not in here. Our parser has no mistake that we know. And it refuses a torrent whose files are too
+// large together itself, as one that it can't read, so the rules never see such a size.
+model driven {
+    ..metadata_admission;
+    const DRIVEN = (UNWANTED | {HashOfTheOtherVersion, NoDictionary, UnknownVersion}).subsets();
+    init = State::init_driven;
+    next = State::next_driven;
+    view = State::is_only_for_tests;
+}
+
+// Each torrent has one defect or none. With all that can be wrong at once, a certain kind of metadata comes too seldom.
+model driven_one_by_one {
+    ..driven;
+    const DRIVEN = {
+        {},
+        {ShortName},
+        {TooSmall},
+        {NoText},
+        {HashOfTheOtherVersion},
+        {NoDictionary},
+        {UnknownVersion, TooSmall},
+    };
+}
+
+model driven_texts {
+    ..driven;
+    next = State::reads_texts;
+}
+
+test real_lookups {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-metadata-admission.sh";
+    args = ["right"];
+    seeds = 150;
+    steps = 40;
+    strategy = random;
+    disabled_every = 8;
+    coverage = strict;
+}
+
+test real_lookups_to_every_corner {
+    ..real_lookups;
+    strategy = coverage;
+    seeds = 60;
+}
+
+test real_lookups_one_by_one {
+    ..real_lookups;
+    model = driven_one_by_one;
+}
+
+// The driver gives the first two NoText hashes a path with bad UTF-8 and the third a name with
+// a zero byte. It takes two steps to save the first torrent, then four for each of the three refusals.
+test real_lookups_check_texts {
+    ..real_lookups;
+    model = driven_texts;
+    steps = 14;
+    seeds = 1;
+    disabled_every = 0;
+}
+
+// Crawlers that are wrong.
+test bug_real_lookups_ask_on_after_a_refusal {
+    ..real_lookups;
+    args = ["asks-on-after-a-refusal"];
+    shrink = false;
+    expect = diverges;
+}
+
+test bug_real_lookups_block_what_cant_be_saved {
+    ..real_lookups;
+    args = ["blocks-what-it-cant-save"];
+    shrink = false;
+    expect = diverges;
+}
+
+test bug_real_lookups_count_a_busy_peer_as_a_failed_one {
+    ..real_lookups;
+    args = ["counts-a-busy-peer-as-a-failed-one"];
+    shrink = false;
+    expect = diverges;
+}
+
+test bug_real_lookups_refuse_everything {
+    ..real_lookups;
+    args = ["refuses-everything"];
+    shrink = false;
+    expect = refused_enabled;
 }

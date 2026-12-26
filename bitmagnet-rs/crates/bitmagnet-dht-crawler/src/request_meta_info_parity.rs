@@ -11,16 +11,18 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bitmagnet_dht::Id20;
-use bitmagnet_metainfo::{parse_info_bytes, Info, ParsedInfo};
+use bitmagnet_metainfo::{Admitted, CheckedInfo, ParseInfoError, ParsedInfo};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::{oneshot, Notify};
 
 use super::budget::DhtHeldInfo;
-use super::request_meta_info::{request_first_meta_info, RequestMetaInfoAttemptObserver};
+use super::request_meta_info::{
+    request_first_meta_info, DhtMetaInfoFailure, RequestMetaInfoAttemptObserver, Why,
+};
 use super::{
-    dht_persist_torrent_channel, dht_request_meta_info_channel, DefaultDhtMetaInfoBanningChecker,
-    DhtInfoHashBlocker, DhtMetaInfoBanningChecker, DhtMetaInfoRequest, DhtMetaInfoRequester,
+    dht_persist_torrent_channel, dht_request_meta_info_channel, DhtInfoHashBlocker,
+    DhtMetaInfoRequest, DhtMetaInfoRequester, DhtPeerWireMetaInfoRequesterError,
     DhtPersistTorrentRequest, DhtRequestMetaInfoWorker, DhtRequestMetaInfoWorkerExit,
     DhtRequestMetaInfoWorkerStats, RequestMetaInfoCollaboratorError,
     DHT_PERSIST_TORRENT_ROUTE_CAPACITY,
@@ -826,13 +828,10 @@ fn recursive_schema_rejects_unknown_fields() {
     }
 }
 
-type RequestFuture = Pin<
-    Box<dyn Future<Output = Result<ParsedInfo, RequestMetaInfoCollaboratorError>> + Send + 'static>,
->;
+type RequestFuture =
+    Pin<Box<dyn Future<Output = Result<Admitted, DhtMetaInfoFailure>> + Send + 'static>>;
 type BlockFuture =
     Pin<Box<dyn Future<Output = Result<(), RequestMetaInfoCollaboratorError>> + Send + 'static>>;
-type CheckerFn =
-    dyn Fn(&Info) -> Result<(), RequestMetaInfoCollaboratorError> + Send + Sync + 'static;
 
 struct TestRequester {
     request: Arc<dyn Fn(Id20, SocketAddr) -> RequestFuture + Send + Sync>,
@@ -844,18 +843,8 @@ impl DhtMetaInfoRequester for TestRequester {
         &self,
         info_hash: Id20,
         peer: SocketAddr,
-    ) -> Result<DhtHeldInfo, RequestMetaInfoCollaboratorError> {
+    ) -> Result<DhtHeldInfo, DhtMetaInfoFailure> {
         Ok((self.request)(info_hash, peer).await?.into())
-    }
-}
-
-struct TestChecker {
-    check: Arc<CheckerFn>,
-}
-
-impl DhtMetaInfoBanningChecker for TestChecker {
-    fn check(&self, info: &Info) -> Result<(), RequestMetaInfoCollaboratorError> {
-        (self.check)(info)
     }
 }
 
@@ -891,6 +880,27 @@ fn fixture_error(ordinal: usize, message: impl Into<String>) -> RequestMetaInfoC
     })
 }
 
+fn peer_failed(ordinal: usize, message: impl Into<String>) -> DhtMetaInfoFailure {
+    DhtMetaInfoFailure::of_peer(fixture_error(ordinal, message))
+}
+
+fn admit(hash: &str, raw: &[u8]) -> Result<Admitted, ParseInfoError> {
+    CheckedInfo::new(decode_hex(hash), raw)?.admit()
+}
+
+/// The events of the callback. Go checks between the answer and what comes after it whether we want the torrent. Here
+/// the parser has done that already, so the stage has no step for it.
+fn events_without_ban_check(row: &Fixture) -> Vec<String> {
+    let mut events = row.expected.events.clone();
+    assert_eq!(events.remove(0), "lane_callback:1");
+    let check = events.iter().position(|event| event == "ban_check:1");
+    let check = check.expect("Go checks each torrent");
+    assert!(events[check - 1].starts_with("request:"));
+    assert_eq!(check, events.len() - 2);
+    events.remove(check);
+    events
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -906,15 +916,6 @@ where
     })
 }
 
-fn checker<F>(check: F) -> Arc<dyn DhtMetaInfoBanningChecker>
-where
-    F: Fn(&Info) -> Result<(), RequestMetaInfoCollaboratorError> + Send + Sync + 'static,
-{
-    Arc::new(TestChecker {
-        check: Arc::new(check),
-    })
-}
-
 fn blocker<F>(block: F) -> Arc<dyn DhtInfoHashBlocker>
 where
     F: Fn(Id20) -> BlockFuture + Send + Sync + 'static,
@@ -926,10 +927,6 @@ where
 
 fn panic_requester() -> Arc<dyn DhtMetaInfoRequester> {
     requester(|_, _| panic!("requester must not be called"))
-}
-
-fn panic_checker() -> Arc<dyn DhtMetaInfoBanningChecker> {
-    checker(|_| panic!("checker must not be called"))
 }
 
 fn panic_blocker() -> Arc<dyn DhtInfoHashBlocker> {
@@ -1022,22 +1019,24 @@ fn handoff(info_hash: Id20, node: SocketAddr, meta_info: &ParsedInfo) -> Handoff
     }
 }
 
-fn hybrid_info() -> ParsedInfo {
+fn hybrid_info() -> Admitted {
     let raw = extract_info_dictionary(HYBRID_TORRENT);
-    parse_info_bytes(decode_hex("631a31dd0a46257d5078c0dee4e66e26f73e42ac"), raw).unwrap()
+    admit("631a31dd0a46257d5078c0dee4e66e26f73e42ac", raw).unwrap()
 }
 
-fn invalid_info() -> ParsedInfo {
-    let raw = b"d6:lengthi0e4:name1:\xffe";
-    parse_info_bytes(decode_hex("80b26192d4afd1a76f8a52d1899bc59af904c0b8"), raw).unwrap()
+/// Go's checker sees the name. Ours judges in the parser, so that nobody gets the torrent without the judgement.
+const NOT_WANTED: &[u8] = b"d6:lengthi0e4:name1:\xffe";
+
+fn not_wanted() -> ParseInfoError {
+    admit("80b26192d4afd1a76f8a52d1899bc59af904c0b8", NOT_WANTED).unwrap_err()
 }
 
-fn allowed_after_cancel_info() -> ParsedInfo {
+fn allowed_after_cancel_info() -> Admitted {
     let mut raw =
         b"d6:lengthi4096e4:name20:allowed.after.cancel12:piece lengthi32768e6:pieces20:".to_vec();
     raw.extend_from_slice(&[0; 20]);
     raw.push(b'e');
-    parse_info_bytes(decode_hex("a83888153d6da2c33af736495ed645f290b09dd9"), &raw).unwrap()
+    admit("a83888153d6da2c33af736495ed645f290b09dd9", &raw).unwrap()
 }
 
 fn extract_info_dictionary(torrent: &[u8]) -> &[u8] {
@@ -1114,11 +1113,15 @@ fn assert_normal_conservation(stats: DhtRequestMetaInfoWorkerStats) {
     );
     assert_eq!(
         stats.request_attempts_succeeded,
-        stats.allowed + stats.banned
+        stats.allowed + stats.refused + stats.banned
     );
     assert_eq!(
         stats.tasks_completed,
-        stats.empty_peers_dropped + stats.all_peers_failed + stats.allowed + stats.banned
+        stats.empty_peers_dropped
+            + stats.all_peers_failed
+            + stats.allowed
+            + stats.refused
+            + stats.banned
     );
     assert_eq!(stats.block_calls_started, stats.banned);
     assert_eq!(
@@ -1157,11 +1160,16 @@ fn assert_shutdown_conservation(stats: DhtRequestMetaInfoWorkerStats) {
     );
     assert_eq!(
         stats.tasks_completed,
-        stats.empty_peers_dropped + stats.all_peers_failed + stats.allowed + stats.banned
+        stats.empty_peers_dropped
+            + stats.all_peers_failed
+            + stats.allowed
+            + stats.refused
+            + stats.banned
     );
     assert_eq!(
         stats.request_attempts_succeeded,
         stats.allowed
+            + stats.refused
             + stats.banned
             + stats.shutdown_block_calls_cancelled
             + stats.shutdown_persist_requests_dropped
@@ -1191,13 +1199,8 @@ async fn zero_peers_replays_as_owned_rust_hardening_without_zero_parsed_info() {
 
     let (input, receiver) = dht_request_meta_info_channel();
     let (persist, mut output) = dht_persist_torrent_channel();
-    let (worker, stats) = DhtRequestMetaInfoWorker::new(
-        receiver,
-        persist,
-        panic_requester(),
-        panic_checker(),
-        panic_blocker(),
-    );
+    let (worker, stats) =
+        DhtRequestMetaInfoWorker::new(receiver, persist, panic_requester(), panic_blocker());
     input.send(request).await.unwrap();
     drop(input);
     assert_eq!(
@@ -1245,31 +1248,16 @@ async fn ordered_duplicate_hybrid_success_replays_through_actual_worker() {
         let parsed = successful.clone();
         Box::pin(async move {
             match outcome.kind.as_str() {
-                "error" => Err(fixture_error(index, outcome.error)),
+                "error" => Err(peer_failed(index, outcome.error)),
                 "success" => Ok(parsed),
                 kind => panic!("unexpected outcome {kind}"),
             }
         })
     });
-    let banning_calls = Arc::new(Mutex::new(Vec::new()));
-    let observed_banning = Arc::clone(&banning_calls);
-    let banning_events = Arc::clone(&events);
-    let checker = checker(move |info| {
-        banning_events
-            .lock()
-            .unwrap()
-            .push("ban_check:1".to_owned());
-        observed_banning
-            .lock()
-            .unwrap()
-            .push(String::from_utf8_lossy(info.name()).into_owned());
-        DefaultDhtMetaInfoBanningChecker.check(info)
-    });
-
     let (input, receiver) = dht_request_meta_info_channel();
     let (persist, mut output) = dht_persist_torrent_channel();
     let (worker, stats) =
-        DhtRequestMetaInfoWorker::new(receiver, persist, requester_impl, checker, panic_blocker());
+        DhtRequestMetaInfoWorker::new(receiver, persist, requester_impl, panic_blocker());
     input.send(request.clone()).await.unwrap();
     drop(input);
     assert_eq!(
@@ -1286,7 +1274,10 @@ async fn ordered_duplicate_hybrid_success_replays_through_actual_worker() {
         })
         .collect::<Vec<_>>();
     assert_eq!(actual_calls, expected_calls);
-    assert_eq!(*lock(&banning_calls), row.expected.banning_calls);
+    assert_eq!(
+        [String::from_utf8_lossy(hybrid.info().name())],
+        *row.expected.banning_calls
+    );
     let persisted = output.recv().await.unwrap();
     lock(&events).push("persist_in:1".to_owned());
     assert_eq!(
@@ -1299,8 +1290,7 @@ async fn ordered_duplicate_hybrid_success_replays_through_actual_worker() {
     );
     assert_eq!(**persisted.meta_info, hybrid);
     assert_eq!(projection(&hybrid), outcome_projection(&success_outcome));
-    assert_eq!(*lock(&events), row.expected.events[1..]);
-    assert_eq!(row.expected.events[0], "lane_callback:1");
+    assert_eq!(*lock(&events), events_without_ban_check(&row));
     assert!(output.recv().await.is_none());
     let snapshot = stats.snapshot();
     assert_eq!(
@@ -1324,8 +1314,8 @@ async fn ordered_duplicate_hybrid_success_replays_through_actual_worker() {
 #[derive(Default)]
 struct AttemptObserver {
     started: usize,
-    errors: Vec<RequestMetaInfoCollaboratorError>,
-    succeeded: usize,
+    failures: Vec<DhtMetaInfoFailure>,
+    came: usize,
 }
 
 impl RequestMetaInfoAttemptObserver for AttemptObserver {
@@ -1333,16 +1323,16 @@ impl RequestMetaInfoAttemptObserver for AttemptObserver {
         self.started += 1;
     }
 
-    fn request_failed(&mut self, error: RequestMetaInfoCollaboratorError) {
-        self.errors.push(error);
+    fn request_failed(&mut self, failure: DhtMetaInfoFailure) {
+        self.failures.push(failure);
     }
 
     fn request_busy(&mut self, _is_over: bool) {
         unreachable!("nobody is busy");
     }
 
-    fn request_succeeded(&mut self) {
-        self.succeeded += 1;
+    fn metadata_came(&mut self, _: Option<DhtMetaInfoFailure>) {
+        self.came += 1;
     }
 }
 
@@ -1366,7 +1356,7 @@ async fn all_failures_replay_ordered_display_cause_identity_and_worker_drop() {
             .unwrap()
             .push(format!("request:{}", index + 1));
         let message = outcomes[index].error.clone();
-        Box::pin(ready(Err(fixture_error(index, message))))
+        Box::pin(ready(Err(peer_failed(index, message))))
     });
     let mut observer = AttemptObserver::default();
     let found = request_first_meta_info(
@@ -1376,24 +1366,24 @@ async fn all_failures_replay_ordered_display_cause_identity_and_worker_drop() {
         &mut observer,
     )
     .await;
-    assert!(found.is_none());
+    assert_eq!(found.unwrap_err(), Why::AllFailed);
     // Go joins the errors, and nobody reads them.
-    let texts: Vec<_> = observer.errors.iter().map(ToString::to_string).collect();
+    let texts: Vec<_> = observer.failures.iter().map(ToString::to_string).collect();
     assert_eq!(texts.join("\n"), row.expected.do_error);
     assert_eq!(
         observer
-            .errors
+            .failures
             .iter()
             .enumerate()
-            .map(|(index, error)| {
-                error
-                    .downcast_ref::<FixtureError>()
+            .map(|(index, failure)| {
+                failure
+                    .cause::<FixtureError>()
                     .is_some_and(|error| error.ordinal == index)
             })
             .collect::<Vec<_>>(),
         row.expected.do_error_identities.clone().unwrap()
     );
-    assert_eq!((observer.started, observer.succeeded), (3, 0));
+    assert_eq!((observer.started, observer.came), (3, 0));
     let actual_calls = lock(&calls)
         .iter()
         .map(|(hash, peer)| RequesterCall {
@@ -1421,20 +1411,15 @@ async fn all_failures_replay_ordered_display_cause_identity_and_worker_drop() {
     let attempts = Arc::clone(&attempt);
     let worker_requester = requester(move |_, _| {
         let index = attempts.fetch_add(1, Ordering::Relaxed);
-        Box::pin(ready(Err(fixture_error(
+        Box::pin(ready(Err(peer_failed(
             index,
             outcomes[index].error.clone(),
         ))))
     });
     let (input, receiver) = dht_request_meta_info_channel();
     let (persist, mut output) = dht_persist_torrent_channel();
-    let (worker, stats) = DhtRequestMetaInfoWorker::new(
-        receiver,
-        persist,
-        worker_requester,
-        panic_checker(),
-        panic_blocker(),
-    );
+    let (worker, stats) =
+        DhtRequestMetaInfoWorker::new(receiver, persist, worker_requester, panic_blocker());
     input.send(request).await.unwrap();
     drop(input);
     assert_eq!(
@@ -1462,14 +1447,10 @@ async fn all_failures_replay_ordered_display_cause_identity_and_worker_drop() {
 async fn exact_default_triple_ban_blocks_original_hash_false_and_ignores_error() {
     let row = fixture(FIXTURE_IDS[4]);
     let request = worker_request(row.input.request.as_ref().unwrap());
-    let parsed = invalid_info();
-    assert_eq!(parsed.info().name(), [0xff]);
-    assert_eq!(
-        String::from_utf8_lossy(parsed.info().name()),
-        row.expected.banning_calls[0]
-    );
+    let name = &NOT_WANTED[NOT_WANTED.len() - 2..][..1];
+    assert_eq!(String::from_utf8_lossy(name), row.expected.banning_calls[0]);
     assert_ne!(
-        parsed.info_hash_v1().unwrap().as_slice(),
+        &sha1::Sha1::digest(NOT_WANTED)[..],
         request.info_hash.as_bytes()
     );
     let requester_calls = Arc::new(Mutex::new(Vec::new()));
@@ -1479,27 +1460,10 @@ async fn exact_default_triple_ban_blocks_original_hash_false_and_ignores_error()
     let requester = requester(move |hash, peer| {
         observed_requests.lock().unwrap().push((hash, peer));
         request_events.lock().unwrap().push("request:1".to_owned());
-        Box::pin(ready(Ok(parsed.clone())))
-    });
-    let banning_calls = Arc::new(Mutex::new(Vec::new()));
-    let banning_errors = Arc::new(Mutex::new(Vec::new()));
-    let observed_calls = Arc::clone(&banning_calls);
-    let observed_errors = Arc::clone(&banning_errors);
-    let banning_events = Arc::clone(&events);
-    let checker = checker(move |info| {
-        banning_events
-            .lock()
-            .unwrap()
-            .push("ban_check:1".to_owned());
-        observed_calls
-            .lock()
-            .unwrap()
-            .push(String::from_utf8_lossy(info.name()).into_owned());
-        let result = DefaultDhtMetaInfoBanningChecker.check(info);
-        if let Err(error) = &result {
-            observed_errors.lock().unwrap().push(error.to_string());
-        }
-        result
+        Box::pin(ready(Err(DhtPeerWireMetaInfoRequesterError::Parse(
+            not_wanted(),
+        )
+        .into())))
     });
     let block_calls = Arc::new(Mutex::new(Vec::new()));
     let observed_blocks = Arc::clone(&block_calls);
@@ -1513,8 +1477,7 @@ async fn exact_default_triple_ban_blocks_original_hash_false_and_ignores_error()
 
     let (input, receiver) = dht_request_meta_info_channel();
     let (persist, mut output) = dht_persist_torrent_channel();
-    let (worker, stats) =
-        DhtRequestMetaInfoWorker::new(receiver, persist, requester, checker, blocker);
+    let (worker, stats) = DhtRequestMetaInfoWorker::new(receiver, persist, requester, blocker);
     input.send(request.clone()).await.unwrap();
     drop(input);
     assert_eq!(
@@ -1531,10 +1494,7 @@ async fn exact_default_triple_ban_blocks_original_hash_false_and_ignores_error()
         })
         .collect::<Vec<_>>();
     assert_eq!(actual_requester_calls, row.expected.requester_calls);
-    assert_eq!(*lock(&banning_calls), row.expected.banning_calls);
-    assert_eq!(*lock(&banning_errors), row.expected.banning_errors);
-    assert_eq!(row.expected.events[0], "lane_callback:1");
-    assert_eq!(*lock(&events), row.expected.events[1..]);
+    assert_eq!(*lock(&events), events_without_ban_check(&row));
     let actual_blocks = lock(&block_calls)
         .iter()
         .map(|hash| BlockCall {
@@ -1549,9 +1509,24 @@ async fn exact_default_triple_ban_blocks_original_hash_false_and_ignores_error()
         [encode_hex(request.info_hash.as_bytes())]
     );
     let snapshot = stats.snapshot();
+    // The same rules are broken as in Go.
+    let counted = snapshot
+        .refusals
+        .by_reason()
+        .filter(|(_, count)| *count > 0);
+    let broken: Vec<_> = counted
+        .map(|(rule, _)| match rule {
+            "short_name" => "name too short",
+            "small" => "size too small",
+            "no_text" => "meta info contains an invalid utf8 string",
+            rule => rule,
+        })
+        .collect();
+    assert_eq!([broken.join("\n")], *row.expected.banning_errors);
     assert_eq!(
         snapshot,
         DhtRequestMetaInfoWorkerStats {
+            refusals: snapshot.refusals,
             dequeued: 1,
             tasks_completed: 1,
             peer_occurrences: 2,
@@ -1583,13 +1558,8 @@ async fn replay_pending_request_shutdown(row: Fixture) {
     });
     let (input, receiver) = dht_request_meta_info_channel();
     let (persist, mut output) = dht_persist_torrent_channel();
-    let (worker, stats) = DhtRequestMetaInfoWorker::new(
-        receiver,
-        persist,
-        requester,
-        panic_checker(),
-        panic_blocker(),
-    );
+    let (worker, stats) =
+        DhtRequestMetaInfoWorker::new(receiver, persist, requester, panic_blocker());
     input.send(request.clone()).await.unwrap();
     drop(input);
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -1661,20 +1631,16 @@ async fn row7_conceptually_replays_owned_blocked_persist_cancellation() {
 
     let calls = Arc::new(Mutex::new(Vec::new()));
     let observed_calls = Arc::clone(&calls);
+    let answered = Arc::new(Notify::new());
+    let answers = Arc::clone(&answered);
     let requester = requester(move |hash, peer| {
         observed_calls.lock().unwrap().push((hash, peer));
+        answers.notify_one();
         Box::pin(ready(Ok(parsed.clone())))
-    });
-    let checker_entered = Arc::new(Notify::new());
-    let observed_checker = Arc::clone(&checker_entered);
-    let checker = checker(move |info| {
-        assert_eq!(info.name(), b"allowed.after.cancel");
-        observed_checker.notify_one();
-        DefaultDhtMetaInfoBanningChecker.check(info)
     });
     let (input, receiver) = dht_request_meta_info_channel();
     let (worker, stats) =
-        DhtRequestMetaInfoWorker::new(receiver, persist, requester, checker, panic_blocker());
+        DhtRequestMetaInfoWorker::new(receiver, persist, requester, panic_blocker());
     input.send(request.clone()).await.unwrap();
     drop(input);
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -1682,14 +1648,14 @@ async fn row7_conceptually_replays_owned_blocked_persist_cancellation() {
         shutdown_rx.await.unwrap();
     }));
 
-    // This test-only notification marks the synchronous checker prefix; it is
+    // This test-only notification marks the answer of the peer; it is
     // not a production hook. On the current-thread runtime, this task cannot
     // observe it until the child next yields. Its next await is the send to a
     // full route whose receiver is deliberately not polled, so the request
     // cannot have committed before shutdown.
-    tokio::time::timeout(Duration::from_secs(5), checker_entered.notified())
+    tokio::time::timeout(Duration::from_secs(5), answered.notified())
         .await
-        .expect("checker did not reach the blocked-persist prefix");
+        .expect("no peer was asked");
     shutdown_tx.send(()).unwrap();
     assert_eq!(
         run.await.unwrap(),
@@ -1741,13 +1707,8 @@ async fn go_only_lane_error_is_partitioned_from_rust_typed_input_eof() {
 
     let (input, receiver) = dht_request_meta_info_channel();
     let (persist, mut output) = dht_persist_torrent_channel();
-    let (worker, stats) = DhtRequestMetaInfoWorker::new(
-        receiver,
-        persist,
-        panic_requester(),
-        panic_checker(),
-        panic_blocker(),
-    );
+    let (worker, stats) =
+        DhtRequestMetaInfoWorker::new(receiver, persist, panic_requester(), panic_blocker());
     drop(input);
     assert_eq!(
         worker.run(pending()).await,

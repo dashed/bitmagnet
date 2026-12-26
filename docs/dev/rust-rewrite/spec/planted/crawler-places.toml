@@ -15,9 +15,9 @@ helpers = { BITMAGNET_GO_PROGRAM = "go-server" }
 name = "a place is not given back after a timeout"
 file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
 edits = [
-  { old = "Ok(Err(error)) => observer.request_failed(error),", new = """Ok(Err(error)) => {
-                let is_late = error.to_string().contains("timed out after");
-                observer.request_failed(error);
+  { old = "Then::AskAnother => observer.request_failed(failure),", new = """Then::AskAnother => {
+                let is_late = failure.to_string().contains("timed out after");
+                observer.request_failed(failure);
                 if is_late {
                     std::future::pending::<()>().await;
                 }

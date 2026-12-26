@@ -1,12 +1,12 @@
 //! Reads the info dictionary of a torrent, version 1, 2 or both, as peers send it.
 //!
 //! Nothing in it can be trusted. [`CheckedInfo`] makes sure that the bytes have the hash that was
-//! asked for, and says how much memory the info will take. Whoever has room for that decodes it.
-//! [`check_default_banning`] says which torrents nobody wants.
+//! asked for, and says how much memory the info will take. Whoever has room for that asks for an
+//! [`Admitted`]: the info, if it keeps the rules for what is saved.
 //!
 //! The Go app accepts the same ones. Its code is in `internal/protocol/metainfo`.
 
-mod banning;
+mod admission;
 mod cost;
 mod info;
 #[cfg(kani)]
@@ -20,10 +20,8 @@ use bendy::decoding::{Decoder, Object};
 use thiserror::Error;
 use verified::VerifiedInfo;
 
-pub use banning::{
-    check_default_banning, DefaultBanIssue, DefaultBanReport, DEFAULT_MIN_NAME_BYTES,
-    DEFAULT_MIN_TOTAL_LENGTH,
-};
+pub use admission::Admitted;
+use bitmagnet_metadata_rules::Reason;
 pub use info::{File, Info};
 pub use short_text::ShortText;
 
@@ -110,6 +108,9 @@ pub enum ParseInfoError {
     InvalidPiecesRoot,
     #[error("info has no piece length")]
     NoPieceLength,
+    /// It could be read, and it breaks a rule.
+    #[error("info is not to be saved: {0:?}")]
+    Refused(Reason),
 }
 
 impl ParseInfoError {
@@ -128,6 +129,7 @@ impl ParseInfoError {
 /// The bytes of an info that has the right hash. Nothing of it is decoded yet.
 #[derive(Clone, Copy, Debug)]
 pub struct CheckedInfo<'a> {
+    requested: [u8; 20],
     verified: VerifiedInfo<'a>,
     cost: usize,
 }
@@ -137,7 +139,11 @@ impl<'a> CheckedInfo<'a> {
     pub fn new(requested: [u8; 20], raw: &'a [u8]) -> Result<Self, ParseInfoError> {
         let verified = VerifiedInfo::new(requested, raw).ok_or(ParseInfoError::WrongHash)?;
         let cost = in_whole(raw, |info| cost::of_info(info, raw.len()))?;
-        Ok(Self { verified, cost })
+        Ok(Self {
+            requested,
+            verified,
+            cost,
+        })
     }
 
     /// About how much memory the info takes at most, from the time when it is decoded until it is

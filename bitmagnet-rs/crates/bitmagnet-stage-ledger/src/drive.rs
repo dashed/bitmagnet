@@ -12,9 +12,15 @@ use super::*;
 const REPLIES: &str = "SPOCK_DRIVE_REPLIES";
 const SETUP: &str = "SPOCK_DRIVE_STAGE_LEDGER";
 
+/// The first and the last reason. The others have to stay at 0.
+const FIRST: usize = 0;
+const LAST: usize = REASONS - 1;
+
 struct Stage {
     ledger: Ledger,
     batches: BTreeMap<String, Entry>,
+    /// Refuses the steps that end a stage, as the model does then.
+    is_calm: bool,
     /// Breaks it on purpose.
     bug: Option<String>,
     /// How many batches with hashes ended in each way.
@@ -24,8 +30,11 @@ struct Stage {
 }
 
 /// The ways in which a batch ends. The last is not up to who ends it: a side effect still ran.
-const ENDS: [&str; 5] = [
-    "Worked",
+const ENDS: [&str; 8] = [
+    "LeftForFirst",
+    "LeftForLast",
+    "LeftForNoSuchReason",
+    "WentOn",
     "GaveUp",
     "Dropped",
     "Panicked",
@@ -36,10 +45,15 @@ impl Stage {
     fn new(setup: &str) -> Self {
         let words = setup.split_whitespace();
         let mut words: BTreeMap<_, _> = words.filter_map(|word| word.split_once('=')).collect();
-        let limit = words.remove("limit").expect("limit=N");
+        let mut number = |name: &str| {
+            let word = words.remove(name).expect("a number");
+            word.parse().expect("a number above 0")
+        };
+        let (limit, size) = (number("limit"), number("size"));
         Self {
-            ledger: Ledger::new(limit.parse().expect("a limit")),
+            ledger: Ledger::new(limit, size),
             batches: BTreeMap::new(),
+            is_calm: words.remove("is") == Some("calm"),
             bug: words.remove("bug").map(str::to_owned),
             ended: ENDS.map(|how| (how, 0)).into(),
             ends: words.remove("ends").map(|ends| {
@@ -86,9 +100,23 @@ impl Stage {
                 let _ = self.ledger.take();
                 return true;
             }
-            "close" => {
-                self.ledger.close();
+            "has_waited" => {
+                self.ledger.is_due();
                 return true;
+            }
+            "task_ended" => {
+                let has_panicked = args[0].as_bool().expect("whether it panicked");
+                return !(self.is_calm && has_panicked) && self.ledger.task_ended(has_panicked);
+            }
+            "close" | "time_is_up" | "nobody_sends_any_more" => {
+                if !self.is_calm {
+                    match action {
+                        "close" => self.ledger.close(),
+                        "time_is_up" => self.ledger.time_is_up(),
+                        _ => self.ledger.nobody_sends(),
+                    }
+                }
+                return !self.is_calm;
             }
             _ => {}
         }
@@ -119,10 +147,17 @@ impl Stage {
                 };
                 return self.ledger.hand_on(entry, how);
             }
-            "done" => {
+            "leave" => {
                 let items = args[1].as_u64().expect("a number of hashes");
-                return self.ledger.done(entry, items);
+                let reason = match args[2].as_str().expect("a reason") {
+                    "First" => FIRST,
+                    "Last" => LAST,
+                    "NoSuchReason" => REASONS,
+                    other => panic!("{other} is no reason"),
+                };
+                return self.ledger.leave(entry, items, reason);
             }
+            "pass" => return self.ledger.pass(entry),
             "act" => entry.act(),
             "has_acted" => entry.has_acted(),
             "end" => {
@@ -131,7 +166,10 @@ impl Stage {
                     return true;
                 }
                 let how = match args[1].as_str().expect("how it ended") {
-                    "Worked" => Ending::Worked,
+                    "LeftForFirst" => Ending::Left(FIRST),
+                    "LeftForLast" => Ending::Left(LAST),
+                    "LeftForNoSuchReason" => Ending::Left(REASONS),
+                    "WentOn" => Ending::WentOn,
                     "GaveUp" => Ending::GaveUp,
                     "Dropped" => Ending::Dropped,
                     "Panicked" => Ending::Panicked,
@@ -143,7 +181,7 @@ impl Stage {
                     let end = if sure {
                         as_said.expect("a way to end")
                     } else {
-                        &ENDS[4]
+                        &ENDS[ENDS.len() - 1]
                     };
                     *self.ended.get_mut(end).expect("it is one of them") += 1;
                 }
@@ -172,6 +210,9 @@ impl Stage {
             filling,
             at_work,
             worked,
+            went_on,
+            left,
+            unexplained,
             gave_up,
             dropped,
             unsure,
@@ -184,6 +225,13 @@ impl Stage {
             results_dropped,
             acts_dropped,
         } = self.ledger.counts();
+        assert!(left[FIRST + 1..LAST].iter().all(|&items| items == 0));
+        let says = match self.ledger.next() {
+            Next::Start => "Start".to_owned(),
+            Next::Close => "Close".to_owned(),
+            Next::Wait(wait) => what_it_hears(wait),
+            Next::End(ended) => format!("End{ended:?}"),
+        };
         json!({
             "batches": self.batches.keys().collect::<Vec<_>>(),
             "items": each(json!(0), |entry| json!(entry.items)),
@@ -191,6 +239,12 @@ impl Stage {
             "acts": each(json!(false), |entry| json!(entry.acts)),
             "place": each(json!("Works"), |entry| json!(format!("{:?}", entry.place))),
             "is_closed": self.ledger.is_closed,
+            "tasks": self.ledger.tasks,
+            "nobody_sends": self.ledger.nobody_sends,
+            "is_due": self.ledger.is_due,
+            "is_time_up": self.ledger.is_time_up,
+            "has_panicked": self.ledger.has_panicked,
+            "says": says,
             "free": free,
             "working": working,
             "held_back": held_back,
@@ -200,6 +254,10 @@ impl Stage {
             "filling": filling,
             "at_work": at_work,
             "worked": worked,
+            "went_on": went_on,
+            "left_for_first": left[FIRST],
+            "left_for_last": left[LAST],
+            "unexplained": unexplained,
             "gave_up": gave_up,
             "dropped": dropped,
             "unsure": unsure,
@@ -213,6 +271,21 @@ impl Stage {
             "acts_dropped": acts_dropped,
         })
     }
+}
+
+/// The name of what the loop waits for, made of what its guards ask. So a wrong guard shows too.
+fn what_it_hears(wait: Wait) -> String {
+    let hears = [
+        (wait.is_for_an_item(), "Item"),
+        (wait.is_until_due(), "Due"),
+        (wait.is_for_a_task(), "Task"),
+    ];
+    let names: Vec<_> = hears
+        .iter()
+        .filter(|(hears, _)| *hears)
+        .map(|(_, name)| *name)
+        .collect();
+    names.join("Or")
 }
 
 /// Answers `spock test`. Without it there is nothing to do here.
@@ -255,28 +328,31 @@ fn drive() {
 /// What `ends` is for: a driver that ends batches without hashes, or not in each way, is refused.
 #[test]
 fn a_driver_whose_batches_end_empty_is_refused() {
-    let setup = "limit=1 ends=2@3";
+    let setup = "limit=1 size=1 ends=2@3";
     let mut stage = Stage::new(setup);
-    let runs = |stage: &mut Stage, hashes: usize, acts: bool, how: &str| {
-        let taken = (0..hashes).all(|_| stage.step("take", &[]));
-        assert!(taken && stage.step("start", &[json!("A")]));
-        assert!(!acts || stage.step("act", &[json!("A")]));
-        assert!(stage.step("end", &[json!("A"), json!(how)]));
+    let batch = json!("A");
+    let runs = |stage: &mut Stage, is_empty: bool, acts: bool, how: &str| {
+        assert!(stage.step("take", &[]) && stage.step("start", std::slice::from_ref(&batch)));
+        // Its hash leaves before the batch ends.
+        let leaves = [batch.clone(), json!(1), json!("First")];
+        assert!(!is_empty || stage.step("leave", &leaves));
+        assert!(!acts || stage.step("act", std::slice::from_ref(&batch)));
+        assert!(stage.step("end", &[batch.clone(), json!(how)]));
     };
-    for how in ["Worked", "GaveUp", "Dropped", "Panicked"] {
-        runs(&mut stage, 1, false, how);
-        runs(&mut stage, 1, false, how);
-        // These have no hashes, so they don't count.
-        runs(&mut stage, 0, true, how);
-        runs(&mut stage, 0, true, how);
+    for how in &ENDS[..ENDS.len() - 1] {
+        runs(&mut stage, false, false, how);
+        runs(&mut stage, false, false, how);
+        // These don't count.
+        runs(&mut stage, true, true, how);
+        runs(&mut stage, true, true, how);
     }
-    runs(&mut stage, 1, true, "Dropped");
+    runs(&mut stage, false, true, "Dropped");
     assert_eq!(stage.reset(setup, 2), Ok(()));
     let refused = stage.reset(setup, 3).unwrap_err();
     assert!(
         refused.contains(r#""a side effect was dropped": 1"#),
         "{refused}"
     );
-    runs(&mut stage, 1, true, "Dropped");
+    runs(&mut stage, false, true, "Dropped");
     assert_eq!(stage.reset(setup, 3), Ok(()));
 }

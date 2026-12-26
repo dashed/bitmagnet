@@ -50,6 +50,7 @@ use crate::course::{
     Course, DhtCrawlerPipelineDownstreamChild, DhtCrawlerPipelineLifecycle,
     DhtCrawlerPipelineTrigger, Happened, Orders, Part,
 };
+use crate::lookup_end::Lookups;
 use crate::search::{Search, SearchEnd};
 use crate::{
     random_metainfo_peer_id, DhtBudgetStats, DhtCrawlerAppProjection, DhtCrawlerAppProjectionError,
@@ -861,9 +862,9 @@ impl PipelineFactories {
             observability: _,
         } = supervisor;
         let (search, search_end) = Search::new();
-        let tried = maintenance.tried_info_hashes();
-        let get_peers = get_peers.searching(search.clone()).telling(tried.clone());
-        let request_meta_info = request_meta_info.searching(search.clone()).telling(tried);
+        let lookups = Lookups::heard_by(maintenance.tried_info_hashes());
+        let get_peers = get_peers.searching(search.clone()).telling(lookups.clone());
+        let request_meta_info = request_meta_info.searching(search.clone()).telling(lookups);
         let scrape = scrape.searching(search);
         (
             Self {

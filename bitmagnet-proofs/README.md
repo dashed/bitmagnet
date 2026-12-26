@@ -385,8 +385,11 @@ saved and when we want it. It doesn't mention the order in which the code asks, 
 
 The crate also says whom to ask for the metadata and when to stop: its answer to each failure is the place of the next
 peer, or that it is over. `lookupOf` in `Proof/Lookup.lean` is the loop around that. What the peers give is an input of
-the theorems, and so is the number of peers for which there is time. So they hold for any number of peers, whatever each
+the theorems, and so is the number of turns for which there is time. So they hold for any number of peers, whatever each
 of them does and however long it takes.
+
+A lookup is a list of turns. First all peers have theirs, in their order. Then those whose address was busy get another
+one, in the same order.
 
 | Promise                                                                                                               | Theorems                                                 |
 | --------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
@@ -396,13 +399,15 @@ of them does and however long it takes.
 | 4. Then the name has fewer than 8 bytes, or the files have fewer than 1,024, or a text is none that PostgreSQL takes. | `a_blocked_hash_breaks_one_of_the_three_rules`           |
 | 5. Another peer is asked only if we have no metadata with this hash.                                                  | `asks_another_iff`                                       |
 | 6. Every lookup ends, without a panic, and goes the one way that the specification allows.                            | `every_lookup_goes_as_it_should`, `a_lookup_has_one_way` |
-| 7. The peers are asked in their order, none of them twice, and none once the time is up.                              | `no_peer_is_asked_twice`                                 |
-| 8. If nobody had the metadata, all were asked for whom there was time. It is said if there was no room for an answer. | `without_metadata_all_have_been_asked`                   |
-| 9. A torrent that keeps the rules is saved if a peer has it for which there is time, wherever it is among the others. | `what_one_peer_has_is_saved`                             |
-| 10. A lookup blocks a hash only if a peer has sent its metadata, and only for that.                                   | `a_lookup_blocks_only_for_the_metadata`                  |
+| 7. No peer is asked twice, and none once the time is up. One whose address was busy has not been asked.               | `no_peer_is_asked_twice`                                 |
+| 8. A peer gets a second turn only if it was busy in its first one, and nobody gets a third turn.                      | `no_peer_gets_a_third_turn`                              |
+| 9. If nobody had the metadata, there were all turns for which there was time, and it is said what was in the way.     | `without_metadata_all_have_had_their_turns`              |
+| 10. A torrent that keeps the rules is saved if a peer has it in a turn for which there is time.                       | `what_one_peer_has_is_saved`                             |
+| 11. So is one that only a busy peer has, in its second turn, if there is time for two turns of each peer.             | `what_a_busy_peer_has_is_saved`                          |
+| 12. A lookup blocks a hash only if a peer has sent its metadata, and only for that.                                   | `a_lookup_blocks_only_for_the_metadata`                  |
 
-2 and 9 are there so that code that refuses everything, or gives up early, would not pass. `Spec.lean` also shows that
-the specification itself gives each torrent exactly one end, and that some torrent of each version is saved.
+2, 10 and 11 are there so that code that refuses everything, or gives up early, would not pass. `Spec.lean` also shows
+that the specification itself gives each torrent exactly one end, and that some torrent of each version is saved.
 
 **Left out of the translation:** the derived `Debug`.
 
@@ -411,10 +416,10 @@ the specification itself gives each torrent exactly one end, and that some torre
 - **That the facts are true of the metadata** is not proven here: its version, the length of the name, whether all names
   are UTF-8 without a zero byte, the size of all files and their number.
 - **What the crawler does with the answer** is not in the crate: that it saves, asks the next peer or writes the block.
-  **It doesn't ask the crate yet.**
-- **The loop is written by hand** in Lean, with one answer for each peer. In Rust it is in the crawler, with the network
-  in it. When the time is up, and that a lookup breaks off when the crawler stops, belongs there.
-- 9 takes for granted that all who have the hash have the same metadata.
+- **The loop is written by hand** in Lean, with one answer of each peer for each of its turns. In Rust it is in the
+  crawler, with the network in it. When the time is up, and that a lookup breaks off when the crawler stops, belongs
+  there.
+- 10 and 11 take for granted that all who have the hash have the same metadata.
 - **That these are the right rules** is no question for a proof. The three that block a hash are those of the Go app.
 
 The planted bugs are those of [`metadata-rules.toml`](../docs/dev/rust-rewrite/spec/planted/metadata-rules.toml), see
@@ -585,15 +590,17 @@ The planted bugs are those of [`save-plan.toml`](../docs/dev/rust-rewrite/spec/p
 
 `Spec.lean` has each item that a stage took and each result that it found there by itself, with one fate at a
 time: in the batch that fills up, at work in a certain batch, worked, given up, dropped, and so on. The code has
-only numbers. `every_history` ties them together: after `Ledger::with_limit` with any limit and any calls, no
-call has panicked or overflowed, each has answered like the specification, and each of the 20 numbers is how many
-items, results or places have that fate. The other theorems are about books that are those of such a stage (`Shows`):
+only numbers. `every_history` ties them together: after `Ledger::with_limit` with any limit, any size of a batch and
+any calls, no call has panicked or overflowed, each has answered like the specification, and each of the 30 numbers is
+how many items, results or places have that fate, or how many items left for which reason. The other theorems are
+about books that are those of such a stage (`Shows`):
 
 | Promise                                                          | Theorems                                                                 |
 | ---------------------------------------------------------------- | ------------------------------------------------------------------------ |
 | 1. No item and no result is lost or counted twice.               | `no_item_is_lost`, `no_result_is_lost`                                   |
+| 1. What was worked on went on, or left for one reason.           | `each_item_has_one_reason`, `each_reason_is_true`                        |
 | 2. Each place does one thing at a time, so the limit holds.      | `each_place_does_one_thing`, `no_work_is_lost`                           |
-| 2. A batch starts if there is room.                              | `starts_while_there_is_room`, `has_room_is_true`                         |
+| 2. A batch starts if it is ready and there is room.              | `starts_while_there_is_room`, `next_is_true`                             |
 | 2. A batch can say how many of its items are not done yet.       | `items_is_what_is_left`                                                  |
 | 3. After the end nothing starts, and in the end nothing is left. | `nothing_starts_after_the_end`, `nothing_is_left`, `every_place_is_free` |
 
@@ -604,15 +611,53 @@ driver of `stage_ledger.spock` goes through `new`, with the limits 1 and 2. `cra
 
 **Bounds and assumptions:**
 
-- At most `u64::MAX` calls after `new`. A stage that takes a million items a second needs 584,000 years for that.
+- `every_history` covers at most `u64::MAX` calls after `new`. The loop theorems below need fewer than `u64::MAX`
+  calls. To leave room for a path to the end after `n` calls, `there_is_a_way_to_the_end` assumes
+  `6 * n + 2 <= u64::MAX`.
 - An entry goes back to the ledger that made it, and is not copied. Rust sees to the second: an `Entry` can't be
   cloned or made elsewhere, and `end` takes it. In the crawler nobody outside `stage/books.rs` can
   reach either of them, and there `Held` keeps the two together.
-- The crawler's loop, which calls all this, is not translated. `crawler_stages.spock` drives it.
+- The code that calls the ledger is not translated. For the loop of a stage, the next section says what the theorems
+  assume of it.
 
-The planted bugs are those of [`stage-ledger.toml`](../docs/dev/rust-rewrite/spec/planted/stage-ledger.toml), see
-[above](#planted-bugs). Its drivers don't notice two of them yet, which the proofs refuse: the items of a dropped batch
-are in no counter, and the books are sure about a side effect that was dropped.
+### The loop of a stage
+
+A stage has one loop. It asks `next`, does the one thing that the answer says, and asks again. Beside it, the task of
+each batch calls the books whenever it likes. `Office.Goes` in `Loop.lean` has every order in which that can happen, and
+the theorems are about every history of that kind, for any limit and any size of a batch but 0:
+
+| Promise                                                                                                                      | Theorem                            |
+| ---------------------------------------------------------------------------------------------------------------------------- | ---------------------------------- |
+| 4. `next` always has an answer, and the books agree to the call that belongs to it.                                          | `nothing_panics`                   |
+| 5. Until the stage ends, the loop can go on at once, or it waits for something that is still to come.                        | `it_is_never_stuck`                |
+| 5. While it waits, it hears of all that can happen. It takes items exactly while a place is free, or after its end.          | `it_waits_for_all_that_can_happen` |
+| 5. There is a way to the end from everywhere, without a new item.                                                            | `there_is_a_way_to_the_end`        |
+| 6. For `n` items it needs at most `4 n + 3` turns, whatever the tasks do.                                                    | `it_ends`                          |
+| 6. After the loop hears of a timeout or panic, no batch starts. It allows at most one turn per task and queued item, plus 3. | `it_stops_soon`                    |
+| 7. At the end no batch is at work, all places are free, and each item and each result is in one counter.                     | `nothing_is_left_at_the_end`       |
+| 7. It says truly whether it is done, its time was up or a task has panicked.                                                 | `it_says_how_it_ended`             |
+| 8. No batch has more items than it may have.                                                                                 | `no_batch_is_too_large`            |
+
+So a stage only stands still if a batch never ends, or if somebody who can send neither sends nor goes. No theorem
+says how long a batch takes.
+
+**What this assumes of the loop**, which is `run` in `stage.rs` of `bitmagnet-dht-crawler`. It is not translated, and
+`crawler_stages.spock` drives it:
+
+- It makes the call that belongs to the answer, and no other. While it waits, it makes the call for what has happened.
+- It hears that a task has ended only after the batch of that task has gone back to `end`. If a task panics or is
+  aborted, that happens when its future is dropped, and Tokio has to drop it before `join_next` answers. No proof shows
+  that. A test on several threads checks it, with futures that take a while to go away.
+- It hears only once that its time is up.
+
+What watches over each of the three stands under `stage-loop` in [the matrix](../docs/dev/rust-rewrite/assurance.md#stage-loop).
+
+A loop that is dropped before its end closes the books and counts what is still in the queue. That is no history of a
+loop which does what `next` says, so only the promises 1 to 3 are about it.
+
+Each [planted bug](../docs/dev/rust-rewrite/spec/planted/stage-ledger.toml) has both a proof and a driver that
+must catch it. In particular, `real_ledger_ends_with_hashes` catches a dropped batch whose items go uncounted and a
+side effect whose outcome the books claim to know after it was dropped.
 
 ## The places of the crawler's stages
 

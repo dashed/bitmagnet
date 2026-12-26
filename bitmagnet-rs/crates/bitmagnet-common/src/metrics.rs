@@ -109,33 +109,53 @@ where
     }
 }
 
-/// Values that somebody else keeps, as one metric.
-struct ComputedGauges<F> {
-    /// For its description only.
-    empty: prometheus::GaugeVec,
-    opts: prometheus::Opts,
-    label: &'static str,
-    values: F,
+/// One metric of a group that is read at once, see [`register_computed_gauges`].
+pub struct GaugeOf<T> {
+    pub name: &'static str,
+    pub help: &'static str,
+    pub value: fn(&T) -> f64,
 }
 
-impl<F, V> prometheus::core::Collector for ComputedGauges<F>
+impl<T> GaugeOf<T> {
+    fn gauges(&self, label: &str) -> prometheus::Result<prometheus::GaugeVec> {
+        prometheus::GaugeVec::new(prometheus::Opts::new(self.name, self.help), &[label])
+    }
+}
+
+/// Values that somebody else keeps, as metrics that fit together.
+struct ComputedGauges<F, T> {
+    /// For their descriptions only.
+    empty: Vec<prometheus::GaugeVec>,
+    metrics: Vec<GaugeOf<T>>,
+    label: &'static str,
+    read: F,
+}
+
+impl<F, V, T> prometheus::core::Collector for ComputedGauges<F, T>
 where
     F: Fn() -> V + Send + Sync,
-    V: IntoIterator<Item = (&'static str, f64)>,
+    V: IntoIterator<Item = (&'static str, T)>,
 {
     fn desc(&self) -> Vec<&prometheus::core::Desc> {
-        prometheus::core::Collector::desc(&self.empty)
+        let descs = self.empty.iter().map(prometheus::core::Collector::desc);
+        descs.flatten().collect()
     }
 
     fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
-        // New ones for each scrape, so that two scrapes at a time don't mix.
-        let Ok(gauges) = prometheus::GaugeVec::new(self.opts.clone(), &[self.label]) else {
-            unreachable!("`empty` was made in the same way");
-        };
-        for (name, value) in (self.values)() {
-            gauges.with_label_values(&[name]).set(value);
-        }
-        prometheus::core::Collector::collect(&gauges)
+        // Once, and not for each metric: in between, the values could change.
+        let read: Vec<_> = (self.read)().into_iter().collect();
+        let families = self.metrics.iter().map(|metric| {
+            // New ones for each scrape, so that two scrapes at a time don't mix.
+            let Ok(gauges) = metric.gauges(self.label) else {
+                unreachable!("`empty` was made in the same way");
+            };
+            for (name, values) in &read {
+                let gauge = gauges.with_label_values(&[name]);
+                gauge.set((metric.value)(values));
+            }
+            prometheus::core::Collector::collect(&gauges)
+        });
+        families.flatten().collect()
     }
 }
 
@@ -235,31 +255,34 @@ pub fn register_computed_counters<F, C, const LABELS: usize>(
         });
 }
 
-/// Create and register one gauge for each value that `values` returns, with its name as the value of
-/// `label`. `values` is called for each scrape.
+/// Create and register these metrics, each with one gauge for each entry that `read` returns, with
+/// its name as the value of `label`. `read` is called once for each scrape. So if numbers of an entry
+/// add up, their metrics do too.
 ///
 /// # Panics
 ///
-/// Panics when the metric is invalid or conflicts with a registered collector.
-pub fn register_computed_gauges<F, V>(name: &str, help: &str, label: &'static str, values: F)
+/// Panics when a metric is invalid or conflicts with a registered collector.
+pub fn register_computed_gauges<F, V, T>(metrics: Vec<GaugeOf<T>>, label: &'static str, read: F)
 where
     F: Fn() -> V + Send + Sync + 'static,
-    V: IntoIterator<Item = (&'static str, f64)>,
+    V: IntoIterator<Item = (&'static str, T)>,
+    T: 'static,
 {
-    let opts = prometheus::Opts::new(name, help);
-    let empty = prometheus::GaugeVec::new(opts.clone(), &[label]).unwrap_or_else(|error| {
-        panic!("failed to construct Prometheus computed gauges {name}: {error}")
+    let empty = metrics.iter().map(|metric| {
+        metric.gauges(label).unwrap_or_else(|error| {
+            let name = metric.name;
+            panic!("failed to construct Prometheus computed gauges {name}: {error}")
+        })
     });
+    let gauges = ComputedGauges {
+        empty: empty.collect(),
+        metrics,
+        label,
+        read,
+    };
     registry()
-        .register(Box::new(ComputedGauges {
-            empty,
-            opts,
-            label,
-            values,
-        }))
-        .unwrap_or_else(|error| {
-            panic!("failed to register Prometheus computed gauges {name}: {error}")
-        });
+        .register(Box::new(gauges))
+        .unwrap_or_else(|error| panic!("failed to register Prometheus computed gauges: {error}"));
 }
 
 /// Create and register an integer counter in the process-wide registry.
@@ -570,9 +593,9 @@ mod tests {
     use super::{
         build_http_response, gather_text, maybe_spawn_metrics_server,
         maybe_spawn_metrics_server_with_async_gatherer, maybe_spawn_metrics_server_with_liveness,
-        register_computed_gauge, registry, serve_metrics_connection, spawn_metrics_listener,
-        Served, Timeouts, LIVENESS_CONTENT_TYPE, LIVENESS_PATH, METRICS_ADDR_ENV,
-        PROMETHEUS_CONTENT_TYPE, TIMEOUTS,
+        register_computed_gauge, register_computed_gauges, registry, serve_metrics_connection,
+        spawn_metrics_listener, GaugeOf, Served, Timeouts, LIVENESS_CONTENT_TYPE, LIVENESS_PATH,
+        METRICS_ADDR_ENV, PROMETHEUS_CONTENT_TYPE, TIMEOUTS,
     };
     use prometheus::core::Collector as _;
     use std::ffi::OsString;
@@ -1242,6 +1265,42 @@ mod tests {
         let text = gather_text();
         assert!(!text.is_empty());
         assert!(text.contains(METRIC_NAME));
+    }
+
+    #[test]
+    fn gauges_that_add_up_do_so_in_every_scrape() {
+        // The stage changes between any two readings.
+        let readings = AtomicU64::new(0);
+        let free = GaugeOf {
+            name: "bitmagnet_common_free_test_places",
+            help: "Free places.",
+            value: |places: &(f64, f64)| places.0,
+        };
+        let taken = GaugeOf {
+            name: "bitmagnet_common_taken_test_places",
+            help: "The others.",
+            value: |places: &(f64, f64)| places.1,
+        };
+        register_computed_gauges(vec![free, taken], "stage", move || {
+            let places = match readings.fetch_add(1, Ordering::Relaxed) % 2 {
+                0 => (3.0, 1.0),
+                _ => (1.0, 3.0),
+            };
+            [("one", places)]
+        });
+        for _ in 0..4 {
+            let text = gather_text();
+            let value = |name: &str| -> f64 {
+                let mut lines = text.lines();
+                let line = lines.find_map(|line| line.strip_prefix(name));
+                line.and_then(|line| line.strip_prefix("{stage=\"one\"} "))
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or_else(|| panic!("no {name} in {text}"))
+            };
+            let free = value("bitmagnet_common_free_test_places");
+            let taken = value("bitmagnet_common_taken_test_places");
+            assert!((free + taken - 4.0).abs() < 0.1, "{free} and {taken}");
+        }
     }
 
     #[test]

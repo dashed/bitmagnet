@@ -1,0 +1,11 @@
+% Only one file makes the queues between the stages of the crawler.
+%
+% Its list says who may send to whom, and has no circle. A stage with a channel of its own could wait for one before it.
+% The other channels in the DHT crate are for its own workers and replies.
+door("tokio::sync::mpsc::channel", "crates/bitmagnet-dht/src/queue.rs").
+door("tokio::sync::mpsc::channel", "crates/bitmagnet-dht/src/dht_discovery.rs").
+door("tokio::sync::mpsc::channel", "crates/bitmagnet-dht/src/dht_discovered_node_scheduler.rs").
+door("tokio::sync::mpsc::channel", "crates/bitmagnet-dht/src/dht_concurrent_supervisor.rs").
+% The importer hands the bytes of its input from its reader thread to its own loop.
+door("tokio::sync::mpsc::channel", "crates/bitmagnet-importer/src/main.rs").
+names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)

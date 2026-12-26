@@ -25,7 +25,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `job_due_now.spock` | If a user asks for a job, is one due after the commit, also if the crawler or a worker holds the one that waits for its next try? | Yes, with 2 users beside the crawler. In two statements, no. See [below](#a-job-that-is-due-now) |
 | `job_splits.spock` | Two workers replace their jobs by others while somebody adds the same ones. Can they wait for each other, or lose one? | No, since a worker settles its job last and names it, with 3 transactions and 2 jobs, or 2 and 3. Until migration 45 they waited for each other. See [below](#a-job-that-is-replaced-by-others) |
 | `ensure_job.spock` | If a transaction changes a torrent and asks for a job, does a job read the change, also if one for the same torrents waits, runs or ends just then? | Yes, with 2 torrents, 2 transactions at a time and 3 in all. See [below](#a-job-for-a-change) |
-| `metadata_admission.spock` | A peer has sent metadata with the right hash. Is the torrent saved, left for another time, or is its hash blocked for good? | It is saved exactly if it keeps the rules, and blocked only if we don't want it. The crawler doesn't use this decision yet. See [below](#which-metadata-is-saved) |
+| `metadata_admission.spock` | A peer has sent metadata with the right hash. Is the torrent saved, left for another time, or is its hash blocked for good? | It is saved exactly if it keeps the rules, and blocked only if we don't want it. Each peer gets a turn, and one that was busy gets another. See [below](#which-metadata-is-saved) |
 | `crawler_save.spock` | Are the torrents that the crawler takes saved with a job that reads them, whatever happens to the save, and does one that can't be saved cost no other? | Yes, with 2 crawlers and 2 torrents. See [below](#what-the-crawler-saves) |
 | `torrent_two_names.spock` | A torrent of versions 1 and 2 at once has two info hashes. Is it asked for again once we have it, and does it come back under one of them after somebody has deleted it under the other? | No, neither, since the crawler looks for both hashes. See [below](#a-torrent-with-two-info-hashes) |
 | `lost_replies.spock` | If a commit of a job fails, or its reply is lost, does each torrent end up written, deleted or named by a job? | Yes, with 3 torrents and up to 3 faults. See [below](#a-commit-whose-reply-is-lost) |
@@ -66,7 +66,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `maintenance_stop.spock` | Does the crawler's maintenance tell a stop from a child that ended by itself, whoever hears the stop first? | Yes. See [below](#the-end-of-the-crawlers-maintenance) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
 | `metadata_exchange.spock` | Does the crawler take metadata from a peer only if it is what it asked for, and does it hear every peer that has it? | Yes. The code between the greeting and the comparison is proven for every size, the rest is driven. See [below](#metadata-from-one-peer) |
-| `stage_ledger.spock` | Do the numbers of one stage add up after every step, whatever its limit and however many hashes it takes? | Yes. Proven for every size, but for what is [below](#the-books-of-one-stage) |
+| `stage_ledger.spock` | Do the numbers of one stage add up after every step, and does its loop do the right thing next, whatever its limit and however many hashes it takes? | Yes. Proven for every size, but for what is [below](#the-books-of-one-stage) |
 | `stage_gate.spock` | If one stage of the crawler gets places that another one gives up, does the budget hold meanwhile, and does each work keep its place? | Yes. A design, not built. See [below](#a-split-that-follows-the-measurements) |
 | `stage_tuner.spock` | If the split of the places follows what was measured, does it change only for a reason, keep only what is better, and never swing? | Yes, proven for every size. A design, not built. See [below](#a-split-that-follows-the-measurements) |
 | `program_frame.spock` | Does a program hear every signal, close things in order, and end within its limit whatever its work, a client or a closer does? | Yes, for the two DHT programs and the JSON API. See [below](#how-a-program-starts-runs-and-ends) |
@@ -253,6 +253,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | Hashes that rest | `bitmagnet-hash-rest`, `bitmagnet-dht` | `hash_rest.spock` | `drive-hash-rest-rust.sh`, `bitmagnet-dht/src/dht_tried_info_hashes_drive.rs` | `campaigns.py models` and `drivers` |
 | The stages of the crawler | `bitmagnet-dht-crawler` | `crawler_stages.spock`, histories in `crawler_stages_histories.rs` | `drive-crawler-stages.sh`, `crawler_stages_drive.rs`, `crawler_stages_histories.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
 | Metadata from one peer | `bitmagnet-metadata-exchange`, `bitmagnet-dht-crawler` | `metadata_exchange.spock`, histories in `peer_wire_meta_info_requester/histories.rs` | `drive-metadata-exchange.sh`, `peer_wire_meta_info_requester/drive.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
+| Which metadata is saved | `bitmagnet-metadata-rules`, `bitmagnet-metainfo`, `bitmagnet-dht-crawler` | `metadata_admission.spock`, histories in `request_meta_info/histories.rs` | `drive-metadata-admission.sh`, `request_meta_info/drive.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
 | What whole crawlers find and save | `internal/dhtcrawler`, `bitmagnet-dht-crawler-app` and all that they are made of | worlds of `bitmagnet-crawler-network` | `bitmagnet-dht-crawler-app/tests/whole_crawler/`, which starts both programs | `cargo test --test whole_crawler`, in the job `crawler-network` |
 | The books of one stage | `bitmagnet-stage-ledger` | `stage_ledger.spock` | `drive-stage-ledger.sh`, `bitmagnet-stage-ledger/src/drive.rs` | `campaigns.py models` and `drivers` |
 | How a torrent search picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
@@ -2073,9 +2074,11 @@ moves any more. Then it compares who is asked about what, what is saved, and the
 A stop comes from a signal, or because the network or the maintenance has ended. A stage that ends by
 itself is only in the tests of `pipeline_supervisor.rs`.
 
-In half of the runs there are 7 hashes and a stop at any time. Few hashes get far there, as every answer
-is as often a failure. In the other half (`busy_crawler`) there are 24, and the stop comes only after
-half of them, so that the queues fill. In `busy_crawler_in_doubt`, replies about torrents get lost there too.
+`real_crawler` and `real_crawler_with_room_for_two` have eight hashes and can stop at any time.
+The three `busy_crawler` tests have 24 hashes. They let at least half enter before a stop so that
+the queues fill. In `busy_crawler_in_doubt`, replies about torrents get lost too. Each of these five
+tests runs 60 histories. Another 20 in `real_crawler_out_of_time` let the clock run out while the
+crawler asks peers.
 What needs a certain order, chance finds rarely. So these also have
 tests of their own beside the driver, step by step and without the model: the second fault above, the
 limits, a maintenance that waits for the way back, and a stop with every queue full, at the sizes of the
@@ -2096,14 +2099,15 @@ cd bitmagnet-rs && cargo test --release -p bitmagnet-dht-crawler --lib histories
 ### The books of one stage
 
 What a stage takes, holds, hands on and drops is counted in one place, the crate
-`bitmagnet-stage-ledger`. It is arithmetic, without I/O, tasks or a clock. In `stage_ledger.spock` each
-of its functions is a step.
+`bitmagnet-stage-ledger`. It also says what the loop of the stage does next. It is arithmetic, without
+I/O, tasks or a clock. In `stage_ledger.spock` each of its functions is a step.
 
 `spock check` explores all states of a few hashes. The model `any_size` has no size: the number of
 batches and the limit are left open. `spock prove` shows by induction that no step breaks a rule, so
 these hold for any number of hashes, results and batches and for every limit:
 
 - Every hash that was taken fills a batch, is at work, or is in one counter. The same goes for results.
+- Every hash that was worked on until the end went on, or it left for a reason of its stage.
 - Each place is free, works, waits for a limit of the crawler, or is through with its work and hands on. So
   no more batches are at work than the limit allows, and a stage that is held up doesn't look like one
   that works.
@@ -2112,10 +2116,23 @@ these hold for any number of hashes, results and batches and for every limit:
 - No counter goes down.
 - What a dropped side effect was about, such as a write, is never counted as done or as undone.
 
-**What the proof leaves out**, and `spock check` shows only for two batches with two or three hashes:
+The loop decides nothing by itself. It tells the ledger what has happened: a hash came, nobody sends any
+more, a batch has waited long enough, a task has ended, the time is up. Then it asks `Ledger::next`, which
+says to wait for one of several things, to have a batch go to work, to close the stage, or to end. This is
+proven for every size too:
+
+- A batch that is ready goes to work whenever a place is free and nobody has ended the stage. A batch is
+  ready if it is full, has waited long enough, or nobody sends any more.
+- The loop takes hashes while a place is free. While none is, whoever sends has to wait. Once the stage is
+  closed, it empties the queue.
+- It never waits for something that can't happen, and it hears of every task that ends.
+- It ends as soon as nothing is left, and never before.
+
+**What the proof leaves out**, and `spock check` shows only for two batches with up to three hashes:
 
 - that the numbers for what is at work are the sums over the batches that are
-- that a closed stage ends
+- that a stage ends. `obedient_loop` is a loop that does what the ledger says. It gets three hashes, and
+  ends, whatever comes in between, if the work on each batch does
 
 In `campaigns.txt` a proof is a line of the kind `inductive`. It says something about the model, for
 every size. It says nothing about the Rust code: that is what the `test` blocks are for. They take the
@@ -2127,6 +2144,10 @@ names.
 left. So the driver `real_ledger_ends_with_hashes` takes only the steps that lead there. It counts such batches for
 each way to end, and refuses a run if there were too few before it. Two planted bugs that lose or misjudge these
 hashes got through before.
+
+The same goes for what the loop does next. A stage that nobody ends runs in `real_ledger_undisturbed`, and
+`real_ledger_closes_at_work` closes one while batches are at work. Without them, 200 random runs missed five planted
+bugs in that decision.
 
 ## Metadata from one peer
 
@@ -2175,6 +2196,7 @@ it, no other peer has anything else to send, since the same bytes have the same 
 | ------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
 | The peer or the connection failed                                                                                               | The next peer is asked                 |
 | There was no room for what it sent                                                                                              | The same. It is counted apart          |
+| Its address was busy, so it was not asked                                                                                       | The same. It gets one more turn        |
 | Our parser can't read the metadata, or it is of a version that we don't know                                                    | The lookup ends. It may be found again |
 | We can read it, and it can't be saved: it has the hash of its other version, or more bytes or files than fit into their columns | The same. It is counted apart          |
 | We don't want it: the name has fewer than 8 bytes, the files have fewer than 1,024, or a text is no UTF-8 or has a zero byte    | It is blocked for good                 |
@@ -2183,20 +2205,39 @@ So metadata that our parser can't read is asked for once, since every other peer
 the parser loses no torrent for good. Only what Go blocks is blocked, and only if nothing else is wrong with it.
 
 `metadata_admission.spock` has one hash, metadata with any of these defects, and lookups with up to three peers that
-have the metadata, fail, or send more than there is room for. The rules are that only what keeps all rules is saved,
-that nothing else is blocked than what we don't want, that nobody is asked for the same bytes again, that no peer is
-asked twice, that a failed peer isn't the end while others are left and there is time, that nobody is asked once it is
-too late, and that each lookup is counted under what became of it. As long as the hash is found again and somebody has
-the metadata, a good torrent is saved at last, also if a later version of the parser has to mend a mistake first.
+have the metadata, fail, are busy, or send more than there is room for. The rules are that only what keeps all rules is
+saved, that nothing else is blocked than what we don't want, that nobody is asked for the same bytes again, that no peer
+is asked twice, that a failed peer isn't the end while others are left and there is time, that nobody is asked once it
+is too late, and that each lookup is counted under what became of it. A peer that was busy has not been asked. It gets
+one more turn after all others, and no third one. As long as the hash is found again and somebody has the metadata, a
+good torrent is saved at last, also if a later version of the parser has to mend a mistake first.
 
 Each `bug_` model breaks one of them, among them one that refuses everything, one that overlooks a name that is one
-byte too short, one where one reason more blocks a hash, one that makes one attempt too many, and one that asks on when
-it is too late.
+byte too short, one where one reason more blocks a hash, one that makes one attempt too many, one that asks on when it is
+too late, and one that asks a busy peer again before the others.
 
 The decision is in a crate of its own, `bitmagnet-metadata-rules`, and
 [proven](../../../../bitmagnet-proofs/README.md#which-metadata-is-saved) for all facts. So is the order in which the
-peers are asked, and when that ends, for any number of peers. **The crawler doesn't use it
-yet,** so this says nothing about the crawler that runs. No driver takes these steps in the real code yet either.
+peers are asked, and when that ends, for any number of peers.
+
+The proof takes the facts as they are. Whether the parser reads them out of the metadata as they are, and whether the
+crawler does what the decision says, is for the driver and the histories. `CheckedInfo::admit` is the only way from the
+bytes of a peer to an `Admitted`, and only an `Admitted` can be handed to the save.
+
+`drive-metadata-admission.sh` takes the model's steps with the real stage, requester, parser, rules and memory budget.
+The peers, the database and the clock are the driver's, and it says which address is busy. `drive.rs` makes real metadata for each defect, in both
+versions. Two defects stay in the model alone: a mistake of our parser, since we know of none, and files that are too
+large together. The parser refuses those itself, before the rules see them. A separate run, `real_lookups_check_texts`,
+saves one valid torrent and then blocks three. Two have a path with invalid UTF-8 and one has a zero byte in its
+name. The driver always reaches all three cases in the same order.
+
+`request_meta_info/histories.rs` has 1,000 lookups of Ephyra, with up to five hashes at once and peers on 127.0.0.1. The
+names, sizes and texts are at the limits, one step to either side. What each hash deserves is worked out from its
+torrent, in other words than those of the rules. The test fails if one of the nine ends never came up.
+
+```sh
+spock test docs/dev/rust-rewrite/spec/metadata_admission.spock     # needs no database
+```
 
 ### A split that follows the measurements
 

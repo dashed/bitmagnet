@@ -27,10 +27,9 @@ use crate::rate_limited_meta_info_requester::DhtRateLimitedMetaInfoRequester;
 use crate::request_meta_info::DhtRequestMetaInfoWorkerConfig;
 use crate::{
     dht_persist_source_channel, dht_persist_torrent_channel,
-    dht_request_meta_info_channel_with_capacity, DefaultDhtMetaInfoBanningChecker,
-    DhtCrawlerPipelinePlaces, DhtGetPeersWorker, DhtGetPeersWorkerStatsHandle,
-    DhtInfoHashBlockFilter, DhtInfoHashBlocker, DhtInfoHashTriageConfig,
-    DhtInfoHashTriageStatsHandle, DhtInfoHashTriageWorker, DhtMetaInfoBanningChecker,
+    dht_request_meta_info_channel_with_capacity, DhtCrawlerPipelinePlaces, DhtGetPeersWorker,
+    DhtGetPeersWorkerStatsHandle, DhtInfoHashBlockFilter, DhtInfoHashBlocker,
+    DhtInfoHashTriageConfig, DhtInfoHashTriageStatsHandle, DhtInfoHashTriageWorker,
     DhtMetaInfoRequester, DhtPeerWireMetaInfoRequester, DhtPeerWireMetaInfoRequesterConfig,
     DhtPersistSourceInput, DhtPersistSourceReceiver, DhtPersistSourceWorker,
     DhtPersistSourceWorkerStatsHandle, DhtPersistTorrentInput, DhtPersistTorrentReceiver,
@@ -420,8 +419,6 @@ impl DhtCrawlerDownstreamComposition {
             ));
         let peers_not_asked = requester.not_asked();
         let requester: Arc<dyn DhtMetaInfoRequester> = Arc::new(requester);
-        let checker: Arc<dyn DhtMetaInfoBanningChecker> =
-            Arc::new(DefaultDhtMetaInfoBanningChecker);
 
         let save_filter =
             DhtSaveFilter::new(block_filter.clone(), blocker.clone(), triage_lookup.clone());
@@ -448,7 +445,6 @@ impl DhtCrawlerDownstreamComposition {
             request_meta_info_receiver,
             persist_torrent_input,
             requester,
-            checker,
             blocker,
             DhtRequestMetaInfoWorkerConfig {
                 max_inflight: config.request_meta_info_lane.worker_max_inflight.get(),
