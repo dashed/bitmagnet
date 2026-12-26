@@ -44,7 +44,7 @@ impl<'a> Reader<'a> {
     ///
     /// # Errors
     ///
-    /// [`BoundedError::TimedOut`] at the limit, and otherwise what PostgreSQL reports.
+    /// As [`BoundedTransaction::begin`].
     pub async fn fetch_all(
         self,
         query: Query<'_, Postgres, PgArguments>,
