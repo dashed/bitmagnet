@@ -133,14 +133,14 @@ caught_by = [
 ]
 
 [[bugs]]
-# The pool gives up after 30 seconds, and says that the database is away.
+# Without its own limit the read waits for 30 seconds instead of five.
 name = "a read has no limit of its own"
 file = "crates/bitmagnet-service/src/catalog.rs"
 edits = [
   { old = "Instant::now() + self.time_limit", new = "Instant::now() + self.time_limit * 100" },
 ]
 caught_by = [
-  { program = "api_requests", test = "a_database_that_is_away_is_no_empty_answer", message = "left: 503 right: 504" },
+  { program = "api_requests", test = "a_database_that_is_away_is_no_empty_answer", message = "left: 30 right: 5" },
 ]
 
 [[bugs]]
