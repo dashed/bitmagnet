@@ -35,11 +35,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::time::Duration;
 
-use sqlx::postgres::PgConnectOptions;
-use sqlx::{AssertSqlSafe, Connection, PgConnection, Row};
+use bitmagnet_db::Reader;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool, Row};
 
 /// How long [`Observer::look`] waits for open transactions to end.
 const PATIENCE: Duration = Duration::from_secs(10);
+/// Far more than a read takes, also while the machine is busy.
+const ANSWER_WITHIN: Duration = Duration::from_secs(60);
 
 /// So that every session, and the last read, writes the same row as the same text.
 const RENDER: [&str; 4] = [
@@ -261,6 +264,8 @@ pub struct Observer {
     tables: Vec<String>,
     patience: Duration,
     connection: PgConnection,
+    /// For [`Self::reader`]. It connects when something is read.
+    pool: PgPool,
     start: Image,
     commits: Vec<Commit>,
     /// Writes undone up to the last look.
@@ -307,11 +312,14 @@ impl Observer {
         let tables: Vec<String> = tables.iter().map(|table| (*table).to_owned()).collect();
         let start = read(&mut tx, &tables).await?;
         tx.commit().await?;
+        let pool = (PgPoolOptions::new().max_connections(1))
+            .connect_lazy_with(options.clone().application_name("reader"));
         Ok(Self {
             options,
             tables,
             patience: PATIENCE,
             connection,
+            pool,
             start,
             commits: Vec::new(),
             undone: 0,
@@ -331,9 +339,9 @@ impl Observer {
         self.options.clone().application_name(author)
     }
 
-    /// For what no row of a table shows. Nothing may be written with it.
-    pub(crate) fn connection(&mut self) -> &mut PgConnection {
-        &mut self.connection
+    /// For what no row of a table shows.
+    pub(crate) fn reader(&self) -> Reader<'_> {
+        Reader::until(&self.pool, tokio::time::Instant::now() + ANSWER_WITHIN)
     }
 
     /// The rows before the first commit.
@@ -479,6 +487,7 @@ impl Observer {
         run(&mut self.connection, "SET lock_timeout = '10s'".to_owned()).await?;
         run(&mut self.connection, REMOVE.to_owned()).await?;
         self.connection.close().await?;
+        self.pool.close().await;
         history
     }
 }
