@@ -76,6 +76,11 @@ path = "tests/refused_drive.rs"
 harness = false
 
 [[test]]
+name = "silent_drive"
+path = "tests/silent_drive.rs"
+harness = false
+
+[[test]]
 name = "stale_drive"
 path = "tests/stale_drive.rs"
 harness = false

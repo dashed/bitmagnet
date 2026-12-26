@@ -6,10 +6,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use bitmagnet_db::BoundedError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool, Row};
 
+use super::load::snapshot;
 use super::{validate_info_hash, ContentWrite, TorrentContentWrite};
 
 /// Canonical live image keyed by lowercase hexadecimal info hash.
@@ -43,13 +45,12 @@ pub async fn read_live_snapshot(
     pool: &PgPool,
     info_hashes: &[String],
 ) -> Result<LiveSnapshot, ShadowReadError> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *tx)
+    let (live, snapshot) = snapshot(pool)
+        .await?
+        .work(async |mut open| read_live_snapshot_in(&mut open, info_hashes).await)
         .await?;
-    let snapshot = read_live_snapshot_in(&mut tx, info_hashes).await?;
-    tx.commit().await?;
-    Ok(snapshot)
+    snapshot.end().await?;
+    Ok(live)
 }
 
 async fn read_live_snapshot_in(
@@ -211,6 +212,12 @@ pub enum ShadowReadError {
     NegativeInteger { field: &'static str, value: i64 },
     #[error("invalid attached-content release year: {0}")]
     InvalidReleaseYear(i32),
+}
+
+impl From<BoundedError> for ShadowReadError {
+    fn from(error: BoundedError) -> Self {
+        Self::Database(error.into())
+    }
 }
 
 fn present_state_mut<'a>(

@@ -13,12 +13,14 @@
 //! `docs/dev/rust-rewrite/spec/lost_claims.spock` is the model, and migration 46
 //! has the table and its functions.
 
-use std::io::{Error as IoError, ErrorKind};
+use std::io::Error as IoError;
 use std::time::Duration;
 
+use bitmagnet_db::BoundedTransaction;
 use sqlx::postgres::PgArguments;
 use sqlx::query::Query;
 use sqlx::{PgConnection, PgPool, Postgres};
+use tokio::time::Instant;
 
 use crate::QueuePgError;
 
@@ -103,9 +105,8 @@ impl Note {
     /// connection than the claim's, or the note would go with the claim.
     pub(crate) async fn commit(&self, pool: &PgPool) -> Result<Started<'_>, QueuePgError> {
         let note = self.call(self.statements.start);
-        tokio::time::timeout(NOTE_LIMIT, note.execute(pool))
+        write(pool, note, NOTE_LIMIT)
             .await
-            .unwrap_or_else(|_| Err(IoError::from(ErrorKind::TimedOut).into()))
             .map_err(QueuePgError::NotNoted)?;
         Ok(Started { _note: self })
     }
@@ -121,14 +122,12 @@ impl Note {
     ///
     /// If this fails too, the job pauses once although nothing has happened to it.
     pub(crate) async fn take_back(self, pool: &PgPool) {
-        let error = match tokio::time::timeout(LAST, self.undo().execute(pool)).await {
-            Ok(Ok(_)) => return,
-            Ok(Err(error)) => error.to_string(),
-            Err(late) => late.to_string(),
+        let Err(error) = write(pool, self.undo(), LAST).await else {
+            return;
         };
         tracing::warn!(
             job_id = self.job_id,
-            error,
+            %error,
             "the note that this job runs could not be taken back, so its next claim may let it pause"
         );
     }
@@ -136,6 +135,22 @@ impl Note {
     fn call(&self, function: &'static str) -> Query<'_, Postgres, PgArguments> {
         sqlx::query(function).bind(&self.job_id).bind(&self.claim)
     }
+}
+
+/// The note and its undo use another connection. An unanswered commit is
+/// uncertain, so the caller still takes back its own note on another connection.
+async fn write(
+    pool: &PgPool,
+    statement: Query<'_, Postgres, PgArguments>,
+    limit: Duration,
+) -> Result<(), sqlx::Error> {
+    BoundedTransaction::begin(pool, Instant::now() + limit)
+        .await?
+        .execute(statement)
+        .await?
+        .commit()
+        .await
+        .map_err(|why| sqlx::Error::Io(IoError::other(why)))
 }
 
 /// In the transaction that has just claimed `job_id`: how often the job has paused
@@ -157,14 +172,9 @@ pub(crate) async fn lost_claim(
 }
 
 /// In the transaction that settles `job_id`: whatever was noted about the job goes.
-pub(crate) async fn forget(
+pub(crate) fn forget<'q>(
     statements: &Statements,
-    claim: &mut PgConnection,
-    job_id: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(statements.settled)
-        .bind(job_id)
-        .execute(claim)
-        .await?;
-    Ok(())
+    job_id: &'q str,
+) -> Query<'q, Postgres, PgArguments> {
+    sqlx::query(statements.settled).bind(job_id)
 }

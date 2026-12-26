@@ -29,6 +29,7 @@
 mod drive;
 #[path = "queue_worker_drive/lost_claims.rs"]
 mod lost_claims;
+#[allow(dead_code)] // Its other user needs more of it.
 #[path = "drive/proxy.rs"]
 mod proxy;
 

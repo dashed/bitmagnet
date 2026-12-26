@@ -46,6 +46,7 @@ use tokio::time::Instant;
 
 use crate::claim::{Claim, Claimed, Worked};
 use crate::cleanup::{batch_limit, Cleanup, Sweeper};
+use crate::pg::STEP;
 use crate::settlement::Settlement;
 use crate::{AdmittedConsumeOutcome, ConsumeOutcome, DequeuedJob, JobVerdict, QueuePgError};
 
@@ -100,11 +101,14 @@ pub enum Refused {
 /// A step of the loop.
 #[derive(Debug)]
 pub enum Event<'a> {
-    /// It polls. The pool's acquire timeout bounds the wait for a connection.
-    /// Nothing bounds the claim itself, but for its lock timeout.
-    Polls,
+    /// It polls. Then the claim has ended, with the wait for its connection, whether
+    /// PostgreSQL answers or not.
+    Polls { until: Instant },
     /// It took this job, whose handler starts now.
     Claimed(&'a DequeuedJob),
+    /// It ends its claim, also of a job whose handler did not run. That is over then,
+    /// whether PostgreSQL answers or not.
+    Settles { until: Instant },
     /// The poll is over, and so is its job if it took one. A job past its deadline
     /// ends without [`Self::Claimed`], as its handler does not run.
     Polled(&'a Result<AdmittedConsumeOutcome, QueuePgError>),
@@ -373,13 +377,14 @@ impl<Q: QueueWork> Worker<'_, Q> {
         stop: &mut Stop<'_, S>,
     ) -> Result<Polled, Turn> {
         let (queue, job_id, outcome) = loop {
-            self.queue.seen(Event::Polls);
+            let until = Instant::now() + STEP;
+            self.queue.seen(Event::Polls { until });
             let claim = self.queue.claim();
             let queue = claim.queue();
             let claimed = tokio::select! {
                 biased;
                 () = stop.given() => return Err(Turn::Stopped),
-                claimed = Claimed::next(self.pool, claim) => claimed,
+                claimed = Claimed::next(self.pool, claim, until) => claimed,
             };
             let claimed = match claimed {
                 Ok(Some(claimed)) => claimed,
@@ -444,13 +449,16 @@ impl<Q: QueueWork> Worker<'_, Q> {
         stop: &mut Stop<'_, S>,
     ) -> Option<Result<Worked, QueuePgError>> {
         let limit = self.pace.job_timeout;
-        let handler = |job| async move {
+        let handler = |job: DequeuedJob| async move {
             self.queue.seen(Event::Claimed(&job));
             tokio::time::timeout(limit, self.queue.handle(job))
                 .await
                 .unwrap_or_else(|_| JobVerdict::Fail(self.queue.timed_out(limit)))
         };
-        claimed.work(self.pool, handler, stop.time_is_up()).await
+        let settles = |until| self.queue.seen(Event::Settles { until });
+        claimed
+            .work(self.pool, handler, settles, stop.time_is_up())
+            .await
     }
 
     /// The claim before has ended without a settle, and nobody else says so.
@@ -575,7 +583,7 @@ mod tests {
 
         fn seen(&self, event: Event<'_>) {
             match event {
-                Event::Polls => self.polls.lock().unwrap().push(Instant::now()),
+                Event::Polls { .. } => self.polls.lock().unwrap().push(Instant::now()),
                 Event::Pauses { .. } => self.pauses.notify_one(),
                 _ => {}
             }

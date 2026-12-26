@@ -224,6 +224,7 @@ mod tests {
         let rolled_back = |error| PgSaveError::Commit(CommitError::RolledBack(error));
         for (error, expected) in [
             (PgSaveError::Begin(io()), "Busy"),
+            (PgSaveError::Begin(BoundedError::NoConnection), "Busy"),
             (PgSaveError::Begin(BoundedError::TimedOut), "Busy"),
             (PgSaveError::Begin(sqlx::Error::PoolTimedOut.into()), "Busy"),
             (PgSaveError::TooLong(Duration::from_secs(1)), "TooMuch"),
