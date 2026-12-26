@@ -160,6 +160,8 @@ model crawler_save::bug_saves_nothing                                    invaria
 model crawler_save::bug_takes_silence_for_success                        invariant State::answers_are_true
 model crawler_save::bug_takes_silence_for_failure                        invariant State::answers_are_true
 model crawler_save::bug_forgets_that_it_heard_nothing                    invariant State::answers_are_true
+model crawler_save::bug_the_parts_forget_that_it_heard_nothing           invariant State::answers_are_true
+model crawler_save::bug_a_batch_in_doubt_ends_as_a_whole                 invariant State::no_torrent_is_lost_because_of_another
 model crawler_save::bug_does_not_divide                                  invariant State::no_torrent_is_lost_because_of_another
 model crawler_save::bug_does_not_ask                                     invariant State::no_torrent_is_lost_while_nothing_can_be_saved
 model crawler_save::bug_asks_before_the_try                              invariant State::no_torrent_is_lost_while_nothing_can_be_saved

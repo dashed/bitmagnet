@@ -114,7 +114,7 @@ impl Writes {
     ///
     /// The items of a part are done once it has ended, however that is. So if the time is up while the
     /// results of a saved part wait for the next stage, its items don't count as dropped. The others count
-    /// as unsure if a writer is at work then, or if the part that is tried may be saved already.
+    /// as unsure if a writer is at work then, or if some of them may be saved already.
     pub(crate) async fn run<F: Send, T: OfTorrent>(
         &self,
         held: &mut Held<F>,
@@ -130,7 +130,7 @@ impl Writes {
             writer,
             on_saved,
             left_out: vec![],
-            maybe_saved: false,
+            maybe_saved: 0,
         };
         let database = Database(writer);
         self.in_parts.save(&mut saving, batch, &database).await;
@@ -172,8 +172,9 @@ struct Saving<'a, F, T, G> {
     on_saved: G,
     /// What the last try has left out.
     left_out: Vec<Id20>,
-    /// Whether a try of this part may have saved it.
-    maybe_saved: bool,
+    /// How many of the items that have not ended may be saved. They are the first ones, as no part is tried
+    /// before those in front of it have ended.
+    maybe_saved: usize,
 }
 
 impl<F, T, G> SaveInParts for Saving<'_, F, T, G>
@@ -187,17 +188,19 @@ where
 
     async fn save(&mut self, items: &[T]) -> Result<(), SaveError> {
         let tried = self.held.act(self.writer.write_batch(items)).await;
-        self.maybe_saved |= matches!(tried, Err(SaveError::Unknown(_)));
-        // If the time is up between two tries, the items are not saved, unless this one was.
-        self.held.may_have_acted(self.maybe_saved);
+        if matches!(tried, Err(SaveError::Unknown(_))) {
+            self.maybe_saved = self.maybe_saved.max(items.len());
+        }
+        // If the time is up between two tries, the items are not saved, unless one of them did it.
+        self.held.may_have_acted(self.maybe_saved > 0);
         self.left_out = tried?;
         Ok(())
     }
 
     fn ended(&mut self, items: Vec<T>, end: Ended) {
         self.held.done(items.len());
-        self.held.may_have_acted(false);
-        self.maybe_saved = false;
+        self.maybe_saved = self.maybe_saved.saturating_sub(items.len());
+        self.held.may_have_acted(self.maybe_saved > 0);
         let mut counts = self.writes.lock();
         let (tally, error) = match end {
             Ended::Saved => {

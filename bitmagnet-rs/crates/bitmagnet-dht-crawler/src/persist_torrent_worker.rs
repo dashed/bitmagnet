@@ -1021,14 +1021,26 @@ mod tests {
                 },
             },
             Case {
-                name: "a batch that may be saved is not halved",
-                writes: vec![Unheard, TooMuch, Busy, Fails("no")],
+                name: "each part of a batch that may be saved may be saved too",
+                writes: vec![
+                    Unheard,
+                    TooMuch,
+                    Busy,
+                    Fails("no"),
+                    Fails("no"),
+                    Gives(()),
+                    TooMuch,
+                ],
                 can_save: vec![],
-                tries: vec![3; 4],
+                tries: vec![3, 3, 1, 1, 2, 1, 1],
                 stats: DhtPersistTorrentWorkerStats {
-                    writer_outcomes_unknown: 1,
+                    writer_halvings: 2,
+                    writer_successes: 1,
+                    writer_outcomes_unknown: 2,
                     writer_busy: 1,
-                    writer_outcome_unknown_projected: 3,
+                    projected_persisted: 1,
+                    writer_outcome_unknown_projected: 2,
+                    scrape_sent: 1,
                     ..batch
                 },
             },
@@ -1091,20 +1103,16 @@ mod tests {
     async fn while_the_database_can_save_nothing_the_batch_waits_and_the_counters_say_so() {
         let requests: Vec<_> = (1..=3).map(v1_request).collect();
         let busy = std::iter::repeat_with(|| Busy).take(1_000);
-        for (writes, dropped, unsure) in [
-            (busy.clone().collect::<Vec<_>>(), 3, 0),
+        for (before, dropped, unsure, saved) in [
+            (vec![], 3, 0, 0),
             // It may be saved.
-            (std::iter::once(Unheard).chain(busy.clone()).collect(), 0, 3),
+            (vec![Unheard], 0, 3, 0),
             // The first torrent may be saved, and has ended. The others wait, and are not saved.
-            (
-                [Fails("no"), Unheard, Unheard, Unheard]
-                    .into_iter()
-                    .chain(busy)
-                    .collect(),
-                2,
-                0,
-            ),
+            (vec![Fails("no"), Unheard, Unheard, Unheard], 2, 0, 0),
+            // The first one is saved. The others wait, and may be saved too.
+            (vec![Unheard, TooMuch, Gives(())], 0, 2, 1),
         ] {
+            let writes = before.into_iter().chain(busy.clone());
             let database = Database::new([], writes);
             let end = run(&database, requests.clone(), 3, Some(10)).await;
             assert_eq!(
@@ -1113,7 +1121,8 @@ mod tests {
                     queued_dropped: 0,
                     preplan_dropped: dropped,
                     write_abandoned: unsure,
-                    scrape_abandoned: 0,
+                    // A batch hands on what it has saved once all of it has ended.
+                    scrape_abandoned: saved,
                 }
             );
             assert_each_is_counted_once(end.stats);

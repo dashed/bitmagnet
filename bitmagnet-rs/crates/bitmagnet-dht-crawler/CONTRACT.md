@@ -380,7 +380,7 @@ tries once, and says why that has failed (`SaveError`):
 | `Rejected`       | it has something that can't be saved      | halves it. One item by itself is rejected                                                      |
 | `TooMuch`        | it needs more time or memory than it gets | halves it. One item by itself is given up                                                      |
 | `Failed`         | says little about the batch               | tries the same again. After the third time it is halved, or rejected if it is one item         |
-| `Unknown`        | all of it is saved, or nothing            | as after `Failed`, but the batch stays whole and ends as unknown, whatever a later answer says |
+| `Unknown`        | all of it is saved, or nothing            | as after `Failed`, but no torrent of it is rejected or given up any more: it ends as unknown   |
 
 - **Before a torrent is given up that the database hasn't refused, the database
   has to save something else** (`can_save`). If it can't, the failure doesn't
@@ -404,7 +404,7 @@ known by then:
 | Where the batch was                                                 | Its torrents count as                                                                      |
 | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
 | filling up, or being looked up                                      | `shutdown_preplan_dropped`, without the blocked ones if they are known                     |
-| being written, or waiting for the next try after an unknown outcome | `shutdown_write_abandoned`: they may be saved or not                                       |
+| being written, or waiting for the next try, and some may be saved   | `shutdown_write_abandoned`: they may be saved or not                                       |
 | waiting for the next try                                            | `shutdown_preplan_dropped`                                                                 |
 | saved, waiting for room at the scrapes                              | `projected_persisted`. Only the scrapes that are left count as `shutdown_scrape_abandoned` |
 

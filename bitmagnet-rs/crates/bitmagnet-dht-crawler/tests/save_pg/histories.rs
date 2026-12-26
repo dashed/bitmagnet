@@ -99,22 +99,32 @@ impl Part {
 
     /// The rules, for a try that has failed. `None`: PostgreSQL refuses a torrent.
     fn ends(&mut self, says: Option<Says>) -> End {
-        let is_one = self.torrents.len() == 1;
-        match says {
-            Some(Says::Busy) => return End::Again,
-            None if !self.unheard => return if is_one { End::Rejected } else { End::Halved },
-            Some(Says::TooMuch) if !self.unheard => {
-                return if is_one { End::GivenUp } else { End::Halved };
+        let alone = match says {
+            Some(Says::Busy | Says::LittleAndStuck) => return End::Again,
+            None => End::Rejected,
+            Some(Says::TooMuch) => End::GivenUp,
+            Some(Says::Little) => {
+                self.failed += 1;
+                if self.failed < TRIES {
+                    return End::Again;
+                }
+                End::Rejected
             }
-            Some(Says::LittleAndStuck) => return End::Again,
-            _ => self.failed += 1,
+        };
+        match (self.torrents.len(), self.unheard) {
+            (1, false) => alone,
+            (1, true) => End::Unknown,
+            _ => End::Halved,
         }
-        match (self.failed == TRIES, self.unheard, is_one) {
-            (false, ..) => End::Again,
-            (true, true, _) => End::Unknown,
-            (true, false, true) => End::Rejected,
-            (true, false, false) => End::Halved,
-        }
+    }
+
+    /// The two halves, and each may be saved if the whole may be.
+    fn halves(&self) -> [Self; 2] {
+        let (first, second) = self.torrents.split_at(self.torrents.len() / 2);
+        [first, second].map(|half| Self {
+            unheard: self.unheard,
+            ..Self::new(half)
+        })
     }
 }
 
@@ -374,8 +384,8 @@ impl Stage {
                 End::Halved => {
                     happened("a batch is halved");
                     expected.halved += 1;
-                    let (first, second) = part.torrents.split_at(count / 2);
-                    parts.extend([Part::new(second), Part::new(first)]);
+                    // The first one is next.
+                    parts.extend(part.halves().into_iter().rev());
                 }
                 End::Saved => {
                     happened("a batch is saved");

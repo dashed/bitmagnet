@@ -21,20 +21,6 @@ databases = { BITMAGNET_POSTGRES_DSN = "bitmagnet_db_test" }
 # What a stage does with the answer of a writer.
 
 [[bugs]]
-name = "a batch that may be saved or not is saved"
-file = "crates/bitmagnet-save-tries/src/lib.rs"
-edits = [
-  { old = """
-            trying.ended(End::Unknown)
-""", new = """
-            trying.ended(End::Saved)
-""" },
-]
-caught_by = [
-  { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: saved or not" },
-]
-
-[[bugs]]
 name = "a batch that may be saved or not is counted as saved"
 file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
 edits = [
@@ -45,41 +31,13 @@ caught_by = [
 ]
 
 [[bugs]]
-name = "a batch that may be saved or not is refused"
-file = "crates/bitmagnet-save-tries/src/lib.rs"
+name = "once a part of a batch in doubt is saved, the rest of it counts as not saved"
+file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
 edits = [
-  { old = """
-            trying.ended(End::Unknown)
-""", new = """
-            trying.ended(End::Rejected)
-""" },
+  { old = "self.maybe_saved = self.maybe_saved.saturating_sub(items.len());", new = "self.maybe_saved = 0;" },
 ]
 caught_by = [
-  { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: saved or not" },
-]
-
-[[bugs]]
-name = "a batch that may be saved or not is halved"
-file = "crates/bitmagnet-save-tries/src/lib.rs"
-edits = [
-  { old = "if trying.maybe_saved() {", new = "if trying.maybe_saved() && trying.current.items <= 1 {" },
-]
-caught_by = [
-  { program = "crate", test = "persist_torrent_worker::tests::what_follows_from_an_error_depends_on_what_it_says_about_the_batch", message = "failed: a batch that may be saved is not halved" },
-]
-
-[[bugs]]
-name = "a later try makes one forget that the batch may be saved"
-file = "crates/bitmagnet-save-tries/src/maybe_saved.rs"
-edits = [
-  { old = """
-                self
-""", new = """
-                Self(false)
-""" },
-]
-caught_by = [
-  { program = "crate", test = "persist_torrent_worker::tests::what_follows_from_an_error_depends_on_what_it_says_about_the_batch", message = "failed: a batch that may be saved is not halved" },
+  { program = "crate", test = "persist_torrent_worker::tests::while_the_database_can_save_nothing_the_batch_waits_and_the_counters_say_so", message = "left: Shutdown { queued_dropped: 0, preplan_dropped: 2, write_abandoned: 0, scrape_abandoned: 1 }" },
 ]
 
 [[bugs]]
@@ -126,54 +84,6 @@ caught_by = [
 ]
 
 [[bugs]]
-name = "a busy database counts against the batch"
-file = "crates/bitmagnet-save-tries/src/lib.rs"
-edits = [
-  { old = """
-            Answer::Busy => Step::Go(self.waits()),
-""", new = """
-            Answer::Busy => {
-                let mut trying = self;
-                trying.current.failed += 1;
-                if trying.current.failed == TRIES {
-                    Step::Go(trying.blamed())
-                } else {
-                    Step::Go(trying.waits())
-                }
-            }
-""" },
-]
-caught_by = [
-  { program = "crate", test = "persist_torrent_worker::tests::what_follows_from_an_error_depends_on_what_it_says_about_the_batch", message = "failed: a busy database gets the same batch again" },
-]
-
-[[bugs]]
-name = "one refused torrent costs the whole batch"
-file = "crates/bitmagnet-save-tries/src/lib.rs"
-edits = [
-  { old = "Answer::Rejected => Step::Go(self.blamed()),", new = "Answer::Rejected => Step::Go(self.ended(End::Rejected))," },
-]
-caught_by = [
-  { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: refused" },
-]
-
-[[bugs]]
-name = "one slow torrent costs the whole batch"
-file = "crates/bitmagnet-save-tries/src/lib.rs"
-edits = [
-  { old = """
-                if self.current.items > 1 {
-                    Step::Go(self.blamed())
-""", new = """
-                if self.current.items > 1 {
-                    Step::Go(self.ended(End::TooSlow))
-""" },
-]
-caught_by = [
-  { program = "crate", test = "persist_torrent_worker::tests::what_follows_from_an_error_depends_on_what_it_says_about_the_batch", message = "failed: one torrent that takes too long is given up if the database works" },
-]
-
-[[bugs]]
 name = "the database is asked before the try, and not after it"
 file = "crates/bitmagnet-db/src/save_in_parts.rs"
 edits = [
@@ -187,26 +97,6 @@ edits = [
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::what_follows_from_an_error_depends_on_what_it_says_about_the_batch", message = "failed: one torrent that takes too long is given up if the database works" },
-]
-
-[[bugs]]
-name = "one failure is enough to blame the batch"
-file = "crates/bitmagnet-save-tries/src/lib.rs"
-edits = [
-  { old = "const TRIES: u32 = 3;", new = "const TRIES: u32 = 1;" },
-]
-caught_by = [
-  { program = "crate", test = "persist_torrent_worker::tests::what_follows_from_an_error_depends_on_what_it_says_about_the_batch", message = "failed: so does one that can save nothing else either" },
-]
-
-[[bugs]]
-name = "it takes four failures to blame the batch"
-file = "crates/bitmagnet-save-tries/src/lib.rs"
-edits = [
-  { old = "const TRIES: u32 = 3;", new = "const TRIES: u32 = 4;" },
-]
-caught_by = [
-  { program = "crate", test = "persist_torrent_worker::tests::what_follows_from_an_error_depends_on_what_it_says_about_the_batch", message = "failed: three failures without another reason are the fault of the batch" },
 ]
 
 [[bugs]]
