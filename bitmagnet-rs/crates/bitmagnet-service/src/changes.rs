@@ -67,7 +67,7 @@ mod steps {
         /// As [`super::Change::Answer`].
         type Told: Send;
         /// How far it goes in the order of the locks.
-        type End: Place;
+        type End: Place + Send;
 
         /// Does all of it, and leaves the answer with the transaction. Only the commit gives that out.
         fn take(
