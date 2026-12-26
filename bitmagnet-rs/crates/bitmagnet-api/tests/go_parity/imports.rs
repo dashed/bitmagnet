@@ -14,7 +14,9 @@ use tokio::time::{sleep, timeout};
 
 use super::{Access, Sides};
 
-#[derive(Clone, Copy)]
+mod streams;
+
+#[derive(Debug, Clone, Copy)]
 enum Side {
     Go,
     Rust,
@@ -31,13 +33,20 @@ fn lines(count: usize) -> String {
         .collect()
 }
 
+async fn clear(pool: &PgPool) -> Result<()> {
+    sqlx::raw_sql("TRUNCATE queue_jobs, torrents, torrent_sources CASCADE")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Count each hash separately so that a pause can split a group. Even an empty job must show up.
 async fn effects(pool: &PgPool) -> Result<[Vec<Value>; 2]> {
     let rows = sqlx::query_scalar(
         "SELECT jsonb_build_array(encode(info_hash, 'hex'), t.name, t.size, t.private, \
          s.source, s.import_id, s.published_at, h.info_hash IS NULL) \
          FROM torrents t FULL JOIN torrents_torrent_sources s USING (info_hash) \
-         FULL JOIN torrent_hints h USING (info_hash) ORDER BY info_hash",
+         FULL JOIN torrent_hints h USING (info_hash) ORDER BY info_hash, s.source COLLATE \"C\"",
     )
     .fetch_all(pool)
     .await?;
@@ -62,9 +71,7 @@ fn compare(
     let pool = &sides.pool;
     sides.runtime.block_on(async {
         let run = async |side, address| -> Result<_> {
-            sqlx::raw_sql("TRUNCATE queue_jobs, torrents, torrent_sources CASCADE")
-                .execute(pool)
-                .await?;
+            clear(pool).await?;
             timeout(Duration::from_secs(20), upload(side, address, pool)).await??;
             effects(pool).await
         };
@@ -86,6 +93,7 @@ fn compare(
 async fn post(address: SocketAddr, input: String) -> Result<(StatusCode, String)> {
     let response = Client::builder()
         .no_proxy()
+        .timeout(Duration::from_secs(20))
         .build()?
         .post(format!("http://{address}/import"))
         .header("X-Import-Id", "file")
