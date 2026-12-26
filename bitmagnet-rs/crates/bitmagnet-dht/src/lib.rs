@@ -102,7 +102,6 @@ pub use dht_discovery::{
 };
 pub use dht_dispatch::{DhtDispatchOutcome, DhtDispatcher};
 pub use dht_inbound_stats::{register_inbound_metrics, DhtInboundStats, DhtInboundStatsSnapshot};
-use dht_info_hash_deduper::DhtInfoHashDeduper;
 pub use dht_info_hash_triage::{
     dht_info_hash_triage_channel, DhtInfoHashTriageInput, DhtInfoHashTriageInputClosed,
     DhtInfoHashTriageReceiver, DhtInfoHashTriageRequest, DHT_INFO_HASH_TRIAGE_DEFAULT_CAPACITY,

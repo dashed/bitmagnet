@@ -15,13 +15,14 @@ use bitmagnet_stage_ledger::HandedOn;
 use tokio::time::{timeout_at, Instant};
 
 use crate::budget::{BudgetError, DhtHeldInfo};
+use crate::causes::causes;
 use crate::search::Search;
 use crate::stage::{
     self, as_usize, handed_on, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Singles, Stage,
 };
 use crate::{
-    DhtMetaInfoRequest, DhtPeerWireMetaInfoRequesterError, DhtPersistTorrentInput,
-    DhtPersistTorrentRequest, DhtRequestMetaInfoReceiver,
+    DhtMetaInfoRequest, DhtPersistTorrentInput, DhtPersistTorrentRequest,
+    DhtRequestMetaInfoReceiver,
 };
 
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(400).unwrap();
@@ -555,14 +556,16 @@ impl RequestMetaInfoAttemptObserver for Attempts<'_> {
             Some(BudgetError::NeverFits) => self.counts.too_large.one(),
             None => {}
         }
-        // Whatever else is wrong with the metadata, it has the right hash.
-        if let Some(DhtPeerWireMetaInfoRequesterError::Parse(why)) = error.downcast_ref() {
-            self.was_unreadable |= *why != ParseInfoError::WrongHash;
+        for cause in causes(&*error) {
+            // Whatever else is wrong with the metadata, it has the right hash.
+            self.was_unreadable |= cause
+                .downcast_ref()
+                .is_some_and(|why| *why != ParseInfoError::WrongHash);
+            self.was_busy |= matches!(
+                cause.downcast_ref(),
+                Some(DhtRateLimitWaitError::WouldExceedDeadline)
+            );
         }
-        self.was_busy |= matches!(
-            error.downcast_ref(),
-            Some(DhtRateLimitWaitError::WouldExceedDeadline)
-        );
     }
 
     fn request_succeeded(&mut self) {
@@ -659,7 +662,10 @@ mod tests {
     use tokio::sync::{oneshot, Semaphore};
 
     use super::*;
-    use crate::{dht_persist_torrent_channel, dht_request_meta_info_channel};
+    use crate::{
+        dht_persist_torrent_channel, dht_request_meta_info_channel,
+        DhtPeerWireMetaInfoRequesterError,
+    };
 
     const VALID_HASH: [u8; 20] = [
         0x34, 0x5b, 0x04, 0xb6, 0x0b, 0x9a, 0xfe, 0xb8, 0xd1, 0xe1, 0x20, 0x9c, 0x19, 0xb0, 0xf6,

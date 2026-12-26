@@ -80,24 +80,21 @@ async fn a_hash_rests_for_everybody_or_for_one_address() {
     assert_eq!(go_on(first.to_ipv6_mapped().into()), [true, false, false]);
 }
 
-/// The filter alone would keep one that turns up often for as long as it does.
+/// The other filter has one that turns up often for as long as it does.
 #[tokio::test(start_paused = true)]
-async fn a_hash_that_turns_up_often_has_its_turn_after_the_rest() {
-    let tried = small(DhtWhichHashesRest::All);
+async fn a_hash_that_turns_up_often_has_its_turn_once_the_filter_has_forgotten_it() {
+    let mut tried = small(DhtWhichHashesRest::All);
+    let resting = Arc::get_mut(tried.resting.as_mut().unwrap()).unwrap();
+    resting.lately = DhtInfoHashDeduper::timed(MINUTE * 90);
     let hash = id(BY_HASH);
     assert!(tried.goes_on(hash, node(1)));
     tried.ended(hash, node(1), DhtLookupEnd::Failed);
-    let lately = &tried.resting.as_ref().unwrap().lately;
-    let mut others = 0_u32;
-    while lately.test_or_add(hash) {
-        // It takes another hash to make the filter forget. This one is added again in vain.
-        let mut other = [0; 20];
-        other[..4].copy_from_slice(&others.to_be_bytes());
-        assert!(!tried.goes_on(hash, node(1)));
-        let _ = lately.test_and_add(Id20::from_slice(&other).unwrap());
-        others += 1;
-        assert!(others < 3_000_000, "it is never forgotten");
+    let mut minutes = 0;
+    while minutes < 1_000 && !tried.goes_on(hash, node(1)) {
+        advance(MINUTE).await;
+        minutes += 1;
     }
+    assert_eq!(minutes, 90);
 }
 
 #[tokio::test]

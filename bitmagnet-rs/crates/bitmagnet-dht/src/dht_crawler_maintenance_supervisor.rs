@@ -1765,6 +1765,7 @@ mod tests {
             find_node_capacity: NonZeroUsize::new(20).unwrap(),
             sample_infohashes_capacity: NonZeroUsize::new(30).unwrap(),
             sample_infohashes_places: DhtStagePlaces::new(NonZeroUsize::new(40).unwrap()),
+            rest_failed_hashes: Some(DhtWhichHashesRest::Half),
             ..DhtCrawlerMaintenanceConfig::default()
         };
         let (_sender, discovery) = dht_discovery_channel(NonZeroUsize::MIN);
@@ -1792,11 +1793,11 @@ mod tests {
             custom.find_node_capacity
         );
         assert_eq!(
-            custom_supervisor
-                .sample_infohashes_worker
-                .config_for_test()
-                .max_inflight,
-            custom.sample_infohashes_places.get()
+            custom_supervisor.sample_infohashes_worker.config_for_test(),
+            DhtSampleInfoHashesWorkerConfig {
+                max_inflight: custom.sample_infohashes_places.get(),
+                rest_failed_hashes: custom.rest_failed_hashes,
+            }
         );
 
         drop((custom_supervisor, triage, client));

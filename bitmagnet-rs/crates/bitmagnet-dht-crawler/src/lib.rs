@@ -15,6 +15,7 @@ mod app_config;
 mod batch_write;
 mod blocked_torrents;
 mod budget;
+mod causes;
 mod chunks;
 #[cfg(test)]
 mod counted_memory;

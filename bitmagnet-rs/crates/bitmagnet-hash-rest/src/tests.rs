@@ -253,7 +253,7 @@ fn half_of_them_is_two_quarters() {
 }
 
 #[test]
-fn half_decides_as_the_go_crawler_does() {
+fn half_looks_at_the_last_two_bits() {
     let mut hash = [0; 20];
     let groups = [0, 1, 2, 3].map(|last| {
         hash[19] = 0xf0 + last;

@@ -17,7 +17,8 @@ use std::sync::{Arc, Mutex};
 use bitmagnet_hash_rest::{ended, group_of, known, Entry, Group, Key, Known};
 use tokio::time::Instant;
 
-use crate::{DhtInfoHashDeduper, Id20};
+use crate::dht_info_hash_deduper::DhtInfoHashDeduper;
+use crate::Id20;
 
 /// How a lookup ends, and which hashes rest.
 pub use bitmagnet_hash_rest::{End as DhtLookupEnd, Which as DhtWhichHashesRest};
