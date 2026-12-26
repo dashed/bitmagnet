@@ -14,6 +14,11 @@ const BATCH_WORKER_CALLS: &[&str] = &[
        ARRAY['{\"InfoHashes\": [\"01\"]}'], ARRAY[now()], ARRAY[4], '{}', now(), now())",
     "SELECT * FROM public.process_torrent_batch_status_counts()",
     "SELECT * FROM public.queue_delete_overdue_jobs()",
+    "SELECT public.queue_job_start('ends', gen_random_uuid())",
+    "SELECT public.queue_job_lost_claim('ends')",
+    "SELECT public.queue_job_pause('ends', 600)",
+    "SELECT public.queue_job_start_undone('ends', gen_random_uuid())",
+    "SELECT public.queue_job_start_settled('ends')",
 ];
 
 /// Calls everything as the worker. Leaves no trace.

@@ -479,6 +479,14 @@ impl Worker {
             Ok(left == 0)
         })
         .await?;
+        // Its job would pause now, and the model has no pauses. `lost_claims.spock` is about them.
+        sqlx::query(
+            "DELETE FROM queue_job_starts \
+             WHERE job_id IN (SELECT id FROM queue_jobs WHERE queue = $1)",
+        )
+        .bind(PROCESS_TORRENT_BATCH)
+        .execute(&self.pool)
+        .await?;
         lock(&mut self.barrier).await
     }
 

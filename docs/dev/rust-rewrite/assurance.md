@@ -58,7 +58,8 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Queue | [The cleanup deletes a finished job once its time is up and never another one, and somebody does it in every step of the switch from Go to Rust and back](#queue-cleanup) | L1, L2, L3 | L3 | P1 |
 | Queue | [A sweep of the cleanup is said to have got through only if it did, the next batch follows without a pause only after one that deleted something, and an error is reported as what it was](#cleanup-sweep) | L5 | L5 | P1 |
 | Queue | [The wait before a retry stays within its limits for every number of retries](#backoff) | L5 | L5 | P2 |
-| Queue | [A claimed job runs unless it is late or can't be counted. What its handler says decides how it ends, and each new try leaves one less](#job-settlement) | L5 | L5 | P0 |
+| Queue | [A job whose process has died pauses before it runs again, so the others get their turn. No try is counted for it](#lost-claims) | L1, L2 | L3 | P0 |
+| Queue | [A claimed job runs unless it is late, can't be counted, or its last claim was lost. What its handler says decides how it ends, and each new try leaves one less](#job-settlement) | L5 | L5 | P0 |
 | Classification and deletion | [A commit whose reply is lost counts as unknown, never as done or as rolled back](#commit-outcome) | L1, L2 | L4 | P0 |
 | Classification and deletion | [Transactions that are written with `Write` never wait for each other in a circle](#lock-order) | L1, L2, L3 | L5 | P1 |
 | Classification and deletion | [A torrent that the classifier deletes goes away, and no other, nor one that changed since it was read](#deletions) | L1, L2, L3 | L4 | P1 |
@@ -753,18 +754,36 @@ The wait before a retry stays within its limits for every number of retries.
 - **Way to L5:** Kani, for every value.
 - **Done when:** The harness runs in CI, and an overflow planted in the code is refused.
 
+### lost-claims
+
+A job whose process has died pauses before it runs again, so the others get their turn. No try is counted for it.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/started.rs`, `bitmagnet-rs/crates/bitmagnet-queue/src/claim.rs`, `migrations/00046_queue_job_starts.sql`
+- **Programs:** `bitmagnet-processor`
+- **Ways around it:** none known
+- **Now:** L1, L2.
+- **Specification:** `docs/dev/rust-rewrite/spec/lost_claims.spock`
+- **Evidence:** `model lost_claims::*`
+- **Refused:** L2: 13 in the same campaigns
+- **Bounds:** Three jobs and two workers. Pauses are counted in claims of others, up to 2, and up to 4 with two jobs that are lost each time.
+- **Missing:** A driver for the real worker, for level 3. A handler whose session has ended goes on without its row. If its process dies after that, nobody sees it: at most one death for each ended session. If the claim of a living worker fails, it takes back its note on another connection. If it can't, or another worker is faster, the job pauses once for nothing. A crash of PostgreSQL empties the table of the notes. The worker in Go writes no notes.
+- **Architecture:** None.
+- **Way to L3:** Spock drives the real worker, whose process is ended during a job.
+- **Done when:** The driver agrees with the model, and refuses a worker without the pause, one whose handler doesn't wait for the note, and one that leaves its note at a stop.
+- **Depends on:** worker-loop, job-settlement
+
 ### job-settlement
 
-A claimed job runs unless it is late or can't be counted. What its handler says decides how it ends, and each new try leaves one less.
+A claimed job runs unless it is late, can't be counted, or its last claim was lost. What its handler says decides how it ends, and each new try leaves one less.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/settlement.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/settlement.rs`, `bitmagnet-rs/crates/bitmagnet-queue/src/pause.rs`
 - **Programs:** `bitmagnet-processor`
 - **Ways around it:** none known
 - **Now:** L5. Proven for every row, every answer and every draw. `claim.rs` writes what comes out, and makes no settlement of its own.
-- **Evidence:** `harness bitmagnet_queue::settlement::proofs::*`
-- **Proven:** A job runs exactly if its deadline hasn't passed and its counts can be written back. One that doesn't run fails for good, and its count stays (`harness bitmagnet_queue::settlement::proofs::a_job_runs_unless_it_is_late_or_miscounted`); Each answer of the handler leads to its one settlement with the count of this run, and only a job with tries left waits for another (`harness bitmagnet_queue::settlement::proofs::the_answer_of_the_handler_settles_the_job`); Each new try leaves one run less, so no job is retried for ever (`harness bitmagnet_queue::settlement::proofs::every_retry_leaves_one_run_less`)
-- **Refused:** 11 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
-- **Bounds:** None for the row, the answer and the draw. What PostgreSQL does with the settlement is outside, and so is the clock that says whether the deadline has passed. That it can store each error text is tested, not proven (`ErrorText`). Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
+- **Evidence:** `harness bitmagnet_queue::settlement::proofs::*`, `harness bitmagnet_queue::pause::proofs::*`
+- **Proven:** A job runs exactly if its deadline hasn't passed, its counts can be written back and its last claim was not lost. One that is late or miscounted fails for good, one that was lost pauses, and its count stays (`harness bitmagnet_queue::settlement::proofs::a_job_runs_unless_it_is_late_or_miscounted_or_was_lost`); For any number of pauses before, a job whose claim was lost pauses for ten minutes at least and a day at most (`harness bitmagnet_queue::pause::proofs::a_pause_takes_ten_minutes_to_a_day`); The first pause takes ten minutes, and each one after it twice as long as the last, up to a day (`harness bitmagnet_queue::pause::proofs::each_pause_is_twice_the_last_up_to_a_day`); Each answer of the handler leads to its one settlement with the count of this run, and only a job with tries left waits for another (`harness bitmagnet_queue::settlement::proofs::the_answer_of_the_handler_settles_the_job`); Each new try leaves one run less, so no job is retried for ever (`harness bitmagnet_queue::settlement::proofs::every_retry_leaves_one_run_less`)
+- **Refused:** 18 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
+- **Bounds:** None for the row, the answer and the draw. What PostgreSQL does with the settlement is outside, and so is the clock that says whether the deadline has passed. Whether the last claim was lost is read from the database, see `lost-claims`. That it can store each error text is tested, not proven (`ErrorText`). Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
 - **Missing:** Nothing for level 5. Go decides the same in code of its own, which only the drivers check.
 - **Architecture:** Done: one function without I/O decides, and `claim.rs` writes what it says.
 - **Way to L5:** Kani, for every value.

@@ -17,12 +17,17 @@
 //! Rows, their locks and who has them are read from the database, and the rest
 //! from the process. The driver remembers only what it did itself: how often it
 //! stopped, killed, failed and stalled the worker.
+//!
+//! A job whose process has died pauses before it runs again. The model has no
+//! pauses: `lost_claims.spock` is about them. So the driver removes the note of a
+//! worker that it has killed, and of one whose `COMMIT` it held until the end. No
+//! other worker may leave one.
 
 mod drive;
 #[path = "drive/proxy.rs"]
 mod proxy;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::{Child, Command, Stdio};
@@ -190,6 +195,8 @@ struct Workers {
     counts: BTreeMap<&'static str, u64>,
     /// The connections of workers that are gone, whose `COMMIT` is still on its way.
     unanswered: BTreeMap<&'static str, Arc<Link>>,
+    /// The jobs whose worker was killed, or gave up on a `COMMIT`. Their notes may stay.
+    lost: BTreeSet<&'static str>,
 }
 
 /// One job, as PostgreSQL has it.
@@ -256,6 +263,7 @@ impl Workers {
             late: false,
             counts: BTreeMap::new(),
             unanswered: BTreeMap::new(),
+            lost: BTreeSet::new(),
         })
     }
 
@@ -446,6 +454,7 @@ impl Workers {
     /// As [`Self::goes_on`], after an error at `since`.
     async fn recovers(&mut self, next: usize, since: Instant) -> Result<()> {
         if self.settings.supervised {
+            self.lost.extend(JOBS);
             let child = &mut self.process()?.child;
             child.kill()?;
             child.wait()?;
@@ -481,6 +490,9 @@ impl Workers {
 
     async fn kill(&mut self) -> Result<()> {
         if self.ended()?.is_none() {
+            if let At::Working(job) | At::Committing(job) = self.at().await? {
+                self.lost.insert(job);
+            }
             let child = &mut self.process()?.child;
             child.kill()?;
             child.wait()?;
@@ -504,6 +516,7 @@ impl Workers {
             {
                 Some((job, _)) => {
                     self.unanswered.insert(job, link);
+                    self.lost.insert(job);
                     left = 1;
                 }
                 // A claim: the server never got it.
@@ -595,6 +608,21 @@ impl Workers {
         Ok(())
     }
 
+    /// Removes the note of a claim that was lost, if there is one, so that the job doesn't
+    /// pause. Nobody may have the job.
+    async fn forget_lost(&mut self, job: &'static str) -> Result<()> {
+        let forgotten = sqlx::query("DELETE FROM queue_job_starts WHERE job_id = $1")
+            .bind(format!("job-{job}"))
+            .execute(&self.pool)
+            .await?;
+        let was_lost = self.lost.remove(job);
+        ensure!(
+            was_lost || forgotten.rows_affected() == 0,
+            "a worker that lived has left its note about {job}"
+        );
+        Ok(())
+    }
+
     // ---- Steps
 
     async fn enqueue(&mut self, job: &'static str) -> Result<bool> {
@@ -648,6 +676,7 @@ impl Workers {
         if self.at().await? != At::Idle || !waits {
             return Ok(false);
         }
+        self.forget_lost(job).await?;
         self.make_due(&[job]).await?;
         // The second poll from here on was sent after the job fell due.
         let last = self.proxy.polls() + 2;
@@ -897,6 +926,11 @@ impl Workers {
         if self.ended()?.is_none() {
             return Ok(false);
         }
+        for job in JOBS {
+            if !self.unanswered.contains_key(job) {
+                self.forget_lost(job).await?;
+            }
+        }
         self.proxy.set_claims(Claims::Pass);
         let first = self.proxy.polls();
         self.spawn()?;
@@ -921,9 +955,10 @@ impl Drive for Workers {
             self.end_unanswered(job, false).await?;
         }
         self.proxy.set_claims(Claims::Pass);
-        sqlx::raw_sql("DELETE FROM queue_jobs")
+        sqlx::raw_sql("DELETE FROM queue_jobs; DELETE FROM queue_job_starts")
             .execute(&self.pool)
             .await?;
+        self.lost.clear();
         self.counts.clear();
         self.hurried = false;
         self.late = false;

@@ -348,7 +348,24 @@ run on it.
   does not ask if PostgreSQL gave no answer, ended the session (`FATAL`) or lacks
   something itself (SQLSTATE class 53, but for 53400): the next job would fare no
   better, so the loop pauses. Its log line has the job's ID and the SQLSTATE.
-- After a stop a job has the grace left, for its handler and its settle. Then the
+- Before a handler runs, the worker commits a note about it on a second connection
+  (`queue_job_starts`, migration 46), and the settle removes it. If a claim finds the
+  note of another claim, that one is gone, as it would still hold the row: its process
+  has died. The job then pauses, for ten minutes the first time and twice as long each
+  time after that, up to a day. It stays as it was, and no try is counted. The loop
+  goes on with the next job at once. It logs an error with the job's ID and counts it in
+  `bitmagnet_queue_worker_lost_claims_total{queue,job_id}`. Such a job never fails by
+  itself, so somebody has to look at one that comes up there again and again. Asking for
+  the job once more ends its pause, and the next one is longer all the same.
+- A worker that is alive takes its note back when it gives a job up. At a stop, and when the
+  handler leaves the job, that is one commit with the claim. After a settle that failed it
+  uses another connection, and removes only its own note, as another may have the job by
+  then. It has half a second for that. If it can't, the job pauses once
+  for nothing, and the log says so. If the note can't be written, the handler doesn't run,
+  and the poll counts as failed.
+- After a stop a job has the grace left, for its handler and its settle. A settle that
+  has begun by then gets half a second more, so a stop takes up to a second longer than
+  the grace. Then the
   claim rolls back. The worker logs a warning with the job's ID, counts it in
   `bitmagnet_queue_worker_dropped_jobs_total{queue}`, and exits with 0. The process
   ends soon after, so a scrape can miss that count. If the job's `COMMIT` was on its

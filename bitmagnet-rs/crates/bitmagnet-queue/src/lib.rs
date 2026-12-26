@@ -27,11 +27,13 @@ mod error_text;
 mod id;
 mod job;
 mod message;
+mod pause;
 mod pg;
 mod process_torrent_pg;
 mod producer_pg;
 mod purge;
 mod settlement;
+mod started;
 mod status_pg;
 pub mod worker;
 

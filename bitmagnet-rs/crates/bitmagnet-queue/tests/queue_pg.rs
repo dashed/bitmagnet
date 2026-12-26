@@ -29,6 +29,8 @@ use tokio::sync::{oneshot, Mutex};
 
 #[path = "queue_pg/errors.rs"]
 mod errors;
+#[path = "queue_pg/lost_claims.rs"]
+mod lost_claims;
 #[path = "queue_pg/rights.rs"]
 mod rights;
 #[path = "queue_pg/splits.rs"]
@@ -37,10 +39,12 @@ mod splits;
 const TEST_DATABASE_NAME: &str = "bitmagnet_queue_test";
 
 async fn reset(pool: &PgPool) {
-    sqlx::query("TRUNCATE queue_jobs, queue_mirror_cursors, torrents, content CASCADE")
-        .execute(pool)
-        .await
-        .expect("truncate queue runtime and source tables");
+    sqlx::query(
+        "TRUNCATE queue_jobs, queue_job_starts, queue_mirror_cursors, torrents, content CASCADE",
+    )
+    .execute(pool)
+    .await
+    .expect("truncate queue runtime and source tables");
 }
 
 #[allow(clippy::too_many_arguments)]

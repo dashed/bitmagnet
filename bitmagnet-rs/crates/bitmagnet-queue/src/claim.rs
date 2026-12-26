@@ -19,10 +19,14 @@
 //!   settled;
 //! - a job cannot be settled twice, or settled after it was given back;
 //! - dropping a claimed job rolls back, so the row keeps its status, retries
-//!   and error, and another consumer can claim it.
+//!   and error, and another consumer can claim it;
+//! - a handler does not run before the note about it is committed
+//!   ([`Started`]). So the next claim can tell a job whose process has died, and
+//!   lets it pause.
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
+use std::pin::pin;
 use std::time::Duration;
 
 use futures::FutureExt;
@@ -35,6 +39,7 @@ use crate::backoff::Jitter;
 use crate::error_text::ErrorText;
 use crate::pg::{panic_message, parse_status, ConsumeOutcome, DequeuedJob};
 use crate::settlement::{Begun, Refused, Said, Seen, Settlement, Waiting};
+use crate::started::{lost_claim, Note, Started, LAST};
 use crate::{
     AdmittedConsumeOutcome, JobVerdict, ProcessTorrentAdmission, QueueJobStatus, QueuePgError,
     PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
@@ -47,6 +52,7 @@ mod held {
     use crate::error_text::ErrorText;
     use crate::producer_pg::ensure_jobs_beside_claim;
     use crate::settlement::Settlement;
+    use crate::started::{forget, Note};
     use crate::{QueueJob, QueuePgError};
 
     /// The transaction of a claim. It gives out nothing: whatever happens in it
@@ -67,18 +73,22 @@ mod held {
             Self { claim, settle, id }
         }
 
-        /// Make sure that `children` run in place of the job, write its settlement,
-        /// and commit all of it at once.
+        /// Make sure that `children` run in place of the job, forget that it was
+        /// started, write its settlement, and commit all of it at once.
         ///
         /// The settlement comes last, because others can wait for it. Whoever adds
         /// a job waits for a transaction that has settled the same one and is still
         /// open. If that one asked for jobs afterwards, the two could wait for each
         /// other. So a statement after the settlement must not wait for anybody.
+        ///
+        /// A job that stays as it is goes back in one commit with `note`, the one of
+        /// this claim. So nobody can find the row free and the note still there.
         pub(super) async fn end(
             mut self,
             settlement: Settlement,
             error: &ErrorText,
             children: &[QueueJob],
+            note: Option<&Note>,
         ) -> Result<(), QueuePgError> {
             let id = self.id.as_str();
             let error = error.as_str();
@@ -98,8 +108,22 @@ mod held {
                     .bind(id)
                     .bind(retries)
                     .bind(error),
-                Settlement::Unchanged => return Ok(self.claim.rollback().await?),
+                Settlement::Pause { seconds } => {
+                    sqlx::query("SELECT public.queue_job_pause($1, $2)")
+                        .bind(id)
+                        .bind(i64::from(seconds))
+                }
+                Settlement::Unchanged => {
+                    if let Some(note) = note {
+                        note.undo().execute(&mut *self.claim).await?;
+                    }
+                    return Ok(self.claim.commit().await?);
+                }
             };
+            // A pause keeps how often there was one.
+            if !matches!(settlement, Settlement::Pause { .. }) {
+                forget(&mut self.claim, id).await?;
+            }
             // Not every worker may call the function for it.
             if !children.is_empty() {
                 ensure_jobs_beside_claim(children, id)?
@@ -239,6 +263,7 @@ impl Claimed {
             tx.commit().await?;
             return Ok(None);
         };
+        let id: String = row.try_get("id")?;
         let status: String = row.try_get("status")?;
         let original_status = parse_status(&status)?;
         let seen = Seen {
@@ -252,9 +277,10 @@ impl Claimed {
             retries: row.try_get("retries")?,
             max_retries: row.try_get("max_retries")?,
             expired: row.try_get("deadline_exceeded")?,
+            lost: lost_claim(&mut tx, &id).await?,
         };
         let job = DequeuedJob {
-            id: row.try_get("id")?,
+            id,
             fingerprint: row.try_get("fingerprint")?,
             queue: row.try_get("queue")?,
             original_status,
@@ -276,11 +302,17 @@ impl Claimed {
     }
 
     /// Run `handler` on the job if it may run, and do with the job what follows
-    /// from its answer.
+    /// from its answer. `None` if `time_is_up` came first. Then the handler is
+    /// dropped, and the job is back as it was, unless its COMMIT was on its way. A
+    /// settle that has begun by then gets a little longer ([`LAST`]).
+    ///
+    /// `pool` gives the connection for the note that the handler runs.
     pub(crate) async fn work<H, Fut>(
         self,
+        pool: &PgPool,
         handler: H,
-    ) -> Result<AdmittedConsumeOutcome, QueuePgError>
+        time_is_up: impl Future<Output = ()>,
+    ) -> Option<Result<Worked, QueuePgError>>
     where
         H: FnOnce(DequeuedJob) -> Fut,
         Fut: Future<Output = JobVerdict>,
@@ -290,6 +322,7 @@ impl Claimed {
             mut job,
             seen,
         } = self;
+        let mut time_is_up = pin!(time_is_up);
         let attempt = match seen.begin() {
             Begun::Runs(attempt) => attempt,
             Begun::Ends { why, settlement } => {
@@ -301,17 +334,43 @@ impl Claimed {
                     ),
                 };
                 let error = ErrorText::new(&error);
-                held.end(settlement, &error, &[]).await?;
+                let ended = held.end(settlement, &error, &[], None);
+                let ended = before(late(time_is_up), ended).await?;
                 let failed = ConsumeOutcome::Failed {
                     job,
                     error: error.into(),
                 };
-                return Ok(AdmittedConsumeOutcome::Settled(failed));
+                return Some(ended.map(|()| Worked::settled(failed)));
+            }
+            Begun::Pauses { pauses, settlement } => {
+                let no_error = ErrorText::new("");
+                let ended = held.end(settlement, &no_error, &[], None);
+                let ended = before(late(time_is_up), ended).await?;
+                return Some(ended.map(|()| Worked::Paused { pauses, settlement }));
             }
         };
+
+        let note = Note::new(&job.id);
         let stored_retries = job.retries;
         job.retries = attempt.retries();
-        let (said, text, children) = match answer_of(handler, job.clone()).await {
+        let answer = async {
+            let started = note.commit(pool).await?;
+            Ok::<_, QueuePgError>(answer_of(&started, handler, job.clone()).await)
+        };
+        let verdict = match before(&mut time_is_up, answer).await {
+            Some(Ok(verdict)) => verdict,
+            // The job is given back, and the note with it.
+            cut_short => {
+                let settlement = attempt.settle(Said::Leave, Jitter::draw());
+                let no_error = ErrorText::new("");
+                let ended = held.end(settlement, &no_error, &[], Some(&note));
+                if !matches!(tokio::time::timeout(LAST, ended).await, Ok(Ok(()))) {
+                    note.take_back(pool).await;
+                }
+                return cut_short.and_then(Result::err).map(Err);
+            }
+        };
+        let (said, text, children) = match verdict {
             JobVerdict::Complete => (Said::Done, String::new(), None),
             JobVerdict::Split(jobs) => (Said::Done, String::new(), Some(jobs)),
             JobVerdict::Fail(error) => (Said::Again, error, None),
@@ -320,9 +379,17 @@ impl Claimed {
         };
         let settlement = attempt.settle(said, Jitter::draw());
         let error = ErrorText::new(&text);
-        held.end(settlement, &error, children.as_deref().unwrap_or_default())
-            .await?;
-        Ok(match settlement {
+        let instead = children.as_deref().unwrap_or_default();
+        let ended = held.end(settlement, &error, instead, Some(&note));
+        let ended = before(late(time_is_up), ended).await;
+        if !matches!(ended, Some(Ok(()))) {
+            // The process lives, so this claim is not lost.
+            note.take_back(pool).await;
+        }
+        if let Err(error) = ended? {
+            return Some(Err(error));
+        }
+        Some(Ok(Worked::Ended(match settlement {
             Settlement::Processed { .. } => match children {
                 Some(jobs) => AdmittedConsumeOutcome::Split {
                     job,
@@ -338,7 +405,8 @@ impl Claimed {
                 let error = error.into();
                 AdmittedConsumeOutcome::Settled(ConsumeOutcome::Failed { job, error })
             }
-            Settlement::Unchanged => {
+            // A handler that has run lets no job pause.
+            Settlement::Unchanged | Settlement::Pause { .. } => {
                 // As it is in the table.
                 job.retries = stored_retries;
                 AdmittedConsumeOutcome::Abstained {
@@ -346,13 +414,50 @@ impl Claimed {
                     reason: error.into(),
                 }
             }
-        })
+        })))
     }
 }
 
-/// What the handler decides. A panic fails the job as well: the handler may
-/// already have caused side effects.
-async fn answer_of<H, Fut>(handler: H, job: DequeuedJob) -> JobVerdict
+/// How the work on a claimed job ended.
+pub(crate) enum Worked {
+    Ended(AdmittedConsumeOutcome),
+    /// The claim before was lost. The handler has not run, and the job is as it was,
+    /// but for its pause. It had paused so often before.
+    Paused {
+        pauses: u32,
+        settlement: Settlement,
+    },
+}
+
+impl Worked {
+    const fn settled(outcome: ConsumeOutcome) -> Self {
+        Self::Ended(AdmittedConsumeOutcome::Settled(outcome))
+    }
+}
+
+/// When a settle has to be over, too.
+#[expect(clippy::disallowed_methods, reason = "a time limit")]
+async fn late(time_is_up: impl Future<Output = ()>) {
+    time_is_up.await;
+    tokio::time::sleep(LAST).await;
+}
+
+/// What `work` answers, or `None` if the time is up first. After that nobody may ask
+/// `time_is_up` again. An answer that is there already counts.
+async fn before<T>(
+    time_is_up: impl Future<Output = ()>,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        answer = work => Some(answer),
+        () = time_is_up => None,
+    }
+}
+
+/// What the handler decides. It runs only once the note about it is committed. A panic
+/// fails the job as well: the handler may already have caused side effects.
+async fn answer_of<H, Fut>(_noted: &Started<'_>, handler: H, job: DequeuedJob) -> JobVerdict
 where
     H: FnOnce(DequeuedJob) -> Fut,
     Fut: Future<Output = JobVerdict>,

@@ -494,6 +494,12 @@ impl Drive {
             }
             "kill" => {
                 self.replace_worker().await;
+                // Its job would pause now, and the model has no pauses. `lost_claims.spock` is
+                // about them.
+                sqlx::raw_sql("DELETE FROM queue_job_starts")
+                    .execute(&self.pool)
+                    .await
+                    .expect("forget the lost claim");
                 self.faults += 1;
                 return true;
             }

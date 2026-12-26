@@ -38,6 +38,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `stable_filter.spock` | Is a blocked hash found in the filter from then on? | **No.** The filter has a fixed size and forgets. See [below](#where-a-blocked-hash-is-kept) |
 | `queue_worker.spock` | Does a queue worker outlive a database error, wait before it polls again, take nothing after a stop, and stop in time? | Yes, both programs do. See [below](#one-loop-for-the-queue-workers) |
 | `refused_settles.spock` | PostgreSQL never lets a worker settle a job, and that job comes first. Do the others get done, and this one after the repair? | Yes, while the worker has a place for each such job, and has tried them all before the first one is back |
+| `lost_claims.spock` | A process dies during a job, and the row is as it was. Do the others get their turn, and does nothing else make a job pause? | Yes, with a note that is committed before the handler runs, and a pause that doubles. A process that dies after its session has ended goes unseen |
 | `queue_cleanup.spock` | Do exactly the finished jobs go whose time is up, whoever cleans up, and is there always somebody who does? | Yes. **Before #33 not in every part.** See [below](#cleaning-up-finished-jobs) |
 | `cleanup_owner.spock` | Does the worker that cleans up get to it, with jobs all the time and with none, and do its jobs get their turn? | Yes, if every job ends. See [below](#cleaning-up-finished-jobs) |
 | `test_lists.spock` | Did every ignored test run in a job of `rust.yml`, although GitHub shows a list late, or that of an older attempt? | Yes, if `verified.py` compares the lists of the last attempts and wants one from each job. See [below](#what-ci-has-to-run) |
@@ -2828,6 +2829,9 @@ time or memory.
 - `refused_settles.spock` has two jobs that can't be settled and one that can, and one worker. It counts all time
   in polls. The driver takes single polls, so that the loop doesn't pause in between is only tested, in
   `worker_pg::refused_settles`. So is a server that is in trouble itself.
+- `lost_claims.spock` has three jobs and two workers, and counts a pause in claims of others. A note that is
+  on its way when a stop comes arrives before it is taken back. In reality it can arrive afterwards, and
+  then its job pauses once for nothing.
 - `batch_queue.spock` has two batches over the same four pages, one batch worker, and at most two page
   jobs that run at once. Its driven runs kill the worker between its insert and its settle, not in the
   middle of a statement.
