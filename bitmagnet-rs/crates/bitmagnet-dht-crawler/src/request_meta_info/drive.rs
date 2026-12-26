@@ -7,11 +7,12 @@
 //!
 //! Each lookup has a stage of its own, which ends with it. So a lookup that is over is one whose stage has ended.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead as _, Write as _};
 use std::net::Ipv4Addr;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use bitmagnet_dht::{DhtTriedInfoHashes, DhtWhichHashesRest};
 use futures::FutureExt as _;
 use serde_json::{json, Value};
 use tokio::io::{duplex, AsyncWriteExt as _, DuplexStream};
@@ -30,6 +31,9 @@ use crate::{
 };
 
 const UNREADABLE: [&str; 2] = ["NoDictionary", "UnknownVersion"];
+
+/// All peers are at this address, and one of them has named each hash.
+const PEERS_AT: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
@@ -138,12 +142,20 @@ struct Lookup {
     had: Vec<(usize, String)>,
     in_time: Option<usize>,
     was_stopped: bool,
-    /// Once it is over: whether the hash may come again soon.
-    comes_again: Option<bool>,
+    ends_before: BTreeMap<&'static str, u64>,
+    ended: Option<Ended>,
     stop: Option<oneshot::Sender<()>>,
     stage: JoinHandle<DhtRequestMetaInfoWorkerExit>,
     stats: DhtRequestMetaInfoWorkerStatsHandle,
     saves: DhtPersistTorrentReceiver,
+}
+
+/// What the first stages know once a lookup is over.
+struct Ended {
+    /// The hash may come again soon.
+    comes_again: bool,
+    /// How the lookup has ended. There is one end, or none if the crawler stops.
+    how: Vec<&'static str>,
 }
 
 struct Crawler {
@@ -155,7 +167,7 @@ struct Crawler {
     lookup: Option<Lookup>,
     waiting: Waiting,
     blocker: Arc<Blocker>,
-    tried: DhtInfoHashDeduper,
+    tried: DhtTriedInfoHashes,
     budget: Budget,
     /// So that the peers fail in different ways.
     failures: usize,
@@ -172,6 +184,17 @@ fn good(number: usize) -> Torrent {
         by_the_other_hash: false,
         number,
     }
+}
+
+/// Whether a torrent can have these defects together. The model says the same in `another_hash`.
+fn is_possible(defects: &BTreeSet<String>, is_just_allowed: bool) -> bool {
+    let has = |defect: &str| defects.contains(defect);
+    let contradictions = [
+        has("NoDictionary") && defects.len() > 1,
+        has("UnknownVersion") && (has("HashOfTheOtherVersion") || !has("TooSmall")),
+        is_just_allowed && (has("ShortName") || has("TooSmall") || has("NoDictionary")),
+    ];
+    !contradictions.contains(&true)
 }
 
 /// One that has these defects. `number` picks which one, if there are several.
@@ -222,6 +245,17 @@ fn outcome_of(label: &str) -> &'static str {
     }
 }
 
+/// How a lookup with this outcome has to end for the first stages.
+fn end_of(outcome: &str, is_late: bool) -> &'static str {
+    match outcome {
+        "Saved" | "Unwanted" => "found",
+        "Odd" | "Unreadable" => "unreadable",
+        "NoRoom" => "no_room",
+        "StayedBusy" if !is_late => "busy",
+        _ => "failed",
+    }
+}
+
 impl Lookup {
     fn is_over(&self) -> bool {
         self.stage.is_finished()
@@ -254,34 +288,48 @@ impl Lookup {
             outcomes.push("Saved");
         }
         if stats.all_peers_failed + stats.out_of_time > 0 {
-            outcomes.push(match self.comes_again {
-                Some(true) => "NoRoom",
+            outcomes.push(match self.ended {
+                Some(Ended {
+                    comes_again: true, ..
+                }) => "NoRoom",
                 _ if stats.peer_occurrences_busy > 0 => "StayedBusy",
                 _ => "NoPeer",
             });
         }
         let is_late = stats.out_of_time > 0;
         let left = [stats.refused, stats.banned];
-        match outcomes[..] {
-            [] => Value::Null,
-            ["Odd" | "Unreadable"] if left == [1, 0] => json!(outcomes[0]),
+        let is_right = match outcomes[..] {
+            [] => return Value::Null,
+            ["Odd" | "Unreadable"] => left == [1, 0],
             // The stage counts it once the database has answered.
-            ["Unwanted"] if left == [0, u64::from(self.is_over() && !self.was_stopped)] => {
-                json!("Unwanted")
+            ["Unwanted"] => left == [0, u64::from(self.is_over() && !self.was_stopped)],
+            ["Saved"] => left == [0, 0],
+            // For the stage, that is more important than the time.
+            ["NoRoom"] => left == [0, 0] && !is_late,
+            ["NoPeer" | "StayedBusy"] => left == [0, 0] && is_late == self.in_time.is_some(),
+            _ => false,
+        };
+        let has_to_end = (!self.was_stopped).then(|| end_of(outcomes[0], is_late));
+        match &self.ended {
+            _ if !is_right => json!(format!("{outcomes:?}, and it counts {stats:?}")),
+            Some(ended) if ended.how.iter().copied().ne(has_to_end) => {
+                json!(format!("{outcomes:?}, and it ends as {:?}", ended.how))
             }
-            ["Saved"] if left == [0, 0] => json!("Saved"),
-            ["NoPeer" | "NoRoom" | "StayedBusy"]
-                if left == [0, 0] && is_late == self.in_time.is_some() =>
-            {
-                json!(outcomes[0])
-            }
-            _ => json!(format!("{outcomes:?}, and it counts {stats:?}")),
+            _ => json!(outcomes[0]),
         }
     }
 }
 
 impl Crawler {
     fn start(bug: Option<String>) -> Self {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        // Outside of the runtime, `Instant::now` gives the real time and not that of the paused clock.
+        let tried =
+            runtime.block_on(async { DhtTriedInfoHashes::new(Some(DhtWhichHashesRest::Count)) });
         Self {
             bug,
             defects: BTreeSet::new(),
@@ -291,15 +339,27 @@ impl Crawler {
             lookup: None,
             waiting: Waiting::default(),
             blocker: Arc::default(),
-            tried: DhtInfoHashDeduper::new(),
+            tried,
             budget: Budget::new(HELD_LIMIT),
             failures: 0,
-            runtime: tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .start_paused(true)
-                .build()
-                .unwrap(),
+            runtime,
         }
+    }
+
+    /// The first two stages ask this when they hear of the hash.
+    fn goes_on(&self) -> bool {
+        let hash = self.hash();
+        self.runtime
+            .block_on(async { self.tried.goes_on(hash, PEERS_AT.into()) })
+    }
+
+    /// How many lookups have ended in each way.
+    fn ends(&self) -> BTreeMap<&'static str, u64> {
+        let mut ends = BTreeMap::new();
+        for ([_, _, end], count) in self.tried.counts().lookups {
+            *ends.entry(end).or_default() += count;
+        }
+        ends
     }
 
     fn hash(&self) -> Id20 {
@@ -389,10 +449,8 @@ impl Crawler {
                     assert!(!self.is_saved, "it is saved twice");
                     self.is_saved = true;
                 }
-                if lookup.is_over() && lookup.comes_again.is_none() {
-                    lookup.comes_again = Some(!self.tried.test_and_add(hash));
-                }
             }
+            self.end();
             let now = self.state();
             if now == before {
                 return;
@@ -402,14 +460,31 @@ impl Crawler {
         panic!("the stage never waits: {before}");
     }
 
+    /// Asks the first stages once, as soon as the lookup is over.
+    fn end(&mut self) {
+        let Some(lookup) = &self.lookup else { return };
+        if !lookup.is_over() || lookup.ended.is_some() {
+            return;
+        }
+        let mut how = self.ends();
+        how.retain(|end, count| *count > lookup.ends_before[end]);
+        let ended = Ended {
+            comes_again: self.goes_on(),
+            how: how.into_keys().collect(),
+        };
+        if let Some(lookup) = &mut self.lookup {
+            lookup.ended = Some(ended);
+        }
+    }
+
     /// Looks for the hash at this many peers.
     fn find(&mut self, peers: usize) {
-        // The first two stages do this when they hear of a hash.
-        let _ = self.tried.test_and_add(self.hash());
+        let _ = self.goes_on();
+        let ends_before = self.ends();
         let peers: Vec<_> = (1..=peers)
             .map(|peer| {
                 let port = u16::try_from(peer).unwrap();
-                SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), port))
+                SocketAddr::from((PEERS_AT, port))
             })
             .collect();
         let network = Network {
@@ -433,7 +508,7 @@ impl Crawler {
             Arc::new(network),
             Arc::clone(&self.blocker) as _,
         );
-        let stage = stage.giving_another_turn(self.tried.clone());
+        let stage = stage.telling(Lookups::heard_by(self.tried.clone()));
         let (stop, stops) = oneshot::channel::<()>();
         let stage = self.runtime.spawn(stage.run(async {
             let _ = stops.await;
@@ -450,7 +525,8 @@ impl Crawler {
             had: Vec::new(),
             in_time: None,
             was_stopped: false,
-            comes_again: None,
+            ends_before,
+            ended: None,
             stop: Some(stop),
             stage,
             stats,
@@ -474,7 +550,9 @@ impl Crawler {
 
     /// Takes all the room that peers have, and lets somebody wait for more.
     fn fill(&self) -> (Vec<Share>, JoinHandle<()>) {
-        let later = Instant::now() + TIME_FOR_ONE_HASH * 2;
+        // Outside of the runtime, this would be the real time and not that of the paused clock.
+        let now = self.runtime.block_on(async { Instant::now() });
+        let later = now + TIME_FOR_ONE_HASH * 2;
         let mut taken = Vec::new();
         loop {
             let free = HELD_LIMIT - self.budget.stats().held;
@@ -534,6 +612,7 @@ impl Crawler {
                 self.send(&mut peer, first);
                 let (_taken, waits) = self.fill();
                 self.settle();
+                assert!(!waits.is_finished(), "nobody waits for room");
                 self.send(&mut peer, second);
                 waits.abort();
             }
@@ -571,8 +650,12 @@ impl Crawler {
                 }
                 let defects = args[0].as_array().expect("a set");
                 let defects = defects.iter().map(|defect| defect.as_str().unwrap());
-                self.defects = defects.map(str::to_owned).collect();
-                self.is_just_allowed = args[1].as_bool().expect("yes or no");
+                let defects = defects.map(str::to_owned).collect();
+                let is_just_allowed = args[1].as_bool().expect("yes or no");
+                if !is_possible(&defects, is_just_allowed) {
+                    return false;
+                }
+                (self.defects, self.is_just_allowed) = (defects, is_just_allowed);
                 let number = self.torrent.number + 1;
                 self.torrent = torrent(&self.defects, self.is_just_allowed, number);
                 self.is_saved = false;
@@ -676,6 +759,17 @@ fn the_driver_takes_each_step() {
         state
     };
     let nobody = Value::Null;
+    let good = [json!([]), json!(false)];
+
+    // The clock of the runtime gets far ahead of the real one.
+    for _ in 0..3 {
+        step("finds", &[json!(2)], "Asks", nobody.clone());
+        step("asks", &[json!("MoreThanFits")], "Asks", nobody.clone());
+        let late = step("time_runs_out", &[], "Idle", json!("NoRoom"));
+        assert_eq!(late["in_time"], 1);
+        step("another_hash", &good, "Idle", nobody.clone());
+    }
+
     let lookups: [(usize, &[&str], &str); 9] = [
         (1, &["TheMetadata"], "Saved"),
         (1, &["NothingOfUse"], "NoPeer"),
@@ -687,7 +781,6 @@ fn the_driver_takes_each_step() {
         (2, &["IsBusy", "NothingOfUse", "NothingOfUse"], "NoPeer"),
         (2, &["IsBusy", "MoreThanFits", "IsBusy"], "NoRoom"),
     ];
-    let good = [json!([]), json!(false)];
     for (peers, answers, counted) in lookups {
         step("finds", &[json!(peers)], "Asks", nobody.clone());
         let (last, others) = answers.split_last().unwrap();
@@ -699,13 +792,15 @@ fn the_driver_takes_each_step() {
     }
 
     step("finds", &[json!(2)], "Asks", nobody.clone());
-    step("asks", &[json!("MoreThanFits")], "Asks", nobody.clone());
-    let late = step("time_runs_out", &[], "Idle", json!("NoRoom"));
-    assert_eq!(late["in_time"], 1);
-
-    step("finds", &[json!(2)], "Asks", nobody.clone());
     step("asks", &[json!("IsBusy")], "Asks", nobody.clone());
     step("time_runs_out", &[], "Idle", json!("NoPeer"));
+
+    // The first peer was busy in both turns. But the time was up, so the hash rests as after a failure.
+    step("finds", &[json!(2)], "Asks", nobody.clone());
+    for _ in 0..3 {
+        step("asks", &[json!("IsBusy")], "Asks", nobody.clone());
+    }
+    step("time_runs_out", &[], "Idle", json!("StayedBusy"));
 
     step("finds", &[json!(1)], "Asks", nobody.clone());
     let stopped = step("stops", &[], "Idle", nobody.clone());
@@ -713,13 +808,56 @@ fn the_driver_takes_each_step() {
 
     let short = [json!(["ShortName"]), json!(false)];
     step("another_hash", &short, "Idle", nobody.clone());
-    step("finds", &[json!(1)], "Asks", nobody);
+    step("finds", &[json!(1)], "Asks", nobody.clone());
     step("asks", &[json!("TheMetadata")], "Blocks", json!("Unwanted"));
     let blocked = step("blocks", &[json!(true)], "Idle", json!("Unwanted"));
     assert_eq!(
         (&blocked["is_blocked"], &blocked["is_saved"]),
         (&json!(true), &json!(false))
     );
+
+    // Each torrent, whatever is wrong with it, can lack room first.
+    for (defects, counted) in [
+        (json!(["HashOfTheOtherVersion"]), "Odd"),
+        (
+            json!(["HashOfTheOtherVersion", "ShortName", "NoText"]),
+            "Odd",
+        ),
+        (json!(["UnknownVersion", "TooSmall"]), "Unreadable"),
+        (json!(["NoDictionary"]), "Unreadable"),
+    ] {
+        step(
+            "another_hash",
+            &[defects, json!(false)],
+            "Idle",
+            nobody.clone(),
+        );
+        step("finds", &[json!(2)], "Asks", nobody.clone());
+        step("asks", &[json!("MoreThanFits")], "Asks", nobody.clone());
+        step("asks", &[json!("TheMetadata")], "Idle", json!(counted));
+    }
+
+    // Spock also offers what can't be.
+    for (defects, is_just_allowed) in [
+        (json!(["NoDictionary", "NoText"]), false),
+        (json!(["UnknownVersion"]), false),
+        (
+            json!(["UnknownVersion", "TooSmall", "HashOfTheOtherVersion"]),
+            false,
+        ),
+        (json!(["ShortName"]), true),
+    ] {
+        let args = [defects, json!(is_just_allowed)];
+        assert!(!crawler.step("another_hash", &args), "{args:?}");
+    }
+    for (action, args) in [
+        ("asks", vec![json!("TheMetadata")]),
+        ("time_runs_out", vec![]),
+        ("blocks", vec![json!(true)]),
+        ("stops", vec![]),
+    ] {
+        assert!(!crawler.step(action, &args), "{action}");
+    }
 }
 
 const REPLIES: &str = "SPOCK_DRIVE_REPLIES";

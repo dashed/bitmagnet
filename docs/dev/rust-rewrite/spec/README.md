@@ -50,11 +50,12 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `torznab_feed.spock` | Is each page of the Torznab feed right or an error, and does a client that reads page by page see each torrent once? | Yes, as far as an offset can promise it. See [below](#the-torznab-feed) |
 | `dht_loop.spock` | Does the loop that takes every datagram of the DHT go on whatever a peer does, and end if its socket is gone? | Yes. See [below](#the-loop-that-takes-every-datagram) |
 | `dht_memory_budget.spock` | Do the infos that all peers together have sent stay within one limit until they are saved, also if peers are slow or the database is? | Yes, and the requests never all wait for each other. See [below](#the-memory-for-what-peers-send) |
-| `dht_transactions.spock` | Does each query to another node end once, with that node's answer or error or because its time is up? | Yes, with two known limits. See [below](#the-open-queries-of-the-dht) |
+| `dht_transactions.spock` | Does each query to another node end once, with that node's answer or error or because its time is up? | Yes, with one known limit. See [below](#the-open-queries-of-the-dht) |
 | `dht_addresses.spock` | Do our own queries and connections go to public addresses only, whatever others name, and does whoever asks us get a reply? | Yes. See [below](#whom-the-dht-programs-send-something-to) |
 | `dht_limits.spock` | Does one address get no more than its share of what we answer and ask, and do all together have a limit? | Yes. See [below](#how-often-the-dht-programs-answer-and-ask-an-address) |
 | `dht_busy_address.spock` | Do requests for a busy address leave the places of the workers to the others? | Yes, since a request that would wait for longer than the limiter allows is refused at once. See [below](#how-often-the-dht-programs-answer-and-ask-an-address) |
 | `dht_table.spock` | Is every node and hash that the map by address names there, after every change, and does a hash keep the last 50 peers? | Yes. See [below](#the-table-of-the-dht) |
+| `hash_rest.spock` | Does a hash that wasn't found rest before the next lookup, never too long, and no other hash? | Yes, if the crawler is set so. See [below](#a-hash-that-wasnt-found-rests) |
 | `maintenance_stop.spock` | Does the crawler's maintenance tell a stop from a child that ended by itself, whoever hears the stop first? | Yes. See [below](#the-end-of-the-crawlers-maintenance) |
 | `crawler_stages.spock` | Does each hash get through the stages of the crawler, or leave for a reason that is counted, also at a stop? | Yes, also if the stop takes too long. See [below](#the-stages-of-the-crawler) |
 | `metadata_exchange.spock` | Does the crawler take metadata from a peer only if it is what it asked for, and does it hear every peer that has it? | Yes. The code between the greeting and the comparison is proven for every size, the rest is driven. See [below](#metadata-from-one-peer) |
@@ -218,7 +219,9 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | How a batch is planned, at any size | `bitmagnet-queue` | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md); calls in `lean_batch_planner.rs` | `lean_batch_planner.rs`, beside the definition that the theorems are about | `campaigns.py theorems`, `cargo test --test lean_batch_planner`, in the job `lean` |
 | That a torrent is written only as it was read, with any number of writers | `bitmagnet-blocking` | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md); histories in `versions/beside_lean.rs` | `versions/beside_lean.rs`: the definition that the theorems are about, and the code on PostgreSQL, step by step | `campaigns.py theorems`, `cargo test -p bitmagnet-blocking beside_lean`, in the job `lean` |
 | The routing tree of the DHT, for every history | `bitmagnet-routing-tree` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
+| The IDs of the open queries of the DHT, for every history | `bitmagnet-query-ids` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
 | The books of a crawler stage, for every history | `bitmagnet-stage-ledger` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
+| How long a hash rests after a lookup, and what is remembered of it, for every history | `bitmagnet-hash-rest` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
 | The places of the crawler's stages, for every budget | `bitmagnet-stage-places` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
 | The cells of the Bloom filter and of the scrape filter, compact addresses, nodes and IDs, both waits after a failure, the time of a stop, and the hash of metadata, for every value | `bitmagnet-bloom`, `bitmagnet-common`, `bitmagnet-dht`, `bitmagnet-metainfo`, `bitmagnet-program`, `bitmagnet-queue` | none: the harnesses in `proofs.rs` are about [the code itself](#proofs-about-the-rust-code-itself) | none: it is the code | `campaigns.py harnesses`, in `proofs.yml` |
 | An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
@@ -229,6 +232,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | Whom the DHT programs send something to | `bitmagnet-dht` | `dht_addresses.spock` | `drive-dht-addresses.sh`, `bitmagnet-dht/src/outbound_drive.rs` | `campaigns.py drivers`, and Semguard for the ways around it |
 | How often the DHT programs answer and ask an address | `bitmagnet-dht` | `dht_limits.spock` | `drive-dht.sh`, `bitmagnet-dht/tests/dht_drive.rs` | `campaigns.py drivers` |
 | The table of the DHT | `bitmagnet-dht` | `dht_table.spock` | `drive-dht-table.sh`, `bitmagnet-dht/src/ktable_core_drive.rs` | `campaigns.py drivers` |
+| Hashes that rest | `bitmagnet-hash-rest`, `bitmagnet-dht` | `hash_rest.spock` | `drive-hash-rest-rust.sh`, `bitmagnet-dht/src/dht_tried_info_hashes_drive.rs` | `campaigns.py models` and `drivers` |
 | The stages of the crawler | `bitmagnet-dht-crawler` | `crawler_stages.spock`, histories in `crawler_stages_histories.rs` | `drive-crawler-stages.sh`, `crawler_stages_drive.rs`, `crawler_stages_histories.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
 | Metadata from one peer | `bitmagnet-metadata-exchange`, `bitmagnet-dht-crawler` | `metadata_exchange.spock`, histories in `peer_wire_meta_info_requester/histories.rs` | `drive-metadata-exchange.sh`, `peer_wire_meta_info_requester/drive.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
 | Which metadata is saved | `bitmagnet-metadata-rules`, `bitmagnet-metainfo`, `bitmagnet-dht-crawler` | `metadata_admission.spock`, histories in `request_meta_info/histories.rs` | `drive-metadata-admission.sh`, `request_meta_info/drive.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
@@ -1418,6 +1422,8 @@ health check says, for how long, and who still waits.
 | --- | --- | --- |
 | `the_real_health_check` | Can end | Agree at every step |
 | `the_real_health_check_without_an_end` | Goes on | Agree at every step |
+| `the_real_health_check_of_a_silent_database` | Goes on, and PostgreSQL falls silent for good | Agree at every step |
+| `the_real_health_check_after_its_task` | Ends, and all else is up | Agree at every step |
 
 What the driver must catch is planted into the real code: [`planted/health.toml`](planted/health.toml).
 
@@ -2174,38 +2180,42 @@ A query to another node gets an ID of two bytes, and the answer brings it back. 
 open queries by their ID. All that it knows of an answer is that ID and where it comes from.
 
 `dht_transactions.spock` is the model of that. A step is a call of the registry, or a look of the task that waits
-for an answer. Calls come from many tasks, so the model takes them in any order. These hold in all of the
-90,350 states of `transactions`, with 2 queries, 2 messages, 2 nodes and 2 IDs, and in all of the 406,217 of
+for an answer. Calls come from many tasks, so the model takes them in any order. That a task sees that its time is
+up, and that its query ends, are two steps, and an answer can come between them. These hold in all of the 100,309
+states of `transactions`, with 2 queries, 2 messages, 2 nodes and 2 IDs, and in all of the 266,147 of
 `none_is_free`, with 3 queries and 1 message:
 
 - A query ends once: with an answer or an error of the node that was asked, because its time is up, because
   nobody waits for it any more, or because the registry was closed.
 - The first answer counts. A second one, one from another node and one after the end change nothing.
-- An answer in time is never overlooked. If it is there when the time is up, it still counts.
+- An answer that comes before the end is never overlooked, also if the time was up already. Whoever sent it is told
+  that it was delivered, so whoever asked gets it.
 - Nobody waits longer than the timeout.
 - No two open queries have the same ID. When a query that was sent has ended, its ID rests until twice the timeout
   after the send, and is free again after that. An answer that comes meanwhile is late and ends nothing.
-- A new query gets an ID that rests only if none is free. If every ID rests, and none has rested for long enough,
-  the query isn't refused: it gets the one whose rest ends first. `every_id_rests` shows how that comes about.
-  Only if every ID belongs to an open query, it gets none, and the others keep theirs.
+- A new query gets an ID that nobody else may have. If each one belongs to an open query or still rests, the new
+  query is refused, and only then. `every_id_rests` shows how that comes about, and how it ends.
 
 Before, an ID was free as soon as its query had ended. If the same node was asked again and got the same ID by
-chance, a late answer to the first query ended the second one. `bug_frees_the_id_at_once` is that. The other
-`bug_` models break one of these rules each, and one of them overlooks every answer.
+chance, a late answer to the first query ended the second one. `bug_frees_the_id_at_once` is that. After that came a
+registry that gave an ID out early if none was free, with the same result: that is
+`bug_takes_an_id_that_rests_if_none_is_free`. The other `bug_` models break one of these rules each. One of them
+overlooks every answer, and one refuses a query while an ID is free.
 
-**Two limits are known.** The network has the last word on how long an answer takes. One that takes twice the
-timeout or longer can still end the next query to the same node, if that has the same ID by chance.
-`known_limit_a_slower_answer_on_the_real_registry` shows it in the real registry, with a chosen ID. And the same
-can happen if an ID was given out early, since none was free. With a timeout of 4 seconds that takes more than
-8,000 queries a second for as long as the rest lasts.
+**How many queries that allows.** With a timeout of 4 seconds an ID is in use for about 8 seconds. So 65,536 IDs are
+enough for 8,192 queries a second, for as long as anybody asks that many. Above that, some are refused.
+
+**One limit is known.** The network has the last word on how long an answer takes. One that takes twice the timeout or
+longer can still end the next query to the same node, if that has the same ID by chance.
+`known_limit_a_slower_answer_on_the_real_registry` shows it in the real registry, with a chosen ID.
 
 The `test` blocks run the real registry (`bitmagnet-dht/src/transaction/drive.rs`) on a clock that only a step
 moves. A step says which ID comes up next. The registry has two IDs there, and in one of the blocks all 65,536, of
-which all but two are taken. The driver runs in one thread. So a message that arrives just between the end of a
-wait and the end of its query in the table is in no test here.
+which all but two are taken. The driver runs in one thread.
 
-Which ID a query gets, and what an answer does, is decided in `transaction/table.rs`, without a lock, a channel or
-a clock. That is [proven](#the-ids-of-the-open-queries) for every table of three IDs.
+Which ID a query gets, and what an answer does, is decided in the crate `bitmagnet-query-ids`, without a lock, a
+channel or a clock. That is [proven](../../../../bitmagnet-proofs/README.md#the-ids-of-the-open-queries) for every
+number of IDs and every history of calls.
 
 ```sh
 spock test docs/dev/rust-rewrite/spec/dht_transactions.spock     # needs no database
@@ -2298,6 +2308,39 @@ lists to the real core, and compares each result with putting one peer after the
 
 ```sh
 spock test docs/dev/rust-rewrite/spec/dht_table.spock     # needs no database
+```
+
+## A hash that wasn't found rests
+
+Nodes name the same hashes again and again. If a lookup of one fails, the next one at once would hardly do
+better. With `DHT_CRAWLER_REST_FAILED_HASHES` such a hash rests: 1 hour after the first failure, then 2, 4 and
+6 hours, and 6 hours at once if its metadata can't be read. If its peers were too busy, it rests for 10 minutes.
+It is off by default. `half` rests only half of the hashes, chosen by their last two bits, to compare them with
+the others.
+
+`hash_rest.spock` is the model of that, with the memory of failures, the filter of hashes that went on lately,
+and the time at which a node is asked again. These hold after every step:
+
+- A hash rests only after a lookup that didn't get its torrent, and never for longer than the longest rest.
+- Only the end of a lookup changes what is remembered. Another sample of a hash that rests doesn't.
+- Each end counts as it should. If a node doesn't answer, that says nothing about the hash.
+- The memory has a fixed size. If it is full, the hash whose rest is over first makes room.
+- As many hashes of a sample go on as may. One that rests takes no place of another.
+
+A hash that keeps turning up is looked up again and again, until it is found. Each `bug_` model breaks one of
+these.
+
+The `test` blocks run the real `DhtTriedInfoHashes`, and the code that goes through a sample, with a clock that
+the driver sets (`bitmagnet-dht/src/dht_tried_info_hashes_drive.rs`). The filter in it forgets after a time and
+not at random, and the memory has two places. How long a hash rests, and what is remembered of it, is also
+[proven](../../../../bitmagnet-proofs/README.md) for the real code. What calls it in the stages of the crawler
+has tests alone.
+
+One thing differs from the model on purpose: the Rust crawler asks a node again soon if any of its hashes goes
+on, also one that failed before. In the model that is the flaw `SoonForTheSame`, and the driven model has it.
+
+```sh
+spock test docs/dev/rust-rewrite/spec/hash_rest.spock     # needs no database
 ```
 
 ## The end of the crawler's maintenance
@@ -2808,25 +2851,6 @@ loop waits as long as this says, and that a batch without a commit has deleted n
 That `claim.rs` reads the right row, and writes what comes out, is not part of this. The drivers of `both_workers.spock`
 and `expired_jobs.spock` check that, and so do the tests on PostgreSQL. Nor is it proven that the commit arrives, or that
 a handler ends: a job whose worker dies keeps its row, and no try is counted.
-
-### The IDs of the open queries
-
-`table.rs` in `bitmagnet-dht` has a slot for each ID: free, open or resting. Each proof is about one step, from any
-table of three IDs and with any time, so it holds after every history:
-
-- A new query gets an ID that is free, or else the one whose rest ends first. It never gets one that is open, and no
-  other slot changes.
-- It gets none only if all are open, if the source of IDs fails, or if that source came up with taken ones as often
-  as there are IDs. If all are open, the registry hears that, whatever the source says.
-- An answer reaches whoever waits only if its ID is open, it comes from the node that was asked, and it is the first.
-  Otherwise nothing changes, and the registry hears what it was: a second one, a late one, one of another node, or
-  one of no query.
-- After a query that was sent, its ID rests until the time that the registry says. After one that was not, it is free.
-
-The table of the program has 65,536 IDs. Nothing in the code depends on that number but how often a loop runs, and
-that step from three to all of them is not proven. An address is a number there, since the table only asks whether two
-of them are the same. When the rest ends is up to the registry, and the driver and a test
-check that.
 
 ### How the time of a stop is shared out
 

@@ -18,7 +18,7 @@ use tokio::sync::{oneshot, Notify};
 
 use super::budget::DhtHeldInfo;
 use super::request_meta_info::{
-    request_first_meta_info, DhtMetaInfoFailure, NoTorrent, RequestMetaInfoAttemptObserver,
+    request_first_meta_info, DhtMetaInfoFailure, RequestMetaInfoAttemptObserver, Why,
 };
 use super::{
     dht_persist_torrent_channel, dht_request_meta_info_channel, DhtInfoHashBlocker,
@@ -1366,13 +1366,7 @@ async fn all_failures_replay_ordered_display_cause_identity_and_worker_drop() {
         &mut observer,
     )
     .await;
-    assert!(matches!(
-        found,
-        Err(NoTorrent::Rests {
-            lacked_room: false,
-            ..
-        })
-    ));
+    assert_eq!(found.unwrap_err(), Why::AllFailed);
     // Go joins the errors, and nobody reads them.
     let texts: Vec<_> = observer.failures.iter().map(ToString::to_string).collect();
     assert_eq!(texts.join("\n"), row.expected.do_error);

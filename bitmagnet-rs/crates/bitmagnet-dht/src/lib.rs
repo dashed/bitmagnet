@@ -25,6 +25,7 @@ mod dht_sample_infohashes_producer;
 mod dht_sample_infohashes_worker;
 mod dht_send;
 mod dht_stage_places;
+mod dht_tried_info_hashes;
 mod failed_receive;
 mod inbound;
 mod krpc;
@@ -101,7 +102,6 @@ pub use dht_discovery::{
 };
 pub use dht_dispatch::{DhtDispatchOutcome, DhtDispatcher};
 pub use dht_inbound_stats::{register_inbound_metrics, DhtInboundStats, DhtInboundStatsSnapshot};
-pub use dht_info_hash_deduper::DhtInfoHashDeduper;
 pub use dht_info_hash_triage::{
     dht_info_hash_triage_channel, DhtInfoHashTriageInput, DhtInfoHashTriageInputClosed,
     DhtInfoHashTriageReceiver, DhtInfoHashTriageRequest, DHT_INFO_HASH_TRIAGE_DEFAULT_CAPACITY,
@@ -143,6 +143,9 @@ pub use dht_sample_infohashes_worker::{
 pub use dht_send::{send_dht_reply, DatagramSender, DhtSendError};
 pub use dht_stage_places::{
     DhtStagePlaces, GetPeersStage, RequestMetaInfoStage, SampleInfoHashesStage,
+};
+pub use dht_tried_info_hashes::{
+    DhtLookupEnd, DhtTriedInfoHashes, DhtTriedInfoHashesCounts, DhtWhichHashesRest,
 };
 pub use inbound::{
     InboundError, InboundLimitKind, InboundShapeKind, InboundSyntaxKind,

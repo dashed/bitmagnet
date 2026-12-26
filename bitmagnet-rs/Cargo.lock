@@ -1023,6 +1023,8 @@ dependencies = [
  "bitmagnet-bloom",
  "bitmagnet-campaign",
  "bitmagnet-common",
+ "bitmagnet-hash-rest",
+ "bitmagnet-query-ids",
  "bitmagnet-routing-tree",
  "fastrand",
  "getrandom 0.3.4",
@@ -1198,6 +1200,10 @@ dependencies = [
  "tower",
  "tracing",
 ]
+
+[[package]]
+name = "bitmagnet-hash-rest"
+version = "0.1.0"
 
 [[package]]
 name = "bitmagnet-import-lines"
@@ -1384,6 +1390,10 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
 ]
+
+[[package]]
+name = "bitmagnet-query-ids"
+version = "0.1.0"
 
 [[package]]
 name = "bitmagnet-queue"

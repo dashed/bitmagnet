@@ -69,6 +69,8 @@ model health::bug_one_server_after_the_other_as_before  invariant State::an_answ
 model health::bug_up_before_the_first_check             invariant State::up_was_seen_lately
 model health::bug_up_for_ever_as_before                 invariant State::up_was_seen_lately
 model health::driven                                    ok
+model health::driven_after_the_task                     ok
+model health::driven_by_a_silent_database               ok
 model health::driven_without_an_end                     ok
 model health::health                                    ok
 
@@ -240,22 +242,22 @@ model dht_transactions::transactions                                     ok
 model dht_transactions::none_is_free                                     ok
 model dht_transactions::every_id_rests                                   ok
 model dht_transactions::known_limit_a_slower_answer_ends_the_next_query  invariant State::an_answer_ends_only_its_own_query
-model dht_transactions::known_limit_no_id_is_free                        invariant State::every_answer_ends_its_own_query
 model dht_transactions::bug_takes_answers_of_other_nodes                 invariant State::only_the_node_that_was_asked_answers
 model dht_transactions::bug_takes_the_second_answer                      invariant State::the_first_answer_counts
 model dht_transactions::bug_takes_a_late_answer                          invariant State::the_first_answer_counts
 model dht_transactions::bug_takes_a_question                             invariant State::a_question_is_no_answer
 model dht_transactions::bug_overlooks_errors                             invariant State::no_answer_in_time_is_overlooked
 model dht_transactions::bug_overlooks_every_answer                       invariant State::no_answer_in_time_is_overlooked
+model dht_transactions::bug_overlooks_an_answer_before_the_end           invariant State::no_answer_in_time_is_overlooked
 model dht_transactions::bug_waits_for_ever                               invariant State::nobody_waits_longer
 model dht_transactions::bug_frees_the_id_at_once                         invariant State::an_answer_ends_only_its_own_query
 model dht_transactions::bug_frees_the_id_of_who_gave_up                  invariant State::an_answer_ends_only_its_own_query
 model dht_transactions::bug_keeps_the_id                                 invariant State::the_table_is_true
 model dht_transactions::bug_takes_an_id_that_is_in_use                   invariant State::the_table_is_true
-model dht_transactions::bug_throws_another_out                           invariant State::the_table_is_true
 model dht_transactions::bug_takes_an_id_that_rests                       step_property State::an_id_rests
-model dht_transactions::bug_refuses_while_every_id_rests                 property one_is_given_out_while_every_id_rests
-model dht_transactions::bug_takes_the_one_that_rests_longest             step_property State::an_id_rests
+model dht_transactions::bug_takes_an_id_that_rests_if_none_is_free       invariant State::an_answer_ends_only_its_own_query
+model dht_transactions::bug_refuses_while_an_id_is_free                  step_property State::nobody_is_refused_an_id_that_is_free
+model dht_transactions::bug_never_gives_an_id_out_again                  property after_the_rest_an_id_is_given_out_again
 model dht_transactions::driven                                           ok in only 1 states
 model dht_transactions::known_limit_the_same_node_is_asked_again         invariant State::an_answer_ends_only_its_own_query
 
@@ -293,6 +295,32 @@ model dht_table::bug_a_refused_torrent_becomes_known           invariant State::
 model dht_table::bug_a_peer_too_many_stays                     invariant State::the_limit_holds
 model dht_table::bug_a_hash_is_still_known_where_its_peer_was  invariant State::a_hash_known_at_an_address_has_a_peer_there
 model dht_table::bug_an_empty_address_stays                    invariant State::each_known_address_has_a_node_or_a_peer
+
+model hash_rest::rests                           ok
+model hash_rest::full                            ok
+model hash_rest::groups                          ok
+model hash_rest::progress                        ok
+model hash_rest::bug_never_rests                 step_property State::a_sample_is_used
+model hash_rest::bug_filter_renews               property State::who_keeps_coming_is_looked_up_again
+model hash_rest::bug_soon_for_the_same           step_property State::a_node_is_asked_soon_for_new_hashes_only
+model hash_rest::bug_rests_for_ever              invariant State::nobody_rests_longer_than_the_limit
+model hash_rest::bug_never_looks_again           property State::who_keeps_coming_is_looked_up_again
+model hash_rest::bug_skips_renew_the_rest        invariant State::nobody_rests_longer_than_the_limit
+model hash_rest::bug_asking_is_remembered        step_property State::only_the_end_of_a_lookup_is_remembered
+model hash_rest::bug_rests_double_without_limit  invariant State::nobody_rests_longer_than_the_limit
+model hash_rest::bug_failure_in_a_rest_counts    invariant State::nobody_rests_longer_than_the_limit
+model hash_rest::bug_busy_is_a_failure           step_property State::each_end_counts_as_it_should
+model hash_rest::bug_unreadable_is_a_failure     step_property State::each_end_counts_as_it_should
+model hash_rest::bug_silence_is_a_failure        step_property State::each_end_counts_as_it_should
+model hash_rest::bug_full_forgets_the_new        step_property State::each_end_counts_as_it_should
+model hash_rest::bug_full_says_all_rest          invariant State::who_rests_was_tried
+model hash_rest::bug_the_longest_makes_room      step_property State::who_makes_room_ends_first
+model hash_rest::bug_resting_take_a_slot         step_property State::a_sample_is_used
+model hash_rest::bug_refuses_everything          step_property State::a_sample_is_used
+model hash_rest::bug_never_soon                  step_property State::a_node_is_asked_soon_for_new_hashes_only
+model hash_rest::bug_nodes_speak_for_others      invariant State::a_node_speaks_for_itself
+model hash_rest::driven                          ok
+model hash_rest::driven_rust                     ok
 
 model maintenance_stop::maintenance                              ok
 model maintenance_stop::bug_takes_a_closed_queue_for_an_own_end  invariant State::a_stop_from_outside_is_a_good_end
@@ -977,6 +1005,17 @@ driver dht_table::bug_real_dht_table_keeps_a_peer_too_many       works  diverges
 driver dht_table::bug_real_dht_table_has_one_more_place          works  diverges
 driver dht_table::bug_real_dht_table_refuses_everything          works  diverges at State::put_node in nodes
 
+driver hash_rest::rust_crawler                              works  ok in 100 runs, 3 of 3 actions
+driver hash_rest::bug_rust_crawler_never_rests              works  diverges
+driver hash_rest::bug_rust_crawler_refuses_everything       works  diverges
+driver hash_rest::bug_rust_crawler_busy_is_a_failure        works  diverges
+driver hash_rest::bug_rust_crawler_unreadable_is_a_failure  works  diverges
+driver hash_rest::bug_rust_crawler_silence_is_a_failure     works  diverges
+driver hash_rest::bug_rust_crawler_skips_renew_the_rest     works  diverges
+driver hash_rest::bug_rust_crawler_filter_renews            works  diverges
+driver hash_rest::bug_rust_crawler_full_forgets_the_new     works  diverges
+driver hash_rest::bug_rust_crawler_soon_for_the_same        works  diverges
+
 driver dht_limits::answers                    works  ok in 100 runs, 3 of 3 actions
 driver dht_limits::bug_answers_everybody      works  diverges
 driver dht_limits::bug_answers_nobody         works  diverges at Inbound::query in decision
@@ -1576,6 +1615,8 @@ driver search_route::bug_hides_lost_facets                        works  diverge
 
 # spock test, with the real health check, PostgreSQL and two other servers.
 driver health::the_real_health_check                    works  ok in 60 runs, 8 of 8 actions
+driver health::the_real_health_check_after_its_task     works  ok in 60 runs, 6 of 6 actions
+driver health::the_real_health_check_of_a_silent_database  works  ok in 60 runs, 3 of 3 actions
 driver health::the_real_health_check_without_an_end     works  ok in 60 runs, 7 of 7 actions
 
 # spock test, with the real changes of the web app and the real worker.
@@ -1822,6 +1863,12 @@ proof bitmagnet_batch_plan.page_becomes_one_plan                     Classical.c
 proof bitmagnet_batch_plan.page_is_taken_iff                         Classical.choice, Quot.sound, propext
 proof bitmagnet_batch_plan.the_first_different_byte_decides          Classical.choice, Quot.sound, propext
 
+proof bitmagnet_hash_rest.a_rest_has_a_reason                              Classical.choice, Quot.sound, propext
+proof bitmagnet_hash_rest.no_rest_is_longer_than_six_hours                 Classical.choice, Quot.sound, propext
+proof bitmagnet_hash_rest.the_last_two_bits_decide                         Classical.choice, Quot.sound, propext
+proof bitmagnet_hash_rest.whose_rest_is_over_first_makes_room              Classical.choice, Quot.sound, propext
+proof bitmagnet_hash_rest.with_a_place_for_each_hash_nothing_is_forgotten  Classical.choice, Quot.sound, propext
+
 proof Bitmagnet.Import.every_text_has_one_cut                    Quot.sound, propext
 proof bitmagnet_import_lines.a_line_comes_out_with_its_newline   Classical.choice, Quot.sound, propext
 proof bitmagnet_import_lines.no_more_is_held_than_the_limit      Classical.choice, Quot.sound, propext
@@ -1874,6 +1921,17 @@ proof bitmagnet_metadata_rules.saved_iff                                      Cl
 proof bitmagnet_metadata_rules.what_a_busy_peer_has_is_saved                  Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.what_one_peer_has_is_saved                     Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.without_metadata_all_have_had_their_turns      Classical.choice, Quot.sound, propext
+
+proof bitmagnet_query_ids.a_query_is_refused_only_if_each_id_is_taken   Classical.choice, Quot.sound, propext
+proof bitmagnet_query_ids.an_id_is_free_after_its_rest                  Classical.choice, Quot.sound, propext
+proof bitmagnet_query_ids.an_id_is_given_out_again_only_after_its_rest  Classical.choice, Quot.sound, propext
+proof bitmagnet_query_ids.count_open_is_true                            Classical.choice, Quot.sound, propext
+proof bitmagnet_query_ids.each_open_query_has_its_ticket                Classical.choice, Quot.sound, propext
+proof bitmagnet_query_ids.every_history                                 Classical.choice, Quot.sound, propext
+proof bitmagnet_query_ids.is_open_is_true                               Classical.choice, Quot.sound, propext
+proof bitmagnet_query_ids.no_query_is_answered_twice                    Classical.choice, Quot.sound, propext
+proof bitmagnet_query_ids.no_two_open_queries_share_an_id               Classical.choice, Quot.sound, propext
+proof bitmagnet_query_ids.the_first_answer_reaches_its_own_query        Classical.choice, Quot.sound, propext
 
 proof bitmagnet_routing_tree.admission_rule               Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.all_is_every_member          Classical.choice, Quot.sound, propext
@@ -2040,13 +2098,6 @@ harness bitmagnet_dht::inbound::skip_proofs::a_string_is_a_part_of_the_input    
 
 harness bitmagnet_dht::scrape::proofs::an_index_sets_its_own_bit_and_no_other        4 covers
 harness bitmagnet_dht::scrape::proofs::only_strings_of_256_bytes_are_scrape_filters  3 covers
-
-harness bitmagnet_dht::transaction::table::proofs::a_new_query_gets_an_id_that_is_free_or_else_the_one_whose_rest_ends_first      4 covers
-harness bitmagnet_dht::transaction::table::proofs::a_new_query_gets_no_id_only_if_all_are_open_or_the_source_fails                4 covers
-harness bitmagnet_dht::transaction::table::proofs::an_answer_ends_no_other_query_while_its_id_rests_and_another_is_free           2 covers
-harness bitmagnet_dht::transaction::table::proofs::an_answer_ends_only_the_wait_of_the_query_that_has_its_id_and_asked_this_node  5 covers
-harness bitmagnet_dht::transaction::table::proofs::the_count_is_that_of_the_open_queries                                          2 covers
-harness bitmagnet_dht::transaction::table::proofs::the_id_rests_after_a_query_that_was_sent_and_is_free_after_another             2 covers
 
 harness bitmagnet_dht_crawler::course::proofs::a_course_begins_in_a_possible_state_and_has_told_nothing             1 covers
 harness bitmagnet_dht_crawler::course::proofs::a_course_goes_only_forward                                           2 covers

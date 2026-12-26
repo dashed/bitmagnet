@@ -336,12 +336,12 @@ fn register_writer_metrics_from_source(source: WriterSnapshotSource) {
     register_computed_counters(
         "bitmagnet_meta_info_requester_no_room_total",
         "Total number of meta info requests that failed because of the limit for memory.",
-        "reason",
+        ["reason"],
         move || {
             let requests = requests.snapshot().downstream.request_meta_info;
             [
-                ("full", requests.request_attempts_no_memory),
-                ("too_large", requests.refusals.too_large()),
+                (["full"], requests.request_attempts_no_memory),
+                (["too_large"], requests.refusals.too_large()),
             ]
         },
     );
@@ -349,14 +349,34 @@ fn register_writer_metrics_from_source(source: WriterSnapshotSource) {
     register_computed_counters(
         "bitmagnet_meta_info_requester_refused_total",
         "Total number of times that a peer had the meta info of a torrent and it was not taken. Meta info that breaks several rules counts for each of them. `short_name`, `small` and `no_text` block the torrent's hash, and the others don't. Many of `bencode` or `field` can mean that our parser has a mistake.",
-        "reason",
+        ["reason"],
         move || {
             let requests = requests.snapshot().downstream.request_meta_info;
-            requests.refusals.by_reason()
+            let refusals = requests.refusals.by_reason();
+            refusals.map(|(reason, count)| ([reason], count))
         },
     );
+    register_tried_info_hashes_metrics(&source);
     register_places_metrics(&source);
     register_inbound_metrics(move || source.snapshot().runtime.inbound);
+}
+
+/// They are empty as long as no hash can rest.
+fn register_tried_info_hashes_metrics(source: &WriterSnapshotSource) {
+    let sampled = source.clone();
+    register_computed_counters(
+        "bitmagnet_dht_crawler_sampled_hashes_total",
+        "Total number of hashes that nodes have named, by how they rest, and by whether they go on.",
+        ["group", "result"],
+        move || sampled.snapshot().maintenance.tried_info_hashes.sampled,
+    );
+    let lookups = source.clone();
+    register_computed_counters(
+        "bitmagnet_dht_crawler_lookups_by_history_total",
+        "Total number of lookups, by how the hash rests, by how many of its lookups have failed before, and by how they end.",
+        ["group", "failures", "result"],
+        move || lookups.snapshot().maintenance.tried_info_hashes.lookups,
+    );
 }
 
 fn not_saved_seconds(waits: Option<Duration>) -> f64 {
@@ -505,7 +525,9 @@ mod tests {
     use axum::body::{to_bytes, Body};
     use axum::http::Request;
     use bitmagnet_common::metrics::gather_text;
-    use bitmagnet_dht::{DhtInboundStatsSnapshot, DhtRuntimeHealthSnapshot};
+    use bitmagnet_dht::{
+        DhtInboundStatsSnapshot, DhtRuntimeHealthSnapshot, DhtTriedInfoHashesCounts,
+    };
     use bitmagnet_dht_crawler::{
         DhtBudgetStats, DhtCrawlerPipelineDownstreamObservabilitySnapshot,
         DhtCrawlerPipelineMaintenanceObservabilitySnapshot, DhtCrawlerPipelinePlaces,
@@ -534,7 +556,13 @@ mod tests {
                 },
                 ..DhtCrawlerPipelineRuntimeObservabilitySnapshot::default()
             },
-            maintenance: DhtCrawlerPipelineMaintenanceObservabilitySnapshot::default(),
+            maintenance: DhtCrawlerPipelineMaintenanceObservabilitySnapshot {
+                tried_info_hashes: DhtTriedInfoHashesCounts {
+                    sampled: vec![(["by_hash", "rests"], 73)],
+                    lookups: vec![(["by_address", "4+", "failed"], 79)],
+                },
+                ..DhtCrawlerPipelineMaintenanceObservabilitySnapshot::default()
+            },
             downstream: DhtCrawlerPipelineDownstreamObservabilitySnapshot {
                 triage: DhtInfoHashTriageStats {
                     dequeued: 17,
@@ -761,6 +789,8 @@ mod tests {
             "bitmagnet_meta_info_requester_refused_total{reason=\"too_large\"} 71",
             "bitmagnet_meta_info_requester_refused_total{reason=\"other_hash\"} 0",
             "bitmagnet_meta_info_requester_refused_total{reason=\"no_text\"} 79",
+            "bitmagnet_dht_crawler_sampled_hashes_total{group=\"by_hash\",result=\"rests\"} 73",
+            "bitmagnet_dht_crawler_lookups_by_history_total{failures=\"4+\",group=\"by_address\",result=\"failed\"} 79",
         ] {
             assert!(metrics.lines().any(|line| line == expected), "{expected}");
         }

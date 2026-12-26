@@ -1385,17 +1385,17 @@ caller can forget it:
   crawler, as after a failed query.
 - `request_first_meta_info` gives all peers of one hash five minutes together, with
   the waits for their turns. After that no other peer is asked, and the hash
-  leaves as `out_of_time`. A peer whose turn would come later than that fails at
-  once.
+  leaves as `out_of_time`, unless there was no memory for what one of the peers sent.
+  A peer whose turn would come later than that fails at once.
 
 Go counts how many peers it has asked for each hash, in the histogram
 `bitmagnet_dht_crawler_peers_asked`. If nobody had the metadata, its result is the
 first of these that fits: `time` if the time was up, `no_room` if there was no
 memory for what one of the peers sent, `busy` if too many waited for the address of
 a peer in both of its turns, and `none`. This port has the sums only. A hash whose
-time was up counts as `out_of_time`, whatever else was in the way, and any other as
-`all_peers_failed`. In both programs, a hash for which there was no memory gets
-another turn, also after its time was up.
+time was up counts as `out_of_time`, and any other as `all_peers_failed`. One for which
+there was no memory counts as `all_peers_failed` also after its time was up, and in both
+programs it gets another turn.
 
 Which torrents are blocked is the same as in Go: a name of less than 8 bytes, less than
 1,024 bytes in all, or a text that is no UTF-8 or has a zero byte. Three things differ:
@@ -1412,6 +1412,42 @@ Which torrents are blocked is the same as in Go: a name of less than 8 bytes, le
 The strict consumers replay rows in which none of these limits is reached.
 
 ## Lifecycle, cancellation, and accounting
+
+### Which hashes of a sample are looked up
+
+`DhtTriedInfoHashes` in bitmagnet-dht decides that, and only that. A hash that went on a
+short time ago doesn't go on again. With `DHT_CRAWLER_REST_FAILED_HASHES` a hash whose
+lookup failed rests as well, 1, 2, 4 and then 6 hours after one more failure each, 6
+hours at once if its metadata can't be read or can't be saved, and 10 minutes if too many
+others waited for its peers.
+
+How a lookup ends is made from what the stage gives back for its hash, and a stage says
+nothing else about it (`src/lookup_end.rs`). Get-peers and the metadata have one table
+each, from every reason to an end. A new reason doesn't compile until it has a row there.
+Nothing is said of a lookup that the stop of the crawler ends, or of one for which nobody
+was asked. Metadata with the right hash ends the lookup, so what the peers before it did
+no longer counts. If nobody had it, and the peers have failed for different reasons, the
+rules in `bitmagnet-metadata-rules` say which one counts. It is the first of these: there
+was no memory for what a peer sent, the time was up, an address was too busy in both of
+its turns, or none of them.
+
+| Value | Which hashes rest |
+| --- | --- |
+| `none` | None. This is the default, and nothing more is remembered |
+| `count` | None, but failures are remembered and counted |
+| `half` | One quarter for everybody and one for the address that named them, by the last two bits of the hash |
+| `all` | All, whoever names them |
+| `all_by_address` | All, but only for the address that has named them |
+
+What is remembered takes 128 MiB, however many hashes there are. If a bucket of it is
+full, the hash whose rest is over first is forgotten, and is only looked up sooner.
+
+`bitmagnet_dht_crawler_sampled_hashes_total` counts hashes of samples by group and by what
+became of them, and `bitmagnet_dht_crawler_lookups_by_history_total` counts lookups by
+group, earlier failures and end. Neither has a value without the setting.
+
+This crawler still asks a node again soon if any of its hashes goes on, also one that
+failed before.
 
 ### How many places the stages have
 
