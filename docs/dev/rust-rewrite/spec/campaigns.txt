@@ -989,12 +989,12 @@ driver dht_table::bug_real_dht_table_has_one_more_place          works  diverges
 driver dht_table::bug_real_dht_table_refuses_everything          works  diverges at State::put_node in nodes
 
 driver dht_limits::answers                    works  ok in 100 runs, 3 of 3 actions
-driver dht_limits::bug_answers_everybody      works  diverges
+driver dht_limits::bug_answers_everybody      works  diverges at Inbound::crowd in decision
 driver dht_limits::bug_answers_nobody         works  diverges at Inbound::query in decision
-driver dht_limits::bug_answers_count_ports    works  diverges
-driver dht_limits::bug_answers_have_no_total  works  diverges
+driver dht_limits::bug_answers_count_ports    works  diverges at Inbound::query in decision
+driver dht_limits::bug_answers_have_no_total  works  diverges at Inbound::crowd in decision
 driver dht_limits::sent_queries               works  ok in 100 runs, 3 of 3 actions
-driver dht_limits::bug_sends_at_once          works  diverges
+driver dht_limits::bug_sends_at_once          works  diverges at Outbound::ask in sent
 driver dht_limits::bug_never_sends            works  diverges at Outbound::ask in sent
 
 driver maintenance_stop::maintenance_stop                                          works  ok in 300 runs, 10 of 10 actions
