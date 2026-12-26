@@ -907,7 +907,7 @@ fn drive() {
                 let took = crawler.step(action, request["args"].as_array().unwrap());
                 let outcome = if took { "took" } else { "refused" };
                 for wrong in crawler.wrong() {
-                    eprintln!("{wrong}");
+                    eprintln!("{action} doesn't add up: {wrong}");
                 }
                 json!({ "outcome": outcome, "state": crawler.state() })
             }

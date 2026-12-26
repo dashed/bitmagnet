@@ -118,7 +118,8 @@ struct State {
     // How many turns there had been when the time for the hash was up.
     in_time: Option<Nat>,
     was_cut_short: Bool,
-    // Only the real crawler can break this one: its counters fit together, and it asks the peer whose turn it is.
+    // Its counters fit together, and it asks the peer whose turn it is. In the model that always holds. If the real
+    // crawler breaks it, its driver says in the log what does not add up.
     adds_up: Bool,
 }
 
@@ -447,6 +448,11 @@ impl State {
         self.is_saved ==> self.defects == {}
     }
 
+    // No step here can break it. So a driver that says otherwise differs at the step where it happens.
+    fn everything_adds_up(self) -> Bool {
+        self.adds_up
+    }
+
     // Never for a peer, for what we can't read or can't save, or for more than one reason if one of them is ours.
     fn a_block_is_only_for_what_we_do_not_want(self) -> Bool {
         self.is_blocked ==> self.defects != {} && self.defects <= UNWANTED
@@ -561,6 +567,7 @@ model metadata_admission {
         State::each_turn_is_in_its_place,
         State::nobody_is_asked_once_it_is_too_late,
         State::each_end_has_its_name,
+        State::everything_adds_up,
     ];
     deadlock = false;
 }
