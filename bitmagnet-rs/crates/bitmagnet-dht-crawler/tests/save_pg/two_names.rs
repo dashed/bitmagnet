@@ -6,7 +6,7 @@
 //! which hashes are blocked. The driver itself is the nodes that name hashes, the peers
 //! that have every torrent, and somebody who deletes torrents.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -24,8 +24,8 @@ use bitmagnet_dht_crawler::{
     dht_persist_torrent_channel, DhtBatchWriter, DhtInfoHashTriageWorker, DhtOtherNameBlocker,
     DhtPersistTorrentRequest, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
     DhtPersistTorrentWorkerExit, DhtPersistTorrentWorkerStatsHandle, DhtTorrentTriageLookup,
-    DhtTorrentWrite, PgBlockedTorrents, PgDhtTorrentBatchWriter, PgDhtTorrentTriageLookup,
-    PgDhtTorrentV2Lookup,
+    DhtTorrentTriageRow, DhtTorrentWrite, PgBlockedTorrents, PgDhtTorrentBatchWriter,
+    PgDhtTorrentTriageLookup, PgDhtTorrentV2Lookup,
 };
 use bitmagnet_metainfo::parse_info_bytes;
 use bitmagnet_model::InfoHash;
@@ -100,6 +100,23 @@ impl DhtBatchWriter<DhtTorrentWrite> for AsksAboutOneName {
         PgDhtTorrentBatchWriter::new(self.0.clone())
             .can_save()
             .await
+    }
+}
+
+/// The real lookup, but it doesn't know that a torrent can have another hash.
+struct KnowsOneName(PgDhtTorrentTriageLookup);
+
+#[async_trait]
+impl DhtTorrentTriageLookup for KnowsOneName {
+    async fn lookup(
+        &self,
+        info_hashes: &[Id20],
+    ) -> Result<Vec<DhtTorrentTriageRow>, DhtLookupError> {
+        self.0.lookup(info_hashes).await
+    }
+
+    async fn saved_under_other_hash(&self, _: &[Id20]) -> Result<HashSet<Id20>, DhtLookupError> {
+        Ok(HashSet::new())
     }
 }
 
@@ -340,16 +357,15 @@ impl Drive {
             return Ok(false);
         }
         let pool = &self.database.pool;
-        // Then the triage can't find the other hash, and goes on as it did before.
-        if self.mistake == Mistake::TriageKnowsOneName {
-            let sql = "ALTER TABLE torrents RENAME info_hash_v1 TO hidden";
-            sqlx::query(sql).execute(pool).await?;
-        }
         let (input, requests) = dht_info_hash_triage_channel(1.try_into()?);
         let (get_peers, mut asked_for) = dht_get_peers_channel();
         let (scrape, _scrapes) = dht_scrape_channel();
         let filter = Arc::new(PgBlockedTorrents::new(pool.clone()));
-        let lookup = Arc::new(PgDhtTorrentTriageLookup::new(pool.clone()));
+        let lookup = PgDhtTorrentTriageLookup::new(pool.clone());
+        let lookup: Arc<dyn DhtTorrentTriageLookup> = match self.mistake {
+            Mistake::TriageKnowsOneName => Arc::new(KnowsOneName(lookup)),
+            _ => Arc::new(lookup),
+        };
         let (worker, _stats) =
             DhtInfoHashTriageWorker::new(requests, get_peers, scrape, filter, lookup);
         let request = DhtInfoHashTriageRequest {
@@ -359,10 +375,6 @@ impl Drive {
         input.send(request).await?;
         drop(input);
         tokio::time::timeout(TIMEOUT, worker.run(std::future::pending())).await?;
-        if self.mistake == Mistake::TriageKnowsOneName {
-            let sql = "ALTER TABLE torrents RENAME hidden TO info_hash_v1";
-            sqlx::query(sql).execute(pool).await?;
-        }
         if asked_for.try_recv().is_ok() {
             self.waiting.push(hash);
         }

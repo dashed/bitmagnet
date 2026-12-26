@@ -78,7 +78,7 @@ pub use budget::{DhtBudgetStats, DhtHeldInfo};
 pub use course::DhtCrawlerPipelineLifecycle;
 pub use info_hash_triage::{
     DhtInfoHashBlockFilter, DhtInfoHashTriageStats, DhtInfoHashTriageWorker,
-    DhtInfoHashTriageWorkerExit, DhtTorrentTriageLookup,
+    DhtInfoHashTriageWorkerExit, DhtTorrentTriageLookup, DhtTorrentTriageRow,
 };
 pub use observe_only_supervisor::{
     DhtCrawlerObserveOnlyConfig, DhtCrawlerObserveOnlyExit,
@@ -127,8 +127,7 @@ pub(crate) use get_peers::{
     DhtGetPeersWorker, DhtGetPeersWorkerExit, DhtGetPeersWorkerStats, DhtGetPeersWorkerStatsHandle,
 };
 pub(crate) use info_hash_triage::{
-    DhtInfoHashTriageConfig, DhtInfoHashTriageStatsHandle, DhtTorrentTriageRow,
-    SystemDhtInfoHashTriageClock,
+    DhtInfoHashTriageConfig, DhtInfoHashTriageStatsHandle, SystemDhtInfoHashTriageClock,
 };
 pub(crate) use observe_info_hash::{
     DhtInfoHashObservationStats, DhtInfoHashObservationStatsHandle, DhtInfoHashObservationWorker,

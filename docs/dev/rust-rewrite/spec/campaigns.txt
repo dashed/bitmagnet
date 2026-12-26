@@ -175,6 +175,7 @@ model crawler_save::bug_gives_up_without_an_answer                       invaria
 model crawler_save::driven                                               ok in only 1 states
 model crawler_save::driven_as_before                                     ok in only 1 states
 model crawler_save::driven_with_several_jobs                             ok in only 1 states
+model crawler_save::whole_crawler                                        ok in only 1 states
 
 model torrent_two_names::two_names                                     ok
 model torrent_two_names::wrong_filter                                  ok
@@ -292,6 +293,21 @@ model dht_addresses::bug_refuses_everybody                   invariant State::wh
 model dht_addresses::bug_keeps_who_is_refused                invariant State::who_is_refused_leaves_the_table
 model dht_addresses::bug_checks_replies                      invariant State::who_asks_gets_a_reply
 model dht_addresses::driven                                  ok
+
+model dht_limits::answers                     ok
+model dht_limits::bug_forgets_a_busy_address  invariant Inbound::an_address_gets_its_share
+model dht_limits::bug_no_total                invariant Inbound::all_together_have_a_limit
+model dht_limits::bug_charges_refusals        step_property Inbound::a_refusal_costs_nothing
+model dht_limits::some_are_answered           invariant Inbound::nobody_is_ever_answered
+model dht_limits::bug_refuses_everything      ok in only 57 states
+model dht_limits::queries                     ok
+model dht_limits::driven_answers              ok in only 1 states
+model dht_limits::driven_queries              ok in only 1 states
+
+model dht_busy_address::busy_addresses            ok
+model dht_busy_address::bug_waits_without_limit   invariant State::others_have_the_rest
+model dht_busy_address::bug_nobody_else_is_asked  invariant State::others_get_a_place_in_every_tick
+model dht_busy_address::bug_refuses_everybody     invariant State::who_is_refused_came_too_late
 
 model dht_table::dht_table                                     ok
 model dht_table::more_hashes                                   ok
@@ -716,6 +732,7 @@ model index_follow::driven_cuts                                           ok
 model index_follow::driven_path_cuts                                      ok
 model index_follow::driven_prunes                                         ok
 model index_follow::driven_path_prunes                                    ok
+model index_follow::driven_last_read                                    ok
 model index_follow::driven_late                                           invariant State::the_watermark_is_true
 
 model path_pages::pages                     ok in only 24 states
@@ -991,6 +1008,15 @@ driver dht_table::bug_real_dht_table_keeps_a_peer_too_many       works  diverges
 driver dht_table::bug_real_dht_table_has_one_more_place          works  diverges
 driver dht_table::bug_real_dht_table_refuses_everything          works  diverges at State::put_node in nodes
 
+driver dht_limits::answers                    works  ok in 100 runs, 3 of 3 actions
+driver dht_limits::bug_answers_everybody      works  diverges
+driver dht_limits::bug_answers_nobody         works  diverges at Inbound::query in decision
+driver dht_limits::bug_answers_count_ports    works  diverges
+driver dht_limits::bug_answers_have_no_total  works  diverges
+driver dht_limits::sent_queries               works  ok in 100 runs, 3 of 3 actions
+driver dht_limits::bug_sends_at_once          works  diverges
+driver dht_limits::bug_never_sends            works  diverges at Outbound::ask in sent
+
 driver maintenance_stop::maintenance_stop                                          works  ok in 300 runs, 10 of 10 actions
 driver maintenance_stop::maintenance_stop_to_every_corner                          works  ok in 50 runs, 10 of 10 actions
 driver maintenance_stop::bug_maintenance_stop_takes_a_closed_queue_for_an_own_end  works  diverges
@@ -1012,7 +1038,7 @@ driver crawler_save::bug_real_crawler_fails_the_batch          works  diverges
 driver crawler_save::bug_real_crawler_saves_nothing            works  diverges
 driver crawler_save::bug_real_crawler_takes_silence_for_success  works  diverges
 driver crawler_save::bug_real_crawler_takes_success_for_silence  works  diverges
-driver crawler_save::bug_real_crawler_goes_on_without_an_answer  works  diverges
+driver crawler_save::bug_real_crawler_goes_on_without_an_answer  works  diverges at State::save_unanswered in crawler
 
 driver torrent_two_names::real_crawler                                     works  ok in 60 runs, 6 of 6 actions
 driver torrent_two_names::real_crawler_with_a_wrong_filter                 works  ok in 200 runs, 7 of 7 actions
@@ -1184,6 +1210,7 @@ driver index_follow::main_follower_longer                         works  ok in 4
 driver index_follow::path_follower                                works  ok in 40 runs, 9 of 9 actions
 driver index_follow::main_follower_prunes                             works  ok in 40 runs, 11 of 11 actions
 driver index_follow::path_follower_prunes                             works  ok in 40 runs, 11 of 11 actions
+driver index_follow::main_follower_prunes_what_it_read_last           works  ok in 40 runs, 5 of 5 actions
 driver index_follow::main_follower_power_cuts                     works  ok in 40 runs, 10 of 10 actions
 driver index_follow::path_follower_power_cuts                     works  ok in 40 runs, 10 of 10 actions
 driver index_follow::before_a_large_window_is_refused             works  refused_enabled
@@ -1334,6 +1361,8 @@ generated feed_text               passed 5000 tests, seed 20261224
 # Tests with a verdict of their own. Every test in the module or the Go package of one that is listed
 # needs a line. A skipped one ran no test.
 test queue_pg::rights::the_batch_worker_needs_all_its_rights_and_no_more  ok
+test queue_pg::rights::a_worker_is_refused_what_is_not_its_own  ok
+test queue_pg::rights::a_producer_needs_its_rights_and_no_more  ok
 test writer_load_pg::the_version_is_that_of_the_rows_that_were_loaded              ok
 test writer_load_pg::raw_snapshots_share_the_loaded_keyset_and_preserve_database_values  ok
 test worker_pg::worker_loop::the_hard_cases_follow_the_model     ok
@@ -1368,6 +1397,7 @@ test worker_pg::stale::a_busy_torrent_is_left_alone_for_a_while  ok
 test worker_pg::stale::only_what_is_written_is_locked_and_no_more_than_it_takes  ok
 test worker_pg::lost_replies::each_commit_can_fail_or_go_unheard  ok
 test worker_pg::start::the_program_takes_no_job_without_its_rights_on_the_filter  ok
+test worker_pg::rights::the_worker_needs_all_its_rights_and_no_more  ok
 # This one does nothing here. The `driver lost_replies::` lines above are for what it does with spock.
 test worker_pg::lost_replies::drive  ok
 
@@ -1674,6 +1704,16 @@ generated whole_crawler  passed 1 tests, seed 20261225
     reached a torrent that appears later; a torrent that is blocked; a torrent that is known
     reached a torrent that is unwelcome; a torrent with metadata in two parts
     reached a torrent with old counts; a torrent with too many files
+generated crawler_lives  passed 1 tests, seed 20261226
+    reached Go saved again after a long outage that had cost it torrents
+    reached Go saved again after a short outage that had cost it torrents
+    reached Go saved the rest in its last life; Go stopped with torrents that were not saved
+    reached Go was killed before a commit; Go was killed before it heard of its commit
+    reached Go was killed with torrents that were not saved
+    reached Rust lost nothing in a long outage; Rust lost nothing in a short outage
+    reached Rust saved the rest in its last life; Rust saved what it had before it stopped
+    reached Rust was killed before a commit; Rust was killed before it heard of its commit
+    reached Rust was killed with torrents that were not saved
 
 [live-go-parity]
 
@@ -1702,6 +1742,8 @@ generated peers_of_a_reply     passed 1000 tests, seed 20261225
     reached 200 at most; more than 200; some twice
 generated turns_to_ask         passed 1000 tests, seed 20261225
     reached at once; nearly refused; refused
+generated nodes_that_are_due   passed 1000 tests, seed 20261225
+    reached all that are due; not those with the lowest IDs; some aren't due; some of those that are due
 
 [lean]
 
@@ -2034,14 +2076,26 @@ harness bitmagnet_dht::inbound::message_proofs::an_ip_without_a_port_costs_nothi
 harness bitmagnet_dht::inbound::message_proofs::an_odd_entry_costs_no_other_address              1 covers
 harness bitmagnet_dht::inbound::message_proofs::three_addresses_of_a_list_come_out_in_order      1 covers
 
-harness bitmagnet_dht::inbound::skip_proofs::a_number_is_a_part_of_the_input                2 covers
-harness bitmagnet_dht::inbound::skip_proofs::a_raw_string_is_a_part_of_the_input            2 covers
 harness bitmagnet_dht::inbound::skip_proofs::a_skipped_dictionary_ends_inside_the_input     2 covers, begin_uncounted for begin_value, any_string for parse_bytes, any_value for skip_generic
 harness bitmagnet_dht::inbound::skip_proofs::a_skipped_list_ends_inside_the_input           2 covers, begin_uncounted for begin_value, any_value for skip_generic
 harness bitmagnet_dht::inbound::skip_proofs::a_skipped_raw_container_ends_inside_the_input  2 covers, begin_uncounted for begin_value, any_value for skip_raw
 harness bitmagnet_dht::inbound::skip_proofs::a_skipped_raw_value_ends_inside_the_input      3 covers, begin_uncounted for begin_value, any_raw_string for parse_raw_bytes, any_raw_container for skip_raw_container
 harness bitmagnet_dht::inbound::skip_proofs::a_skipped_value_ends_inside_the_input          3 covers, any_string for parse_bytes, any_number for parse_integer_raw, any_value for skip_generic_dictionary, any_value for skip_generic_list
-harness bitmagnet_dht::inbound::skip_proofs::a_string_is_a_part_of_the_input                2 covers
+
+harness bitmagnet_dht::inbound::any_message_proofs::a_list_with_one_entry_stays_in_the_message        3 covers, any_entries for each_entry
+harness bitmagnet_dht::inbound::any_message_proofs::a_number_grows_by_a_digit_or_is_none              2 covers
+harness bitmagnet_dht::inbound::any_message_proofs::a_number_of_any_length_stays_in_the_message       2 covers, any_number for parse_decimal_i64, any_raw_integer for parse_integer_raw, any_answer for valid_generic_integer
+harness bitmagnet_dht::inbound::any_message_proofs::a_number_or_a_list_with_one_stays_in_the_message  2 covers, any_only_entry for only_entry, any_integer for parse_integer
+harness bitmagnet_dht::inbound::any_message_proofs::a_raw_string_of_any_length_stays_in_the_message   2 covers, any_length for parse_decimal_usize, any_run for pass_over
+harness bitmagnet_dht::inbound::any_message_proofs::a_run_of_bytes_ends_in_the_message                2 covers
+harness bitmagnet_dht::inbound::any_message_proofs::a_string_of_any_length_stays_in_the_message       2 covers, any_length for parse_decimal_usize, any_run for pass_over
+harness bitmagnet_dht::inbound::any_message_proofs::a_string_or_a_list_with_one_stays_in_the_message  2 covers, any_only_entry for only_entry, any_bytes for parse_bytes
+harness bitmagnet_dht::inbound::any_message_proofs::a_yes_or_no_stays_in_the_message                  2 covers, any_only_entry for only_entry, any_bytes for parse_bytes, any_raw_integer for parse_integer_raw
+harness bitmagnet_dht::inbound::any_message_proofs::an_entry_goes_on_or_the_container_ends            3 covers
+harness bitmagnet_dht::inbound::any_message_proofs::an_id_stays_in_the_message                        2 covers, any_scalar_bytes for parse_scalar_bytes
+harness bitmagnet_dht::inbound::any_message_proofs::any_text_is_a_number_or_not                       2 covers, any_answer for all_digits
+harness bitmagnet_dht::inbound::any_message_proofs::the_entries_of_a_container_end_in_the_message     4 covers
+harness bitmagnet_dht::inbound::any_message_proofs::the_text_of_any_number_stays_in_the_message       2 covers, any_run for pass_over
 
 harness bitmagnet_dht::scrape::proofs::an_index_sets_its_own_bit_and_no_other        4 covers
 harness bitmagnet_dht::scrape::proofs::only_strings_of_256_bytes_are_scrape_filters  3 covers

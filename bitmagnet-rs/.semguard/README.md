@@ -50,7 +50,8 @@ accepted violations.
 
 ## What it doesn't see
 
-- a method that is called on a value, such as `listener.accept()`: only the name of the method is known,
+- a method that is called on a value, such as `listener.accept()`: only the name of the method is known. Where the
+  type matters the compiler has to say it, as in [`checks/pool_calls.py`](../checks/pool_calls.py),
 - some calls inside `tokio::select!`,
 - a name from `use outside::*`, if `outside` isn't one of our crates,
 - SQL.
