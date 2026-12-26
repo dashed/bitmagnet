@@ -1046,14 +1046,14 @@ id = "lock-order"
 part = "Classification and deletion"
 promise = "Transactions that are written with `Write` never wait for each other in a circle"
 owner = ["bitmagnet-rs/crates/bitmagnet-db/src/write.rs", "bitmagnet-rs/crates/bitmagnet-lock-order/src/lib.rs"]
-spec = ["docs/dev/rust-rewrite/spec/lock_order.spock", "bitmagnet-proofs/LockOrder/Spec.lean"]
+spec = ["docs/dev/rust-rewrite/spec/lock_order.spock", "docs/dev/rust-rewrite/spec/deletion_locks.spock", "bitmagnet-proofs/LockOrder/Spec.lean"]
 programs = ["bitmagnet-api", "bitmagnet-processor"]
 levels = [1, 2, 3]
-evidence = ["model lock_order::*", "driver lock_order::*"]
-controls = "In the same campaigns: five models and two drivers without one of the rules. And six bugs of [`lock-order`](spec/planted/lock-order.toml), started by hand: four in the order and in the types, which the compiler has to refuse, and two in how a deletion takes the sources, which deadlock with a scrape."
+evidence = ["model lock_order::*", "driver lock_order::*", "model deletion_locks::*"]
+controls = "In the same campaigns: five models and two drivers without one of the rules. And six bugs of [`lock-order`](spec/planted/lock-order.toml), started by hand: four in the order and in the types, which the compiler has to refuse, and two in how a deletion takes the sources, which deadlock with a scrape. `api-changes` has two more, in the deletion by a user: one waits for a source, and one locks the hints before the torrents."
 state = "The driver takes the steps of the model with real transactions, and reads from PostgreSQL who has what and who waits for whom. Lean accepts the theorem for any number of transactions about the translation of `bitmagnet-lock-order`. **That is no level 5 yet**, because CI doesn't plant bugs that the proof has to refuse."
 by_construction = "Each step names the kind of lock that it may wait for, and the types have no step to an earlier kind or to the same one again. The compiler compares them with the order of `bitmagnet-lock-order`, for every pair of kinds. What a job writes begins after its claim."
-bypasses = "Everybody who begins a transaction in another way: the files under `only_in` of `commit-outcome`. Go's transactions have orders of their own: it writes the sources of a batch of scrapes in the order in which they arrived, without a lock on the torrents. A deletion by the worker or by a user waits for none of those rows. But the first source of a torrent waits for its deletion, by the foreign key, and then the batch fails."
+bypasses = "Everybody who begins a transaction in another way: the files under `only_in` here, but for `write.rs` itself, and those of `commit-outcome`. Go's transactions have orders of their own: it writes the sources of a batch of scrapes in the order in which they arrived, without a lock on the torrents. A deletion by the worker or by a user waits for none of those rows. But the first source of a torrent waits for its deletion, by the foreign key, and then the batch fails. Go's importer has no lock on the torrents whose hints it writes, so a user's deletion can still wait for it in a circle (`known_limit_an_importer_of_go`). Against that importer, torrents first is no better than hints first, only different. PostgreSQL ends one of the two after a second, and either of them starts again, Go's importer at most twice."
 bounds = "Up to three programs with one lock of each of four kinds, and two with two locks of each, in the model."
 missing = "The other writers: only the worker's save and deletion of versions and the changes of the JSON API use it so far. That a statement locks no more than its step says is not checked: foreign keys, triggers and unique indexes lock rows that it doesn't name. Nor that a program that holds a claim, or another transaction, says so with `Write::beside`."
 change = "The list of files that begin a transaction in another way gets shorter with each writer that moves."
@@ -1062,6 +1062,8 @@ accept = "Only `bitmagnet-db` begins a transaction that writes, and CI plants bu
 priority = "P1"
 target = 5
 needs = ["[#239](https://github.com/dashed/bitmagnet/issues/239)", "[#52](https://github.com/dashed/bitmagnet/issues/52)"]
+[guarantee.only_in]
+'\bBoundedTransaction::begin\(' = ["bitmagnet-db/src/write.rs", "bitmagnet-dht-crawler/src/pg_save.rs", "bitmagnet-queue/src/cleanup.rs"]
 
 [[guarantee]]
 id = "deletions"

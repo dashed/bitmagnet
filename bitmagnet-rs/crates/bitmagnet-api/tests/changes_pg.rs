@@ -29,7 +29,7 @@ use bitmagnet_service::{Changes, TorrentAnswer, TorrentQuery, TorrentSearch};
 use drive::Database;
 use futures::FutureExt as _;
 use serde_json::{json, Value};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use tower::ServiceExt as _;
 
 const TEMPLATE_URL: &str = "BITMAGNET_PROCESSOR_TEST_DATABASE_URL";
@@ -636,6 +636,79 @@ async fn a_deletion_and_a_scrape_never_wait_for_each_other() -> Result<()> {
             assert_eq!(deleted, json!({ "deleted": 2 }), "{order:?}");
             assert_eq!(world.rows(NAMES).await, ["torrent 3"]);
         }
+    })
+    .await
+}
+
+/// As Go's importer writes them: it has no lock on the torrents, but the first hint of one shares it, by
+/// the foreign key.
+const HINT: &str = "\
+    INSERT INTO torrent_hints (info_hash, content_type, created_at, updated_at) \
+    SELECT info_hash, 'movie', now(), now() FROM torrents WHERE name = $1 \
+    ON CONFLICT (info_hash) DO UPDATE SET updated_at = now()";
+
+async fn write_hint(connection: &mut PgConnection, torrent: &str) {
+    let written = sqlx::query(HINT).bind(torrent).execute(connection).await;
+    written.expect("PostgreSQL does not end the importer");
+}
+
+/// A request to delete the first two torrents. The second one has a hint.
+async fn first_two(world: &World) -> Value {
+    let mut admin = world.admin.acquire().await.expect("a connection");
+    write_hint(&mut admin, "torrent 2").await;
+    let created = world.rows(CREATED).await;
+    let seen = [1, 2].map(|n| json!({ "infoHash": hash(n), "createdAt": created[n as usize - 1] }));
+    json!({ "torrents": seen })
+}
+
+/// `bug_the_hints_before_the_torrents_beside_go` in `deletion_locks.spock`.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
+async fn a_deletion_has_no_hint_while_it_waits_for_a_torrent() -> Result<()> {
+    with_a_database_set_up("api_delete_and_import", CIRCLES_STAY, async |world| {
+        // The role has no right to lock hints. If it ever gets one, the order still has to be right.
+        world
+            .sql("GRANT SELECT, UPDATE ON torrent_hints TO PUBLIC")
+            .await;
+        let request = first_two(world).await;
+        let mut importer = world.admin.begin().await.expect("begin");
+        write_hint(&mut importer, "torrent 1").await;
+        let imports = async {
+            world.waits(1).await;
+            write_hint(&mut importer, "torrent 2").await;
+            importer.commit().await.expect("commit");
+        };
+        let deletes = world.done("/api/torrents/delete", &request);
+        let (deleted, ()) = tokio::join!(deletes, imports);
+        assert_eq!(deleted, json!({ "deleted": 2 }));
+        assert_eq!(world.rows(NAMES).await, ["torrent 3"]);
+    })
+    .await
+}
+
+/// `known_limit_an_importer_of_go` in `deletion_locks.spock`: the same two hints the other way round.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
+async fn a_deletion_that_meets_an_importer_of_go_starts_again() -> Result<()> {
+    with_a_database("api_delete_and_go", async |world| {
+        let request = first_two(world).await;
+        let mut importer = world.admin.begin().await.expect("begin");
+        // PostgreSQL ends whoever looks first, and this one never looks.
+        sqlx::raw_sql("SET LOCAL deadlock_timeout = '1min'")
+            .execute(&mut *importer)
+            .await
+            .expect("a superuser");
+        write_hint(&mut importer, "torrent 2").await;
+        let imports = async {
+            world.waits(1).await;
+            write_hint(&mut importer, "torrent 1").await;
+            importer.commit().await.expect("commit");
+        };
+        let deletes = world.done("/api/torrents/delete", &request);
+        // Both wait at the same time, and only the end of one of them gets the other one on.
+        let (deleted, (), ()) = tokio::join!(deletes, imports, world.waits(2));
+        assert_eq!(deleted, json!({ "deleted": 2 }));
+        assert_eq!(world.rows(NAMES).await, ["torrent 3"]);
     })
     .await
 }

@@ -160,6 +160,7 @@ edits = [
 ]
 caught_by = [
   { program = "pg", test = "a_change_that_loses_a_deadlock_starts_again", message = "left: 503 right: 404" },
+  { program = "pg", test = "a_deletion_that_meets_an_importer_of_go_starts_again", message = "left: 503 right: 200" },
 ]
 
 [[bugs]]
@@ -213,6 +214,29 @@ edits = [
 ]
 caught_by = [
   { program = "pg", test = "a_deletion_and_a_scrape_never_wait_for_each_other", message = "timed_out" },
+]
+
+[[bugs]]
+name = "a deletion locks the hints before the torrents"
+file = "crates/bitmagnet-blocking/src/seen.rs"
+edits = [
+  { old = """
+    let held = write.step(Torrents, async |transaction, ()| {
+""", new = """
+    let held = write.step(Torrents, async |mut transaction, ()| {
+        let hashes: Vec<_> = seen.keys().map(InfoHash::as_slice).collect();
+        sqlx::query(
+            "SELECT FROM public.torrent_hints WHERE info_hash = ANY($1::bytea[]) \\
+             ORDER BY info_hash FOR UPDATE",
+        )
+        .bind(hashes)
+        .execute(&mut *transaction)
+        .await
+        .map_err(BlockError::Hold)?;
+""" },
+]
+caught_by = [
+  { program = "pg", test = "a_deletion_has_no_hint_while_it_waits_for_a_torrent", message = "timed_out" },
 ]
 
 [[bugs]]

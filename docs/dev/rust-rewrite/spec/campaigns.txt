@@ -616,6 +616,10 @@ model deletion_locks::known_limit_go_has_an_order_of_its_own              deadlo
 model deletion_locks::bug_rows_in_any_order                               deadlock
 model deletion_locks::bug_the_filter_before_a_torrent                     deadlock
 model deletion_locks::bug_the_filter_before_a_torrent_beside_go           deadlock
+model deletion_locks::beside_an_importer                                  ok
+model deletion_locks::bug_the_hints_before_the_torrents                   deadlock
+model deletion_locks::bug_the_hints_before_the_torrents_beside_go         deadlock
+model deletion_locks::known_limit_an_importer_of_go                       deadlock
 
 model lock_order::ordered                             ok
 model lock_order::ordered_three_kinds                 ok
