@@ -75,6 +75,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [Each search for torrents or files gets one answer in time, an error is never an empty page, and a path index that recovered is asked again](#search-answers) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [The list of the queue jobs has each job that was asked for once, in the order that was asked for, and counts those of every queue](#queue-job-list) | L3 | L3 | P2 |
 | Search and storage | [How many jobs and torrents the API says there were in a minute, an hour or a day is what the database has](#counts-over-time) | none | L3 | P2 |
+| Search and storage | [A search for files or paths shows what the indexes and the database have, each file once and in the order that was asked for, and says so if more files match than it can show](#file-search) | none | L3 | P2 |
 | Search and storage | [A server says `up` only of what was up a short time ago, and answers in time, whatever PostgreSQL and the other servers do](#server-health) | L1, L2, L3 | L3 | P2 |
 | Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes](#search-pages) | none | L3 | P2 |
 | Search and storage | [A read with two statements gets the first answer that comes and leaves neither running, and slow reads don't take the connections from each other](#second-statement) | L1, L2, L3 | L5 | P2 |
@@ -1041,6 +1042,23 @@ How many jobs and torrents the API says there were in a minute, an hour or a day
 - **Architecture:** None.
 - **Way to L3:** Ephyra, against Go's server.
 - **Done when:** The bugs in `planted/metrics.toml` are noticed.
+
+### file-search
+
+A search for files or paths shows what the indexes and the database have, each file once and in the order that was asked for, and says so if more files match than it can show.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/files.rs`, `bitmagnet-rs/crates/bitmagnet-service/src/file_index.rs`, `bitmagnet-rs/crates/bitmagnet-search-serve/src/composer.rs`
+- **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
+- **Ways around it:** none known
+- **Now:** none. **No level yet**: neither this comparison nor the list `planted/files.toml` has run.
+- **Evidence:** `generated file_search_parity`, `test go_parity::files::both_find_the_same_files`
+- **Asks the real server for:** `POST /api/files/search`, `POST /api/files/paths/search`, `POST /api/files/paths/suggest`
+- **Refused:** 8 bugs planted in the code by [`planted/files.toml`](spec/planted/files.toml), when somebody starts them
+- **Bounds:** 300 generated databases with up to four torrents, some more that only the indexes still know, and four searches each, on the real servers, beside Go's. The two indexes are stand-ins that have the generated files. A search can show 500 files, and eight in this comparison.
+- **Missing:** No model, because this only reads. What happens when an index is slow or away belongs to `search-answers`. What the real indexes find is not compared here.
+- **Architecture:** None.
+- **Way to L3:** Ephyra, against Go's server.
+- **Done when:** The bugs in `planted/files.toml` are noticed.
 
 ### server-health
 

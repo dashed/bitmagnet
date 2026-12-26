@@ -1341,6 +1341,27 @@ target = 3
 "test go_parity::metrics::both_count_the_same" = ["POST /api/queue/metrics", "POST /api/torrents/metrics"]
 
 [[guarantee]]
+id = "file-search"
+part = "Search and storage"
+promise = "A search for files or paths shows what the indexes and the database have, each file once and in the order that was asked for, and says so if more files match than it can show"
+owner = ["bitmagnet-rs/crates/bitmagnet-service/src/files.rs", "bitmagnet-rs/crates/bitmagnet-service/src/file_index.rs", "bitmagnet-rs/crates/bitmagnet-search-serve/src/composer.rs"]
+programs = ["bitmagnet-api", "bitmagnet-graphql"]
+levels = []
+evidence = ["generated file_search_parity", "test go_parity::files::both_find_the_same_files"]
+planted = ["planted/files.toml"]
+state = "**No level yet**: neither this comparison nor the list `planted/files.toml` has run."
+bounds = "300 generated databases with up to four torrents, some more that only the indexes still know, and four searches each, on the real servers, beside Go's. The two indexes are stand-ins that have the generated files. A search can show 500 files, and eight in this comparison."
+missing = "No model, because this only reads. What happens when an index is slow or away belongs to `search-answers`. What the real indexes find is not compared here."
+change = "None."
+technique = "Ephyra, against Go's server."
+accept = "The bugs in `planted/files.toml` are noticed."
+priority = "P2"
+target = 3
+[guarantee.asks]
+"generated file_search_parity" = ["POST /api/files/search", "POST /api/files/paths/search", "POST /api/files/paths/suggest"]
+"test go_parity::files::both_find_the_same_files" = ["POST /api/files/search", "POST /api/files/paths/search", "POST /api/files/paths/suggest"]
+
+[[guarantee]]
 id = "server-health"
 part = "Search and storage"
 promise = "A server says `up` only of what was up a short time ago, and answers in time, whatever PostgreSQL and the other servers do"
