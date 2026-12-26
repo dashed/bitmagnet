@@ -693,7 +693,8 @@ impl Composer {
     /// This is the Rust port of Go's `visitMatchingFiles`. Collapse, file rows,
     /// and typeahead all share this path so none can bypass the candidate,
     /// per-torrent, chunk, retained, concurrency, or whole-route bounds.
-    /// The files that match, of the torrents that the index names first.
+    /// The files that match, of the torrents that the index names first. Those of one torrent are in the
+    /// order of their paths, as in Go.
     async fn collect_matching_files(
         &self,
         filters: &Filters,
@@ -786,7 +787,7 @@ impl Composer {
                         break 'refine;
                     }
                 };
-                let files = decoded.files;
+                let mut files = decoded.files;
                 let file_count = u64::try_from(files.len()).unwrap_or(u64::MAX);
                 if file_count > file_cap {
                     if let Some(metrics) = &self.metrics {
@@ -807,6 +808,10 @@ impl Composer {
                 item.torrent.files_data = None;
                 item.refine_files.clear();
                 let item = Arc::new(item);
+                files.sort_unstable_by(|left, right| {
+                    let compared = left.path.cmp(&right.path);
+                    compared.then(left.index.cmp(&right.index))
+                });
                 for file in files {
                     if Instant::now() >= deadline {
                         cap = RefineCap::Deadline;
@@ -3137,10 +3142,16 @@ mod tests {
                         file(2, "a/Movie.mkv", "mkv", 1),
                     ],
                 ),
-                item_with_files(2, vec![file(0, "b/movie.mkv", "mkv", 2)]),
+                item_with_files(
+                    2,
+                    vec![
+                        file(0, "c/movie.mkv", "mkv", 2),
+                        file(1, "b/movie.mkv", "mkv", 2),
+                    ],
+                ),
                 item_with_files(3, vec![file(0, "a/Movie.mkv", "mkv", 3)]),
             ],
-            HashMap::from([(id(1), 3), (id(2), 1), (id(3), 1)]),
+            HashMap::from([(id(1), 3), (id(2), 2), (id(3), 1)]),
         ));
         let mut cfg = config();
         cfg.max_chunk_torrents = 1;
@@ -3160,10 +3171,9 @@ mod tests {
 
         let (PathGroups { groups, .. }, missing) = served(answer);
         assert_eq!(missing, []);
-        assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0].path, "a/Movie.mkv");
+        let paths: Vec<_> = groups.iter().map(|group| group.path.as_str()).collect();
+        assert_eq!(paths, ["a/Movie.mkv", "b/movie.mkv", "c/movie.mkv"]);
         assert_eq!(groups[0].info_hashes, vec![id(1), id(3)]);
-        assert_eq!(groups[1].path, "b/movie.mkv");
         assert_eq!(groups[1].info_hashes, vec![id(2)]);
     }
 
@@ -3192,7 +3202,8 @@ mod tests {
 
         let (suggestions, missing) = served(answer);
         assert_eq!(missing, []);
-        assert_eq!(suggestions, vec!["Inception", "Interstellar"]);
+        // Capital letters come first.
+        assert_eq!(suggestions, vec!["INCEPTION", "Interstellar"]);
         assert_eq!(
             next_path_segment("Movies/", "Movies/Inception/movie.mkv"),
             Some("Inception".to_owned())
