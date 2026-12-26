@@ -21,11 +21,11 @@ set_option maxRecDepth 2048
 namespace bitmagnet_save_tries
 
 /-- [bitmagnet_save_tries::TRIES]
-    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 55:0-55:21 -/
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 58:0-58:21 -/
 @[global_simps, irreducible] def TRIES : Std.U32 := 3#u32
 
 /-- [bitmagnet_save_tries::Answer]
-    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 62:0-74:1
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 65:0-77:1
     Visibility: public -/
 @[discriminant isize]
 inductive Answer where
@@ -37,13 +37,13 @@ inductive Answer where
 | Unknown : Answer
 
 /-- [bitmagnet_save_tries::{impl core::clone::Clone for bitmagnet_save_tries::Answer}::clone]:
-    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 61:9-61:14
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 64:9-64:14
     Visibility: public -/
 def Answer.Insts.CoreCloneClone.clone (self : Answer) : Result Answer := do
   ok self
 
 /-- [bitmagnet_save_tries::{impl core::cmp::PartialEq<bitmagnet_save_tries::Answer> for bitmagnet_save_tries::Answer}::eq]:
-    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 61:29-61:38
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 64:29-64:38
     Visibility: public -/
 def Answer.Insts.CoreCmpPartialEqAnswer.eq
   (self : Answer) (other : Answer) : Result Bool := do
@@ -52,7 +52,7 @@ def Answer.Insts.CoreCmpPartialEqAnswer.eq
   ok (self1 = other1)
 
 /-- [bitmagnet_save_tries::End]
-    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 78:0-86:1
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 81:0-89:1
     Visibility: public -/
 @[discriminant isize]
 inductive End where
@@ -62,13 +62,13 @@ inductive End where
 | Unknown : End
 
 /-- [bitmagnet_save_tries::{impl core::clone::Clone for bitmagnet_save_tries::End}::clone]:
-    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 77:9-77:14
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 80:9-80:14
     Visibility: public -/
 def End.Insts.CoreCloneClone.clone (self : End) : Result End := do
   ok self
 
 /-- [bitmagnet_save_tries::{impl core::cmp::PartialEq<bitmagnet_save_tries::End> for bitmagnet_save_tries::End}::eq]:
-    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 77:29-77:38
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 80:29-80:38
     Visibility: public -/
 def End.Insts.CoreCmpPartialEqEnd.eq
   (self : End) (other : End) : Result Bool := do
@@ -81,42 +81,65 @@ def End.Insts.CoreCmpPartialEqEnd.eq
 @[reducible]
 def maybe_saved.MaybeSaved := Bool
 
-/-- [bitmagnet_save_tries::Current]
-    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 90:0-95:1 -/
-structure Current where
+/-- [bitmagnet_save_tries::Part]
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 93:0-96:1 -/
+structure Part where
   items : Std.U64
   maybe_saved : maybe_saved.MaybeSaved
-  failed : Std.U32
+
+/-- [bitmagnet_save_tries::{impl core::clone::Clone for bitmagnet_save_tries::Part}::clone]:
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 92:9-92:14
+    Visibility: public -/
+def Part.Insts.CoreCloneClone.clone (self : Part) : Result Part := do
+  ok self
+
+/-- Trait implementation: [bitmagnet_save_tries::{impl core::clone::Clone for bitmagnet_save_tries::Part}]
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 92:9-92:14 -/
+@[reducible]
+def Part.Insts.CoreCloneClone : core.clone.Clone Part := {
+  clone := Part.Insts.CoreCloneClone.clone
+}
 
 /-- [bitmagnet_save_tries::maybe_saved::{bitmagnet_save_tries::maybe_saved::MaybeSaved}::no]:
     Source: 'crates/bitmagnet-save-tries/src/maybe_saved.rs', lines 12:4-14:5 -/
 def maybe_saved.MaybeSaved.no : Result maybe_saved.MaybeSaved := do
   ok false
 
-/-- [bitmagnet_save_tries::{bitmagnet_save_tries::Current}::new]:
-    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 98:4-104:5 -/
-def Current.new (items : Std.U64) : Result Current := do
+/-- [bitmagnet_save_tries::{bitmagnet_save_tries::Part}::new]:
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 100:4-105:5 -/
+def Part.new (items : Std.U64) : Result Part := do
   let ms ← maybe_saved.MaybeSaved.no
-  ok { items, maybe_saved := ms, failed := 0#u32 }
+  ok { items, maybe_saved := ms }
+
+/-- [bitmagnet_save_tries::Current]
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 110:0-114:1 -/
+structure Current where
+  part : Part
+  failed : Std.U32
+
+/-- [bitmagnet_save_tries::{bitmagnet_save_tries::Current}::new]:
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 117:4-119:5 -/
+def Current.new (part : Part) : Result Current := do
+  ok { part, failed := 0#u32 }
 
 /-- [bitmagnet_save_tries::Trying]
-    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 110:0-116:1
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 125:0-131:1
     Visibility: public -/
 structure Trying where
   current : Current
-  «open» : Array Std.U64 65#usize
+  «open» : Array Part 65#usize
   are_open : Std.Usize
   may_be_saved_twice : Bool
 
 /-- [bitmagnet_save_tries::Asking]
-    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 121:0-125:1
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 136:0-140:1
     Visibility: public -/
 structure Asking where
   trying : Trying
   was_too_much : Bool
 
 /-- [bitmagnet_save_tries::Next]
-    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 139:0-147:1
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 154:0-162:1
     Visibility: public -/
 @[discriminant isize]
 inductive Next where
@@ -125,7 +148,7 @@ inductive Next where
 | Ended : End → Option Trying → Next
 
 /-- [bitmagnet_save_tries::Step]
-    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 130:0-134:1
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 145:0-149:1
     Visibility: public -/
 @[discriminant isize]
 inductive Step where
@@ -133,19 +156,21 @@ inductive Step where
 | Go : Next → Step
 
 /-- [bitmagnet_save_tries::{bitmagnet_save_tries::Trying}::new]:
-    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 152:4-159:5
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 167:4-174:5
     Visibility: public -/
 def Trying.new
   (items : Std.U64) (may_be_saved_twice : Bool) : Result Trying := do
-  let c ← Current.new items
-  let a := Array.repeat 65#usize 0#u64
+  let p ← Part.new items
+  let c ← Current.new p
+  let p1 ← Part.new 0#u64
+  let a := Array.repeat 65#usize p1
   ok { current := c, «open» := a, are_open := 0#usize, may_be_saved_twice }
 
 /-- [bitmagnet_save_tries::{bitmagnet_save_tries::Trying}::items]:
-    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 162:4-164:5
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 177:4-179:5
     Visibility: public -/
 def Trying.items (self : Trying) : Result Std.U64 := do
-  ok self.current.items
+  ok self.current.part.items
 
 /-- [bitmagnet_save_tries::maybe_saved::{bitmagnet_save_tries::maybe_saved::MaybeSaved}::get]:
     Source: 'crates/bitmagnet-save-tries/src/maybe_saved.rs', lines 25:4-27:5 -/
@@ -154,9 +179,9 @@ def maybe_saved.MaybeSaved.get
   ok self
 
 /-- [bitmagnet_save_tries::{bitmagnet_save_tries::Trying}::maybe_saved]:
-    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 167:4-169:5 -/
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 182:4-184:5 -/
 def Trying.maybe_saved (self : Trying) : Result Bool := do
-  maybe_saved.MaybeSaved.get self.current.maybe_saved
+  maybe_saved.MaybeSaved.get self.current.part.maybe_saved
 
 /-- [bitmagnet_save_tries::maybe_saved::{bitmagnet_save_tries::maybe_saved::MaybeSaved}::after]:
     Source: 'crates/bitmagnet-save-tries/src/maybe_saved.rs', lines 16:4-23:5 -/
@@ -173,117 +198,255 @@ def maybe_saved.MaybeSaved.after
   | Answer.Unknown => ok true
 
 /-- [bitmagnet_save_tries::{bitmagnet_save_tries::Trying}::ended]:
-    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 249:4-259:5 -/
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 253:4-263:5 -/
 def Trying.ended (self : Trying) («end» : End) : Result Next := do
   if self.are_open = 0#usize
   then ok (Next.Ended «end» none)
   else
     let i ← self.are_open - 1#usize
-    let i1 ← Array.index_usize self.open i
-    let c ← Current.new i1
+    let p ← Array.index_usize self.open i
+    let c ← Current.new p
     ok (Next.Ended «end» (some { self with current := c, are_open := i }))
 
+/-- [bitmagnet_save_tries::{bitmagnet_save_tries::Trying}::given_up]:
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 244:4-251:5 -/
+def Trying.given_up (self : Trying) («end» : End) : Result Next := do
+  let b ← Trying.maybe_saved self
+  let end1 ← if b
+               then ok End.Unknown
+               else ok «end»
+  Trying.ended self end1
+
 /-- [bitmagnet_save_tries::{bitmagnet_save_tries::Trying}::blamed]:
-    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 234:4-247:5 -/
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 222:4-241:5 -/
 def Trying.blamed (self : Trying) : Result Next := do
-  if self.current.items <= 1#u64
-  then Trying.ended self End.Rejected
+  if self.current.part.items <= 1#u64
+  then Trying.given_up self End.Rejected
   else
-    let first ← self.current.items / 2#u64
-    let i ← self.current.items - first
-    let a ← Array.update self.open self.are_open i
+    let first ← self.current.part.items / 2#u64
+    let i ← self.current.part.items - first
+    let a ←
+      Array.update self.open self.are_open
+        { self.current.part with items := i }
     let i1 ← self.are_open + 1#usize
-    let c ← Current.new first
+    let c ← Current.new { self.current.part with items := first }
     ok (Next.Halve { self with current := c, «open» := a, are_open := i1 }
       first)
 
 /-- [bitmagnet_save_tries::{bitmagnet_save_tries::Trying}::asks]:
-    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 226:4-231:5 -/
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 214:4-219:5 -/
 def Trying.asks (self : Trying) (was_too_much : Bool) : Result Step := do
   ok (Step.Ask { trying := self, was_too_much })
 
 /-- [bitmagnet_save_tries::{bitmagnet_save_tries::Trying}::waits]:
-    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 219:4-224:5 -/
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 207:4-212:5 -/
 def Trying.waits (self : Trying) : Result Next := do
   ok (Next.Again self true)
 
-/-- [bitmagnet_save_tries::{bitmagnet_save_tries::Trying}::answered_for_sure]:
-    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 203:4-217:5 -/
-def Trying.answered_for_sure
-  (self : Trying) (answer : Answer) : Result Step := do
-  match answer with
-  | Answer.Saved => let n ← Trying.ended self End.Saved
-                    ok (Step.Go n)
-  | Answer.Busy => let n ← Trying.waits self
-                   ok (Step.Go n)
-  | Answer.Rejected => let n ← Trying.blamed self
-                       ok (Step.Go n)
-  | Answer.TooMuch =>
-    if self.current.items > 1#u64
-    then let n ← Trying.blamed self
-         ok (Step.Go n)
-    else Trying.asks self true
-  | Answer.Failed => Trying.asks self false
-  | Answer.Unknown => Trying.asks self false
-
-/-- [bitmagnet_save_tries::{bitmagnet_save_tries::Trying}::answered_in_doubt]:
-    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 182:4-200:5 -/
-def Trying.answered_in_doubt
-  (self : Trying) (answer : Answer) : Result Step := do
-  match answer with
-  | Answer.Saved => let n ← Trying.ended self End.Saved
-                    ok (Step.Go n)
-  | Answer.Busy =>
-    if self.may_be_saved_twice
-    then let n ← Trying.waits self
-         ok (Step.Go n)
-    else let n ← Trying.ended self End.Unknown
-         ok (Step.Go n)
-  | Answer.Rejected =>
-    if self.may_be_saved_twice
-    then Trying.asks self false
-    else let n ← Trying.ended self End.Unknown
-         ok (Step.Go n)
-  | Answer.TooMuch =>
-    if self.may_be_saved_twice
-    then Trying.asks self false
-    else let n ← Trying.ended self End.Unknown
-         ok (Step.Go n)
-  | Answer.Failed =>
-    if self.may_be_saved_twice
-    then Trying.asks self false
-    else let n ← Trying.ended self End.Unknown
-         ok (Step.Go n)
-  | Answer.Unknown =>
-    if self.may_be_saved_twice
-    then Trying.asks self false
-    else let n ← Trying.ended self End.Unknown
-         ok (Step.Go n)
-
 /-- [bitmagnet_save_tries::{bitmagnet_save_tries::Trying}::answered]:
-    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 172:4-179:5
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 187:4-205:5
     Visibility: public -/
 def Trying.answered (self : Trying) (answer : Answer) : Result Step := do
-  let ms ← maybe_saved.MaybeSaved.after self.current.maybe_saved answer
+  let ms ← maybe_saved.MaybeSaved.after self.current.part.maybe_saved answer
   let b ←
     Trying.maybe_saved
-      { self with current := { self.current with maybe_saved := ms } }
-  if b
-  then
-    Trying.answered_in_doubt
-      { self with current := { self.current with maybe_saved := ms } } answer
-  else
-    Trying.answered_for_sure
-      { self with current := { self.current with maybe_saved := ms } } answer
+      {
+        self
+          with
+          current :=
+            {
+              self.current
+                with
+                part := { self.current.part with maybe_saved := ms }
+            }
+      }
+  let is_enough ← if b
+                    then ok (¬ self.may_be_saved_twice)
+                    else ok false
+  match answer with
+  | Answer.Saved =>
+    let n ←
+      Trying.ended
+        {
+          self
+            with
+            current :=
+              {
+                self.current
+                  with
+                  part := { self.current.part with maybe_saved := ms }
+              }
+        } End.Saved
+    ok (Step.Go n)
+  | Answer.Busy =>
+    if is_enough
+    then
+      let n ←
+        Trying.ended
+          {
+            self
+              with
+              current :=
+                {
+                  self.current
+                    with
+                    part := { self.current.part with maybe_saved := ms }
+                }
+          } End.Unknown
+      ok (Step.Go n)
+    else
+      let n ←
+        Trying.waits
+          {
+            self
+              with
+              current :=
+                {
+                  self.current
+                    with
+                    part := { self.current.part with maybe_saved := ms }
+                }
+          }
+      ok (Step.Go n)
+  | Answer.Rejected =>
+    if is_enough
+    then
+      let n ←
+        Trying.ended
+          {
+            self
+              with
+              current :=
+                {
+                  self.current
+                    with
+                    part := { self.current.part with maybe_saved := ms }
+                }
+          } End.Unknown
+      ok (Step.Go n)
+    else
+      let n ←
+        Trying.blamed
+          {
+            self
+              with
+              current :=
+                {
+                  self.current
+                    with
+                    part := { self.current.part with maybe_saved := ms }
+                }
+          }
+      ok (Step.Go n)
+  | Answer.TooMuch =>
+    if is_enough
+    then
+      let n ←
+        Trying.ended
+          {
+            self
+              with
+              current :=
+                {
+                  self.current
+                    with
+                    part := { self.current.part with maybe_saved := ms }
+                }
+          } End.Unknown
+      ok (Step.Go n)
+    else
+      if self.current.part.items > 1#u64
+      then
+        let n ←
+          Trying.blamed
+            {
+              self
+                with
+                current :=
+                  {
+                    self.current
+                      with
+                      part := { self.current.part with maybe_saved := ms }
+                  }
+            }
+        ok (Step.Go n)
+      else
+        Trying.asks
+          {
+            self
+              with
+              current :=
+                {
+                  self.current
+                    with
+                    part := { self.current.part with maybe_saved := ms }
+                }
+          } true
+  | Answer.Failed =>
+    if is_enough
+    then
+      let n ←
+        Trying.ended
+          {
+            self
+              with
+              current :=
+                {
+                  self.current
+                    with
+                    part := { self.current.part with maybe_saved := ms }
+                }
+          } End.Unknown
+      ok (Step.Go n)
+    else
+      Trying.asks
+        {
+          self
+            with
+            current :=
+              {
+                self.current
+                  with
+                  part := { self.current.part with maybe_saved := ms }
+              }
+        } false
+  | Answer.Unknown =>
+    if is_enough
+    then
+      let n ←
+        Trying.ended
+          {
+            self
+              with
+              current :=
+                {
+                  self.current
+                    with
+                    part := { self.current.part with maybe_saved := ms }
+                }
+          } End.Unknown
+      ok (Step.Go n)
+    else
+      Trying.asks
+        {
+          self
+            with
+            current :=
+              {
+                self.current
+                  with
+                  part := { self.current.part with maybe_saved := ms }
+              }
+        } false
 
 /-- [bitmagnet_save_tries::{bitmagnet_save_tries::Asking}::answered]:
-    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 264:4-287:5
+    Source: 'crates/bitmagnet-save-tries/src/lib.rs', lines 268:4-287:5
     Visibility: public -/
 def Asking.answered (self : Asking) (can_save : Bool) : Result Next := do
   if can_save
   then
     if self.was_too_much
-    then Trying.ended self.trying End.TooSlow
+    then Trying.given_up self.trying End.TooSlow
     else
       let i ← self.trying.current.failed + 1#u32
       if i < TRIES
@@ -295,28 +458,12 @@ def Asking.answered (self : Asking) (can_save : Bool) : Result Next := do
               current := { self.trying.current with failed := i }
           } false)
       else
-        let b ←
-          Trying.maybe_saved
-            {
-              self.trying
-                with
-                current := { self.trying.current with failed := i }
-            }
-        if b
-        then
-          Trying.ended
-            {
-              self.trying
-                with
-                current := { self.trying.current with failed := i }
-            } End.Unknown
-        else
-          Trying.blamed
-            {
-              self.trying
-                with
-                current := { self.trying.current with failed := i }
-            }
+        Trying.blamed
+          {
+            self.trying
+              with
+              current := { self.trying.current with failed := i }
+          }
   else Trying.waits self.trying
 
 /-- [bitmagnet_save_tries::maybe_saved::{impl core::clone::Clone for bitmagnet_save_tries::maybe_saved::MaybeSaved}::clone]:

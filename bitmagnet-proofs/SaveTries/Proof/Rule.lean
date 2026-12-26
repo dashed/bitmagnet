@@ -32,20 +32,24 @@ theorem failures_after (p : Part α) (now : Try) :
     { p with past := now :: p.past }.failures = p.failures + now.counts.toNat := by
   rw [failures_eq, failures_eq]; exact count_one _ _
 
+/-- How an item ends that is given up. -/
+theorem given_up_cases (p : Part α) (why : End) :
+    p.maybeSaved = true ∧ p.givenUp why = .ends .unknown ∨ p.maybeSaved = false ∧ p.givenUp why = .ends why := by
+  unfold givenUp
+  cases p.maybeSaved <;> simp
+
 /-- Which line of the rule applies, and when. -/
 inductive Line (p : Part α) (twice : Bool) (now : Try) : Next → Prop
   | saved (a : now.answer = .saved) : Line p twice now (.ends .saved)
   | once (a : now.answer ≠ .saved) (d : p.maybeSaved = true) (t : twice = false) : Line p twice now (.ends .unknown)
   | busy (a : now.answer = .busy) : Line p twice now (.again true)
-  | refused (a : now.answer = .rejected) (d : p.maybeSaved = false) : Line p twice now p.blamed
-  | tooMuch (a : now.answer = .tooMuch) (d : p.maybeSaved = false) (n : 1 < p.items.length) : Line p twice now .halve
+  | refused (a : now.answer = .rejected) : Line p twice now p.blamed
+  | tooMuch (a : now.answer = .tooMuch) (n : 1 < p.items.length) : Line p twice now .halve
   | cannot (a : now.answer ≠ .saved) (b : now.answer ≠ .busy) (c : now.canSave = false) : Line p twice now (.again true)
-  | tooSlow (a : now.answer = .tooMuch) (d : p.maybeSaved = false) (n : p.items.length ≤ 1) (c : now.canSave = true) :
-      Line p twice now (.ends .tooSlow)
+  | tooSlow (a : now.answer = .tooMuch) (n : p.items.length ≤ 1) (c : now.canSave = true) :
+      Line p twice now (p.givenUp .tooSlow)
   | more (a : now.answer ≠ .saved) (c : now.canSave = true) (f : p.failures < tries) : Line p twice now (.again false)
-  | unsure (a : now.answer ≠ .saved) (d : p.maybeSaved = true) (c : now.canSave = true) :
-      Line p twice now (.ends .unknown)
-  | enough (a : now.answer ≠ .saved) (d : p.maybeSaved = false) (c : now.canSave = true) : Line p twice now p.blamed
+  | enough (a : now.answer ≠ .saved) (c : now.canSave = true) : Line p twice now p.blamed
 
 theorem line (p : Part α) (twice : Bool) (now : Try) : Line p twice now (p.next twice now) := by
   unfold next
@@ -58,11 +62,11 @@ theorem line (p : Part α) (twice : Bool) (now : Try) : Line p twice now (p.next
   by_cases c : now.answer = .busy
   · rw [ite_eq_left c]; exact .busy c
   rw [ite_eq_right c]
-  by_cases d : ¬p.maybeSaved = true ∧ now.answer = .rejected
-  · rw [ite_eq_left d]; exact .refused d.2 (Bool.eq_false_iff.2 d.1)
+  by_cases d : now.answer = .rejected
+  · rw [ite_eq_left d]; exact .refused d
   rw [ite_eq_right d]
-  by_cases e : ¬p.maybeSaved = true ∧ now.answer = .tooMuch ∧ 1 < p.items.length
-  · rw [ite_eq_left e]; exact .tooMuch e.2.1 (Bool.eq_false_iff.2 e.1) e.2.2
+  by_cases e : now.answer = .tooMuch ∧ 1 < p.items.length
+  · rw [ite_eq_left e]; exact .tooMuch e.1 e.2
   rw [ite_eq_right e]
   by_cases f : ¬now.canSave = true
   · rw [ite_eq_left f]; exact .cannot a c (Bool.eq_false_iff.2 f)
@@ -70,37 +74,57 @@ theorem line (p : Part α) (twice : Bool) (now : Try) : Line p twice now (p.next
   have f : now.canSave = true := by cases h : now.canSave with
     | true => rfl
     | false => exact absurd (by rw [h]; exact Bool.false_ne_true) f
-  by_cases g : ¬p.maybeSaved = true ∧ now.answer = .tooMuch
-  · rw [ite_eq_left g]
-    exact .tooSlow g.2 (Bool.eq_false_iff.2 g.1) (Nat.le_of_not_lt fun n => e ⟨g.1, g.2, n⟩) f
+  by_cases g : now.answer = .tooMuch
+  · rw [ite_eq_left g]; exact .tooSlow g (Nat.le_of_not_lt fun n => e ⟨g, n⟩) f
   rw [ite_eq_right g]
   by_cases l : p.failures < tries
   · rw [ite_eq_left l]; exact .more a f l
-  rw [ite_eq_right l]
-  by_cases m : p.maybeSaved = true
-  · rw [ite_eq_left m]; exact .unsure a m f
-  · rw [ite_eq_right m]; exact .enough a (Bool.eq_false_iff.2 m) f
+  · rw [ite_eq_right l]; exact .enough a f
 
 /-- The two ends of a part that is to blame. -/
 theorem blamed_cases (p : Part α) :
-    p.items.length ≤ 1 ∧ p.blamed = .ends .rejected ∨ 1 < p.items.length ∧ p.blamed = .halve := by
+    p.items.length ≤ 1 ∧ p.blamed = p.givenUp .rejected ∨ 1 < p.items.length ∧ p.blamed = .halve := by
   unfold blamed
   by_cases n : p.items.length ≤ 1
   · rw [ite_eq_left n]; exact .inl ⟨n, rfl⟩
   · rw [ite_eq_right n]; exact .inr ⟨Nat.lt_of_not_le n, rfl⟩
 
+/-- What the rule says is one of these. -/
+theorem what_follows (p : Part α) (twice : Bool) (now : Try) :
+    (∃ b, p.next twice now = .again b ∧ (now.counts = false ∨ p.failures < tries)) ∨
+    (p.next twice now = .halve ∧ 1 < p.items.length) ∨
+    (p.next twice now = .ends .saved ∧ now.answer = .saved) ∨
+    (p.next twice now = .ends .unknown ∧ p.maybeSaved = true ∧ twice = false ∧ now.answer ≠ .saved) ∨
+    (∃ why, p.next twice now = p.givenUp why ∧ (why = .rejected ∨ why = .tooSlow) ∧ now.answer ≠ .saved ∧
+      p.items.length ≤ 1 ∧ (now.answer = .rejected ∨ now.canSave = true)) := by
+  have l := line p twice now
+  generalize p.next twice now = n at l
+  have fault (a : now.answer ≠ .saved) (c : now.answer = .rejected ∨ now.canSave = true) :
+      (p.blamed = .halve ∧ 1 < p.items.length) ∨ ∃ why, p.blamed = p.givenUp why ∧ (why = .rejected ∨ why = .tooSlow) ∧
+        now.answer ≠ .saved ∧ p.items.length ≤ 1 ∧ (now.answer = .rejected ∨ now.canSave = true) := by
+    rcases blamed_cases p with ⟨n, h⟩ | ⟨n, h⟩
+    · exact .inr ⟨.rejected, h, .inl rfl, a, n, c⟩
+    · exact .inl ⟨h, n⟩
+  cases l with
+  | saved a => exact .inr (.inr (.inl ⟨rfl, a⟩))
+  | once a d t => exact .inr (.inr (.inr (.inl ⟨rfl, d, t, a⟩)))
+  | busy a => exact .inl ⟨true, rfl, .inl (by simp [Try.counts, a])⟩
+  | cannot _ _ c => exact .inl ⟨true, rfl, .inl (by simp [Try.counts, c])⟩
+  | more _ _ f => exact .inl ⟨false, rfl, .inr f⟩
+  | tooMuch _ n => exact .inr (.inl ⟨rfl, n⟩)
+  | tooSlow a n c => exact .inr (.inr (.inr (.inr ⟨.tooSlow, rfl, .inr rfl, (by rw [a]; intro e; cases e), n, .inr c⟩)))
+  | refused a =>
+    exact (fault (by rw [a]; intro e; cases e) (.inl a)).elim (fun h => .inr (.inl h)) fun h => .inr (.inr (.inr (.inr h)))
+  | enough a c => exact (fault a (.inr c)).elim (fun h => .inr (.inl h)) fun h => .inr (.inr (.inr (.inr h)))
+
 /-- If the part is tried again, the last try didn't count, or it may fail once more. -/
 theorem again_open {b : Bool} (h : p.next twice now = .again b) : now.counts = false ∨ p.failures < tries := by
-  have l := line p twice now
-  rw [h] at l
-  generalize e : Next.again b = n at l
-  cases l with
-  | busy a => left; simp [Try.counts, a]
-  | cannot _ _ c => left; simp [Try.counts, c]
-  | more _ _ f => exact .inr f
-  | refused => rcases blamed_cases p with ⟨_, h⟩ | ⟨_, h⟩ <;> (rw [h] at e; cases e)
-  | enough => rcases blamed_cases p with ⟨_, h⟩ | ⟨_, h⟩ <;> (rw [h] at e; cases e)
-  | _ => cases e
+  rcases what_follows p twice now with ⟨_, _, o⟩ | ⟨e, _⟩ | ⟨e, _⟩ | ⟨e, _⟩ | ⟨why, e, _⟩
+  · exact o
+  · rw [h] at e; cases e
+  · rw [h] at e; cases e
+  · rw [h] at e; cases e
+  · rw [h] at e; rcases given_up_cases p why with ⟨_, g⟩ | ⟨_, g⟩ <;> (rw [g] at e; cases e)
 
 theorem again_left {b : Bool} (h : { p with past := now :: p.past }.next twice now = .again b)
     (o : p.failures < tries) : { p with past := now :: p.past }.failures < tries := by
@@ -109,33 +133,28 @@ theorem again_left {b : Bool} (h : { p with past := now :: p.past }.next twice n
   · exact e
 
 theorem halve_len (h : p.next twice now = .halve) : 1 < p.items.length := by
-  have l := line p twice now
-  rw [h] at l
-  generalize e : Next.halve = n at l
-  cases l with
-  | tooMuch _ _ n => exact n
-  | refused => rcases blamed_cases p with ⟨_, h⟩ | ⟨n, _⟩; · (rw [h] at e; cases e)
-               exact n
-  | enough => rcases blamed_cases p with ⟨_, h⟩ | ⟨n, _⟩; · (rw [h] at e; cases e)
-              exact n
-  | _ => cases e
+  rcases what_follows p twice now with ⟨_, e, _⟩ | ⟨_, n⟩ | ⟨e, _⟩ | ⟨e, _⟩ | ⟨why, e, _⟩
+  · rw [h] at e; cases e
+  · exact n
+  · rw [h] at e; cases e
+  · rw [h] at e; cases e
+  · rw [h] at e; rcases given_up_cases p why with ⟨_, g⟩ | ⟨_, g⟩ <;> (rw [g] at e; cases e)
 
-/-- A part that is given up is one item. The database has refused it, or could save something else. -/
-theorem given_up (h : p.next twice now = .ends .rejected ∨ p.next twice now = .ends .tooSlow) :
-    p.maybeSaved = false ∧ p.items.length ≤ 1 ∧ (now.answer = .rejected ∨ now.canSave = true) := by
-  have l := line p twice now
-  generalize p.next twice now = n at h l
-  cases l with
-  | refused a d =>
-    rcases blamed_cases p with ⟨n, _⟩ | ⟨_, e⟩
-    · exact ⟨d, n, .inl a⟩
-    · rw [e] at h; rcases h with h | h <;> cases h
-  | enough a d c =>
-    rcases blamed_cases p with ⟨n, _⟩ | ⟨_, e⟩
-    · exact ⟨d, n, .inr c⟩
-    · rw [e] at h; rcases h with h | h <;> cases h
-  | tooSlow a d n c => exact ⟨d, n, .inr c⟩
-  | _ => rcases h with h | h <;> cases h
+/-- The three ways to end: saved; unknown, because it must not be saved twice; or given up. Then it is at most one
+item, and the database has refused it, or could save something else. -/
+theorem ends_cases {how : End} (h : p.next twice now = .ends how) :
+    (how = .saved ∧ now.answer = .saved) ∨ now.answer ≠ .saved ∧
+      ((how = .unknown ∧ p.maybeSaved = true) ∨ (p.maybeSaved = false ∧ (how = .rejected ∨ how = .tooSlow))) ∧
+      ((how = .unknown ∧ twice = false) ∨
+        (p.items.length ≤ 1 ∧ (now.answer = .rejected ∨ now.canSave = true))) := by
+  rcases what_follows p twice now with ⟨_, e, _⟩ | ⟨e, _⟩ | ⟨e, a⟩ | ⟨e, d, t, a⟩ | ⟨why, e, w, a, n, c⟩ <;> rw [h] at e
+  · cases e
+  · cases e
+  · cases e; exact .inl ⟨rfl, a⟩
+  · cases e; exact .inr ⟨a, .inl ⟨rfl, d⟩, .inl ⟨rfl, t⟩⟩
+  · rcases given_up_cases p why with ⟨d, g⟩ | ⟨d, g⟩ <;> (rw [g] at e; cases e)
+    · exact .inr ⟨a, .inl ⟨rfl, d⟩, .inr ⟨n, c⟩⟩
+    · exact .inr ⟨a, .inr ⟨d, w⟩, .inr ⟨n, c⟩⟩
 
 end Part
 
@@ -152,8 +171,7 @@ theorem step_cases (twice : Bool) (b : Batch α) (now : Try) :
     (b.parts = [] ∧ step twice b now = b) ∨ ∃ p rest, b.parts = p :: rest ∧
       let p' : Part α := { p with past := now :: p.past }
       (∃ busy, p'.next twice now = .again busy ∧ step twice b now = { b with parts := p' :: rest }) ∨
-      (p'.next twice now = .halve ∧ step twice b now = { b with parts :=
-        { items := p.items.take (p.items.length / 2) } :: { items := p.items.drop (p.items.length / 2) } :: rest }) ∨
+      (p'.next twice now = .halve ∧ step twice b now = { b with parts := p'.halves ++ rest }) ∨
       (∃ how, p'.next twice now = .ends how ∧
         step twice b now = { ended := b.ended ++ p.items.map (·, how), parts := rest }) := by
   cases hp : b.parts with
@@ -175,7 +193,7 @@ theorem all_step (twice : Bool) (b : Batch α) (now : Try) : (step twice b now).
   · simp only [all, hp]
     rcases h with ⟨_, _, e⟩ | ⟨_, e⟩ | ⟨how, _, e⟩ <;> rw [e]
     · simp only [List.flatMap_cons]
-    · simp only [List.flatMap_cons]
+    · simp only [Part.halves, List.cons_append, List.nil_append, List.flatMap_cons]
       rw [← List.append_assoc (List.take _ _), List.take_append_drop]
     · simp only [List.flatMap_cons, List.map_append, List.map_map, List.append_assoc]
       rw [show p.items.map ((fun x : α × End => x.1) ∘ fun x => (x, how)) = p.items from List.map_id _]
@@ -191,55 +209,50 @@ theorem saved_is_saved : SavedIsSaved (α := α) := by
   intro twice p now
   constructor
   · intro h
-    have l := p.line twice now
-    rw [h] at l
-    generalize e : Part.Next.ends .saved = n at l
-    cases l with
-    | saved a => exact a
-    | refused => rcases p.blamed_cases with ⟨_, h⟩ | ⟨_, h⟩ <;> (rw [h] at e; cases e)
-    | enough => rcases p.blamed_cases with ⟨_, h⟩ | ⟨_, h⟩ <;> (rw [h] at e; cases e)
-    | _ => cases e
+    rcases Part.ends_cases h with ⟨_, a⟩ | ⟨_, ⟨e, _⟩ | ⟨_, e | e⟩, _⟩
+    · exact a
+    all_goals cases e
   · intro a
     unfold Part.next
     rw [ite_eq_left a]
 
 theorem doubt_stays : DoubtStays (α := α) := by
   intro twice p now h
-  refine ⟨fun e => ?_, fun e => ?_, fun e => ?_⟩
-  · have l := p.line twice now
-    rw [e] at l
-    generalize e : Part.Next.halve = n at l
-    cases l with
-    | refused _ d => rw [h] at d; cases d
-    | enough _ d => rw [h] at d; cases d
-    | tooMuch _ d => rw [h] at d; cases d
-    | _ => cases e
-  · have := (Part.given_up (.inl e)).1
-    rw [h] at this; cases this
-  · have := (Part.given_up (.inr e)).1
-    rw [h] at this; cases this
+  constructor <;> intro e <;> rcases Part.ends_cases e with ⟨e, _⟩ | ⟨_, ⟨e, _⟩ | ⟨d, _⟩, _⟩
+  all_goals first | cases e | (rw [h] at d; cases d)
 
 theorem doubt_has_a_reason : DoubtHasAReason (α := α) := by
   intro twice p now h
-  have l := p.line twice now
-  rw [h] at l
-  generalize e : Part.Next.ends .unknown = n at l
-  cases l with
-  | once _ d => exact d
-  | unsure _ d => exact d
-  | refused => rcases p.blamed_cases with ⟨_, h⟩ | ⟨_, h⟩ <;> (rw [h] at e; cases e)
-  | enough => rcases p.blamed_cases with ⟨_, h⟩ | ⟨_, h⟩ <;> (rw [h] at e; cases e)
-  | _ => cases e
+  rcases Part.ends_cases h with ⟨e, _⟩ | ⟨_, ⟨_, d⟩ | ⟨_, e | e⟩, _⟩
+  · cases e
+  · exact d
+  all_goals cases e
 
-theorem only_one_is_given_up : OnlyOneIsGivenUp (α := α) := fun _ _ _ h => (Part.given_up h).2.1
+theorem doubt_ends_it : DoubtEndsIt (α := α) := by
+  intro p now h
+  unfold Part.next
+  by_cases a : now.answer = .saved
+  · rw [ite_eq_left a]; exact .inl rfl
+  · rw [ite_eq_right a, ite_eq_left ⟨h, Bool.false_ne_true⟩]; exact .inr rfl
 
-theorem nobody_is_blamed_for_the_database : NobodyIsBlamedForTheDatabase (α := α) :=
-  fun _ _ _ h => (Part.given_up h).2.2
+theorem only_one_is_given_up : OnlyOneIsGivenUp (α := α) := by
+  intro twice p now how h
+  rcases Part.ends_cases h with ⟨e, _⟩ | ⟨_, _, ⟨e, t⟩ | ⟨n, _⟩⟩
+  · exact .inl e
+  · exact .inr (.inl ⟨e, by rw [t]; exact Bool.false_ne_true⟩)
+  · exact .inr (.inr n)
+
+theorem nobody_is_blamed_for_the_database : NobodyIsBlamedForTheDatabase (α := α) := by
+  intro twice p now how h
+  rcases Part.ends_cases h with ⟨e, _⟩ | ⟨_, _, ⟨e, t⟩ | ⟨_, c⟩⟩
+  · exact .inl e
+  · exact .inr (.inl ⟨e, by rw [t]; exact Bool.false_ne_true⟩)
+  · exact .inr (.inr c)
 
 theorem busy_only_waits : BusyOnlyWaits (α := α) := by
   intro twice p now h hm
   unfold Part.next
-  rw [ite_eq_right (by rw [h]; intro e; cases e), ite_eq_right (fun b => hm b.1), ite_eq_left h]
+  rw [ite_eq_right (by rw [h]; intro e; cases e), ite_eq_right (fun b => b.2 (hm b.1)), ite_eq_left h]
 
 /-! ## It ends -/
 
@@ -298,8 +311,9 @@ theorem step_left (twice : Bool) (b : Batch α) (now : Try) (h : Open b) :
       · rw [hl]
         have l1 : (p.items.take (p.items.length / 2)).length = p.items.length / 2 := by
           rw [List.length_take]; omega
-        have z : ∀ items : List α, ({ items } : Part α).failures = 0 := fun _ => rfl
-        simp only [left, List.map_cons, List.sum_cons, Part.left, l1, List.length_drop, z]
+        have z : ∀ (items : List α) (before : List Try), ({ items, before } : Part α).failures = 0 := fun _ _ => rfl
+        simp only [left, Part.halves, List.cons_append, List.nil_append, List.map_cons, List.sum_cons, Part.left, l1,
+          List.length_drop, z]
         omega
     · refine ⟨hr, .inr ?_⟩
       rw [hl]
@@ -357,8 +371,7 @@ def Few : List (Part α) → Prop
   | p :: rest => p.items.length < 2 ^ (64 - rest.length) ∧ rest.length ≤ 63 ∧ Small rest
 
 theorem few_halve {p : Part α} {rest : List (Part α)} (h : Few (p :: rest)) (n : 1 < p.items.length) :
-    Few ({ items := p.items.take (p.items.length / 2) } :: { items := p.items.drop (p.items.length / 2) } ::
-      rest) := by
+    Few (p.halves ++ rest) := by
   obtain ⟨h1, h2, h3⟩ := h
   have j : rest.length ≤ 62 := by
     rcases Nat.lt_or_ge 62 rest.length with j | j
@@ -368,6 +381,7 @@ theorem few_halve {p : Part α} {rest : List (Part α)} (h : Few (p :: rest)) (n
   have two : 2 ^ (64 - rest.length) = 2 * 2 ^ (63 - rest.length) := by
     rw [show 64 - rest.length = (63 - rest.length) + 1 by omega, Nat.pow_succ, Nat.mul_comm]
   rw [two] at h1
+  simp only [Part.halves, List.cons_append, List.nil_append]
   refine ⟨?_, by simp only [List.length_cons]; omega, ?_, h3⟩
   · simp only [List.length_take, List.length_cons]
     rw [show 64 - (rest.length + 1) = 63 - rest.length by omega]
@@ -386,7 +400,7 @@ theorem few_step (twice : Bool) (b : Batch α) (now : Try) (h : Few b.parts) : F
   · rw [hp] at h
     rcases hn with ⟨_, _, e⟩ | ⟨hn, e⟩ | ⟨how, _, e⟩ <;> rw [e]
     · exact ⟨h.1, h.2.1, h.2.2⟩
-    · exact few_halve h (Part.halve_len (p := { p with past := now :: p.past }) hn)
+    · exact few_halve (p := { p with past := now :: p.past }) ⟨h.1, h.2.1, h.2.2⟩ (Part.halve_len hn)
     · exact few_next h
 
 theorem few_are_open : FewAreOpen (α := α) := by

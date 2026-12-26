@@ -70,14 +70,12 @@ theorem each_item_is_there_once (hm : many.val = items.length) (h : write items 
 
 - It ends as saved exactly if one of its tries has saved it.
 - It ends as unknown only if one of them may have.
-- It is given up only if none of them may have saved it. The last one had this item alone, and the database has
-  refused it or could save something else right after. -/
+- It ends as refused or too slow only if none of them may have saved it, neither with others nor alone. -/
 theorem what_it_says_agrees_with_the_answers (hm : many.val = items.length) (once : items.Nodup)
     (h : write items many twice tries = ok w) {x : α} {how : End} (hx : (x, how) ∈ w.ended) :
     (how = .Saved ↔ ∃ e ∈ w.log, x ∈ e.1 ∧ e.2.answer = .saved) ∧
     (how = .Unknown → ∃ e ∈ w.log, x ∈ e.1 ∧ e.2.answer = .unknown) ∧
-    (how = .Rejected ∨ how = .TooSlow → (∀ e ∈ w.log, x ∈ e.1 → e.2.answer ≠ .saved ∧ e.2.answer ≠ .unknown) ∧
-      ∃ e ∈ w.log, e.1 = [x] ∧ (e.2.answer = .rejected ∨ e.2.canSave = true)) := by
+    (how = .Rejected ∨ how = .TooSlow → ∀ e ∈ w.log, x ∈ e.1 → e.2.answer ≠ .saved ∧ e.2.answer ≠ .unknown) := by
   have s := known hm h
   have all : (Batch.run twice items tries).all = items := Batch.keeps_each_item (α := α) twice items tries
   have tells := s.told (by rw [all]; exact once)
@@ -88,9 +86,36 @@ theorem what_it_says_agrees_with_the_answers (hm : many.val = items.length) (onc
     rw [← t.saved]; cases how <;> simp [End.means]
   refine ⟨saved, fun e => t.unknown (by rw [e]; rfl), fun e => ?_⟩
   have g := t.given_up (e.imp (fun e => by rw [e]; rfl) (fun e => by rw [e]; rfl))
-  refine ⟨fun f hf hxf => ⟨fun a => ?_, g.1 f hf hxf⟩, g.2⟩
+  refine fun f hf hxf => ⟨fun a => ?_, g f hf hxf⟩
   have := saved.2 ⟨f, hf, hxf, a⟩
   rw [this] at e; simp at e
+
+/-- **An item that is not saved was tried alone, and the database had a fair chance:** it has refused this item, or
+could save something else right after. So no item is given up because of another one, or because the database could
+not save anything. That holds after a lost reply as well. The exception is an item that may be saved and must not be
+saved twice: it ends at once, with all others of its part. -/
+theorem who_is_not_saved_was_tried_alone (hm : many.val = items.length) (once : items.Nodup)
+    (h : write items many twice tries = ok w) {x : α} {how : End} (hx : (x, how) ∈ w.ended) (no : how ≠ .Saved)
+    (fine : how ≠ .Unknown ∨ twice = true) :
+    ∃ e ∈ w.log, e.1 = [x] ∧ (e.2.answer = .rejected ∨ e.2.canSave = true) := by
+  have s := known hm h
+  have all : (Batch.run twice items tries).all = items := Batch.keeps_each_item (α := α) twice items tries
+  have tells := s.told (by rw [all]; exact once)
+  have hx : (x, how.means) ∈ (Batch.run twice items tries).ended := by
+    rw [← s.ended]; exact List.mem_map.2 ⟨_, hx, rfl⟩
+  exact (tells.ended x how.means hx).alone (by cases how <;> simp_all [End.means])
+    (fine.imp (fun n => by cases how <;> simp_all [End.means]) id)
+
+/-- **Nobody tries an item again after a try that has saved it**, and if it makes a difference whether an item is
+saved twice, not even after one that may have. In the log the last try is the first, so `later` comes before
+`earlier`. -/
+theorem it_is_not_tried_again (hm : many.val = items.length) (once : items.Nodup)
+    (h : write items many twice tries = ok w) :
+    w.log.Pairwise fun later earlier =>
+      earlier.2.answer = .saved ∨ earlier.2.answer = .unknown ∧ twice = false → ∀ x ∈ later.1, x ∉ earlier.1 := by
+  have s := known hm h
+  have all : (Batch.run twice items tries).all = items := Batch.keeps_each_item (α := α) twice items tries
+  exact (s.told (by rw [all]; exact once)).apart
 
 /-- What this assumes of the answers. `did` is what the database has really done: whether a try has saved its items.
 Whoever saves answers with `SaveError` of `bitmagnet-db`, which says the same of each of its cases. That it is so
@@ -116,12 +141,20 @@ theorem what_it_says_is_true (hm : many.val = items.length) (once : items.Nodup)
   · rintro ⟨f, hf, hxf, d⟩
     have a := honest.told f hf d
     have no : ¬(how = .Rejected ∨ how = .TooSlow) := fun g =>
-      a.elim ((given_up g).1 f hf hxf).1 ((given_up g).1 f hf hxf).2
+      a.elim (given_up g f hf hxf).1 (given_up g f hf hxf).2
     cases how
     · exact .inl rfl
     · exact absurd (.inl rfl) no
     · exact absurd (.inr rfl) no
     · exact .inr rfl
+
+/-- **What must not be saved twice is not**, if the database's answers are true: of any two tries that have saved
+something, no item was in both. -/
+theorem nothing_is_saved_twice (hm : many.val = items.length) (once : items.Nodup)
+    (h : write items many false tries = ok w) {did : List α × Try → Prop} (honest : Honest did w.log) :
+    w.log.Pairwise fun later earlier => did later → did earlier → ∀ x ∈ later.1, x ∉ earlier.1 :=
+  (it_is_not_tried_again hm once h).imp_of_mem fun _ he apart _ d =>
+    apart ((honest.told _ he d).imp id fun a => ⟨a, rfl⟩)
 
 /-- **It ends.** After so many tries that were not busy, and after which the database could save something else, no
 part is left. A database that is busy, or can't save anything, for ever holds the batch for ever. That is meant so. -/
@@ -189,6 +222,27 @@ theorem what_no_try_saves_is_given_up (hm : many.val = items.length) (once : ite
   · obtain ⟨e, he, hxe, a⟩ := unknown rfl
     exact absurd a (never e he hxe).2
 
+/-- So it goes after a lost reply, if it makes no difference whether an item is saved twice: nobody knows whether the
+three are saved, so they are tried again. The database refuses `a`, first with the others and then alone. Nobody
+knows how it is with `a`, and the others are saved. If it does make a difference, all three end at once. -/
+theorem a_lost_reply_costs_no_other (a b c : α) (many : U64) (hm : many.val = 3) :
+    (∃ w, write [a, b, c] many true [⟨.unknown, true⟩, ⟨.rejected, true⟩, ⟨.rejected, true⟩, ⟨.saved, true⟩] = ok w ∧
+      w.ended.map (fun x => (x.1, x.2.means)) = [(a, .unknown), (b, .saved), (c, .saved)] ∧ w.trying = none) ∧
+    ∃ w, write [a, b, c] many false [⟨.unknown, true⟩] = ok w ∧
+      w.ended.map (fun x => (x.1, x.2.means)) = [(a, .unknown), (b, .unknown), (c, .unknown)] ∧ w.trying = none := by
+  constructor
+  · obtain ⟨w, h⟩ := nothing_panics [a, b, c] many hm true
+      [⟨.unknown, true⟩, ⟨.rejected, true⟩, ⟨.rejected, true⟩, ⟨.saved, true⟩]
+    have rule := it_follows_the_rule hm h
+    refine ⟨w, h, rule.1.trans ?_, rule.2.2 ?_⟩ <;>
+      simp [Batch.run, Batch.new, Batch.step, Bitmagnet.SaveTries.Part.next, Bitmagnet.SaveTries.Part.blamed,
+        Bitmagnet.SaveTries.Part.halves, Bitmagnet.SaveTries.Part.givenUp, Bitmagnet.SaveTries.Part.failures,
+        Bitmagnet.SaveTries.Part.maybeSaved, Bitmagnet.SaveTries.tries]
+  · obtain ⟨w, h⟩ := nothing_panics [a, b, c] many hm false [⟨.unknown, true⟩]
+    have rule := it_follows_the_rule hm h
+    refine ⟨w, h, rule.1.trans ?_, rule.2.2 ?_⟩ <;>
+      simp [Batch.run, Batch.new, Batch.step, Bitmagnet.SaveTries.Part.next, Bitmagnet.SaveTries.Part.maybeSaved]
+
 /-- So it goes for one of three: the database refuses `a`, first with the others and then alone. It is given up, and
 the others are saved. Meanwhile the database is busy once, which costs nothing. -/
 theorem one_refused_item_costs_no_other (a b c : α) (many : U64) (hm : many.val = 3) :
@@ -199,6 +253,6 @@ theorem one_refused_item_costs_no_other (a b c : α) (many : U64) (hm : many.val
   have rule := it_follows_the_rule hm h
   refine ⟨w, h, rule.1.trans ?_, rule.2.2 ?_⟩ <;> cases twice <;>
     simp [Batch.run, Batch.new, Batch.step, Bitmagnet.SaveTries.Part.next, Bitmagnet.SaveTries.Part.blamed,
-      Bitmagnet.SaveTries.Part.maybeSaved]
+      Bitmagnet.SaveTries.Part.halves, Bitmagnet.SaveTries.Part.givenUp, Bitmagnet.SaveTries.Part.maybeSaved]
 
 end bitmagnet_save_tries

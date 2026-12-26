@@ -437,7 +437,8 @@ room for one more than its capacity. CI doesn't run these two.
 `SavesInParts::save` in `bitmagnet-db` has the database save a batch, in parts if it must. `Trying` in
 `bitmagnet-save-tries` tells it after each try what follows: the same part again, half of it, or the end. `Spec.lean`
 has each item by itself, and for each part all tries that its items went through. The code has only the number of items
-of each part, whether it may be saved, and two counts. `it_follows_the_rule` ties them together, for a batch of any size below 2<sup>64</sup> and any tries.
+of each part, whether it may be saved, and two counts. `it_follows_the_rule` ties them together, for a batch of any
+size below 2<sup>64</sup> and any tries.
 
 | Promise                                                                                                   | Theorems                                                         |
 | --------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |

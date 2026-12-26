@@ -19,22 +19,23 @@ theorem comes_back {α : Type} {m : Result α} {p : α → Prop} (h : m ⦃ x =>
 
 variable {α : Type} {t : Trying} {twice : Bool} {p : SaveTries.Part α} {rest : List (SaveTries.Part α)}
 
-/-- The numbers of the open parts, the next one last. -/
-def sizes (rest : List (SaveTries.Part α)) : List Nat := (rest.map fun q => q.items.length).reverse
+/-- What the code has about the parts that wait, the next one last. -/
+def waits (rest : List (SaveTries.Part α)) : List (Nat × Bool) :=
+  (rest.map fun q => (q.items.length, q.maybeSaved)).reverse
 
-/-- The numbers of the items in the code are those of the parts. -/
+/-- The code has the number of items of each part, and whether it may be saved. -/
 structure Has (t : Trying) (twice : Bool) (p : SaveTries.Part α) (rest : List (SaveTries.Part α)) : Prop where
-  items : t.current.items.val = p.items.length
+  items : t.current.part.items.val = p.items.length
+  doubt : t.current.part.maybe_saved = p.maybeSaved
   twice : t.may_be_saved_twice = twice
   count : t.are_open.val = rest.length
-  waiting : (t.open.val.take rest.length).map (·.val) = sizes rest
-  /-- Nothing was said yet about a part that waits. -/
+  waiting : (t.open.val.take rest.length).map (fun q => (q.items.val, q.maybe_saved)) = waits rest
+  /-- None of the parts that wait was tried by itself yet. -/
   fresh : ∀ q ∈ rest, q.past = []
   few : Batch.Few (p :: rest)
 
-/-- And so is what was said about the current part. -/
+/-- And how often the current part has failed. -/
 structure Of (t : Trying) (twice : Bool) (p : SaveTries.Part α) (rest : List (SaveTries.Part α)) : Prop extends Has t twice p rest where
-  doubt : t.current.maybe_saved = p.maybeSaved
   failed : t.current.failed.val = p.failures
 
 theorem take_set {β : Type} : ∀ (l : List β) (n : Nat) (x : β), n < l.length →
@@ -57,23 +58,26 @@ def Says (n : Next) (twice : Bool) (now : Try) (p : SaveTries.Part α) (rest : L
   match n with
   | .Again t busy => p.next twice now = .again busy ∧ Of t twice p rest
   | .Halve t first => p.next twice now = .halve ∧ first.val = p.items.length / 2 ∧
-      Of t twice { items := p.items.take (p.items.length / 2) }
-        ({ items := p.items.drop (p.items.length / 2) } :: rest)
+      match p.halves ++ rest with
+      | q :: rest => Of t twice q rest
+      | [] => False
   | .Ended how t => p.next twice now = .ends how.means ∧
       match t, rest with
       | none, [] => True
       | some t, q :: rest => Of t twice q rest
       | _, _ => False
 
-theorem current_spec (items : U64) :
-    Current.new items ⦃ c => c = { items, maybe_saved := false, failed := 0#u32 } ⦄ := by
+theorem part_spec (items : U64) : bitmagnet_save_tries.Part.new items ⦃ q => q = { items, maybe_saved := false } ⦄ := by
   have no : maybe_saved.MaybeSaved.no ⦃ b => b = false ⦄ := (spec_ok _).2 rfl
-  unfold Current.new
+  unfold bitmagnet_save_tries.Part.new
   apply spec_bind no
   rintro _ rfl
   exact (spec_ok _).2 rfl
 
-theorem maybe_saved_spec (t : Trying) : t.maybe_saved ⦃ b => b = t.current.maybe_saved ⦄ := (spec_ok _).2 rfl
+theorem current_spec (q : bitmagnet_save_tries.Part) : Current.new q ⦃ c => c = { part := q, failed := 0#u32 } ⦄ :=
+  (spec_ok _).2 rfl
+
+theorem maybe_saved_spec (t : Trying) : t.maybe_saved ⦃ b => b = t.current.part.maybe_saved ⦄ := (spec_ok _).2 rfl
 
 theorem doubt_spec (doubt : Bool) (a : Bitmagnet.SaveTries.Answer) :
     maybe_saved.MaybeSaved.after doubt (code a) ⦃ b => b = (decide (a = .unknown) || doubt) ⦄ := by
@@ -103,48 +107,69 @@ theorem ended_spec (h : Has t twice p rest) (how : End) {now : Try} (e : p.next 
     rintro _ rfl
     have ho := h.waiting
     have hlt : rest.length < t.open.val.length := by omega
-    simp only [List.length_cons, sizes, List.map_cons, List.reverse_cons] at ho
+    simp only [List.length_cons, waits, List.map_cons, List.reverse_cons] at ho
     rw [take_next _ _ hlt, List.map_append, List.map_singleton] at ho
     obtain ⟨h1, h2⟩ := List.append_inj' ho rfl
-    have h2 : (t.open.val[rest.length]).val = q.items.length := by simpa using h2
+    have h2 : (t.open.val[rest.length]).items.val = q.items.length ∧ (t.open.val[rest.length]).maybe_saved = q.maybeSaved := by
+      simpa using h2
+    have hn : n = t.open.val[rest.length] := by subst hn; simp only [hi]
     have past := h.fresh q List.mem_cons_self
-    refine (spec_ok _).2 ⟨e, ⟨⟨?_, h.twice, hi, h1, fun r hr => h.fresh r (List.mem_cons_of_mem _ hr),
-      Batch.few_next h.few⟩, by simp [Part.maybeSaved, past], by simp [Part.failures, past]⟩⟩
-    subst hn; simpa only [hi] using h2
+    exact (spec_ok _).2 ⟨e, ⟨⟨by rw [hn]; exact h2.1, by rw [hn]; exact h2.2, h.twice, hi, h1,
+      fun r hr => h.fresh r (List.mem_cons_of_mem _ hr), Batch.few_next h.few⟩, by simp [Part.failures, past]⟩⟩
+
+theorem given_up_spec (h : Has t twice p rest) (why : End) {now : Try} (e : p.next twice now = p.givenUp why.means) :
+    t.given_up why ⦃ n => Says n twice now p rest ⦄ := by
+  unfold Trying.given_up
+  apply spec_bind (maybe_saved_spec t)
+  rintro _ rfl
+  rw [h.doubt]
+  unfold Part.givenUp at e
+  cases hm : p.maybeSaved with
+  | true =>
+    rw [hm] at e
+    apply spec_bind (Pₘ := fun x => x = End.Unknown) (by simp)
+    rintro _ rfl
+    exact ended_spec h .Unknown e
+  | false =>
+    rw [hm] at e
+    apply spec_bind (Pₘ := fun x => x = why) (by simp)
+    rintro _ rfl
+    exact ended_spec h _ e
 
 theorem blamed_spec (h : Has t twice p rest) {now : Try} (e : p.next twice now = p.blamed) :
     t.blamed ⦃ n => Says n twice now p rest ⦄ := by
   unfold Trying.blamed
   have hi := h.items
   by_cases one : p.items.length ≤ 1
-  · have : t.current.items ≤ 1#u64 := by scalar_tac
+  · have : t.current.part.items ≤ 1#u64 := by scalar_tac
     rw [ite_eq_left this]
-    exact ended_spec h .Rejected (by rw [e, Part.blamed, ite_eq_left one]; rfl)
-  · have : ¬ t.current.items ≤ 1#u64 := by scalar_tac
+    exact given_up_spec h .Rejected (by rw [e, Part.blamed, ite_eq_left one]; rfl)
+  · have : ¬ t.current.part.items ≤ 1#u64 := by scalar_tac
     rw [ite_eq_right this]
     have hh : p.next twice now = .halve := by rw [e, Part.blamed, ite_eq_right one]
     have few := Batch.few_halve h.few (by omega)
     have hr : rest.length + 1 ≤ 63 := by have := few.2.1; simpa using this
     have hc := h.count
     have hl : 63 ≤ t.open.val.length := by simp
-    apply spec_bind (U64.div_spec t.current.items (y := 2#u64) (by simp))
+    apply spec_bind (U64.div_spec t.current.part.items (y := 2#u64) (by simp))
     intro first hfirst
     have hfirst : first.val = p.items.length / 2 := by rw [hfirst, hi]; rfl
-    apply spec_bind (U64.sub_spec (x := t.current.items) (y := first) (by omega))
+    apply spec_bind (U64.sub_spec (x := t.current.part.items) (y := first) (by omega))
     rintro other ⟨hother, _⟩
-    apply spec_bind (Array.update_spec t.open t.are_open other (by simp; omega))
+    apply spec_bind (Array.update_spec t.open t.are_open _ (by simp; omega))
     rintro a rfl
     apply spec_bind (Usize.add_spec (x := t.are_open) (y := 1#usize) (by scalar_tac))
     intro n hn
-    apply spec_bind (current_spec first)
+    apply spec_bind (current_spec _)
     rintro _ rfl
-    refine (spec_ok _).2 ⟨hh, hfirst, ⟨⟨?_, h.twice, ?_, ?_, ?_, few⟩, by simp [Part.maybeSaved], by simp [Part.failures]⟩⟩
+    refine (spec_ok _).2 ⟨hh, hfirst, ⟨⟨?_, h.doubt, h.twice, ?_, ?_, ?_, few⟩, rfl⟩⟩
     · simp only [List.length_take]; omega
-    · simp only [List.length_cons]; rw [hn, hc]; rfl
-    · simp only [List.length_cons, Array.set_val_eq, hc]
+    · simp only [List.append_eq, List.cons_append, List.nil_append, List.length_cons]; rw [hn, hc]; rfl
+    · simp only [List.append_eq, List.cons_append, List.nil_append, List.length_cons, Array.set_val_eq, hc]
       rw [take_set _ _ _ (by omega), List.map_append, h.waiting]
-      simp only [sizes, List.map_cons, List.reverse_cons, List.map_nil, List.length_drop]
-      rw [hother, hi, hfirst]
+      simp only [waits, List.map_cons, List.reverse_cons, List.map_nil, List.length_drop]
+      rw [hother, hi, hfirst, h.doubt]
+      rfl
     · intro q hq
       rcases List.mem_cons.1 hq with rfl | hq
       · rfl
@@ -160,39 +185,74 @@ theorem goes {m : Result Next} {now : Try} (h : m ⦃ n => Says n twice now p re
     (do let n ← m; ok (Step.Go n)) ⦃ s => Fits s twice now p rest ⦄ :=
   spec_bind h fun _ hn => (spec_ok _).2 hn
 
-/-- The rule for a part of which the last try says little. -/
-theorem unclear {now : Try} (h1 : now.answer ≠ .saved) (h2 : now.answer ≠ .busy)
-    (h3 : p.maybeSaved = true ∧ twice = true ∨ p.maybeSaved = false ∧ now.answer = .failed) :
-    p.next twice now = if now.canSave = false then .again true
-      else if p.failures < Bitmagnet.SaveTries.tries then .again false
-      else if p.maybeSaved = true then .ends .unknown
-      else p.blamed := by
-  unfold Part.next
-  rcases h3 with ⟨a, b⟩ | ⟨a, b⟩
-  · simp only [h1, h2, a, b]; cases now.canSave <;> simp
-  · simp only [b, a]; cases now.canSave <;> simp
-
 variable {now : Try} {u : Trying}
 
 /-- The part after the try `now`. -/
 abbrev next (p : SaveTries.Part α) (now : Try) : SaveTries.Part α := { p with past := now :: p.past }
 
-theorem asks_spec (h : Has u twice (next p now) rest) (hd : u.current.maybe_saved = (next p now).maybeSaved)
-    (hf : u.current.failed.val = p.failures) (few : p.failures < Bitmagnet.SaveTries.tries)
-    (h1 : now.answer ≠ .saved) (h2 : now.answer ≠ .busy)
-    (h3 : (next p now).maybeSaved = true ∧ twice = true ∨ (next p now).maybeSaved = false ∧ now.answer = .failed) :
+/-! The lines of the rule, in the order in which the code has them. After the second one, `d` holds: the part may go
+on, as either no try has saved it for sure, or saving it twice makes no difference. -/
+
+theorem next_saved (h : now.answer = .saved) : p.next twice now = .ends .saved := by
+  unfold Part.next; rw [ite_eq_left h]
+
+theorem next_enough (h : now.answer ≠ .saved) (d : (p.maybeSaved && !twice) = true) :
+    p.next twice now = .ends .unknown := by
+  unfold Part.next; rw [ite_eq_right h, ite_eq_left (by simpa using d)]
+
+theorem next_busy (h : now.answer = .busy) (d : (p.maybeSaved && !twice) = false) : p.next twice now = .again true := by
+  unfold Part.next
+  rw [ite_eq_right (by rw [h]; intro e; cases e), ite_eq_right (by simpa using d), ite_eq_left h]
+
+theorem next_refused (h : now.answer = .rejected) (d : (p.maybeSaved && !twice) = false) :
+    p.next twice now = p.blamed := by
+  unfold Part.next
+  rw [ite_eq_right (by rw [h]; intro e; cases e), ite_eq_right (by simpa using d),
+    ite_eq_right (by rw [h]; intro e; cases e), ite_eq_left h]
+
+theorem next_too_much (h : now.answer = .tooMuch) (d : (p.maybeSaved && !twice) = false) :
+    p.next twice now = if 1 < p.items.length then p.blamed
+      else if now.canSave = false then .again true else p.givenUp .tooSlow := by
+  unfold Part.next Part.blamed
+  rw [ite_eq_right (by rw [h]; intro e; cases e), ite_eq_right (by simpa using d),
+    ite_eq_right (by rw [h]; intro e; cases e), ite_eq_right (by rw [h]; intro e; cases e)]
+  by_cases n : 1 < p.items.length
+  · rw [ite_eq_left ⟨h, n⟩, ite_eq_left n, ite_eq_right (by omega)]
+  · rw [ite_eq_right (fun e => n e.2), ite_eq_right n, ite_eq_left h]; simp
+
+theorem next_unclear (h : now.answer = .failed ∨ now.answer = .unknown) (d : (p.maybeSaved && !twice) = false) :
+    p.next twice now = if now.canSave = false then .again true
+      else if p.failures < Bitmagnet.SaveTries.tries then .again false
+      else p.blamed := by
+  have d : ¬(p.maybeSaved = true ∧ ¬twice = true) := by simpa using d
+  unfold Part.next
+  rcases h with h | h <;>
+    rw [ite_eq_right (by rw [h]; intro e; cases e), ite_eq_right d, ite_eq_right (by rw [h]; intro e; cases e),
+      ite_eq_right (by rw [h]; intro e; cases e), ite_eq_right (by rw [h]; rintro ⟨e, _⟩; cases e),
+      ite_eq_right (c := now.answer = .tooMuch) (by rw [h]; intro e; cases e)] <;> simp
+
+/-! What the code does in each. -/
+
+theorem waits_spec (h : Has u twice (next p now) rest) (hf : u.current.failed.val = p.failures)
+    (no : now.counts = false) (hn : (next p now).next twice now = .again true) :
+    u.waits ⦃ n => Says n twice now (next p now) rest ⦄ := by
+  have hc := Part.failures_after p now
+  refine (spec_ok _).2 ⟨hn, h, ?_⟩
+  rw [hf]; rw [no] at hc; exact hc.symm
+
+theorem asks_spec (h : Has u twice (next p now) rest) (hf : u.current.failed.val = p.failures)
+    (few : p.failures < Bitmagnet.SaveTries.tries) (ha : now.answer = .failed ∨ now.answer = .unknown)
+    (d : ((next p now).maybeSaved && !twice) = false) :
     Fits (.Ask { trying := u, was_too_much := false }) twice now (next p now) rest := by
-  have hn := unclear h1 h2 h3
+  have hn := next_unclear ha d
   have hc := Part.failures_after p now
   simp only [Fits, Asking.answered]
   cases hs : now.canSave with
   | false =>
-    have none : now.counts = false := by simp [Try.counts, hs]
-    simp only [Trying.waits, Bool.false_eq_true, ite_false]
-    refine (spec_ok _).2 ⟨by rw [hn, hs]; rfl, h, hd, ?_⟩
-    rw [hf]; rw [none] at hc; exact hc.symm
+    simp only [Bool.false_eq_true, ite_false]
+    exact waits_spec h hf (by simp [Try.counts, hs]) (by rw [hn, hs]; rfl)
   | true =>
-    have one : now.counts = true := by simp [Try.counts, hs, h2]
+    have one : now.counts = true := by rcases ha with ha | ha <;> simp [Try.counts, hs, ha]
     rw [one] at hc
     have hc : (next p now).failures = p.failures + 1 := hc
     simp only [Bool.false_eq_true, ite_false, ite_true]
@@ -200,155 +260,77 @@ theorem asks_spec (h : Has u twice (next p now) rest) (hd : u.current.maybe_save
     apply spec_bind (U32.add_spec (x := u.current.failed) (y := 1#u32) (by scalar_tac))
     intro i hi
     have hi : i.val = (next p now).failures := by rw [hi, hc, hf]; rfl
+    have h' : Has { u with current := { u.current with failed := i } } twice (next p now) rest :=
+      ⟨h.items, h.doubt, h.twice, h.count, h.waiting, h.fresh, h.few⟩
     by_cases lt : (next p now).failures < Bitmagnet.SaveTries.tries
     · have : i < TRIES := by
         have : (next p now).failures < 3 := lt
         simp only [TRIES]; scalar_tac
       rw [ite_eq_left this]
-      refine (spec_ok _).2 ⟨by rw [hn, hs, ite_eq_left lt]; rfl, ⟨h.items, h.twice, h.count, h.waiting, h.fresh, h.few⟩, hd, hi⟩
+      exact (spec_ok _).2 ⟨by rw [hn, hs, ite_eq_left lt]; rfl, h', hi⟩
     · have : ¬ i < TRIES := by
         have : ¬ (next p now).failures < 3 := lt
         simp only [TRIES]; scalar_tac
       rw [ite_eq_right this]
-      have h' : Has { u with current := { u.current with failed := i } } twice (next p now) rest :=
-        ⟨h.items, h.twice, h.count, h.waiting, h.fresh, h.few⟩
-      apply spec_bind (maybe_saved_spec _)
-      rintro _ rfl
-      simp only [hd]
-      cases hm : (next p now).maybeSaved with
-      | true =>
-        simp only [ite_true]
-        exact ended_spec h' .Unknown (by rw [hn, hs, ite_eq_right lt, hm]; rfl)
-      | false =>
-        simp only [Bool.false_eq_true, ite_false]
-        exact blamed_spec h' (by rw [hn, hs, ite_eq_right lt, hm]; rfl)
+      exact blamed_spec h' (by rw [hn, hs, ite_eq_right lt]; rfl)
 
-theorem asks_about_one_spec (h : Has u twice (next p now) rest) (hd : u.current.maybe_saved = (next p now).maybeSaved)
-    (hf : u.current.failed.val = p.failures) (h1 : now.answer = .tooMuch)
-    (h2 : (next p now).maybeSaved = false) (h3 : ¬ 1 < p.items.length) :
+theorem asks_about_one_spec (h : Has u twice (next p now) rest) (hf : u.current.failed.val = p.failures)
+    (ha : now.answer = .tooMuch) (d : ((next p now).maybeSaved && !twice) = false) (one : ¬ 1 < p.items.length) :
     Fits (.Ask { trying := u, was_too_much := true }) twice now (next p now) rest := by
-  have hc := Part.failures_after p now
-  have hn : (next p now).next twice now = if now.canSave = false then .again true else .ends .tooSlow := by
-    unfold Part.next
-    simp only [h1, h2, h3]; cases now.canSave <;> simp
+  have hn := next_too_much ha d
+  rw [ite_eq_right one] at hn
   simp only [Fits, Asking.answered]
   cases hs : now.canSave with
   | false =>
-    have none : now.counts = false := by simp [Try.counts, hs]
-    simp only [Trying.waits, Bool.false_eq_true, ite_false]
-    refine (spec_ok _).2 ⟨by rw [hn, hs]; rfl, h, hd, ?_⟩
-    rw [hf]; rw [none] at hc; exact hc.symm
+    simp only [Bool.false_eq_true, ite_false]
+    exact waits_spec h hf (by simp [Try.counts, hs]) (by rw [hn, hs]; rfl)
   | true =>
     simp only [ite_true]
-    exact ended_spec h .TooSlow (by rw [hn, hs]; rfl)
-
-theorem waits_spec (h : Has u twice (next p now) rest) (hd : u.current.maybe_saved = (next p now).maybeSaved)
-    (hf : u.current.failed.val = p.failures) (h1 : now.answer = .busy)
-    (h2 : (next p now).maybeSaved = true → twice = true) :
-    u.waits ⦃ n => Says n twice now (next p now) rest ⦄ := by
-  have hc := Part.failures_after p now
-  have none : now.counts = false := by simp [Try.counts, h1]
-  have hn : (next p now).next twice now = .again true := by
-    unfold Part.next
-    simp only [h1]
-    cases hm : (next p now).maybeSaved with
-    | false => simp
-    | true => simp [h2 hm]
-  refine (spec_ok _).2 ⟨hn, h, hd, ?_⟩
-  rw [hf]; rw [none] at hc; exact hc.symm
-
-/-! The lines of the rule that the code goes through without a question. -/
-
-theorem next_saved (h : now.answer = .saved) : p.next twice now = .ends .saved := by
-  unfold Part.next; rw [ite_eq_left h]
-
-theorem next_once (h : now.answer ≠ .saved) (d : p.maybeSaved = true) : p.next false now = .ends .unknown := by
-  unfold Part.next; rw [ite_eq_right h, ite_eq_left ⟨d, Bool.false_ne_true⟩]
-
-theorem next_refused (h : now.answer = .rejected) (d : p.maybeSaved = false) : p.next twice now = p.blamed := by
-  have sure : ¬p.maybeSaved = true := by rw [d]; exact Bool.false_ne_true
-  unfold Part.next
-  rw [ite_eq_right (by rw [h]; intro e; cases e), ite_eq_right fun b => sure b.1,
-    ite_eq_right (by rw [h]; intro e; cases e), ite_eq_left ⟨sure, h⟩]
-
-theorem next_too_much (h : now.answer = .tooMuch) (d : p.maybeSaved = false) (n : 1 < p.items.length) :
-    p.next twice now = p.blamed := by
-  have sure : ¬p.maybeSaved = true := by rw [d]; exact Bool.false_ne_true
-  unfold Part.next Part.blamed
-  rw [ite_eq_right (by rw [h]; intro e; cases e), ite_eq_right fun b => sure b.1,
-    ite_eq_right (by rw [h]; intro e; cases e), ite_eq_right (by rw [h]; rintro ⟨_, e⟩; cases e),
-    ite_eq_left ⟨sure, h, n⟩, ite_eq_right (by omega)]
-
-/-- After the code has noted whether the part may be saved. -/
-theorem noted_spec (hu : Has u twice (next p now) rest) (hd : u.current.maybe_saved = (next p now).maybeSaved)
-    (hf : u.current.failed.val = p.failures) (few : p.failures < Bitmagnet.SaveTries.tries)
-    (doubt : now.answer = .unknown → (next p now).maybeSaved = true) :
-    (if u.current.maybe_saved = true then u.answered_in_doubt (code now.answer)
-      else u.answered_for_sure (code now.answer)) ⦃ s => Fits s twice now (next p now) rest ⦄ := by
-  have ht := hu.twice
-  cases hm : (next p now).maybeSaved with
-  | true =>
-    rw [hd, hm, ite_eq_left rfl]
-    unfold Trying.answered_in_doubt
-    cases ha : now.answer with
-    | saved => exact goes (ended_spec (now := now) hu .Saved (next_saved ha))
-    | busy =>
-      have no : now.answer ≠ .saved := by rw [ha]; intro e; cases e
-      simp only [code]
-      rw [ht]
-      cases twice with
-      | true => rw [ite_eq_left rfl]; exact goes (waits_spec hu hd hf ha fun _ => rfl)
-      | false =>
-        rw [ite_eq_right Bool.false_ne_true]
-        exact goes (ended_spec (now := now) hu .Unknown (next_once no hm))
-    | rejected | tooMuch | failed | unknown =>
-      have no : now.answer ≠ .saved := by rw [ha]; intro e; cases e
-      have nb : now.answer ≠ .busy := by rw [ha]; intro e; cases e
-      simp only [code]
-      rw [ht]
-      cases twice with
-      | true => rw [ite_eq_left rfl]; exact (spec_ok _).2 (asks_spec hu hd hf few no nb (.inl ⟨hm, rfl⟩))
-      | false =>
-        rw [ite_eq_right Bool.false_ne_true]
-        exact goes (ended_spec (now := now) hu .Unknown (next_once no hm))
-  | false =>
-    rw [hd, hm, ite_eq_right Bool.false_ne_true]
-    unfold Trying.answered_for_sure
-    cases ha : now.answer with
-    | saved => exact goes (ended_spec (now := now) hu .Saved (next_saved ha))
-    | busy => exact goes (waits_spec hu hd hf ha fun e => by rw [hm] at e; cases e)
-    | rejected => exact goes (blamed_spec (now := now) hu (next_refused ha hm))
-    | tooMuch =>
-      simp only [code]
-      have hi : u.current.items.val = p.items.length := hu.items
-      by_cases many : 1 < p.items.length
-      · have : u.current.items > 1#u64 := by scalar_tac
-        rw [ite_eq_left this]
-        exact goes (blamed_spec (now := now) hu (next_too_much ha hm many))
-      · have : ¬ u.current.items > 1#u64 := by scalar_tac
-        rw [ite_eq_right this]
-        exact (spec_ok _).2 (asks_about_one_spec hu hd hf ha hm many)
-    | failed =>
-      have no : now.answer ≠ .saved := by rw [ha]; intro e; cases e
-      have nb : now.answer ≠ .busy := by rw [ha]; intro e; cases e
-      exact (spec_ok _).2 (asks_spec hu hd hf few no nb (.inr ⟨hm, ha⟩))
-    | unknown => rw [doubt ha] at hm; cases hm
+    exact given_up_spec h .TooSlow (by rw [hn, hs]; rfl)
 
 /-- **The code decides as the rule**, after any try. -/
 theorem after_spec (h : Of t twice p rest) (few : p.failures < Bitmagnet.SaveTries.tries) (now : Try) :
     t.after now ⦃ n => Says n twice now (next p now) rest ⦄ := by
-  have doubt : (decide (now.answer = .unknown) || t.current.maybe_saved) = (next p now).maybeSaved := by
-    rw [h.doubt]; simp [Part.maybeSaved]
   unfold Trying.after
   refine spec_bind (Pₘ := fun s => Fits s twice now (next p now) rest) ?_ fun s hs => ?_
   · unfold Trying.answered
-    apply spec_bind (doubt_spec t.current.maybe_saved now.answer)
-    rintro _ rfl
-    rw [doubt]
+    apply spec_bind (doubt_spec t.current.part.maybe_saved now.answer)
+    intro m hm
+    have doubt : m = (next p now).maybeSaved := by rw [hm, h.doubt]; simp [Part.maybeSaved]
+    clear hm
+    have hu : Has { t with current := { t.current with part := { t.current.part with maybe_saved := m } } }
+        twice (next p now) rest := ⟨h.items, doubt, h.twice, h.count, h.waiting, h.fresh, h.few⟩
+    have hf := h.failed
     apply spec_bind (maybe_saved_spec _)
+    intro b hb
+    rw [show b = m from hb]
+    apply spec_bind (Pₘ := fun x => x = ((next p now).maybeSaved && !twice))
+      (by rw [← doubt, ← h.twice]; cases m <;> simp)
     rintro _ rfl
-    exact noted_spec ⟨h.items, h.twice, h.count, h.waiting, h.fresh, h.few⟩ rfl h.failed few
-      fun a => by rw [← doubt, a]; simp
+    cases ha : now.answer with
+    | saved => exact goes (ended_spec (now := now) hu .Saved (next_saved ha))
+    | busy | rejected | tooMuch | failed | unknown =>
+      have no : now.answer ≠ .saved := by rw [ha]; intro e; cases e
+      simp only [code]
+      cases d : ((next p now).maybeSaved && !twice) with
+      | true =>
+        rw [ite_eq_left rfl]
+        exact goes (ended_spec (now := now) hu .Unknown (next_enough no d))
+      | false =>
+        rw [ite_eq_right Bool.false_ne_true]
+        first
+        | exact goes (waits_spec hu hf (by simp [Try.counts, ha]) (next_busy ha d))
+        | exact goes (blamed_spec (now := now) hu (next_refused ha d))
+        | exact (spec_ok _).2 (asks_spec hu hf few (.inl ha) d)
+        | exact (spec_ok _).2 (asks_spec hu hf few (.inr ha) d)
+        | have hi : t.current.part.items.val = p.items.length := h.items
+          by_cases many : 1 < p.items.length
+          · have : t.current.part.items > 1#u64 := by scalar_tac
+            rw [ite_eq_left this]
+            exact goes (blamed_spec (now := now) hu (by rw [next_too_much ha d, ite_eq_left many]))
+          · have : ¬ t.current.part.items > 1#u64 := by scalar_tac
+            rw [ite_eq_right this]
+            exact (spec_ok _).2 (asks_about_one_spec hu hf ha d many)
   · cases s with
     | Go n => exact (spec_ok _).2 hs
     | Ask a => exact hs

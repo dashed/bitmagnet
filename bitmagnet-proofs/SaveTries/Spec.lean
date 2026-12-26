@@ -2,9 +2,9 @@ module
 /-!
 # What becomes of a batch that the crawler has the database save
 
-Written without the code. Here every item is there by itself, and a part of the batch remembers everything
-that was said about it. The code has only the numbers of items, a counter and a flag. `Promises.lean` proves
-that it does the same.
+Written without the code. Here every item is there by itself, and a part of the batch remembers every try that its
+items went through. The code has only the numbers of items, a counter and a flag. `Promises.lean` proves that it
+does the same.
 -/
 
 @[expose] public section
@@ -41,19 +41,23 @@ deriving DecidableEq, Repr
 /-- So many failures without a clear reason are the fault of the part. -/
 def tries : Nat := 3
 
-/-- Items that are tried together, and all tries so far, the last one first. -/
+/-- Items that are tried together. -/
 structure Part (α : Type) where
   items : List α
+  /-- All tries so far of these items as a part, the last one first. -/
   past : List Try := []
+  /-- All tries of the larger parts that had these items before, the last one first. -/
+  before : List Try := []
 
 namespace Part
 
 variable {α : Type} (p : Part α)
 
-/-- Nobody knows whether a try has saved it. Nothing that comes later changes that, except a try that has. -/
-def maybeSaved : Bool := p.past.any fun t => t.answer = .unknown
+/-- Nobody knows whether a try has saved it, alone or with others. Nothing that comes later changes that, except a
+try that has. -/
+def maybeSaved : Bool := (p.past ++ p.before).any fun t => t.answer = .unknown
 
-/-- The tries that count against it. -/
+/-- The tries that count against it. Those of a larger part don't: another item may have been to blame. -/
 def failures : Nat := p.past.countP fun t => t.answer ≠ .busy ∧ t.canSave
 
 inductive Next where
@@ -62,8 +66,11 @@ inductive Next where
   | ends (how : End)
 deriving DecidableEq, Repr
 
+/-- How an item ends that is not tried any more: not saved, for the reason `why`, or nobody knows. -/
+def givenUp (why : End) : Next := .ends (if p.maybeSaved then .unknown else why)
+
 /-- It is to blame, or one of its items is. -/
-def blamed : Next := if p.items.length ≤ 1 then .ends .rejected else .halve
+def blamed : Next := if p.items.length ≤ 1 then p.givenUp .rejected else .halve
 
 /-- What follows for a part from its last try, `now`, which is in its past already. The first line that fits
 counts. `twice` says that it makes no difference if an item is saved twice. -/
@@ -71,13 +78,18 @@ def next (twice : Bool) (now : Try) : Next :=
   if now.answer = .saved then .ends .saved
   else if p.maybeSaved ∧ ¬twice then .ends .unknown
   else if now.answer = .busy then .again true
-  else if ¬p.maybeSaved ∧ now.answer = .rejected then p.blamed
-  else if ¬p.maybeSaved ∧ now.answer = .tooMuch ∧ 1 < p.items.length then .halve
+  else if now.answer = .rejected then p.blamed
+  else if now.answer = .tooMuch ∧ 1 < p.items.length then .halve
   else if ¬now.canSave then .again true
-  else if ¬p.maybeSaved ∧ now.answer = .tooMuch then .ends .tooSlow
+  else if now.answer = .tooMuch then p.givenUp .tooSlow
   else if p.failures < tries then .again false
-  else if p.maybeSaved then .ends .unknown
   else p.blamed
+
+/-- The two halves. Each is a new part, and what was tried before is what its items went through. -/
+def halves : List (Part α) :=
+  let before := p.past ++ p.before
+  let half := p.items.length / 2
+  [{ items := p.items.take half, before }, { items := p.items.drop half, before }]
 
 end Part
 
@@ -100,9 +112,7 @@ def step (twice : Bool) (b : Batch α) (now : Try) : Batch α :=
     let p := { p with past := now :: p.past }
     match p.next twice now with
     | .again _ => { b with parts := p :: rest }
-    | .halve =>
-      let half := p.items.length / 2
-      { b with parts := { items := p.items.take half } :: { items := p.items.drop half } :: rest }
+    | .halve => { b with parts := p.halves ++ rest }
     | .ends how => { ended := b.ended ++ p.items.map (·, how), parts := rest }
 
 def run (twice : Bool) (items : List α) (tries : List Try) : Batch α :=
@@ -122,28 +132,32 @@ def KeepsEachItem : Prop := ∀ (twice : Bool) (items : List α) (ts : List Try)
 def SavedIsSaved : Prop := ∀ (twice : Bool) (p : Part α) (now : Try),
   p.next twice now = .ends .saved ↔ now.answer = .saved
 
-/-- **What may be saved stays whole, and nobody says that it isn't saved.** -/
+/-- **What may be saved is never said to be not saved.** -/
 def DoubtStays : Prop := ∀ (twice : Bool) (p : Part α) (now : Try), p.maybeSaved →
-  p.next twice now ≠ .halve ∧ p.next twice now ≠ .ends .rejected ∧ p.next twice now ≠ .ends .tooSlow
+  p.next twice now ≠ .ends .rejected ∧ p.next twice now ≠ .ends .tooSlow
 
 /-- And there is no doubt without a reason. -/
 def DoubtHasAReason : Prop := ∀ (twice : Bool) (p : Part α) (now : Try),
   p.next twice now = .ends .unknown → p.maybeSaved
 
-/-- **One item that can't be saved costs no other:** only one item at a time ends as not saved. -/
-def OnlyOneIsGivenUp : Prop := ∀ (twice : Bool) (p : Part α) (now : Try),
-  p.next twice now = .ends .rejected ∨ p.next twice now = .ends .tooSlow → p.items.length ≤ 1
+/-- **What may be saved is not tried again if it makes a difference whether an item is saved twice.** -/
+def DoubtEndsIt : Prop := ∀ (p : Part α) (now : Try), p.maybeSaved →
+  p.next false now = .ends .saved ∨ p.next false now = .ends .unknown
 
-/-- **A database that can't save anything costs nothing:** a part ends as not saved only if the database has
-refused it, or could save something else right after the last try. -/
-def NobodyIsBlamedForTheDatabase : Prop := ∀ (twice : Bool) (p : Part α) (now : Try),
-  p.next twice now = .ends .rejected ∨ p.next twice now = .ends .tooSlow →
-    now.answer = .rejected ∨ now.canSave
+/-- **One item that can't be saved costs no other:** at most one item at a time ends in another way than saved. That
+holds for a part that may be saved as well, unless it makes a difference whether an item is saved twice. -/
+def OnlyOneIsGivenUp : Prop := ∀ (twice : Bool) (p : Part α) (now : Try) (how : End),
+  p.next twice now = .ends how → how = .saved ∨ how = .unknown ∧ ¬twice ∨ p.items.length ≤ 1
 
-/-- A busy answer changes nothing about a part of which no try may have saved it. The code counts such answers
-nowhere. -/
-def BusyOnlyWaits : Prop := ∀ (twice : Bool) (p : Part α) (now : Try), now.answer = .busy → ¬p.maybeSaved →
-  p.next twice now = .again true
+/-- **A database that can't save anything costs nothing:** an item is given up only if the database has refused it, or
+could save something else right after the last try. The exception is the same. -/
+def NobodyIsBlamedForTheDatabase : Prop := ∀ (twice : Bool) (p : Part α) (now : Try) (how : End),
+  p.next twice now = .ends how → how = .saved ∨ how = .unknown ∧ ¬twice ∨ now.answer = .rejected ∨ now.canSave
+
+/-- A busy answer changes nothing, except for a part that may be saved and must not be saved twice. The code counts
+such answers nowhere. -/
+def BusyOnlyWaits : Prop := ∀ (twice : Bool) (p : Part α) (now : Try), now.answer = .busy →
+  (p.maybeSaved → twice) → p.next twice now = .again true
 
 /-- **It ends.** Whoever tries so often, without the busy ones, has nothing left. A database that is busy, or
 can't save anything, for ever holds the batch for ever. That is meant so. -/

@@ -21,7 +21,7 @@ structure Writing.Shows (w : Writing α) (twice : Bool) (b : Batch α) : Prop wh
     | some t, p :: rest => w.current = p.items ∧ w.open = rest.map (·.items) ∧
         p.failures < Bitmagnet.SaveTries.tries ∧ Of t twice p rest
     | _, _ => False
-  told : b.all.Nodup → Tells b w.log
+  told : b.all.Nodup → Tells twice b w.log
 
 theorem turn_spec (h : w.Shows twice b) (now : Try) : w.turn now ⦃ w' => w'.Shows twice (b.step twice now) ⦄ := by
   obtain ⟨ended, current, «open», trying, log⟩ := w
@@ -47,12 +47,11 @@ theorem turn_spec (h : w.Shows twice b) (now : Try) : w.turn now ⦃ w' => w'.Sh
       intro n hn
       have hstep : b.step twice now = match (next p now).next twice now with
           | .again _ => { b with parts := next p now :: rest }
-          | .halve => { b with parts := { items := p.items.take (p.items.length / 2) } ::
-              { items := p.items.drop (p.items.length / 2) } :: rest }
+          | .halve => { b with parts := (next p now).halves ++ rest }
           | .ends how => { ended := b.ended ++ p.items.map (·, how), parts := rest } := by
         simp only [Batch.step, hp]
         rfl
-      have told' : (b.step twice now).all.Nodup → Tells (b.step twice now) ((current, now) :: log) := fun once => by
+      have told' : (b.step twice now).all.Nodup → Tells twice (b.step twice now) ((current, now) :: log) := fun once => by
         rw [Batch.all_step] at once
         rw [e1]; exact Bitmagnet.SaveTries.tells_step twice once (told once) hp now
       cases n with
@@ -66,7 +65,7 @@ theorem turn_spec (h : w.Shows twice b) (now : Try) : w.turn now ⦃ w' => w'.Sh
         have h5 : first.val = p.items.length / 2 := h5
         refine (spec_ok _).2 ⟨h1, ⟨?_, ?_, by simp [Part.failures, Bitmagnet.SaveTries.tries], h6⟩, told'⟩
         · simp only [h5, e1]
-        · simp only [h5, e1, e2, List.map_cons]
+        · simp only [List.append_eq, List.cons_append, List.nil_append, h5, e1, e2, List.map_cons]
       | Ended how next' =>
         obtain ⟨h4, h5⟩ := hn
         rw [h4] at hstep; rw [hstep] at told' ⊢
@@ -95,15 +94,17 @@ theorem turns_spec (h : w.Shows twice b) (ts : List Try) :
 theorem new_spec (items : List α) (many : U64) (hm : many.val = items.length) (twice : Bool) :
     Trying.new many twice ⦃ t => Of t twice ({ items } : SaveTries.Part α) [] ⦄ := by
   unfold Trying.new
-  apply spec_bind (current_spec many)
+  apply spec_bind (part_spec many)
   rintro _ rfl
-  refine (spec_ok _).2 ⟨⟨hm, rfl, rfl, rfl, ?_, ?_⟩, ?_, ?_⟩
+  apply spec_bind (current_spec _)
+  rintro _ rfl
+  apply spec_bind (part_spec 0#u64)
+  rintro _ rfl
+  refine (spec_ok _).2 ⟨⟨hm, rfl, rfl, rfl, rfl, ?_, ?_⟩, rfl⟩
   · intro q hq; cases hq
   · refine ⟨?_, by simp, trivial⟩
     have : many.val < 2 ^ 64 := by scalar_tac
     simpa [← hm] using this
-  · simp [Part.maybeSaved]
-  · simp [Part.failures]
 
 /-- **Every history of the code is one of the rule.** -/
 theorem write_spec (items : List α) (many : U64) (hm : many.val = items.length) (twice : Bool) (ts : List Try) :
@@ -112,10 +113,11 @@ theorem write_spec (items : List α) (many : U64) (hm : many.val = items.length)
   apply spec_bind (new_spec items many hm twice)
   intro t ht
   have begins : Writing.Shows { current := items, trying := some t } twice ({ parts := [{ items }] } : Batch α) := by
-    refine ⟨rfl, ⟨rfl, rfl, by simp [Part.failures, Bitmagnet.SaveTries.tries], ht⟩, fun _ => ⟨fun p hp x _ => ?_, ?_⟩⟩
+    refine ⟨rfl, ⟨rfl, rfl, by simp [Part.failures, Bitmagnet.SaveTries.tries], ht⟩, fun _ => ⟨fun p hp x _ => ?_, ?_, fun _ p hp => ?_, .nil⟩⟩
     · cases List.mem_singleton.1 hp
       exact ⟨fun e he => by simp at he, by simp [Part.maybeSaved]⟩
     · intro x how hx; simp at hx
+    · cases List.mem_singleton.1 hp; rfl
   exact turns_spec begins ts
 
 /-! What a call that came back has done. -/
