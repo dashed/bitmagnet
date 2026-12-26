@@ -700,6 +700,11 @@ A torrent that is not refused is given up only if PostgreSQL can save something 
 a commit got no reply, the batch may be saved. Then it is not halved, and counts as unknown if no later
 try succeeds.
 
+Before it saves, it asks which torrents of the batch are blocked, and which are there under another hash.
+A question has a minute for its answer. Without one it asks again, for as long as it takes, as nobody can
+say whether the batch may be saved. The triage asks in the same way before it drops a hash or asks peers
+for its torrent. Go drops the whole batch there.
+
 `crawler_save.spock` has two crawlers whose batches overlap, and jobs that wait, run and fail. A
 statement can fail for each of these reasons, PostgreSQL can be unable to save anything for a while, a
 commit can fail, its reply can get lost, and a crawler can be killed. The rules:
@@ -710,19 +715,21 @@ commit can fail, its reply can get lost, and a crawler can be killed. The rules:
 - An active job costs no torrent, and neither does one error that may pass.
 - No torrent is lost because of another one in its batch.
 - No torrent is given up while PostgreSQL can save nothing.
+- Nothing is saved as long as the question about it has no answer.
 
 `as_before` is what Go and Rust did, and loses a batch to an active job. The `bug_` models show why a job
 can't be skipped if one is active, or added after the commit: a job that runs may have read the torrents
 before they changed, and a crawler can be killed in between. Three more are about the last two rules: a
 crawler that doesn't halve, one that doesn't ask whether anything can be saved, and one that asks before
-the try and not after it.
+the try and not after it. And without an answer a crawler can neither go on nor give up.
 
 `drive-crawler-save.sh` has the real worker and the real writer take each step on PostgreSQL. All their
 connections go through a proxy that holds each `BEGIN` and `COMMIT` until a step decides what becomes of
-it. The jobs are claimed and settled by the Rust queue, with a handler that only reads the torrents.
-What is saved is read over other connections. Four `bug_` tests must fail: a crawler that loses its batch
-to an active job, one that saves nothing, and one each that takes a missing reply for success and success
-for a missing reply.
+it. What it asks goes through another one, which can hold every answer. The jobs are claimed and settled
+by the Rust queue, with a handler that only reads the torrents. What is saved is read over other
+connections. Five `bug_` tests must fail: a crawler that loses its batch to an active job, one that saves
+nothing, one each that takes a missing reply for success and success for a missing reply, and one that
+saves without an answer.
 
 Two generated campaigns are beside it. In `crawler_saves` two crawlers, two workers and others who ask
 for jobs run at once on real batches of up to 180 torrents, with failing statements, lost replies, kills,

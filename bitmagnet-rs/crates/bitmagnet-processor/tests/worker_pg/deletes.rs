@@ -56,11 +56,7 @@ async fn left_of(info_hashes: &[&str]) -> Vec<Left> {
     let hashes: Vec<InfoHash> = (info_hashes.iter())
         .map(|hash| hash.parse().expect("info hash"))
         .collect();
-    let mut connection = pool.acquire().await.expect("a connection");
-    let blocked = blocked(&mut connection, &hashes)
-        .await
-        .expect("ask the filter");
-    drop(connection);
+    let blocked = blocked(soon(&pool), &hashes).await.expect("ask the filter");
     let mut left = Vec::new();
     for info_hash in &hashes {
         let row = sqlx::query(

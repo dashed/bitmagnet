@@ -187,7 +187,7 @@ async fn a_lock_and_silence_end_a_try_and_not_the_batch() {
     let limits = PgSaveLimits {
         work: Duration::from_secs(1),
         lock: TIMEOUT,
-        answer: Duration::from_secs(1),
+        answer: Duration::from_secs(2),
     };
     let set = |writer: PgDhtTorrentBatchWriter| writer.with_limits(limits);
     let mut crawler = Crawler::start_with(&database, "two", 3, set).await;

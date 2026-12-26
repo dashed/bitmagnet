@@ -29,6 +29,7 @@ use async_trait::async_trait;
 use bitmagnet_blocking::blocked;
 use bitmagnet_classifier::resolver::tmdb;
 use bitmagnet_classifier::{ContentResolver, ContentResultItem, ResolveError};
+use bitmagnet_db::Reader;
 use bitmagnet_model::{Content, ContentType, InfoHash};
 use bitmagnet_processor::{Materializer, ProcessTorrentWorker, ProcessTorrentWorkerConfig};
 use bitmagnet_queue::{
@@ -519,7 +520,8 @@ impl Deletes {
     async fn blocked(&self) -> Result<BTreeSet<&'static str>> {
         let hashes = TORRENTS.map(|name| self.hash(name).parse::<InfoHash>());
         let hashes: Vec<InfoHash> = hashes.into_iter().collect::<Result<_, _>>()?;
-        let blocked = blocked(&mut *self.pool.acquire().await?, &hashes).await?;
+        let soon = tokio::time::Instant::now() + Duration::from_secs(60);
+        let blocked = blocked(Reader::until(&self.pool, soon), &hashes).await?;
         (blocked.iter())
             .map(|hash| self.torrent(&hash.to_string()))
             .collect()

@@ -948,6 +948,7 @@ name = "bitmagnet-commit-trace"
 version = "0.1.0"
 dependencies = [
  "bitmagnet-blocking",
+ "bitmagnet-db",
  "bitmagnet-model",
  "serde_json",
  "spock_engine",
@@ -1235,6 +1236,7 @@ dependencies = [
  "bitmagnet-classifier",
  "bitmagnet-commit-trace",
  "bitmagnet-content-search",
+ "bitmagnet-db",
  "bitmagnet-dht",
  "bitmagnet-fts",
  "bitmagnet-import-lines",
