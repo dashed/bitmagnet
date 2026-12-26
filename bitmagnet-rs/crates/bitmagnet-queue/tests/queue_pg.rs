@@ -19,7 +19,7 @@ use bitmagnet_queue::{
     PROCESS_TORRENT_BATCH, PROCESS_TORRENT_SHADOW,
 };
 use chrono::Utc;
-use consume::{consume_one, consume_process_torrent};
+use consume::{consume, consume_one, consume_process_torrent};
 use prometheus::Encoder as _;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Row};
@@ -27,6 +27,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Mutex};
 
+#[path = "queue_pg/batch_settles.rs"]
+mod batch_settles;
 #[path = "queue_pg/errors.rs"]
 mod errors;
 #[path = "queue_pg/lost_claims.rs"]
@@ -80,6 +82,41 @@ async fn seed(
     .execute(pool)
     .await
     .unwrap_or_else(|error| panic!("seed {id}: {error}"));
+}
+
+/// A `process_torrent_batch` job that is due.
+async fn seed_batch(pool: &PgPool, id: &str, payload: &str) {
+    seed(
+        pool,
+        id,
+        PROCESS_TORRENT_BATCH,
+        "pending",
+        0,
+        -1,
+        0,
+        2,
+        payload,
+    )
+    .await;
+}
+
+/// The next `process_torrent_batch` job, as its worker runs it.
+async fn run_batch(
+    store: &QueueStore,
+    now: impl FnMut() -> chrono::DateTime<Utc> + Send,
+) -> Result<AdmittedConsumeOutcome, QueuePgError> {
+    consume(
+        store,
+        Claim::Next(PROCESS_TORRENT_BATCH),
+        |job| async move {
+            let planned = store.plan_process_torrent_batch_with_clock(&job.payload, now);
+            match planned.await {
+                Ok(batch) => JobVerdict::Enqueue(batch),
+                Err(error) => JobVerdict::Fail(error.to_string()),
+            }
+        },
+    )
+    .await
 }
 
 async fn make_ready(pool: &PgPool, id: &str) {
@@ -421,17 +458,7 @@ async fn a_leftover_job_does_not_stop_the_rest_of_a_batch() {
         )
         .await;
     }
-    let run_batch = || {
-        consume_one(&store, PROCESS_TORRENT_BATCH, |job| {
-            let store = store.clone();
-            async move {
-                store
-                    .handle_process_torrent_batch_payload(&job.payload)
-                    .await
-                    .map(|_| ())
-            }
-        })
-    };
+    let run_batch = || run_batch(&store, Utc::now);
     let queued = || async {
         sqlx::query_scalar::<_, String>(
             "SELECT payload->'InfoHashes'->>0 FROM queue_jobs \
@@ -444,7 +471,7 @@ async fn a_leftover_job_does_not_stop_the_rest_of_a_batch() {
 
     let first = run_batch().await.expect("run the first batch");
     assert!(
-        matches!(first, ConsumeOutcome::Processed { .. }),
+        matches!(first, AdmittedConsumeOutcome::Enqueued { .. }),
         "{first:?}"
     );
     assert_eq!(queued().await, hashes);
@@ -1033,16 +1060,24 @@ async fn queue_runtime_matches_go_contract() {
     let child_two_at = materialized_at + chrono::TimeDelta::seconds(1);
     let continuation_at = materialized_at + chrono::TimeDelta::seconds(2);
     let mut clock = VecDeque::from([child_one_at, child_two_at, continuation_at]);
-    let batch_report = store
-        .handle_process_torrent_batch_payload_with_clock(&batch_payload, || {
-            clock.pop_front().expect("one clock tick per planned job")
-        })
-        .await
-        .expect("handle batch payload");
+    seed_batch(&pool, "parent", &batch_payload).await;
+    let outcome = run_batch(&store, || {
+        clock.pop_front().expect("one clock tick per planned job")
+    })
+    .await
+    .expect("run the batch job");
     assert!(clock.is_empty(), "handler must consume exactly three ticks");
+    let AdmittedConsumeOutcome::Enqueued {
+        report: batch_report,
+        already_active,
+        ..
+    } = outcome
+    else {
+        panic!("{outcome:?}");
+    };
     assert_eq!(batch_report.selected, 4);
     assert_eq!(batch_report.child_jobs, 2);
-    assert_eq!(batch_report.already_active, 0);
+    assert_eq!(already_active, 0);
     assert!(batch_report.continued);
     assert!(!batch_report.done);
     assert_eq!(
@@ -1051,7 +1086,7 @@ async fn queue_runtime_matches_go_contract() {
     );
     let planned = sqlx::query(
         "SELECT queue, payload::text AS payload, fingerprint, priority, run_after \
-         FROM queue_jobs ORDER BY run_after",
+         FROM queue_jobs WHERE id <> 'parent' ORDER BY run_after",
     )
     .fetch_all(&pool)
     .await
@@ -1125,16 +1160,29 @@ async fn queue_runtime_matches_go_contract() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    let mut retry_clock = VecDeque::from([child_one_at, child_two_at, continuation_at]);
-    let retry_report = store
-        .handle_process_torrent_batch_payload_with_clock(&batch_payload, || {
-            retry_clock.pop_front().expect("retry clock tick")
-        })
+    // The next chunk's job would come first otherwise.
+    sqlx::query("UPDATE queue_jobs SET run_after = now() + interval '1 day' WHERE queue = $1")
+        .bind(PROCESS_TORRENT_BATCH)
+        .execute(&pool)
         .await
-        .expect("a parent that runs again accepts the jobs it queued before");
-    assert_eq!(
-        (retry_report.child_jobs, retry_report.already_active),
-        (2, 3)
+        .unwrap();
+    sqlx::query("UPDATE queue_jobs SET status = 'pending', run_after = now() WHERE id = 'parent'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut retry_clock = VecDeque::from([child_one_at, child_two_at, continuation_at]);
+    let outcome = run_batch(&store, || {
+        retry_clock.pop_front().expect("retry clock tick")
+    })
+    .await
+    .expect("a parent that runs again accepts the jobs it queued before");
+    assert!(
+        matches!(
+            &outcome,
+            AdmittedConsumeOutcome::Enqueued { report, already_active: 3, .. }
+                if report.child_jobs == 2
+        ),
+        "{outcome:?}"
     );
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*)::bigint FROM queue_jobs")
@@ -1148,12 +1196,13 @@ async fn queue_runtime_matches_go_contract() {
     reset(&pool).await;
     let mut no_match_clock_calls = 0_u8;
     let no_match = store
-        .handle_process_torrent_batch_payload_with_clock(&batch_payload, || {
+        .plan_process_torrent_batch_with_clock(&batch_payload, || {
             no_match_clock_calls += 1;
             materialized_at
         })
         .await
-        .expect("empty batch payload");
+        .expect("empty batch payload")
+        .report();
     assert_eq!(no_match.selected, 0);
     assert_eq!(no_match.child_jobs, 0);
     assert!(!no_match.continued);
@@ -1177,7 +1226,7 @@ async fn queue_runtime_matches_go_contract() {
         .to_string(),
     ] {
         assert!(store
-            .handle_process_torrent_batch_payload_with_clock(&invalid, || materialized_at)
+            .plan_process_torrent_batch_with_clock(&invalid, || materialized_at)
             .await
             .is_err());
     }

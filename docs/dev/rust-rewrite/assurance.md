@@ -669,16 +669,17 @@ After a batch is requested, a job reads every torrent that it selects, also if e
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/batch_pg.rs`
 - **Programs:** `bitmagnet-processor`
 - **Ways around it:** none known
-- **Now:** L1, L2, L3.
+- **Now:** L1, L2, L3. The Rust worker adds the jobs in the transaction that settles the batch job, so either all of it is there or nothing. If PostgreSQL refuses a job, that counts as a try. Go adds them in a transaction of their own, which commits before that, and `jobs_commit_first` is about that.
 - **Specification:** `docs/dev/rust-rewrite/spec/batch_queue.spock`
 - **Evidence:** `model batch_queue::*`, `driver batch_queue::*`
+- **Runs too, and counts for no level:** `test queue_pg::batch_settles::*`
 - **Refused:** L2: 6 in the same campaigns; L3: 4 in the same campaigns
 - **Bounds:** Two batches of a few pages. 12 histories for each setup. No check would notice if a next chunk that already runs got a second job: one batch worker can't get there, and with two it would cost extra work, at worst the rest of the batch once more, and lose nothing.
 - **Missing:** A batch job that fails on each of its tries drops its chunk and the later ones. It ends as failed, where the metrics show it.
 - **Architecture:** None. The batch uses the queue's shared function, in Go too.
 - **Way to L3:** It is there. The driver runs the real worker with the rights of its own role.
 - **Done when:** `known_limit_a_running_job_is_enough` is gone from campaigns.txt, which it is.
-- **Depends on:** queue-covers-change, [#32](https://github.com/dashed/bitmagnet/issues/32)
+- **Depends on:** queue-covers-change
 
 ### worker-rights
 

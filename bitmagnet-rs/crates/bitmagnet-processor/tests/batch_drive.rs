@@ -7,13 +7,15 @@
 //! the claim and the settle of each `process_torrent` job, by `QueueStore`.
 //! What stands in: the handler of a `process_torrent` job only reads its
 //! torrents, and the driver decides which job is due, so that the worker takes
-//! the one that spock named.
+//! the one that spock named. For the same reason, a trigger puts off the job for
+//! the next chunk, which would be due as soon as it is committed.
 //!
 //! The worker has the rights that it has in a deployment, and no others
 //! (`testdata/roles/process_torrent_batch.sql`).
 //!
-//! The worker is stopped between its insert and its settle by a trigger in the
-//! test database, which waits for a lock that the driver holds.
+//! A trigger in the test database stops the worker after its insert and before its
+//! settle, at a lock that the driver holds. The driver kills it there, and then
+//! nothing of it may be left, or lets it go on.
 //!
 //! Every reply is read back from the database. The driver keeps no copy of the
 //! model's state; it counts only the kills and the failures it caused.
@@ -167,6 +169,14 @@ impl Worker {
              CREATE TRIGGER drive_barrier BEFORE UPDATE ON public.queue_jobs FOR EACH ROW \
                WHEN (NEW.status = 'processed' AND OLD.queue = '{PROCESS_TORRENT_BATCH}') \
                EXECUTE FUNCTION public.drive_barrier(); \
+             CREATE FUNCTION public.drive_later() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               NEW.run_after := pg_catalog.clock_timestamp() + interval '1 day'; \
+               RETURN NEW; \
+             END $$; \
+             CREATE TRIGGER drive_later BEFORE INSERT ON public.queue_jobs FOR EACH ROW \
+               WHEN (NEW.queue = '{PROCESS_TORRENT_BATCH}') \
+               EXECUTE FUNCTION public.drive_later(); \
              CREATE FUNCTION public.drive_fault() RETURNS trigger LANGUAGE plpgsql AS $$ \
              BEGIN \
                IF EXISTS (SELECT FROM public.drive_fault) THEN \
@@ -246,8 +256,7 @@ impl Drive for Worker {
             "start" => self.start(args[0].as_str().context("a batch")?).await?,
             "run" => self.run(row()?).await?,
             "fail" => self.fail(row()?).await?,
-            "settle" => self.settle().await?,
-            "crash" => self.crash().await?,
+            "kill" => self.crash(row()?).await?,
             "begin" => self.begin(serde_json::from_value(args[0].clone())?).await?,
             "finish" => {
                 self.finish(serde_json::from_value(args[0].clone())?)
@@ -294,18 +303,7 @@ impl Drive for Worker {
         let locked = self.locked(PROCESS_TORRENT).await?;
         let running = locked.iter().map(page_job).collect::<Result<Vec<_>>>()?;
 
-        let phase = if self.at_barrier().await? {
-            let claimed = self.locked(PROCESS_TORRENT_BATCH).await?;
-            let [job] = claimed.as_slice() else {
-                bail!(
-                    "the worker waits to settle, with {} jobs claimed",
-                    claimed.len()
-                );
-            };
-            json!({ "Inserted": { "row": row_of(&job.payload)? } })
-        } else {
-            json!("Idle")
-        };
+        ensure!(!self.at_barrier().await?, "the worker waits to settle");
         let unread: Vec<_> = self
             .requested
             .iter()
@@ -327,7 +325,8 @@ impl Drive for Worker {
             "unread": unread,
             "started": started,
             "failed": failed,
-            "phase": phase,
+            // Nobody sees a batch job between its insert and its settle.
+            "phase": "Idle",
             "crashes": self.kills,
             "failures": self.failures,
         }))
@@ -361,9 +360,6 @@ impl Worker {
     /// Lets the worker claim this job, and waits until it has inserted and wants to settle, or
     /// has settled because the insert failed. Refused if it waits for a running job instead.
     async fn claim_batch(&mut self, row: &(String, u64)) -> Result<bool> {
-        if self.at_barrier().await? {
-            return Ok(false);
-        }
         let Some(job) = self.batch_jobs().await?.remove(row) else {
             return Ok(false);
         };
@@ -394,6 +390,10 @@ impl Worker {
         let before = self.active_page_jobs().await?;
         if !self.claim_batch(&row).await? {
             return Ok(false);
+        }
+        // Otherwise PostgreSQL refused its jobs, and it has settled as failed.
+        if self.at_barrier().await? {
+            self.settle().await?;
         }
         let after = self.active_page_jobs().await?;
         for (job, row) in &before {
@@ -434,28 +434,28 @@ impl Worker {
         Ok(true)
     }
 
-    async fn settle(&mut self) -> Result<bool> {
-        if !self.at_barrier().await? {
-            return Ok(false);
-        }
-        // Not the next chunk's job yet: that is a step of its own.
-        self.make_due(PROCESS_TORRENT_BATCH, None).await?;
+    /// Lets the worker go on from the barrier until it has settled.
+    async fn settle(&mut self) -> Result<()> {
         let (id, ran_at) = self.claimed_batch_job().await?;
         self.unlock().await?;
         self.wait_until("the worker did not settle", async |drive| {
             Ok(drive.runs_of(&id).await? != ran_at)
         })
         .await?;
-        lock(&mut self.barrier).await?;
-        Ok(true)
+        lock(&mut self.barrier).await
     }
 
-    async fn crash(&mut self) -> Result<bool> {
-        if self.kills == self.most_kills || !self.at_barrier().await? {
+    /// Kills the worker between its insert and its settle.
+    async fn crash(&mut self, row: (String, u64)) -> Result<bool> {
+        if self.kills == self.most_kills {
             return Ok(false);
         }
-        self.make_due(PROCESS_TORRENT_BATCH, None).await?;
+        if !self.claim_batch(&row).await? {
+            return Ok(false);
+        }
+        ensure!(self.at_barrier().await?, "it settled before it was killed");
         self.kill().await?;
+        self.make_due(PROCESS_TORRENT_BATCH, None).await?;
         self.kills += 1;
         Ok(true)
     }

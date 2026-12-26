@@ -68,18 +68,22 @@ not block the same fingerprint from being queued again. The general strict produ
 available for non-batch callers and tests, but the batch handler uses only the
 fixed capability.
 
-The insert runs as its own database statement/transaction. This preserves Go's
-surprising parent/child boundary: child jobs may commit before the parent batch
-job is settled. A parent that runs again then meets its own jobs, skips them, and
-settles as processed. The Rust batch handler must therefore use a pool with at least two connections while the claim retains the parent
-row transaction, and it must materialize children immediately after each page
-instead of assigning every child the same `run_after` at final insertion.
+The handler adds none of these jobs. It gives them to the claim
+(`JobVerdict::Enqueue`), which adds them in its own transaction and then settles
+the batch job there, so either all of it is there or nothing. The insert has a
+savepoint: if PostgreSQL refuses a job, none is there, and the batch job has had a
+try, so one that is refused every time ends as failed. In Go the jobs still have a
+transaction of their own, which commits before the settle. A batch job whose
+process dies in between runs again there, meets its own jobs, skips them, and
+settles as processed. The pool needs a second connection, on which the handler
+selects while the claim keeps the batch job's row, and each child is materialized
+immediately after its page instead of all with the same `run_after` at the end.
 
-The crate now exposes that select-plan-insert orchestration as a callable batch
+The crate now exposes that selecting and planning as a callable batch
 handler without registering any runtime consumer. It decodes one constructor-
 normalized payload, selects and plans each page, captures each child timestamp
-at that page boundary, captures the continuation timestamp after finalization,
-and then inserts the plan once. Zero `BatchSize` or `ChunkSize` is
+at that page boundary, and captures the continuation timestamp after finalization.
+Zero `BatchSize` or `ChunkSize` is
 rejected fail-closed because every supported producer injects those defaults
 before persistence. Migration-backed tests pin chunk overshoot, job order,
 timestamps, a parent that runs again, a leftover job from an earlier batch, and

@@ -38,7 +38,7 @@ mod status_pg;
 pub mod worker;
 
 pub use batch::{BatchPlan, BatchPlanError, BatchPlanner, BatchSelection};
-pub use batch_handler::{BatchHandleError, BatchHandleReport};
+pub use batch_handler::{BatchHandleError, BatchReport, PlannedBatch};
 pub use claim::Claim;
 pub use cleanup::Cleanup;
 pub use error_text::without_url_queries;

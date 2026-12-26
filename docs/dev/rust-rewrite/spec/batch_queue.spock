@@ -273,7 +273,22 @@ impl State {
         }
     }
 
-    // What the real worker is driven through: everything but the broken order.
+    // What the real worker is driven through. Nobody sees it between its insert and its settle.
+    action drive_together(self) -> State {
+        any {
+            any batch in {b for b: Batch} {
+                self.start(batch)
+            },
+            any row in self.batches.keys() {
+                self.run(row),
+                self.fail(row),
+                self.kill(row),
+            },
+            any job in self.pages { self.begin(job), self.finish(job), },
+        }
+    }
+
+    // Everything but the broken order.
     action drive(self) -> State {
         any {
             any batch in {b for b: Batch} {
@@ -297,7 +312,6 @@ impl State {
             any row in self.batches.keys() {
                 self.run(row)
             },
-            self.settle(),
             any job in self.pages {
                 self.begin(job)
             },
@@ -464,7 +478,7 @@ model driven {
     const CRASHES = 1;
     const FAILURES = 1;
     const RUNNERS = 2;
-    next = State::drive;
+    next = State::drive_together;
     properties = [];
     fairness = [];
     symmetry = [Batch];

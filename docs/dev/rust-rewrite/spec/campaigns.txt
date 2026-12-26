@@ -995,9 +995,9 @@ driver maintenance_stop::bug_maintenance_stop_takes_a_closed_queue_for_an_own_en
 driver maintenance_stop::bug_maintenance_stop_is_clean_after_every_signal          works  diverges
 driver maintenance_stop::bug_maintenance_stop_refuses_everything                   works  refused_enabled at State::begin_as_the_stop_comes
 
-driver batch_queue::batch_worker                  waits  ok in 12 runs, 7 of 7 actions
-driver batch_queue::batch_worker_alone            waits  ok in 12 runs, 7 of 7 actions
-driver batch_queue::batch_worker_with_slow_pages  waits  ok in 12 runs, 4 of 4 actions
+driver batch_queue::batch_worker                  waits  ok in 12 runs, 6 of 6 actions
+driver batch_queue::batch_worker_alone            waits  ok in 12 runs, 6 of 6 actions
+driver batch_queue::batch_worker_with_slow_pages  waits  ok in 12 runs, 3 of 3 actions
 driver batch_queue::bug_strict_insert             waits  diverges
 driver batch_queue::bug_skips_running             waits  diverges
 driver batch_queue::bug_resets_active             works  refused_enabled
@@ -1332,6 +1332,8 @@ generated feed_text               passed 5000 tests, seed 20261224
 # Tests with a verdict of their own. Every test in the module or the Go package of one that is listed
 # needs a line. A skipped one ran no test.
 test queue_pg::rights::the_batch_worker_needs_all_its_rights_and_no_more  ok
+test queue_pg::batch_settles::a_batch_that_is_not_settled_has_added_nothing  ok
+test queue_pg::batch_settles::a_batch_whose_jobs_are_refused_has_had_a_try  ok
 test writer_load_pg::the_version_is_that_of_the_rows_that_were_loaded              ok
 test writer_load_pg::raw_snapshots_share_the_loaded_keyset_and_preserve_database_values  ok
 test worker_pg::worker_loop::the_hard_cases_follow_the_model     ok

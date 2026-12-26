@@ -892,7 +892,8 @@ owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/batch_pg.rs"]
 spec = ["docs/dev/rust-rewrite/spec/batch_queue.spock"]
 programs = ["bitmagnet-processor"]
 levels = [1, 2, 3]
-evidence = ["model batch_queue::*", "driver batch_queue::*"]
+evidence = ["model batch_queue::*", "driver batch_queue::*", "test queue_pg::batch_settles::*"]
+state = "The Rust worker adds the jobs in the transaction that settles the batch job, so either all of it is there or nothing. If PostgreSQL refuses a job, that counts as a try. Go adds them in a transaction of their own, which commits before that, and `jobs_commit_first` is about that."
 bounds = "Two batches of a few pages. 12 histories for each setup. No check would notice if a next chunk that already runs got a second job: one batch worker can't get there, and with two it would cost extra work, at worst the rest of the batch once more, and lose nothing."
 missing = "A batch job that fails on each of its tries drops its chunk and the later ones. It ends as failed, where the metrics show it."
 change = "None. The batch uses the queue's shared function, in Go too."
@@ -900,7 +901,7 @@ technique = "It is there. The driver runs the real worker with the rights of its
 accept = "`known_limit_a_running_job_is_enough` is gone from campaigns.txt, which it is."
 priority = "P1"
 target = 3
-needs = ["queue-covers-change", "[#32](https://github.com/dashed/bitmagnet/issues/32)"]
+needs = ["queue-covers-change"]
 
 [[guarantee]]
 id = "worker-rights"

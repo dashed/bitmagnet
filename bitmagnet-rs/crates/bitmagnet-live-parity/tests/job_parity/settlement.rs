@@ -415,6 +415,7 @@ impl Sides {
                 Some((Fate::Processed, String::new()))
             }
             AdmittedConsumeOutcome::Split { .. } => Some((Fate::Split, String::new())),
+            AdmittedConsumeOutcome::Enqueued { .. } => unreachable!("this queue has no batches"),
         })
     }
 

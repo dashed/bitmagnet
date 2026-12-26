@@ -38,17 +38,18 @@ use self::held::Held;
 use crate::backoff::Jitter;
 use crate::error_text::ErrorText;
 use crate::pg::{panic_message, parse_status, ConsumeOutcome, DequeuedJob};
-use crate::settlement::{Begun, Refused, Said, Seen, Settlement, Waiting};
+use crate::settlement::{Attempt, Begun, Refused, Said, Seen, Settlement, Waiting};
 use crate::started::{lost_claim, Note, Started, LAST};
 use crate::{
-    AdmittedConsumeOutcome, JobVerdict, ProcessTorrentAdmission, QueueJobStatus, QueuePgError,
-    PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
+    AdmittedConsumeOutcome, BatchReport, JobVerdict, ProcessTorrentAdmission, QueueJob,
+    QueueJobStatus, QueuePgError, PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
 };
 
 mod held {
-    use sqlx::{Postgres, Transaction};
+    use sqlx::{Acquire as _, Postgres, Transaction};
 
     use super::SettleSql;
+    use crate::batch_handler::PlannedBatch;
     use crate::error_text::ErrorText;
     use crate::producer_pg::ensure_jobs_beside_claim;
     use crate::settlement::Settlement;
@@ -56,7 +57,7 @@ mod held {
     use crate::{QueueJob, QueuePgError};
 
     /// The transaction of a claim. It gives out nothing: whatever happens in it
-    /// after the claim happens in [`Held::end`].
+    /// after the claim happens in [`Held::add`] and [`Held::end`].
     pub(super) struct Held {
         claim: Transaction<'static, Postgres>,
         settle: &'static SettleSql,
@@ -71,6 +72,27 @@ mod held {
             id: String,
         ) -> Self {
             Self { claim, settle, id }
+        }
+
+        /// Add the jobs of a batch, and say how many are new. They are there once the
+        /// claim ends. If PostgreSQL refuses them, this says why, and the claim can
+        /// go on as if nobody had asked.
+        pub(super) async fn add(
+            &mut self,
+            batch: &PlannedBatch,
+        ) -> Result<Result<u64, String>, QueuePgError> {
+            let mut savepoint = self.claim.begin().await?;
+            match batch.insert.add(&mut savepoint).await {
+                Ok(added) => {
+                    savepoint.commit().await?;
+                    Ok(Ok(added))
+                }
+                Err(refused) => match savepoint.rollback().await {
+                    Ok(()) => Ok(Err(refused.to_string())),
+                    // The connection is gone, and the claim with it.
+                    Err(_) => Err(refused),
+                },
+            }
         }
 
         /// Make sure that `children` run in place of the job, forget that it was
@@ -370,32 +392,30 @@ impl Claimed {
                 return cut_short.and_then(Result::err).map(Err);
             }
         };
-        let (said, text, children) = match verdict {
-            JobVerdict::Complete => (Said::Done, String::new(), None),
-            JobVerdict::Split(jobs) => (Said::Done, String::new(), Some(jobs)),
-            JobVerdict::Fail(error) => (Said::Again, error, None),
-            JobVerdict::FailNow(error) => (Said::Never, error, None),
-            JobVerdict::Abstain(reason) => (Said::Leave, reason, None),
-        };
-        let settlement = attempt.settle(said, Jitter::draw());
-        let error = ErrorText::new(&text);
-        let instead = children.as_deref().unwrap_or_default();
-        let ended = held.end(settlement, &error, instead, Some(&note));
+        let ended = carry_out(held, attempt, verdict, &note);
         let ended = before(late(time_is_up), ended).await;
-        if !matches!(ended, Some(Ok(()))) {
+        if !matches!(ended, Some(Ok(_))) {
             // The process lives, so this claim is not lost.
             note.take_back(pool).await;
         }
-        if let Err(error) = ended? {
-            return Some(Err(error));
-        }
+        let (settlement, error, instead) = match ended? {
+            Ok(ended) => ended,
+            Err(error) => return Some(Err(error)),
+        };
         Some(Ok(Worked::Ended(match settlement {
-            Settlement::Processed { .. } => match children {
-                Some(jobs) => AdmittedConsumeOutcome::Split {
+            Settlement::Processed { .. } => match instead {
+                Instead::Split(jobs) => AdmittedConsumeOutcome::Split {
                     job,
                     children: jobs.len(),
                 },
-                None => AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }),
+                Instead::Batch { report, added } => AdmittedConsumeOutcome::Enqueued {
+                    job,
+                    report,
+                    already_active: report.jobs().saturating_sub(added),
+                },
+                Instead::Nothing => {
+                    AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job })
+                }
             },
             Settlement::Retry { wait_seconds, .. } => {
                 let delay = Duration::from_secs(wait_seconds);
@@ -416,6 +436,49 @@ impl Claimed {
             }
         })))
     }
+}
+
+/// The jobs that go on when a job is done.
+enum Instead {
+    Nothing,
+    Split(Vec<QueueJob>),
+    Batch { report: BatchReport, added: u64 },
+}
+
+/// Do with the job what follows from the handler's answer, and commit all of it at
+/// once. Dropped before that, nothing of it stays.
+async fn carry_out(
+    mut held: Held,
+    attempt: Attempt,
+    verdict: JobVerdict,
+    note: &Note,
+) -> Result<(Settlement, ErrorText, Instead), QueuePgError> {
+    let (said, text, instead) = match verdict {
+        JobVerdict::Complete => (Said::Done, String::new(), Instead::Nothing),
+        JobVerdict::Split(jobs) => (Said::Done, String::new(), Instead::Split(jobs)),
+        JobVerdict::Enqueue(batch) => match held.add(&batch).await? {
+            Ok(added) => {
+                let report = batch.report();
+                (Said::Done, String::new(), Instead::Batch { report, added })
+            }
+            Err(refused) => {
+                tracing::error!(error = %refused, "PostgreSQL refused the jobs of a batch job");
+                (Said::Again, refused, Instead::Nothing)
+            }
+        },
+        JobVerdict::Fail(error) => (Said::Again, error, Instead::Nothing),
+        JobVerdict::FailNow(error) => (Said::Never, error, Instead::Nothing),
+        JobVerdict::Abstain(reason) => (Said::Leave, reason, Instead::Nothing),
+    };
+    let settlement = attempt.settle(said, Jitter::draw());
+    let error = ErrorText::new(&text);
+    let children = match &instead {
+        Instead::Split(jobs) => jobs.as_slice(),
+        // Those of a batch are there already.
+        Instead::Nothing | Instead::Batch { .. } => &[],
+    };
+    held.end(settlement, &error, children, Some(note)).await?;
+    Ok((settlement, error, instead))
 }
 
 /// How the work on a claimed job ended.
