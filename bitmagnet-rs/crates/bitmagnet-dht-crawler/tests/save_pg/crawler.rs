@@ -227,6 +227,20 @@ impl Crawler {
         assert_eq!(self.go_on(database).await, Stop::Rests, "before it begins");
     }
 
+    /// On a fresh writer, stop just before the first write transaction. A separate filter
+    /// read would have its own BEGIN READ ONLY. Let that read finish before changing the filter.
+    pub(super) async fn take_before_first_write(
+        &mut self,
+        database: &Database,
+        torrents: &[DhtPersistTorrentRequest],
+    ) {
+        assert_eq!(self.batch, 0, "the first batch");
+        self.take(database, torrents).await;
+        if self.proxy.statements().contains("BEGIN READ ONLY") {
+            assert_eq!(self.again(database).await, Stop::Rests, "before the write");
+        }
+    }
+
     async fn give(&mut self, torrents: &[DhtPersistTorrentRequest]) {
         assert!(self.held.is_none(), "it has a batch already");
         assert!((1..=self.batch_limit).contains(&torrents.len()));

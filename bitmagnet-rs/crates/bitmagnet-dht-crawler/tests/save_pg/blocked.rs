@@ -199,14 +199,14 @@ async fn with_long_waits(purpose: &str) -> Result<Database> {
 // ---- One case each
 
 /// A single new block is enough to roll back the very first attempt. Nothing was blocked when the
-/// worker received the batch, so a filter read before its first transaction would let it commit.
+/// worker received the batch, so a filter read before its first write transaction would let it commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
 async fn the_first_attempt_sees_a_block_that_arrived_before_it_began() -> Result<()> {
     let database = with_long_waits("first_block").await?;
     let batch = [torrent("first blocked"), torrent("first saved")];
     let mut crawler = Crawler::start(&database, "first", batch.len()).await;
-    crawler.take(&database, &batch).await;
+    crawler.take_before_first_write(&database, &batch).await;
     delete_and_block(
         &database.crawler_pool,
         Doomed::AskedFor(&[model_hash(batch[0].info_hash)]),
