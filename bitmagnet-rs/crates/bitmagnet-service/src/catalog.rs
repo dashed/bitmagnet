@@ -16,7 +16,7 @@ use bitmagnet_model::InfoHash;
 use sqlx::FromRow;
 use tokio::time::Instant;
 
-use crate::torrents::{Error, Result};
+use crate::error::{Error, Result};
 
 use room::Rooms;
 

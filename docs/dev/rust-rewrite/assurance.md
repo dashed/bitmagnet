@@ -86,15 +86,17 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [A follower whose rounds fail always pauses, and never longer than five minutes, whatever its interval and however often it fails](#follower-wait) | L5 | L5 | P2 |
 | Search and storage | [What the manifest names is complete and on disk, whenever the power fails](#parquet-publish) | L1, L2, L3, L4 | L4 | P1 |
 | Search and storage | [Folding layers of the file search never changes an answer, and a deleted torrent never comes back](#parquet-layers) | none | L3 | P1 |
-| Search and storage | [Each torrent search gets one answer in time, an error is never an empty page, and a path index that recovered is asked again](#search-answers) | L1, L2, L3 | L5 | P2 |
+| Search and storage | [Each search for torrents or files gets one answer in time, an error is never an empty page, and a path index that recovered is asked again](#search-answers) | L1, L2, L3 | L5 | P2 |
+| Search and storage | [Each API request for a torrent, its files or tag suggestions reads one database snapshot, and a failure is never an empty answer](#torrent-reads) | L3 | L3 | P2 |
 | Search and storage | [The list of the queue jobs has each job that was asked for once, in the order that was asked for, and counts those of every queue](#queue-job-list) | L3 | L3 | P2 |
 | Search and storage | [How many jobs and torrents the API says there were in a minute, an hour or a day is what the database has](#counts-over-time) | L3 | L3 | P2 |
+| Search and storage | [A search for files or paths shows what the indexes and the database have, each file once and in the order that was asked for, and says so if more files match than it can show](#file-search) | L3 | L3 | P2 |
 | Search and storage | [A server says `up` only of what was up a short time ago, and answers in time, whatever PostgreSQL and the other servers do](#server-health) | L1, L2, L3 | L3 | P2 |
 | Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes, and they are the same on both ways to them](#search-pages) | L3 | L3 | P2 |
 | Search and storage | [A read with two statements gets the first answer that comes and leaves neither running, and slow reads don't take the connections from each other](#second-statement) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [A connection on which PostgreSQL no longer answers soon loses its place in the pool, and whoever waits for one gets on or hears in time that there is none](#silent-connections) | L1, L2, L3 | L4 | P1 |
 | Queue | [Whatever moment of a job PostgreSQL falls silent at, the poll ends, no connection is lost, the job is settled or free again, and the worker says that it is done only if it is](#silent-claims) | L1, L2, L3 | L5 | P2 |
-| Search and storage | [Equal candidates of the path index keep their order when it writes a torrent again or merges its files](#path-index-order) | L1, L3 | L5 | P2 |
+| Search and storage | [Equal torrents keep their order in the path index and in the main index when a torrent is written again or files are merged](#path-index-order) | L1, L3 | L5 | P2 |
 | Search and storage | [Each page of the Torznab feed is right or an error, and pages neither skip nor repeat a torrent while none is added or deleted](#torznab-pages) | none | L3 | P1 |
 | Search and storage | [How many files a torrent has is one answer for all: the number saved with it, else that of its summary, else the length of its list](#file-count) | L3 | L3 | P2 |
 | Search and storage | [If a search for words has more hits than are ranked, all its pages come from the same newest ones, and a page behind them is an error and not the end](#newest-hits) | L1, L2, L3 | L3 | P1 |
@@ -1298,21 +1300,38 @@ Folding layers of the file search never changes an answer, and a deleted torrent
 
 ### search-answers
 
-Each torrent search gets one answer in time, an error is never an empty page, and a path index that recovered is asked again.
+Each search for torrents or files gets one answer in time, an error is never an empty page, and a path index that recovered is asked again.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/torrents.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/route.rs`
 - **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
 - **Choke points:** Semguard's rule [`search-answers`](../../../bitmagnet-rs/.semguard/rules/search-answers.dl)
 - **Ways around it:** none known
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/search_route.spock`
 - **Evidence:** `model search_route::*`, `driver search_route::*`
-- **Refused:** L2: 12 in the same campaigns; L3: 9 in the same campaigns
-- **Bounds:** One or two searches at once. That the index falls behind is noticed at the next check, and the next page can come from the other backend (`known_limit_*`).
+- **Refused:** L2: 13 in the same campaigns; L3: 10 in the same campaigns
+- **Bounds:** One or two searches at once. That the index falls behind is noticed at the next check, and the next page can come from the other backend. Nobody asks the index of files how far behind it is (`known_limit_*`).
 - **Missing:** A proof about the real choice between the backends.
 - **Architecture:** The choice becomes a function without I/O, of what the index said and the time that is left.
 - **Way to L5:** Kani on that function, for every answer of the index and every error.
 - **Done when:** The routers that the model refuses are refused by the proof as well.
+
+### torrent-reads
+
+Each API request for a torrent, its files or tag suggestions reads one database snapshot, and a failure is never an empty answer.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/catalog.rs`, `bitmagnet-rs/crates/bitmagnet-service/src/catalog/detail.rs`, `bitmagnet-rs/crates/bitmagnet-service/src/catalog/stored_files.rs`
+- **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
+- **Ways around it:** none known
+- **Now:** L3.
+- **Evidence:** `generated torrent_parity`, `test go_parity::reads::both_know_the_same_about_a_torrent`
+- **Asks the real server for:** `POST /api/torrents/detail`, `POST /api/torrents/files`, `POST /api/torrents/tags/suggest`
+- **Refused:** 9 bugs planted in the code by [`planted/reads.toml`](spec/planted/reads.toml), when somebody starts them
+- **Bounds:** 300 generated databases with up to four torrents each. Ephyra compares the Rust JSON API with the Go GraphQL server. Rust GraphQL shares the file and tag readers. It has a separate torrent reader.
+- **Missing:** The requests only read data. The comparison uses a fixed database for each case. Separate tests cover an unavailable database. A connection lost during a reply and concurrent writes are outside this comparison.
+- **Architecture:** None.
+- **Way to L3:** Ephyra, against Go's server.
+- **Done when:** The bugs in `planted/reads.toml` are noticed.
 
 ### queue-job-list
 
@@ -1347,6 +1366,23 @@ How many jobs and torrents the API says there were in a minute, an hour or a day
 - **Architecture:** None.
 - **Way to L3:** Ephyra, against Go's server.
 - **Done when:** The bugs in `planted/metrics.toml` are noticed.
+
+### file-search
+
+A search for files or paths shows what the indexes and the database have, each file once and in the order that was asked for, and says so if more files match than it can show.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/files.rs`, `bitmagnet-rs/crates/bitmagnet-service/src/file_index.rs`, `bitmagnet-rs/crates/bitmagnet-search-serve/src/composer.rs`
+- **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
+- **Ways around it:** none known
+- **Now:** L3. The comparison with Go runs against both servers. The [file search tests](https://github.com/dashed/bitmagnet/actions/runs/51926049164/job/160555856804) detected all 12 planted faults, with 13 failures matching the predictions.
+- **Evidence:** `generated file_search_parity`, `test go_parity::files::both_find_the_same_files`
+- **Asks the real server for:** `POST /api/files/search`, `POST /api/files/paths/search`, `POST /api/files/paths/suggest`
+- **Refused:** 9 bugs planted in the code by [`planted/files.toml`](spec/planted/files.toml), when somebody starts them
+- **Bounds:** 300 generated databases with up to four torrents, some more that only the indexes still know, and four searches each, on the real servers, beside Go's. The two indexes are stand-ins that have the generated files. A search can show 500 files, and eight in this comparison.
+- **Missing:** No model, because this only reads. What happens when an index is slow or away belongs to `search-answers`. What the real indexes find is not compared here.
+- **Architecture:** None.
+- **Way to L3:** Ephyra, against Go's server.
+- **Done when:** The bugs in `planted/files.toml` are noticed.
 
 ### server-health
 
@@ -1445,23 +1481,23 @@ Whatever moment of a job PostgreSQL falls silent at, the poll ends, no connectio
 
 ### path-index-order
 
-Equal candidates of the path index keep their order when it writes a torrent again or merges its files.
+Equal torrents keep their order in the path index and in the main index when a torrent is written again or files are merged.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-search/src/pathsearch/best.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-search/src/best.rs`
 - **Programs:** `bitmagnet-search`
-- **Choke points:** Semguard's rule [`path-index-order`](../../../bitmagnet-rs/.semguard/rules/path-index-order.dl); `\bTopDocs\b` only in `bitmagnet-search/src/query.rs`
-- **Ways around it:** The main index still sorts with Tantivy's own collector.
-- **Now:** L1, L3. The drivers run the real path index in memory. No level 2: each case of the model has a few dozen states at most, so that it holds in all of them says little.
+- **Choke points:** Semguard's rule [`path-index-order`](../../../bitmagnet-rs/.semguard/rules/path-index-order.dl); `\bTopDocs\b` only in tests
+- **Ways around it:** none known
+- **Now:** L1, L3. The drivers run both real indexes in memory. No level 2: each case of the model has a few dozen states at most, so that it holds in all of them says little.
 - **Specification:** `docs/dev/rust-rewrite/spec/path_pages.spock`
 - **Evidence:** `model path_pages::*`, `driver path_pages::*`
 - **Evidence from elsewhere:** `generated path_scores`: It searches as the server does, and this owner sorts what is found. The same text comes in the order of the info hashes, although its scores differ in their last bits
 - **Runs too, and counts for no level:** `test follow_pg::cases::a_torrent_that_is_written_again_keeps_its_place_in_the_path_index`
-- **Refused:** L3: 2 in the same campaigns; 3 bugs planted in the code by [`planted/path-order.toml`](spec/planted/path-order.toml), when somebody starts them
+- **Refused:** L3: 3 in the same campaigns; 6 bugs planted in the code by [`planted/path-order.toml`](spec/planted/path-order.toml), when somebody starts them
 - **Bounds:** The drivers have four torrents with one text. 300 generated indexes have the same text in up to eight files, in which other parts of it are frequent. Scores are rounded to about a thousandth, and two of the same text can still lie on both sides of a step. Relevance changes as the index grows. See [the README](spec/README.md#pages-of-the-path-index).
 - **Missing:** The order for every set of documents, sizes and limits. For level 2, a model with more torrents, pages and changes.
 - **Architecture:** Which documents are kept is decided by a function that knows no Tantivy.
 - **Way to L5:** Kani or Aeneas on that function.
-- **Done when:** A limit that is applied before the info hashes are compared is refused by the proof.
+- **Done when:** A limit that is applied before the IDs are compared is refused by the proof.
 
 ### torznab-pages
 

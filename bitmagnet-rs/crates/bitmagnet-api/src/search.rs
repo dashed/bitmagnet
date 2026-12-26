@@ -3,18 +3,18 @@
 use bitmagnet_model::FilesStatus;
 use bitmagnet_service::present::{by_label, file_extensions, magnet_uri, rfc3339_micros};
 use bitmagnet_service::query::{
-    Aggregations, Criteria, FacetRequest, OrderDirection, SearchResultItem, TorrentContentFacet,
-    TorrentContentOrder, TorrentContentOrderField,
+    Aggregations, Criteria, FacetRequest, OrderDirection, SearchResult, SearchResultItem,
+    TorrentContentFacet, TorrentContentOrder, TorrentContentOrderField,
 };
-use bitmagnet_service::{Missing, PageSize, Reason, Source, TorrentAnswer, TorrentQuery};
+use bitmagnet_service::{Answer, Missing, Reason, Source, TorrentQuery};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::endpoint::{Body, Endpoint};
 use crate::failure::Failure;
 use crate::input::{
-    ContentType, FileType, Language, List, Text, TimeFrame, ValueOf, VideoResolution, VideoSource,
-    Whole, LARGEST_NUMBER,
+    page_of_rows, ContentType, FileType, Language, List, Text, TimeFrame, ValueOf, VideoResolution,
+    VideoSource, Whole, LARGEST_NUMBER,
 };
 use crate::Server;
 
@@ -31,7 +31,7 @@ impl Endpoint for SearchTorrents {
         Body(request): Self::Request,
     ) -> Result<TorrentSearchAnswer, Failure> {
         let query = request.try_into()?;
-        Ok(server.torrents.search(query).await?.into())
+        Ok(server.search.torrents(query).await?.into())
     }
 }
 
@@ -102,9 +102,29 @@ struct Filters {
 /// Bytes. At least one end is needed, and both belong to the range.
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SizeRange {
+pub(crate) struct SizeRange {
     min: Option<Whole<0, LARGEST_NUMBER>>,
     max: Option<Whole<0, LARGEST_NUMBER>>,
+}
+
+/// The smallest and the largest size, if there is a limit.
+type Ends = (Option<u64>, Option<u64>);
+
+impl SizeRange {
+    /// Both ends, if there is one at all and something is between them. `field` is where they are in the
+    /// request.
+    pub(crate) fn ends(self, field: &str) -> Result<Ends, Failure> {
+        let min = self.min.map(|Whole(min)| min);
+        let max = self.max.map(|Whole(max)| max);
+        let message = if min.is_none() && max.is_none() {
+            "neither `min` nor `max`"
+        } else if min.zip(max).is_some_and(|(min, max)| min > max) {
+            "`min` is larger than `max`"
+        } else {
+            return Ok((min, max));
+        };
+        Err(Failure::invalid(message, Some(field.to_owned())))
+    }
 }
 
 /// By what the matching torrents can be counted.
@@ -153,19 +173,12 @@ impl TryFrom<TorrentSearchRequest> for TorrentQuery {
             None => (OrderBy::PublishedAt, true),
         };
 
-        let size = request.filters.size;
-        if let Some(SizeRange { min, max }) = size {
-            if min.is_none() && max.is_none() {
-                return wrong("filters.size", "neither `min` nor `max`");
-            }
-            if min.zip(max).is_some_and(|(min, max)| min > max) {
-                return wrong("filters.size", "`min` is larger than `max`");
-            }
-        }
+        let size = match request.filters.size {
+            Some(size) => Some(size.ends("filters.size")?),
+            None => None,
+        };
 
-        let limit = request.limit.map_or(20, |Whole(limit)| limit);
-        let page = request.page.map_or(1, |Whole(page)| page);
-        let small = |number| u32::try_from(number).expect("the largest page and limit are small");
+        let (offset, limit) = page_of_rows(request.page, request.limit, 20);
         Ok(Self {
             text,
             order: vec![TorrentContentOrder {
@@ -178,8 +191,8 @@ impl TryFrom<TorrentSearchRequest> for TorrentQuery {
             }],
             facets: facet_requests(&request.filters, &request.facets),
             filter: criteria(size, request.filters.published_at),
-            limit: PageSize::new(small(limit)).expect("the largest limit is small"),
-            offset: small((page - 1) * limit),
+            limit,
+            offset,
             total_count: true,
             has_next_page: true,
             ..Self::default()
@@ -202,9 +215,9 @@ impl From<OrderBy> for TorrentContentOrderField {
     }
 }
 
-fn criteria(size: Option<SizeRange>, published_at: Option<TimeFrame>) -> Option<Criteria> {
-    let bytes = |Whole(bytes)| i64::try_from(bytes).expect("the largest size is small enough");
-    let size = size.map(|SizeRange { min, max }| Criteria::SizeRange {
+fn criteria(size: Option<Ends>, published_at: Option<TimeFrame>) -> Option<Criteria> {
+    let bytes = |bytes| i64::try_from(bytes).expect("the largest size is small enough");
+    let size = size.map(|(min, max)| Criteria::SizeRange {
         min: min.map(bytes),
         max: max.map(bytes),
     });
@@ -293,13 +306,13 @@ pub(crate) struct TorrentSearchAnswer {
     fallback: Option<Fallback>,
 }
 
-/// How many torrents match on all pages together.
+/// How many match on all pages together, and on those that nobody shows.
 #[derive(Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-struct Total {
-    count: u64,
+pub(crate) struct Total {
+    pub(crate) count: u64,
     /// Counting them all would have taken too long.
-    is_estimate: bool,
+    pub(crate) is_estimate: bool,
 }
 
 /// A torrent, and what the classifier took it for.
@@ -374,7 +387,7 @@ struct FacetCount {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "MissingPart")]
-enum Part {
+pub(crate) enum Part {
     /// Torrents that the time was too short to check.
     Time,
     /// Torrents that there was no memory left to check.
@@ -396,7 +409,7 @@ enum Backend {
 /// Why the path index did not answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-enum Fallback {
+pub(crate) enum Fallback {
     /// It could not be reached when it was last checked.
     IndexUnavailable,
     /// It was too far behind the database when it was last checked.
@@ -405,16 +418,16 @@ enum Fallback {
     IndexFailed,
     /// It took too long.
     IndexTimedOut,
-    /// PostgreSQL could not read the torrents that the index named.
+    /// PostgreSQL could not read the torrents that it named.
     CandidatesUnreadable,
 }
 
-impl From<TorrentAnswer> for TorrentSearchAnswer {
-    fn from(answer: TorrentAnswer) -> Self {
-        let TorrentAnswer { result, source } = answer;
+impl From<Answer<SearchResult>> for TorrentSearchAnswer {
+    fn from(answer: Answer<SearchResult>) -> Self {
+        let Answer { result, source } = answer;
         let (backend, missing, fallback) = match source {
             Source::PathIndex { missing } => (Backend::PathIndex, missing, None),
-            Source::PostgreSql { fallback } => (Backend::Postgresql, Default::default(), fallback),
+            Source::Other { fallback } => (Backend::Postgresql, Default::default(), fallback),
         };
         Self {
             facets: FacetCounts::from(&result.aggregations),

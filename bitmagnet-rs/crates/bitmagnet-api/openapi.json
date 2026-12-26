@@ -42,6 +42,117 @@
         }
       }
     },
+    "/api/files/search": {
+      "post": {
+        "summary": "One page of the files that match, each with its torrent.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FileSearchRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The answer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileSearchAnswer"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Why there is none.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/files/paths/search": {
+      "post": {
+        "summary": "One page of the paths that match, each with the torrents that have it.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PathSearchRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The answer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PathSearchAnswer"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Why there is none.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/files/paths/suggest": {
+      "post": {
+        "summary": "How a path can go on that begins like this.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PathSuggestionsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The answer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PathSuggestionsAnswer"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Why there is none.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/torrents/detail": {
       "post": {
         "summary": "All that is known about one torrent, but for its files.",
@@ -1099,23 +1210,23 @@
         ]
       },
       "Total": {
-        "description": "How many torrents match on all pages together.",
+        "type": "object",
         "properties": {
           "count": {
+            "type": "integer",
             "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
+            "minimum": 0
           },
           "isEstimate": {
-            "description": "Counting them all would have taken too long.",
-            "type": "boolean"
+            "type": "boolean",
+            "description": "Counting them all would have taken too long."
           }
         },
         "required": [
           "count",
           "isEstimate"
         ],
-        "type": "object"
+        "description": "How many match on all pages together, and on those that nobody shows."
       },
       "FacetCounts": {
         "type": "object",
@@ -1266,34 +1377,34 @@
         ]
       },
       "Fallback": {
-        "description": "Why the path index did not answer.",
         "oneOf": [
           {
+            "type": "string",
             "const": "index_unavailable",
-            "description": "It could not be reached when it was last checked.",
-            "type": "string"
+            "description": "It could not be reached when it was last checked."
           },
           {
+            "type": "string",
             "const": "index_behind",
-            "description": "It was too far behind the database when it was last checked.",
-            "type": "string"
+            "description": "It was too far behind the database when it was last checked."
           },
           {
+            "type": "string",
             "const": "index_failed",
-            "description": "It answered with an error.",
-            "type": "string"
+            "description": "It answered with an error."
           },
           {
+            "type": "string",
             "const": "index_timed_out",
-            "description": "It took too long.",
-            "type": "string"
+            "description": "It took too long."
           },
           {
+            "type": "string",
             "const": "candidates_unreadable",
-            "description": "PostgreSQL could not read the torrents that the index named.",
-            "type": "string"
+            "description": "PostgreSQL could not read the torrents that it named."
           }
-        ]
+        ],
+        "description": "Why the path index did not answer."
       },
       "ErrorAnswer": {
         "type": "object",
@@ -1421,6 +1532,414 @@
           }
         ],
         "description": "The kinds of failure."
+      },
+      "FileSearchRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "query": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "\\S",
+            "description": "A part of the path, with its spaces. It does not matter whether a letter is a capital."
+          },
+          "extension": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32,
+              "pattern": "\\S"
+            },
+            "minItems": 1,
+            "maxItems": 100,
+            "description": "Only files with one of these extensions, such as `mkv`."
+          },
+          "size": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SizeRange"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "page": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 10000,
+            "description": "The first page is 1. The pages end after a few hundred files, see `moreMatch`."
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 100,
+            "description": "How many files a page has: 20 if this is left out."
+          },
+          "order": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FileSearchOrder"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The largest first if this is left out."
+          }
+        },
+        "description": "Which files to look for. Without anything it is the largest."
+      },
+      "FileSearchOrder": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "by": {
+            "$ref": "#/components/schemas/FileSearchOrderBy"
+          },
+          "descending": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "The largest, the newest or the last in the alphabet first, and not the other way round, as it\nis without this."
+          }
+        },
+        "required": [
+          "by"
+        ],
+        "description": "What comes first. Files that are level always have the same order."
+      },
+      "FileSearchOrderBy": {
+        "oneOf": [
+          {
+            "type": "string",
+            "enum": [
+              "size",
+              "path",
+              "seeders",
+              "publishedAt",
+              "updatedAt"
+            ]
+          },
+          {
+            "type": "string",
+            "const": "dhtLastSeenAt",
+            "description": "When the DHT showed the torrent the last time."
+          }
+        ],
+        "description": "All but `size` and `path` belong to the file's torrent, and need a `query`."
+      },
+      "FileSearchAnswer": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FoundFile"
+            },
+            "description": "An index may still name a file whose torrent is gone, and that is left out. So a page can have\nfewer files than `limit`, or none, and only `hasNextPage` says whether it is the last one."
+          },
+          "total": {
+            "$ref": "#/components/schemas/Total"
+          },
+          "hasNextPage": {
+            "type": "boolean"
+          },
+          "moreMatch": {
+            "type": "boolean",
+            "description": "Files match that no page shows. Only a search for less finds them. If `total` is an estimate,\nonly the last page that can be shown says so."
+          },
+          "incomplete": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MissingPart"
+            },
+            "description": "What there was no time or no memory for. The rest of the answer is right."
+          },
+          "backend": {
+            "$ref": "#/components/schemas/FileBackend",
+            "description": "Who found the files. If this changes from one page to the next, start again from the first page:\na file can be on both, or on neither."
+          },
+          "fallback": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Fallback"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the index of files found them, although this search could have used the path index."
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "hasNextPage",
+          "moreMatch",
+          "incomplete",
+          "backend"
+        ],
+        "description": "One page, and what is known about the others."
+      },
+      "FoundFile": {
+        "type": "object",
+        "properties": {
+          "infoHash": {
+            "type": "string"
+          },
+          "index": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0,
+            "description": "The place in the torrent, from 0 on."
+          },
+          "path": {
+            "type": "string"
+          },
+          "extension": {
+            "type": "string",
+            "description": "Without a dot, and empty if there is none."
+          },
+          "size": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "description": "Bytes."
+          },
+          "torrent": {
+            "$ref": "#/components/schemas/FoundFileTorrent"
+          }
+        },
+        "required": [
+          "infoHash",
+          "index",
+          "path",
+          "extension",
+          "size",
+          "torrent"
+        ]
+      },
+      "FoundFileTorrent": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "seeders": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "leechers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint32",
+            "minimum": 0
+          },
+          "dhtSeenCount": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "dhtLastSeenAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "publishedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`null` for a time that has no year of four digits."
+          },
+          "updatedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`null` as for `publishedAt`."
+          },
+          "magnetUri": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "title",
+          "dhtSeenCount",
+          "magnetUri"
+        ],
+        "description": "The torrent of a file. If the classifier took it for several things, this is one of them."
+      },
+      "FileBackend": {
+        "oneOf": [
+          {
+            "type": "string",
+            "const": "path_index",
+            "description": "The index of all file paths. It names torrents, and only the files of the best of them are\nlooked at."
+          },
+          {
+            "type": "string",
+            "const": "file_index",
+            "description": "The index of files. It can be behind, and nobody knows how far: a new file can be missing."
+          }
+        ]
+      },
+      "PathSearchRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "\\S",
+            "description": "A part of the path, with its spaces. It does not matter whether a letter is a capital."
+          },
+          "page": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 10000,
+            "description": "The first page is 1."
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 100,
+            "description": "How many paths a page has: 20 if this is left out."
+          }
+        },
+        "required": [
+          "query"
+        ]
+      },
+      "PathSearchAnswer": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FoundPath"
+            }
+          },
+          "hasNextPage": {
+            "type": "boolean"
+          },
+          "moreMatch": {
+            "type": "boolean",
+            "description": "More torrents match than were looked at, so there can be more paths, and more torrents for these."
+          },
+          "incomplete": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MissingPart"
+            },
+            "description": "What there was no time or no memory for. The rest of the answer is right."
+          }
+        },
+        "required": [
+          "items",
+          "hasNextPage",
+          "moreMatch",
+          "incomplete"
+        ]
+      },
+      "FoundPath": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "infoHashes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "path",
+          "infoHashes"
+        ],
+        "description": "A path that files of different torrents can have."
+      },
+      "PathSuggestionsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "prefix": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "\\S",
+            "description": "What someone has typed. The index refuses one that is too short, usually one of less than three\nletters."
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 25,
+            "description": "How many suggestions at most: 10 if this is left out."
+          }
+        },
+        "required": [
+          "prefix"
+        ]
+      },
+      "PathSuggestionsAnswer": {
+        "type": "object",
+        "properties": {
+          "suggestions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "incomplete": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MissingPart"
+            },
+            "description": "What there was no time or no memory for. More suggestions are possible then."
+          }
+        },
+        "required": [
+          "suggestions",
+          "incomplete"
+        ]
       },
       "TorrentDetailRequest": {
         "type": "object",

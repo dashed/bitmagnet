@@ -897,21 +897,31 @@ model user_changes::bug_a_refused_request_leaves_something       invariant State
 model user_changes::bug_refuses_everything                       property State::every_request_is_answered
 
 model search_route::one_search                                            ok
+model search_route::one_file_search                                       ok
 model search_route::two_searches                                          ok
 model search_route::a_search_that_does_not_wait                           ok
+model search_route::a_torrent_and_a_file_search                           ok
 model search_route::a_search_always_ends                                  ok
+model search_route::a_file_search_always_ends                             ok
 model search_route::a_recovered_index_is_used                             ok
+model search_route::a_recovered_index_is_used_for_files                   ok
 model search_route::an_index_that_keeps_up_never_misses                   ok
+model search_route::indexes_that_keep_up_never_miss_a_file                ok
 model search_route::driven_one                                            ok
+model search_route::driven_one_file_search                                ok
+model search_route::driven_one_without_an_answer                          ok in only 97 states
 model search_route::driven_two                                            ok
+model search_route::driven_two_of_both_kinds                              ok
 model search_route::driven_two_that_do_not_wait                           ok
 model search_route::known_limit_behind_until_the_next_check               invariant State::an_empty_answer_is_true
+model search_route::known_limit_a_file_index_that_is_behind_is_silent     invariant State::an_empty_answer_is_true
 model search_route::known_limit_the_next_page_comes_from_the_other_backend invariant State::all_pages_come_from_one_backend
 model search_route::bug_overload_is_empty_as_before                       invariant State::an_error_is_never_empty
 model search_route::bug_late_rows_are_empty_as_before                     invariant State::an_error_is_never_empty
 model search_route::bug_no_limit_for_postgresql_as_before                 invariant State::a_search_ends_in_time
 model search_route::bug_a_timeout_is_empty                                invariant State::an_error_is_never_empty
 model search_route::bug_a_failure_is_empty                                invariant State::an_error_is_never_empty
+model search_route::bug_a_failure_of_the_file_index_is_empty              invariant State::an_error_is_never_empty
 model search_route::bug_always_refuses                                    invariant State::a_refusal_has_a_reason
 model search_route::bug_asks_again                                        invariant State::each_backend_searches_once
 model search_route::bug_a_late_reply_answers                              step_property State::an_answer_stays
@@ -1446,6 +1456,13 @@ driver path_pages::by_size                        works  ok in 40 runs, 4 of 4 a
 driver path_pages::by_time                        works  ok in 40 runs, 4 of 4 actions
 driver path_pages::before_by_place                works  diverges at State::write_again in order
 driver path_pages::bug_real_index_by_last_update  works  diverges at State::write_again in order
+driver path_pages::main_by_relevance              works  ok in 40 runs, 4 of 4 actions
+driver path_pages::main_by_relevance_two_at_a_time  works  ok in 40 runs, 4 of 4 actions
+driver path_pages::main_by_a_word_that_all_have   works  ok in 40 runs, 4 of 4 actions
+driver path_pages::main_by_seeders                works  ok in 40 runs, 4 of 4 actions
+driver path_pages::main_by_size                   works  ok in 40 runs, 4 of 4 actions
+driver path_pages::main_by_time                   works  ok in 40 runs, 4 of 4 actions
+driver path_pages::before_main_by_place           works  diverges at State::write_again in order
 
 driver parquet_publish::one_after_another           works  ok in 60 runs, 7 of 7 actions
 driver parquet_publish::sealed_folded_and_merged    works  ok in 60 runs, 7 of 7 actions
@@ -1858,15 +1875,21 @@ test publish_pg::versions::two_versions_can_take_turns                          
 tool spock  0.18.0
 
 # spock test, with the real torrent search.
-driver search_route::one_search_at_a_time                         works  ok in 40 runs, 19 of 19 actions
-driver search_route::two_searches_at_once                         works  ok in 40 runs, 11 of 15 actions
-    never State::database_fails, State::facets_fail, State::index_fails, State::rows_fail: no fault is planned here, and one_search_at_a_time has them
-driver search_route::two_searches_that_do_not_wait                works  ok in 40 runs, 11 of 15 actions
-    never State::database_fails, State::facets_fail, State::index_fails, State::rows_fail: no fault is planned here, and one_search_at_a_time has them
+driver search_route::one_search_at_a_time                         works  ok in 40 runs, 19 of 22 actions
+    never State::file_index_becomes, State::file_index_fails, State::file_index_replies: a search for torrents never asks the index of files
+driver search_route::one_file_search_at_a_time                    works  ok in 40 runs, 20 of 22 actions
+    never State::facets_arrive, State::facets_fail: files have no facets
+driver search_route::two_searches_at_once                         works  ok in 40 runs, 11 of 17 actions
+    never State::database_fails, State::facets_fail, State::file_index_fails, State::file_index_replies, State::index_fails, State::rows_fail: nothing breaks here, one_search_at_a_time has that, and torrents are not in the index of files
+driver search_route::two_searches_of_both_kinds                   works  ok in 40 runs, 12 of 17 actions
+    never State::database_fails, State::facets_fail, State::file_index_fails, State::index_fails, State::rows_fail: nothing breaks here, and one search at a time has that for both kinds
+driver search_route::two_searches_that_do_not_wait                works  ok in 40 runs, 11 of 17 actions
+    never State::database_fails, State::facets_fail, State::file_index_fails, State::file_index_replies, State::index_fails, State::rows_fail: nothing breaks here, one_search_at_a_time has that, and torrents are not in the index of files
 driver search_route::before_an_overload_is_empty                  works  diverges
 driver search_route::before_late_rows_are_empty                   works  diverges
 driver search_route::before_postgresql_has_no_limit               works  diverges
 driver search_route::bug_a_failure_is_empty                       works  diverges
+driver search_route::bug_a_failure_of_the_file_index_is_empty     works  diverges
 driver search_route::bug_always_falls_back                        works  diverges
 driver search_route::bug_always_refuses                           works  diverges
 driver search_route::bug_never_trusts_again                       works  diverges
@@ -1927,6 +1950,19 @@ test changes_pg::a_change_that_loses_a_deadlock_starts_again            ok
 test changes_pg::the_web_app_changes_what_it_means_to                   ok
 
 # Ephyra, with the JSON API beside Go's GraphQL server.
+generated file_search_parity  passed 300 tests, seed 20261225
+    reached a file of a torrent with two contents; a file whose torrent is gone
+    reached a page at the end of the window, and more match
+    reached a path of a torrent with two contents; a path that two torrents have
+    reached a search without any filter; an empty page before the last one
+    reached an order that nobody can give; another page of files; another page of paths
+    reached files by dhtLastSeenAt; files by path; files by publishedAt; files by seeders
+    reached files by size; files by updatedAt; files from the index of files
+    reached files from the index of paths; files on the page; files that have the same size
+    reached no file matches; no paths without the index of paths
+    reached no suggestions without the index of paths; paths on the page
+    reached suggestions from the files; suggestions of the index itself
+    reached the index of paths has no answer
 generated metrics_parity  passed 300 tests, seed 20261225
     reached a torrent that came back after exactly an hour; buckets of one day; buckets of one hour
     reached buckets of one minute; jobs by time and queue; jobs in several buckets
@@ -1961,6 +1997,7 @@ generated torrent_parity  passed 300 tests, seed 20261225
     reached files: single; more files than are listed; no tag; nobody has looked at the torrent
     reached nobody knows how many files; tags that are level; the last page of several
 test go_parity::both_find_the_same_torrents  ok
+test go_parity::files::both_find_the_same_files  ok
 test go_parity::health::it_passes_on_what_go_says  ok
 test go_parity::jobs::a_job_that_is_kept_for_days_hides_no_other  ok
 test go_parity::jobs::both_list_the_same_jobs  ok

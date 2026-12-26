@@ -1,4 +1,4 @@
-//! The two backends of a search. No transport can reach one of them by itself.
+//! The backends of a search. No transport can reach one of them by itself.
 
 use std::sync::Arc;
 
@@ -8,10 +8,12 @@ use bitmagnet_search_query::{
     search, HydrateOptions, Reader, SearchBuildConfig, SearchOptions, SearchQueryError,
     SearchResult,
 };
-use bitmagnet_search_serve::{Filters, PathAnswer, QueryOptions, SearchServe};
+use bitmagnet_search_serve::{FilePage, Filters, PathAnswer, QueryOptions, SearchServe};
 use tokio::time::Instant;
 
-use crate::torrents::{Error, Result};
+use crate::error::{Error, Result};
+use crate::file_index::{FileIndex, Hits};
+use crate::file_query::{any_candidate, FileQuery, NO_SEARCH};
 
 /// What the path index is asked for one page of torrents.
 #[derive(Debug, Clone)]
@@ -37,6 +39,21 @@ pub(crate) trait Backends: Send + Sync {
 
     /// PostgreSQL's own search, which ends at `until` at the latest.
     async fn postgresql(&self, options: SearchOptions, until: Instant) -> Result<SearchResult>;
+
+    /// The path index's page of files.
+    async fn paths_of_files(&self, _query: &FileQuery) -> Result<PathAnswer<FilePage>> {
+        Ok(PathAnswer::Unsuited)
+    }
+
+    /// There is an index of files.
+    fn has_file_index(&self) -> bool {
+        false
+    }
+
+    /// The page of the index of files, which does not know the torrents.
+    async fn file_index(&self, _query: &FileQuery) -> Result<Hits> {
+        Err(NO_SEARCH)
+    }
 }
 
 /// The real ones.
@@ -46,6 +63,7 @@ pub(crate) struct Connections {
     pub(crate) pages: Racer,
     pub(crate) build: SearchBuildConfig,
     pub(crate) paths: Arc<dyn SearchServe>,
+    pub(crate) files: Option<FileIndex>,
 }
 
 #[async_trait]
@@ -71,6 +89,33 @@ impl Backends for Connections {
         let reader = Reader::until(&self.pool, until);
         let hydrate = HydrateOptions::default();
         Ok(search(&self.pages, reader, &options, &self.build, hydrate).await?)
+    }
+
+    async fn paths_of_files(&self, query: &FileQuery) -> Result<PathAnswer<FilePage>> {
+        if !self.paths.file_search_route_text_enabled() {
+            return Ok(PathAnswer::Unsuited);
+        }
+        let FileQuery {
+            filters,
+            order,
+            limit,
+            offset,
+            total_count: _,
+        } = query.clone();
+        let candidates = any_candidate();
+        let page = self
+            .paths
+            .files(filters, candidates, limit.rows(), offset, order);
+        Ok(page.await?)
+    }
+
+    fn has_file_index(&self) -> bool {
+        self.files.is_some()
+    }
+
+    async fn file_index(&self, query: &FileQuery) -> Result<Hits> {
+        let index = self.files.as_ref().ok_or(NO_SEARCH)?;
+        index.files(query).await
     }
 }
 

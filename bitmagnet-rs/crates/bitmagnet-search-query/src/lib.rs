@@ -86,7 +86,9 @@ pub use query::{
     build_query, check_time_frame, file_type_extensions, HydrateOptions, Result, SearchQuery,
     SearchQueryError,
 };
-pub use result::{derive_title, SearchResult, SearchResultItem, TorrentSourceInfo};
+pub use result::{
+    derive_title, one_row_for_each_torrent, SearchResult, SearchResultItem, TorrentSourceInfo,
+};
 pub use search::{build_search_query, search, search_candidates};
 
 // Re-exported so that callers can name where a search reads from.

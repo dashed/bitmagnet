@@ -6,6 +6,7 @@ use std::marker::PhantomData;
 
 use bitmagnet_model::{InfoHash, INFO_HASH_LEN};
 use bitmagnet_service::query::{check_time_frame, TorrentContentFacet};
+use bitmagnet_service::PageSize;
 use chrono::{DateTime, Utc};
 use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
 use serde::de::Error as _;
@@ -43,6 +44,19 @@ impl<const MIN: u64, const MAX: u64> JsonSchema for Whole<MIN, MAX> {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({ "type": "integer", "minimum": MIN, "maximum": MAX })
     }
+}
+
+/// The rows before a page, and how many it has. `usual` counts if there is no `limit`.
+pub(crate) fn page_of_rows<const MOST: u64>(
+    page: Option<Whole<1, 10_000>>,
+    limit: Option<Whole<1, MOST>>,
+    usual: u64,
+) -> (u32, PageSize) {
+    let limit = limit.map_or(usual, |Whole(limit)| limit);
+    let page = page.map_or(1, |Whole(page)| page);
+    let small = |number| u32::try_from(number).expect("the largest page and limit are small");
+    let size = PageSize::new(small(limit)).expect("the largest limit is small");
+    (small((page - 1) * limit), size)
 }
 
 /// A text of up to `MAX` characters, one of which can be seen.

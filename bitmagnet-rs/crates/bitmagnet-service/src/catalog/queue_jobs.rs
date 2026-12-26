@@ -7,7 +7,7 @@ use bitmagnet_queue::{without_url_queries, QueueJobStatus};
 use chrono::{DateTime, Utc};
 use sqlx::FromRow;
 
-use crate::torrents::{Error, Result};
+use crate::error::{Error, Result};
 
 /// Which jobs to read, and in which order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

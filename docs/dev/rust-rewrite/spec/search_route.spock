@@ -1,4 +1,5 @@
-// How one torrent search is answered: by the path index, by PostgreSQL, or not at all.
+// How one search for torrents or files is answered: by the path index, by the backend that stands in
+// for it, or not at all.
 //
 // The path index finds torrents by their files, and may be behind PostgreSQL. It is a service of
 // its own. A health check asks it at intervals, and a search trusts it as the last check said. It
@@ -6,6 +7,14 @@
 // and only a few searches may read rows at once. When the index doesn't answer, PostgreSQL searches
 // instead. Its text of a torrent has the name, and the files only up to a size limit, so it can
 // miss what the index finds. The answer therefore says that it is a replacement, and why.
+//
+// Files are searched in the same way, but another service stands in: the index of files. It only
+// names them, and PostgreSQL then reads their torrents. It does not know every order, so for some
+// searches nobody stands in. That is also so for the paths that torrents have in common, and for the
+// suggested ones. A page of files has no facets.
+//
+// Not in the model: a file whose torrent is gone from PostgreSQL, which the page leaves out, and the
+// own time limit of the index of files. Both have unit tests.
 //
 // The models `bug_*_as_before` are what the Rust code did before (json-api.md).
 
@@ -24,10 +33,10 @@ const SLOTS: Nat;
 const FAULTS: Nat;
 // The index can be behind PostgreSQL.
 const FALLS_BEHIND: Bool;
-// What people search for, and whether the index can answer it. It knows one order, and no short
-// words.
+// What people search for, and who can answer it.
 const QUERIES: Set<Query>;
-const SUITS: Set<Bool>;
+const KINDS: Set<Kind>;
+const FITS: Set<Fit>;
 const BUG: Bug;
 
 type Bug =
@@ -44,13 +53,25 @@ type Bug =
     | AsksAgain
     | HidesTheFallback
     | HidesLostFacets
+    | FileIndexFailureIsEmpty
+
+type Kind =
+    | TorrentSearch
+    | FileSearch
+
+// Which of the two backends can answer. The path index knows one order of torrents, and no short
+// words. The index of files doesn't know how old a torrent is, or how many seeders it has.
+type Fit =
+    | Both
+    | OnlyPathIndex
+    | OnlyTheOther
 
 type Query =
 // Both backends find it.
     | Known
     // The index misses it while it is behind.
     | New
-    // Only the index finds it: the match is in a path that PostgreSQL's text doesn't have.
+    // PostgreSQL's search for torrents misses it: the match is in a path that its text doesn't have.
     | InFiles
     | Nothing
 
@@ -60,7 +81,7 @@ type Condition =
     | Stalled
     | Broken
 
-// Why PostgreSQL searched in place of the index.
+// Why another backend searched in place of the path index.
 type Reason =
 // The last health check says so.
     | IndexUnavailable
@@ -83,7 +104,7 @@ type Part =
 type Answer =
 // `some` says that there are torrents in it.
     | FromIndex { some: Bool, missing: Set<Part> }
-    | FromPostgreSql { some: Bool, fallback: Option<Reason> }
+    | FromTheOther { some: Bool, fallback: Option<Reason> }
     // The rest are errors.
     | Busy
     | TimedOut
@@ -100,20 +121,23 @@ type Phase =
     | Reading { some: Bool }
     // and counts them by facet.
     | CountingFacets
-    // PostgreSQL searches.
+    // The index of files looks for them.
+    | AskingFileIndex
+    // PostgreSQL searches, or reads the torrents of the files.
     | Searching
     | Answered(Answer)
 
 struct Search {
+    kind: Kind,
     query: Query,
-    suits: Bool,
+    fit: Fit,
     phase: Phase,
     // Why the index did not answer, once that is known.
     fallback: Option<Reason>,
     age: 0..=BUDGET,
-    // How often it asked the index, and how often it made PostgreSQL search.
+    // How often it asked the path index, and how often the backend that stands in.
     index_calls: 0..=2,
-    database_calls: 0..=2,
+    other_calls: 0..=2,
 }
 
 impl Search {
@@ -132,13 +156,36 @@ impl Search {
         }
     }
 
-    fn asks_database(self, fallback: Option<Reason>) -> Search {
-        Search {
-            ..self,
-            phase: Searching,
-            fallback,
-            database_calls: self.database_calls + 1,
+    fn asks_the_other(self, fallback: Option<Reason>) -> Search {
+        if self.fit == OnlyPathIndex {
+            Search {
+                ..self,
+                phase: Answered(Unavailable),
+                fallback,
+            }
+        } else {
+            Search {
+                ..self,
+                phase: if self.kind == FileSearch { AskingFileIndex } else { Searching },
+                fallback,
+                other_calls: self.other_calls + 1,
+            }
         }
+    }
+
+    // What the other backend's answer becomes.
+    fn answered_by_the_other(self, some: Bool) -> Search {
+        self.to(
+            Answered(FromTheOther {
+                some,
+                fallback: if BUG == HidesTheFallback { None } else { self.fallback },
+            })
+        )
+    }
+
+    // The path index did not answer, and no other backend can.
+    fn nobody_stands_in(self) -> Bool {
+        self.fit == OnlyPathIndex && self.fallback != None
     }
 
     fn is_open(self) -> Bool {
@@ -169,18 +216,24 @@ impl Search {
         match self.phase {
             Idle => false,
             Answered(_) => false,
+            AskingFileIndex => self.age + 1 >= BUDGET,
             Searching => self.age + 1 >= BUDGET,
             Waiting { left } => left == 1 || self.age + 1 >= ROUTE,
             _ => self.age + 1 >= ROUTE,
         }
     }
 
-    // Its rows are there, and its facets are not.
-    fn without_facets(self, missing: Set<Part>) -> Search {
+    // Some of its rows are there, and its facets are not. Files have none.
+    fn with_what_is_there(self, missing: Set<Part>) -> Search {
         self.to(
             Answered(FromIndex {
                 some: true,
-                missing: if BUG == HidesLostFacets { missing - {Facets} } else { missing },
+                missing:
+                    if self.kind == FileSearch || BUG == HidesLostFacets {
+                        missing - {Facets}
+                    } else {
+                        missing
+                    },
             })
         )
     }
@@ -202,18 +255,19 @@ impl Search {
                 }
             ),
             Reading { some } => if some {
-                self.without_facets({Torrents, Facets})
+                self.with_what_is_there({Torrents, Facets})
             } else if BUG == LateRowsAreEmpty {
                 self.to(empty)
             } else {
                 self.to(Answered(TimedOut))
             },
-            CountingFacets => self.without_facets({Facets}),
+            CountingFacets => self.with_what_is_there({Facets}),
+            AskingFileIndex => self.to(Answered(TimedOut)),
             Searching => self.to(
                 if BUG == DatabaseHasNoLimit { Searching } else { Answered(TimedOut) }
             ),
             AskingIndex if BUG == LateIndexIsEmpty => self.to(empty),
-            _ => self.asks_database(Some(IndexTimedOut)),
+            _ => self.asks_the_other(Some(IndexTimedOut)),
         }
     }
 
@@ -238,6 +292,7 @@ impl Search {
 struct State {
     // Facts: what the world does.
     index: Condition,
+    file_index: Condition,
     database: Condition,
     faults: 0..=FAULTS,
     // What the last health check said, and the age of the one that runs.
@@ -257,13 +312,14 @@ struct State {
 impl State {
     fn no_search() -> Search {
         Search {
+            kind: TorrentSearch,
             query: Known,
-            suits: true,
+            fit: Both,
             phase: Idle,
             fallback: None,
             age: 0,
             index_calls: 0,
-            database_calls: 0,
+            other_calls: 0,
         }
     }
 
@@ -279,6 +335,7 @@ impl State {
     fn begin(trust: Trust) -> State {
         State {
             index: Up,
+            file_index: Up,
             database: Up,
             faults: 0,
             trust,
@@ -300,6 +357,18 @@ impl State {
         Self {
             ..self,
             index: condition,
+            faults: if condition == Up { self.faults } else { self.faults + 1 },
+        }
+    }
+
+    // Nobody asks it how far behind it is.
+    action file_index_becomes(self, condition: Condition) -> State {
+        require FileSearch in KINDS && condition != self.file_index;
+        require condition == Up || self.faults < FAULTS;
+        require condition != Behind || FALLS_BEHIND;
+        Self {
+            ..self,
+            file_index: condition,
             faults: if condition == Up { self.faults } else { self.faults + 1 },
         }
     }
@@ -376,27 +445,30 @@ impl State {
         self.with(r, self.searches[r].to(phase))
     }
 
-    fn to_database(self, r: Request, reason: Option<Reason>) -> Map<Request, Search> {
-        self.with(r, self.searches[r].asks_database(reason))
+    fn to_the_other(self, r: Request, reason: Option<Reason>) -> Map<Request, Search> {
+        self.with(r, self.searches[r].asks_the_other(reason))
     }
 
-    action start(self, r: Request, query: Query, suits: Bool) -> State {
+    action start(self, r: Request, kind: Kind, query: Query, fit: Fit) -> State {
         require self.phase(r) == Idle;
+        // PostgreSQL can search for torrents whatever is asked.
+        require kind == FileSearch || fit != OnlyPathIndex;
         let search = Search {
             ..State::no_search(),
+            kind,
             query,
-            suits,
+            fit,
         };
         let started = if BUG == AlwaysRefuses {
             search.to(Answered(Unavailable))
-        } else if !suits {
-            search.asks_database(None)
+        } else if fit == OnlyTheOther {
+            search.asks_the_other(None)
         } else if BUG == AlwaysFallsBack {
-            search.asks_database(Some(IndexUnavailable))
+            search.asks_the_other(Some(IndexUnavailable))
         } else {
             match self.trust {
                 Trusted => search.asks_index(),
-                NotTrusted(reason) => search.asks_database(Some(reason)),
+                NotTrusted(reason) => search.asks_the_other(Some(reason)),
             }
         };
         Self {
@@ -422,7 +494,7 @@ impl State {
                     match self.trust {
                         Trusted => self.to(r, Answered(FromIndex { some: false, missing: {} })),
                         // A check has said so since.
-                        NotTrusted(reason) => self.to_database(r, Some(reason)),
+                        NotTrusted(reason) => self.to_the_other(r, Some(reason)),
                     }
                 },
             #said_nothing: if finds { self.#said_nothing } else { self.#said_nothing | {r} },
@@ -437,7 +509,7 @@ impl State {
                 if BUG == FailureIsEmpty {
                     self.to(r, Answered(FromIndex { some: false, missing: {} }))
                 } else {
-                    self.to_database(r, Some(IndexFailed))
+                    self.to_the_other(r, Some(IndexFailed))
                 },
         }
     }
@@ -487,7 +559,12 @@ impl State {
         require self.database == Up;
         Self {
             ..self,
-            searches: self.to(r, CountingFacets),
+            searches:
+                if self.searches[r].kind == FileSearch {
+                    self.to(r, Answered(FromIndex { some: true, missing: {} }))
+                } else {
+                    self.to(r, CountingFacets)
+                },
         }
     }
 
@@ -504,7 +581,7 @@ impl State {
         require self.phase(r) == CountingFacets && self.database == Broken;
         Self {
             ..self,
-            searches: self.with(r, self.searches[r].without_facets({Facets})),
+            searches: self.with(r, self.searches[r].with_what_is_there({Facets})),
             #lost_facets: self.#lost_facets | {r},
         }
     }
@@ -519,20 +596,48 @@ impl State {
         };
         Self {
             ..self,
-            searches: self.to_database(r, Some(CandidatesUnreadable)),
+            searches: self.to_the_other(r, Some(CandidatesUnreadable)),
+        }
+    }
+
+    action file_index_replies(self, r: Request) -> State {
+        require self.phase(r) == AskingFileIndex;
+        require self.file_index == Up || self.file_index == Behind;
+        let query = self.searches[r].query;
+        let finds = query in {Known, InFiles} || (query == New && self.file_index == Up);
+        Self {
+            ..self,
+            searches:
+                if finds {
+                    self.to(r, Searching)
+                } else {
+                    self.with(r, self.searches[r].answered_by_the_other(false))
+                },
+            #said_nothing: if finds { self.#said_nothing } else { self.#said_nothing | {r} },
+        }
+    }
+
+    action file_index_fails(self, r: Request) -> State {
+        require self.phase(r) == AskingFileIndex && self.file_index == Broken;
+        Self {
+            ..self,
+            searches:
+                if BUG == FileIndexFailureIsEmpty {
+                    self.with(r, self.searches[r].answered_by_the_other(false))
+                } else {
+                    self.to(r, Answered(Unavailable))
+                },
+            #reason: self.#reason | {r},
         }
     }
 
     action database_replies(self, r: Request) -> State {
         require self.phase(r) == Searching && self.database == Up;
-        let finds = self.searches[r].query in {Known, New};
-        let answer = FromPostgreSql {
-            some: finds,
-            fallback: if BUG == HidesTheFallback { None } else { self.searches[r].fallback },
-        };
+        let search = self.searches[r];
+        let finds = search.kind == FileSearch || search.query in {Known, New};
         Self {
             ..self,
-            searches: self.to(r, Answered(answer)),
+            searches: self.with(r, search.answered_by_the_other(finds)),
             #said_nothing: if finds { self.#said_nothing } else { self.#said_nothing | {r} },
         }
     }
@@ -605,7 +710,10 @@ impl State {
                 },
             abandoned: self.abandoned | {r for r in due if self.phase(r) == AskingIndex},
             #reason: self.#reason | due,
-            #lost_facets: self.#lost_facets | {r for r in due if self.is_reading(r)},
+            #lost_facets:
+                self.#lost_facets | {
+                    r for r in due if self.is_reading(r) && self.searches[r].kind == TorrentSearch
+                },
         }
     }
 
@@ -621,27 +729,30 @@ impl State {
             self.facets_arrive(r),
             self.facets_fail(r),
             self.rows_fail(r),
+            self.file_index_replies(r),
+            self.file_index_fails(r),
             self.database_replies(r),
             self.database_fails(r),
         }
     }
 
-    action serve(self, r: Request) -> State {
-        any {
-            any query in QUERIES,
-            suits in SUITS {
-                self.start(r, query, suits)
-            },
-            self.answer(r),
-            self.leave(r),
-            self.read(r),
+    action begin_any(self, r: Request) -> State {
+        any kind in KINDS,
+        query in QUERIES,
+        fit in FITS {
+            self.start(r, kind, query, fit)
         }
+    }
+
+    action serve(self, r: Request) -> State {
+        any { self.begin_any(r), self.answer(r), self.leave(r), self.read(r), }
     }
 
     action next(self) -> State {
         any {
             any condition in {Up, Behind, Stalled, Broken} {
                 self.index_becomes(condition),
+                self.file_index_becomes(condition),
                 self.database_becomes(condition),
             },
             self.check_starts(),
@@ -659,18 +770,17 @@ impl State {
     action next_that_goes_far(self) -> State {
         any {
             self.index_becomes(Up),
+            self.file_index_becomes(Up),
             self.database_becomes(Up),
             any condition in {Behind, Broken} {
-                self.index_is_struck(condition)
+                self.index_is_struck(condition),
+                self.file_index_is_struck(condition),
             },
             self.database_is_struck(),
             self.check_starts(),
             self.check_ends(),
             any r: Request {
-                any query in QUERIES,
-                suits in SUITS {
-                    self.start(r, query, suits)
-                },
+                self.begin_any(r),
                 self.answer(r),
                 self.leave_early(r),
                 self.read(r),
@@ -689,6 +799,16 @@ impl State {
         }
     }
 
+    // Whoever is asked breaks or takes too long, and nobody answers. So a random run soon gets to the
+    // end of a time limit and to an index that fails.
+    action next_without_an_answer(self) -> State {
+        any {
+            any r: Request { self.begin_any(r), self.index_fails(r), },
+            self.index_is_struck(Broken),
+            self.pass_time(),
+        }
+    }
+
     fn reads_candidates(self, r: Request) -> Bool {
         self.is_reading(r) || self.phase(r) == Counting
     }
@@ -699,6 +819,13 @@ impl State {
             self.phase(r) == AskingIndex
         };
         self.index_becomes(condition)
+    }
+
+    action file_index_is_struck(self, condition: Condition) -> State {
+        require exists r: Request {
+            self.phase(r) == AskingFileIndex
+        };
+        self.file_index_becomes(condition)
     }
 
     action database_is_struck(self) -> State {
@@ -726,6 +853,7 @@ impl State {
         any {
             any condition in {Up, Behind, Stalled, Broken} {
                 self.index_becomes(condition),
+                self.file_index_becomes(condition),
                 self.database_becomes(condition),
             },
             self.recover(),
@@ -736,13 +864,19 @@ impl State {
         any {
             self.check_starts(),
             self.check_ends(),
-            any r: Request { self.start(r, Known, true), self.answer(r), self.read(r), },
+            any r: Request { self.begin_what_is_there(r), self.answer(r), self.read(r), },
             self.wait_for_a_stalled_backend(),
         }
     }
 
+    action begin_what_is_there(self, r: Request) -> State {
+        any kind in KINDS {
+            self.start(r, kind, Known, Both)
+        }
+    }
+
     action wait_for_a_stalled_backend(self) -> State {
-        require self.index == Stalled || self.database == Stalled;
+        require Stalled in {self.index, self.file_index, self.database};
         self.pass_time()
     }
 
@@ -761,7 +895,7 @@ impl State {
 
     fn each_backend_searches_once(self) -> Bool {
         all r: Request {
-            self.searches[r].index_calls <= 1 && self.searches[r].database_calls <= 1
+            self.searches[r].index_calls <= 1 && self.searches[r].other_calls <= 1
         }
     }
 
@@ -779,19 +913,19 @@ impl State {
         all r: Request {
             match self.searches[r].phase {
                 Answered(FromIndex { some: false,.. }) => r in self.#said_nothing,
-                Answered(FromPostgreSql { some: false,.. }) => r in self.#said_nothing,
+                Answered(FromTheOther { some: false,.. }) => r in self.#said_nothing,
                 _ => true,
             }
         }
     }
 
-    // PostgreSQL's answer says whether it stands in for one of the index.
+    // The other backend's answer says whether it stands in for one of the path index.
     fn a_replacement_says_so(self) -> Bool {
         all r: Request {
             match self.searches[r].phase {
-                Answered(FromPostgreSql { fallback,.. }) => (fallback != None) == self.searches[
-                    r
-                ].suits,
+                Answered(FromTheOther { fallback,.. }) => (fallback != None) == (
+                    self.searches[r].fit != OnlyTheOther
+                ),
                 _ => true,
             }
         }
@@ -813,22 +947,26 @@ impl State {
             match self.searches[r].phase {
                 Answered(Busy) => r in self.#reason,
                 Answered(TimedOut) => r in self.#reason,
-                Answered(Unavailable) => r in self.#reason,
+                Answered(Unavailable) => r in self.#reason || self.searches[r].nobody_stands_in(),
                 _ => true,
             }
         }
     }
 
     // Stronger than `an_error_is_never_empty`: nobody can find it, or the answer says that the index
-    // was not asked. It needs an index that is never behind.
+    // was not asked. The index of files misses nothing, whoever is asked first. It needs indexes that
+    // are never behind.
     fn an_empty_answer_is_true(self) -> Bool {
         all r: Request {
             match self.searches[r].phase {
                 Answered(FromIndex { some: false,.. }) => self.searches[r].query == Nothing,
-                Answered(FromPostgreSql { some: false, fallback: None }) => self.searches[
+                Answered(FromTheOther { some: false, fallback }) => self.searches[
                     r
                 ].query == Nothing
-                || !self.searches[r].suits,
+                || (
+                    self.searches[r].kind == TorrentSearch
+                    && (fallback != None || self.searches[r].fit == OnlyTheOther)
+                ),
                 _ => true,
             }
         }
@@ -840,7 +978,7 @@ impl State {
         q: Request {
             match self.searches[r].phase {
                 Answered(FromIndex { .. }) => match self.searches[q].phase {
-                    Answered(FromPostgreSql { .. }) => false,
+                    Answered(FromTheOther { .. }) => false,
                     _ => true,
                 },
                 _ => true,
@@ -879,7 +1017,8 @@ model two_searches {
     const FAULTS = 1;
     const FALLS_BEHIND = false;
     const QUERIES = {Known};
-    const SUITS = {true};
+    const KINDS = {TorrentSearch};
+    const FITS = {Both};
     const BUG = NoBug;
     init = State::init;
     next = State::next;
@@ -909,12 +1048,33 @@ model one_search {
     const FAULTS = 3;
     const FALLS_BEHIND = true;
     const QUERIES = {Known, New, InFiles, Nothing};
-    const SUITS = {false, true};
+    const FITS = {Both, OnlyTheOther};
+}
+
+model one_file_search {
+    ..one_search;
+    const FAULTS = 2;
+    const KINDS = {FileSearch};
+    const FITS = {Both, OnlyPathIndex, OnlyTheOther};
+}
+
+// They take the same turns.
+model a_torrent_and_a_file_search {
+    ..two_searches;
+    const KINDS = {TorrentSearch, FileSearch};
 }
 
 // Only time is sure to pass.
 model a_search_always_ends {
     ..one_search;
+    invariants = [];
+    step_properties = [];
+    properties = [State::every_search_ends];
+    fairness = [weakly_fair(fn(s: State) { s.pass_time() })];
+}
+
+model a_file_search_always_ends {
+    ..one_file_search;
     invariants = [];
     step_properties = [];
     properties = [State::every_search_ends];
@@ -927,12 +1087,13 @@ model a_recovered_index_is_used {
     properties = [State::a_recovered_index_answers];
     fairness = [
         weakly_fair(fn(s: State) { s.index_becomes(Up) }),
+        weakly_fair(fn(s: State) { s.file_index_becomes(Up) }),
         weakly_fair(fn(s: State) { s.database_becomes(Up) }),
         weakly_fair(fn(s: State) { s.check_starts() }),
         weakly_fair(fn(s: State) { s.check_ends() }),
         weakly_fair(fn(s: State) { s.wait_for_a_stalled_backend() }),
         all r: Request {
-            weakly_fair(fn(s: State) { s.start(r, Known, true) })
+            weakly_fair(fn(s: State) { s.begin_what_is_there(r) })
         },
         all r: Request {
             weakly_fair(fn(s: State) { s.answer(r) })
@@ -943,6 +1104,12 @@ model a_recovered_index_is_used {
     ];
 }
 
+model a_recovered_index_is_used_for_files {
+    ..a_recovered_index_is_used;
+    const FAULTS = 2;
+    const KINDS = {FileSearch};
+}
+
 model an_index_that_keeps_up_never_misses {
     ..one_search;
     const FALLS_BEHIND = false;
@@ -950,11 +1117,30 @@ model an_index_that_keeps_up_never_misses {
     step_properties = [];
 }
 
+model indexes_that_keep_up_never_miss_a_file {
+    ..an_index_that_keeps_up_never_misses;
+    const FAULTS = 2;
+    const KINDS = {FileSearch};
+    const FITS = {Both, OnlyPathIndex, OnlyTheOther};
+}
+
 // What drive-search.sh compares with the real search.
 model driven_one {
     ..one_search;
     const FAULTS = 12;
     next = State::next_that_goes_far;
+}
+
+model driven_one_without_an_answer {
+    ..driven_one;
+    init = State::init_trusted;
+    next = State::next_without_an_answer;
+}
+
+model driven_one_file_search {
+    ..driven_one;
+    const KINDS = {FileSearch};
+    const FITS = {Both, OnlyPathIndex, OnlyTheOther};
 }
 
 model driven_two {
@@ -968,10 +1154,23 @@ model driven_two_that_do_not_wait {
     const TURN = 0;
 }
 
+model driven_two_of_both_kinds {
+    ..driven_two;
+    const KINDS = {TorrentSearch, FileSearch};
+}
+
 // Until the next health check, a search trusts an index that has fallen behind.
 model known_limit_behind_until_the_next_check {
     ..an_index_that_keeps_up_never_misses;
     const FALLS_BEHIND = true;
+    expect = invariant(State::an_empty_answer_is_true);
+}
+
+// Nobody asks the index of files how far behind it is, so an answer can't say it either.
+model known_limit_a_file_index_that_is_behind_is_silent {
+    ..indexes_that_keep_up_never_miss_a_file;
+    const FALLS_BEHIND = true;
+    const FITS = {OnlyTheOther};
     expect = invariant(State::an_empty_answer_is_true);
 }
 
@@ -1015,6 +1214,12 @@ model bug_a_timeout_is_empty {
 model bug_a_failure_is_empty {
     ..bug_late_rows_are_empty_as_before;
     const BUG = FailureIsEmpty;
+}
+
+model bug_a_failure_of_the_file_index_is_empty {
+    ..bug_a_failure_is_empty;
+    const BUG = FileIndexFailureIsEmpty;
+    const KINDS = {FileSearch};
 }
 
 model bug_always_refuses {
@@ -1084,6 +1289,8 @@ test one_search_at_a_time {
     seeds = 40;
     steps = 80;
     strategy = random;
+    // A search for torrents never asks the index of files.
+    coverage = partial;
     // This model leaves out steps that the driver can take.
     disabled_every = 0;
 }
@@ -1092,7 +1299,6 @@ test one_search_at_a_time {
 test two_searches_at_once {
     ..one_search_at_a_time;
     model = driven_two;
-    coverage = partial;
     args = [
         "requests=a,b",
         "budget=4",
@@ -1106,6 +1312,18 @@ test two_searches_at_once {
     ];
     steps = 60;
     disabled_every = 10;
+}
+
+test one_file_search_at_a_time {
+    ..one_search_at_a_time;
+    // Files have no facets.
+    model = driven_one_file_search;
+}
+
+// A search for torrents and one for files, or two of a kind.
+test two_searches_of_both_kinds {
+    ..two_searches_at_once;
+    model = driven_two_of_both_kinds;
 }
 
 test two_searches_that_do_not_wait {
@@ -1163,6 +1381,9 @@ test before_late_rows_are_empty {
 // The Rust code before, too.
 test before_postgresql_has_no_limit {
     ..one_search_at_a_time;
+    model = driven_one_without_an_answer;
+    // The path withholds replies that the real backend may give.
+    disabled_every = 0;
     args = [
         "requests=a",
         "budget=5",
@@ -1172,7 +1393,7 @@ test before_postgresql_has_no_limit {
         "slots=1",
         "faults=12",
         "falls_behind=true",
-        "begins_trusted=false",
+        "begins_trusted=true",
         "bug=DatabaseHasNoLimit"
     ];
     expect = diverges;
@@ -1180,6 +1401,26 @@ test before_postgresql_has_no_limit {
 
 test bug_a_failure_is_empty {
     ..one_search_at_a_time;
+    model = driven_one_without_an_answer;
+    // The path withholds replies that the real backend may give.
+    disabled_every = 0;
+    args = [
+        "requests=a",
+        "budget=5",
+        "route=3",
+        "turn=2",
+        "check=2",
+        "slots=1",
+        "faults=12",
+        "falls_behind=true",
+        "begins_trusted=true",
+        "bug=FailureIsEmpty"
+    ];
+    expect = diverges;
+}
+
+test bug_a_failure_of_the_file_index_is_empty {
+    ..one_file_search_at_a_time;
     args = [
         "requests=a",
         "budget=5",
@@ -1190,7 +1431,7 @@ test bug_a_failure_is_empty {
         "faults=12",
         "falls_behind=true",
         "begins_trusted=false",
-        "bug=FailureIsEmpty"
+        "bug=FileIndexFailureIsEmpty"
     ];
     expect = diverges;
 }

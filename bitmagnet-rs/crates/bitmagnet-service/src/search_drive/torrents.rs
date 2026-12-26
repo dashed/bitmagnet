@@ -30,6 +30,17 @@ pub(super) fn word(request: &str, query: &str, short: bool) -> String {
     format!("zq{request}{query}{long}")
 }
 
+/// The one path that a word is in.
+pub(super) fn path(request: &str, query: &str) -> String {
+    format!("video/{}.mkv", words(request, query))
+}
+
+/// The word that the path index is asked for, and the one that is too short for it.
+fn words(request: &str, query: &str) -> String {
+    let words = [true, false].map(|short| word(request, query, short));
+    words.join(" ")
+}
+
 /// The request whose word or torrent is in these bytes, which can be written in hexadecimal.
 pub(super) fn request_of(bytes: &[u8]) -> Option<String> {
     let after = |mark: &[u8], length: usize| {
@@ -60,9 +71,7 @@ pub(super) fn matching(request: &str, query: &str) -> Vec<InfoHash> {
 /// Writes what the crawler and the processor would write.
 pub(super) async fn write(pool: &PgPool, request: &str) -> Result<()> {
     for query in QUERIES {
-        let words = [true, false]
-            .map(|short| word(request, query, short))
-            .join(" ");
+        let words = words(request, query);
         let only_in_files = query == "InFiles";
         for (number, id) in matching(request, query).into_iter().enumerate() {
             let name = if only_in_files {
@@ -73,7 +82,7 @@ pub(super) async fn write(pool: &PgPool, request: &str) -> Result<()> {
             let mut paths: Vec<String> = (0..if only_in_files { MANY } else { 1 })
                 .map(|file| format!("disc {file:05}/scan{file:05} of page{:05}.jpg", file * 7))
                 .collect();
-            paths.push(format!("video/{words}.mkv"));
+            paths.push(path(request, query));
             write_torrent(pool, id, &name, &paths).await?;
         }
     }

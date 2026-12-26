@@ -1705,19 +1705,39 @@ needs = ["parquet-publish", "[#101](https://github.com/dashed/bitmagnet/issues/1
 id = "search-answers"
 rules = ["search-answers"]
 part = "Search and storage"
-promise = "Each torrent search gets one answer in time, an error is never an empty page, and a path index that recovered is asked again"
-owner = ["bitmagnet-rs/crates/bitmagnet-service/src/torrents.rs"]
+promise = "Each search for torrents or files gets one answer in time, an error is never an empty page, and a path index that recovered is asked again"
+owner = ["bitmagnet-rs/crates/bitmagnet-service/src/route.rs"]
 spec = ["docs/dev/rust-rewrite/spec/search_route.spock"]
 programs = ["bitmagnet-api", "bitmagnet-graphql"]
 levels = [1, 2, 3]
 evidence = ["model search_route::*", "driver search_route::*"]
-bounds = "One or two searches at once. That the index falls behind is noticed at the next check, and the next page can come from the other backend (`known_limit_*`)."
+bounds = "One or two searches at once. That the index falls behind is noticed at the next check, and the next page can come from the other backend. Nobody asks the index of files how far behind it is (`known_limit_*`)."
 missing = "A proof about the real choice between the backends."
 change = "The choice becomes a function without I/O, of what the index said and the time that is left."
 technique = "Kani on that function, for every answer of the index and every error."
 accept = "The routers that the model refuses are refused by the proof as well."
 priority = "P2"
 target = 5
+
+[[guarantee]]
+id = "torrent-reads"
+part = "Search and storage"
+promise = "Each API request for a torrent, its files or tag suggestions reads one database snapshot, and a failure is never an empty answer"
+owner = ["bitmagnet-rs/crates/bitmagnet-service/src/catalog.rs", "bitmagnet-rs/crates/bitmagnet-service/src/catalog/detail.rs", "bitmagnet-rs/crates/bitmagnet-service/src/catalog/stored_files.rs"]
+programs = ["bitmagnet-api", "bitmagnet-graphql"]
+levels = [3]
+evidence = ["generated torrent_parity", "test go_parity::reads::both_know_the_same_about_a_torrent"]
+planted = ["planted/reads.toml"]
+bounds = "300 generated databases with up to four torrents each. Ephyra compares the Rust JSON API with the Go GraphQL server. Rust GraphQL shares the file and tag readers. It has a separate torrent reader."
+missing = "The requests only read data. The comparison uses a fixed database for each case. Separate tests cover an unavailable database. A connection lost during a reply and concurrent writes are outside this comparison."
+change = "None."
+technique = "Ephyra, against Go's server."
+accept = "The bugs in `planted/reads.toml` are noticed."
+priority = "P2"
+target = 3
+[guarantee.asks]
+"generated torrent_parity" = ["POST /api/torrents/detail", "POST /api/torrents/files", "POST /api/torrents/tags/suggest"]
+"test go_parity::reads::both_know_the_same_about_a_torrent" = ["POST /api/torrents/detail", "POST /api/torrents/files", "POST /api/torrents/tags/suggest"]
 
 [[guarantee]]
 id = "queue-job-list"
@@ -1760,6 +1780,27 @@ target = 3
 [guarantee.asks]
 "generated metrics_parity" = ["POST /api/queue/metrics", "POST /api/torrents/metrics"]
 "test go_parity::metrics::both_count_the_same" = ["POST /api/queue/metrics", "POST /api/torrents/metrics"]
+
+[[guarantee]]
+id = "file-search"
+part = "Search and storage"
+promise = "A search for files or paths shows what the indexes and the database have, each file once and in the order that was asked for, and says so if more files match than it can show"
+owner = ["bitmagnet-rs/crates/bitmagnet-service/src/files.rs", "bitmagnet-rs/crates/bitmagnet-service/src/file_index.rs", "bitmagnet-rs/crates/bitmagnet-search-serve/src/composer.rs"]
+programs = ["bitmagnet-api", "bitmagnet-graphql"]
+levels = [3]
+evidence = ["generated file_search_parity", "test go_parity::files::both_find_the_same_files"]
+planted = ["planted/files.toml"]
+state = "The comparison with Go runs against both servers. The [file search tests](https://github.com/dashed/bitmagnet/actions/runs/51926049164/job/160555856804) detected all 12 planted faults, with 13 failures matching the predictions."
+bounds = "300 generated databases with up to four torrents, some more that only the indexes still know, and four searches each, on the real servers, beside Go's. The two indexes are stand-ins that have the generated files. A search can show 500 files, and eight in this comparison."
+missing = "No model, because this only reads. What happens when an index is slow or away belongs to `search-answers`. What the real indexes find is not compared here."
+change = "None."
+technique = "Ephyra, against Go's server."
+accept = "The bugs in `planted/files.toml` are noticed."
+priority = "P2"
+target = 3
+[guarantee.asks]
+"generated file_search_parity" = ["POST /api/files/search", "POST /api/files/paths/search", "POST /api/files/paths/suggest"]
+"test go_parity::files::both_find_the_same_files" = ["POST /api/files/search", "POST /api/files/paths/search", "POST /api/files/paths/suggest"]
 
 [[guarantee]]
 id = "server-health"
@@ -1864,26 +1905,25 @@ target = 5
 id = "path-index-order"
 rules = ["path-index-order"]
 part = "Search and storage"
-promise = "Equal candidates of the path index keep their order when it writes a torrent again or merges its files"
-owner = ["bitmagnet-rs/crates/bitmagnet-search/src/pathsearch/best.rs"]
+promise = "Equal torrents keep their order in the path index and in the main index when a torrent is written again or files are merged"
+owner = ["bitmagnet-rs/crates/bitmagnet-search/src/best.rs"]
 spec = ["docs/dev/rust-rewrite/spec/path_pages.spock"]
 programs = ["bitmagnet-search"]
 levels = [1, 3]
-state = "The drivers run the real path index in memory. No level 2: each case of the model has a few dozen states at most, so that it holds in all of them says little."
+state = "The drivers run both real indexes in memory. No level 2: each case of the model has a few dozen states at most, so that it holds in all of them says little."
 evidence = ["model path_pages::*", "driver path_pages::*", "generated path_scores", "test follow_pg::cases::a_torrent_that_is_written_again_keeps_its_place_in_the_path_index"]
 planted = ["planted/path-order.toml"]
 bounds = "The drivers have four torrents with one text. 300 generated indexes have the same text in up to eight files, in which other parts of it are frequent. Scores are rounded to about a thousandth, and two of the same text can still lie on both sides of a step. Relevance changes as the index grows. See [the README](spec/README.md#pages-of-the-path-index)."
-bypasses = "The main index still sorts with Tantivy's own collector."
 missing = "The order for every set of documents, sizes and limits. For level 2, a model with more torrents, pages and changes."
 change = "Which documents are kept is decided by a function that knows no Tantivy."
 technique = "Kani or Aeneas on that function."
-accept = "A limit that is applied before the info hashes are compared is refused by the proof."
+accept = "A limit that is applied before the IDs are compared is refused by the proof."
 priority = "P2"
 target = 5
 [guarantee.elsewhere]
 "generated path_scores" = "It searches as the server does, and this owner sorts what is found. The same text comes in the order of the info hashes, although its scores differ in their last bits"
 [guarantee.only_in]
-'\bTopDocs\b' = ["bitmagnet-search/src/query.rs"]
+'\bTopDocs\b' = []
 
 [[guarantee]]
 id = "torznab-pages"
