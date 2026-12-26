@@ -104,7 +104,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [If a search for words has more hits than are ranked, all its pages come from the same newest ones, and a page behind them is an error and not the end](#newest-hits) | L1, L2, L3 | L3 | P1 |
 | Importer | [The bytes of an import become the same lines wherever a piece of them ends, and no more than one line is held](#import-lines) | L1, L5 | L5 | P1 |
 | Importer | [The books of an import count each line as what has become of it, and whoever goes on from the line that they name leaves out none that waits or is unknown](#import-books) | L1, L5 | L5 | P1 |
-| Importer | [A line of an import becomes the torrent that Go makes of it, or is refused with a reason that names the field](#import-record) | none | L3 | P1 |
+| Importer | [A line of an import becomes the torrent that Go makes of it, or is refused with a reason that names the field](#import-record) | L3 | L3 | P1 |
 | Importer | [Each line of an import ends as saved, as refused with its reason, or as unknown because no reply came to the commit, and whoever goes on from the line that the importer names loses none](#import-saves) | none | L3 | P1 |
 | Web app | [A page never shows an old answer as if it were the one to its question, and never waits forever](#webui-answers) | L1, L2, L3 | L3 | P2 |
 | Every program | [A program takes all its settings at the start, or ends there and names one that is bad, without showing its value](#settings) | L1, L2, L3 | L3 | P2 |
@@ -1639,14 +1639,14 @@ A line of an import becomes the torrent that Go makes of it, or is refused with 
 - **Programs:** `bitmagnet-api`, `bitmagnet-importer`
 - **Choke points:** `\bitem: Item \{` only in `bitmagnet-importer/src/record.rs`
 - **Ways around it:** none known
-- **Now:** none. 20,000 generated lines are compared with Go in CI. Here Go is the specification. The test has the list of what Rust refuses and Go takes, such as a hint that the worker can't read. What Rust takes and Go doesn't is a whole number where a text belongs. The comparison has found two planted bugs, and tests of the crate four others.
+- **Now:** L3. The comparison sends generated lines through Go and `Record::read`. It checks the resulting torrent or a permitted refusal. Cases which allow one reader to accept more are listed in the test.
 - **Evidence:** `generated import_line`
 - **Refused:** 2 bugs planted in the code by [`planted/import-check.toml`](spec/planted/import-check.toml), when somebody starts them
-- **Bounds:** 20,000 lines in each run. A fault that both have is not found.
-- **Missing:** `assurance.py` doesn't see yet that the comparison runs this crate, which is only a dependency of the tests.
+- **Bounds:** 20,000 generated lines per run. These exercise record conversion before the database write.
+- **Missing:** The generator omits some input shapes, including repeated episode fields. Agreement cannot identify mistakes common to both readers.
 - **Architecture:** None: `Record::read` is the only way to an item.
 - **Way to L3:** Ephyra, against the running Go code.
-- **Done when:** A reader that refuses everything is refused, and so is one that takes every hint.
+- **Done when:** The comparison must fail when Rust refuses every torrent or treats the Go zero time as a publication date. Direct record tests also exercise refused inputs.
 - **Depends on:** [#40](https://github.com/dashed/bitmagnet/issues/40)
 
 ### import-saves
