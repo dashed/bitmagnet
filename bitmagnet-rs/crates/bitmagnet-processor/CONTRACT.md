@@ -1854,8 +1854,12 @@ starts, and `bitmagnet-graphql`'s CONTRACT.md has the exact list.
 queued, the caller gets an error, though the others are saved.
 
 **What to watch.** `bitmagnet_process_torrent_worker_put_back_torrents_total` counts the
-torrents that were put back, and each such job logs one line with their number and its id. A
-steady rise means that something writes the same torrents all the time.
+torrents that were put back, and each such job logs one line with their number and its id. The
+label `reason` is `changed` for a torrent that somebody wrote or was writing, and `scraped` for
+one that was to be deleted while somebody was writing one of its sources. Each of the two should
+rise now and then. A torrent that is put back again and again adds up to 12 a minute, because it
+is left alone for 5 seconds each time. So a steady rise means that something writes the same
+torrents all the time.
 
 **Limits.**
 
