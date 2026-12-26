@@ -14,7 +14,7 @@ edits = [
   { old = "Heard::now(HealthStatus::Unknown, None)", new = "Heard::now(HealthStatus::Up, None)" },
 ]
 caught_by = [
-  { program = "health", driver = "the_real_health_check_without_an_end", ends = "diverges", at = "init" },
+  { program = "health", driver = "the_real_health_check_without_an_end", ends = "diverges", at = "no action" },
 ]
 
 [[bugs]]
@@ -24,7 +24,7 @@ edits = [
   { old = "if heard.at.elapsed() <= old {", new = "if heard.at.elapsed() <= old || true {" },
 ]
 caught_by = [
-  { program = "health", driver = "the_real_health_check", ends = "diverges", at = "pass_time" },
+  { program = "health", driver = "the_real_health_check_after_its_task", ends = "diverges", at = "peer_answers" },
 ]
 
 [[bugs]]
@@ -34,7 +34,7 @@ edits = [
   { old = "Err(error) => Heard::now(HealthStatus::Down, Some(error.to_string())),", new = "Err(_) => says.borrow().clone()," },
 ]
 caught_by = [
-  { program = "health", driver = "the_real_health_check_without_an_end", ends = "diverges", at = "database_answers" },
+  { program = "health", driver = "the_real_health_check_of_a_silent_database", ends = "diverges", at = "pass_time" },
 ]
 
 [[bugs]]
@@ -44,7 +44,7 @@ edits = [
   { old = "Reader::until(&pool, Instant::now() + limit)", new = "Reader::until(&pool, Instant::now() + limit * 1000)" },
 ]
 caught_by = [
-  { program = "health", driver = "the_real_health_check_without_an_end", ends = "diverges", at = "pass_time" },
+  { program = "health", driver = "the_real_health_check_of_a_silent_database", ends = "diverges", at = "pass_time" },
 ]
 
 [[bugs]]
@@ -54,7 +54,7 @@ edits = [
   { old = "let answers = join_all(answers).await;", new = "let mut heard = Vec::new(); for answer in answers { heard.push(answer.await); } let answers = heard;" },
 ]
 caught_by = [
-  { program = "health", driver = "the_real_health_check_without_an_end", ends = "diverges", at = "ask" },
+  { program = "health", driver = "the_real_health_check_without_an_end", ends = "refused_enabled", at = "peer_answers" },
 ]
 
 [[bugs]]

@@ -69,6 +69,8 @@ model health::bug_one_server_after_the_other_as_before  invariant State::an_answ
 model health::bug_up_before_the_first_check             invariant State::up_was_seen_lately
 model health::bug_up_for_ever_as_before                 invariant State::up_was_seen_lately
 model health::driven                                    ok
+model health::driven_after_the_task                     ok
+model health::driven_by_a_silent_database               ok
 model health::driven_without_an_end                     ok
 model health::health                                    ok
 
@@ -248,22 +250,22 @@ model dht_transactions::transactions                                     ok
 model dht_transactions::none_is_free                                     ok
 model dht_transactions::every_id_rests                                   ok
 model dht_transactions::known_limit_a_slower_answer_ends_the_next_query  invariant State::an_answer_ends_only_its_own_query
-model dht_transactions::known_limit_no_id_is_free                        invariant State::every_answer_ends_its_own_query
 model dht_transactions::bug_takes_answers_of_other_nodes                 invariant State::only_the_node_that_was_asked_answers
 model dht_transactions::bug_takes_the_second_answer                      invariant State::the_first_answer_counts
 model dht_transactions::bug_takes_a_late_answer                          invariant State::the_first_answer_counts
 model dht_transactions::bug_takes_a_question                             invariant State::a_question_is_no_answer
 model dht_transactions::bug_overlooks_errors                             invariant State::no_answer_in_time_is_overlooked
 model dht_transactions::bug_overlooks_every_answer                       invariant State::no_answer_in_time_is_overlooked
+model dht_transactions::bug_overlooks_an_answer_before_the_end           invariant State::no_answer_in_time_is_overlooked
 model dht_transactions::bug_waits_for_ever                               invariant State::nobody_waits_longer
 model dht_transactions::bug_frees_the_id_at_once                         invariant State::an_answer_ends_only_its_own_query
 model dht_transactions::bug_frees_the_id_of_who_gave_up                  invariant State::an_answer_ends_only_its_own_query
 model dht_transactions::bug_keeps_the_id                                 invariant State::the_table_is_true
 model dht_transactions::bug_takes_an_id_that_is_in_use                   invariant State::the_table_is_true
-model dht_transactions::bug_throws_another_out                           invariant State::the_table_is_true
 model dht_transactions::bug_takes_an_id_that_rests                       step_property State::an_id_rests
-model dht_transactions::bug_refuses_while_every_id_rests                 property one_is_given_out_while_every_id_rests
-model dht_transactions::bug_takes_the_one_that_rests_longest             step_property State::an_id_rests
+model dht_transactions::bug_takes_an_id_that_rests_if_none_is_free       invariant State::an_answer_ends_only_its_own_query
+model dht_transactions::bug_refuses_while_an_id_is_free                  step_property State::nobody_is_refused_an_id_that_is_free
+model dht_transactions::bug_never_gives_an_id_out_again                  property after_the_rest_an_id_is_given_out_again
 model dht_transactions::driven                                           ok in only 1 states
 model dht_transactions::known_limit_the_same_node_is_asked_again         invariant State::an_answer_ends_only_its_own_query
 
@@ -276,6 +278,21 @@ model dht_addresses::bug_refuses_everybody                   invariant State::wh
 model dht_addresses::bug_keeps_who_is_refused                invariant State::who_is_refused_leaves_the_table
 model dht_addresses::bug_checks_replies                      invariant State::who_asks_gets_a_reply
 model dht_addresses::driven                                  ok
+
+model dht_limits::answers                     ok
+model dht_limits::bug_forgets_a_busy_address  invariant Inbound::an_address_gets_its_share
+model dht_limits::bug_no_total                invariant Inbound::all_together_have_a_limit
+model dht_limits::bug_charges_refusals        step_property Inbound::a_refusal_costs_nothing
+model dht_limits::some_are_answered           invariant Inbound::nobody_is_ever_answered
+model dht_limits::bug_refuses_everything      ok in only 57 states
+model dht_limits::queries                     ok
+model dht_limits::driven_answers              ok in only 1 states
+model dht_limits::driven_queries              ok in only 1 states
+
+model dht_busy_address::busy_addresses            ok
+model dht_busy_address::bug_waits_without_limit   invariant State::others_have_the_rest
+model dht_busy_address::bug_nobody_else_is_asked  invariant State::others_get_a_place_in_every_tick
+model dht_busy_address::bug_refuses_everybody     invariant State::who_is_refused_came_too_late
 
 model dht_table::dht_table                                     ok
 model dht_table::more_hashes                                   ok
@@ -449,7 +466,11 @@ inductive stage_tuner::any_size~KeepsAnEqualSplit  refused Decision::keep satisf
 inductive stage_tuner::any_size~NoWarmUp           refused Decision::measure preserves Decision::what_it_knows_is_right#5
 
 model program_frame::program                                              ok
+model program_frame::once_it_works                                        ok
 model program_frame::cuts_a_client                                        ok in only 7 states
+model program_frame::waits_for_who_still_reads                            ok in only 8 states
+model program_frame::waits_for_who_already_reads                          ok in only 8 states
+model program_frame::fails_to_start                                       ok in only 5 states
 model program_frame::stops_during_the_start                               ok in only 5 states
 model program_frame::drops_the_work                                       ok in only 12 states
 model program_frame::loses_its_http_server                                ok in only 7 states
@@ -467,6 +488,8 @@ model program_frame::bug_leaves_no_time_to_count                          invari
 model program_frame::bug_waits_for_the_work                               invariant State::the_work_is_dropped_in_time
 model program_frame::bug_waits_for_clients                                invariant State::a_client_holds_nothing_up_for_long
 model program_frame::bug_cuts_clients_at_once                             step_property State::a_client_has_time
+model program_frame::bug_forgets_who_still_reads                          invariant State::closed_means_that_every_client_has_its_answer
+model program_frame::bug_says_clean_to_who_still_reads                    invariant State::a_clean_report_is_true
 model program_frame::bug_closes_http_first                                invariant State::http_answers_while_the_work_runs
 model program_frame::bug_closes_beside_the_work                           invariant State::nothing_closes_beside_the_work
 model program_frame::bug_closes_in_order                                  invariant State::what_was_opened_last_closes_first
@@ -724,6 +747,7 @@ model index_follow::driven_cuts                                           ok
 model index_follow::driven_path_cuts                                      ok
 model index_follow::driven_prunes                                         ok
 model index_follow::driven_path_prunes                                    ok
+model index_follow::driven_last_read                                    ok
 model index_follow::driven_late                                           invariant State::the_watermark_is_true
 
 model path_pages::pages                     ok in only 24 states
@@ -1015,6 +1039,15 @@ driver hash_rest::bug_rust_crawler_filter_renews            works  diverges
 driver hash_rest::bug_rust_crawler_full_forgets_the_new     works  diverges
 driver hash_rest::bug_rust_crawler_soon_for_the_same        works  diverges
 
+driver dht_limits::answers                    works  ok in 100 runs, 3 of 3 actions
+driver dht_limits::bug_answers_everybody      works  diverges
+driver dht_limits::bug_answers_nobody         works  diverges at Inbound::query in decision
+driver dht_limits::bug_answers_count_ports    works  diverges
+driver dht_limits::bug_answers_have_no_total  works  diverges
+driver dht_limits::sent_queries               works  ok in 100 runs, 3 of 3 actions
+driver dht_limits::bug_sends_at_once          works  diverges
+driver dht_limits::bug_never_sends            works  diverges at Outbound::ask in sent
+
 driver maintenance_stop::maintenance_stop                                          works  ok in 300 runs, 10 of 10 actions
 driver maintenance_stop::maintenance_stop_to_every_corner                          works  ok in 50 runs, 10 of 10 actions
 driver maintenance_stop::bug_maintenance_stop_takes_a_closed_queue_for_an_own_end  works  diverges
@@ -1096,15 +1129,21 @@ driver stage_ledger::bug_has_a_higher_limit                       works  diverge
 driver stage_ledger::bug_has_a_lower_limit                        works  diverges at State::init in free
 driver stage_ledger::bug_waits_for_a_larger_batch                 works  diverges
 
-driver program_frame::frame                                               works  ok in 150 runs, 13 of 13 actions
+driver program_frame::frame                                               works  ok in 150 runs, 13 of 14 actions
+    never State::client_reads: most of its runs end before the work begins, and `frame_once_it_works` gets there
+driver program_frame::frame_once_it_works                                 works  ok in 150 runs, 13 of 13 actions
 driver program_frame::frame_cuts_a_client                                 works  ok in 1 runs, 6 of 6 actions
+driver program_frame::frame_waits_for_who_still_reads                     works  ok in 1 runs, 7 of 7 actions
+driver program_frame::frame_waits_for_who_already_reads                   works  ok in 1 runs, 7 of 7 actions
+driver program_frame::frame_waits_for_who_already_reads_and_stays         works  ok in 1 runs, 7 of 7 actions
+driver program_frame::frame_fails_to_start                                works  ok in 1 runs, 4 of 4 actions
 driver program_frame::frame_stops_during_the_start                        works  ok in 1 runs, 4 of 4 actions
 driver program_frame::frame_drops_the_work                                works  ok in 1 runs, 7 of 7 actions
 driver program_frame::frame_loses_its_http_server                         works  ok in 1 runs, 6 of 6 actions
 driver program_frame::frame_leaves_the_metrics                            works  ok in 1 runs, 4 of 4 actions
-driver program_frame::frame_to_every_corner                               works  ok in 50 runs, 12 of 13 actions
+driver program_frame::frame_to_every_corner                               works  ok in 50 runs, 13 of 14 actions
     never State::dropped_work_goes: its runs do not get there, and those of `frame` do
-driver program_frame::clients_are_the_work_of_the_frame                   works  ok in 100 runs, 10 of 13 actions
+driver program_frame::clients_are_the_work_of_the_frame                   works  ok in 100 runs, 11 of 14 actions
     never State::dropped_work_goes, State::work_asks_for_a_stop, State::work_ends: this work ends as soon as there is a stop
 driver program_frame::bug_frame_misses_the_second_signal                  works  diverges
 driver program_frame::bug_frame_misses_a_signal_during_the_start          works  diverges
@@ -1207,6 +1246,7 @@ driver index_follow::main_follower_longer                         works  ok in 4
 driver index_follow::path_follower                                works  ok in 40 runs, 9 of 9 actions
 driver index_follow::main_follower_prunes                             works  ok in 40 runs, 11 of 11 actions
 driver index_follow::path_follower_prunes                             works  ok in 40 runs, 11 of 11 actions
+driver index_follow::main_follower_prunes_what_it_read_last           works  ok in 40 runs, 5 of 5 actions
 driver index_follow::main_follower_power_cuts                     works  ok in 40 runs, 10 of 10 actions
 driver index_follow::path_follower_power_cuts                     works  ok in 40 runs, 10 of 10 actions
 driver index_follow::before_a_large_window_is_refused             works  refused_enabled
@@ -1610,6 +1650,8 @@ driver search_route::bug_hides_lost_facets                        works  diverge
 
 # spock test, with the real health check, PostgreSQL and two other servers.
 driver health::the_real_health_check                    works  ok in 60 runs, 8 of 8 actions
+driver health::the_real_health_check_after_its_task     works  ok in 60 runs, 6 of 6 actions
+driver health::the_real_health_check_of_a_silent_database  works  ok in 60 runs, 3 of 3 actions
 driver health::the_real_health_check_without_an_end     works  ok in 60 runs, 7 of 7 actions
 
 # spock test, with the real changes of the web app and the real worker.
@@ -1867,6 +1909,22 @@ proof bitmagnet_import_lines.a_line_comes_out_with_its_newline   Classical.choic
 proof bitmagnet_import_lines.no_more_is_held_than_the_limit      Classical.choice, Quot.sound, propext
 proof bitmagnet_import_lines.the_lines_are_those_of_the_text     Classical.choice, Quot.sound, propext
 proof bitmagnet_import_lines.where_a_piece_ends_does_not_matter  Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.a_child_runs_as_its_reason_says  Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.a_saved_b_failed_c_changed       Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.a_split_is_smaller               Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.again_only_if_all_failed         Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.an_unknown_commit_runs_again     Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.done_leaves_nothing              Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.each_torrent_is_there_once       Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.every_plan_after_a_write         Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.every_plan_without_a_write       Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.fails_only_if_nothing_is_left    Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.nothing_is_lost_after_a_write    Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.nothing_is_lost_without_a_write  Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.splitting_ends                   Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.what_failed_is_smaller           Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.what_is_fine_goes_through        Classical.choice, Quot.sound, propext
+proof bitmagnet_job_plan.what_nobody_mentions_is_not_done Classical.choice, Quot.sound, propext
 
 proof bitmagnet_lock_order.all_is_the_order           Classical.choice, Quot.sound, propext
 proof bitmagnet_lock_order.may_wait_for_answers       Classical.choice, Quot.sound, propext
@@ -1896,6 +1954,17 @@ proof bitmagnet_metadata_rules.no_peer_is_asked_twice                         Cl
 proof bitmagnet_metadata_rules.saved_iff                                      Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.what_one_peer_has_is_saved                     Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.without_metadata_all_have_been_asked           Classical.choice, Quot.sound, propext
+
+proof bitmagnet_query_ids.a_query_is_refused_only_if_each_id_is_taken   Classical.choice, Quot.sound, propext
+proof bitmagnet_query_ids.an_id_is_free_after_its_rest                  Classical.choice, Quot.sound, propext
+proof bitmagnet_query_ids.an_id_is_given_out_again_only_after_its_rest  Classical.choice, Quot.sound, propext
+proof bitmagnet_query_ids.count_open_is_true                            Classical.choice, Quot.sound, propext
+proof bitmagnet_query_ids.each_open_query_has_its_ticket                Classical.choice, Quot.sound, propext
+proof bitmagnet_query_ids.every_history                                 Classical.choice, Quot.sound, propext
+proof bitmagnet_query_ids.is_open_is_true                               Classical.choice, Quot.sound, propext
+proof bitmagnet_query_ids.no_query_is_answered_twice                    Classical.choice, Quot.sound, propext
+proof bitmagnet_query_ids.no_two_open_queries_share_an_id               Classical.choice, Quot.sound, propext
+proof bitmagnet_query_ids.the_first_answer_reaches_its_own_query        Classical.choice, Quot.sound, propext
 
 proof bitmagnet_routing_tree.admission_rule               Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.all_is_every_member          Classical.choice, Quot.sound, propext
@@ -2074,13 +2143,6 @@ harness bitmagnet_dht::inbound::skip_proofs::a_string_is_a_part_of_the_input    
 
 harness bitmagnet_dht::scrape::proofs::an_index_sets_its_own_bit_and_no_other        4 covers
 harness bitmagnet_dht::scrape::proofs::only_strings_of_256_bytes_are_scrape_filters  3 covers
-
-harness bitmagnet_dht::transaction::table::proofs::a_new_query_gets_an_id_that_is_free_or_else_the_one_whose_rest_ends_first      4 covers
-harness bitmagnet_dht::transaction::table::proofs::a_new_query_gets_no_id_only_if_all_are_open_or_the_source_fails                4 covers
-harness bitmagnet_dht::transaction::table::proofs::an_answer_ends_no_other_query_while_its_id_rests_and_another_is_free           2 covers
-harness bitmagnet_dht::transaction::table::proofs::an_answer_ends_only_the_wait_of_the_query_that_has_its_id_and_asked_this_node  5 covers
-harness bitmagnet_dht::transaction::table::proofs::the_count_is_that_of_the_open_queries                                          2 covers
-harness bitmagnet_dht::transaction::table::proofs::the_id_rests_after_a_query_that_was_sent_and_is_free_after_another             2 covers
 
 harness bitmagnet_dht_crawler::course::proofs::a_course_begins_in_a_possible_state_and_has_told_nothing             1 covers
 harness bitmagnet_dht_crawler::course::proofs::a_course_goes_only_forward                                           2 covers
