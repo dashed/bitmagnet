@@ -281,6 +281,7 @@ impl DhtPersistTorrentWorker {
         let stats = DhtPersistTorrentWorkerStatsHandle {
             items: Books::default(),
             writes: Arc::new(Writes::new(config.pause)),
+            questions: Arc::default(),
             plans: Arc::default(),
         };
         let stage = SaveTorrentStage {
@@ -292,6 +293,7 @@ impl DhtPersistTorrentWorker {
             writer,
             writes: Arc::clone(&stats.writes),
             questions: Arc::clone(&stats.questions),
+            pause: config.pause,
             plans: Arc::clone(&stats.plans),
         };
         (
@@ -347,6 +349,8 @@ struct SaveTorrentStage {
     writer: Arc<DhtTorrentBatchWriter>,
     writes: Arc<Writes>,
     questions: Arc<Questions>,
+    /// Before the same question is asked again.
+    pause: Duration,
     plans: Arc<PlanCounts>,
 }
 
