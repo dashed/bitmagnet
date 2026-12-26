@@ -13,10 +13,14 @@ bitmagnet-common = { path = "../bitmagnet-common" }
 bitmagnet-db = { path = "../bitmagnet-db" }
 bitmagnet-model = { path = "../bitmagnet-model" }
 bitmagnet-program = { path = "../bitmagnet-program" }
+bitmagnet-queue = { path = "../bitmagnet-queue" }
 bitmagnet-service = { path = "../bitmagnet-service" }
 anyhow = { workspace = true }
+# As in bitmagnet-service.
+chrono = { version = "0.4", default-features = false, features = ["alloc", "clock"] }
 axum = "0.8"
 clap = { workspace = true, features = ["derive", "env"] }
+prometheus = { workspace = true }
 # Describes the Rust types as JSON Schema, which is what OpenAPI 3.1 uses for them.
 schemars = { version = "1", features = ["derive"] }
 serde = { workspace = true, features = ["derive"] }
@@ -27,10 +31,11 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+bitmagnet-blocking = { path = "../bitmagnet-blocking" }
+bitmagnet-campaign = { path = "../bitmagnet-campaign" }
 bitmagnet-fts = { path = "../bitmagnet-fts" }
 async-trait = { workspace = true }
 # Generates databases and searches for tests/go_parity.
-ephyra = "=0.0.1"
 futures = { workspace = true }
 reqwest = { workspace = true }
 sqlx = { workspace = true }

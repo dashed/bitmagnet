@@ -28,7 +28,7 @@ var updateDHTCrawlerBootstrapPingProducerParity = flag.Bool(
 	"rewrite the Rust DHT crawler bootstrap-ping-producer parity fixture",
 )
 
-const crawlerBootstrapPingProducerFixtureSHA256 = "cbfb4fa9ce8c6fdaf9e78e664ad8c628bffe4568541e8fb78c2f8f18eaa3f3e4"
+const crawlerBootstrapPingProducerFixtureSHA256 = "8ef2256daa759d5a800d6d68aee52f3269043e42f387c1f27576a5833cd1510a"
 
 var crawlerBootstrapPingProducerFixtureIDs = [...]string{
 	"production_source_factory_defaults_and_lifecycle_contract",

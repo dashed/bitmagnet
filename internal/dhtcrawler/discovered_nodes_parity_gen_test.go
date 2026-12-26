@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -32,7 +33,7 @@ var updateDHTCrawlerDiscoveredNodesParity = flag.Bool(
 	"rewrite the Rust DHT crawler discovered-nodes parity fixture",
 )
 
-const crawlerDiscoveredNodesFixtureSHA256 = "095b4b6ff14a912149689192989c6f75fe528d38035859e345163229edb70024"
+const crawlerDiscoveredNodesFixtureSHA256 = "273a52438cf2238f4945d6364163164f94adfe53ca6d5ca45cf077be067ddbf0"
 
 var crawlerDiscoveredNodesFixtureIDs = [...]string{
 	"production_factory_defaults_and_source_lifecycle",
@@ -886,13 +887,14 @@ func assertCrawlerDiscoveredNodesCloseSourceShape(t *testing.T) {
 		t.Fatal("resolve discovered-nodes generator source")
 	}
 	batchingPath := filepath.Clean(filepath.Join(filepath.Dir(source), "../concurrency/batching_channel.go"))
-	batchingFile, err := parser.ParseFile(token.NewFileSet(), batchingPath, nil, 0)
+	batchingSet := token.NewFileSet()
+	batchingFile, err := parser.ParseFile(batchingSet, batchingPath, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	closedInputBreakFound := false
 	deferredOutputCloseFound := false
-	twoCaseInputTickerSelectFound := false
+	inputTickerHurrySelectFound := false
 	tickerGuardedFlushFound := false
 	resetBeforeOutputSendFound := false
 	for _, declaration := range batchingFile.Decls {
@@ -941,6 +943,7 @@ func assertCrawlerDiscoveredNodesCloseSourceShape(t *testing.T) {
 				}
 				inputClauseFound := false
 				tickerClauseFound := false
+				hurryClauseFound := false
 				for _, clauseStatement := range selection.Body.List {
 					clause, ok := clauseStatement.(*ast.CommClause)
 					if !ok {
@@ -948,9 +951,16 @@ func assertCrawlerDiscoveredNodesCloseSourceShape(t *testing.T) {
 					}
 					if expression, ok := clause.Comm.(*ast.ExprStmt); ok {
 						if receive, ok := expression.X.(*ast.UnaryExpr); ok && receive.Op == token.ARROW {
-							if selector, ok := receive.X.(*ast.SelectorExpr); ok && selector.Sel.Name == "C" {
+							switch crawlerPingWorkerASTText(t, batchingSet, receive.X) {
+							case "ch.ticker.C":
 								tickerClauseFound = true
 								tickerGuardedFlushFound = crawlerDiscoveredNodesHasNonemptyFlushGuard(clause.Body)
+							case "hurryTicker.C":
+								// NewBatchingChannel never hurries, so this one does nothing for the nodes.
+								hurryClauseFound = len(clause.Body) == 1 && strings.HasPrefix(
+									crawlerPingWorkerASTText(t, batchingSet, clause.Body[0]),
+									"if len(ch.buffer) > 0 && len(ch.output) == 0 && ch.hurry() {",
+								)
 							}
 						}
 					}
@@ -985,19 +995,19 @@ func assertCrawlerDiscoveredNodesCloseSourceShape(t *testing.T) {
 						return true
 					})
 				}
-				twoCaseInputTickerSelectFound = len(selection.Body.List) == 2 &&
-					inputClauseFound && tickerClauseFound
+				inputTickerHurrySelectFound = len(selection.Body.List) == 3 &&
+					inputClauseFound && tickerClauseFound && hurryClauseFound
 			}
 		}
 	}
 	if !closedInputBreakFound || !deferredOutputCloseFound ||
-		!twoCaseInputTickerSelectFound || !tickerGuardedFlushFound ||
+		!inputTickerHurrySelectFound || !tickerGuardedFlushFound ||
 		!resetBeforeOutputSendFound {
 		t.Fatalf(
-			"batching source shape changed: closed break=%t deferred close=%t two-case select=%t guarded tick=%t reset-before-send=%t",
+			"batching source shape changed: closed break=%t deferred close=%t input-ticker-hurry select=%t guarded tick=%t reset-before-send=%t",
 			closedInputBreakFound,
 			deferredOutputCloseFound,
-			twoCaseInputTickerSelectFound,
+			inputTickerHurrySelectFound,
 			tickerGuardedFlushFound,
 			resetBeforeOutputSendFound,
 		)

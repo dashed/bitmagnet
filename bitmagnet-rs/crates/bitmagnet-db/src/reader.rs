@@ -1,33 +1,28 @@
-//! Reads that end at a time limit, in this process and in PostgreSQL.
+//! Reads that end at a time limit, in this process and in PostgreSQL, and that can't write.
 
 use sqlx::postgres::{PgArguments, PgRow};
 use sqlx::query::Query;
 use sqlx::{PgPool, Postgres};
-use tokio::time::{Duration, Instant};
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::time::Instant;
 
 use crate::{BoundedError, BoundedTransaction};
 
 /// A pool to read from, and until when. For what is written, see [`BoundedTransaction`].
+///
+/// Each read is a transaction in which PostgreSQL refuses to write, also in a function that a query
+/// calls. So nobody has to ask what became of a write if the answer to its `COMMIT` is lost.
 #[derive(Debug, Clone, Copy)]
 pub struct Reader<'a> {
     pool: &'a PgPool,
-    until: Option<Instant>,
+    until: Instant,
 }
 
 impl<'a> Reader<'a> {
     /// Each read ends at `until`, or before.
     #[must_use]
     pub const fn until(pool: &'a PgPool, until: Instant) -> Self {
-        Self {
-            pool,
-            until: Some(until),
-        }
-    }
-
-    /// A read may take as long as it takes.
-    #[must_use]
-    pub const fn without_limit(pool: &'a PgPool) -> Self {
-        Self { pool, until: None }
+        Self { pool, until }
     }
 
     /// Waits for a connection, for queries that belong together. All of them, and the wait, have to
@@ -38,14 +33,14 @@ impl<'a> Reader<'a> {
     /// As [`Self::fetch_all`].
     pub async fn snapshot(self) -> Result<Snapshot, BoundedError> {
         const BEGIN: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY";
-        // 30 years is what tokio takes for "never" too.
-        let never = || Instant::now() + Duration::from_secs(30 * 365 * 86_400);
-        let until = self.until.unwrap_or_else(never);
-        let transaction = BoundedTransaction::begin_as(BEGIN, self.pool, until).await?;
-        Ok(Snapshot(transaction))
+        let transaction = BoundedTransaction::begin_as(BEGIN, self.pool, self.until).await?;
+        Ok(Snapshot {
+            transaction,
+            place: None,
+        })
     }
 
-    /// All rows of `query`, which only reads. If they lead to another query, use a [`Snapshot`].
+    /// All rows of `query`. If they lead to another query, use a [`Snapshot`].
     ///
     /// # Errors
     ///
@@ -54,10 +49,7 @@ impl<'a> Reader<'a> {
         self,
         query: Query<'_, Postgres, PgArguments>,
     ) -> Result<Vec<PgRow>, BoundedError> {
-        let Some(until) = self.until else {
-            return Ok(query.fetch_all(self.pool).await?);
-        };
-        BoundedTransaction::begin(self.pool, until)
+        BoundedTransaction::begin_as("BEGIN READ ONLY", self.pool, self.until)
             .await?
             .fetch_all(query)
             .await?
@@ -87,7 +79,11 @@ impl<'a> Reader<'a> {
 /// connection.
 #[must_use = "a snapshot that is dropped closes its connection"]
 #[derive(Debug)]
-pub struct Snapshot(BoundedTransaction);
+pub struct Snapshot {
+    transaction: BoundedTransaction,
+    /// Free again when the connection is, see [`crate::Racer`].
+    place: Option<OwnedSemaphorePermit>,
+}
 
 impl Snapshot {
     /// All rows of `query`, and the snapshot for the next one. PostgreSQL refuses to write.
@@ -99,16 +95,24 @@ impl Snapshot {
         self,
         query: Query<'_, Postgres, PgArguments>,
     ) -> Result<(Vec<PgRow>, Self), BoundedError> {
-        let (rows, transaction) = self.0.fetch_all(query).await?.split();
-        Ok((rows, Self(transaction)))
+        let (rows, transaction) = self.transaction.fetch_all(query).await?.split();
+        let place = self.place;
+        Ok((rows, Self { transaction, place }))
     }
 
     /// Gives the connection back.
     ///
     /// # Errors
     ///
-    /// [`BoundedError::TimedOut`] at the limit.
+    /// As [`Reader::fetch_all`].
     pub async fn end(self) -> Result<(), BoundedError> {
-        self.0.end_read().await
+        self.transaction.end_read().await
+    }
+
+    pub(crate) fn in_place(self, place: OwnedSemaphorePermit) -> Self {
+        Self {
+            place: Some(place),
+            ..self
+        }
     }
 }

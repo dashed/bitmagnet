@@ -1,0 +1,40 @@
+name: Enclosed network
+description: >-
+  A network namespace from which nobody can be reached, for tests that run whole crawlers. It has the
+  loopback device and no other. PostgreSQL listens in it at 127.0.0.1:5432, and `enclosed COMMAND`
+  runs a command in it.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        # The namespace belongs to a container of its own, so that PostgreSQL can end and come back.
+        docker run --detach --name enclosed --network none --entrypoint sleep postgres:16-alpine infinity
+        sudo ip netns attach enclosed "$(docker inspect --format '{{.State.Pid}}' enclosed)"
+        # A crawler takes only public addresses. So all of these are addresses of this namespace, and
+        # it sends from the first one. What goes to 45.200.0.0/16 vanishes, as with a peer that is gone.
+        sudo ip -n enclosed address add 45.0.0.1/32 dev lo
+        sudo ip -n enclosed route add local 45.0.0.0/8 dev lo src 45.0.0.1
+        sudo ip netns exec enclosed iptables --append INPUT --destination 45.200.0.0/16 --jump DROP
+        # Only a crash of the machine could lose something without the first three. The last one is for
+        # tests that run many crawlers at the same time.
+        docker run --detach --name enclosed-postgres --network container:enclosed \
+          --env POSTGRES_PASSWORD=postgres --env POSTGRES_DB=bitmagnet postgres:16-alpine \
+          -c fsync=off -c full_page_writes=off -c synchronous_commit=off \
+          -c max_connections=600
+        for _ in {1..60}; do
+          # While it sets itself up, it doesn't listen at this address yet.
+          if docker exec enclosed-postgres pg_isready --quiet --host 127.0.0.1; then ready=1; break; fi
+          sleep 1
+        done
+        if [ -z "${ready:-}" ]; then docker logs enclosed-postgres; exit 1; fi
+
+        mkdir -p "$RUNNER_TEMP/enclosed"
+        cat > "$RUNNER_TEMP/enclosed/enclosed" <<'EOF'
+        #!/bin/bash
+        # Not every sudo can keep the environment.
+        mapfile -d '' -t environment < <(env --null)
+        exec sudo ip netns exec enclosed sudo --user "$USER" env "${environment[@]}" "$@"
+        EOF
+        chmod +x "$RUNNER_TEMP/enclosed/enclosed"
+        echo "$RUNNER_TEMP/enclosed" >> "$GITHUB_PATH"

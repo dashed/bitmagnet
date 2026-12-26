@@ -8,21 +8,16 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use async_graphql::{Request, Variables};
 use bitmagnet_db::{GooseHeadMismatch, PgPool};
-use bitmagnet_graphql::{
-    admit_pg, build_runtime_schema, PgAdmissionError, RuntimeConfig, TorrentFilesLimits,
-    TORRENT_FILES_SQL,
-};
-use bitmagnet_model::InfoHash;
+use bitmagnet_graphql::{admit_pg, build_runtime_schema, PgAdmissionError};
+use bitmagnet_service::health::HealthConfig;
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::postgres::PgPoolOptions;
-use sqlx::Row;
 
 const EXPECTED_GOOSE_VERSION: i64 = bitmagnet_db::NEWEST_MIGRATION;
 const READER_ROLE: &str = "bitmagnet_graphql_reader_ci";
@@ -67,12 +62,11 @@ async fn real_pg_graphql_reads_match_go_without_mutation() {
             if required == EXPECTED_GOOSE_VERSION - 1 && actual == EXPECTED_GOOSE_VERSION
     ));
     assert_goose_mismatch_precedes_listener_bind(&reader_dsn).await;
-    assert_primary_key_bounded_plan(&pool).await;
 
     let schema = build_runtime_schema(
         "pg-parity".to_owned(),
         pool.clone(),
-        RuntimeConfig::default(),
+        HealthConfig::default(),
     );
     for case in load_cases(&parity_dir().join("corpus.jsonl")) {
         let response = schema
@@ -106,8 +100,9 @@ async fn real_pg_graphql_reads_match_go_without_mutation() {
     assert_source_list_matches_go(&schema).await;
     assert_tag_suggestions_match_go(&schema).await;
     assert_empty_blob_with_zero_summary(&schema).await;
-    assert_metadata_error(&schema, MISSING_SUMMARY_HASH, "file_count is NULL").await;
-    assert_metadata_error(&schema, MISMATCHED_BYTES_HASH, "compressed-byte mismatch").await;
+    // The list of a torrent says itself what is in it. Go doesn't look at the summary either.
+    assert_one_file(&schema, MISSING_SUMMARY_HASH, "missing/summary.mkv").await;
+    assert_one_file(&schema, MISMATCHED_BYTES_HASH, "mismatched/bytes.txt").await;
 
     let after = table_fingerprints(&admin_pool).await;
     assert_eq!(after, before, "GraphQL replay must not mutate PostgreSQL");
@@ -180,7 +175,7 @@ async fn assert_select_only_reader(dsn: &str) {
         [
             ("goose_db_version".to_owned(), "SELECT".to_owned()),
             ("queue_jobs".to_owned(), "SELECT".to_owned()),
-            ("torrent_file_summary".to_owned(), "SELECT".to_owned()),
+            ("torrent_files".to_owned(), "SELECT".to_owned()),
             ("torrent_sources".to_owned(), "SELECT".to_owned()),
             ("torrent_tags".to_owned(), "SELECT".to_owned()),
             ("torrents".to_owned(), "SELECT".to_owned()),
@@ -256,48 +251,6 @@ async fn assert_source_list_matches_go(schema: &bitmagnet_graphql::Schema) {
     );
 }
 
-async fn assert_primary_key_bounded_plan(pool: &PgPool) {
-    let limits = TorrentFilesLimits::default();
-    let hash: InfoHash = "0123456789abcdef0123456789abcdef01234567"
-        .parse()
-        .expect("valid fixture hash");
-    let mut transaction = pool
-        .begin()
-        .await
-        .expect("start read-only plan transaction");
-    sqlx::query("SET LOCAL enable_seqscan = off")
-        .execute(&mut *transaction)
-        .await
-        .expect("prefer the available primary-key path");
-    let explain = format!("EXPLAIN (COSTS OFF) {TORRENT_FILES_SQL}");
-    let rows = sqlx::query(sqlx::AssertSqlSafe(explain))
-        .bind(vec![hash.as_slice().to_vec()])
-        .bind(limit_i64(limits.max_files_per_blob))
-        .bind(limit_i64(limits.max_files_per_request))
-        .bind(limit_i64(limits.max_compressed_bytes_per_blob))
-        .bind(limit_i64(limits.max_compressed_bytes_per_request))
-        .fetch_all(&mut *transaction)
-        .await
-        .expect("explain production torrent.files query");
-    let plan = rows
-        .into_iter()
-        .map(|row| row.get::<String, _>("QUERY PLAN"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        plan.contains("torrents_pkey") && plan.contains("ANY"),
-        "production query must use the info_hash primary-key selector:\n{plan}"
-    );
-    transaction
-        .rollback()
-        .await
-        .expect("rollback read-only plan transaction");
-}
-
-fn limit_i64(value: usize) -> i64 {
-    i64::try_from(value).unwrap_or(i64::MAX)
-}
-
 async fn assert_empty_blob_with_zero_summary(schema: &bitmagnet_graphql::Schema) {
     let response = schema
         .execute(format!(
@@ -318,17 +271,16 @@ async fn assert_empty_blob_with_zero_summary(schema: &bitmagnet_graphql::Schema)
     );
 }
 
-async fn assert_metadata_error(schema: &bitmagnet_graphql::Schema, hash: &str, message: &str) {
+async fn assert_one_file(schema: &bitmagnet_graphql::Schema, hash: &str, path: &str) {
     let response = schema
         .execute(format!(
-            "{{ torrent {{ files(input: {{ infoHashes: [\"{hash}\"] }}) {{ totalCount }} }} }}"
+            "{{ torrent {{ files(input: {{ infoHashes: [\"{hash}\"] }}) {{ items {{ path }} }} }} }}"
         ))
         .await;
-    assert_eq!(response.errors.len(), 1);
-    assert!(
-        response.errors[0].message.contains(message),
-        "expected {message:?}, got {:?}",
-        response.errors
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(
+        serde_json::to_value(response.data).expect("encode the response"),
+        serde_json::json!({ "torrent": { "files": { "items": [{ "path": path }] } } })
     );
 }
 
@@ -367,7 +319,8 @@ async fn table_fingerprints(pool: &PgPool) -> BTreeMap<String, (i64, String)> {
 }
 
 async fn assert_goose_mismatch_precedes_listener_bind(dsn: &str) {
-    let occupied = TcpListener::bind("127.0.0.1:0").expect("reserve a loopback listener");
+    #[expect(clippy::disallowed_types, reason = "the address stays taken")]
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve a loopback listener");
     let listen_addr = occupied.local_addr().expect("reserved listener address");
     let output = mismatch_process(dsn, &listen_addr.to_string()).await;
     assert!(

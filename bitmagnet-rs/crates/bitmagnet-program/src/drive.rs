@@ -12,9 +12,10 @@
 
 use std::io::{BufRead as _, ErrorKind, Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::routing::get;
 use axum::Router;
 use bitmagnet_common::accept::Connections;
@@ -26,12 +27,35 @@ use tokio::task::{JoinHandle, LocalSet};
 use tokio::time::Instant;
 
 use crate::frame::{self, Ears, Outside, Report};
+use crate::measures::Measures;
 use crate::stop::{Reason, Stop, Times};
 use crate::{Start, Work};
 
 const TICK: Duration = Duration::from_secs(1);
 /// How often everybody gets a turn before the driver looks. No chain of wake-ups is as long.
 const TURNS: usize = 100;
+
+/// How long an answer of the server takes at most, in real time. Only a server that hangs needs it.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// An answer that the server can't get rid of while nobody reads it. For that it has to be longer
+/// than all that the kernel takes for a connection: what the server may have sent (the last number
+/// of `tcp_wmem`, often 4 MiB) and what the client may have received (`tcp_rmem`, 6 or 32 MiB).
+///
+/// A short one is with the kernel as soon as its handler is done. So with that, nobody would see
+/// whether the server waits for its clients or only for their handlers.
+static LONG: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    let most = |name: &str| -> usize {
+        let limits = std::fs::read_to_string(format!("/proc/sys/net/ipv4/{name}"));
+        let limits = limits.expect("the kernel says how much it takes");
+        let most = limits
+            .split_whitespace()
+            .next_back()
+            .expect("three numbers");
+        most.parse().expect("a number")
+    };
+    vec![b'x'; most("tcp_wmem") + most("tcp_rmem") + (1 << 20)]
+});
 
 /// The model's constants, and what is wrong on purpose.
 #[derive(Clone, Debug)]
@@ -42,6 +66,8 @@ struct Setup {
     signals: u64,
     asks: u64,
     clients_are_the_work: bool,
+    /// What a client says that it wants after its answer, or the driver changes that.
+    connection: Option<String>,
     bug: Option<String>,
 }
 
@@ -60,6 +86,7 @@ impl Setup {
             signals: 0,
             asks: 0,
             clients_are_the_work: false,
+            connection: None,
             bug: None,
         };
         for word in words.split_whitespace() {
@@ -76,6 +103,7 @@ impl Setup {
                 "signals" => setup.signals = number().into(),
                 "asks" => setup.asks = number().into(),
                 "clients-are-the-work" => setup.clients_are_the_work = number() == 1,
+                "connection" => setup.connection = Some(value.to_owned()),
                 "bug" => setup.bug = Some(value.to_owned()),
                 _ => panic!("{name} is no setting"),
             }
@@ -117,6 +145,16 @@ enum MetricsSeen {
     Over,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ClientSeen {
+    #[default]
+    Nobody,
+    /// Its handler runs.
+    Asks,
+    /// The server has the answer, and the client hasn't begun to read it.
+    Reads,
+}
+
 /// What everybody whom the frame calls has seen.
 #[derive(Default)]
 struct Seen {
@@ -128,9 +166,8 @@ struct Seen {
     time_is_up: Option<u64>,
     closers: Vec<CloserSeen>,
     metrics: MetricsSeen,
-    /// Ends the request that is under way.
-    request: Option<oneshot::Sender<()>>,
-    /// A handler was dropped before it had answered.
+    client: ClientSeen,
+    /// The server has dropped a handler that still ran, or an answer that nobody has read.
     a_client_was_cut: bool,
 }
 
@@ -164,6 +201,25 @@ impl Drop for OnDrop {
     }
 }
 
+/// The answer to a client, from the beginning of its handler to the last byte that the server gives
+/// to the kernel.
+struct Answer(Shared);
+
+impl AsRef<[u8]> for Answer {
+    fn as_ref(&self) -> &[u8] {
+        &LONG
+    }
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        let mut seen = self.0.see();
+        if std::mem::take(&mut seen.client) != ClientSeen::Nobody {
+            seen.a_client_was_cut = true;
+        }
+    }
+}
+
 enum StartStep {
     Open,
     Works,
@@ -171,7 +227,7 @@ enum StartStep {
 }
 
 enum WorkStep {
-    Asks,
+    Asks { by_its_part: bool },
     Ends { ok: bool },
 }
 
@@ -211,6 +267,7 @@ struct Frame {
     work_goes: Arc<Notify>,
     closers: Vec<Option<oneshot::Sender<()>>>,
     metrics: Option<oneshot::Sender<()>>,
+    answers: Arc<Notify>,
     client: Option<TcpStream>,
     panics: Option<TcpStream>,
     task: Option<JoinHandle<Report>>,
@@ -241,6 +298,7 @@ impl Frame {
         let (start, start_steps) = mpsc::unbounded_channel();
         let (work, work_steps) = mpsc::unbounded_channel();
         let work_goes = Arc::new(Notify::new());
+        let answers = Arc::new(Notify::new());
         let (metrics, metrics_end) = oneshot::channel();
         let mut closers = Vec::new();
         let mut closer_ends = Vec::new();
@@ -252,6 +310,7 @@ impl Frame {
 
         let inside = runtime.enter();
         shared.see().epoch = Some(Instant::now());
+        #[expect(clippy::disallowed_types, reason = "the frame gets this listener")]
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let http = listener.local_addr().unwrap();
@@ -277,8 +336,9 @@ impl Frame {
                 count: 0,
                 loses,
             },
-            http: Connections::new("http", listener),
+            http: Some(Connections::new("http", listener)),
             metrics: Some(metrics_server(shared.clone(), metrics_end)),
+            measures: Measures::default(),
         };
         let observer = stop.time_is_up();
         let observed = shared.clone();
@@ -293,6 +353,7 @@ impl Frame {
             closer_ends,
             work_steps,
             Arc::clone(&work_goes),
+            router(shared.clone(), Arc::clone(&answers)),
             setup.clients_are_the_work,
         );
         let task = tasks.spawn_local(frame::run(stop.clone(), outside, start_of_the_program));
@@ -311,6 +372,7 @@ impl Frame {
             work_goes,
             closers,
             metrics: Some(metrics),
+            answers,
             client: None,
             panics: None,
             task: Some(task),
@@ -350,7 +412,7 @@ impl Frame {
         self.report.is_some()
     }
 
-    fn request(&self, path: &str) -> Option<TcpStream> {
+    fn request(&self, path: &str, connection: &str) -> Option<TcpStream> {
         let mut stream = match TcpStream::connect(self.http) {
             Ok(stream) => stream,
             Err(error) if error.kind() == ErrorKind::ConnectionRefused => return None,
@@ -358,7 +420,7 @@ impl Frame {
         };
         write!(
             stream,
-            "GET {path} HTTP/1.1\r\nhost: frame\r\nconnection: close\r\n\r\n"
+            "GET {path} HTTP/1.1\r\nhost: frame\r\nconnection: {connection}\r\n\r\n"
         )
         .unwrap();
         stream.set_nonblocking(true).unwrap();
@@ -384,8 +446,26 @@ impl Frame {
         None
     }
 
+    /// What a client reads until it has the long answer, or until there is no more.
+    fn whole_answer(&self, mut stream: TcpStream) -> Vec<u8> {
+        let began = std::time::Instant::now();
+        let mut answer = Vec::with_capacity(LONG.len() + 1024);
+        while began.elapsed() < PATIENCE {
+            // The kernel has room again, so the server can go on.
+            self.turn();
+            let read = stream.read_to_end(&mut answer);
+            match read {
+                _ if answer.ends_with(&LONG) => return answer,
+                Ok(_) => return answer,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                Err(error) => panic!("after {} bytes: {error}", answer.len()),
+            }
+        }
+        panic!("the server hangs after {} bytes", answer.len());
+    }
+
     fn http(&mut self) -> Value {
-        if let Some(mut probe) = self.request("/probe") {
+        if let Some(mut probe) = self.request("/probe", "close") {
             return match self.answer(&mut probe) {
                 Some(answer) => {
                     assert!(answer.starts_with("HTTP/1.1 200"), "{answer:?}");
@@ -394,7 +474,7 @@ impl Frame {
                 None => json!("Bound"),
             };
         }
-        if self.shared.see().request.is_some() {
+        if self.shared.see().client != ClientSeen::Nobody {
             let since = *self.draining_since.get_or_insert(self.now);
             json!({ "Draining": { "since": since } })
         } else if self.http_broke {
@@ -435,7 +515,7 @@ impl Frame {
                 WorkSeen::Gone => json!("Gone"),
             },
             "http": http,
-            "client": seen.request.is_some(),
+            "client": format!("{:?}", seen.client),
             "closers": closers,
             "metrics": match seen.metrics {
                 MetricsSeen::Over => "Over",
@@ -447,7 +527,7 @@ impl Frame {
                 Reason::Signal(_) => "Signal",
                 Reason::StartFailed => "StartFailed",
                 Reason::StartTookTooLong => "StartTooLong",
-                Reason::Asked(_) => "WorkAsked",
+                Reason::Asked(_) | Reason::PartEnded(_) => "WorkAsked",
                 Reason::WorkEnded => "WorkEnded",
                 Reason::HttpEnded => "HttpEnded",
                 Reason::MetricsEnded => "MetricsEnded",
@@ -523,7 +603,9 @@ impl Frame {
                 }
                 self.asks += 1;
                 self.since.get_or_insert(now);
-                self.work.send(WorkStep::Asks).is_ok()
+                // For the model both are the same.
+                let by_its_part = self.now % 2 == 1;
+                self.work.send(WorkStep::Asks { by_its_part }).is_ok()
             }
             "work_ends" => {
                 if work != WorkSeen::Runs || self.setup.clients_are_the_work {
@@ -542,29 +624,44 @@ impl Frame {
                 true
             }
             "client_begins" => {
-                if self.http() != json!("Open") || self.shared.see().request.is_some() {
+                if self.http() != json!("Open") || self.shared.see().client != ClientSeen::Nobody {
                     return false;
                 }
-                self.client = self.request("/slow");
+                // For the model both are the same. For hyper they are not.
+                let connection = match &self.setup.connection {
+                    Some(connection) => connection,
+                    None if self.now.is_multiple_of(2) => "close",
+                    None => "keep-alive",
+                };
+                self.client = self.request("/slow", connection);
                 self.settle();
-                assert!(self.shared.see().request.is_some(), "the handler runs");
+                assert_eq!(self.shared.see().client, ClientSeen::Asks);
                 true
             }
-            "client_ends" => {
-                let Some(answer) = self.shared.see().request.take() else {
+            "handler_answers" => {
+                if self.shared.see().client != ClientSeen::Asks {
                     return false;
-                };
-                answer.send(()).expect("the handler is there");
-                let mut client = self.client.take().unwrap();
-                let answer = self.answer(&mut client).expect("an answer");
-                assert!(answer.starts_with("HTTP/1.1 200"), "{answer:?}");
+                }
+                self.answers.notify_one();
+                true
+            }
+            "client_reads" => {
+                if self.shared.see().client != ClientSeen::Reads {
+                    return false;
+                }
+                // From now on the server may be through with it at any time.
+                self.shared.see().client = ClientSeen::Nobody;
+                let client = self.client.take().unwrap();
+                let answer = self.whole_answer(client);
+                assert!(answer.starts_with(b"HTTP/1.1 200"));
+                assert!(answer.ends_with(&LONG), "only {} bytes", answer.len());
                 true
             }
             "a_handler_panics" => {
                 if self.http() != json!("Open") {
                     return false;
                 }
-                let mut panics = self.request("/panic").expect("it is open");
+                let mut panics = self.request("/panic", "close").expect("it is open");
                 if self.setup.clients_are_the_work {
                     let answer = self.answer(&mut panics);
                     assert_eq!(answer.as_deref(), Some(""), "its connection is closed");
@@ -607,6 +704,7 @@ fn the_start(
     closer_ends: Vec<oneshot::Receiver<()>>,
     work_steps: mpsc::UnboundedReceiver<WorkStep>,
     work_goes: Arc<Notify>,
+    router: Router,
     clients_are_the_work: bool,
 ) -> impl AsyncFnOnce(&mut Start) -> anyhow::Result<Work> {
     async move |start: &mut Start| {
@@ -631,9 +729,9 @@ fn the_start(
                 StartStep::Works => {
                     shared.see().has_work = true;
                     if clients_are_the_work {
-                        return Ok(the_clients(shared));
+                        return Ok(the_clients(shared, router));
                     }
-                    return Ok(the_work(shared, work_steps, work_goes));
+                    return Ok(the_work(shared, router, work_steps, work_goes));
                 }
             }
         }
@@ -641,8 +739,8 @@ fn the_start(
 }
 
 /// The work of `Work::http_only`, and what this sees of its beginning and its end.
-fn the_clients(shared: Shared) -> Work {
-    let work = Work::http_only(router(shared.clone()), Duration::ZERO);
+fn the_clients(shared: Shared, router: Router) -> Work {
+    let work = Work::http_only(router, Duration::ZERO);
     let begin = work.begin;
     Work {
         begin: Box::new(|stop| {
@@ -657,12 +755,15 @@ fn the_clients(shared: Shared) -> Work {
 
 fn the_work(
     shared: Shared,
+    router: Router,
     mut steps: mpsc::UnboundedReceiver<WorkStep>,
     goes: Arc<Notify>,
 ) -> Work {
     let in_work = shared.clone();
+    let (end_part, part_ends) = oneshot::channel::<()>();
+    let mut end_part = Some(end_part);
     let work = Work::new(
-        router(shared.clone()),
+        router,
         move |stop| async move {
             in_work.see().work = WorkSeen::Runs;
             let dropped = in_work.clone();
@@ -675,9 +776,12 @@ fn the_work(
             }));
             loop {
                 match steps.recv().await.expect("the driver is there") {
-                    WorkStep::Asks => {
-                        stop.begin("a part of the work has ended");
-                    }
+                    // The end of a part beside the work asks for a stop, too. It can end only once.
+                    WorkStep::Asks { by_its_part } => match end_part.take_if(|_| by_its_part) {
+                        // After a stop nobody has the other half any more.
+                        Some(end_part) => drop(end_part.send(())),
+                        None => drop(stop.begin("the work asks")),
+                    },
                     WorkStep::Ends { ok } => {
                         in_work.see().work = WorkSeen::Ended { ok };
                         return ok;
@@ -689,6 +793,15 @@ fn the_work(
             anyhow::ensure!(ok == Some(&true), "the work ended as it should not");
             Ok(())
         },
+    )
+    .beside(
+        "a part",
+        Some(async {
+            // The work has the other half. If that ends first, this goes on until the stop.
+            if part_ends.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }),
     );
     // A task that is dropped may be in the middle of something. This one is until a step says so.
     let begin = work.begin;
@@ -726,21 +839,16 @@ fn metrics_server(shared: Shared, mut end: oneshot::Receiver<()>) -> frame::Metr
     })
 }
 
-fn router(shared: Shared) -> Router {
+fn router(shared: Shared, answers: Arc<Notify>) -> Router {
     let slow = move || {
         let shared = shared.clone();
+        let answers = Arc::clone(&answers);
         async move {
-            let (end, ended) = oneshot::channel();
-            shared.see().request = Some(end);
-            let cut = shared.clone();
-            let _end = OnDrop(Box::new(move || {
-                let mut seen = cut.see();
-                if seen.request.take().is_some() {
-                    seen.a_client_was_cut = true;
-                }
-            }));
-            ended.await.expect("the driver is there");
-            "done"
+            shared.see().client = ClientSeen::Asks;
+            let answer = Answer(shared.clone());
+            answers.notified().await;
+            shared.see().client = ClientSeen::Reads;
+            Bytes::from_owner(answer)
         }
     };
     Router::new()

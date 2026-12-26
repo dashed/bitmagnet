@@ -162,10 +162,27 @@ always a failure, never an abstention.
 Every claim is made and settled in one place, `claim.rs`, whatever claims it: a
 queue by its name, `process_torrent_batch`, whose role only has functions, and
 each `process_torrent` admission. The order of the steps is in the types.
-`Claimed` owns the open transaction, running the handler turns it into `Ran`, and
-settling, splitting or releasing the job takes `Ran` by value, so a job cannot be
-settled twice, before its handler ran, or after it was given back. Dropping either
-value rolls back.
+`Claimed` owns the open transaction in `Held`, which gives it to nobody. Its only way
+out is `Held::end`. That takes it by value, together with a settlement, so a job
+cannot be settled twice, or after it was given back. Dropping it rolls back.
+
+What the settlement is, `settlement.rs` decides alone, without I/O and without a
+clock. From the row that the claim has read, a job either runs or ends at once, and
+only a run of the handler takes an answer. Kani proves for every row, answer and draw:
+
+- a job ends as `failed` without a run, and with its count as it was, if its deadline
+  has passed, or if a count in its row is negative or can't be counted up. Every other
+  job runs
+- a claim of a `retry` counts one up, a claim of a `pending` job doesn't
+- a job that is done is `processed`. One that can never succeed is `failed`. One that
+  failed gets another try as long as the count is below `max_retries`, and waits by
+  `backoff.rs`. One that is given back keeps its row
+- each new try leaves one less, so a job that always fails runs at most once more than
+  it has retries
+
+Nothing in the table keeps a count from being negative or full. Without the second half
+of the first rule, no claim could settle such a job, and it would come first again each
+time.
 
 The transaction starts with `SET LOCAL lock_timeout = '30s'`, as a statement of
 its own, so the claim SQL is unchanged. A claim or settle that waits on a lock
@@ -187,6 +204,22 @@ in between leaves the row to be claimed again and no job behind; a failed insert
 is a database error and rolls the claim back. Go has neither verdict, and no other
 admission's worker returns them. The processor's Milestone 14 says when the
 worker uses them.
+
+## What an error of a job shows
+
+`queue_jobs.error` is written together with the job's new status. If PostgreSQL refused the text, the
+job would stay as it was and come first again at the next claim, in front of all others. So a claim
+can only write an `ErrorText`, and there is one way to make one, whatever the handler said and also for
+a panic:
+
+- An error of a job shows a URL without its query, and without a user and a password:
+  `https://u:p@h/3/x?a=1` becomes `https://…@h/3/x?…`.
+- A zero byte, which PostgreSQL's `text` can't hold, becomes `U+FFFD`.
+- A text of more than 8 KiB is cut between two characters and ends in `…`.
+
+`ConsumeOutcome::Failed` and `AdmittedConsumeOutcome::Abstained` have the same text, so a log line
+shows what the row does. `without_url_queries` is the first of these rules alone, for whoever reads a
+row that is older than this.
 
 ## Making sure that a job runs
 
@@ -247,8 +280,8 @@ PostgreSQL ends one of the two with `40P01`, and that transaction has to be trie
 The crawler, in Go and in Rust, and Go's importer do so.
 
 A transaction that has claimed one of the jobs itself must not call it, as the queue can't
-tell its own lock from none. `Ran` therefore gives out the transaction of a claim only after
-the job is settled in it. A claim on another connection counts as a job that runs.
+tell its own lock from none. `Held::end` therefore marks the job of the claim before it calls it,
+and nobody else has that transaction. A claim on another connection counts as a job that runs.
 
 The model is `docs/dev/rust-rewrite/spec/ensure_job.spock`. `tests/ensure_job` checks each
 sentence above on PostgreSQL, and drives the code through the steps of the model with this
@@ -293,10 +326,10 @@ require concurrency greater than one, and deployment metrics plumbing. Go still
 
 ## The worker loop
 
-`worker::work` decides when a worker claims, waits, flushes, cleans up and stops. A queue
-supplies what differs, as a `QueueWork`: which job to claim, what the handler does
-with it, whether a refused job is remembered, and what there is to flush. The batch
-worker and the `process_torrent` worker run on it.
+`worker::work` decides when a worker claims, waits, cleans up and stops. A queue supplies
+what differs, as a `QueueWork`: which job to claim, what the handler does with it, and
+whether a refused job is remembered. The batch worker and the `process_torrent` worker
+run on it.
 
 - There is one claim, and it asks for the stop first. A stop drops a claim that is
   on its way, so no job starts after it.
@@ -311,10 +344,6 @@ worker and the `process_torrent` worker run on it.
   `bitmagnet_queue_worker_dropped_jobs_total{queue}`, and exits with 0. The process
   ends soon after, so a scrape can miss that count. If the job's `COMMIT` was on its
   way, it may still get through, and the job is settled.
-- A flush never runs beside a job. One that falls due during a job waits for its end,
-  and then runs before the next claim. After a stop only the last flush starts. A
-  stop takes at most the longer of the grace and the flush timeout, and then the
-  flush timeout once more.
 
 A claim that the database never answers still hangs until a stop. The batch worker
 has no health check that would show it.
@@ -331,11 +360,11 @@ with PostgreSQL's clock. At the exact moment a job stays. One without a `ran_at`
 hand, counts from the later of `run_after` and `created_at`. A job that somebody has locked is left
 for a later sweep. Go has the same rule in a statement of its own.
 
-**Who still needs one.** No worker. They claim `pending` and `retry` jobs only, and only those keep a
-second job with the same fingerprint out. So a worker that did not hear whether its job was settled
-loses nothing here: the job is either waiting, and stays, or finished. Finished jobs are read by the
-queue's pages and metrics, and by `bitmagnet-writeset-replay`, which can go back as far as they are
-kept.
+**Who still needs one.** No worker. They claim `pending` and `retry` jobs only, and only those keep
+a second job with the same fingerprint out. So a worker that did not hear whether its job was
+settled loses nothing here ([#52](https://github.com/dashed/bitmagnet/issues/52)): the job is either
+waiting, and stays, or finished. Finished jobs are read by the queue's pages and metrics, and by
+`bitmagnet-writeset-replay`, which can go back as far as they are kept.
 
 **Who may.** Rust's rule is in `public.queue_delete_overdue_jobs()`, which takes no arguments and
 deletes at most 1,000 jobs. So the worker's role needs `EXECUTE` on it, and no `DELETE`. The tests run

@@ -1,6 +1,7 @@
 use async_graphql::{Context, Object};
+use bitmagnet_service::catalog::Catalog;
 
-use crate::health::{HealthRuntime, HealthSnapshot};
+use bitmagnet_service::health::Health;
 
 use super::enums::HealthStatus;
 use super::inputs::{
@@ -24,17 +25,12 @@ pub struct Query;
 #[Object]
 impl Query {
     async fn health(&self, ctx: &Context<'_>) -> HealthQuery {
-        let snapshot = match ctx.data_opt::<HealthRuntime>() {
-            Some(runtime) => runtime.health().await,
-            None => HealthSnapshot {
+        match ctx.data_opt::<Health>() {
+            Some(health) => health.report().await.into(),
+            None => HealthQuery {
                 status: HealthStatus::Unknown,
                 checks: Vec::new(),
             },
-        };
-
-        HealthQuery {
-            status: snapshot.status,
-            checks: snapshot.into_graphql_checks(),
         }
     }
 
@@ -55,12 +51,12 @@ impl Query {
     }
 
     async fn workers(&self, ctx: &Context<'_>) -> WorkersQuery {
-        let workers = match ctx.data_opt::<HealthRuntime>() {
-            Some(runtime) => runtime.workers().await,
-            None => Vec::new(),
-        };
-
-        WorkersQuery { workers }
+        match ctx.data_opt::<Health>() {
+            Some(health) => health.report().await.into(),
+            None => WorkersQuery {
+                workers: Vec::new(),
+            },
+        }
     }
 }
 
@@ -78,8 +74,8 @@ impl Mutation {
 }
 
 pub(crate) struct HealthQuery {
-    status: HealthStatus,
-    checks: Vec<HealthCheck>,
+    pub(super) status: HealthStatus,
+    pub(super) checks: Vec<HealthCheck>,
 }
 
 #[Object]
@@ -102,8 +98,7 @@ impl QueueQuery {
         ctx: &Context<'_>,
         input: QueueJobsQueryInput,
     ) -> async_graphql::Result<QueueJobsQueryResult> {
-        let runtime = ctx.data::<super::queue_jobs::QueueJobsRuntimeData>()?;
-        super::queue_jobs::resolve(runtime, input).await
+        super::queue_jobs::resolve(ctx.data()?, input).await
     }
 
     async fn metrics(
@@ -150,8 +145,7 @@ impl TorrentQuery {
         ctx: &Context<'_>,
         input: TorrentFilesQueryInput,
     ) -> async_graphql::Result<TorrentFilesQueryResult> {
-        let runtime = ctx.data::<super::torrent_files::TorrentFilesRuntimeData>()?;
-        super::torrent_files::resolve(runtime, input).await
+        super::torrent_files::resolve(ctx.data::<Catalog>()?, input).await
     }
 
     async fn list_sources(
@@ -176,8 +170,7 @@ impl TorrentQuery {
         ctx: &Context<'_>,
         input: Option<SuggestTagsQueryInput>,
     ) -> async_graphql::Result<TorrentSuggestTagsResult> {
-        let runtime = ctx.data::<super::torrent_tags::TorrentTagsRuntimeData>()?;
-        super::torrent_tags::resolve(runtime, input).await
+        super::torrent_tags::resolve(ctx.data::<Catalog>()?, input).await
     }
 }
 
@@ -287,7 +280,7 @@ impl TorrentContentQuery {
 }
 
 pub(crate) struct WorkersQuery {
-    workers: Vec<super::objects::Worker>,
+    pub(super) workers: Vec<super::objects::Worker>,
 }
 
 #[Object]

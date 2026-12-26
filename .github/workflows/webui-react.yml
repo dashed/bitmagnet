@@ -2,20 +2,25 @@ name: WebUI React
 
 on:
   push:
+    branches: [alberto/my-fork]
     paths:
       - webui-react/**
       - graphql/schema/**
+      - bitmagnet-rs/crates/bitmagnet-api/openapi.json
       - .github/workflows/webui-react.yml
   pull_request:
     paths:
       - webui-react/**
       - graphql/schema/**
+      - bitmagnet-rs/crates/bitmagnet-api/openapi.json
       - .github/workflows/webui-react.yml
 
 permissions:
   contents: read
 
 env:
+  # A test that stands still is named long before the job reaches its limit.
+  GOFLAGS: -timeout=5m
   GO_VERSION: 1.23.6
   LHCI_CLI_VERSION: 0.15.1
   NODE_VERSION: 22.17.0
@@ -24,6 +29,7 @@ env:
 jobs:
   checks:
     runs-on: ubuntu-latest
+    timeout-minutes: 10 # the longest took 1.2
     defaults:
       run:
         shell: bash
@@ -52,10 +58,10 @@ jobs:
             ${{ runner.os }}-pnpm-
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
-      - name: Generate GraphQL types
+      - name: Generate the types of both APIs
         run: pnpm codegen
-      - name: Check generated GraphQL drift
-        run: git diff --exit-code -- src/graphql/generated
+      - name: Check that the generated types are up to date
+        run: git diff --exit-code -- src/graphql/generated src/api/generated
       - name: Typecheck
         run: pnpm typecheck
       - name: Lint
@@ -67,6 +73,7 @@ jobs:
 
   budgets:
     runs-on: ubuntu-latest
+    timeout-minutes: 10 # the longest took 0.7
     defaults:
       run:
         shell: bash
@@ -102,6 +109,7 @@ jobs:
 
   embed-build:
     runs-on: ubuntu-latest
+    timeout-minutes: 10 # the longest took 1.6
     defaults:
       run:
         shell: bash
@@ -150,6 +158,7 @@ jobs:
     # results, and P1 should remove continue-on-error to make the gate hard.
     continue-on-error: true
     runs-on: ubuntu-latest
+    timeout-minutes: 10 # the longest took 3.4
     defaults:
       run:
         shell: bash

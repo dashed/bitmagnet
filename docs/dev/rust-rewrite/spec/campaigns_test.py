@@ -7,19 +7,25 @@ import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import tomllib
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
 sys.dont_write_bytecode = True
 import campaigns
+import evidence
 import kani_controls
 import planted_bugs
+import planted_runs
+import proof_controls
 
 LIST = """
 [job]
@@ -30,16 +36,19 @@ inductive stage_ledger::any_size  proved 154 obligations
 inductive stage_ledger::any_size~DropsUncounted  refused State::end preserves State::no_hash_is_lost
 chart worker_loop/WorkerLoop  ok
 chart worker_loop/known_limit_full_list_blocks_the_queue  liveness GoodJobsSettle
-driver queue_standby::go_queue_server  works  ok in 300 runs
+driver queue_standby::go_queue_server  works  ok in 300 runs, 6 of 7 actions
+    never State::stop: the server of this test is never stopped
 driver queue_standby::bug_short_lag  waits  diverges
 trace sole_settlement/split::traces  matches all 6 lines
 trace sole_settlement/split::traces_split_a_single_torrent  invariant State::no_torrent_lost at line 4
 trace sole_settlement/split~persisted::traces  diverges at line 6
-generated worker_loop  passed 60 tests
+generated worker_loop  passed 60 tests, seed 20261223
+    reached a flush, and a stop; a job settles
+    reached the list is full
 test worker_pg::worker_loop::an_altered_run_is_refused  ok
 
 [another job]
-generated classification  passed 20000 tests
+generated classification  passed 20000 tests, seed 20261223
 """
 
 SPOCK_CHECK = """\
@@ -54,8 +63,8 @@ SPOCK_PROVE_FLAWED = """\
 {"spec":"/tmp/x/stage_ledger.spock","model":"any_size","outcome":{"kind":"failed"},"obligations":154,"proved":153,"failed":1,"unknown":0,"seconds":54.0,"failures":[{"label":"State::end preserves State::no_hash_is_lost"}]}
 """
 SPOCK_TEST = """[
-{"spec":"spec/queue_standby.spock","name":"go_queue_server","entry":"spec/drive-go-queue.sh","passed":true,"expected":"ok","actual":"ok","seeds_run":300,"failed_seed":null,"seconds":20.1,"actions_covered":7,"actions_total":7},
-{"spec":"spec/queue_standby.spock","name":"bug_short_lag","entry":"spec/drive-go-queue.sh","passed":true,"expected":"diverges","actual":"diverges","seeds_run":1,"failed_seed":0,"original_steps":35,"shrunk_steps":21,"seconds":2.2,"actions_covered":7,"actions_total":7}
+{"spec":"spec/queue_standby.spock","name":"go_queue_server","entry":"spec/drive-go-queue.sh","passed":true,"expected":"ok","actual":"ok","seeds_run":300,"failed_seed":null,"seconds":20.1,"actions_covered":6,"actions_total":7,"missing_actions":["State::stop"]},
+{"spec":"spec/queue_standby.spock","name":"bug_short_lag","entry":"spec/drive-go-queue.sh","passed":true,"expected":"diverges","actual":"diverges","seeds_run":1,"failed_seed":0,"original_steps":35,"shrunk_steps":21,"seconds":2.2,"actions_covered":7,"actions_total":7,"missing_actions":[]}
 ]"""
 EVERYSTATE = '{"status":"ok","generated":113018,"distinct":28758,"queue":0,"depth":33}'
 # It does not name the property that failed.
@@ -63,7 +72,16 @@ EVERYSTATE_LIVENESS = '{"status":"liveness","generated":733,"distinct":248,"queu
 TRACE = '{"outcome":{"kind":"matches"},"matched":6}'
 TRACE_BROKEN = '{"outcome":{"kind":"invariant","name":"State::no_torrent_lost","line":4},"matched":3}'
 TRACE_ALTERED = '{"outcome":{"kind":"diverges","line":6},"matched":5}'
-EPHYRA = '{"name":"worker_loop","status":"Passed","seed":20261223,"tests":60,"labels":{"a job settles":58}}\n'
+EPHYRA = '{"name":"worker_loop","status":"Passed","seed":20261223,"tests":60,"labels":{"a flush, and a stop":3,"a job settles":58,"the list is full":9},"failure":null}\n'
+
+
+def ephyra_failed(message):
+    """What `bitmagnet-campaign` writes: the reason, and below it the smallest case."""
+    failure = {"kind": "Error", "iteration": 7, "message": message}
+    return json.dumps({"name": "worker_loop", "status": "Failed", "seed": 20261223, "tests": 7,
+                       "labels": {"a job settles": 7}, "failure": failure}) + "\n"
+
+
 WORKER_PG = """
 running 2 tests
 test a_sole_worker_splits_a_job_the_loader_refuses_whole ... ok
@@ -137,15 +155,27 @@ def verdict(reports, wanted=LIST):
 # line that the job must print.
 CASES = [
     ("a driver is gone", "test", SPOCK_TEST, SPOCK_TEST.replace("go_queue_server", "other"), 2,
-     "DID NOT RUN driver queue_standby::go_queue_server, which must end with `ok in 300 runs`"),
+     "DID NOT RUN driver queue_standby::go_queue_server, which must end with `ok in 300 runs, 6 of 7 actions`"),
     ("a driver is new", "test", "go_queue_server", "batch_worker", 2,
      "campaigns.txt, under [job], with `waits` instead if it uses less than half a processor:\n"
-     "driver queue_standby::batch_worker  works  ok in 300 runs"),
+     "driver queue_standby::batch_worker  works  ok in 300 runs, 6 of 7 actions\n    never State::stop: WHY"),
     ("a driver took fewer seeds", "test", '"seeds_run":300', '"seeds_run":1', 1,
-     "WRONG END   driver queue_standby::go_queue_server: `ok in 1 runs`, not `ok in 300 runs`"),
+     "WRONG END   driver queue_standby::go_queue_server: `ok in 1 runs, 6 of 7 actions`, not "
+     "`ok in 300 runs, 6 of 7 actions`"),
     ("a broken driver failed before a step", "test", '"failed_seed":0,"original_steps":35,"shrunk_steps":21,"seconds":2.2,"actions_covered":7',
-     '"failed_seed":0,"seconds":2.2,"actions_covered":0', 1,
-     "WRONG END   driver queue_standby::bug_short_lag: `diverges before its first step`, not `diverges`"),
+     '"failed_seed":0,"seconds":2.2,"actions_covered":0', 2,
+     "NO VERDICT  driver queue_standby::bug_short_lag: error: `diverges` with 0 of 7 actions. The line has to "
+     "say where, such as `diverges at State::init in FIELD`"),
+    ("a driver takes no step", "test", '"actions_covered":6,"actions_total":7,"missing_actions":["State::stop"]',
+     '"actions_covered":0,"actions_total":7,"missing_actions":["State::stop"]', 2,
+     "NO VERDICT  driver queue_standby::go_queue_server: error: `ok` with 0 of 7 actions"),
+    ("a driver takes a step less", "test", '"actions_covered":6,"actions_total":7,"missing_actions":["State::stop"]',
+     '"actions_covered":5,"actions_total":7,"missing_actions":["State::stop","State::claim"]', 1,
+     "`ok in 300 runs, 5 of 7 actions`, not `ok in 300 runs, 6 of 7 actions`; the run has `never State::claim`, "
+     "and its line has not"),
+    ("a driver misses another step", "test", '"missing_actions":["State::stop"]', '"missing_actions":["State::claim"]', 1,
+     "WRONG END   driver queue_standby::go_queue_server: its line has `never State::stop`, and the run has not; "
+     "the run has `never State::claim`, and its line has not"),
     ("a driver died", "test", '"passed":true,"expected":"diverges","actual":"diverges"',
      '"passed":false,"detail":"driver exited before responding","expected":"diverges","actual":"error"', 2,
      "NO VERDICT  driver queue_standby::bug_short_lag: error, but its `expect` is diverges: "
@@ -191,11 +221,27 @@ CASES = [
     ("an altered recording is accepted", "trace altered", TRACE_ALTERED, TRACE, 1,
      "`matches all 6 lines`, not `diverges at line 6`"),
     ("Ephyra generated nothing", "ephyra", '"tests":60', '"tests":0', 1,
-     "generated worker_loop: `passed 0 tests`, not `passed 60 tests`"),
+     "generated worker_loop: `passed 0 tests, seed 20261223`, not `passed 60 tests, seed 20261223`"),
+    ("Ephyra had another seed", "ephyra", '"seed":20261223', '"seed":7', 1,
+     "generated worker_loop: `passed 60 tests, seed 7`, not `passed 60 tests, seed 20261223`"),
+    ("Ephyra did not get to a label", "ephyra", '"a flush, and a stop":3,', "", 1,
+     "WRONG END   generated worker_loop: its line has `reached a flush, and a stop`, and the run has not"),
+    ("Ephyra got to nothing", "ephyra", '"labels":{"a flush, and a stop":3,"a job settles":58,"the list is full":9}',
+     '"labels":{}', 2, "NO VERDICT  generated worker_loop: error: passed 60 tests, seed 20261223, and says no label"),
+    ("Ephyra got to something new", "ephyra", '"the list is full":9', '"the list is full":9,"a retry":1', 1,
+     "WRONG END   generated worker_loop: the run has `reached a retry`, and its line has not"),
+    ("a label does not fit into the list", "ephyra", '"the list is full":9', '"the list; is full":9', 2,
+     "NO VERDICT  generated worker_loop: error: the list can't have ['the list; is full'], of a run that passed 60 tests"),
     ("Ephyra ran out of time", "ephyra", '"status":"Passed","seed":20261223,"tests":60', '"status":"TimedOut","seed":20261223,"tests":53', 2,
      "NO VERDICT  generated worker_loop: error TimedOut after 53 tests"),
-    ("Ephyra found a failure", "ephyra", '"status":"Passed","seed":20261223,"tests":60', '"status":"Failed","seed":20261223,"tests":7', 1,
-     "WRONG END   generated worker_loop: `failed 7 tests`, not `passed 60 tests`"),
+    ("Ephyra found a failure", "ephyra", EPHYRA, ephyra_failed("it hangs\n[3, 4]; # and so on"), 1,
+     "WRONG END   generated worker_loop: `failed 7 tests, seed 20261223`, not `passed 60 tests, seed 20261223`; "
+     "its line has `reached a flush, and a stop; a job settles; the list is full`, and the run has not; "
+     "the run has `because it hangs`, and its line has not"),
+    ("Ephyra found a failure without a message", "ephyra", EPHYRA, ephyra_failed(None), 2,
+     "NO VERDICT  generated worker_loop: error: failed 7 tests, seed 20261223, and says no reason"),
+    ("Ephyra found a failure with an odd reason", "ephyra", EPHYRA, ephyra_failed("it; hangs\n"), 2,
+     "error: the list can't have ['it; hangs'], of a run that failed 7 tests"),
     ("Ephyra ran twice", "ephyra", EPHYRA, EPHYRA * 2, 2, "RAN TWICE   generated worker_loop"),
     ("Ephyra never ran", "ephyra", EPHYRA, None, 2, "DID NOT RUN generated worker_loop"),
     ("the filter matched nothing", "worker_pg", WORKER_PG, "running 0 tests\n", 2,
@@ -205,6 +251,21 @@ CASES = [
     ("a test beside a listed one is new", "worker_pg", "test a_sole_worker_splits",
      "test worker_loop::splits", 2, "test worker_pg::worker_loop::splits_a_job"),
 ]
+
+
+def crates_with(package, lock):
+    """The crates that Cargo gives a package to, under whatever name, and also if only their tests need it."""
+    return {crate["name"] for crate in tomllib.loads(lock)["package"]
+            if package in {needed.split()[0] for needed in crate.get("dependencies", [])}}
+
+
+class GeneratedCampaigns(unittest.TestCase):
+    def test_only_one_crate_can_run_them(self):
+        """So each takes its labels from what the code did, and is made smaller for one reason."""
+        lock = (campaigns.WORKSPACE / "Cargo.lock").read_text()
+        self.assertEqual(crates_with("ephyra", lock), {"bitmagnet-campaign"}, "use bitmagnet_campaign::run")
+        other = '[[package]]\nname = "other"\nversion = "0.1.0"\ndependencies = ["anyhow", "ephyra 0.0.1"]\n'
+        self.assertEqual(crates_with("ephyra", lock + other), {"bitmagnet-campaign", "other"})
 
 
 class Verdict(unittest.TestCase):
@@ -278,6 +339,11 @@ class Verdict(unittest.TestCase):
             with self.assertRaises(campaigns.NoVerdict):
                 campaigns.undone(recorded, "a")
 
+    def test_a_comment_begins_after_a_space(self):
+        part = "refused State::end preserves State::the_limit_holds#2"
+        text = f"# models\n[job]\nmodel s::a  ok # in a minute\n\ninductive s::a~Bad  {part}\n"
+        self.assertEqual(campaigns.sections(text), {"job": {"model s::a": "ok", "inductive s::a~Bad": part}})
+
     def test_a_flaw_goes_into_its_own_model_only(self):
         spec = "model a {\n    x;\n    const FLAWS = {};\n}\n\nmodel b {\n    const FLAWS = {};\n}\n"
         self.assertEqual(campaigns.flawed(spec, "b", "Bad"),
@@ -310,7 +376,7 @@ class Verdict(unittest.TestCase):
             log = io.StringIO()
             with self.subTest(first=first, then=then), spock_that_says(then, 0), \
                     contextlib.redirect_stderr(log):
-                self.assertEqual(campaigns.answered(first).strip(), want)
+                self.assertEqual(campaigns.answered(first), want)
                 self.assertEqual("no answer for 1 of 154 steps" in log.getvalue(), first == slow)
 
     def test_every_proof_is_tried_with_a_flaw(self):
@@ -357,8 +423,8 @@ esac
             (Path(scratch) / "drive-b.sh").touch()
             with mock.patch.multiple(campaigns, SPEC=Path(scratch), SPOCK=spock):
                 results, broken = campaigns.collect(campaigns.drivers())
-        self.assertEqual([result[:2] for result in results],
-                         [("tool spock", "0.18.0"), ("driver s::a", "ok in 300 runs")])
+        self.assertEqual([result[:2] for result in results], [
+            ("tool spock", "0.18.0"), ("driver s::a", "ok in 300 runs, 6 of 7 actions\nnever State::stop")])
         self.assertIn("no `test` block starts drive-b.sh; ", broken[0])
         self.assertIn("s.spock --test b --json` gave no report (exit 150)", broken[0])
 
@@ -372,7 +438,7 @@ esac
             ("error: no behavior of m matches line 7 of t#seed=0\nthe spec's State::up(1) isn't enabled",
              ("State::up", None)),
             ("error: no behavior of m matches line 1 of t#seed=0\n"
-             "the spec's State::init gives n = 0, and the line says n = 3", (None, None)),
+             "the spec's State::init gives n = 0, and the line says n = 3", ("State::init", "n")),
             ("driver refused `State::down`([]) which is enabled in every candidate model state", ("State::down", None)),
             ('error: invariant State::few is violated at line 6 of t#seed=0\n --> t#seed=0:6:1\n  |\n'
              '6 | {"action":"State::down","state":{"m":3,"n":1}}', ("State::down", None)),
@@ -396,19 +462,25 @@ test other {
     ..good;
     expect = diverges;
 }
+
+test same {
+    ..waits;
+    model = n;
+}
 """
-        ends = {"waits": "refused_enabled at State::commit", "other": "diverges at State::commit in contents",
-                "good": "ok in 300 runs"}
+        ends = {"waits": "refused_enabled at State::commit", "same": "refused_enabled at State::commit", "other": "diverges at State::commit in contents",
+                "good": "ok in 300 runs, 6 of 7 actions\nnever State::stop"}
         details = {"waits": 'driver refused `State::commit`(["b"]) which is enabled in every candidate model state',
                    "other": "no behavior of m matches line 3\n  the spec's State::commit(a) gives contents = {}, "
                             "running = {}, and the line says contents = {Unknown}, running = {1}"}
+        details["same"] = details["waits"]
         started = []
 
         def drive(ends, details):
             def run(_, command, *rest, **__):
                 if "--list" in rest:
                     return json.dumps([{"spec": str(file), "name": name, "seeds": 300, "entry": "docs/drive-a.sh"}
-                                       for name in ("good", "waits", "other")])
+                                       for name in ("good", "waits", "other", "same")])
                 text, name = Path(rest[0]).read_text(), rest[2]
                 block = text.split(f"test {name} {{")[1].split("}")[0]
                 started.append((name, Path(rest[0]) == file, rest[4:], text.count("expect"), "expect" in block))
@@ -421,7 +493,9 @@ test other {
             with tempfile.TemporaryDirectory() as scratch:
                 file, lines = Path(scratch) / "s.spock", Path(scratch) / "campaigns.txt"
                 file.write_text(spec)
-                lines.write_text("[job]\n" + "".join(f"driver s::{name}  works  {end}\n" for name, end in ends.items()))
+                lines.write_text("[job]\n" + "".join(
+                    campaigns.as_listed(f"driver s::{name}", end, "works").replace("WHY", "it can't") + "\n"
+                    for name, end in ends.items()))
                 with mock.patch.multiple(campaigns, SPEC=Path(scratch), LIST=lines, run=run,
                                          version=lambda _: ()):
                     results, broken = campaigns.collect(campaigns.drivers())
@@ -433,7 +507,8 @@ test other {
         self.assertEqual(drive(ends, details), (ends, []))
         script = "--entry-bin", f"docs/drive-a.sh={campaigns.WORKSPACE.parent}/docs/drive-a.sh"
         self.assertEqual(sorted(started), [
-            ("good", True, (), 2, False), ("other", False, script, 1, False), ("waits", False, script, 1, False)])
+            ("good", True, (), 2, False), ("other", False, script, 1, False),
+            ("same", False, script, 3, True), ("waits", False, script, 1, False)])
 
         elsewhere = details | {"waits": details["waits"].replace("commit", "write"),
                                "other": details["other"].replace("contents", "tagged")}
@@ -441,16 +516,111 @@ test other {
         self.assertEqual((results["waits"], results["other"]),
                          ("refused_enabled at State::write", "diverges at State::commit in tagged"))
         fits, _ = drive(ends, {})
-        self.assertEqual((fits["waits"], fits["other"]), ("ok in 300 runs",) * 2)
+        self.assertEqual((fits["waits"], fits["other"]), (ends["good"],) * 2)
         _, broken = drive(ends, details | {"other": "it was the weather"})
         self.assertIn("spock does not say where: it was the weather", broken[0])
         _, broken = drive(ends | {"waits": "diverges at State::commit"}, details)
         self.assertIn("the test waits does not say `expect = diverges;`", broken[0])
+        _, broken = drive(ends | {"same": "diverges at State::commit"}, details)
+        self.assertIn("the test same does not say `expect = diverges;`", broken[0])
+
+    def test_a_driver_that_can_not_work_refuses_nothing(self):
+        """With what spock 0.18.0 says of a driver without its database, of a script that ends at once, of
+        one that ends at the first step, of a program that is not there, and of one that supports no step.
+        Whether the line says where or not."""
+        for actual, detail in (
+            ("error", "driver reset error: connection refused"),
+            ("error", "driver exited before responding"),
+            ("error", "driver step error on `State::take`: connection refused"),
+            ("error", "failed to spawn driver `drive-a.sh`: No such file or directory (os error 2)"),
+            ("coverage", "coverage gate failed (missing actions: [State::take, State::give]); use "
+                         "`coverage = partial;` to opt out"),
+        ):
+            for expected in "refused_enabled", "diverges":
+                report = json.loads(SPOCK_TEST)[1] | {
+                    "actual": actual, "expected": expected, "passed": False, "detail": detail, "seeds_run": 1,
+                    "actions_covered": 0, "missing_actions": ["State::take", "State::give"], "failed_seed": 0}
+                for placed in None, "driver s::bug":
+                    with self.subTest(detail, expected=expected, placed=placed):
+                        [(_, ended, _)] = campaigns.from_spock_test(json.dumps([report]), placed, 300)
+                        self.assertTrue(ended.startswith("error"), ended)
+
+    def test_a_driver_that_takes_no_step_needs_a_place(self):
+        """In its first state, or at the first step that it refuses."""
+        start = ("error: no behavior of two matches line 1 of t#seed=0\n"
+                 "the spec's State::init gives free = 2, and the line says free = 3")
+        refuses = "driver refused `State::take`([]) which is enabled in every candidate model state"
+        for actual, detail, ends in (("diverges", start, "diverges at State::init in free"),
+                                     ("refused_enabled", refuses, "refused_enabled at State::take")):
+            report = json.loads(SPOCK_TEST)[1] | {
+                "actual": actual, "expected": actual, "passed": True, "detail": detail, "seeds_run": 1,
+                "actions_covered": 0, "missing_actions": ["State::take"], "failed_seed": 0}
+            [(_, ended, _)] = campaigns.from_spock_test(json.dumps([report]))
+            self.assertTrue(ended.startswith(f"error: `{actual}` with 0 of 7 actions. The line has to say"), ended)
+            [(_, ended, _)] = campaigns.from_spock_test(
+                json.dumps([report | {"expected": "ok", "passed": False}]), "driver s::bug", 300)
+            self.assertEqual(ended, ends)
+
+    def test_what_a_line_says_below(self):
+        text = """[job]
+driver s::a  works  ok in 3 runs, 2 of 4 actions   # said by the model
+    never S::x, S::y: nobody asks for it: ever
+generated g  passed 3 tests, seed 5
+    # The common ones.
+    reached b, and c; a #1
+
+    reached d
+model m  ok
+"""
+        expected = [("job", "driver s::a", "ok in 3 runs, 2 of 4 actions\nnever S::x\nnever S::y", "works"),
+                    ("job", "generated g", "passed 3 tests, seed 5\nreached a\nreached b, and c\nreached d", None),
+                    ("job", "model m", "ok", None)]
+        self.assertEqual(list(campaigns.entries(text)), expected)
+        # What it prints for the list is read as the same.
+        printed = "[job]\n" + "\n".join(campaigns.as_listed(*entry[1:]) for entry in expected)
+        self.assertEqual(list(campaigns.entries(printed)), expected)
+        for wrong, why in (("driver s::a  works  ok\n    never S::x", "why does the driver never get there"),
+                           ("driver s::a  works  ok\n    never S::x: ", "why does the driver never get there"),
+                           ("generated g  passed 3 tests\n    a label", "begins with never, reached or because"),
+                           ("    reached a label", "without a campaign above it")):
+            with self.subTest(wrong), self.assertRaisesRegex(campaigns.NoVerdict, why):
+                list(campaigns.entries(f"[job]\n{wrong}\n"))
+        with self.assertRaisesRegex(campaigns.NoVerdict, "without a campaign above it"):
+            list(campaigns.entries("[a]\nmodel m  ok\n[b]\n    reached a label\n"))
+
+    def test_a_line_without_labels_or_a_reason_is_no_way_around_them(self):
+        line = "generated worker_loop  passed 60 tests, seed 20261223"
+        labels = "\n    reached a flush, and a stop; a job settles\n    reached the list is full"
+        self.assertIn(line + labels, LIST)
+        no_labels = EPHYRA.replace('"labels":{"a flush, and a stop":3,"a job settles":58,"the list is full":9}', '"labels":{}')
+        self.assertNotEqual(no_labels, EPHYRA)
+        for ran, ended, missing in ((no_labels, "passed 60 tests", "label"),
+                                    (ephyra_failed(None), "failed 7 tests", "reason"),
+                                    (ephyra_failed(""), "failed 7 tests", "reason")):
+            with self.subTest(ended, ran=ran):
+                wanted = LIST.replace(line + labels, line.replace("passed 60 tests", ended))
+                code, printed = verdict(reports() | {"ephyra": ran}, wanted)
+                self.assertEqual(code, 2, printed)
+                self.assertIn(f"NO VERDICT  generated worker_loop: error: {ended}, seed 20261223, "
+                              f"and says no {missing}", printed)
+
+    def test_no_generated_job_is_left_out_of_the_replay(self):
+        """`job_parity` says of a job whether Spock replayed it, or why not. Today it replays each."""
+        source = campaigns.WORKSPACE / "crates/bitmagnet-live-parity/tests/job_parity/settlement.rs"
+        reason = re.search(r'FARES_OTHERWISE: &str = "([^"]+)"', source.read_text())[1]
+        name = "generated job_parity"
+        wanted = campaigns.expected("generated")[name]
+        self.assertNotIn(reason, wanted)
+        ran = "\n".join([wanted, f"reached {reason}"])
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            self.assertEqual(campaigns.compare("test-pg", {name: wanted}, [(name, ran, "")]), 1)
+        self.assertIn(f"WRONG END   {name}: the run has `reached {reason}`, and its line has not", printed.getvalue())
 
     def test_drivers_that_are_refused_only_late_are_shown(self):
         """And nothing fails for it."""
         runs = {"first": (1, 3), "early": (15, 150), "late": (41, 150), "bug_last": (150, 150), "fits": (150, 150)}
-        lines = "".join(f"driver s::{name}  works  {'ok in 150 runs' if name == 'fits' else 'diverges'}\n" for name in runs)
+        fits = "ok in 150 runs, 6 of 7 actions\n    never State::stop: nobody stops it"
+        lines = "".join(f"driver s::{name}  works  {fits if name == 'fits' else 'diverges'}\n" for name in runs)
 
         def run(_, command, *rest, **__):
             if "--list" in rest:
@@ -570,6 +740,69 @@ test other {
             self.assertIn("driver s::new  works  ok in 300 runs", printed.getvalue())
             self.assertFalse((Path(scratch) / "kept").exists())
 
+    def test_a_driver_that_stands_still_is_ended_and_named(self):
+        listed = json.dumps([{"spec": "s.spock", "name": name, "seeds": 300, "entry": "drive-a.sh"}
+                             for name in ("stands", "goes_on")])
+        passes = json.dumps([json.loads(SPOCK_TEST)[0] | {"spec": "s.spock", "name": "goes_on"}])
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch = Path(scratch)
+            (scratch / "campaigns.txt").write_text(
+                "[job]\ndriver s::stands  works  ok in 300 runs\ndriver s::goes_on  works  ok in 300 runs\n")
+            (scratch / "spock").write_text(f"""#!/bin/sh
+case "$*" in
+  --version) echo spock 0.18.0 ;;
+  *--list*) echo '{listed}' ;;
+  *goes_on*) echo '{passes}' ;;
+  *) trap 'touch "{scratch}/cleaned"; exit' TERM
+     # What it starts has the same output, and doesn't listen.
+     (trap '' TERM; exec sleep 60) & echo $! >"{scratch}/child"; wait ;;
+esac
+""")
+            (scratch / "spock").chmod(0o755)
+            began = time.monotonic()
+            with mock.patch.multiple(campaigns, SPEC=scratch, LIST=scratch / "campaigns.txt", SPOCK=scratch / "spock",
+                                     DRIVER_MINUTES=0.05, PATIENCE=1):
+                results, broken = campaigns.collect(campaigns.drivers())
+            self.assertLess(time.monotonic() - began, 40)
+            self.assertEqual([name for name, *_ in results], ["tool spock", "driver s::goes_on"])
+            self.assertEqual(len(broken), 1, broken)
+            self.assertIn("test s.spock --test stands --json` stood still: it still ran after 0.05 minutes", broken[0])
+            self.assertTrue((scratch / "cleaned").exists())
+            self.assertTrue(self.has_ended(scratch / "child"))
+
+    def test_what_a_stopped_script_has_started_ends_too(self):
+        for sent in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(sent=sent), tempfile.TemporaryDirectory() as scratch:
+                child = Path(scratch) / "child"
+                (Path(scratch) / "spock").write_text(f"#!/bin/sh\nsleep 60 & echo $! >'{child}'; wait\n")
+                (Path(scratch) / "spock").chmod(0o755)
+                script = subprocess.Popen([campaigns.SPEC / "campaigns.py", "models"],
+                                          env=os.environ | {"SPOCK": f"{scratch}/spock"})
+                while not child.exists() or not child.read_text().strip():
+                    time.sleep(0.05)
+                script.send_signal(sent)
+                self.assertEqual(script.wait(timeout=30), 128 + sent)
+                self.assertTrue(self.has_ended(child))
+
+    def has_ended(self, file):
+        for _ in range(100):
+            # One that has ended is still there until somebody has asked for its exit code. In a container
+            # often nobody does, so that counts as not ended.
+            if not Path(f"/proc/{int(file.read_text())}").exists():
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_go_keeps_the_flags_of_the_workflow(self):
+        for flags, kept in (({}, ""), ({"GOFLAGS": "-timeout=5m -v"}, " -timeout=5m -v")):
+            with (tempfile.TemporaryDirectory() as scratch,
+                  mock.patch.dict(os.environ, {"GITHUB_JOB": "none", **flags}),
+                  contextlib.redirect_stdout(io.StringIO()) as printed):
+                if not flags:
+                    os.environ.pop("GOFLAGS", None)
+                campaigns.start(Path(scratch) / "kept")
+            self.assertIn(f"GOFLAGS=-exec={campaigns.SPEC / 'ran.sh'}{kept}\n", printed.getvalue())
+
     def test_everything_is_compiled_before_the_first_driver(self):
         scripts = sorted(campaigns.SPEC.glob("drive-*.sh"))
         with_cargo = [script for script in scripts if "cargo test" in script.read_text()]
@@ -666,8 +899,10 @@ esac
         with tempfile.TemporaryDirectory() as scratch:
             listed = Path(scratch) / "campaigns.txt"
             git("init", "-q")
-            moved = "generated worker_loop  passed 60 tests\n"
+            moved = "generated classification  passed 20000 tests, seed 20261223\n"
+            self.assertIn(moved, LIST)
             now = LIST.replace("model sole", "# ").replace("in 300 runs", "in 1 runs")
+            now = now.replace("a job settles", "a job ends")
             now = now.replace(moved, "") + moved
             for text in LIST, now:
                 listed.write_text(text)
@@ -678,7 +913,8 @@ esac
                 campaigns.no_longer_expected()
         self.assertEqual(printed.getvalue().splitlines(), [
             "::warning::job no longer expects: model sole_settlement::traces  ok in only 0 states",
-            "::warning::job no longer expects: driver queue_standby::go_queue_server  ok in 300 runs",
+            "::warning::job no longer expects: driver queue_standby::go_queue_server  ok in 300 runs, 6 of 7 actions",
+            "::warning::job no longer expects: generated worker_loop  reached a job settles",
         ])
 
 
@@ -815,6 +1051,29 @@ class Proofs(unittest.TestCase):
                 code, printed = self.judge(text)
                 self.assertIn(want, printed)
                 self.assertEqual(code, 2, printed)
+
+    def test_each_crate_is_read_by_itself(self):
+        """Lean can't read two translations at once that each have a type of the same name."""
+        def run(*command, cwd, **_):
+            if command[-1] == "--short-version":
+                return "4.36.0"
+            modules = command[command.index("--run") + 2:]
+            if len({module.split(".")[0] for module in modules}) > 1:
+                raise campaigns.NoVerdict("environment already contains 'instDiscriminantNextIsize'")
+            return "".join(self.PROMISE.replace("Tree.Promises", module).replace("tree", module.split(".")[0])
+                           for module in modules if module.endswith(".Promises"))
+
+        with tempfile.TemporaryDirectory() as scratch:
+            proofs = Path(scratch)
+            (proofs / "crates.txt").write_text("# crate folder\nour-tree Tree\nour-list List\n")
+            for folder in ("Tree", "List"):
+                (proofs / folder).mkdir()
+                for name in ("Promises", "Spec", "Translated"):
+                    (proofs / folder / f"{name}.lean").touch()
+            with (mock.patch.multiple(campaigns, PROOFS=proofs, run=run),
+                  mock.patch.object(campaigns.subprocess, "run", return_value=mock.Mock(returncode=0))):
+                found = list(campaigns.proofs())
+        self.assertEqual([name for name, *_ in found], ["tool lean", "proof List.ends", "proof Tree.ends"])
 
 
 class Harnesses(unittest.TestCase):
@@ -1230,7 +1489,7 @@ cat crates/one/src/lib.rs
             "leaves": f"diverges at up in run 3 of 30: {gives}",
             "leaves elsewhere": "the driver ends in another way: diverges at down: the spec's State::down(2) differs "
                                 "from the line: n: the line says 1, the spec gives 2",
-            "starts elsewhere": "the driver ends in another way: diverges at no action: "
+            "starts elsewhere": "the driver ends in another way: diverges at init: "
                                 "the spec's State::init gives n = 0, and the line says n = 3",
             "refuses": f"the driver ends in another way: refused_enabled at up: {refuses}",
             "breaks a rule": f"the driver ends in another way: invariant(State::few) at up: {breaks}",
@@ -1337,6 +1596,8 @@ caught_by = [{ program = "p", test = "a::b", message = "it is 2" }, { program = 
             (bug + edit + caught.replace('"m"', '"m", late_because = "why"'), "argument 'late_because'"),
             ('[programs.x]\nlimit = 3\n' + bug + edit + caught, "x: it needs either `cargo` or `spec`"),
             (bug + "edits = []\n" + caught, "it needs an edit"),
+            (bug + edit + 'caught_by = [{ proof = "a_spec", loses = ["it_adds"] }]\n', "a test has to notice the bug too"),
+            (bug + edit + caught.replace("[{", '[{ proof = "a_spec", loses = [] }, {'), "and what it `loses`"),
             (bug + edit + caught + 'expect = "x"\n', "unexpected keyword argument 'expect'"),
             (bug + edit, "KeyError: 'caught_by'"),
             (bug + edit.replace("fine", "gone") + caught, "`gone` is 0 times in the code"),
@@ -1372,14 +1633,416 @@ caught_by = [{ program = "p", test = "a::b", message = "it is 2" }, { program = 
                 self.assertEqual(planted_bugs.table("some", [file.name]), code)
                 self.assertIn(f"\n{line}\n", printed.getvalue())
 
-    def test_the_lists_can_be_read(self):
-        """Not whether they still fit the code: only a run asks that, and no change waits for it."""
-        lists = sorted(planted_bugs.LISTS.glob("*"))
-        self.assertTrue(lists)
-        for file in lists:
-            with self.subTest(file.name):
-                self.assertEqual(file.suffix, ".toml")
-                self.assertTrue(planted_bugs.read(file.stem)[1])
+    def fits(self, lists, code):
+        """What `fit` says about these lists and these files of the workspace."""
+        with tempfile.TemporaryDirectory() as scratch:
+            for folder, files in (("lists", lists), ("workspace", code)):
+                (Path(scratch) / folder).mkdir()
+                for name, text in files.items():
+                    (Path(scratch) / folder / name).write_text(text)
+            with (mock.patch.object(planted_bugs, "LISTS", Path(scratch) / "lists"),
+                  mock.patch.object(campaigns, "WORKSPACE", Path(scratch) / "workspace"),
+                  mock.patch.object(sys, "argv", ["planted_bugs.py", "fit"]),
+                  contextlib.redirect_stdout(io.StringIO()) as printed):
+                ended = planted_bugs.main()
+            return ended, printed.getvalue().replace(scratch, "").splitlines()
+
+    def test_a_bug_that_no_longer_fits_the_code_is_named(self):
+        def listed(*bugs):
+            return '[programs.p]\ncargo = "-p one"\n' + "".join(
+                f'[[bugs]]\nname = "{name}"\nfile = "{file}"\nedits = ['
+                + ", ".join(f'{{ old = "{old}", new = "{new}" }}' for old, new in edits)
+                + ']\ncaught_by = [{ program = "p", test = "t", message = "m" }]\n' for name, file, *edits in bugs)
+
+        code = {"a.rs": "one two two"}
+        good = listed(("x", "a.rs", ("one", "1")))
+        # The second edit is for what the first one leaves.
+        after = listed(("y", "a.rs", ("one two", "three"), ("three two", "")))
+        self.assertEqual(self.fits({"good.toml": good, "after.toml": after}, code),
+                         (0, ["All 2 bugs of the 2 lists fit the code."]))
+        for wrong, why in (
+            (listed(("x", "a.rs", ("four", ""))), "x: `four` is 0 times in the code, so this control needs a change"),
+            (listed(("x", "a.rs", ("two", ""))), "x: `two` is 2 times in the code, so this control needs a change"),
+            (listed(("x", "a.rs", ("one", ""), ("one", ""))),
+             "x: `one` is 0 times in the code, so this control needs a change"),
+            (listed(("x", "gone.rs", ("one", ""))), "x: there is no gone.rs"),
+            ("bugs = []\n" + listed(), "it needs bugs, each with a name of its own"),
+            (listed(), "KeyError: 'bugs'"),
+        ):
+            with self.subTest(why):
+                self.assertEqual(self.fits({"bad.toml": wrong, "good.toml": good}, code), (1, [f"bad.toml: {why}"]))
+        # One doesn't hide another, in the same list or in the next.
+        two = listed(("x", "a.rs", ("four", "")), ("y", "a.rs", ("five", "")))
+        self.assertEqual(len(self.fits({"bad.toml": two, "worse.toml": two}, code)[1]), 4)
+        self.assertEqual(self.fits({"good.txt": good}, code), (1, ["there is no list good.txt in /lists"]))
+        self.assertEqual(self.fits({}, code), (1, ["there are no lists in /lists"]))
+
+
+class Evidence(unittest.TestCase):
+    """What a line of campaigns.txt is about. `assurance.py controls` plants faults in the matrix itself."""
+
+    def repository(self, **files):
+        """The checker looks at these files, for the length of a test."""
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name)
+        for name, text in files.items():
+            file = root / name.replace("__", "/").replace("_rs", ".rs").replace("_sh", ".sh").replace("_spock", ".spock")
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(text)
+        patched = mock.patch.multiple(evidence, ROOT=root, CRATES=root / "bitmagnet-rs/crates", SPEC=root / "spec")
+        cached = evidence.is_in, evidence.module_of, evidence.driven, evidence.built_from
+        for one in cached:
+            one.cache_clear()
+            self.addCleanup(one.cache_clear)
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def test_proofs_in_a_file_of_their_own_belong_to_the_file_that_has_them_for_tests_only(self):
+        for says, belongs in {
+                "#[cfg(kani)]\nmod proofs;\n": True,
+                "#[cfg(kani)]\npub(super) mod proofs;\n": True,
+                "#[cfg(any(test, kani))]\n#[allow(dead_code)]\npub(crate) mod proofs;\n": True,
+                "mod proofs;\n": False,
+                "pub(super) mod proofs;\n": False,
+                "#[cfg(unix)]\npub(super) mod proofs;\n": False}.items():
+            self.repository(**{"bitmagnet-rs__crates__one__src__lib_rs": says,
+                               "bitmagnet-rs__crates__one__src__proofs_rs": "fn holds() {}\n"})
+            self.assertEqual(evidence.is_in("one::proofs::holds", "bitmagnet-rs/crates/one/src/lib.rs"), belongs, says)
+
+    def test_each_driver_says_something_about_the_crates_that_it_starts_itself(self):
+        manifest = "[dependencies]\n"
+        self.repository(**{
+            "bitmagnet-rs__crates__one__Cargo.toml": manifest, "bitmagnet-rs__crates__two__Cargo.toml": manifest,
+            "drive-one_sh": "cargo test -p one --no-run\n", "drive-two_sh": "cargo test -p two --no-run\n",
+            "drive-go_sh": "go test -c ./internal\n",
+            "spec__some_spock": """
+test real {
+    entry = "drive-one.sh";
+    seeds = 3;
+}
+
+test bug_real {
+    ..real;
+    expect = diverges;
+}
+
+test bug_real_again {
+    ..bug_real;
+    // As in Go: entry = "drive-go.sh";
+}
+
+test other {
+    ..real;
+    entry = "drive-two.sh";
+}
+
+test go {
+    entry = "drive-go.sh";
+}
+
+model lonely {
+    seeds = 3;
+}
+"""})
+        self.assertEqual({name: evidence.driven(f"some::{name}") for name in
+                          ("real", "bug_real", "bug_real_again", "other", "go", "lonely", "gone")},
+                         {"real": {"one"}, "bug_real": {"one"}, "bug_real_again": {"one"}, "other": {"two"},
+                          "go": set(), "lonely": set(), "gone": set()})
+
+
+class ProofControls(unittest.TestCase):
+    """With stand-ins for Lean and for the translator, whose translation is the code itself. A line `-- says WHAT`
+    in the code makes Lean say that."""
+
+    TRANSLATE = """#!/bin/sh
+code="$(cat "$2/crates/one/src/lib.rs")"
+case "$code" in *untranslated*) exit 2 ;; esac
+printf 'module\\npublic import Aeneas\\n@[expose] public section\\n%s\\n' "$code" > "$4"
+"""
+    LAKE = r"""#!/usr/bin/env python3
+import json, re, sys
+lines = open(sys.argv[-1]).read().splitlines()
+said = dict(re.findall(r"^-- (\w+) says (.*)$", "\n".join(lines), re.M))
+for name, what in said.items():
+    at = [number for number, line in enumerate(lines, 1) if re.search(rf"\b{name}\b", line)][-1]
+    if name in ("add_spec", "all_spec", "add"):
+        print(json.dumps({"severity": "error", "pos": {"line": at + 1, "column": 2}, "data": what}))
+for line in lines:
+    if line.startswith("#print axioms "):
+        name = line.split()[-1]
+        rests = said.get(name.split(".")[-1], "propext")
+        if rests != "nothing":
+            print(json.dumps({"severity": "information", "pos": {"line": len(lines), "column": 0},
+                              "data": f"'{name}' depends on axioms: [{rests}]"}))
+"""
+    FILES = {
+        "Proof/Lemmas.lean": "module\npublic import One.Translated\npublic import One.Spec\n\n"
+                             "@[expose] public section\n\nnamespace one\n\n@[step]\ntheorem T.add_spec : True :=\n"
+                             "  trivial\n\ntheorem all_spec : True :=\n  trivial\n\nend one\n",
+        "Spec.lean": "module\npublic import Mathlib.Order.Basic\n\n@[expose] public section\n",
+        "Promises.lean": "module\npublic import One.Proof.Lemmas\n\n@[expose] public section\n\nnamespace one\n\n"
+                         "private theorem own : True :=\n  trivial\n\ntheorem it_adds : True :=\n  trivial\n\n"
+                         "theorem it_ends : True :=\n  trivial\n\nend one\n",
+    }
+    BREAKS = ("add_spec says unsolved goals", "it_adds says propext, sorryAx")
+
+    def plant(self, bugs, code="def add := 1", catch='proof = "add_spec", loses = ["it_adds"]', arguments=(),
+              beside=None):
+        """The exit code and what was printed. `bugs` are {name: what Lean says then}. `beside` is another list."""
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch = Path(scratch)
+            source, proofs = scratch / "bitmagnet-rs/crates/one/src/lib.rs", scratch / "bitmagnet-proofs"
+            listed = '[programs.p]\ncargo = "-p one"\n'
+            for name, says in bugs.items():
+                planted = "\\n".join([code, *(f"-- {line}" for line in says)])
+                listed += (f'[[bugs]]\nname = "{name}"\nfile = "crates/one/src/lib.rs"\nedits = [{{ old = "{code}", '
+                           f'new = "{planted}" }}]\ncaught_by = [{{ {catch} }}, '
+                           '{ program = "p", test = "a", message = "b" }]\n')
+            if beside:
+                (scratch / "other.toml").write_text(beside)
+            for file, text in {source: code, scratch / "some.toml": listed, scratch / "lake": self.LAKE,
+                               proofs / "translate.sh": self.TRANSLATE, proofs / "crates.txt": "# A\none  One\n",
+                               proofs / "One/Translated.lean":
+                                   f"module\npublic import Aeneas\n@[expose] public section\ndef add := 1\n",
+                               **{proofs / "One" / name: text for name, text in self.FILES.items()}}.items():
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(text)
+                file.chmod(0o755)
+            cached = (proof_controls.planted, proof_controls.modules, proof_controls.theorems, evidence.theorems)
+            for one in cached:
+                one.cache_clear()
+            try:
+                with (mock.patch.multiple(campaigns, WORKSPACE=scratch / "bitmagnet-rs", PROOFS=proofs,
+                                          LAKE=str(scratch / "lake")),
+                      mock.patch.object(evidence, "ROOT", scratch), mock.patch.object(planted_bugs, "LISTS", scratch),
+                      mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(scratch / "summary")}),
+                      mock.patch.object(sys, "argv", ["proof_controls.py", *arguments]),
+                      contextlib.redirect_stdout(io.StringIO()) as printed):
+                    try:
+                        ended = proof_controls.main()
+                    except SystemExit as error:
+                        ended = str(error.code)
+                    self.summary = (scratch / "summary").read_text() if (scratch / "summary").exists() else ""
+            finally:
+                for one in cached:
+                    one.cache_clear()
+            return ended, printed.getvalue()
+
+    def test_a_proof_has_to_stop_where_the_list_says(self):
+        ended, printed = self.plant({"it adds two": self.BREAKS})
+        self.assertEqual(ended, 0, printed)
+        self.assertIn("One: without a bug every proof goes through", printed)
+        self.assertIn("refused: it adds two", printed)
+        self.assertIn("add_spec: unsolved goals\n  without a proof: it_adds\n", printed)
+        self.assertIn("| it adds two | add_spec | unsolved goals | it_adds |", self.summary)
+
+    def test_nothing_else_is_refused(self):
+        lost = "it_adds says sorryAx"
+        for why, says in {
+                "it has no translation": ("untranslated",),
+                "every proof goes through": ("another way to write it",),
+                "Lean refuses the translation itself: type mismatch": ("add says type mismatch", *self.BREAKS),
+                "at T.add_spec Lean gives no verdict about the proof: (deterministic) timeout at `whnf`":
+                    ("add_spec says (deterministic) timeout at `whnf`", lost),
+                "at T.add_spec Lean gives no verdict about the proof: Unknown constant `one.add`":
+                    ("add_spec says Unknown constant `one.add`", lost),
+                "Lean stops at all_spec: unsolved goals": ("all_spec says unsolved goals", lost),
+                "still proven: it_adds": ("add_spec says unsolved goals",),
+                "Lean says nothing about it_ends": (*self.BREAKS, "it_ends says nothing"),
+        }.items():
+            with self.subTest(why):
+                ended, printed = self.plant({"a bug": says, "a real one": self.BREAKS})
+                self.assertEqual(ended, 1)
+                self.assertIn("NOT AS PREDICTED: a bug", printed)
+                self.assertIn(f"add_spec: {why}", printed)
+                self.assertIn("refused: a real one", printed)
+                self.assertTrue(printed.endswith("\nNot as predicted:\na bug\n"), printed)
+
+    def test_a_bug_that_changes_no_translation_says_nothing(self):
+        ended, printed = self.plant({"no change": ()})
+        self.assertEqual(ended, 1)
+        self.assertIn("add_spec: the translation is the same as without this bug", printed)
+
+    def test_the_proofs_have_to_go_through_without_a_bug(self):
+        self.assertEqual(self.plant({"a bug": self.BREAKS}, code="def add := 2")[0],
+                         "Without a bug, One: the translation is not the committed one")
+        for says, why in {"add_spec says unsolved goals": "at T.add_spec Lean says: unsolved goals",
+                          "it_ends says propext, sorryAx": "no proof for one.it_ends",
+                          "it_ends says nothing": "no proof for one.it_ends"}.items():
+            always = self.LAKE.replace("said = dict(", f"said = dict([{says.split(' says ')}] + ")
+            with self.subTest(why), mock.patch.object(self, "LAKE", always):
+                self.assertEqual(self.plant({"a bug": self.BREAKS})[0], f"Without a bug, One: {why}")
+
+    def test_the_list_has_to_name_what_is_there(self):
+        for catch, why in {
+                'proof = "sub_spec", loses = ["it_adds"]': "a bug: One has no theorem sub_spec",
+                'proof = "add_spec", loses = ["own"]': "a bug: One has no promise own",
+                'proof = "add_spec", loses = []': "some.toml: a bug: name one `proof`, the first that stops, and what "
+                                                  "it `loses`"}.items():
+            self.assertEqual(self.plant({"a bug": self.BREAKS}, catch=catch)[0], why)
+        self.assertIn("crates.txt has no Two", self.plant({"a bug": self.BREAKS}, arguments=["Two"])[0])
+        self.assertEqual(self.plant({"a bug": self.BREAKS}, arguments=["One"])[0], 0)
+
+    def test_only_the_bugs_for_the_proofs_have_to_fit(self):
+        test = '{ program = "p", test = "a", message = "b" }'
+        gone = ('[programs.p]\ncargo = "-p one"\n[[bugs]]\nname = "an old one"\nfile = "crates/one/src/lib.rs"\n'
+                'edits = [{ old = "is gone", new = "" }]\ncaught_by = [%s]\n')
+        ended, printed = self.plant({"a bug": self.BREAKS}, beside=gone % test)
+        self.assertEqual(ended, 0, printed)
+        self.assertNotIn("an old one", printed)
+        ended, _ = self.plant({"a bug": self.BREAKS},
+                              beside=gone % ('{ proof = "add_spec", loses = ["it_adds"] }, ' + test))
+        self.assertIn("is gone", ended)
+
+    def test_what_depends_on_the_translation_is_in_one_file(self):
+        text, where = proof_controls.joined("BatchPlan", "module\npublic import Aeneas\ndef it := 1\n\n@[simp]\ndef "
+                                                         "other := 2\n")
+        lines = text.splitlines()
+        self.assertEqual(lines[:2], ["module", "public import Aeneas"])
+        # This one does not, so it stays compiled.
+        self.assertIn("public import BatchPlan.Proof.Loop", lines)
+        self.assertNotIn("public import BatchPlan.Proof.Page", lines)
+        self.assertEqual(where[lines.index("def it := 1")], ("BatchPlan.Translated", "it"))
+        self.assertEqual(where[lines.index("@[simp]")], ("BatchPlan.Translated", "other"))
+        at = next(number for number, line in enumerate(lines) if line.startswith("theorem page_is_taken_iff"))
+        self.assertEqual(where[at], ("BatchPlan.Promises", "page_is_taken_iff"))
+
+
+class PlantedRuns(unittest.TestCase):
+    NOW = datetime(2027, 1, 20, 21, 47, tzinfo=timezone.utc)
+
+    def at(self, days):
+        return self.NOW - timedelta(days=days)
+
+    def test_the_lists_that_waited_longest_run_tonight(self):
+        def tonight(found):
+            found = {name: [(self.at(days), ended) for days, ended in each] for name, each in found.items()}
+            with mock.patch.object(planted_runs, "NIGHTS", 2):
+                return planted_runs.tonight(["a", "b", "c", "d"], found, self.NOW)
+
+        good, bad = "success", "failure"
+        self.assertEqual(tonight({}), ["a", "b"])
+        self.assertEqual(tonight({"a": [(8, good)], "b": [(9, good)], "c": [(1, good)], "d": [(20, good)]}), ["d", "b"])
+        # One that never ran goes first, and one that fails waits like the others.
+        self.assertEqual(tonight({"a": [(8, good)], "b": [(1, bad), (30, good)], "c": [(9, bad)]}), ["d", "c"])
+        # What was cancelled was no run, and what still waits is one.
+        self.assertEqual(tonight({"a": [(1, "cancelled"), (8, good)], "b": [(0, None), (9, good)], "c": [(2, good)],
+                                  "d": [(3, good)]}), ["a"])
+        # The evening of the same weekday comes a little earlier now and then.
+        self.assertEqual(tonight({name: [(6.9, good)] for name in "abcd"}), ["a", "b"])
+        self.assertEqual(tonight({name: [(6, good)] for name in "abcd"}), [])
+
+    def test_each_list_has_its_turn_before_it_is_late(self):
+        for names in (planted_runs.lists(), ["a"], [f"{number}" for number in range(100)]):
+            with self.subTest(len(names)):
+                self.each_has_its_turn(names)
+
+    def test_a_few_busy_evenings_make_no_list_late(self):
+        for busy in (range(20, 25), range(1, 60, 7), range(0, 60, 3)):
+            with self.subTest(busy):
+                self.each_has_its_turn(planted_runs.lists(), busy, range(6, 11))
+
+    def each_has_its_turn(self, names, busy=(), times=(8, 9, 10)):
+        found, started = {}, []
+        for day in range(60):
+            now = self.NOW + timedelta(days=day)
+            tonight = [] if day in busy else planted_runs.tonight(names, found, now)
+            started.append(len(tonight))
+            # Those of yesterday have ended. Tonight's have only been started when the workflow looks.
+            found = {name: [(at, "success") for at, _ in each] for name, each in found.items()}
+            for name in tonight:
+                found.setdefault(name, []).insert(0, (now, None))
+            with mock.patch.object(planted_runs, "new_ones", lambda names, now: names if day < 14 else ()):
+                self.assertEqual(planted_runs.standing(names, found, now)[1], [])
+        self.assertLessEqual(max(started), len(names) / 6 + 1)
+        self.assertEqual({len(each) for each in found.values()} - set(times), set())
+
+    def ends(self, command, pages, before=0, wait=()):
+        """`before` is how many commits have changed a list more than 14 days ago, and `wait` how many jobs wait in
+        each of the runs that haven't ended."""
+        def gh(arguments, **_):
+            if pages is None:
+                return subprocess.CompletedProcess(arguments, 1, "", "HTTP 403: rate limit exceeded")
+            asked.append(arguments[-1] if arguments[2] == "graphql" else arguments[2])
+            if arguments[2] == "graphql":
+                counts = {f"list{number}": {"totalCount": before} for number in range(asked[-1].count("history("))}
+                answer = {"data": {"repository": {"object": counts}}}
+            elif found := re.search(r"/runs/(\d+)/jobs", asked[-1]):
+                # On two pages, and one job of the run works.
+                jobs = [{"status": "in_progress"}] + wait[int(found[1])] * [{"status": "queued"}]
+                answer = [{"jobs": jobs[:20]}, {"jobs": jobs[20:]}]
+            elif found := re.search(r"/actions/runs\?status=(\w+)", asked[-1]):
+                answer = [{"workflow_runs": [{"id": number} for number in range(len(wait))
+                                             if (number % 2 == 0) == (found[1] == "queued")]}]
+            else:
+                answer = pages
+            return subprocess.CompletedProcess(arguments, 0, json.dumps(answer), "")
+
+        asked = []
+        with tempfile.TemporaryDirectory() as scratch, contextlib.redirect_stdout(io.StringIO()) as printed, \
+                mock.patch.object(planted_runs, "lists", lambda: ["a", "b"]), \
+                mock.patch.object(planted_runs.subprocess, "run", gh), \
+                mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": f"{scratch}/summary"}), \
+                mock.patch.object(sys, "argv", ["planted_runs.py", command]), \
+                contextlib.redirect_stderr(io.StringIO()) as self.beside:
+            try:
+                ended = planted_runs.main()
+            except SystemExit as why:
+                ended = why.code
+            summary = Path(scratch, "summary")
+            return ended, printed.getvalue(), summary.read_text() if summary.exists() else "", asked
+
+    def test_only_a_late_list_fails_and_only_the_nightly_run(self):
+        def run(name, days, ended="success"):
+            date = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            return {"display_title": f"Planted bugs, {name}", "created_at": date, "conclusion": ended}
+
+        fine = [{"workflow_runs": [run("a", 2)]}, {"workflow_runs": [run("b", 13.9)]}]
+        for command in ("late", "fail"):
+            ended, printed, summary, asked = self.ends(command, fine)
+            self.assertEqual((ended, len(asked)), (0, 1))
+            self.assertIn("branch=alberto/my-fork&", asked[0])
+            self.assertIn("| a | 2 days ago | success |  |", printed)
+            self.assertIn("| b | 13 days ago | success |  |", summary)
+            self.assertNotIn("::", printed)
+        # The last one failed, and the good one before it is too old.
+        late = [{"workflow_runs": [run("a", 0.1), run("b", 3, "failure"), run("b", 14.1)]}]
+        for command, code, word in (("late", 0, "::warning"), ("fail", 1, "::error")):
+            ended, printed, summary, _ = self.ends(command, late, 3)
+            self.assertEqual(ended, code)
+            self.assertIn("| b | 14 days ago | failure | **late** |", summary)
+            self.assertIn(f"{word} title=Planted bugs::No good run in the last 14 days", printed)
+            self.assertTrue(printed.endswith("these bugs: b\n"))
+        # Never a good one: late if the list was there 14 days ago, and not if it is new or not merged yet.
+        never = [{"workflow_runs": [run("a", 1), run("b", 3, "failure")]}]
+        for before, code, says in ((1, 1, "none in 14 days"), (0, 0, "none yet, and it is new")):
+            ended, printed, _, asked = self.ends("fail", never, before)
+            self.assertEqual(ended, code)
+            self.assertIn(f"| b | {says} | failure |", printed)
+            until = datetime.fromisoformat(re.search(r'/planted/b\.toml", until: "([^"]+)"', asked[1])[1])
+            self.assertAlmostEqual((datetime.now(timezone.utc) - until) / timedelta(days=1), 14, 2)
+            self.assertNotIn("/a.toml", asked[1])
+        # However many there are, that is one question.
+        self.assertEqual(len(self.ends("fail", [{"workflow_runs": []}])[3]), 2)
+
+    def test_no_list_runs_while_many_jobs_wait(self):
+        never = [{"workflow_runs": []}]
+        for wait, lists in (((), "a\n"), ((40,), "a\n"), ((20, 20), "a\n"), ((41,), ""), ((0, 41), ""), ((30, 11), "")):
+            with self.subTest(wait):
+                self.assertEqual(self.ends("next", never, wait=wait)[:2], (0, lists))
+                self.assertEqual("More than 40 jobs wait" in self.beside.getvalue(), not lists)
+        # Once it's too many it asks no more, and it doesn't ask at all if no list is due.
+        self.assertEqual(len(self.ends("next", never, wait=(1, 41, 1, 1, 1))[3]), 3)
+        ran = [{"display_title": f"Planted bugs, {name}", "conclusion": "success",
+                "created_at": datetime.now(timezone.utc).isoformat()} for name in "ab"]
+        self.assertEqual(len(self.ends("next", [{"workflow_runs": ran}], wait=(41,))[3]), 1)
+
+    def test_without_an_answer_from_github(self):
+        self.assertEqual(self.ends("late", None)[:2], (0, "::warning title=Planted bugs::GitHub gives no answer: "
+                                                          "HTTP 403: rate limit exceeded\n"))
+        for command in ("fail", "next"):
+            self.assertIn("GitHub gives no answer", self.ends(command, None)[0])
 
 
 class TestBinaries(unittest.TestCase):

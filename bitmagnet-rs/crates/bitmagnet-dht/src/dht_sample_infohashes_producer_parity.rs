@@ -18,7 +18,7 @@ const FIXTURE_TEXT: &str =
     include_str!("../../../../testdata/parity/dht/dht_crawler_sample_infohashes_producer.jsonl");
 const FIXTURE_BYTES: &[u8] =
     include_bytes!("../../../../testdata/parity/dht/dht_crawler_sample_infohashes_producer.jsonl");
-const FIXTURE_SHA256: &str = "02128783dc7576ee5fd643e4fbc64c6e31ee86ee93ba61d1da90974a6c2d2872";
+const FIXTURE_SHA256: &str = "9598d5946e124cde84722bc5ea60492cf6068cebc7999646daaf983ce903e55c";
 const FIXTURE_IDS: [&str; 3] = [
     "production_source_factory_and_lifecycle_contract",
     "already_cancelled_still_queries_before_first_send",
@@ -127,12 +127,12 @@ const GO_SOURCES: [(&str, &[u8], &str); 9] = [
     (
         "internal/dhtcrawler/config.go",
         include_bytes!("../../../../internal/dhtcrawler/config.go"),
-        "b3cac15378cdca0f21c5f21f37aeb0679815d5bacd16bfa0c3bac2af56db87ef",
+        "a3a40dac688addedf02bcceda6f085e314cf2ad90d83a9fef6773aff7f4e34a3",
     ),
     (
         "internal/dhtcrawler/crawler.go",
         include_bytes!("../../../../internal/dhtcrawler/crawler.go"),
-        "4165213d40d4cf8fe84c20b763fff8d271781229ff7270e57a6056aacbe446e7",
+        "cdbe9ec768c909309834ba30e2329980169d0058086e10d988d0f8b8cbd88360",
     ),
     (
         "internal/dhtcrawler/discovered_nodes.go",
@@ -142,7 +142,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 9] = [
     (
         "internal/dhtcrawler/factory.go",
         include_bytes!("../../../../internal/dhtcrawler/factory.go"),
-        "7cae22f53c257ab06dc34ea22a02917c2bee881be7d00a13d0006cb56f51d4ef",
+        "c21d0f76eacb3b5e8bac15bbcd8ca4d790d3c239da06b0668ca6f0c3da763d65",
     ),
     (
         "internal/dhtcrawler/sample_infohashes.go",
@@ -152,7 +152,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 9] = [
     (
         "internal/protocol/dht/ktable/node.go",
         include_bytes!("../../../../internal/protocol/dht/ktable/node.go"),
-        "93ed9a76a7cd0f50ee3ad255c6e77a8d19e5fe17081edc6238c5efab4983b3c3",
+        "2d70d938c88d4338c89fa01dd63e4b64be52e49feca3c395d66e947bc85dae81",
     ),
     (
         "internal/protocol/dht/ktable/query.go",

@@ -31,7 +31,7 @@ BITMAGNET_QUEUE_TEST_DATABASE_URL=postgres://... \
   cargo test -p bitmagnet-queue --test lean_ensure_job -- --ignored   # copies that database, which must be migrated
 BITMAGNET_LEAN_VERSIONS=$PWD/../bitmagnet-lean/.lake/build/bin/versions \
 BITMAGNET_BLOCKING_TEST_DATABASE_URL=postgres://... \
-  cargo test -p bitmagnet-blocking beside_lean -- --ignored           # the same
+  cargo test -p bitmagnet-blocking --lib beside_lean -- --ignored     # the same
 ```
 
 Every theorem that is not `private` is a promise and has a line in
@@ -313,7 +313,7 @@ An association that moves from one torrent to another is one that is deleted and
 ### Beside the real code
 
 `Conformance/Versions.lean` takes histories with `World.step`, the step that the theorems are about.
-`versions/beside_lean.rs` takes the same histories with the real `UnchangedTorrents::begin` and `hold_unchanged` on
+`versions/beside_lean.rs` takes the same histories with the real `UnchangedTorrents::begin` on
 PostgreSQL. Between the code and the server stands a gate, which stops each statement that locks or reads. Then other
 connections do what the history says, and the statement goes on. A policy on the tables can also stop a statement
 after its snapshot and before its first lock.
@@ -326,19 +326,25 @@ The definition lets a statement pass over a row that is no longer the one of its
 updated row from one that was deleted and added again. The comparison is stricter. The program knows which it was, and
 says in advance whether the statement gets the row, passes over it or has to wait. It isn't told what PostgreSQL did.
 So a `hold_unchanged` that passes over a row that nobody has locked disagrees, also where the answer would be the same.
-Only while a statement waits is the number of its rows not compared, because it hasn't sent any yet.
+
+A transaction that writes an association, a hint or a source twice locks the torrent `FOR KEY SHARE` the second time,
+although the key is the same: the version of the row is its own then, and PostgreSQL checks the foreign key again.
+`World.step` has a write and a lock as two steps, and the program takes both for such a write. The theorems hold for
+both, in any order.
+
+The definition also has `deleteOnceFree`, a call that waits for whoever holds a torrent. The worker deleted like that in
+its timed flush, which is gone. No code does it any more, so nothing compares it.
 
 - **1,500 generated histories**, with three torrents and up to three open transactions beside ours. Each kind of step
   and each answer has to come up in at least one of a hundred, or the test fails. In four of ten, others may add
   associations without a lock on the torrent, as Go does.
 - **19 fixed runs**, each with the answer that the real rule has to give. Ten are those of the theorems about weaker
-  rules and known limits. In two, a flush waits for a writer that commits while a third transaction holds the torrent
-  through a foreign key, and somebody holds the torrent `FOR SHARE`. The other seven are for what the code must not do
-  and no theorem says: leave something unlocked that it holds, keep a lock on a torrent that it leaves alone, end after
-  the first round, or pass over a torrent that nobody has locked.
+  rules and known limits. In two, somebody holds the torrent `FOR SHARE`, or `FOR KEY SHARE` because of a second write.
+  The other seven are for what the code must not do and no theorem says: leave something unlocked that it holds, keep a
+  lock on a torrent that it leaves alone, end after the first round, or pass over a torrent that nobody has locked.
 - **A freeze is no change.** `VACUUM FREEZE` and `VACUUM FULL` leave `xmin` as it was, and an `UPDATE` that changes no
   value gives a new one.
-- **21 planted bugs** in the real SQL and Rust, one at a time (`planted_bugs.py run versioned-mutation`). Each fails the
+- **Planted bugs** in the real SQL and Rust, one at a time (`planted_bugs.py run versioned-mutation`). Each fails the
   test, with the message, that was written down before. One is for the loader's test, the others for the fixed runs.
 
 What it doesn't try: somebody who acts between two row locks of one statement. And the versions are read by the test,

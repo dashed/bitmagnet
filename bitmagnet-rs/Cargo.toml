@@ -20,12 +20,15 @@ members = [
     "crates/bitmagnet-api",
     "crates/bitmagnet-graphql",
     "crates/bitmagnet-batch-plan",
+    "crates/bitmagnet-job-plan",
     "crates/bitmagnet-queue",
     "crates/bitmagnet-release",
     # Property tests against the running Go code; see its lib.rs.
     "crates/bitmagnet-live-parity",
     # Test support: committed rows, checked against the Spock models; see its lib.rs.
     "crates/bitmagnet-commit-trace",
+    # Test support: generated campaigns whose end is evidence; see its lib.rs.
+    "crates/bitmagnet-campaign",
     "crates/bitmagnet-classifier",
     "crates/bitmagnet-processor",
     # B′-0 seam placeholders. Registered up-front (with stub `lib.rs`es) so the
@@ -39,14 +42,28 @@ members = [
     "crates/bitmagnet-bloom",
     "crates/bitmagnet-blocking",
     "crates/bitmagnet-metainfo",
+    "crates/bitmagnet-metadata-rules",
     "crates/bitmagnet-routing-tree",
     "crates/bitmagnet-dht",
+    # In which order transactions take locks. Without I/O, so that it can be proven.
+    "crates/bitmagnet-lock-order",
+    # Which finds of a batch the crawler saves. Without I/O, so that it can be proven.
+    "crates/bitmagnet-save-plan",
+    # What follows from a try to save a batch. Without I/O, so that it can be proven.
+    "crates/bitmagnet-save-tries",
     # What a crawler stage holds, in numbers. Without I/O, so that it can be proven.
     "crates/bitmagnet-stage-ledger",
     "crates/bitmagnet-stage-places",
+    # What a peer sends for a torrent. Without I/O too, for the same reason.
+    "crates/bitmagnet-metadata-exchange",
+    # Test support: a made-up DHT for whole crawlers; see its lib.rs.
+    "crates/bitmagnet-crawler-network",
     "crates/bitmagnet-dht-crawler",
     "crates/bitmagnet-dht-crawler-app",
     "crates/bitmagnet-dht-observe",
+    # How the bytes of an import become lines. Without I/O, so that it can be proven.
+    "crates/bitmagnet-import-lines",
+    "crates/bitmagnet-importer",
 ]
 
 [workspace.package]
@@ -179,7 +196,8 @@ md-5 = { version = "0.11", default-features = false }
 # OS entropy for unpredictable two-byte DHT transaction IDs.
 getrandom = "0.3"
 # Per-instance random decrement starts for the process-local stable DHT
-# info-hash deduper. Exact Go math/rand sequences are intentionally not parity.
+# info-hash deduper, and the choice of the peers of a DHT reply. Exact Go math/rand
+# sequences are intentionally not parity.
 fastrand = "2.4.1"
 
 # Lints inherited by every member via `[lints] workspace = true`. Kept at
@@ -192,12 +210,14 @@ unreachable_pub = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [workspace.lints.clippy]
-all = "warn"
+all = { level = "warn", priority = -1 }
 dbg_macro = "warn"
 mem_forget = "warn"
 todo = "warn"
 # Semguard doesn't see what `use tokio::task::*` brings in, and so not whether it goes around one of its rules.
 wildcard_imports = "warn"
+# For tests. CI denies it for libraries and programs, see clippy.toml.
+disallowed_methods = "allow"
 
 # What the proofs use of `cargo kani` beyond its stable part. It reads this from the folder that it is
 # started in, so start it here.

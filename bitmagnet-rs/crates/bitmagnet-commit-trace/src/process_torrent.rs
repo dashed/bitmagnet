@@ -3,6 +3,9 @@
 //! Everything in a trace is read from committed rows: which torrents a job names from its
 //! payload, what became of it from its row, and what a torrent was filed under from
 //! `torrent_contents`. What the worker says it did is only compared with that.
+//!
+//! Whether a hash is blocked is in no row: the filter is a large object. So the last line of each
+//! poll has what the filter answers then, and the lines of the commits before it leave that out.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -10,6 +13,8 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use bitmagnet_blocking::{blocked, BlockError};
+use bitmagnet_model::InfoHash;
 use serde_json::{json, Map, Value};
 use spock_trace::{Trace, TraceEvent, TRACE_DIR_ENV};
 use sqlx::postgres::PgConnectOptions;
@@ -112,14 +117,12 @@ pub struct Poll {
 pub enum RecordError {
     #[error(transparent)]
     Observer(#[from] ObserverError),
+    #[error("ask the filter: {0}")]
+    Filter(#[from] BlockError),
     #[error("the trace file: {0}")]
     File(#[from] std::io::Error),
     #[error("the model has no words for this row: {why}: {row}")]
     Row { why: &'static str, row: String },
-    /// The worker can delete a torrent in a commit of its own, before it writes the rest, and
-    /// the model has one step for both. `delete_jobs.spock` covers deletions.
-    #[error("{label} was deleted, and deletions are not covered commit by commit")]
-    DeletionNotCovered { label: String },
     #[error("an earlier commit is not in the run, since the model has no words for it")]
     NotWhole,
     #[error("the worker's reply is not what the database shows: {0:?}")]
@@ -156,6 +159,8 @@ struct Before {
     present: BTreeSet<String>,
     /// The rows that filed each, by label.
     filed: BTreeMap<String, BTreeMap<String, String>>,
+    /// The labels of those whose hash was blocked.
+    blocked: BTreeSet<String>,
 }
 
 impl Recorder {
@@ -173,7 +178,7 @@ impl Recorder {
         torrents: Vec<Torrent>,
     ) -> Result<Self, RecordError> {
         let observer = Observer::start(url, database, TABLES).await?;
-        Self::record_with(observer, run, torrents)
+        Self::record_with(observer, run, torrents).await
     }
 
     /// Starts another run with the observer of an [earlier one](Self::pause), from the rows of
@@ -188,11 +193,11 @@ impl Recorder {
         torrents: Vec<Torrent>,
     ) -> Result<Self, RecordError> {
         observer.restart().await?;
-        Self::record_with(observer, run, torrents)
+        Self::record_with(observer, run, torrents).await
     }
 
-    fn record_with(
-        observer: Observer,
+    async fn record_with(
+        mut observer: Observer,
         run: &str,
         torrents: Vec<Torrent>,
     ) -> Result<Self, RecordError> {
@@ -203,6 +208,7 @@ impl Recorder {
                 .iter()
                 .map(|torrent| Ok((torrent.label.clone(), filed_under(&image, torrent)?)))
                 .collect::<Result<_, RecordError>>()?,
+            blocked: in_filter(&mut observer, &torrents).await?,
         };
         let mut recorder = Self {
             observer,
@@ -294,12 +300,13 @@ impl Recorder {
             if !as_it_says {
                 return Err(RecordError::Contradicted(poll));
             }
-            let state = self.state(&self.image)?;
+            let mut state = self.state(&self.image)?;
             match reply {
                 Reply::Failed if !settled => self.trace.step("crash", (), state.clone()),
                 Reply::Refused => self.trace.step("leave", (), state.clone()),
                 _ => {}
             }
+            state.insert("blocked".to_owned(), json!(self.blocked(&state).await?));
             self.trace.step("polled", (), state);
         }
         Ok(look)
@@ -386,6 +393,17 @@ impl Recorder {
         Ok(!effects.ended.is_empty() || !effects.put_off.is_empty())
     }
 
+    /// The torrents that the run has blocked. The filter does not say when that was, so one that was
+    /// blocked before the run counts only once the run has deleted it.
+    async fn blocked(&mut self, state: &Map<String, Value>) -> Result<Vec<String>, RecordError> {
+        let deleted = state["deleted"].as_array().expect("a set");
+        let mut blocked = in_filter(&mut self.observer, &self.torrents).await?;
+        blocked.retain(|label| {
+            !self.before.blocked.contains(label) || deleted.contains(&json!(label))
+        });
+        Ok(blocked.into_iter().collect())
+    }
+
     fn state(&self, image: &Image) -> Result<Map<String, Value>, RecordError> {
         state(image, &self.torrents, &self.before, &self.jobs)
     }
@@ -464,6 +482,22 @@ fn trace_of(run: &str, dir: Option<OsString>) -> Result<Trace, RecordError> {
         return Err(std::io::Error::new(ErrorKind::AlreadyExists, why).into());
     }
     Ok(Trace::to_file(file)?)
+}
+
+/// Those of `torrents` whose hash is blocked now, by label.
+async fn in_filter(
+    observer: &mut Observer,
+    torrents: &[Torrent],
+) -> Result<BTreeSet<String>, RecordError> {
+    let hashes: Vec<InfoHash> = (torrents.iter())
+        .map(|torrent| torrent.info_hash.parse().expect("an info hash"))
+        .collect();
+    let blocked = blocked(observer.connection(), &hashes).await?;
+    let torrents = torrents.iter().zip(&hashes);
+    Ok(torrents
+        .filter(|(_, hash)| blocked.contains(hash))
+        .map(|(torrent, _)| torrent.label.clone())
+        .collect())
 }
 
 /// Those of `torrents` that have a row, by label.
@@ -562,14 +596,10 @@ fn state(
         });
     }
     let present = present(image, torrents)?;
-    if let Some(label) = before.present.difference(&present).next() {
-        return Err(RecordError::DeletionNotCovered {
-            label: label.clone(),
-        });
-    }
+    let deleted: BTreeSet<&String> = before.present.difference(&present).collect();
     let mut persisted = BTreeSet::new();
     let mut misfiled = BTreeSet::new();
-    for torrent in torrents {
+    for torrent in torrents.iter().filter(|t| !deleted.contains(&t.label)) {
         // Filing it again as it was filed before writes a new row, with a new time.
         let filed = filed_under(image, torrent)?;
         if filed == before.filed[&torrent.label] {
@@ -587,8 +617,7 @@ fn state(
             "active".to_owned(),
             pairs(active.iter().map(|job| json!(job)).collect()),
         ),
-        // Said on every line, so that a torrent which should be gone and is not gets noticed.
-        ("deleted".to_owned(), json!([])),
+        ("deleted".to_owned(), json!(deleted)),
         ("failed".to_owned(), json!(failed)),
         ("misfiled".to_owned(), json!(misfiled)),
         ("persisted".to_owned(), json!(persisted)),
@@ -608,7 +637,7 @@ struct Effects {
     ended: Vec<(Job, bool)>,
     /// Rows that stay active after another failed run.
     put_off: Vec<Job>,
-    /// Whether it wrote to `torrent_contents`.
+    /// Whether it wrote to `torrent_contents`, or deleted a torrent.
     filed: bool,
     /// Whether it did anything else to a job.
     other: bool,
@@ -621,7 +650,8 @@ impl Effects {
         let mut jobs: BTreeMap<String, (Option<JobRow>, Option<JobRow>)> = BTreeMap::new();
         let mut order = Vec::new();
         for write in &commit.writes {
-            effects.filed |= write.relation == "torrent_contents";
+            effects.filed |= write.relation == "torrent_contents"
+                || (write.relation == "torrents" && write.new.is_none());
             if write.relation != "queue_jobs" {
                 continue;
             }

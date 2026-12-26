@@ -27,7 +27,12 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+bitmagnet-blocking = { path = "../bitmagnet-blocking" }
+bitmagnet-campaign = { path = "../bitmagnet-campaign" }
+bitmagnet-crawler-network = { path = "../bitmagnet-crawler-network" }
+bitmagnet-model = { path = "../bitmagnet-model" }
 serde_json.workspace = true
+sqlx.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 

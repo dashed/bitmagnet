@@ -1,11 +1,10 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  DEFAULT_REPROCESS_OPTIONS,
   addTagName,
   canConfirmDelete,
   canSubmitTagMutation,
-  getNextReprocessOptions,
+  getNextLookup,
   getNextSuggestionIndex,
   getSubmittedTags,
   normalizeTagName,
@@ -46,26 +45,13 @@ describe("torrent mutation action helpers", () => {
     expect(canSubmitTagMutation("set", 2, ["movie"], "", true)).toBe(false);
   });
 
-  it("matches Angular reprocess defaults and checkbox coupling", () => {
-    expect(DEFAULT_REPROCESS_OPTIONS).toEqual({
-      apisDisabled: true,
-      classifierRematch: false,
-      localSearchDisabled: true,
-    });
-
-    const withApis = getNextReprocessOptions(DEFAULT_REPROCESS_OPTIONS, "apis", true);
-
-    expect(withApis).toEqual({
-      apisDisabled: false,
-      classifierRematch: false,
-      localSearchDisabled: false,
-    });
-
-    expect(getNextReprocessOptions(withApis, "local", false)).toEqual({
-      apisDisabled: true,
-      classifierRematch: false,
-      localSearchDisabled: true,
-    });
+  it("matches Angular's coupling of the two lookup checkboxes", () => {
+    expect(getNextLookup("none", "apis", true)).toBe("apis");
+    expect(getNextLookup("none", "local", true)).toBe("local");
+    expect(getNextLookup("local", "apis", true)).toBe("apis");
+    expect(getNextLookup("local", "local", false)).toBe("none");
+    expect(getNextLookup("apis", "apis", false)).toBe("local");
+    expect(getNextLookup("apis", "local", false)).toBe("none");
   });
 
   it("requires delete acknowledgement before confirm is enabled", () => {

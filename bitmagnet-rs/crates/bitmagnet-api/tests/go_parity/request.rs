@@ -1,7 +1,7 @@
 //! Generated searches, as the JSON API and as Go's GraphQL server take them.
 
+use bitmagnet_campaign::prelude::Source;
 use bitmagnet_fts::app_query_to_tsquery;
-use ephyra::prelude::Source;
 use serde_json::{json, Map, Value};
 
 use crate::database::{

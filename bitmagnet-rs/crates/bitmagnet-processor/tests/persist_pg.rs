@@ -6,18 +6,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
 
-use bitmagnet_blocking::input_versions;
+use bitmagnet_blocking::{blocked, input_versions};
 use bitmagnet_model::{Content, ContentAttribute, ContentCollection, ContentType, InfoHash};
 use bitmagnet_processor::{
-    compare_write_set, load_torrents, load_writer_plan, load_writer_torrents, persist_write_set,
-    read_live_snapshot, BlockingManager, BoxError, ContentPersistence, ContentPersistenceKey,
-    ContentWrite, DeleteTarget, DriftField, LiveTorrentState, Materializer, PersistError,
-    TorrentContentPersistence, TorrentContentWrite, WriteSet,
+    compare_write_set, load_torrents, load_writer_plan, persist_write_set, read_live_snapshot,
+    ContentPersistence, ContentPersistenceKey, ContentWrite, DriftField, LiveTorrentState,
+    Materializer, PersistError, TorrentContentPersistence, TorrentContentWrite, WriteSet,
 };
 use bitmagnet_queue::{ProcessTorrentParams, ProtocolId};
-use futures::future::BoxFuture;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Row};
 
@@ -26,41 +23,12 @@ const HASH_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const HASH_C: &str = "cccccccccccccccccccccccccccccccccccccccc";
 const TEST_DATABASE_NAME: &str = "bitmagnet_processor_writer_load_test";
 
-struct RecordingBlocker {
-    pool: PgPool,
-    calls: Arc<Mutex<Vec<Vec<DeleteTarget>>>>,
-    observed_before_delete: Arc<Mutex<bool>>,
-}
-
-impl BlockingManager for RecordingBlocker {
-    fn block<'a>(&'a self, targets: &'a [DeleteTarget]) -> BoxFuture<'a, Result<(), BoxError>> {
-        Box::pin(async move {
-            self.calls
-                .lock()
-                .expect("blocker calls mutex")
-                .push(targets.to_vec());
-            let count: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM torrents WHERE info_hash = decode($1, 'hex')",
-            )
-            .bind(HASH_C)
-            .fetch_one(&self.pool)
-            .await?;
-            *self
-                .observed_before_delete
-                .lock()
-                .expect("blocker observation mutex") = count == 1;
-            Ok(())
-        })
-    }
-}
-
 /// Persist `write_set` for the torrents as they are now, so nothing is put back.
-async fn persist_unchanged<B: BlockingManager>(
+async fn persist_unchanged(
     pool: &PgPool,
     write_set: &WriteSet,
     persistence: &BTreeMap<String, TorrentContentPersistence>,
     content_persistence: &BTreeMap<ContentPersistenceKey, ContentPersistence>,
-    blocker: &B,
 ) -> Result<(), PersistError> {
     let rows = write_set.torrent_contents.iter().map(|row| &row.info_hash);
     let info_hashes: BTreeSet<InfoHash> = rows
@@ -77,15 +45,8 @@ async fn persist_unchanged<B: BlockingManager>(
         .map(|(info_hash, version)| (info_hash.to_string(), version))
         .collect();
     drop(connection);
-    let changed = persist_write_set(
-        pool,
-        write_set,
-        persistence,
-        content_persistence,
-        &versions,
-        blocker,
-    )
-    .await?;
+    let changed =
+        persist_write_set(pool, write_set, persistence, content_persistence, &versions).await?;
     assert_eq!(changed, BTreeSet::new());
     Ok(())
 }
@@ -287,13 +248,6 @@ async fn transaction_order_upserts_tags_deletes_and_rolls_back() {
         torrent_content(HASH_A, "movie", &["en"]),
         torrent_content(HASH_B, "music", &["fr", "en"]),
     ];
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let observed_before_delete = Arc::new(Mutex::new(false));
-    let blocker = RecordingBlocker {
-        pool: pool.clone(),
-        calls: Arc::clone(&calls),
-        observed_before_delete: Arc::clone(&observed_before_delete),
-    };
     let write_set = WriteSet {
         torrent_contents: rows.clone(),
         delete_ids: vec![format!("{HASH_A}:?:?:?")],
@@ -305,33 +259,19 @@ async fn transaction_order_upserts_tags_deletes_and_rolls_back() {
         ..WriteSet::default()
     };
 
-    let to_delete = ProcessTorrentParams {
-        info_hashes: ProtocolId::from_hex(HASH_C).unwrap().into(),
-        ..ProcessTorrentParams::default()
-    };
-    let read = load_writer_torrents(&pool, &to_delete)
+    persist_unchanged(&pool, &write_set, &metadata(&rows), &BTreeMap::new())
         .await
-        .expect("read the torrent to delete");
-    let target = DeleteTarget {
-        info_hash: HASH_C.parse().expect("an info hash"),
-        version: read[0].input_version.clone(),
-    };
+        .expect("persist supported write set");
 
-    persist_unchanged(
-        &pool,
-        &write_set,
-        &metadata(&rows),
-        &BTreeMap::new(),
-        &blocker,
-    )
-    .await
-    .expect("persist supported write set");
-
-    assert_eq!(
-        calls.lock().expect("calls mutex").as_slice(),
-        &[vec![target]]
-    );
-    assert!(*observed_before_delete.lock().expect("observation mutex"));
+    // Only the torrent that was deleted is blocked.
+    let hashes: [InfoHash; 3] =
+        [HASH_A, HASH_B, HASH_C].map(|hash| hash.parse().expect("an info hash"));
+    let mut connection = pool.acquire().await.expect("a connection");
+    let is_blocked = blocked(&mut connection, &hashes)
+        .await
+        .expect("ask the filter");
+    drop(connection);
+    assert_eq!(is_blocked, BTreeSet::from([hashes[2]]));
 
     let live = sqlx::query(
         "SELECT id, languages, episodes, seeders, leechers, \
@@ -420,7 +360,6 @@ async fn transaction_order_upserts_tags_deletes_and_rolls_back() {
         &rollback,
         &metadata(std::slice::from_ref(&rollback_row)),
         &BTreeMap::new(),
-        &blocker,
     )
     .await
     .expect_err("invalid tag must roll back the transaction");
@@ -543,13 +482,6 @@ async fn transaction_order_upserts_tags_deletes_and_rolls_back() {
         .first_key_value()
         .map(|(id, metadata)| (id.clone(), metadata.clone()))
         .expect("one runtime writer row");
-    let runtime_calls = Arc::new(Mutex::new(Vec::new()));
-    let runtime_observed = Arc::new(Mutex::new(false));
-    let runtime_blocker = RecordingBlocker {
-        pool: pool.clone(),
-        calls: Arc::clone(&runtime_calls),
-        observed_before_delete: Arc::clone(&runtime_observed),
-    };
     let writer_row_exists: bool =
         sqlx::query_scalar("SELECT EXISTS (SELECT FROM torrent_contents WHERE id = $1)")
             .bind(&writer_id)
@@ -565,7 +497,6 @@ async fn transaction_order_upserts_tags_deletes_and_rolls_back() {
         runtime_plan.write_set(),
         runtime_plan.persistence(),
         runtime_plan.content_persistence(),
-        &runtime_blocker,
     )
     .await
     .expect("seed the exact live writer projection");
@@ -598,7 +529,6 @@ async fn transaction_order_upserts_tags_deletes_and_rolls_back() {
         runtime_plan.write_set(),
         runtime_plan.persistence(),
         runtime_plan.content_persistence(),
-        &runtime_blocker,
     )
     .await
     .expect("exercise the conflict-update path over the sentinel");
@@ -634,7 +564,6 @@ async fn transaction_order_upserts_tags_deletes_and_rolls_back() {
         &stale_write_set,
         &metadata(&stale_write_set.torrent_contents),
         &BTreeMap::new(),
-        &runtime_blocker,
     )
     .await
     .expect("add a row that the write set does not have");
@@ -730,11 +659,6 @@ async fn attached_content_upserts_additive_associations_and_rolls_back_atomicall
         .expect("reset processor and attached content tables");
     seed_torrent(&pool, HASH_A, "attached A").await;
 
-    let blocker = RecordingBlocker {
-        pool: pool.clone(),
-        calls: Arc::new(Mutex::new(Vec::new())),
-        observed_before_delete: Arc::new(Mutex::new(false)),
-    };
     let first_content = attached_content("42", "Attached Title", None);
     let (write_set, torrent_persistence, content_persistence) =
         attached_inputs(HASH_A, &first_content);
@@ -743,7 +667,6 @@ async fn attached_content_upserts_additive_associations_and_rolls_back_atomicall
         &write_set,
         &torrent_persistence,
         &content_persistence,
-        &blocker,
     )
     .await
     .expect("persist new attached content");
@@ -809,7 +732,6 @@ async fn attached_content_upserts_additive_associations_and_rolls_back_atomicall
         &write_set,
         &torrent_persistence,
         &content_persistence,
-        &blocker,
     )
     .await
     .expect("exercise concurrent root conflict");
@@ -870,7 +792,6 @@ async fn attached_content_upserts_additive_associations_and_rolls_back_atomicall
         &write_set,
         &torrent_persistence,
         &content_persistence,
-        &blocker,
     )
     .await
     .expect_err("later torrent-content failure rolls back attached roots");
@@ -890,4 +811,85 @@ async fn attached_content_upserts_additive_associations_and_rolls_back_atomicall
         .execute(&pool)
         .await
         .expect("drop attached rollback function");
+}
+
+/// A job with many films writes them in groups, and what they share only after the last one. So somebody
+/// who has a film of a later group can write a collection, and they don't wait for each other.
+#[tokio::test]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at the exact disposable, fully migrated database"]
+async fn no_film_comes_after_the_first_collection() {
+    let database_url = std::env::var("BITMAGNET_PROCESSOR_TEST_DATABASE_URL")
+        .expect("BITMAGNET_PROCESSOR_TEST_DATABASE_URL");
+    let pool = PgPool::connect(&database_url).await.expect("connect");
+    let database_name = sqlx::query_scalar::<_, String>("SELECT current_database()")
+        .fetch_one(&pool)
+        .await
+        .expect("read disposable database sentinel");
+    assert_eq!(database_name, TEST_DATABASE_NAME);
+    sqlx::query("TRUNCATE torrent_contents, torrents, content, content_collections CASCADE")
+        .execute(&pool)
+        .await
+        .expect("empty the tables");
+
+    // One more than a group has.
+    let mut write_set = WriteSet::default();
+    let mut persistence = BTreeMap::new();
+    let mut content_persistence = BTreeMap::new();
+    for number in 0..=100 {
+        let info_hash = format!("{number:040x}");
+        seed_torrent(&pool, &info_hash, "a film").await;
+        let film = attached_content(&format!("{number:03}"), "A film", None);
+        let (one, its_persistence, its_content) = attached_inputs(&info_hash, &film);
+        write_set.contents.extend(one.contents);
+        write_set.torrent_contents.extend(one.torrent_contents);
+        persistence.extend(its_persistence);
+        content_persistence.extend(its_content);
+    }
+
+    let mut other = pool.begin().await.expect("begin");
+    sqlx::query(
+        "INSERT INTO content (type, source, id, title, created_at, updated_at, tsv) \
+         VALUES ('movie', 'tmdb', '100', 'The last one', now(), now(), '')",
+    )
+    .execute(&mut *other)
+    .await
+    .expect("write the last film");
+    let its_session: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *other)
+        .await
+        .expect("read its session");
+    let writes_the_collection = async {
+        // Asked outside of its transaction. In there, PostgreSQL keeps the list of sessions as it was
+        // the first time, and the job's can be a new one.
+        let is_waited_for = "SELECT EXISTS (SELECT FROM pg_stat_activity \
+             WHERE $1 = ANY (pg_blocking_pids(pid)))";
+        while !sqlx::query_scalar::<_, bool>(is_waited_for)
+            .bind(its_session)
+            .fetch_one(&pool)
+            .await
+            .expect("who waits")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        sqlx::query(
+            "INSERT INTO content_collections (type, source, id, name, created_at, updated_at) \
+             VALUES ('genre', 'tmdb', '7', 'Mystery', now(), now())",
+        )
+        .execute(&mut *other)
+        .await
+        .expect("write the collection of the job's films");
+        other.commit().await.expect("commit");
+    };
+    let job = persist_unchanged(&pool, &write_set, &persistence, &content_persistence);
+    // The job has to wait, or this would be about nothing.
+    let limit = std::time::Duration::from_secs(60);
+    let (job, ()) = tokio::time::timeout(limit, async { tokio::join!(job, writes_the_collection) })
+        .await
+        .expect("the job waits for the last film");
+    job.expect("the job goes on after the other");
+    let films: i64 = sqlx::query_scalar("SELECT count(*) FROM content_collections_content")
+        .fetch_one(&pool)
+        .await
+        .expect("count");
+    assert_eq!(films, 101);
 }

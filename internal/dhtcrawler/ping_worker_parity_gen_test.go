@@ -34,7 +34,7 @@ var updateDHTCrawlerPingWorkerParity = flag.Bool(
 	"rewrite the Rust DHT crawler ping-worker parity fixture",
 )
 
-const crawlerPingWorkerFixtureSHA256 = "8f845fd1384fd2c5ace51a3731186aacbe51f8633546c3d526b413fb3fb96fb8"
+const crawlerPingWorkerFixtureSHA256 = "966cced72e28e2b4aa605f97cd28dd8421bf7cc040dfbb7bb19f583230d4e719"
 
 var crawlerPingWorkerFixtureIDs = [...]string{
 	"production_factory_and_source_contract",

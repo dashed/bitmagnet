@@ -5,9 +5,11 @@
 //
 // A worker reads the torrents of its job, asks TMDB, and only then writes. It saves or deletes a
 // torrent only if nobody has written it since. The others go into a new job, and those that TMDB
-// failed or that are gone into another, both in the transaction that settles the old one.
-// same_torrent.spock compares this with other ways to treat such a job, and has the pair of Go and
-// Rust. What a late flush deletes is in delete_jobs.spock.
+// failed into another, both in the transaction that settles the old one. same_torrent.spock compares
+// this with other ways to treat such a job, and has the pair of Go and Rust.
+//
+// Whoever deletes a torrent here blocks its hash in the same transaction. So a worker that does not
+// find a torrent takes it for done (blocked_hashes.spock, sole_settlement.spock).
 //
 // The queue refuses a job if an identical one is active. If that one waits, it does the work. If a
 // worker has it, that worker may have read its torrents already. So whoever inserts a job then
@@ -55,7 +57,7 @@ struct Work {
     // What it saves or deletes, and what it puts back.
     good: Set<Torrent>,
     put_back: Set<Torrent>,
-    // What failed or was not there, if other torrents were.
+    // What failed, if other torrents did not.
     left: Set<Torrent>,
     // Whether the job fails for good.
     failed: Bool,
@@ -319,7 +321,12 @@ impl State {
 
     action reads(self, w: Worker) -> State {
         let job = one_of(self.free_jobs(w));
-        self.has_read(w, job, false)
+        Self {
+            ..self.has_read(w, job, false),
+            // Nothing is left of a torrent that is gone, so there is no match to replace. If it comes
+            // back, it is matched for the first time.
+            #owed: self.#owed - if job.rematch { self.gone } else { {} },
+        }
     }
 
     // The time for the job will be up before TMDB answers. It is asked about some torrent: one that
@@ -331,6 +338,7 @@ impl State {
         Self {
             ..self.has_read(w, job, true),
             timeouts: self.timeouts + 1,
+            #owed: self.#owed - if job.rematch { self.gone } else { {} },
         }
     }
 
@@ -339,7 +347,7 @@ impl State {
         Self {
             ..self,
             claimed: self.claimed.update(w, job),
-            step: self.step.update(w, if found == {} { AllFailed } else { Asking }),
+            step: self.step.update(w, if found == {} { Written } else { Asking }),
             work:
                 self.work.update(
                     w,
@@ -351,7 +359,7 @@ impl State {
                         good: {},
                         put_back: {},
                         left: {},
-                        failed: found == {},
+                        failed: false,
                         slow,
                     },
                 ),
@@ -372,8 +380,9 @@ impl State {
         }
     }
 
-    // The worker has its answers from TMDB, except for the torrents in `failed`. If it has none,
-    // the job fails. Otherwise it locks the others, compares them, and writes what is good.
+    // The worker has its answers from TMDB, except for the torrents in `failed`. If it has none and
+    // nothing of the job was done before, the job fails. Otherwise it locks the others, compares
+    // them, and writes what is good.
     action compares(self, w: Worker, failed: Set<Torrent>) -> State {
         require w in self.claimed.keys() && self.step[w] == Asking && (LATE || !self.work[w].slow);
         let work = self.work[w];
@@ -383,7 +392,7 @@ impl State {
         let job = self.claimed[w];
         let answered = work.read.keys() - failed;
         let failures = if failed == {} { self.failures } else { self.failures + 1 };
-        if answered == {} {
+        if failed == job.torrents {
             Self {
                 ..self,
                 failures,
@@ -415,7 +424,7 @@ impl State {
                             ..work,
                             good,
                             put_back,
-                            left: job.torrents - answered,
+                            left: failed,
                         }
                     ),
                 #needless: self.#needless | (put_back - excused),
@@ -528,7 +537,7 @@ impl State {
     }
 
     // The job is done, or has failed for good. If it is done, the torrents that had changed get a job
-    // that asks for the same, and so do those that failed or were not there. Whoever inserts an
+    // that asks for the same, and so do those that failed. Whoever inserts an
     // identical one meanwhile waits for this.
     action ends(self, w: Worker) -> State {
         require w in self.claimed.keys();
@@ -687,6 +696,58 @@ impl State {
         }
     }
 
+    // One history: as above, and the torrent that failed fails in the second run too. Then it must get
+    // a job of its own.
+    action next_to_a_second_failure(self) -> State {
+        any {
+            {
+                require self.asked == 0;
+                self.import({t for t: Torrent}, Show)
+            },
+            self.reads(First),
+            any t: Torrent {
+                {
+                    require self.rows[t] == {};
+                    self.compares(First, {t})
+                }
+            },
+            {
+                require self.failures == 2;
+                self.compares(First, {})
+            },
+            self.commits(First),
+            self.crashes_before_it_ends(First),
+            {
+                require self.crashes == 1;
+                self.ends(First)
+            },
+        }
+    }
+
+    // One history: one of two torrents is written after the worker has read them. The other one is
+    // saved, and the first gets a new job.
+    action next_to_a_change_beside_a_good_one(self) -> State {
+        any {
+            {
+                require self.asked == 0;
+                self.import({t for t: Torrent}, Show)
+            },
+            self.reads(First),
+            any t: Torrent {
+                {
+                    require First in self.claimed.keys();
+                    self.touch(t)
+                }
+            },
+            {
+                require self.touches == 1;
+                self.compares(First, {})
+            },
+            self.commits(First),
+            self.ends(First),
+        }
+    }
+
     // No rule: a model breaks it to show that it gets there. One torrent of the only job is saved,
     // the other has failed, and the worker was stopped before it ended the job.
     fn is_never_stopped_beside_a_failure(self) -> Bool {
@@ -794,6 +855,16 @@ model only_stopped_beside_a_failure {
     next = State::next_to_a_stop_beside_a_failure;
 }
 
+model fails_twice {
+    ..only_stopped_beside_a_failure;
+    next = State::next_to_a_second_failure;
+}
+
+model a_change_beside_a_good_one {
+    ..stale_results;
+    next = State::next_to_a_change_beside_a_good_one;
+}
+
 model a_slow_run {
     ..stale_results;
     const SOURCES = 0;
@@ -898,7 +969,7 @@ model ignores_hints_when_it_saves {
 }
 
 model bug_puts_all_back {
-    ..stale_results;
+    ..a_change_beside_a_good_one;
     const MISTAKE = PutsAllBack;
     expect = invariant(State::no_needless_rerun);
 }
@@ -923,7 +994,7 @@ model bug_drops_the_failed {
 
 // The same worker, which can only end the job after it was stopped once.
 model bug_drops_the_failed_after_a_stop {
-    ..only_stopped_beside_a_failure;
+    ..fails_twice;
     const MISTAKE = DropsTheFailed;
     expect = invariant(State::the_rows_are_current);
 }
@@ -950,6 +1021,13 @@ model bug_refused_beside_a_running_job {
     ..beside_a_running_job;
     const INSERT = Refused;
     expect = invariant(State::the_rows_are_current);
+}
+
+// For the test below. Without rules, so that only the real worker can refuse it.
+model never_compares {
+    ..a_change_beside_a_good_one;
+    const MISTAKE = NeverCompares;
+    invariants = [];
 }
 
 // drive-two-rust-workers.sh takes the steps with two real workers, which stop at each `Step`.
@@ -1001,11 +1079,25 @@ test a_job_beside_a_running_one {
     seeds = 3;
 }
 
+// Chance seldom finds what these two do. There is only one way through each of them, so one run is
+// enough.
+test a_torrent_that_fails_twice {
+    ..two_rust_workers;
+    model = fails_twice;
+    seeds = 1;
+}
+
+test a_changed_torrent_beside_a_good_one {
+    ..two_rust_workers;
+    model = a_change_beside_a_good_one;
+    seeds = 1;
+}
+
 // The real workers must not fit the broken models, or the steps above would not tell them from the
 // right one.
 test compares {
-    ..two_rust_workers;
-    model = bug_never_compares;
+    ..a_changed_torrent_beside_a_good_one;
+    model = never_compares;
     expect = diverges;
 }
 
@@ -1016,13 +1108,13 @@ test is_not_refused_in_silence {
 }
 
 test puts_back_only_what_changed {
-    ..two_rust_workers;
+    ..a_changed_torrent_beside_a_good_one;
     model = bug_puts_all_back;
     expect = diverges;
 }
 
 test queues_what_failed {
-    ..a_worker_that_is_stopped_beside_a_failure;
+    ..a_torrent_that_fails_twice;
     model = bug_drops_the_failed_after_a_stop;
     expect = diverges;
 }

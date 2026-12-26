@@ -15,9 +15,9 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/dht/client"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/dht/ktable"
-	"github.com/bitmagnet-io/bitmagnet/internal/protocol/dht/server"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/metainfo"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/metainfo/metainforequester"
+	"github.com/bitmagnet-io/bitmagnet/internal/protocol/outbound"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -348,18 +348,26 @@ func TestNodeStaysIfItWasNotAsked(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 
-			c, table := replyCrawler(replies{err: errors.New("no answer")})
+			// Nobody will ever ask a node whose address isn't public.
+			for _, forGood := range []error{errors.New("no answer"), outbound.ErrRefused} {
+				c, table := replyCrawler(replies{err: forGood})
 
-			go stage.run(ctx, c)
-			stage.send(c)
+				go stage.run(ctx, c)
+				stage.send(c)
 
-			select {
-			case <-table.got:
-			case <-time.After(time.Minute):
-				t.Error("the node was not dropped")
+				select {
+				case command := <-table.got:
+					switch command.(type) {
+					case ktable.DropNode, ktable.DropAddr:
+					default:
+						t.Errorf("unexpected %T after %q", command, forGood)
+					}
+				case <-time.After(time.Minute):
+					t.Errorf("the node was not dropped after %q", forGood)
+				}
 			}
 
-			c, table = replyCrawler(replies{err: server.ErrAddrBusy})
+			c, table := replyCrawler(replies{err: concurrency.ErrBusy})
 
 			go stage.run(ctx, c)
 			// There is one place, so the third is taken when the first is done.

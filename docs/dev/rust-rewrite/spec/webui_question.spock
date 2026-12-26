@@ -1,0 +1,726 @@
+// What a page of the web app shows while it asks the server something, and the person goes on
+// before the answer is there.
+//
+// Code: webui-react/src/api. `useQuestion` asks, `useChange` changes something, and client.ts sends
+// the requests. Search, files, paths, torrents and queue all ask through them.
+//
+// A page is at one question, for example a search with its filters and its page number. It waits for
+// one request at most. Until that has an answer, the page still shows the answer to the question
+// before, and says that it is busy. The server and the network can take any time, answer in another
+// order, or not at all.
+//
+// A change is sent once. If its answer is lost, nobody knows whether the server has done it, or still
+// will. The app says just that, and asks for everything again, as it does after a yes and after a no.
+//
+// While the JSON API is still growing, the server that delivers the page can list what the app shall ask
+// over it. All else goes over GraphQL, also what is on the list but not in this build of the app. That is
+// decided once, when the page is loaded. An error changes nothing about it.
+
+type Question;
+
+// All questions here are the same operation of the app, a search with different words.
+type Operation =
+    Asks
+    | Changes;
+
+type Transport =
+    GraphQl
+    | Json;
+
+// The lists that the page can come with, except for the empty one.
+const LISTS: Set<Set<Operation>>;
+// What this build of the app can send over JSON.
+const IN_THIS_BUILD: Set<Operation>;
+// How many requests the app may send in a run.
+const REQUESTS: Int;
+
+type Flaw =
+// A request goes on, although nobody wants its answer any more.
+    | NeverCancels
+    // The answer that comes last is shown, whatever it is the answer to.
+    | ShowsWhateverComes
+    // A request that began before a change is good enough after it.
+    | KeepsTheOldRequest
+    // A request has no time limit.
+    | WaitsForever
+    // Only a change that was answered with yes makes the pages ask again.
+    | AsksOnlyAfterAYes
+    // A change without an answer counts as not done.
+    | TakesSilenceForANo
+    // After an error, the app tries the other way.
+    | FallsBackToGraphQl
+    // A change without an answer is sent once more, the other way.
+    | SendsALostChangeTheOtherWay
+
+const FLAWS: Set<Flaw>;
+
+// What the app says about the last change.
+type End =
+    Done
+    | NotDone
+    | Unknown;
+
+// `nr`: the number of the request that brought it.
+struct Answer {
+    nr: Int,
+    of: Question,
+}
+
+struct State {
+    // What shall go over JSON.
+    list: Set<Operation>,
+    // What the page asks. `None`: it isn't open.
+    page: Option<Question>,
+    // What it shows.
+    shown: Option<Answer>,
+    has_error: Bool,
+    is_busy: Bool,
+    // The requests by their numbers: those that the app waits for, and those that it has given up,
+    // which the server can still answer.
+    open: Set<Int>,
+    late: Set<Int>,
+    sent: Int,
+    // What each request was about, and how it went.
+    asked: Seq<Question>,
+    went: Seq<Transport>,
+    // The last answer to each question, 0 if there is none.
+    known: Map<Question, Int>,
+    // Those of them that have to be asked again.
+    stale: Set<Question>,
+    failed: Set<Question>,
+    // The last question that this page had an answer to.
+    before: Option<Question>,
+    // The server was only busy. The app waits a moment, and then tries once more.
+    pauses: Bool,
+    tried: Bool,
+    // The app waits for the answer to a change.
+    is_changing: Bool,
+    // How the last change went, once for each time that it was sent.
+    change_went: Seq<Transport>,
+    // The server has it, and hasn't done it or said no yet. It can do it after the app has given up.
+    at_server: Bool,
+    is_done: Bool,
+    told: Option<End>,
+    // How many requests the server had got when the app stopped waiting for the last change.
+    changed_at: Int,
+}
+
+impl State {
+    action init() -> State {
+        Self {
+            list: {},
+            page: None,
+            shown: None,
+            has_error: false,
+            is_busy: false,
+            open: {},
+            late: {},
+            sent: 0,
+            asked: [],
+            went: [],
+            known: {q -> 0 for q: Question},
+            stale: {},
+            failed: {},
+            before: None,
+            pauses: false,
+            tried: false,
+            is_changing: false,
+            change_went: [],
+            at_server: false,
+            is_done: false,
+            told: None,
+            changed_at: 0,
+        }
+    }
+
+    // The page comes with a list.
+    action load(self, list: Set<Operation>) -> State {
+        require self.sent == 0 && self.list == {} && list in LISTS;
+        Self {
+            ..self,
+            list: list,
+        }
+    }
+
+    // ---- The person
+
+    // Another search, another page of it, another torrent.
+    action ask(self, q: Question) -> State {
+        require self.page != Some(q);
+        let s = Self {
+            ..self.given_up(),
+            page: Some(q),
+            has_error: q in self.failed,
+        };
+        if self.known[q] != 0 && !(q in self.stale) { s.seen() } else { s.with_request() }
+    }
+
+    // The same once more, after an answer or an error.
+    action again(self) -> State {
+        require self.page != None && !self.is_busy;
+        self.asked_again()
+    }
+
+    // The person deletes a torrent, for example.
+    action change(self) -> State {
+        require self.page != None && !self.is_changing;
+        Self {
+            ..self,
+            is_changing: true,
+            change_went: [self.way_of(Changes)],
+            at_server: true,
+            is_done: false,
+            told: None,
+        }
+    }
+
+    action leave(self) -> State {
+        require self.page != None;
+        Self {
+            ..self.given_up(),
+            page: None,
+            shown: None,
+            has_error: false,
+            before: None,
+        }
+    }
+
+    // ---- The server and the network
+
+    action answer(self, nr: Int) -> State {
+        require nr in self.open || nr in self.late;
+        let q = self.asked[nr - 1];
+        if nr in self.open {
+            let s = Self {
+                ..self,
+                open: self.open - {nr},
+                known: self.known.update(q, nr),
+                stale: self.stale - {q},
+                failed: self.failed - {q},
+            };
+            if self.page == Some(q) {
+                Self {
+                    ..s,
+                    has_error: false,
+                    is_busy: false,
+                    tried: false,
+                }.seen()
+            } else {
+                s
+            }
+        } else {
+            Self {
+                ..self,
+                late: self.late - {nr},
+                shown:
+                    if ShowsWhateverComes in FLAWS && self.page != None {
+                        Some(Answer { nr: nr, of: q })
+                    } else {
+                        self.shown
+                    },
+            }
+        }
+    }
+
+    // An error that stays the same if it is asked again.
+    action deny(self, nr: Int) -> State {
+        require nr in self.open || nr in self.late;
+        if nr in self.open {
+            Self {
+                ..self,
+                open: self.open - {nr},
+            }.failed()
+        } else {
+            Self {
+                ..self,
+                late: self.late - {nr},
+            }
+        }
+    }
+
+    // The server is busy for the moment, or the connection breaks.
+    action fail(self, nr: Int) -> State {
+        require nr in self.open || nr in self.late;
+        if nr in self.late {
+            Self {
+                ..self,
+                late: self.late - {nr},
+            }
+        } else if self.tried {
+            Self {
+                ..self,
+                open: self.open - {nr},
+            }.failed()
+        } else {
+            Self {
+                ..self,
+                open: self.open - {nr},
+                pauses: true,
+            }
+        }
+    }
+
+    action pause_ends(self) -> State {
+        require self.pauses;
+        Self {
+            ..self.with_request(),
+            pauses: false,
+            tried: true,
+        }
+    }
+
+    // The app has waited long enough.
+    action time_is_up(self) -> State {
+        require self.open != {} && !(WaitsForever in FLAWS);
+        Self {
+            ..self,
+            open: {},
+            late: self.late | self.open,
+        }.failed()
+    }
+
+    action do_change(self) -> State {
+        require self.at_server;
+        Self {
+            ..self,
+            at_server: false,
+            is_done: true,
+        }
+    }
+
+    action say_done(self) -> State {
+        require self.is_changing && self.is_done;
+        self.change_ended(Done)
+    }
+
+    action say_no(self) -> State {
+        require self.is_changing && self.at_server;
+        Self {
+            ..self,
+            at_server: false,
+        }.change_ended(NotDone)
+    }
+
+    // The connection breaks, something else answers, or the app has waited long enough.
+    action lose_the_end(self) -> State {
+        require self.is_changing;
+        if SendsALostChangeTheOtherWay in FLAWS && self.change_went.len() == 1 {
+            Self {
+                ..self,
+                change_went:
+                    self.change_went.push(
+                        if self.way_of(Changes) == Json { GraphQl } else { Json }
+                    ),
+                at_server: true,
+            }
+        } else {
+            self.change_ended(if TakesSilenceForANo in FLAWS { NotDone } else { Unknown })
+        }
+    }
+
+    // ---- What they have in common
+
+    fn way_of(self, operation: Operation) -> Transport {
+        if operation in self.list && operation in IN_THIS_BUILD { Json } else { GraphQl }
+    }
+
+    // The app asks for everything again, also after a no: the server can have done a part of it.
+    fn change_ended(self, end: End) -> State {
+        let s = Self {
+            ..self,
+            is_changing: false,
+            told: Some(end),
+            changed_at: self.sent,
+        };
+        if AsksOnlyAfterAYes in FLAWS && end != Done { s } else { s.all_asked_again() }
+    }
+
+    fn all_asked_again(self) -> State {
+        let s = Self {
+            ..self,
+            stale: {k for k: Question if self.known[k] != 0},
+        };
+        if KeepsTheOldRequest in FLAWS && self.is_busy && !self.has_an_answer() {
+            s
+        } else {
+            s.given_up().asked_again()
+        }
+    }
+
+    // Nobody waits for the request any more, nor for another try.
+    fn given_up(self) -> State {
+        Self {
+            ..self,
+            is_busy: false,
+            open: if NeverCancels in FLAWS { self.open } else { {} },
+            late: if NeverCancels in FLAWS { self.late } else { self.late | self.open },
+            pauses: false,
+            tried: false,
+        }
+    }
+
+    fn with_request(self) -> State {
+        match self.page {
+            None => self,
+            Some(q) => Self {
+                ..self,
+                is_busy: true,
+                open: self.open | {self.sent + 1},
+                sent: self.sent + 1,
+                asked: self.asked.push(q),
+                went:
+                    self.went.push(
+                        if FallsBackToGraphQl in FLAWS && self.pauses {
+                            GraphQl
+                        } else {
+                            self.way_of(Asks)
+                        },
+                    ),
+            }.seen(),
+        }
+    }
+
+    // An error over an answer stays until there is a newer one.
+    fn asked_again(self) -> State {
+        Self {
+            ..self,
+            has_error: self.has_error && self.has_an_answer(),
+        }.with_request()
+    }
+
+    fn failed(self) -> State {
+        match self.page {
+            None => self,
+            Some(q) => Self {
+                ..self,
+                has_error: true,
+                is_busy: false,
+                failed: if self.known[q] != 0 { self.failed | {q} } else { self.failed },
+                stale: if self.known[q] != 0 { self.stale | {q} } else { self.stale },
+                tried: false,
+            }.seen(),
+        }
+    }
+
+    fn has_an_answer(self) -> Bool {
+        match self.page {
+            None => false,
+            Some(q) => self.known[q] != 0,
+        }
+    }
+
+    // The page shows the answer to its question, or until there is one, the answer from before.
+    fn seen(self) -> State {
+        if self.has_an_answer() {
+            Self {
+                ..self,
+                shown: self.last_answer(self.page),
+                before: self.page,
+            }
+        } else {
+            Self {
+                ..self,
+                shown: if self.has_error { None } else { self.last_answer(self.before) },
+            }
+        }
+    }
+
+    fn last_answer(self, question: Option<Question>) -> Option<Answer> {
+        match question {
+            None => None,
+            Some(q) => Some(Answer { nr: self.known[q], of: q }),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any list in LISTS {
+                self.load(list)
+            },
+            any q: Question {
+                self.ask(q)
+            },
+            self.again(),
+            self.change(),
+            self.do_change(),
+            self.say_done(),
+            self.say_no(),
+            self.lose_the_end(),
+            self.leave(),
+            any nr in 1..=self.sent { self.answer(nr), self.deny(nr), self.fail(nr) },
+            self.pause_ends(),
+            self.time_is_up(),
+        }
+    }
+
+    // ---- Rules
+
+    fn waits_for_one_request(self) -> Bool {
+        self.open.len() <= 1
+    }
+
+    fn only_asks_what_the_page_wants(self) -> Bool {
+        all nr in self.open {
+            self.page == Some(self.asked[nr - 1])
+        }
+    }
+
+    // Unless the page says that it is busy or has an error, it shows the answer to its own question,
+    // and has asked for it after the last change had ended.
+    fn nothing_old_looks_new(self) -> Bool {
+        !self.is_busy
+        && !self.has_error
+        ==> match self.shown {
+            Some(answer) => self.page == Some(answer.of) && answer.nr > self.changed_at,
+            None => self.page == None,
+        }
+    }
+
+    // The app says yes or no only if that is so. No comes with the server's promise that it won't be.
+    fn says_what_is_so(self) -> Bool {
+        match self.told {
+            Some(Done) => self.is_done,
+            Some(NotDone) => !self.is_done && !self.at_server,
+            Some(Unknown) => true,
+            None => true,
+        }
+    }
+
+    // Also after an error.
+    fn asks_as_it_was_told(self) -> Bool {
+        all nr in 1..=self.sent {
+            self.went[nr - 1] == self.way_of(Asks)
+        }
+    }
+
+    // So never both ways, whatever became of it.
+    fn sends_a_change_once(self) -> Bool {
+        self.change_went == [] || self.change_went == [self.way_of(Changes)]
+    }
+
+    // A page that is busy waits for something that ends.
+    fn waits_for_something(self) -> Bool {
+        self.is_busy ==> self.open != {} || self.pauses
+    }
+
+    fn a_late_answer_changes_nothing(self, next: State) -> Bool {
+        !(self.late <= next.late)
+        ==> next.shown == self.shown
+        && next.has_error == self.has_error
+        && next.is_busy == self.is_busy
+        && next.sent == self.sent
+    }
+
+    // The answer that the app waits for is shown.
+    fn an_answer_in_time_is_shown(self, next: State) -> Bool {
+        all nr in self.open - next.open {
+            !(nr in next.late)
+            && !next.is_busy
+            && !next.has_error
+            ==> match next.shown {
+                Some(answer) => answer.nr == nr,
+                None => false,
+            }
+        }
+    }
+
+    // Also if the server never answers.
+    fn every_question_ends() -> Temporal {
+        leads_to(fn(s: State) { s.is_busy }, fn(s: State) { !s.is_busy })
+    }
+
+    fn every_change_ends() -> Temporal {
+        leads_to(fn(s: State) { s.is_changing }, fn(s: State) { s.told != None })
+    }
+
+    fn is_short(self) -> Bool {
+        self.sent <= REQUESTS
+    }
+
+    // For the models that are only there for the tests on the real client. `spock check` then takes
+    // all states for one and stops, but a test doesn't.
+    fn is_only_for_tests(self) -> Bool {
+        true
+    }
+}
+
+model question {
+    type Question = {A, B, C};
+    const LISTS = {};
+    const IN_THIS_BUILD = {};
+    const REQUESTS = 4;
+    const FLAWS = {};
+    init = State::init;
+    next = State::next;
+    constraints = [State::is_short];
+    invariants = [
+        State::waits_for_one_request,
+        State::only_asks_what_the_page_wants,
+        State::nothing_old_looks_new,
+        State::says_what_is_so,
+        State::waits_for_something,
+        State::asks_as_it_was_told,
+        State::sends_a_change_once,
+    ];
+    step_properties = [
+        State::a_late_answer_changes_nothing,
+        State::an_answer_in_time_is_shown,
+    ];
+    symmetry = [Question];
+    deadlock = false;
+}
+
+// The way of a request changes nothing about the rest, so this can look at fewer of them.
+model both_ways {
+    ..question;
+    const LISTS = {{Asks}, {Changes}, {Asks, Changes}};
+    const IN_THIS_BUILD = {Asks, Changes};
+    const REQUESTS = 3;
+}
+
+model every_question_ends {
+    ..question;
+    type Question = {A, B};
+    const REQUESTS = 4;
+    invariants = [];
+    step_properties = [];
+    symmetry = [];
+    properties = [
+        State::every_question_ends,
+        State::every_change_ends,
+    ];
+    fairness = [
+        weakly_fair(fn(s: State) { s.time_is_up() }),
+        weakly_fair(fn(s: State) { s.pause_ends() }),
+        weakly_fair(fn(s: State) { s.lose_the_end() }),
+    ];
+}
+
+model bug_never_cancels {
+    ..question;
+    const FLAWS = {NeverCancels};
+    expect = invariant(State::waits_for_one_request);
+}
+
+model bug_shows_whatever_comes {
+    ..question;
+    const FLAWS = {ShowsWhateverComes};
+    step_properties = [];
+    expect = invariant(State::nothing_old_looks_new);
+}
+
+// As it was with GraphQL, and as React Query does it by itself.
+model before_a_change_keeps_the_old_request {
+    ..question;
+    const FLAWS = {KeepsTheOldRequest};
+    expect = invariant(State::nothing_old_looks_new);
+}
+
+// As it was before a change had an unknown end.
+model before_only_a_yes_asks_again {
+    ..question;
+    const FLAWS = {AsksOnlyAfterAYes};
+    expect = invariant(State::nothing_old_looks_new);
+}
+
+model before_silence_was_a_no {
+    ..question;
+    const FLAWS = {TakesSilenceForANo};
+    expect = invariant(State::says_what_is_so);
+}
+
+model bug_waits_forever {
+    ..every_question_ends;
+    const FLAWS = {WaitsForever};
+    expect = property(State::every_question_ends);
+}
+
+model bug_falls_back_to_graphql {
+    ..both_ways;
+    const FLAWS = {FallsBackToGraphQl};
+    expect = invariant(State::asks_as_it_was_told);
+}
+
+model bug_sends_a_lost_change_the_other_way {
+    ..both_ways;
+    const FLAWS = {SendsALostChangeTheOtherWay};
+    expect = invariant(State::sends_a_change_once);
+}
+
+// What the real client is checked against below. It can't send a change over JSON yet.
+model driven {
+    ..both_ways;
+    const IN_THIS_BUILD = {Asks};
+    constraints = [];
+    symmetry = [];
+    view = State::is_only_for_tests;
+}
+
+// The real client, with React Query and React, in a page without a browser.
+test real_client {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-webui-question.sh";
+    seeds = 100;
+    steps = 40;
+    disabled_every = 5;
+    coverage = strict;
+    expect = ok;
+}
+
+// Broken on purpose, with edits in the real source. `webui-react/scripts/drive.mjs` lists them.
+test bug_never_cancels_a_request {
+    ..real_client;
+    args = ["never-cancels"];
+    expect = diverges;
+}
+
+test before_an_old_answer_counts_after_a_change {
+    ..real_client;
+    args = ["keeps-the-old-request"];
+    expect = diverges;
+}
+
+test before_only_a_yes_asks_again_for_real {
+    ..real_client;
+    args = ["asks-only-after-a-yes"];
+    expect = diverges;
+}
+
+test before_silence_was_a_no_for_real {
+    ..real_client;
+    args = ["takes-silence-for-a-no"];
+    expect = diverges;
+}
+
+test bug_falls_back_to_graphql_for_real {
+    ..real_client;
+    args = ["falls-back-to-graphql"];
+    expect = diverges;
+}
+
+test bug_sends_a_lost_change_the_other_way_for_real {
+    ..real_client;
+    args = ["sends-a-lost-change-the-other-way"];
+    expect = diverges;
+}
+
+test bug_has_no_time_limit {
+    ..real_client;
+    args = ["has-no-time-limit"];
+    expect = refused_enabled;
+}
+
+// A page that asks by itself and shows each answer when it comes.
+test bug_the_last_answer_wins {
+    ..real_client;
+    args = ["last-answer-wins"];
+    expect = diverges;
+}
+
+test bug_refuses_everything {
+    ..real_client;
+    args = ["refuses-everything"];
+    expect = refused_enabled;
+}

@@ -1,25 +1,21 @@
 import type { ChangeEvent, FormEvent } from "react";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate, useSearch } from "@tanstack/react-router";
 import { useTranslation } from "react-i18next";
 
+import { type FileItem, useQuestion } from "../../api";
 import { ListSkeleton } from "../../components/ListSkeleton";
 import { QueryError } from "../../components/QueryError";
 import { useToast } from "../../components/toast";
-import { execute } from "../../graphql/client";
-import { FileSearchDocument } from "../../graphql/generated/graphql";
-import type { FileSearchInput, FileSearchQuery } from "../../graphql/generated/graphql";
 import { formatFileSize } from "../../utils/filesize";
 import { formatRelativeTime } from "../../utils/relativeTime";
 import {
   FILE_ORDER_OPTIONS,
   PAGE_SIZE_OPTIONS,
   getDefaultDescending,
-  getFileSearchSort,
+  getFileSearch,
   isFileOrderField,
   parseTorrentSearchParams,
-  sizeToBytes,
   stringifyTorrentSearchParams,
   updateQuery,
 } from "../searchParams";
@@ -27,16 +23,10 @@ import type { TorrentSearchState } from "../searchParams";
 import searchStyles from "../SearchPage.module.css";
 import styles from "./SearchModeViews.module.css";
 
-type FileSearchItem = FileSearchQuery["torrentContent"]["fileSearch"]["items"][number];
-
-const EMPTY_FILE_ITEMS: FileSearchItem[] = [];
+const EMPTY_FILE_ITEMS: FileItem[] = [];
 
 function fileOptionRequiresQuery(option: (typeof FILE_ORDER_OPTIONS)[number]) {
   return "requiresQuery" in option && option.requiresQuery;
-}
-
-function getOffset(page: number, limit: number) {
-  return Math.max(0, page - 1) * limit;
 }
 
 function getAppLoadMs() {
@@ -49,37 +39,23 @@ function getAppLoadMs() {
   return Math.round(nav.loadEventEnd - nav.startTime);
 }
 
-function getFileSearchInput(search: TorrentSearchState): FileSearchInput {
-  return {
-    limit: search.limit,
-    maxSize: sizeToBytes(search.maxSize, search.maxSizeUnit),
-    minSize: sizeToBytes(search.minSize, search.minSizeUnit),
-    offset: getOffset(search.page, search.limit),
-    query: search.query || undefined,
-    sort: getFileSearchSort(search),
-    totalCount: true,
-  };
-}
-
 function getPeerCount(value: number | null | undefined) {
   return value ?? 0;
 }
 
-function getTorrentTitle(item: FileSearchItem) {
-  return item.torrentContent.title.trim() || item.torrentContent.torrent.name;
+function getTorrentTitle({ torrent }: FileItem) {
+  return torrent.title.trim() || torrent.name;
 }
 
 export default function FileSearchView() {
   const routeSearch = useSearch({ from: "/" });
   const search = useMemo(() => parseTorrentSearchParams(routeSearch), [routeSearch]);
   const [draftQuery, setDraftQuery] = useState(search.query);
-  const fetchMsRef = useRef<number | null>(null);
   const navigate = useNavigate({ from: "/" });
   const notify = useToast();
   const { i18n, t } = useTranslation();
   const locale = i18n.resolvedLanguage ?? i18n.language;
   const appLoadMs = useMemo(() => getAppLoadMs(), []);
-  const input = useMemo(() => getFileSearchInput(search), [search]);
 
   useEffect(() => {
     setDraftQuery(search.query);
@@ -160,21 +136,17 @@ export default function FileSearchView() {
   }
 
   const hasQuery = search.query.trim().length > 0;
-  const { data, error, isError, isFetching, isPending, isSuccess, refetch } = useQuery({
-    enabled: hasQuery,
-    placeholderData: keepPreviousData,
-    queryFn: async ({ signal }) => {
-      const startedAt = performance.now();
-      const response = await execute(FileSearchDocument, { input }, signal);
+  const {
+    answer: result,
+    error,
+    isError,
+    isFetching,
+    isPending,
+    isSuccess,
+    refetch,
+    tookMs,
+  } = useQuestion("searchFiles", getFileSearch(search), { enabled: hasQuery, keepPrevious: true });
 
-      fetchMsRef.current = Math.round(performance.now() - startedAt);
-
-      return response;
-    },
-    queryKey: ["fileSearch", input],
-  });
-
-  const result = data?.torrentContent.fileSearch;
   const items = result?.items ?? EMPTY_FILE_ITEMS;
   const hasResults = items.length > 0;
   const isBusy = hasQuery && (isPending || isFetching);
@@ -239,13 +211,13 @@ export default function FileSearchView() {
                 {search.query ? search.query : t("fileSearch.browseEyebrow")}
               </p>
               <h2 className={styles["title"]}>
-                {result.totalCountIsEstimate
-                  ? t("fileSearch.resultsCountEstimate", { count: result.totalCount })
-                  : t("fileSearch.resultsCount", { count: result.totalCount })}
+                {result.total.isEstimate
+                  ? t("fileSearch.resultsCountEstimate", { count: result.total.count })
+                  : t("fileSearch.resultsCount", { count: result.total.count })}
               </h2>
-              {fetchMsRef.current !== null ? (
+              {tookMs !== undefined ? (
                 <p className={styles["latency"]}>
-                  {t("search.fetchedIn", { ms: fetchMsRef.current.toLocaleString(locale) })}
+                  {t("search.fetchedIn", { ms: tookMs.toLocaleString(locale) })}
                   {appLoadMs !== null
                     ? " \u00b7 " + t("search.appLoadedIn", { ms: appLoadMs.toLocaleString(locale) })
                     : null}
@@ -258,15 +230,11 @@ export default function FileSearchView() {
             <ul className={styles["resultList"]}>
               {items.map((item) => {
                 const title = getTorrentTitle(item);
-                const seeders = getPeerCount(item.torrentContent.seeders).toLocaleString(locale);
-                const leechers = getPeerCount(item.torrentContent.leechers).toLocaleString(locale);
-                const updated = formatRelativeTime(
-                  item.torrentContent.updatedAt,
-                  undefined,
-                  locale,
-                );
-                const lastSeen = item.torrentContent.dhtLastSeenAt
-                  ? formatRelativeTime(item.torrentContent.dhtLastSeenAt, undefined, locale)
+                const seeders = getPeerCount(item.torrent.seeders).toLocaleString(locale);
+                const leechers = getPeerCount(item.torrent.leechers).toLocaleString(locale);
+                const updated = formatRelativeTime(item.torrent.updatedAt, undefined, locale);
+                const lastSeen = item.torrent.dhtLastSeenAt
+                  ? formatRelativeTime(item.torrent.dhtLastSeenAt, undefined, locale)
                   : null;
 
                 return (
@@ -276,7 +244,7 @@ export default function FileSearchView() {
                         <p className={styles["pathText"]}>{item.path}</p>
                         <Link
                           className={styles["torrentLink"]}
-                          params={{ infoHash: item.torrentContent.infoHash }}
+                          params={{ infoHash: item.infoHash }}
                           to="/torrents/$infoHash"
                         >
                           {title}
@@ -289,9 +257,7 @@ export default function FileSearchView() {
                         <button
                           aria-label={t("search.copyMagnetLink", { title })}
                           className={styles["copyButton"]}
-                          onClick={() =>
-                            void handleCopyMagnet(item.torrentContent.torrent.magnetUri)
-                          }
+                          onClick={() => void handleCopyMagnet(item.torrent.magnetUri)}
                           type="button"
                         >
                           {t("search.copyMagnet")}

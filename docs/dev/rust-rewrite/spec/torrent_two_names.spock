@@ -2,7 +2,7 @@
 // once, under the hash that comes first.
 //
 // Code: runInfoHashTriage (internal/dhtcrawler/infohash_triage.go) and runPersistTorrents
-// (internal/dhtcrawler/persist.go).
+// (internal/dhtcrawler/persist.go) in Go, info_hash_triage.rs and save_filter.rs of bitmagnet-dht-crawler in Rust.
 //
 // What a node names is one hash. That it belongs to a torrent that we have is known from the row of that torrent, which
 // has both hashes. That somebody has deleted the torrent under its other hash is only known once the metadata is here.
@@ -10,6 +10,8 @@
 
 type Torrent;
 
+// In Rust, what the save blocks is written at once. In Go it waits in memory for the next write.
+const BLOCKS_AT_ONCE: Bool;
 // What the code did before.
 const TRIAGE_KNOWS_ONE_NAME: Bool;
 const SAVES_WHAT_IS_BLOCKED_UNDER_ANOTHER_NAME: Bool;
@@ -171,13 +173,21 @@ impl State {
             rows: (self.rows | saved) - now_blocked,
             incomplete: self.incomplete - saved - now_blocked,
             waiting: {},
-            blocked_in_memory: self.blocked_in_memory | (now_blocked - self.blocked),
+            blocked: if BLOCKS_AT_ONCE { self.blocked | now_blocked } else { self.blocked },
+            blocked_in_memory:
+                if BLOCKS_AT_ONCE {
+                    {}
+                } else {
+                    self.blocked_in_memory | (now_blocked - self.blocked)
+                },
             #lost_a_row: self.#lost_a_row || self.rows & now_blocked != {},
             #last: None,
         }
     }
 
     // The batch is lost, or the database refuses it. Then we have none of it, so asking again is not in vain.
+    // Go loses it whenever the database fails. In Rust it waits for the database, and is only lost if the process ends
+    // meanwhile: that is `crash` in crawler_save.spock, with the rule no_torrent_is_lost_while_nothing_can_be_saved.
     action fails_to_save(self) -> State {
         require self.waiting != {};
         Self {
@@ -358,6 +368,7 @@ impl State {
 
 model two_names {
     type Torrent = {a, b};
+    const BLOCKS_AT_ONCE = false;
     const TRIAGE_KNOWS_ONE_NAME = false;
     const SAVES_WHAT_IS_BLOCKED_UNDER_ANOTHER_NAME = false;
     const SAVES_IT_UNDER_BOTH = false;
@@ -399,6 +410,21 @@ model wrong_filter {
 model wrong_about_a_row {
     ..wrong_filter;
     next = State::step_with_a_wrong_answer_about_a_row;
+}
+
+model blocked_at_once {
+    ..two_names;
+    const BLOCKS_AT_ONCE = true;
+}
+
+model blocked_at_once_with_a_wrong_filter {
+    ..wrong_filter;
+    const BLOCKS_AT_ONCE = true;
+}
+
+model blocked_at_once_and_wrong_about_a_row {
+    ..wrong_about_a_row;
+    const BLOCKS_AT_ONCE = true;
 }
 
 // So that the rules are about something.
@@ -469,7 +495,7 @@ model bug_skips_everything {
     expect = invariant(State::what_we_do_not_have_is_asked_for);
 }
 
-// ---- The real triage, the real save and the real list of blocked hashes, on PostgreSQL
+// ---- The real triage, the real save and the real list of blocked hashes, on PostgreSQL. First in Go.
 
 test real_crawler {
     model = two_names;
@@ -526,4 +552,48 @@ test bug_real_crawler_refuses_everything {
     ..real_crawler;
     args = ["refuses-everything"];
     expect = refused_enabled;
+}
+
+// The same in Rust.
+
+test real_rust_crawler {
+    ..real_crawler;
+    model = blocked_at_once;
+    entry = "docs/dev/rust-rewrite/spec/drive-two-names-rust.sh";
+}
+
+test real_rust_crawler_with_a_wrong_filter {
+    ..real_crawler_with_a_wrong_filter;
+    model = blocked_at_once_with_a_wrong_filter;
+    entry = "docs/dev/rust-rewrite/spec/drive-two-names-rust.sh";
+}
+
+test real_rust_crawler_with_a_wrong_answer_about_a_row {
+    ..real_crawler_with_a_wrong_answer_about_a_row;
+    model = blocked_at_once_and_wrong_about_a_row;
+    entry = "docs/dev/rust-rewrite/spec/drive-two-names-rust.sh";
+}
+
+test bug_real_rust_crawler_knows_one_name {
+    ..bug_real_crawler_knows_one_name;
+    model = blocked_at_once;
+    entry = "docs/dev/rust-rewrite/spec/drive-two-names-rust.sh";
+}
+
+test bug_real_rust_crawler_asks_about_one_name {
+    ..bug_real_crawler_asks_about_one_name;
+    model = blocked_at_once;
+    entry = "docs/dev/rust-rewrite/spec/drive-two-names-rust.sh";
+}
+
+test bug_real_rust_crawler_blocks_although_there_is_a_row {
+    ..bug_real_crawler_blocks_although_there_is_a_row;
+    model = blocked_at_once_and_wrong_about_a_row;
+    entry = "docs/dev/rust-rewrite/spec/drive-two-names-rust.sh";
+}
+
+test bug_real_rust_crawler_refuses_everything {
+    ..bug_real_crawler_refuses_everything;
+    model = blocked_at_once;
+    entry = "docs/dev/rust-rewrite/spec/drive-two-names-rust.sh";
 }

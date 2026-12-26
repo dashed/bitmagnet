@@ -124,6 +124,7 @@ func newTransactionParityServer(ids []string, socket *transactionParitySocket) *
 		queryTimeout: time.Minute,
 		queries:      make(map[string]pendingQuery),
 		idIssuer:     &scriptedIssuer{ids: ids},
+		pass:         anywhere,
 		logger:       zap.NewNop().Sugar(),
 	}
 	socket.server = s

@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use bitmagnet_campaign::prelude::*;
 use bitmagnet_fts::{Tsvector, TsvectorWeight};
-use ephyra::prelude::*;
 use sqlx::PgPool;
 
 /// The words that names and files are made of. Many torrents have one in common, so searches find
@@ -218,6 +218,56 @@ impl Database {
             ],
             words: words.map(str::to_owned).collect(),
             size: torrent.size,
+        }
+    }
+}
+
+impl Database {
+    /// Always the same, whenever and wherever. No two values of a facet have the same name, because
+    /// neither server says which of them comes first.
+    pub(crate) fn fixed() -> Self {
+        let extra = (0..12).map(|at: usize| {
+            let name = WORDS[at + 1];
+            let (name, files) = match at % 4 {
+                0 => (format!("{name} {at}"), Files::Unknown),
+                1 => (format!("{name}.{at}.mkv"), Files::Single),
+                2 => {
+                    let files = vec![format!("{name}/{at}.mkv"), format!("{name}/{at}.srt")];
+                    (format!("{name}_{at}"), Files::Several(files))
+                }
+                _ => (format!("ubuntu {name}"), Files::TooMany(1000)),
+            };
+            let kind = match at % 5 {
+                0 => Ok(1),
+                1 => Err(Some("tv_show")),
+                2 => Err(None),
+                3 => Err(Some("ebook")),
+                _ => Err(Some("movie")),
+            };
+            let mut torrent = Torrent::plain(&name, files).with_sources(&[0, 1, 2][..at % 4]);
+            torrent.size = SIZES[at % SIZES.len()];
+            torrent.tags = TAGS[..at % 3].iter().copied().collect();
+            for (source, row) in &mut torrent.sources {
+                row.seeders = (source % 2 == 0).then_some(at as u32);
+                row.leechers = at.is_multiple_of(2).then_some(3);
+                row.published_at = Some(TIMES[at % 7]);
+                row.seen = at as u32;
+            }
+            let content = &mut torrent.contents[0];
+            content.kind = kind;
+            content.languages = LANGUAGES[..at % 3].iter().copied().collect();
+            content.resolution = at.is_multiple_of(2).then_some(RESOLUTIONS[at % 3]);
+            content.source = at.is_multiple_of(3).then_some(VIDEO_SOURCES[at / 3 % 3]);
+            content.seeders = (!at.is_multiple_of(4)).then_some(at as u32 / 2);
+            content.leechers = (!at.is_multiple_of(3)).then_some(at as u32);
+            content.published_at = TIMES[at % 7];
+            torrent
+        });
+        Self {
+            films: vec![[0].into(), [0, 1].into()],
+            torrents: std::iter::once(Torrent::with_one_value_each())
+                .chain(extra)
+                .collect(),
         }
     }
 }

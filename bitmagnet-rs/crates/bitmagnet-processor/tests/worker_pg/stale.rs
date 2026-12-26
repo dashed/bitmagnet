@@ -6,13 +6,11 @@
 
 use std::time::Instant;
 
-use bitmagnet_blocking::{input_versions, UnchangedTorrents};
+use bitmagnet_blocking::{input_versions, UnchangedTorrents, Written};
 use sqlx::PgConnection;
 use tokio::sync::oneshot;
 
-use super::deletes::{
-    changes, half_broken_tmdb, left, seed_before, waiting_manager, Change, HASH_DOOMED,
-};
+use super::deletes::{changes, half_broken_tmdb, left, seed_before, Change, HASH_DOOMED};
 use super::*;
 
 /// A torrent like [`HASH_DOOMED`], but with a name that is not banned.
@@ -204,10 +202,8 @@ async fn a_job_does_not_wait_for_whoever_writes_one_of_its_torrents() {
             }
             let before = rows().await;
             let id = enqueue_raw_at(&pool, &payload_of(&[HASH_DOOMED, HASH_LOCAL]), 10).await;
-            // A flush does wait for the writer, so this job has none.
-            let blocker = Arc::new(waiting_manager(&pool).await);
             let tmdb = half_broken_tmdb();
-            let worker = tmdb_worker_blocking_with(&pool, &tmdb, 1, sole_config(), None, blocker);
+            let worker = tmdb_worker_with(&pool, &tmdb, 1, sole_config());
             let mut hold = outside.begin().await.expect("begin a write");
             change.make(&mut hold).await;
 
@@ -375,8 +371,7 @@ async fn a_busy_torrent_is_left_alone_for_a_while() {
             }
             stop.send(()).expect("the worker still runs");
         };
-        let (stopped, ()) = tokio::join!(run, write);
-        stopped.unwrap();
+        tokio::join!(run, write);
         assert_eq!(left(HASH_FOUND).await.associations, 1);
         assert_eq!(queue_job_count(&pool).await, 1 + i64::from(is_busy));
         asked.push(tmdb.count("query="));
@@ -446,8 +441,6 @@ async fn only_what_is_written_is_locked_and_no_more_than_it_takes() {
         let held = UnchangedTorrents::begin(&pool, &save, &delete)
             .await
             .expect("lock");
-        let to_save: &[_] = if saves { &[kept] } else { &[] };
-        assert_eq!(held.to_save(), to_save);
 
         for (name, sql) in WRITERS {
             for (info_hash, gets_in) in [(HASH_A, lets_in.contains(&name)), (HASH_B, true)] {
@@ -472,7 +465,17 @@ async fn only_what_is_written_is_locked_and_no_more_than_it_takes() {
                 }
             }
         }
-        assert_eq!(held.commit().await.expect("commit"), [changed]);
+        let (saved, deleted) = if saves {
+            (vec![kept], Vec::new())
+        } else {
+            (Vec::new(), vec![kept])
+        };
+        let written = Written {
+            saved,
+            deleted,
+            changed: vec![changed],
+        };
+        assert_eq!(held.commit().await.expect("commit"), written);
         let left: Vec<_> = (input_versions(&mut connection, &[kept, changed]).await)
             .expect("read the versions")
             .into_keys()

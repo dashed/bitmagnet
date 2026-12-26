@@ -42,6 +42,8 @@ none in the original project. [FORK_WORKFLOW.md](FORK_WORKFLOW.md) has the steps
 - Use model checking for critical stateful protocols.
 - Connect specifications to actual production implementations.
 - Retain integration coverage for external boundaries.
+- Compile a branch on GitHub before its full run, and only the crates that
+  you name: `gh workflow run compile.yml --ref BRANCH -f crates="A B"`.
 - Replace redundant verification when equivalent or stronger
   evidence exists.
 

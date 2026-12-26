@@ -12,6 +12,7 @@ bendy.workspace = true
 bitmagnet-bloom = { path = "../bitmagnet-bloom" }
 bitmagnet-common = { path = "../bitmagnet-common" }
 bitmagnet-routing-tree = { path = "../bitmagnet-routing-tree" }
+fastrand.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 md-5.workspace = true
@@ -22,6 +23,7 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+bitmagnet-campaign = { path = "../bitmagnet-campaign" }
 serde_json.workspace = true
 sha2 = "0.10"
 tokio = { workspace = true, features = ["test-util"] }
@@ -29,3 +31,9 @@ tracing-subscriber.workspace = true
 
 [lints]
 workspace = true
+
+# A program that `spock test` talks to on stdin and stdout.
+[[test]]
+name = "dht_drive"
+path = "tests/dht_drive.rs"
+harness = false

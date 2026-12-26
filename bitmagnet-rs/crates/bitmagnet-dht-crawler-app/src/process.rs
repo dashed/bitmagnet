@@ -8,8 +8,8 @@ use crate::{register_writer_metrics, writer_http_router};
 
 /// Connects to PostgreSQL, checks its schema, binds the UDP socket and builds the crawler.
 ///
-/// The work ends well if a stop from outside ended each part of it in order and the list of blocked
-/// torrents was saved. Whatever way it ends, the log says how much the database had not saved.
+/// The work ends well if a stop from outside ended each part of it in order. Whatever way it ends, the
+/// log says how much the database had not saved.
 ///
 /// # Errors
 ///
@@ -28,8 +28,6 @@ pub async fn crawl(projection: DhtCrawlerAppProjection, start: &mut Start) -> an
     let closes = pool.clone();
     start.close_at_the_end("the PostgreSQL pool", async move { closes.close().await });
 
-    // The handles that nobody takes here could finalize the list of blocked torrents once more. That
-    // must not happen: after an error the first try may have been committed all the same.
     let (supervisor, _) = DhtCrawlerPipelineSupervisor::start(projection, &pool).await?;
     tracing::info!(dht_addr = %supervisor.local_addr(), "listening to the DHT");
     let observability = supervisor.observability_handle();

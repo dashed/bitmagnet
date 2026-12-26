@@ -11,7 +11,7 @@ use std::collections::HashSet;
 
 use sqlx::{PgPool, Row};
 
-use crate::error::Result;
+use crate::error::{DbError, Result};
 
 /// The exact read-only query used to obtain Goose's ordered version history.
 ///
@@ -27,7 +27,7 @@ pub const GOOSE_VERSION_HISTORY_SQL: &str = "SELECT id, version_id, is_applied\
 /// their own.
 ///
 /// It is not a requirement: each program states the version it needs.
-pub const NEWEST_MIGRATION: i64 = 43;
+pub const NEWEST_MIGRATION: i64 = 44;
 
 /// The migration version Goose considers to be the current applied head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -98,6 +98,39 @@ pub fn assert_goose_applied_head(
         }),
         None => Err(GooseHeadMismatch::Missing { required }),
     }
+}
+
+/// Why a program can't work with a database.
+#[derive(Debug, thiserror::Error)]
+pub enum PgAdmissionError {
+    /// The required migration version is not meaningful.
+    #[error("required Goose migration version must be positive, got {required}")]
+    InvalidRequiredVersion {
+        /// Version required by the caller.
+        required: i64,
+    },
+    /// Reading Goose's effective applied head failed.
+    #[error("could not read the applied Goose migration head: {0}")]
+    Read(#[source] DbError),
+    /// The effective applied head is absent or different.
+    #[error("database failed the exact Goose migration-head assertion: {0}")]
+    Head(#[source] GooseHeadMismatch),
+}
+
+/// Lets a program start only if its database has exactly the migration that its deployment names.
+///
+/// This never creates the Goose table and never applies or rolls back a migration.
+pub async fn admit_pg(
+    pool: &PgPool,
+    required: i64,
+) -> std::result::Result<GooseAppliedHead, PgAdmissionError> {
+    if required <= 0 {
+        return Err(PgAdmissionError::InvalidRequiredVersion { required });
+    }
+    let actual = read_goose_applied_head(pool)
+        .await
+        .map_err(PgAdmissionError::Read)?;
+    assert_goose_applied_head(actual, required).map_err(PgAdmissionError::Head)
 }
 
 fn project_applied_head(
@@ -222,5 +255,16 @@ mod tests {
             assert_goose_applied_head(None, 33),
             Err(GooseHeadMismatch::Missing { required: 33 })
         );
+    }
+
+    #[tokio::test]
+    async fn invalid_required_version_fails_before_database_access() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/bitmagnet")
+            .expect("lazy PostgreSQL pool");
+        assert!(matches!(
+            admit_pg(&pool, 0).await,
+            Err(PgAdmissionError::InvalidRequiredVersion { required: 0 })
+        ));
     }
 }

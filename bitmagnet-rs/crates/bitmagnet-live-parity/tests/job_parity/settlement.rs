@@ -8,7 +8,6 @@
 //! Nothing here is taken from the worker's receipts.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 use std::sync::Mutex;
 
 use bitmagnet_commit_trace::process_torrent::{
@@ -66,15 +65,8 @@ impl Fate {
     }
 }
 
-/// The worker can commit a deletion apart from the rest, and in the model both
-/// are one step.
-pub(crate) const DELETES: &str = "the worker deletes a torrent";
-
 /// In the model, what becomes of a torrent does not depend on others.
-const FARES_OTHERWISE: &str = "a child fares otherwise after its neighbours";
-
-/// Why the model has no words for a job.
-pub(crate) const EXCLUSIONS: [&str; 2] = [DELETES, FARES_OTHERWISE];
+pub(crate) const FARES_OTHERWISE: &str = "a child fares otherwise after its neighbours";
 
 /// What must become of a scenario's job.
 pub(crate) struct Expected {
@@ -86,9 +78,9 @@ pub(crate) struct Expected {
     /// What Go leaves for the torrents that the worker does not refuse, if the job
     /// is split: after one job for them, or after a job for each.
     pub(crate) others: Option<Run>,
-    /// One of [`EXCLUSIONS`], if the model has no words for what must happen.
+    /// Whether the model has no words for what must happen: [`FARES_OTHERWISE`].
     /// Everything else about the job is still checked.
-    pub(crate) excluded: Option<&'static str>,
+    pub(crate) excluded: bool,
 }
 
 /// What Go makes of a torrent that has a job to itself.
@@ -130,7 +122,7 @@ fn part(row: &Value, column: &str) -> String {
 }
 
 /// What the job that has just run filed the torrent under.
-fn filed(committed: &Committed, hash: &str) -> Option<String> {
+pub(crate) fn filed(committed: &Committed, hash: &str) -> Option<String> {
     let rows = committed["torrent_contents"].iter().map(|row| parsed(row));
     let mut new = rows
         .filter(|row| row["info_hash"] == format!("\\x{hash}") && row["updated_at"] == "now")
@@ -158,7 +150,7 @@ impl Sides {
             torrents: Vec::new(),
             queues: Vec::new(),
             others: None,
-            excluded: None,
+            excluded: false,
         };
         // Beside Go, one refused torrent is enough, whatever the others are.
         let alone: BTreeMap<&String, Alone> = if !sole && !refused.is_empty() {
@@ -219,9 +211,6 @@ impl Sides {
         } else {
             Fate::Split
         };
-        if [Fate::Processed, Fate::Split].contains(&expected.fate) && hashes.iter().any(deleted) {
-            expected.excluded = Some(DELETES);
-        }
         let accepted = hashes.iter().filter(|hash| !refused.contains(*hash));
         let accepted: Vec<String> = accepted.cloned().collect();
         match expected.fate {
@@ -245,9 +234,7 @@ impl Sides {
                 let after = self.run_go_on(scenario, &jobs);
                 for torrent in expected.torrents.iter_mut().filter(|_| clash) {
                     let filed = filed(&after.committed, &torrent.info_hash);
-                    if expected.excluded.is_none() && filed.is_some() != torrent.content.is_some() {
-                        expected.excluded = Some(FARES_OTHERWISE);
-                    }
+                    expected.excluded |= filed.is_some() != torrent.content.is_some();
                     torrent.content = filed;
                 }
                 expected.others = Some(after);
@@ -344,7 +331,7 @@ pub(crate) enum Objection {
     /// Tables that a job with this end leaves alone.
     Wrote(BTreeSet<String>),
     /// After the queued jobs ran too, the rows are not Go's.
-    After(String),
+    After { reason: String, shown: String },
     /// The model does not allow what was committed.
     Model {
         refusal: Refusal,
@@ -352,20 +339,39 @@ pub(crate) enum Objection {
     },
 }
 
-impl fmt::Display for Objection {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Model { refusal, lines } => {
-                writeln!(
-                    f,
-                    "the model refuses line {}: {:?}",
-                    refusal.line, refusal.reason
-                )?;
-                write!(f, "{}\nthe run:\n{}", refusal.report, lines.join("\n"))
+impl Objection {
+    /// The same for a generated campaign.
+    pub(crate) fn refusal(&self) -> bitmagnet_campaign::Refusal {
+        let reason = match self {
+            Self::Reply {
+                expected, found, ..
+            } => {
+                format!("the job is {}, not {}", found.label(), expected.label())
             }
-            Self::After(differences) => write!(f, "after the queued jobs:\n{differences}"),
-            other => write!(f, "{other:#?}"),
-        }
+            Self::Contradicted(_) => {
+                "the worker says one thing, and the database shows another".into()
+            }
+            Self::NoWords(_) => "a commit that no job leads to".into(),
+            Self::Job(_) => "the row of the job is wrong".into(),
+            Self::Queue { .. } => "other jobs are queued".into(),
+            Self::Wrote(tables) => {
+                let tables: Vec<&str> = tables.iter().map(String::as_str).collect();
+                format!("it wrote to {}", tables.join(", "))
+            }
+            Self::After { reason, .. } => format!("after the queued jobs: {reason}"),
+            Self::Model { refusal, .. } => format!("the model refuses it: {:?}", refusal.reason),
+        };
+        let shown = match self {
+            Self::After { shown, .. } => shown.clone(),
+            Self::Model { refusal, lines } => format!(
+                "line {}: {}\nthe run:\n{}",
+                refusal.line,
+                refusal.report,
+                lines.join("\n")
+            ),
+            other => format!("{other:#?}"),
+        };
+        bitmagnet_campaign::Refusal::new(reason, shown)
     }
 }
 
@@ -378,10 +384,7 @@ pub(crate) struct Settled {
     pub(crate) fate: Fate,
     pub(crate) run: Run,
     pub(crate) objections: Vec<Objection>,
-    /// Why Spock was not asked. A deletion has to happen for that: a worker that
-    /// skips it gets an answer.
-    pub(crate) left_out: Option<&'static str>,
-    /// Spock's answer.
+    /// Spock's answer, unless it was not asked: [`FARES_OTHERWISE`].
     pub(crate) verdict: Option<Verdict>,
 }
 
@@ -446,14 +449,14 @@ impl Sides {
             .expect("record the jobs");
         let mut objections = Vec::new();
         if around.commit_fails && split {
-            self.fail_a_commit(&mut recorder, expected, poll, &mut objections);
+            self.fail_a_commit(&mut recorder, poll, &mut objections);
         }
 
         let before = jobs(&recorder);
         let (fate, text) = poll()
             .expect("poll the queue")
             .expect("the worker did not claim the job");
-        let known = self.record(&mut recorder, reply(Some(fate)), expected, &mut objections);
+        let known = self.record(&mut recorder, reply(Some(fate)), &mut objections);
         let run = Run {
             error: self.error_of(&job, fate),
             committed: self.runtime.block_on(store::read(&self.rust_db, &job)),
@@ -503,7 +506,6 @@ impl Sides {
             fate,
             run,
             objections,
-            left_out: expected.excluded.filter(|_| verdict.is_none()),
             verdict,
         }
     }
@@ -513,7 +515,6 @@ impl Sides {
         &self,
         recorder: &mut Recorder,
         reply: Reply,
-        expected: &Expected,
         objections: &mut Vec<Objection>,
     ) -> BTreeSet<String> {
         match self.runtime.block_on(recorder.polled(reply)) {
@@ -528,12 +529,9 @@ impl Sides {
                 objections.push(Objection::Contradicted(poll));
                 BTreeSet::new()
             }
-            Err(RecordError::DeletionNotCovered { .. }) if expected.excluded == Some(DELETES) => {
-                BTreeSet::new()
-            }
             // The commit that has no words was judged when it came.
             Err(RecordError::NotWhole) => BTreeSet::new(),
-            Err(error @ (RecordError::Row { .. } | RecordError::DeletionNotCovered { .. })) => {
+            Err(error @ RecordError::Row { .. }) => {
                 objections.push(Objection::NoWords(error.to_string()));
                 BTreeSet::new()
             }
@@ -565,7 +563,6 @@ impl Sides {
     fn fail_a_commit(
         &self,
         recorder: &mut Recorder,
-        expected: &Expected,
         poll: &dyn Fn() -> Polled,
         objections: &mut Vec<Objection>,
     ) {
@@ -581,7 +578,7 @@ impl Sides {
         self.outside("DROP FUNCTION no_commit() CASCADE");
         let error = outcome.expect_err("the settle fails");
         assert!(error.contains("the settle does not commit"), "{error}");
-        self.record(recorder, Reply::Failed, expected, objections);
+        self.record(recorder, Reply::Failed, objections);
         if *recorder.image() != before {
             objections.push(Objection::Job(vec!["written by a rollback".to_owned()]));
         }
@@ -614,7 +611,6 @@ impl Sides {
             self.record(
                 recorder,
                 reply(polled.as_ref().map(|(fate, _)| *fate)),
-                expected,
                 objections,
             );
             if polled.is_none() || !objections.is_empty() {
@@ -628,8 +624,11 @@ impl Sides {
             ..go.clone()
         };
         let differences = differences(&without_jobs(go), &without_jobs(&rust));
-        if !differences.is_empty() {
-            objections.push(Objection::After(differences));
+        if let Err(refusal) = bitmagnet_campaign::Refusal::of(differences) {
+            objections.push(Objection::After {
+                reason: refusal.reason().to_owned(),
+                shown: refusal.to_string(),
+            });
         }
     }
 
@@ -652,7 +651,7 @@ impl Sides {
             (None, observer)
         });
         *self.observer.lock().expect("the observer") = Some(observer);
-        let recording = recorded.filter(|_| expected.excluded != Some(FARES_OTHERWISE))?;
+        let recording = recorded.filter(|_| !expected.excluded)?;
         let checker = &self.models[usize::from(scenario.job.sole)];
         let mut checker = checker.lock().expect("Spock failed earlier");
         let verdict = checker.read(&recording);

@@ -1,29 +1,28 @@
 //! The real worker's loop, driven through generated schedules and checked
 //! against `docs/dev/rust-rewrite/spec/worker_loop/WorkerLoop.tla`.
 //!
-//! Ephyra picks the jobs, which flushes fail, and the step at which SIGTERM
-//! arrives. The worker runs on PostgreSQL, stops, and starts again. Everystate
+//! Ephyra picks the jobs, whether someone else has the filter of blocked torrents
+//! for too long, and the step at which SIGTERM arrives. The worker runs on PostgreSQL, stops, and starts again. Everystate
 //! then says whether the model allows the run that was recorded, and Ephyra
 //! shrinks a schedule whose run it refuses.
 //!
 //! `EVERYSTATE` names the binary (default: `everystate` on the path). A refused
 //! run stays in the directory that the failure names.
 
-use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::OnceLock;
 use std::time::Instant;
 
-use bitmagnet_blocking::BlockingError;
-use bitmagnet_processor::{BlockingManager, BoxError, DeleteTarget, WorkerLiveness};
-use ephyra::prelude::*;
-use ephyra::{gens, TestResult};
-use futures::future::BoxFuture;
+use bitmagnet_blocking::blocked;
+use bitmagnet_campaign::everystate::Model;
+use bitmagnet_campaign::prelude::gens;
+use bitmagnet_campaign::prelude::*;
+use bitmagnet_campaign::{assert_seen, Refusal, Seen as Labels};
+use bitmagnet_processor::WorkerLiveness;
 use serde_json::json;
 use tokio::sync::Notify;
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
+use super::deletes::{allow, refuse};
 use super::*;
 
 const CHECK_INTERVAL: Duration = Duration::from_millis(40);
@@ -39,15 +38,17 @@ enum Job {
     Blocks,
     /// Deletes and blocks its only torrent.
     Deletes,
+    /// The same, but PostgreSQL refuses the deletion.
+    Fails,
     /// Has a hint that this worker abstains from.
     Refused,
     Plain,
 }
 
 impl Job {
-    /// Whether it is one of the model's blocking jobs.
-    fn blocks(self) -> bool {
-        matches!(self, Self::Blocks | Self::Deletes)
+    /// Whether it is one of the model's jobs that delete.
+    fn deletes(self) -> bool {
+        matches!(self, Self::Blocks | Self::Deletes | Self::Fails)
     }
 }
 
@@ -56,11 +57,8 @@ impl Job {
 struct Schedule {
     jobs: Vec<Job>,
     max_excluded: usize,
-    /// Flush between any two steps, rather than never.
-    timed_flush: bool,
-    /// Which blocks and timed flushes fail, by their order in the run.
-    failures: Vec<usize>,
-    last_flush_fails: bool,
+    /// Someone else has the filter's lock until the worker is started again.
+    filter_locked: bool,
     /// SIGTERM arrives in or after this kind of step, once it has come this many
     /// times. Without one, it arrives when the queue is done.
     stop: Option<(&'static str, usize)>,
@@ -68,21 +66,14 @@ struct Schedule {
     grace: bool,
 }
 
-const STOPS: &[&str] = &[
-    "SawClaim",
-    "SawBlock",
-    "SawFlushStart",
-    "SawFlushStart",
-    "SawFlush",
-    "SawSettle",
-    "SawRefusal",
-];
+const STOPS: &[&str] = &["SawClaim", "SawClaim", "SawSettle", "SawRefusal"];
 
 fn schedule(g: &mut Source) -> Schedule {
     let jobs = gens::vec(gens::pick_from(vec![
         Job::Plain,
         Job::Blocks,
         Job::Deletes,
+        Job::Fails,
         Job::Refused,
         Job::Refused,
     ]))
@@ -90,9 +81,7 @@ fn schedule(g: &mut Source) -> Schedule {
     Schedule {
         jobs: g.draw(&jobs),
         max_excluded: g.int(1..=3usize),
-        timed_flush: g.bool(),
-        failures: g.draw(&gens::vec(gens::int(0..=5usize)).len(0..=4)),
-        last_flush_fails: g.bool_with(0.2),
+        filter_locked: g.bool_with(0.3),
         stop: g
             .bool_with(0.7)
             .then(|| (*g.pick(STOPS), g.int(1..=3usize))),
@@ -112,15 +101,9 @@ fn shrink(
             visit(smaller)?;
         }
     }
-    for at in 0..schedule.failures.len() {
-        let mut smaller = schedule.clone();
-        smaller.failures.remove(at);
-        visit(smaller)?;
-    }
     for change in [
         |s: &mut Schedule| s.stop = None,
-        |s: &mut Schedule| s.last_flush_fails = false,
-        |s: &mut Schedule| s.timed_flush = false,
+        |s: &mut Schedule| s.filter_locked = false,
         |s: &mut Schedule| s.grace = true,
         |s: &mut Schedule| s.max_excluded = 1,
     ] {
@@ -145,8 +128,6 @@ struct Seen {
     /// Whether that is its only end, the exclusion list being too short.
     endless: bool,
     stopped: bool,
-    /// Whether the loop knows of the stop.
-    told: bool,
     /// Whether a claimed job has not ended yet, and when one last did.
     busy: bool,
     ended_at: Option<Instant>,
@@ -203,7 +184,10 @@ impl Recorder {
             "claimed process_torrent job" => "SawClaim",
             "process_torrent job processed" => "SawSettle",
             "process_torrent job failed; retry scheduled" => "SawFailure",
-            "abstaining from unsupported process_torrent job" => "SawRefusal",
+            "abstaining from unsupported process_torrent job"
+            | "abstaining from a process_torrent job whose deletion has waited too long for a lock" => {
+                "SawRefusal"
+            }
             _ => return,
         };
         let mut state = serde_json::Map::new();
@@ -223,12 +207,8 @@ impl Recorder {
             seen.busy = action == "SawClaim";
             seen.ids.iter().position(|id| id == job_id)
         };
-        // A blocking job that was abandoned after its flush finds its torrent
-        // gone when it runs again, and queues a job for it. The model
-        // has no such job.
-        if let Some(job) = job {
-            self.saw(action, json!([job + 1]), state);
-        }
+        let job = job.expect("a job of this run");
+        self.saw(action, json!([job + 1]), state);
     }
 
     fn phase(&self) -> &'static str {
@@ -236,28 +216,34 @@ impl Recorder {
         liveness.as_ref().expect("the worker").phase().label()
     }
 
-    /// The blocking jobs whose torrent has been deleted.
-    async fn gone(&self) -> Value {
-        let mut gone = Vec::new();
-        for (job, banned) in self.banned.iter().enumerate() {
-            if let Some(banned) = banned {
-                if !torrent_exists(&self.pool, banned).await {
-                    gone.push(job + 1);
-                }
-            }
-        }
-        json!(gone)
-    }
-
-    async fn saw_with_torrents(&self, action: &str, params: Value, phase: Option<&str>) {
-        // The step is recorded before anything is awaited: a job that is cut off
-        // here has taken it all the same. Its line then lacks the torrents.
-        let phase = phase.map(|phase| ("loop".to_owned(), json!(phase)));
-        let line = self.saw(action, params, phase.into_iter().collect());
-        let gone = self.gone().await;
-        self.seen.lock().expect("seen lock").lines[line]["state"]["gone"] = gone;
-        // Let the loop notice a stop here, inside the step.
-        tokio::time::sleep(Duration::from_millis(5)).await;
+    /// The jobs whose torrent has been deleted, and so blocked.
+    async fn deleted(&self) -> Value {
+        // Both in one snapshot: a job that was abandoned may still commit.
+        let mut transaction = (self.pool)
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .await
+            .expect("begin");
+        let there: Vec<String> =
+            sqlx::query_scalar("SELECT encode(info_hash, 'hex') FROM torrents")
+                .fetch_all(&mut *transaction)
+                .await
+                .expect("read the torrents");
+        let banned = |job: usize| self.banned[job].as_ref();
+        let jobs = || (0..self.banned.len()).filter(|job| banned(*job).is_some());
+        let hash = |job: usize| -> InfoHash { banned(job).unwrap().parse().expect("a hash") };
+        let hashes: Vec<InfoHash> = jobs().map(hash).collect();
+        let blocked = blocked(&mut transaction, &hashes)
+            .await
+            .expect("ask the filter");
+        let deleted: Vec<usize> = jobs()
+            .filter(|job| !there.contains(banned(*job).unwrap()))
+            .collect();
+        let is_blocked: Vec<usize> = jobs().filter(|job| blocked.contains(&hash(*job))).collect();
+        assert_eq!(
+            deleted, is_blocked,
+            "a torrent is deleted if and only if it is blocked"
+        );
+        json!(deleted.iter().map(|job| job + 1).collect::<Vec<_>>())
     }
 
     /// The first step at which the queue has nothing left to do, or the stop.
@@ -265,25 +251,18 @@ impl Recorder {
         loop {
             let _ = tokio::time::timeout(Duration::from_millis(10), self.stop.notified()).await;
             // It idles only after a claim that found nothing, which may take longer
-            // than `QUIET`. A flush that failed is tried again.
+            // than `QUIET`.
             let idle = self.phase() == bitmagnet_processor::WorkerPhase::Idle.label();
             let mut seen = self.seen.lock().expect("seen lock");
-            let last = seen.lines.last();
-            let failed = last.is_some_and(|line| line["action"] == "SawFlushFail");
             let quiet = seen.ended_at.is_some_and(|at| at.elapsed() >= QUIET);
-            let over = quiet && idle && !failed && !seen.busy && !seen.endless;
+            let over = quiet && idle && !seen.busy && !seen.endless;
             if over && !seen.stopped {
                 Self::stop_now(&mut seen);
             }
             if seen.stopped {
-                seen.told = true;
                 return;
             }
         }
-    }
-
-    fn told(&self) -> bool {
-        self.seen.lock().expect("seen lock").told
     }
 }
 
@@ -311,125 +290,23 @@ impl<S: tracing::Subscriber> Layer<S> for Recorded {
 
 struct Recorded(Arc<Recorder>);
 
-/// The real blocking manager. Some of its flushes find no `bloom_filters`
-/// table, so they fail in PostgreSQL, after the torrents' deletion.
-struct Watched {
-    recorder: Arc<Recorder>,
-    manager: PersistentBlockingManager,
-    failures: Vec<usize>,
-    /// Whether the flush after the stop fails.
-    last_flush_fails: bool,
-    /// How that flush went.
-    last_flush: Mutex<Option<BlockingFinalizeOutcome>>,
-    calls: AtomicUsize,
-    /// Whether `bloom_filters` is out of the way.
-    away: Arc<tokio::sync::Mutex<bool>>,
-}
-
-impl Watched {
-    /// Move the filter's table away, or back. On its own task: a job that is cut
-    /// off here must not leave it half done.
-    async fn set_away(&self, away: bool) {
-        let (pool, is_away) = (self.recorder.pool.clone(), Arc::clone(&self.away));
-        tokio::spawn(async move {
-            let mut is_away = is_away.lock().await;
-            if *is_away == away {
-                return;
-            }
-            let rename = if away {
-                "ALTER TABLE bloom_filters RENAME TO bloom_filters_away"
-            } else {
-                "ALTER TABLE bloom_filters_away RENAME TO bloom_filters"
-            };
-            sqlx::query(rename)
-                .execute(&pool)
-                .await
-                .expect("rename the filter's table");
-            *is_away = away;
-        })
-        .await
-        .expect("the renaming task");
-    }
-
-    async fn run<T>(&self, fails: bool, call: impl Future<Output = T>) -> T {
-        self.set_away(fails).await;
-        call.await
-    }
-
-    fn next_fails(&self) -> bool {
-        let call = self.calls.fetch_add(1, Ordering::Relaxed);
-        self.failures.contains(&call)
-    }
-}
-
-impl BlockingManager for Watched {
-    fn block<'a>(&'a self, targets: &'a [DeleteTarget]) -> BoxFuture<'a, Result<(), BoxError>> {
-        Box::pin(async move {
-            let named = targets.first().map(|target| target.info_hash.to_string());
-            let job = self
-                .recorder
-                .banned
-                .iter()
-                .position(|banned| *banned == named)
-                .expect("a blocking job of this run")
-                + 1;
-            let phase = self.recorder.phase();
-            let blocked = self
-                .run(
-                    self.next_fails(),
-                    BlockingManager::block(&self.manager, targets),
-                )
-                .await;
-            let action = if blocked.is_ok() {
-                "SawBlock"
-            } else {
-                "SawBlockFail"
-            };
-            self.recorder
-                .saw_with_torrents(action, json!([job]), Some(phase))
-                .await;
-            self.set_away(false).await;
-            blocked
-        })
-    }
-}
-
-#[async_trait]
-impl BlockingFinalizer for Watched {
-    async fn finalize(&self) -> Result<BlockingFinalizeOutcome, BlockingError> {
-        // After a stop only the last flush starts, which the run's exit reports.
-        if self.recorder.told() {
-            let outcome = self
-                .run(self.last_flush_fails, self.manager.finalize())
-                .await;
-            *self.last_flush.lock().expect("outcome lock") = outcome.as_ref().ok().copied();
-            return outcome;
-        }
-        let phase = self.recorder.phase();
-        self.recorder
-            .saw_with_torrents("SawFlushStart", json!([]), Some(phase))
-            .await;
-        let outcome = self.run(self.next_fails(), self.manager.finalize()).await;
-        let (action, params) = match &outcome {
-            Ok(outcome) => ("SawFlush", json!([flushed_hashes(*outcome)])),
-            Err(_) => ("SawFlushFail", json!([])),
-        };
-        self.recorder.saw_with_torrents(action, params, None).await;
-        self.set_away(false).await;
-        outcome
-    }
-}
-
 async fn seed(pool: &PgPool, jobs: &[Job]) -> (Vec<String>, Vec<Option<String>>) {
     reset(pool).await;
+    refuse(
+        pool,
+        "DELETE ON torrents",
+        "encode(OLD.info_hash, 'hex') LIKE 'fa%'",
+    )
+    .await;
     let store = QueueStore::new(pool.clone());
     let (mut ids, mut banned) = (Vec::new(), Vec::new());
     for (number, job) in jobs.iter().enumerate() {
-        let (hash, kept) = (format!("ab{number:038x}"), format!("cd{number:038x}"));
+        let prefix = if *job == Job::Fails { "fa" } else { "ab" };
+        let (hash, kept) = (format!("{prefix}{number:038x}"), format!("cd{number:038x}"));
         ids.push(match job {
             Job::Blocks => enqueue_blocking_job(pool, &hash, &kept).await,
-            Job::Plain | Job::Refused | Job::Deletes => {
-                let name = if *job == Job::Deletes {
+            Job::Plain | Job::Refused | Job::Deletes | Job::Fails => {
+                let name = if job.deletes() {
                     BANNED_NAME
                 } else {
                     "Synthetic Story.m4b"
@@ -441,7 +318,7 @@ async fn seed(pool: &PgPool, jobs: &[Job]) -> (Vec<String>, Vec<Option<String>>)
                 enqueue(&store, &supported_params(&[&hash])).await
             }
         });
-        banned.push(job.blocks().then_some(hash));
+        banned.push(job.deletes().then_some(hash));
     }
     sqlx::query(
         "UPDATE queue_jobs SET run_after = clock_timestamp() - interval '1 hour' \
@@ -454,18 +331,21 @@ async fn seed(pool: &PgPool, jobs: &[Job]) -> (Vec<String>, Vec<Option<String>>)
     (ids, banned)
 }
 
-/// The rows and the filter that the worker left, as the model sees them.
+/// The rows that the worker left, as the model sees them.
 async fn left_behind(recorder: &Recorder) -> serde_json::Map<String, Value> {
-    // The server may still be finishing what an abandoned job sent it.
+    // The server may still be finishing what an abandoned job sent it. Whoever only
+    // holds the filter's lock is not at work.
+    let deadline = Instant::now() + Duration::from_secs(60);
     while sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS (SELECT FROM pg_stat_activity \
          WHERE datname = current_database() AND backend_type = 'client backend' \
-           AND state <> 'idle' AND pid <> pg_backend_pid())",
+           AND state = 'active' AND pid <> pg_backend_pid())",
     )
     .fetch_one(&recorder.pool)
     .await
     .expect("read what the server does")
     {
+        assert!(Instant::now() < deadline, "the server is still at work");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let ids = recorder.seen.lock().expect("seen lock").ids.clone();
@@ -477,25 +357,9 @@ async fn left_behind(recorder: &Recorder) -> serde_json::Map<String, Value> {
             other => other.to_owned(),
         });
     }
-    let fresh = PersistentBlockingManager::new(recorder.pool.clone());
-    let mut filter = Vec::new();
-    for (job, banned) in recorder.banned.iter().enumerate() {
-        if let Some(banned) = banned {
-            let hash: InfoHash = banned.parse().expect("info hash");
-            if fresh
-                .filter(&[hash])
-                .await
-                .expect("read the filter")
-                .is_empty()
-            {
-                filter.push(job + 1);
-            }
-        }
-    }
     serde_json::Map::from_iter([
         ("status".to_owned(), json!(status)),
-        ("filter".to_owned(), json!(filter)),
-        ("gone".to_owned(), recorder.gone().await),
+        ("deleted".to_owned(), recorder.deleted().await),
     ])
 }
 
@@ -522,39 +386,30 @@ async fn record(schedule: &Schedule) -> Vec<Value> {
         tracing_subscriber::registry().with(Recorded(Arc::clone(&recorder))),
     );
     tracing::callsite::rebuild_interest_cache();
+    let mut filter = None;
+    if schedule.filter_locked {
+        filter = Some(lock_the_filter(&pool).await);
+        recorder.saw("SawLock", json!([]), serde_json::Map::new());
+    }
     for again in [false, true] {
         if again {
+            if let Some(holder) = filter.take() {
+                holder.rollback().await.expect("free the filter");
+                recorder.saw("SawFree", json!([]), serde_json::Map::new());
+            }
             {
                 let mut seen = recorder.seen.lock().expect("seen lock");
-                (seen.stop, seen.stopped, seen.told) = (None, false, false);
+                (seen.stop, seen.stopped) = (None, false);
                 seen.last_step = seen.lines.len() + MAX_STEPS;
                 (seen.busy, seen.ended_at) = (false, Some(Instant::now()));
             }
             recorder.saw("SawStart", json!([]), serde_json::Map::new());
         }
         // A new process has a new pool. The recorder reads through its own.
-        let pool = connect().await;
-        let watched = Arc::new(Watched {
-            recorder: Arc::clone(&recorder),
-            // Its own operations flush only on the first block.
-            manager: PersistentBlockingManager::with_max_flush_wait(
-                pool.clone(),
-                Duration::from_secs(3_600),
-            ),
-            failures: if again {
-                vec![]
-            } else {
-                schedule.failures.clone()
-            },
-            last_flush_fails: schedule.last_flush_fails && !again,
-            last_flush: Mutex::new(None),
-            calls: AtomicUsize::new(0),
-            away: Arc::default(),
-        });
+        let pool = impatient_pool().await;
         let worker = ProcessTorrentWorker::new(
             QueueStore::new(pool.clone()),
             Materializer::from_core().expect("compile embedded classifier"),
-            watched.clone(),
             ProcessTorrentWorkerConfig {
                 check_interval: CHECK_INTERVAL,
                 abstain_cooloff: Duration::from_secs(3_600),
@@ -566,35 +421,20 @@ async fn record(schedule: &Schedule) -> Vec<Value> {
                 },
                 ..ProcessTorrentWorkerConfig::default()
             },
-        )
-        .with_blocking_flush(
-            watched.clone(),
-            if schedule.timed_flush {
-                Duration::from_millis(1)
-            } else {
-                Duration::from_secs(3_600)
-            },
         );
         *recorder.liveness.lock().expect("liveness lock") = Some(worker.liveness());
-        let exit = tokio::time::timeout(
+        tokio::time::timeout(
             Duration::from_secs(60),
             worker.run_until(recorder.until_stopped()),
         )
         .await
         .expect("the worker stops when told");
-        let last_flush = watched.last_flush.lock().expect("outcome lock").take();
-        assert_eq!(exit.is_ok(), last_flush.is_some(), "{exit:?}");
-        let result = match last_flush {
-            Some(BlockingFinalizeOutcome::NothingPending) => json!(["nothing", 0]),
-            Some(outcome) => json!(["flushed", flushed_hashes(outcome)]),
-            None => json!(["failed", 0]),
-        };
         drop(worker);
         pool.close().await;
-        watched.set_away(false).await;
         let state = left_behind(&recorder).await;
-        recorder.saw("SawExit", result, state);
+        recorder.saw("SawExit", json!([]), state);
     }
+    allow(&pool).await;
     let lines = recorder.seen.lock().expect("seen lock").lines.clone();
     lines
 }
@@ -603,15 +443,8 @@ fn spec_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/dev/rust-rewrite/spec/worker_loop")
 }
 
-/// Whether the model allows the run, or why not and where the run was kept.
-fn conforms(schedule: &Schedule, run: &[Value]) -> Result<(), String> {
-    static RUNS: OnceLock<PathBuf> = OnceLock::new();
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let runs = RUNS.get_or_init(|| {
-        std::env::temp_dir().join(format!("bitmagnet-worker-loop-{}", std::process::id()))
-    });
-    let dir = runs.join(NEXT.fetch_add(1, Ordering::Relaxed).to_string());
-    std::fs::create_dir_all(&dir).expect("create the run's directory");
+/// Whether the model allows the run.
+fn conforms(schedule: &Schedule, run: &[Value]) -> Result<(), Refusal> {
     let numbers = |kind: fn(Job) -> bool| {
         let jobs = schedule.jobs.iter().enumerate();
         let of_kind: Vec<String> = jobs
@@ -621,48 +454,24 @@ fn conforms(schedule: &Schedule, run: &[Value]) -> Result<(), String> {
         format!("{{{}}}", of_kind.join(", "))
     };
     let config = format!(
-        "INIT TraceInit\nNEXT TraceNext\nCONSTANTS\n Blocking = {}\n Stuck = {}\n Plain = {}\n \
-         MaxExcluded = {}\n ForgetsOldest = FALSE\n NoTimedFlush = FALSE\n NoFinalFlush = FALSE\n \
-         DropsFailedFlush = FALSE\n PollsAfterStop = FALSE\n SkipsDeletes = FALSE\n \
-         WaitsForItsJob = FALSE\n ClaimsAfterStop = FALSE\n RetriesAtOnce = FALSE\n MayStall = FALSE\n\
-         INVARIANTS TypeOK DeletedIsRemembered ProcessedMeansDeleted CleanExitFlushesAll NoSpin\n\
-         PROPERTY NoPollAfterStop\n",
-        numbers(Job::blocks),
+        "INIT TraceInit\nNEXT TraceNext\nCONSTANTS\n Deleting = {}\n Stuck = {}\n Plain = {}\n \
+         MaxExcluded = {}\n ForgetsOldest = FALSE\n SkipsDeletes = FALSE\n \
+         WaitsForItsJob = FALSE\n ClaimsAfterStop = FALSE\n RetriesAtOnce = FALSE\n \
+         FilterLasts = FALSE\n MayStall = FALSE\n MayLock = TRUE\n\
+         INVARIANTS TypeOK ProcessedMeansDeleted NoSpin\nPROPERTY NoPollAfterStop\n",
+        numbers(Job::deletes),
         numbers(|job| job == Job::Refused),
         numbers(|job| job == Job::Plain),
         schedule.max_excluded,
     );
-    let lines: String = run.iter().map(|line| format!("{line}\n")).collect();
-    std::fs::write(dir.join("run.cfg"), config).expect("write the run's constants");
-    std::fs::write(dir.join("run.jsonl"), lines).expect("write the run");
-    let binary = std::env::var_os("EVERYSTATE").unwrap_or_else(|| "everystate".into());
-    let output = Command::new(&binary)
-        .args(["conform", "-hidden", "5", "-config"])
-        .arg(dir.join("run.cfg"))
-        .arg("-trace")
-        .arg(dir.join("run.jsonl"))
-        .arg(spec_dir().join("WorkerLoopTrace.tla"))
-        .output()
-        .unwrap_or_else(|error| {
-            panic!("run {binary:?}: {error}. Install it with `npm install -g everystate@0.4.6`.")
-        });
-    match output.status.code() {
-        Some(0) => {
-            std::fs::remove_dir_all(&dir).expect("remove the run");
-            Ok(())
-        }
-        // Refused by the model, or a rule broken on the way.
-        Some(12 | 13 | 20) => Err(format!(
-            "{}\nthe run: {}",
-            String::from_utf8_lossy(&output.stdout),
-            dir.display()
-        )),
-        code => panic!(
-            "everystate gave no verdict ({code:?}): {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ),
-    }
+    let model = Model {
+        name: "worker-loop",
+        module: spec_dir().join("WorkerLoopTrace.tla"),
+        config,
+        files: Vec::new(),
+        hidden: 5,
+    };
+    model.allows(run)
 }
 
 fn run(schedule: &Schedule) -> Vec<Value> {
@@ -679,11 +488,15 @@ fn actions(run: &[Value]) -> Vec<&str> {
         .collect()
 }
 
-/// Whether the run's first process left with `result`.
-fn first_exit(run: &[Value], result: &Value) -> bool {
-    run.iter()
-        .find(|line| line["action"] == "SawExit")
-        .is_some_and(|line| line["params"] == *result)
+/// What the run's first process left, or its last one.
+fn left(run: &[Value], last: bool) -> &Value {
+    let mut exits = run.iter().filter(|line| line["action"] == "SawExit");
+    let exit = if last {
+        exits.next_back()
+    } else {
+        exits.next()
+    };
+    &exit.expect("an exit")["state"]
 }
 
 fn in_order(actions: &[&str], first: &str, second: &str) -> bool {
@@ -696,11 +509,9 @@ fn in_order(actions: &[&str], first: &str, second: &str) -> bool {
 fn the_hard_cases_follow_the_model() {
     type Reached = fn(&[Value], &[&str]) -> bool;
     let quiet = Schedule {
-        jobs: vec![Job::Blocks, Job::Blocks],
+        jobs: vec![Job::Plain, Job::Plain, Job::Plain],
         max_excluded: 1,
-        timed_flush: false,
-        failures: vec![],
-        last_flush_fails: false,
+        filter_locked: false,
         stop: None,
         grace: true,
     };
@@ -724,81 +535,52 @@ fn the_hard_cases_follow_the_model() {
             },
         ),
         (
-            "SIGTERM during a flush between two jobs",
+            "a deletion waits for the filter, and the other job goes on",
             Schedule {
-                jobs: vec![Job::Plain, Job::Plain, Job::Plain],
-                timed_flush: true,
-                stop: Some(("SawFlushStart", 1)),
+                jobs: vec![Job::Deletes, Job::Plain],
+                filter_locked: true,
+                ..quiet.clone()
+            },
+            |run, _| {
+                let (first, last) = (left(run, false), left(run, true));
+                first["status"] == json!(["pending", "processed"])
+                    && first["deleted"] == json!([])
+                    && last["status"] == json!(["processed", "processed"])
+                    && last["deleted"] == json!([1])
+            },
+        ),
+        (
+            "a deletion fails, and the next one goes on",
+            Schedule {
+                jobs: vec![Job::Fails, Job::Blocks],
                 ..quiet.clone()
             },
             |run, actions| {
-                let exit = actions.iter().position(|action| *action == "SawExit");
-                let left = &run[exit.expect("an exit")]["state"]["status"];
-                in_order(actions, "SawFlushStart", "SawStop") && left[2] == "pending"
+                let first = left(run, false);
+                actions.contains(&"SawFailure")
+                    && first["status"] == json!(["waiting", "processed"])
+                    && first["deleted"] == json!([2])
             },
         ),
         (
-            "a block fails, and the next one flushes both hashes",
+            "SIGTERM while a job runs, which ends",
             Schedule {
-                failures: vec![0],
-                ..quiet.clone()
-            },
-            |_, actions| actions.contains(&"SawBlockFail") && actions.contains(&"SawBlock"),
-        ),
-        (
-            "a job that only deletes fails, and the next one flushes both hashes",
-            Schedule {
-                jobs: vec![Job::Deletes, Job::Deletes],
-                failures: vec![0],
+                stop: Some(("SawClaim", 2)),
                 ..quiet.clone()
             },
             |run, actions| {
-                let exit = actions.iter().position(|action| *action == "SawExit");
-                let left = &run[exit.expect("an exit")]["state"];
-                left["status"] == json!(["waiting", "processed"]) && left["gone"] == json!([1, 2])
+                in_order(actions, "SawStop", "SawSettle")
+                    && left(run, false)["status"] == json!(["processed", "processed", "pending"])
             },
         ),
         (
-            "a job that only deletes is abandoned after its block, and runs again",
+            "SIGTERM while a job runs, which is abandoned",
             Schedule {
-                jobs: vec![Job::Deletes],
-                stop: Some(("SawBlock", 1)),
+                stop: Some(("SawClaim", 2)),
                 grace: false,
-                ..quiet.clone()
-            },
-            |_, actions| in_order(actions, "SawStop", "SawExit") && actions.contains(&"SawFailure"),
-        ),
-        (
-            "a timed flush fails, and a later one commits its hash",
-            Schedule {
-                timed_flush: true,
-                failures: vec![0, 1, 2, 3],
-                ..quiet.clone()
-            },
-            |run, actions| {
-                let commits =
-                    |line: &Value| line["action"] == "SawFlush" && line["params"] != json!([0]);
-                actions.contains(&"SawFlushFail") && run.iter().any(commits)
-            },
-        ),
-        (
-            "a job is abandoned with its hash in memory, which the exit flushes",
-            Schedule {
-                stop: Some(("SawBlock", 2)),
-                grace: false,
-                ..quiet.clone()
-            },
-            |run, actions| {
-                in_order(actions, "SawStop", "SawExit") && first_exit(run, &json!(["flushed", 1]))
-            },
-        ),
-        (
-            "the last flush fails",
-            Schedule {
-                last_flush_fails: true,
                 ..quiet
             },
-            |run, _| first_exit(run, &json!(["failed", 0])),
+            |_, actions| in_order(actions, "SawStop", "SawExit"),
         ),
     ];
     for (name, schedule, reached) in cases {
@@ -807,8 +589,8 @@ fn the_hard_cases_follow_the_model() {
             reached(&run, &actions(&run)),
             "not reached: {name}: {run:#?}"
         );
-        if let Err(why) = conforms(&schedule, &run) {
-            panic!("{name}: {why}");
+        if let Err(refusal) = conforms(&schedule, &run) {
+            panic!("{name}: {}", refusal.shown());
         }
     }
 }
@@ -821,52 +603,67 @@ fn the_workers_loop_follows_its_model() {
         .seed(20_261_223)
         .tests(60)
         .timeout(Duration::from_secs(300))
-        // A refusal is one kind of failure, at whatever step: shrink through them.
-        .signature(|_| "refused by the model".to_owned())
         .no_regressions();
-    let report = check(
+    let report = bitmagnet_campaign::run(
         &config,
         schedule.with_shrink(shrink),
         |schedule: Schedule| {
             let run = run(&schedule);
-            let actions = actions(&run);
-            let refused = schedule.jobs.iter().filter(|job| **job == Job::Refused);
-            classify(refused.count() > schedule.max_excluded, "list overflows");
-            for (action, name) in [
-                ("SawBlockFail", "block fails"),
-                ("SawFlushFail", "timed flush fails"),
-                ("SawSettle", "a job settles"),
-            ] {
-                classify(actions.contains(&action), name);
-            }
-            classify(schedule.jobs.contains(&Job::Deletes), "a job only deletes");
-            classify(
-                in_order(&actions, "SawStop", "SawExit") && !schedule.grace,
-                "stopped without grace",
-            );
-            classify(
-                in_order(&actions, "SawFlushStart", "SawStop"),
-                "stop in a flush",
-            );
-            match conforms(&schedule, &run) {
-                Ok(()) => TestResult::Pass,
-                Err(why) => TestResult::fail(why),
-            }
+            conforms(&schedule, &run)?;
+            Ok(what_happened(&schedule, &run))
         },
     );
-    println!("{report}");
-    report.assert_passed();
-    for common in [
-        "list overflows",
+    let wanted = [
+        CLAIMS_AGAIN,
+        WAITS_TOO_LONG,
+        "a deletion fails",
         "a job settles",
-        "a job only deletes",
-        "stopped without grace",
-    ] {
-        assert!(
-            report.labels.contains_key(common),
-            "no run covered: {common}"
+        "a job that only deletes has deleted",
+        ABANDONS,
+    ];
+    assert_seen(&report, wanted.map(|label| (label, 1)));
+}
+
+const CLAIMS_AGAIN: &str = "a refused job is claimed again, as the list is full";
+const WAITS_TOO_LONG: &str = "a deletion waits too long for the filter";
+const ABANDONS: &str = "a stop abandons a job";
+
+/// What the worker did in a run, which is two processes.
+fn what_happened(schedule: &Schedule, run: &[Value]) -> Labels {
+    let actions = actions(run);
+    let job = |number: &Value| schedule.jobs[number.as_u64().expect("a number") as usize - 1];
+    let of = |kind: &'static str| run.iter().filter(move |line| line["action"] == kind);
+    let mut seen = Labels::nothing();
+    for number in 1..=schedule.jobs.len() {
+        let is_it = |line: &&Value| line["params"][0] == json!(number);
+        // Each process claims it once if it can keep it on its list.
+        seen.mark(
+            schedule.jobs[number - 1] == Job::Refused && of("SawClaim").filter(is_it).count() > 2,
+            CLAIMS_AGAIN,
         );
     }
+    seen.mark(
+        of("SawRefusal").any(|line| job(&line["params"][0]).deletes()),
+        WAITS_TOO_LONG,
+    );
+    seen.mark(actions.contains(&"SawFailure"), "a deletion fails");
+    seen.mark(actions.contains(&"SawSettle"), "a job settles");
+    let deleted = |exit: &Value| exit["state"]["deleted"].as_array().expect("jobs").clone();
+    seen.mark(
+        (of("SawExit").flat_map(deleted)).any(|number| job(&number) == Job::Deletes),
+        "a job that only deletes has deleted",
+    );
+    let first = actions.iter().position(|action| *action == "SawExit");
+    let first = &actions[..first.expect("an exit")];
+    let count = |wanted: &[&str]| {
+        first
+            .iter()
+            .filter(|action| wanted.contains(action))
+            .count()
+    };
+    let ended = count(&["SawSettle", "SawFailure", "SawRefusal"]);
+    seen.mark(count(&["SawClaim"]) > ended, ABANDONS);
+    seen
 }
 
 /// The check can say no: a run with one step missing, or one fact changed, is
@@ -877,9 +674,7 @@ fn an_altered_run_is_refused() {
     let schedule = Schedule {
         jobs: vec![Job::Blocks, Job::Blocks, Job::Refused, Job::Plain],
         max_excluded: 1,
-        timed_flush: false,
-        failures: vec![],
-        last_flush_fails: false,
+        filter_locked: false,
         stop: None,
         grace: true,
     };
@@ -892,31 +687,24 @@ fn an_altered_run_is_refused() {
             .unwrap_or_else(|| panic!("{action} in {recorded:#?}"))
     };
     let exit = at("SawExit");
-    assert_eq!(recorded[exit]["params"], json!(["flushed", 1]));
+    assert_eq!(recorded[exit]["state"]["deleted"], json!([1, 2]));
 
     let mut without_a_refusal = recorded.clone();
     without_a_refusal.remove(at("SawRefusal"));
     for (steps, line) in without_a_refusal.iter_mut().enumerate() {
         line["state"]["seen"] = json!(steps);
     }
-    let mut forgotten_hash = recorded.clone();
-    forgotten_hash[exit]["state"]["filter"] = json!([1]);
+    let mut not_deleted = recorded.clone();
+    not_deleted[exit]["state"]["deleted"] = json!([1]);
     let mut unsettled = recorded.clone();
     unsettled[exit]["state"]["status"][3] = json!("pending");
-    let mut silent_exit = recorded.clone();
-    silent_exit[exit]["params"] = json!(["nothing", 0]);
     // Each is refused at the step that was altered, not before or after it.
     for (name, run, step) in [
         ("a refusal is missing", without_a_refusal, at("SawRefusal")),
-        (
-            "a deleted torrent's hash is not in the filter",
-            forgotten_hash,
-            exit,
-        ),
+        ("a processed job has deleted nothing", not_deleted, exit),
         ("a settled job is still pending", unsettled, exit),
-        ("the exit reports nothing to flush", silent_exit, exit),
     ] {
-        let why = conforms(&schedule, &run).expect_err(name);
+        let why = conforms(&schedule, &run).expect_err(name).to_string();
         let line = format!("line {} (observation", step + 1);
         assert!(why.contains(&line), "{name}: not at {line}: {why}");
     }

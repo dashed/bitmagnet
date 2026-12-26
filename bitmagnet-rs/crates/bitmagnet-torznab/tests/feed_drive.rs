@@ -9,11 +9,15 @@
 //! Every reply is read back: the torrents from PostgreSQL, the pages from the XML, and the queries
 //! of the server from `pg_stat_activity`. The driver counts only the changes that it made.
 
+#[path = "../../bitmagnet-common/tests/support/address.rs"]
+mod address;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead as _, Write as _};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+use address::a_free_address;
 use anyhow::{bail, ensure, Context as _, Result};
 use quick_xml::events::Event;
 use serde_json::{json, Value};
@@ -278,14 +282,15 @@ struct Server {
 
 impl Server {
     async fn start(setup: &Setup, place: &Place, pool: &PgPool) -> Result<Self> {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")?
-            .local_addr()?
-            .port();
+        let port = a_free_address().port();
         let limit = setup.limit.unwrap_or(PATIENCE * 10);
         let migration: i64 = sqlx::query_scalar("SELECT max(version_id) FROM goose_db_version")
             .fetch_one(pool)
             .await?;
-        let child = Command::new(env!("CARGO_BIN_EXE_bitmagnet-torznab"))
+        let built = env!("CARGO_BIN_EXE_bitmagnet-torznab").into();
+        // Another program instead of the one from this source, such as the one of an image.
+        let program = std::env::var_os("BITMAGNET_TORZNAB_PROGRAM").unwrap_or(built);
+        let child = Command::new(program)
             .env_clear()
             .env("BITMAGNET_POSTGRES_DSN", place.reader_url())
             // One connection, so that a request that keeps it stops the next one.

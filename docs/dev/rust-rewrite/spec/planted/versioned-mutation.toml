@@ -153,13 +153,13 @@ caught_by = [
 ]
 
 [[bugs]]
-name = "a flush waits for nobody"
+name = "a save waits for whoever has locked the torrent"
 file = "crates/bitmagnet-blocking/src/versions.rs"
 edits = [
-  { old = 'torrents: lock_rows_of!("torrents", "FOR UPDATE")', new = 'torrents: lock_rows_of!("torrents", "FOR UPDATE SKIP LOCKED")' },
+  { old = 'torrents: lock_rows_of!("torrents", "FOR NO KEY UPDATE SKIP LOCKED")', new = 'torrents: lock_rows_of!("torrents", "FOR NO KEY UPDATE")' },
 ]
 caught_by = [
-  { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = "reads, writes torrent, flush, next, next, next, 3 adds hint, commits: step 5, Next real: yes, read, 0 rows" },
+  { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = "reads, shares torrent, save, next, next, next: step 4, Next real: yes, waits, 0 rows" },
 ]
 
 [[bugs]]
@@ -173,13 +173,13 @@ caught_by = [
 ]
 
 [[bugs]]
-name = "a flush passes over a torrent that nobody holds"
+name = "a delete passes over a torrent that nobody holds"
 file = "crates/bitmagnet-blocking/src/versions.rs"
 edits = [
-  { old = 'torrents: lock_rows_of!("torrents", "FOR UPDATE")', new = 'torrents: lock_rows_of!("torrents", "FOR UPDATE LIMIT 1")' },
+  { old = 'torrents: lock_rows_of!("torrents", "FOR UPDATE SKIP LOCKED")', new = 'torrents: lock_rows_of!("torrents", "FOR UPDATE SKIP LOCKED LIMIT 1")' },
 ]
 caught_by = [
-  { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = "reads, flush both, next, next, next, next: step 4, Next real: yes, read, 1 rows" },
+  { program = "blocking", test = "versions::beside_lean::the_runs_that_a_weaker_rule_misses", message = "reads, delete both, next, next, next, next: step 4, Next real: yes, read, 1 rows" },
 ]
 
 [[bugs]]
@@ -232,7 +232,7 @@ caught_by = [
 
 [[bugs]]
 name = "all statements see one snapshot"
-file = "crates/bitmagnet-blocking/src/versions.rs"
+file = "crates/bitmagnet-db/src/bounded.rs"
 edits = [
   { old = "BEGIN ISOLATION LEVEL READ COMMITTED", new = "BEGIN ISOLATION LEVEL REPEATABLE READ" },
 ]
