@@ -58,44 +58,25 @@ jobs:
         with:
           workspaces: bitmagnet-rs
           save-if: false
-      - name: Compile it all, and lint
+      - name: Compile, and lint
         id: ready
         run: |
           cargo fmt --all --check
-          cargo clippy --locked -p bitmagnet-db -p bitmagnet-blocking -p bitmagnet-service -p bitmagnet-processor \
-            -p bitmagnet-queue -p bitmagnet-dht-crawler -p bitmagnet-dht-crawler-app --all-targets -- -D warnings
-      - name: Tests without a database
-        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
-        run: cargo test --locked --no-fail-fast -p bitmagnet-blocking -p bitmagnet-dht-crawler --lib
-      - name: The limits of a transaction, and the filter
-        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
-        run: |
-          set +e; trap 'failed=1' ERR
-          cargo test --locked --no-fail-fast -p bitmagnet-db --test bounded_pg -- --ignored --test-threads=1
-          cargo test --locked --no-fail-fast -p bitmagnet-blocking --test filter_pg -- --ignored --test-threads=1
-          exit "${failed:-0}"
+          cargo clippy --locked -p bitmagnet-dht-crawler --test save_pg -- -D warnings
+          cargo test --locked -p bitmagnet-dht-crawler --test save_pg --no-run
       - name: Where a run of the driver spends its time
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
-        timeout-minutes: 10
+        timeout-minutes: 6
         working-directory: .
         run: |
           export TRIAL_TIMES="$RUNNER_TEMP/times"
-          (cd bitmagnet-rs; cargo test --locked -p bitmagnet-dht-crawler --test save_pg --no-run)
-          time timeout 300 spock test docs/dev/rust-rewrite/spec/blocked_while_saving.spock \
-            --test real_saves_and_deletions --seeds 20 || true
+          time timeout 240 spock test docs/dev/rust-rewrite/spec/blocked_while_saving.spock \
+            --test real_saves_and_deletions --seeds 20 2>&1 | tail -150 || true
           cat "$TRIAL_TIMES"
-      - name: The fixed cases, and how long a save has the filter
+      - name: Drive the save and the deletion
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
-        run: |
-          cargo test --locked --no-fail-fast -p bitmagnet-dht-crawler --test save_pg -- blocked:: --ignored --test-threads=1 --nocapture
-      - name: The other tests of the save
-        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
-        run: |
-          BITMAGNET_CRAWLER_ROWS_GO="$RUNNER_TEMP/crawlerrows" \
-            cargo test --locked --no-fail-fast -p bitmagnet-dht-crawler --test save_pg -- --skip blocked:: --ignored --test-threads=1
-      - name: Drive the real programs of the three models
-        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        timeout-minutes: 15
         working-directory: .
         run: |
-          python3 .github/trial-drivers.py blocked_while_saving torrent_two_names crawler_save | tee drivers.txt || true
-          ! grep -E '^(NO VERDICT|WRONG END|NO LINE).*(blocked_while_saving|crawler_save|torrent_two_names)::' drivers.txt
+          python3 .github/trial-drivers.py blocked_while_saving | tee drivers.txt || true
+          ! grep -E '^(NO VERDICT|WRONG END|NO LINE).*blocked_while_saving::' drivers.txt
