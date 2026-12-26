@@ -1976,11 +1976,11 @@ proof bitmagnet_query_ids.a_query_is_refused_only_if_each_id_is_taken   Classica
 proof bitmagnet_query_ids.an_id_is_free_after_its_rest                  Classical.choice, Quot.sound, propext
 proof bitmagnet_query_ids.an_id_is_given_out_again_only_after_its_rest  Classical.choice, Quot.sound, propext
 proof bitmagnet_query_ids.count_open_is_true                            Classical.choice, Quot.sound, propext
-proof bitmagnet_query_ids.each_open_query_has_its_ticket                Classical.choice, Quot.sound, propext
+proof bitmagnet_query_ids.each_open_query_has_its_ticket                propext
 proof bitmagnet_query_ids.every_history                                 Classical.choice, Quot.sound, propext
 proof bitmagnet_query_ids.is_open_is_true                               Classical.choice, Quot.sound, propext
 proof bitmagnet_query_ids.no_query_is_answered_twice                    Classical.choice, Quot.sound, propext
-proof bitmagnet_query_ids.no_two_open_queries_share_an_id               Classical.choice, Quot.sound, propext
+proof bitmagnet_query_ids.no_two_open_queries_share_an_id               propext
 proof bitmagnet_query_ids.the_first_answer_reaches_its_own_query        Classical.choice, Quot.sound, propext
 
 proof bitmagnet_routing_tree.admission_rule               Classical.choice, Quot.sound, propext
