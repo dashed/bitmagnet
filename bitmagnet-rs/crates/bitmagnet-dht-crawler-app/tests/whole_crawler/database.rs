@@ -155,6 +155,23 @@ impl Database {
         pool.close().await;
     }
 
+    /// How to get to it, as its owner.
+    pub(crate) fn options(&self) -> PgConnectOptions {
+        self.server.clone().database(&self.name)
+    }
+
+    /// How many torrents there are.
+    pub(crate) async fn torrents(&self) -> usize {
+        let mut session =
+            (PgConnection::connect_with(&self.options()).await).expect("a new session");
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM public.torrents")
+            .fetch_one(&mut session)
+            .await
+            .expect("a count");
+        let _ = session.close().await;
+        usize::try_from(count).expect("a count")
+    }
+
     /// Read over a connection that nobody has used before. `names` says what to call a hash: two
     /// crawlers may know the same hybrid by different ones.
     pub(crate) async fn everything(&self, names: &BTreeMap<String, String>) -> Everything {

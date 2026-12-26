@@ -16,6 +16,7 @@ on:
       - go.mod
       - go.sum
       - webui-react/**
+      - bitmagnet-rs/crates/bitmagnet-api/openapi.json
       - testdata/parity/classifier-attach/t1/acquisition-plan.json
       - .github/workflows/ghcr.yml
 
@@ -119,6 +120,10 @@ jobs:
 
       - name: Supported Architectures
         run: docker buildx ls
+
+      - name: Build the optional React client with only its image inputs
+        if: github.event_name == 'pull_request'
+        run: docker buildx build --file ci.Dockerfile --target webui-react-builder .
 
       - name: Build and publish image
         id: docker_build

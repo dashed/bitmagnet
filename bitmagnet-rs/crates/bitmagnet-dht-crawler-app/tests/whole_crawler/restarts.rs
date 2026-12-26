@@ -131,7 +131,12 @@ impl Books<'_> {
 
 /// The torrents that a crawler must save, of those that somebody has given it since then, but at least so
 /// long ago.
-fn given(network: &Network, world: &World, since: Duration, ago: Duration) -> Vec<String> {
+pub(super) fn given(
+    network: &Network,
+    world: &World,
+    since: Duration,
+    ago: Duration,
+) -> Vec<String> {
     let seen = network.seen();
     let before = network.age().saturating_sub(ago);
     let mut given: Vec<_> = (seen.events.iter())
@@ -204,6 +209,7 @@ fn live(
             network.first_node(),
             3_334 + number,
             SCALING_FACTOR,
+            None,
         );
         loop {
             let next = Instant::now() + BETWEEN_LOOKS;

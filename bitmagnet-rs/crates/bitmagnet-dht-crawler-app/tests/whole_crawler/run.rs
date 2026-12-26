@@ -101,16 +101,14 @@ pub(crate) struct Outcome {
     pub(crate) said: String,
 }
 
-impl Outcome {
-    /// The first warnings and errors of its log.
-    fn complaints(&self) -> String {
-        let is_one = |line: &&str| {
-            let line = line.to_ascii_lowercase();
-            line.contains("warn") || line.contains("error")
-        };
-        let lines = self.said.lines().filter(is_one).take(20);
-        lines.map(|line| format!("\n    {line}")).collect()
-    }
+/// The first warnings and errors in what a crawler said.
+pub(crate) fn complaints(said: &str) -> String {
+    let is_one = |line: &&str| {
+        let line = line.to_ascii_lowercase();
+        line.contains("warn") || line.contains("error")
+    };
+    let lines = said.lines().filter(is_one).take(20);
+    lines.map(|line| format!("\n    {line}")).collect()
 }
 
 /// What the network saw of a torrent, to explain what is wrong with it. Only the nodes that answer in
@@ -279,6 +277,7 @@ pub(crate) fn crawl(cases: &[Case]) -> Vec<[Outcome; 2]> {
                     first_node,
                     3_334 + number,
                     *scaling_factor,
+                    None,
                 ),
                 database,
                 network,
@@ -441,7 +440,7 @@ pub(crate) fn compare(Case { world, .. }: &Case, outcomes: &[Outcome; 2]) -> Res
             }
         }
         if wrong.len() > before {
-            wrong.push(format!("{program:?} said{}", outcome.complaints()));
+            wrong.push(format!("{program:?} said{}", complaints(&outcome.said)));
         }
     }
     let [go, rust] = outcomes;

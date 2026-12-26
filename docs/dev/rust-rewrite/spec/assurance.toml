@@ -1544,14 +1544,43 @@ needs = ["[#47](https://github.com/dashed/bitmagnet/issues/47)", "[#101](https:/
 'Doomed::CrawlerBlock\b' = ["bitmagnet-dht-crawler/src/blocked_torrents.rs"]
 
 [[guarantee]]
+id = "version-decision"
+part = "Classification and deletion"
+promise = "Only unchanged torrents with the required locks are accepted. Each retry considers fewer hashes and each distinct hash gets one answer."
+owner = ["bitmagnet-rs/crates/bitmagnet-unchanged/src/lib.rs"]
+spec = ["bitmagnet-proofs/Unchanged/Promises.lean"]
+programs = ["bitmagnet-processor"]
+levels = [5]
+evidence = ["proof bitmagnet_unchanged.*"]
+planted = ["planted/unchanged.toml"]
+state = "The classifier uses the same Rust decision for saves and deletions. A deletion also requires the hint lock. The transaction supplies the versions and the locks each round."
+controls = "Ten changes to the decision are checked both by the Rust tests and by translating the changed crate and replaying the proofs."
+bounds = "The proofs cover every reachable round for one fixed operation and any number of inputs. For a repeated hash the first occurrence determines its version. The conclusions concern the supplied values. They rely on the translation by Charon and Aeneas."
+missing = "The SQL that reads versions, takes locks, rolls back and commits remains outside this proof. See fresh-classification and deletions for the database checks and assumptions on writers."
+change = "The decision is in a separate Rust crate without dependencies."
+technique = "Lean proves safety, accounting and progress for the translated Rust functions."
+accept = "The translation matches the crate. Lean checks the seven results and each planted error breaks a proof and a Rust test."
+priority = "P1"
+target = 5
+needs = ["[#48](https://github.com/dashed/bitmagnet/issues/48)"]
+[guarantee.states]
+"proof bitmagnet_unchanged.it_asks_for_those_that_are_left" = "The request lists precisely the hashes still awaiting a decision"
+"proof bitmagnet_unchanged.every_round" = "Each reachable round implements the specified decision for the reported locks and current versions"
+"proof bitmagnet_unchanged.only_what_was_read_is_written" = "Each accepted hash has a current version matching a version read for it, with the locks required for this operation"
+"proof bitmagnet_unchanged.nothing_is_lost" = "The terminal held, changed and gone lists together contain each input hash exactly once"
+"proof bitmagnet_unchanged.nothing_is_lost_without_a_lock" = "With no hashes left to ask for, none is held and each input hash occurs once among changed and gone"
+"proof bitmagnet_unchanged.fewer_each_time" = "A retry strictly decreases the number of remaining hashes"
+"proof bitmagnet_unchanged.what_is_fine_goes_through" = "When all remaining versions and locks satisfy the rule, the round accepts them all"
+
+[[guarantee]]
 id = "fresh-classification"
 part = "Classification and deletion"
 promise = "A result is saved only for the version of the torrent that it was made from, and one row is left"
-owner = ["bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs", "bitmagnet-rs/crates/bitmagnet-processor/src/persist.rs"]
+owner = ["bitmagnet-rs/crates/bitmagnet-unchanged/src/lib.rs", "bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs", "bitmagnet-rs/crates/bitmagnet-processor/src/persist.rs"]
 spec = ["docs/dev/rust-rewrite/spec/stale_results.spock", "docs/dev/rust-rewrite/spec/same_torrent.spock", "bitmagnet-lean/Bitmagnet/Blocking/Versions.lean"]
 programs = ["bitmagnet-processor"]
 levels = [1, 2, 3]
-evidence = ["model stale_results::*", "driver stale_results::*", "test worker_pg::stale::*", "model same_torrent::*", "driver same_torrent::*", "theorem Bitmagnet.Blocking.Versions.*", "generated versions", "test bitmagnet_blocking::versions::beside_lean::*", "test writer_load_pg::the_version_is_that_of_the_rows_that_were_loaded"]
+evidence = ["proof bitmagnet_unchanged.*", "model stale_results::*", "driver stale_results::*", "test worker_pg::stale::*", "model same_torrent::*", "driver same_torrent::*", "theorem Bitmagnet.Blocking.Versions.*", "generated versions", "test bitmagnet_blocking::versions::beside_lean::*", "test writer_load_pg::the_version_is_that_of_the_rows_that_were_loaded"]
 controls = "In the same campaigns, and bugs planted in the Rust code, one at a time and started by hand: those of [`stale-results`](spec/planted/stale-results.toml) and [`versioned-mutation`](spec/planted/versioned-mutation.toml), in `hold_unchanged` and in the loader that reads the versions"
 bounds = "None for the theorems, but they take it that whoever adds a row to `torrent_contents` has locked the torrent, that the versions come from the same snapshot as the rows that are classified, and that no transaction number comes back between a read and its comparison, for which 2^32 transactions would have to begin. Two workers, two torrents and up to three requests in the model. 30 histories for each setup on PostgreSQL, and 1,500 generated ones of other transactions beside `hold_unchanged`."
 bypasses = "Go's worker, for as long as it runs. It adds a row to `torrent_contents` without a lock on the torrent, so if both workers classify a torrent at the same time, both rows can stay: `known_limit_go_leaves_two_rows` shows it with the real workers, and `known_limit_go_adds_an_association` in Lean. Two Rust workers leave one row."

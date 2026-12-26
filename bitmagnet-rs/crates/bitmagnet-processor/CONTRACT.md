@@ -1762,15 +1762,24 @@ exactly the torrents that it writes or deletes, or the kernel refuses it
   job, since something else has removed the torrent. Go blocks it.
 - **New seeders or sources** do not count. The classifier does not read them.
 
-A version does not repeat. `xmin` is the id of the transaction that wrote the row, so a
-torrent that was deleted and imported again has another version, even if every column and
-timestamp is as it was. Vacuuming keeps it. It could only repeat after 2^32 transactions,
-or if the server lost commits, as after a failover or a restore, while a job runs.
+The comparison assumes that a transaction ID does not repeat while the job runs.
+`xmin` identifies the transaction that wrote the row. A deletion and a later
+import in separate transactions therefore yield a different version even if
+every column and timestamp is the same. Vacuum preserves the value. The
+assumption excludes transaction ID wraparound and loss of commits, for example
+during failover or restore.
 
-`bitmagnet-blocking`'s `hold_unchanged` compares the versions. Nothing has a way to delete a
-classified torrent without one.
+The Rust classifier supplies a version for each torrent it wants to delete.
+`hold_unchanged` in `bitmagnet-blocking` locks the rows and reads their versions
+again. The crate `bitmagnet-unchanged` decides which hashes may proceed. If it
+asks for another round, the transaction rolls back the savepoint and takes
+fresh locks on the smaller set. The proofs in `bitmagnet-proofs/Unchanged`
+assume accurate reports of the locks and versions. PostgreSQL tests exercise
+the statements and check the committed rows.
 
-It first locks the torrent's associations, its hint and the torrent itself, each in a
+For a deletion the transaction locks the torrent's associations, its hint and
+the torrent itself in that order. A save compares the hint without locking it.
+The transaction takes each group of locks in a separate
 statement of its own. A `DELETE` sees nothing that was committed after it started, and a
 writer of an association or a hint leaves the torrent's row as it was. So a comparison in
 one statement would miss a classification that it had just waited for. The torrent is
