@@ -254,7 +254,6 @@ impl DhtPersistSourceWorker {
         let stats = DhtPersistSourceWorkerStatsHandle {
             items: Books::default(),
             writes: Arc::new(Writes::new(config.pause)),
-            duplicates: Arc::default(),
         };
         (
             Self {
