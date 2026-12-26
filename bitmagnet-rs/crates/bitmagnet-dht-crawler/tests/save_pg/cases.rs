@@ -104,6 +104,9 @@ async fn a_commit_without_a_reply_costs_nothing() {
         assert_eq!(crawler.save(&database, &batch).await, Stop::Commits);
         assert_eq!(crawler.end(&database, fate).await, Stop::Rests);
         assert_eq!(saved(&database, &batch).await, before, "{fate:?}");
+        // One commit has both, or neither.
+        let jobs = usize::from(before > 0);
+        assert_eq!(database.jobs().await.len(), jobs, "{fate:?}");
         assert_eq!(crawler.again(&database).await, Stop::Commits);
         commit(&database, &mut crawler, &batch).await;
         assert_eq!(database.jobs().await.len(), 1);
@@ -112,14 +115,13 @@ async fn a_commit_without_a_reply_costs_nothing() {
     database.drop().await;
 }
 
-/// It gives up after three attempts, and then says that it doesn't know. The next
-/// batch is saved.
+/// It gives up a torrent after three attempts, and then says that it doesn't know. The next one is saved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
 async fn three_commits_without_a_reply_are_unknown() {
     let database = Database::copy("silence").await;
-    let mut crawler = Crawler::start(&database, "one", 3).await;
-    let batch = torrents("lost", 3);
+    let mut crawler = Crawler::start(&database, "one", 1).await;
+    let batch = torrents("lost", 1);
     assert_eq!(crawler.save(&database, &batch).await, Stop::Commits);
     for _ in 0..2 {
         let stop = crawler.end(&database, Fate::RolledBack).await;
@@ -129,15 +131,46 @@ async fn three_commits_without_a_reply_are_unknown() {
     let stop = crawler.end(&database, Fate::RolledBack).await;
     assert_eq!(stop, Stop::Ended);
     let unknown = Counted {
-        unknown: 3,
+        unknown: 1,
         ..Counted::default()
     };
     assert_eq!(crawler.counted(), unknown);
     assert_eq!(saved(&database, &batch).await, 0);
 
-    let next = torrents("next", 3);
+    let next = torrents("next", 1);
     assert_eq!(crawler.save(&database, &next).await, Stop::Commits);
     commit(&database, &mut crawler, &next).await;
+
+    crawler.kill(&database).await;
+    database.drop().await;
+}
+
+/// A batch of several is halved after three attempts, and nobody hears of the first half either. That costs
+/// the others nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn a_batch_in_doubt_is_halved() {
+    let database = Database::copy("doubt").await;
+    let mut crawler = Crawler::start(&database, "one", 3).await;
+    let batch = torrents("doubt", 3);
+    assert_eq!(crawler.save(&database, &batch).await, Stop::Commits);
+    // Three times all of them, and three times the first one.
+    for _ in 0..6 {
+        let stop = crawler.end(&database, Fate::RolledBack).await;
+        assert_eq!(stop, Stop::Rests);
+        assert_eq!(crawler.again(&database).await, Stop::Commits);
+    }
+    let stop = crawler.end(&database, Fate::Acknowledged).await;
+    assert_eq!(stop, Stop::Ended);
+    let counted = Counted {
+        saved: 2,
+        unknown: 1,
+        halved: 1,
+        ..Counted::default()
+    };
+    assert_eq!(crawler.counted(), counted);
+    assert_eq!(saved(&database, &batch[..1]).await, 0);
+    assert_eq!(saved(&database, &batch).await, 2);
 
     crawler.kill(&database).await;
     database.drop().await;
@@ -180,11 +213,11 @@ async fn a_lock_and_silence_end_a_try_and_not_the_batch() {
     commit(&database, &mut crawler, &batch).await;
     crawler.kill(&database).await;
 
-    // The connection dies with the COMMIT, and nobody says so.
+    // The connection dies with the COMMIT, and nobody says so. For that the time of the work doesn't count.
     let limits = PgSaveLimits {
-        work: Duration::from_secs(1),
+        work: 2 * TIMEOUT,
         lock: TIMEOUT,
-        answer: Duration::from_secs(1),
+        answer: Duration::from_secs(2),
     };
     let set = |writer: PgDhtTorrentBatchWriter| writer.with_limits(limits);
     let mut crawler = Crawler::start_with(&database, "two", 3, set).await;
@@ -389,9 +422,9 @@ async fn a_list_that_is_saved_stays() {
     let database = Database::copy("lists").await;
     let batch: Vec<_> = (0..3)
         .map(|n| {
-            let files = "d6:lengthi1e4:pathl5:a.txtee".repeat(FILES as usize + 1);
+            let files = "d6:lengthi1024e4:pathl5:a.txtee".repeat(FILES as usize + 1);
             request(
-                format!("d5:filesl{files}e4:name6:list {n}12:piece lengthi16384e6:pieces0:e")
+                format!("d5:filesl{files}e4:name8:a list {n}12:piece lengthi16384e6:pieces0:e")
                     .as_bytes(),
             )
         })
@@ -434,7 +467,7 @@ async fn a_list_that_is_saved_stays() {
     let count = i32::try_from(FILES + 1).expect("few");
     let row = |n: usize, status: &str, data: Option<&[u8]>| {
         let data = data.map(<[u8]>::to_vec);
-        (format!("list {n}"), status.to_owned(), Some(count), data)
+        (format!("a list {n}"), status.to_owned(), Some(count), data)
     };
     assert_eq!(
         found,

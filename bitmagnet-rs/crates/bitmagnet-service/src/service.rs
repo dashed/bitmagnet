@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bitmagnet_db::PgPool;
+use bitmagnet_db::{PgPool, Racer};
 use bitmagnet_search_query::SearchBuildConfig;
 use bitmagnet_search_serve::{
     gate, spawn_health_poller_with_metrics, Client, ClientConfig, Composer, ComposerConfig,
@@ -20,6 +20,7 @@ use crate::files::{
     self, FileFacetsRequest, FileFacetsResult, FilePathTypeaheadRequest, FileRowSort,
     FileRowsResult, FileSearchRequest, Filters, PathGroup, SearchFeatures, SearchRuntime,
 };
+use crate::pages::PageSettings;
 use crate::settings::Settings;
 use crate::torrents::{self, Result, Rules, TorrentAnswer, TorrentQuery, TorrentSearch};
 
@@ -27,6 +28,7 @@ use crate::torrents::{self, Result, Rules, TorrentAnswer, TorrentQuery, TorrentS
 #[derive(Debug)]
 pub(crate) struct Wiring {
     pub(crate) rules: Rules,
+    pub(crate) pages: PageSettings,
     /// Without one, PostgreSQL answers every search.
     pub(crate) path_index: Option<PathIndexSettings>,
     /// What the GraphQL server offers for files.
@@ -111,7 +113,8 @@ impl Service {
         let Wiring {
             rules, path_index, ..
         } = wiring;
-        let (connections, health) = connect(pool, rules.build, path_index, &metrics)?;
+        let pages = wiring.pages.racer(&pool);
+        let (connections, health) = connect(pool, pages, rules.build, path_index, &metrics)?;
         let health_check = health.map(|health| {
             let Health {
                 client,
@@ -137,6 +140,7 @@ impl Service {
 /// The backends of torrent searches, which trust the path index as [`Health`] says.
 pub(crate) fn connect(
     pool: PgPool,
+    pages: Racer,
     build: SearchBuildConfig,
     index: Option<PathIndexSettings>,
     metrics: &Arc<PathsearchMetrics>,
@@ -162,7 +166,13 @@ pub(crate) fn connect(
         paths = Arc::new(composer.with_metrics(Arc::clone(metrics)));
         health = Some(checked);
     }
-    Ok((Connections { pool, build, paths }, health))
+    let connections = Connections {
+        pool,
+        pages,
+        build,
+        paths,
+    };
+    Ok((connections, health))
 }
 
 /// A smaller bound must not be above the larger one that contains it.
@@ -295,6 +305,7 @@ mod tests {
         let pool = PgPool::connect_lazy("postgres://127.0.0.1:1/nothing").expect("a valid address");
         let wiring = Wiring {
             rules: Rules::default(),
+            pages: PageSettings::DEFAULT,
             path_index,
             features: SearchFeatures {
                 file_search_enabled: true,

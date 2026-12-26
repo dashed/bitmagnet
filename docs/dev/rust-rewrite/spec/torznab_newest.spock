@@ -1,0 +1,460 @@
+// Which torrents a client of the Torznab feed gets for a word that is in very many of them.
+//
+// Code: search_newest in bitmagnet-search-query, and pg.rs and service.rs of bitmagnet-torznab.
+// The tests at the end have the real server take these steps.
+//
+// The server has two statements for that, and the first answer counts: see two_statements.spock.
+// Nobody knows which one it is. So both have to be about the same torrents.
+//
+// The feed lists the torrents with a word by how well they match. To know that of a torrent,
+// PostgreSQL has to read it, and with a word in a million torrents that takes longer than a client
+// waits. So only the newest RANKED torrents that match are ranked, and the others are left out.
+//
+// A client asks for one page at a time, and nothing says which requests belong together. So all the
+// pages of a search have to come from the same torrents, also if many of them have one date. And a
+// client reads an empty page as the end: that nothing else matches.
+
+const TORRENTS: Nat;
+const DATES: Nat;
+// How well a torrent matches. The higher, the better.
+const RANKS: Nat;
+// How many torrents a page has, and how many pages the client can ask for.
+const PAGE: Nat;
+const PAGES: Nat;
+// 10,000 in the server.
+const RANKED: Nat;
+const DESIGN: Design;
+
+type Design =
+    | Right
+    // As the code was: all that match are ranked.
+    | RanksAll
+    | RanksTheOldest
+    // The newest torrents with the word are taken first, and those that are no films go after that.
+    | CutsBeforeTheFilter
+    // Of torrents with one date, any of them count, others each time.
+    | AnyAtTheBorder
+    // Only the first statement leaves torrents out, and either of them can answer.
+    | OnlyOneStatementCuts
+    | ListsTheNewestFirst
+    // A page behind the last torrent that is ranked is empty.
+    | AnEmptyEnd
+    // It is an error also if nothing was left out.
+    | AlwaysAnErrorAtTheEnd
+    | NothingButErrors
+    | NothingButEmptyPages
+    // It leaves torrents out, and nobody can see how often.
+    | SaysNothing
+
+type Torrent = 0..TORRENTS;
+
+struct Row {
+    date: 0..DATES,
+    rank: 0..RANKS,
+    is_film: Bool,
+}
+
+type Answer =
+    | Page(Seq<Torrent>)
+    | Error
+
+struct State {
+    // All torrents have the word.
+    rows: Map<Torrent, Row>,
+    films_only: Bool,
+    // What the client got for each page that it asked for since the last change.
+    answers: Map<0..PAGES, Answer>,
+    // Those of them for which the server counted that torrents were left out.
+    counted: Set<0..PAGES>,
+}
+
+impl State {
+    // One date for all, so what counts is decided among equals.
+    action init() -> State {
+        State {
+            rows:
+                {
+                    t -> Row { date: 0, rank: t % RANKS, is_film: true } for t in 0..(
+                        TORRENTS - 1
+                    ).to_nat()
+                },
+            films_only: false,
+            answers: {},
+            counted: {},
+        }
+    }
+
+    // --- The torrents
+
+    fn matching(self) -> Set<Torrent> {
+        {t for t in self.rows.keys() if self.matches(t)}
+    }
+
+    fn matches(self, t: Torrent) -> Bool {
+        !self.films_only || self.rows[t].is_film
+    }
+
+    // Of two with one date, the one with the greater hash counts as newer.
+    fn is_newer(self, a: Torrent, b: Torrent) -> Bool {
+        let (a_date, b_date) = (self.rows[a].date, self.rows[b].date);
+        a_date > b_date || a_date == b_date && a > b
+    }
+
+    fn is_better(self, a: Torrent, b: Torrent) -> Bool {
+        let (a_rank, b_rank) = (self.rows[a].rank, self.rows[b].rank);
+        a_rank > b_rank || a_rank == b_rank && a > b
+    }
+
+    fn newer(self, t: Torrent, among: Set<Torrent>) -> Nat {
+        {other for other in among if self.is_newer(other, t)}.len()
+    }
+
+    // The torrents that a search is about.
+    fn counts(self, t: Torrent) -> Bool {
+        t in self.matching() && self.newer(t, self.matching()) < RANKED
+    }
+
+    fn counting(self) -> Set<Torrent> {
+        {t for t in self.matching() if self.counts(t)}
+    }
+
+    fn some_are_left_out(self) -> Bool {
+        self.matching().len() > RANKED
+    }
+
+    // --- The server
+
+    // The torrents that it ranks: one set, or one of several.
+    fn takes(self) -> Set<Set<Torrent>> {
+        let found = self.matching();
+        if DESIGN == RanksAll {
+            {found}
+        } else if DESIGN == RanksTheOldest {
+            {{t for t in found if found.len() - self.newer(t, found) <= RANKED}}
+        } else if DESIGN == CutsBeforeTheFilter {
+            {{t for t in found if self.newer(t, self.rows.keys()) < RANKED}}
+        } else if DESIGN == AnyAtTheBorder {
+            {
+                some for some in found.subsets() if some.len() == {RANKED, found.len()}.min()
+                && self.has_the_newest_dates(some)
+            }
+        } else if DESIGN == OnlyOneStatementCuts {
+            {self.counting(), found}
+        } else {
+            {self.counting()}
+        }
+    }
+
+    fn has_the_newest_dates(self, some: Set<Torrent>) -> Bool {
+        all t in some,
+        other in self.matching() - some {
+            self.rows[t].date >= self.rows[other].date
+        }
+    }
+
+    fn sorted(self, left: Set<Torrent>) -> Seq<Torrent> {
+        if left == {} {
+            []
+        } else {
+            let first = choose a in left {
+                all b in left {
+                    a == b
+                    || if DESIGN == ListsTheNewestFirst {
+                        self.is_newer(a, b)
+                    } else {
+                        self.is_better(a, b)
+                    }
+                }
+            };
+            [first] ++ self.sorted(left - {first})
+        }
+    }
+
+    fn answer(self, page: Nat, taken: Set<Torrent>) -> Answer {
+        let skip = page * PAGE;
+        let is_behind = skip >= RANKED
+        && match DESIGN {
+            RanksAll => false,
+            AnEmptyEnd => false,
+            AlwaysAnErrorAtTheEnd => true,
+            _ => self.some_are_left_out(),
+        };
+        if DESIGN == NothingButErrors || is_behind {
+            Error
+        } else if DESIGN == NothingButEmptyPages {
+            Page([])
+        } else {
+            let list = self.sorted(taken);
+            let end = {skip + PAGE, list.len()}.min();
+            Page(if skip < end { list.slice(skip, end) } else { [] })
+        }
+    }
+
+    // --- Steps
+
+    // Nobody can ask for more pages of a search than there are, so each is asked for once.
+    action ask(self, page: 0..PAGES) -> State {
+        require !(page in self.answers.keys());
+        let taken = one_of(self.takes());
+        Self {
+            ..self,
+            answers: self.answers.update(page, self.answer(page, taken)),
+            counted:
+                if self.some_are_left_out() && DESIGN != SaysNothing {
+                    self.counted | {page}
+                } else {
+                    self.counted
+                },
+        }
+    }
+
+    action search(self, films_only: Bool) -> State {
+        require self.films_only != films_only;
+        Self {
+            ..self,
+            films_only,
+            answers: {},
+            counted: {},
+        }
+    }
+
+    action save(self, t: Torrent, date: 0..DATES, rank: 0..RANKS, is_film: Bool) -> State {
+        let row = Row { date, rank, is_film };
+        require !(t in self.rows.keys()) || self.rows[t] != row;
+        Self {
+            ..self,
+            rows: self.rows.update(t, row),
+            answers: {},
+            counted: {},
+        }
+    }
+
+    action delete(self, t: Torrent) -> State {
+        require t in self.rows.keys();
+        Self {
+            ..self,
+            rows: self.rows.remove(t),
+            answers: {},
+            counted: {},
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any page: 0..PAGES {
+                self.ask(page)
+            },
+            any films_only: Bool {
+                self.search(films_only)
+            },
+            any t: Torrent {
+                self.delete(t),
+                any date: 0..DATES,
+                rank: 0..RANKS,
+                is_film: Bool {
+                    self.save(t, date, rank, is_film)
+                },
+            },
+        }
+    }
+
+    // --- Rules. They do not ask how the server works.
+
+    fn page(self, page: Nat) -> Seq<Torrent> {
+        match self.answers[page] {
+            Page(torrents) => torrents,
+            Error => [],
+        }
+    }
+
+    // The places in all pages that the client has: the number of the page, and the one in it.
+    fn places(self) -> Set<(Nat, Nat)> {
+        {(p, i) for p in self.answers.keys(), i in 0..PAGE if i < self.page(p).len()}
+    }
+
+    fn listed(self, place: (Nat, Nat)) -> Torrent {
+        let (page, i) = place;
+        self.page(page)[i]
+    }
+
+    // Every page is about the same torrents: the newest that match.
+    fn only_the_newest_are_listed(self) -> Bool {
+        all place in self.places() {
+            self.counts(self.listed(place))
+        }
+    }
+
+    fn no_torrent_is_listed_twice(self) -> Bool {
+        all a in self.places(),
+        b in self.places() {
+            a == b || self.listed(a) != self.listed(b)
+        }
+    }
+
+    fn a_better_one_is_listed_before(self) -> Bool {
+        all (p, i) in self.places(),
+        (q, j) in self.places() {
+            p < q || p == q && i < j ==> self.is_better(self.listed((p, i)), self.listed((q, j)))
+        }
+    }
+
+    // A page is as long as it can be. So with the rules above, none is missing in all pages together.
+    fn a_page_is_full(self) -> Bool {
+        all p in self.answers.keys() {
+            self.answers[p] == Error
+            || self.page(p).len() == {
+                i for i in 0..PAGE if p * PAGE + i < self.counting().len()
+            }.len()
+        }
+    }
+
+    // A client that reads an empty page is right that nothing else matches ..
+    fn an_empty_page_is_the_end(self) -> Bool {
+        all p in self.answers.keys() {
+            self.answers[p] == Page([]) ==> self.matching().len() <= p * PAGE
+        }
+    }
+
+    // .. and an error says that something was left out, and that the page is behind the last one.
+    fn an_error_has_a_reason(self) -> Bool {
+        all p in self.answers.keys() {
+            self.answers[p] == Error ==> p * PAGE >= RANKED && self.some_are_left_out()
+        }
+    }
+
+    fn what_is_left_out_is_counted(self) -> Bool {
+        all p in self.answers.keys() {
+            (p in self.counted) == self.some_are_left_out()
+        }
+    }
+
+    // Up to RANKED, nobody notices that there is such a number.
+    fn few_are_all_listed(self) -> Bool {
+        !self.some_are_left_out()
+        && self.answers.len() == PAGES
+        ==> {self.listed(place) for place in self.places()} == self.matching()
+    }
+}
+
+// Four torrents that match, or fewer, and two that count. A page has one, so the client can ask for
+// each place by itself, and for the first behind the end.
+model newest {
+    const TORRENTS = 4;
+    const DATES = 2;
+    const RANKS = 2;
+    const PAGE = 1;
+    const PAGES = 3;
+    const RANKED = 2;
+    const DESIGN = Right;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::only_the_newest_are_listed,
+        State::no_torrent_is_listed_twice,
+        State::a_better_one_is_listed_before,
+        State::a_page_is_full,
+        State::an_empty_page_is_the_end,
+        State::an_error_has_a_reason,
+        State::what_is_left_out_is_counted,
+        State::few_are_all_listed,
+    ];
+    deadlock = false;
+}
+
+// A page that is cut off by the last torrent that counts. This is what the tests drive.
+model newest_in_uneven_pages {
+    ..newest;
+    const PAGE = 2;
+    const RANKED = 3;
+}
+
+// What the rules refuse.
+
+model bug_ranks_all {
+    ..newest;
+    const DESIGN = RanksAll;
+    expect = invariant(State::only_the_newest_are_listed);
+}
+
+model bug_ranks_the_oldest {
+    ..newest;
+    const DESIGN = RanksTheOldest;
+    expect = invariant(State::only_the_newest_are_listed);
+}
+
+// The dangerous one: films go missing, and nothing shows it.
+model bug_cuts_before_the_filter {
+    ..newest;
+    const DESIGN = CutsBeforeTheFilter;
+    expect = invariant(State::a_page_is_full);
+}
+
+model bug_any_at_the_border {
+    ..newest;
+    const DESIGN = AnyAtTheBorder;
+    expect = invariant(State::only_the_newest_are_listed);
+}
+
+// What it does to a client that reads one page after the other.
+model bug_any_at_the_border_repeats_one {
+    ..bug_any_at_the_border;
+    invariants = [State::no_torrent_is_listed_twice];
+    expect = invariant(State::no_torrent_is_listed_twice);
+}
+
+model bug_only_one_statement_cuts {
+    ..newest;
+    const DESIGN = OnlyOneStatementCuts;
+    expect = invariant(State::only_the_newest_are_listed);
+}
+
+model bug_lists_the_newest_first {
+    ..newest;
+    const DESIGN = ListsTheNewestFirst;
+    expect = invariant(State::a_better_one_is_listed_before);
+}
+
+model bug_an_empty_end {
+    ..newest;
+    const DESIGN = AnEmptyEnd;
+    expect = invariant(State::an_empty_page_is_the_end);
+}
+
+model bug_always_an_error_at_the_end {
+    ..newest;
+    const DESIGN = AlwaysAnErrorAtTheEnd;
+    expect = invariant(State::an_error_has_a_reason);
+}
+
+model bug_nothing_but_errors {
+    ..newest;
+    const DESIGN = NothingButErrors;
+    expect = invariant(State::an_error_has_a_reason);
+}
+
+model bug_nothing_but_empty_pages {
+    ..newest;
+    const DESIGN = NothingButEmptyPages;
+    expect = invariant(State::a_page_is_full);
+}
+
+model bug_says_nothing {
+    ..newest;
+    const DESIGN = SaysNothing;
+    expect = invariant(State::what_is_left_out_is_counted);
+}
+
+// --- The real server
+
+test the_newest {
+    model = newest_in_uneven_pages;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-torznab-newest.sh";
+    args = ["torrents=4", "page=2", "ranked=3"];
+    seeds = 40;
+    steps = 60;
+    strategy = random;
+    disabled_every = 10;
+    expect = ok;
+}

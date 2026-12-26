@@ -13,8 +13,9 @@ use crate::{
     DhtDiscoveryReceiver, DhtDiscoveryStatsHandle, DhtDispatcher, DhtInboundRateLimiter,
     DhtInboundStats, DhtOutboundRateLimiter, DhtRateLimitWaitError, DhtResponder,
     DhtRuntimeHealthHandle, FindNodeResult, GetPeersResult, GetPeersScrapeResult, Id20, KTable,
-    NotPublic, PingResult, Reach, ReceiveDispatchError, SampleInfoHashesResult, TokioIpv4UdpError,
-    TokioIpv4UdpTransport, TokioIpv4UdpWeakSendError, TokioIpv4UdpWeakSender, TransactionRegistry,
+    NotAsked, NotPublic, PingResult, Reach, ReceiveDispatchError, SampleInfoHashesResult,
+    TokioIpv4UdpError, TokioIpv4UdpTransport, TokioIpv4UdpWeakSendError, TokioIpv4UdpWeakSender,
+    TransactionRegistry,
 };
 
 const CLIENT_SUFFIX: &[u8; 8] = b"-BM0001-";
@@ -230,6 +231,12 @@ impl DhtRuntimeClient {
     #[must_use]
     pub fn health(&self) -> DhtRuntimeHealthHandle {
         self.health.clone()
+    }
+
+    /// Whom this client and its clones did not ask. It does not keep the socket open.
+    #[must_use]
+    pub fn not_asked(&self) -> NotAsked {
+        NotAsked::new(&self.outbound_rate_limiter, self.way_out.door())
     }
 
     /// Wait until one more query to `remote` may go out. This is for a caller that has to
@@ -624,6 +631,12 @@ impl DhtRuntime {
         self.client.health()
     }
 
+    /// Whom the runtime's clients did not ask.
+    #[must_use]
+    pub fn not_asked(&self) -> NotAsked {
+        self.client.not_asked()
+    }
+
     /// Take exclusive ownership of the production discovered-node stream.
     ///
     /// The first call returns the receiver; later calls return `None`. Once the
@@ -769,9 +782,9 @@ mod tests {
 
     use crate::{
         ByteString, DhtDiscoveryOffer, DhtDiscoveryStats, DhtInboundStatsSnapshot,
-        DhtRuntimeHealthSnapshot, DhtRuntimeHealthStatus, KrpcMessage, MessageArgs, QuerySendError,
-        RegisterError, RoutingNode, TokioIpv4UdpWeakSendError, TransactionRegistry,
-        MAX_INBOUND_DATAGRAM_BYTES,
+        DhtRuntimeHealthSnapshot, DhtRuntimeHealthStatus, KrpcMessage, MessageArgs,
+        NotAskedSnapshot, QuerySendError, RegisterError, RoutingNode, TokioIpv4UdpWeakSendError,
+        TransactionRegistry, MAX_INBOUND_DATAGRAM_BYTES,
     };
 
     use super::*;
@@ -1147,6 +1160,13 @@ mod tests {
             );
         }
         assert_eq!(runtime.registry.pending_count(), 0);
+        assert_eq!(
+            runtime.not_asked().snapshot(),
+            NotAskedSnapshot {
+                not_public: 5,
+                ..NotAskedSnapshot::default()
+            }
+        );
 
         // The first that comes is a reply: those still go to where the query came from.
         here.send_to(&fixed_ping_query(b"aa"), runtime.local_addr())

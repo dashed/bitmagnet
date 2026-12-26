@@ -11,6 +11,9 @@
 // for the torrent, and SaveTorrent saves it. Scrape asks a node for the seeders of that torrent, or of
 // one whose counts are old, and SaveSource saves them.
 //
+// If the database gives Triage or SaveTorrent no answer, they ask again (`questions.rs`). That is no step
+// here: the batch stays where it is, and the stop still ends it.
+//
 // Triage sends a batch on in order. So a hash that waits for room in the queue of GetPeers holds up
 // those behind it, also the ones for Scrape. That is meant so. Go's triage waits in the same way, in an
 // order that is left to chance.
@@ -71,6 +74,8 @@ type Flaw =
     // At a stop, the maintenance goes on until nobody can send it a node any more. So it waits for
     // GetPeers and Scrape, and they wait for it.
     | MaintenanceWaitsForTheWayBack
+    // If no reply comes about several torrents, SaveTorrent gives them all up, and doesn't halve them.
+    | GivesUpSeveralInDoubt
 
 // What is wrong with the crawler, on purpose or not.
 const FLAWS: Set<Flaw>;
@@ -114,8 +119,9 @@ type End =
     // The node did not answer, or named no peer.
     | NoNode
     | NoPeers
-    // No peer gave the torrent, or it is banned.
+    // All peers failed, the time for the hash ran out, or the torrent is banned.
     | NoInfo
+    | OutOfTime
     | IsBanned
     | TorrentRefused
     | TorrentUnheard
@@ -139,13 +145,16 @@ type Move =
 type Waiter = (Stage, Item, Bool);
 
 struct State {
-    // These four are not seen from outside.
+    // These five are not seen from outside.
     // What waits in each stage's queue. Who waits for room in it: a stage, with a hash of its own.
     queue: Map<Stage, Seq<Item>>,
     line: Map<Stage, Seq<(Stage, Item)>>,
     // For a stage that works in batches: the batch that fills up, that it asks the database about,
     // or whose rest it still has to send.
     batch: Map<Stage, Seq<Item>>,
+    // The parts of SaveTorrent's batch that have not ended, by their size, and the one first that it asks about.
+    // They are the end of the batch. What is in front of them is saved, and is sent on once no part is left.
+    parts: Seq<Nat>,
     // Who waits for room on the way back, and whether it has a result to send afterwards.
     returning: Seq<Waiter>,
 
@@ -240,6 +249,7 @@ impl State {
             queue: {s -> [] for s in stages()},
             line: {s -> [] for s in stages()},
             batch: {s -> [] for s in stages()},
+            parts: [],
             returning: [],
             asks: {s -> {} for s in stages()},
             failed_peers: {},
@@ -371,6 +381,7 @@ impl State {
             ..self,
             batch: self.batch.update(s, rest),
             asks: self.asks.update(s, hashes(rest)),
+            parts: if s == SaveTorrent { [rest.len()] } else { self.parts },
         };
         let blocked = taken.len() - rest.len();
         if BlocksSilently in FLAWS { t } else { t.end(IsBlocked, blocked).takes(Blocked, blocked) }
@@ -463,8 +474,6 @@ impl State {
                 ..self,
                 batch: self.batch.update(from, []),
             }
-        } else if from == Triage && route(rest.head()) == Known {
-            self.end(IsKnown, 1).takes(Known, 1).send_all(from, rest.tail())
         } else if from == Triage && route(rest.head()) == New && TakesNoRoute in FLAWS {
             self.send_all(from, rest.tail())
         } else {
@@ -548,7 +557,8 @@ impl State {
         }.enqueue(Triage, i).settle()
     }
 
-    // The database says which hashes are new, or fails.
+    // The database says which hashes are new, or fails. Those that are known leave at once, so
+    // they don't wait until the ones before them have been sent.
     action looked_up(self, well: Bool) -> State {
         require self.asks[Triage] != {};
         let rest = self.batch[Triage];
@@ -557,7 +567,9 @@ impl State {
             asks: self.asks.update(Triage, {}),
         };
         if well {
-            s.send_all(Triage, rest).settle()
+            let on = rest.filter(fn(i) { route(i) != Known });
+            let known = rest.len() - on.len();
+            s.end(IsKnown, known).takes(Known, known).send_all(Triage, on).settle()
         } else {
             s.send_all(Triage, []).end(NotLookedUp, rest.len()).settle()
         }
@@ -639,33 +651,91 @@ impl State {
         }
     }
 
+    // The torrents of SaveTorrent's batch that have not ended.
+    fn not_ended(self) -> Seq<Item> {
+        let batch = self.batch[SaveTorrent];
+        let n = self.parts.fold(0, fn(sum, part) { sum + part });
+        batch.slice(batch.len() - n, batch.len())
+    }
+
+    // What the database says to a batch, or to a part of one. Several torrents without a reply are another step
+    // (`halves`), so only a single one ends as unheard.
     action wrote(self, s: Stage, answer: Answer) -> State {
         require s in {SaveTorrent, SaveSource} && self.asks[s] != {};
-        let written = if answer == Refused { ({}) } else { self.asks[s] };
-        let rest = self.batch[s];
+        require !(s == SaveTorrent && answer == Unheard && self.asks[s].len() > 1);
+        self.has_written(s, answer)
+    }
+
+    fn has_written(self, s: Stage, answer: Answer) -> State {
+        if s == SaveTorrent { self.part_ends(answer) } else { self.sources_end(answer) }
+    }
+
+    // Sources are not saved twice, so all of a batch ends together.
+    fn sources_end(self, answer: Answer) -> State {
+        let rest = self.batch[SaveSource];
+        let end = match answer {
+            Saved => SourceSaved,
+            Refused => SourceRefused,
+            Unheard => SourceUnheard,
+        };
+        Self {
+            ..self,
+            asks: self.asks.update(SaveSource, {}),
+            sources: self.sources | if answer == Refused { ({}) } else { self.asks[SaveSource] },
+            batch: self.batch.update(SaveSource, []),
+        }.end(end, rest.len()).settle()
+    }
+
+    // The part that SaveTorrent asks about. If an earlier try has saved it, without a reply, then a refusal only says
+    // that nobody knows.
+    fn part_ends(self, answer: Answer) -> State {
+        let part = self.asks[SaveTorrent];
+        let is_in_doubt = part <= self.torrents;
+        let batch = self.batch[SaveTorrent];
+        let open = self.not_ended();
+        let saved = batch.slice(0, batch.len() - open.len());
+        let n = self.parts.head();
+        let rest = open.slice(n, open.len());
+        let stay = if answer == Saved { saved ++ open.slice(0, n) } else { saved };
         let t = Self {
             ..self,
-            asks: self.asks.update(s, {}),
-            torrents: self.torrents | if s == SaveTorrent { written } else { ({}) },
-            sources: self.sources | if s == SaveSource { written } else { ({}) },
-        };
-        if s == SaveTorrent && answer == Saved {
-            Self {
-                ..t,
-                saved: t.saved + rest.len(),
-            }.send_all(s, rest).settle()
+            torrents: self.torrents | if answer == Refused { ({}) } else { part },
+            saved: self.saved + if answer == Saved { n } else { 0 },
+            batch: self.batch.update(SaveTorrent, stay ++ rest),
+            parts: self.parts.tail(),
+        }.end(TorrentRefused, if answer == Refused && !is_in_doubt { n } else { 0 },).end(
+            TorrentUnheard,
+            if answer == Unheard || answer == Refused && is_in_doubt { n } else { 0 },
+        );
+        t.asks_about_the_next_part().settle()
+    }
+
+    fn asks_about_the_next_part(self) -> State {
+        let part = if self.parts.len() == 0 {
+            []
         } else {
-            let end = match (s, answer) {
-                (SaveTorrent, Refused) => TorrentRefused,
-                (SaveTorrent, _) => TorrentUnheard,
-                (_, Saved) => SourceSaved,
-                (_, Refused) => SourceRefused,
-                (_, Unheard) => SourceUnheard,
-            };
+            self.not_ended().slice(0, self.parts.head())
+        };
+        let t = Self {
+            ..self,
+            asks: self.asks.update(SaveTorrent, hashes(part)),
+        };
+        if part.len() == 0 { t.send_all(SaveTorrent, self.batch[SaveTorrent]) } else { t }
+    }
+
+    // No reply comes about several torrents, although they are saved. The stage halves them, and asks about each half
+    // by itself.
+    action halves(self) -> State {
+        require self.asks[SaveTorrent].len() > 1;
+        if GivesUpSeveralInDoubt in FLAWS {
+            self.has_written(SaveTorrent, Unheard)
+        } else {
+            let n = self.parts.head();
             Self {
-                ..t,
-                batch: t.batch.update(s, []),
-            }.end(end, rest.len()).settle()
+                ..self,
+                torrents: self.torrents | self.asks[SaveTorrent],
+                parts: [n / 2, (n - n / 2).to_nat()] ++ self.parts.tail(),
+            }.asks_about_the_next_part().settle()
         }
     }
 
@@ -687,7 +757,7 @@ impl State {
             ..self,
             asks: self.asks.update(MetaInfo, {}),
             failed_peers: {},
-        }.end(NoInfo, self.asks[MetaInfo].len()).timers_end(waiters)
+        }.end(OutOfTime, self.asks[MetaInfo].len()).timers_end(waiters)
     }
 
     // Nobody says who of those that wait for the way back is told first.
@@ -764,6 +834,11 @@ impl State {
         s in {SaveTorrent, SaveSource} && self.asks[s] != {}
     }
 
+    // How many hashes that goes for. The torrents of a part that is saved only wait to be sent on.
+    fn may_be_written(self, s: Stage) -> Int {
+        if s == SaveTorrent { self.not_ended().len() } else { self.batch[s].len() }
+    }
+
     // The stop takes too long. The process drops the crawler as it is, or tells it to end at once.
     action cut(self) -> State {
         require self.clock_runs && self.over != stages() && !self.cut_off;
@@ -773,6 +848,7 @@ impl State {
             queue: {s -> [] for s in stages()},
             line: {s -> [] for s in stages()},
             batch: {s -> [] for s in stages()},
+            parts: [],
             asks: {s -> {} for s in stages()},
             returning: [],
             failed_peers: {},
@@ -782,14 +858,18 @@ impl State {
                     s -> if is_silent {
                         self.dropped[s]
                     } else {
-                        let held = if self.is_writing(s) { 0 } else { self.held(s) };
+                        let held = if self.is_writing(s) {
+                            self.held(s) - self.may_be_written(s)
+                        } else {
+                            self.held(s)
+                        };
                         (self.dropped[s] + self.queue[s].len() + held).to_nat()
                     } for s in stages()
                 },
             unsure:
                 {
                     s -> if !is_silent && self.is_writing(s) {
-                        self.batch[s].len().to_nat()
+                        self.may_be_written(s).to_nat()
                     } else {
                         0
                     } for s in stages()
@@ -830,6 +910,7 @@ impl State {
             answer: Answer {
                 self.wrote(s, answer)
             },
+            self.halves(),
             self.time_passes(),
             self.five_minutes_pass(),
         }
@@ -884,6 +965,30 @@ impl State {
         }
     }
 
+    // For the driven runs: as busy, and often no reply comes about torrents.
+    action is_busy_in_doubt(self) -> State {
+        any {
+            self.is_busy(),
+            self.halves(),
+            self.wrote(SaveTorrent, Refused),
+            self.wrote(SaveTorrent, Unheard),
+        }
+    }
+
+    // For the driven runs: every hash gets to its peers, none has the torrent, and five minutes pass.
+    action runs_out_of_time(self) -> State {
+        any {
+            any i: Item {
+                self.offer(i),
+                self.answered(GetPeers, i, true, false),
+                self.peer_failed(i),
+            },
+            self.looked_up(true),
+            self.time_passes(),
+            self.five_minutes_pass(),
+        }
+    }
+
     action stops_late(self) -> State {
         require self.offered.len() * 2 >= ITEMS;
         any {
@@ -903,6 +1008,7 @@ impl State {
             answer: Answer {
                 self.wrote(s, answer)
             },
+            self.halves(),
         }
     }
 
@@ -989,10 +1095,19 @@ impl State {
     }
 
     fn saved_or_not(self) -> Bool {
+        let sure = self.saved + self.ended[TorrentUnheard];
+        // Saved without a reply, and SaveTorrent still asks about them.
+        let in_doubt = {i for i: Item if i in self.torrents && i in hashes(self.not_ended())}.len();
         self.ended[SourceSaved] + self.ended[SourceUnheard] == self.sources.len()
-        && self.saved + self.ended[TorrentUnheard] == self.torrents.len()
+        && sure + in_doubt <= self.torrents.len()
+        && self.torrents.len() <= sure + in_doubt + self.unsure[SaveTorrent]
         && self.ended[TorrentUnheard] + self.ended[TorrentRefused] <= self.taken[SaveTorrent]
         && self.sources <= self.torrents | RESCRAPE
+    }
+
+    // Several without a reply are halved until each of them is asked about by itself.
+    fn only_one_torrent_ends_unheard(self, next: State) -> Bool {
+        next.ended[TorrentUnheard] <= self.ended[TorrentUnheard] + 1
     }
 
     fn is_with(self, i: Item, s: Stage) -> Bool {
@@ -1112,7 +1227,10 @@ model room_for_one {
         State::triage_counts_each_hash_once,
         State::triage_drops_nothing_until_the_time_is_up,
     ];
-    step_properties = [State::nothing_new_after_a_stop];
+    step_properties = [
+        State::nothing_new_after_a_stop,
+        State::only_one_torrent_ends_unheard,
+    ];
     deadlock = false;
 }
 
@@ -1239,10 +1357,19 @@ model bug_frees_its_place_early {
     expect = invariant(State::limits_hold);
 }
 
+// What the crawler did before.
+model before_several_in_doubt_were_halved {
+    ..room_for_two;
+    const FLAWS = {GivesUpSeveralInDoubt};
+    step_properties = [State::only_one_torrent_ends_unheard];
+    expect = step_property(State::only_one_torrent_ends_unheard);
+}
+
 model bug_takes_hashes_after_the_stop {
     ..room_for_one;
     const FLAWS = {TakesHashesAfterTheStop, FinishesEverything};
     invariants = [];
+    step_properties = [State::nothing_new_after_a_stop];
     expect = step_property(State::nothing_new_after_a_stop);
 }
 
@@ -1335,6 +1462,11 @@ model driven_with_room_for_two {
     const PEERS = 2;
 }
 
+model driven_out_of_time {
+    ..driven_with_room_for_two;
+    next = State::runs_out_of_time;
+}
+
 model busy {
     ..driven;
     const ITEMS = 24;
@@ -1349,6 +1481,11 @@ model busy_with_room_for_two {
     const INFLIGHT = 2;
     const BATCH = 2;
     const PEERS = 2;
+}
+
+model busy_in_doubt {
+    ..busy_with_room_for_two;
+    next = State::is_busy_in_doubt;
 }
 
 // The real stages under the real supervisor, in memory. Whatever is asked fails as often as not, and a
@@ -1393,6 +1530,15 @@ test real_crawler_with_room_for_two {
     ];
 }
 
+// Chance seldom lets the time run out while a hash is at its peers. Here that is all that happens.
+test real_crawler_out_of_time {
+    ..real_crawler_with_room_for_two;
+    model = driven_out_of_time;
+    seeds = 20;
+    // This path has no condition of its own, so the crawler refuses whatever the path refuses.
+    disabled_every = 10;
+}
+
 // In these the queues fill. The model has a step that the crawler takes too, an early stop, so none is
 // sent that the model refuses.
 test busy_crawler {
@@ -1429,7 +1575,32 @@ test busy_crawler_with_room_for_two {
     ];
 }
 
+// Two torrents without a reply are halved here, and then each of them is saved, refused or without a reply again.
+test busy_crawler_in_doubt {
+    ..busy_crawler_with_room_for_two;
+    model = busy_in_doubt;
+    // As in busy_crawler, an early stop is possible but excluded to fill the queues.
+    disabled_every = 0;
+}
+
 // Broken on purpose.
+test before_the_real_crawler_halved_what_is_in_doubt {
+    ..busy_crawler_in_doubt;
+    args = [
+        "items=24",
+        "rescrape=4,9,14,19",
+        "known=7,17",
+        "blocked=12,21",
+        "queue=1",
+        "back=1",
+        "inflight=2",
+        "batch=2",
+        "peers=2",
+        "bug=gives-up-in-doubt"
+    ];
+    expect = diverges;
+}
+
 test bug_refuses_everything {
     ..real_crawler;
     args = [

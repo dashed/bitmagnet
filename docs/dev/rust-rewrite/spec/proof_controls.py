@@ -9,7 +9,8 @@ the list names, and each promise that the list names has to be without a proof t
 same way first, and there every proof has to go through.
 
 Nothing else counts as refused: no translation, one that is the same as before, one that Lean refuses by itself,
-a name that is gone, or a proof that runs out of time or memory.
+a name that is gone, or a proof that runs out of time or memory. A folder without such a bug is named, because
+nothing shows then that its proofs refuse one.
 
 Needs what `campaigns.py proofs` needs, and what that builds.
 """
@@ -35,8 +36,11 @@ LIMIT, AT_ONCE = 900, min(4, os.cpu_count() or 1)
 USUAL = {"propext", "Classical.choice", "Quot.sound"}
 DECLARATION = re.compile(r"(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|public|noncomputable|local|scoped)\s+)*"
                          r"(theorem|lemma|def|abbrev|instance|structure|inductive|class|example)\b\s*([^\s:({\[]*)")
-GAVE_UP = r"(?i)\(deterministic\) timeout|maximum recursion depth|out of memory|deep recursion|interrupted"
-GONE = r"(?i)unknown (?:constant|identifier|namespace)"
+SCOPE = re.compile(r"(?:noncomputable )?(namespace|section|mutual|end)\b *(\S*)")
+# What Lean says about a proof that it has not judged, by itself or in its kernel.
+GAVE_UP = (r"(?i)deterministic\)? timeout|maximum recursion depth|deep recursion|out of memory|excessive memory|"
+           r"interrupted")
+GONE = r"(?i)unknown (?:constant|identifier|namespace)|invalid field"
 
 
 def crates():
@@ -51,8 +55,9 @@ def folder_of(bug):
     if not folder:
         sys.exit(f"{bug.name}: Aeneas does not translate {bug.file}, so no proof is about it")
     [catch] = bug.unproven
-    if not any(is_named(name, catch.proof) for name in theorems(folder)):
-        sys.exit(f"{bug.name}: {folder} has no theorem {catch.proof}")
+    if len(meant := [name for name in sorted(theorems(folder)) if is_named(name, catch.proof)]) != 1:
+        sys.exit(f"{bug.name}: {folder} has " + (f"more than one {catch.proof}: {', '.join(meant)}" if meant else
+                                                 f"no theorem {catch.proof}"))
     if unknown := set(catch.loses) - set(promises(folder)):
         sys.exit(f"{bug.name}: {folder} has no promise {', '.join(sorted(unknown))}")
     return folder
@@ -112,16 +117,29 @@ def promises(folder):
     return {name.rpartition(".")[2]: name for name in sorted(names)}
 
 
+def declared(text):
+    """For each line the declaration that it is in, as (its keyword, its full name)."""
+    inside, found, lines = [], (None, None), text.splitlines()
+    for number, line in enumerate(lines):
+        # An attribute can have a line of its own, above what it is about.
+        behind = next((later for later in lines[number:] if not re.fullmatch(r"@\[.*\]\s*", later)), "")
+        if one := DECLARATION.match(behind):
+            found = one[1], ".".join([*filter(None, inside), one[2]]) if one[2] else one[1]
+        elif scope := SCOPE.match(line):
+            inside = inside[:-1] if scope[1] == "end" else [*inside, scope[2] if scope[1] == "namespace" else ""]
+        yield found
+
+
 @functools.cache
 def theorems(folder):
-    """All that the folder proves, as it is named in the files."""
-    return {found[2] for module in modules(folder) for line in source(module).splitlines()
-            if (found := DECLARATION.match(line)) and found[1] in ("theorem", "lemma")}
+    """The full names of all that the folder proves."""
+    return {name for module in modules(folder) for keyword, name in declared(source(module))
+            if keyword in ("theorem", "lemma")}
 
 
-def is_named(written, name):
-    """In the file it can have a part of its namespace in front."""
-    return f".{written}".endswith(f".{name}")
+def is_named(full, name):
+    """A list may leave out namespaces in front."""
+    return f".{full}".endswith(f".{name}")
 
 
 def joined(folder, translation):
@@ -135,18 +153,14 @@ def joined(folder, translation):
     for module in (module for module in modules(folder) if module in inside):
         text = translation if module == f"{folder}.Translated" else source(module)
         needed += [name for name in imports(text) if name not in inside and name not in needed]
-        body, name = text.splitlines(), None
+        body = text.splitlines()
         opens = sum(line.startswith("@[expose] public section") for line in body)
-        for number, line in enumerate(body):
-            # An attribute can have a line of its own, above what it is about.
-            behind = next((later for later in body[number:] if not re.fullmatch(r"@\[.*\]\s*", later)), "")
-            if found := DECLARATION.match(behind):
-                name = found[2] or found[1]
+        for line, (_, name) in zip(body, declared(text), strict=True):
             is_head = line == "module" or imports(line)
             lines.append("" if is_head else line)
             where.append((module, name))
         lines += ["end"] * opens
-        where += [(module, name)] * opens
+        where += [(module, None)] * opens
     head = ["module", *(f"public import {name}" for name in needed)]
     lines += [f"#print axioms {name}" for name in promises(folder).values()]
     return "\n".join(head + lines) + "\n", [(None, None)] * len(head) + where
@@ -255,9 +269,12 @@ def main():
     known = crates()
     if unknown := set(sys.argv[1:]) - set(known):
         sys.exit(f"crates.txt has no {', '.join(sorted(unknown))}\n{__doc__}")
-    folders = [folder for folder in sys.argv[1:] or known if planted()[folder]]
+    asked = sys.argv[1:] or list(known)
+    folders = [folder for folder in asked if planted()[folder]]
+    for folder in asked:
+        if folder not in folders:
+            print(f"{folder}: no list has a bug for these proofs", flush=True)
     if not folders:
-        print("no list has a bug for these proofs")
         return 0
     os.environ.pop("CI", None)  # as in tools.sh there, or Lake compiles Aeneas's library again
     names, caught, rows = [], [], []

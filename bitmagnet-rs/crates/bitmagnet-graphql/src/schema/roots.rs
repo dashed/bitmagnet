@@ -106,8 +106,7 @@ impl QueueQuery {
         ctx: &Context<'_>,
         input: QueueMetricsQueryInput,
     ) -> async_graphql::Result<QueueMetricsQueryResult> {
-        let runtime = ctx.data::<super::metrics::MetricsRuntimeData>()?;
-        super::metrics::resolve_queue(runtime, input).await
+        super::metrics::queue(ctx.data()?, input).await
     }
 }
 
@@ -152,8 +151,7 @@ impl TorrentQuery {
         &self,
         ctx: &Context<'_>,
     ) -> async_graphql::Result<TorrentListSourcesResult> {
-        let runtime = ctx.data::<super::torrent_sources::TorrentSourcesRuntimeData>()?;
-        super::torrent_sources::resolve(runtime).await
+        super::metrics::sources(ctx.data()?).await
     }
 
     async fn metrics(
@@ -161,8 +159,7 @@ impl TorrentQuery {
         ctx: &Context<'_>,
         input: TorrentMetricsQueryInput,
     ) -> async_graphql::Result<TorrentMetricsQueryResult> {
-        let runtime = ctx.data::<super::metrics::MetricsRuntimeData>()?;
-        super::metrics::resolve_torrent(runtime, input).await
+        super::metrics::torrents(ctx.data()?, input).await
     }
 
     async fn suggest_tags(

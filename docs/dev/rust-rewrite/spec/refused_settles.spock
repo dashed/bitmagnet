@@ -1,0 +1,281 @@
+// A job that PostgreSQL never lets a worker settle, in front of others.
+//
+// Code: Worker::poll in bitmagnet-rs/crates/bitmagnet-queue/src/worker.rs, and the list of jobs that
+// the worker leaves alone in bitmagnet-rs/crates/bitmagnet-processor/src/worker.rs.
+//
+// When PostgreSQL refuses the settle, the claim rolls back. So the job waits as before, with no try
+// counted, and comes first again. A worker that takes it again at once never gets to the others.
+//
+// A poll is one step here, and all time is counted in polls. The tests at the end steer the real
+// worker through that, on PostgreSQL (drive-refused-settles.sh, tests/refused_drive.rs).
+
+type Job;
+
+// Whose settle PostgreSQL refuses, until somebody repairs the cause.
+const REFUSED: Set<Job>;
+// How many jobs the worker can leave alone at the same time.
+const PLACES: Nat;
+// For how many polls it leaves one alone.
+const POLLS_ALONE: Nat;
+// It never takes such a job again.
+const FOR_EVER: Bool;
+// It ends such a job in some other way, so that nobody does its work.
+const GIVES_UP: Bool;
+
+struct State {
+    refused: Set<Job>,
+    waiting: Set<Job>,
+    settled: Set<Job>,
+    // The jobs that the worker leaves alone, and for how many polls from now.
+    alone: Map<Job, 1..=POLLS_ALONE>,
+    // The job that the last poll tried to settle, if there was one. A refused settle leaves nothing
+    // else behind.
+    tried: Set<Job>,
+}
+
+impl State {
+    action init() -> State {
+        State { refused: REFUSED, waiting: {}, settled: {}, alone: {}, tried: {}, }
+    }
+
+    // The claim takes a job that is refused first, if there is one. That is the worst order.
+    fn first(self) -> Set<Job> {
+        let seen = {j for j in self.waiting if !(j in self.alone.keys())};
+        let refused = seen & self.refused;
+        if refused == {} { seen } else { refused }
+    }
+
+    // Those that are left alone one poll later.
+    fn later(self) -> Map<Job, 1..=POLLS_ALONE> {
+        if FOR_EVER {
+            self.alone
+        } else {
+            let still = {j for j in self.alone.keys() if self.alone[j] > 1};
+            {j -> self.alone[j] - 1 for j in still}
+        }
+    }
+
+    action enqueue(self, j: Job) -> State {
+        require !(j in self.waiting) && !(j in self.settled);
+        Self {
+            ..self,
+            waiting: self.waiting | {j},
+        }
+    }
+
+    // For example, somebody grants the right that was missing.
+    action repair(self) -> State {
+        require self.refused != {};
+        Self {
+            ..self,
+            refused: {},
+        }
+    }
+
+    // The worker clears its list right before each claim. So a job that this poll still skips keeps
+    // its place until the next one, also if that one may take it.
+    action polls(self) -> State {
+        let first = self.first();
+        let has_a_place = self.alone.keys().len() < PLACES;
+        let after = Self {
+            ..self,
+            alone: self.later(),
+            tried: {},
+        };
+        if first == {} {
+            after
+        } else {
+            let j = one_of(first);
+            let tries = Self {
+                ..after,
+                tried: {j},
+            };
+            if j in self.refused { tries.is_refused(j, has_a_place) } else { tries.settles(j) }
+        }
+    }
+
+    fn settles(self, j: Job) -> State {
+        Self {
+            ..self,
+            waiting: self.waiting - {j},
+            settled: self.settled | {j},
+        }
+    }
+
+    // With no place left, the next poll takes the job again.
+    fn is_refused(self, j: Job, has_a_place: Bool) -> State {
+        if GIVES_UP {
+            Self {
+                ..self,
+                waiting: self.waiting - {j},
+            }
+        } else if has_a_place {
+            Self {
+                ..self,
+                alone: self.alone.update(j, POLLS_ALONE),
+            }
+        } else {
+            self
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any j: Job {
+                self.enqueue(j)
+            },
+            self.repair(),
+            self.polls(),
+        }
+    }
+
+    action next_without_a_repair(self) -> State {
+        any {
+            any j: Job {
+                self.enqueue(j)
+            },
+            self.polls(),
+        }
+    }
+
+    // Whatever happens to its neighbours. A job that was refused counts from the repair on.
+    fn whoever_can_be_settled_is() -> Temporal {
+        all j: Job {
+            leads_to(
+                fn(s: State) {
+                    j in s.waiting && !(j in s.refused)
+                },
+                fn(s: State) {
+                    j in s.settled
+                },
+            )
+        }
+    }
+
+    fn a_refused_job_waits(self, next: State) -> Bool {
+        all j in self.waiting {
+            j in next.waiting || j in next.settled
+        }
+    }
+
+    fn only_so_many_are_left_alone(self) -> Bool {
+        self.alone.keys().len() <= PLACES
+    }
+}
+
+model others_get_done {
+    type Job = {bad1, bad2, good};
+    const REFUSED = {bad1, bad2};
+    const PLACES = 2;
+    const POLLS_ALONE = 2;
+    const FOR_EVER = false;
+    const GIVES_UP = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::only_so_many_are_left_alone];
+    step_properties = [State::a_refused_job_waits];
+    properties = [State::whoever_can_be_settled_is];
+    fairness = [weakly_fair(fn(s: State) { s.polls() })];
+    deadlock = false;
+}
+
+// The worker before this rule: the next poll takes the same job again.
+model bug_forgets_it_at_once {
+    ..others_get_done;
+    const REFUSED = {bad1};
+    const PLACES = 0;
+    expect = property(State::whoever_can_be_settled_is);
+}
+
+model bug_leaves_it_alone_for_ever {
+    ..others_get_done;
+    const FOR_EVER = true;
+    expect = property(State::whoever_can_be_settled_is);
+}
+
+model bug_gives_it_up {
+    ..others_get_done;
+    const GIVES_UP = true;
+    properties = [];
+    expect = step_property(State::a_refused_job_waits);
+}
+
+// More such jobs than places. If all of them come before the others, the others wait.
+model known_limit_more_than_the_places {
+    ..others_get_done;
+    const PLACES = 1;
+    expect = property(State::whoever_can_be_settled_is);
+}
+
+// The first one is back before the last one was taken.
+model known_limit_more_than_the_polls {
+    ..others_get_done;
+    const POLLS_ALONE = 1;
+    expect = property(State::whoever_can_be_settled_is);
+}
+
+// The tests below steer the real worker through these.
+model driven {
+    ..others_get_done;
+    properties = [];
+    fairness = [];
+}
+
+model driven_before_the_repair {
+    ..driven;
+    next = State::next_without_a_repair;
+}
+
+model driven_with_one_place {
+    ..driven;
+    const PLACES = 1;
+}
+
+test process_torrent_worker {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-refused-settles.sh";
+    // How many jobs the worker can leave alone.
+    args = ["2"];
+    // The driver can't give `alone`, which only the worker knows. It shows in what the worker tries.
+    coverage = partial;
+    seeds = 40;
+    steps = 20;
+    strategy = random;
+}
+
+// Most runs of the test above repair the cause early.
+test before_the_repair {
+    ..process_torrent_worker;
+    model = driven_before_the_repair;
+    seeds = 10;
+}
+
+test with_one_place {
+    ..process_torrent_worker;
+    model = driven_with_one_place;
+    args = ["1"];
+    seeds = 20;
+}
+
+// Broken on purpose, so the tests must fail. A worker that takes the job again at once:
+test bug_forgets_it_at_once {
+    ..process_torrent_worker;
+    args = ["2", "forgets-at-once"];
+    expect = diverges;
+}
+
+// One that never takes it again:
+test bug_leaves_it_alone_for_ever {
+    ..process_torrent_worker;
+    args = ["2", "for-ever"];
+    expect = diverges;
+}
+
+// One that ends the job although nobody has done it:
+test bug_gives_it_up {
+    ..process_torrent_worker;
+    args = ["2", "gives-up"];
+    expect = diverges;
+}

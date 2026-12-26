@@ -113,10 +113,11 @@ jobs:
           - campaigns.py harnesses bitmagnet-dht::inbound::answer_proofs
           - campaigns.py harnesses bitmagnet-dht::inbound::message_proofs
           - campaigns.py harnesses bitmagnet-dht::inbound::proofs
-          - campaigns.py harnesses bitmagnet-dht::dht_concurrent_supervisor bitmagnet-dht::dht_crawler_maintenance_supervisor bitmagnet-dht::failed_receive bitmagnet-dht::inbound::skip_proofs bitmagnet-dht::transaction
+          - campaigns.py harnesses bitmagnet-dht::dht_concurrent_supervisor bitmagnet-dht::dht_crawler_maintenance_supervisor bitmagnet-dht::failed_receive bitmagnet-dht::inbound::any_message_proofs bitmagnet-dht::inbound::skip_proofs
           # Bugs planted in the code, a part of them on each machine, and there four at a time. GitHub
           # gives us about 20 machines for everything, so rather fill these than add one.
-          - kani_controls.py bitmagnet-bloom bitmagnet-common bitmagnet-dht-crawler bitmagnet-metainfo bitmagnet-program bitmagnet-queue
+          - kani_controls.py bitmagnet-bloom bitmagnet-common bitmagnet-dht-crawler bitmagnet-metainfo bitmagnet-program bitmagnet-queue 1/2
+          - kani_controls.py bitmagnet-bloom bitmagnet-common bitmagnet-dht-crawler bitmagnet-metainfo bitmagnet-program bitmagnet-queue 2/2
           - kani_controls.py bitmagnet-dht 1/4
           - kani_controls.py bitmagnet-dht 2/4
           - kani_controls.py bitmagnet-dht 3/4

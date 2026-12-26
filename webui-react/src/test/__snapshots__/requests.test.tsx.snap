@@ -434,14 +434,8 @@ exports[`what Go is asked > by the dashboard 1`] = `
       },
     },
   ],
-  "TorrentContentSearch": [
-    {
-      "cached": true,
-      "hasNextPage": false,
-      "limit": 1,
-      "page": 1,
-      "totalCount": true,
-    },
+  "TorrentContentCount": [
+    {},
   ],
   "TorrentMetrics": [
     {

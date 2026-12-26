@@ -69,6 +69,7 @@ impl Settings {
 
 enum Phase {
     Idle,
+    Asks(Batch),
     Waits(Batch),
     Commits(Batch),
     Rests(Batch),
@@ -81,14 +82,21 @@ struct Failed {
     unheard: bool,
 }
 
+impl Failed {
+    /// Nobody has tried to save these torrents by themselves.
+    fn none(unheard: bool) -> Self {
+        Self { times: 0, unheard }
+    }
+}
+
 struct Driven {
     crawler: Crawler,
     /// How many torrents stand for each of the model's.
     size: usize,
     phase: Phase,
     failed: Failed,
-    /// The other half of its batch.
-    later: Batch,
+    /// The other half of its batch, and whether a `COMMIT` for the whole got no reply.
+    later: (Batch, bool),
     /// What it has counted when it stopped last.
     counted: Counted,
     answer: BTreeMap<String, &'static str>,
@@ -205,7 +213,12 @@ impl Drive {
         .await
         .context("install the order and the lock")?;
         match settings.bug.as_deref() {
-            None | Some("takes-silence-for-success" | "takes-success-for-silence") => {}
+            None
+            | Some(
+                "takes-silence-for-success"
+                | "takes-success-for-silence"
+                | "goes-on-without-an-answer",
+            ) => {}
             // One active job costs a crawler its batch, as in Go.
             Some("fails-the-batch") => {
                 sqlx::raw_sql(
@@ -255,7 +268,7 @@ impl Drive {
             for name in CRAWLERS {
                 let ends = |driven: &Driven| match driven.phase {
                     Phase::Commits(_) => commits,
-                    Phase::Waits(_) | Phase::Rests(_) => !commits,
+                    Phase::Asks(_) | Phase::Waits(_) | Phase::Rests(_) => !commits,
                     Phase::Idle => false,
                 };
                 if self.crawlers.get(name).is_none_or(ends) {
@@ -290,17 +303,24 @@ impl Drive {
             old.crawler.kill(&self.database).await;
         }
         let driven = Driven {
-            crawler: Crawler::start(&self.database, name, TORRENTS.len() * self.settings.size)
-                .await,
+            crawler: self.start_crawler(name).await,
             size: self.settings.size,
             phase: Phase::Idle,
             failed: Failed::default(),
-            later: Batch::new(),
+            later: Default::default(),
             counted: Counted::default(),
             answer: BTreeMap::new(),
             saved,
         };
         self.crawlers.insert(name, driven);
+    }
+
+    async fn start_crawler(&self, name: &str) -> Crawler {
+        let batch_limit = TORRENTS.len() * self.settings.size;
+        if self.settings.bug.as_deref() == Some("goes-on-without-an-answer") {
+            return Crawler::start_that_goes_on(&self.database, name, batch_limit).await;
+        }
+        Crawler::start(&self.database, name, batch_limit).await
     }
 
     async fn name_jobs(&mut self) -> Result<()> {
@@ -401,6 +421,11 @@ impl Drive {
                 }
                 self.save(crawler()?, batch, Some(fault)).await
             }
+            "save_unanswered" => {
+                let batch = serde_json::from_value(args[1].clone())?;
+                self.save_unanswered(crawler()?, batch).await
+            }
+            "answered" => self.answered(crawler()?).await,
             "again" => self.again(crawler()?, None).await,
             "again_fails" => {
                 let (name, fault) = (crawler()?, fault(1)?);
@@ -423,8 +448,9 @@ impl Drive {
             "crash" => {
                 let name = crawler()?;
                 let phase = &self.crawlers[name].phase;
-                if !matches!(phase, Phase::Commits(_) | Phase::Rests(_)) || !self.is_left("faults")
-                {
+                let is_at_work =
+                    matches!(phase, Phase::Asks(_) | Phase::Commits(_) | Phase::Rests(_));
+                if !is_at_work || !self.is_left("faults") {
                     return Ok(false);
                 }
                 self.replace(name).await;
@@ -517,14 +543,51 @@ impl Drive {
             return Ok(false);
         }
         self.took("saves");
-        let requests: Vec<_> = (batch.iter())
-            .flat_map(|torrent| self.requests[torrent.as_str()].clone())
-            .collect();
+        let requests = self.requests(&batch);
         self.set_fault(name, fault.as_ref()).await?;
         let driven = self.crawlers.get_mut(name).expect("a crawler");
         driven.forgets();
         let stop = driven.crawler.save(&self.database, &requests).await;
         self.stops(name, stop, batch, fault).await
+    }
+
+    fn requests(&self, batch: &Batch) -> Vec<DhtPersistTorrentRequest> {
+        (batch.iter())
+            .flat_map(|torrent| self.requests[torrent.as_str()].clone())
+            .collect()
+    }
+
+    async fn save_unanswered(&mut self, name: &'static str, batch: Batch) -> Result<bool> {
+        let is_idle = matches!(self.crawlers[name].phase, Phase::Idle);
+        let is_left = self.is_left("saves") && self.is_left("faults");
+        if !is_idle || batch.is_empty() || !is_left {
+            return Ok(false);
+        }
+        self.took("saves");
+        self.took("faults");
+        let requests = self.requests(&batch);
+        let driven = self.crawlers.get_mut(name).expect("a crawler");
+        driven.forgets();
+        driven.phase = if driven.crawler.save_unanswered(&requests).await {
+            Phase::Asks(batch)
+        } else {
+            Phase::Rests(batch)
+        };
+        Ok(true)
+    }
+
+    async fn answered(&mut self, name: &'static str) -> Result<bool> {
+        let driven = self.crawlers.get_mut(name).expect("a crawler");
+        let Phase::Asks(batch) = &driven.phase else {
+            return Ok(false);
+        };
+        if self.is_stuck {
+            return Ok(false);
+        }
+        let batch = batch.clone();
+        let stop = driven.crawler.answered(&self.database).await;
+        driven.stops(stop, batch)?;
+        Ok(true)
     }
 
     async fn again(&mut self, name: &'static str, fault: Option<Fault>) -> Result<bool> {
@@ -619,7 +682,7 @@ impl Drive {
     fn is_open(&self, batch: &Batch) -> bool {
         (self.crawlers.values()).any(|driven| match &driven.phase {
             Phase::Commits(other) => !other.is_disjoint(batch),
-            Phase::Idle | Phase::Waits(_) | Phase::Rests(_) => false,
+            Phase::Idle | Phase::Asks(_) | Phase::Waits(_) | Phase::Rests(_) => false,
         })
     }
 
@@ -724,6 +787,7 @@ impl Drive {
             let failed = json!({ "times": times, "unheard": unheard });
             let phase = match &driven.phase {
                 Phase::Idle => json!("Idle"),
+                Phase::Asks(batch) => json!({ "Asks": { "batch": batch } }),
                 Phase::Waits(batch) => json!({ "Waits": { "batch": batch, "failed": failed } }),
                 Phase::Rests(batch) => json!({ "Rests": { "batch": batch, "failed": failed } }),
                 Phase::Commits(batch) => {
@@ -827,13 +891,15 @@ impl Driven {
             );
             let each = batch.iter().map(|torrent| (torrent.clone(), answer));
             self.answer.extend(each);
-            self.failed = Failed::default();
-            next = std::mem::take(&mut self.later);
+            let unheard;
+            (next, unheard) = std::mem::take(&mut self.later);
+            self.failed = Failed::none(unheard);
         } else if new.halved > 0 {
             ensure!(new.halved == 1 && batch.len() == 2, "{new:?} for {batch:?}");
-            self.failed = Failed::default();
+            let unheard = self.failed.unheard;
+            self.failed = Failed::none(unheard);
             let second = next.last().expect("two").clone();
-            self.later = next.split_off(&second);
+            self.later = (next.split_off(&second), unheard);
         } else if new.busy == 0 {
             self.failed.times += 1;
         }

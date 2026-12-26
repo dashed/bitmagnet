@@ -1,10 +1,14 @@
 # CRATE of bitmagnet-rs     FOLDER here with its translation and its proofs
 # A third word is the one public function that can't be translated, and the one that it calls and that is.
 bitmagnet-batch-plan        BatchPlan
+bitmagnet-hash-rest         HashRest
 bitmagnet-import-lines      ImportLines
 bitmagnet-job-plan          JobPlan
 bitmagnet-lock-order        LockOrder
+bitmagnet-query-ids         QueryIds
 bitmagnet-routing-tree      RoutingTree
+bitmagnet-save-plan         SavePlan
+bitmagnet-save-tries        SaveTries
 bitmagnet-stage-ledger      StageLedger    Ledger::new=with_limit
 bitmagnet-stage-places      StagePlaces
 bitmagnet-metadata-exchange MetadataExchange

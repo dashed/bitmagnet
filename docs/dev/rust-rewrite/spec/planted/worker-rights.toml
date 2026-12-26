@@ -1,0 +1,51 @@
+# A role of a queue worker in testdata/roles that lacks a right, or has one too many.
+
+[programs.worker_pg]
+cargo = "-p bitmagnet-processor --test worker_pg"
+databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_processor_writer_load_test" }
+
+[programs.queue_pg]
+cargo = "-p bitmagnet-queue --test queue_pg"
+databases = { BITMAGNET_QUEUE_TEST_DATABASE_URL = "bitmagnet_queue_test" }
+
+[[bugs]]
+name = "the process_torrent worker may not lock a torrent"
+file = "../testdata/roles/process_torrent.sql"
+edits = [
+  { old = "GRANT SELECT, DELETE, UPDATE (updated_at) ON public.torrents TO", new = "GRANT SELECT, DELETE ON public.torrents TO" },
+]
+caught_by = [
+  { program = "worker_pg", test = "rights::the_worker_needs_all_its_rights_and_no_more", message = "the rights are enough: " },
+]
+
+[[bugs]]
+name = "the process_torrent worker may delete a job"
+file = "../testdata/roles/process_torrent.sql"
+edits = [
+  { old = "-- Jobs: claim and settle them", new = "GRANT DELETE ON public.queue_jobs TO {runtime};\n-- Jobs: claim and settle them" },
+]
+caught_by = [
+  { program = "worker_pg", test = "rights::the_worker_needs_all_its_rights_and_no_more", message = "DELETE ON queue_jobs FROM bitmagnet_processor_writer_load_test_runtime" },
+  { program = "queue_pg", test = "rights::a_worker_is_refused_what_is_not_its_own", message = "rights_test_torrents may: DELETE FROM public.queue_jobs" },
+]
+
+[[bugs]]
+name = "the batch worker's functions may not delete a job"
+file = "../testdata/roles/process_torrent_batch.sql"
+edits = [
+  { old = "GRANT DELETE ON public.queue_jobs TO {owner};", new = "" },
+]
+caught_by = [
+  { program = "queue_pg", test = "rights::the_batch_worker_needs_all_its_rights_and_no_more", message = "the rights are enough: " },
+]
+
+[[bugs]]
+name = "the batch worker may read the jobs itself"
+file = "../testdata/roles/process_torrent_batch.sql"
+edits = [
+  { old = "GRANT USAGE ON SCHEMA public TO {runtime};", new = "GRANT USAGE ON SCHEMA public TO {runtime};\nGRANT SELECT ON public.queue_jobs TO {runtime};" },
+]
+caught_by = [
+  { program = "queue_pg", test = "rights::a_worker_is_refused_what_is_not_its_own", message = "rights_test_worker may: SELECT count(*) FROM public.queue_jobs" },
+  { program = "queue_pg", test = "rights::the_batch_worker_needs_all_its_rights_and_no_more", message = "SELECT ON queue_jobs FROM rights_test_worker" },
+]

@@ -10,9 +10,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use bitmagnet_common::metrics::{
-    register_computed_counters, register_computed_gauge, register_computed_gauges,
+    register_computed_counters, register_computed_gauge, register_computed_gauges, GaugeOf,
 };
-use bitmagnet_dht::{register_inbound_metrics, DhtRuntimeHealthFailure, DhtRuntimeHealthStatus};
+use bitmagnet_dht::{
+    register_inbound_metrics, register_not_asked_metrics, DhtRuntimeHealthFailure,
+    DhtRuntimeHealthStatus, WhoAsks,
+};
 use bitmagnet_dht_crawler::{
     DhtCrawlerPipelineObservabilityHandle, DhtCrawlerPipelineObservabilitySnapshot,
     DhtCrawlerPipelineObservedLifecycle, DhtCrawlerStagePlaces,
@@ -21,9 +24,9 @@ use serde::Serialize;
 
 const MODE: &str = "writer";
 const DATABASE_HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long a batch may wait for a database that can save nothing before the writer is not ready. A
-/// restart of the database is over by then.
-const NOT_SAVING_LIMIT: Duration = Duration::from_secs(5 * 60);
+/// How long a batch may wait for a database that can save nothing, or gives no answer, before the writer
+/// is not ready. A restart of the database is over by then.
+const WAITS_LIMIT: Duration = Duration::from_secs(5 * 60);
 
 type DatabaseHealthFuture = Pin<Box<dyn Future<Output = bool> + Send + 'static>>;
 
@@ -135,6 +138,10 @@ pub struct DhtCrawlerWriterRuntimeStatus {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DhtCrawlerWriterWriteStatus {
     pub info_hashes_triaged: u64,
+    /// How long some have been waiting for the database to say what it has of them. Then the same is asked
+    /// again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub info_hashes_not_triaged_for_seconds: Option<f64>,
     pub torrents_persisted: u64,
     pub torrent_writer_rejections: u64,
     pub torrent_writer_outcomes_unknown: u64,
@@ -164,12 +171,17 @@ impl DhtCrawlerWriterStatusResponse {
     ) -> Self {
         let torrents = &snapshot.downstream.persist_torrent;
         let sources = &snapshot.downstream.persist_source;
+        let triage = &snapshot.downstream.triage;
         // The process goes on: a restart would lose what waits, and help nothing.
-        let is_saving = [torrents.not_saving_for, sources.not_saving_for]
-            .into_iter()
-            .flatten()
-            .all(|waits| waits < NOT_SAVING_LIMIT);
-        let ready = snapshot.is_ready() && database_reachable && is_saving;
+        let goes_on = [
+            triage.no_answer_for,
+            torrents.not_saving_for,
+            sources.not_saving_for,
+        ]
+        .into_iter()
+        .flatten()
+        .all(|waits| waits < WAITS_LIMIT);
+        let ready = snapshot.is_ready() && database_reachable && goes_on;
         let (health, health_failure) = runtime_health_labels(snapshot.runtime.health.status());
         Self {
             mode: MODE,
@@ -192,7 +204,8 @@ impl DhtCrawlerWriterStatusResponse {
                 ),
             },
             writes: DhtCrawlerWriterWriteStatus {
-                info_hashes_triaged: snapshot.downstream.triage.dequeued,
+                info_hashes_triaged: triage.dequeued,
+                info_hashes_not_triaged_for_seconds: duration_seconds(triage.no_answer_for),
                 torrents_persisted: torrents.projected_persisted,
                 torrent_writer_rejections: torrents.writer_rejections,
                 torrent_writer_outcomes_unknown: torrents.writer_outcomes_unknown,
@@ -258,6 +271,12 @@ fn register_writer_metrics_from_source(source: WriterSnapshotSource) {
     );
     register_snapshot_gauge(
         &source,
+        "bitmagnet_dht_crawler_info_hashes_not_triaged_seconds",
+        "How long a batch of info hashes has been waiting for a database that gives no answer. 0: none waits.",
+        |snapshot| waiting_seconds(snapshot.downstream.triage.no_answer_for),
+    );
+    register_snapshot_gauge(
+        &source,
         "bitmagnet_dht_crawler_torrents_persisted",
         "Projected torrents in confirmed-success writer calls.",
         |snapshot| snapshot.downstream.persist_torrent.projected_persisted as f64,
@@ -311,14 +330,14 @@ fn register_writer_metrics_from_source(source: WriterSnapshotSource) {
     register_snapshot_gauge(
         &source,
         "bitmagnet_dht_crawler_torrents_not_saved_seconds",
-        "How long a batch of torrents has been waiting for a database that can save nothing. 0: none waits.",
-        |snapshot| not_saved_seconds(snapshot.downstream.persist_torrent.not_saving_for),
+        "How long a batch of torrents has been waiting for a database that can save nothing, or gives no answer. 0: none waits.",
+        |snapshot| waiting_seconds(snapshot.downstream.persist_torrent.not_saving_for),
     );
     register_snapshot_gauge(
         &source,
         "bitmagnet_dht_crawler_sources_not_saved_seconds",
         "How long a batch of sources has been waiting for a database that can save nothing. 0: none waits.",
-        |snapshot| not_saved_seconds(snapshot.downstream.persist_source.not_saving_for),
+        |snapshot| waiting_seconds(snapshot.downstream.persist_source.not_saving_for),
     );
     register_snapshot_gauge(
         &source,
@@ -336,78 +355,123 @@ fn register_writer_metrics_from_source(source: WriterSnapshotSource) {
     register_computed_counters(
         "bitmagnet_meta_info_requester_no_room_total",
         "Total number of meta info requests that failed because of the limit for memory.",
-        "reason",
+        ["reason"],
         move || {
             let requests = requests.snapshot().downstream.request_meta_info;
             [
-                ("full", requests.request_attempts_no_memory),
-                ("too_large", requests.request_attempts_too_large),
+                (["full"], requests.request_attempts_no_memory),
+                (["too_large"], requests.refusals.too_large()),
             ]
         },
     );
+    let requests = source.clone();
+    register_computed_counters(
+        "bitmagnet_meta_info_requester_refused_total",
+        "Total number of times that a peer had the meta info of a torrent and it was not taken. Meta info that breaks several rules counts for each of them. `short_name`, `small` and `no_text` block the torrent's hash, and the others don't. Many of `bencode` or `field` can mean that our parser has a mistake.",
+        ["reason"],
+        move || {
+            let requests = requests.snapshot().downstream.request_meta_info;
+            let refusals = requests.refusals.by_reason();
+            refusals.map(|(reason, count)| ([reason], count))
+        },
+    );
+    register_tried_info_hashes_metrics(&source);
     register_places_metrics(&source);
+    let nodes = source.clone();
+    register_not_asked_metrics(WhoAsks::DhtServer, move || {
+        nodes.snapshot().runtime.not_asked
+    });
+    let peers = source.clone();
+    register_not_asked_metrics(WhoAsks::MetaInfoRequester, move || {
+        peers.snapshot().downstream.peers_not_asked
+    });
     register_inbound_metrics(move || source.snapshot().runtime.inbound);
 }
 
-fn not_saved_seconds(waits: Option<Duration>) -> f64 {
+/// They are empty as long as no hash can rest.
+fn register_tried_info_hashes_metrics(source: &WriterSnapshotSource) {
+    let sampled = source.clone();
+    register_computed_counters(
+        "bitmagnet_dht_crawler_sampled_hashes_total",
+        "Total number of hashes that nodes have named, by how they rest, and by whether they go on.",
+        ["group", "result"],
+        move || sampled.snapshot().maintenance.tried_info_hashes.sampled,
+    );
+    let lookups = source.clone();
+    register_computed_counters(
+        "bitmagnet_dht_crawler_lookups_by_history_total",
+        "Total number of lookups, by how the hash rests, by how many of its lookups have failed before, and by how they end.",
+        ["group", "failures", "result"],
+        move || lookups.snapshot().maintenance.tried_info_hashes.lookups,
+    );
+}
+
+fn waiting_seconds(waits: Option<Duration>) -> f64 {
     waits.unwrap_or_default().as_secs_f64()
 }
 
-/// For each stage. Its four numbers of places are always as many as it has.
+/// For each stage. Its four numbers of places are always as many as it has, since all numbers of one
+/// scrape are from one moment.
 ///
 /// If all places of a stage hand on, the brake is a stage somewhere after it, and all places of
 /// that one work or are held back. [`DhtCrawlerStagePlaces`] says more.
 fn register_places_metrics(source: &WriterSnapshotSource) {
-    type Value = fn(DhtCrawlerStagePlaces) -> f64;
-    let metrics: [(&str, &str, Value); 8] = [
-        (
-            "bitmagnet_dht_crawler_free_places",
-            "Places of a crawler stage that could take more work. If there are none, the stage can still be just large enough for what arrives.",
-            |places| places.free as f64,
-        ),
-        (
-            "bitmagnet_dht_crawler_working_places",
-            "Places of a crawler stage that work. Waiting for an answer or for a connection to the database is work.",
-            |places| places.working as f64,
-        ),
-        (
-            "bitmagnet_dht_crawler_held_back_places",
-            "Places of a crawler stage that wait for one of the crawler's own rate limits. If many do, more places don't help much.",
-            |places| places.held_back as f64,
-        ),
-        (
-            "bitmagnet_dht_crawler_handing_on_places",
-            "Places of a crawler stage that are through with their work, and wait for somebody else to have room. If all do, some stage after this one is the brake, and there all places work or are held back.",
-            |places| places.handing_on as f64,
-        ),
-        (
-            "bitmagnet_dht_crawler_works_ended",
-            "How often a place of a crawler stage was through with its work, whichever way it ended.",
-            |places| places.works_ended as f64,
-        ),
-        (
-            "bitmagnet_dht_crawler_work_seconds",
-            "How long the places of a crawler stage have worked, all together.",
-            |places| places.work_time.as_secs_f64(),
-        ),
-        (
-            "bitmagnet_dht_crawler_held_back_seconds",
-            "How long the places of a crawler stage have waited for one of the crawler's own rate limits, all together.",
-            |places| places.held_back_time.as_secs_f64(),
-        ),
-        (
-            "bitmagnet_dht_crawler_hand_on_seconds",
-            "How long the places of a crawler stage have waited for somebody else to have room, all together.",
-            |places| places.hand_on_time.as_secs_f64(),
-        ),
+    let metrics: Vec<GaugeOf<DhtCrawlerStagePlaces>> = vec![
+        GaugeOf {
+            name: "bitmagnet_dht_crawler_free_places",
+            help: "Places of a crawler stage that could take more work. If there are none, and the queue in front of it stays full, the brake is here, or after it if its places hand on.",
+            value: |places| places.free as f64,
+        },
+        GaugeOf {
+            name: "bitmagnet_dht_crawler_working_places",
+            help: "Places of a crawler stage that work. Waiting for an answer or for a connection to the database is work.",
+            value: |places| places.working as f64,
+        },
+        GaugeOf {
+            name: "bitmagnet_dht_crawler_held_back_places",
+            help: "Places of a crawler stage that wait for one of the crawler's own rate limits. If many do, more places don't help much.",
+            value: |places| places.held_back as f64,
+        },
+        GaugeOf {
+            name: "bitmagnet_dht_crawler_handing_on_places",
+            help: "Places of a crawler stage that are through with their work, and wait for somebody else to have room. If all do, some stage after this one is the brake, and there all places work or are held back.",
+            value: |places| places.handing_on as f64,
+        },
+        GaugeOf {
+            name: "bitmagnet_dht_crawler_works_ended",
+            help: "How often a place of a crawler stage was through with its work, whichever way it ended.",
+            value: |places| places.works_ended as f64,
+        },
+        GaugeOf {
+            name: "bitmagnet_dht_crawler_work_seconds",
+            help: "How long the places of a crawler stage have worked, all together.",
+            value: |places| places.work_time.as_secs_f64(),
+        },
+        GaugeOf {
+            name: "bitmagnet_dht_crawler_held_back_seconds",
+            help: "How long the places of a crawler stage have waited for one of the crawler's own rate limits, all together.",
+            value: |places| places.held_back_time.as_secs_f64(),
+        },
+        GaugeOf {
+            name: "bitmagnet_dht_crawler_hand_on_seconds",
+            help: "How long the places of a crawler stage have waited for somebody else to have room, all together.",
+            value: |places| places.hand_on_time.as_secs_f64(),
+        },
+        GaugeOf {
+            name: "bitmagnet_dht_crawler_in_queue",
+            help: "What waits in the queue in front of a crawler stage. If the queue is full, the stages before it wait.",
+            value: |places| places.in_queue as f64,
+        },
+        GaugeOf {
+            name: "bitmagnet_dht_crawler_queue_limit",
+            help: "How much the queue in front of a crawler stage has room for.",
+            value: |places| places.queue_limit as f64,
+        },
     ];
-    for (name, help, value) in metrics {
-        let source = source.clone();
-        register_computed_gauges(name, help, "stage", move || {
-            let stages = source.snapshot().downstream.places.by_stage();
-            stages.map(|(stage, places)| (stage, value(places)))
-        });
-    }
+    let source = source.clone();
+    register_computed_gauges(metrics, "stage", move || {
+        source.snapshot().downstream.places.by_stage()
+    });
 }
 
 fn register_snapshot_gauge<F>(source: &WriterSnapshotSource, name: &str, help: &str, value: F)
@@ -495,7 +559,10 @@ mod tests {
     use axum::body::{to_bytes, Body};
     use axum::http::Request;
     use bitmagnet_common::metrics::gather_text;
-    use bitmagnet_dht::{DhtInboundStatsSnapshot, DhtRuntimeHealthSnapshot};
+    use bitmagnet_dht::{
+        DhtInboundStatsSnapshot, DhtRuntimeHealthSnapshot, DhtTriedInfoHashesCounts,
+        NotAskedSnapshot,
+    };
     use bitmagnet_dht_crawler::{
         DhtBudgetStats, DhtCrawlerPipelineDownstreamObservabilitySnapshot,
         DhtCrawlerPipelineMaintenanceObservabilitySnapshot, DhtCrawlerPipelinePlaces,
@@ -513,7 +580,7 @@ mod tests {
     ) -> DhtCrawlerPipelineObservabilitySnapshot {
         let mut downstream = DhtCrawlerPipelineDownstreamObservabilitySnapshot::default();
         downstream.request_meta_info.request_attempts_no_memory = 67;
-        downstream.request_meta_info.request_attempts_too_large = 71;
+        downstream.request_meta_info.refusals.0 = [73, 0, 0, 0, 71, 0, 0, 0, 0, 0, 0, 79];
         DhtCrawlerPipelineObservabilitySnapshot {
             lifecycle,
             runtime: DhtCrawlerPipelineRuntimeObservabilitySnapshot {
@@ -522,9 +589,20 @@ mod tests {
                     reply_transport_failed: 19,
                     ..DhtInboundStatsSnapshot::default()
                 },
+                not_asked: NotAskedSnapshot {
+                    waiting: 73,
+                    busy: 79,
+                    not_public: 83,
+                },
                 ..DhtCrawlerPipelineRuntimeObservabilitySnapshot::default()
             },
-            maintenance: DhtCrawlerPipelineMaintenanceObservabilitySnapshot::default(),
+            maintenance: DhtCrawlerPipelineMaintenanceObservabilitySnapshot {
+                tried_info_hashes: DhtTriedInfoHashesCounts {
+                    sampled: vec![(["by_hash", "rests"], 73)],
+                    lookups: vec![(["by_address", "4+", "failed"], 79)],
+                },
+                ..DhtCrawlerPipelineMaintenanceObservabilitySnapshot::default()
+            },
             downstream: DhtCrawlerPipelineDownstreamObservabilitySnapshot {
                 triage: DhtInfoHashTriageStats {
                     dequeued: 17,
@@ -553,12 +631,19 @@ mod tests {
                         work_time: Duration::from_millis(41_500),
                         held_back_time: Duration::from_millis(53_750),
                         hand_on_time: Duration::from_millis(43_250),
+                        in_queue: 59,
+                        queue_limit: 61,
                     },
                     ..DhtCrawlerPipelinePlaces::default()
                 },
                 budget: DhtBudgetStats {
                     held: 59,
                     waits: 61,
+                },
+                peers_not_asked: NotAskedSnapshot {
+                    waiting: 89,
+                    busy: 97,
+                    not_public: 101,
                 },
                 ..downstream
             },
@@ -682,25 +767,28 @@ mod tests {
     /// A missing right looks like this: the database answers, and nothing can be saved.
     #[tokio::test]
     async fn a_batch_that_waits_for_long_makes_the_writer_not_ready_and_leaves_it_alive() {
-        let waits = |torrents: u64, sources: u64| {
+        let waits = |hashes: u64, torrents: u64, sources: u64| {
             let mut snapshot = ready_snapshot();
             let since = |seconds| (seconds > 0).then(|| Duration::from_secs(seconds));
+            snapshot.downstream.triage.no_answer_for = since(hashes);
             snapshot.downstream.persist_torrent.not_saving_for = since(torrents);
             snapshot.downstream.persist_source.not_saving_for = since(sources);
             writer_http_router_from_source(WriterStatusSource::fixed(snapshot, true))
         };
-        for (torrents, sources, expected) in [
-            (0, 0, StatusCode::OK),
-            (299, 299, StatusCode::OK),
-            (300, 0, StatusCode::SERVICE_UNAVAILABLE),
-            (0, 300, StatusCode::SERVICE_UNAVAILABLE),
+        for (hashes, torrents, sources, expected) in [
+            (0, 0, 0, StatusCode::OK),
+            (299, 299, 299, StatusCode::OK),
+            (300, 0, 0, StatusCode::SERVICE_UNAVAILABLE),
+            (0, 300, 0, StatusCode::SERVICE_UNAVAILABLE),
+            (0, 0, 300, StatusCode::SERVICE_UNAVAILABLE),
         ] {
-            let app = waits(torrents, sources);
+            let app = waits(hashes, torrents, sources);
             let ready = request(app.clone(), "/readyz").await;
-            assert_eq!(ready.status(), expected, "{torrents} {sources}");
+            assert_eq!(ready.status(), expected, "{hashes} {torrents} {sources}");
             let body = to_bytes(ready.into_body(), usize::MAX).await.unwrap();
             let json: Value = serde_json::from_slice(&body).unwrap();
             for (field, seconds) in [
+                ("info_hashes_not_triaged_for_seconds", hashes),
                 ("torrents_not_saved_for_seconds", torrents),
                 ("sources_not_saved_for_seconds", sources),
             ] {
@@ -714,6 +802,7 @@ mod tests {
     #[test]
     fn metrics_are_fresh_sender_free_non_parity_gauges() {
         let mut snapshot = ready_snapshot();
+        snapshot.downstream.triage.no_answer_for = Some(Duration::from_secs(31));
         let torrents = &mut snapshot.downstream.persist_torrent;
         torrents.writer_rejected_projected = 19;
         torrents.writer_too_slow_projected = 23;
@@ -724,6 +813,7 @@ mod tests {
             "bitmagnet_dht_crawler_pipeline_ready 1",
             "bitmagnet_dht_crawler_runtime_active 1",
             "bitmagnet_dht_crawler_info_hashes_triaged 17",
+            "bitmagnet_dht_crawler_info_hashes_not_triaged_seconds 31",
             "bitmagnet_dht_crawler_torrents_persisted 11",
             "bitmagnet_dht_crawler_torrent_writer_outcomes_unknown 3",
             "bitmagnet_dht_crawler_sources_persisted 13",
@@ -741,12 +831,26 @@ mod tests {
             "bitmagnet_dht_crawler_work_seconds{stage=\"request_meta_info\"} 41.5",
             "bitmagnet_dht_crawler_held_back_seconds{stage=\"request_meta_info\"} 53.75",
             "bitmagnet_dht_crawler_hand_on_seconds{stage=\"request_meta_info\"} 43.25",
+            "bitmagnet_dht_crawler_in_queue{stage=\"request_meta_info\"} 59",
+            "bitmagnet_dht_crawler_queue_limit{stage=\"request_meta_info\"} 61",
             "bitmagnet_dht_crawler_working_places{stage=\"triage\"} 0",
             "bitmagnet_dht_inbound_total{outcome=\"reply_transport_failed\"} 19",
+            "bitmagnet_dht_server_limiter_waiting 73",
+            "bitmagnet_dht_server_limiter_refused_total 79",
+            "bitmagnet_dht_server_refused_addresses_total 83",
+            "bitmagnet_meta_info_requester_limiter_waiting 89",
+            "bitmagnet_meta_info_requester_limiter_refused_total 97",
+            "bitmagnet_meta_info_requester_refused_addresses_total 101",
             "bitmagnet_meta_info_requester_held_bytes 59",
             "bitmagnet_meta_info_requester_waits_total 61",
             "bitmagnet_meta_info_requester_no_room_total{reason=\"full\"} 67",
             "bitmagnet_meta_info_requester_no_room_total{reason=\"too_large\"} 71",
+            "bitmagnet_meta_info_requester_refused_total{reason=\"empty\"} 73",
+            "bitmagnet_meta_info_requester_refused_total{reason=\"too_large\"} 71",
+            "bitmagnet_meta_info_requester_refused_total{reason=\"other_hash\"} 0",
+            "bitmagnet_meta_info_requester_refused_total{reason=\"no_text\"} 79",
+            "bitmagnet_dht_crawler_sampled_hashes_total{group=\"by_hash\",result=\"rests\"} 73",
+            "bitmagnet_dht_crawler_lookups_by_history_total{failures=\"4+\",group=\"by_address\",result=\"failed\"} 79",
         ] {
             assert!(metrics.lines().any(|line| line == expected), "{expected}");
         }

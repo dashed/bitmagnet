@@ -15,6 +15,6 @@ mod filter;
 mod seen;
 mod versions;
 
-pub use filter::{blocked, check_filter, check_rights, delete_and_block, BlockError, BlockStep};
-pub use seen::{delete_seen, DeletedSeen};
+pub use filter::{blocked, check_filter, delete_and_block, BlockError, BlockStep};
+pub use seen::{delete_seen, NotDeleted};
 pub use versions::{input_versions, InputVersion, UnchangedTorrents, Written};

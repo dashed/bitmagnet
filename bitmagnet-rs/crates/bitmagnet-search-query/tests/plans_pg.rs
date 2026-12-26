@@ -8,9 +8,10 @@
 //!   --test plans_pg -- --ignored
 //! ```
 
+use bitmagnet_db::Racer;
 use bitmagnet_search_query::{
-    build_query, search, HydrateOptions, Reader, SearchBuildConfig, SearchOptions,
-    TorznabSearchParams,
+    build_query, search, search_newest, HydrateOptions, Reader, SearchBuildConfig, SearchOptions,
+    TorrentContentOrder, TorznabSearchParams,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
@@ -32,7 +33,11 @@ INSERT INTO torrent_contents
 SELECT info_hash, '[]', 1, 'nebula', now(), now(), now() FROM added";
 
 fn reader(pool: &PgPool) -> Reader<'_> {
-    Reader::until(pool, Instant::now() + Duration::from_secs(60))
+    Reader::until(pool, limit())
+}
+
+fn limit() -> Instant {
+    Instant::now() + Duration::from_secs(60)
 }
 
 /// The connection, and its statements about words that have a plan for all values.
@@ -65,13 +70,26 @@ fn a_search_is_planned_for_its_words() {
 
         let params = TorznabSearchParams::new(10).with_query("nebula");
         let torznab = build_query(&params).expect("build the query");
+        let mut best = params.clone();
+        best.order = Some(TorrentContentOrder::relevance_desc());
         let mut options = SearchOptions::new().with_limit(10).with_total_count(true);
         options.query = Some("nebula".to_owned());
         let config = SearchBuildConfig::default();
+        // With one connection there is no second statement.
+        let racer = Racer::new(pool.clone(), Duration::from_secs(1), |_| {});
         for _ in 0..TIMES {
             let snapshot = reader(&pool).snapshot().await.expect("a snapshot");
             torznab.fetch(snapshot).await.expect("search");
-            search(reader(&pool), &options, &config, HydrateOptions::default())
+            // The page, and behind the hits that are ranked, their number.
+            for offset in [0, 100] {
+                best.offset = Some(offset);
+                let ranked = 100.try_into().expect("not zero");
+                search_newest(&best, ranked, &racer, limit())
+                    .await
+                    .expect("search");
+            }
+            let hydrate = HydrateOptions::default();
+            search(&racer, reader(&pool), &options, &config, hydrate)
                 .await
                 .expect("search");
         }

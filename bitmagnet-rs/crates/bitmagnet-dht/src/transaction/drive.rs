@@ -165,7 +165,8 @@ fn number_in(text: &ByteString) -> usize {
         .unwrap()
 }
 
-type Wait = Pin<Box<dyn Future<Output = TransactionWaitOutcome>>>;
+type Seen = Result<AcceptedResponse, NoAnswer>;
+type Wait = Pin<Box<dyn Future<Output = (PendingTransaction, Seen)>>>;
 
 struct Asked {
     to: String,
@@ -173,15 +174,15 @@ struct Asked {
     /// Until it is sent, or given up.
     registered: Option<RegisteredQuery>,
     sent: Option<Instant>,
-    /// From then on, until it ends.
+    /// From then on, until who waits has seen something.
     wait: Option<Wait>,
+    /// It is up, and the query has not ended yet.
+    is_up: Option<(PendingTransaction, Seen)>,
     end: Option<Value>,
     holds: Option<usize>,
     /// By what arrived, and not by what the registry said.
     first: Option<usize>,
     ends: usize,
-    /// Its ID was still resting.
-    is_early: bool,
 }
 
 struct Arrived {
@@ -221,11 +222,8 @@ impl Dht {
                 .collect(),
         )));
         let inside = runtime.enter();
-        let registry = if setup.ids == TRANSACTION_ID_SPACE {
-            TransactionRegistry::new(next_ids.clone())
-        } else {
-            TransactionRegistry::with_ids(next_ids.clone(), setup.ids)
-        };
+        let last = u16::try_from(setup.ids - 1).expect("an ID has two bytes");
+        let registry = TransactionRegistry::with_ids_to(next_ids.clone(), last);
         drop(inside);
         let others = (IDS.len()..setup.ids)
             .map(|_| {
@@ -313,10 +311,10 @@ impl Dht {
                     "id": name_of(query.id),
                     "age": self.age(query),
                     "holds": query.holds.map(|number| self.message(number)),
+                    "is_up": query.is_up.is_some(),
                     "end": query.end,
                     "first": query.first.map(|number| self.message(number)),
                     "ends": query.ends,
-                    "is_early": query.is_early,
                 })
             })
             .collect();
@@ -332,20 +330,25 @@ impl Dht {
     fn end(&mut self, query: usize, how: Value) {
         let query = &mut self.queries[query];
         query.wait = None;
+        query.is_up = None;
         query.holds = None;
         query.end = Some(how);
         query.ends += 1;
     }
 
     /// Lets who waits for this query run once.
-    fn look(&mut self, number: usize) -> bool {
-        let Some(wait) = &mut self.queries[number].wait else {
-            return false;
-        };
+    fn look(&mut self, number: usize) -> Option<(PendingTransaction, Seen)> {
+        let wait = self.queries[number].wait.as_mut()?;
         let poll = std::future::poll_fn(|context| Poll::Ready(wait.as_mut().poll(context)));
-        let Poll::Ready(outcome) = self.runtime.block_on(poll) else {
-            return false;
-        };
+        match self.runtime.block_on(poll) {
+            Poll::Ready(seen) => Some(seen),
+            Poll::Pending => None,
+        }
+    }
+
+    /// That is what follows at once in the registry, with nothing between the two.
+    fn end_by(&mut self, number: usize, (pending, seen): (PendingTransaction, Seen)) {
+        let outcome = pending.end(seen);
         let answered = |source: SocketAddr, number: usize| {
             assert_eq!(source, address(&self.messages[number - 1].from));
             json!({ "Answered": { "with": self.message(number) } })
@@ -362,19 +365,14 @@ impl Dht {
             other => panic!("nothing here ends a query like this: {other:?}"),
         };
         self.end(number, how);
-        true
     }
 
-    /// The source has all IDs that aren't free, and then this one if there is one.
+    /// The source says an ID that isn't free, if there is one. So the registry has to look for this one.
     fn ask(&mut self, to: &str, id: Option<TransactionId>) {
         let ids = IDS.map(|(_, bytes)| TransactionId::from(bytes));
-        let taken = ids.into_iter().filter(|id| !self.is_free(*id));
-        let mut in_turn: VecDeque<_> = taken.chain(id).collect();
-        if in_turn.is_empty() {
-            in_turn.extend(ids);
-        }
-        *self.next_ids.0.lock().unwrap() = in_turn;
-        let resting = ids.map(|id| self.registry.is_resting(id).then_some(id));
+        let taken = ids.into_iter().find(|id| !self.is_free(*id));
+        let first = taken.or(id).unwrap_or(ids[0]);
+        *self.next_ids.0.lock().unwrap() = VecDeque::from([first]);
         let query = self
             .registry
             .register(address(to), ByteString::new(b"ping"), arguments());
@@ -383,9 +381,9 @@ impl Dht {
                 self.queries.push(Asked {
                     to: to.to_owned(),
                     id: query.transaction_id(),
-                    is_early: resting.contains(&Some(query.transaction_id())),
                     registered: Some(query),
                     wait: None,
+                    is_up: None,
                     sent: None,
                     end: None,
                     holds: None,
@@ -464,21 +462,13 @@ impl Dht {
                 self.ask(word(0), Some(id));
                 true
             }
-            "ask_while_none_is_free" | "asks_in_vain" => {
-                let ids = IDS.map(|(_, bytes)| TransactionId::from(bytes));
-                let is_in_vain =
-                    self.is_closed || ids.iter().all(|id| self.registry.is_pending(*id));
-                let is_possible = if action == "asks_in_vain" {
-                    is_in_vain
-                } else {
-                    self.queries.len() < self.setup.queries
-                        && !is_in_vain
-                        && !ids.iter().any(|id| self.is_free(*id))
-                };
-                if is_possible {
+            "asks_in_vain" => {
+                let is_free = |(_, id): (&str, [u8; 2])| self.is_free(id.into());
+                let is_in_vain = self.is_closed || !IDS.into_iter().any(is_free);
+                if is_in_vain {
                     self.ask(word(0), None);
                 }
-                is_possible
+                is_in_vain
             }
             "is_sent" => {
                 let number = query();
@@ -489,14 +479,16 @@ impl Dht {
                     return false;
                 };
                 let timeout = TICK * self.setup.timeout;
-                asked.wait = Some(Box::pin(registered.mark_sent().wait(timeout)));
+                let mut pending = registered.mark_sent();
+                pending.has_until(timeout);
+                asked.wait = Some(Box::pin(async move {
+                    let seen = pending.look(timeout).await;
+                    (pending, seen)
+                }));
                 let has_nothing_to_see = asked.holds.is_none() && !self.is_closed;
                 self.queries[number].sent = Some(self.now());
                 // Its time runs from the first look on, and a real task takes that at once.
-                if has_nothing_to_see {
-                    self.look(number);
-                }
-                true
+                !has_nothing_to_see || self.look(number).is_none()
             }
             "answer_arrives" => {
                 let number = query();
@@ -524,7 +516,39 @@ impl Dht {
                 self.arrive(from, id, "Reply", None);
                 true
             }
-            "looks" => query() < self.queries.len() && self.look(query()),
+            "time_is_seen_to_be_up" => {
+                let number = query();
+                let is_first = self
+                    .queries
+                    .get(number)
+                    .is_some_and(|query| query.wait.is_some() && query.holds.is_none());
+                if !is_first || self.is_closed {
+                    return false;
+                }
+                let Some((pending, seen)) = self.look(number) else {
+                    return false;
+                };
+                assert!(matches!(seen, Err(NoAnswer::TimeIsUp)));
+                let asked = &mut self.queries[number];
+                asked.wait = None;
+                asked.is_up = Some((pending, seen));
+                true
+            }
+            "looks" => {
+                let number = query();
+                let Some(asked) = self.queries.get_mut(number) else {
+                    return false;
+                };
+                let is_up = asked.is_up.take();
+                if is_up.is_none() && asked.holds.is_none() && !self.is_closed {
+                    return false;
+                }
+                let Some(seen) = is_up.or_else(|| self.look(number)) else {
+                    return false;
+                };
+                self.end_by(number, seen);
+                true
+            }
             "gives_up" => {
                 let number = query();
                 let Some(asked) = self.queries.get_mut(number) else {

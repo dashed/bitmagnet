@@ -1,5 +1,6 @@
 //! The settings of the searches: their names, their defaults, and what they mean together.
 
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use bitmagnet_common::go::{parse_go_bool, parse_go_duration};
@@ -8,6 +9,7 @@ use bitmagnet_search_serve::{ClientConfig, ComposerConfig, HealthConfig};
 
 use crate::file_search_client::FileSearchClientConfig;
 use crate::files::SearchFeatures;
+use crate::pages::PageSettings;
 use crate::service::{PathIndexSettings, StartError, Wiring};
 use crate::times::SearchTimes;
 use crate::torrents::Rules;
@@ -207,6 +209,26 @@ pub struct Settings {
     )]
     search_time_limit: Duration,
 
+    /// Connections that find the pages of PostgreSQL's own search, beside those of the server's pool.
+    /// One of them is for second statements, and each other one for a search. With only one, no search
+    /// has a second statement.
+    #[arg(
+        long,
+        env = "SEARCH_PAGE_CONNECTIONS",
+        default_value_t = PageSettings::DEFAULT.connections
+    )]
+    page_connections: NonZeroU32,
+
+    /// If PostgreSQL has not found a page after this time, it looks for it in another way too, and the
+    /// first answer counts.
+    #[arg(
+        long,
+        env = "SEARCH_SECOND_AFTER",
+        default_value = "250ms",
+        value_parser = parse_go_duration
+    )]
+    search_second_after: Duration,
+
     /// How much counting torrents may cost before the number is an estimate, in PostgreSQL's cost
     /// units.
     #[arg(long, env = "SEARCH_AGGREGATION_BUDGET", default_value_t = 5_000.0)]
@@ -324,6 +346,10 @@ impl Settings {
                 },
                 aggregation_budget: self.aggregation_budget,
             },
+            pages: PageSettings {
+                connections: self.page_connections,
+                second_after: self.search_second_after,
+            },
             path_index: self.pathsearch_enabled.then(|| self.path_index(times)),
             features: SearchFeatures {
                 file_search_enabled: self.features_file_search_enabled,
@@ -416,6 +442,7 @@ mod tests {
     fn by_default_postgresql_searches_alone_within_the_limit() {
         let wiring = read(&[]).wiring().expect("valid");
         assert_same(&wiring.rules, &Rules::default());
+        assert_eq!(wiring.pages, PageSettings::DEFAULT);
         assert!(wiring.path_index.is_none());
         assert!(wiring.file_index.is_none());
         assert_same(&wiring.features, &SearchFeatures::default());

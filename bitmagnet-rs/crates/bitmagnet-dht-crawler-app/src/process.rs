@@ -6,15 +6,18 @@ use bitmagnet_program::{Start, Work};
 
 use crate::{register_writer_metrics, writer_http_router};
 
-/// Connects to PostgreSQL, checks its schema, binds the UDP socket and builds the crawler.
+/// What the crawler may do in the database, and has to be allowed to.
+const ROLE: &str = include_str!("../../../../testdata/roles/dht_crawler.sql");
+
+/// Connects to PostgreSQL, checks its schema and what the crawler may do there, binds the UDP socket and builds the crawler.
 ///
-/// The work ends well if a stop from outside ended each part of it in order. Whatever way it ends, the
-/// log says how much the database had not saved.
+/// The work ends well if a stop from outside ended each part of it in order, and nothing was left that
+/// the database had not saved. Whatever way it ends, the log says how much that was.
 ///
 /// # Errors
 ///
-/// If the settings for PostgreSQL are wrong, if it does not answer, or if it has another schema than
-/// the crawler was told to expect.
+/// If the settings for PostgreSQL are wrong, if it does not answer, if it has another schema than the
+/// crawler was told to expect, or if the crawler lacks a right there.
 ///
 /// # Panics
 ///
@@ -28,7 +31,7 @@ pub async fn crawl(projection: DhtCrawlerAppProjection, start: &mut Start) -> an
     let closes = pool.clone();
     start.close_at_the_end("the PostgreSQL pool", async move { closes.close().await });
 
-    let (supervisor, _) = DhtCrawlerPipelineSupervisor::start(projection, &pool).await?;
+    let (supervisor, _) = DhtCrawlerPipelineSupervisor::start(projection, &pool, ROLE).await?;
     tracing::info!(dht_addr = %supervisor.local_addr(), "listening to the DHT");
     let observability = supervisor.observability_handle();
     register_writer_metrics(observability.clone());
@@ -52,7 +55,7 @@ pub async fn crawl(projection: DhtCrawlerAppProjection, start: &mut Start) -> an
                 );
             }
             match exit {
-                Some(exit) if exit.is_clean_external_shutdown() => Ok(()),
+                Some(exit) if exit.is_clean_external_shutdown() && unsaved.is_nothing() => Ok(()),
                 exit => anyhow::bail!("the crawler did not stop in order: {exit:?}"),
             }
         },

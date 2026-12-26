@@ -172,6 +172,7 @@ refine:
 			return 0, false, qErr
 		}
 
+		items = OneRowForEachTorrent(items)
 		for i := range items {
 			if isRouteDeadline(ctx) {
 				capRsn = capDeadline

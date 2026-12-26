@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -16,6 +17,7 @@ use tokio::time::Instant;
 
 use super::{torrents, Setup, UNIT};
 use crate::backends::{Backends, Connections, PathRequest};
+use crate::pages::PageSettings;
 use crate::service::{connect, Health, PathIndexSettings};
 use crate::times::SearchTimes;
 use crate::torrents::{search, Error, Rules, Source, TorrentAnswer, TorrentQuery};
@@ -94,7 +96,14 @@ pub(super) fn service(
         },
     };
     let metrics = Arc::new(PathsearchMetrics::new());
-    let (backends, health) = connect(pool.clone(), build, Some(index), &metrics)?;
+    let pages = PageSettings {
+        connections: NonZeroU32::try_from(1 + u32::try_from(setup.requests.len())?)?,
+        // No search takes so long. The second statement has a model and a driver of its own, see
+        // `two_statements.spock`.
+        second_after: Duration::from_secs(86_400),
+    };
+    let racer = pages.racer(pool);
+    let (backends, health) = connect(pool.clone(), racer, build, Some(index), &metrics)?;
     let watched = Watched {
         backends,
         rules: Rules {

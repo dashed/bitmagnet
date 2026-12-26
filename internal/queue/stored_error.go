@@ -16,9 +16,10 @@ const (
 // with the job's new status, so if PostgreSQL refused the text, the job would stay as it was and come first
 // again at the next claim. It refuses a zero byte and whatever is no UTF-8. Both become U+FFFD.
 //
-// Rust does the same (ErrorText), and also takes the query, the user and the password out of each URL.
+// A URL in it has no query, and no user or password: see WithoutURLQueries. Rust does the same (ErrorText).
 func StoredError(text string) string {
-	text = strings.ToValidUTF8(text, "\uFFFD")
+	// The queries go first: half of one would be left if the text were cut before.
+	text = WithoutURLQueries(strings.ToValidUTF8(text, "\uFFFD"))
 	text = strings.ReplaceAll(text, "\x00", "\uFFFD")
 
 	if len(text) <= longestError {
@@ -30,5 +31,6 @@ func StoredError(text string) string {
 		end--
 	}
 
-	return text[:end] + cutError
+	// The cut can be in what is left of a query. This makes it end as every other does.
+	return WithoutURLQueries(text[:end] + cutError)
 }

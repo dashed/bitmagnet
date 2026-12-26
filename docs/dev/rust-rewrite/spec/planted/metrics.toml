@@ -1,0 +1,141 @@
+# How many jobs and torrents the JSON API says there were.
+
+[programs.go_parity]
+cargo = "-p bitmagnet-api --test go_parity"
+databases = { BITMAGNET_SEARCH_TEST_DATABASE_URL = "bitmagnet_metrics_test" }
+helpers = { BITMAGNET_GO_SERVER = "go-server" }
+
+[programs.service]
+cargo = "-p bitmagnet-service --lib"
+
+[[bugs]]
+name = "a job that waits is looked up by when it ran"
+file = "crates/bitmagnet-service/src/catalog/metrics.rs"
+edits = [
+  { old = "OR CASE WHEN status = 'pending' THEN created_at ELSE ran_at END >= $2)", new = "OR ran_at >= $2)" },
+]
+caught_by = [
+  { program = "go_parity", test = "metrics::both_count_the_same", property = "metrics_parity", message = "job buckets:" },
+]
+
+[[bugs]]
+name = "a job that ran is looked up by when it was made"
+file = "crates/bitmagnet-service/src/catalog/metrics.rs"
+edits = [
+  { old = "OR CASE WHEN status = 'pending' THEN created_at ELSE ran_at END <= $3)", new = "OR created_at <= $3)" },
+]
+caught_by = [
+  { program = "go_parity", test = "metrics::both_count_the_same", property = "metrics_parity", message = "job buckets:" },
+]
+
+[[bugs]]
+name = "a start time brings back the jobs of every queue"
+file = "crates/bitmagnet-service/src/catalog/metrics.rs"
+edits = [
+  { old = "  AND ($4::text[] IS NULL OR queue = ANY($4))", new = "  AND ($2::timestamptz IS NOT NULL OR $4::text[] IS NULL OR queue = ANY($4))" },
+]
+caught_by = [
+  { program = "go_parity", test = "metrics::both_count_the_same", property = "metrics_parity", message = "job buckets:" },
+]
+
+[[bugs]]
+name = "the status is not looked at"
+file = "crates/bitmagnet-service/src/catalog/metrics.rs"
+edits = [
+  { old = "OR status::text = ANY($5))", new = "OR status::text = ANY($5) OR true)" },
+]
+caught_by = [
+  { program = "go_parity", test = "metrics::both_count_the_same", property = "metrics_parity", message = "job buckets:" },
+]
+
+[[bugs]]
+name = "the wait loses its fractions"
+file = "crates/bitmagnet-service/src/catalog/metrics.rs"
+edits = [
+  { old = " * 1000000)::bigint AS waited", new = ")::bigint * 1000000 AS waited" },
+]
+caught_by = [
+  { program = "go_parity", test = "metrics::both_count_the_same", property = "metrics_parity", message = "job buckets:" },
+]
+
+[[bugs]]
+name = "a torrent that comes back after exactly an hour is no longer new"
+file = "crates/bitmagnet-service/src/catalog/metrics.rs"
+edits = [
+  { old = "updated_at > created_at + interval '1 hour'", new = "updated_at >= created_at + interval '1 hour'" },
+]
+caught_by = [
+  { program = "go_parity", test = "metrics::both_count_the_same", property = "metrics_parity", message = "torrent buckets:" },
+]
+
+[[bugs]]
+name = "the end of the time is not in it"
+file = "crates/bitmagnet-service/src/catalog/metrics.rs"
+edits = [
+  { old = "OR updated_at <= $3)", new = "OR updated_at < $3)" },
+]
+caught_by = [
+  { program = "go_parity", test = "metrics::both_count_the_same", property = "metrics_parity", message = "torrent buckets:" },
+]
+
+[[bugs]]
+name = "sources are in the order of their names"
+file = "crates/bitmagnet-service/src/catalog/metrics.rs"
+edits = [
+  { old = "FROM torrent_sources ORDER BY key", new = "FROM torrent_sources ORDER BY name" },
+]
+caught_by = [
+  { program = "go_parity", test = "metrics::both_count_the_same", property = "metrics_parity", message = "sources:" },
+]
+
+[[bugs]]
+name = "torrents are counted for any time"
+file = "crates/bitmagnet-service/src/catalog/metrics.rs"
+edits = [
+  { old = "span.until.unwrap_or(now) - *from <= LONGEST_COUNT;", new = "span.until.unwrap_or(now) - *from <= LONGEST_COUNT * 1000;" },
+]
+caught_by = [
+  { program = "go_parity", test = "metrics::both_count_the_same", property = "metrics_parity", message = "torrents of a long time:" },
+  { program = "service", test = "catalog::metrics::tests::torrents_are_counted_for_a_few_days_only", message = "matches!(asked(from, until), Err(Error::Refused(_)))" },
+]
+
+[[bugs]]
+name = "a time without an end is as short as can be"
+file = "crates/bitmagnet-service/src/catalog/metrics.rs"
+edits = [
+  { old = "span.until.unwrap_or(now) - *from", new = "span.until.unwrap_or(*from) - *from" },
+]
+caught_by = [
+  { program = "go_parity", test = "metrics::both_count_the_same", property = "metrics_parity", message = "torrents of a long time:" },
+  { program = "service", test = "catalog::metrics::tests::torrents_are_counted_for_a_few_days_only", message = "matches!(asked(from, until), Err(Error::Refused(_)))" },
+]
+
+[[bugs]]
+name = "several requests count torrents at once"
+file = "crates/bitmagnet-service/src/catalog/room.rs"
+edits = [
+  { old = "const COUNTS_AT_ONCE: usize = 1;", new = "const COUNTS_AT_ONCE: usize = 2;" },
+]
+caught_by = [
+  { program = "service", test = "catalog::tests::torrents_are_counted_for_one_request_at_a_time", message = "matches!(count().await, Err(Error::Busy))" },
+  { program = "service", test = "catalog::room::tests::a_query_keeps_its_room_when_its_request_has_ended", message = "PostgreSQL still works on the query" },
+]
+
+[[bugs]]
+name = "whoever asks again starts a second count"
+file = "crates/bitmagnet-service/src/catalog/room.rs"
+edits = [
+  { old = """
+        let done = tokio::spawn(async move {
+            let answer = query.await;
+            drop(self);
+            answer
+        });
+""", new = """
+        drop(self);
+        let done = tokio::spawn(query);
+""" },
+]
+caught_by = [
+  { program = "service", test = "catalog::room::tests::a_query_keeps_its_room_when_its_request_has_ended", message = "PostgreSQL still works on the query" },
+]

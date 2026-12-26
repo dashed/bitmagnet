@@ -192,7 +192,6 @@ const pt = {
       reprocessLocalSearch: "Corresponder conteúdo por pesquisa local",
       reprocessOrphansOnly: "Processar apenas torrents órfãos",
       reprocessPending: "Trabalhos enfileirados",
-      reprocessPurge: "Limpar trabalhos da fila",
       title: "Administração",
     },
     facets: {
