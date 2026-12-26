@@ -81,7 +81,7 @@ edits = [
   { old = "Ok(format!(\"{note}{verdict}\\n\"))", new = "Ok(if verdict.unknown == 0 { format!(\"{note}{verdict}\\n\") } else { \"import complete\\n\".to_owned() })" },
 ]
 caught_by = [
-  { program = "upload", test = "imports::the_last_line_waits_for_the_commit_and_preserves_a_missing_reply", message = "ReplyLost left: \"import complete\\n\" right: \"unknown whether saved: line 1\\nimport incomplete: 0 saved, 0 refused, 1 unknown; go on from line 1\\n\"" },
+  { program = "upload", test = "imports::the_last_line_waits_for_the_commit_and_preserves_a_missing_reply", message = "ReplyLost left: \"unknown whether saved: line 1\\nimport complete\\n\" right: \"unknown whether saved: line 1\\nimport incomplete: 0 saved, 0 refused, 1 unknown; go on from line 1\\n\"" },
 ]
 
 [[bugs]]
