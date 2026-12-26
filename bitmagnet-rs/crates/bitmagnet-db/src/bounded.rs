@@ -10,7 +10,7 @@ use sqlx::query::Query;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use tokio::time::{timeout_at, Instant};
 
-use crate::connection::Connection;
+use crate::connection::{self, Connection};
 
 pub use self::resting::Resting;
 
@@ -39,6 +39,15 @@ pub enum BoundedError {
     /// PostgreSQL, or the way to it, failed.
     #[error(transparent)]
     Database(#[from] sqlx::Error),
+}
+
+impl From<connection::NoConnection> for BoundedError {
+    fn from(why: connection::NoConnection) -> Self {
+        match why {
+            connection::NoConnection::InTime => Self::NoConnection,
+            connection::NoConnection::Failed(error) => Self::Database(error),
+        }
+    }
 }
 
 /// For whoever tells only PostgreSQL's errors apart.

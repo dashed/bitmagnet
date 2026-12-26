@@ -14,8 +14,6 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::time::{timeout, timeout_at, Instant};
 
-use crate::BoundedError;
-
 /// How long PostgreSQL may take to say that it is there. It has nothing else to do on such a connection.
 pub(crate) const ANSWERS_WITHIN: Duration = Duration::from_secs(2);
 
@@ -25,6 +23,15 @@ static SILENT: LazyLock<IntCounter> = LazyLock::new(|| {
         "Unused connections to PostgreSQL that were closed because it did not answer on them.",
     )
 });
+
+/// Why there is no connection.
+#[derive(Debug)]
+pub(crate) enum NoConnection {
+    /// Until the limit, all were in use or silent.
+    InTime,
+    /// None could be opened.
+    Failed(sqlx::Error),
+}
 
 /// A connection that is closed when it is dropped. It goes back to its pool instead if nobody has used
 /// it, or after [`Self::give_back`].
@@ -43,20 +50,20 @@ impl Connection {
     ///
     /// # Errors
     ///
-    /// [`BoundedError::NoConnection`] at `until`, and otherwise why none could be opened.
-    pub(crate) async fn from(pool: &PgPool, until: Instant) -> Result<Self, BoundedError> {
+    /// [`NoConnection::InTime`] at `until`.
+    pub(crate) async fn from(pool: &PgPool, until: Instant) -> Result<Self, NoConnection> {
         LazyLock::force(&SILENT);
         for at_once in [1, usize::MAX] {
             let open = from_fn(|| pool.try_acquire()).take(at_once).collect();
             let answers = timeout_at(until, first_that_answers(open)).await;
-            if let Some(connection) = answers.map_err(|_| BoundedError::NoConnection)? {
+            if let Some(connection) = answers.map_err(|_| NoConnection::InTime)? {
                 return Ok(connection);
             }
         }
         match timeout_at(until, pool.acquire()).await {
             Ok(Ok(held)) => Ok(Self::new(held)),
-            Ok(Err(sqlx::Error::PoolTimedOut)) | Err(_) => Err(BoundedError::NoConnection),
-            Ok(Err(error)) => Err(error.into()),
+            Ok(Err(sqlx::Error::PoolTimedOut)) | Err(_) => Err(NoConnection::InTime),
+            Ok(Err(error)) => Err(NoConnection::Failed(error)),
         }
     }
 

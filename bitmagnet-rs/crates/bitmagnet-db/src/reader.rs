@@ -25,6 +25,12 @@ impl<'a> Reader<'a> {
         Self { pool, until }
     }
 
+    /// When each read has to be done.
+    #[must_use]
+    pub const fn limit(&self) -> Instant {
+        self.until
+    }
+
     /// Waits for a connection, for queries that belong together. All of them, and the wait, have to
     /// be done at the limit.
     ///
@@ -113,6 +119,29 @@ impl Snapshot {
         let (read, transaction) = read.await?.split();
         let place = self.place;
         Ok((read, Self { transaction, place }))
+    }
+
+    /// As [`Self::fetch_all`], for a query that PostgreSQL may refuse. The snapshot stays as it was then.
+    ///
+    /// # Errors
+    ///
+    /// If there is no snapshot any more, for one of the reasons of [`Self::fetch_all`].
+    pub(crate) async fn attempt(
+        self,
+        query: Query<'_, Postgres, PgArguments>,
+    ) -> Result<(Result<Vec<PgRow>, sqlx::Error>, Self), BoundedError> {
+        let work = async |mut open: OpenTransaction<'_>, ()| {
+            let mut part = open.begin().await?;
+            let answer = query.fetch_all(&mut **part).await;
+            match answer {
+                Ok(_) => part.commit().await?,
+                Err(_) => part.rollback().await?,
+            }
+            Ok::<_, BoundedError>(answer)
+        };
+        let (answer, transaction) = self.transaction.step(work).await?.split();
+        let place = self.place;
+        Ok((answer, Self { transaction, place }))
     }
 
     /// Gives the connection back.
