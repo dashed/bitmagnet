@@ -1076,6 +1076,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "bitmagnet-blocking",
+ "bitmagnet-campaign",
  "bitmagnet-common",
  "bitmagnet-crawler-network",
  "bitmagnet-db",
@@ -1215,6 +1217,10 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.18",
 ]
+
+[[package]]
+name = "bitmagnet-job-plan"
+version = "0.1.0"
 
 [[package]]
 name = "bitmagnet-live-parity"
