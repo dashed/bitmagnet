@@ -176,6 +176,10 @@ Rust code or a list, so whoever changes the line of a planted bug changes its li
 one that nothing catches any more: only a run of its list says that. So after you have given a bug its new line, start
 one.
 
+After it is merged, a list runs by itself in its turn, but not more than once a week: `planted-nightly.yml` starts a
+sixth of all lists each evening, those whose last run is the longest ago. `planted_runs.py late` says how each one
+stands. A list without a good run in 14 days makes that workflow red, and the matrix's job warns in each pull request.
+
 In a crate that Aeneas translates, a bug can also name the proof that has to stop. `proof_controls.py` plants those
 in the job for the Lean proofs, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md#planted-bugs). The
 same bug still needs a test that notices it: a proof also stops at right code that is written in another way.
