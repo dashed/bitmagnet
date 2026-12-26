@@ -61,7 +61,7 @@ edits = [
         self.leave(items.len(), answer);
 """, new = """
         self.leave(items.len(), answer);
-        (self.on_saved)(self.held, &Saved(items.iter().map(T::torrent).collect()));
+        (self.on_saved)(self.held, &Saved { torrents: items.iter().map(T::torrent).collect(), left_out: Vec::new() });
 """ },
 ]
 caught_by = [
@@ -319,7 +319,7 @@ edits = [
   { old = "CommitError::Unknown(_) => Self::Unknown,", new = "CommitError::Unknown(_) => Self::Rejected," },
 ]
 caught_by = [
-  { program = "crate", test = "pg_save::tests::each_error_gets_its_answer", message = ": Rejected(Commit(Unknown(" },
+  { program = "crate", test = "pg_save::tests::each_error_gets_its_answer", message = ": Rejected(Commit { within: 30s, source: Unknown(Database(" },
 ]
 
 [[bugs]]
