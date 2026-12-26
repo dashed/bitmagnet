@@ -724,6 +724,59 @@ impl State {
         }
     }
 
+    // Only what leads to a batch that ends with hashes in it. By chance that is seldom: a stage closes
+    // early, and most batches are empty or done by then.
+    action ends_with_hashes(self) -> State {
+        any {
+            self.take(),
+            any b: Batch {
+                self.start(b)
+            },
+            any b: Batch {
+                self.act(b)
+            },
+            any b: Batch,
+            how in {
+                LeftForFirst,
+                LeftForLast,
+                LeftForNoSuchReason,
+                WentOn,
+                GaveUp,
+                Dropped,
+                Panicked,
+            } {
+                self.end(b, how)
+            },
+        }
+    }
+
+    // Only what leads to a stage that closes while batches are at work. By chance it mostly closes before
+    // its first one.
+    action closes_at_work(self) -> State {
+        any {
+            self.take(),
+            any b: Batch {
+                self.start(b)
+            },
+            self.time_is_up_at_work(),
+            self.close_after_that(),
+            any b: Batch {
+                self.end(b, Dropped)
+            },
+            self.task_ended(false),
+        }
+    }
+
+    action time_is_up_at_work(self) -> State {
+        require self.tasks > 0;
+        self.time_is_up()
+    }
+
+    action close_after_that(self) -> State {
+        require self.is_time_up;
+        self.close()
+    }
+
     // The books have at work what the batches have.
     fn sums_are_right(self) -> Bool {
         self.working == {b for b in self.batches if self.place[b] == Works}.len()
@@ -1095,6 +1148,16 @@ model driven_undisturbed {
     const IS_CALM = true;
 }
 
+model driven_to_end_with_hashes {
+    ..driven;
+    next = State::ends_with_hashes;
+}
+
+model driven_to_close_at_work {
+    ..driven;
+    next = State::closes_at_work;
+}
+
 // The real ledger. Every fourth step is one that it has to refuse.
 test real_ledger {
     model = driven;
@@ -1120,6 +1183,26 @@ test real_ledger_undisturbed {
     ..real_ledger;
     model = driven_undisturbed;
     args = ["limit=2", "size=2", "is=calm"];
+    coverage = partial;
+}
+
+// Batches still have hashes when they end, in each of the ways to end. The driver counts that, and
+// refuses run 50 if one of the ways was seldom until then.
+test real_ledger_ends_with_hashes {
+    ..real_ledger;
+    model = driven_to_end_with_hashes;
+    args = ["limit=2", "size=2", "ends=5@50"];
+    seeds = 100;
+    coverage = partial;
+}
+
+// The stage closes while batches are at work. The ledger would close earlier too, so it doesn't refuse what
+// this model leaves out.
+test real_ledger_closes_at_work {
+    ..real_ledger;
+    model = driven_to_close_at_work;
+    seeds = 100;
+    disabled_every = 0;
     coverage = partial;
 }
 
