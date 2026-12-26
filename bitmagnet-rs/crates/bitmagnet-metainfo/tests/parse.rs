@@ -1,6 +1,6 @@
+use bitmagnet_metadata_rules::{Odd, Reason, Unreadable, Unwanted};
 use bitmagnet_metainfo::{
-    check_default_banning, parse_info_bytes, CheckedInfo, DefaultBanIssue, Info, MetaVersion,
-    ParseInfoError, DEFAULT_MIN_NAME_BYTES, DEFAULT_MIN_TOTAL_LENGTH, MAX_INFO_NESTING_DEPTH,
+    parse_info_bytes, CheckedInfo, Info, MetaVersion, ParseInfoError, MAX_INFO_NESTING_DEPTH,
 };
 use sha1::{Digest as _, Sha1};
 use sha2::Sha256;
@@ -11,7 +11,8 @@ const HYBRID_TORRENT: &[u8] = include_bytes!(
     "../../../../internal/protocol/metainfo/testdata/bittorrent-v2-hybrid-test.torrent"
 );
 
-const MIN_LENGTH: i64 = DEFAULT_MIN_TOTAL_LENGTH as i64;
+/// The bytes that the files of a torrent have at least together.
+const MIN_LENGTH: i64 = 1_024;
 
 fn decode_hex<const N: usize>(value: &str) -> [u8; N] {
     assert_eq!(value.len(), N * 2);
@@ -527,137 +528,170 @@ fn retains_raw_names_and_files_presence_while_ignoring_unknown_fields() {
     }
 }
 
+/// The size of what may be saved under this hash, or why nothing may be.
+fn admit(hash: [u8; 20], raw: &[u8]) -> Result<u64, Reason> {
+    let admitted = CheckedInfo::new(hash, raw)
+        .and_then(CheckedInfo::admit)
+        .map_err(|error| error.reason())?;
+    assert_eq!(admitted.info_hash(), hash);
+    assert_eq!(admitted.size(), admitted.info().total_length());
+    Ok(admitted.size())
+}
+
+const fn unwanted(name: bool, small: bool, text: bool) -> Result<u64, Reason> {
+    Err(Reason::Unwanted(Unwanted { name, small, text }))
+}
+
 #[test]
-fn default_banning_replays_oracle_triple_error_in_checker_order() {
+fn a_torrent_is_saved_under_the_hash_of_its_own_version() {
+    let v1 = synthetic_v1();
+    assert_eq!(admit(sha1(&v1), &v1), Ok(4_096));
+
+    let other_hash = Err(Reason::Odd(Odd {
+        hash: true,
+        size: false,
+        files: false,
+    }));
+    let short = |raw: &[u8]| -> [u8; 20] { sha256(raw)[..20].try_into().unwrap() };
+    assert_eq!(admit(short(&v1), &v1), other_hash);
+
+    let v2 = extract_info_dictionary(PURE_V2_TORRENT);
+    let size = admit(short(v2), v2).unwrap();
+    assert!(size > 0);
+    // Its SHA-1 is not its hash, whoever announces it so.
+    assert_eq!(admit(sha1(v2), v2), other_hash);
+
+    let hybrid = extract_info_dictionary(HYBRID_TORRENT);
+    let size = admit(short(hybrid), hybrid);
+    assert!(size.is_ok());
+    assert_eq!(admit(sha1(hybrid), hybrid), size);
+}
+
+/// The Go app names the same three for this one, see `request_meta_info_parity.rs` of the crawler.
+#[test]
+fn every_rule_that_a_torrent_breaks_is_said() {
     let raw = encoded_dict(vec![
         entry(b"length", encoded_integer(0)),
         entry(b"name", encoded_bytes(&[0xff])),
     ]);
-    let parsed = parse_info_bytes(sha1(&raw), &raw).unwrap();
-    let report = check_default_banning(parsed.info()).unwrap_err();
-
-    assert_eq!(
-        report.issues(),
-        [
-            DefaultBanIssue::NameTooShort,
-            DefaultBanIssue::SizeTooSmall,
-            DefaultBanIssue::InvalidUtf8,
-        ]
-    );
-    assert_eq!(
-        report.to_string(),
-        "name too short\nsize too small\nmeta info contains an invalid utf8 string"
-    );
+    assert_eq!(admit(sha1(&raw), &raw), unwanted(true, true, true));
 }
 
 #[test]
-fn default_banning_name_and_size_boundaries_are_inclusive() {
-    assert_eq!(DEFAULT_MIN_NAME_BYTES, 8);
-    assert_eq!(DEFAULT_MIN_TOTAL_LENGTH, 1_024);
-
-    let accepted = encoded_dict(vec![
-        entry(b"length", encoded_integer(MIN_LENGTH)),
-        entry(b"name", encoded_bytes("éééé".as_bytes())),
-    ]);
-    let parsed = parse_info_bytes(sha1(&accepted), &accepted).unwrap();
-    assert_eq!(check_default_banning(parsed.info()), Ok(()));
-
-    let short_name = encoded_dict(vec![
-        entry(b"length", encoded_integer(MIN_LENGTH)),
-        entry(b"name", encoded_bytes(b"1234567")),
-    ]);
-    let parsed = parse_info_bytes(sha1(&short_name), &short_name).unwrap();
-    assert_eq!(
-        check_default_banning(parsed.info()).unwrap_err().issues(),
-        [DefaultBanIssue::NameTooShort]
-    );
-
-    let small = encoded_dict(vec![
-        entry(b"length", encoded_integer(MIN_LENGTH - 1)),
-        entry(b"name", encoded_bytes(b"12345678")),
-    ]);
-    let parsed = parse_info_bytes(sha1(&small), &small).unwrap();
-    assert_eq!(
-        check_default_banning(parsed.info()).unwrap_err().issues(),
-        [DefaultBanIssue::SizeTooSmall]
-    );
-}
-
-#[test]
-fn default_banning_uses_nonempty_name_utf8_in_preference_to_raw_name() {
-    let preferred = encoded_dict(vec![
-        entry(b"length", encoded_integer(MIN_LENGTH)),
-        entry(b"name", encoded_bytes(&[0xff; DEFAULT_MIN_NAME_BYTES])),
-        entry(b"name.utf-8", encoded_bytes(b"valid-utf8-name")),
-    ]);
-    let parsed = parse_info_bytes(sha1(&preferred), &preferred).unwrap();
-    assert_eq!(check_default_banning(parsed.info()), Ok(()));
-
-    for invalid_preferred in [&[0xff; DEFAULT_MIN_NAME_BYTES][..], b"nul\0name".as_slice()] {
+fn a_name_has_at_least_8_bytes_and_a_torrent_1024() {
+    for (length, name, expected) in [
+        // Four letters are eight bytes.
+        (MIN_LENGTH, "éééé", Ok(1_024)),
+        (MIN_LENGTH, "1234567", unwanted(true, false, false)),
+        (MIN_LENGTH - 1, "12345678", unwanted(false, true, false)),
+    ] {
         let raw = encoded_dict(vec![
-            entry(b"length", encoded_integer(MIN_LENGTH)),
-            entry(b"name", encoded_bytes(b"valid-raw-name")),
-            entry(b"name.utf-8", encoded_bytes(invalid_preferred)),
+            entry(b"length", encoded_integer(length)),
+            entry(b"name", encoded_bytes(name.as_bytes())),
         ]);
-        let parsed = parse_info_bytes(sha1(&raw), &raw).unwrap();
-        assert_eq!(
-            check_default_banning(parsed.info()).unwrap_err().issues(),
-            [DefaultBanIssue::InvalidUtf8]
-        );
+        assert_eq!(admit(sha1(&raw), &raw), expected, "{name}");
     }
 }
 
 #[test]
-fn default_banning_checks_only_best_v1_display_paths() {
-    let preferred_path = encoded_dict(vec![
-        entry(
-            b"files",
-            encoded_list(vec![v1_file(MIN_LENGTH, &[&[0xff]], &[b"valid.bin"])]),
+fn only_the_name_that_is_shown_has_to_be_text() {
+    let no_text = &[0xff; 8][..];
+    for (name, name_utf8, expected) in [
+        (no_text, &b"valid-utf8-name"[..], Ok(1_024)),
+        (b"valid-raw-name", no_text, unwanted(false, false, true)),
+        (
+            b"valid-raw-name",
+            b"nul\0name",
+            unwanted(false, false, true),
         ),
-        entry(b"name", encoded_bytes(b"valid-root")),
-    ]);
-    let parsed = parse_info_bytes(sha1(&preferred_path), &preferred_path).unwrap();
-    assert_eq!(check_default_banning(parsed.info()), Ok(()));
+    ] {
+        let raw = encoded_dict(vec![
+            entry(b"length", encoded_integer(MIN_LENGTH)),
+            entry(b"name", encoded_bytes(name)),
+            entry(b"name.utf-8", encoded_bytes(name_utf8)),
+        ]);
+        assert_eq!(admit(sha1(&raw), &raw), expected);
+    }
+}
 
-    for invalid_path in [&[0xff][..], b"nul\0path".as_slice()] {
+#[test]
+fn only_the_paths_that_are_shown_have_to_be_text() {
+    for (path, path_utf8, expected) in [
+        (&[0xff][..], &b"valid.bin"[..], Ok(1_024)),
+        (b"ignored-raw.bin", &[0xff], unwanted(false, false, true)),
+        (
+            b"ignored-raw.bin",
+            b"nul\0path",
+            unwanted(false, false, true),
+        ),
+    ] {
         let raw = encoded_dict(vec![
             entry(
                 b"files",
-                encoded_list(vec![v1_file(
-                    MIN_LENGTH,
-                    &[b"ignored-raw.bin"],
-                    &[invalid_path],
-                )]),
+                encoded_list(vec![v1_file(MIN_LENGTH, &[path], &[path_utf8])]),
             ),
             entry(b"name", encoded_bytes(b"valid-root")),
         ]);
-        let parsed = parse_info_bytes(sha1(&raw), &raw).unwrap();
-        assert_eq!(
-            check_default_banning(parsed.info()).unwrap_err().issues(),
-            [DefaultBanIssue::InvalidUtf8]
-        );
+        assert_eq!(admit(sha1(&raw), &raw), expected);
     }
 }
 
 #[test]
-fn default_banning_checks_every_name_of_version_2() {
+fn every_name_in_a_file_tree_has_to_be_text() {
     let leaf = || v2_leaf(MIN_LENGTH, &[0x11; 32]);
     let below = |name: &[u8]| encoded_dict(vec![entry(name, leaf())]);
-    let invalid = [DefaultBanIssue::InvalidUtf8];
+    let no_text = unwanted(false, false, true);
     for (tree, expected) in [
-        (vec![(&b"valid"[..], leaf())], &[][..]),
-        (vec![(b"valid", leaf()), (&[0xff], leaf())], &invalid),
-        (vec![(&[0xff], below(b"valid"))], &invalid),
-        (vec![(b"valid", below(b"nul\0"))], &invalid),
+        (vec![(&b"valid"[..], leaf())], Ok(1_024)),
+        (vec![(b"valid", leaf()), (&[0xff], leaf())], no_text),
+        (vec![(&[0xff], below(b"valid"))], no_text),
+        (vec![(b"valid", below(b"nul\0"))], no_text),
     ] {
         let raw = named_v2_info(b"valid-v2-name", 16, tree);
-        let parsed = parse_info_bytes(sha1(&raw), &raw).unwrap();
-        let report = check_default_banning(parsed.info());
-        let issues = report
-            .as_ref()
-            .map_or_else(|report| report.issues(), |()| &[]);
-        assert_eq!(issues, expected, "{}", String::from_utf8_lossy(&raw));
+        let hash = sha256(&raw)[..20].try_into().unwrap();
+        assert_eq!(
+            admit(hash, &raw),
+            expected,
+            "{}",
+            String::from_utf8_lossy(&raw)
+        );
     }
+}
+
+/// Whoever sends them has what everybody else has too. So these are not the fault of a peer.
+#[test]
+fn it_is_said_why_bytes_with_the_right_hash_cannot_be_read() {
+    let deep = [
+        vec![b'l'; MAX_INFO_NESTING_DEPTH + 1],
+        vec![b'e'; MAX_INFO_NESTING_DEPTH + 1],
+    ]
+    .concat();
+    for (raw, why) in [
+        (&b""[..], Unreadable::Empty),
+        (b"d4:name", Unreadable::Bencode),
+        (&deep, Unreadable::Bencode),
+        (b"dede", Unreadable::Trailing),
+        (b"d4:namei1ee", Unreadable::Field),
+        (b"d6:lengthi-1ee", Unreadable::Field),
+        (b"d5:filesldeee", Unreadable::Field),
+        (b"d12:meta versioni2ee", Unreadable::Field),
+        (b"d12:meta versioni3ee", Unreadable::Version),
+    ] {
+        let expected = Err(Reason::Unreadable(why));
+        assert_eq!(
+            admit(sha1(raw), raw),
+            expected,
+            "{}",
+            String::from_utf8_lossy(raw)
+        );
+    }
+    let too_large = ParseInfoError::TooLarge.reason();
+    assert_eq!(too_large, Reason::Unreadable(Unreadable::TooLarge));
+}
+
+#[test]
+fn bytes_with_another_hash_say_nothing_about_the_torrent() {
+    assert_eq!(admit([0; 20], b"d4:name"), Err(Reason::Peer));
 }
 
 /// The info of files that are all in the same directory, inside of others.

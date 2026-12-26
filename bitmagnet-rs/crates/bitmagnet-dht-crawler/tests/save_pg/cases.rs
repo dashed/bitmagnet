@@ -422,9 +422,9 @@ async fn a_list_that_is_saved_stays() {
     let database = Database::copy("lists").await;
     let batch: Vec<_> = (0..3)
         .map(|n| {
-            let files = "d6:lengthi1e4:pathl5:a.txtee".repeat(FILES as usize + 1);
+            let files = "d6:lengthi1024e4:pathl5:a.txtee".repeat(FILES as usize + 1);
             request(
-                format!("d5:filesl{files}e4:name6:list {n}12:piece lengthi16384e6:pieces0:e")
+                format!("d5:filesl{files}e4:name8:a list {n}12:piece lengthi16384e6:pieces0:e")
                     .as_bytes(),
             )
         })
@@ -467,7 +467,7 @@ async fn a_list_that_is_saved_stays() {
     let count = i32::try_from(FILES + 1).expect("few");
     let row = |n: usize, status: &str, data: Option<&[u8]>| {
         let data = data.map(<[u8]>::to_vec);
-        (format!("list {n}"), status.to_owned(), Some(count), data)
+        (format!("a list {n}"), status.to_owned(), Some(count), data)
     };
     assert_eq!(
         found,

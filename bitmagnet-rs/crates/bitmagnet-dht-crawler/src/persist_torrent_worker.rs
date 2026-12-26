@@ -454,8 +454,7 @@ impl SaveTorrentStage {
             tracing::warn!(
                 input_index = failure.input_index,
                 info_hash = %failure.info_hash,
-                error = %failure.error,
-                "DHT torrent projection failed; scrape remains eligible"
+                "the metadata is of another torrent; the scrape is still made"
             );
         }
         for diagnostic in &plan.diagnostics {
@@ -479,7 +478,7 @@ mod tests {
 
     use bitmagnet_db::SaveError;
     use bitmagnet_dht::dht_scrape_channel_with_capacity;
-    use bitmagnet_metainfo::{parse_info_bytes, ParsedInfo};
+    use bitmagnet_metainfo::{Admitted, CheckedInfo};
     use sha1::Sha1;
     use sha2::{Digest, Sha256};
     use tokio::sync::oneshot;
@@ -501,7 +500,7 @@ mod tests {
         DhtPersistTorrentRequest {
             info_hash: Id20::from_slice(&hash).unwrap(),
             source_node_addr: SocketAddr::from((Ipv4Addr::new(192, 0, 2, marker), 10_000)),
-            meta_info: Arc::new(parse_info_bytes(hash, raw).unwrap().into()),
+            meta_info: Arc::new(CheckedInfo::new(hash, raw).unwrap().admit().unwrap().into()),
         }
     }
 
@@ -518,7 +517,7 @@ mod tests {
         let name = format!("v2-{marker:06}");
         let mut raw = b"d9:file treed".to_vec();
         append_bytes(&mut raw, name.as_bytes());
-        raw.extend_from_slice(b"d0:d6:lengthi1e11:pieces root32:");
+        raw.extend_from_slice(b"d0:d6:lengthi1024e11:pieces root32:");
         raw.extend_from_slice(&[marker; 32]);
         raw.extend_from_slice(b"eee12:meta versioni2e4:name");
         append_bytes(&mut raw, name.as_bytes());
@@ -746,7 +745,7 @@ mod tests {
             let mut share = budget.share();
             share.resize(100, Instant::now()).await.unwrap();
             let mut request = v1_request(marker);
-            let info = ParsedInfo::clone(&request.meta_info);
+            let info = Admitted::clone(&request.meta_info);
             request.meta_info = Arc::new(DhtHeldInfo::new(info, share));
             input.send(request).await.unwrap();
         }

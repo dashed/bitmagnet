@@ -202,7 +202,6 @@ bitmagnet-graphql Version
 bitmagnet-graphql build_runtime_search_schema_with_tag_mutations
 bitmagnet-graphql build_search_schema
 bitmagnet-live-parity ORACLE_ENV
-bitmagnet-metadata-rules *  # 229
 bitmagnet-model Content::content_ref
 bitmagnet-model ContentRef
 bitmagnet-model FileType::from_path

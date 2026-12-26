@@ -621,9 +621,7 @@ caught_by = [
 name = "a peer that was busy in both turns is forgotten"
 file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
 edits = [
-  { old = """
-            self.was_busy = true;
-""", new = "\n" },
+  { old = "Reason::Busy => Why::Busy,", new = "Reason::Busy => Why::AllFailed," },
 ]
 caught_by = [
   { program = "crawler", test = "request_meta_info::tests::it_says_how_each_lookup_ends", message = "[1, 6] left: [([\"as_before\", \"0\", \"failed\"], 1)] right: [([\"as_before\", \"0\", \"busy\"], 1)]" },
@@ -634,15 +632,11 @@ name = "a hash whose time is up rests as one whose peers were busy"
 file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
 edits = [
   { old = """
-        } else if self.out_of_time {
-            Why::OutOfTime
-        } else if self.was_busy {
-            Why::Busy
+        Reason::Busy | Reason::Peer if is_late => Why::OutOfTime,
+        Reason::Busy => Why::Busy,
 """, new = """
-        } else if self.was_busy {
-            Why::Busy
-        } else if self.out_of_time {
-            Why::OutOfTime
+        Reason::Busy => Why::Busy,
+        Reason::Peer if is_late => Why::OutOfTime,
 """ },
 ]
 caught_by = [
@@ -653,17 +647,8 @@ caught_by = [
 name = "a hash that no memory was left for rests as one whose time was up"
 file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
 edits = [
-  { old = """
-        } else if self.had_no_memory {
-            Why::NoRoom
-        } else if self.out_of_time {
-            Why::OutOfTime
-""", new = """
-        } else if self.out_of_time {
-            Why::OutOfTime
-        } else if self.had_no_memory {
-            Why::NoRoom
-""" },
+  { old = "        Reason::NoRoom => Why::NoRoom,", new = """        Reason::NoRoom if is_late => Why::OutOfTime,
+        Reason::NoRoom => Why::NoRoom,""" },
 ]
 caught_by = [
   { program = "crawler", test = "request_meta_info::tests::of_two_reasons_it_gives_the_first", message = "[NoRoom, Silent] left: [([\"as_before\", \"0\", \"failed\"], 1)] right: [([\"as_before\", \"0\", \"no_room\"], 1)]" },
@@ -671,22 +656,13 @@ caught_by = [
 
 [[bugs]]
 name = "a hash with metadata that nobody can read rests as one that no memory was left for"
-file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
+file = "crates/bitmagnet-metadata-rules/src/lookup.rs"
 edits = [
-  { old = """
-        if self.was_unreadable {
-            Why::Unreadable
-        } else if self.had_no_memory {
-            Why::NoRoom
-""", new = """
-        if self.had_no_memory {
-            Why::NoRoom
-        } else if self.was_unreadable {
-            Why::Unreadable
-""" },
+  { old = "            Then::Rest => Next::Over(reason),", new = """            Then::Rest if self.turns.lacked_room => Next::Over(Reason::NoRoom),
+            Then::Rest => Next::Over(reason),""" },
 ]
 caught_by = [
-  { program = "crawler", test = "request_meta_info::tests::of_two_reasons_it_gives_the_first", message = "[Unreadable, NoRoom] left: [([\"as_before\", \"0\", \"no_room\"], 1)] right: [([\"as_before\", \"0\", \"unreadable\"], 1)]" },
+  { program = "crawler", test = "request_meta_info::tests::of_two_reasons_it_gives_the_first", message = "[NoRoom, Unreadable] left: [([\"as_before\", \"0\", \"no_room\"], 1)] right: [([\"as_before\", \"0\", \"unreadable\"], 1)]" },
 ]
 
 [[bugs]]

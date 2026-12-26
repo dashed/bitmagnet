@@ -15,7 +15,6 @@ mod app_config;
 mod batch_write;
 mod blocked_torrents;
 mod budget;
-mod causes;
 mod chunks;
 #[cfg(test)]
 mod counted_memory;
@@ -39,6 +38,7 @@ mod pg_torrent_v2_lookup;
 mod pipeline_supervisor;
 mod questions;
 mod rate_limited_meta_info_requester;
+mod refusals;
 mod request_meta_info;
 mod routes;
 mod save_filter;
@@ -111,6 +111,7 @@ pub use pipeline_supervisor::{
     DhtCrawlerPipelineSupervisor,
 };
 pub use questions::DhtLookupError;
+pub use refusals::DhtMetaInfoRefusals;
 pub use routes::{
     dht_persist_source_channel, dht_persist_torrent_channel, DhtPersistSourceRequest,
     DhtPersistTorrentInput, DhtPersistTorrentRequest,
@@ -141,10 +142,9 @@ pub(crate) use persist_source::{DhtPersistSourceWorkerStatsHandle, DhtSourceWrit
 pub(crate) use persist_torrent_worker::{DhtExistingV2Row, DhtTorrentV2Lookup};
 pub(crate) use pipeline_supervisor::DhtCrawlerPipelineLifecycleHandle;
 pub(crate) use request_meta_info::{
-    DefaultDhtMetaInfoBanningChecker, DhtInfoHashBlocker, DhtMetaInfoBanningChecker,
-    DhtMetaInfoRequester, DhtRequestMetaInfoWorker, DhtRequestMetaInfoWorkerExit,
-    DhtRequestMetaInfoWorkerStats, DhtRequestMetaInfoWorkerStatsHandle,
-    RequestMetaInfoCollaboratorError,
+    DhtInfoHashBlocker, DhtMetaInfoRequester, DhtRequestMetaInfoWorker,
+    DhtRequestMetaInfoWorkerExit, DhtRequestMetaInfoWorkerStats,
+    DhtRequestMetaInfoWorkerStatsHandle, RequestMetaInfoCollaboratorError,
 };
 pub(crate) use routes::{
     dht_request_meta_info_channel_with_capacity, DhtMetaInfoRequest, DhtPersistSourceInput,

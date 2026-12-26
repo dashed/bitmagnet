@@ -170,7 +170,9 @@ impl<'a> Prepared<'a> {
             torrents: prepare_torrents(torrents)?,
             files: prepare_files(torrents)?,
             summaries: prepare_summaries(torrents)?,
-            pieces: prepare_pieces(torrents)?,
+            pieces: rows_of(torrents, |torrent| &torrent.pieces)
+                .map(|(_, torrent, row)| PreparedPieces { torrent, row })
+                .collect(),
             jobs: classifier_jobs(torrents)?,
         })
     }
@@ -319,17 +321,6 @@ fn prepare_summaries(
                 file_count: checked_i32(table, row_index, "file_count", row.file_count)?,
                 compressed_bytes: packed.transpose()?,
             })
-        })
-        .collect()
-}
-
-fn prepare_pieces(
-    torrents: &[DhtTorrentWrite],
-) -> Result<Vec<PreparedPieces<'_>>, PgDhtTorrentBatchWriterError> {
-    rows_of(torrents, |torrent| &torrent.pieces)
-        .map(|(row_index, torrent, row)| {
-            require_not_negative(PIECES, row_index, "piece_length", row.piece_length)?;
-            Ok(PreparedPieces { torrent, row })
         })
         .collect()
 }
@@ -1152,11 +1143,13 @@ mod tests {
         let negative_total = with_summary(1, |summary| summary.total_size = -1);
         let negative_largest = with_summary(1, |summary| summary.largest_file_size = -2);
         let mut negative_pieces = torrent(1);
+        // The signed piece length from the metadata is saved as it is, as in Go.
         negative_pieces.pieces.as_mut().unwrap().piece_length = -3;
+        let batch = [negative_pieces];
+        assert_eq!(Prepared::of(&batch).unwrap().pieces[0].row.piece_length, -3);
         for (torrent, table, field, value) in [
             (negative_total, SUMMARIES, "total_size", -1),
             (negative_largest, SUMMARIES, "largest_file_size", -2),
-            (negative_pieces, PIECES, "piece_length", -3),
         ] {
             assert!(matches!(
                 Prepared::of(&[torrent]),

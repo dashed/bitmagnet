@@ -12,12 +12,14 @@ use bitmagnet_dht::{Door, Id20, NotPublic};
 use bitmagnet_metadata_exchange::{
     Asked, Assembly, Complete, Greeted, Header, Next, Refused, HELLO_SIZE, TOO_LARGE,
 };
-use bitmagnet_metainfo::{CheckedInfo, ParseInfoError, ParsedInfo, ShortText};
+use bitmagnet_metadata_rules::{Reason, Unreadable};
+use bitmagnet_metainfo::{Admitted, CheckedInfo, ParseInfoError, ShortText};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::{timeout, timeout_at, Instant};
 
 use crate::budget::{Budget, BudgetError, DhtHeldInfo, Share};
-use crate::{DhtMetaInfoRequester, RequestMetaInfoCollaboratorError};
+use crate::request_meta_info::DhtMetaInfoFailure;
+use crate::DhtMetaInfoRequester;
 
 /// Per-connect timeout used by [`DhtPeerWireMetaInfoRequesterConfig::default`].
 pub(crate) const DHT_PEER_WIRE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -33,7 +35,7 @@ pub(crate) const DHT_PEER_WIRE_MAX_METADATA_SIZE: usize = TOO_LARGE;
 pub(crate) const DHT_PEER_WIRE_LOCAL_UT_METADATA_ID: u8 = 1;
 
 #[cfg(test)]
-mod drive;
+pub(crate) mod drive;
 #[cfg(test)]
 mod histories;
 #[cfg(test)]
@@ -191,8 +193,50 @@ pub(crate) enum DhtPeerWireMetaInfoRequesterError {
     },
     #[error("metadata response total_size {actual} does not match negotiated size {expected}")]
     MetadataTotalSizeMismatch { actual: i64, expected: usize },
-    #[error("verified metainfo parsing failed: {0}")]
+    #[error("metadata with the right hash is not taken: {0}")]
     Parse(#[source] ParseInfoError),
+}
+
+impl DhtPeerWireMetaInfoRequesterError {
+    /// What the rules make of it. A new error has to be answered here, or this doesn't compile.
+    pub(crate) const fn reason(&self) -> Reason {
+        match self {
+            Self::Parse(error) => error.reason(),
+            Self::Budget(BudgetError::NoRoom) => Reason::NoRoom,
+            // The bytes themselves always fit, so this is about what they become.
+            Self::Budget(BudgetError::NeverFits) => Reason::Unreadable(Unreadable::TooLarge),
+            Self::Refused(_)
+            | Self::RequestTimeout { .. }
+            | Self::ConnectTimeout { .. }
+            | Self::Connect { .. }
+            | Self::Io { .. }
+            | Self::InvalidHandshakeProtocol
+            | Self::ExtensionProtocolUnsupported
+            | Self::InfoHashMismatch
+            | Self::FirstExtensionMessageNotHandshake { .. }
+            | Self::Bencode(_)
+            | Self::ProtocolBencode(_)
+            | Self::MissingExtensionHandshakeField { .. }
+            | Self::InvalidIntegerType { .. }
+            | Self::InvalidIntegerValue { .. }
+            | Self::InvalidMetadataSize(_)
+            | Self::InvalidRemoteUtMetadataId(_)
+            | Self::MessageTooLong { .. }
+            | Self::ExtensionMessageTooLong { .. }
+            | Self::MissingMetadataMessageField { .. }
+            | Self::MetadataRejected { .. }
+            | Self::InvalidPieceIndex { .. }
+            | Self::DuplicatePiece { .. }
+            | Self::InvalidPieceLength { .. }
+            | Self::MetadataTotalSizeMismatch { .. } => Reason::Peer,
+        }
+    }
+}
+
+impl From<DhtPeerWireMetaInfoRequesterError> for DhtMetaInfoFailure {
+    fn from(error: DhtPeerWireMetaInfoRequesterError) -> Self {
+        Self::new(error.reason(), error)
+    }
 }
 
 /// Concrete IPv4 peer-wire implementation of [`DhtMetaInfoRequester`].
@@ -277,7 +321,7 @@ impl DhtMetaInfoRequester for DhtPeerWireMetaInfoRequester {
         &self,
         info_hash: Id20,
         peer: SocketAddr,
-    ) -> Result<DhtHeldInfo, RequestMetaInfoCollaboratorError> {
+    ) -> Result<DhtHeldInfo, DhtMetaInfoFailure> {
         let answer = async {
             let to = self.door.pass(peer)?;
             let peer = to.addr();
@@ -289,7 +333,7 @@ impl DhtMetaInfoRequester for DhtPeerWireMetaInfoRequester {
             self.request_ipv4_with_connector(info_hash, peer, connection)
                 .await
         };
-        answer.await.map_err(|error| Box::new(error) as _)
+        answer.await.map_err(DhtMetaInfoFailure::from)
     }
 }
 
@@ -300,7 +344,7 @@ async fn request_over_stream<S>(
     peer_id: Id20,
     share: &mut Share,
     until: Instant,
-) -> Result<ParsedInfo, DhtPeerWireMetaInfoRequesterError>
+) -> Result<Admitted, DhtPeerWireMetaInfoRequesterError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -315,7 +359,7 @@ where
         .map_err(DhtPeerWireMetaInfoRequesterError::Parse)?;
     share.resize(checked.cost(), until).await?;
     checked
-        .decode()
+        .admit()
         .map_err(DhtPeerWireMetaInfoRequesterError::Parse)
 }
 
@@ -669,7 +713,7 @@ mod tests {
     use super::*;
     use crate::budget::HELD_LIMIT;
     use crate::counted_memory::held;
-    use crate::DhtInfoHashBlocker;
+    use crate::{DhtInfoHashBlocker, RequestMetaInfoCollaboratorError};
 
     /// Nothing gets as far as this.
     struct NoBlocker;
@@ -777,7 +821,7 @@ mod tests {
             .await
             .expect_err("IPv6 must be rejected");
         assert!(error
-            .downcast_ref::<DhtPeerWireMetaInfoRequesterError>()
+            .cause::<DhtPeerWireMetaInfoRequesterError>()
             .is_some_and(|error| matches!(error, DhtPeerWireMetaInfoRequesterError::Refused(_))));
     }
 
@@ -793,8 +837,9 @@ mod tests {
             .request(id(0), here.local_addr().unwrap())
             .await
             .expect_err("this machine must be refused");
+        assert_eq!(error.reason(), Reason::Peer);
         assert!(error
-            .downcast_ref::<DhtPeerWireMetaInfoRequesterError>()
+            .cause::<DhtPeerWireMetaInfoRequesterError>()
             .is_some_and(|error| matches!(error, DhtPeerWireMetaInfoRequesterError::Refused(_))));
         assert_eq!(here.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
         assert_eq!(requester.door().refused(), 1);
@@ -813,14 +858,14 @@ mod tests {
             &self,
             info_hash: Id20,
             _: SocketAddr,
-        ) -> Result<DhtHeldInfo, RequestMetaInfoCollaboratorError> {
+        ) -> Result<DhtHeldInfo, DhtMetaInfoFailure> {
             self.held.lock().unwrap().push(held());
             let bytes = io::Cursor::new(Arc::clone(&self.bytes));
             let stream = tokio::io::join(bytes, tokio::io::sink());
             (self.requester)
                 .request_ipv4_with_connector(info_hash, test_peer(), async { Ok(stream) })
                 .await
-                .map_err(|error| Box::new(error) as RequestMetaInfoCollaboratorError)
+                .map_err(DhtMetaInfoFailure::from)
         }
     }
 
@@ -842,20 +887,26 @@ mod tests {
             let offer = offer(&info.len().to_string());
             (hash, offer.into_iter().chain(pieces).collect())
         };
-        let cases: [(Id20, Vec<u8>, &str); 3] = {
+        // How many peers are asked: once it has the metadata, nobody else.
+        let cases: [(Id20, Vec<u8>, &str, usize); 3] = {
             let (tree, tree_bytes) = with_info(format!(
                 "d9:file treed{long}:{}d0:d6:length1:xeee12:meta versioni2ee",
                 "x".repeat(long)
             ));
             let (number, number_bytes) = with_info(format!("d6:lengthi{}ee", "9".repeat(long)));
             [
-                (tree, tree_bytes, "info.file tree.xxx"),
-                (number, number_bytes, "number too large"),
-                (id(0), offer(&digits), "metadata_size has invalid integer"),
+                (tree, tree_bytes, "info.file tree.xxx", 1),
+                (number, number_bytes, "number too large", 1),
+                (
+                    id(0),
+                    offer(&digits),
+                    "metadata_size has invalid integer",
+                    PEERS,
+                ),
             ]
         };
 
-        for (info_hash, messages, expected) in cases {
+        for (info_hash, messages, expected, asked) in cases {
             let mut bytes = handshake_request(info_hash, peer_id(0x40)).to_vec();
             bytes.extend(messages);
             let seen = Arc::new(Mutex::new(Vec::with_capacity(PEERS + 1)));
@@ -881,7 +932,6 @@ mod tests {
                 receiver,
                 persist,
                 requester,
-                Arc::new(crate::request_meta_info::DefaultDhtMetaInfoBanningChecker),
                 Arc::new(NoBlocker),
             );
             let request = crate::DhtMetaInfoRequest {
@@ -893,9 +943,11 @@ mod tests {
             drop(input);
             worker.run(pending()).await;
 
-            assert_eq!(stats.snapshot().request_attempts_failed, PEERS as u64);
+            let stats = stats.snapshot();
+            assert_eq!(stats.request_attempts_started, asked as u64, "{expected}");
+            assert_eq!(stats.refused, u64::from(asked == 1), "{expected}");
             let seen = seen.lock().unwrap();
-            assert_eq!(seen.len(), PEERS);
+            assert_eq!(seen.len(), asked);
             let most = seen.iter().map(|held| held - seen[0]).max().unwrap();
             assert!(most < 1_000, "{expected}: {seen:?}");
         }
@@ -1001,7 +1053,8 @@ mod tests {
 
     #[tokio::test]
     async fn integrated_stream_uses_peer_id_for_requests_and_local_id_for_responses() {
-        let mut raw_info = b"d6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:".to_vec();
+        let mut raw_info =
+            b"d6:lengthi1024e4:name8:a series12:piece lengthi16384e6:pieces20:".to_vec();
         raw_info.extend_from_slice(&[0x70; 20]);
         raw_info.push(b'e');
         let requested = Id20::from_slice(&Sha1::digest(&raw_info)).expect("SHA-1 width");
@@ -1075,7 +1128,7 @@ mod tests {
         // An info of one file takes no more than its bytes while they are put together.
         assert_eq!(budget.stats().held, 2 * raw_size, "{budget:?}");
         assert_eq!(parsed.info_hash_v1(), Some(*requested.as_bytes()));
-        assert_eq!(parsed.info().name(), b"x");
+        assert_eq!(parsed.info().name(), b"a series");
         server_task.await.expect("server task");
     }
 
@@ -1269,7 +1322,7 @@ mod tests {
     #[tokio::test]
     async fn an_info_has_its_part_of_the_memory_until_it_is_dropped() {
         let files = "d6:lengthi9e4:pathl5:a.txtee".repeat(400);
-        let raw = format!("d5:filesl{files}e4:name1:x12:piece lengthi16384e6:pieces0:e");
+        let raw = format!("d5:filesl{files}e4:name8:a series12:piece lengthi16384e6:pieces0:e");
         let raw = raw.as_bytes();
         let hash = Id20::from_slice(&Sha1::digest(raw)).expect("SHA-1 width");
         let cost = CheckedInfo::new(*hash.as_bytes(), raw).unwrap().cost();

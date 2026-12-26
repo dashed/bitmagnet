@@ -55,7 +55,12 @@ fn the_metadata_that_was_compared_is_decoded() {
 
     if let Some(verified) = VerifiedInfo::new(requested, raw) {
         let cost = kani::any();
-        let decoded = CheckedInfo { verified, cost }.decode();
+        let decoded = CheckedInfo {
+            requested,
+            verified,
+            cost,
+        }
+        .decode();
         let is_read = matches!(decoded, Err(ParseInfoError::Empty));
         mem::forget(decoded);
         assert!(is_read, "it is decoded");
