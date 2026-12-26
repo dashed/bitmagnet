@@ -89,6 +89,9 @@ fn case(g: &mut Source) -> Case {
         Leechers,
         Name,
         InfoHash,
+        // Only this one needs words to mean anything, and only as the first one it changes what is run.
+        Relevance,
+        Relevance,
         Relevance,
     ]);
     let direction = gens::pick_from(vec![OrderDirection::Descending, OrderDirection::Ascending]);
