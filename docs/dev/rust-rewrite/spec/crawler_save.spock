@@ -877,13 +877,14 @@ model crawler_save {
     deadlock = false;
 }
 
-// Every attempt can fail.
+// Every attempt can fail. `crawler_save` has the questions without an answer, and the jobs that somebody else
+// asks for. With them this one would be too large.
 model a_batch_that_keeps_failing {
     ..crawler_save;
     const SAVES = 2;
+    const REQUESTS = 0;
     const FAULTS = 3;
     const FAILURES = 0;
-    // `crawler_save` has that, and this one is the largest without it.
     const CAN_BE_SILENT = false;
 }
 
