@@ -80,18 +80,18 @@ where
 }
 
 /// Counts that somebody else keeps, as one metric.
-struct ComputedCounters<F> {
+struct ComputedCounters<F, const LABELS: usize> {
     /// For its description only.
     empty: prometheus::IntCounterVec,
     opts: prometheus::Opts,
-    label: &'static str,
+    labels: [&'static str; LABELS],
     counts: F,
 }
 
-impl<F, C> prometheus::core::Collector for ComputedCounters<F>
+impl<F, C, const LABELS: usize> prometheus::core::Collector for ComputedCounters<F, LABELS>
 where
     F: Fn() -> C + Send + Sync,
-    C: IntoIterator<Item = (&'static str, u64)>,
+    C: IntoIterator<Item = ([&'static str; LABELS], u64)>,
 {
     fn desc(&self) -> Vec<&prometheus::core::Desc> {
         prometheus::core::Collector::desc(&self.empty)
@@ -99,11 +99,11 @@ where
 
     fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
         // New ones for each scrape, so that two scrapes at a time don't add up.
-        let Ok(counters) = prometheus::IntCounterVec::new(self.opts.clone(), &[self.label]) else {
+        let Ok(counters) = prometheus::IntCounterVec::new(self.opts.clone(), &self.labels) else {
             unreachable!("`empty` was made in the same way");
         };
-        for (value, count) in (self.counts)() {
-            counters.with_label_values(&[value]).inc_by(count);
+        for (values, count) in (self.counts)() {
+            counters.with_label_values(&values).inc_by(count);
         }
         prometheus::core::Collector::collect(&counters)
     }
@@ -240,26 +240,30 @@ where
         });
 }
 
-/// Create and register one counter for each count that `counts` returns, with its name as the value
-/// of `label`. `counts` is called for each scrape, and no count may ever fall.
+/// Create and register one counter for each count that `counts` returns, with a value for each of
+/// `labels`. `counts` is called for each scrape, and no count may ever fall.
 ///
 /// # Panics
 ///
 /// Panics when the metric is invalid or conflicts with a registered collector.
-pub fn register_computed_counters<F, C>(name: &str, help: &str, label: &'static str, counts: F)
-where
+pub fn register_computed_counters<F, C, const LABELS: usize>(
+    name: &str,
+    help: &str,
+    labels: [&'static str; LABELS],
+    counts: F,
+) where
     F: Fn() -> C + Send + Sync + 'static,
-    C: IntoIterator<Item = (&'static str, u64)>,
+    C: IntoIterator<Item = ([&'static str; LABELS], u64)>,
 {
     let opts = prometheus::Opts::new(name, help);
-    let empty = prometheus::IntCounterVec::new(opts.clone(), &[label]).unwrap_or_else(|error| {
+    let empty = prometheus::IntCounterVec::new(opts.clone(), &labels).unwrap_or_else(|error| {
         panic!("failed to construct Prometheus computed counters {name}: {error}")
     });
     registry()
         .register(Box::new(ComputedCounters {
             empty,
             opts,
-            label,
+            labels,
             counts,
         }))
         .unwrap_or_else(|error| {
@@ -924,10 +928,10 @@ mod tests {
         super::register_computed_counters(
             "bitmagnet_common_computed_counters_test_total",
             "Computed counters test.",
-            "outcome",
+            ["outcome"],
             move || {
                 let scrape = counted.fetch_add(1, Ordering::Relaxed);
-                [("good", 10 + scrape), ("bad", 0)]
+                [(["good"], 10 + scrape), (["bad"], 0)]
             },
         );
         for _ in 0..3 {

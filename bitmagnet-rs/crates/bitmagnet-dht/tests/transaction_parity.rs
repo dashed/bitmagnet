@@ -176,7 +176,10 @@ async fn go_registration_wire_address_and_first_wins_match() {
     assert_eq!(fixture.expected.pending_while_sent, 2);
     assert!(fixture.expected.send_failure_was_returned);
 
-    let registry = TransactionRegistry::new(issuer(&fixture.input.issuer_tids));
+    // Go draws again if an ID is taken, and Rust takes the next one that is free. So Rust gets those that Go used.
+    let mut drawn = fixture.input.issuer_tids.clone();
+    drawn.dedup();
+    let registry = TransactionRegistry::new(issuer(&drawn));
     let mut pending = Vec::new();
     for (remote, expected) in fixture.input.remotes.iter().zip(&fixture.expected.sends) {
         let remote: SocketAddr = remote.parse().expect("parse fixture remote");

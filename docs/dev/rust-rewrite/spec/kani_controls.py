@@ -30,7 +30,6 @@ SKIP = "bitmagnet-dht", "src/inbound.rs", "inbound::skip_proofs"
 ANY = "bitmagnet-dht", "src/inbound.rs", "inbound::any_message_proofs"
 LOOP = "bitmagnet-dht", "src/dht_concurrent_supervisor/step.rs", "dht_concurrent_supervisor::step::proofs"
 RECEIVE = "bitmagnet-dht", "src/failed_receive.rs", "failed_receive::proofs"
-TABLE = "bitmagnet-dht", "src/transaction/table.rs", "transaction::table::proofs"
 ENDS = "bitmagnet-dht", "src/dht_crawler_maintenance_supervisor/ends.rs", "dht_crawler_maintenance_supervisor::ends::proofs"
 WAIT = "bitmagnet-common", "src/backoff.rs", "backoff::proofs"
 PARSER = "bitmagnet-metainfo", "src/lib.rs", "proofs"
@@ -40,6 +39,7 @@ COURSE = "bitmagnet-dht-crawler", "src/course.rs", "course::proofs"
 ERRORS = "bitmagnet-queue", "src/cleanup.rs", "cleanup::proofs"
 SWEEP = "bitmagnet-queue", "src/cleanup/sweep.rs", "cleanup::sweep::proofs"
 SETTLEMENT = "bitmagnet-queue", "src/settlement.rs", "settlement::proofs"
+ADMISSION = "bitmagnet-queue", "src/admission.rs", "admission::proofs"
 TIMES = "bitmagnet-program", "src/stop.rs", "stop::proofs"
 REQUESTS = "bitmagnet-program", "src/lib.rs", "stop::proofs"
 
@@ -483,38 +483,6 @@ CONTROLS = {
         ("only one task is named", "an_end_names_who_ended_by_itself_and_who_was_first", "each is named once",
          ("if !self.is_told {", "if !self.is_told && self.ended_early.is_empty() {")),
     ],
-    TABLE: [
-        ("an ID is free as soon as its query has ended", "the_id_rests_after_a_query_that_was_sent_and_is_free_after_another",
-         "only its own ID has changed", ("*slot = Slot::Resting { asked, until };", "*slot = Slot::Free;")),
-        ("so its late answer ends another query", "an_answer_ends_no_other_query_while_its_id_rests_and_another_is_free",
-         "table.answer(later, id, asked) == Answer::Late", ("*slot = Slot::Resting { asked, until };", "*slot = Slot::Free;")),
-        ("an open query loses its ID", "a_new_query_gets_an_id_that_is_free_or_else_the_one_whose_rest_ends_first",
-         "an open query keeps its ID", ("Self::Open { .. } => false,", "Self::Open { .. } => true,")),
-        ("an ID that rests is given out like a free one",
-         "a_new_query_gets_an_id_that_is_free_or_else_the_one_whose_rest_ends_first", "a free ID goes first",
-         ("Self::Resting { until, .. } => *until <= now,", "Self::Resting { .. } => true,")),
-        ("an ID is given out early although another is free",
-         "a_new_query_gets_an_id_that_is_free_or_else_the_one_whose_rest_ends_first", "a free ID goes first",
-         ("Ok(_) if self.slots.iter().any(|slot| slot.is_free(now)) => {", "Ok(_) if false => {")),
-        ("the ID whose rest ends last is given out early",
-         "a_new_query_gets_an_id_that_is_free_or_else_the_one_whose_rest_ends_first", "the others rest longer",
-         (".min_by_key(", ".max_by_key(")),
-        ("an ID rests a moment too long", "a_new_query_gets_no_id_only_if_all_are_open_or_the_source_fails",
-         "it was taken", ("*until <= now,", "*until < now,")),
-        ("nobody hears that all IDs are open", "a_new_query_gets_no_id_only_if_all_are_open_or_the_source_fails",
-         "one_is_free && times == IDS", (".ok_or(NotOpened::AllAreOpen)", ".ok_or(NotOpened::OnlyTakenIds)")),
-        ("all IDs are open, and only the source's error is heard",
-         "a_new_query_gets_no_id_only_if_all_are_open_or_the_source_fails", "!all_are_open &&",
-         ("Err(_) if self.slots.iter().all(Slot::is_open) =>", "Err(_) if false =>")),
-        ("the answer's address isn't compared",
-         "an_answer_ends_only_the_wait_of_the_query_that_has_its_id_and_asked_this_node", "the registry hears what it was",
-         ("Some(Slot::Open { asked, way }) if *asked == from => {", "Some(Slot::Open { way, .. }) => {")),
-        ("an answer is late however long its ID has rested",
-         "an_answer_ends_only_the_wait_of_the_query_that_has_its_id_and_asked_this_node", "the registry hears what it was",
-         ("if *asked == from && now < *until => Answer::Late,", "if *asked == from => Answer::Late,")),
-        ("an ID that rests counts as open", "the_count_is_that_of_the_open_queries",
-         "table.count_open() == expected", ("filter(|slot| slot.is_open())", "filter(|slot| !matches!(slot, Slot::Free))")),
-    ],
     WAIT: [
         ("the first failure waits twice as long", "the_first_failure_waits_the_first_wait",
          "wait == ", ("failures.saturating_sub(1)", "failures")),
@@ -680,6 +648,26 @@ CONTROLS = {
         ("a batch may take the whole grace",
          "a_batch_is_over_before_the_grace_is_if_that_is_two_seconds_or_more", "limit <= grace - limit",
          ("(stop_grace / 2)", "(stop_grace)")),
+    ],
+    ADMISSION: [
+        ("the only consumer keeps to a bound that is set", "the_only_consumer_leaves_no_priority_out",
+         "!is_above_the_bound(worker, priority)",
+         ("Abilities { sole: true, .. } => Self::Sole,",
+          "Abilities { sole: true, organic_max_priority: None, .. } => Self::Sole,")),
+        ("a worker beside Go claims everything", "beside_go_the_bound_is_the_one_that_is_set",
+         "is_above_the_bound(worker, priority) == is_left_out",
+         ("            } => Self::Organic { max_priority },\n", "            } => {\n                let _ = max_priority;\n                Self::Sole\n            }\n")),
+        ("the bound is one too high", "beside_go_the_bound_is_the_one_that_is_set",
+         "is_above_the_bound(worker, priority) == is_left_out",
+         ("ClaimSql::UpTo(ORGANIC_PROCESS_TORRENT_CLAIM_SQL, max_priority)",
+          "ClaimSql::UpTo(ORGANIC_PROCESS_TORRENT_CLAIM_SQL, max_priority.saturating_add(1))")),
+        ("a worker without a live classifier claims what needs one", "a_worker_claims_only_what_it_can_do",
+         "worker.live && !worker.sole && worker.organic_max_priority.is_none()",
+         ("            Abilities { live: false, .. } => Self::FlagsOff,\n",
+          "            Abilities { live: false, sole: true, .. } => Self::FlagsOff,\n")),
+        ("a worker with a live classifier claims only what needs none", "a_worker_claims_only_what_it_can_do",
+         "!worker.live",
+         ("            } => Self::FlagsOffOrOn,\n", "            } => Self::FlagsOff,\n")),
     ],
     SETTLEMENT: [
         ("a late job runs if it has been tried before", "a_job_runs_unless_it_is_late_or_miscounted", "!seen.expired",

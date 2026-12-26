@@ -1,0 +1,165 @@
+# What an import leaves in the database, and what it says about it.
+
+[programs.lines]
+cargo = "-p bitmagnet-import-lines --lib"
+
+[programs.pg]
+cargo = "-p bitmagnet-importer --test import_pg"
+databases = { BITMAGNET_IMPORTER_TEST_DATABASE_URL = "bitmagnet_import_test" }
+
+# The test goes through all short histories of the books. The first one with an unknown line has it after three
+# empty ones, so line 4 is the one to go on from.
+[[bugs]]
+name = "it goes on behind the lines that are unknown"
+file = "crates/bitmagnet-import-lines/src/books.rs"
+edits = [
+  { old = "self.first_unknown = Some(self.goes_on_from());", new = "self.first_unknown = Some(self.next);" },
+]
+caught_by = [
+  { proof = "Books.end_spec", loses = ["the_counts_are_those_of_the_lines", "going_on_leaves_no_line_out", "going_on_begins_as_late_as_it_can"] },
+  { program = "lines", test = "books::tests::every_short_history_is_in_the_books", message = "left: 5 right: 4" },
+]
+
+# Here it is the first one with an unknown line and another one that still waits: lines 3 and 4.
+[[bugs]]
+name = "it goes on from the first line that waits, though one before it is unknown"
+file = "crates/bitmagnet-import-lines/src/books.rs"
+edits = [
+  { old = "            Some(line) => line,\n            None => {", new = "            Some(line) if self.ended == self.waiting.len() => line,\n            _ => {" },
+]
+caught_by = [
+  { proof = "goes_on_from_spec", loses = ["the_counts_are_those_of_the_lines", "going_on_leaves_no_line_out", "going_on_begins_as_late_as_it_can"] },
+  { program = "lines", test = "books::tests::every_short_history_is_in_the_books", message = "left: 4 right: 3" },
+]
+
+[[bugs]]
+name = "a line that changes nothing is written again"
+file = "crates/bitmagnet-importer/src/rows.rs"
+edits = [
+  { old = "WHERE old.published_at IS DISTINCT FROM EXCLUDED.published_at", new = "WHERE true" },
+]
+caught_by = [
+  { program = "pg", test = "cases::the_same_file_again_changes_nothing_and_asks_for_nothing", message = '"import_id": String("later")' },
+]
+
+[[bugs]]
+name = "a new date asks for no job"
+file = "crates/bitmagnet-importer/src/save.rs"
+edits = [
+  { old = "changed.extend(rows.save_links(tx, self.import).await.map_err(refused)?);", new = "changed.extend(rows.save_links(tx, self.import).await.map_err(refused)?.into_iter().take(0));" },
+]
+caught_by = [
+  { program = "pg", test = "cases::a_torrent_that_is_there_keeps_its_row_and_its_numbers", message = '"jobs": Number(0)' },
+]
+
+[[bugs]]
+name = "a new hint asks for no job"
+file = "crates/bitmagnet-importer/src/save.rs"
+edits = [
+  { old = "changed.extend(rows.save_hints(tx).await.map_err(refused)?);", new = "changed.extend(rows.save_hints(tx).await.map_err(refused)?.into_iter().take(0));" },
+]
+caught_by = [
+  { program = "pg", test = "cases::a_torrent_that_is_there_keeps_its_row_and_its_numbers", message = '"content_type": String("music"), "jobs": Number(0)' },
+]
+
+[[bugs]]
+name = "its jobs go before those of the crawler"
+file = "crates/bitmagnet-importer/src/rows.rs"
+edits = [
+  { old = "const PRIORITY: i32 = 20;", new = "const PRIORITY: i32 = 0;" },
+]
+caught_by = [
+  { program = "pg", test = "cases::each_field_gets_to_its_column", message = '"priority": Number(0)' },
+]
+
+[[bugs]]
+name = "the first hint of a torrent wins"
+file = "crates/bitmagnet-importer/src/rows.rs"
+edits = [
+  { old = "rows.hints.insert(item.info_hash, hint);", new = "rows.hints.entry(item.info_hash).or_insert(hint);" },
+]
+caught_by = [
+  { program = "pg", test = "cases::of_several_lines_of_a_torrent_the_last_one_counts", message = '"title": String("first"), "year": Number(2022)' },
+]
+
+[[bugs]]
+name = "the first entry of a source wins"
+file = "crates/bitmagnet-importer/src/rows.rs"
+edits = [
+  { old = "rows.links.insert(link, item.published_at);", new = "rows.links.entry(link).or_insert(item.published_at);" },
+]
+caught_by = [
+  { program = "pg", test = "cases::of_several_lines_of_a_torrent_the_last_one_counts", message = '"title": String("second"), "year": Number(2020)' },
+]
+
+[[bugs]]
+name = "a torrent that is there becomes private"
+file = "crates/bitmagnet-importer/src/rows.rs"
+edits = [
+  { old = "DO UPDATE SET updated_at = torrents.updated_at WHERE false", new = "DO UPDATE SET private = EXCLUDED.private" },
+]
+caught_by = [
+  { program = "pg", test = "cases::a_torrent_that_is_there_keeps_its_row_and_its_numbers", message = '"private": Bool(true)' },
+]
+
+[[bugs]]
+name = "no answer to a COMMIT counts as saved"
+file = "crates/bitmagnet-importer/src/save.rs"
+edits = [
+  { old = "Commit::Unknown(error) => Err(CommitError::Unknown(error).into()),", new = "Commit::Unknown(_) => Ok(())," },
+]
+caught_by = [
+  { program = "pg", test = "cases::a_commit_without_an_answer_is_unknown_and_not_tried_again", message = "failed: ReplyLost left: Verdict { saved: 2, refused: 0, unknown: 0, goes_on_from: None }" },
+]
+
+# The first try was saved, so its lines are saved twice, and a hint that came in between would be lost.
+[[bugs]]
+name = "without an answer to a COMMIT the group is saved again"
+file = "crates/bitmagnet-importer/src/save.rs"
+edits = [
+  { old = "const TWICE_IS_THE_SAME: bool = false;", new = "const TWICE_IS_THE_SAME: bool = true;" },
+]
+caught_by = [
+  { program = "pg", test = "cases::a_commit_without_an_answer_is_unknown_and_not_tried_again", message = "failed: ReplyLost left: Verdict { saved: 2, refused: 0, unknown: 0, goes_on_from: None }" },
+]
+
+[[bugs]]
+name = "a COMMIT on its way is forgotten when the import gives up"
+file = "crates/bitmagnet-importer/src/save.rs"
+edits = [
+  { old = "self.committing = numbers(items);", new = "self.committing = numbers(&items[..0]);" },
+]
+caught_by = [
+  { program = "pg", test = "cases::a_commit_on_its_way_when_the_import_gives_up_is_unknown", message = "left: Ended(Verdict { saved: 0, refused: 0, unknown: 0, goes_on_from: Some(1) })" },
+]
+
+# The try has a limit of its own, which is longer than that of a stop. It ends the import then, and not the stop.
+[[bugs]]
+name = "a stop waits until the last group has its answer, or its try is over"
+file = "crates/bitmagnet-importer/src/import.rs"
+edits = [
+  { old = "() = self.time_is_up.as_mut() =>", new = "() = std::future::pending() =>" },
+]
+caught_by = [
+  { program = "pg", test = "cases::a_commit_on_its_way_when_a_stop_is_over_is_unknown", message = 'left: ["unknown whether saved: lines 1 to 2"]' },
+]
+
+[[bugs]]
+name = "a stop is not heard before the end of a piece"
+file = "crates/bitmagnet-importer/src/import.rs"
+edits = [
+  { old = "if !self.goes_on() || stop.as_mut().now_or_never().is_some() {", new = "if !self.goes_on() {" },
+]
+caught_by = [
+  { program = "pg", test = "cases::a_stop_is_heard_after_each_group_of_a_piece", message = "left: Commits right: Ended(Verdict { saved: 2, refused: 0, unknown: 0, goes_on_from: Some(3) })" },
+]
+
+[[bugs]]
+name = "a good line that took too long is called refused"
+file = "crates/bitmagnet-importer/src/import.rs"
+edits = [
+  { old = "let is_its_fault = matches!(error, SaveError::Rejected(_));", new = "let is_its_fault = true;" },
+]
+caught_by = [
+  { program = "pg", test = "cases::a_line_whose_torrent_somebody_else_holds_can_be_sent_again", message = 'left: ["line 2 refused: the time limit was reached, or the query was canceled"]' },
+]
