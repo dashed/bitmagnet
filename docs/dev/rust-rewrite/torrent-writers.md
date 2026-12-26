@@ -72,5 +72,6 @@ Here the patterns under `every-change-asks` in [`assurance.toml`](spec/assurance
 | `bitmagnet-dht-crawler/src/pg_source_batch_writer.rs` | the scrape | none, on purpose |
 | `bitmagnet-processor/src/persist.rs` | `content` and what belongs to it, `torrent_contents`, tags | none, this is the result of one. If a job is split, its parts are asked for in the same transaction |
 | `bitmagnet-blocking/src/filter.rs`, `versions.rs` | deletes torrents, and writes the filter of blocked ones | none, there is nothing left to read |
-| `bitmagnet-queue/src/producer_pg.rs`, `claim.rs`, `cleanup.rs` | jobs | the function that asks for them is called in `producer_pg.rs` alone |
+| `bitmagnet-queue/src/producer_pg.rs`, `claim.rs`, `cleanup.rs`, `purge.rs` | jobs. The last two delete some | the function that asks for them is called in `producer_pg.rs` alone. A torrent whose job somebody purged needs `reprocess` |
+| `bitmagnet-service/src/changes`, for the JSON API | tags. Deletes, purges and batch jobs go through the two crates above | none for tags, the classifier doesn't read them. A reprocess asks for jobs and changes no torrent |
 | `bitmagnet-graphql/src/schema` | tags and jobs, as in Go | none. It goes with [#44](https://github.com/dashed/bitmagnet/issues/44) |
