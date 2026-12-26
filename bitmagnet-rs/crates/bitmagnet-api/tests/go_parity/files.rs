@@ -92,7 +92,7 @@ fn scenario(g: &mut Source) -> Scenario {
     if g.bool_with(0.4) {
         copy_a_list(&mut library);
     }
-    if g.bool_with(0.4) {
+    if g.bool() {
         share_a_folder(&mut library);
     }
     let gone: Vec<_> = (0..g.int(0..=2_u32)).map(|_| files(g).stored).collect();
@@ -103,7 +103,7 @@ fn scenario(g: &mut Source) -> Scenario {
     Scenario {
         library,
         gone,
-        names_the_unknown: g.bool_with(0.4),
+        names_the_unknown: g.bool_with(0.6),
         suggests: g.bool(),
         asked,
     }
@@ -131,14 +131,15 @@ fn share_a_folder(library: &mut Library) {
     }
 }
 
-/// The start or the end of a path, often with a space that nobody meant.
+/// The folder, the start or the end of a path. The last two often have a space that nobody meant.
 fn part(g: &mut Source, path: &str) -> String {
     let letters: Vec<_> = path.chars().collect();
     let length = g.int(1..=8_usize).min(letters.len());
-    let part = if g.bool() {
-        &letters[..length]
-    } else {
-        &letters[letters.len() - length..]
+    let folder = letters.iter().position(|letter| *letter == '/');
+    let part = match (g.int(0..=2_u32), folder) {
+        (0, Some(end)) => &letters[..=end],
+        (0 | 1, _) => &letters[..length],
+        _ => &letters[letters.len() - length..],
     };
     part.iter().collect()
 }
@@ -175,7 +176,7 @@ fn asked(g: &mut Source, paths: &[&str]) -> Asked {
         max: (is_filtered && g.bool()).then(|| *g.pick(&[1000, 2_147_483_648])),
         order: g.bool_with(0.8).then(|| (by, g.bool())),
         page: *g.pick(&[1, 1, 1, 2, 3, 4, 50]),
-        limit: *g.pick(&[1, 2, 3, 4, 100]),
+        limit: *g.pick(&[1, 1, 2, 3, 4, 100]),
     }
 }
 
