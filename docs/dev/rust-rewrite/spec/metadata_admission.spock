@@ -26,6 +26,14 @@ type Flaw =
     | OnlyLetsItRest
     | AsksTheNextPeerAfterARefusal
     | GivesUpAfterOnePeer
+    // One attempt more than there are peers.
+    | AsksOneTooMany
+    // It only knows of the last peer if there was room for what it sent.
+    | ForgetsThatItLackedRoom
+    // The time for the hash is up, and it asks the next peer all the same.
+    | AsksOnWhenItIsTooLate
+    // It ends then, and does not say that it had no room for what a peer sent.
+    | ForgetsTheRoomWhenItIsTooLate
     | CountsARefusalAsAFailedPeer
 
 const FLAWS: Set<Flaw>;
@@ -58,14 +66,18 @@ type Outcome =
     | Unreadable
     // No peer has sent anything with this hash.
     | NoPeer
+    // The same, but at least once we had no room for what a peer sent. So the hash gets another turn soon.
+    | NoRoom
 
 type Answer =
     | TheMetadata
     | NothingOfUse
+    // The memory for what peers send is full. That says nothing about this peer.
+    | MoreThanFits
 
 type Phase =
     | Idle
-    | Asks { left: Nat }
+    | Asks { left: Nat, lacked_room: Bool }
     // It has asked the database to block the hash.
     | Blocks
 
@@ -81,7 +93,12 @@ struct State {
     // What was wrong with the metadata when it came.
     came: Option<Set<Defect>>,
     times: Nat,
-    unasked: Nat,
+    peers: Nat,
+    asked: Nat,
+    // Some peer sent more than there was room for.
+    was_full: Bool,
+    // How many peers had been asked when the time for the hash was up.
+    in_time: Option<Nat>,
     was_cut_short: Bool,
 }
 
@@ -111,7 +128,7 @@ fn is_for_good(outcome: Outcome) -> Bool {
         Unwanted => !(OnlyLetsItRest in FLAWS),
         Odd => BlocksWhatCantBeSaved in FLAWS,
         Unreadable => BlocksWhatItCantRead in FLAWS,
-        NoPeer => BlocksForAPeer in FLAWS,
+        NoPeer | NoRoom => BlocksForAPeer in FLAWS,
     }
 }
 
@@ -131,7 +148,10 @@ impl State {
                 counted: None,
                 came: None,
                 times: 0,
-                unasked: 0,
+                peers: 0,
+                asked: 0,
+                was_full: false,
+                in_time: None,
                 was_cut_short: false,
             }
         }
@@ -144,11 +164,14 @@ impl State {
         require self.phase == Idle && !self.is_saved && !self.is_blocked;
         Self {
             ..self,
-            phase: Asks { left: peers },
+            phase: Asks { left: peers, lacked_room: false },
             counted: None,
             came: None,
             times: 0,
-            unasked: peers,
+            peers: peers,
+            asked: 0,
+            was_full: false,
+            in_time: None,
             was_cut_short: false,
         }
     }
@@ -181,46 +204,80 @@ impl State {
         }
     }
 
-    fn left(self) -> Nat {
-        match self.phase {
-            Asks { left } => left,
-            _ => 0,
+    // This peer has given nothing, and the next one is asked, if there is one.
+    fn goes_on(self, left: Nat, lacked_room: Bool) -> State {
+        let is_last = if AsksOneTooMany in FLAWS { self.asked > self.peers } else { left == 1 };
+        if is_last || GivesUpAfterOnePeer in FLAWS {
+            self.ends(if lacked_room { NoRoom } else { NoPeer })
+        } else {
+            Self {
+                ..self,
+                phase:
+                    Asks { left: if left == 1 { 1 } else { left - 1 }, lacked_room: lacked_room, },
+            }
         }
     }
 
     action asks(self, answer: Answer) -> State {
-        let left = self.left();
-        require left > 0;
-        let next = Self {
-            ..self,
-            unasked: left - 1,
-        };
-        match answer {
-            NothingOfUse => {
-                if left == 1 || GivesUpAfterOnePeer in FLAWS {
-                    next.ends(NoPeer)
-                } else {
-                    Self {
-                        ..next,
-                        phase: Asks { left: left - 1 },
-                    }
+        require self.in_time == None || AsksOnWhenItIsTooLate in FLAWS;
+        match self.phase {
+            Asks { left, lacked_room } => {
+                let next = Self {
+                    ..self,
+                    asked: self.asked + 1,
+                    was_full: self.was_full || answer == MoreThanFits,
+                };
+                match answer {
+                    NothingOfUse => {
+                        next.goes_on(left, lacked_room && !(ForgetsThatItLackedRoom in FLAWS))
+                    },
+                    MoreThanFits => next.goes_on(left, true),
+                    TheMetadata => {
+                        let came = Self {
+                            ..next,
+                            came: Some(self.defects),
+                            times: self.times + 1,
+                        };
+                        let outcome = self.judges();
+                        if AsksTheNextPeerAfterARefusal in FLAWS && outcome != Saved && left > 1 {
+                            came.goes_on(left, lacked_room)
+                        } else {
+                            came.ends(outcome)
+                        }
+                    },
                 }
             },
-            TheMetadata => {
-                let came = Self {
-                    ..next,
-                    came: Some(self.defects),
-                    times: self.times + 1,
-                };
-                let outcome = self.judges();
-                if AsksTheNextPeerAfterARefusal in FLAWS && outcome != Saved && left > 1 {
-                    Self {
-                        ..came,
-                        phase: Asks { left: left - 1 },
+            _ => {
+                require false;
+                self
+            },
+        }
+    }
+
+    action time_is_up(self) -> State {
+        require self.in_time == None && !(self.phase in {Idle, Blocks});
+        Self {
+            ..self,
+            in_time: Some(self.asked),
+        }
+    }
+
+    // The next peer is not asked any more.
+    action is_too_late(self) -> State {
+        require self.in_time != None;
+        match self.phase {
+            Asks { left, lacked_room } => {
+                self.ends(
+                    if lacked_room && !(ForgetsTheRoomWhenItIsTooLate in FLAWS) {
+                        NoRoom
+                    } else {
+                        NoPeer
                     }
-                } else {
-                    came.ends(outcome)
-                }
+                )
+            },
+            _ => {
+                require false;
+                self
             },
         }
     }
@@ -262,6 +319,8 @@ impl State {
             any answer: Answer {
                 self.asks(answer)
             },
+            self.time_is_up(),
+            self.is_too_late(),
             any works: Bool {
                 self.blocks(works)
             },
@@ -302,14 +361,25 @@ impl State {
     }
 
     fn a_failed_peer_is_not_the_end(self) -> Bool {
-        self.has_ended() && self.came == None ==> self.unasked == 0
+        self.has_ended() && self.came == None ==> self.asked == self.peers || self.in_time != None
+    }
+
+    fn no_peer_is_asked_twice(self) -> Bool {
+        self.asked <= self.peers
+    }
+
+    fn nobody_is_asked_once_it_is_too_late(self) -> Bool {
+        match self.in_time {
+            None => true,
+            Some(asked) => self.asked == asked,
+        }
     }
 
     fn each_end_has_its_name(self) -> Bool {
         self.has_ended()
         ==> self.counted == Some(
             match self.came {
-                None => NoPeer,
+                None => if self.was_full { NoRoom } else { NoPeer },
                 Some(defects) => right_outcome(defects),
             }
         )
@@ -344,6 +414,8 @@ model metadata_admission {
         State::what_comes_gets_what_it_deserves,
         State::nobody_is_asked_for_the_same_again,
         State::a_failed_peer_is_not_the_end,
+        State::no_peer_is_asked_twice,
+        State::nobody_is_asked_once_it_is_too_late,
         State::each_end_has_its_name,
     ];
     deadlock = false;
@@ -360,6 +432,7 @@ model metadata_admission_and_its_end {
     fairness = [
         weakly_fair(fn(s: State) { s.finds(1) }),
         strongly_fair(fn(s: State) { s.asks(TheMetadata) }),
+        weakly_fair(fn(s: State) { s.is_too_late() }),
         strongly_fair(fn(s: State) { s.blocks(true) }),
         strongly_fair(fn(s: State) { s.is_mended() }),
     ];
@@ -472,6 +545,34 @@ model bug_gives_up_after_one_peer {
     const FLAWS = {GivesUpAfterOnePeer};
     invariants = [State::a_failed_peer_is_not_the_end];
     expect = invariant(State::a_failed_peer_is_not_the_end);
+}
+
+model bug_asks_one_too_many {
+    ..metadata_admission;
+    const FLAWS = {AsksOneTooMany};
+    invariants = [State::no_peer_is_asked_twice];
+    expect = invariant(State::no_peer_is_asked_twice);
+}
+
+model bug_forgets_that_it_lacked_room {
+    ..metadata_admission;
+    const FLAWS = {ForgetsThatItLackedRoom};
+    invariants = [State::each_end_has_its_name];
+    expect = invariant(State::each_end_has_its_name);
+}
+
+model bug_asks_on_when_it_is_too_late {
+    ..metadata_admission;
+    const FLAWS = {AsksOnWhenItIsTooLate};
+    invariants = [State::nobody_is_asked_once_it_is_too_late];
+    expect = invariant(State::nobody_is_asked_once_it_is_too_late);
+}
+
+model bug_forgets_the_room_when_it_is_too_late {
+    ..metadata_admission;
+    const FLAWS = {ForgetsTheRoomWhenItIsTooLate};
+    invariants = [State::each_end_has_its_name];
+    expect = invariant(State::each_end_has_its_name);
 }
 
 model bug_counts_a_refusal_as_a_failed_peer {
