@@ -209,7 +209,8 @@ Emitted as literal `<torznab:attr name=".." value=".."></torznab:attr>` (the
 6. `seeders` — if `Seeders().Valid`
 7. `leechers` — if `Leechers().Valid`
 8. `peers` — if seeders **and** leechers valid (= leechers+seeders)
-9. `files` — if `len(Torrent.Files) > 0`
+9. `files` — if `len(Torrent.Files) > 0`. This server says it more often, see the
+   [differences](#what-a-client-sees-that-is-not-as-in-go)
 10. `year` — if `Content.ReleaseYear` not nil
 11. `season` — if `len(Episodes) > 0` (first season entry)
 12. `episode` — if that first season has episodes (first episode)
@@ -320,6 +321,15 @@ Before the switch:
 - PostgreSQL is 14 or newer. With an older one, the query of a client that has left
   goes on until the time limit.
 - `SEARCH_TIME_LIMIT` fits. It is 20 seconds unless it is set. Go has no limit.
+- `SEARCH_RANKED_HITS` fits. A search for words with more hits lists the best among so many of the
+  newest. It is 10,000 unless it is set. `torznab_searches_with_hits_left_out_total` counts how often
+  that leaves something out, and the log has a line each time, without the words.
+- `SEARCH_SECOND_AFTER` fits. If PostgreSQL has not answered a search for words after this time, the server
+  tries another plan beside it, and the first answer counts. It is half a second unless it is set.
+  `torznab_slow_searches_total` counts these searches, by what became of the second statement.
+- The server has more than one connection to PostgreSQL (`BITMAGNET_POSTGRES_MAX_CONNECTIONS`). One of
+  them is kept for second statements. With only one, no search has a second statement, and the log says
+  so at the start.
 
 To check it: `t=caps` is the same from both, and so is a search that must find
 something, such as `t=search&limit=5`. An empty feed proves nothing, as clients
@@ -332,13 +342,16 @@ says what an offset can't promise.
 
 ### What a client sees that is not as in Go
 
-Each of these is meant. `feed_parity` knows the last four, and refuses any other difference.
+Each of these is meant. `feed_parity` knows the last five, and refuses any other difference.
 
 | | Go | This server |
 | --- | --- | --- |
 | A search that takes longer than the limit | goes on without an end | ends with status 500, and so does its query |
+| A search for words with more than 10,000 hits | lists the best of all, however long that takes | lists the best of the newest 10,000, and leaves out the older ones |
+| A page of it behind the last of these | has the next hits | is an error of Torznab, with number 201 |
 | The client leaves | the query goes on | the query ends |
 | A page | is read in several steps, and what changes in between can be missing in it | is what the feed was at one moment |
+| The number of files | is the length of the saved list, and is missing if there is none | is the number that the crawler saved, else as in Go. So a torrent with too many files for a list has its number, and where an older list lacks files, the number is right |
 | `/torznab` without the last slash | sends the client to `/torznab/` | is `/torznab/` |
 | A video codec that has no name in Go | status 500 | is in the feed as it is |
 | An `imdbid` that is no UTF-8 | status 500 | finds nothing |

@@ -113,6 +113,8 @@ impl OrderColumn {
     }
 }
 
+pub(crate) const PUBLISHED_AT: &str = "torrent_contents.published_at";
+
 /// All that a search with these `orders` sorts by, most important first.
 ///
 /// The last column is the row's id. PostgreSQL gives equal rows in any order,
@@ -131,7 +133,7 @@ pub(crate) fn total_order(
         .collect();
     if columns.is_empty() {
         columns.push(OrderColumn {
-            expression: "torrent_contents.published_at".to_owned(),
+            expression: PUBLISHED_AT.to_owned(),
             direction: OrderDirection::Descending,
         });
     }
@@ -152,7 +154,7 @@ fn order_columns(order: TorrentContentOrder, tsquery: Option<&str>) -> Vec<Order
             || "0::bigint".to_owned(),
             |placeholder| format!("ts_rank_cd(torrent_contents.tsv, {placeholder}::tsquery)"),
         ),
-        TorrentContentOrderField::PublishedAt => "torrent_contents.published_at".to_owned(),
+        TorrentContentOrderField::PublishedAt => PUBLISHED_AT.to_owned(),
         TorrentContentOrderField::UpdatedAt => "torrent_contents.updated_at".to_owned(),
         TorrentContentOrderField::Size => "torrent_contents.size".to_owned(),
         TorrentContentOrderField::FilesCount => {

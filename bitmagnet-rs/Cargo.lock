@@ -948,6 +948,7 @@ name = "bitmagnet-commit-trace"
 version = "0.1.0"
 dependencies = [
  "bitmagnet-blocking",
+ "bitmagnet-db",
  "bitmagnet-model",
  "serde_json",
  "spock_engine",
@@ -1005,6 +1006,7 @@ dependencies = [
  "bitmagnet-lock-order",
  "bitmagnet-model",
  "bitmagnet-save-tries",
+ "prometheus",
  "reqwest",
  "serde_json",
  "sqlx",
@@ -1023,6 +1025,8 @@ dependencies = [
  "bitmagnet-bloom",
  "bitmagnet-campaign",
  "bitmagnet-common",
+ "bitmagnet-hash-rest",
+ "bitmagnet-query-ids",
  "bitmagnet-routing-tree",
  "fastrand",
  "getrandom 0.3.4",
@@ -1048,7 +1052,6 @@ dependencies = [
  "bitmagnet-blocking",
  "bitmagnet-campaign",
  "bitmagnet-commit-trace",
- "bitmagnet-common",
  "bitmagnet-db",
  "bitmagnet-dht",
  "bitmagnet-metadata-exchange",
@@ -1079,6 +1082,7 @@ dependencies = [
  "axum",
  "bitmagnet-blocking",
  "bitmagnet-campaign",
+ "bitmagnet-commit-trace",
  "bitmagnet-common",
  "bitmagnet-crawler-network",
  "bitmagnet-db",
@@ -1199,6 +1203,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitmagnet-hash-rest"
+version = "0.1.0"
+
+[[package]]
 name = "bitmagnet-import-lines"
 version = "0.1.0"
 
@@ -1207,16 +1215,23 @@ name = "bitmagnet-importer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bitmagnet-db",
  "bitmagnet-import-lines",
  "bitmagnet-model",
  "bitmagnet-processor",
+ "bitmagnet-program",
+ "bitmagnet-queue",
  "bitmagnet-release",
  "chrono",
  "clap",
+ "futures",
  "hex",
  "serde",
  "serde_json",
+ "sqlx",
  "thiserror 2.0.18",
+ "tokio",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1234,6 +1249,7 @@ dependencies = [
  "bitmagnet-classifier",
  "bitmagnet-commit-trace",
  "bitmagnet-content-search",
+ "bitmagnet-db",
  "bitmagnet-dht",
  "bitmagnet-fts",
  "bitmagnet-import-lines",
@@ -1285,6 +1301,7 @@ version = "0.1.0"
 dependencies = [
  "bitmagnet-common",
  "bitmagnet-fts",
+ "rmp",
  "rmp-serde",
  "serde",
  "serde_json",
@@ -1329,6 +1346,7 @@ dependencies = [
  "bitmagnet-content-search",
  "bitmagnet-db",
  "bitmagnet-fts",
+ "bitmagnet-job-plan",
  "bitmagnet-model",
  "bitmagnet-program",
  "bitmagnet-queue",
@@ -1384,6 +1402,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitmagnet-query-ids"
+version = "0.1.0"
+
+[[package]]
 name = "bitmagnet-queue"
 version = "0.1.0"
 dependencies = [
@@ -1391,6 +1413,7 @@ dependencies = [
  "bitmagnet-batch-plan",
  "bitmagnet-campaign",
  "bitmagnet-db",
+ "bitmagnet-job-plan",
  "chrono",
  "fastrand",
  "futures",
@@ -1471,6 +1494,7 @@ name = "bitmagnet-search-query"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bitmagnet-campaign",
  "bitmagnet-common",
  "bitmagnet-db",
  "bitmagnet-diff",

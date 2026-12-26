@@ -10,12 +10,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bitmagnet_dht::{DhtInfoHashDeduper, DhtRateLimitWaitError, Id20};
-use bitmagnet_metainfo::{check_default_banning, Info};
+use bitmagnet_dht::{DhtLookupEnd, DhtRateLimitWaitError, DhtTriedInfoHashes, Id20};
+use bitmagnet_metainfo::{check_default_banning, Info, ParseInfoError};
 use bitmagnet_stage_ledger::HandedOn;
 use tokio::time::{timeout_at, Instant};
 
 use crate::budget::{BudgetError, DhtHeldInfo};
+use crate::causes::causes;
 use crate::search::Search;
 use crate::stage::{
     self, as_usize, handed_on, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Singles, Stage,
@@ -309,7 +310,7 @@ pub struct DhtRequestMetaInfoWorker {
     checker: Arc<dyn DhtMetaInfoBanningChecker>,
     blocker: Arc<dyn DhtInfoHashBlocker>,
     search: Search,
-    tried: Option<DhtInfoHashDeduper>,
+    tried: Option<DhtTriedInfoHashes>,
     stats: DhtRequestMetaInfoWorkerStatsHandle,
 }
 
@@ -381,8 +382,8 @@ impl DhtRequestMetaInfoWorker {
         self
     }
 
-    /// `tried` knows which info hashes had their turn. One for whose metadata there was no memory gets another.
-    pub(crate) fn giving_another_turn(mut self, tried: DhtInfoHashDeduper) -> Self {
+    /// Tells `tried` how each lookup ends that ends here.
+    pub(crate) fn telling(mut self, tried: DhtTriedInfoHashes) -> Self {
         self.tried = Some(tried);
         self
     }
@@ -428,25 +429,29 @@ struct MetaInfoStage {
     checker: Arc<dyn DhtMetaInfoBanningChecker>,
     blocker: Arc<dyn DhtInfoHashBlocker>,
     search: Search,
-    tried: Option<DhtInfoHashDeduper>,
+    tried: Option<DhtTriedInfoHashes>,
     peers: Arc<PeerCounts>,
 }
 
-impl Stage for MetaInfoStage {
-    type Input = DhtMetaInfoRequest;
-    type Found = DhtPersistTorrentRequest;
-
-    async fn work(&self, request: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
+impl MetaInfoStage {
+    /// How the lookup ends. `None` is for one that the end of the search has stopped.
+    async fn look_up(
+        &self,
+        request: DhtMetaInfoRequest,
+        held: &mut Held<DhtPersistTorrentRequest>,
+    ) -> Option<DhtLookupEnd> {
         self.peers.peers.add(request.peers.len());
         if request.peers.is_empty() {
             self.peers.empty.one();
-            return Some(());
+            return Some(DhtLookupEnd::Failed);
         }
-        let (answer, had_no_memory, out_of_time) = {
+        let (answer, end, out_of_time) = {
             let mut attempts = Attempts {
                 left: request.peers.len(),
                 is_running: false,
+                was_unreadable: false,
                 had_no_memory: false,
+                was_busy: false,
                 out_of_time: false,
                 counts: &self.peers,
                 held,
@@ -461,19 +466,16 @@ impl Stage for MetaInfoStage {
                 attempts.stopped();
                 return None;
             };
-            (answer, attempts.had_no_memory, attempts.out_of_time)
+            (answer, attempts.end(), attempts.out_of_time)
         };
         let Some(meta_info) = answer else {
-            let end = if out_of_time {
+            let count = if out_of_time {
                 &self.peers.out_of_time
             } else {
                 &self.peers.all_failed
             };
-            end.one();
-            if let (true, Some(tried)) = (had_no_memory, &self.tried) {
-                tried.take_again(request.info_hash);
-            }
-            return Some(());
+            count.one();
+            return Some(end);
         };
         if self.checker.check(meta_info.info()).is_err() {
             self.peers.blocks.one();
@@ -483,13 +485,27 @@ impl Stage for MetaInfoStage {
                 Err(_) => self.peers.not_blocked.one(),
             }
             self.peers.banned.one();
-            return Some(());
+            return Some(DhtLookupEnd::Found);
         }
         held.found(DhtPersistTorrentRequest {
             info_hash: request.info_hash,
             source_node_addr: request.source_node_addr,
             meta_info: Arc::new(meta_info),
         });
+        Some(DhtLookupEnd::Found)
+    }
+}
+
+impl Stage for MetaInfoStage {
+    type Input = DhtMetaInfoRequest;
+    type Found = DhtPersistTorrentRequest;
+
+    async fn work(&self, request: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
+        let (info_hash, sender) = (request.info_hash, request.source_node_addr.ip());
+        let end = self.look_up(request, held).await?;
+        if let Some(tried) = &self.tried {
+            tried.ended(info_hash, sender, end);
+        }
         Some(())
     }
 
@@ -525,7 +541,9 @@ pub(super) trait RequestMetaInfoAttemptObserver: Send {
 struct Attempts<'a> {
     left: usize,
     is_running: bool,
+    was_unreadable: bool,
     had_no_memory: bool,
+    was_busy: bool,
     out_of_time: bool,
     counts: &'a PeerCounts,
     held: &'a mut Held<DhtPersistTorrentRequest>,
@@ -553,6 +571,12 @@ impl RequestMetaInfoAttemptObserver for Attempts<'_> {
             Some(BudgetError::NeverFits) => self.counts.too_large.one(),
             None => {}
         }
+        for cause in causes(&*error) {
+            // Whatever else is wrong with the metadata, it has the right hash.
+            self.was_unreadable |= cause
+                .downcast_ref::<ParseInfoError>()
+                .is_some_and(|why| *why != ParseInfoError::WrongHash);
+        }
     }
 
     fn request_busy(&mut self, is_over: bool) {
@@ -560,6 +584,7 @@ impl RequestMetaInfoAttemptObserver for Attempts<'_> {
         self.counts.busy_attempts.one();
         if is_over {
             self.left -= 1;
+            self.was_busy = true;
             self.counts.busy.one();
         }
     }
@@ -578,6 +603,19 @@ impl RequestMetaInfoAttemptObserver for Attempts<'_> {
 }
 
 impl Attempts<'_> {
+    /// How the lookup ends if no peer had the torrent. The first reason that there is counts.
+    const fn end(&self) -> DhtLookupEnd {
+        if self.was_unreadable {
+            DhtLookupEnd::Unreadable
+        } else if self.had_no_memory {
+            DhtLookupEnd::NoRoom
+        } else if self.was_busy && !self.out_of_time {
+            DhtLookupEnd::Busy
+        } else {
+            DhtLookupEnd::Failed
+        }
+    }
+
     fn stopped(mut self) {
         let running = std::mem::take(&mut self.is_running);
         self.counts.stopped_attempts.add(usize::from(running));
@@ -662,7 +700,10 @@ mod tests {
     use tokio::sync::{oneshot, Semaphore};
 
     use super::*;
-    use crate::{dht_persist_torrent_channel, dht_request_meta_info_channel};
+    use crate::{
+        dht_persist_torrent_channel, dht_request_meta_info_channel,
+        DhtPeerWireMetaInfoRequesterError,
+    };
 
     const VALID_HASH: [u8; 20] = [
         0x34, 0x5b, 0x04, 0xb6, 0x0b, 0x9a, 0xfe, 0xb8, 0xd1, 0xe1, 0x20, 0x9c, 0x19, 0xb0, 0xf6,
@@ -1186,7 +1227,6 @@ mod tests {
     #[tokio::test]
     async fn an_info_hash_gets_another_turn_if_there_was_no_memory_for_its_info() {
         use crate::budget::BudgetError::{NeverFits, NoRoom};
-        use crate::DhtPeerWireMetaInfoRequesterError;
         use bitmagnet_metainfo::ParseInfoError::TooLarge;
 
         let (input, worker, stats, mut output, _) = worker(
@@ -1203,8 +1243,9 @@ mod tests {
             allowing_checker(),
             successful_blocker(),
         );
-        let tried = DhtInfoHashDeduper::new();
-        let worker = worker.giving_another_turn(tried.clone());
+        let tried = DhtTriedInfoHashes::new(None);
+        let worker = worker.telling(tried.clone());
+        let goes_on = |hash| tried.goes_on(hash, request(1, vec![]).source_node_addr.ip());
         for (hash, peers) in [
             (1, vec![addr(21), addr(20), addr(23)]),
             (2, vec![addr(21), addr(22), addr(23)]),
@@ -1212,20 +1253,79 @@ mod tests {
             (3, vec![addr(20), addr(24)]),
         ] {
             let request = request(hash, peers);
-            assert!(!tried.test_and_add(request.info_hash));
+            assert!(goes_on(request.info_hash));
             input.send(request).await.unwrap();
         }
         drop(input);
         worker.run(pending()).await;
 
         assert!(output.try_recv().is_ok());
-        let is_tried = |hash| tried.test_and_add(request(hash, vec![]).info_hash);
-        assert_eq!([1, 2, 3].map(is_tried), [false, true, true]);
+        let goes_on = |hash| goes_on(request(hash, vec![]).info_hash);
+        assert_eq!([1, 2, 3].map(goes_on), [true, false, false]);
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.request_attempts_failed, 7);
         assert_eq!(snapshot.request_attempts_no_memory, 2);
         assert_eq!(snapshot.request_attempts_too_large, 3);
         assert_normal_conservation(snapshot);
+    }
+
+    /// The ports say how a peer answers. What a lookup ends with comes from all of its peers.
+    #[tokio::test]
+    async fn it_says_how_each_lookup_ends() {
+        use bitmagnet_dht::DhtWhichHashesRest;
+
+        const FAILS: u16 = 1;
+        const WRONG_HASH: u16 = 2;
+        const UNREADABLE: u16 = 3;
+        const NO_ROOM: u16 = 4;
+        const NEVER_FITS: u16 = 5;
+        const BUSY: u16 = 6;
+        const HAS_IT: u16 = 7;
+        const BANNED: u16 = 8;
+
+        for (answers, expected) in [
+            (vec![], "failed"),
+            (vec![FAILS, WRONG_HASH, NEVER_FITS], "failed"),
+            (vec![FAILS, BUSY], "busy"),
+            (vec![NO_ROOM, BUSY, FAILS], "no_room"),
+            (vec![NO_ROOM, UNREADABLE, BUSY], "unreadable"),
+            (vec![BUSY, NO_ROOM, UNREADABLE, HAS_IT, FAILS], "found"),
+            (vec![BANNED], "found"),
+        ] {
+            let (input, worker, _, _output, _) = worker(
+                1,
+                requester(|_, peer| {
+                    use DhtPeerWireMetaInfoRequesterError::{Budget, Parse};
+                    Box::pin(ready(match peer.port() - 10_000 {
+                        WRONG_HASH => Err(Parse(ParseInfoError::WrongHash).into()),
+                        UNREADABLE => Err(Parse(ParseInfoError::TooLarge).into()),
+                        NO_ROOM => Err(Budget(crate::budget::BudgetError::NoRoom).into()),
+                        NEVER_FITS => Err(Budget(crate::budget::BudgetError::NeverFits).into()),
+                        BUSY => Err(DhtRateLimitWaitError::WouldExceedDeadline.into()),
+                        HAS_IT => Ok(valid_info()),
+                        BANNED => Ok(banned_info()),
+                        _ => Err(boxed_error("peer failed")),
+                    }))
+                }),
+                checker(|info| {
+                    if info == banned_info().info() {
+                        Err(boxed_error("banned"))
+                    } else {
+                        Ok(())
+                    }
+                }),
+                successful_blocker(),
+            );
+            let tried = DhtTriedInfoHashes::new(Some(DhtWhichHashesRest::Count));
+            let peers = answers.iter().copied().map(addr).collect();
+            input.send(request(1, peers)).await.unwrap();
+            drop(input);
+            worker.telling(tried.clone()).run(pending()).await;
+
+            let ends = tried.counts().lookups.into_iter();
+            let ends: Vec<_> = ends.filter(|(_, count)| *count > 0).collect();
+            assert_eq!(ends, [(["as_before", "0", expected], 1)], "{answers:?}");
+        }
     }
 
     #[tokio::test]
@@ -1507,6 +1607,8 @@ mod tests {
             successful_blocker(),
         );
         let (search, search_end) = Search::new();
+        let tried = DhtTriedInfoHashes::new(Some(bitmagnet_dht::DhtWhichHashesRest::Count));
+        let worker = worker.telling(tried.clone());
         let peers = vec![addr(1), addr(2)];
         input.send(request(1, peers)).await.unwrap();
         drop(input);
@@ -1526,6 +1628,8 @@ mod tests {
         );
         assert_eq!(counts.stopped_peer_occurrences, 2);
         assert_eq!(counts.stopped_request_attempts, 1);
+        let ends = tried.counts().lookups;
+        assert!(ends.iter().all(|(_, count)| *count == 0), "{ends:?}");
     }
 
     #[tokio::test(start_paused = true)]

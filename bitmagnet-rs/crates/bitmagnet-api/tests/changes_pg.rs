@@ -23,6 +23,7 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use axum::Router;
 use bitmagnet_api::{Api, Server};
+use bitmagnet_db::Reader;
 use bitmagnet_service::catalog::Catalog;
 use bitmagnet_service::health::{Health, HealthConfig};
 use bitmagnet_service::{Changes, TorrentAnswer, TorrentQuery, TorrentSearch};
@@ -586,9 +587,10 @@ async fn tags_are_added_beside_a_request_that_sets_them() -> Result<()> {
 
 /// Which of the torrents are blocked, by the last digit of their hash.
 async fn blocked(world: &World) -> Vec<u32> {
-    let mut connection = world.admin.acquire().await.expect("a connection");
+    let soon = tokio::time::Instant::now() + Duration::from_secs(60);
+    let reader = Reader::until(&world.admin, soon);
     let all: Vec<_> = (1..=3).map(|n| hash(n).parse().expect("a hash")).collect();
-    let blocked = bitmagnet_blocking::blocked(&mut connection, &all).await;
+    let blocked = bitmagnet_blocking::blocked(reader, &all).await;
     let blocked = blocked.expect("the filter");
     (1..=3)
         .filter(|&n| blocked.contains(&all[n as usize - 1]))
@@ -682,6 +684,74 @@ async fn a_deletion_looks_after_it_has_waited() -> Result<()> {
         assert_eq!(answer.0, StatusCode::CONFLICT, "{}", answer.1);
         assert_eq!(world.rows(NAMES).await.len(), 3);
         assert!(blocked(world).await.is_empty());
+    })
+    .await
+}
+
+/// What the web app sends for each change. Its test `changes.test.ts` writes the file, with the app's own
+/// client.
+fn requests_of_the_web_app() -> Vec<(String, String, Value)> {
+    let file = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../webui-react/src/test/recorded/changes.json"
+    );
+    let text = std::fs::read_to_string(file).unwrap_or_else(|error| panic!("{file}: {error}"));
+    let requests: Vec<Value> = serde_json::from_str(&text).expect("a list");
+    let part = |request: &Value, name: &str| request[name].as_str().expect("a text").to_owned();
+    let requests = requests.iter().map(|request| {
+        let (name, path) = (part(request, "name"), part(request, "path"));
+        (name, path, request["body"].clone())
+    });
+    requests.collect()
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
+async fn the_web_app_changes_what_it_means_to() -> Result<()> {
+    with_a_database("api_web_app", async |world| {
+        world
+            .sql("UPDATE torrents SET created_at = '2024-01-31T12:00:00.123456Z'")
+            .await;
+        let jobs =
+            "SELECT concat_ws(' ', queue, count(*)) FROM queue_jobs GROUP BY queue ORDER BY 1";
+        let mut requests = requests_of_the_web_app().into_iter();
+        let mut next = async |wanted: &str| {
+            let (name, path, body) = requests.next().expect("another request");
+            assert_eq!(name, wanted);
+            world.done(&path, &body).await
+        };
+
+        next("two torrents get two tags").await;
+        assert_eq!(world.tags().await, ["1 good", "1 seen", "2 good", "2 seen"]);
+        next("both lose one of them").await;
+        assert_eq!(world.tags().await, ["1 good", "2 good"]);
+        next("one gets another one instead").await;
+        assert_eq!(world.tags().await, ["1 good", "2 new"]);
+
+        next("both are classified again").await;
+        assert_eq!(world.rows(jobs).await, ["process_torrent 2"]);
+        next("all that wait to be classified are forgotten").await;
+        assert!(world.rows(jobs).await.is_empty());
+
+        // Each of them is a batch of its own.
+        for wanted in [
+            "all torrents are classified again",
+            "those that never were are classified",
+            "films and unknown ones are classified again",
+        ] {
+            assert_eq!(next(wanted).await, json!({ "queued": true }));
+        }
+        assert_eq!(world.rows(jobs).await, ["process_torrent_batch 3"]);
+        next("all jobs are forgotten").await;
+        assert!(world.rows(jobs).await.is_empty());
+
+        assert_eq!(
+            next("one torrent is deleted").await,
+            json!({ "deleted": 1 })
+        );
+        assert_eq!(world.rows(NAMES).await, ["torrent 2", "torrent 3"]);
+        assert_eq!(blocked(world).await, [1]);
+        assert!(requests.next().is_none(), "one that this test doesn't know");
     })
     .await
 }

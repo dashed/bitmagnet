@@ -1,0 +1,87 @@
+# The rights that a program asks for when it starts, and the files that list them.
+
+[programs.save_pg]
+cargo = "-p bitmagnet-dht-crawler --test save_pg"
+databases = { BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL = "bitmagnet_dht_crawler_test" }
+
+[programs.crawler]
+cargo = "-p bitmagnet-dht-crawler-app --test process"
+databases = { BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL = "bitmagnet_writer_gate" }
+
+[programs.db]
+cargo = "-p bitmagnet-db --lib"
+
+[[bugs]]
+name = "the crawler doesn't compare its role with the file"
+file = "crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs"
+edits = [
+  { old = "check_rights(pool, self.role_file)", new = "check_rights(pool, &self.role_file[..0])" },
+]
+caught_by = [
+  { program = "crawler", test = "a_crawler_starts_only_with_its_rights_on_the_filter", message = "it says nothing of the filter" },
+]
+
+[[bugs]]
+name = "the crawler may not read the filter, and starts"
+file = "crates/bitmagnet-db/src/rights.rs"
+edits = [
+  { old = 'missing.push(format!("SELECT, UPDATE ON LARGE OBJECT {}", object.0));', new = "drop(error);" },
+]
+caught_by = [
+  { program = "crawler", test = "a_crawler_starts_only_with_its_rights_on_the_filter", message = "it does not end" },
+  { program = "save_pg", test = "rights::a_filter_that_another_role_made_needs_a_grant", message = "SELECT, UPDATE ON LARGE OBJECT" },
+]
+
+[[bugs]]
+name = "a filter that the role may not write is enough"
+file = "crates/bitmagnet-db/src/rights.rs"
+edits = [
+  { old = "lo_open($1::oid, 131072)", new = "lo_open($1::oid, 262144)" },
+]
+caught_by = [
+  { program = "save_pg", test = "rights::a_filter_that_another_role_made_needs_a_grant", message = 'Some("SELECT")' },
+]
+
+# The check believes that the role may read the filter's table, and reads it. So PostgreSQL refuses that read,
+# by the name of the table. A database that is broken in another way gives another cause.
+[[bugs]]
+name = "the check passes over the rights on columns"
+file = "crates/bitmagnet-db/src/rights.rs"
+edits = [
+  { old = "ELSE pg_catalog.has_column_privilege(need.object, need.col, need.privilege)", new = "ELSE true" },
+]
+caught_by = [
+  { program = "save_pg", test = "rights::the_crawler_needs_all_its_rights_and_no_more", message = "permission denied for table bloom_filters" },
+]
+
+[[bugs]]
+name = "a role that can't make a filter is refused although there is one"
+file = "crates/bitmagnet-db/src/rights.rs"
+edits = [
+  { old = "missing.retain(|what| !not_needed.contains(what));", new = "drop(not_needed);" },
+]
+caught_by = [
+  { program = "save_pg", test = "rights::a_filter_that_another_role_made_needs_a_grant", message = "INSERT ON bloom_filters" },
+]
+
+# The second column is then taken for a right of its own, `oid)`, and no right has that name. The test asks no
+# database, and this statement is in the test itself.
+[[bugs]]
+name = "the list of columns ends after the first one"
+file = "crates/bitmagnet-db/src/rights.rs"
+edits = [
+  { old = "if column.ends_with(')') {", new = "if !column.is_empty() {" },
+]
+caught_by = [
+  { program = "db", test = "rights::tests::each_right_of_a_file_is_one", message = "not known: GRANT SELECT (key, oid)" },
+]
+
+[[bugs]]
+name = "a grant that isn't understood is passed over"
+file = "crates/bitmagnet-db/src/rights.rs"
+edits = [
+  { old = '|| statement.starts_with("CREATE ROLE {runtime} ")', new = '|| !statement.starts_with("GRANT ")' },
+]
+caught_by = [
+  { program = "db", test = "rights::tests::what_it_does_not_understand_is_no_right", message = "REVOKE SELECT" },
+]
