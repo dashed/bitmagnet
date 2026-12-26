@@ -95,7 +95,6 @@ bitmagnet-dht-crawler DhtInfoHashTriageClock
 bitmagnet-dht-crawler DhtInfoHashTriageWorker::with_config
 bitmagnet-dht-crawler DhtPersistSourceWorker::with_config
 bitmagnet-dht-crawler DhtPersistSourceWorkerConfig
-bitmagnet-dht-crawler DhtPersistTorrentWorker::new
 bitmagnet-dht-crawler DhtRequestMetaInfoReceiver
 bitmagnet-dht-crawler DhtRequestMetaInfoWorker::new
 bitmagnet-dht-crawler DhtRequestMetaInfoWorker::with_config

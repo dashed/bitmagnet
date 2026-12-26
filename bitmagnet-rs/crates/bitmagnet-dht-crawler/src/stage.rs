@@ -568,7 +568,8 @@ mod tests {
         }
     }
 
-    /// The first item of a batch says what happens to all of it.
+    /// The first item of a batch says what happens to all of it. If it has results, only that one goes
+    /// on, and the others leave.
     struct InBatches(Scripted);
 
     impl Stage for InBatches {
@@ -577,7 +578,11 @@ mod tests {
         type Reason = Why;
 
         async fn work(&self, batch: Batch<Item>, held: &mut Held<Self>) -> Rest<Why> {
-            work(batch[0], held).await
+            let rest = work(batch[0], held).await;
+            if matches!(rest, Rest::GoOn(_)) {
+                held.leave(batch.len() - 1, Why::NothingToDo);
+            }
+            rest
         }
 
         async fn hand_on(&self, found: ()) -> HandedOn {

@@ -73,6 +73,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [Folding layers of the file search never changes an answer, and a deleted torrent never comes back](#parquet-layers) | none | L3 | P1 |
 | Search and storage | [Each torrent search gets one answer in time, an error is never an empty page, and a path index that recovered is asked again](#search-answers) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes](#search-pages) | none | L3 | P2 |
+| Search and storage | [A read with two statements gets the first answer that comes and leaves neither running, and slow reads don't take the connections from each other](#second-statement) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [Equal candidates of the path index keep their order when it writes a torrent again or merges its files](#path-index-order) | L1, L3 | L5 | P2 |
 | Search and storage | [Each page of the Torznab feed is right or an error, and pages neither skip nor repeat a torrent while none is added or deleted](#torznab-pages) | none | L3 | P1 |
 | Importer | [The bytes of an import become the same lines wherever a piece of them ends, and no more than one line is held](#import-lines) | none | L5 | P1 |
@@ -325,7 +326,7 @@ One reply gives no more than 200 peers, and a sample no more than 20 new hashes,
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`
 - **Evidence:** `driver crawler_stages::real_crawler*`
 - **Runs too, and counts for no level:** `generated peers_of_a_reply`, `generated turns_to_ask`
-- **Refused:** 1 bugs planted in the code by [`planted/crawler-limits.toml`](spec/planted/crawler-limits.toml), when somebody starts them
+- **Refused:** 2 bugs planted in the code by [`planted/crawler-limits.toml`](spec/planted/crawler-limits.toml), when somebody starts them
 - **Bounds:** 1,000 replies of up to 8,000 peers and 1,000 rows of up to 60 queries to one address within 20 seconds, each compared with Go. The five minutes run on Go's real clock, so they are only in the drivers and in tests of their own.
 - **Missing:** For level 2, a model of the line for an address. For level 4, a query that can't be sent without a turn: inside of `bitmagnet-dht` the client can still be called directly.
 - **Architecture:** The client gives its queries out only through `admit`, so that no other code can send one.
@@ -464,7 +465,7 @@ A torrent is handed to the save exactly if its metadata has the hash that was as
 - **Runs too, and counts for no level:** `generated metadata_admission`
 - **Proven:** Whatever the facts are, the rules don't panic, and what they make of the metadata is what the specification says (`proof bitmagnet_metadata_rules.every_metadata_ends_as_it_should`); Metadata is taken if and only if it is of a version that we know, has the hash of that version, fits into the database, has a name of at least 8 bytes, at least 1,024 bytes in all, and only text that the database takes (`proof bitmagnet_metadata_rules.saved_iff`); A hash is blocked if and only if the reason is that we don't want the torrent (`proof bitmagnet_metadata_rules.blocked_iff`); If metadata makes a hash blocked, it could be saved, and its name is too short, it is too small, or it has a wrong text (`proof bitmagnet_metadata_rules.a_blocked_hash_breaks_one_of_the_three_rules`); Another peer is asked if and only if this one gave no metadata with the right hash, or there was no room for it, or its address was busy (`proof bitmagnet_metadata_rules.asks_another_iff`); Whatever the peers give, and whenever the time is up, a lookup ends without a panic and as the specification says (`proof bitmagnet_metadata_rules.every_lookup_goes_as_it_should`); The specification allows exactly one way for each lookup, so it leaves nothing open (`proof bitmagnet_metadata_rules.a_lookup_has_one_way`); No peer is asked twice, and nobody gets a turn when the time is up. A peer whose address was busy has not been asked (`proof bitmagnet_metadata_rules.no_peer_is_asked_twice`); A peer is put back at most once, and only if it was busy (`proof bitmagnet_metadata_rules.no_peer_gets_a_third_turn`); If nothing came of it, there were all turns for which there was time. It is said if there was no room for what a peer sent, or else if one was busy in both of its turns (`proof bitmagnet_metadata_rules.without_metadata_all_have_had_their_turns`); If a torrent keeps the rules and one peer has it in a turn for which there is time, it is handed on, whatever the others do (`proof bitmagnet_metadata_rules.what_one_peer_has_is_saved`); That also holds for a peer that was busy at first and has the torrent in its second turn, if there is time for two turns of each peer (`proof bitmagnet_metadata_rules.what_a_busy_peer_has_is_saved`); A lookup blocks a hash only if a peer has sent its metadata, which could be saved and isn't wanted (`proof bitmagnet_metadata_rules.a_lookup_blocks_only_for_the_metadata`)
 - **Not proven:** `bitmagnet-rs/crates/bitmagnet-metainfo/src/admission.rs`: Reads the facts out of the metadata, and gives an `Admitted` only if the rules take them. The driver and the histories make metadata for each defect and at each limit
-- **Refused:** L2: 20 in the same campaigns; L3: 3 in the same campaigns; 38 bugs planted in the code by [`planted/metadata-rules.toml`](spec/planted/metadata-rules.toml), when somebody starts them; 4 bugs planted in the code by [`planted/metadata-admission.toml`](spec/planted/metadata-admission.toml), when somebody starts them
+- **Refused:** L2: 25 in the same campaigns; L3: 3 in the same campaigns; 38 bugs planted in the code by [`planted/metadata-rules.toml`](spec/planted/metadata-rules.toml), when somebody starts them; 4 bugs planted in the code by [`planted/metadata-admission.toml`](spec/planted/metadata-admission.toml), when somebody starts them
 - **About the controls:** CI plants bugs in the rules, translates them again, and Lean refuses the proofs. A test of the crate gives a wrong answer for each of them. Among them: a limit that is off by one, a reason more that blocks a hash, one attempt too many, and everything refused. The second list has bugs in the code around the rules, which the driver, the histories or a test of the parser notice.
 - **Bounds:** The theorems have none for the crate. The model has one hash and up to three peers, the histories up to five hashes at once and four peers each. The rules also refuse a torrent whose files are too large together for the database. No real metadata gets there, since the parser refuses it before: `refuses_files_that_nobody_could_save` in `bitmagnet-metainfo/tests/parse.rs` holds that.
 - **Missing:** Outside of the proof: reading the facts out of the metadata, which is in `admission.rs`, and the loop in `request_meta_info.rs` that asks the peers. In the theorems about a lookup that loop is written by hand in Lean. Both are only driven.
@@ -768,7 +769,7 @@ A claimed job runs unless it is late or can't be counted. What its handler says 
 - **Evidence:** `harness bitmagnet_queue::settlement::proofs::*`
 - **Proven:** A job runs exactly if its deadline hasn't passed and its counts can be written back. One that doesn't run fails for good, and its count stays (`harness bitmagnet_queue::settlement::proofs::a_job_runs_unless_it_is_late_or_miscounted`); Each answer of the handler leads to its one settlement with the count of this run, and only a job with tries left waits for another (`harness bitmagnet_queue::settlement::proofs::the_answer_of_the_handler_settles_the_job`); Each new try leaves one run less, so no job is retried for ever (`harness bitmagnet_queue::settlement::proofs::every_retry_leaves_one_run_less`)
 - **Refused:** 11 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
-- **Bounds:** None for the row, the answer and the draw. What PostgreSQL does with the settlement is outside, and so is the clock that says whether the deadline has passed. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
+- **Bounds:** None for the row, the answer and the draw. What PostgreSQL does with the settlement is outside, and so is the clock that says whether the deadline has passed. That it can store each error text is tested, not proven (`ErrorText`). Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
 - **Missing:** Nothing for level 5. Go decides the same in code of its own, which only the drivers check.
 - **Architecture:** Done: one function without I/O decides, and `claim.rs` writes what it says.
 - **Way to L5:** Kani, for every value.
@@ -1042,6 +1043,24 @@ The pages of a torrent search neither skip nor repeat a torrent while nothing ch
 - **Way to L3:** Spock updates the database while a client reads the real server page by page.
 - **Done when:** An order without the last key is refused, for PostgreSQL and for the index.
 
+### second-statement
+
+A read with two statements gets the first answer that comes and leaves neither running, and slow reads don't take the connections from each other.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/racer.rs`
+- **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
+- **Ways around it:** Whoever takes a connection of the same pool by other means. Then the kept one can be missing.
+- **Now:** L1, L2, L3. No program uses it yet. The search of `bitmagnet-service` is to be the first.
+- **Specification:** `docs/dev/rust-rewrite/spec/two_statements.spock`
+- **Evidence:** `model two_statements::*`, `driver two_statements::*`
+- **Runs too, and counts for no level:** `test racer_pg::*`
+- **Refused:** L2: 10 in the same campaigns; 8 bugs planted in the code by [`planted/two-statements.toml`](spec/planted/two-statements.toml), when somebody starts them
+- **Bounds:** Three reads and up to three connections. The statements of the driver wait for locks, so how long a real search takes is not a part of it. That both statements have the same answer is up to whoever writes them.
+- **Missing:** A proof about the real choice of what starts next.
+- **Architecture:** Who may start a statement is decided by a function without I/O, of the reads that wait and the places that are left.
+- **Way to L5:** Kani on that function, for any number of reads and connections.
+- **Done when:** The designs that the model refuses are refused by the proof as well.
+
 ### path-index-order
 
 Equal candidates of the path index keep their order when it writes a torrent again or merges its files.
@@ -1119,14 +1138,14 @@ A line of an import becomes the torrent that Go makes of it, or is refused with 
 
 A page never shows an old answer as if it were the one to its question, and never waits forever.
 
-- **Owner:** `webui-react/src/api/client.ts`, `webui-react/src/api/questions.ts`, `webui-react/src/api/hooks.ts`
+- **Owner:** `webui-react/src/api/choose.ts`, `webui-react/src/api/client.ts`, `webui-react/src/api/questions.ts`, `webui-react/src/api/hooks.ts`
 - **Programs:** `webui-react`
 - **Ways around it:** A page that asks by itself. ESLint refuses `fetch`, React Query and the generated types outside `src/api`, and `src/api/bypass.test.ts` tries each of these. Someone could still switch the rule off for a line.
-- **Now:** L1, L2, L3. One client asks for all pages, over GraphQL or JSON. It gives up what nobody waits for, has the time limit, and asks again after a change, however that has ended. If the answer to a change is lost, it says that nobody knows.
+- **Now:** L1, L2, L3. One client asks for all pages, over GraphQL or JSON. It gives up what nobody waits for, has the time limit, and asks again after a change, however that has ended. If the answer to a change is lost, it says that nobody knows. Which API each thing goes over is decided once, when the page is loaded, and a change is sent once.
 - **Specification:** `docs/dev/rust-rewrite/spec/webui_question.spock`
 - **Evidence:** `model webui_question::*`, `driver webui_question::*`
-- **Refused:** L2: 6 in the same campaigns; L3: 7 in the same campaigns
-- **Bounds:** One page, 3 questions, 4 requests and one change at a time in the model. 100 histories of 40 steps for the real client, with its GraphQL side. What an answer says is not in here.
+- **Refused:** L2: 8 in the same campaigns; L3: 9 in the same campaigns
+- **Bounds:** One page, 3 questions, 4 requests and one change at a time in the model. 3 requests with each list of what goes over JSON. 100 histories of 40 steps for the real client, where questions go over either API and changes only over GraphQL. What an answer says is not in here.
 - **Missing:** Two pages with the same question at once. A change that the server makes only after the app has given up on it and asked again: the page says that this can be, but doesn't show it.
 - **Architecture:** None.
 - **Way to L3:** None beyond this.
