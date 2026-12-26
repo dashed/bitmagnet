@@ -1027,9 +1027,9 @@ The pages of a torrent search neither skip nor repeat a torrent while nothing ch
 A read with two statements gets the first answer that comes and leaves neither running, and slow reads don't take the connections from each other.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/racer.rs`
-- **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
+- **Programs:** `bitmagnet-torznab`
 - **Ways around it:** Whoever takes a connection of the same pool by other means. Then the kept one can be missing.
-- **Now:** L1, L2, L3. No program uses it yet. The search of `bitmagnet-service` is to be the first.
+- **Now:** L1, L2, L3. Torznab's search for words uses it. The search of `bitmagnet-service` is to be next.
 - **Specification:** `docs/dev/rust-rewrite/spec/two_statements.spock`
 - **Evidence:** `model two_statements::*`, `driver two_statements::*`
 - **Runs too, and counts for no level:** `test racer_pg::*`
