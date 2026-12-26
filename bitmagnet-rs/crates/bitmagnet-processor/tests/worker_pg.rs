@@ -6775,8 +6775,8 @@ async fn a_split_commits_with_its_settle_or_not_at_all() {
 }
 
 /// A resolver failure the worker beside Go abstains on: the queue's only
-/// consumer fails just the torrent, with Rust's own text and any `api_key`
-/// value redacted, so the job takes Go's retry lifecycle to `failed` at
+/// consumer fails just the torrent, with Rust's own text and the URL without
+/// its query, so the job takes Go's retry lifecycle to `failed` at
 /// max retries. A failed key check is retried on each run, not latched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
@@ -6790,7 +6790,7 @@ async fn a_sole_worker_retries_a_resolver_failure_then_fails_it_at_max_retries()
             "query=Unknown",
             Err(leaked.to_owned()),
             4,
-            "Get \"http://tmdb.invalid/3/search/movie?api_key=REDACTED&query=Unknown\": \
+            "Get \"http://tmdb.invalid/3/search/movie?…\": \
              operation timed out",
         ),
         (
@@ -7196,11 +7196,11 @@ impl Transport for PanickingTmdb {
 }
 
 /// A panic in the job's handler takes Go's retry path with the queue's text,
-/// stored with the API key redacted under every admission: beside Go as
-/// well as under sole.
+/// and shows a URL without its query under every admission: beside Go as well
+/// as under sole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn a_panic_is_stored_with_its_api_key_redacted() {
+async fn a_panic_is_stored_with_a_url_without_its_query() {
     let pool = connect().await;
     for config in [organic_config(0), sole_config()] {
         seed_tmdb_fixture(&pool).await;
@@ -7222,7 +7222,7 @@ async fn a_panic_is_stored_with_its_api_key_redacted() {
             row.error.as_deref(),
             Some(
                 "job handler panicked: TMDB request \
-                 http://tmdb.invalid/3/configuration?api_key=REDACTED&language=en fell over"
+                 http://tmdb.invalid/3/configuration?… fell over"
             )
         );
         assert_eq!(live_image(&pool).await, image_before);
