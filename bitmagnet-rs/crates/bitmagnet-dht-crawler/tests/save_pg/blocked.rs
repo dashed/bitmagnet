@@ -869,3 +869,42 @@ async fn save_row(
     .execute(to)
     .await
 }
+
+/// How long a save of 1,000 torrents with two hashes each has the filter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn how_long_a_save_has_the_filter() -> Result<()> {
+    const HOLDS: Rules = Rules {
+        holds: &[SHARES, ASKS, "ensure_process_torrent_jobs("],
+        rewrites: &[],
+    };
+    let database = with_long_waits("blocked_time").await?;
+    let blocked = [model_hash(hash_of("somebody has blocked this one"))];
+    delete_and_block(&database.pool, Doomed::AskedFor(&blocked)).await?;
+    for round in 0..5 {
+        let batch = (0..1_000).map(|n| {
+            let hash = hash_of(&format!("{round} {n}"));
+            DhtTorrentWrite {
+                info_hash_v2: Some(sha2::Sha256::digest(hash.as_bytes()).into()),
+                meta_version: 2,
+                ..with_one_file(hash)
+            }
+        });
+        let batch: Vec<_> = batch.collect();
+        let mut save = Program::start(&database, "save", HOLDS, |pool| async move {
+            PgDhtTorrentBatchWriter::new(pool).write_batch(&batch).await
+        })
+        .await?;
+        let mut times = Vec::new();
+        while save.end().is_none() {
+            let since = Instant::now();
+            save.goes_on().await?;
+            times.push(since.elapsed());
+        }
+        println!("inserts, lock, question, jobs and COMMIT: {times:?}");
+        assert!(matches!(save.end(), Some(Ok(left_out)) if left_out.is_empty()));
+        save.is_killed(&database).await;
+    }
+    database.drop().await;
+    Ok(())
+}

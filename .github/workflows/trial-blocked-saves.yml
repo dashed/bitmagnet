@@ -1,0 +1,91 @@
+# Only on this branch, which goes away again.
+name: "Trial: blocked while it is saved"
+on:
+  push:
+    branches: [trial/blocked-saves]
+
+permissions:
+  contents: read
+
+jobs:
+  test: # the name is a part of the cache's key
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: bitmagnet
+        options: >-
+          --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5
+        ports:
+          - 5432:5432
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
+      POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
+      BITMAGNET_POSTGRES_DSN: postgres://postgres:postgres@localhost:5432/bitmagnet?sslmode=disable
+      BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_writer_gate?sslmode=disable
+      BITMAGNET_PROCESSOR_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/bitmagnet_writer_gate?sslmode=disable
+    defaults:
+      run:
+        working-directory: bitmagnet-rs
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.6"
+      - uses: ./.github/actions/postgres-without-disk
+      - name: Migrate
+        working-directory: .
+        run: |
+          go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
+          psql -X 'postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable' -c 'CREATE DATABASE bitmagnet_writer_gate'
+          for database in "$POSTGRES_DSN" "$BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"; do
+            "$(go env GOPATH)/bin/goose" -dir migrations postgres "$database" up
+          done
+          CGO_ENABLED=0 go test -tags integration -c -o "$RUNNER_TEMP/crawlerrows" ./internal/dhtcrawler
+          npm install --global spock-cli@0.18.0
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: clippy, rustfmt
+      - uses: ./.github/actions/protoc
+      - uses: ./.github/actions/optimised-dependencies
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bitmagnet-rs
+          save-if: false
+      - run: cargo fmt --all --check
+      - if: ${{ !cancelled() }}
+        run: >-
+          cargo clippy --locked -p bitmagnet-db -p bitmagnet-blocking -p bitmagnet-service -p bitmagnet-processor
+          -p bitmagnet-dht-crawler -p bitmagnet-dht-crawler-app --all-targets -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: cargo test --locked --no-fail-fast -p bitmagnet-blocking -p bitmagnet-dht-crawler --lib
+      - if: ${{ !cancelled() }}
+        run: cargo test --locked --no-fail-fast -p bitmagnet-db --test bounded_pg -- --ignored --test-threads=1
+      - if: ${{ !cancelled() }}
+        run: cargo test --locked --no-fail-fast -p bitmagnet-blocking --test filter_pg -- --ignored --test-threads=1
+      - name: The fixed cases, and how long a save has the filter
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --no-fail-fast -p bitmagnet-dht-crawler --test save_pg -- blocked:: --ignored --test-threads=1 --nocapture
+      - name: The other tests of the save
+        if: ${{ !cancelled() }}
+        run: |
+          BITMAGNET_CRAWLER_ROWS_GO="$RUNNER_TEMP/crawlerrows" \
+            cargo test --locked --no-fail-fast -p bitmagnet-dht-crawler --test save_pg -- --skip blocked:: --ignored --test-threads=1
+      - name: Drive the save and the deletion
+        if: ${{ !cancelled() }}
+        working-directory: .
+        run: spock test docs/dev/rust-rewrite/spec/blocked_while_saving.spock
+      - name: Drive the crawler with two hashes
+        if: ${{ !cancelled() }}
+        working-directory: .
+        run: spock test --filter real_rust docs/dev/rust-rewrite/spec/torrent_two_names.spock
+      - name: Drive the save of the crawler
+        if: ${{ !cancelled() }}
+        working-directory: .
+        run: spock test docs/dev/rust-rewrite/spec/crawler_save.spock
