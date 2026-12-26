@@ -720,7 +720,7 @@ needs = ["crawler-metadata", "metadata-exchange", "[#229](https://github.com/das
 "proof bitmagnet_metadata_rules.a_lookup_blocks_only_for_the_metadata" = "A lookup blocks a hash only if a peer has sent its metadata, which could be saved and isn't wanted"
 
 [guarantee.unproven]
-"bitmagnet-rs/crates/bitmagnet-metainfo/src/admission.rs" = "Reads the facts out of the metadata, and gives an `Admitted` only if the rules take them. The driver and the histories make metadata for each defect and at each limit"
+"bitmagnet-rs/crates/bitmagnet-metainfo/src/admission.rs" = "Reads the facts out of the metadata, and gives an `Admitted` only if the rules take them. The driver and the histories make metadata for each defect and at each limit. It adds up the sizes of the files without a check of its own. That is right only because the parser has refused an info whose files are too large together, with `Lengths` in `info.rs`, which `refuses_files_that_nobody_could_save` in `bitmagnet-metainfo/tests/parse.rs` holds"
 
 [[guarantee]]
 id = "torrent-two-names"
