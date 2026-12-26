@@ -39,9 +39,9 @@ func (c *crawler) runRequestMetaInfo(ctx context.Context) {
 const maxTimePerHash = 5 * time.Minute
 
 // newPeersAsked counts how many peers were asked for a hash. The result is "found" if the last of them
-// had the metadata, "none" if all peers were asked and none had it, "time" if the time was up, and "busy" if
-// too many others waited for some of them, and none of the others had it. It is "no_room" if there was no memory
-// for what one of them sent.
+// had the metadata. If nobody had it, it is the first of these that fits: "time" if the time was up, "no_room" if
+// there was no memory for what one of them sent, "busy" if too many others waited for one of them in both of its
+// turns, and "none".
 func newPeersAsked() *prometheus.HistogramVec {
 	return prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: "bitmagnet",

@@ -11,12 +11,12 @@ use bitmagnet_dht::{Id20, ScrapeBloomFilter};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::batch_write::DhtBatchWriteError;
+use crate::batch_write::{DhtBatchWriteError, DhtBatchWriter};
 
 use super::{
     dht_persist_source_channel, DhtPersistSourceRequest, DhtPersistSourceWorker,
     DhtPersistSourceWorkerConfig, DhtPersistSourceWorkerExit, DhtPersistSourceWorkerStats,
-    DhtSourceBatchWriter, DhtSourceWrite,
+    DhtSourceWrite,
 };
 
 const FIXTURE_TEXT: &str = include_str!(concat!(
@@ -27,7 +27,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_persist_sources.jsonl"
 ));
-const FIXTURE_SHA256: &str = "bc46301a7c80b0182129b6bef877c9bae1d7a1525e0526fa1ea4e0cd6b6ebaa2";
+const FIXTURE_SHA256: &str = "eb373bbca1d36a5c0418b5803fe817a6cdcb5059d3448483289e764d9659e1e7";
 
 const FIXTURE_IDS: [&str; 4] = [
     "production_source_factory_batcher_lifecycle_model_sql_and_schema_contract",
@@ -241,7 +241,7 @@ const PREREQUISITE_FIXTURES: [(&str, &[u8], &str); 2] = [
     (
         "testdata/parity/dht/dht_crawler_scrape.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_scrape.jsonl"),
-        "bb60cacd08ea2d5ea64cf848bdd847ef4c3087a2e547bd4c1b7c9e28109b19fd",
+        "67f18a4f6dc7be5fd9bfd12735475e076bedca342937cd43f6a438fe4eaaa25b",
     ),
     (
         "testdata/parity/dht/scrape_bloom.jsonl",
@@ -519,10 +519,17 @@ impl ScriptWriter {
 }
 
 #[async_trait]
-impl DhtSourceBatchWriter for ScriptWriter {
-    async fn write_batch(&self, sources: &[DhtSourceWrite]) -> Result<(), DhtBatchWriteError> {
-        self.calls.lock().unwrap().push(sources.to_vec());
-        Ok(())
+impl DhtBatchWriter<Vec<DhtSourceWrite>> for ScriptWriter {
+    async fn write_batch(
+        &self,
+        sources: &Vec<DhtSourceWrite>,
+    ) -> Result<Vec<Id20>, DhtBatchWriteError> {
+        self.calls.lock().unwrap().push(sources.clone());
+        Ok(vec![])
+    }
+
+    async fn can_save(&self) -> bool {
+        true
     }
 }
 
@@ -1021,6 +1028,7 @@ async fn replay_runtime_row(row: &Fixture) {
         DhtPersistSourceWorkerConfig {
             batch_limit: NonZeroUsize::new(raw).unwrap(),
             batch_interval: Duration::from_secs(60),
+            ..DhtPersistSourceWorkerConfig::default()
         },
     );
 
