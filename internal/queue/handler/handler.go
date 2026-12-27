@@ -95,6 +95,12 @@ func New(queue string, f Func, opts ...Option) (h Handler) {
 // no work. A failure during rollback, for instance, is an ordinary error.
 var ErrInputsChanged = errors.New("job inputs changed")
 
+// ShouldDefer reports a deliberate decision by the handler. A wrapped or
+// joined error can include a second failure, so preserve it as a failure.
+func ShouldDefer(err error) bool {
+	return err == ErrInputsChanged //nolint:errorlint // Only a direct return can defer the job.
+}
+
 // Exec executes handler functions with a concrete timeout
 func Exec(ctx context.Context, handler Handler, job model.QueueJob) (err error) {
 	timeoutCtx, cancel := context.WithTimeout(ctx, handler.JobTimeout)
@@ -132,7 +138,7 @@ func Exec(ctx context.Context, handler Handler, job model.QueueJob) (err error) 
 	select {
 	case <-done:
 		err = <-errCh
-		if err != nil {
+		if err != nil && !ShouldDefer(err) {
 			err = fmt.Errorf("job failed to process: %w", err)
 		}
 
