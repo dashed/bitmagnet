@@ -22,7 +22,17 @@ use super::commit_proxy::{Commit, CommitProxy, Fate, Held};
 use super::roles::Roles;
 use super::*;
 
+#[path = "lost_replies/changed.rs"]
+mod changed;
+
 type Polled = Result<AdmittedConsumeOutcome, String>;
+
+/// A rename while the handler runs and one lost commit reply before a restart.
+#[test]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL, and everystate"]
+fn the_changed_torrent_survives_a_lost_reply() {
+    changed::check();
+}
 
 /// The real worker, and the commit that it waits for, if there is one.
 pub(super) struct Driven {

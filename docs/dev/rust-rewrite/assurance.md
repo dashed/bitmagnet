@@ -77,9 +77,9 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Queue | [A sweep of the cleanup is said to have got through only if it did, the next batch follows without a pause only after one that deleted something, and an error is reported as what it was](#cleanup-sweep) | L5 | L5 | P1 |
 | Queue | [The wait before a retry stays within its limits for every number of retries](#backoff) | L5 | L5 | P2 |
 | Queue | [A job whose process has died pauses before it runs again, so the others get their turn. No try is counted for it](#lost-claims) | L1, L2, L3 | L3 | P0 |
-| Queue | [The only consumer of process_torrent claims jobs of every priority. Beside Go, a worker claims them up to the bound that is set, and no worker claims what it can't do](#claimed-priorities) | L5 | L5 | P0 |
+| Queue | [The sole live process_torrent worker can claim jobs of every priority. Beside Go the organic claim respects the configured bound. Only a live classifier can take work that needs TMDB or search](#claimed-priorities) | L1, L2, L3, L5 | L5 | P0 |
 | Queue | [A claimed job runs unless it is late, can't be counted, or its last claim was lost. What its handler says decides how it ends, and each new try leaves one less](#job-settlement) | L5 | L5 | P0 |
-| Classification and deletion | [A commit whose reply is lost counts as unknown, never as done or as rolled back](#commit-outcome) | L1, L2 | L4 | P0 |
+| Classification and deletion | [A commit whose reply is lost counts as unknown, never as done or as rolled back](#commit-outcome) | L1, L2, L3 | L4 | P0 |
 | Classification and deletion | [Transactions that are written with `Write` never wait for each other in a circle](#lock-order) | L1, L2, L3 | L5 | P1 |
 | Classification and deletion | [A torrent that the classifier deletes goes away, and no other, nor one that changed since it was read](#deletions) | L1, L2, L3, L4 | L4 | P1 |
 | Classification and deletion | [Only unchanged torrents with the required locks are accepted. Each retry considers fewer hashes and each distinct hash gets one answer.](#version-decision) | L5 | L5 | P1 |
@@ -1128,20 +1128,22 @@ A job whose process has died pauses before it runs again, so the others get thei
 
 ### claimed-priorities
 
-The only consumer of process_torrent claims jobs of every priority. Beside Go, a worker claims them up to the bound that is set, and no worker claims what it can't do.
+The sole live process_torrent worker can claim jobs of every priority. Beside Go the organic claim respects the configured bound. Only a live classifier can take work that needs TMDB or search.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/admission.rs`
 - **Programs:** `bitmagnet-processor`
 - **Ways around it:** none known
-- **Now:** L5. Proven for all settings and every priority. One function chooses the claim from the worker's settings, and one has its statement together with the bound.
-- **Evidence:** `harness bitmagnet_queue::admission::proofs::*`
-- **Proven:** The claim of the only consumer has no bound, also if one is set. With a live classifier it takes every payload (`harness bitmagnet_queue::admission::proofs::the_only_consumer_leaves_no_priority_out`); Beside Go a job is left out for its priority exactly if that is above the bound that is set (`harness bitmagnet_queue::admission::proofs::beside_go_the_bound_is_the_one_that_is_set`); A worker claims every payload only as the only consumer, and one that needs TMDB or the search only with a live classifier (`harness bitmagnet_queue::admission::proofs::a_worker_claims_only_what_it_can_do`)
-- **Refused:** 5 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
-- **Bounds:** None for the settings and the priority. An only consumer without a live classifier would claim only the jobs that need none, and nobody else would do the others. The program refuses to start like that: `validate_args` in `bitmagnet-process-torrent-worker.rs` takes `--sole` only with `--admit-organic`, that only with `--admit-flags-on`, and that only with a TMDB key. This is tested, not proven. Which payloads a statement takes is SQL and outside: tests on PostgreSQL compare it with what the worker accepts. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
-- **Missing:** A retry is claimed only when no new job is due, in Go as well. So it waits for as long as new ones keep coming, and nothing here says that it gets its turn. Images from before [#71](https://github.com/dashed/bitmagnet/pull/71) still have a bound as the only consumer.
-- **Architecture:** Done: the choice was in the worker, and the statement and its bound came from two functions.
-- **Way to L5:** Kani, for every value.
-- **Done when:** The harnesses run in CI, and each planted bug is refused.
+- **Now:** L1, L2, L3, L5. Kani proves the admission variant and priority restriction for every setting and signed priority. Spock checks reachability through a guarded handoff. Both workers run on PostgreSQL. Spock and Everystate replay the same observations from two successive jobs.
+- **Specification:** `docs/dev/rust-rewrite/spec/queue_ownership.spock`, `docs/dev/rust-rewrite/spec/both_workers.spock`, `docs/dev/rust-rewrite/spec/priority_handoff/PriorityHandoff.tla`
+- **Evidence:** `model queue_ownership::guarded_rollout`, `model queue_ownership::bug_sole_has_a_priority_bound`, `model queue_ownership::bug_sole_has_a_priority_bound_strands_a_job`, `model both_workers::driven_handoff`, `model both_workers::bug_unguarded_handoff`, `driver both_workers::both_workers`, `driver both_workers::bug_high_priority_bound`, `driver both_workers::bug_short_lag`, `driver both_workers::sole_worker`, `driver both_workers::bug_not_sole`, `driver both_workers::handoff`, `driver both_workers::bug_worker_ignores_sole`, `driver both_workers::bug_go_ignores_off`, `harness bitmagnet_queue::admission::proofs::*`
+- **Evidence from elsewhere:** `generated priority_handoff`: job_parity starts drive-both-workers.sh. Its Go driver starts the Rust worker in worker_pg, where ProcessTorrentWorker chooses the claim through ProcessTorrentAdmission::of. The test observes locks and committed rows. The driver records which worker settled the job.
+- **Proven:** Sole settings never impose a priority bound. They select the Sole variant exactly when the classifier is live (`harness bitmagnet_queue::admission::proofs::the_only_consumer_leaves_no_priority_out`); Beside Go the claim choice excludes a priority exactly when the classifier is live and the priority exceeds a configured bound (`harness bitmagnet_queue::admission::proofs::beside_go_the_bound_is_the_one_that_is_set`); The admitted variant agrees with the live, sole and organic settings. Without a live classifier only FlagsOff is selected (`harness bitmagnet_queue::admission::proofs::a_worker_claims_only_what_it_can_do`)
+- **Refused:** L2: 3 in the same campaigns; L3: 5 in the same campaigns; 5 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
+- **Bounds:** SQL text, execution and startup are outside the proof. A sole worker claims even unsupported payloads and fails them. With no live classifier the decision allows only flags off. At startup `--sole` requires `--admit-organic`, `--admit-flags-on` and a TMDB key. The rollout model has two jobs and five switches. Progress assumes fair service and eventual key repair. The 64 generated runs have at most one waiting job, a bound of 20 and a three-tick standby lag. Everystate replays those runs only. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
+- **Missing:** No ordering among competing jobs is checked by these generated runs. A retry can wait as long as new jobs keep coming. Images from before [#71](https://github.com/dashed/bitmagnet/pull/71) still have a bound as the only consumer.
+- **Architecture:** One function chooses the claim and one keeps its statement with its bound.
+- **Way to L5:** Kani checks admission. Spock checks the guarded switches and drives both workers. Ephyra varies signed priorities and how Go returns to active service.
+- **Done when:** The harnesses and handoff campaigns pass. A bound on the sole worker strands a job in the model. A high bound beside Go changes a real claim. Both readers refuse each altered observation at its first wrong step.
 - **Depends on:** [#50](https://github.com/dashed/bitmagnet/issues/50)
 
 ### job-settlement
@@ -1171,14 +1173,14 @@ A commit whose reply is lost counts as unknown, never as done or as rolled back.
 - **Programs:** `bitmagnet-processor`, `bitmagnet-dht-crawler-app`
 - **Choke points:** Semguard's rule [`save-outcome`](../../../bitmagnet-rs/.semguard/rules/save-outcome.dl); `\b(pool(\(\))?|connection)\s*\.begin(_with)?\(` only in `bitmagnet-blocking/src/deletion.rs`, `bitmagnet-commit-trace/src/observer.rs`, `bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-graphql/src/schema/torrent_tag_mutations.rs`
 - **Ways around it:** Everybody who begins a transaction with sqlx: the files under `only_in`. One of them is no program's: `observer.rs` is a tool for tests, and writes only to a test database that is thrown away.
-- **Now:** L1, L2. The drivers lose replies on the commits of the real `process_torrent` worker, and those of `crawler_save.spock` on the crawler's. Both take a lost reply as unknown. The crawler and the worker commit through this owner, the worker's claim too. Two tests of its own lose a reply too, `a_commit_without_an_answer_is_unknown` and `a_write_says_what_became_of_it`.
+- **Now:** L1, L2, L3. The worker and crawler drivers lose replies to real commits. Independent PostgreSQL sessions in `bounded_pg` check a confirmed write, a deferred constraint refusal, and both possible database states when no answer arrives. An expired deadline before sending gives a known rollback. The tests must catch reporting either confirmed outcome as unknown, as well as turning silence into either outcome.
 - **Specification:** `docs/dev/rust-rewrite/spec/lost_replies.spock`
-- **Evidence:** `model lost_replies::*`, `driver lost_replies::*`
+- **Evidence:** `model lost_replies::*`, `driver lost_replies::*`, `test bounded_pg::a_commit_gives_out_what_it_has_written`, `test bounded_pg::a_commit_that_fails_gives_out_the_error`, `test bounded_pg::a_commit_without_an_answer_is_unknown`, `test bounded_pg::a_commit_that_is_answered_with_unknown_is_unknown`, `test bounded_pg::without_a_commit_nothing_is_written`
 - **Evidence from elsewhere:** `driver crawler_save::*`: The real crawler loses replies on its commits here, and they go through this owner
 - **Runs too, and counts for no level:** `test worker_pg::lost_replies::*`
-- **Refused:** L2: 3 in the same campaigns; L3: 6 in the same campaigns
+- **Refused:** L2: 3 in the same campaigns; L3: 6 in the same campaigns; 4 bugs planted in the code by [`planted/transactions.toml`](spec/planted/transactions.toml), when somebody starts them
 - **Bounds:** Up to three faults in a history of the worker, and in one of the crawler. The crawler's writer for sources has cases on PostgreSQL, but no model.
-- **Missing:** For level 3, a run of the list `transactions` of `planted_bugs.py`, which has two bugs in this owner. And the other writers have to use it.
+- **Missing:** Several writers can still begin transactions outside this owner. The database, the driver and the network are outside the model.
 - **Architecture:** Each write goes through `Write`, whose commit has three answers and a time limit.
 - **Way to L4:** The list of files that begin a transaction gets shorter with each change, and CI keeps it from growing.
 - **Done when:** Only `bitmagnet-db` begins a transaction that writes.

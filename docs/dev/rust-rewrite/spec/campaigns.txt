@@ -1629,6 +1629,8 @@ generated blocked_histories       passed 80 tests, seed 20261224
     reached a torrent that is twice in one list is deleted; another error; gave up its wait
     reached killed in its commit; killed while it waited; refused
     reached two deletions of one torrent succeed
+generated changed_reply           passed 4 tests, seed 20261227
+    reached a changed job restarts; a parent restarts; a repeated hash; all five commit schedules
 generated crawler_saves           passed 60 tests, seed 20261224
     reached a batch in doubt is halved; a batch is halved; a batch is saved
     reached a batch is saved without a blocked torrent; a crawler is killed
@@ -1646,6 +1648,11 @@ generated job_parity              passed 1500 tests, seed 20261223
     reached failed for good; filed under the title of its hint
     reached filed under the type of its hint; left to Go; processed; put off; refused in part
     reached replayed by Spock; split; the worker alone processes a job
+generated priority_handoff        passed 64 tests, seed 20261227
+    reached active Go claimed; first priority -1; first priority -2147483648
+    reached first priority 0; first priority 10; first priority 19; first priority 20
+    reached first priority 21; first priority 2147483647; first priority 4
+    reached late priority 21; late priority 2147483647; replayed by Everystate; standby Go claimed
 generated cleanup_parity          passed 600 tests, seed 20261224
     reached a job goes; a microsecond early, and stays; a microsecond overdue, and goes
     reached deletes exactly a batch; deletes more than a batch; due right now, and stays
@@ -1743,6 +1750,7 @@ test worker_pg::stale::a_busy_torrent_is_left_alone_for_a_while  ok
 test worker_pg::stale::only_what_is_written_is_locked_and_no_more_than_it_takes  ok
 test worker_pg::stale::each_torrent_of_a_job_ends_in_one_place  ok
 test worker_pg::lost_replies::each_commit_can_fail_or_go_unheard  ok
+test worker_pg::lost_replies::the_changed_torrent_survives_a_lost_reply  ok
 test worker_pg::start::the_program_takes_no_job_without_its_rights_on_the_filter  ok
 test worker_pg::resting::a_claim_ends_by_the_limit_of_its_role_and_another_worker_gets_the_job  ok
 test worker_pg::rights::the_worker_needs_all_its_rights_and_no_more  ok
@@ -1821,6 +1829,7 @@ test observer_pg::it_runs_only_where_it_may_and_cleans_up                       
 test observer_pg::a_restart_forgets_what_came_before                                  ok
 test observer_pg::a_restart_waits_for_an_open_transaction                             ok
 
+test job_parity::handoff::both_workers_observe_the_priority_bound_through_a_handoff  ok
 test job_parity::controls::each_outcome_is_a_run_of_the_model                         ok
 test job_parity::controls::a_deletion_does_not_depend_on_its_neighbours               ok
 test job_parity::controls::broken_workers_are_rejected_for_what_they_do               ok
@@ -1834,6 +1843,7 @@ test bitmagnet_torznab::xml::writer::tests::text_is_escaped_as_go_escapes_it    
 
 test save_pg::imports::the_crawler_saves_first_beside_a_claim              ok
 test save_pg::imports::the_import_saves_first_beside_a_claim               ok
+test save_pg::imports::a_waiting_job_covers_both_writers_through_a_restart  ok
 test import_pg::cases::a_client_leaves_during_a_commit                                ok
 test import_pg::cases::a_client_leaves_with_an_unfinished_line                        ok
 test import_pg::cases::a_commit_on_its_way_when_a_stop_is_over_is_unknown             ok

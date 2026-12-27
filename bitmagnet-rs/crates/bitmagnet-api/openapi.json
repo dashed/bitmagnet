@@ -614,6 +614,33 @@
         }
       }
     },
+    "/livez": {
+      "get": {
+        "summary": "Whether this process can answer without checking its dependencies.",
+        "responses": {
+          "200": {
+            "description": "The answer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Liveness"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Why there is none.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/import": {
       "post": {
         "summary": "Import torrents, one JSON object per line.",
@@ -3687,6 +3714,22 @@
           "version"
         ],
         "description": "The version of this server."
+      },
+      "Liveness": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "string",
+                "const": "up"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          }
+        ]
       }
     }
   }

@@ -1342,14 +1342,17 @@ caller can forget it:
   leaves as `out_of_time`, unless there was no memory for what one of the peers sent.
   A peer whose turn would come later than that fails at once.
 
-Go counts how many peers it has asked for each hash, in the histogram
-`bitmagnet_dht_crawler_peers_asked`. If nobody had the metadata, its result is the
-first of these that fits: `time` if the time was up, `no_room` if there was no
-memory for what one of the peers sent, `busy` if too many waited for the address of
-a peer in both of its turns, and `none`. This port has the sums only. A hash whose
-time was up counts as `out_of_time`, and any other as `all_peers_failed`. One for which
-there was no memory counts as `all_peers_failed` also after its time was up, and in both
-programs it gets another turn.
+Go and Rust count how many peers they ask for each hash in the histogram
+`bitmagnet_dht_crawler_peers_asked`. Its buckets go up to 1, 2, 5, 10, 20, 30, 60,
+100 and 200 peers. The `result` label is `found` when a peer supplied the torrent,
+even if it is then banned. Otherwise it is the first of `time` (the deadline passed),
+`no_room` (no memory for a reply), `busy` (a peer was busy in both turns) and
+`none`. A busy turn or a refusal before asking contributes no peer. A lookup can
+therefore finish with zero peers asked. Stopping an unfinished lookup adds no sample.
+
+This counts actual attempts in each program. The hash still gets another turn
+after a memory refusal, even if its time was up. In Rust the worker then counts
+`all_peers_failed`, and the histogram says `time`.
 
 Which torrents are blocked is the same as in Go: a name of less than 8 bytes, less than
 1,024 bytes in all, or a text that is no UTF-8 or has a zero byte. Three things differ:
