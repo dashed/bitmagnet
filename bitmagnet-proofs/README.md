@@ -440,7 +440,7 @@ The theorems quantify over the question and outcome.
 
 | Promise                                                                                                    | Theorem                                                   |
 | ---------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
-| 1. The decisions return the specified plan without a panic.                                               | `get_peers_does_exactly_this`, `scrape_does_exactly_this` |
+| 1. The decisions return the specified plan without a panic.                                                | `get_peers_does_exactly_this`, `scrape_does_exactly_this` |
 | 2. It is about the hash and the node of the question.                                                      | `it_is_about_what_was_asked`                              |
 | 3. The hash ends once: it goes on, leaves for a reason, or is given up because of a stop. That comes last. | `a_hash_ends_once_and_last`                               |
 | 4. The plan offers exactly the named nodes, in order and with duplicates.                                  | `each_named_node_goes_back`                               |
