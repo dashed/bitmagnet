@@ -52,7 +52,7 @@ function post<Path extends PathsWith<"post">, Request, Answer>(
   };
 }
 
-/** The server's own limit is 30 seconds, and then it says so. */
+/** Give the API time to report its own timeout before this browser gives up. */
 const TIME_LIMIT_MS = 60_000;
 
 /** With each code that a server can give. One that is missing here does not compile. */

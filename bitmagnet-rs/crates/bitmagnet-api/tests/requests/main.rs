@@ -637,6 +637,29 @@ async fn health_is_not_up_without_a_database() {
     assert_eq!(health["readOnly"], true);
 }
 
+#[tokio::test]
+async fn local_health_shares_only_the_checks_and_workers_of_this_process() {
+    let (api, search) = server(None);
+    let request = Request::get("/api/health/local")
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, body) = send(api.clone(), request).await;
+    assert_eq!(status, StatusCode::OK);
+    let check = &body["checks"][0];
+    assert!(matches!(check["status"].as_str(), Some("unknown" | "down")));
+    assert_eq!(
+        body,
+        json!({
+            "checks": [{"key":"postgres", "status":check["status"], "checkedAt":check["checkedAt"]}],
+            "workers": [{"key":"http_server", "started":true}]
+        })
+    );
+    let (status, _, error) = post(api, "/api/health/local", "{}").await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(error["error"]["code"], "method_not_allowed");
+    assert!(search.queries.lock().unwrap().is_empty());
+}
+
 /// "No such torrent" and "no files" would be wrong here: nobody has looked.
 #[tokio::test(start_paused = true)]
 async fn a_database_that_is_away_is_no_empty_answer() {
