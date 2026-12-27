@@ -310,11 +310,23 @@ async fn save(db: &Database, first: First) -> Trace {
 }
 
 async fn check(name: &str, first: First) {
+    use std::panic::{resume_unwind, AssertUnwindSafe};
+
+    use futures::FutureExt as _;
+
     let db = Database::copy(name).await;
-    let trace = timeout(Duration::from_secs(60), save(&db, first))
-        .await
-        .expect("both writers and both claims finish");
-    db.drop().await;
+    // Drop an interrupted save and its held requests before closing the pools.
+    let saved = AssertUnwindSafe(async {
+        timeout(Duration::from_secs(60), save(&db, first))
+            .await
+            .expect("both writers and both claims finish")
+    })
+    .catch_unwind()
+    .await;
+    let dropped = AssertUnwindSafe(db.drop()).catch_unwind().await;
+    // Preserve the original failure even if releasing the copy also failed.
+    let trace = saved.unwrap_or_else(|panic| resume_unwind(panic));
+    dropped.unwrap_or_else(|panic| resume_unwind(panic));
     trace.check();
 }
 
