@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use bitmagnet_db::NEWEST_MIGRATION;
+use tokio::runtime::Runtime;
 
+use super::database::Database;
 use super::enclosed::Enclosed;
 use super::support::{a_free_address, get, Running};
 
@@ -73,12 +75,20 @@ impl Crawler {
 impl Program {
     pub(crate) const BOTH: [Self; 2] = [Self::Go, Self::Rust];
 
+    pub(crate) fn database<'a>(self, runtime: &'a Runtime, purpose: &str) -> Database<'a> {
+        let mut database = Database::copy(runtime, purpose);
+        if self == Self::Rust {
+            database.add_crawler_role();
+        }
+        database
+    }
+
     /// Without a node to begin with, both would ask those of the real network. So here it is no
     /// option.
     pub(crate) fn start(
         self,
         _: &Enclosed,
-        database: &str,
+        database: (&Database<'_>, SocketAddr),
         first_node: SocketAddrV4,
         port: u16,
         scaling_factor: u8,
@@ -107,7 +117,7 @@ impl Program {
 }
 
 fn start_rust(
-    database: &str,
+    (database, proxy): (&Database<'_>, SocketAddr),
     first_node: SocketAddrV4,
     port: u16,
     scaling_factor: u8,
@@ -115,6 +125,7 @@ fn start_rust(
     status: SocketAddr,
     connections: Option<u8>,
 ) -> Running {
+    const DSN: &str = "BITMAGNET_POSTGRES_DSN";
     Running::start(env!("CARGO_BIN_EXE_bitmagnet-dht-crawler"), |command| {
         if let Some(connections) = connections {
             command.env(
@@ -123,18 +134,24 @@ fn start_rust(
             );
         }
         command
-            .env("BITMAGNET_POSTGRES_DSN", database)
+            .env(DSN, database.rust_address(proxy))
             .env("DHT_CRAWLER_SCALING_FACTOR", scaling_factor.to_string())
             .env("BITMAGNET_METRICS_ADDR", metrics.to_string())
             .args(["--expected-goose-version", &NEWEST_MIGRATION.to_string()])
             .args(["--http-server-local-address", &status.to_string()])
             .args(["--dht-server-port", &port.to_string()])
             .args(["--dht-crawler-bootstrap-nodes", &first_node.to_string()]);
+        let address = command
+            .get_envs()
+            .find(|(name, _)| *name == DSN)
+            .and_then(|(_, value)| value?.to_str())
+            .expect("database URL for the Rust crawler");
+        database.check_rust_address(address);
     })
 }
 
 fn start_go(
-    database: &str,
+    (database, proxy): (&Database<'_>, SocketAddr),
     first_node: SocketAddrV4,
     port: u16,
     scaling_factor: u8,
@@ -152,7 +169,7 @@ fn start_go(
         command
             .current_dir(&empty)
             .env("HOME", &empty)
-            .env("POSTGRES_DSN", database)
+            .env("POSTGRES_DSN", database.owner_address(proxy))
             .env("DHT_CRAWLER_SCALING_FACTOR", scaling_factor.to_string())
             .env("TMDB_ENABLED", "false")
             .env("HTTP_SERVER_LOCAL_ADDRESS", metrics.to_string())
