@@ -111,6 +111,12 @@ The server starts only if its database has the schema that `BITMAGNET_API_EXPECT
 names, as the number of the newest migration, and it answers nothing before that. So `/api/version`
 says that a server is ready, and it asks no database for that. It never migrates one.
 
+`GET /livez` on this same listener asks only whether the process can answer. Like Go it returns
+HTTP 200 and `{"status":"up"}`, even when `GET /api/health` reports a failed dependency. The request
+makes no database or peer check. Go sends `application/json; charset=utf-8` and `Cache-Control: no-cache`.
+The Rust API uses its usual `application/json` and `Cache-Control: no-store`. This path is at the root,
+outside `/api/`. A proxy that forwards only `/api/` leaves it out. Go still serves `/status`.
+
 With `BITMAGNET_METRICS_ADDR`, `/metrics` there has `bitmagnet_api_request_duration_seconds`: how many
 requests each path had, how long they took, and the status of their answers. `gone` stands for a
 client that did not wait for its answer.

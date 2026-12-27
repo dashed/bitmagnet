@@ -9,6 +9,26 @@ use crate::endpoint::Endpoint;
 use crate::failure::Failure;
 use crate::Server;
 
+pub(crate) struct GetLiveness;
+
+impl Endpoint for GetLiveness {
+    const PATH: &'static str = "/livez";
+    const SUMMARY: &'static str =
+        "Whether this process can answer without checking its dependencies.";
+    type Request = ();
+    type Answer = Liveness;
+
+    async fn call(_: &Server, (): ()) -> Result<Liveness, Failure> {
+        Ok(Liveness::Up)
+    }
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub(crate) enum Liveness {
+    Up,
+}
+
 pub(crate) struct GetHealth;
 
 impl Endpoint for GetHealth {
