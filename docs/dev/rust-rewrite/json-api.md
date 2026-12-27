@@ -126,7 +126,28 @@ all requests go through also looks who asks:
 This needs a proxy that leaves `Host` as it was. A server that people reach without a login has no
 protection from it: a page can give its own name the address of the server, and then the two agree.
 
+## Serving the React app during the move from Go
+
+By default the API serves no web app. To serve React at `/app` on its existing listener, set
+`BITMAGNET_API_REACT_DIR` to a trusted, read-only copy of `webui-react/dist` from `pnpm build`.
+The API image does not include that directory. The server reads it once during startup. Changing
+the files or the selection takes a restart.
+
+Use the whole build, including lazy chunks. The snapshot takes up to 256 regular, nonempty files
+and 16 MiB in total before compression. It expects `index.html` and a flat `assets` directory of
+JavaScript and CSS. An unreadable or unsupported build prevents startup. Check that the files
+belong to the same build before attaching them.
+
+Keep Go under the same host for `/`, `/webui` and `/graphql`. The built page asks Go by default.
+With `WEBUI_JSON_OPERATIONS` it selects individual operations as described in the
+[React app guide](../../../webui-react/README.md#which-api-the-app-uses). The list alone never
+mounts the app. A name the browser does not know selects nothing and gives a console warning.
+To return to Go, serve its app again and keep assets for open tabs available while they reload.
+Remove the directory setting and restart the API to withdraw its copy.
+
 ## Importing a file
+
+See [Import torrents with Rust](../../../bitmagnet-rs/import.md) for a sample file, commands and recovery steps.
 
 `POST /import` takes one JSON object per line, as does `bitmagnet-import save`. Existing senders can
 keep their content type. A line has at most 64 KiB. An upload can be much larger than the 256 KiB
