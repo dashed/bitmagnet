@@ -411,6 +411,10 @@ split succeeds. The `COMMIT` of another fails, and it succeeds at the next poll,
 is queued already. In three more, the worker's own loop is told to stop in the middle of the split.
 The queue then holds all of it or nothing, and the next worker goes on from there.
 
+For a job of two torrents, Ephyra gives one of them 1,023, 1,024 or 1,025 sources. Only the
+last job should split. A new connection reads the parent and any children before the worker
+runs again. The same run in Spock includes the final state after the children have finished.
+
 Ephyra also stops the worker during a split caused by the loader's limit on sources. It varies the
 order and number of hashes, whether a hash occurs twice, and when the worker is stopped. Before
 another worker can take a job, a new connection reads the parent and every child. Everystate
