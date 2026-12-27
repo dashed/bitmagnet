@@ -1145,7 +1145,7 @@ driver queue_standby::bug_worker_without_a_lock                   works  diverge
 driver same_torrent::both_workers_on_one_torrent                  works  ok in 100 runs, 3 of 4 actions
     never State::touch: TOUCHES is 0, and stale_results has touches with real workers
 driver same_torrent::go_compares                                 works  diverges at State::writes in waiting
-driver same_torrent::rust_compares                                works  diverges at State::writes in waiting
+driver same_torrent::rust_compares                                works  diverges at State::writes in rows
 
 driver stale_results::two_rust_workers                            works  ok in 30 runs, 9 of 14 actions
     never State::crashes_before_it_ends, State::fails, State::reads_and_is_slow, State::runs_out_of_time, State::splits: the model has no split, crash or timeout here, and other tests have failures
