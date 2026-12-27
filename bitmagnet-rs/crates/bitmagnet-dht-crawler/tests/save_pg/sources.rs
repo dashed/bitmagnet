@@ -34,7 +34,12 @@ async fn save(
     limits: PgSaveLimits,
     hashes: &[Id20],
 ) -> JoinHandle<DhtPersistSourceWorkerStats> {
-    save_observations(pool, limits, hashes.iter().map(|&hash| (hash, 0, 0))).await
+    save_observations(
+        pool,
+        limits,
+        hashes.iter().copied().map(|hash| (hash, 0, 0)),
+    )
+    .await
 }
 
 /// A hash and the first byte of each of its two filters. All other bytes are zero.
