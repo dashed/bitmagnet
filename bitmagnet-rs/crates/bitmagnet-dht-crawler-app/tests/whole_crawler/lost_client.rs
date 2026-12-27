@@ -135,7 +135,7 @@ async fn lose(enclosed: &Enclosed, options: PgConnectOptions, row: i32, case: &C
 fn postgres_lets_go_of_a_lost_client() {
     let _alone = alone();
     let (enclosed, runtime) = (Enclosed::check(), runtime());
-    let database = runtime.block_on(Database::copy("lost_client"));
+    let database = Database::copy(&runtime, "lost_client");
     let found = runtime.block_on(async {
         let mut watcher = (PgConnection::connect_with(&database.options()).await).expect("connect");
         let rows = "CREATE TABLE lost AS SELECT generate_series(1, 100) AS id";
@@ -166,7 +166,7 @@ fn postgres_lets_go_of_a_lost_client() {
         }
         free
     });
-    runtime.block_on(database.drop());
+    drop(database);
     let (mut told, mut is_right) = (String::new(), true);
     for ((amid, settings, lost, expected), free) in CASES.iter().zip(found) {
         let seconds = free.map(|free| free.as_secs());

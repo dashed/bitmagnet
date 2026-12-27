@@ -394,7 +394,16 @@ fn both_crawlers_save_the_same_torrents() {
         println!("{program:?} connected to {met} silent peers.");
         assert!(met > crowded::PLACES, "{program:?}");
     }
+    assert!(
+        !welcome.is_empty(),
+        "the small world must require real saves"
+    );
     for (program, outcome) in Program::BOTH.iter().zip(&outcomes[0]) {
+        assert_eq!(outcome.saved.len(), welcome.len(), "{program:?}");
+        println!(
+            "{program:?} saved {} torrents and their jobs in the small world.",
+            outcome.saved.len()
+        );
         let gave = outcome.seen.count(|event| matches!(event, Event::Gave(..)));
         let connected = outcome
             .seen
