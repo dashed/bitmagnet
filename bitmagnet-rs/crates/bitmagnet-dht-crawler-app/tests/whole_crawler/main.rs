@@ -20,6 +20,7 @@ mod lost_client;
 mod network;
 mod peer;
 mod questions;
+mod replies;
 mod restarts;
 mod run;
 mod silence;
