@@ -412,6 +412,10 @@ async fn a_split_that_is_rolled_back() -> Run {
 
     // The waiting child refreshes the seeded movie. The child that finds it
     // locally then attaches it without writing the movie a second time.
+    assert_eq!(
+        row(write_to(&run.history.commits[4], &waiting).new.as_ref())["status"],
+        "processed"
+    );
     let movie = run.history.commits[3]
         .writes
         .iter()
