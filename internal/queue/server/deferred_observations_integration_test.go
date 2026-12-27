@@ -23,9 +23,8 @@ import (
 // Observe the real claim and settlement. The handler decides whether its
 // inputs changed. A second connection reads every committed state.
 func TestDeferredQueueObservations(t *testing.T) {
-	t.Parallel()
 	for _, run := range []string{
-		"pending", "retry", "retry-zero", "twice", "ordinary", "exhausted", "expired",
+		"pending", "retry", "retry-zero", "twice", "ordinary", "exhausted", expiredAtSeed,
 		"expires", lostBefore, lostAfter, rejectedCommit,
 	} {
 		t.Run(run, func(t *testing.T) { observeSettlement(t, run) })
@@ -51,6 +50,7 @@ type settlementObservation struct {
 }
 
 const (
+	expiredAtSeed    = "expired"
 	readyToRun       = "Ready"
 	currentInput     = "Current"
 	changedInput     = "Changed"
@@ -89,9 +89,10 @@ func observeSettlement(t *testing.T, run string) {
 	require.NoError(t, record.Encode(map[string]settlementState{"state": state}))
 
 	status, retries := retryObservation, 1
-	if run == "pending" || run == "ordinary" {
+	switch run {
+	case "pending", "ordinary":
 		status, retries = "Pending", 0
-	} else if run == "retry-zero" {
+	case "retry-zero":
 		retries = 0
 	}
 
@@ -104,7 +105,7 @@ func observeSettlement(t *testing.T, run string) {
             now()-interval '2 hours',now() + CASE WHEN $3 THEN -interval '1 hour' ELSE interval '1 hour' END,
             CASE WHEN $4 THEN now()-interval '3 hours' END,CASE WHEN $4 THEN 'old' END,
             $5,now()-interval '4 hours')`,
-		strings.ToLower(status), retries, run == "expired", status == retryObservation, model.Duration(48*time.Hour))
+		strings.ToLower(status), retries, run == expiredAtSeed, status == retryObservation, model.Duration(48*time.Hour))
 	require.NoError(t, err)
 
 	var ran sql.NullTime
@@ -164,7 +165,7 @@ func observeSettlement(t *testing.T, run string) {
 		}
 		require.NoError(t, record.Encode(settlementObservation{action, args, state}))
 	}
-	read("seed", status, retries, run == "expired")
+	read("seed", status, retries, run == expiredAtSeed)
 	if run == rejectedCommit {
 		_, err = db.ExecContext(ctx, `
             CREATE FUNCTION refuse_pause() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -289,7 +290,7 @@ func observeSettlement(t *testing.T, run string) {
 	switch run {
 	case "ordinary", "exhausted":
 		poll("Broken", acceptedReply)
-	case "expired":
+	case expiredAtSeed:
 		poll(currentInput, acceptedReply)
 	default:
 		fate := acceptedReply
