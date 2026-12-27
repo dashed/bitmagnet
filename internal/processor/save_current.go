@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,7 +14,7 @@ import (
 	"gorm.io/gorm"
 )
 
-// Follow bitmagnet-blocking's Hold::Save. Take associations before parents.
+// Follow bitmagnet-blocking's lock order. Take associations before parents.
 // A writer adding an association must first hold its parent FOR NO KEY UPDATE
 // or stronger. A foreign key check alone cannot exclude a concurrent insert.
 const lockSaveContents = `SELECT info_hash, concat(id, '=', xmin) AS version FROM public.torrent_contents
@@ -22,40 +23,65 @@ const lockSaveContents = `SELECT info_hash, concat(id, '=', xmin) AS version FRO
 const lockSaveParents = `SELECT info_hash, xmin::text AS version FROM public.torrents
     WHERE info_hash = ANY($1::bytea[]) ORDER BY info_hash FOR NO KEY UPDATE SKIP LOCKED`
 
-var errSaveInputs = errors.New("invalid inputs for a classified save")
+const lockDeleteHints = `SELECT info_hash, xmin::text AS version FROM public.torrent_hints
+    WHERE info_hash = ANY($1::bytea[]) ORDER BY info_hash FOR UPDATE SKIP LOCKED`
 
-type saveLock struct {
-	parent   string
-	contents strings.Builder
+const lockDeleteParents = `SELECT info_hash, xmin::text AS version FROM public.torrents
+    WHERE info_hash = ANY($1::bytea[]) ORDER BY info_hash FOR UPDATE SKIP LOCKED`
+
+const lockDeleteSources = `SELECT info_hash, source FROM public.torrents_torrent_sources
+    WHERE info_hash = ANY($1::bytea[]) ORDER BY info_hash, source FOR UPDATE SKIP LOCKED`
+
+const allSourcesHeld = `SELECT NOT EXISTS (
+    SELECT 1 FROM public.torrents_torrent_sources
+    WHERE info_hash = ANY($1::bytea[])
+    AND (info_hash, source) NOT IN (SELECT * FROM unnest($2::bytea[], $3::text[])))`
+
+var errSaveInputs = errors.New("invalid inputs for a classified write")
+
+type classifiedTargets struct {
+	saves, deletes []protocol.ID
 }
 
-// saveIfCurrent runs write once for the whole set or declines it. Only a
-// confirmed commit returns true. A false result without an error means the
-// inputs were gone, busy or changed and the transaction was rolled back.
-// The callback must use this transaction for all writes, save only the named
-// torrents and leave commit to this function. Deletions require stronger locks.
-func saveIfCurrent(
+type saveLock struct {
+	parent, hint string
+	contents     strings.Builder
+}
+
+// writeIfCurrent owns the transaction for the whole classification. A false
+// result without an error means some input was gone, busy or changed and all
+// work was rolled back. Only a confirmed commit returns true.
+//
+// Both callbacks must use only this transaction and leave commit to the caller.
+// The first stages saves and any follow-up work. Only after every source is
+// held may the second delete and block the named hashes.
+func writeIfCurrent(
 	ctx context.Context,
 	q *dao.Query,
-	hashes []protocol.ID,
+	targets classifiedTargets,
 	read map[protocol.ID]search.InputVersion,
-	write func(*dao.Query) error,
+	save func(context.Context, *dao.Query) error,
+	deleteHeld func(context.Context, *dao.Query, []protocol.ID) error,
 ) (committed bool, err error) {
 	if q == nil || !q.Available() {
 		return false, gorm.ErrInvalidTransaction
 	}
-	if len(hashes) == 0 || write == nil {
+	if len(targets.saves) > 0 && save == nil || (len(targets.deletes) > 0) != (deleteHeld != nil) {
 		return false, errSaveInputs
 	}
-
-	held := make(map[protocol.ID]*saveLock, len(hashes))
-	values := make([][]byte, len(hashes))
-	for i, id := range hashes {
-		if held[id] != nil || read[id].Torrent == "" {
-			return false, errSaveInputs
+	// A save callback must not be able to change which hashes reach deletion.
+	targets.deletes = slices.Clone(targets.deletes)
+	held := make(map[protocol.ID]*saveLock, len(targets.saves)+len(targets.deletes))
+	for _, hashes := range [][]protocol.ID{targets.saves, targets.deletes} {
+		for _, id := range hashes {
+			if held[id] != nil || read[id].Torrent == "" {
+				return false, errSaveInputs
+			}
+			held[id] = &saveLock{}
 		}
-		held[id] = &saveLock{}
-		values[i] = id.Bytes()
+	}
+	if len(held) == 0 {
+		return false, errSaveInputs
 	}
 
 	// Bound pool acquisition as well as work in the transaction, as the
@@ -91,28 +117,63 @@ func saveIfCurrent(
 		}
 	}()
 
-	for _, statement := range []string{lockSaveContents, lockSaveParents} {
-		if err := lockSaveRows(ctx, tx, statement, values, held); err != nil {
+	// Rust can release a round and keep a subset. This writer gives
+	// everything back if a single member of either group is unavailable.
+	deletes := hashValues(targets.deletes)
+	for _, group := range []struct {
+		hashes     []protocol.ID
+		values     [][]byte
+		statements []string
+		deleting   bool
+	}{
+		{targets.saves, hashValues(targets.saves), []string{lockSaveContents, lockSaveParents}, false},
+		{targets.deletes, deletes, []string{lockSaveContents, lockDeleteHints, lockDeleteParents}, true},
+	} {
+		if len(group.hashes) == 0 {
+			continue
+		}
+		for _, statement := range group.statements {
+			if err := lockSaveRows(ctx, tx, statement, group.values, held); err != nil {
+				return false, err
+			}
+		}
+		// A separate READ COMMITTED statement sees arrivals between locks.
+		current, err := search.ReadInputVersions(ctx, tx, group.hashes)
+		if err != nil {
 			return false, err
 		}
-	}
-	// This must be a new statement. A row can have arrived between locks.
-	current, err := search.ReadInputVersions(ctx, tx, hashes)
-	if err != nil {
-		return false, err
-	}
-	for id, lock := range held {
-		now, present := current[id]
-		if !present || now != read[id] || lock.parent != now.Torrent || lock.contents.String() != now.Contents {
-			return false, nil
+		for _, id := range group.hashes {
+			lock := held[id]
+			now, present := current[id]
+			if !present || now != read[id] || lock.parent != now.Torrent || lock.contents.String() != now.Contents {
+				return false, nil
+			}
+			if group.deleting && lock.hint != now.Hint {
+				return false, nil
+			}
 		}
 	}
 
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	if err := write(dao.Use(tx)); err != nil {
-		return false, err
+	writer := dao.Use(tx)
+	if save != nil {
+		if err := save(ctx, writer); err != nil {
+			return false, err
+		}
+	}
+	if len(deletes) > 0 {
+		ok, err := holdDeleteSources(ctx, tx, deletes)
+		if err != nil || !ok {
+			return false, err
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if err := deleteHeld(ctx, writer, targets.deletes); err != nil {
+			return false, err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -144,17 +205,67 @@ func lockSaveRows(
 		if lock == nil {
 			return errSaveInputs
 		}
-		if statement == lockSaveContents {
+		switch statement {
+		case lockSaveContents:
 			if lock.contents.Len() > 0 {
 				lock.contents.WriteByte(' ')
 			}
 			lock.contents.WriteString(version)
-		} else {
+		case lockDeleteHints:
+			if lock.hint != "" {
+				return errSaveInputs
+			}
+			lock.hint = version
+		case lockSaveParents, lockDeleteParents:
 			if lock.parent != "" {
 				return errSaveInputs
 			}
 			lock.parent = version
+		default:
+			return errSaveInputs
 		}
 	}
 	return rows.Err()
+}
+
+func hashValues(hashes []protocol.ID) [][]byte {
+	values := make([][]byte, len(hashes))
+	for i := range hashes {
+		values[i] = hashes[i][:]
+	}
+	return values
+}
+
+// A scrape can already hold a source when we lock its parent. With the
+// parent held FOR UPDATE no new source can be added. Check that every
+// remaining pair was locked, even if a skipped row has since been released.
+func holdDeleteSources(ctx context.Context, tx *gorm.DB, hashes [][]byte) (bool, error) {
+	pool := tx.Statement.ConnPool
+	rows, err := pool.QueryContext(ctx, lockDeleteSources, hashes)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = rows.Close() }()
+	var parents [][]byte
+	var names []string
+	for rows.Next() {
+		var raw []byte
+		var source string
+		if err := rows.Scan(&raw, &source); err != nil {
+			return false, err
+		}
+		if len(raw) != len(protocol.ID{}) {
+			return false, errSaveInputs
+		}
+		parents = append(parents, raw)
+		names = append(names, source)
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	var all bool
+	if err := pool.QueryRowContext(ctx, allSourcesHeld, hashes, parents, names).Scan(&all); err != nil {
+		return false, err
+	}
+	return all, nil
 }

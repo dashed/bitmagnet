@@ -103,10 +103,10 @@ func TestClassifiedSavePreservesTransactionFailures(t *testing.T) {
 			}
 
 			calls := 0
-			ok, err := saveIfCurrent(context.Background(), dao.Use(db), []protocol.ID{id}, read, func(*dao.Query) error {
+			ok, err := writeIfCurrent(context.Background(), dao.Use(db), classifiedTargets{saves: []protocol.ID{id}}, read, func(context.Context, *dao.Query) error {
 				calls++
 				return probe.writeErr
-			})
+			}, nil)
 			require.NoError(t, mock.ExpectationsWereMet())
 			if probe.attempt {
 				require.Equal(t, 1, calls)
@@ -135,18 +135,34 @@ func TestClassifiedSaveRejectsIncompleteEvidence(t *testing.T) {
 	require.NoError(t, err)
 
 	q := dao.Use(db)
-	write := func(*dao.Query) error { return errors.New("unexpected save") }
+	write := func(context.Context, *dao.Query) error { return errors.New("unexpected save") }
 	id := protocol.ID{1}
 	read := map[protocol.ID]search.InputVersion{id: {Torrent: "1"}}
 	for _, hashes := range [][]protocol.ID{nil, {id, id}, {id, {2}}} {
-		ok, err := saveIfCurrent(context.Background(), q, hashes, read, write)
+		ok, err := writeIfCurrent(context.Background(), q, classifiedTargets{saves: hashes}, read, write, nil)
 		require.ErrorIs(t, err, errSaveInputs)
 		require.False(t, ok)
 	}
 
+	drop := func(context.Context, *dao.Query, []protocol.ID) error { return errors.New("unexpected deletion") }
+	for _, targets := range []classifiedTargets{
+		{saves: []protocol.ID{id}, deletes: []protocol.ID{id}},
+		{deletes: []protocol.ID{id, id}},
+		{deletes: []protocol.ID{{2}}},
+		{saves: []protocol.ID{id}},
+	} {
+		ok, err := writeIfCurrent(context.Background(), q, targets, read, write, drop)
+		require.ErrorIs(t, err, errSaveInputs)
+		require.False(t, ok)
+	}
+	for _, targets := range []classifiedTargets{{saves: []protocol.ID{id}}, {deletes: []protocol.ID{id}}} {
+		ok, err := writeIfCurrent(context.Background(), q, targets, read, nil, nil)
+		require.ErrorIs(t, err, errSaveInputs)
+		require.False(t, ok)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	ok, err := saveIfCurrent(ctx, q, []protocol.ID{id}, read, write)
+	ok, err := writeIfCurrent(ctx, q, classifiedTargets{saves: []protocol.ID{id}}, read, write, nil)
 	require.ErrorIs(t, err, context.Canceled)
 	require.False(t, ok)
 	require.NoError(t, mock.ExpectationsWereMet())
