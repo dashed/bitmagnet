@@ -3,30 +3,40 @@
 package queue
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"os"
 	"testing"
 	"time"
 
+	"github.com/bitmagnet-io/bitmagnet/internal/app/cmd/reprocesscmd"
 	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
 	"github.com/bitmagnet-io/bitmagnet/internal/database/databasetest"
 	"github.com/bitmagnet-io/bitmagnet/internal/lazy"
+	"github.com/bitmagnet-io/bitmagnet/internal/model"
+	"github.com/bitmagnet-io/bitmagnet/internal/processor"
 	"github.com/bitmagnet-io/bitmagnet/internal/processor/batch"
 	"github.com/bitmagnet-io/bitmagnet/internal/queue/handler"
 	"github.com/stretchr/testify/require"
+	"github.com/urfave/cli/v2"
+	"go.uber.org/zap"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
 
-// batches runs the real handler over a database with four torrents.
+// batches runs the real handler over a database with older torrents.
 type batches struct {
 	db      *gorm.DB
+	dao     lazy.Lazy[*dao.Query]
 	handler handler.Handler
 	hashes  []string
 }
 
-func newBatches(t *testing.T, database string) batches {
+func newBatches(t *testing.T, database string, count int) batches {
 	t.Helper()
 
 	db, err := gorm.Open(
@@ -35,14 +45,16 @@ func newBatches(t *testing.T, database string) batches {
 	)
 	require.NoError(t, err)
 
+	pool, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, pool.Close()) })
+
 	query := dao.Use(db)
-	result := batches{db: db}
-	result.handler, err = New(Params{
-		Dao: lazy.New(func() (*dao.Query, error) { return query, nil }),
-	}).Handler.Handler.Get()
+	result := batches{db: db, dao: lazy.New(func() (*dao.Query, error) { return query, nil })}
+	result.handler, err = New(Params{Dao: result.dao}).Handler.Handler.Get()
 	require.NoError(t, err)
 
-	for i := 1; i <= 4; i++ {
+	for i := 1; i <= count; i++ {
 		result.hashes = append(result.hashes, fmt.Sprintf("%040x", i))
 		require.NoError(t, db.Exec(
 			`INSERT INTO torrents (info_hash, name, size, private, created_at, updated_at)
@@ -89,7 +101,7 @@ func (b batches) count(t *testing.T, condition string) (jobs int64) {
 // What a batch does with the page jobs of an earlier one. The histories are those of
 // docs/dev/rust-rewrite/spec/batch_queue.spock, which batch_drive.rs runs with the Rust worker.
 func TestABatchThatMeetsActiveJobs(t *testing.T) {
-	b := newBatches(t, "bitmagnet_batch_handler_test")
+	b := newBatches(t, "bitmagnet_batch_handler_test", 4)
 
 	b.request(t, time.Now())
 	require.Equal(t, b.hashes, b.waiting(t))
@@ -132,7 +144,7 @@ func TestABatchThatMeetsActiveJobs(t *testing.T) {
 
 // A batch job that runs again after its insert, because it ended before it was settled.
 func TestABatchThatMeetsItsOwnJobs(t *testing.T) {
-	b := newBatches(t, "bitmagnet_batch_handler_redo_test")
+	b := newBatches(t, "bitmagnet_batch_handler_redo_test", 4)
 	cutoff := time.Now()
 
 	for range 2 {
@@ -144,8 +156,80 @@ func TestABatchThatMeetsItsOwnJobs(t *testing.T) {
 
 // The last chunk is often empty, and then the batch ends without another job.
 func TestABatchThatFindsNothing(t *testing.T) {
-	b := newBatches(t, "bitmagnet_batch_handler_empty_test")
+	b := newBatches(t, "bitmagnet_batch_handler_empty_test", 4)
 
 	b.request(t, time.Now().AddDate(0, 0, -2))
 	require.Zero(t, b.count(t, `true`))
+}
+
+func (b batches) pending(t *testing.T, queue string) model.QueueJob {
+	t.Helper()
+
+	var job model.QueueJob
+	require.NoError(t, b.db.Select("id", "queue", "status", "priority", "payload").
+		Where("queue = ? AND status = 'pending'", queue).Take(&job).Error)
+	require.NotEmpty(t, job.ID)
+
+	return job
+}
+
+// The CLI and the recorded API requests must give the same work to the classifier.
+// The handler runs directly, so the batch itself stays pending.
+func TestReprocessPageJobs(t *testing.T) {
+	data, err := os.ReadFile("../../../../testdata/parity/queue/reprocess_children.json")
+	require.NoError(t, err)
+
+	var children []struct {
+		Name     string          `json:"name"`
+		Priority int             `json:"priority"`
+		Payload  json.RawMessage `json:"payload"`
+	}
+	require.NoError(t, json.Unmarshal(data, &children))
+
+	commands := map[string][]string{
+		"all torrents are classified again":           {"--apisDisabled"},
+		"those that never were are classified":        {"--orphans"},
+		"films and unknown ones are classified again": {"--contentType", "movie", "--contentType", "null", "--classifyMode", "rematch"},
+	}
+	require.Len(t, children, len(commands))
+
+	for _, child := range children {
+		args, known := commands[child.Name]
+		require.True(t, known, "one request per command")
+		delete(commands, child.Name)
+
+		t.Run(child.Name, func(t *testing.T) {
+			b := newBatches(t, "bitmagnet_reprocess_page", 3)
+			require.NoError(t, b.db.Exec(
+				`INSERT INTO torrent_contents (info_hash, content_type, created_at, updated_at)
+				VALUES (decode(?, 'hex'), 'movie', now(), now()), (decode(?, 'hex'), NULL, now(), now())`,
+				b.hashes[0], b.hashes[1],
+			).Error)
+
+			command, err := reprocesscmd.New(reprocesscmd.Params{Dao: b.dao, Logger: zap.NewNop().Sugar()})
+			require.NoError(t, err)
+
+			var output bytes.Buffer
+			app := cli.NewApp()
+			app.Commands = []*cli.Command{command.Command}
+			app.Writer, app.ErrWriter = &output, io.Discard
+			ctx := context.Background()
+			before := time.Now()
+			require.NoError(t, app.RunContext(ctx, append([]string{"bitmagnet", "reprocess"}, args...)))
+			require.Equal(t, "Reprocess queued!\n", output.String())
+			require.EqualValues(t, 1, b.count(t, "TRUE"))
+
+			parent := b.pending(t, batch.MessageName)
+			var params batch.MessageParams
+			require.NoError(t, json.Unmarshal([]byte(parent.Payload), &params))
+			require.WithinRange(t, params.UpdatedBefore, before, time.Now())
+			require.NoError(t, handler.Exec(ctx, b.handler, parent))
+			require.EqualValues(t, 2, b.count(t, "TRUE"))
+			require.Equal(t, parent.ID, b.pending(t, batch.MessageName).ID)
+
+			job := b.pending(t, processor.MessageName)
+			require.Equal(t, child.Priority, job.Priority, "page priority")
+			require.JSONEq(t, string(child.Payload), job.Payload, "page payload")
+		})
+	}
 }

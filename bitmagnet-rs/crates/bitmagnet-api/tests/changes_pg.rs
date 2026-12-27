@@ -12,6 +12,8 @@
 #[path = "../../bitmagnet-processor/tests/drive/mod.rs"]
 #[allow(dead_code, reason = "only a program that spock starts needs all of it")]
 mod drive;
+#[path = "../../bitmagnet-queue/tests/reprocess/mod.rs"]
+mod reprocess;
 
 use std::panic::{resume_unwind, AssertUnwindSafe};
 use std::sync::Arc;
@@ -899,26 +901,15 @@ async fn the_web_app_changes_what_it_means_to() -> Result<()> {
                  FROM torrents WHERE name IN ('torrent 1', 'torrent 2')",
             )
             .await;
-        for (wanted, priority, child) in [
-            (
-                "all torrents are classified again",
-                4,
-                json!({"ClassifierFlags": {"apis_enabled": false}, "InfoHashes": hashes(&[1, 2, 3])}),
-            ),
-            (
-                "those that never were are classified",
-                10,
-                json!({"InfoHashes": hashes(&[3])}),
-            ),
-            (
-                "films and unknown ones are classified again",
-                10,
-                json!({"ClassifyMode": 1, "InfoHashes": hashes(&[1, 2])}),
-            ),
-        ] {
-            let (request, answer) = next(wanted).await;
+        for child in reprocess::children() {
+            let (request, answer) = next(&child.name).await;
             assert_eq!(answer, json!({ "queued": true }));
-            assert_eq!(batch_child(world, &request).await, (priority, child), "{wanted}");
+            assert_eq!(
+                batch_child(world, &request).await,
+                (child.priority, child.payload),
+                "{}",
+                child.name
+            );
         }
         assert_eq!(world.rows(jobs).await, ["process_torrent_batch 3"]);
         next("all jobs are forgotten").await;

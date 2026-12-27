@@ -1,0 +1,30 @@
+[
+  {
+    "name": "all torrents are classified again",
+    "priority": 4,
+    "payload": {
+      "ClassifierFlags": { "apis_enabled": false },
+      "InfoHashes": [
+        "0000000000000000000000000000000000000001",
+        "0000000000000000000000000000000000000002",
+        "0000000000000000000000000000000000000003"
+      ]
+    }
+  },
+  {
+    "name": "those that never were are classified",
+    "priority": 10,
+    "payload": { "InfoHashes": ["0000000000000000000000000000000000000003"] }
+  },
+  {
+    "name": "films and unknown ones are classified again",
+    "priority": 10,
+    "payload": {
+      "ClassifyMode": 1,
+      "InfoHashes": [
+        "0000000000000000000000000000000000000001",
+        "0000000000000000000000000000000000000002"
+      ]
+    }
+  }
+]
