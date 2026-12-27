@@ -46,8 +46,10 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 from collections import Counter
+from datetime import datetime
 from fnmatch import fnmatchcase
 from functools import cache
 from hashlib import sha256
@@ -433,12 +435,16 @@ def its_own(suites):
             if not suite["workflowRun"] or suite["workflowRun"]["event"] in ("push", "pull_request")]
 
 
-def state_seen(suites, in_the_middle):
+def state_seen(suites, in_the_middle, state):
     """A short name for what GitHub shows. Another run, or another end of one, makes another name, and so does the next
     commit of the main line: whatever was stopped on this one is no fault then."""
     said = sorted([suite["id"], suite["status"], suite["conclusion"] or "", suite["updatedAt"]]
                   for suite in its_own(suites))
-    return sha256(json.dumps([said, in_the_middle]).encode()).hexdigest()[:16]
+    return sha256(json.dumps([said, in_the_middle, state]).encode()).hexdigest()[:16]
+
+
+def reference(commit, passed):
+    return commit + ("-ok" if passed else "-other")
 
 
 class GitHub:
@@ -447,6 +453,7 @@ class GitHub:
     def __init__(self):
         self.known, self.records, self.suites, self.shown = {}, {}, {}, {}
         self.missing_lists = set()
+        self.survey, self.references, self.expiries = set(), set(), []
 
     def overview(self, commits):
         """The status `verified` of these commits, and of the heads of all open pull requests."""
@@ -463,6 +470,7 @@ class GitHub:
             if len(suites["nodes"]) == suites["totalCount"]:
                 self.shown[commit["oid"]] = suites["nodes"]
             found[commit["oid"]] = (commit["status"] or {}).get("context") or {}
+        self.survey = {reference(commit, current.get("state") == "SUCCESS") for commit, current in found.items()}
         return found
 
     def glance(self, commit):
@@ -526,7 +534,9 @@ class GitHub:
                 if (((said[f"c{number}"] or {}).get("status") or {}).get("context") or {}).get("state") == "SUCCESS"]
 
     def has_status(self, commit):
-        return bool(self.with_status([commit]))
+        passed = bool(self.with_status([commit]))
+        self.references.add(reference(commit, passed))
+        return passed
 
     def compare(self, commit, run, checks):
         """What is wrong with the lists of the tests that the jobs of this run have run."""
@@ -540,6 +550,14 @@ class GitHub:
         if len(said["artifacts"]) != said["total_count"]:
             raise SystemExit(f"a run has {said['total_count']} artifacts, and I only see {len(said['artifacts'])}")
         lists, left_out, wrong = lists_of(checks, jobs, said["artifacts"], self.missing_lists)
+        for artifact in said["artifacts"]:
+            if artifact["id"] in lists.values():
+                # No expiry means another observation is needed at the next completion.
+                try:
+                    end = datetime.fromisoformat(artifact["expires_at"])
+                    self.expiries.append(int(end.timestamp()) if end.tzinfo else 0)
+                except (KeyError, ValueError, TypeError):
+                    self.expiries.append(0)
         return wrong or everywhere({job: zipped(number) for job, number in lists.items()}, left_out)
 
     def judge(self, commit, event, expected, only=False):
@@ -853,6 +871,8 @@ def last_seen(status):
 
 def write_status(said, commit, commits, previous=None):
     said.missing_lists.clear()
+    said.references.clear()
+    said.expiries.clear()
     if text := waits_for(said.look(commit)):
         return say(commit, "pending", text)
     if commit in commits:
@@ -860,14 +880,22 @@ def write_status(said, commit, commits, previous=None):
     else:
         wrong = said.judge(commit, "pull_request", expected_of(commit))
     in_the_middle = commit in commits[1:]
-    # What the judgement has seen, and not what is there by now.
-    seen = state_seen([suite for at in needs(commit, commits) for suite in said.look(at)], in_the_middle)
-    # A list can appear after the run ends without changing the suite. Check again on the next completion.
+    state = state_of(wrong, in_the_middle)
+    # Bind the verdict to the suites this judgement saw. A previous status can have changed since then.
+    suites = [suite for at in needs(commit, commits) for suite in said.look(at)]
+    seen = state_seen(suites, in_the_middle, state.upper())
+    # A job can still be waiting inside a completed suite. It and its list can arrive without a suite change.
     if said.missing_lists:
         seen += "-lists"
+    elif any(kind == "waiting" for kind, _ in wrong):
+        seen += "-waiting"
+    else:
+        # A previous commit that justifies skipped jobs can lose its status. A test list can expire.
+        seen += "".join("~" + ref for ref in sorted(said.references))
+        if said.expiries:
+            seen += "~" + str(min(said.expiries))
     # A workflow can be missing only because its turn hasn't come.
     order = [text for wanted in ("failed", "waiting", "missing", "absent") for kind, text in wrong if kind == wanted]
-    state = state_of(wrong, in_the_middle)
     if state == "pending" and in_the_middle:
         text = "has no complete run of its own, a later commit covers it"
     else:
@@ -907,8 +935,18 @@ def write_if_changed(said, commit, commits, status):
     if text := waits_for(said.glance(commit)):
         if (status.get("state"), status.get("description")) != ("PENDING", text):
             say(commit, "pending", text)
-    elif last_seen(status) != state_seen(suites, commit in commits[1:]):
+        return
+    seen, *conditions = last_seen(status).split("~")
+    if (seen != state_seen(suites, commit in commits[1:], status.get("state"))
+            or any(not current(said, condition) for condition in conditions)):
         write_status(said, commit, commits, status)
+
+
+def current(said, condition):
+    # Outside the survey, ask again. An expired list also needs a fresh verdict.
+    if condition.isdecimal() and len(condition) <= 12:
+        return time.time() < int(condition)
+    return condition in said.survey
 
 
 def state_of(wrong, in_the_middle):

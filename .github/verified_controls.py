@@ -1228,8 +1228,33 @@ def control_queue(folder):
         yield f"but for the next commit, and that covers it: found {found}"
     if (found := it.run()) != ({}, 1, 0):
         yield f"nothing is new after that: found {found}"
+    yield from control_prerequisite(it)
     yield from control_delayed_list(it)
     verified.answers = real
+
+
+def control_prerequisite(it):
+    """A push left out jobs on the strength of a previous commit's status."""
+    suite = it.suites[it.next][0]
+    note = {"jobs": ["proofs"], "since": it.older}
+    it.end(suite, "SUCCESS")["checkRuns"]["nodes"][0]["name"] = "which proofs have to run"
+
+    def passed(commits):
+        return [commit for commit in commits if it.status[commit]["state"] == "SUCCESS"]
+
+    with (patch.object(verified.GitHub, "record", return_value=[note]),
+          patch.object(verified.GitHub, "with_status", side_effect=passed)):
+        if (found := it.run())[0] != {"next": "success"} or found[2] != 0:
+            yield f"the earlier commit is verified: found {found}"
+        if (found := it.run()) != ({}, 1, 0):
+            yield f"the earlier status still holds: found {found}"
+        # The newer commit is judged first. The same sweep restores the older one's verdict.
+        it.status[it.older]["state"] = "PENDING"
+        if (found := it.run())[0] != {"next": "failure", "older": "success"} or found[2] != 0:
+            yield f"the earlier commit is no longer verified: found {found}"
+        if (found := it.run())[0] != {"next": "success"} or found[2] != 0:
+            yield f"the earlier verdict has been restored: found {found}"
+    it.end(suite, "SUCCESS")
 
 
 def control_delayed_list(it):
@@ -1256,18 +1281,37 @@ def control_delayed_list(it):
 
     with (patch.object(verified, "answers", answers), patch.object(verified, "zipped", str.upper),
           patch.object(verified, "everywhere", return_value=[]) as compare):
+        job = checks["nodes"][-1]
+        job.update(status="QUEUED", conclusion=None)
+        if (found := it.run())[0].get("head") != "pending" or found[2] != 0 or asked or compare.called:
+            yield f"the suite ended before the last job was visible as complete: found {found}"
+        if (found := it.run())[0] or found[2] != 0 or asked or compare.called:
+            yield f"the same job is still waiting: found {found}"
+        job.update(status="COMPLETED", conclusion="SUCCESS")
         if (found := it.run())[0].get("head") != "failure" or found[2] != 0 or compare.called:
             yield f"without a test list: found {found}"
         if (found := it.run())[0] or found[2] != 0 or compare.called or len(asked) != 2:
             yield f"another completion and still no lists: found {found}"
-        visible.append({"name": "ran-test", "id": "test", "created_at": "T2", "expired": False})
+        lifetime = {"created_at": "T2", "expired": False, "expires_at": "2101-01-01T00:00:00Z"}
+        visible.append({"name": "ran-test", "id": "test", **lifetime})
         if (found := it.run())[0] != {"head": "failure"} or found[2] != 0 or compare.called:
             yield f"only one list is missing now: found {found}"
-        visible.append({"name": "ran-pg", "id": "pg", "created_at": "T2", "expired": False})
+        visible.append({"name": "ran-pg", "id": "pg", **lifetime, "expires_at": "2100-01-01T00:00:00Z"})
         if (found := it.run())[0] != {"head": "success"} or found[2] != 0 or compare.call_count != 1:
             yield f"the lists are there and the tests pass: found {found}"
         if (found := it.run()) != ({}, 1, 0) or compare.call_count != 1:
             yield f"the next completion after that: found {found}"
+        for count, state in enumerate(("PENDING", "FAILURE"), 2):
+            it.status[it.head]["state"] = state
+            if (found := it.run())[0] != {"head": "success"} or found[2] != 0 or compare.call_count != count:
+                yield f"the same target now says {state}: found {found}"
+        with patch.object(verified.time, "time", return_value=4102444799):
+            if (found := it.run()) != ({}, 1, 0):
+                yield f"before the first known expiry: found {found}"
+        visible[-1]["expired"] = True
+        with patch.object(verified.time, "time", return_value=4102444800):
+            if (found := it.run())[0] != {"head": "failure"} or found[2] != 0 or compare.call_count != 3:
+                yield f"an expired list on an unchanged suite: found {found}"
 
 
 def control_workflows():
