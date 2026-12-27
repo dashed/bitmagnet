@@ -401,6 +401,13 @@ split succeeds. The `COMMIT` of another fails, and it succeeds at the next poll,
 is queued already. In three more, the worker's own loop is told to stop in the middle of the split.
 The queue then holds all of it or nothing, and the next worker goes on from there.
 
+Ephyra also stops the worker during a split caused by the loader's limit on sources. It varies the
+order and number of hashes, whether a hash occurs twice, and when the worker is stopped. Before
+another worker can take a job, a new connection reads the parent and every child. Everystate
+checks the parent through the stop against `WorkerLoopTrace`. The same run in Spock includes the
+children and the next worker's commits. A smaller request must still hit the limit beside a good
+torrent.
+
 The commands above run this too. Afterwards come the tests of the parts it is made of. One compares
 the reader with what `campaigns.txt` expects of the older runs in `/tmp/traces`:
 
