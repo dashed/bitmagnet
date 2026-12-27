@@ -2427,6 +2427,7 @@ proof bitmagnet_routing_tree.gets_in_while_there_is_room  Classical.choice, Quot
 proof bitmagnet_routing_tree.origin_never_gets_in         Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.put_adds_or_changes_nothing  Classical.choice, Quot.sound, propext
 
+proof bitmagnet_save_plan.a_lookup_is_whole_and_keeps_the_least_names  Classical.choice, Quot.sound, propext
 proof bitmagnet_save_plan.each_find_has_one_verdict  Classical.choice, Quot.sound, propext
 proof bitmagnet_save_plan.each_row_is_in_one_chunk   Classical.choice, Quot.sound, propext
 proof bitmagnet_save_plan.it_follows_the_rule        Classical.choice, Quot.sound, propext

@@ -175,4 +175,70 @@ theorem chunks_are_right (α : Type) : ChunksAreRight α := by
     · simp only [List.length_take, List.length_cons]; omega
     · exact ih.2 c hc
 
+def nearer (n : Name) : Option Name → Option Name
+  | none => some n
+  | some old => if n < old then some n else some old
+
+theorem LeastName.one_more {rows : List (Full × Name)} {key : Full} {old : Option Name}
+    (h : LeastName rows key old) (n : Name) :
+    LeastName ((key, n) :: rows) key (nearer n old) := by
+  cases old with
+  | none =>
+    rw [nearer, LeastName]
+    refine ⟨.head _, fun m hm => ?_⟩
+    rcases List.mem_cons.mp hm with e | earlier
+    · have eq : m = n := congrArg Prod.snd e
+      rw [eq]; exact List.le_refl n
+    · exact False.elim (h m earlier)
+  | some old =>
+    rw [LeastName] at h
+    rw [nearer]
+    by_cases smaller : n < old
+    · rw [if_pos smaller, LeastName]
+      refine ⟨.head _, fun m hm => ?_⟩
+      rcases List.mem_cons.mp hm with e | earlier
+      · have eq : m = n := congrArg Prod.snd e
+        rw [eq]; exact List.le_refl n
+      · exact List.le_trans (List.le_of_lt smaller) (h.2 m earlier)
+    · rw [if_neg smaller, LeastName]
+      refine ⟨.tail _ h.1, fun m hm => ?_⟩
+      rcases List.mem_cons.mp hm with e | earlier
+      · have eq : m = n := congrArg Prod.snd e
+        rw [eq]; exact List.not_lt.mp smaller
+      · exact h.2 m earlier
+
+theorem LeastName.other {rows : List (Full × Name)} {key full : Full} {old : Option Name}
+    (h : LeastName rows key old) (ne : key ≠ full) (n : Name) :
+    LeastName ((full, n) :: rows) key old := by
+  cases old <;> simpa [LeastName, ne] using h
+
+theorem Resolves.more {q : List Full} {seen : List (Full × Name)} {xs : List (Full × Option Name)}
+    (h : Resolves q seen xs) (unique : q.Nodup) (i : Nat) (hi : i < xs.length) (n : Name) :
+    Resolves q ((xs[i].1, n) :: seen) (xs.set i (xs[i].1, nearer n xs[i].2)) := by
+  have within : i < (xs.map Prod.fst).length := by simpa using hi
+  constructor
+  · rw [List.map_set]
+    apply Eq.trans _ h.1
+    simpa only [List.getElem_map] using List.set_getElem_self within
+  · intro p hp
+    obtain ⟨j, hj, rfl⟩ := List.getElem_of_mem hp
+    have hj' : j < xs.length := by simpa using hj
+    by_cases same : i = j
+    · subst j
+      rw [List.getElem_set_self]
+      exact LeastName.one_more (h.2 _ (List.getElem_mem hi)) n
+    · rw [List.getElem_set_ne same]
+      refine LeastName.other (h.2 _ (List.getElem_mem hj')) ?_ n
+      intro eq
+      have nd : (xs.map Prod.fst).Nodup := by rw [h.1]; exact unique
+      apply same
+      exact nd.eq_of_getElem_eq within (by simpa using hj' : j < (xs.map Prod.fst).length)
+        (by simpa only [List.getElem_map] using eq.symm)
+
+theorem Resolves.reverse {q : List Full} {seen : List (Full × Name)} {xs : List (Full × Option Name)}
+    (h : Resolves q seen.reverse xs) : Resolves q seen xs := by
+  refine ⟨h.1, ?_⟩
+  rintro ⟨k, opt⟩ member
+  cases opt <;> simpa [LeastName] using h.2 _ member
+
 end Bitmagnet.SavePlan

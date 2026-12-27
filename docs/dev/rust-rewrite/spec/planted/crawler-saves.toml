@@ -635,3 +635,13 @@ edits = [
 caught_by = [
   { program = "save_pg", test = "canonical::both_orders_keep_the_rows_and_jobs_of_each_canonical_name", message = "one classifier job for each canonical chunk" },
 ]
+
+[[bugs]]
+name = "a bad lookup erases the earlier answers"
+file = "crates/bitmagnet-dht-crawler/src/persist_torrent_worker.rs"
+edits = [
+  { old = "let Some(answer) = answer else {", new = "let Some(answer) = answer else { existing.clear();" },
+]
+caught_by = [
+  { program = "crate", test = "persist_torrent_worker::tests::only_complete_answers_choose_the_stored_names", message = "save under the selected names" },
+]
