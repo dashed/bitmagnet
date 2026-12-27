@@ -57,7 +57,7 @@ A request names from 1 to 100 torrents, as many as a page of the app can have. O
 | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------- | --------------------------------------------------------------------- |
 | the Angular app (`webui/src/environments`)                                     | the 8 queries of `graphql/queries` and the 7 mutations of `graphql/mutations` | it stays on Go, and goes with it                                      |
 | Go's health check (`internal/gql/resolvers/health_peer.go`)                    | health and workers, to the addresses in `peer_graphql_urls`                   | a Rust process in that list needs `/graphql`, or Go needs another way |
-| Rust's health check (`bitmagnet-service/src/health.rs`)                        | the same                                                                      | the same, while it asks a Go process                                  |
+| Rust's health check (`bitmagnet-service/src/health.rs`)                        | the same                                                                      | Go still answers over GraphQL. Rust peers can use [local JSON snapshots](#what-a-server-says-about-its-health). |
 | Go's shadow gate (`internal/search/graphqlshadow`), off by default             | a copy of the torrent searches that it answered, to a Rust server             | goes with the Rust GraphQL server, with its alert rules               |
 | the memory benchmark (`bench/graphql-rss`)                                     | searches, to the Rust GraphQL image                                           | goes with the image, or moves to the JSON API                         |
 | Go tests (`internal/gql`)                                                      | requests to the handler                                                       | stay with Go                                                          |
@@ -296,6 +296,24 @@ has 1.5 seconds.
 `spec/health.spock` has this as a model, and its [driver](spec/README.md#driving-the-real-health-check)
 compares the code with it. The Rust GraphQL server uses the same code. Before, it asked one server after
 the other, and an `up` that was heard once counted for ever.
+
+A Rust API can also ask other JSON servers. Set `HEALTH_PEER_JSON_URLS` to a comma-separated
+list of up to 32 complete HTTP or HTTPS addresses ending at `/api/health/local`. Leave it empty
+to ask none. An invalid address, credentials, query, fragment or other path prevents startup.
+No change to the Go peer list is needed. When both lists are set, all peers are asked concurrently.
+Each gets the existing `HEALTH_PEER_TIMEOUT`. A worker runs if any server reports it running.
+
+`GET /api/health/local` reports only this process's checks and workers. It reads the same
+PostgreSQL check as the dashboard, including the rule for an old answer. It never asks a peer
+or includes error messages. This keeps mutual subscriptions to one hop. Checks and workers each
+need distinct keys made of ASCII letters, digits, dots, hyphens or underscores. An `up` check needs
+a timestamp. The client refuses redirects, snapshots over 64 KiB, empty snapshots and
+malformed replies. A silent or invalid JSON peer makes `status_peer` down and is identified by
+its position, starting at 1.
+Clear the setting and restart to return to the existing peer configuration.
+
+The existing model and driver exercise the deadline and merge through the original GraphQL
+client. The Go comparison in `go_parity/health.rs` also exercises JSON peers and both transports together.
 
 ## How the API changes something
 
