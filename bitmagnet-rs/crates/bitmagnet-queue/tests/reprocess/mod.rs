@@ -7,6 +7,7 @@ use serde_json::Value;
 #[serde(deny_unknown_fields)]
 pub(crate) struct Child {
     pub(crate) name: String,
+    pub(crate) args: Vec<String>,
     pub(crate) priority: i32,
     pub(crate) payload: Value,
 }
@@ -17,5 +18,7 @@ pub(crate) fn children() -> [Child; 3] {
         "/../../../testdata/parity/queue/reprocess_children.json"
     );
     let text = std::fs::read_to_string(path).expect("the expected page jobs");
-    serde_json::from_str(&text).expect("three reprocess requests")
+    let children: [Child; 3] = serde_json::from_str(&text).expect("three reprocess requests");
+    assert!(children.iter().all(|child| !child.args.is_empty()));
+    children
 }

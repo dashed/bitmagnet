@@ -181,22 +181,20 @@ func TestReprocessPageJobs(t *testing.T) {
 
 	var children []struct {
 		Name     string          `json:"name"`
+		Args     []string        `json:"args"`
 		Priority int             `json:"priority"`
 		Payload  json.RawMessage `json:"payload"`
 	}
 	require.NoError(t, json.Unmarshal(data, &children))
 
-	commands := map[string][]string{
-		"all torrents are classified again":           {"--apisDisabled"},
-		"those that never were are classified":        {"--orphans"},
-		"films and unknown ones are classified again": {"--contentType", "movie", "--contentType", "null", "--classifyMode", "rematch"},
-	}
-	require.Len(t, children, len(commands))
+	require.Len(t, children, 3)
 
+	seen := make(map[string]bool)
 	for _, child := range children {
-		args, known := commands[child.Name]
-		require.True(t, known, "one request per command")
-		delete(commands, child.Name)
+		require.NotEmpty(t, child.Name)
+		require.False(t, seen[child.Name], "one request per command")
+		seen[child.Name] = true
+		require.NotEmpty(t, child.Args)
 
 		t.Run(child.Name, func(t *testing.T) {
 			b := newBatches(t, "bitmagnet_reprocess_page", 3)
@@ -215,7 +213,7 @@ func TestReprocessPageJobs(t *testing.T) {
 			app.Writer, app.ErrWriter = &output, io.Discard
 			ctx := context.Background()
 			before := time.Now()
-			require.NoError(t, app.RunContext(ctx, append([]string{"bitmagnet", "reprocess"}, args...)))
+			require.NoError(t, app.RunContext(ctx, append([]string{"bitmagnet", "reprocess"}, child.Args...)))
 			require.Equal(t, "Reprocess queued!\n", output.String())
 			require.EqualValues(t, 1, b.count(t, "TRUE"))
 

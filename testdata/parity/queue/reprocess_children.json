@@ -1,6 +1,7 @@
 [
   {
     "name": "all torrents are classified again",
+    "args": ["--apisDisabled"],
     "priority": 4,
     "payload": {
       "ClassifierFlags": { "apis_enabled": false },
@@ -13,11 +14,13 @@
   },
   {
     "name": "those that never were are classified",
+    "args": ["--orphans"],
     "priority": 10,
     "payload": { "InfoHashes": ["0000000000000000000000000000000000000003"] }
   },
   {
     "name": "films and unknown ones are classified again",
+    "args": ["--contentType", "movie", "--contentType", "null", "--classifyMode", "rematch"],
     "priority": 10,
     "payload": {
       "ClassifyMode": 1,
