@@ -276,25 +276,6 @@ impl DhtPersistTorrentWorker {
         self.config
     }
 
-    /// Construct a worker with production batching, lookup, and planner
-    /// defaults, returning a sender-free statistics handle alongside it.
-    pub fn new(
-        input: DhtPersistTorrentReceiver,
-        scrape: DhtScrapeInput,
-        other_names: DhtOtherNameBlocker,
-        lookup: Arc<dyn DhtTorrentV2Lookup>,
-        writer: Arc<DhtTorrentBatchWriter>,
-    ) -> (Self, DhtPersistTorrentWorkerStatsHandle) {
-        Self::with_config(
-            input,
-            scrape,
-            other_names,
-            lookup,
-            writer,
-            DhtPersistTorrentWorkerConfig::default(),
-        )
-    }
-
     /// Construct a worker with an explicit immutable policy.
     ///
     /// Construction starts no task and performs no collaborator call.
