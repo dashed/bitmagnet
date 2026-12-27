@@ -1289,20 +1289,21 @@ What a user is told of a deletion, a tag, a reprocess or a purge is true, a refu
 
 The hash of a deleted torrent is in the filter once the deletion is reported, whoever else writes it and whatever is killed.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-blocking/src/filter.rs`, `bitmagnet-rs/crates/bitmagnet-bloom/src/partial.rs`
-- **Programs:** `bitmagnet-processor`, `bitmagnet-dht-crawler-app`, `bitmagnet-graphql`
-- **Choke points:** `lo_put\(\$1|UPDATE (public\.)?bloom_filters|INSERT INTO (public\.)?bloom_filters` only in `bitmagnet-blocking/src/filter.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-blocking/src/deletion.rs`, `bitmagnet-rs/crates/bitmagnet-blocking/src/seen.rs`, `bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs`, `bitmagnet-rs/crates/bitmagnet-blocking/src/filter.rs`, `bitmagnet-rs/crates/bitmagnet-bloom/src/partial.rs`
+- **Programs:** `bitmagnet-api`, `bitmagnet-processor`, `bitmagnet-dht-crawler-app`, `bitmagnet-graphql`
+- **Choke points:** Semguard's rule [`deletions`](../../../bitmagnet-rs/.semguard/rules/deletions.dl); `lo_put\(\$1|UPDATE (public\.)?bloom_filters|INSERT INTO (public\.)?bloom_filters` only in `bitmagnet-blocking/src/filter.rs`
 - **Ways around it:** Go has a buffer of its own, and loses what is in it when it is killed.
-- **Now:** L1, L2, L3. The transaction that deletes a torrent writes its hash to the filter after taking the torrent locks. Nothing waits in memory.
+- **Now:** L1, L2, L3. Every Rust caller hands over its transaction to delete torrents. Only the filter can give it back to commit. Dropping it rolls the deletion back.
 - **Specification:** `docs/dev/rust-rewrite/spec/blocked_hashes.spock`, `docs/dev/rust-rewrite/spec/deletion_locks.spock`, `docs/dev/rust-rewrite/spec/shared_filter.spock`, `docs/dev/rust-rewrite/spec/stable_filter.spock`
-- **Evidence:** `model blocked_hashes::*`, `model deletion_locks::*`, `model shared_filter::*`, `driver shared_filter::*`
-- **Runs too, and counts for no level:** `generated blocked_histories`
+- **Evidence:** `model blocked_hashes::*`, `model deletion_locks::*`, `model shared_filter::*`, `driver shared_filter::*`, `generated blocked_histories`, `test filter_pg::*`, `test save_pg::blocked::a_deletion_*`
+- **Evidence from elsewhere:** `test changes_pg::a_deletion_*`: The API router handles a user's deletion through `delete_seen` and the tests check the committed rows with another connection.
 - **Refused:** L2: 19 in the same campaigns; L3: 5 in the same campaigns
+- **About the controls:** The planted `delete-jobs` edit makes the filter report success without writing. `api-changes` omits the delete or its mark. `blocked-saves` skips the check for a concurrent save.
 - **Bounds:** The filter forgets on purpose, so a hash can leave it again after some thousand others. One or two of our processes beside one of Go, and a few hashes.
-- **Missing:** For level 4: inside `bitmagnet-blocking`, a deletion that blocks nothing still compiles. The direct request and the two paths that check their rows use the same deletion statement. A direct request also looks for concurrent saves before committing.
-- **Architecture:** The statement gives back what it has deleted, as a value that only the filter takes.
-- **Way to L4:** Types for the parameter.
-- **Done when:** A deletion that doesn't block does not compile.
+- **Missing:** Go can still lose a buffered hash. Rust types cannot establish that the filter writer put the right bits on disk.
+- **Architecture:** The private deletion statement returns a `Deleted` holding the transaction and the hashes. A direct request blocks even absent hashes and rechecks for concurrent saves. A checked request blocks only the rows it deletes.
+- **Way to L4:** The filter owns the transaction until it has applied the block. The two lock steps stay in order. Other writers would need the same guarantee.
+- **Done when:** Every writer commits the deletion and the filter update together. A caller that skips the filter cannot commit.
 - **Depends on:** [#34](https://github.com/dashed/bitmagnet/issues/34), [#101](https://github.com/dashed/bitmagnet/issues/101)
 
 ### filter-cells
