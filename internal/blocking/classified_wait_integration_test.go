@@ -28,7 +28,7 @@ func TestClassifiedDeletionReadsAfterTheOrdinaryCommit(t *testing.T) {
 	all := []protocol.ID{first, ordinary, classified, kept}
 	seedTorrents(t, d.pool, all...)
 	require.NoError(t, d.m.Block(ctx, all[:1], true))
-	before := observeClassified(t, d.pool)
+	before := observeClassified(ctx, t, d.pool)
 
 	_, err := d.pool.Exec(ctx, `CREATE FUNCTION hold_flush() RETURNS trigger LANGUAGE plpgsql AS $$
 		BEGIN PERFORM pg_advisory_xact_lock(41,42); RETURN OLD; END; $$;
@@ -101,7 +101,7 @@ func TestClassifiedDeletionReadsAfterTheOrdinaryCommit(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.True(t, ok)
-	after := observeClassified(t, d.pool)
+	after := observeClassified(ctx, t, d.pool)
 	require.Equal(t, before.oid, after.oid)
 	require.Equal(t, before.objects, after.objects)
 	require.Equal(t, 3, after.deleted)

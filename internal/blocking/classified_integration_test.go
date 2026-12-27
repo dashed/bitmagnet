@@ -25,10 +25,10 @@ type classifiedState struct {
 	objects       int
 }
 
-func observeClassified(t *testing.T, pool *pgxpool.Pool) classifiedState {
+func observeClassified(ctx context.Context, t *testing.T, pool *pgxpool.Pool) classifiedState {
 	t.Helper()
 	var v classifiedState
-	err := pool.QueryRow(context.Background(), `
+	err := pool.QueryRow(ctx, `
         SELECT (SELECT count(*) FROM torrents),(SELECT count(*) FROM deleted_torrents),
           coalesce((SELECT oid::bigint FROM bloom_filters WHERE key='blocked_torrents'),0),
           coalesce((SELECT encode(sha256(lo_get(oid)),'hex') FROM bloom_filters
@@ -58,7 +58,7 @@ func (d classificationDB) apply(t *testing.T, after func(*sql.Tx) error, hashes 
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	before := observeClassified(t, d.pool)
+	before := observeClassified(ctx, t, d.pool)
 
 	return WithClassifiedDeletion(d.m, func(remove DeleteHeld) (bool, error) {
 		tx, err := d.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
@@ -69,7 +69,7 @@ func (d classificationDB) apply(t *testing.T, after func(*sql.Tx) error, hashes 
 		if err := remove(ctx, tx, hashes); err != nil {
 			return false, err
 		}
-		require.Equal(t, before, observeClassified(t, d.pool), "the classified write escaped its transaction")
+		require.Equal(t, before, observeClassified(ctx, t, d.pool), "the classified write escaped its transaction")
 		if after != nil {
 			return false, after(tx)
 		}
@@ -88,11 +88,11 @@ func TestClassifiedDeletionCommitsWithTheFilter(t *testing.T) {
 	requireAllowed(t, d.m, all, all)
 	require.NoError(t, d.m.Block(ctx, []protocol.ID{buffered}, false))
 	timer := d.m.lastFlushedAt
-	before := observeClassified(t, d.pool)
+	before := observeClassified(ctx, t, d.pool)
 	ok, err := d.apply(t, nil, first)
 	require.NoError(t, err)
 	require.True(t, ok)
-	state := observeClassified(t, d.pool)
+	state := observeClassified(ctx, t, d.pool)
 	require.Equal(t, 3, state.live)
 	require.Equal(t, 1, state.deleted)
 	require.Positive(t, state.oid)
@@ -108,7 +108,7 @@ func TestClassifiedDeletionCommitsWithTheFilter(t *testing.T) {
 	require.Len(t, d.m.buffer, 1)
 	requireAllowed(t, d.m, all, []protocol.ID{later, kept})
 	requireAllowed(t, newTestManager(d.pool), all, []protocol.ID{later, buffered, kept})
-	require.Equal(t, state, observeClassified(t, d.pool))
+	require.Equal(t, state, observeClassified(ctx, t, d.pool))
 
 	// A different manager updates the same object. The next classified
 	// save must not use a stale cached filter to overwrite its addition.
@@ -117,7 +117,7 @@ func TestClassifiedDeletionCommitsWithTheFilter(t *testing.T) {
 	ok, err = d.apply(t, nil, later)
 	require.NoError(t, err)
 	require.True(t, ok)
-	second := observeClassified(t, d.pool)
+	second := observeClassified(ctx, t, d.pool)
 	require.Equal(t, 2, second.live)
 	require.Equal(t, 2, second.deleted)
 	require.Equal(t, state.oid, second.oid)
@@ -145,12 +145,12 @@ func TestClassifiedDeletionDoesNotOutliveItsBatch(t *testing.T) {
         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_classified()`)
 	require.NoError(t, err)
 	requireAllowed(t, d.m, ids, ids)
-	before := observeClassified(t, d.pool)
+	before := observeClassified(ctx, t, d.pool)
 	ok, err := d.apply(t, nil, target)
 	require.ErrorContains(t, err, "rejected at commit")
 	require.False(t, ok)
 	require.Empty(t, d.m.buffer)
-	require.Equal(t, before, observeClassified(t, d.pool))
+	require.Equal(t, before, observeClassified(ctx, t, d.pool))
 	_, err = d.pool.Exec(ctx, `DROP TRIGGER refuse_classified ON torrents;
         UPDATE torrents SET name='replacement'`)
 	require.NoError(t, err)
@@ -158,12 +158,12 @@ func TestClassifiedDeletionDoesNotOutliveItsBatch(t *testing.T) {
 	require.Equal(t, ids, torrentsIn(t, d.pool))
 	requireAllowed(t, d.m, ids, ids)
 	requireAllowed(t, newTestManager(d.pool), ids, ids)
-	require.Equal(t, before, observeClassified(t, d.pool))
+	require.Equal(t, before, observeClassified(ctx, t, d.pool))
 
 	ok, err = d.apply(t, nil, target, target)
 	require.ErrorContains(t, err, "incomplete classified deletion")
 	require.False(t, ok)
-	require.Equal(t, before, observeClassified(t, d.pool))
+	require.Equal(t, before, observeClassified(ctx, t, d.pool))
 	// The test knows the transaction committed. Hide the receipt from the
 	// cache owner to exercise its uncertain outcome.
 	lost := errors.New("test hid commit reply")
@@ -175,7 +175,7 @@ func TestClassifiedDeletionDoesNotOutliveItsBatch(t *testing.T) {
 	require.False(t, ok)
 	require.Empty(t, d.m.buffer)
 	requireAllowed(t, d.m, ids, []protocol.ID{other})
-	after := observeClassified(t, d.pool)
+	after := observeClassified(ctx, t, d.pool)
 	require.Equal(t, 1, after.live)
 	require.Equal(t, 1, after.deleted)
 	require.Equal(t, before.objects+1, after.objects)
@@ -185,22 +185,23 @@ func TestClassifiedDeletionDoesNotOutliveItsBatch(t *testing.T) {
 	seedTorrents(t, d.pool, target)
 	require.NoError(t, d.m.Flush(ctx))
 	require.Equal(t, ids, torrentsIn(t, d.pool))
-	require.Equal(t, after.digest, observeClassified(t, d.pool).digest)
+	require.Equal(t, after.digest, observeClassified(ctx, t, d.pool).digest)
 }
 
 func TestClassifiedDeletionRejectsADamagedObject(t *testing.T) {
 	d := newClassificationDB(t)
+	ctx := context.Background()
 	target := testHash(31)
 	seedTorrents(t, d.pool, target)
-	_, err := d.pool.Exec(context.Background(), `INSERT INTO bloom_filters (key,oid,created_at,updated_at)
+	_, err := d.pool.Exec(ctx, `INSERT INTO bloom_filters (key,oid,created_at,updated_at)
         VALUES ('blocked_torrents',lo_from_bytea(0,'removed'),now(),now())`)
 	require.NoError(t, err)
-	before := observeClassified(t, d.pool)
+	before := observeClassified(ctx, t, d.pool)
 	ok, err := d.apply(t, nil, target)
 	require.ErrorContains(t, err, "unexpected stored block filter format")
 	require.False(t, ok)
 	require.Empty(t, d.m.buffer)
-	require.Equal(t, before, observeClassified(t, d.pool))
+	require.Equal(t, before, observeClassified(ctx, t, d.pool))
 	require.Equal(t, []protocol.ID{target}, torrentsIn(t, d.pool))
 }
 
