@@ -11,12 +11,13 @@ use bitmagnet_blocking::{input_versions, InputVersion};
 use bitmagnet_content_search::{
     CONTENT_ATTRIBUTES_SQL, CONTENT_COLLECTIONS_SQL, CONTENT_COLLECTION_LINKS_SQL,
 };
+use bitmagnet_db::BoundedError;
 use bitmagnet_model::{Content, ContentAttribute, ContentCollection, InfoHash};
 use bitmagnet_queue::{ProcessTorrentParams, ProtocolId};
 use futures::TryStreamExt;
 use sqlx::{PgConnection, PgPool, Row};
 
-use crate::load::{load_torrents_in, HintAdmission, LoadError};
+use crate::load::{load_torrents_in, snapshot, HintAdmission, LoadError};
 use crate::{ContentPersistenceKey, LoadedTorrent, TorrentSnapshot, TorrentSourceSnapshot};
 
 const MAX_REQUESTED_TORRENTS: usize = 100;
@@ -96,13 +97,12 @@ pub async fn load_writer_torrents(
     pool: &PgPool,
     params: &ProcessTorrentParams,
 ) -> Result<Vec<WriterLoadedTorrent>, WriterLoadError> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *tx)
+    let (loaded, snapshot) = snapshot(pool)
+        .await?
+        .work(async |mut open| load_writer_torrents_in(&mut open, params).await)
         .await?;
-    let result = load_writer_torrents_in(&mut tx, params).await?;
-    tx.commit().await?;
-    Ok(result)
+    snapshot.end().await?;
+    Ok(loaded)
 }
 
 async fn load_writer_torrents_in(
@@ -769,6 +769,12 @@ pub enum WriterLoadError {
         content_key: String,
         collection_key: String,
     },
+}
+
+impl From<BoundedError> for WriterLoadError {
+    fn from(error: BoundedError) -> Self {
+        Self::Database(error.into())
+    }
 }
 
 #[cfg(test)]

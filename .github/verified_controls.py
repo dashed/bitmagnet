@@ -4,11 +4,16 @@ import json
 import py_compile
 import re
 import tempfile
-from io import BytesIO
+from contextlib import redirect_stdout
+from io import BytesIO, StringIO
 from pathlib import Path
+from subprocess import CalledProcessError
+from unittest.mock import patch
 from zipfile import ZipFile
 
 import verified
+from by_hand import asked, by_hand as jobs_by_hand, chosen, condition
+from changed import ALL as IMAGES
 from verified import WORKFLOWS, git, judge, judge_head, judge_line, names, needed_by, replaced, triggers
 
 COMMIT, OTHER = "a" * 40, "b" * 40
@@ -404,6 +409,7 @@ FAULTS = [
 def control_judge():
     lists, verified.COUNTS = verified.COUNTS, {"rust.yml": {"clippy", "test"}}
     yield from control_faults()
+    yield from control_started_by_hand()
     verified.COUNTS = lists
     # The jobs of a matrix, of which each has its own name.
     run = {"status": "queued", "conclusion": None}
@@ -414,6 +420,25 @@ def control_judge():
         jobs = verified.spare("ghcr.yml", "push")
         if (verified.without(jobs, "ghcr.yml", "push", run, checks)[0]["status"] == "completed") != expected:
             yield f"only the images {jobs} are there: expected {expected}"
+
+
+def control_started_by_hand():
+    """A run that somebody has started changes no answer, whatever it says and whatever its file is. by-hand.yml runs
+    the jobs of rust.yml, so its lists of tests and its names of jobs look like those that count."""
+    for fault, event, _ in FAULTS:
+        for path in (RUST, WORKFLOWS + "by-hand.yml"):
+            for end in ("success", "failure", "cancelled", None):
+                for inside in ("", "by hand / "):
+                    world = World(event)
+                    if fault:
+                        fault(world)
+                    before, compared = world.wrong(), world.compared
+                    world.run(900, path, {inside + job: end for job in ("clippy", "test", PUBLISH)}, conclusion=end,
+                              event="workflow_dispatch", status="completed" if end else "in_progress")
+                    world.records[world.check(f"{inside}clippy", 900)["id"]] = [{"jobs": ["test"], "since": OTHER}]
+                    if (after := world.wrong()) != before or world.compared != 2 * compared:
+                        yield (f"{fault and fault.__name__}, {event}, and {path} by hand ends with {end}: "
+                               f"expected {before}, found {after}")
 
 
 def control_faults():
@@ -1042,6 +1067,270 @@ def control_line(folder):
             yield f"{what}: expected {expected}, found {found}"
 
 
+class Queue:
+    """What GitHub shows about two commits of the main line and the head of a pull request, and what it is asked."""
+
+    def __init__(self, folder):
+        repository = Repository(folder)
+        git("remote", "add", "origin", folder)
+        files = {f".github__workflows__{name}_yml": workflow(paths) for name, paths in (
+            ("always", ""), ("code", '    paths:\n      - "code/**"\n'))}
+        first = repository.commit()
+        self.older = repository.commit(code__x="1", **files)
+        self.tip = repository.commit(notes="1")
+        repository.push()
+        git("switch", "-q", "-c", "branch")
+        self.head = repository.commit(notes="2")
+        self.quiet = repository.commit(notes="3")
+        self.suites = {self.older: [self.suite("always"), self.suite("code")], self.tip: [self.suite("always")],
+                       self.head: [self.suite("always", "pull_request"), self.suite("code", "pull_request")],
+                       self.quiet: [], first: []}
+        self.status, self.asked, self.wrote, self.more, self.pulls = {}, 0, {}, 0, 2
+        self.after_the_look = self.before = lambda *_: None
+        self.next, self.repository = None, repository
+
+    made = 0
+
+    def goes_on(self):
+        """Another commit on the main line."""
+        git("switch", "-q", "line")
+        self.next = self.repository.commit(notes="4")
+        self.repository.push()
+        self.suites[self.next] = [self.suite("always")]
+
+    def suite(self, name, event="push", conclusion="SUCCESS"):
+        self.made += 1
+        suite = {"id": self.made, "databaseId": self.made, "workflowRun": {
+            "databaseId": self.made, "event": event, "createdAt": "2027-01-01T00:00:00Z", "workflow": {"name": name},
+            "file": {"path": f"{WORKFLOWS}{name}.yml"}}}
+        return self.end(suite, conclusion)
+
+    def end(self, suite, conclusion):
+        """Or it runs again, without a conclusion."""
+        self.made += 1
+        ended = {"status": "COMPLETED" if conclusion else "QUEUED", "conclusion": conclusion}
+        suite.update(updatedAt=f"T{self.made}", checkRuns={"totalCount": 1, "nodes": [
+            {"id": self.made, "name": "job", "startedAt": "T", "completedAt": "T", **ended}]}, **ended)
+        return suite
+
+    def answers(self, *words):
+        self.asked += 1
+        said = dict(word.split("=", 1) for word in words if "=" in word)
+        if words[-1].startswith(f"{verified.GITHUB}/statuses/"):
+            commit = words[-1].rpartition("/")[2]
+            self.wrote[commit] = said["state"]
+            self.status[commit] = {"state": said["state"].upper(), "description": said["description"],
+                                   "targetUrl": said["target_url"]}
+            return [{}]
+        if "suite" in said:  # Whether its limit has ended a job. None has here.
+            return [{"data": {"node": {"checkRuns": {"nodes": []}}}}]
+        if commit := said.get("commit"):
+            self.before(commit)
+            # As it is now, whatever happens to it later.
+            suites = json.loads(json.dumps(self.suites[commit]))
+            self.after_the_look(commit)
+            return [{"data": {"repository": {"object": {"checkSuites": {"nodes": suites}}}}}]
+        shown = {commit: {"oid": commit, "status": self.status.get(commit) and {"context": self.status[commit]},
+                          "checkSuites": {"nodes": suites, "totalCount": len(suites)}}
+                 for commit, suites in self.suites.items()}
+        shown[self.tip]["checkSuites"]["totalCount"] += self.more
+        pulls = [{"commits": {"nodes": [{"commit": shown[commit]}]}} for commit in (self.head, self.quiet)]
+        asked = dict(re.findall(r'(c\d+): object\(oid: "(\w+)"\)', said["query"]))
+        return [{"data": {"repository": {**{number: shown[commit] for number, commit in asked.items()},
+                                         "pullRequests": {"totalCount": self.pulls, "nodes": pulls}}}}]
+
+    def run(self):
+        """One run of verified.yml: which status it has written, how many questions it had, and how it ended."""
+        self.asked, self.wrote = 0, {}
+        with redirect_stdout(StringIO()):
+            try:
+                code = verified.main(["status"])
+            except (SystemExit, CalledProcessError) as error:
+                code = str(getattr(error, "stderr", None) or error)
+        called = {self.older: "older", self.tip: "tip", self.head: "head", self.next: "next"}
+        return {called.get(commit, commit): state for commit, state in self.wrote.items()}, self.asked, code
+
+
+def control_queue(folder):
+    """GitHub drops most runs of verified.yml. The next one has to write what they would have written."""
+    it, real = Queue(folder), verified.answers
+    verified.answers = it.answers
+    (always, code), (tip,), (head, _) = (it.suites[commit] for commit in (it.older, it.tip, it.head))
+
+    def refuses(why):
+        def refuse(commit):
+            if commit == it.head:
+                raise CalledProcessError(1, ["gh"], stderr=why)
+        return refuse
+
+    def steps():
+        yield "everything has ended", {"older": "success", "tip": "success", "head": "success"}
+        yield "nothing is new", {}
+        it.end(head, None)
+        yield "it runs again", {"head": "pending"}
+        yield "it still runs", {}
+        it.end(head, "SUCCESS")
+        it.before = lambda commit: commit == it.head and it.end(head, None)
+        yield "it runs again between the overview and the details", {}
+        it.before = lambda _: None
+        it.end(head, "FAILURE")
+        yield "it has failed", {"head": "failure"}
+        it.end(head, None), it.end(head, "SUCCESS")
+        yield "it has run again and ended, and no run has seen that it ran", {"head": "success"}
+        it.end(head, "SUCCESS")
+        it.after_the_look = lambda commit: commit == it.head and it.end(head, "FAILURE")
+        yield "it fails after this run has looked", {"head": "success"}
+        it.after_the_look = lambda _: None
+        yield "so the next one sees that", {"head": "failure"}
+        it.end(code, "FAILURE")
+        yield "the tip rests on an older run, and that has failed", {"older": "failure", "tip": "failure"}
+        it.end(code, None)
+        yield "that one runs again", {"older": "pending", "tip": "pending"}
+        it.end(code, "SUCCESS")
+        yield "and passes", {"older": "success", "tip": "success"}
+        it.suites[it.tip].append(it.suite("verified", "workflow_run", None))
+        it.suites[it.tip].append(it.suite("always", "schedule", "FAILURE"))
+        yield "a run that is not about the commit", {}
+        it.end(head, None), it.end(tip, None), it.end(always, "SUCCESS")
+        yield "three at once", {"older": "success", "tip": "pending", "head": "pending"}
+        it.end(head, "SUCCESS"), it.end(tip, "SUCCESS")
+        yield "two at once", {"tip": "success", "head": "success"}
+        it.suites[it.head].append({**it.suite("CodeQL", conclusion="FAILURE"), "workflowRun": None})
+        yield "CodeQL has found something, which is no run of a workflow", {"head": "failure"}
+        it.suites[it.head].pop()
+        yield "and that is gone", {"head": "success"}
+
+    for what, expected in steps():
+        if (found := it.run())[0] != expected or found[2] != 0:
+            yield f"when {what}: expected {expected}, found {found}"
+    if (found := it.run()) != ({}, 1, 0):
+        yield f"without anything new there is one question: found {found}"
+    it.more = 70
+    if (found := it.run()) != ({}, 2, 0):
+        yield f"not all runs of the tip fit into the answer: found {found}"
+    it.more = 0
+    it.end(tip, "FAILURE"), it.end(head, "FAILURE"), it.end(code, "FAILURE")
+    it.before = refuses("GitHub is down")
+    if (found := it.run()) != ({"tip": "failure", "older": "failure"}, found[1], 2):
+        yield f"no answer about one commit: found {found}"
+    it.before = lambda _: None
+    if (found := it.run()[0]) != {"head": "failure"}:
+        yield f"the run after that: found {found}"
+    it.end(tip, "SUCCESS"), it.end(head, "SUCCESS")
+    it.before = lambda _: refuses("HTTP 403: API rate limit exceeded")(it.head)
+    if (found := it.run()) != ({}, 2, "HTTP 403: API rate limit exceeded"):
+        yield f"at a limit the run ends at once, and says so: found {found}"
+    it.pulls = 101
+    if (found := it.run())[0] or "101 pull requests" not in str(found[2]):
+        yield f"more pull requests than one answer has: found {found}"
+    it.pulls, it.before = 2, lambda _: None
+    it.end(code, "SUCCESS"), it.run(), it.end(tip, "CANCELLED")
+    if (found := it.run()[0]) != {"tip": "failure"}:
+        yield f"the run of the tip is stopped: found {found}"
+    it.goes_on()
+    if (found := it.run()[0]) != {"next": "success", "tip": "pending"}:
+        yield f"but for the next commit, and that covers it: found {found}"
+    if (found := it.run()) != ({}, 1, 0):
+        yield f"nothing is new after that: found {found}"
+    yield from control_prerequisite(it)
+    yield from control_delayed_list(it)
+    verified.answers = real
+
+
+def control_prerequisite(it):
+    """A push left out jobs on the strength of a previous commit's status."""
+    suite = it.suites[it.next][0]
+    note = {"jobs": ["proofs"], "since": it.older}
+    it.end(suite, "SUCCESS")["checkRuns"]["nodes"][0]["name"] = "which proofs have to run"
+
+    def passed(commits):
+        return [commit for commit in commits if it.status[commit]["state"] == "SUCCESS"]
+
+    with (patch.object(verified.GitHub, "record", return_value=[note]),
+          patch.object(verified.GitHub, "with_status", side_effect=passed)):
+        if (found := it.run())[0] != {"next": "success"} or found[2] != 0:
+            yield f"the earlier commit is verified: found {found}"
+        if (found := it.run()) != ({}, 1, 0):
+            yield f"the earlier status still holds: found {found}"
+        # The newer commit is judged first. The same sweep restores the older one's verdict.
+        it.status[it.older]["state"] = "PENDING"
+        if (found := it.run())[0] != {"next": "failure", "older": "success"} or found[2] != 0:
+            yield f"the earlier commit is no longer verified: found {found}"
+        if (found := it.run())[0] != {"next": "success"} or found[2] != 0:
+            yield f"the earlier verdict has been restored: found {found}"
+    it.end(suite, "SUCCESS")
+
+
+def control_delayed_list(it):
+    """The tests ran but one list is not visible yet. No suite changes when it arrives."""
+    text = "on:\n  pull_request:\njobs:\n"
+    for job in ("test", "pg"):
+        text += f"  {job}:\n    name: {job}\n    steps:\n          name: ran-{job}\n"
+    it.next = it.repository.commit(**{".github__workflows__rust_yml": text})
+    it.suites[it.next] = [it.suite("always")]
+    it.repository.push()
+    git("switch", "-q", "-c", "later")
+    it.head = it.repository.commit(notes="5")
+    it.suites[it.head] = [it.suite(name, "pull_request") for name in ("always", "code", "rust")]
+    checks = it.suites[it.head][-1]["checkRuns"]
+    checks["nodes"] = [dict(checks["nodes"][0], name=job, id=i) for i, job in enumerate(("test", "pg"), 1)]
+    checks["totalCount"] = 2
+    visible, asked, notices = [], [], []
+
+    def answers(*words):
+        if f"suite={it.suites[it.head][-1]['id']}" in words and notices:
+            seen = dict(decider, annotations={"nodes": notices})
+            return [{"data": {"node": {"checkRuns": {"nodes": [seen]}}}}]
+        if "/artifacts?" in words[-1]:
+            asked.append(words[-1])
+            return [{"artifacts": visible, "total_count": len(visible)}]
+        return it.answers(*words)
+
+    with (patch.object(verified, "answers", answers), patch.object(verified, "zipped", str.upper),
+          patch.object(verified, "everywhere", return_value=[]) as compare):
+        # First no jobs, then the job that decides what to skip, without its notice.
+        jobs = checks["nodes"]
+        checks.update(nodes=[], totalCount=0)
+        if (found := it.run())[0].get("head") != "failure" or found[2] != 0 or asked or compare.called:
+            yield f"no job details yet: found {found}"
+        decider = dict(jobs[0], name="which images have changed", id=3)
+        checks.update(nodes=[decider, *jobs], totalCount=3)
+        if (found := it.run())[0].get("head") != "failure" or found[2] != 0 or asked or compare.called:
+            yield f"the reason for skipping has not arrived: found {found}"
+        notices.append({"title": verified.RECORD, "message": '{"jobs": [], "since": null}'})
+        job = checks["nodes"][-1]
+        job.update(status="QUEUED", conclusion=None)
+        if (found := it.run())[0].get("head") != "pending" or found[2] != 0 or asked or compare.called:
+            yield f"the suite ended before the last job was visible as complete: found {found}"
+        if (found := it.run())[0] or found[2] != 0 or asked or compare.called:
+            yield f"the same job is still waiting: found {found}"
+        job.update(status="COMPLETED", conclusion="SUCCESS")
+        if (found := it.run())[0].get("head") != "failure" or found[2] != 0 or compare.called:
+            yield f"without a test list: found {found}"
+        if (found := it.run())[0] or found[2] != 0 or compare.called or len(asked) != 2:
+            yield f"another completion and still no lists: found {found}"
+        lifetime = {"created_at": "T2", "expired": False, "expires_at": "2101-01-01T00:00:00Z"}
+        visible.append({"name": "ran-test", "id": "test", **lifetime})
+        if (found := it.run())[0] != {"head": "failure"} or found[2] != 0 or compare.called:
+            yield f"only one list is missing now: found {found}"
+        visible.append({"name": "ran-pg", "id": "pg", **lifetime, "expires_at": "2100-01-01T00:00:00Z"})
+        if (found := it.run())[0] != {"head": "success"} or found[2] != 0 or compare.call_count != 1:
+            yield f"the lists are there and the tests pass: found {found}"
+        if (found := it.run()) != ({}, 1, 0) or compare.call_count != 1:
+            yield f"the next completion after that: found {found}"
+        for count, state in enumerate(("PENDING", "FAILURE"), 2):
+            it.status[it.head]["state"] = state
+            if (found := it.run())[0] != {"head": "success"} or found[2] != 0 or compare.call_count != count:
+                yield f"the same target now says {state}: found {found}"
+        with patch.object(verified.time, "time", return_value=4102444799):
+            if (found := it.run()) != ({}, 1, 0):
+                yield f"before the first known expiry: found {found}"
+        visible[-1]["expired"] = True
+        with patch.object(verified.time, "time", return_value=4102444800):
+            if (found := it.run())[0] != {"head": "failure"} or found[2] != 0 or compare.call_count != 3:
+                yield f"an expired list on an unchanged suite: found {found}"
+
+
 def control_workflows():
     """What is written down here about the workflows still has to be so."""
     text = (verified.ROOT / WORKFLOWS / verified.LISTS).read_text()
@@ -1051,7 +1340,7 @@ def control_workflows():
     if with_list != (needed := {job for job, part in runs.items() if re.search(
             r"campaigns\.py (start|ignored)\b", part)}):
         yield f"rust.yml: these jobs run tests and upload no list, or the other way round: {with_list ^ needed}"
-    if may_skip := {job for job in with_list if re.search(r"(?m)^    if:", runs[job])} ^ verified.LEFT_OUT.keys():
+    if may_skip := {job for job in with_list if condition(runs[job]) != asked(job)} ^ verified.LEFT_OUT.keys():
         yield f"LEFT_OUT is not what a pull request can leave out: {may_skip}"
     for job, binary in verified.LEFT_OUT.items():
         if f" --test {binary} " not in runs[job]:
@@ -1065,8 +1354,7 @@ def control_workflows():
                 continue
             if re.search(r"changed\.py (jobs|images|proofs)\b", part):
                 asks.add(called[job[1]])
-            condition = re.search(r"(?m)^    if:(.*(?:\n      .*)*)", part)
-            if condition and re.search(r"github\.(event_name|ref)\b", condition[1]):
+            if re.search(r"github\.(event_name|ref)\b", condition(part)):
                 elsewhere.add(called[job[1]])
             if "docker buildx imagetools " in part:
                 publishes[path.name] = called[job[1]]
@@ -1092,10 +1380,21 @@ def control_workflows():
     if elsewhere != verified.ELSEWHERE.keys():
         yield f"ELSEWHERE is not what depends on the event: {elsewhere ^ verified.ELSEWHERE.keys()}"
     yield from wrong_by_hand((verified.ROOT / WORKFLOWS / "compile.yml").read_text(), runs)
+    yield from wrong_jobs_by_hand(*((verified.ROOT / WORKFLOWS / name).read_text() for name in BY_HAND))
     waits = (verified.ROOT / WORKFLOWS / "verified.yml").read_text().partition("types:")[0]
     own = re.findall(r"(?m)^      - (.+)$", waits)
     if set(own) != listed:
         yield f"verified.yml does not wait for the same workflows: {set(own) ^ listed}"
+    text = (verified.ROOT / WORKFLOWS / "verified.yml").read_text()
+    if not re.search(r"(?m)^concurrency:\n  group: [\w-]+\n  cancel-in-progress: false\n", text):
+        yield "verified.yml: one run for all commits at a time, and no other one takes its turn"
+    if re.search(r"(?m)^ +(- )?if:", text):
+        yield "verified.yml: a run that does nothing can take the place of one that is needed"
+    triggers = text.partition("\non:\n")[2].partition("\npermissions:\n")[0]
+    if not re.fullmatch(r"  workflow_run:\n    workflows:\n(?:      - .+\n)+    types: \[completed\]\n", triggers):
+        yield "verified.yml: only completed workflows start the queue"
+    if len(own) != len(listed) or text.count("- run: .github/verified.py status\n") != 1:
+        yield "verified.yml: each completion has one trigger and each run judges all commits"
     for path in ("rust.yml", "proofs.yml", "ghcr.yml", "schema-migrator.yml", "semguard.yml", "checks.yml"):
         text = (verified.ROOT / WORKFLOWS / path).read_text()
         group = re.search(r"(?m)^concurrency:\n(?:  #.*\n)*  group: (.+)$", text)
@@ -1111,20 +1410,74 @@ def wrong_by_hand(text, needed):
 
     if re.findall(r"(?m)^  (\w+):", text.partition("\non:\n")[2].partition("\n\n")[0]) != ["workflow_dispatch"]:
         yield "compile.yml: only somebody may start it, because a run by hand is evidence for nothing"
-    for part in re.split(r"(?m)^(?=  [\w-]+:\s*$)", text.partition("\njobs:\n")[2])[1:]:
-        job = part.split(":")[0].strip()
+    for job, part in jobs_of(text).items():
         if job not in needed or setup(part) != setup(needed[job])[:len(setup(part))]:
             yield f"compile.yml: {job} has another toolchain or other actions than in rust.yml, and finds no cache"
         if re.findall(r"save-if: (.*)", part) != ["false"]:
             yield f"compile.yml: {job} must not save a cache"
 
 
+def jobs_of(text):
+    parts = re.split(r"(?m)^(?=  [\w-]+:\s*$)", text.partition("\njobs:\n")[2])
+    return {part.split(":")[0].strip(): part for part in parts[1:]}
+
+
+def with_cache(part):
+    """A job, with the steps of our own actions in place of those that bring a cache with them."""
+    def steps(uses):
+        text = (verified.ROOT / ".github/actions" / uses[1] / "action.yml").read_text()
+        return re.sub(r"(?m)^(?=.)", "  ", text.partition("\n  steps:\n")[2]) if "rust-cache@" in text else uses[0]
+
+    return re.sub(r"(?m)^      - uses: \./\.github/actions/([\w-]+)\n", steps, part)
+
+
+def wrong_shared(jobs, savers):
+    """Each job with a `shared-key` reads what the job of that name saves in rust.yml. A difference in the toolchain or
+    in the settings for dependencies makes another key, and then the job compiles everything without a word."""
+    def settings(part):
+        before = part.partition("uses: Swatinem/rust-cache@")[0]
+        # A variable of one step alone isn't there when the key is made.
+        return re.findall(r"(?m)^ {6}(RUSTUP_TOOLCHAIN: .*|- uses: (?:dtolnay/rust-toolchain@.*|"
+                          r"\./\.github/actions/optimised-dependencies))$", before)
+
+    for name, part in jobs.items():
+        part = with_cache(part)
+        if not (key := re.search(r"(?m)^ +shared-key: (.*)$", part)):
+            continue
+        saver = savers.get(key[1], "")
+        if "shared-key" in saver or "save-if: ${{ github.event_name == 'push' }}" not in saver:
+            yield f"{name}: no job {key[1]} saves a cache"
+        elif settings(part) != settings(saver):
+            yield f"{name}: has other settings than {key[1]}, and doesn't find its cache"
+        if re.findall(r"save-if: (.*)", part) != ["false"]:
+            yield f"{name}: must not save a cache with the name of another one"
+
+
+def control_shared():
+    """Whether `wrong_shared` sees each of these, in a job that has everything."""
+    texts = {path.name: path.read_text() for path in (verified.ROOT / WORKFLOWS).glob("*.yml")}
+    savers = jobs_of(texts[verified.LISTS])
+    for name, text in texts.items():
+        yield from (f"{name}, {wrong}" for wrong in wrong_shared(jobs_of(text), savers))
+    if "shared-key: test-pg" not in with_cache(savers["crawler-network"]):
+        yield "crawler-network: nobody looks at the cache in the action whole-crawlers"
+    good = savers["stores-pg"]
+    for before, after in (("shared-key: drive-pg", "shared-key: nobody"), ("shared-key: drive-pg", "shared-key: lean"),
+                          ("shared-key: drive-pg", "shared-key: clippy"), ("save-if: false", "save-if: true"),
+                          ("          save-if: false\n", ""), ("rust-toolchain@", "rust-toolchain@9"),
+                          ('      RUSTUP_TOOLCHAIN: "', '      RUSTUP_TOOLCHAIN: "9'),
+                          ('      RUSTUP_TOOLCHAIN: "', '          RUSTUP_TOOLCHAIN: "'),
+                          ("      - uses: ./.github/actions/optimised-dependencies\n", "")):
+        if before not in good or not list(wrong_shared({"it": good.replace(before, after, 1)}, savers)):
+            yield f"a shared cache: nobody notices `{after.strip() or 'nothing'}` instead of `{before.strip()}`"
+
+
 def control_by_hand():
     """Whether `wrong_by_hand` sees each of these."""
+    yield from control_shared()
     folder = verified.ROOT / WORKFLOWS
     text = (folder / "compile.yml").read_text()
-    parts = re.split(r"(?m)^(?=  [\w-]+:\s*$)", (folder / verified.LISTS).read_text().partition("\njobs:\n")[2])
-    needed = {part.split(":")[0].strip(): part for part in parts}
+    needed = jobs_of((folder / verified.LISTS).read_text())
     for before, after in (("  workflow_dispatch:\n", "  push:\n  workflow_dispatch:\n"),
                           ("save-if: false", "save-if: true"), ("          save-if: false\n", ""),
                           ("rust-toolchain@", "rust-toolchain@9"),
@@ -1132,6 +1485,102 @@ def control_by_hand():
                           ("      - uses: ./.github/actions/optimised-dependencies\n", "")):
         if before not in text or not list(wrong_by_hand(text.replace(before, after, 1), needed)):
             yield f"compile.yml: nobody notices `{after.strip() or 'nothing'}` instead of `{before.strip()}`"
+
+
+# Which workflow starts the jobs of the other.
+BY_HAND = "by-hand.yml", verified.LISTS
+
+
+def rights(text):
+    """What each `permissions:` of a workflow allows, as pairs."""
+    return {(name, level) for block in re.findall(r"(?m)^ *permissions:\n((?:\s+(?:#.*|[\w-]+: \w+)\n)+)", text)
+            for name, level in re.findall(r"(?m)^\s+([\w-]+): (\w+)$", block)}
+
+
+def wrong_jobs_by_hand(starts, needed):
+    """by-hand.yml only starts the jobs that somebody has named, and must not touch the runs that count."""
+    if triggers(starts).keys() != {"workflow_dispatch"}:
+        yield "by-hand.yml: only somebody may start it, because a run by hand is evidence for nothing"
+    if triggers(needed).keys() != {"push", "pull_request", "workflow_call"}:
+        yield "rust.yml: only a push, a pull request and by-hand.yml may start it"
+    groups = [re.search(r"(?m)^concurrency:\n(?:  #.*\n)*  group: (.+)$", text)[1] for text in (starts, needed)]
+    if groups != ["by-hand-${{ github.ref }}", "rust-${{ github.event_name == 'push' && github.sha || github.ref }}"]:
+        yield f"by-hand.yml and rust.yml: does one end the runs of the other? Their groups are {groups}"
+    if ("\n    uses: ./.github/workflows/rust.yml\n    with:\n      jobs: ${{ needs.names.outputs.jobs }}\n"
+            not in starts):
+        yield "by-hand.yml does not start the jobs of rust.yml that by_hand.py gives"
+    if re.findall(r"ONLY_FOR.*", needed) != ["ONLY_FOR: ${{ inputs.tests }}"]:
+        yield "rust.yml: only by-hand.yml may ask for less than all tests, and only in one place"
+    # GitHub starts nothing at all then.
+    order = ["none", "read", "write"]
+    gives = dict(rights(starts.partition("\n  rust:\n")[2]))
+    if more := {f"{name}: {level}" for name, level in rights(needed)
+                if order.index(level) > order.index(gives.get(name, "none"))}:
+        yield f"by-hand.yml: jobs in rust.yml ask for more than it gives: {sorted(more)}"
+    can, parts = jobs_by_hand(needed), jobs_of(needed)
+    for job, name in names(needed).items():
+        part = parts[job]
+        if name == verified.PUBLISHES[verified.LISTS]:
+            if condition(part) != ("success() && github.repository == 'dashed/bitmagnet' && "
+                                   f"github.event_name == 'push' && github.ref == 'refs/heads/{verified.MAIN}'"):
+                yield f"rust.yml: {job} must only publish a successful push to the main line"
+            continue
+        if job not in can:
+            yield (f"rust.yml: {job} would also run if somebody asks for other jobs by hand. Its condition is, or "
+                   f"begins with: {asked(job)}")
+            continue
+        # The request is one more condition. Keep what the image decision on a pull request says.
+        expected = asked(job)
+        if image := next((image for image in IMAGES if f"docker/Dockerfile.{image}\n" in part), None):
+            expected += f" && contains(fromJSON(needs.images.outputs.build), '{image}')"
+            if can[job] != ["images"]:
+                yield f"rust.yml: {job} needs the decision of images"
+        if condition(part) != expected:
+            yield f"rust.yml: {job} should run when {expected}"
+        for step in re.split(r"(?m)^      - ", part):
+            if "\n          cache-to:" in step and "\n        if: github.event_name == 'push'\n" not in step:
+                yield f"rust.yml: {job} may only write a Docker cache on a push"
+        for other in can[job]:
+            if other not in can:
+                yield f"rust.yml: {job} needs {other}, which does not run by hand"
+
+
+def control_jobs_by_hand():
+    """Whether `wrong_jobs_by_hand` sees each of these, and what by_hand.py makes of names."""
+    starts, needed = ((verified.ROOT / WORKFLOWS / name).read_text() for name in BY_HAND)
+    for number, before, after in (
+            (0, "  workflow_dispatch:\n", "  push:\n  workflow_dispatch:\n"),
+            (0, "group: by-hand-", "group: rust-"),
+            (0, "jobs: ${{ needs.names.outputs.jobs }}", "jobs: ${{ inputs.jobs }}"),
+            (0, "      packages: write\n", ""), (0, "      actions: write\n", "      actions: read\n"),
+            (1, "  workflow_call:\n", "  workflow_dispatch:\n"),
+            (1, "  workflow_call:\n", "  workflow_dispatch:\n  workflow_call:\n"),
+            (1, "github.sha || github.ref", "github.sha || github.head_ref"),
+            (1, f"    if: {asked('test-pg')}\n", ""), (1, asked("test-pg"), asked("drive-pg")),
+            (1, asked("test-pg"), asked("test-pg") + " || true"), (1, asked("test-pg"), "true || " + asked("test-pg")),
+            (1, f"{asked('docker')}\n      && ", ""), (1, "\n  test-pg:\n", "\n  test-new:\n"),
+            (1, f"    if: {asked('images')}\n", ""), (1, "ONLY_FOR: ${{ inputs.tests }}", "ONLY_FOR: bitmagnet-db"),
+            (1, "    env:\n", "    env:\n      ONLY_FOR: bitmagnet-db\n"),
+            (1, asked("cargo-deny"), asked("cargo-deny") + " && false"),
+            (1, "    needs: images\n", ""),
+            (1, "      && contains(fromJSON(needs.images.outputs.build), 'dht-crawler')\n", ""),
+            (1, "images.outputs.build), 'dht-crawler'", "images.outputs.build), 'dht-observe'"),
+            (1, "      github.event_name == 'push' &&", "      github.event_name != 'pull_request' &&"),
+            (1, "        if: github.event_name == 'push'\n", ""),
+            (1, "\n    permissions:\n      contents: read\n", "\n    permissions:\n      contents: write\n")):
+        texts = [starts, needed]
+        texts[number] = texts[number].replace(before, after, 1)
+        if texts == [starts, needed] or not list(wrong_jobs_by_hand(*texts)):
+            yield f"{BY_HAND[number]}: nobody notices `{after.strip() or 'nothing'}` instead of `{before.strip()}`"
+    jobs = {"a": [], "b": ["c"], "c": ["a"]}
+    for asks, expected in ((["a"], ",a,"), (["b"], ",a,b,c,"), (["c", "a", "c"], ",a,c,"),
+                           ([], None), (["a", "d"], None), (["A"], None), ([","], None)):
+        try:
+            found = chosen(asks, jobs)
+        except SystemExit:
+            found = None
+        if found != expected:
+            yield f"by_hand.py, {asks}: expected {expected}, found {found}"
 
 
 def control_states():
@@ -1147,13 +1596,14 @@ def control_states():
 
 def controls():
     wrong = [wrong for control in (control_judge, control_lists, control_compare, control_answers, control_states,
-                                   control_workflows, control_by_hand, control_own_page) for wrong in control()]
+                                   control_workflows, control_by_hand, control_jobs_by_hand,
+                                   control_own_page) for wrong in control()]
     here = verified.ROOT
-    for control in (control_merges, control_page, control_readme, control_rows, control_line):
+    for control in (control_merges, control_page, control_readme, control_rows, control_line, control_queue):
         with tempfile.TemporaryDirectory() as folder:
             verified.ROOT = Path(folder)
             wrong += control(folder)
     verified.ROOT = here
     print(*wrong, sep="\n", end="\n" if wrong else "")
-    print(f"{len(FAULTS)} answers of GitHub, and five small repositories: {len(wrong)} wrong")
+    print(f"{len(FAULTS)} answers of GitHub, and six small repositories: {len(wrong)} wrong")
     return 1 if wrong else 0

@@ -1,14 +1,21 @@
 //! One batch at a time, with one thing in its way.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
+use bitmagnet_db::SaveError;
+use bitmagnet_dht::Id20;
 use bitmagnet_dht_crawler::{
-    DhtPersistTorrentRequest, DhtPersistTorrentWorkerExit, PgDhtTorrentBatchWriter, PgSaveLimits,
+    DhtBatchWriter, DhtPersistTorrentRequest, DhtPersistTorrentWorkerExit, DhtTorrentWrite,
+    PgDhtTorrentBatchWriter, PgSaveLimits,
 };
 use bitmagnet_queue::JobVerdict;
 
 use super::commit_proxy::Fate;
-use super::crawler::{hashes, request, save_directly, torrent, Counted, Crawler, Stop, FILES};
+use super::crawler::{
+    hashes, request, save_directly, save_directly_with, torrent, Counted, Crawler, Stop, FILES,
+};
 use super::database::{Database, STAGES};
 use super::worker;
 
@@ -104,6 +111,9 @@ async fn a_commit_without_a_reply_costs_nothing() {
         assert_eq!(crawler.save(&database, &batch).await, Stop::Commits);
         assert_eq!(crawler.end(&database, fate).await, Stop::Rests);
         assert_eq!(saved(&database, &batch).await, before, "{fate:?}");
+        // One commit has both, or neither.
+        let jobs = usize::from(before > 0);
+        assert_eq!(database.jobs().await.len(), jobs, "{fate:?}");
         assert_eq!(crawler.again(&database).await, Stop::Commits);
         commit(&database, &mut crawler, &batch).await;
         assert_eq!(database.jobs().await.len(), 1);
@@ -112,14 +122,13 @@ async fn a_commit_without_a_reply_costs_nothing() {
     database.drop().await;
 }
 
-/// It gives up after three attempts, and then says that it doesn't know. The next
-/// batch is saved.
+/// It gives up a torrent after three attempts, and then says that it doesn't know. The next one is saved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
 async fn three_commits_without_a_reply_are_unknown() {
     let database = Database::copy("silence").await;
-    let mut crawler = Crawler::start(&database, "one", 3).await;
-    let batch = torrents("lost", 3);
+    let mut crawler = Crawler::start(&database, "one", 1).await;
+    let batch = torrents("lost", 1);
     assert_eq!(crawler.save(&database, &batch).await, Stop::Commits);
     for _ in 0..2 {
         let stop = crawler.end(&database, Fate::RolledBack).await;
@@ -129,15 +138,46 @@ async fn three_commits_without_a_reply_are_unknown() {
     let stop = crawler.end(&database, Fate::RolledBack).await;
     assert_eq!(stop, Stop::Ended);
     let unknown = Counted {
-        unknown: 3,
+        unknown: 1,
         ..Counted::default()
     };
     assert_eq!(crawler.counted(), unknown);
     assert_eq!(saved(&database, &batch).await, 0);
 
-    let next = torrents("next", 3);
+    let next = torrents("next", 1);
     assert_eq!(crawler.save(&database, &next).await, Stop::Commits);
     commit(&database, &mut crawler, &next).await;
+
+    crawler.kill(&database).await;
+    database.drop().await;
+}
+
+/// A batch of several is halved after three attempts, and nobody hears of the first half either. That costs
+/// the others nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn a_batch_in_doubt_is_halved() {
+    let database = Database::copy("doubt").await;
+    let mut crawler = Crawler::start(&database, "one", 3).await;
+    let batch = torrents("doubt", 3);
+    assert_eq!(crawler.save(&database, &batch).await, Stop::Commits);
+    // Three times all of them, and three times the first one.
+    for _ in 0..6 {
+        let stop = crawler.end(&database, Fate::RolledBack).await;
+        assert_eq!(stop, Stop::Rests);
+        assert_eq!(crawler.again(&database).await, Stop::Commits);
+    }
+    let stop = crawler.end(&database, Fate::Acknowledged).await;
+    assert_eq!(stop, Stop::Ended);
+    let counted = Counted {
+        saved: 2,
+        unknown: 1,
+        halved: 1,
+        ..Counted::default()
+    };
+    assert_eq!(crawler.counted(), counted);
+    assert_eq!(saved(&database, &batch[..1]).await, 0);
+    assert_eq!(saved(&database, &batch).await, 2);
 
     crawler.kill(&database).await;
     database.drop().await;
@@ -180,11 +220,11 @@ async fn a_lock_and_silence_end_a_try_and_not_the_batch() {
     commit(&database, &mut crawler, &batch).await;
     crawler.kill(&database).await;
 
-    // The connection dies with the COMMIT, and nobody says so.
+    // The connection dies with the COMMIT, and nobody says so. For that the time of the work doesn't count.
     let limits = PgSaveLimits {
-        work: Duration::from_secs(1),
+        work: 2 * TIMEOUT,
         lock: TIMEOUT,
-        answer: Duration::from_secs(1),
+        answer: Duration::from_secs(2),
     };
     let set = |writer: PgDhtTorrentBatchWriter| writer.with_limits(limits);
     let mut crawler = Crawler::start_with(&database, "two", 3, set).await;
@@ -330,6 +370,52 @@ async fn deadlocks_cost_no_torrent() {
     database.drop().await;
 }
 
+/// The real writer gets one torrent with a version that doesn't exist. The crawler never makes such a one.
+struct SpoilsOne {
+    writer: PgDhtTorrentBatchWriter,
+    info_hash: Id20,
+}
+
+#[async_trait]
+impl DhtBatchWriter<DhtTorrentWrite> for SpoilsOne {
+    async fn write_batch(&self, torrents: &[DhtTorrentWrite]) -> Result<Vec<Id20>, SaveError> {
+        let mut torrents = torrents.to_vec();
+        for torrent in &mut torrents {
+            if torrent.info_hash == self.info_hash {
+                torrent.meta_version = 0;
+            }
+        }
+        self.writer.write_batch(&torrents).await
+    }
+
+    async fn can_save(&self) -> bool {
+        self.writer.can_save().await
+    }
+}
+
+/// The writer refuses a torrent itself, before it begins. That is as final as a refusal by PostgreSQL: the
+/// torrent isn't tried for ever, and the others of its batch are saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn a_torrent_that_the_writer_refuses_costs_no_other() {
+    let database = Database::copy("unwritable").await;
+    let batch = torrents("unwritable", 5);
+    let writer = SpoilsOne {
+        writer: PgDhtTorrentBatchWriter::new(database.crawler_pool.clone()),
+        info_hash: batch[2].info_hash,
+    };
+    let stats = save_directly_with(&database, &batch, Arc::new(writer)).await;
+    let counted = (
+        stats.projected_persisted,
+        stats.writer_rejected_projected,
+        stats.writer_busy,
+    );
+    assert_eq!(counted, (4, 1, 0), "{stats:?}");
+    assert_eq!(saved(&database, &batch).await, 4);
+    assert_eq!(saved(&database, &batch[2..3]).await, 0);
+    database.drop().await;
+}
+
 /// PostgreSQL has answered, so there is nothing unknown about it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
@@ -389,9 +475,9 @@ async fn a_list_that_is_saved_stays() {
     let database = Database::copy("lists").await;
     let batch: Vec<_> = (0..3)
         .map(|n| {
-            let files = "d6:lengthi1e4:pathl5:a.txtee".repeat(FILES as usize + 1);
+            let files = "d6:lengthi1024e4:pathl5:a.txtee".repeat(FILES as usize + 1);
             request(
-                format!("d5:filesl{files}e4:name6:list {n}12:piece lengthi16384e6:pieces0:e")
+                format!("d5:filesl{files}e4:name8:a list {n}12:piece lengthi16384e6:pieces0:e")
                     .as_bytes(),
             )
         })
@@ -434,7 +520,7 @@ async fn a_list_that_is_saved_stays() {
     let count = i32::try_from(FILES + 1).expect("few");
     let row = |n: usize, status: &str, data: Option<&[u8]>| {
         let data = data.map(<[u8]>::to_vec);
-        (format!("list {n}"), status.to_owned(), Some(count), data)
+        (format!("a list {n}"), status.to_owned(), Some(count), data)
     };
     assert_eq!(
         found,

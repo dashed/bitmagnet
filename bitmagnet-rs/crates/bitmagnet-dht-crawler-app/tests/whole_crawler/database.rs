@@ -3,13 +3,16 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::str::FromStr as _;
+use std::sync::atomic::{AtomicU32, Ordering};
 
-use bitmagnet_blocking::delete_and_block;
+use bitmagnet_blocking::{delete_and_block, Doomed};
+use bitmagnet_commit_trace::observer::Observer;
 use bitmagnet_crawler_network::{At, World};
 use bitmagnet_model::{deserialize_files, InfoHash};
 use serde_json::{json, Value};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, ConnectOptions as _, Connection as _, PgConnection, Row as _};
+use tokio::runtime::Runtime;
 
 const TEMPLATE_URL: &str = "BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL";
 
@@ -22,7 +25,9 @@ const TABLES: [&str; 5] = [
     "torrent_pieces",
 ];
 
-pub(crate) struct Database {
+pub(crate) struct Database<'a> {
+    runtime: &'a Runtime,
+    has_crawler_role: bool,
     server: PgConnectOptions,
     name: String,
 }
@@ -54,34 +59,70 @@ impl Saved {
 /// By the names of the torrents.
 pub(crate) type Everything = BTreeMap<String, Saved>;
 
-impl Database {
+impl<'a> Database<'a> {
     /// A copy of the migrated database that the variable names.
-    pub(crate) async fn copy(purpose: &str) -> Self {
+    pub(crate) fn copy(runtime: &'a Runtime, purpose: &str) -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let template = std::env::var(TEMPLATE_URL)
             .unwrap_or_else(|_| panic!("{TEMPLATE_URL} must name a migrated database"));
         let options = PgConnectOptions::from_str(&template).expect("its URL");
         let from = options.get_database().expect("a database").to_owned();
-        let database = Self {
-            server: options.database("postgres"),
-            name: format!("bitmagnet_network_{purpose}_{}", std::process::id()),
-        };
-        database.drop().await;
-        let copy = format!(r#"CREATE DATABASE "{}" TEMPLATE "{from}""#, database.name);
-        database.manage(copy).await;
-        database
+        let name = format!("bitmagnet_network_{purpose}_{}_{id}", std::process::id());
+        let server = options.database("postgres");
+        let copy = format!(r#"CREATE DATABASE "{name}" TEMPLATE "{from}""#);
+        runtime
+            .block_on(Self::manage(&server, copy))
+            .expect("copy the database");
+        Self {
+            runtime,
+            has_crawler_role: false,
+            server,
+            name,
+        }
     }
 
-    pub(crate) async fn drop(&self) {
-        self.manage(format!(
-            r#"DROP DATABASE IF EXISTS "{}" WITH (FORCE)"#,
-            self.name
-        ))
-        .await;
+    /// The role belongs to the whole server. Give it the name of its one disposable database.
+    pub(crate) fn add_crawler_role(&mut self) {
+        let role = include_str!("../../../../../testdata/roles/dht_crawler.sql")
+            .replace("{runtime}", &format!(r#""{}""#, self.name));
+        self.runtime.block_on(async {
+            let mut session = PgConnection::connect_with(&self.options())
+                .await
+                .expect("connect");
+            sqlx::raw_sql(AssertSqlSafe(role))
+                .execute(&mut session)
+                .await
+                .expect("the crawler's role");
+        });
+        self.has_crawler_role = true;
     }
 
-    async fn manage(&self, sql: String) {
-        let mut admin = (PgConnection::connect_with(&self.server).await).expect("connect");
-        (sqlx::raw_sql(AssertSqlSafe(sql)).execute(&mut admin).await).expect("copy or drop it");
+    async fn manage(server: &PgConnectOptions, sql: String) -> Result<(), sqlx::Error> {
+        let mut admin = PgConnection::connect_with(server).await?;
+        sqlx::raw_sql(AssertSqlSafe(sql))
+            .execute(&mut admin)
+            .await?;
+        Ok(())
+    }
+
+    async fn remove(&self) -> Result<(), sqlx::Error> {
+        Self::manage(
+            &self.server,
+            format!(r#"DROP DATABASE "{}" WITH (FORCE)"#, self.name),
+        )
+        .await?;
+        if self.has_crawler_role {
+            Self::manage(&self.server, format!(r#"DROP ROLE "{}""#, self.name)).await?;
+        }
+        Ok(())
+    }
+
+    /// Writes down every commit from now on.
+    pub(crate) async fn observe(&self, tables: &[&str]) -> Observer {
+        let observer =
+            Observer::start(&self.owner_address(self.server()), &self.name, tables).await;
+        observer.expect("watch the commits")
     }
 
     /// The server that all databases of the test are on.
@@ -94,9 +135,40 @@ impl Database {
         SocketAddr::new(ip, self.server.get_port())
     }
 
-    /// For a crawler, which gets to the server by way of `proxy`.
-    pub(crate) fn address(&self, proxy: SocketAddr) -> String {
-        let options = self.server.clone().database(&self.name);
+    /// Go still uses the owner, as does the test's independent observer.
+    pub(crate) fn owner_address(&self, proxy: SocketAddr) -> String {
+        Self::via(self.options(), proxy)
+    }
+
+    /// Used also by the setup that makes the large object of the filter.
+    fn crawler_options(&self) -> PgConnectOptions {
+        if self.has_crawler_role {
+            self.options().username(&self.name).password("test")
+        } else {
+            self.options()
+        }
+    }
+
+    pub(crate) fn rust_address(&self, proxy: SocketAddr) -> String {
+        Self::via(self.crawler_options(), proxy)
+    }
+
+    /// Check what the child will actually receive, separately from building the URL.
+    pub(crate) fn check_rust_address(&self, address: &str) {
+        let options = PgConnectOptions::from_str(address).expect("the crawler's URL");
+        assert_eq!(
+            options.get_username(),
+            self.name,
+            "Rust must use its copy's crawler role"
+        );
+        assert_eq!(
+            options.get_database(),
+            Some(self.name.as_str()),
+            "the wrong database"
+        );
+    }
+
+    fn via(options: PgConnectOptions, proxy: SocketAddr) -> String {
         let options = options.host(&proxy.ip().to_string()).port(proxy.port());
         let mut address = options.to_url_lossy();
         // sqlx has parameters of its own there, and Go would hand them to PostgreSQL. Both know this
@@ -142,10 +214,30 @@ impl Database {
             .await
             .expect("its counts");
         }
-        if !blocked.is_empty() {
-            (delete_and_block(&pool, &blocked).await).expect("block them");
-        }
         pool.close().await;
+        if !blocked.is_empty() {
+            // The crawler will reopen the large object that this call creates.
+            let pool = PgPoolOptions::new().connect_lazy_with(self.crawler_options());
+            (delete_and_block(&pool, Doomed::AskedFor(&blocked)).await).expect("block them");
+            pool.close().await;
+        }
+    }
+
+    /// How to get to it, as its owner.
+    pub(crate) fn options(&self) -> PgConnectOptions {
+        self.server.clone().database(&self.name)
+    }
+
+    /// How many torrents there are.
+    pub(crate) async fn torrents(&self) -> usize {
+        let mut session =
+            (PgConnection::connect_with(&self.options()).await).expect("a new session");
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM public.torrents")
+            .fetch_one(&mut session)
+            .await
+            .expect("a count");
+        let _ = session.close().await;
+        usize::try_from(count).expect("a count")
     }
 
     /// Read over a connection that nobody has used before. `names` says what to call a hash: two
@@ -209,6 +301,19 @@ impl Database {
             }
         }
         all
+    }
+}
+
+// The synchronous test owns the copy outside every block_on, including when a check fails.
+impl Drop for Database<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = self.runtime.block_on(self.remove()) {
+            if std::thread::panicking() {
+                eprintln!("Could not remove {}: {error}", self.name);
+            } else {
+                panic!("Could not remove {}: {error}", self.name);
+            }
+        }
     }
 }
 

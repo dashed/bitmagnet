@@ -57,7 +57,7 @@ impl Stage {
         let producer = pool(PRODUCER).await.expect("connect the producer");
         let worker_pool = pool(WORKER).await.expect("connect the worker");
         Self {
-            worker: sole_worker(&worker_pool, &FakeTmdb::new(answers)),
+            worker: forgetful_sole_worker(&worker_pool, &FakeTmdb::new(answers)),
             recorder,
             producer,
             worker_pool,
@@ -81,6 +81,9 @@ impl Stage {
                 Reply::Settled
             }
             Ok(AdmittedConsumeOutcome::Abstained { .. }) => Reply::Refused,
+            Ok(AdmittedConsumeOutcome::Enqueued { .. }) => {
+                unreachable!("this queue has no batches")
+            }
             Err(_) => Reply::Failed,
         };
         let look = self.recorder.polled(reply).await.expect("record the poll");
@@ -390,6 +393,7 @@ async fn a_split_that_is_rolled_back() -> Run {
         panic!("the child was not queued");
     };
     stage.recorder.committed().await.expect("record the child");
+    let outside = stage.outside.clone();
     let run = stage.play_out().await;
     // The split that did not commit, and the one that did. One child waits already then, so it
     // adds a single job, as a settle can too, and has no name.
@@ -405,6 +409,42 @@ async fn a_split_that_is_rolled_back() -> Run {
     );
     assert_eq!(run.jobs.len(), 3);
     assert_eq!((&run.jobs[0].id, &run.jobs[1].id), (&parent, &waiting));
+
+    // The waiting child refreshes the seeded movie. The child that finds it
+    // locally then attaches it without writing the movie a second time.
+    assert_eq!(
+        row(write_to(&run.history.commits[4], &waiting).new.as_ref())["status"],
+        "processed"
+    );
+    let movie = run.history.commits[3]
+        .writes
+        .iter()
+        .find(|write| write.relation == "content")
+        .expect("the hinted child updates the movie");
+    assert_eq!(
+        row(movie.old.as_ref()).get("original_language"),
+        Some(&Value::Null)
+    );
+    assert_eq!(row(movie.new.as_ref())["original_language"], "en");
+    assert_eq!(
+        run.history
+            .commits
+            .iter()
+            .flat_map(|commit| &commit.writes)
+            .filter(|write| write.relation == "content")
+            .count(),
+        1,
+        "local reuse rewrote the movie"
+    );
+    let language = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT original_language FROM content \
+         WHERE type = 'movie' AND source = 'tmdb' AND id = '42'",
+    )
+    .fetch_one(&outside)
+    .await
+    .expect("read the movie after both children settled");
+    assert_eq!(language.as_deref(), Some("en"));
+
     assert_eq!(
         run.recording.end,
         Some(json!({
@@ -459,17 +499,22 @@ async fn every_commit_of_a_split_is_a_step_of_the_model() {
     });
 }
 
-/// Waits until something waits for the advisory lock [`HOLD`].
+/// Wait for the worker at this split's barrier, even if another advisory lock is in use.
 async fn held_up(pool: &PgPool) {
     let waits = "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
+                 AND classid = 0 AND objid = 49 AND objsubid = 1 \
                  AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))";
-    while !sqlx::query_scalar::<_, bool>(waits)
-        .fetch_one(pool)
-        .await
-        .expect("read the locks")
-    {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !sqlx::query_scalar::<_, bool>(waits)
+            .fetch_one(pool)
+            .await
+            .expect("read the locks")
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the split must reach the barrier");
 }
 
 const HOLD: &str = "PERFORM pg_advisory_xact_lock(49);";
@@ -483,15 +528,34 @@ async fn a_stop_during_a_split_leaves_all_of_it_or_nothing() {
     let at_commit = format!("NEW.status = 'processed' AND {IS_PARENT}");
     let whole = &["enqueue", "split_or_fail", "polled"][..];
     let nothing = &["enqueue", "crash", "polled", "split_or_fail", "polled"][..];
-    for (run, when, condition, gives_up, expected) in [
-        ("stop-in-time", "AFTER UPDATE", &*at_commit, false, whole),
-        ("stop-at-insert", "BEFORE INSERT", "TRUE", true, nothing),
-        // The worker gives up, and PostgreSQL finishes the COMMIT all the same.
-        ("stop-at-commit", "AFTER UPDATE", &*at_commit, true, whole),
+    // The worker tries to undo the note before returning. That waits on the COMMIT.
+    // In the lost reply case, make PostgreSQL finish it before noticing the disconnect.
+    // This setting ends with the transaction that runs the deferred trigger.
+    let finish = format!("SET LOCAL client_connection_check_interval = 0; {HOLD}");
+    for (run, trigger, gives_up, expected) in [
+        (
+            "stop-in-time",
+            ("AFTER UPDATE", &*at_commit, HOLD),
+            false,
+            whole,
+        ),
+        (
+            "stop-at-insert",
+            ("BEFORE INSERT", "TRUE", HOLD),
+            true,
+            nothing,
+        ),
+        (
+            "stop-at-commit",
+            ("AFTER UPDATE", &*at_commit, &*finish),
+            true,
+            whole,
+        ),
     ] {
         let mut stage = split_stage(&format!("commits-{run}")).await;
         stage.enqueue(&[HASH_LOCAL, HASH_UNKNOWN, HASH_FOUND]).await;
-        stage.fault(when, "queue_jobs", condition, HOLD).await;
+        let (when, condition, body) = trigger;
+        stage.fault(when, "queue_jobs", condition, body).await;
         let mut hold = stage.outside.acquire().await.expect("a connection");
         let lock = "SELECT pg_advisory_lock(49)";
         sqlx::query(lock).execute(&mut *hold).await.expect("lock");
@@ -531,8 +595,8 @@ async fn a_stop_during_a_split_leaves_all_of_it_or_nothing() {
         // The loop does not say what became of the job.
         let look = stage.recorder.polled(Reply::Failed).await;
         let look = look.expect("record the stopped worker");
-        // Undone are the settle, and the three inserts of one statement.
-        let (commits, undone) = if expected == whole { (1, 0) } else { (0, 4) };
+        // Undone are the three inserts of one statement. The settle would come after them.
+        let (commits, undone) = if expected == whole { (1, 0) } else { (0, 3) };
         assert_eq!(
             (look.commits.len(), look.undone),
             (commits, Some(undone)),

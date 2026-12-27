@@ -5,7 +5,6 @@
 //! indexes one path-bag document per torrent and returns candidate `info_hash`
 //! values for L1/L2 exact refinement.
 
-mod best;
 pub mod document;
 mod follow;
 pub mod index;
@@ -14,8 +13,8 @@ pub mod prefix;
 pub mod query;
 pub mod schema;
 pub mod server;
-pub mod watermark;
 
+pub use crate::watermark;
 pub use document::PathDocument;
 pub use prefix::{
     PrefixIndex, PrefixIndexBuilder, PrefixIndexConfig, PrefixIndexStats, Suggestion,

@@ -64,41 +64,96 @@ caught_by = [
 ]
 
 [[bugs]]
-name = "one allowed hash is enough"
-file = "crates/bitmagnet-dht-crawler/src/save_filter.rs"
+name = "the save asks about one of two hashes"
+file = "crates/bitmagnet-dht-crawler/src/persist_torrent.rs"
 edits = [
-  { old = "info_hashes(torrent).all(|hash| allowed", new = "info_hashes(torrent).any(|hash| allowed" },
+  { old = "let others = [v1, short_v2].into_iter().flatten();", new = "let others = [v1, short_v2].into_iter().flatten().skip(2);" },
 ]
 caught_by = [
-  { program = "crawler", test = "save_filter::tests::a_torrent_is_blocked_under_all_its_hashes", message = "assertion `left == right` failed left: [" },
+  { program = "crawler", test = "other_names::tests::what_is_left_out_is_blocked_under_the_hash_that_was_asked_for", message = "assertion `left == right` failed left: [" },
+  { program = "save_pg", test = "blocked::what_is_blocked_while_its_batch_waits_is_left_out", message = "left: (4, 2) right: (3, 3)" },
 ]
 
 [[bugs]]
-name = "a torrent that we have is blocked, and so deleted"
-file = "crates/bitmagnet-dht-crawler/src/save_filter.rs"
+name = "the first lookup asks for another mark even though the row is already here"
+file = "crates/bitmagnet-dht-crawler/src/other_names.rs"
 edits = [
-  { old = "            .filter(|torrent| !info_hashes(torrent).any(|hash| saved.contains(&hash)))\n", new = "            .filter(|torrent| info_hashes(torrent).all(|hash| saved.len() < 1_000_000 || saved.contains(&hash)))\n" },
+  { old = "            .filter(|pair| !pair.iter().any(|name| saved.contains(name)));", new = "            .filter(|pair| pair.iter().all(|name| saved.len() < 1_000_000 || saved.contains(name)));" },
 ]
 caught_by = [
-  { program = "crawler", test = "save_filter::tests::a_torrent_is_blocked_under_all_its_hashes", message = "assertion `left == right` failed left: [" },
+  { program = "crawler", test = "other_names::tests::what_is_left_out_is_blocked_under_the_hash_that_was_asked_for", message = "assertion `left == right` failed left: [" },
 ]
 
 [[bugs]]
 name = "the hash that we have asked for is not blocked"
-file = "crates/bitmagnet-dht-crawler/src/save_filter.rs"
+file = "crates/bitmagnet-dht-crawler/src/other_names.rs"
 edits = [
-  { old = "for info_hash in to_block {", new = "for info_hash in to_block.into_iter().skip(1_000_000) {" },
+  { old = "for &[requested, other] in to_block {", new = "for &[requested, other] in to_block.skip(1_000_000) {" },
 ]
 caught_by = [
-  { program = "crawler", test = "save_filter::tests::a_torrent_is_blocked_under_all_its_hashes", message = "assertion `left == right` failed left: [" },
+  { program = "crawler", test = "other_names::tests::what_is_left_out_is_blocked_under_the_hash_that_was_asked_for", message = "assertion `left == right` failed left: [" },
+]
+
+[[bugs]]
+name = "the other name is taken from a request with the wrong metadata"
+file = "crates/bitmagnet-dht-crawler/src/other_names.rs"
+edits = [
+  { old = "use crate::persist_torrent::{is_its_metadata, names};", new = "use crate::persist_torrent::names;" },
+  { old = "            .filter(|torrent| is_its_metadata(torrent))\n", new = "" },
+]
+caught_by = [
+  { program = "crawler", test = "other_names::tests::a_block_applies_once_to_each_real_name_of_the_torrent", message = "blocked an unrelated hash" },
+]
+
+[[bugs]]
+name = "repeated requests block the same hash again"
+file = "crates/bitmagnet-dht-crawler/src/other_names.rs"
+edits = [
+  { old = "        let mut asked = HashSet::new();\n", new = "" },
+  { old = "            .filter(|torrent| asked.insert(torrent.info_hash))\n", new = "" },
+]
+caught_by = [
+  { program = "crawler", test = "other_names::tests::a_block_applies_once_to_each_real_name_of_the_torrent", message = "expected one block per name" },
 ]
 
 [[bugs]]
 name = "a blocked torrent is not counted"
 file = "crates/bitmagnet-dht-crawler/src/persist_torrent_worker.rs"
 edits = [
-  { old = "        self.plans.blocked.add(taken - batch.len());\n", new = "" },
+  { old = "            Answer::LeftOut => Self::Blocked,", new = "            Answer::LeftOut => Self::Rejected," },
 ]
 caught_by = [
   { program = "crawler", test = "persist_torrent_worker::tests::a_blocked_torrent_is_not_saved_and_not_scraped", message = "left: 0 right: 1" },
+]
+
+[[bugs]]
+name = "the second mark checks only the requested row"
+file = "crates/bitmagnet-blocking/src/filter.rs"
+edits = [
+  { old = "let bytes = names.iter().map(InfoHash::as_slice).collect();", new = "let bytes = vec![requested.as_slice()];" },
+]
+caught_by = [
+  { program = "save_pg", test = "two_names::a_second_mark_preserves_a_row_saved_after_the_lookup", message = "no second mark beside a row" },
+  { program = "save_pg", test = "blocked::a_second_mark_waits_for_current_rows_and_filter", message = "a mark based on a stale answer" },
+]
+
+[[bugs]]
+name = "a second mark relies on a filter hit that has gone"
+file = "crates/bitmagnet-blocking/src/filter.rs"
+edits = [
+  { old = "if !marked.contains(&other) || marked.contains(&requested) {", new = "if marked.contains(&requested) {" },
+]
+caught_by = [
+  { program = "save_pg", test = "rights::a_second_mark_needs_no_delete_right", message = "an unmarked name cannot authorize a mark" },
+  { program = "save_pg", test = "blocked::a_second_mark_waits_for_current_rows_and_filter", message = "a mark based on a stale answer" },
+]
+
+[[bugs]]
+name = "the filter refuses every second mark"
+file = "crates/bitmagnet-blocking/src/filter.rs"
+edits = [
+  { old = "if requested == other {", new = "if requested == other || !requested.as_slice().is_empty() {" },
+]
+caught_by = [
+  { program = "save_pg", test = "rights::a_second_mark_needs_no_delete_right", message = "the missing name must be marked" },
 ]

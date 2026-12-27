@@ -6,20 +6,21 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::{future::ready, net::SocketAddr};
 
-#[cfg(test)]
-use bitmagnet_dht::RoutingNode;
+use bitmagnet_dht::queue::{self, QueueInput, WayBack};
 use bitmagnet_dht::{
-    DhtDiscoverySender, DhtGetPeersReceiver, DhtInfoHashTriageRequest, DhtRuntimeClient,
-    GetPeersResult, Id20, KTable, KTableCommand, KTableHashPeer,
+    DhtDiscoverySender, DhtGetPeersReceiver, DhtInfoHashTriageRequest, DhtLookupEnd,
+    DhtRuntimeClient, GetPeersResult, KTable, KTableCommand, KTableHashPeer,
 };
-use bitmagnet_stage_ledger::HandedOn;
+#[cfg(test)]
+use bitmagnet_dht::{Id20, RoutingNode};
+use bitmagnet_node_answers::{after_get_peers, Becomes, Ends, Found, NoPeer};
 
-use crate::node_query::{
-    Asked, BoxFuture, NodeAnswer, NodeQuery, NodeQueryCounts, Probes, Question,
-};
+use crate::lookup_end::{EndsLookup, Lookups};
+use crate::node_query::{BoxFuture, NodeQuery, NodeQueryCounts, Probes, Question};
 use crate::search::Search;
 use crate::stage::{
-    self, as_usize, handed_on, Books, Counter, DhtCrawlerStagePlaces, Ended, Held, Singles, Stage,
+    self, as_usize, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed, Held, Rest,
+    Singles, Stage,
 };
 use crate::{DhtMetaInfoRequest, DhtRequestMetaInfoInput};
 
@@ -57,6 +58,16 @@ pub enum DhtGetPeersWorkerExit {
     },
 }
 
+reasons! {
+    /// Why a hash leaves the crawler without a peer.
+    enum Why {
+        NoAnswer,
+        /// Too many waited already for their turn to ask the same address.
+        NotSent,
+        NoPeers,
+    }
+}
+
 #[derive(Default)]
 struct AnswerCounts {
     without_peers: Counter,
@@ -68,7 +79,7 @@ struct AnswerCounts {
 /// Cloneable, sender-free view of `get_peers` worker counters.
 #[derive(Clone, Default)]
 pub struct DhtGetPeersWorkerStatsHandle {
-    items: Books,
+    items: Books<Why>,
     nodes: Arc<NodeQueryCounts>,
     answers: Arc<AnswerCounts>,
 }
@@ -256,6 +267,12 @@ impl DhtGetPeersWorker {
         self
     }
 
+    /// `lookups` hears how each lookup ends that ends here.
+    pub(crate) fn telling(mut self, lookups: Lookups) -> Self {
+        self.core.lookups = lookups;
+        self
+    }
+
     /// Run until route EOF or caller shutdown.
     ///
     /// Shutdown is biased ahead of ready task joins and receives. Cancelling an
@@ -288,6 +305,7 @@ pub(super) struct DhtGetPeersWorkerCore {
     meta_info: DhtRequestMetaInfoInput,
     discovery: DhtDiscoverySender,
     search: Search,
+    lookups: Lookups,
     stats: DhtGetPeersWorkerStatsHandle,
 }
 
@@ -303,13 +321,14 @@ impl DhtGetPeersWorkerCore {
         max_inflight: NonZeroUsize,
         stats: DhtGetPeersWorkerStatsHandle,
     ) -> Self {
-        stats.items.begin(max_inflight);
+        stats.items.begin(max_inflight, NonZeroUsize::MIN);
         Self {
             input,
             table,
             meta_info,
             discovery,
             search: Search::without_end(),
+            lookups: Lookups::default(),
             stats,
         }
     }
@@ -373,12 +392,13 @@ impl DhtGetPeersWorkerCore {
                 question,
                 search: self.search.clone(),
                 table: self.table.clone(),
-                way_back: self.discovery.clone(),
+                way_back: WayBack::new(self.discovery.clone()),
                 counts: Arc::clone(&self.stats.nodes),
                 probes,
             },
-            meta_info: self.meta_info.clone(),
+            meta_info: self.meta_info.clone().sent_by(),
             before_hand_on,
+            lookups: self.lookups.clone(),
             answers: Arc::clone(&self.stats.answers),
         };
         let ended = stage::run(
@@ -404,55 +424,83 @@ impl DhtGetPeersWorkerCore {
 }
 
 struct GetPeersStage {
-    node: NodeQuery<GetPeersResult>,
-    meta_info: DhtRequestMetaInfoInput,
+    node: NodeQuery<queue::GetPeers, GetPeersResult>,
+    meta_info: QueueInput<queue::RequestMetaInfo, DhtMetaInfoRequest, queue::GetPeers>,
     before_hand_on: Option<BeforeHandOn>,
+    lookups: Lookups,
     answers: Arc<AnswerCounts>,
 }
 
-impl Stage for GetPeersStage {
-    type Input = DhtInfoHashTriageRequest;
-    type Found = DhtMetaInfoRequest;
+impl EndsLookup for Why {
+    /// The next stage asks the peers.
+    const GOES_ON: Option<DhtLookupEnd> = None;
 
-    async fn work(&self, request: Self::Input, held: &mut Held<Self::Found>) -> Option<()> {
-        let GetPeersResult { nodes, values, .. } = match self.node.ask(&request, held).await {
-            Asked::Answer(answer) => answer,
-            Asked::NoAnswer | Asked::NotSent => return Some(()),
-            Asked::Stopped => return None,
-        };
-        if values.is_empty() {
-            self.answers.without_peers.one();
-            self.node.send_back(nodes, held).await;
-            return Some(());
+    fn lookup_end(self) -> Option<DhtLookupEnd> {
+        match self {
+            Self::NoAnswer => Some(DhtLookupEnd::NoAnswer),
+            // It was not this node's turn.
+            Self::NotSent => None,
+            Self::NoPeers => Some(DhtLookupEnd::Failed),
         }
-        self.answers.with_peers.one();
-        self.answers.peer_values.add(values.len());
-        let peers = values.iter().map(|&addr| KTableHashPeer { addr }).collect();
-        held.found(DhtMetaInfoRequest {
-            info_hash: request.info_hash,
-            source_node_addr: request.source_node_addr,
-            peers: values,
-        });
-        self.node.send_back(nodes, held).await;
-        self.node.tell_table(KTableCommand::PutHash {
-            id: request.info_hash,
-            peers,
-        });
-        self.answers.put_hash_commands.one();
-        Some(())
-    }
-
-    async fn hand_on(&self, request: Self::Found) -> HandedOn {
-        if let Some(before) = &self.before_hand_on {
-            before(request.clone()).await;
-        }
-        handed_on(self.meta_info.send(request).await)
     }
 }
 
-impl NodeAnswer for GetPeersResult {
-    fn id(&self) -> Id20 {
-        self.id
+impl GetPeersStage {
+    async fn look_up(&self, request: DhtInfoHashTriageRequest, held: &mut Held<Self>) -> Rest<Why> {
+        let reply = self
+            .node
+            .ask(&request, held, |r| (r.id, r.nodes, r.values))
+            .await;
+        let Ends { nodes, becomes } = after_get_peers(reply.question, reply.asked);
+        let Found {
+            hash,
+            node,
+            knows: values,
+        } = match becomes {
+            Becomes::GoesOn(found) => found,
+            Becomes::Leaves(NoPeer::NoPeers) => {
+                self.answers.without_peers.one();
+                self.node.send_back(nodes, held).await;
+                return Rest::Leave(Why::NoPeers);
+            }
+            Becomes::Leaves(NoPeer::NoAnswer) => return Rest::Leave(Why::NoAnswer),
+            Becomes::Leaves(NoPeer::NotSent) => return Rest::Leave(Why::NotSent),
+            Becomes::IsGivenUp => return Rest::GivenUp,
+        };
+        self.answers.with_peers.one();
+        self.answers.peer_values.add(values.len());
+        let peers = values.iter().map(|&addr| KTableHashPeer { addr }).collect();
+        let found = held.found(DhtMetaInfoRequest {
+            info_hash: hash,
+            source_node_addr: node,
+            peers: values,
+        });
+        self.node.send_back(nodes, held).await;
+        self.node
+            .tell_table(KTableCommand::PutHash { id: hash, peers });
+        self.answers.put_hash_commands.one();
+        Rest::GoOn(found)
+    }
+}
+
+impl Stage for GetPeersStage {
+    type At = queue::GetPeers;
+    type Input = DhtInfoHashTriageRequest;
+    type Found = DhtMetaInfoRequest;
+    type Reason = Why;
+
+    async fn work(&self, request: Self::Input, held: &mut Held<Self>) -> Rest<Why> {
+        let (info_hash, sender) = (request.info_hash, request.source_node_addr.ip());
+        let rest = self.look_up(request, held).await;
+        self.lookups.ended(info_hash, sender, &rest);
+        rest
+    }
+
+    async fn hand_on(&self, request: Self::Found) -> Handed<Self::At> {
+        if let Some(before) = &self.before_hand_on {
+            before(request.clone()).await;
+        }
+        Handed::to(&self.meta_info, request).await
     }
 }
 
@@ -692,6 +740,9 @@ mod tests {
     #[tokio::test]
     async fn a_node_that_was_not_asked_stays_in_the_table() {
         let (input, mut core, stats, table, _, _meta_receiver, _discovery_receiver) = core(1, 1);
+        // Twice, so that the table finds it by its address too, see `KTableCore`.
+        let _ = table.put_node(node(9));
+        let _ = table.put_node(node(9));
         let _ = table.put_node(node(9));
         let request = DhtInfoHashTriageRequest {
             info_hash: id(7),
@@ -714,6 +765,54 @@ mod tests {
                 ..Default::default()
             }
         );
+
+        assert!(table.drop_addr(node(9).addr), "the table would find it");
+    }
+
+    #[tokio::test]
+    async fn it_says_how_each_lookup_ends_that_ends_here() {
+        use bitmagnet_dht::{DhtTriedInfoHashes, DhtWhichHashesRest};
+
+        let answer = |values| GetPeersResult {
+            id: id(9),
+            values,
+            nodes: vec![],
+        };
+        for (reply, expected) in [
+            (Some(Ok(answer(vec![]))), Some("failed")),
+            // The next stage says how this one ends.
+            (Some(Ok(answer(vec![ipv4(30)]))), None),
+            (Some(Err("query failed")), Some("no_answer")),
+            // It wasn't asked.
+            (None, None),
+        ] {
+            let case = format!("{reply:?}");
+            let (input, mut core, _, _, _, _meta_receiver, _discovery_receiver) = core(1, 1);
+            let tried = DhtTriedInfoHashes::new(Some(DhtWhichHashesRest::Count));
+            core.lookups = Lookups::heard_by(tried.clone());
+            input.send(request(7)).await.unwrap();
+            drop(input);
+            if let Some(reply) = reply {
+                core.run_with(
+                    pending(),
+                    move |_, _| ready(reply.clone()),
+                    deadline,
+                    |_, _| ready(()),
+                    |_| ready(()),
+                    |_| {},
+                )
+                .await;
+            } else {
+                let busy: Question<GetPeersResult> =
+                    Box::new(|_, _| Box::pin(ready(Err(DhtAddressBusy))));
+                core.run(pending(), busy, Probes::default(), None).await;
+            }
+
+            let ends = tried.counts().lookups.into_iter();
+            let ends: Vec<_> = ends.filter(|(_, count)| *count > 0).collect();
+            let expected = expected.map(|end| (["as_before", "0", end], 1));
+            assert_eq!(ends, Vec::from_iter(expected), "{case}");
+        }
     }
 
     #[tokio::test]
@@ -749,14 +848,13 @@ mod tests {
 
         assert_eq!(discovery_receiver.recv().await, Some(nodes[0]));
         assert_eq!(discovery_receiver.recv().await, Some(nodes[1]));
+        let metadata = meta_receiver.recv().await.expect("a request for metadata");
         assert_eq!(
-            meta_receiver.recv().await,
-            Some(DhtMetaInfoRequest {
-                info_hash: req.info_hash,
-                source_node_addr: req.source_node_addr,
-                peers: peers.clone(),
-            })
+            metadata.info_hash, req.info_hash,
+            "metadata keeps the requested hash"
         );
+        assert_eq!(metadata.source_node_addr, req.source_node_addr);
+        assert_eq!(metadata.peers, peers);
         let commands = commands.lock().unwrap();
         assert_eq!(commands.len(), 2);
         assert_eq!(
@@ -833,7 +931,11 @@ mod tests {
         tokio::time::advance(RECURSIVE_FANOUT_TIMEOUT).await;
         assert_eq!(run.await.unwrap(), DhtGetPeersWorkerExit::InputClosed);
         assert_eq!(discovery_receiver.recv().await, Some(node(1)));
-        assert_eq!(stats.snapshot().recursive_nodes_timed_out_dropped, 2);
+        assert_eq!(
+            stats.snapshot().recursive_nodes_timed_out_dropped,
+            2,
+            "the deadline accounts for every node still waiting"
+        );
         assert_eq!(stats.snapshot().put_hash_commands, 1);
         assert_eq!(meta_receiver.recv().await.unwrap().peers, vec![ipv4(60)]);
     }

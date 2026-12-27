@@ -7,7 +7,7 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use async_graphql::{Error, Result};
 use async_trait::async_trait;
-use bitmagnet_blocking::{delete_and_block, BlockError};
+use bitmagnet_blocking::{delete_and_block, BlockError, Doomed};
 use bitmagnet_db::PgPool;
 use bitmagnet_model::InfoHash;
 use sqlx::postgres::types::Oid;
@@ -94,7 +94,7 @@ impl TorrentDeleteMutationsRuntime for PgTorrentDeleteMutationsRuntime {
         &self,
         request: TorrentDeleteRequest,
     ) -> std::result::Result<(), TorrentDeleteMutationsError> {
-        delete_and_block(&self.pool, &request.info_hashes).await?;
+        delete_and_block(&self.pool, Doomed::AskedFor(&request.info_hashes)).await?;
         Ok(())
     }
 }

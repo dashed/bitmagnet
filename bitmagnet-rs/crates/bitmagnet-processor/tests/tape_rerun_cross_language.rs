@@ -1,34 +1,66 @@
-use std::fs;
-use std::process::Command;
+#[allow(
+    dead_code,
+    unused_imports,
+    reason = "a local command has no HTTP probes"
+)]
+#[path = "../../bitmagnet-program/tests/support/mod.rs"]
+mod support;
 
-/// Reruns the fixture's tape through the Rust binary, requires its report to
-/// equal Go's byte for byte, and returns Go's report.
+use std::fs;
+use std::path::Path;
+use support::Running;
+
+/// Match the Go command's refusals, retry and exact published bytes.
 fn rerun_matches_go(fixture_name: &str) -> serde_json::Value {
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../testdata/parity/classifier-tape-rerun")
         .join(fixture_name);
-    let output_dir = std::env::temp_dir().join(format!(
+    let output_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
         "bitmagnet-tape-rerun-cross-language-{fixture_name}-{}",
         std::process::id()
     ));
-    let _ = fs::remove_dir_all(&output_dir);
     fs::create_dir(&output_dir).expect("create output dir");
     let rust_report = output_dir.join("rust-report.json");
-
-    let status = Command::new(env!("CARGO_BIN_EXE_bitmagnet-tape-rerun"))
-        .arg("--tape-dir")
-        .arg(fixture.join("tape"))
-        .arg("--output")
-        .arg(&rust_report)
-        .status()
-        .expect("run Rust tape rerun binary");
-    assert!(status.success(), "Rust tape rerun command failed: {status}");
-
+    let tape = fixture.join("tape");
     let expected = fs::read(fixture.join("go-report.json")).expect("read Go report");
-    let actual = fs::read(&rust_report).expect("read Rust report");
-    assert_eq!(actual, expected, "Rust and Go rerun reports differ");
 
-    fs::remove_dir_all(output_dir).expect("remove output dir");
+    let run = |input: &Path, code: i32, reason: &str, published: Option<&[u8]>| {
+        let said = Running::start(env!("CARGO_BIN_EXE_bitmagnet-tape-rerun"), |command| {
+            command
+                .current_dir(&output_dir)
+                .arg("--tape-dir")
+                .arg(input)
+                .arg("--output")
+                .arg(&rust_report);
+        })
+        .ends_with(code);
+        if !reason.is_empty() {
+            assert!(
+                said.contains(reason),
+                "expected a refusal mentioning {reason}"
+            );
+        }
+        let files = fs::read_dir(&output_dir)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(files.len(), usize::from(published.is_some()));
+        if let Some(report) = published {
+            assert!(files[0].file_type().unwrap().is_file());
+            let actual = fs::read(&rust_report).expect("read Rust report");
+            assert!(actual.as_slice() == report, "unexpected report contents");
+        }
+    };
+
+    run(&output_dir, 1, "load classifier tape", None);
+    let previous = b"previous report\n";
+    fs::write(&rust_report, previous).unwrap();
+    run(&tape, 1, "publish create-only rerun report", Some(previous));
+    fs::remove_file(&rust_report).unwrap();
+    run(&tape, 0, "", Some(&expected));
+
+    fs::remove_file(&rust_report).unwrap();
+    fs::remove_dir(output_dir).unwrap();
     serde_json::from_slice(&expected).expect("decode Go report")
 }
 

@@ -54,16 +54,16 @@ impl SecondEnds {
         self.0[end as usize].fetch_add(1, Relaxed);
     }
 
-    /// Each end by its name.
+    /// Each end by its name, which is the value of the metric's only label.
     #[must_use]
-    pub fn each(&self) -> [(&'static str, u64); 4] {
+    pub fn each(&self) -> [([&'static str; 1], u64); 4] {
         [
             ("won", Second::Won),
             ("lost", Second::Lost),
             ("not_started", Second::NotStarted),
             ("no_answer", Second::NoAnswer),
         ]
-        .map(|(name, end)| (name, self.0[end as usize].load(Relaxed)))
+        .map(|(name, end)| ([name], self.0[end as usize].load(Relaxed)))
     }
 }
 
@@ -167,7 +167,7 @@ impl Racer {
             // Given out, as its connection is in use until the first statement is over.
             let kept = timeout_at(until, self.second.acquire()).await;
             let Ok(Ok(kept)) = kept else {
-                return (None, Err(BoundedError::TimedOut));
+                return (None, Err(BoundedError::NoConnection));
             };
             let answer = async {
                 let (backend, snapshot) = self.begin(until, second.without).await?;
@@ -224,7 +224,7 @@ impl Racer {
     async fn place(&self, until: Instant) -> Result<OwnedSemaphorePermit, BoundedError> {
         let place = timeout_at(until, Arc::clone(&self.reads).acquire_owned()).await;
         Ok(place
-            .map_err(|_| BoundedError::TimedOut)?
+            .map_err(|_| BoundedError::NoConnection)?
             .expect("never closed"))
     }
 

@@ -5,9 +5,14 @@
 //!
 //! Go and Rust take the same advisory lock before they read the filter to change
 //! it. Go rewrites all of it, so whoever does not hold the lock can lose hashes to
-//! it. The lock comes last in a transaction: Go deletes its torrents first, and the
-//! other way round the two could wait for each other. That is why
-//! [`block`] takes the transaction, and whoever has begun it only ends it.
+//! it. The filter lock comes after the torrents since Go deletes its torrents
+//! first. Taking these locks in the other order could make the two wait for each
+//! other. The Rust crawler writes the jobs after checking the filter.
+//!
+//! **A torrent that is deleted and blocked must not come back**, also if somebody saves it at that
+//! moment. In `docs/dev/rust-rewrite/spec/blocked_while_saving.spock` the Rust crawler
+//! asks [`blocked_until_the_end`] once the torrents are written, and
+//! [`delete_and_block`](crate::delete_and_block) looks for the torrents once more when it has the lock.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,10 +20,12 @@ use bitmagnet_bloom::{
     Addition, PartLayout, PartialStableBloomFilter, RandomDecrementStartSource,
     StableBloomCodecError, StableBloomFilter, StableBloomGeometry,
 };
-use bitmagnet_db::{BoundedError, OpenTransaction};
+use bitmagnet_db::{place::Filter, BoundedError, OpenTransaction, Reader, Write};
 use bitmagnet_model::InfoHash;
 use sqlx::postgres::types::Oid;
-use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction};
+use sqlx::postgres::{PgArguments, PgRow};
+use sqlx::query::Query;
+use sqlx::{PgConnection, Postgres, Row};
 use thiserror::Error;
 
 const KEY: &str = "blocked_torrents";
@@ -28,28 +35,29 @@ const PAGE_BYTES: usize = 2_048;
 /// each of its five cells.
 const SMALL_PART_BYTES: usize = 128;
 
-/// Here each statement sees what was committed before it. The one that reads the
-/// filter must see what others wrote while we waited for its lock.
-const BEGIN_SQL: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 /// Go's flush waits for whoever has the filter's lock, and so do we. The server
 /// ends a statement that waits or runs for too long, and a transaction whose client
-/// is stuck. Whoever has set a limit for the session keeps it.
-const LIMITS_SQL: &str = "SELECT pg_catalog.set_config(l.name, l.value, true) FROM (VALUES \
+/// is stuck. That is shorter than what a whole transaction may take: there is one lock for
+/// all, and everybody who blocks a torrent waits for it. Whoever has set a limit for the
+/// session keeps it, unless the transaction has lifted it before.
+pub(crate) const LIMITS_SQL: &str =
+    "SELECT pg_catalog.set_config(l.name, l.value, true) FROM (VALUES \
      ('lock_timeout', '5s'), ('statement_timeout', '10s'), \
      ('idle_in_transaction_session_timeout', '10s')) AS l(name, value) \
      WHERE pg_catalog.current_setting(l.name) = '0'";
 /// Byte for byte what Go's `blockedTorrentsBloomFilterLockSQL` is.
 const LOCK_SQL: &str = "SELECT pg_catalog.pg_advisory_xact_lock(\
      pg_catalog.hashtextextended('bloom_filters:blocked_torrents', 0))";
-pub(crate) const DELETE_SQL: &str = "DELETE FROM public.torrents WHERE info_hash = $1::bytea";
+/// The same lock, for those who only read. Many can have it at once, and nobody beside them who writes.
+const SHARE_SQL: &str = "SELECT pg_catalog.pg_advisory_xact_lock_shared(\
+     pg_catalog.hashtextextended('bloom_filters:blocked_torrents', 0))";
+/// A plain read. Never take a torrent row lock after the filter lock.
+const IS_THERE_SQL: &str =
+    "SELECT EXISTS (SELECT FROM public.torrents WHERE info_hash = ANY($1::bytea[]))";
 const READ_SQL: &str = "SELECT f.oid, p.part, \
      pg_catalog.lo_get(f.oid, p.part * $2::bigint, $2::integer) AS bytes \
      FROM public.bloom_filters f CROSS JOIN unnest($3::bigint[]) AS p(part) \
      WHERE f.key = $1::text";
-/// To open an object to write (`INV_WRITE`) takes the rights to read and to write it. It is
-/// closed again when the statement is over.
-const OPEN_SQL: &str = "SELECT pg_catalog.lo_open(f.oid, 131072) FROM public.bloom_filters f \
-     WHERE f.key = $1::text AND f.oid IS NOT NULL";
 const CREATE_SQL: &str = "SELECT pg_catalog.lo_create(0::oid)";
 const WRITE_SQL: &str = "SELECT pg_catalog.lo_put($1::oid, p.part * $2::bigint, p.bytes) \
      FROM unnest($3::bigint[], $4::bytea[]) AS p(part, bytes)";
@@ -102,6 +110,9 @@ pub enum BlockError {
     Hold(#[source] sqlx::Error),
     #[error("failed to delete blocked torrents")]
     Delete(#[source] sqlx::Error),
+    /// One of the torrents was saved again each time. It is worth another try.
+    #[error("a torrent is saved again and again while it is deleted")]
+    SavedAgain,
     /// Someone has held a torrent, or the filter, for too long. It is worth another try.
     #[error("a torrent or the filter of blocked torrents stays locked")]
     Locked {
@@ -134,7 +145,7 @@ impl BlockError {
     pub const fn step(&self) -> BlockStep {
         match self {
             Self::Begin(_) | Self::Commit(_) | Self::TimedOut(_) => BlockStep::Transaction,
-            Self::Hold(_) | Self::Delete(_) => BlockStep::DeleteTorrents,
+            Self::Hold(_) | Self::Delete(_) | Self::SavedAgain => BlockStep::DeleteTorrents,
             Self::Filter { .. } | Self::Damaged(_) => BlockStep::BloomFilter,
             Self::Locked { step, .. } => *step,
         }
@@ -166,78 +177,140 @@ fn is_locked(error: &sqlx::Error) -> bool {
         .is_some_and(|code| code == LOCK_NOT_AVAILABLE)
 }
 
-/// Which of these hashes are blocked, now.
+/// Which of these hashes are blocked, now. The reader says how long that may take.
 ///
 /// The filter can take a hash for blocked that is not, though seldom. It also ages:
 /// a hash can be forgotten after very many others.
+///
+/// By the time that the caller has the answer, somebody may have blocked one more. Whoever saves
+/// torrents asks [`blocked_until_the_end`].
 pub async fn blocked(
-    connection: &mut PgConnection,
+    reader: Reader<'_>,
     info_hashes: &[InfoHash],
 ) -> Result<BTreeSet<InfoHash>, BlockError> {
     if info_hashes.is_empty() {
         return Ok(BTreeSet::new());
     }
-    let layout = PartLayout::new(geometry(), SMALL_PART_BYTES);
-    let parts = layout.parts_to_test(info_hashes.iter().map(InfoHash::as_slice));
-    let Stored::Object(_, parts) = read(connection, SMALL_PART_BYTES, &parts).await? else {
-        return Ok(BTreeSet::new());
-    };
-    let filter =
-        PartialStableBloomFilter::from_parts(layout, parts).map_err(BlockError::Damaged)?;
-    let is_blocked = |info_hash: &&InfoHash| filter.test(info_hash.as_slice());
-    Ok(info_hashes.iter().filter(is_blocked).copied().collect())
+    let question = Question::about(info_hashes);
+    let rows = reader.fetch_all(question.query()).await;
+    question.answer(&rows.map_err(|error| BlockError::filter("read")(error.into()))?)
 }
 
-/// Whether we may read and write the filter, if there is one. It belongs to the role that
-/// made it. This changes nothing.
-pub async fn check_rights(pool: &PgPool) -> Result<(), BlockError> {
-    sqlx::query(OPEN_SQL)
-        .bind(KEY)
-        .execute(pool)
-        .await
-        .map(drop)
-        .map_err(BlockError::filter("open"))
-}
-
-/// Deletes the torrents with these hashes, if there are any, and blocks the hashes.
-/// All of it is committed at once.
-pub async fn delete_and_block(pool: &PgPool, info_hashes: &[InfoHash]) -> Result<(), BlockError> {
-    let info_hashes: BTreeSet<InfoHash> = info_hashes.iter().copied().collect();
-    let mut transaction = pool
-        .begin_with(BEGIN_SQL)
-        .await
-        .map_err(BlockError::Begin)?;
-    sqlx::query(LIMITS_SQL)
-        .execute(&mut *transaction)
-        .await
-        .map_err(BlockError::Begin)?;
-    // One after the other, since one statement for all would lock them in an order
-    // that PostgreSQL chooses. Two of us would then be able to wait for each other.
-    for info_hash in &info_hashes {
-        sqlx::query(DELETE_SQL)
-            .bind(info_hash.as_slice())
-            .execute(&mut *transaction)
-            .await
-            .map_err(BlockError::delete)?;
-    }
-    block_and_commit(transaction, info_hashes).await
-}
-
-/// Blocks these hashes, and commits what the transaction has done.
+/// Which of these hashes are blocked, while nobody can block one more until `transaction` ends.
 ///
-/// The transaction must be `READ COMMITTED`. It takes the filter's lock here, after
-/// all its other locks, and then does nothing but write the filter.
-pub(crate) async fn block_and_commit(
-    mut transaction: Transaction<'static, Postgres>,
-    info_hashes: BTreeSet<InfoHash>,
-) -> Result<(), BlockError> {
-    if !info_hashes.is_empty() {
-        block(OpenTransaction::from(&mut transaction), &info_hashes).await?;
+/// It is for a transaction that saves torrents, `READ COMMITTED`, and once it has written them. Then a
+/// deletion that comes before this is in the answer. One that comes later waits, and finds the torrents.
+/// Asked before they are written, the two could wait for each other.
+///
+/// Its limits are those of the transaction. Whoever blocks a hash waits for its end, so there should be
+/// little left to do.
+pub async fn blocked_until_the_end(
+    mut transaction: OpenTransaction<'_>,
+    info_hashes: &[InfoHash],
+) -> Result<BTreeSet<InfoHash>, BlockError> {
+    if info_hashes.is_empty() {
+        return Ok(BTreeSet::new());
     }
-    transaction.commit().await.map_err(BlockError::Commit)
+    let connection: &mut PgConnection = &mut transaction;
+    sqlx::query(SHARE_SQL)
+        .execute(&mut *connection)
+        .await
+        .map_err(BlockError::filter("lock"))?;
+    // Not in the statement that waits for the lock, for the same reason as in `block`.
+    ask_after_lock(connection, info_hashes).await
 }
 
-/// Blocks these hashes, as the last thing that `transaction` does. Nothing else writes the filter.
+async fn ask_after_lock(
+    connection: &mut PgConnection,
+    info_hashes: &[InfoHash],
+) -> Result<BTreeSet<InfoHash>, BlockError> {
+    let question = Question::about(info_hashes);
+    let rows = question.query().fetch_all(connection).await;
+    question.answer(&rows.map_err(BlockError::filter("read"))?)
+}
+
+/// Whether these hashes are blocked.
+struct Question<'a> {
+    info_hashes: &'a [InfoHash],
+    layout: PartLayout,
+}
+
+impl<'a> Question<'a> {
+    fn about(info_hashes: &'a [InfoHash]) -> Self {
+        let layout = PartLayout::new(geometry(), SMALL_PART_BYTES);
+        Self {
+            info_hashes,
+            layout,
+        }
+    }
+
+    fn query(&self) -> Query<'static, Postgres, PgArguments> {
+        let hashes = self.info_hashes.iter().map(InfoHash::as_slice);
+        parts_of_filter(SMALL_PART_BYTES, &self.layout.parts_to_test(hashes))
+    }
+
+    fn answer(self, rows: &[PgRow]) -> Result<BTreeSet<InfoHash>, BlockError> {
+        let Stored::Object(_, parts) = Stored::from_rows(rows)? else {
+            return Ok(BTreeSet::new());
+        };
+        let filter = PartialStableBloomFilter::from_parts(self.layout, parts)
+            .map_err(BlockError::Damaged)?;
+        let is_blocked = |info_hash: &&InfoHash| filter.test(info_hash.as_slice());
+        Ok(self
+            .info_hashes
+            .iter()
+            .filter(is_blocked)
+            .copied()
+            .collect())
+    }
+}
+
+/// What was committed before this statement, including during a wait for the filter.
+pub(crate) async fn has_torrent(
+    connection: &mut PgConnection,
+    names: Vec<&[u8]>,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(IS_THERE_SQL)
+        .bind(names)
+        .fetch_one(connection)
+        .await
+}
+
+/// Adds a name of a blocked torrent if neither name has a saved row. The caller
+/// supplies the two names of the same metadata. Only the filter can be changed.
+/// A committed `true` means that the requested name was added.
+pub async fn block_other_name(
+    write: Write,
+    requested: InfoHash,
+    other: InfoHash,
+) -> Result<Write<Filter, bool>, BlockError> {
+    write
+        .step(Filter, async |mut transaction, ()| {
+            if requested == other {
+                return Ok(false);
+            }
+            let locked = lock_for_update(&mut transaction).await?;
+            let names = [requested, other];
+            let marked = ask_after_lock(locked.0, &names).await?;
+            if !marked.contains(&other) || marked.contains(&requested) {
+                return Ok(false);
+            }
+            // A participating save that got the shared lock first has finished.
+            // A later one will see our mark before it can commit.
+            let bytes = names.iter().map(InfoHash::as_slice).collect();
+            if has_torrent(locked.0, bytes)
+                .await
+                .map_err(BlockError::filter("check saved names before changing"))?
+            {
+                return Ok(false);
+            }
+            write_locked(locked, &BTreeSet::from([requested])).await?;
+            Ok::<_, BlockError>(true)
+        })
+        .await
+}
+
+/// Blocks these hashes in the transaction that deletes them.
 ///
 /// The transaction must be `READ COMMITTED`.
 pub(crate) async fn block(
@@ -245,6 +318,13 @@ pub(crate) async fn block(
     info_hashes: &BTreeSet<InfoHash>,
 ) -> Result<(), BlockError> {
     let connection: &mut PgConnection = &mut transaction;
+    let locked = lock_for_update(connection).await?;
+    write_locked(locked, info_hashes).await
+}
+
+struct Locked<'a>(&'a mut PgConnection);
+
+async fn lock_for_update(connection: &mut PgConnection) -> Result<Locked<'_>, BlockError> {
     sqlx::query(LIMITS_SQL)
         .execute(&mut *connection)
         .await
@@ -253,7 +333,13 @@ pub(crate) async fn block(
         .execute(&mut *connection)
         .await
         .map_err(BlockError::filter("lock"))?;
+    Ok(Locked(connection))
+}
 
+async fn write_locked(
+    Locked(connection): Locked<'_>,
+    info_hashes: &BTreeSet<InfoHash>,
+) -> Result<(), BlockError> {
     let layout = PartLayout::new(geometry(), PAGE_BYTES);
     let mut starts = RandomDecrementStartSource::new();
     let additions: Vec<Addition> = info_hashes
@@ -263,7 +349,11 @@ pub(crate) async fn block(
     let pages = layout.parts_to_add(&additions);
     // Not in the statement that waits for the lock. That one sees the filter as it
     // was before the wait.
-    let (oid, mut filter) = match read(&mut *connection, PAGE_BYTES, &pages).await? {
+    let rows = parts_of_filter(PAGE_BYTES, &pages)
+        .fetch_all(&mut *connection)
+        .await
+        .map_err(BlockError::filter("read"))?;
+    let (oid, mut filter) = match Stored::from_rows(&rows)? {
         Stored::Object(oid, parts) => (
             oid,
             PartialStableBloomFilter::from_parts(layout, parts).map_err(BlockError::Damaged)?,
@@ -302,26 +392,29 @@ enum Stored {
     Object(Oid, BTreeMap<usize, Vec<u8>>),
 }
 
-/// Reads these parts of the filter. All of them are as they were at one time.
-async fn read(
-    connection: &mut PgConnection,
+/// Asks for these parts of the filter. All of them are as they were at one time.
+fn parts_of_filter(
     part_bytes: usize,
     parts: &BTreeSet<usize>,
-) -> Result<Stored, BlockError> {
+) -> Query<'static, Postgres, PgArguments> {
     let numbers: Vec<i64> = parts.iter().map(|&part| number(part)).collect();
-    let rows = sqlx::query(READ_SQL)
+    sqlx::query(READ_SQL)
         .bind(KEY)
         .bind(i32::try_from(part_bytes).expect("a part is short"))
         .bind(numbers)
-        .fetch_all(connection)
-        .await
-        .map_err(BlockError::filter("read"))?;
-    let decode = || -> Result<Stored, sqlx::Error> {
+}
+
+impl Stored {
+    fn from_rows(rows: &[PgRow]) -> Result<Self, BlockError> {
+        Self::decode(rows).map_err(BlockError::filter("read"))
+    }
+
+    fn decode(rows: &[PgRow]) -> Result<Self, sqlx::Error> {
         let mut read = BTreeMap::new();
         let mut object = None;
-        for row in &rows {
+        for row in rows {
             let Some(oid) = row.try_get::<Option<Oid>, _>("oid")? else {
-                return Ok(Stored::NoObject { has_row: true });
+                return Ok(Self::NoObject { has_row: true });
             };
             object = Some(oid);
             let part =
@@ -329,11 +422,10 @@ async fn read(
             read.insert(part, row.try_get("bytes")?);
         }
         Ok(match object {
-            Some(oid) => Stored::Object(oid, read),
-            None => Stored::NoObject { has_row: false },
+            Some(oid) => Self::Object(oid, read),
+            None => Self::NoObject { has_row: false },
         })
-    };
-    decode().map_err(BlockError::filter("read"))
+    }
 }
 
 /// Makes an empty object, and the row that names it.
@@ -378,5 +470,10 @@ mod tests {
         let declared = declared.split("\n\n").next().expect("its end");
         let go_sql: String = declared.split('"').skip(1).step_by(2).collect();
         assert_eq!(go_sql, LOCK_SQL);
+    }
+
+    #[test]
+    fn whoever_saves_shares_the_same_lock() {
+        assert_eq!(SHARE_SQL, LOCK_SQL.replace("_lock(", "_lock_shared("));
     }
 }

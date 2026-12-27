@@ -6,6 +6,7 @@ import "../i18n/i18n";
 import { createAppRouter } from "../appRouter";
 import { AppProviders } from "../providers/AppProviders";
 import { getSavedSearchesSnapshot } from "../searches/savedSearches";
+import { searchAnswer } from "../test/goAnswers";
 import { type GoServer, startGoServer } from "../test/goServer";
 import { PATH_TYPEAHEAD_DEBOUNCE_MS } from "./searchModes/PathBrowseView";
 
@@ -124,6 +125,35 @@ describe("SearchPage", () => {
           },
         ]);
       });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("counts Unicode characters at both limits for path suggestions", async () => {
+    await renderAt("/app/?mode=paths");
+    const input = await screen.findByRole("combobox", { name: "Browse paths" });
+    const ask = async (value: string) => {
+      fireEvent.change(input, { target: { value } });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(PATH_TYPEAHEAD_DEBOUNCE_MS);
+      });
+    };
+    const short = "a🎞";
+    const longest = "a".repeat(127) + "🎞";
+
+    vi.useFakeTimers();
+
+    try {
+      await ask(short);
+      await ask(short + "b");
+      await ask(longest);
+      await ask(longest + "b");
+
+      expect(go.asked("PathTypeahead")).toEqual([
+        { input: { limit: 8, prefix: short + "b" } },
+        { input: { limit: 8, prefix: longest } },
+      ]);
     } finally {
       vi.useRealTimers();
     }
@@ -334,6 +364,7 @@ describe("SearchPage", () => {
                 seeders: 10,
                 title: "The Lehman Trilogy",
                 torrent: {
+                  createdAt: "2024-01-01T00:00:00Z",
                   fileExtensions: ["mp4"],
                   filesCount: 3,
                   magnetUri: "magnet:?xt=urn:btih:aaaa",
@@ -355,6 +386,31 @@ describe("SearchPage", () => {
 
     expect(await screen.findByText("4 results")).toBeTruthy();
     expect(screen.queryByText("About 669 results")).toBeNull();
+  });
+
+  // It is there once for each content. The JSON API takes no torrent twice.
+  it("counts and changes a torrent once, however often it is on the page", async () => {
+    const [item] = searchAnswer.torrentContent.search.items;
+    const search = {
+      ...searchAnswer.torrentContent.search,
+      items: [item, { ...item, id: "another-content" }],
+    };
+    go.answer({
+      TorrentContentSearch: { torrentContent: { search } },
+      TorrentReprocess: { torrent: { reprocess: null } },
+    });
+    await renderAt("/app/");
+
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Select page" }));
+    fireEvent.click(await screen.findByRole("button", { hidden: true, name: "Reprocess" }));
+    // Over the results and in the bar with the actions.
+    expect(screen.getAllByText("1 selected")).toHaveLength(2);
+
+    await waitFor(() =>
+      expect(go.asked("TorrentReprocess")).toMatchObject([
+        { input: { infoHashes: [item?.infoHash] } },
+      ]),
+    );
   });
 
   it("labels the files-mode headline as an estimate when totalCount is approximate", async () => {

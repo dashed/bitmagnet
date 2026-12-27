@@ -17,16 +17,12 @@ use std::future::Future;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use bitmagnet_common::backoff::doubled;
 use bitmagnet_save_tries::{Answer, End, Next, Step, Trying};
 use sqlx::PgPool;
-use tokio::task::yield_now;
-use tokio::time::{sleep, Instant};
+use tokio::time::Instant;
 
-use crate::{save_nothing, SaveError};
+use crate::{save_nothing, Pauses, SaveError};
 
-/// So many times the first pause is the longest.
-const LONGEST_PAUSE: u64 = 30;
 /// How long the database may take to say whether it can save anything.
 const PROBE: Duration = Duration::from_secs(30);
 
@@ -38,8 +34,8 @@ pub trait SaveInParts: Send {
     /// tried again.
     const TWICE_IS_THE_SAME: bool;
 
-    /// Tries once to save these items, in one transaction: all of them, or none. An empty batch gets a
-    /// call as well.
+    /// Tries once to carry out the writer's operation on this whole part, including an empty one.
+    /// A writer that leaves out ineligible items must keep track of them for [`Self::ended`].
     fn save(&mut self, items: &[Self::Item]) -> impl Future<Output = Result<(), SaveError>> + Send;
 
     /// What became of these items. Each item gets here exactly once.
@@ -52,6 +48,7 @@ pub trait SaveInParts: Send {
 /// What became of some items, all of them together. The reason is the last error.
 #[derive(Debug)]
 pub enum Ended {
+    /// The operation succeeded for the part. The writer may have left individual items out.
     Saved,
     /// Not saved, and one item, unless the batch was empty: the database refuses it, or each try has failed.
     Refused(SaveError),
@@ -153,7 +150,7 @@ impl SavesInParts {
         let mut current = items;
         // What comes after the current part. The next one is the last.
         let mut open = vec![];
-        let mut pauses = 0;
+        let mut pauses = Pauses::new(self.first_pause);
         let mut waits = None;
         loop {
             let tried = whose.save(&current).await;
@@ -174,24 +171,17 @@ impl SavesInParts {
                         self.seen().busy += 1;
                         waits.get_or_insert_with(|| self.waits());
                     }
-                    pauses += 1;
-                    // Also without a pause: nobody can drop a future that never waits.
-                    yield_now().await;
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "the shared wait after a failure"
-                    )]
-                    sleep(self.pause(pauses)).await;
+                    pauses.wait().await;
                     trying
                 }
                 Next::Halve { trying, first } => {
                     self.seen().halved += 1;
                     open.push(current.split_off(first as usize));
-                    pauses = 0;
+                    pauses = Pauses::new(self.first_pause);
                     trying
                 }
                 Next::Ended { end, next } => {
-                    (waits, pauses) = (None, 0);
+                    (waits, pauses) = (None, Pauses::new(self.first_pause));
                     whose.ended(current, ended(end, tried));
                     let (Some(trying), Some(part)) = (next, open.pop()) else {
                         return;
@@ -207,11 +197,6 @@ impl SavesInParts {
         let since = Instant::now();
         self.seen().waiting.push(since);
         Waits { saves: self, since }
-    }
-
-    fn pause(&self, pauses: u32) -> Duration {
-        let first = u64::try_from(self.first_pause.as_millis()).unwrap_or(u64::MAX);
-        Duration::from_millis(doubled(first, pauses, first.saturating_mul(LONGEST_PAUSE)))
     }
 
     fn seen(&self) -> MutexGuard<'_, Seen> {
@@ -235,7 +220,8 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    use tokio::time::timeout;
+    use tokio::task::yield_now;
+    use tokio::time::{sleep, timeout};
 
     use super::*;
     use crate::save_error::Means;

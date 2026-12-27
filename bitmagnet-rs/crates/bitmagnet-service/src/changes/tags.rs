@@ -2,11 +2,11 @@
 
 use std::collections::BTreeSet;
 
-use bitmagnet_db::BoundedTransaction;
+use bitmagnet_db::{place::Torrents, Write};
 use bitmagnet_model::InfoHash;
 use sqlx::Row as _;
 
-use super::{bytes, lock, Change, ChangeError, IfGone, Lock};
+use super::{bytes, lock, IfGone, Lock, Steps, Stopped};
 
 /// A name that a torrent can have as a tag: letters from `a` to `z`, digits, and a `-` between them.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -51,28 +51,26 @@ pub enum TagChange {
     Set(Vec<Tag>),
 }
 
-impl Change for ChangeTags {
-    type Answer = usize;
+impl Steps for ChangeTags {
+    type Told = usize;
+    /// Whoever has a torrent alone never waits for its tags.
+    type End = Torrents;
 
-    async fn take(
-        &self,
-        transaction: BoundedTransaction,
-    ) -> Result<BoundedTransaction<usize>, ChangeError> {
+    async fn take(&self, write: Write) -> Result<Write<Torrents, usize>, Stopped> {
         let (if_gone, tags, statement) = match &self.change {
             TagChange::Add(tags) => (IfGone::Refuse, tags, ADD),
             TagChange::Remove(tags) => (IfGone::LeaveOut, tags, REMOVE),
             TagChange::Set(tags) => (IfGone::Refuse, tags, SET),
         };
-        let (transaction, there) = lock(transaction, &self.torrents, Lock::Alone, if_gone).await?;
         let names: Vec<&str> = tags.iter().map(|Tag(name)| name.as_str()).collect();
-        let changed = sqlx::query(statement).bind(bytes(&there)).bind(names);
-        let changed = transaction.fetch_all(changed).await?;
-        changed
-            .check(|rows| {
-                let torrents: BTreeSet<Vec<u8>> = rows.iter().map(|row| row.get(0)).collect();
-                Ok(torrents.len())
-            })
-            .await
+        let changed = write.without_a_job(Torrents, async |mut transaction, ()| {
+            let there = lock(&mut transaction, &self.torrents, Lock::Alone, if_gone).await?;
+            let changed = sqlx::query(statement).bind(bytes(&there)).bind(names);
+            let rows = changed.fetch_all(&mut *transaction).await?;
+            let torrents: BTreeSet<Vec<u8>> = rows.iter().map(|row| row.get(0)).collect();
+            Ok::<_, Stopped>(torrents.len())
+        });
+        changed.await
     }
 }
 

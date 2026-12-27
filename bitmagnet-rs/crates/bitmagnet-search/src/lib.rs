@@ -23,7 +23,8 @@
 
 use std::time::Duration;
 
-pub mod facets;
+mod best;
+mod facets;
 pub mod follow;
 pub mod index;
 pub mod indexer;
@@ -33,6 +34,7 @@ pub mod schema;
 pub mod server;
 pub mod tokenizer;
 pub mod transform;
+pub mod watermark;
 pub mod writer;
 
 /// The generated `bitmagnet.v1` protobuf + gRPC bindings this sidecar serves.

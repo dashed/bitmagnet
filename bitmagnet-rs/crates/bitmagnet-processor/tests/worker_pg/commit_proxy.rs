@@ -9,7 +9,7 @@
 //! It knows PostgreSQL's protocol without TLS, and nothing of the program but the tables in
 //! [`Commit::of`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -87,20 +87,35 @@ impl Held {
     }
 }
 
-/// A `BEGIN` that waits until the test lets it go.
-pub(super) struct Begin(oneshot::Sender<()>);
+/// A `BEGIN`, or a statement of [`Rules::holds`], that waits until the test lets it go.
+pub(super) struct Begin {
+    pub(super) statement: String,
+    go: oneshot::Sender<()>,
+}
 
 impl Begin {
     pub(super) fn go(self) {
-        assert!(self.0.send(()).is_ok(), "the program gave up its BEGIN");
+        assert!(self.go.send(()).is_ok(), "the program gave up its BEGIN");
     }
+}
+
+/// What a proxy does with single statements.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Rules {
+    /// It holds each statement with one of these texts in it.
+    pub(super) holds: &'static [&'static str],
+    /// The server gets the second text in place of the first. So a sound program behaves like one
+    /// with a mistake.
+    pub(super) rewrites: &'static [(&'static str, &'static str)],
 }
 
 /// Where the proxy hands over what it holds.
 #[derive(Clone)]
 struct Hold {
     commits: mpsc::UnboundedSender<Held>,
+    asked: Arc<Mutex<BTreeSet<String>>>,
     begins: Option<mpsc::UnboundedSender<Begin>>,
+    rules: Rules,
 }
 
 #[derive(Default)]
@@ -115,28 +130,37 @@ pub(super) struct CommitProxy {
     begins: mpsc::UnboundedReceiver<Begin>,
     connections: Arc<Mutex<Connections>>,
     accepting: JoinHandle<()>,
+    asked: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl CommitProxy {
     pub(super) async fn before(server: SocketAddr) -> Self {
-        Self::start(server, false).await
+        Self::start(server, false, Rules::default()).await
     }
 
     /// Holds each `BEGIN` too, so the test sees every transaction before it starts.
     pub(super) async fn before_transactions(server: SocketAddr) -> Self {
-        Self::start(server, true).await
+        Self::before_statements(server, Rules::default()).await
     }
 
-    async fn start(server: SocketAddr, holds_begins: bool) -> Self {
+    /// As [`Self::before_transactions`], and with a hand in what is between.
+    pub(super) async fn before_statements(server: SocketAddr, rules: Rules) -> Self {
+        Self::start(server, true, rules).await
+    }
+
+    async fn start(server: SocketAddr, holds_begins: bool, rules: Rules) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("listen for the program");
         let address = listener.local_addr().expect("the proxy's address");
         let (commits, held) = mpsc::unbounded_channel();
         let (sender, begins) = mpsc::unbounded_channel();
+        let asked = Arc::default();
         let hold = Hold {
             commits,
+            asked: Arc::clone(&asked),
             begins: holds_begins.then_some(sender),
+            rules,
         };
         let connections = Arc::new(Mutex::new(Connections::default()));
         let accepted = Arc::clone(&connections);
@@ -158,7 +182,13 @@ impl CommitProxy {
             begins,
             connections,
             accepting,
+            asked,
         }
+    }
+
+    /// The text of each statement that the program has sent.
+    pub(super) fn statements(&self) -> BTreeSet<String> {
+        self.asked.lock().expect("the statements").clone()
     }
 
     /// The program's next commit.
@@ -166,7 +196,7 @@ impl CommitProxy {
         self.held.recv().await.expect("the proxy is running")
     }
 
-    /// The program's next `BEGIN`, if it has sent one.
+    /// The program's next `BEGIN` or other statement that is held, if it has sent one.
     pub(super) fn begin(&mut self) -> Option<Begin> {
         self.begins.try_recv().ok()
     }
@@ -296,6 +326,32 @@ impl Session {
     }
 }
 
+/// The message, with other texts in the statement that it prepares.
+fn rewritten(message: Vec<u8>, rewrites: &[(&str, &str)]) -> Vec<u8> {
+    if message[0] != b'P' || rewrites.is_empty() {
+        return message;
+    }
+    // Its name, the statement and the types of its parameters.
+    let mut parts = message[5..].splitn(3, |byte| *byte == 0);
+    let mut part = || parts.next().expect("a part of the message");
+    let (name, sql, types) = (part(), String::from_utf8_lossy(part()), part());
+    let sql = (rewrites.iter()).fold(sql.into_owned(), |sql, (from, to)| sql.replace(from, to));
+    let body = [name, sql.as_bytes(), types].join(&0);
+    let length = u32::try_from(body.len() + 4).expect("a short message");
+    [&b"P"[..], &length.to_be_bytes(), &body].concat()
+}
+
+/// The text of a statement that the server is to prepare, or to run at once.
+fn statement(message: &[u8]) -> Option<String> {
+    let text = match message[0] {
+        b'P' => 1,
+        b'Q' => 0,
+        _ => return None,
+    };
+    let sql = message[5..].split(|byte| *byte == 0).nth(text)?;
+    Some(String::from_utf8_lossy(sql).into_owned())
+}
+
 /// Passes on what the two sides send, up to the end of the connection.
 async fn relay(mut client: Pipe, mut server: Pipe, hold: &Hold, mut cut: watch::Receiver<()>) {
     let mut done = None;
@@ -336,23 +392,38 @@ async fn pass(
         // Only the first message has no type.
         while let Some(message) = client.take(usize::from(started)) {
             let commit = if started {
+                if let Some(sql) = statement(&message) {
+                    hold.asked.lock().expect("the statements").insert(sql);
+                }
                 session.follow(&message)
             } else {
                 None
             };
-            let begins =
-                started && message.starts_with(b"Q") && begins_with(&message[5..], "BEGIN");
-            if let (true, Some(hold)) = (begins, &hold.begins) {
+            let statement = match message[0] {
+                _ if !started => None,
+                b'Q' if begins_with(&message[5..], "BEGIN") => Some("BEGIN".to_owned()),
+                // The server knows the statement by now, and hasn't run it.
+                b'B' => {
+                    let is_held = |text: &&str| session.bound.contains(*text);
+                    (hold.rules.holds.iter().any(is_held)).then(|| session.bound.clone())
+                }
+                _ => None,
+            };
+            if let (Some(statement), Some(begins)) = (statement, &hold.begins) {
                 let (go, goes) = oneshot::channel();
-                let _ = hold.send(Begin(go));
+                let _ = begins.send(Begin { statement, go });
                 tokio::select! {
                     _ = cut.changed() => return Ok(()),
                     Ok(()) = goes => {}
                     else => return Ok(()),
                 }
             }
-            started = true;
+            let is_first = !std::mem::replace(&mut started, true);
             let Some((commit, statements)) = commit else {
+                let message = match is_first {
+                    true => message,
+                    false => rewritten(message, hold.rules.rewrites),
+                };
                 server.write(&message).await?;
                 continue;
             };
@@ -394,12 +465,15 @@ async fn pass(
                 }
                 assert!(server.fill().await, "the server left during a commit");
             }
+            // Told at the latest when the connection ends, also if the program has gone by now.
+            *last = Some(done);
             if fate == Fate::ReplyLost {
-                *last = Some(done);
                 return Ok(());
             }
             client.write(&reply).await?;
-            let _ = done.send(());
+            if let Some(done) = last.take() {
+                let _ = done.send(());
+            }
         }
     }
 }

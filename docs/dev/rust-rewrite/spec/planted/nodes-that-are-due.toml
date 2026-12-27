@@ -1,0 +1,55 @@
+# Which nodes the crawler asks for hashes: some that are due, drawn at random, as Go takes them from a map.
+
+[programs.dht]
+cargo = "-p bitmagnet-dht --lib"
+
+[programs.go]
+cargo = "-p bitmagnet-live-parity --test crawler_limits"
+helpers = { BITMAGNET_LIMITS_ORACLE = "go-limits" }
+
+[[bugs]]
+name = "the lowest IDs come first"
+file = "crates/bitmagnet-dht/src/ktable.rs"
+edits = [
+  { old = "from.swap(place, place + draw(left) % left);", new = "let _ = draw(left);" },
+]
+caught_by = [
+  { program = "dht", test = "ktable::tests::each_choice_comes_from_one_way_to_draw", message = "1 of 2" },
+  { program = "dht", test = "dht_sample_infohashes_producer::tests::the_nodes_that_are_due_come_in_no_particular_order", message = "in the order of their IDs" },
+]
+
+[[bugs]]
+name = "the crawler always draws the first one that is left"
+file = "crates/bitmagnet-dht/src/dht_sample_infohashes_producer.rs"
+edits = [
+  { old = "let draw = |left| fastrand::usize(..left);", new = "let draw = |_| 0;" },
+]
+caught_by = [
+  { program = "dht", test = "dht_sample_infohashes_producer::tests::the_nodes_that_are_due_come_in_no_particular_order", message = "in the order of their IDs" },
+]
+
+[[bugs]]
+name = "one node comes twice"
+file = "crates/bitmagnet-dht/src/ktable.rs"
+edits = [
+  { old = "        drawn(due, limit, draw)\n", new = """
+        let mut taken = drawn(due, limit, draw);
+        if let [first, second, ..] = &mut taken[..] {
+            *second = first.clone();
+        }
+        taken
+""" },
+]
+caught_by = [
+  { program = "go", test = "both_ask_nodes_that_are_due", message = "a node twice", property = "nodes_that_are_due" },
+]
+
+[[bugs]]
+name = "a node that isn't due is asked"
+file = "crates/bitmagnet-dht/src/ktable.rs"
+edits = [
+  { old = ".filter(|handle| handle.is_sample_infohashes_candidate_at(self.clock.now()))", new = ".filter(|_| true)" },
+]
+caught_by = [
+  { program = "go", test = "both_ask_nodes_that_are_due", message = "other nodes are due", property = "nodes_that_are_due" },
+]

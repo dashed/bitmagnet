@@ -1,12 +1,15 @@
 //! The two programs, as they are released.
 
-use std::net::SocketAddrV4;
+use std::net::{SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use bitmagnet_db::NEWEST_MIGRATION;
+use tokio::runtime::Runtime;
 
+use super::database::Database;
 use super::enclosed::Enclosed;
-use super::support::{a_free_address, Running};
+use super::support::{a_free_address, get, Running};
 
 const GO: &str = "BITMAGNET_GO_PROGRAM";
 
@@ -16,41 +19,147 @@ pub(crate) enum Program {
     Rust,
 }
 
+pub(crate) struct Crawler {
+    pub(crate) running: Running,
+    program: Program,
+    metrics: SocketAddr,
+    /// Only ours has this one.
+    status: SocketAddr,
+}
+
+impl Crawler {
+    /// How many torrents it has saved, by its own words. Nothing before it can be asked.
+    pub(crate) fn says_it_saved(&self) -> Option<u64> {
+        self.metric(match self.program {
+            Program::Go => r#"bitmagnet_dht_crawler_persisted_total{entity="Torrent"}"#,
+            Program::Rust => "bitmagnet_dht_crawler_torrents_persisted",
+        })
+    }
+
+    /// How many batches may be saved or not, because no reply came to their commit. Only ours counts
+    /// them.
+    pub(crate) fn says_it_does_not_know(&self) -> Option<u64> {
+        assert_eq!(self.program, Program::Rust);
+        self.metric("bitmagnet_dht_crawler_torrent_writer_outcomes_unknown")
+    }
+
+    /// How many connections it has closed because they gave no answer when they were given back.
+    pub(crate) fn says_it_closed(&self) -> Option<u64> {
+        assert_eq!(self.program, Program::Rust);
+        self.metric("bitmagnet_postgres_silent_connections_total")
+    }
+
+    fn metric(&self, name: &str) -> Option<u64> {
+        let (status, metrics) = get(self.metrics, "/metrics")?;
+        assert_eq!(status, 200, "{metrics}");
+        let count = (metrics.lines()).find_map(|line| line.strip_prefix(name)?.strip_prefix(' '));
+        // Go names it only once there is one.
+        Some(count.map_or(0, |count| count.parse().expect(count)))
+    }
+
+    /// How long it has had torrents to save, and the database gave no answer, by its own account. That is
+    /// since its first try failed, whether it asked what may be saved, or saved.
+    pub(crate) fn cannot_save_for(&self) -> Duration {
+        assert_eq!(self.program, Program::Rust, "Go doesn't say that");
+        // It answers 503 as long as the database is away.
+        let (_, status) = get(self.status, "/status").expect("the crawler's status");
+        let status: serde_json::Value = serde_json::from_str(&status).expect(&status);
+        let seconds = &status["writes"]["torrents_not_saved_for_seconds"];
+        if seconds.is_null() {
+            return Duration::ZERO;
+        }
+        Duration::from_secs_f64(seconds.as_f64().expect("seconds"))
+    }
+}
+
 impl Program {
     pub(crate) const BOTH: [Self; 2] = [Self::Go, Self::Rust];
+
+    pub(crate) fn database<'a>(self, runtime: &'a Runtime, purpose: &str) -> Database<'a> {
+        let mut database = Database::copy(runtime, purpose);
+        if self == Self::Rust {
+            database.add_crawler_role();
+        }
+        database
+    }
 
     /// Without a node to begin with, both would ask those of the real network. So here it is no
     /// option.
     pub(crate) fn start(
         self,
         _: &Enclosed,
-        database: &str,
+        database: (&Database<'_>, SocketAddr),
         first_node: SocketAddrV4,
         port: u16,
         scaling_factor: u8,
-    ) -> Running {
+        connections: Option<u8>,
+    ) -> Crawler {
+        let [metrics, status] = [a_free_address(), a_free_address()];
         let start = match self {
             Self::Go => start_go,
             Self::Rust => start_rust,
         };
-        start(database, first_node, port, scaling_factor)
+        Crawler {
+            running: start(
+                database,
+                first_node,
+                port,
+                scaling_factor,
+                metrics,
+                status,
+                connections,
+            ),
+            program: self,
+            metrics,
+            status,
+        }
     }
 }
 
-fn start_rust(database: &str, first_node: SocketAddrV4, port: u16, scaling_factor: u8) -> Running {
+fn start_rust(
+    (database, proxy): (&Database<'_>, SocketAddr),
+    first_node: SocketAddrV4,
+    port: u16,
+    scaling_factor: u8,
+    metrics: SocketAddr,
+    status: SocketAddr,
+    connections: Option<u8>,
+) -> Running {
+    const DSN: &str = "BITMAGNET_POSTGRES_DSN";
     Running::start(env!("CARGO_BIN_EXE_bitmagnet-dht-crawler"), |command| {
+        if let Some(connections) = connections {
+            command.env(
+                "BITMAGNET_POSTGRES_MAX_CONNECTIONS",
+                connections.to_string(),
+            );
+        }
         command
-            .env("BITMAGNET_POSTGRES_DSN", database)
+            .env(DSN, database.rust_address(proxy))
             .env("DHT_CRAWLER_SCALING_FACTOR", scaling_factor.to_string())
-            .env("BITMAGNET_METRICS_ADDR", a_free_address().to_string())
+            .env("BITMAGNET_METRICS_ADDR", metrics.to_string())
             .args(["--expected-goose-version", &NEWEST_MIGRATION.to_string()])
-            .args(["--http-server-local-address", &a_free_address().to_string()])
+            .args(["--http-server-local-address", &status.to_string()])
             .args(["--dht-server-port", &port.to_string()])
             .args(["--dht-crawler-bootstrap-nodes", &first_node.to_string()]);
+        let address = command
+            .get_envs()
+            .find(|(name, _)| *name == DSN)
+            .and_then(|(_, value)| value?.to_str())
+            .expect("database URL for the Rust crawler");
+        database.check_rust_address(address);
     })
 }
 
-fn start_go(database: &str, first_node: SocketAddrV4, port: u16, scaling_factor: u8) -> Running {
+fn start_go(
+    (database, proxy): (&Database<'_>, SocketAddr),
+    first_node: SocketAddrV4,
+    port: u16,
+    scaling_factor: u8,
+    metrics: SocketAddr,
+    _: SocketAddr,
+    connections: Option<u8>,
+) -> Running {
+    assert_eq!(connections, None, "Go has its own way to say that");
     let program = std::env::var(GO).unwrap_or_else(|_| panic!("{GO} must name Go's program"));
     // It reads settings from the directory in which it starts, and from the user's.
     let empty = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("go-{port}"));
@@ -60,12 +169,20 @@ fn start_go(database: &str, first_node: SocketAddrV4, port: u16, scaling_factor:
         command
             .current_dir(&empty)
             .env("HOME", &empty)
-            .env("POSTGRES_DSN", database)
+            .env("POSTGRES_DSN", database.owner_address(proxy))
             .env("DHT_CRAWLER_SCALING_FACTOR", scaling_factor.to_string())
             .env("TMDB_ENABLED", "false")
-            .env("HTTP_SERVER_LOCAL_ADDRESS", a_free_address().to_string())
+            .env("HTTP_SERVER_LOCAL_ADDRESS", metrics.to_string())
             .env("DHT_SERVER_PORT", port.to_string())
             .env("DHT_CRAWLER_BOOTSTRAP_NODES", first_node.to_string())
-            .args(["worker", "run", "--keys", "dht_crawler"]);
+            // The second one shows the metrics.
+            .args([
+                "worker",
+                "run",
+                "--keys",
+                "dht_crawler",
+                "--keys",
+                "http_server",
+            ]);
     })
 }

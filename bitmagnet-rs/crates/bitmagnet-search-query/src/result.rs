@@ -12,6 +12,9 @@
 //! to implement and Lane G's XML goldens to pin. The struct is `non_exhaustive`
 //! so fields can be added without breaking Lane T.
 
+use std::cmp::Reverse;
+use std::collections::hash_map::{Entry, HashMap};
+
 use crate::aggregations::Aggregations;
 use crate::criteria::{Episodes, Video3D, VideoResolution};
 use bitmagnet_model::{
@@ -172,6 +175,36 @@ pub struct TorrentSourceInfo {
     pub first_seen_at: UnixMicros,
     /// Source row `updated_at`.
     pub last_seen_at: UnixMicros,
+}
+
+/// One row for each torrent, in the order in which the torrents come.
+///
+/// A torrent has a row for each content that the classifier took it for. Where only the torrent
+/// matters, the row counts that was saved last, as on the page of one torrent.
+#[must_use]
+pub fn one_row_for_each_torrent(rows: Vec<SearchResultItem>) -> Vec<SearchResultItem> {
+    fn saved(row: &SearchResultItem) -> (UnixMicros, Reverse<&str>) {
+        let id = row.torrent_content.id.as_str();
+        (row.torrent_content_updated_at, Reverse(id))
+    }
+
+    let mut places = HashMap::with_capacity(rows.len());
+    let mut kept: Vec<SearchResultItem> = Vec::with_capacity(rows.len());
+    for row in rows {
+        match places.entry(row.info_hash) {
+            Entry::Vacant(place) => {
+                place.insert(kept.len());
+                kept.push(row);
+            }
+            Entry::Occupied(place) => {
+                let known = &mut kept[*place.get()];
+                if saved(&row) > saved(known) {
+                    *known = row;
+                }
+            }
+        }
+    }
+    kept
 }
 
 impl SearchResultItem {
@@ -363,6 +396,37 @@ fn format_range(start: i32, end: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_torrent_has_the_row_that_was_saved_last() {
+        let row = |digit: char, id: &str, saved: i64| {
+            let info_hash = digit.to_string().repeat(40).parse().expect("a hash");
+            let mut row = SearchResultItem::for_test(info_hash, id, 1);
+            row.torrent_content.id = id.to_owned();
+            row.torrent_content_updated_at = UnixMicros(saved);
+            row
+        };
+        let rows = [
+            row('2', "a", 5),
+            row('1', "b", 7),
+            row('2', "c", 6),
+            row('1', "d", 7),
+            row('2', "e", 1),
+        ];
+        // Whatever order PostgreSQL gives the rows of a torrent in.
+        for turned in [false, true] {
+            let mut rows = rows.to_vec();
+            if turned {
+                rows.reverse();
+            }
+            let first = rows[0].info_hash;
+            let kept = one_row_for_each_torrent(rows);
+            assert_eq!(kept[0].info_hash, first);
+            let mut ids: Vec<_> = kept.iter().map(|row| row.name.as_str()).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, ["b", "c"]);
+        }
+    }
 
     fn content(title: &str) -> Content {
         Content {

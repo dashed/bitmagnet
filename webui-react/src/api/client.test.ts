@@ -1,15 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import openapi from "../../../bitmagnet-rs/crates/bitmagnet-api/openapi.json";
 import type { Choice } from "./backend";
 import { choose } from "./choose";
 import { createClient } from "./client";
 import { ApiError } from "./failure";
 import { graphql } from "./graphql";
-import { json } from "./json";
 
 const GO = choose("graphql", null).choice;
 const RUST = choose("json", null).choice;
 const GRAPHQL_URL = "http://server/graphql";
+const A_TORRENT = { torrents: [{ createdAt: "2024-01-31T12:00:00.123456Z", infoHash: "a" }] };
 const HTML = "<html>404 page not found</html>";
 
 function clientOf(choice: Choice, ...answers: [status: number, body: unknown][]) {
@@ -125,9 +126,7 @@ describe("the client", () => {
 
     expect((await failureOf(client.ask("version", null))).reason).toBe("signed_out");
     // The server never got this.
-    expect((await failureOf(client.change("deleteTorrents", { infoHashes: ["a"] }))).reason).toBe(
-      "signed_out",
-    );
+    expect((await failureOf(client.change("deleteTorrents", A_TORRENT))).reason).toBe("signed_out");
     expect(client.endOfPage()).toBe("signed_out");
     expect(listener).toHaveBeenCalledTimes(1);
     expect(send.mock.calls[0]?.[1].redirect).toBe("manual");
@@ -146,7 +145,7 @@ describe("the client", () => {
     for (let round = 0; round < 2; round += 1) {
       await failureOf(client.ask("countTorrents", null));
       await failureOf(client.ask("version", null));
-      expect(await client.change("deleteTorrents", { infoHashes: ["a"] })).toBe("unknown");
+      expect(await client.change("deleteTorrents", A_TORRENT)).toBe("unknown");
     }
 
     const once = ["http://server/api/torrents/search", GRAPHQL_URL, GRAPHQL_URL];
@@ -165,7 +164,7 @@ describe("the client", () => {
 
 describe("a change", () => {
   const change = (client: ReturnType<typeof createClient>) =>
-    client.change("deleteTorrents", { infoHashes: ["a"] });
+    client.change("deleteTorrents", A_TORRENT);
 
   it("is done if the server says so", async () => {
     const { client } = clientOf(GO, [200, { data: { torrent: { delete: null } } }]);
@@ -202,24 +201,11 @@ describe("a change", () => {
 });
 
 describe("a change over the JSON API", () => {
-  // The app still sends all its changes to Go, so the operation is only here.
-  const choice: Choice = {
-    ...RUST,
-    deleteTorrents: {
-      ...json,
-      operations: {
-        deleteTorrents: {
-          ask: () => ({ body: {}, method: "POST", path: "/api/torrents/delete" }),
-          read: () => null,
-        },
-      },
-    },
-  };
   const change = (code: string, status: number) => {
     const error = { code, message: "Why not.", temporary: false };
-    const { client, send } = clientOf(choice, [status, { error }]);
+    const { client, send } = clientOf(RUST, [status, { error }]);
 
-    return { changing: client.change("deleteTorrents", { infoHashes: ["a"] }), send };
+    return { changing: client.change("deleteTorrents", A_TORRENT), send };
   };
 
   it.each([
@@ -239,6 +225,57 @@ describe("a change over the JSON API", () => {
 
     expect(await changing).toBe("unknown");
     expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives each batch a number of its own, also without HTTPS", async () => {
+    vi.stubGlobal("crypto", { getRandomValues: crypto.getRandomValues.bind(crypto) });
+    const { client, send } = clientOf(RUST, [200, { queued: true }], [200, { queued: true }]);
+    const batch = { lookup: "none", rematch: false, torrents: "all" } as const;
+    await client.change("reprocessMany", batch);
+    await client.change("reprocessMany", batch);
+    vi.unstubAllGlobals();
+
+    const ids = send.mock.calls.map(
+      ([, { body }]) => (JSON.parse(body as string) as { requestId: string }).requestId,
+    );
+    const { pattern } = openapi.components.schemas.ReprocessManyRequest.properties.requestId;
+    expect(ids).toEqual([expect.stringMatching(pattern), expect.stringMatching(pattern)]);
+    expect(ids[0]).not.toBe(ids[1]);
+  });
+});
+
+describe("a change that the server does in parts", () => {
+  type Answer = Parameters<typeof clientOf>[1];
+  const part = (left: number, done = false): Answer => [200, { deleted: 10_000, done, left }];
+  const purge = async (...answers: Answer[]) => {
+    const { client, send } = clientOf(RUST, ...answers);
+    const outcome = await client.change("purgeJobs", { queues: ["a"], statuses: [] });
+
+    return { bodies: send.mock.calls.map(([, { body }]) => body), outcome };
+  };
+
+  it("is sent until all of it is done, also if a worker still has some", async () => {
+    const { bodies, outcome } = await purge(part(20_000), part(10_000), part(3, true));
+    const once = JSON.stringify({ queues: ["a"], statuses: null });
+
+    expect(outcome).toBe("done");
+    expect(bodies).toEqual([once, once, once]);
+  });
+
+  it.each<[string, Answer]>([
+    ["the server gets nowhere, as new ones come", part(20_000)],
+    ["there are more than before", part(20_001)],
+    ["the server says no", [403, { error: { code: "read_only", message: "No." } }]],
+    ["no answer comes", [502, "<html>"]],
+  ])("ends with a part of it if %s", async (_, second) => {
+    const { bodies, outcome } = await purge(part(20_000), second, part(0, true));
+
+    expect(outcome).toBe("partly");
+    expect(bodies).toHaveLength(2);
+  });
+
+  it("isn't even a part if the first request has no answer", async () => {
+    expect(await purge([502, "<html>"], part(0, true))).toMatchObject({ outcome: "unknown" });
   });
 });
 
@@ -292,7 +329,7 @@ describe("a request that ends early", () => {
   });
 
   it("has an unknown end if it is a change", async () => {
-    const changing = client.change("deleteTorrents", { infoHashes: ["a"] });
+    const changing = client.change("deleteTorrents", A_TORRENT);
     await vi.advanceTimersByTimeAsync(graphql.timeLimitMs);
     answer(Response.json({ data: { torrent: { delete: null } } }));
 

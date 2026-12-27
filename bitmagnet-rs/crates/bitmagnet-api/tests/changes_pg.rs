@@ -9,6 +9,9 @@
 //!
 //! `user_changes.spock` has the same requests beside a worker.
 
+#[path = "../../bitmagnet-processor/tests/worker_pg/commit_proxy.rs"]
+#[allow(dead_code, reason = "only the commit gate is needed here")]
+mod commit_proxy;
 #[path = "../../bitmagnet-processor/tests/drive/mod.rs"]
 #[allow(dead_code, reason = "only a program that spock starts needs all of it")]
 mod drive;
@@ -18,18 +21,21 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use axum::Router;
 use bitmagnet_api::{Api, Server};
+use bitmagnet_db::Reader;
+use bitmagnet_queue::{BatchPlanner, QueueStore, PROCESS_TORRENT};
 use bitmagnet_service::catalog::Catalog;
 use bitmagnet_service::health::{Health, HealthConfig};
-use bitmagnet_service::{Changes, TorrentAnswer, TorrentQuery, TorrentSearch};
+use bitmagnet_service::{Changes, Search};
+use commit_proxy::{CommitProxy, Fate};
 use drive::Database;
 use futures::FutureExt as _;
+use reqwest::Url;
 use serde_json::{json, Value};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use tower::ServiceExt as _;
 
 const TEMPLATE_URL: &str = "BITMAGNET_PROCESSOR_TEST_DATABASE_URL";
@@ -38,14 +44,10 @@ const TIME_LIMIT: Duration = Duration::from_secs(4);
 /// A hash with this at its end is of no torrent.
 const GONE: u32 = 999;
 
+/// Only changes are sent.
 struct NoSearch;
 
-#[async_trait]
-impl TorrentSearch for NoSearch {
-    async fn search(&self, _: TorrentQuery) -> bitmagnet_service::Result<TorrentAnswer> {
-        unreachable!("only changes are sent")
-    }
-}
+impl Search for NoSearch {}
 
 struct World {
     api: Router,
@@ -54,6 +56,24 @@ struct World {
 }
 
 impl World {
+    async fn open(role: &str, admin: PgPool) -> Result<Self> {
+        Ok(Self {
+            api: Api::new().serve(Server {
+                search: Arc::new(NoSearch),
+                catalog: Catalog::new(PgPool::connect_lazy(role)?, TIME_LIMIT),
+                changes: Some(Changes::new(PgPool::connect(role).await?, TIME_LIMIT)),
+                // Nobody asks for it here, so it gets no connection to this database.
+                health: Health::start(
+                    PgPool::connect_lazy("postgres://127.0.0.1:1/nobody")?,
+                    HealthConfig::default(),
+                ),
+                version: String::new(),
+                time_limit: 2 * TIME_LIMIT,
+            }),
+            admin,
+        })
+    }
+
     async fn ask(&self, path: &str, body: &Value) -> (StatusCode, Value) {
         let request = Request::post(path)
             .header(header::CONTENT_TYPE, "application/json")
@@ -130,39 +150,50 @@ async fn with_a_database_set_up(
     set_up: &'static str,
     test: impl AsyncFnOnce(&World),
 ) -> Result<()> {
+    with_a_copy(name, async |role, admin| {
+        sqlx::raw_sql(set_up).execute(&admin).await?;
+        let world = World::open(role, admin).await?;
+        world
+            .sql(
+                "TRUNCATE queue_jobs, torrents CASCADE; \
+                 INSERT INTO torrents (info_hash, name, size, private, created_at, updated_at) \
+                 SELECT decode(lpad(n::text, 40, '0'), 'hex'), 'torrent ' || n, 1, false, now(), now() \
+                 FROM generate_series(1, 3) AS n",
+            )
+            .await;
+        test(&world).await;
+        Ok(())
+    })
+    .await
+}
+
+async fn with_a_copy(
+    name: &str,
+    check: impl AsyncFnOnce(&str, PgPool) -> Result<()>,
+) -> Result<()> {
     let mut database = Database::copy(TEMPLATE_URL, name).await?;
-    let role = database.roles("api_changes.sql").await?;
-    let admin = PgPool::connect(&database.url).await?;
-    sqlx::raw_sql(set_up).execute(&admin).await?;
-    let world = World {
-        api: Api::new().serve(Server {
-            torrents: Arc::new(NoSearch),
-            catalog: Catalog::new(PgPool::connect_lazy(&role)?, TIME_LIMIT),
-            changes: Some(Changes::new(PgPool::connect(&role).await?, TIME_LIMIT)),
-            // Nobody asks for it here, so it gets no connection to this database.
-            health: Health::start(
-                PgPool::connect_lazy("postgres://127.0.0.1:1/nobody")?,
-                HealthConfig::default(),
-            ),
-            version: String::new(),
-            time_limit: 2 * TIME_LIMIT,
-        }),
-        admin,
-    };
-    world
-        .sql(
-            "TRUNCATE queue_jobs, torrents CASCADE; \
-             INSERT INTO torrents (info_hash, name, size, private, created_at, updated_at) \
-             SELECT decode(lpad(n::text, 40, '0'), 'hex'), 'torrent ' || n, 1, false, now(), now() \
-             FROM generate_series(1, 3) AS n",
-        )
-        .await;
-    let ended = AssertUnwindSafe(test(&world)).catch_unwind().await;
+    let ended = AssertUnwindSafe(async {
+        let role = database.roles("api_changes.sql").await?;
+        let admin = PgPool::connect(&database.url).await?;
+        check(&role, admin).await
+    })
+    .catch_unwind()
+    .await;
     database.drop().await?;
-    if let Err(panic) = ended {
-        resume_unwind(panic);
-    }
-    Ok(())
+    ended.unwrap_or_else(|panic| resume_unwind(panic))
+}
+
+/// Only the connection of the writer goes this way. The observer goes directly.
+async fn holding_commits(mut url: Url) -> (Url, CommitProxy) {
+    let host = (url.host_str().unwrap(), url.port().unwrap_or(5432));
+    let postgres = tokio::net::lookup_host(host).await.unwrap().next().unwrap();
+    let proxy = CommitProxy::before(postgres).await;
+    url.set_ip_host(proxy.address.ip()).unwrap();
+    url.set_port(Some(proxy.address.port())).unwrap();
+    url.set_query(Some("sslmode=disable"));
+    url.query_pairs_mut()
+        .append_pair("application_name", &proxy.address.to_string());
+    (url, proxy)
 }
 
 #[tokio::test]
@@ -394,6 +425,87 @@ async fn a_repeated_request_queues_one_batch() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
+async fn a_lost_batch_reply_can_be_retried() -> Result<()> {
+    with_a_copy("api_batch_reply", async |role, admin| {
+        let direct = World::open(role, admin.clone()).await?;
+        let (url, mut proxy) = holding_commits(Url::parse(role)?).await;
+        let held = World::open(url.as_str(), admin).await?;
+        let path = "/api/queue/reprocess";
+        let id = "00000000-0000-4000-8000-000000000001";
+        let request = json!({ "requestId": id, "torrents": "all", "search": "local" });
+        let jobs = "SELECT to_jsonb(job)::text FROM queue_jobs AS job";
+        let pending = "SELECT concat_ws(' ', id, queue, status) FROM queue_jobs";
+
+        let refusal = "CREATE FUNCTION refuse_batch() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN RAISE EXCEPTION 'batch refused'; END $$; \
+             CREATE CONSTRAINT TRIGGER refuse_batch AFTER INSERT ON queue_jobs \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_batch()";
+
+        for lost in [None, Some(Fate::RolledBack), Some(Fate::ReplyLost)] {
+            direct.sql("TRUNCATE queue_jobs").await;
+            let (status, answer) = if let Some(fate) = lost {
+                // Both breaks look the same to the API. Only the observer knows which committed.
+                tokio::time::timeout(2 * TIME_LIMIT, async {
+                    let response = held.ask(path, &request);
+                    tokio::pin!(response);
+                    let commit = tokio::select! {
+                        _ = &mut response => panic!("a reply before the commit"),
+                        commit = proxy.held() => commit,
+                    };
+                    assert!(direct.rows(jobs).await.is_empty());
+                    commit.end(fate).await;
+                    tokio::select! {
+                        _ = proxy.held() => panic!("the server repeated the batch on its own"),
+                        answer = response => answer,
+                    }
+                })
+                .await
+                .expect("one commit and one reply")
+            } else {
+                // A definite refusal at COMMIT, after the INSERT succeeded.
+                direct.sql(refusal).await;
+                let reply = direct.ask(path, &request).await;
+                direct.sql("DROP TRIGGER refuse_batch ON queue_jobs").await;
+                reply
+            };
+
+            let error = &answer["error"];
+            let message = error["message"].as_str().expect("a message");
+            if lost.is_some() {
+                assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+                assert_eq!(error["code"], "outcome_unknown");
+                assert!(message.contains("same request"));
+            } else {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(error["code"], "unavailable");
+            }
+            assert_eq!(error["temporary"], true);
+            assert_eq!(message.contains("nothing has changed"), lost.is_none());
+            assert!(answer.get("queued").is_none());
+
+            let committed = lost == Some(Fate::ReplyLost);
+            let before = direct.rows(jobs).await;
+            assert_eq!(before.len(), usize::from(committed));
+            let retry = direct.done(path, &request).await;
+            assert_eq!(retry, json!({ "queued": !committed }));
+            assert_eq!(
+                direct.rows(pending).await,
+                [format!("{id} process_torrent_batch pending")]
+            );
+            if committed {
+                assert!(
+                    direct.rows(jobs).await == before,
+                    "retry changed the committed batch"
+                );
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
 async fn a_purge_deletes_what_matches_and_nobody_has() -> Result<()> {
     with_a_database("api_purge", async |world| {
         let path = "/api/queue/purge";
@@ -504,9 +616,8 @@ async fn a_change_that_loses_a_deadlock_starts_again() -> Result<()> {
 #[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
 async fn a_tag_is_taken_away_beside_a_deletion() -> Result<()> {
     with_a_database("api_untag_and_delete", async |world| {
-        // A deletion has the torrents, and takes their tags one after the other. The tags lie the other
-        // way round on disk. So a statement that starts with them has that of torrent 2 when it meets the
-        // deletion at torrent 1. PostgreSQL ends whoever looks first, and here that is the deletion.
+        // A deletion holds two torrents. Give the tags the reverse order so a remove that
+        // starts with tags may also block the deletion, depending on the scan plan.
         world
             .sql(
                 "INSERT INTO torrent_tags (info_hash, name, created_at, updated_at) \
@@ -525,6 +636,18 @@ async fn a_tag_is_taken_away_beside_a_deletion() -> Result<()> {
         .expect("a deletion");
         let deletes = async {
             world.waits(1).await;
+            // Look at the waiting request before unblocking it. Even an index scan that
+            // encounters torrent 1 first must take the torrent locks before writing tags.
+            let tables = world
+                .rows(
+                    "SELECT c.relname::text FROM pg_stat_activity AS a \
+                     JOIN pg_locks AS l USING (pid) JOIN pg_class AS c ON c.oid = l.relation \
+                     WHERE a.datname = current_database() AND a.wait_event_type = 'Lock' \
+                       AND l.granted AND c.relname IN ('torrents', 'torrent_tags') \
+                       AND l.mode IN ('RowShareLock', 'RowExclusiveLock') ORDER BY c.relname",
+                )
+                .await;
+            assert_eq!(tables, ["torrents"]);
             let second = sqlx::raw_sql("DELETE FROM torrents WHERE name = 'torrent 2'")
                 .execute(&mut *deletion)
                 .await;
@@ -586,13 +709,132 @@ async fn tags_are_added_beside_a_request_that_sets_them() -> Result<()> {
 
 /// Which of the torrents are blocked, by the last digit of their hash.
 async fn blocked(world: &World) -> Vec<u32> {
-    let mut connection = world.admin.acquire().await.expect("a connection");
+    let soon = tokio::time::Instant::now() + Duration::from_secs(60);
+    let reader = Reader::until(&world.admin, soon);
     let all: Vec<_> = (1..=3).map(|n| hash(n).parse().expect("a hash")).collect();
-    let blocked = bitmagnet_blocking::blocked(&mut connection, &all).await;
+    let blocked = bitmagnet_blocking::blocked(reader, &all).await;
     let blocked = blocked.expect("the filter");
     (1..=3)
         .filter(|&n| blocked.contains(&all[n as usize - 1]))
         .collect()
+}
+
+/// A crawler writes the seeders of several torrents in the order in which they arrived, and has no lock
+/// on the torrents.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
+async fn a_deletion_and_a_scrape_never_wait_for_each_other() -> Result<()> {
+    with_a_database_set_up("api_delete_and_scrape", CIRCLES_STAY, async |world| {
+        const SCRAPE: &str = "UPDATE torrents_torrent_sources SET seeders = 7, updated_at = now() \
+             WHERE source = 'dht' \
+               AND info_hash = (SELECT info_hash FROM torrents WHERE name = $1)";
+        for order in [["torrent 1", "torrent 2"], ["torrent 2", "torrent 1"]] {
+            world
+                .sql(
+                    "INSERT INTO torrents (info_hash, name, size, private, created_at, updated_at) \
+                     SELECT decode(lpad(n::text, 40, '0'), 'hex'), 'torrent ' || n, 1, false, now(), \
+                       now() FROM generate_series(1, 2) AS n ON CONFLICT DO NOTHING; \
+                     INSERT INTO torrent_sources (key, name, created_at, updated_at) \
+                     VALUES ('dht', 'DHT', now(), now()) ON CONFLICT DO NOTHING; \
+                     INSERT INTO torrents_torrent_sources (source, info_hash, created_at, updated_at) \
+                     SELECT 'dht', info_hash, now(), now() FROM torrents ON CONFLICT DO NOTHING",
+                )
+                .await;
+            let created = world.rows(CREATED).await;
+            let seen = [1, 2].map(|n: u32| {
+                json!({ "infoHash": hash(n), "createdAt": created[n as usize - 1] })
+            });
+            let seen = json!({ "torrents": seen });
+            let mut crawler = world.admin.begin().await.expect("begin");
+            let first = sqlx::query(SCRAPE).bind(order[0]);
+            first.execute(&mut *crawler).await.expect("a scrape");
+            let scrapes = async {
+                // Long enough for a deletion to get to the sources, and to wait for this one if it does.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let second = sqlx::query(SCRAPE).bind(order[1]);
+                second.execute(&mut *crawler).await.expect("a scrape");
+                crawler.commit().await.expect("commit");
+            };
+            let (deleted, ()) = tokio::join!(world.done("/api/torrents/delete", &seen), scrapes);
+            // It started again until the scrape was over.
+            assert_eq!(deleted, json!({ "deleted": 2 }), "{order:?}");
+            assert_eq!(world.rows(NAMES).await, ["torrent 3"]);
+        }
+    })
+    .await
+}
+
+/// As Go's importer writes them: it has no lock on the torrents, but the first hint of one shares it, by
+/// the foreign key.
+const HINT: &str = "\
+    INSERT INTO torrent_hints (info_hash, content_type, created_at, updated_at) \
+    SELECT info_hash, 'movie', now(), now() FROM torrents WHERE name = $1 \
+    ON CONFLICT (info_hash) DO UPDATE SET updated_at = now()";
+
+async fn write_hint(connection: &mut PgConnection, torrent: &str) {
+    let written = sqlx::query(HINT).bind(torrent).execute(connection).await;
+    written.expect("PostgreSQL does not end the importer");
+}
+
+/// A request to delete the first two torrents. The second one has a hint.
+async fn first_two(world: &World) -> Value {
+    let mut admin = world.admin.acquire().await.expect("a connection");
+    write_hint(&mut admin, "torrent 2").await;
+    let created = world.rows(CREATED).await;
+    let seen = [1, 2].map(|n| json!({ "infoHash": hash(n), "createdAt": created[n as usize - 1] }));
+    json!({ "torrents": seen })
+}
+
+/// `bug_the_hints_before_the_torrents_beside_go` in `deletion_locks.spock`.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
+async fn a_deletion_has_no_hint_while_it_waits_for_a_torrent() -> Result<()> {
+    with_a_database_set_up("api_delete_and_import", CIRCLES_STAY, async |world| {
+        // The role has no right to lock hints. If it ever gets one, the order still has to be right.
+        world
+            .sql("GRANT SELECT, UPDATE ON torrent_hints TO PUBLIC")
+            .await;
+        let request = first_two(world).await;
+        let mut importer = world.admin.begin().await.expect("begin");
+        write_hint(&mut importer, "torrent 1").await;
+        let imports = async {
+            world.waits(1).await;
+            write_hint(&mut importer, "torrent 2").await;
+            importer.commit().await.expect("commit");
+        };
+        let deletes = world.done("/api/torrents/delete", &request);
+        let (deleted, ()) = tokio::join!(deletes, imports);
+        assert_eq!(deleted, json!({ "deleted": 2 }));
+        assert_eq!(world.rows(NAMES).await, ["torrent 3"]);
+    })
+    .await
+}
+
+/// `known_limit_an_importer_of_go` in `deletion_locks.spock`: the same two hints the other way round.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
+async fn a_deletion_that_meets_an_importer_of_go_starts_again() -> Result<()> {
+    with_a_database("api_delete_and_go", async |world| {
+        let request = first_two(world).await;
+        let mut importer = world.admin.begin().await.expect("begin");
+        // PostgreSQL ends whoever looks first, and this one never looks.
+        sqlx::raw_sql("SET LOCAL deadlock_timeout = '1min'")
+            .execute(&mut *importer)
+            .await
+            .expect("a superuser");
+        write_hint(&mut importer, "torrent 2").await;
+        let imports = async {
+            world.waits(1).await;
+            write_hint(&mut importer, "torrent 1").await;
+            importer.commit().await.expect("commit");
+        };
+        let deletes = world.done("/api/torrents/delete", &request);
+        // Both wait at the same time, and only the end of one of them gets the other one on.
+        let (deleted, (), ()) = tokio::join!(deletes, imports, world.waits(2));
+        assert_eq!(deleted, json!({ "deleted": 2 }));
+        assert_eq!(world.rows(NAMES).await, ["torrent 3"]);
+    })
+    .await
 }
 
 const NAMES: &str = "SELECT name FROM torrents ORDER BY name";
@@ -685,3 +927,126 @@ async fn a_deletion_looks_after_it_has_waited() -> Result<()> {
     })
     .await
 }
+
+/// What the web app sends for each change. Its test `changes.test.ts` writes the file, with the app's own
+/// client.
+fn requests_of_the_web_app() -> Vec<(String, String, Value)> {
+    let file = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../webui-react/src/test/recorded/changes.json"
+    );
+    let text = std::fs::read_to_string(file).unwrap_or_else(|error| panic!("{file}: {error}"));
+    let requests: Vec<Value> = serde_json::from_str(&text).expect("a list");
+    let part = |request: &Value, name: &str| request[name].as_str().expect("a text").to_owned();
+    let requests = requests.iter().map(|request| {
+        let (name, path) = (part(request, "name"), part(request, "path"));
+        (name, path, request["body"].clone())
+    });
+    requests.collect()
+}
+
+// Follow the batch that the browser queued up to the job a worker would prepare.
+// Every selection in this fixture fits in one page.
+async fn batch_child(world: &World, request: &Value) -> (i32, Value) {
+    let payload: String = sqlx::query_scalar(
+        "SELECT payload::text FROM queue_jobs WHERE queue = 'process_torrent_batch' AND id::text = $1",
+    )
+    .bind(request["requestId"].as_str().expect("a batch ID"))
+    .fetch_one(&world.admin)
+    .await
+    .expect("the committed batch");
+
+    let mut batch = BatchPlanner::new(serde_json::from_str(&payload).expect("a batch"));
+    assert!(batch.should_query());
+    let page = QueueStore::new(world.admin.clone())
+        .select_process_torrent_batch_page(&batch.selection())
+        .await
+        .expect("the worker's page");
+    batch.add_page(&page).expect("an ordered page");
+    assert!(!batch.should_query());
+    let plan = batch.finalize().expect("a plan");
+    assert!(plan.done);
+    let [job] = &plan.jobs[..] else {
+        panic!("expected exactly one child");
+    };
+    assert_eq!(job.queue, PROCESS_TORRENT);
+    (
+        job.priority,
+        serde_json::from_str(&job.payload).expect("a child"),
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
+async fn the_web_app_changes_what_it_means_to() -> Result<()> {
+    with_a_database("api_web_app", async |world| {
+        world
+            .sql("UPDATE torrents SET created_at = '2024-01-31T12:00:00.123456Z'")
+            .await;
+        let jobs =
+            "SELECT concat_ws(' ', queue, count(*)) FROM queue_jobs GROUP BY queue ORDER BY 1";
+        let mut requests = requests_of_the_web_app().into_iter();
+        let mut next = async |wanted: &str| {
+            let (name, path, body) = requests.next().expect("another request");
+            assert_eq!(name, wanted);
+            let answer = world.done(&path, &body).await;
+            (body, answer)
+        };
+
+        next("two torrents get two tags").await;
+        assert_eq!(world.tags().await, ["1 good", "1 seen", "2 good", "2 seen"]);
+        next("both lose one of them").await;
+        assert_eq!(world.tags().await, ["1 good", "2 good"]);
+        next("one gets another one instead").await;
+        assert_eq!(world.tags().await, ["1 good", "2 new"]);
+
+        next("both are classified again").await;
+        assert_eq!(world.rows(jobs).await, ["process_torrent 2"]);
+        next("all that wait to be classified are forgotten").await;
+        assert!(world.rows(jobs).await.is_empty());
+
+        // A torrent with no content row is different from one with a row of unknown type.
+        world
+            .sql(
+                "UPDATE torrents SET updated_at = created_at; \
+                 INSERT INTO torrent_contents (info_hash, content_type, created_at, updated_at) \
+                 SELECT info_hash, CASE WHEN name = 'torrent 1' THEN 'movie' END, now(), now() \
+                 FROM torrents WHERE name IN ('torrent 1', 'torrent 2')",
+            )
+            .await;
+        for (wanted, priority, child) in [
+            (
+                "all torrents are classified again",
+                4,
+                json!({"ClassifierFlags": {"apis_enabled": false}, "InfoHashes": hashes(&[1, 2, 3])}),
+            ),
+            (
+                "those that never were are classified",
+                10,
+                json!({"InfoHashes": hashes(&[3])}),
+            ),
+            (
+                "films and unknown ones are classified again",
+                10,
+                json!({"ClassifyMode": 1, "InfoHashes": hashes(&[1, 2])}),
+            ),
+        ] {
+            let (request, answer) = next(wanted).await;
+            assert_eq!(answer, json!({ "queued": true }));
+            assert_eq!(batch_child(world, &request).await, (priority, child), "{wanted}");
+        }
+        assert_eq!(world.rows(jobs).await, ["process_torrent_batch 3"]);
+        next("all jobs are forgotten").await;
+        assert!(world.rows(jobs).await.is_empty());
+
+        let (_, deletion) = next("one torrent is deleted").await;
+        assert_eq!(deletion, json!({ "deleted": 1 }));
+        assert_eq!(world.rows(NAMES).await, ["torrent 2", "torrent 3"]);
+        assert_eq!(blocked(world).await, [1]);
+        assert!(requests.next().is_none(), "one that this test doesn't know");
+    })
+    .await
+}
+
+#[path = "changes_pg/imports.rs"]
+mod imports;

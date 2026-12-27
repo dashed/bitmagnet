@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createMemoryHistory, RouterProvider } from "@tanstack/react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -11,15 +11,18 @@ import {
   queueJobsAnswer,
   queueMetricsAnswer,
   searchAnswer,
+  torrentCountAnswer,
   torrentDetailAnswer,
   torrentFilesAnswer,
   torrentMetricsAnswer,
   versionAnswer,
 } from "./goAnswers";
 import { type GoServer, startGoServer } from "./goServer";
+import paired from "./recorded/requests.json";
+import { startRecordedServer } from "./recordedServer";
 
-// What Go is asked by each page and each action. The snapshot is from before the pages got a client
-// of their own (#41), so it shows that Go still gets the same requests.
+// Record the operations and variables each page sends to Go. The dashboard count has fixed
+// arguments in its query, which the recorded request in sameAnswers.test.ts checks.
 
 const NOW = new Date("2026-07-10T12:30:00Z");
 
@@ -72,6 +75,36 @@ function click(name: string | RegExp, parent: Pick<typeof screen, "getByRole"> =
   fireEvent.click(parent.getByRole("button", { name }));
 }
 
+it("asks for the detail, then its files, using the selection on each new page", async () => {
+  const film = "torrent: a film with several files";
+  const files = "files: a film with several";
+  const { sent, tag, stop } = startRecordedServer(["version", film, files]);
+  try {
+    for (const [selection, detailApi, filesApi] of [
+      ["graphql json=torrent", "json", "graphql"],
+      ["graphql json=torrent,torrentFiles", "json", "json"],
+      ["graphql", "graphql", "graphql"],
+    ]) {
+      tag.content = selection;
+      await open(`/app/torrents/${paired[film].json.body.infoHash}`);
+      await screen.findByRole("cell", { name: "a/10.srt" });
+      screen.getByRole("cell", { name: "a/10.mkv" });
+      screen.getByRole("heading", { level: 1, name: "Film 1" });
+      const labels = sent.map(({ label }) => label);
+      expect(labels, selection).toContain("graphql version");
+      expect(
+        labels.filter((item) => item !== "graphql version"),
+        selection,
+      ).toEqual([detailApi + " " + film, filesApi + " " + files]);
+      expect(sent, selection).toHaveLength(3);
+      cleanup();
+      sent.length = 0;
+    }
+  } finally {
+    stop();
+  }
+});
+
 describe("what Go is asked", () => {
   beforeEach(() => {
     vi.useFakeTimers({ now: NOW, toFake: ["Date"] });
@@ -88,6 +121,7 @@ describe("what Go is asked", () => {
       QueueJobs: queueJobsAnswer,
       QueueMetrics: queueMetricsAnswer,
       QueuePurgeJobs: { queue: { purgeJobs: null } },
+      TorrentContentCount: torrentCountAnswer,
       TorrentContentSearch: searchAnswer,
       TorrentDelete: { torrent: { delete: null } },
       TorrentDeleteTags: { torrent: { deleteTags: null } },
@@ -151,6 +185,8 @@ describe("what Go is asked", () => {
 
   it("by the paths", async () => {
     await open("/app/?mode=paths&query=movies/&page=2");
+    // Let the page ask for its initial prefix before the input changes.
+    await requests("CollapsePaths", "PathTypeahead");
     fireEvent.change(await screen.findByRole("combobox", { name: "Browse paths" }), {
       target: { value: "movies/act" },
     });
@@ -174,10 +210,12 @@ describe("what Go is asked", () => {
         "HealthCheck",
         "QueueJobs",
         "QueueMetrics",
-        "TorrentContentSearch",
+        "TorrentContentCount",
         "TorrentMetrics",
       ),
     ).toMatchSnapshot();
+    expect(await screen.findByText("731")).toBeTruthy();
+    expect(go.asked("TorrentContentSearch")).toEqual([]);
   });
 
   it("by the page of the health checks", async () => {
@@ -216,11 +254,9 @@ describe("what Go is asked", () => {
     const dialog = within(await screen.findByRole("dialog"));
     click("Movies", dialog);
     click("Unknown", dialog);
-    const boxes = dialog.getAllByRole("checkbox");
-    // Match by local search, and accept.
-    fireEvent.click(boxes[1]);
-    fireEvent.click(boxes.at(-1)!);
-    fireEvent.click(dialog.getAllByRole("button").at(-1)!);
+    fireEvent.click(dialog.getByRole("checkbox", { name: "Match content by local search" }));
+    fireEvent.click(dialog.getByRole("checkbox", { name: /I understand/ }));
+    click("Enqueue jobs", dialog);
 
     expect(await requests("QueueEnqueueReprocessTorrentsBatch")).toMatchSnapshot();
   });

@@ -35,9 +35,11 @@ pub mod publish;
 mod rollup;
 mod schema;
 pub mod seal;
+mod sinks;
 #[cfg(not(feature = "duckdb-sort"))]
 mod small_fold;
 pub mod verify;
 
 pub use decode::is_padding_path;
+pub use duck::SortLimits;
 pub use fact::SortMode;

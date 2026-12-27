@@ -23,3 +23,6 @@ tracing = { workspace = true }
 bitmagnet-diff = { path = "../bitmagnet-diff" }
 anyhow = { workspace = true }
 bitmagnet-campaign = { path = "../bitmagnet-campaign" }
+
+[lints]
+workspace = true

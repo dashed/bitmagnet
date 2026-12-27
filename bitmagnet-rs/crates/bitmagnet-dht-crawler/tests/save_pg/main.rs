@@ -9,6 +9,8 @@
 //! [`DhtPersistTorrentWorker`]: bitmagnet_dht_crawler::DhtPersistTorrentWorker
 //! [`QueueStore`]: bitmagnet_queue::QueueStore
 
+mod blocked;
+mod canonical;
 mod cases;
 #[path = "../../../bitmagnet-processor/tests/worker_pg/commit_proxy.rs"]
 #[allow(dead_code)] // Its other user needs more of it.
@@ -19,6 +21,10 @@ mod crawler;
 mod database;
 mod drive;
 mod histories;
+mod imports;
+#[path = "../../../bitmagnet-db/tests/support/mod.rs"]
+mod proxy;
+mod rights;
 mod rows;
 mod sources;
 mod two_names;
