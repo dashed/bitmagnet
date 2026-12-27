@@ -7,6 +7,7 @@ import { MetricsControls } from "../../metrics/MetricsControls";
 import {
   getTimeframeSeconds,
   metricAutoRefreshSeconds,
+  metricTimeframes,
   normalizeQueueMetrics,
   type MetricAutoRefreshInterval,
   type MetricBucketMultiplier,
@@ -153,6 +154,7 @@ export function QueueMetricsSection() {
           value: selectedQueue,
         }}
         timeframe={timeframe}
+        timeframes={metricTimeframes}
       />
 
       {isMetricsError ? (

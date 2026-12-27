@@ -8,6 +8,7 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/gql/gqlmodel/gen"
 	"github.com/bitmagnet-io/bitmagnet/internal/maps"
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
+	"github.com/bitmagnet-io/bitmagnet/internal/queue"
 )
 
 type QueueJobsQueryInput struct {
@@ -106,6 +107,12 @@ func transformQueueJobsQueryResult(result q.GenericResult[model.QueueJob]) (Queu
 	aggs, err := transformQueueJobsAggregations(result.Aggregations)
 	if err != nil {
 		return QueueJobsQueryResult{}, err
+	}
+
+	// The worker saves them like this. Older rows have the text as it was.
+	for i := range result.Items {
+		text := &result.Items[i].Error.String
+		*text = queue.WithoutURLQueries(*text)
 	}
 
 	return QueueJobsQueryResult{

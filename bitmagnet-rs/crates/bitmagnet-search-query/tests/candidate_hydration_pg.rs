@@ -10,8 +10,8 @@
 //! ```
 
 use bitmagnet_search_query::{
-    search, search_candidates, Criteria, HydrateOptions, InfoHash, Reader, SearchBuildConfig,
-    SearchOptions,
+    search, search_candidates, Criteria, HydrateOptions, InfoHash, Racer, Reader,
+    SearchBuildConfig, SearchOptions,
 };
 use sqlx::PgPool;
 use tokio::time::{Duration, Instant};
@@ -60,6 +60,7 @@ fn candidate_hydration_matches_established_path() {
             .with_filter(Criteria::torrent_content_info_hash_in([hash]));
         let config = SearchBuildConfig::default();
 
+        let racer = Racer::new(pool.clone(), Duration::ZERO, |_| {});
         let mut results = Vec::new();
         for hydrate in [
             HydrateOptions {
@@ -72,7 +73,7 @@ fn candidate_hydration_matches_established_path() {
             },
         ] {
             let reader = Reader::until(&pool, Instant::now() + Duration::from_secs(60));
-            let established = search(reader, &options, &config, hydrate)
+            let established = search(&racer, reader, &options, &config, hydrate)
                 .await
                 .expect("execute established hydration path");
             let candidate = search_candidates(reader, &options, &config, hydrate)

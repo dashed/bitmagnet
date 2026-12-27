@@ -391,12 +391,12 @@ mod tests {
     fn a_torrent_has_to_be_in_one_of_the_categories() {
         let request = TorznabRequest {
             type_: "search".to_owned(),
-            cats: vec![7000, 2030],
+            cats: vec![CATEGORY_BOOKS, CATEGORY_MOVIES_SD, CATEGORY_TV],
             ..TorznabRequest::default()
         };
 
         let actual = to_search_params(&request, &Profile::default_profile())
-            .expect("book and movie categories map");
+            .expect("book, movie and TV categories map");
         assert_eq!(
             actual.filter,
             Some(Criteria::and([Criteria::or([
@@ -409,7 +409,9 @@ mod tests {
                     content_type_or_null([ContentType::Movie]),
                     Criteria::video_resolution_in([VideoResolution::V480p]),
                 ]),
-            ])]))
+                Criteria::and([content_type_or_null([ContentType::TvShow])]),
+            ])])),
+            "all three requested categories reach the filter"
         );
     }
 

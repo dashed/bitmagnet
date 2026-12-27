@@ -11,8 +11,9 @@
 //! A difference doesn't end the test. It goes on with the other parts of the answers, and gives for
 //! each part that differs the shortest search that shows it.
 //!
-//! `reads` does the same for what is known about one torrent, its files and the tags, and `jobs` for
-//! the jobs of the queues.
+//! `reads` does the same for what is known about one torrent, its files and the tags, `jobs` for the
+//! jobs of the queues, `metrics` for how many jobs and torrents there were, and `files` for the
+//! searches that ask the index of paths and that of files.
 //!
 //! The web app's tests get their answers from here as well, see [`recorded`].
 //!
@@ -27,10 +28,14 @@
 #[path = "../../../bitmagnet-common/tests/support/address.rs"]
 mod address;
 mod database;
+mod files;
 mod health;
+mod imports;
+mod indexes;
 mod jobs;
 mod library;
 mod lists;
+mod metrics;
 mod reads;
 mod recorded;
 mod request;
@@ -59,6 +64,11 @@ const RIGHTS: &str = include_str!("../../rights.sql");
 /// More than any generated database has.
 const ALL: u32 = 100;
 
+enum Access {
+    Read,
+    Import,
+}
+
 struct Sides {
     runtime: Runtime,
     pool: PgPool,
@@ -76,7 +86,17 @@ struct Sides {
 
 impl Sides {
     fn start(test: &str) -> Result<Self> {
+        Self::start_with(test, Access::Read, |_| Ok(Vec::new()))
+    }
+
+    /// Gives both servers these settings.
+    fn start_with(
+        test: &str,
+        access: Access,
+        settings: impl FnOnce(&Runtime) -> Result<Vec<(&'static str, String)>>,
+    ) -> Result<Self> {
         let runtime = Runtime::new()?;
+        let settings = settings(&runtime)?;
         let url = std::env::var(TEMPLATE_URL).with_context(|| format!("{TEMPLATE_URL} not set"))?;
         let template: PgConnectOptions = url.parse()?;
         let from = template.get_database().context("no database is named")?;
@@ -106,17 +126,19 @@ impl Sides {
         let for_go = address.to_string();
         let role = &sides.copy;
         let rights = RIGHTS.replace("bitmagnet_api;", &format!("{role};"));
-        let rights = format!("CREATE ROLE {role}; {rights}");
+        let rights = format!("CREATE ROLE {role} LOGIN PASSWORD '{role}'; {rights}");
         let rights = sqlx::raw_sql(sqlx::AssertSqlSafe(rights));
         sides.runtime.block_on(rights.execute(&sides.pool))?;
-        // As who connects, but with the rights of the role.
-        address.query_pairs_mut().append_pair("options[role]", role);
+        // The role logs in, as in a deployment. A superuser who only takes the role on may not end a
+        // statement of its own other connection, and a search with two statements does that.
+        let named = address.set_username(role).is_ok() && address.set_password(Some(role)).is_ok();
+        ensure!(named, "{TEMPLATE_URL} has no place for a user");
         let as_role: PgConnectOptions = address.as_str().parse()?;
         let who = sides.runtime.block_on(who_is(&as_role))?;
         ensure!(who == *role, "the JSON API would run as {who}");
 
         sides.for_rust = address.to_string();
-        let servers = Servers::start(&for_go, &sides.for_rust);
+        let servers = Servers::start(&for_go, &sides.for_rust, &settings, access);
         let servers = sides.runtime.block_on(servers)?;
         sides.servers = Some(servers);
         Ok(sides)
@@ -142,7 +164,7 @@ impl Drop for Sides {
 
 async fn who_is(options: &PgConnectOptions) -> Result<String> {
     let mut connection = options.connect().await?;
-    let who = sqlx::query_scalar("SELECT current_user::text");
+    let who = sqlx::query_scalar("SELECT session_user::text");
     Ok(who.fetch_one(&mut connection).await?)
 }
 
@@ -588,10 +610,11 @@ fn what_was_found_before_is_equal() {
 #[ignore = "needs BITMAGNET_GO_SERVER and BITMAGNET_SEARCH_TEST_DATABASE_URL"]
 fn the_web_app_has_recorded_answers_of_today() {
     let sides = Sides::start("recorded").expect("start both servers");
+    let with_indexes = files::start_with_indexes("recorded_files").expect("start both servers");
     let check = async {
         // Both know by then how PostgreSQL is.
         health::both(&sides).await?;
-        recorded::check(sides.servers(), &sides.pool).await
+        recorded::check(&sides, &with_indexes).await
     };
     sides
         .runtime

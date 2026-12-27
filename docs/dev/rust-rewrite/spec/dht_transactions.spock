@@ -855,10 +855,10 @@ test dht_transactions_to_every_corner {
     seeds = 50;
 }
 
-// All other 65,534 IDs are taken, so the registry is full with two more.
+// All other 65,534 IDs are taken, so the registry is full with two more. Three runs already take every step.
 test dht_transactions_in_a_full_table {
-    ..dht_transactions;
-    args = ["queries=12", "messages=16", "timeout=2", "ids=65536"];
+    ..dht_transactions_to_every_corner;
+    args = ["queries=3", "messages=1", "timeout=1", "ids=65536"];
     seeds = 10;
 }
 

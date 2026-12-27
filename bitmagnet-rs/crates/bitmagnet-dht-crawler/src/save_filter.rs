@@ -8,9 +8,11 @@
 use std::collections::HashSet;
 use std::error::Error;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bitmagnet_dht::Id20;
 
+use crate::questions::Questions;
 use crate::{
     DhtInfoHashBlockFilter, DhtInfoHashBlocker, DhtPersistTorrentRequest, DhtTorrentTriageLookup,
 };
@@ -43,9 +45,17 @@ impl DhtSaveFilter {
     /// The filter takes about 1 of 1,000 hashes for a blocked one that isn't, and so a torrent with two
     /// hashes is left out wrongly about twice as often as one with a single hash. We accept that. But
     /// blocking also deletes the torrent, so that is not done if we have it.
-    pub(crate) async fn take_out(&self, batch: &mut Vec<DhtPersistTorrentRequest>) {
+    ///
+    /// It asks until there is an answer: nothing is saved of which nobody knows whether it is blocked.
+    pub(crate) async fn take_out(
+        &self,
+        batch: &mut Vec<DhtPersistTorrentRequest>,
+        questions: &Questions,
+        pause: Duration,
+    ) {
         let all: Vec<_> = batch.iter().flat_map(info_hashes).collect();
-        let allowed: HashSet<_> = match self.filter.filter(&all).await {
+        let allowed = questions.ask(pause, || self.filter.filter(&all));
+        let allowed: HashSet<_> = match allowed.await {
             Ok(allowed) => allowed.into_iter().collect(),
             Err(error) => {
                 // The triage has left out already what is blocked under the hash that we have asked for.
@@ -61,7 +71,8 @@ impl DhtSaveFilter {
             }
             stays
         });
-        if let Err(error) = self.block_unless_saved(&blocked).await {
+        let blocking = self.block_unless_saved(&blocked, questions, pause);
+        if let Err(error) = blocking.await {
             tracing::warn!(%error, "the other hash of a blocked torrent could not be blocked");
         }
     }
@@ -69,12 +80,14 @@ impl DhtSaveFilter {
     async fn block_unless_saved(
         &self,
         torrents: &[DhtPersistTorrentRequest],
+        questions: &Questions,
+        pause: Duration,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         if torrents.is_empty() {
             return Ok(());
         }
         let all: Vec<_> = torrents.iter().flat_map(info_hashes).collect();
-        let rows = self.saved.lookup(&all).await?;
+        let rows = questions.ask(pause, || self.saved.lookup(&all)).await?;
         let saved: HashSet<_> = rows.into_iter().map(|row| row.info_hash).collect();
         let to_block: Vec<_> = torrents
             .iter()
@@ -104,12 +117,12 @@ pub(crate) mod tests {
     use std::sync::Mutex;
 
     use async_trait::async_trait;
-    use bitmagnet_metainfo::parse_info_bytes;
+    use bitmagnet_metainfo::CheckedInfo;
     use bitmagnet_model::FilesStatus;
     use sha1::Sha1;
     use sha2::{Digest, Sha256};
 
-    use crate::{DhtTorrentTriageRow, RequestMetaInfoCollaboratorError, TriageCollaboratorError};
+    use crate::{DhtLookupError, DhtTorrentTriageRow, RequestMetaInfoCollaboratorError};
 
     use super::*;
 
@@ -132,9 +145,9 @@ pub(crate) mod tests {
 
     #[async_trait]
     impl DhtInfoHashBlockFilter for Database {
-        async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, TriageCollaboratorError> {
+        async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, DhtLookupError> {
             if self.fails {
-                return Err("no filter".into());
+                return Err(DhtLookupError::unusable("no filter"));
             }
             let blocked = self.blocked.lock().unwrap();
             let allowed = info_hashes.iter().filter(|hash| !blocked.contains(hash));
@@ -155,7 +168,7 @@ pub(crate) mod tests {
         async fn lookup(
             &self,
             info_hashes: &[Id20],
-        ) -> Result<Vec<DhtTorrentTriageRow>, TriageCollaboratorError> {
+        ) -> Result<Vec<DhtTorrentTriageRow>, DhtLookupError> {
             let saved = info_hashes.iter().filter(|hash| self.saved.contains(hash));
             Ok(saved
                 .map(|hash| DhtTorrentTriageRow {
@@ -172,7 +185,7 @@ pub(crate) mod tests {
         async fn saved_under_other_hash(
             &self,
             _: &[Id20],
-        ) -> Result<HashSet<Id20>, TriageCollaboratorError> {
+        ) -> Result<HashSet<Id20>, DhtLookupError> {
             unreachable!("that is what the triage asks")
         }
     }
@@ -180,9 +193,9 @@ pub(crate) mod tests {
     /// A torrent of both versions, and its two hashes.
     fn hybrid(name: &str) -> (DhtPersistTorrentRequest, Id20, Id20) {
         let length = name.len();
-        let mut raw = format!("d9:file treed{length}:{name}d0:d6:lengthi1e11:pieces root32:");
+        let mut raw = format!("d9:file treed{length}:{name}d0:d6:lengthi1024e11:pieces root32:");
         raw.push_str(&"r".repeat(32));
-        raw.push_str("eee6:lengthi1e12:meta versioni2e4:name");
+        raw.push_str("eee6:lengthi1024e12:meta versioni2e4:name");
         raw.push_str(&format!("{length}:{name}12:piece lengthi16384e6:pieces20:"));
         raw.push_str(&"p".repeat(20));
         raw.push('e');
@@ -193,7 +206,8 @@ pub(crate) mod tests {
             info_hash: v1.into(),
             source_node_addr: SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 6_881)),
             meta_info: Arc::new(
-                parse_info_bytes(v1, raw.as_bytes())
+                CheckedInfo::new(v1, raw.as_bytes())
+                    .and_then(CheckedInfo::admit)
                     .expect("a hybrid")
                     .into(),
             ),
@@ -219,7 +233,7 @@ pub(crate) mod tests {
             // The filter is wrong, since a blocked torrent has no row.
             (&torrent, Some(v2), Some(v1), false, false, vec![v2]),
             (&under_v2, Some(v2), Some(v1), false, false, vec![v2]),
-            // Nothing is lost because the filter can't be read.
+            // Nothing is lost because the filter's answer can't be used.
             (&torrent, Some(v2), None, true, true, vec![v2]),
         ] {
             let database = Arc::new(Database {
@@ -229,7 +243,8 @@ pub(crate) mod tests {
             });
             let blocked = DhtSaveFilter::new(database.clone(), database.clone(), database.clone());
             let mut batch = vec![torrent.clone(), other.clone()];
-            blocked.take_out(&mut batch).await;
+            let questions = Questions::default();
+            (blocked.take_out(&mut batch, &questions, Duration::ZERO)).await;
             let mut expected = vec![other.info_hash];
             if stays {
                 expected.insert(0, torrent.info_hash);

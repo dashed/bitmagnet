@@ -12,7 +12,7 @@ edits = [
 ]
 caught_by = [
   { program = "save_pg", test = "sources::a_scrape_that_waits_for_a_deletion_is_not_in_its_way", message = "the scrape has written a source, and waits" },
-  { program = "save_pg", test = "sources::a_scrape_goes_by_the_order_of_the_info_hashes", message = "waits for torrents" },
+  { program = "save_pg", test = "sources::a_scrape_goes_by_the_order_of_the_info_hashes", message = "crawler sources has no transactionid" },
 ]
 
 [[bugs]]

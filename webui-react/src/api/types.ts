@@ -82,6 +82,13 @@ export type FacetCount = Count & {
   value: string | null;
 };
 
+/** A torrent as the person sees it. One that was deleted and came back has another time. */
+export type SeenTorrent = {
+  /** Exactly as the server wrote it, to the microsecond. A `Date` would lose a part of it. */
+  createdAt: string | null;
+  infoHash: string;
+};
+
 export type TorrentItem = {
   contentType: ContentType | null;
   dhtFirstSeenAt: string | null;
@@ -95,6 +102,7 @@ export type TorrentItem = {
   seeders: number | null;
   title: string;
   torrent: {
+    createdAt: SeenTorrent["createdAt"];
     fileExtensions: string[];
     filesCount: number | null;
     magnetUri: string;
@@ -137,6 +145,7 @@ export type TorrentDetail = {
     languages: NamedLanguage[];
     title: string;
   } | null;
+  createdAt: SeenTorrent["createdAt"];
   dhtFirstSeenAt: string | null;
   dhtLastSeenAt: string | null;
   dhtSeenCount: number;
@@ -204,14 +213,19 @@ export type FileItem = {
     name: string;
     seeders: number | null;
     title: string;
-    updatedAt: string;
+    updatedAt: string | null;
   };
 };
 
-export type FilePage = { hasNextPage: boolean; items: FileItem[]; total: Count };
+/** `moreMatch`: something else matches, or may, that no page shows. Go doesn't say, so it's `false` there. */
+type FoundPage<Item> = { hasNextPage: boolean; items: Item[]; moreMatch: boolean };
+
+export type FilePage = FoundPage<FileItem> & { total: Count };
 
 /** Files under one path, or one file. */
 export type PathGroup = { infoHashes: string[]; path: string };
+
+export type PathPage = FoundPage<PathGroup>;
 
 // The queue
 
@@ -243,16 +257,15 @@ export type JobCounts = {
 
 export type JobPage = { counts: JobCounts; hasNextPage: boolean; items: Job[]; total: number };
 
-/** `lastSeconds`: `null` is from the beginning. */
-type Metrics = { bucketDuration: MetricsBucketDuration; lastSeconds: number | null };
-
+/** Jobs that were made in the same bucket, and ran in the same one. */
 export type QueueMetricsBucket = {
   count: number;
   createdAtBucket: string;
-  latency: string | null;
   queue: string;
   ranAtBucket: string | null;
   status: JobStatus;
+  /** All of them together. `null`: they have not run yet, or did not wait. */
+  waitedSeconds: number | null;
 };
 
 export type TorrentMetricsBucket = {
@@ -287,16 +300,21 @@ export type Questions = {
     { filters: JobFilters; limit: number; order: Order<JobOrderField>; page: number },
     JobPage,
   ];
-  pathGroups: [{ limit: number; page: number; path: string }, PathGroup[]];
-  queueMetrics: [Metrics & { queue: string | null }, QueueMetricsBucket[]];
+  pathGroups: [{ limit: number; page: number; path: string }, PathPage];
+  /** `lastSeconds`: `null` is from the beginning. */
+  queueMetrics: [
+    { bucketDuration: MetricsBucketDuration; lastSeconds: number | null; queue: string | null },
+    QueueMetricsBucket[],
+  ];
   searchFiles: [FileSearch, FilePage];
   searchTorrents: [TorrentSearch, TorrentPage];
   suggestPaths: [{ limit: number; prefix: string }, string[]];
   suggestTags: [{ exclude: string[]; prefix: string }, TagSuggestion[]];
   torrent: [{ infoHash: string }, TorrentDetail | null];
   torrentFiles: [{ infoHash: string; limit: number }, TorrentFiles];
+  /** It has no "from the beginning": to read all torrents would take too long. */
   torrentMetrics: [
-    Metrics & { source: string | null },
+    { bucketDuration: MetricsBucketDuration; lastSeconds: number; source: string | null },
     { buckets: TorrentMetricsBucket[]; sources: { key: string; name: string }[] },
   ];
   version: [null, string];
@@ -305,12 +323,10 @@ export type Questions = {
 /** Everything that the app changes. The answer only says that it is done. */
 export type Changes = {
   changeTags: { change: "delete" | "put" | "set"; infoHashes: string[]; tags: string[] };
-  deleteTorrents: { infoHashes: string[] };
+  deleteTorrents: { torrents: SeenTorrent[] };
   purgeJobs: JobFilters;
   reprocessMany: {
     lookup: ContentLookup;
-    /** Go first empties the whole queue, also of jobs of other kinds and those that a worker has. */
-    purge: boolean;
     rematch: boolean;
     /** `null` in the list is "unknown". */
     torrents: "all" | "orphans" | (ContentType | null)[];

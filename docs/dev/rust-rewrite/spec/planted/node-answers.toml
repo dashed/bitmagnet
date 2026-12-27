@@ -1,5 +1,8 @@
 # What the crawler does after it has asked a node about a hash. The proofs are in bitmagnet-proofs/NodeAnswers.
 
+[programs.crawler]
+cargo = "-p bitmagnet-dht-crawler --lib"
+
 [programs.answers]
 cargo = "-p bitmagnet-node-answers --lib"
 
@@ -114,4 +117,46 @@ edits = [
 caught_by = [
   { program = "answers", test = "tests::the_table_forgets_a_node_only_if_it_was_silent", message = "left: IsSilent { node: \"asked\" } right: Nothing" },
   { proof = "get_peers_does_exactly_this", loses = ["a_hash_ends_once_and_last", "each_named_node_goes_back", "it_is_about_what_was_asked", "only_an_answer_goes_on", "only_silence_is_held_against_a_node", "scrape_does_exactly_this"] },
+]
+
+# At the two stages that use the decisions. These check actual queues, commands and counts.
+[[bugs]]
+name = "the caller takes the responding node's ID for the requested hash"
+file = "crates/bitmagnet-dht-crawler/src/node_query.rs"
+edits = [
+  { old = "        Reply { question, asked }", new = """
+        let mut question = question;
+        if let Asked::Answer(answer) = &asked {
+            question.hash = answer.id.0;
+        }
+        Reply { question, asked }""" },
+]
+caught_by = [
+  { program = "crawler", test = "get_peers::tests::success_preserves_recursive_order_peer_duplicates_and_command_order", message = "metadata keeps the requested hash" },
+]
+
+[[bugs]]
+name = "a scrape puts its ignored peer values in the table"
+file = "crates/bitmagnet-dht-crawler/src/scrape.rs"
+edits = [
+  { old = "            .ask(&request, held, |r| {", new = """
+            .ask(&request, held, |r| {
+                self.node.tell_table(bitmagnet_dht::KTableCommand::PutHash {
+                    id: request.info_hash,
+                    peers: r.values.iter().map(|&addr| bitmagnet_dht::KTableHashPeer { addr }).collect(),
+                });""" },
+]
+caught_by = [
+  { program = "crawler", test = "scrape::tests::success_preserves_raw_blooms_order_duplicates_and_ignores_peer_values", message = "a scrape only updates the responding node" },
+]
+
+[[bugs]]
+name = "the recursive nodes still waiting at the deadline disappear from the counts"
+file = "crates/bitmagnet-dht-crawler/src/node_query.rs"
+edits = [
+  { old = "WentBack::TooLate => return left.are(&self.counts.nodes_timed_out),", new = "WentBack::TooLate => { left.count = 0; return; }" },
+]
+caught_by = [
+  { program = "crawler", test = "get_peers::tests::one_absolute_discovery_deadline_keeps_prefix_and_times_out_suffix", message = "the deadline accounts for every node still waiting left: 0 right: 2" },
+  { program = "crawler", test = "scrape::tests::one_absolute_discovery_deadline_keeps_prefix_and_times_out_suffix", message = "the deadline accounts for every node still waiting left: 0 right: 2" },
 ]

@@ -1,0 +1,28 @@
+# A bug in the real program that shows only when a whole crawler runs out of places. The prediction is from before the
+# first run.
+
+[programs.whole_crawler]
+cargo = "-p bitmagnet-dht-crawler-app --test whole_crawler"
+enclosed = true
+# The test waits for a quarter of an hour before it gives up.
+limit = 1200
+helpers = { BITMAGNET_GO_PROGRAM = "go-server" }
+
+# The crowded world has 60 torrents with silent peers for 40 places. Torrent 60 is the first of those that appear
+# after them, and nobody is left to ask for it. Without the limit for a peer, the one for a hash still gives the
+# place back after five minutes, so that is no bug that this test can see.
+[[bugs]]
+name = "a place is not given back after a timeout"
+file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
+edits = [
+  { old = "Then::AskAnother => observer.request_failed(failure),", new = """Then::AskAnother => {
+                let is_late = failure.to_string().contains("timed out after");
+                observer.request_failed(failure);
+                if is_late {
+                    std::future::pending::<()>().await;
+                }
+            }""" },
+]
+caught_by = [
+  { program = "whole_crawler", test = "both_crawlers_save_the_same_torrents", message = "Rust has not saved torrent 60" },
+]

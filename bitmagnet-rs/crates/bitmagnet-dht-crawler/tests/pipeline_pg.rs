@@ -17,10 +17,9 @@ use bitmagnet_dht::{DhtRuntimeExit, Id20};
 use bitmagnet_dht_crawler::{
     DhtBatchWriter, DhtCrawlerAppConfig, DhtCrawlerAppProjection, DhtCrawlerPipelineExit,
     DhtCrawlerPipelineStartError, DhtCrawlerPipelineSupervisor, DhtTorrentFileSummaryWrite,
-    DhtTorrentFileWrite, DhtTorrentPiecesWrite, DhtTorrentSourceLinkWrite,
-    DhtTorrentTransactionPlan, DhtTorrentWrite, PgDhtTorrentBatchWriter,
+    DhtTorrentFileWrite, DhtTorrentPiecesWrite, DhtTorrentWrite, PgDhtTorrentBatchWriter,
 };
-use bitmagnet_model::{FilesStatus, InfoHash, TorrentFileSummary};
+use bitmagnet_model::FilesStatus;
 use bitmagnet_queue::{
     process_torrent_job, ProcessTorrentParams, ProtocolId, QueueJob, QueueJobOptions,
     PROCESS_TORRENT,
@@ -30,6 +29,7 @@ use sqlx::Row;
 
 const TEST_DATABASE_URL: &str = "BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL";
 const TEST_DATABASE_NAME: &str = "bitmagnet_writer_gate";
+const ROLE: &str = include_str!("../../../../testdata/roles/dht_crawler.sql");
 static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -135,50 +135,38 @@ fn classifier_job(info_hash: Id20) -> QueueJob {
     .expect("a fixed payload serializes")
 }
 
-fn six_stage_plan(info_hash: Id20, queue_job: QueueJob) -> DhtTorrentTransactionPlan {
-    DhtTorrentTransactionPlan {
-        torrents: vec![DhtTorrentWrite {
-            info_hash,
-            info_hash_v1: Some(info_hash),
-            info_hash_v2: None,
-            meta_version: 1,
-            name: format!("rust-writer-pg-{}", info_hash.as_bytes()[19]),
-            size: 12_345,
-            private: false,
-            files_status: FilesStatus::Multi,
-            files_count: Some(1),
-            files_data: Some(vec![0x01, 0x02, 0x03]),
-            file_extensions: Some(vec!["mkv".to_owned()]),
-        }],
+fn torrent_with_all_rows(info_hash: Id20) -> DhtTorrentWrite {
+    DhtTorrentWrite {
+        info_hash,
+        info_hash_v1: Some(info_hash),
+        info_hash_v2: None,
+        meta_version: 1,
+        name: format!("rust-writer-pg-{}", info_hash.as_bytes()[19]),
+        size: 12_345,
+        private: false,
+        files_status: FilesStatus::Multi,
+        files_count: Some(1),
+        files_data: Some(vec![0x01, 0x02, 0x03]),
+        file_extensions: Some(vec!["mkv".to_owned()]),
         files: vec![DhtTorrentFileWrite {
-            info_hash,
             index: 0,
             path: "video/fixture.mkv".to_owned(),
             size: 12_345,
         }],
-        file_summaries: vec![DhtTorrentFileSummaryWrite {
-            summary: TorrentFileSummary {
-                info_hash: InfoHash::new(*info_hash.as_bytes()),
-                file_count: 1,
-                total_size: 12_345,
-                largest_file_size: 12_345,
-                extensions: vec!["mkv".to_owned()],
-                has_video: true,
-                has_subtitle: false,
-                has_audio: false,
-            },
+        summary: Some(DhtTorrentFileSummaryWrite {
+            file_count: 1,
+            total_size: 12_345,
+            largest_file_size: 12_345,
+            extensions: vec!["mkv".to_owned()],
+            has_video: true,
+            has_subtitle: false,
+            has_audio: false,
             compressed_bytes: Some(3),
-        }],
-        sources: vec![DhtTorrentSourceLinkWrite {
-            source: "dht".to_owned(),
-            info_hash,
-        }],
-        pieces: vec![DhtTorrentPiecesWrite {
-            info_hash,
+        }),
+        pieces: Some(DhtTorrentPiecesWrite {
             piece_length: 16_384,
             pieces: vec![0x7a; 20],
-        }],
-        queue_jobs: vec![queue_job],
+        }),
     }
 }
 
@@ -220,7 +208,7 @@ async fn writer_graph_admits_the_newest_schema_and_drains_without_writes() {
     let before = writer_table_counts(&pool).await;
 
     let (supervisor, handles) =
-        DhtCrawlerPipelineSupervisor::start(writer_projection(NEWEST_MIGRATION), &pool)
+        DhtCrawlerPipelineSupervisor::start(writer_projection(NEWEST_MIGRATION), &pool, ROLE)
             .await
             .expect("the newest schema admits the complete taskless writer graph");
     let local_addr = supervisor.local_addr();
@@ -228,7 +216,7 @@ async fn writer_graph_admits_the_newest_schema_and_drains_without_writes() {
 
     let time_is_up = || tokio::time::sleep(Duration::from_secs(10));
     let exit = supervisor.run(ready(()), time_is_up).await;
-    let DhtCrawlerPipelineExit::ShutdownBeforeStart { runtime } = exit else {
+    let DhtCrawlerPipelineExit::ShutdownBeforeStart { runtime, .. } = exit else {
         panic!("ready shutdown must win before any writer worker starts: {exit:?}");
     };
     assert!(matches!(runtime, Ok(DhtRuntimeExit::Shutdown)));
@@ -248,7 +236,8 @@ async fn writer_graph_rejects_goose_35_without_writes_or_a_bound_runtime() {
     let pool = connect_disposable_database().await;
     let before = writer_table_counts(&pool).await;
 
-    let error = match DhtCrawlerPipelineSupervisor::start(writer_projection(35), &pool).await {
+    let error = match DhtCrawlerPipelineSupervisor::start(writer_projection(35), &pool, ROLE).await
+    {
         Ok((supervisor, handles)) => {
             drop((supervisor, handles));
             panic!("Goose-35 requirement must not admit a newer database");
@@ -277,7 +266,7 @@ async fn torrent_writer_commits_all_six_stages() {
 
     let writer = PgDhtTorrentBatchWriter::new(pool.clone());
     writer
-        .write_batch(&six_stage_plan(info_hash, queue_job.clone()))
+        .write_batch(&[torrent_with_all_rows(info_hash)])
         .await
         .expect("one transaction commits all six writer stages");
 

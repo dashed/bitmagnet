@@ -1,8 +1,6 @@
-//! Frozen configuration contract for the path composer and Tantivy serve router.
+//! Frozen configuration contract for the path composer.
 
-use std::fmt;
 use std::num::NonZeroUsize;
-use std::str::FromStr;
 use std::time::Duration;
 
 /// Default per-torrent file-count sanity cap used by the L1 refine path.
@@ -25,11 +23,11 @@ pub const DEFAULT_MAX_CANDIDATES: u32 = 2000;
 /// Default per-request latency cap on candidate torrents decoded.
 pub const DEFAULT_MAX_DECODE_CANDIDATES: u32 = 200;
 /// Default timeout for the complete L3 candidate and L1 refine route.
-pub const DEFAULT_ROUTE_TIMEOUT: Duration = Duration::from_secs(8);
+const DEFAULT_ROUTE_TIMEOUT: Duration = Duration::from_secs(8);
 /// Default server-side broad-gram query-length guard.
-pub const DEFAULT_MIN_QUERY_LENGTH: u32 = 3;
+const DEFAULT_MIN_QUERY_LENGTH: u32 = 3;
 /// Default multiplier used to oversample the requested page window.
-pub const DEFAULT_OVERSAMPLE_FACTOR: u32 = 4;
+const DEFAULT_OVERSAMPLE_FACTOR: u32 = 4;
 
 /// Bounds and gates the L3 candidate plus L1 exact-refine composer.
 ///
@@ -103,7 +101,7 @@ impl Default for ComposerConfig {
 impl ComposerConfig {
     /// Resolves the blob-decode refine limit, using available CPU parallelism for zero.
     #[must_use]
-    pub fn resolved_max_concurrent_refines(&self) -> usize {
+    pub(crate) fn resolved_max_concurrent_refines(&self) -> usize {
         if self.max_concurrent_refines == 0 {
             std::thread::available_parallelism()
                 .map(NonZeroUsize::get)
@@ -156,91 +154,6 @@ impl ComposerConfig {
         config
     }
 }
-
-/// Selects how the engine-level router uses the Tantivy search sidecar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ServeMode {
-    /// Serve only from PostgreSQL and never call the Tantivy sidecar.
-    #[default]
-    Postgres,
-    /// Serve PostgreSQL while sampling background Tantivy comparisons.
-    Shadow,
-    /// Serve a configured canary share from healthy Tantivy, failing closed to PG.
-    Canary,
-    /// Serve the eligible query class from healthy Tantivy, failing closed to PG.
-    Tantivy,
-}
-
-impl ServeMode {
-    /// Reports whether this mode may serve a response from Tantivy.
-    #[must_use]
-    pub fn serving(&self) -> bool {
-        matches!(self, Self::Canary | Self::Tantivy)
-    }
-
-    /// Reports whether this mode may call Tantivy for serving or shadowing.
-    #[must_use]
-    pub fn tantivy_backed(&self) -> bool {
-        matches!(self, Self::Shadow | Self::Canary | Self::Tantivy)
-    }
-}
-
-impl FromStr for ServeMode {
-    type Err = String;
-
-    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
-        match value {
-            "postgres" => Ok(Self::Postgres),
-            "shadow" => Ok(Self::Shadow),
-            "canary" => Ok(Self::Canary),
-            "tantivy" => Ok(Self::Tantivy),
-            _ => Err(format!("invalid serve mode: {value}")),
-        }
-    }
-}
-
-impl fmt::Display for ServeMode {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Postgres => "postgres",
-            Self::Shadow => "shadow",
-            Self::Canary => "canary",
-            Self::Tantivy => "tantivy",
-        })
-    }
-}
-
-/// Configuration contract for the Phase-6 Tantivy serving router decorator.
-#[derive(Debug, Clone)]
-pub struct ServeConfig {
-    /// Routing strategy; PostgreSQL is the fail-closed default.
-    pub mode: ServeMode,
-    /// Fraction of queries sampled for background shadow comparison.
-    pub sample_rate: f64,
-    /// Percentage of eligible requests served by the canary route.
-    pub canary_percent: u32,
-    /// Timeout for the Tantivy Search RPC on the serve hot path.
-    pub serve_timeout: Duration,
-    /// Maximum acceptable Tantivy watermark lag for serving.
-    pub max_staleness: Duration,
-}
-
-impl Default for ServeConfig {
-    fn default() -> Self {
-        Self {
-            mode: ServeMode::Postgres,
-            sample_rate: 0.0,
-            canary_percent: 0,
-            serve_timeout: Duration::from_millis(800),
-            max_staleness: Duration::from_secs(120),
-        }
-    }
-}
-
-/// C5 Tantivy-serve is GATED (Risk P2-2: blocked on P4 shadow soak verdict
-/// ≥2026-07-16); this is the fail-closed placeholder — never serves.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct DisabledServeRouter;
 
 #[cfg(test)]
 mod tests {
@@ -327,35 +240,5 @@ mod tests {
         assert_eq!(normalized.route_timeout, DEFAULT_ROUTE_TIMEOUT);
         assert_eq!(normalized.max_concurrent_refines, 7);
         assert_eq!(normalized.resolved_max_concurrent_refines(), 7);
-    }
-
-    #[test]
-    fn serve_defaults_match_the_router_contract() {
-        let config = ServeConfig::default();
-
-        assert_eq!(config.mode, ServeMode::Postgres);
-        assert_eq!(config.sample_rate, 0.0);
-        assert_eq!(config.canary_percent, 0);
-        assert_eq!(config.serve_timeout, Duration::from_millis(800));
-        assert_eq!(config.max_staleness, Duration::from_secs(120));
-    }
-
-    #[test]
-    fn serve_modes_round_trip_and_report_capabilities() {
-        let cases = [
-            (ServeMode::Postgres, "postgres", false, false),
-            (ServeMode::Shadow, "shadow", false, true),
-            (ServeMode::Canary, "canary", true, true),
-            (ServeMode::Tantivy, "tantivy", true, true),
-        ];
-
-        for (mode, text, serving, tantivy_backed) in cases {
-            assert_eq!(text.parse::<ServeMode>().unwrap(), mode);
-            assert_eq!(mode.to_string(), text);
-            assert_eq!(mode.serving(), serving);
-            assert_eq!(mode.tantivy_backed(), tantivy_backed);
-        }
-
-        assert!("invalid".parse::<ServeMode>().is_err());
     }
 }

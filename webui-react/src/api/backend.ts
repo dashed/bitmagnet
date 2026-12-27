@@ -9,12 +9,18 @@ export type HttpRequest = { body?: unknown; method: "GET" | "POST"; path: string
  * so neither can forget its time limit, its end or its errors.
  */
 export type Operation<Request, Answer> = {
+  /** The highest page the server accepts, even if there are more rows. */
+  readonly lastPage?: number;
   ask: (request: Request) => HttpRequest;
-  read: (body: unknown) => Answer;
+  read: (body: unknown, request: Request) => Answer;
 };
 
 type Operations = { [Q in Question]: Operation<Questions[Q][0], Questions[Q][1]> } & {
-  [C in keyof Changes]: Operation<Changes[C], unknown>;
+  /**
+   * The answer says how much of the change is left, 0 if it is done. A server can do a large one in
+   * parts, and then the client sends the same request again.
+   */
+  [C in keyof Changes]: Operation<Changes[C], number>;
 };
 export type OperationName = keyof Operations;
 
@@ -32,6 +38,8 @@ type Rules = {
   /** After this time nobody waits for an answer any more. It is longer than the server's own limit. */
   timeLimitMs: number;
 };
+
+export const secondsAgo = (seconds: number) => new Date(Date.now() - seconds * 1000).toISOString();
 
 /** For the app, an empty list means all. The servers want no list then. */
 export const unlessEmpty = <T>(list: T[]) => (list.length > 0 ? list : undefined);

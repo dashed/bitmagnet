@@ -25,7 +25,7 @@ const TIMEOUTS: Timeouts = Timeouts {
     write: Duration::from_secs(10),
 };
 /// Where [`maybe_spawn_metrics_server_with_liveness`] serves its check.
-pub const LIVENESS_PATH: &str = "/livez";
+const LIVENESS_PATH: &str = "/livez";
 const LIVENESS_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 
 /// A liveness check served at [`LIVENESS_PATH`]: `Ok(body)` answers 200 and
@@ -51,6 +51,31 @@ where
     fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
         self.gauge.set((self.value)());
         prometheus::core::Collector::collect(&self.gauge)
+    }
+}
+
+struct ComputedCounter<F> {
+    /// For its description only.
+    empty: prometheus::IntCounter,
+    opts: prometheus::Opts,
+    count: F,
+}
+
+impl<F> prometheus::core::Collector for ComputedCounter<F>
+where
+    F: Fn() -> u64 + Send + Sync,
+{
+    fn desc(&self) -> Vec<&prometheus::core::Desc> {
+        prometheus::core::Collector::desc(&self.empty)
+    }
+
+    fn collect(&self) -> Vec<prometheus::proto::MetricFamily> {
+        // A new one for each scrape, so that two scrapes at a time don't add up.
+        let Ok(counter) = prometheus::IntCounter::with_opts(self.opts.clone()) else {
+            unreachable!("`empty` was made in the same way");
+        };
+        counter.inc_by((self.count)());
+        prometheus::core::Collector::collect(&counter)
     }
 }
 
@@ -154,42 +179,6 @@ pub fn registry() -> &'static prometheus::Registry {
     })
 }
 
-/// Create and register an integer gauge in the process-wide registry.
-///
-/// # Panics
-///
-/// Panics when the metric is invalid or conflicts with a registered collector.
-#[must_use]
-pub fn register_int_gauge(name: &str, help: &str) -> prometheus::IntGauge {
-    let metric = prometheus::IntGauge::new(name, help).unwrap_or_else(|error| {
-        panic!("failed to construct Prometheus integer gauge {name}: {error}")
-    });
-    registry()
-        .register(Box::new(metric.clone()))
-        .unwrap_or_else(|error| {
-            panic!("failed to register Prometheus integer gauge {name}: {error}")
-        });
-    metric
-}
-
-/// Create and register a floating-point gauge in the process-wide registry.
-///
-/// # Panics
-///
-/// Panics when the metric is invalid or conflicts with a registered collector.
-#[must_use]
-pub fn register_gauge(name: &str, help: &str) -> prometheus::Gauge {
-    let metric = prometheus::Gauge::new(name, help).unwrap_or_else(|error| {
-        panic!("failed to construct Prometheus floating-point gauge {name}: {error}")
-    });
-    registry()
-        .register(Box::new(metric.clone()))
-        .unwrap_or_else(|error| {
-            panic!("failed to register Prometheus floating-point gauge {name}: {error}")
-        });
-    metric
-}
-
 /// Register a floating-point gauge whose value is computed whenever metrics
 /// are gathered.
 ///
@@ -211,6 +200,27 @@ where
         .register(Box::new(ComputedGauge { gauge, value }))
         .unwrap_or_else(|error| {
             panic!("failed to register Prometheus computed gauge {name}: {error}")
+        });
+}
+
+/// Create and register a counter for a count that somebody else keeps. `count` is called for each
+/// scrape, and may never fall.
+///
+/// # Panics
+///
+/// Panics when the metric is invalid or conflicts with a registered collector.
+pub fn register_computed_counter<F>(name: &str, help: &str, count: F)
+where
+    F: Fn() -> u64 + Send + Sync + 'static,
+{
+    let opts = prometheus::Opts::new(name, help);
+    let empty = prometheus::IntCounter::with_opts(opts.clone()).unwrap_or_else(|error| {
+        panic!("failed to construct Prometheus computed counter {name}: {error}")
+    });
+    registry()
+        .register(Box::new(ComputedCounter { empty, opts, count }))
+        .unwrap_or_else(|error| {
+            panic!("failed to register Prometheus computed counter {name}: {error}")
         });
 }
 
@@ -583,9 +593,9 @@ mod tests {
     use super::{
         build_http_response, gather_text, maybe_spawn_metrics_server,
         maybe_spawn_metrics_server_with_async_gatherer, maybe_spawn_metrics_server_with_liveness,
-        register_computed_gauge, register_computed_gauges, register_int_gauge,
-        serve_metrics_connection, spawn_metrics_listener, GaugeOf, Served, Timeouts,
-        LIVENESS_CONTENT_TYPE, LIVENESS_PATH, METRICS_ADDR_ENV, PROMETHEUS_CONTENT_TYPE, TIMEOUTS,
+        register_computed_gauge, register_computed_gauges, registry, serve_metrics_connection,
+        spawn_metrics_listener, GaugeOf, Served, Timeouts, LIVENESS_CONTENT_TYPE, LIVENESS_PATH,
+        METRICS_ADDR_ENV, PROMETHEUS_CONTENT_TYPE, TIMEOUTS,
     };
     use prometheus::core::Collector as _;
     use std::ffi::OsString;
@@ -595,6 +605,12 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn register_int_gauge(name: &str, help: &str) -> prometheus::IntGauge {
+        let gauge = prometheus::IntGauge::new(name, help).expect("a valid gauge");
+        (registry().register(Box::new(gauge.clone()))).expect("a new gauge");
+        gauge
+    }
 
     struct MetricsAddrRestore(Option<OsString>);
 

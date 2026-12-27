@@ -1,5 +1,5 @@
 name = "bitmagnet-proofs"
-defaultTargets = ["BatchPlan", "HashRest", "ImportLines", "JobPlan", "LockOrder", "MetadataExchange", "MetadataRules", "NodeAnswers", "QueryIds", "RoutingTree", "StageLedger", "StagePlaces"]
+defaultTargets = ["BatchPlan", "HashRest", "ImportLines", "JobPlan", "LockOrder", "MetadataExchange", "MetadataRules", "NodeAnswers", "QueryIds", "RoutingTree", "SavePlan", "SaveTries", "StageLedger", "StagePlaces", "Unchanged"]
 
 [leanOptions]
 autoImplicit = false
@@ -58,9 +58,21 @@ name = "RoutingTree"
 globs = ["RoutingTree.+"]
 
 [[lean_lib]]
+name = "SavePlan"
+globs = ["SavePlan.+"]
+
+[[lean_lib]]
+name = "SaveTries"
+globs = ["SaveTries.+"]
+
+[[lean_lib]]
 name = "StageLedger"
 globs = ["StageLedger.+"]
 
 [[lean_lib]]
 name = "StagePlaces"
 globs = ["StagePlaces.+"]
+
+[[lean_lib]]
+name = "Unchanged"
+globs = ["Unchanged.+"]

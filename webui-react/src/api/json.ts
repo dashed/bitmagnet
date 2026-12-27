@@ -1,11 +1,14 @@
 // The JSON API of the Rust server. Its types are generated from the server's own description.
 
-import { type Backend, type HttpRequest, type Operation, unlessEmpty } from "./backend";
+import { type Backend, type HttpRequest, type Operation, secondsAgo, unlessEmpty } from "./backend";
 import { type Failure, OTHER_SERVER } from "./failure";
 import type { components, paths } from "./generated/openapi";
 import type {
+  Changes,
   Content,
   FacetCount,
+  FileItem,
+  FileOrderField,
   Job,
   JobCounts,
   JobOrderField,
@@ -40,8 +43,10 @@ function post<Path extends PathsWith<"post">, Request, Answer>(
   path: Path,
   body: (request: Request) => BodyOf<paths[Path]["post"]>,
   read: (answer: AnswerOf<paths[Path]["post"]>) => Answer,
+  limits: Pick<Operation<Request, Answer>, "lastPage"> = {},
 ): Operation<Request, Answer> {
   return {
+    ...limits,
     ask: (request) => ({ body: body(request), method: "POST", path }),
     read: (answer) => read(answer as never),
   };
@@ -186,6 +191,7 @@ function torrentItem(item: Schemas["TorrentItem"]): TorrentItem {
     seeders: item.seeders ?? null,
     title: item.title,
     torrent: {
+      createdAt: item.torrent.createdAt ?? null,
       fileExtensions: item.torrent.fileExtensions,
       filesCount: item.torrent.filesCount ?? null,
       magnetUri: item.torrent.magnetUri,
@@ -202,6 +208,38 @@ const torrentPage = (answer: Schemas["TorrentSearchAnswer"]): TorrentPage => ({
   items: answer.items.map(torrentItem),
   total: { count: answer.total.count, isEstimate: answer.total.isEstimate },
 });
+
+// Files and paths
+
+const FILE_ORDERS = {
+  last_seen: "dhtLastSeenAt",
+  path: "path",
+  published_at: "publishedAt",
+  seeders: "seeders",
+  size: "size",
+  updated_at: "updatedAt",
+} as const satisfies Record<FileOrderField, Schemas["FileSearchOrderBy"]>;
+
+const fileItem = ({ torrent, ...file }: Schemas["FoundFile"]): FileItem => ({
+  extension: file.extension,
+  index: file.index,
+  infoHash: file.infoHash,
+  path: file.path,
+  size: file.size,
+  torrent: {
+    dhtLastSeenAt: torrent.dhtLastSeenAt ?? null,
+    leechers: torrent.leechers ?? null,
+    magnetUri: torrent.magnetUri,
+    name: torrent.name,
+    seeders: torrent.seeders ?? null,
+    title: torrent.title,
+    updatedAt: torrent.updatedAt ?? null,
+  },
+});
+
+/** What there was no time for may match as well. */
+const moreMatch = (answer: Pick<Schemas["PathSearchAnswer"], "incomplete" | "moreMatch">) =>
+  answer.moreMatch || answer.incomplete.length > 0;
 
 // One torrent
 
@@ -229,6 +267,7 @@ const torrentDetail = (torrent: Schemas["TorrentDetail"]): TorrentDetail => ({
         title: torrent.classified.title,
       }
     : null,
+  createdAt: torrent.createdAt ?? null,
   dhtFirstSeenAt: torrent.dhtFirstSeenAt ?? null,
   dhtLastSeenAt: torrent.dhtLastSeenAt ?? null,
   dhtSeenCount: torrent.dhtSeenCount,
@@ -281,21 +320,50 @@ const job = (from: Schemas["QueueJob"]): Job => ({
 /** The server takes no longer list. The page itself leaves out the tags that the torrent has. */
 const MOST_EXCLUDED_TAGS = 100;
 
+// The changes
+
+const tagChange = ({ change, tags }: Changes["changeTags"]): Schemas["TagChange"] =>
+  change === "put" ? { add: tags } : change === "delete" ? { remove: tags } : { set: tags };
+
+const whichTorrents = (torrents: Changes["reprocessMany"]["torrents"]): Schemas["Which"] =>
+  typeof torrents === "string" ? torrents : { contentTypes: torrents };
+
+/** Browsers have `crypto.randomUUID` only for a page that came over HTTPS. */
+function newId(): string {
+  const bytes = Array.from(crypto.getRandomValues(new Uint8Array(16)));
+  const digits = bytes.map((byte) => byte.toString(16).padStart(2, "0")).join("");
+
+  return digits.replace(/^(.{8})(.{4})(.{4})(.{4})/, "$1-$2-$3-$4-");
+}
+
+const allDone = () => 0;
+
 /** What the server has so far. */
 type Ready =
+  | keyof Changes
   | "countJobs"
   | "countTorrents"
   | "health"
   | "jobs"
+  | "pathGroups"
+  | "queueMetrics"
+  | "searchFiles"
   | "searchTorrents"
+  | "suggestPaths"
   | "suggestTags"
   | "torrent"
   | "torrentFiles"
+  | "torrentMetrics"
   | "version";
 
 export const json: Backend<Ready> = {
   failure,
   operations: {
+    changeTags: post(
+      "/api/torrents/tags",
+      (request) => ({ change: tagChange(request), infoHashes: request.infoHashes }),
+      allDone,
+    ),
     countJobs: post(
       "/api/queue/jobs",
       () => ({ limit: 1 }),
@@ -305,6 +373,17 @@ export const json: Backend<Ready> = {
       "/api/torrents/search",
       () => ({ limit: 1 }),
       ({ total }) => ({ count: total.count, isEstimate: total.isEstimate }),
+    ),
+    deleteTorrents: post(
+      "/api/torrents/delete",
+      ({ torrents }) => ({
+        // The server can't tell one without a time from another one, and then says no.
+        torrents: torrents.map(({ createdAt, infoHash }) => ({
+          createdAt: createdAt ?? "",
+          infoHash,
+        })),
+      }),
+      allDone,
     ),
     health: get("/api/health", ({ checks, status, workers }) => ({
       checks: checks.map(({ checkedAt, error, key, status }) => ({
@@ -330,8 +409,81 @@ export const json: Backend<Ready> = {
         items: items.map(job),
         total,
       }),
+      // QueueJobsRequest.page in OpenAPI. The answer counts the next row even here.
+      { lastPage: 10_000 },
+    ),
+    pathGroups: post(
+      "/api/files/paths/search",
+      ({ limit, page, path }) => ({ limit, page, query: path }),
+      (answer) => ({
+        hasNextPage: answer.hasNextPage,
+        items: answer.items.map(({ infoHashes, path }) => ({ infoHashes, path })),
+        moreMatch: moreMatch(answer),
+      }),
+    ),
+    purgeJobs: post(
+      "/api/queue/purge",
+      ({ queues, statuses }) => ({
+        queues: unlessEmpty(queues) ?? null,
+        statuses: unlessEmpty(statuses) ?? null,
+      }),
+      // Those that a worker has can be left at the end, too.
+      ({ done, left }) => (done ? 0 : left),
+    ),
+    queueMetrics: post(
+      "/api/queue/metrics",
+      ({ bucketDuration, lastSeconds, queue }) => ({
+        bucket: bucketDuration,
+        from: lastSeconds === null ? undefined : secondsAgo(lastSeconds),
+        queue: queue ? [queue] : undefined,
+      }),
+      ({ buckets }) =>
+        buckets.map(({ count, createdAt, queue, ranAt, status, waitedSeconds }) => ({
+          count,
+          createdAtBucket: createdAt,
+          queue,
+          ranAtBucket: ranAt ?? null,
+          status,
+          waitedSeconds: waitedSeconds ?? null,
+        })),
+    ),
+    reprocessMany: post(
+      "/api/queue/reprocess",
+      ({ lookup, rematch, torrents }) => ({
+        rematch,
+        requestId: newId(),
+        search: lookup,
+        torrents: whichTorrents(torrents),
+      }),
+      allDone,
+    ),
+    reprocessTorrents: post(
+      "/api/torrents/reprocess",
+      ({ infoHashes, lookup, rematch }) => ({ infoHashes, rematch, search: lookup }),
+      allDone,
+    ),
+    searchFiles: post(
+      "/api/files/search",
+      ({ limit, order: { descending, field }, page, query, size }) => ({
+        limit,
+        order: { by: FILE_ORDERS[field], descending },
+        page,
+        query: query || undefined,
+        size: size.max === undefined && size.min === undefined ? undefined : size,
+      }),
+      (answer) => ({
+        hasNextPage: answer.hasNextPage,
+        items: answer.items.map(fileItem),
+        moreMatch: moreMatch(answer),
+        total: { count: answer.total.count, isEstimate: answer.total.isEstimate },
+      }),
     ),
     searchTorrents: post("/api/torrents/search", searchBody, torrentPage),
+    suggestPaths: post(
+      "/api/files/paths/suggest",
+      ({ limit, prefix }) => ({ limit, prefix }),
+      ({ suggestions }) => suggestions,
+    ),
     suggestTags: post(
       "/api/torrents/tags/suggest",
       ({ exclude, prefix }) => ({
@@ -357,6 +509,23 @@ export const json: Backend<Ready> = {
             size,
           })) ?? [],
         listed: files?.listed ?? 0,
+      }),
+    ),
+    torrentMetrics: post(
+      "/api/torrents/metrics",
+      ({ bucketDuration, lastSeconds, source }) => ({
+        bucket: bucketDuration,
+        from: secondsAgo(lastSeconds),
+        source: source ? [source] : undefined,
+      }),
+      ({ buckets, sources }) => ({
+        buckets: buckets.map(({ at, count, source, updated }) => ({
+          bucket: at,
+          count,
+          source,
+          updated,
+        })),
+        sources: sources.map(({ key, name }) => ({ key, name })),
       }),
     ),
     version: get("/api/version", ({ version }) => version),

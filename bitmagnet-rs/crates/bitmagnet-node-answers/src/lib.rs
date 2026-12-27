@@ -1,8 +1,8 @@
 //! What the crawler does after it has asked a node about a hash.
 //!
-//! These are all decisions of the two stages that ask nodes, and nothing else is here: no queue, no routing
-//! table, no clock. `node_query.rs` in `bitmagnet-dht-crawler` asks, and does what this says. The crate has no
-//! dependency and is written plainly, so that it can be translated for a proof.
+//! These decisions use no queue, routing table or clock. The crawler uses `learns` in `node_query.rs`,
+//! then `after_get_peers` or `after_scrape` in the stage that asked. The crate has no dependencies,
+//! so the decisions can be translated for a proof.
 //!
 //! [`learns`] is about each question by itself. [`after_get_peers`] and [`after_scrape`] say how the hash ends.
 //!

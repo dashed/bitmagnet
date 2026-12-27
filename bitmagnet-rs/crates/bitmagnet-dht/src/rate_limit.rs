@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::future::{pending, ready, Future};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -101,6 +102,13 @@ impl Default for DhtInboundRateLimiter {
 pub struct DhtOutboundRateLimiter {
     buckets: Arc<Mutex<Buckets>>,
     longest_wait: Duration,
+    counts: Arc<Counts>,
+}
+
+#[derive(Default)]
+struct Counts {
+    waiting: AtomicU64,
+    refused: AtomicU64,
 }
 
 /// Too many wait already for their turn to ask this address. That says nothing about the node
@@ -168,7 +176,20 @@ impl DhtOutboundRateLimiter {
         Self {
             buckets: Arc::new(Mutex::new(Buckets::new(rate))),
             longest_wait,
+            counts: Arc::default(),
         }
+    }
+
+    /// How many wait for their turn now.
+    #[must_use]
+    pub(crate) fn waiting(&self) -> u64 {
+        self.counts.waiting.load(Ordering::Relaxed)
+    }
+
+    /// How many were refused, because their turn would have come too late.
+    #[must_use]
+    pub(crate) fn refused(&self) -> u64 {
+        self.counts.refused.load(Ordering::Relaxed)
     }
 
     /// Waits until `addr` may be asked. If that would take too long, it fails at once and uses
@@ -212,6 +233,7 @@ impl DhtOutboundRateLimiter {
         }
 
         let place = self.reserve(addr, deadline)?;
+        let _waits = Waits::begin(&self.counts.waiting);
         #[expect(clippy::disallowed_methods, reason = "a rate limit")]
         let its_turn = sleep_until(place.token.ready);
         tokio::select! {
@@ -234,6 +256,7 @@ impl DhtOutboundRateLimiter {
         let token = buckets.next(addr, now);
         let too_long = token.ready - now > self.longest_wait;
         if too_long || deadline.is_some_and(|deadline| token.ready > deadline) {
+            self.counts.refused.fetch_add(1, Ordering::Relaxed);
             return Err(DhtRateLimitWaitError::WouldExceedDeadline);
         }
         buckets.take(addr, token, now);
@@ -248,6 +271,22 @@ impl DhtOutboundRateLimiter {
 impl Default for DhtOutboundRateLimiter {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Somebody waits for as long as there is this.
+struct Waits<'a>(&'a AtomicU64);
+
+impl<'a> Waits<'a> {
+    fn begin(waiting: &'a AtomicU64) -> Self {
+        waiting.fetch_add(1, Ordering::Relaxed);
+        Self(waiting)
+    }
+}
+
+impl Drop for Waits<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -445,6 +484,7 @@ mod tests {
             }
         }
         assert_eq!((refused, waiting.len()), (94, 2));
+        assert_eq!((limiter.refused(), limiter.waiting()), (94, 2));
         assert_eq!(start.elapsed(), Duration::ZERO);
         // The others are not affected, and once it is less busy, neither is this one.
         assert_eq!(limiter.wait(address(2)).await, Ok(()));
@@ -453,6 +493,24 @@ mod tests {
         }
         assert_eq!(start.elapsed(), 2 * half);
         assert_eq!(limiter.wait(address(1)).await, Ok(()));
+        assert_eq!((limiter.refused(), limiter.waiting()), (94, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn who_gives_up_does_not_wait_any_more_and_was_not_refused() {
+        let limiter = DhtOutboundRateLimiter::new();
+        for _ in 0..4 {
+            limiter.wait(address(1)).await.unwrap();
+        }
+        let mut wait = Box::pin(limiter.wait(address(1)));
+        assert_eq!(now(&mut wait).await, None);
+        assert_eq!(limiter.clone().waiting(), 1);
+        drop(wait);
+        assert_eq!((limiter.waiting(), limiter.refused()), (0, 0));
+        // This one is refused because of its own deadline.
+        let too_soon = limiter.wait_until(address(1), Instant::now()).await;
+        assert_eq!(too_soon, Err(DhtRateLimitWaitError::WouldExceedDeadline));
+        assert_eq!((limiter.waiting(), limiter.refused()), (0, 1));
     }
 
     #[tokio::test(start_paused = true)]

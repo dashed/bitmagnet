@@ -26,6 +26,7 @@ jobs:
     outputs:
       parts: ${{ steps.divide.outputs.parts }}
       helpers: ${{ steps.divide.outputs.helpers }}
+      enclosed: ${{ steps.divide.outputs.enclosed }}
       places: ${{ steps.divide.outputs.places }}
     steps:
       - uses: actions/checkout@v4
@@ -34,9 +35,10 @@ jobs:
         run: |
           parts="$(docs/dev/rust-rewrite/spec/planted_bugs.py parts "$LIST")"
           helpers="$(docs/dev/rust-rewrite/spec/planted_bugs.py helpers "$LIST")"
+          enclosed="$(docs/dev/rust-rewrite/spec/planted_bugs.py enclosed "$LIST")"
           # A list begins two places after the one before it, so that short ones don't wait for the same.
           places="$(jq -cn --argjson run "$GITHUB_RUN_NUMBER" '[range(6) | (. + 2 * $run) % 6 + 1]')"
-          printf '%s\n' "parts=$parts" "helpers=$helpers" "places=$places" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "parts=$parts" "helpers=$helpers" "enclosed=$enclosed" "places=$places" >> "$GITHUB_OUTPUT"
       # What the tests of this list start, once for all machines. HELPERS in planted_bugs.py has the names.
       - if: ${{ contains(steps.divide.outputs.helpers, '"go-') }}
         uses: actions/setup-go@v5
@@ -61,7 +63,7 @@ jobs:
     name: plant ${{ matrix.part }}
     needs: divide
     runs-on: ubuntu-latest
-    timeout-minutes: 30 # the longest took 13.2
+    timeout-minutes: 46 # the longest took 22.6
     # Six places for all lists together, so that the checks of pull requests keep most of the machines. The limit
     # is not on the lists: each part runs for a few minutes and waits much longer for its machine.
     concurrency:
@@ -100,6 +102,14 @@ jobs:
         run: |
           go install github.com/pressly/goose/v3/cmd/goose@v3.24.1
           "$(go env GOPATH)/bin/goose" -dir migrations postgres "$POSTGRES_DSN" up
+      # Whole crawlers run in a network without a way out, with a PostgreSQL of its own.
+      - if: ${{ needs.divide.outputs.enclosed == 'true' }}
+        uses: ./.github/actions/enclosed-network
+      - if: ${{ needs.divide.outputs.enclosed == 'true' }}
+        run: |
+          template=postgres://postgres:postgres@127.0.0.1:5432/bitmagnet
+          enclosed "$(go env GOPATH)/bin/goose" -dir migrations postgres "$template?sslmode=disable" up
+          echo "BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL=$template" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: ./.github/actions/protoc
       - uses: ./.github/actions/optimised-dependencies

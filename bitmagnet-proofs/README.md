@@ -14,11 +14,13 @@ compare them with the code. `BatchPlan` uses one of those definitions as its spe
 | `bitmagnet-lock-order`        | Transactions that take their locks in this order never wait for each other in a circle                     | [`LockOrder`](LockOrder) ([below](#the-order-of-the-locks))                |
 | `bitmagnet-metadata-exchange` | Metadata from a peer is the pieces that it sent, in order, for the torrent that it was asked for           | [`MetadataExchange`](MetadataExchange) ([below](#metadata-from-a-peer))    |
 | `bitmagnet-metadata-rules`    | A torrent is saved exactly if it keeps the rules, and each peer is asked once, until one has the metadata  | [`MetadataRules`](MetadataRules) ([below](#which-metadata-is-saved))       |
-| `bitmagnet-node-answers`      | After a question to a node, all that is named goes back, and the hash ends once and for the right reason   | [`NodeAnswers`](NodeAnswers) ([below](#what-follows-from-an-answer))       |
+| `bitmagnet-node-answers`      | The plan for a node reply keeps the recursive nodes in order and chooses one outcome for the hash          | [`NodeAnswers`](NodeAnswers) ([below](#what-follows-from-an-answer))       |
 | `bitmagnet-query-ids`         | An ID belongs to one open query at a time, and only the first answer to it counts                          | [`QueryIds`](QueryIds) ([below](#the-ids-of-the-open-queries))             |
 | `bitmagnet-routing-tree`      | The tree is the set of the IDs that were admitted and not dropped, and answers like that set               | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree))                  |
+| `bitmagnet-save-plan`         | Which finds of a batch are saved: each torrent once, under its own name, and none is lost                  | [`SavePlan`](SavePlan) ([below](#which-finds-of-a-batch-are-saved))        |
 | `bitmagnet-stage-ledger`      | The books of a crawler stage show what became of each item and each result                                 | [`StageLedger`](StageLedger) ([below](#the-books-of-a-crawler-stage))      |
 | `bitmagnet-stage-places`      | The places of the crawler's stages stay within a budget, and no split of it is faster                      | [`StagePlaces`](StagePlaces) ([below](#the-places-of-the-crawlers-stages)) |
+| `bitmagnet-unchanged`         | A torrent is written only if it is locked and still what was read, and each one has an answer              | [`Unchanged`](Unchanged) ([below](#torrents-that-are-still-what-was-read)) |
 
 Each folder has the same files:
 
@@ -250,14 +252,30 @@ each with a newline after it, and then a rest without one. The code gets the tex
 | 3. No more bytes are held than the limit of a line, even while a longer one comes in.                                                    | `no_more_is_held_than_the_limit`                            |
 | 4. Where a piece of the text ends makes no difference.                                                                                   | `where_a_piece_ends_does_not_matter`                        |
 
+`Spec/Fates.lean` has what can become of a line: nothing to save, waits, saved, refused or unknown. The code keeps
+only counts, the numbers of the lines that wait, and the first unknown one. A history reads lines, and ends the first
+ones of those that wait.
+
+| Promise                                                                                              | Theorems                            |
+| ---------------------------------------------------------------------------------------------------- | ----------------------------------- |
+| 5. The counts of saved, refused and unknown lines are those of the lines, and so is the next number. | `the_counts_are_those_of_the_lines` |
+| 6. Whoever goes on from the line that the books name leaves none out: each one before it has ended.  | `going_on_leaves_no_line_out`       |
+| 7. That line is as late as it can be: it waits, is unknown, or has not been read.                    | `going_on_begins_as_late_as_it_can` |
+
 **Left out of the translation:** the derived `Debug`.
 
 **Bounds and assumptions:**
 
 - None for the text, for its lines or for the limit.
+- A history has at most `usize::MAX - 2` steps. No more lines end than wait, which the importer has to see to: it ends
+  only what it has read as waiting, in the order in which it read it.
 - `pushAll` and `cutAll`, the loop over the bytes, are written by hand in Lean. In Rust that loop is around the
   crate, with the read of the next piece in it. A test starts the real command for that.
 - The `Vec` may take more memory than it holds bytes: up to twice as much, as it grows.
+
+**Planted bugs:** three in how lines are cut, in [`import-check.toml`](../docs/dev/rust-rewrite/spec/planted/import-check.toml),
+and two in the books, in [`import-saves.toml`](../docs/dev/rust-rewrite/spec/planted/import-saves.toml). Promise 4 is about
+the loop in Lean, and holds for any code that takes one byte at a time. So no bug in the crate breaks it.
 
 ## What becomes of a job
 
@@ -369,8 +387,11 @@ saved and when we want it. It doesn't mention the order in which the code asks, 
 
 The crate also says whom to ask for the metadata and when to stop: its answer to each failure is the place of the next
 peer, or that it is over. `lookupOf` in `Proof/Lookup.lean` is the loop around that. What the peers give is an input of
-the theorems, and so is the number of peers for which there is time. So they hold for any number of peers, whatever each
+the theorems, and so is the number of turns for which there is time. So they hold for any number of peers, whatever each
 of them does and however long it takes.
+
+A lookup is a list of turns. First all peers have theirs, in their order. Then those whose address was busy get another
+one, in the same order.
 
 | Promise                                                                                                               | Theorems                                                 |
 | --------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
@@ -380,13 +401,15 @@ of them does and however long it takes.
 | 4. Then the name has fewer than 8 bytes, or the files have fewer than 1,024, or a text is none that PostgreSQL takes. | `a_blocked_hash_breaks_one_of_the_three_rules`           |
 | 5. Another peer is asked only if we have no metadata with this hash.                                                  | `asks_another_iff`                                       |
 | 6. Every lookup ends, without a panic, and goes the one way that the specification allows.                            | `every_lookup_goes_as_it_should`, `a_lookup_has_one_way` |
-| 7. The peers are asked in their order, none of them twice, and none once the time is up.                              | `no_peer_is_asked_twice`                                 |
-| 8. If nobody had the metadata, all were asked for whom there was time. It is said if there was no room for an answer. | `without_metadata_all_have_been_asked`                   |
-| 9. A torrent that keeps the rules is saved if a peer has it for which there is time, wherever it is among the others. | `what_one_peer_has_is_saved`                             |
-| 10. A lookup blocks a hash only if a peer has sent its metadata, and only for that.                                   | `a_lookup_blocks_only_for_the_metadata`                  |
+| 7. No peer is asked twice, and none once the time is up. One whose address was busy has not been asked.               | `no_peer_is_asked_twice`                                 |
+| 8. A peer gets a second turn only if it was busy in its first one, and nobody gets a third turn.                      | `no_peer_gets_a_third_turn`                              |
+| 9. If nobody had the metadata, there were all turns for which there was time, and it is said what was in the way.     | `without_metadata_all_have_had_their_turns`              |
+| 10. A torrent that keeps the rules is saved if a peer has it in a turn for which there is time.                       | `what_one_peer_has_is_saved`                             |
+| 11. So is one that only a busy peer has, in its second turn, if there is time for two turns of each peer.             | `what_a_busy_peer_has_is_saved`                          |
+| 12. A lookup blocks a hash only if a peer has sent its metadata, and only for that.                                   | `a_lookup_blocks_only_for_the_metadata`                  |
 
-2 and 9 are there so that code that refuses everything, or gives up early, would not pass. `Spec.lean` also shows that
-the specification itself gives each torrent exactly one end, and that some torrent of each version is saved.
+2, 10 and 11 are there so that code that refuses everything, or gives up early, would not pass. `Spec.lean` also shows
+that the specification itself gives each torrent exactly one end, and that some torrent of each version is saved.
 
 **Left out of the translation:** the derived `Debug`.
 
@@ -395,10 +418,10 @@ the specification itself gives each torrent exactly one end, and that some torre
 - **That the facts are true of the metadata** is not proven here: its version, the length of the name, whether all names
   are UTF-8 without a zero byte, the size of all files and their number.
 - **What the crawler does with the answer** is not in the crate: that it saves, asks the next peer or writes the block.
-  **It doesn't ask the crate yet.**
-- **The loop is written by hand** in Lean, with one answer for each peer. In Rust it is in the crawler, with the network
-  in it. When the time is up, and that a lookup breaks off when the crawler stops, belongs there.
-- 9 takes for granted that all who have the hash have the same metadata.
+- **The loop is written by hand** in Lean, with one answer of each peer for each of its turns. In Rust it is in the
+  crawler, with the network in it. When the time is up, and that a lookup breaks off when the crawler stops, belongs
+  there.
+- 10 and 11 take for granted that all who have the hash have the same metadata.
 - **That these are the right rules** is no question for a proof. The three that block a hash are those of the Go app.
 
 The planted bugs are those of [`metadata-rules.toml`](../docs/dev/rust-rewrite/spec/planted/metadata-rules.toml), see
@@ -406,35 +429,33 @@ The planted bugs are those of [`metadata-rules.toml`](../docs/dev/rust-rewrite/s
 
 ## What follows from an answer
 
-Two stages of the crawler ask a node about a hash: who has the torrent, and how many have it. `bitmagnet-node-answers`
-says what follows from what became of the question. `Spec.lean` has all of that as one list, in the order in which it is
-done: what the routing table hears, which nodes go back to the maintenance, and how the hash ends. It is written without
-the code. Hashes, the names of nodes, addresses, nodes and counts are any types there, so nothing can depend on what is
-in them. A hash and the name of a node have different types, although both have 20 bytes: a program that takes one for
-the other doesn't compile.
+The crawler asks who has a torrent (get-peers) or how many have it (scrape).
+`bitmagnet-node-answers` takes the question and one outcome, including a refusal to send or a stop.
+`Spec.lean` lists the planned table response to the node, the recursive nodes to offer and one outcome
+for the hash. It specifies that order independently of the Rust code. The hash and node ID have distinct
+type parameters. The crawler wraps the responding ID in `Respondent` on entry to these decisions.
 
-`Promises.lean` reads what the code gives as such a list. The theorems are about every question and everything that can
-become of it:
+`Promises.lean` reads the results of `learns` and the stage decision as a single plan.
+The theorems quantify over the question and outcome.
 
 | Promise                                                                                                    | Theorem                                                   |
 | ---------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
-| 1. What is done is the list of the specification, and nothing panics.                                      | `get_peers_does_exactly_this`, `scrape_does_exactly_this` |
+| 1. The decisions return the specified plan without a panic.                                               | `get_peers_does_exactly_this`, `scrape_does_exactly_this` |
 | 2. It is about the hash and the node of the question.                                                      | `it_is_about_what_was_asked`                              |
 | 3. The hash ends once: it goes on, leaves for a reason, or is given up because of a stop. That comes last. | `a_hash_ends_once_and_last`                               |
-| 4. Exactly the nodes that the answer names go back, in their order and as often as they are named.         | `each_named_node_goes_back`                               |
-| 5. A hash goes on only with an answer, and with what the answer said. Without a peer it doesn't.           | `only_an_answer_goes_on`                                  |
+| 4. The plan offers exactly the named nodes, in order and with duplicates.                                  | `each_named_node_goes_back`                               |
+| 5. A hash goes on only with an answer, and with what the answer said. Get-peers needs a peer.              | `only_an_answer_goes_on`                                  |
 | 6. A node counts as silent exactly if it was asked and didn't answer.                                      | `only_silence_is_held_against_a_node`                     |
 
-The first line says all, and the others follow from it. They are there because they are easier to compare with what the
-crawler should do.
+In `bitmagnet-dht-crawler`, `node_query.rs` uses `learns` on the same reply it passes on for
+`get_peers.rs` or `scrape.rs` to decide. A successful get-peers result carries peer values.
+Scrape carries the two bloom filters and a count of the ignored values. It cannot pass on their addresses.
 
-**Bounds and assumptions:**
-
-- **No program uses the crate yet.** So nothing in the crawler rests on these theorems, and the matrix has no row for
-  them.
-- Once it is used, a stage still has to tell the crate the truth about the question, and to do what it says. No theorem
-  is about that.
-- That the nodes that go back find room, and that a stop ends the way back, belongs to the loop of the stage.
+The caller still has to supply the right question, translate replies and carry out the plan. For example,
+it records a find before waiting for room to return nodes, and submits `PutHash` only after that wait
+on the get-peers path. These effects, queue delivery, cancellation during a wait and the limits on fan-out
+are outside these proofs. The recursive send uses one deadline for the whole answer. Quiescence also needs
+a finite supply of new work, the clock to advance and the tasks to run or be dropped.
 
 The planted bugs are those of [`node-answers.toml`](../docs/dev/rust-rewrite/spec/planted/node-answers.toml), see
 [above](#planted-bugs).
@@ -540,6 +561,66 @@ overflows, and each gets a right reply. From that follow the others:
   after the rest can still meet the next query with that ID, if that asks the same node.
 - The lock, the channels and the timeout around all this are not translated. `dht_transactions.spock` drives them.
 
+## The tries of a batch
+
+`SavesInParts::save` in `bitmagnet-db` has the database save a batch, in parts if it must. `Trying` in
+`bitmagnet-save-tries` tells it after each try what follows: the same part again, half of it, or the end. `Spec.lean`
+has each item by itself, and for each part all tries that its items went through. The code has only the number of items
+of each part, whether it may be saved, and two counts. `it_follows_the_rule` ties them together, for a batch of any
+size below 2<sup>64</sup> and any tries.
+
+| Promise                                                                                                   | Theorems                                                         |
+| --------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| 1. Each item has ended once, or is in a part that will be tried.                                          | `each_item_is_there_once`                                        |
+| 2. An item that a try has saved ends as saved or as unknown, never as given up.                           | `what_it_says_is_true`, `what_it_says_agrees_with_the_answers`   |
+| 3. An item that is not saved was tried alone, and was refused, or the database could save something else. | `who_is_not_saved_was_tried_alone`                               |
+| 4. So one bad item costs no other, also after a lost reply, if saving twice makes no difference.          | `one_refused_item_costs_no_other`, `a_lost_reply_costs_no_other` |
+| 5. If it does make a difference, no item is saved twice.                                                  | `nothing_is_saved_twice`, `it_is_not_tried_again`                |
+| 6. After at most 3 × (2 _n_ − 1) tries that count, a batch of _n_ items has ended.                        | `it_ends`                                                        |
+| 7. An item that no try has saved, or may have, is given up in the end.                                    | `what_no_try_saves_is_given_up`                                  |
+| 8. No call panics, and each try is made and answered once.                                                | `nothing_panics`, `the_log_has_every_try`                        |
+
+**Bounds and assumptions:**
+
+- **The database's answers are true.** `Honest` in `Promises.lean` says what that means, and promises 2 and 5 have it as
+  a condition: the answer is "saved" only if the try has saved its items, and if it has, the answer is "saved" or
+  "unknown". What an error means is decided in `save_error.rs`, which tests check, not Lean.
+- **The loop around it is written by hand**, in `Writing.lean`, whose head says what is assumed of the real one. The
+  tests of `save_in_parts.rs` run that one.
+- **A database that is busy, or can't save anything, for ever holds the batch for ever.** Such tries don't count in
+  promise 6. That is on purpose: giving up would lose every batch until somebody looks.
+- Both writers of the crawler use this loop. What their database does with a batch is not proven, see `crawler-save` in
+  the matrix.
+
+## Which finds of a batch are saved
+
+`Batch::find` in `bitmagnet-save-plan` gets one find after the other and says what becomes of it. It has the names so
+far, and each hash of version 2 with its name. `Spec.lean` looks at all finds before instead. `chunk` says which rows go
+into the next statement.
+
+| Promise                                                                                        | Theorems                                           |
+| ---------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| 1. Each find gets one verdict, which is that of the rule.                                      | `each_find_has_one_verdict`, `it_follows_the_rule` |
+| 2. No torrent is saved twice, neither under one name nor under two.                            | `no_torrent_is_saved_twice`                        |
+| 3. What is saved has the metadata of its name, and the database has it under no other name.    | `what_is_saved_is_right`                           |
+| 4. If all metadata is right, no find is lost: it is saved, or something that stands for it is. | `nothing_is_lost`                                  |
+| 5. Each row is in one chunk, in its place, and no chunk is empty or larger than the limit.     | `each_row_is_in_one_chunk`                         |
+
+**Bounds and assumptions:**
+
+- **The two loops are written by hand**, `verdicts` and `rowsFrom` in `Batch.lean`. In Rust they are where the metadata
+  and the rows are.
+- **What the database has under another name is only as true as the question before.** Someone else can save the
+  same torrent under its other name between that question and the save. The database has no rule against it, see
+  `torrent-two-names` in the matrix.
+- The first 20 bytes of two hashes of version 2 can be the same. Then both have the same name, and the one that came
+  first is saved.
+- "Metadata of its name" compares hashes. That the hash was computed from the metadata is `crawler-metadata`.
+- `Names` alone also keeps the sources of a batch apart, in `persist_source.rs`. That use has no promise here.
+
+The planted bugs are those of [`save-plan.toml`](../docs/dev/rust-rewrite/spec/planted/save-plan.toml), see
+[above](#planted-bugs).
+
 ## The books of a crawler stage
 
 `Spec.lean` has each item that a stage took and each result that it found there by itself, with one fate at a
@@ -565,8 +646,9 @@ driver of `stage_ledger.spock` goes through `new`, with the limits 1 and 2. `cra
 
 **Bounds and assumptions:**
 
-- At most `u64::MAX` calls after `new`. A stage that takes a million items a second needs 584,000 years for that.
-  `there_is_a_way_to_the_end` needs room for the calls that are still to come, so it is about a sixth of that.
+- `every_history` covers at most `u64::MAX` calls after `new`. The loop theorems below need fewer than `u64::MAX`
+  calls. To leave room for a path to the end after `n` calls, `there_is_a_way_to_the_end` assumes
+  `6 * n + 2 <= u64::MAX`.
 - An entry goes back to the ledger that made it, and is not copied. Rust sees to the second: an `Entry` can't be
   cloned or made elsewhere, and `end` takes it. In the crawler nobody outside `stage/books.rs` can
   reach either of them, and there `Held` keeps the two together.
@@ -586,7 +668,7 @@ the theorems are about every history of that kind, for any limit and any size of
 | 5. While it waits, it hears of all that can happen. It takes items exactly while a place is free, or after its end.          | `it_waits_for_all_that_can_happen` |
 | 5. There is a way to the end from everywhere, without a new item.                                                            | `there_is_a_way_to_the_end`        |
 | 6. For `n` items it needs at most `4 n + 3` turns, whatever the tasks do.                                                    | `it_ends`                          |
-| 6. Once its time is up or a task has panicked, no batch goes to work. It has a turn for each task and each item, and 3 more. | `it_stops_soon`                    |
+| 6. After the loop hears of a timeout or panic, no batch starts. It allows at most one turn per task and queued item, plus 3. | `it_stops_soon`                    |
 | 7. At the end no batch is at work, all places are free, and each item and each result is in one counter.                     | `nothing_is_left_at_the_end`       |
 | 7. It says truly whether it is done, its time was up or a task has panicked.                                                 | `it_says_how_it_ended`             |
 | 8. No batch has more items than it may have.                                                                                 | `no_batch_is_too_large`            |
@@ -608,9 +690,9 @@ What watches over each of the three stands under `stage-loop` in [the matrix](..
 A loop that is dropped before its end closes the books and counts what is still in the queue. That is no history of a
 loop which does what `next` says, so only the promises 1 to 3 are about it.
 
-The planted bugs are those of [`stage-ledger.toml`](../docs/dev/rust-rewrite/spec/planted/stage-ledger.toml), see
-[above](#planted-bugs). Its drivers don't notice two of them yet, which the proofs refuse: the items of a dropped batch
-are in no counter, and the books are sure about a side effect that was dropped.
+Each [planted bug](../docs/dev/rust-rewrite/spec/planted/stage-ledger.toml) has both a proof and a driver that
+must catch it. In particular, `real_ledger_ends_with_hashes` catches a dropped batch whose items go uncounted and a
+side effect whose outcome the books claim to know after it was dropped.
 
 ## The places of the crawler's stages
 
@@ -668,3 +750,31 @@ down. For 7 places and `held` 1 : 2 : 4 that made 1, 2 and 3. The best is 1, 2 a
 `held` is 1 : 2 : 4, which is how Go divides its places. Nobody has measured it. So for the crawler this is the best
 split for Go's proportions, and no theorem says that it is a good one. Numbers for single stages are possible only
 without a budget.
+
+## Torrents that are still what was read
+
+A torrent is classified from rows that were read earlier. The transaction that saves or deletes it locks what it can,
+reads the versions of the rows again, and asks the crate which torrents it may write. If one has changed, it gives all
+its locks back and asks again for the others, so that nobody waits for a torrent that is left alone.
+
+`Spec.lean` says when a torrent is unchanged, changed or gone (`verdict`), and what follows for the locks (`after`). The
+code does exactly that, for any number of torrents, in every state that a transaction can come to, and whatever is
+locked and read (`every_round`, `it_asks_for_those_that_are_left`).
+
+| Promise                                                                                                                                                                            | Theorems                                            |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
+| 1. A torrent that may be written was read with the version that it has now. Its own row and those of its contents are locked with that version, and its hint too if it is deleted. | `only_what_was_read_is_written`                     |
+| 2. In the end each torrent has one answer: it is held, it had changed, or it is gone. If nothing is left to ask for, nothing is held.                                              | `nothing_is_lost`, `nothing_is_lost_without_a_lock` |
+| 3. Each round is about fewer torrents, so there are at most as many as torrents, whatever others do.                                                                               | `fewer_each_time`                                   |
+| 4. It doesn't refuse too much. If nobody has touched the torrents, all of them are held at once.                                                                                   | `what_is_fine_goes_through`                         |
+
+**What this doesn't say:**
+
+- **That what the transaction says is true.** It names the rows that it has locked and the versions that it read.
+  Whether a locked row stays as it is, and what PostgreSQL shows to whom, is up to the statements. For a definition of
+  those, [`bitmagnet-lean`](../bitmagnet-lean) proves that a torrent which is held stays as it was read, and a test
+  compares that definition with the statements on PostgreSQL.
+- **That a version is another one after each write.** It is made of transaction numbers, and they come back after 2^32
+  transactions.
+- **That anything is written or committed.**
+- **How long it takes.** Each torrent is looked up in the lists, one entry after the other.

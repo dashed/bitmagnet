@@ -17,6 +17,7 @@ use bitmagnet_dht::{
     DhtAddressBusy, DhtAsked, DhtInfoHashTriageRequest, Id20, KTable, KTableCommand,
     KTableNodeOption, RoutingNode,
 };
+use bitmagnet_node_answers::{learns, Answer, Asked, Learns, Question as AnswerQuestion};
 use tokio::time::{sleep_until, Instant};
 
 use crate::search::Search;
@@ -57,9 +58,14 @@ pub(crate) struct NodeQueryCounts {
     pub(crate) nodes_task_dropped: Counter,
 }
 
-/// An answer that names the node it came from.
-pub(crate) trait NodeAnswer {
-    fn id(&self) -> Id20;
+/// The name of a responding node is distinct from the hash it was asked about.
+#[derive(Clone, Copy)]
+pub(crate) struct Respondent(Id20);
+
+/// The stage gets the same outcome that determined the table command.
+pub(crate) struct Reply<T> {
+    pub(crate) question: AnswerQuestion<Id20, SocketAddr>,
+    pub(crate) asked: Asked<Answer<Respondent, RoutingNode, T>>,
 }
 
 /// Where the tests watch and hold up a stage that asks nodes.
@@ -83,24 +89,20 @@ pub(crate) struct NodeQuery<From, A> {
     pub(crate) probes: Probes,
 }
 
-pub(crate) enum Asked<A> {
-    Answer(A),
-    NoAnswer,
-    /// It was not this question's turn soon enough. That says nothing about the node.
-    NotSent,
-    /// The crawler stops.
-    Stopped,
-}
-
-impl<From: GivesNodesBack, A: NodeAnswer> NodeQuery<From, A> {
-    pub(crate) async fn ask<S: Stage<At = From>>(
+impl<From: GivesNodesBack, A> NodeQuery<From, A> {
+    pub(crate) async fn ask<S: Stage<At = From>, T>(
         &self,
         request: &DhtInfoHashTriageRequest,
         held: &mut Held<S>,
-    ) -> Asked<A> {
+        split: impl FnOnce(A) -> (Id20, Vec<RoutingNode>, T),
+    ) -> Reply<T> {
         self.counts.started.one();
-        let addr = request.source_node_addr;
-        let its_turn = (self.question)(addr, request.info_hash);
+        let question = AnswerQuestion {
+            hash: request.info_hash,
+            node: request.source_node_addr,
+        };
+        let addr = question.node;
+        let its_turn = (self.question)(addr, question.hash);
         let answer = async {
             match held.wait_its_turn(its_turn).await {
                 Ok(question) => question
@@ -109,23 +111,18 @@ impl<From: GivesNodesBack, A: NodeAnswer> NodeQuery<From, A> {
                 Err(DhtAddressBusy) => DhtAsked::NotSent,
             }
         };
-        match self.search.ask(answer).await {
+        let asked = match self.search.ask(answer).await {
             Some(DhtAsked::Answer(answer)) => {
                 self.counts.succeeded.one();
-                self.tell_table(KTableCommand::PutNode {
-                    node: RoutingNode {
-                        id: answer.id(),
-                        addr,
-                    },
-                    options: vec![KTableNodeOption::Responded],
-                });
-                self.counts.put_node_commands.one();
-                Asked::Answer(answer)
+                let (id, nodes, knows) = split(answer);
+                Asked::Answer(Answer {
+                    id: Respondent(id),
+                    nodes,
+                    knows,
+                })
             }
             Some(DhtAsked::NoAnswer(())) => {
                 self.counts.failed.one();
-                self.tell_table(KTableCommand::DropAddr { addr });
-                self.counts.drop_addr_commands.one();
                 Asked::NoAnswer
             }
             Some(DhtAsked::NotSent) => {
@@ -136,7 +133,25 @@ impl<From: GivesNodesBack, A: NodeAnswer> NodeQuery<From, A> {
                 self.counts.stopped.one();
                 Asked::Stopped
             }
+        };
+        match learns(addr, &asked) {
+            Learns::Answers {
+                id: Respondent(id),
+                node,
+            } => {
+                self.tell_table(KTableCommand::PutNode {
+                    node: RoutingNode { id, addr: node },
+                    options: vec![KTableNodeOption::Responded],
+                });
+                self.counts.put_node_commands.one();
+            }
+            Learns::IsSilent { node } => {
+                self.tell_table(KTableCommand::DropAddr { addr: node });
+                self.counts.drop_addr_commands.one();
+            }
+            Learns::Nothing => {}
         }
+        Reply { question, asked }
     }
 
     pub(crate) fn tell_table(&self, command: KTableCommand) {

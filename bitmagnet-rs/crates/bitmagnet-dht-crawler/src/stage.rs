@@ -283,6 +283,8 @@ where
             Next::Close => {
                 intake.close();
                 tasks.abort_all();
+                // Repeating Close without waiting would keep the loop busy forever.
+                assert_ne!(books.next(), Next::Close, "a stage is asked to close twice");
             }
             Next::Wait(wait) => {
                 tokio::select! {
@@ -291,7 +293,8 @@ where
                         has_time = false;
                         books.time_is_up();
                     }
-                    Some(ended) = tasks.join_next(), if wait.is_for_a_task() => {
+                    ended = tasks.join_next(), if wait.is_for_a_task() => {
+                        let ended = ended.expect("the stage waits for a task when none is left");
                         let panic = ended.err().filter(JoinError::is_panic);
                         books.task_ended(panic.is_some());
                         first_panic = first_panic.or(panic);

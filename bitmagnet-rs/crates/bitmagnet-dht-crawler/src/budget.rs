@@ -1,15 +1,12 @@
 //! One limit for the memory of what all peers together have sent, until their torrents are saved.
 
-use std::error::Error;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bitmagnet_metadata_exchange::TOO_LARGE;
-use bitmagnet_metainfo::{ParseInfoError, ParsedInfo};
+use bitmagnet_metainfo::Admitted;
 use tokio::sync::Notify;
 use tokio::time::{timeout_at, Instant};
-
-use crate::causes::causes;
 
 /// How many bytes we hold at most. A torrent with 30,000 files takes about 32 MiB of it.
 pub(crate) const HELD_LIMIT: usize = 1024 * 1024 * 1024;
@@ -24,16 +21,6 @@ pub(crate) enum BudgetError {
     NoRoom,
     #[error("more than one sender may ever make us hold")]
     NeverFits,
-}
-
-impl BudgetError {
-    /// The one that is behind an error, if it is about memory at all.
-    pub(crate) fn behind(error: &(dyn Error + 'static)) -> Option<Self> {
-        causes(error).find_map(|cause| match cause.downcast_ref() {
-            Some(ParseInfoError::TooLarge) => Some(Self::NeverFits),
-            _ => cause.downcast_ref().copied(),
-        })
-    }
 }
 
 /// How many bytes we hold at most of what others send. Each of them has a [`Share`], which only grows with
@@ -250,15 +237,16 @@ impl Drop for Share {
     }
 }
 
-/// An info that a peer has sent, with its share of the memory. That goes back when this is dropped.
+/// An info that a peer has sent and that may be saved, with its share of the memory. That goes back when this is
+/// dropped.
 #[derive(Debug)]
 pub struct DhtHeldInfo {
-    info: ParsedInfo,
+    info: Admitted,
     _share: Option<Share>,
 }
 
 impl DhtHeldInfo {
-    pub(crate) const fn new(info: ParsedInfo, share: Share) -> Self {
+    pub(crate) const fn new(info: Admitted, share: Share) -> Self {
         Self {
             info,
             _share: Some(share),
@@ -267,14 +255,14 @@ impl DhtHeldInfo {
 }
 
 /// For an info that did not come from a peer. It counts for nothing.
-impl From<ParsedInfo> for DhtHeldInfo {
-    fn from(info: ParsedInfo) -> Self {
+impl From<Admitted> for DhtHeldInfo {
+    fn from(info: Admitted) -> Self {
         Self { info, _share: None }
     }
 }
 
 impl Deref for DhtHeldInfo {
-    type Target = ParsedInfo;
+    type Target = Admitted;
 
     fn deref(&self) -> &Self::Target {
         &self.info

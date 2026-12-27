@@ -36,6 +36,7 @@ members = [
     # manifest — only the seam lane owns it.
     "crates/bitmagnet-textmatch",
     "crates/bitmagnet-tmdb",
+    "crates/bitmagnet-unchanged",
     "crates/bitmagnet-content-search",
     # B′ oracle reader: replays the flags-ON tape Go records.
     "crates/bitmagnet-tape",
@@ -67,6 +68,7 @@ members = [
     "crates/bitmagnet-dht-crawler-app",
     "crates/bitmagnet-dht-observe",
     # How the bytes of an import become lines. Without I/O, so that it can be proven.
+    "crates/bitmagnet-hint",
     "crates/bitmagnet-import-lines",
     "crates/bitmagnet-importer",
 ]
@@ -109,6 +111,7 @@ anyhow = "1"
 # Serialization + file-blob format (MessagePack -> ZSTD, mirrors the Go
 # `internal/blobmigration` serializer).
 serde = { version = "1", features = ["derive"] }
+rmp = "0.8"
 rmp-serde = "1"
 zstd = "0.13"
 # JSON — currently test-only (the tokenizer parity fixtures); pinned centrally
@@ -119,7 +122,6 @@ url = "2"
 # Layered config provider-stack selected in
 # docs/dev/rust-rewrite/03-ecosystem-mapping.md §7 (defaults < file < env).
 # The explicit strcase env-key mapping, not Figment, is the compatibility contract.
-figment = { version = "0.10", features = ["yaml", "env"] }
 
 # Database. NOTE: sqlx 0.7+ split the combined `runtime-tokio-rustls` feature
 # into separate `runtime-*` and `tls-*` features. Before 0.9.1, a `BEGIN` that was

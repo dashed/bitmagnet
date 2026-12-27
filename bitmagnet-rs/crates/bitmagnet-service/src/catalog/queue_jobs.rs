@@ -7,7 +7,7 @@ use bitmagnet_queue::{without_url_queries, QueueJobStatus};
 use chrono::{DateTime, Utc};
 use sqlx::FromRow;
 
-use crate::torrents::{Error, Result};
+use crate::error::{Error, Result};
 
 /// Which jobs to read, and in which order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -218,7 +218,7 @@ fn page_of(query: &JobsQuery, counts: &Counts, jobs: Vec<QueueJob>, has_next: bo
     }
 }
 
-fn status(name: &str) -> Result<QueueJobStatus> {
+pub(super) fn status(name: &str) -> Result<QueueJobStatus> {
     let known = STATUSES.into_iter().find(|status| status.as_str() == name);
     known.ok_or_else(|| {
         tracing::error!(status = name, "a job has a status that nobody knows");

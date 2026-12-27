@@ -13,14 +13,16 @@ use bitmagnet_crawler_network::{
     At, Content, HashOf, Info, PeerDoes, Shape, Speaks, Torrent, Version, World,
 };
 
-use super::alone;
 use super::crawlers::Program;
 use super::network::{Asks, Event};
 use super::run::{self, is_welcome, Case, Outcome, Trouble, SCALING_FACTOR};
+use super::{alone, Answer};
 
 /// How many nodes hear of each hash.
 const COPIES: usize = 2;
 const WORLDS: usize = 12;
+/// The worlds for this one have all of [`KINDS`]. `new-seeds.yml` takes another one each week.
+const SEED: u64 = 20_261_225;
 /// When a node is asked for hashes a second time.
 const AGAIN: Duration = Duration::from_secs(60);
 
@@ -171,7 +173,7 @@ fn case(g: &mut Source) -> Case {
     }
 }
 
-/// Every kind of trouble. The campaign fails for each one that not both programs have met.
+/// Every kind of trouble. With [`SEED`] the campaign fails for each one that not both programs have met.
 const KINDS: [&str; 31] = [
     "a node that never answers",
     "a node that answers late",
@@ -327,6 +329,32 @@ fn met(case: &Case, outcome: &Outcome) -> BTreeSet<&'static str> {
     met
 }
 
+/// Which kinds of trouble both crawlers met, or what is wrong with what they save.
+fn judge(cases: &[Case]) -> Result<Seen, Refusal> {
+    let outcomes = run::crawl(cases);
+    let mut wrong = Vec::new();
+    let mut met_by = Program::BOTH.map(|program| (program, BTreeSet::new()));
+    for (case, outcomes) in cases.iter().zip(&outcomes) {
+        for ((_, kinds), outcome) in met_by.iter_mut().zip(outcomes) {
+            kinds.extend(met(case, outcome));
+        }
+        if let Err(why) = run::compare(case, outcomes) {
+            wrong.push(Refusal::from_message(why).with(format!("in {case:?}")));
+        }
+    }
+    Refusal::of(wrong)?;
+    let mut seen = Seen::nothing();
+    for kind in KINDS {
+        let never = met_by.iter().filter(|(_, kinds)| !kinds.contains(kind));
+        let never: Vec<_> = never.map(|(program, _)| program).collect();
+        if !never.is_empty() {
+            println!("{never:?} never met this: {kind}");
+        }
+        seen.mark(never.is_empty(), kind);
+    }
+    Ok(seen)
+}
+
 /// It needs a namespace without a way out, with addresses in 45.0.0.0/8. `rust.yml` makes one.
 #[test]
 #[ignore = "requires a network namespace, BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL and BITMAGNET_GO_PROGRAM"]
@@ -334,36 +362,21 @@ fn both_crawlers_save_the_same_of_generated_worlds() {
     let _alone = alone();
     let config = Config::default()
         .name("whole_crawler")
-        .seed(20_261_225)
+        .seed(SEED)
         .tests(1)
         // A smaller world takes as long as a large one: minutes.
         .no_shrink()
         .timeout(Duration::from_secs(1_800))
         .no_regressions();
     let cases = |g: &mut Source| (0..WORLDS).map(|_| case(g)).collect::<Vec<Case>>();
+    let answer = Answer::default();
     let report = bitmagnet_campaign::run(&config, cases, |cases: Vec<Case>| {
-        let outcomes = run::crawl(&cases);
-        let mut wrong = Vec::new();
-        let mut met_by = Program::BOTH.map(|program| (program, BTreeSet::new()));
-        for (case, outcomes) in cases.iter().zip(&outcomes) {
-            for ((_, kinds), outcome) in met_by.iter_mut().zip(outcomes) {
-                kinds.extend(met(case, outcome));
-            }
-            if let Err(why) = run::compare(case, outcomes) {
-                wrong.push(Refusal::from_message(why).with(format!("in {case:?}")));
-            }
-        }
-        Refusal::of(wrong)?;
-        let mut seen = Seen::nothing();
-        for kind in KINDS {
-            let never = met_by.iter().filter(|(_, kinds)| !kinds.contains(kind));
-            let never: Vec<_> = never.map(|(program, _)| program).collect();
-            if !never.is_empty() {
-                println!("{never:?} never met this: {kind}");
-            }
-            seen.mark(never.is_empty(), kind);
-        }
-        Ok(seen)
+        answer.of(|| judge(&cases))
     });
-    assert_seen(&report, KINDS.map(|kind| (kind, 1)));
+    if report.seed == SEED {
+        assert_seen(&report, KINDS.map(|kind| (kind, 1)));
+    } else {
+        println!("{report}");
+        report.assert_passed();
+    }
 }

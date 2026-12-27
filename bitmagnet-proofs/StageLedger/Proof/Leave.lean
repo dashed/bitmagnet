@@ -53,13 +53,17 @@ theorem leave_spec (h : Shows limit full t s) (he : Of e s b a) (hb : s.batch b 
       have hw := (reasons_le s).2.2 r.val
       have hq := h.reason r.val
       have hlen := length_left t.counts.left
+      -- Before the steps, because one of them needs it to know that its sum fits.
+      have hin : r.val < t.counts.left.val.length := by omega
+      have hr0 : (t.counts.left.val[r.val]).val = s.numbers.left r.val := by
+        rw [← hq]; simp [hlen, hr']
       simp only [show ¬ r ≥ REASONS from fun e => hr ((reason_exists r).1 e), ite_false]
       step as ⟨i, hi⟩
       step as ⟨j, hj⟩
       step as ⟨k, hk⟩
       step as ⟨l, hl⟩
       have hl' : l.val = s.numbers.left r.val := by
-        rw [← hq, hl]; simp [hlen, hr']
+        rw [hl]; exact hr0
       step as ⟨m, hm⟩
       step as ⟨z, hz⟩
       refine ⟨by simp [step, hb, hno], ⟨hs, ?_, by simpa [step, hb, hno] using h.places, h.limit,

@@ -5,7 +5,7 @@
 /// The exact predicate derived from these inputs is implemented in
 /// [`crate::refine`], mirroring Go's `pathsearch.Filters.predicate` in
 /// `internal/search/pathsearch/refine.go`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Filters {
     /// Raw path substring or free text; required for the L3 route.
     pub query: String,
@@ -13,8 +13,8 @@ pub struct Filters {
     pub extensions: Vec<String>,
     /// Minimum file size in bytes; zero is unbounded.
     pub min_size: u64,
-    /// Maximum file size in bytes; zero is unbounded.
-    pub max_size: u64,
+    /// The largest file, in bytes, if there is a limit. With 0 only empty files are left.
+    pub max_size: Option<u64>,
 }
 
 /// One collapsed distinct path and the candidate torrents containing that path.
@@ -26,13 +26,47 @@ pub struct PathGroup {
     pub info_hashes: Vec<bitmagnet_model::InfoHash>,
 }
 
-/// A resolver-requested file-row ordering from Go's `pathsearch.FileRowSort`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileRowSort {
-    /// File or hydrated torrent-content field to order by.
-    pub field: String,
-    /// Whether the selected field is ordered descending.
+/// One page of the paths that match, each with its torrents.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PathGroups {
+    /// The page. The path of the best match comes first.
+    pub groups: Vec<PathGroup>,
+    /// There is another page.
+    pub has_next_page: bool,
+    /// The index named more torrents than were read, so more paths can match than all pages have.
+    pub more_match: bool,
+}
+
+/// By what to order files, and which way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileOrder {
+    /// What is compared.
+    pub by: FileOrderBy,
+    /// The largest, the newest or the last in the alphabet first.
     pub descending: bool,
+}
+
+/// What two files can be ordered by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileOrderBy {
+    /// Bytes.
+    Size,
+    /// The whole path, byte by byte.
+    Path,
+    /// The end of the name, without the dot.
+    Extension,
+    /// The place in the torrent.
+    Index,
+    /// The torrent.
+    InfoHash,
+    /// When the DHT had the torrent last.
+    LastSeen,
+    /// How many have the whole torrent.
+    Seeders,
+    /// When the torrent was published.
+    PublishedAt,
+    /// When what is known about the torrent changed last.
+    UpdatedAt,
 }
 
 /// One exact-refined matching file row.
@@ -52,15 +86,17 @@ pub struct FileRow {
     pub torrent_content: crate::pg::SearchResultItem,
 }
 
-/// File-search-shaped result produced by the future pathsearch composer.
+/// One page of the files that match.
 #[derive(Debug, Clone, Default)]
-pub struct FileRowsResult {
-    /// Exact-refined matching file rows for the requested page.
+pub struct FilePage {
+    /// The page.
     pub rows: Vec<FileRow>,
-    /// Candidate-derived count or upper-bound estimate.
+    /// How many files match, as far as was counted.
     pub total_count: u64,
-    /// Whether [`Self::total_count`] is an estimate rather than an exact count.
+    /// More can match than [`Self::total_count`] says.
     pub total_count_is_estimate: bool,
-    /// Whether another page may exist after this result.
+    /// There is another page.
     pub has_next_page: bool,
+    /// More files can match than all pages have.
+    pub more_match: bool,
 }

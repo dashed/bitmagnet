@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 use axum::routing::get;
 
 use super::*;
-use crate::frame::{Ears, WorkEnd};
+use crate::frame::Ears;
 use crate::http::HttpEnd;
+use crate::order::WorkEnd;
 use crate::stop::Reason;
 use bitmagnet_common::signals::Signal;
 
@@ -78,6 +79,30 @@ fn a_program_whose_requests_outlast_its_stop_does_not_start() {
     for too_short in [of_the_work(22), whole(27)] {
         assert_eq!(run(too_short).reason, Reason::StartFailed);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn streaming_requests_hear_both_notices_of_the_same_stop() {
+    assert!(Start::default().shutdown().is_none());
+    let stop = Stop::new(Times::new(LONG, WITHIN_20));
+    let start = Start {
+        stop: Some(stop.clone()),
+        ..Start::default()
+    };
+    let (asked, up) = start.shutdown().expect("a running program");
+    tokio::pin!(asked, up);
+    let tick = Duration::from_millis(1);
+    assert!(tokio::time::timeout(tick, &mut asked).await.is_err());
+    assert!(tokio::time::timeout(tick, &mut up).await.is_err());
+    stop.hear(Signal::Terminate);
+    tokio::time::timeout(tick, &mut asked)
+        .await
+        .expect("the first signal ends intake");
+    assert!(tokio::time::timeout(tick, &mut up).await.is_err());
+    stop.hear(Signal::Terminate);
+    tokio::time::timeout(tick, &mut up)
+        .await
+        .expect("the second signal ends the grace period");
 }
 
 #[test]
@@ -184,6 +209,87 @@ fn waits_for_its_stop() -> Work {
     )
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_frame_closes_only_the_resource_it_acquired() {
+    #[derive(Clone, Copy)]
+    enum Case {
+        NoPool,
+        LaterFailure,
+        SignalDuringStart,
+        Running,
+    }
+
+    for case in [
+        Case::NoPool,
+        Case::LaterFailure,
+        Case::SignalDuringStart,
+        Case::Running,
+    ] {
+        let pool = Arc::new(());
+        let handle = Arc::clone(&pool);
+        let (closed, observed) = mpsc::channel();
+        let outside = Outside {
+            name: "a program",
+            signals: Once(Some(Duration::from_secs(1))),
+            http: None,
+            metrics: None,
+            measures: Measures::default(),
+        };
+        let report = frame::run(
+            Stop::new(Times::new(LONG, UNHURRIED)),
+            outside,
+            async move |start| {
+                let opened = match case {
+                    Case::NoPool => Err(anyhow::anyhow!("no pool")),
+                    _ => Ok(handle),
+                };
+                let acquired = start.register_acquired("pool", opened, |pool| async move {
+                    closed.send(pool).unwrap();
+                });
+                if matches!(case, Case::NoPool) {
+                    assert!(
+                        start.closers.is_empty(),
+                        "no closer after a failed acquisition"
+                    );
+                } else {
+                    assert!(
+                        !start.closers.is_empty(),
+                        "an acquired resource needs a closer"
+                    );
+                    assert!(
+                        start.closers.len() <= 1,
+                        "an acquired resource gets just one closer"
+                    );
+                }
+                let _pool = acquired?;
+                match case {
+                    Case::NoPool => panic!("a failed acquisition was accepted"),
+                    Case::LaterFailure => anyhow::bail!("a later part could not start"),
+                    Case::SignalDuringStart => std::future::pending().await,
+                    Case::Running => Ok(waits_for_its_stop()),
+                }
+            },
+        )
+        .await;
+
+        assert!(report.not_closed.is_empty(), "{report:?}");
+        let external = Reason::Signal(Signal::Terminate);
+        let expected = match case {
+            Case::NoPool | Case::LaterFailure => (Reason::StartFailed, WorkEnd::NeverBegan, false),
+            Case::SignalDuringStart => (external, WorkEnd::NeverBegan, true),
+            Case::Running => (external, WorkEnd::Ended, true),
+        };
+        assert_eq!((report.reason, report.work, report.is_clean()), expected);
+        if !matches!(case, Case::NoPool) {
+            assert!(Arc::ptr_eq(
+                &observed.try_recv().expect("the pool was closed"),
+                &pool
+            ));
+        }
+        assert!(observed.try_recv().is_err(), "no other resource was closed");
+    }
+}
+
 #[test]
 fn a_program_without_metrics_ends_well() {
     let report = run_with(Duration::ZERO, UNHURRIED, async |start| {
@@ -218,7 +324,7 @@ fn work_that_blocks_its_thread_does_not_keep_the_program() {
     });
     let took = began.elapsed();
     drop(release);
-    assert!(matches!(report.work, WorkEnd::StillThere), "{report:?}");
+    assert!(!report.work_is_gone, "{report:?}");
     assert_eq!(report.not_closed, ["what the work uses"]);
     assert!(!closed.load(Ordering::Relaxed));
     assert!(!report.is_clean());
@@ -411,7 +517,7 @@ fn a_part_beside_the_work_ends_with_it_and_not_before() {
             format!("{:?}", report.reason).starts_with(reason),
             "{report:?}"
         );
-        assert!(matches!(report.work, WorkEnd::Ended(Ok(()))), "{report:?}");
+        assert!(matches!(report.work, WorkEnd::Ended), "{report:?}");
         assert!(report.not_closed.is_empty(), "{report:?}");
         assert_eq!(report.is_clean(), reason == "Signal");
     }
@@ -442,7 +548,7 @@ fn a_part_that_blocks_its_thread_is_not_gone() {
         Ok(work.beside("the part", Some(part)))
     });
     drop(release);
-    assert!(matches!(report.work, WorkEnd::StillThere), "{report:?}");
+    assert!(!report.work_is_gone, "{report:?}");
     assert_eq!(report.not_closed, ["what it uses"]);
 }
 
@@ -475,7 +581,7 @@ fn a_client_that_is_cut_does_not_hide_a_part_that_is_still_there() {
     });
     drop(release);
     assert_eq!(report.http, HttpEnd::Cut, "{report:?}");
-    assert!(matches!(report.work, WorkEnd::StillThere), "{report:?}");
+    assert!(!report.work_is_gone, "{report:?}");
     assert_eq!(report.not_closed, ["what it uses"]);
 }
 

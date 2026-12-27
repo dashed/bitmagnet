@@ -9,6 +9,8 @@ door("tokio::task::JoinSet", "crates/bitmagnet-dht-crawler/src/stage.rs").
 door("tokio::task::JoinSet", "crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs").
 door("tokio::task::JoinSet", "crates/bitmagnet-dht-crawler/src/observe_only_supervisor.rs").
 door("tokio::task::JoinSet", "crates/bitmagnet-program/src/http.rs").
+% The one owner of an HTTP import stops admission and joins its writer before closing the pool.
+door("tokio::task::JoinSet", "crates/bitmagnet-api/src/import/owner.rs").
 door("tokio::task::JoinSet", "crates/bitmagnet-dht/src/dht_concurrent_supervisor.rs").
 door("tokio::task::JoinSet", "crates/bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs").
 door("tokio::task::JoinSet", "crates/bitmagnet-dht/src/dht_discovered_node_find_worker.rs").

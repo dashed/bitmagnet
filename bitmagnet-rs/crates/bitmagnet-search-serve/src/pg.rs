@@ -83,7 +83,7 @@ impl SearchRequest {
     /// authoritative page after exact file-path refinement. The build
     /// configuration lives on [`PgSearch`], outside this transformation.
     #[must_use]
-    pub fn for_candidates(
+    pub(crate) fn for_candidates(
         &self,
         ids: &[bitmagnet_model::InfoHash],
         hydrate: HydrateOptions,
@@ -108,7 +108,7 @@ impl SearchRequest {
     /// Facet filters still constrain membership, but their aggregate work is
     /// disabled because the composer re-aggregates only the exact refined IDs.
     #[must_use]
-    pub fn for_hydration_candidates(
+    pub(crate) fn for_hydration_candidates(
         &self,
         ids: &[bitmagnet_model::InfoHash],
         hydrate: HydrateOptions,
@@ -144,7 +144,7 @@ pub struct QueryOptions {
 impl QueryOptions {
     /// Return per-chunk options, falling back to combined when omitted.
     #[must_use]
-    pub fn refine_request(&self) -> &SearchRequest {
+    pub(crate) fn refine_request(&self) -> &SearchRequest {
         self.refine.as_ref().unwrap_or(&self.combined)
     }
 }
@@ -152,25 +152,12 @@ impl QueryOptions {
 /// Search dependency used by the bounded composer. Nothing that it does may go on after `until`.
 #[async_trait::async_trait]
 pub trait PgSearchBackend: Send + Sync {
-    /// Execute one fully shaped Lane-S PostgreSQL request.
-    async fn torrent_content(
-        &self,
-        request: SearchRequest,
-        until: Instant,
-    ) -> crate::Result<SearchResult>;
-
-    /// Execute one bounded L3 candidate chunk.
-    ///
-    /// The default preserves existing fake and alternate backend behavior. The
-    /// concrete PostgreSQL adapter overrides it with the one-statement candidate
-    /// executor; composer is responsible for supplying candidate-only controls.
+    /// Execute one bounded L3 candidate chunk. The composer supplies candidate-only controls.
     async fn candidate_torrent_content(
         &self,
         request: SearchRequest,
         until: Instant,
-    ) -> crate::Result<SearchResult> {
-        self.torrent_content(request, until).await
-    }
+    ) -> crate::Result<SearchResult>;
 
     /// Read authoritative counts and compressed sizes without selecting blobs.
     async fn refine_metadata(
@@ -262,35 +249,10 @@ impl PgSearch {
     pub const fn pool(&self) -> &PgPool {
         &self.pool
     }
-
-    /// Return the stable server-side builder flags used by all searches.
-    #[must_use]
-    pub const fn build_config(&self) -> SearchBuildConfig {
-        self.build_config
-    }
-
-    /// Execute real Lane-S search directly for the plain PostgreSQL fallback.
-    pub async fn search(
-        &self,
-        options: &SearchOptions,
-        hydrate: HydrateOptions,
-        until: Instant,
-    ) -> crate::Result<SearchResult> {
-        let reader = Reader::until(&self.pool, until);
-        Ok(bitmagnet_search_query::search(reader, options, &self.build_config, hydrate).await?)
-    }
 }
 
 #[async_trait::async_trait]
 impl PgSearchBackend for PgSearch {
-    async fn torrent_content(
-        &self,
-        request: SearchRequest,
-        until: Instant,
-    ) -> crate::Result<SearchResult> {
-        self.search(&request.options, request.hydrate, until).await
-    }
-
     async fn candidate_torrent_content(
         &self,
         request: SearchRequest,
@@ -470,10 +432,7 @@ fn pg_error(error: impl std::fmt::Display) -> crate::Error {
 }
 
 fn read_error(error: BoundedError) -> crate::Error {
-    match error {
-        BoundedError::TimedOut | BoundedError::TooLong => crate::Error::TimedOut,
-        BoundedError::Database(error) => pg_error(error),
-    }
+    bitmagnet_search_query::SearchQueryError::from(error).into()
 }
 
 pub(crate) fn empty_result() -> SearchResult {
@@ -530,6 +489,15 @@ mod tests {
 
     fn info_hash(byte: u8) -> bitmagnet_model::InfoHash {
         bitmagnet_model::InfoHash::new([byte; bitmagnet_model::INFO_HASH_LEN])
+    }
+
+    #[test]
+    fn no_connection_is_a_backend_failure() {
+        let error = read_error(BoundedError::NoConnection);
+        assert!(matches!(error, crate::Error::Pg(_)), "{error:?}");
+        for error in [BoundedError::TimedOut, BoundedError::TooLong] {
+            assert!(matches!(read_error(error), crate::Error::TimedOut));
+        }
     }
 
     #[test]
@@ -681,7 +649,7 @@ mod tests {
             },
         );
 
-        assert_eq!(backend.build_config(), build_config);
+        assert_eq!(backend.build_config, build_config);
     }
 
     #[test]
