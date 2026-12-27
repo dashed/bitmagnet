@@ -9,9 +9,13 @@
 //!
 //! `user_changes.spock` has the same requests beside a worker.
 
+#[path = "../../bitmagnet-queue/tests/consume/batch.rs"]
+mod batch_worker;
 #[path = "../../bitmagnet-processor/tests/worker_pg/commit_proxy.rs"]
 #[allow(dead_code, reason = "only the commit gate is needed here")]
 mod commit_proxy;
+#[path = "../../bitmagnet-queue/tests/consume/mod.rs"]
+mod consume;
 #[path = "../../bitmagnet-processor/tests/drive/mod.rs"]
 #[allow(dead_code, reason = "only a program that spock starts needs all of it")]
 mod drive;
@@ -28,7 +32,9 @@ use axum::http::{header, Request, StatusCode};
 use axum::Router;
 use bitmagnet_api::{Api, Server};
 use bitmagnet_db::Reader;
-use bitmagnet_queue::{BatchPlanner, QueueStore, PROCESS_TORRENT};
+use bitmagnet_queue::{
+    AdmittedConsumeOutcome, BatchPlanner, QueueStore, PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
+};
 use bitmagnet_service::catalog::Catalog;
 use bitmagnet_service::health::{Health, HealthConfig};
 use bitmagnet_service::{Changes, Search};
@@ -45,6 +51,7 @@ const TEMPLATE_URL: &str = "BITMAGNET_PROCESSOR_TEST_DATABASE_URL";
 const TIME_LIMIT: Duration = Duration::from_secs(4);
 /// A hash with this at its end is of no torrent.
 const GONE: u32 = 999;
+const BATCH_ROWS: &str = "SELECT to_jsonb(job)::text FROM queue_jobs AS job ORDER BY id";
 
 /// Only changes are sent.
 struct NoSearch;
@@ -440,7 +447,6 @@ async fn a_lost_batch_reply_can_be_retried() -> Result<()> {
         let replies: Value = serde_json::from_str(&recorded("batchReplies.json"))?;
         let id = "00000000-0000-4000-8000-000000000001";
         let minimal = json!({ "requestId": id, "torrents": "all", "search": "local" });
-        let jobs = "SELECT to_jsonb(job)::text FROM queue_jobs AS job";
         let pending = "SELECT concat_ws(' ', id, queue, status) FROM queue_jobs";
 
         let refusal =
@@ -466,7 +472,7 @@ async fn a_lost_batch_reply_can_be_retried() -> Result<()> {
                         _ = &mut response => panic!("a reply before the commit"),
                         commit = proxy.held() => commit,
                     };
-                    assert!(direct.rows(jobs).await.is_empty());
+                    assert!(direct.rows(BATCH_ROWS).await.is_empty());
                     commit.end(fate).await;
                     tokio::select! {
                         _ = proxy.held() => panic!("the server repeated the batch on its own"),
@@ -503,7 +509,7 @@ async fn a_lost_batch_reply_can_be_retried() -> Result<()> {
             );
 
             let committed = lost == Some(Fate::ReplyLost);
-            let before = direct.rows(jobs).await;
+            let before = direct.rows(BATCH_ROWS).await;
             assert_eq!(before.len(), usize::from(committed));
             let retry = direct.done(path, request).await;
             assert_eq!(retry, json!({ "queued": !committed }));
@@ -513,7 +519,7 @@ async fn a_lost_batch_reply_can_be_retried() -> Result<()> {
             );
             if committed {
                 assert!(
-                    direct.rows(jobs).await == before,
+                    direct.rows(BATCH_ROWS).await == before,
                     "retry changed the committed batch"
                 );
             }
@@ -1000,6 +1006,64 @@ async fn batch_child(world: &World, request: &Value) -> (i32, Value) {
     )
 }
 
+// A caller can repeat the request after a worker has already settled the batch.
+// Follow the order of the claims, which need not be the order of the requests.
+async fn settle_batches(world: &World, mut waiting: Vec<(Value, reprocess::Child)>) {
+    let store = QueueStore::new(world.admin.clone());
+    let mut before = world.rows(BATCH_ROWS).await;
+    while !waiting.is_empty() {
+        let outcome = batch_worker::run_batch(&store, chrono::Utc::now)
+            .await
+            .expect("run the batch");
+        let AdmittedConsumeOutcome::Enqueued {
+            job,
+            report,
+            already_active: 0,
+        } = outcome
+        else {
+            panic!("expected a new page");
+        };
+        assert!(report.done && !report.continued && report.child_jobs == 1);
+        let at = waiting
+            .iter()
+            .position(|(request, _)| request["requestId"] == job.id)
+            .expect("a recorded batch");
+        let (request, expected) = waiting.swap_remove(at);
+
+        let after = world.rows(BATCH_ROWS).await;
+        assert_eq!(after.len(), before.len() + 1);
+        let changed: Vec<Value> = after
+            .iter()
+            .filter(|row| !before.contains(row))
+            .map(|row| serde_json::from_str(row).expect("a job"))
+            .collect();
+        assert_eq!(changed.len(), 2, "only the batch and its page");
+        let parent = changed
+            .iter()
+            .find(|row| row["id"] == job.id)
+            .expect("the batch");
+        assert_eq!(parent["queue"], PROCESS_TORRENT_BATCH);
+        assert_eq!(parent["status"], "processed");
+        assert_eq!(parent["retries"], 0);
+        let child = changed
+            .iter()
+            .find(|row| row["queue"] == PROCESS_TORRENT)
+            .expect("the page");
+        assert_eq!(child["status"], "pending");
+        assert_eq!(child["max_retries"], 2);
+        assert_eq!(child["priority"], expected.priority, "{}", expected.name);
+        assert_eq!(child["payload"], expected.payload, "{}", expected.name);
+
+        let retry = world.done("/api/queue/reprocess", &request).await;
+        assert_eq!(retry, json!({ "queued": false }));
+        assert!(
+            world.rows(BATCH_ROWS).await == after,
+            "retry changed the settled batch or its page"
+        );
+        before = after;
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
 async fn the_web_app_changes_what_it_means_to() -> Result<()> {
@@ -1038,17 +1102,21 @@ async fn the_web_app_changes_what_it_means_to() -> Result<()> {
                  FROM torrents WHERE name IN ('torrent 1', 'torrent 2')",
             )
             .await;
+        let mut batches = Vec::new();
         for child in reprocess::children() {
             let (request, answer) = next(&child.name).await;
             assert_eq!(answer, json!({ "queued": true }));
-            assert_eq!(
-                batch_child(world, &request).await,
-                (child.priority, child.payload),
-                "{}",
-                child.name
-            );
+            let (priority, payload) = batch_child(world, &request).await;
+            assert_eq!(priority, child.priority, "{}", child.name);
+            assert_eq!(payload, child.payload, "{}", child.name);
+            batches.push((request, child));
         }
         assert_eq!(world.rows(jobs).await, ["process_torrent_batch 3"]);
+        settle_batches(world, batches).await;
+        assert_eq!(
+            world.rows(jobs).await,
+            ["process_torrent 3", "process_torrent_batch 3"]
+        );
         next("all jobs are forgotten").await;
         assert!(world.rows(jobs).await.is_empty());
 
