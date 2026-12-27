@@ -232,7 +232,7 @@ pub(crate) mod tests {
     async fn what_is_left_out_is_blocked_under_the_hash_that_was_asked_for() {
         let (torrent, v1, v2) = hybrid("a hybrid torrent");
         let (other, ..) = hybrid("another torrent");
-        let raw = b"d6:lengthi1e4:name3:one12:piece lengthi16384e6:pieces20:ppppppppppppppppppppe";
+        let raw = b"d6:lengthi1024e4:name8:a series12:piece lengthi16384e6:pieces20:ppppppppppppppppppppe";
         let hash: [u8; 20] = Sha1::digest(raw).into();
         let single = DhtPersistTorrentRequest {
             info_hash: hash.into(),

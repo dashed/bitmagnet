@@ -1661,6 +1661,15 @@ test save_pg::rights::the_crawler_needs_all_its_rights_and_no_more        ok
 test save_pg::rights::a_second_mark_needs_no_delete_right                  ok
 test save_pg::blocked::a_second_mark_waits_for_current_rows_and_filter  ok
 test save_pg::two_names::a_second_mark_preserves_a_row_saved_after_the_lookup  ok
+test save_pg::blocked::a_deletion_finds_what_was_not_committed_when_it_came  ok
+test save_pg::blocked::a_deletion_that_gives_up_has_done_nothing  ok
+test save_pg::blocked::a_save_waits_for_a_deletion_that_has_the_filter  ok
+test save_pg::blocked::drive  ok
+test save_pg::blocked::the_first_attempt_sees_a_block_that_arrived_before_it_began  ok
+test save_pg::blocked::what_is_blocked_after_a_commit_without_a_reply_is_gone  ok
+test save_pg::blocked::what_is_blocked_while_its_batch_waits_is_left_out  ok
+test save_pg::two_names::drive  ok
+test save_pg::two_names::the_triage_finds_the_other_hash_with_the_indexes  ok
 test save_pg::rights::a_filter_that_another_role_made_needs_a_grant       ok
 test writer_load_pg::the_version_is_that_of_the_rows_that_were_loaded              ok
 test writer_load_pg::raw_snapshots_share_the_loaded_keyset_and_preserve_database_values  ok

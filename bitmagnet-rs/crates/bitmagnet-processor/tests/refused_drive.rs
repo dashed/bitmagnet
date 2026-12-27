@@ -13,6 +13,10 @@
 //! was refused has left nothing in the rows. So the trigger counts each try in a
 //! sequence, which no rollback takes back.
 
+// Computing the layout of serve, including the worker poll, takes more
+// than the default 128 nested compiler queries.
+#![recursion_limit = "256"]
+
 mod drive;
 
 use std::collections::{BTreeMap, BTreeSet};
