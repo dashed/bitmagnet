@@ -1928,6 +1928,7 @@ test import_pg::cases::of_several_lines_of_a_torrent_the_last_one_counts        
 test import_pg::cases::only_a_local_import_shows_what_postgresql_said                 ok
 test import_pg::cases::the_same_file_again_changes_nothing_and_asks_for_nothing       ok
 test import_pg::cases::the_wrong_file_ends_soon_and_not_every_line_is_named           ok
+test import_pg::cases::without_a_job_only_the_unchanged_line_is_saved                 ok
 
 [drive-pg]
 
