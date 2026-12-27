@@ -1,5 +1,6 @@
-//! Two torrents, one job already running, and both writers saving the same pair.
-//! Each writer goes first once. Check its commit before the other can supply a missing job.
+//! Two torrents, one earlier job, and both writers saving the same pair.
+//! Beside a claim each writer goes first once. Check its commit before the other
+//! can supply a missing job. In `waiting` the first claim comes after both saves.
 
 use std::future::pending;
 use std::time::Duration;
@@ -20,6 +21,7 @@ use super::worker;
 use trace::{Observation, Trace};
 
 mod trace;
+mod waiting;
 
 struct Pair {
     batch: [DhtPersistTorrentRequest; 2],
@@ -217,8 +219,7 @@ enum First {
     Import,
 }
 
-async fn save(db: &Database, first: First) -> Trace {
-    let pair = Pair::new();
+async fn seed_pair(db: &Database, pair: &Pair) -> Job {
     let mut seed = Crawler::start(db, "seed", 2).await;
     assert_eq!(seed.save(db, &pair.batch).await, Stop::Commits);
     commit(db, &mut seed).await;
@@ -227,6 +228,23 @@ async fn save(db: &Database, first: First) -> Trace {
     pair.upload(&db.pool, "old").await;
     let [same]: [Job; 1] = pair.observe(db, 1, "old").await.jobs.try_into().unwrap();
     assert_eq!(waiting, same, "the waiting job covers the first import");
+    waiting
+}
+
+fn through(db: &Database, proxy: &CommitProxy, name: &str) -> PgPool {
+    let options = db
+        .options
+        .clone()
+        .host(&proxy.address.ip().to_string())
+        .port(proxy.address.port())
+        .ssl_mode(PgSslMode::Disable)
+        .application_name(name);
+    PgPoolOptions::new().connect_lazy_with(options)
+}
+
+async fn save(db: &Database, first: First) -> Trace {
+    let pair = Pair::new();
+    let waiting = seed_pair(db, &pair).await;
     let running = pair.claim(db, &waiting.id, 1, "old").await;
     // The test worker made its job due before claiming it.
     let [old]: [Job; 1] = db.jobs().await.try_into().unwrap();
@@ -238,14 +256,7 @@ async fn save(db: &Database, first: First) -> Trace {
     let mut crawler = Crawler::start(db, "again", 2).await;
     let mut proxy = CommitProxy::before(server(db).await).await;
     let name = "import";
-    let options = db
-        .options
-        .clone()
-        .host(&proxy.address.ip().to_string())
-        .port(proxy.address.port())
-        .ssl_mode(PgSslMode::Disable)
-        .application_name(name);
-    let pool = PgPoolOptions::new().connect_lazy_with(options);
+    let pool = through(db, &proxy, name);
     if matches!(first, First::Crawler) {
         assert_eq!(crawler.save(db, &pair.batch).await, Stop::Commits);
     }
@@ -309,7 +320,7 @@ async fn save(db: &Database, first: First) -> Trace {
     trace
 }
 
-async fn check(name: &str, first: First) {
+async fn in_copy<T>(name: &str, run: impl AsyncFnOnce(&Database) -> T) -> T {
     use std::panic::{resume_unwind, AssertUnwindSafe};
 
     use futures::FutureExt as _;
@@ -317,7 +328,7 @@ async fn check(name: &str, first: First) {
     let db = Database::copy(name).await;
     // Drop an interrupted save and its held requests before closing the pools.
     let saved = AssertUnwindSafe(async {
-        timeout(Duration::from_secs(60), save(&db, first))
+        timeout(Duration::from_secs(60), run(&db))
             .await
             .expect("both writers and both claims finish")
     })
@@ -325,9 +336,15 @@ async fn check(name: &str, first: First) {
     .await;
     let dropped = AssertUnwindSafe(db.drop()).catch_unwind().await;
     // Preserve the original failure even if releasing the copy also failed.
-    let trace = saved.unwrap_or_else(|panic| resume_unwind(panic));
+    let result = saved.unwrap_or_else(|panic| resume_unwind(panic));
     dropped.unwrap_or_else(|panic| resume_unwind(panic));
-    trace.check();
+    result
+}
+
+async fn check(name: &str, first: First) {
+    in_copy(name, async |db| save(db, first).await)
+        .await
+        .check();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -340,4 +357,10 @@ async fn the_crawler_saves_first_beside_a_claim() {
 #[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL and everystate"]
 async fn the_import_saves_first_beside_a_claim() {
     check("import_first", First::Import).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn a_waiting_job_covers_both_writers_through_a_restart() {
+    in_copy("waiting_again", waiting::exercise).await;
 }

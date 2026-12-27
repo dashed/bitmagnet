@@ -1820,6 +1820,7 @@ test bitmagnet_torznab::xml::writer::tests::text_is_escaped_as_go_escapes_it    
 
 test save_pg::imports::the_crawler_saves_first_beside_a_claim              ok
 test save_pg::imports::the_import_saves_first_beside_a_claim               ok
+test save_pg::imports::a_waiting_job_covers_both_writers_through_a_restart  ok
 test import_pg::cases::a_client_leaves_during_a_commit                                ok
 test import_pg::cases::a_client_leaves_with_an_unfinished_line                        ok
 test import_pg::cases::a_commit_on_its_way_when_a_stop_is_over_is_unknown             ok
