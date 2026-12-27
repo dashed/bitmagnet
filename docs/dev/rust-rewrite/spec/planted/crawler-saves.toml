@@ -18,6 +18,19 @@ databases = { BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL = "bitmagnet_dht_crawler_t
 cargo = "-p bitmagnet-db --test bounded_pg"
 databases = { BITMAGNET_POSTGRES_DSN = "bitmagnet_db_test" }
 
+# What the writer says of a batch that it refuses itself.
+
+[[bugs]]
+name = "a torrent that the writer refuses is tried again for ever"
+file = "crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"
+edits = [
+  { old = "SaveError::Rejected(error.into())", new = "SaveError::Busy(error.into())" },
+]
+caught_by = [
+  { program = "crate", test = "pg_torrent_batch_writer::tests::validation_precedes_begin_and_empty_and_valid_batches_always_begin", message = "assertion failed: matches!(&error, SaveError::Rejected(_))" },
+  { program = "save_pg", test = "cases::a_torrent_that_the_writer_refuses_costs_no_other", message = "the crawler ends once nobody sends it anything: Elapsed(())" },
+]
+
 # What a stage does with the answer of a writer.
 
 [[bugs]]
@@ -48,7 +61,7 @@ edits = [
         self.leave(items.len(), answer);
 """, new = """
         self.leave(items.len(), answer);
-        (self.on_saved)(self.held, &Saved(items.iter().map(T::torrent).collect()));
+        (self.on_saved)(self.held, &Saved { torrents: items.iter().map(T::torrent).collect(), left_out: Vec::new() });
 """ },
 ]
 caught_by = [
@@ -152,7 +165,7 @@ caught_by = [
 name = "a saved torrent that waits for its scrape counts as dropped"
 file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
 edits = [
-  { old = "            self.leave(saved.len(), answer);\n", new = "" },
+  { old = "            self.leave(torrents.len(), answer);\n", new = "" },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::a_saved_torrent_that_waits_for_its_scrape_is_not_counted_as_dropped", message = "left: Shutdown { queued_dropped: 0, preplan_dropped: 3, write_abandoned: 0, scrape_abandoned: 3 }" },
@@ -306,7 +319,7 @@ edits = [
   { old = "CommitError::Unknown(_) => Self::Unknown,", new = "CommitError::Unknown(_) => Self::Rejected," },
 ]
 caught_by = [
-  { program = "crate", test = "pg_save::tests::each_error_gets_its_answer", message = ": Rejected(Commit(Unknown(" },
+  { program = "crate", test = "pg_save::tests::each_error_gets_its_answer", message = ": Rejected(Commit { within: 30s, source: Unknown(Database(" },
 ]
 
 [[bugs]]
@@ -325,11 +338,12 @@ file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
 edits = [
   { old = """
 .map_err(PgSaveError::Jobs)?;
-        Ok(transaction.within(self.limits.answer).commit().await?)
+        self.commit(transaction).await?;
+        Ok(Tried::Saved)
 """, new = """
 .map_err(PgSaveError::Jobs)?;
-        let _ = transaction.within(self.limits.answer).commit().await;
-        Ok(())
+        let _ = self.commit(transaction).await;
+        Ok(Tried::Saved)
 """ },
 ]
 caught_by = [
@@ -342,11 +356,12 @@ file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
 edits = [
   { old = """
 .map_err(PgSaveError::Jobs)?;
-        Ok(transaction.within(self.limits.answer).commit().await?)
+        self.commit(transaction).await?;
+        Ok(Tried::Saved)
 """, new = """
 .map_err(PgSaveError::Jobs)?;
         drop(transaction);
-        Ok(())
+        Ok(Tried::Saved)
 """ },
 ]
 caught_by = [
@@ -423,7 +438,7 @@ edits = [
   { old = "            millis(lock)\n", new = "            millis(lock) * 0\n" },
 ]
 caught_by = [
-  { program = "bounded_pg", test = "too_much_work_is_told_from_a_lock_and_from_silence", message = "Err(TimedOut)" },
+  { program = "bounded_pg", test = "too_much_work_is_told_from_a_lock_and_from_silence", message = "wrong lock_timeout before the wait" },
 ]
 
 [[bugs]]
@@ -433,7 +448,7 @@ edits = [
   { old = "            millis(statement),\n", new = "            millis(statement) * 0,\n" },
 ]
 caught_by = [
-  { program = "bounded_pg", test = "too_much_work_is_told_from_a_lock_and_from_silence", message = "Err(TimedOut)" },
+  { program = "bounded_pg", test = "too_much_work_is_told_from_a_lock_and_from_silence", message = "wrong statement_timeout before the wait" },
 ]
 
 [[bugs]]
@@ -544,13 +559,15 @@ edits = [
   { old = """
         let jobs = ensure_jobs_statement(jobs).map_err(PgSaveError::InvalidJob)?;
         transaction = transaction.execute(jobs).await.map_err(PgSaveError::Jobs)?;
-        Ok(transaction.within(self.limits.answer).commit().await?)
+        self.commit(transaction).await?;
+        Ok(Tried::Saved)
 """, new = """
-        transaction.commit().await?;
+        self.commit(transaction).await?;
         let jobs = ensure_jobs_statement(jobs).map_err(PgSaveError::InvalidJob)?;
         let second = BoundedTransaction::begin(&self.pool, Instant::now() + work).await.map_err(PgSaveError::Begin)?;
         let second = second.execute(jobs).await.map_err(PgSaveError::Jobs)?;
-        Ok(second.commit().await?)
+        self.commit(second).await?;
+        Ok(Tried::Saved)
 """ },
 ]
 caught_by = [
@@ -561,13 +578,7 @@ caught_by = [
 name = "the COMMIT may take as long as all statements"
 file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
 edits = [
-  { old = """
-        transaction = transaction.execute(jobs).await.map_err(PgSaveError::Jobs)?;
-        Ok(transaction.within(self.limits.answer).commit().await?)
-""", new = """
-        transaction = transaction.execute(jobs).await.map_err(PgSaveError::Jobs)?;
-        Ok(transaction.commit().await?)
-""" },
+  { old = "let committed = transaction.within(within).commit().await;", new = "let committed = transaction.commit().await;" },
 ]
 caught_by = [
   { program = "save_pg", test = "cases::a_lock_and_silence_end_a_try_and_not_the_batch", message = "the crawler does not go on" },
