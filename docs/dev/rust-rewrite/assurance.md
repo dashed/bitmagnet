@@ -51,6 +51,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [A stop takes no longer than its limit, the work has its share of it, and a pod is asked for a grace period that is enough](#stop-times) | L5 | L5 | P1 |
 | DHT crawler | [A torrent is saved together with a job that will read it, or not at all, and one that can't be saved costs no other](#crawler-save) | L1, L2, L3 | L5 | P0 |
 | DHT crawler | [A scrape updates each existing torrent with its own first counts in the batch, once, and adds no classifier job](#crawler-source-counts) | L3 | L3 | P0 |
+| DHT crawler | [For each name in a batch the name table selects the first observation, including its payload, exactly once](#crawler-source-plan) | L5 | L5 | P0 |
 | DHT crawler | [Of the finds of a batch, those are saved whose metadata is right and whose torrent is not saved under another name, each torrent once, and none is lost without a reason](#crawler-finds) | L1, L5 | L5 | P1 |
 | DHT crawler | [Metadata from a peer is put together completely and in order, or not at all, and it is compared with the hash that this peer was asked for](#metadata-exchange) | L2, L3, L4, L5 | L5 | P1 |
 | DHT crawler | [A torrent is handed to the save exactly if its metadata has the hash that was asked for, can be saved and is wanted. Its hash is blocked only if it could be saved and isn't wanted. Each peer is asked at most once and in order, and one that was busy gets one more turn after all others, until one has the metadata or the time is up](#metadata-rules) | L1, L2, L3, L4, L5 | L5 | P1 |
@@ -614,11 +615,30 @@ A scrape updates each existing torrent with its own first counts in the batch, o
 - **Evidence:** `test save_pg::sources::each_scrape_keeps_the_first_counts_of_each_torrent_without_a_job`
 - **Refused:** 1 bugs planted in the code by [`planted/crawler-saves.toml`](spec/planted/crawler-saves.toml), when somebody starts them
 - **Bounds:** Two batches in opposite orders, each with two stored torrents, one duplicate and one missing parent. One source starts absent.
-- **Missing:** The proof of torrent names does not cover the projection of scrape counts or their association with the rows bound for PostgreSQL.
+- **Missing:** The name table selects observations. Computing scrape counts and binding them to PostgreSQL rows need this separate test.
 - **Architecture:** Keep the counts attached to each torrent through deduplication and sorting.
 - **Way to L3:** The real source worker writes the observations. A separate connection reads each hash, both counts, the number of sightings, torrent versions and the queue after each batch.
 - **Done when:** Reversing only the hashes in the SQL arguments fails even when the number of rows stays the same.
 - **Depends on:** [#230](https://github.com/dashed/bitmagnet/issues/230), every-change-asks
+
+### crawler-source-plan
+
+For each name in a batch the name table selects the first observation, including its payload, exactly once.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-save-plan/src/names.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Ways around it:** none known
+- **Now:** L5.
+- **Specification:** `bitmagnet-proofs/SavePlan/Batch.lean`
+- **Evidence:** `proof bitmagnet_save_plan.keeps_the_first_scrape`
+- **Proven:** For any name the output contains exactly the first matching observation if present, with its payload, and nothing otherwise (`proof bitmagnet_save_plan.keeps_the_first_scrape`)
+- **Refused:** 1 bugs planted in the code by [`planted/save-plan.toml`](spec/planted/save-plan.toml), when somebody starts them
+- **Bounds:** At most `usize::MAX` observations in any order. Each name is 20 bytes. The payload is arbitrary.
+- **Missing:** The loop in `persist_source.rs` is written by hand in Lean. It must start with an empty table, offer each name in order and keep the observation on a positive answer. Count estimates, SQL arguments and commits are outside the theorem.
+- **Architecture:** Reuse the name table that decides whether a torrent name is new.
+- **Way to L5:** For each name compare the selected observations with the first matching input, including its payload. The decision uses the translated Rust table.
+- **Done when:** Lean proves the equality and a successful return for every batch within the bound. Omitting the insertion of a new name breaks that proof.
+- **Depends on:** [#230](https://github.com/dashed/bitmagnet/issues/230), crawler-source-counts
 
 ### crawler-finds
 
@@ -630,7 +650,7 @@ Of the finds of a batch, those are saved whose metadata is right and whose torre
 - **Ways around it:** none known
 - **Now:** L1, L5. CI checks theorems about the translated code, for every batch and in any order, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). They rest on Charon and Aeneas for the translation, which nothing proves.
 - **Specification:** `bitmagnet-proofs/SavePlan/Spec.lean`
-- **Evidence:** `proof bitmagnet_save_plan.*`
+- **Evidence:** `proof bitmagnet_save_plan.each_find_has_one_verdict`, `proof bitmagnet_save_plan.it_follows_the_rule`, `proof bitmagnet_save_plan.no_torrent_is_saved_twice`, `proof bitmagnet_save_plan.what_is_saved_is_right`, `proof bitmagnet_save_plan.nothing_is_lost`, `proof bitmagnet_save_plan.each_row_is_in_one_chunk`
 - **Proven:** Each find gets exactly one verdict, and nothing panics (`proof bitmagnet_save_plan.each_find_has_one_verdict`); The verdict is that of the written rule, which looks at all finds before (`proof bitmagnet_save_plan.it_follows_the_rule`); No two finds of a batch that are saved have the same name or are the same torrent (`proof bitmagnet_save_plan.no_torrent_is_saved_twice`); What is saved has the metadata of its name, and the database had it under no other name when it was asked (`proof bitmagnet_save_plan.what_is_saved_is_right`); If the metadata of all finds is right, each is saved, or its name is, or the same torrent under the name that came first, or the database has it under another name (`proof bitmagnet_save_plan.nothing_is_lost`); Each row is in one chunk, in its place, and no chunk is empty or larger than the limit (`proof bitmagnet_save_plan.each_row_is_in_one_chunk`)
 - **Refused:** 7 bugs planted in the code by [`planted/save-plan.toml`](spec/planted/save-plan.toml), when somebody starts them
 - **About the controls:** CI plants bugs in the Rust code, translates it again, and Lean refuses the proofs.

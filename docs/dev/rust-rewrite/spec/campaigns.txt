@@ -2402,6 +2402,7 @@ proof bitmagnet_routing_tree.put_adds_or_changes_nothing  Classical.choice, Quot
 proof bitmagnet_save_plan.each_find_has_one_verdict  Classical.choice, Quot.sound, propext
 proof bitmagnet_save_plan.each_row_is_in_one_chunk   Classical.choice, Quot.sound, propext
 proof bitmagnet_save_plan.it_follows_the_rule        Classical.choice, Quot.sound, propext
+proof bitmagnet_save_plan.keeps_the_first_scrape    Classical.choice, Quot.sound, propext
 proof bitmagnet_save_plan.no_torrent_is_saved_twice  Classical.choice, Quot.sound, propext
 proof bitmagnet_save_plan.nothing_is_lost            Classical.choice, Quot.sound, propext
 proof bitmagnet_save_plan.what_is_saved_is_right     Classical.choice, Quot.sound, propext

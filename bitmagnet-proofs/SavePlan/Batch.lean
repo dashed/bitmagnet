@@ -4,10 +4,11 @@ public import SavePlan.Spec
 /-!
 # What a batch asks the translated code
 
-`persist_torrent.rs` and `chunks.rs` of `bitmagnet-dht-crawler` are not translated.
+The caller loops in `persist_torrent.rs`, `persist_source.rs` and `chunks.rs` are written here by hand.
 
 **What this assumes of them:**
 
+- A scrape batch offers each hash once per occurrence to a new name table. It keeps the whole observation when the table says yes.
 - A new `Batch` gets one find after the other, each once, and what it says is done.
 - `chunks` asks for the first chunk from row 0 on, then for the one after it, until there is none. It hands on the
   rows that the answer names.
@@ -58,5 +59,22 @@ def rowsFrom {α : Type} (rows : List α) (all atMost first : Usize) : (asked : 
       let next ← c.first + c.rows
       let later ← rowsFrom rows all atMost next asked
       ok ((rows.drop c.first.val).take c.rows.val :: later)
+
+/-- The caller in `persist_source.rs` keeps an observation and both of its counts together.
+The payload can be any type because the decision reads only the 20 bytes of the name. -/
+abbrev Observation (α : Type) := Array U8 20#usize × α
+
+/-- Ask the translated name table once per observation, in input order. -/
+def selectSources {α : Type} (table : names.Names) : List (Observation α) → Result (List (Observation α))
+  | [] => ok []
+  | first :: later => do
+    let (fresh, table) ← names.Names.is_new table first.1
+    let kept ← selectSources table later
+    ok (if fresh then first :: kept else kept)
+
+/-- A batch starts with no names. -/
+def firstSources {α : Type} (xs : List (Observation α)) : Result (List (Observation α)) := do
+  let table ← names.Names.none
+  selectSources table xs
 
 end bitmagnet_save_plan
