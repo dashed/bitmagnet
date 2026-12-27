@@ -12,7 +12,6 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/classifier"
 	"github.com/bitmagnet-io/bitmagnet/internal/classifier/classification"
 	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
-	"github.com/bitmagnet-io/bitmagnet/internal/database/query"
 	"github.com/bitmagnet-io/bitmagnet/internal/database/search"
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
@@ -60,35 +59,9 @@ func (c processor) Process(ctx context.Context, params MessageParams) error {
 		workflowName = c.defaultWorkflow
 	}
 
-	searchResult, searchErr := c.search.TorrentsWithMissingInfoHashes(
-		ctx,
-		params.InfoHashes,
-		query.Preload(processorTorrentPreloads),
-	)
+	searchResult, searchErr := c.search.TorrentsForProcessing(ctx, params.InfoHashes, processorTorrentPreloads)
 	if searchErr != nil {
 		return searchErr
-	}
-
-	tcResult, tcErr := c.search.TorrentContent(
-		ctx,
-		query.Where(search.TorrentContentInfoHashCriteria(params.InfoHashes...)),
-		search.HydrateTorrentContentContent(),
-	)
-	if tcErr != nil {
-		return tcErr
-	}
-
-	for _, tc := range tcResult.Items {
-		for ti, t := range searchResult.Torrents {
-			if t.InfoHash == tc.InfoHash {
-				searchResult.Torrents[ti].Contents = append(
-					searchResult.Torrents[ti].Contents,
-					tc.TorrentContent,
-				)
-
-				break
-			}
-		}
 	}
 
 	var (
