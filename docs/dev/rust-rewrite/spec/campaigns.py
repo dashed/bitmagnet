@@ -192,6 +192,9 @@ def from_spock_trace(name, text):
     yield f"trace {name}", ended, ""
 
 
+LEAVES = "diverges", "refused_enabled"
+
+
 def without_end(text, name, end):
     """A spec in which the test `name` no longer says that it ends so. Only then spock tells where."""
     asked = name
@@ -247,7 +250,7 @@ def from_spock_test(text, placed=None, seeds=None):
     for report in json.loads(text):
         ended, runs, never = report["actual"], report["seeds_run"], ()
         actions = f"{report['actions_covered']} of {report['actions_total']} actions"
-        says_where = ended in ("diverges", "refused_enabled")
+        says_where = ended in LEAVES
         # One that takes no step agrees with every model. If it is refused, then for whatever keeps it from
         # working, unless the line says where.
         if ended != "error" and not report["actions_covered"] and not (placed and says_where):
@@ -257,6 +260,15 @@ def from_spock_test(text, placed=None, seeds=None):
         elif ended == "ok":
             ended, never = f"ok in {runs} runs, {actions}", report["missing_actions"]
         if placed and says_where:
+            # The scratch copy expects ok. Only a failing run of this very test can locate the difference.
+            # drive_one asks for the whole sweep from zero, without --seed or --seed-start.
+            seed = report["failed_seed"]
+            covered, total = report["actions_covered"], report["actions_total"]
+            if (driver(report) != placed or report["expected"] != "ok" or report["passed"] is not False
+                    or not all(type(n) is int for n in (seed, runs, seeds, covered, total))
+                    or not 0 <= seed < seeds or not 1 <= runs <= seeds or not 0 <= covered <= total
+                    or (ended == "refused_enabled" and total == 0)):
+                raise NoVerdict(f"{placed}: no failing run of this test with `expect = ok;`")
             step, field = place(report["detail"])
             if not step:
                 raise NoVerdict(f"spock does not say where: {report['detail']}")
@@ -599,9 +611,10 @@ def compile_first(scripts):
 
 
 def drive_one(test, end):
-    """What `from_spock_test` takes. If the end that the test must have names a place, so does this."""
+    """Ask where a driver left its model. For a test with no line yet, Spock lists its expected end."""
     run_test = ("--test", test["name"], "--json")
-    if " at " not in end.partition("\n")[0]:
+    end = end or test.get("expect", "")
+    if end.partition("\n")[0].partition(" at ")[0] not in LEAVES:
         return run(SPOCK, "test", test["spec"], *run_test, verdicts=(1,), minutes=DRIVER_MINUTES), None, test["seeds"]
     spec = SPEC / test["spec"]
     with tempfile.TemporaryDirectory() as scratch:
@@ -889,13 +902,20 @@ def sections(text):
 
 
 def time_of_drivers():
-    """{driver: WORKS or WAITS}. Each line has to say it, so that whoever adds one thinks of it."""
+    """{driver: WORKS or WAITS}. Each line has to say it, so that whoever adds one thinks of it. And one
+    that leaves its model has to say where: anything else that is broken makes it end the same way."""
     drivers = [entry[1:] for entry in entries(LIST.read_text()) if entry[1].startswith("driver ")]
     if silent := [as_listed(driver, ended, WORKS) for driver, ended, time in drivers if not time]:
         raise NoVerdict("\n".join((
             f"{LIST.name} has to say of each driver whether it {WORKS} or {WAITS}. Write these lines "
             f"like this, but with `{WAITS}` for one that uses less than half a processor, because it "
             "waits until time has passed:", *silent)))
+    if silent := [as_listed(*driver) for driver in drivers if driver[1].partition("\n")[0] in LEAVES]:
+        raise NoVerdict("\n".join((
+            f"{LIST.name} has to say of each driver that leaves its model where it does. Think which step "
+            "of the model it can't follow, and which field of the state differs first, and write that: "
+            "`diverges at State::STEP in FIELD`, or `refused_enabled at State::STEP`. If it is another one, "
+            "the job says which:", *silent)))
     return {driver: time for driver, _, time in drivers}
 
 
