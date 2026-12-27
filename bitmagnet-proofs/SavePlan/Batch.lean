@@ -48,6 +48,11 @@ def verdicts (finds : List Found) : Result (List Verdict) := do
   let batch ← Batch.empty
   batch.finds finds
 
+/-- What the caller hands to the writer. Each successful find keeps its own name and payload.
+The payload can label the occurrence even if two finds have identical metadata. -/
+def selectedRows {α : Type} (xs : List (Found × α)) (vs : List Verdict) : List (Bitmagnet.SavePlan.Name × α) :=
+  ((xs.zip vs).filter fun x => x.2.means = .save).map fun x => (x.1.1.means.name, x.1.2)
+
 /-- The chunks of `rows` from `first` on, if the code is asked at most `asked` times. -/
 def rowsFrom {α : Type} (rows : List α) (all atMost first : Usize) : (asked : Nat) → Result (List (List α))
   | 0 => ok []
