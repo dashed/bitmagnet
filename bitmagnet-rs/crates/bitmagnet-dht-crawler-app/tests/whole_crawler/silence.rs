@@ -15,7 +15,7 @@ use bitmagnet_crawler_network::{Shape, World};
 use tokio::runtime::Runtime;
 
 use super::commit_proxy::{CommitProxy, Fate};
-use super::crawlers::{Crawler, Program};
+use super::crawlers::{Crawler, Program, Setting};
 use super::database::Saved;
 use super::door::Door;
 use super::enclosed::{connected_to, Enclosed};
@@ -261,7 +261,7 @@ fn outlast(
         first_node,
         3_334 + number,
         SCALING_FACTOR,
-        (silence == Silence::GivesBack).then_some(1),
+        (silence == Silence::GivesBack).then_some(Setting::Connections(1)),
     );
     let (start, mut asked, mut next_ping) = (Instant::now(), Vec::new(), Instant::now());
     let mut look = |crawler: &mut Crawler| {

@@ -21,6 +21,25 @@ pub(crate) enum Program {
     Rust,
 }
 
+pub(crate) enum Setting {
+    Connections(u8),
+    RefreshCounts,
+}
+
+impl Setting {
+    fn apply(self, command: &mut std::process::Command, program: Program) {
+        match self {
+            Self::Connections(n) => {
+                assert_eq!(program, Program::Rust, "Go has its own way to say that");
+                command.env("BITMAGNET_POSTGRES_MAX_CONNECTIONS", n.to_string());
+            }
+            Self::RefreshCounts => {
+                command.env("DHT_CRAWLER_RESCRAPE_THRESHOLD", "0");
+            }
+        }
+    }
+}
+
 pub(crate) struct Crawler {
     pub(crate) running: Running,
     program: Program,
@@ -119,7 +138,7 @@ impl Program {
         first_node: SocketAddrV4,
         port: u16,
         scaling_factor: u8,
-        connections: Option<u8>,
+        setting: Option<Setting>,
     ) -> Crawler {
         let [metrics, status] = [a_free_address(), a_free_address()];
         let start = match self {
@@ -134,7 +153,7 @@ impl Program {
                 scaling_factor,
                 metrics,
                 status,
-                connections,
+                setting,
             ),
             program: self,
             metrics,
@@ -150,15 +169,12 @@ fn start_rust(
     scaling_factor: u8,
     metrics: SocketAddr,
     status: SocketAddr,
-    connections: Option<u8>,
+    setting: Option<Setting>,
 ) -> Running {
     const DSN: &str = "BITMAGNET_POSTGRES_DSN";
     Running::start(env!("CARGO_BIN_EXE_bitmagnet-dht-crawler"), |command| {
-        if let Some(connections) = connections {
-            command.env(
-                "BITMAGNET_POSTGRES_MAX_CONNECTIONS",
-                connections.to_string(),
-            );
+        if let Some(setting) = setting {
+            setting.apply(command, Program::Rust);
         }
         command
             .env(DSN, database.rust_address(proxy))
@@ -184,15 +200,17 @@ fn start_go(
     scaling_factor: u8,
     metrics: SocketAddr,
     _: SocketAddr,
-    connections: Option<u8>,
+    setting: Option<Setting>,
 ) -> Running {
-    assert_eq!(connections, None, "Go has its own way to say that");
     let program = std::env::var(GO).unwrap_or_else(|_| panic!("{GO} must name Go's program"));
     // It reads settings from the directory in which it starts, and from the user's.
     let empty = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("go-{port}"));
     let _ = std::fs::remove_dir_all(&empty);
     std::fs::create_dir_all(&empty).unwrap();
     Running::start(&program, |command| {
+        if let Some(setting) = setting {
+            setting.apply(command, Program::Go);
+        }
         command
             .current_dir(&empty)
             .env("HOME", &empty)

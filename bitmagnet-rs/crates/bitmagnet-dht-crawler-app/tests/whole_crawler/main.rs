@@ -28,6 +28,7 @@ mod small;
 #[allow(dead_code)] // Other programs' tests ask over HTTP.
 #[path = "../../../bitmagnet-program/tests/support/mod.rs"]
 mod support;
+mod visits;
 
 use std::any::Any;
 use std::collections::BTreeSet;
