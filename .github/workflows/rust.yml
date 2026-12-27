@@ -1886,9 +1886,18 @@ jobs:
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         background: true
         run: |
-          BITMAGNET_QUEUE_SERVER_TEST="$RUNNER_TEMP/cleanuporacle" \
-          BITMAGNET_JOB_ORACLE="$RUNNER_TEMP/joboracle" \
-            cargo test -p bitmagnet-live-parity --test job_parity -- --ignored --nocapture
+          # Isolate one transcript for Lean. Keep both runs in the campaign record.
+          set -o pipefail
+          export BITMAGNET_QUEUE_SERVER_TEST="$RUNNER_TEMP/cleanuporacle"
+          export BITMAGNET_JOB_ORACLE="$RUNNER_TEMP/joboracle"
+          poll=handoff::competition::two_due_jobs_compete_through_a_handoff
+          code=0
+          cargo test -p bitmagnet-live-parity --test job_parity -- \
+            --ignored --nocapture --exact --skip "$poll" || code=$?
+          cargo test -p bitmagnet-live-parity --test job_parity -- \
+            --ignored --exact "$poll" --show-output --test-threads=1 --color never | \
+            tee "$RUNNER_TEMP/competing-polls" || code=$?
+          exit "$code"
       - name: Run process_torrent_batch PostgreSQL differential
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
@@ -2245,6 +2254,12 @@ jobs:
       # An explicit subset by hand can leave out the Rust tests that record the observations.
       - uses: ./.github/actions/lean
         if: ${{ !cancelled() && steps.ready.outcome == 'success' && !inputs.tests }}
+      - name: Compare the first lock of each competing pair with Lean
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && !inputs.tests }}
+        working-directory: bitmagnet-lean
+        run: |
+          lake build --wfail competing
+          .lake/build/bin/competing < "$RUNNER_TEMP/competing-polls"
       - name: Compare changed classifications and settlements with Lean
         if: ${{ !cancelled() && steps.ready.outcome == 'success' && !inputs.tests }}
         working-directory: bitmagnet-lean

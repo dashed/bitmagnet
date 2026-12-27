@@ -36,7 +36,9 @@ BITMAGNET_BLOCKING_TEST_DATABASE_URL=postgres://... \
   cargo test -p bitmagnet-blocking --lib beside_lean -- --ignored     # the same
 ```
 
-For two competing jobs, run the exact test once against a disposable PostgreSQL instance.
+The full PostgreSQL job gives the `competing` reader the output of one test in isolation.
+The remaining parity tests run separately against the same disposable database.
+To repeat the comparison, use a disposable PostgreSQL instance.
 It needs `POSTGRES_DSN`, Go, Rust, Spock and Everystate. Run from the repository root with
 the official Lean toolchain. Keep the successful transcript for the optional second check.
 
