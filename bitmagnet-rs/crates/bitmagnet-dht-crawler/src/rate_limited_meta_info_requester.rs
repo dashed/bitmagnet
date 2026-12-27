@@ -74,7 +74,9 @@ where
                     DhtRateLimitWaitError::WouldExceedDeadline => Reason::Busy,
                     DhtRateLimitWaitError::Cancelled => Reason::Peer,
                 };
-                Box::pin(ready(Err(DhtMetaInfoFailure::new(reason, error))))
+                Box::pin(ready(Err(DhtMetaInfoFailure::before_request(
+                    reason, error,
+                ))))
             }
         }
     }
