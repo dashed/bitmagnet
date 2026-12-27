@@ -38,6 +38,7 @@ theorem rank_preserves_claim (bound low high : Int) (retry sole : Bool)
       first 1 (rank bound low) (rank bound high) retry sole := by
   rw [first_claim bound low high retry sole below above]
   have ge : ¬ high < bound := by omega
-  by_cases eq : high = bound <;> simp_all [rank, first]
+  simp only [rank, if_pos below, if_neg ge]
+  by_cases eq : high = bound <;> simp [eq, first]
 
 end Bitmagnet.Queue.Competing
