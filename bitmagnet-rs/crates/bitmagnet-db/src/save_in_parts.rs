@@ -34,8 +34,8 @@ pub trait SaveInParts: Send {
     /// tried again.
     const TWICE_IS_THE_SAME: bool;
 
-    /// Tries once to save these items, in one transaction: all of them, or none. An empty batch gets a
-    /// call as well.
+    /// Tries once to carry out the writer's operation on this whole part, including an empty one.
+    /// A writer that leaves out ineligible items must keep track of them for [`Self::ended`].
     fn save(&mut self, items: &[Self::Item]) -> impl Future<Output = Result<(), SaveError>> + Send;
 
     /// What became of these items. Each item gets here exactly once.
@@ -48,6 +48,7 @@ pub trait SaveInParts: Send {
 /// What became of some items, all of them together. The reason is the last error.
 #[derive(Debug)]
 pub enum Ended {
+    /// The operation succeeded for the part. The writer may have left individual items out.
     Saved,
     /// Not saved, and one item, unless the batch was empty: the database refuses it, or each try has failed.
     Refused(SaveError),

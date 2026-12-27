@@ -90,7 +90,7 @@ impl From<Answer> for Why {
     fn from(answer: Answer) -> Self {
         match answer {
             Answer::Saved => Self::Saved,
-            Answer::WithoutTorrent => Self::WithoutTorrent,
+            Answer::LeftOut => Self::WithoutTorrent,
             Answer::Rejected => Self::Rejected,
             Answer::TooSlow => Self::TooSlow,
             Answer::Unknown => Self::Unknown,

@@ -9,6 +9,7 @@
 //! [`DhtPersistTorrentWorker`]: bitmagnet_dht_crawler::DhtPersistTorrentWorker
 //! [`QueueStore`]: bitmagnet_queue::QueueStore
 
+mod blocked;
 mod cases;
 #[path = "../../../bitmagnet-processor/tests/worker_pg/commit_proxy.rs"]
 #[allow(dead_code)] // Its other user needs more of it.

@@ -102,6 +102,17 @@ impl DhtTorrentPlanner {
     }
 }
 
+/// All info hashes that the DHT knows a torrent under, first the one that we have asked for.
+pub(crate) fn names(
+    asked: Id20,
+    v1: Option<Id20>,
+    v2: Option<[u8; 32]>,
+) -> impl Iterator<Item = Id20> {
+    let short_v2 = v2.and_then(|hash| hash.first_chunk().copied().map(Id20::from));
+    let others = [v1, short_v2].into_iter().flatten();
+    std::iter::once(asked).chain(others.filter(move |hash| *hash != asked))
+}
+
 /// One torrent, with everything that is saved of it.
 ///
 /// Its files, its summary and its pieces have no hash of their own, so none of them can go to another
@@ -198,6 +209,13 @@ impl DhtTorrentPlanCounts {
             return false;
         };
         self.input == total
+    }
+}
+
+impl DhtTorrentWrite {
+    /// Somebody can have blocked it under any of these.
+    pub(crate) fn names(&self) -> impl Iterator<Item = Id20> {
+        names(self.info_hash, self.info_hash_v1, self.info_hash_v2)
     }
 }
 
@@ -322,7 +340,7 @@ fn found(request: &DhtPersistTorrentRequest, existing_v2: &DhtResolvedExistingV2
     }
 }
 
-fn is_its_metadata(request: &DhtPersistTorrentRequest) -> bool {
+pub(crate) fn is_its_metadata(request: &DhtPersistTorrentRequest) -> bool {
     let parsed = &request.meta_info;
     is_a_name_of(
         request.info_hash.as_bytes(),
@@ -332,7 +350,7 @@ fn is_its_metadata(request: &DhtPersistTorrentRequest) -> bool {
 }
 
 /// The jobs that read the torrents: each torrent is in one of them.
-pub(crate) fn classifier_jobs(torrents: &[DhtTorrentWrite]) -> Result<Vec<QueueJob>, JobError> {
+pub(crate) fn classifier_jobs(torrents: &[&DhtTorrentWrite]) -> Result<Vec<QueueJob>, JobError> {
     chunks(torrents, DHT_TORRENT_CLASSIFIER_BATCH_LIMIT)
         .map(|(_, group)| {
             let hashes = group.iter().map(|torrent| *torrent.info_hash.as_bytes());
@@ -626,7 +644,7 @@ mod tests {
         assert!(plan.diagnostics.is_empty());
         assert_eq!(plan.torrents.len(), expected.len());
         assert_eq!(plan.scrapes.0.len(), expected.len());
-        assert_eq!(classifier_jobs(&plan.torrents).unwrap().len(), 1);
+        assert_eq!(jobs_of(&plan.torrents).len(), 1);
 
         for (index, model) in expected.iter().enumerate() {
             let torrent = &plan.torrents[index];
@@ -906,7 +924,7 @@ mod tests {
         assert_eq!(plan.counts, DhtTorrentPlanCounts::default());
         assert!(plan.counts.conserves());
         assert!(plan.torrents.is_empty());
-        assert!(classifier_jobs(&plan.torrents).unwrap().is_empty());
+        assert!(jobs_of(&plan.torrents).is_empty());
         assert!(plan.scrapes.0.is_empty());
         assert!(plan.projection_failures.is_empty());
         assert!(plan.diagnostics.is_empty());
@@ -1019,7 +1037,7 @@ mod tests {
         let torrents: Vec<_> = (1..=101)
             .map(|number| torrent(id_from_number(number)))
             .collect();
-        let jobs = classifier_jobs(&torrents).unwrap();
+        let jobs = jobs_of(&torrents);
         assert_eq!(jobs.len(), 2);
         let groups = expected["classifierGroups"].as_array().unwrap();
         for (job, group) in jobs.iter().zip(groups) {
@@ -1072,7 +1090,7 @@ mod tests {
         assert!(torrent.files_data.is_none());
         assert!(torrent.file_extensions.is_none());
         assert_eq!(torrent.summary.as_ref().unwrap().compressed_bytes, None);
-        assert_eq!(classifier_jobs(&plan.torrents).unwrap().len(), 1);
+        assert_eq!(jobs_of(&plan.torrents).len(), 1);
         assert_eq!(plan.counts.projected, 1);
         assert!(matches!(
             &plan.diagnostics[..],
@@ -1158,6 +1176,10 @@ mod tests {
         }
     }
 
+    fn jobs_of(torrents: &[DhtTorrentWrite]) -> Vec<QueueJob> {
+        classifier_jobs(&torrents.iter().collect::<Vec<_>>()).unwrap()
+    }
+
     /// The hashes that a job reads, as text.
     fn hashes_of(job: &QueueJob) -> Vec<String> {
         let payload: Value = serde_json::from_str(&job.payload).unwrap();
@@ -1173,7 +1195,7 @@ mod tests {
                 hashes.map(|hash| hash.to_string()).collect()
             };
             let read = |torrents: &[DhtTorrentWrite]| -> Vec<_> {
-                let jobs = classifier_jobs(torrents).unwrap();
+                let jobs = jobs_of(torrents);
                 jobs.iter().flat_map(hashes_of).collect()
             };
             assert_eq!(read(&torrents), hashes(&torrents), "{count}");

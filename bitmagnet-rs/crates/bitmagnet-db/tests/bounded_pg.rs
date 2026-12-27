@@ -530,9 +530,35 @@ async fn too_much_work_is_told_from_a_lock_and_from_silence() {
     let short = Duration::from_millis(300);
     let insert = || sqlx::query(table.sql("INSERT INTO NAME VALUES (1)"));
 
+    // Without the short limit the statement and the caller can time out together.
+    // Read the setting in the transaction that will wait, before racing those clocks.
+    let check = async |tx: BoundedTransaction, name: &'static str| {
+        tx.fetch_all(
+            sqlx::query("SELECT setting::int FROM pg_settings WHERE name = $1 AND unit = 'ms'")
+                .bind(name),
+        )
+        .await
+        .expect("read the limit")
+        .check(|rows| {
+            let [row] = rows.as_slice() else {
+                panic!("expected one setting for {name}");
+            };
+            let millis: i32 = row.get(0);
+            assert_eq!(
+                millis,
+                i32::try_from(short.as_millis()).unwrap(),
+                "wrong {name} before the wait"
+            );
+            Ok::<_, ()>(())
+        })
+        .await
+        .expect("checked limit")
+    };
+
     let slow = "INSERT INTO NAME SELECT 2 FROM pg_sleep(60)";
     let transaction = table.begin(SOON).await.with_limits(short, SOON).await;
-    let slow = (transaction.expect("limits"))
+    let slow = check(transaction.expect("limits"), "statement_timeout")
+        .await
         .fetch_all(sqlx::query(table.sql(slow)))
         .await;
     assert!(matches!(slow, Err(BoundedError::TooLong)), "{slow:?}");
@@ -543,7 +569,10 @@ async fn too_much_work_is_told_from_a_lock_and_from_silence() {
         .await
         .expect("lock the table");
     let transaction = table.begin(SOON).await.with_limits(SOON, short).await;
-    let locked = transaction.expect("limits").fetch_all(insert()).await;
+    let locked = check(transaction.expect("limits"), "lock_timeout")
+        .await
+        .fetch_all(insert())
+        .await;
     lock.rollback().await.expect("let go of the table");
     let Err(BoundedError::Database(error)) = locked else {
         panic!("{locked:?}")

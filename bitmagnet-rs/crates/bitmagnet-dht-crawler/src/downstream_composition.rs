@@ -30,13 +30,13 @@ use crate::{
     dht_request_meta_info_channel_with_capacity, DhtCrawlerPipelinePlaces, DhtGetPeersWorker,
     DhtGetPeersWorkerStatsHandle, DhtInfoHashBlockFilter, DhtInfoHashBlocker,
     DhtInfoHashTriageConfig, DhtInfoHashTriageStatsHandle, DhtInfoHashTriageWorker,
-    DhtMetaInfoRequester, DhtPeerWireMetaInfoRequester, DhtPeerWireMetaInfoRequesterConfig,
-    DhtPersistSourceInput, DhtPersistSourceReceiver, DhtPersistSourceWorker,
-    DhtPersistSourceWorkerStatsHandle, DhtPersistTorrentInput, DhtPersistTorrentReceiver,
-    DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig, DhtPersistTorrentWorkerStatsHandle,
-    DhtRequestMetaInfoInput, DhtRequestMetaInfoReceiver, DhtRequestMetaInfoWorker,
-    DhtRequestMetaInfoWorkerStatsHandle, DhtSaveFilter, DhtScrapeWorker, DhtScrapeWorkerConfig,
-    DhtScrapeWorkerStatsHandle, DhtSourceBatchWriter, DhtTorrentBatchWriter,
+    DhtMetaInfoRequester, DhtOtherNameBlocker, DhtPeerWireMetaInfoRequester,
+    DhtPeerWireMetaInfoRequesterConfig, DhtPersistSourceInput, DhtPersistSourceReceiver,
+    DhtPersistSourceWorker, DhtPersistSourceWorkerStatsHandle, DhtPersistTorrentInput,
+    DhtPersistTorrentReceiver, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
+    DhtPersistTorrentWorkerStatsHandle, DhtRequestMetaInfoInput, DhtRequestMetaInfoReceiver,
+    DhtRequestMetaInfoWorker, DhtRequestMetaInfoWorkerStatsHandle, DhtScrapeWorker,
+    DhtScrapeWorkerConfig, DhtScrapeWorkerStatsHandle, DhtSourceBatchWriter, DhtTorrentBatchWriter,
     DhtTorrentTriageLookup, DhtTorrentV2Lookup, PgBlockedTorrents, PgDhtSourceBatchWriter,
     PgDhtTorrentBatchWriter, PgDhtTorrentTriageLookup, PgDhtTorrentV2Lookup,
     SystemDhtInfoHashTriageClock, DHT_REQUEST_META_INFO_ROUTE_CAPACITY,
@@ -400,7 +400,7 @@ impl DhtCrawlerDownstreamComposition {
 
         let blocked = Arc::new(PgBlockedTorrents::new(pool.clone()));
         let block_filter: Arc<dyn DhtInfoHashBlockFilter> = blocked.clone();
-        let blocker: Arc<dyn DhtInfoHashBlocker> = blocked;
+        let blocker: Arc<dyn DhtInfoHashBlocker> = blocked.clone();
 
         let triage_lookup: Arc<dyn DhtTorrentTriageLookup> =
             Arc::new(PgDhtTorrentTriageLookup::new(pool.clone()));
@@ -420,8 +420,7 @@ impl DhtCrawlerDownstreamComposition {
         let peers_not_asked = requester.not_asked();
         let requester: Arc<dyn DhtMetaInfoRequester> = Arc::new(requester);
 
-        let save_filter =
-            DhtSaveFilter::new(block_filter.clone(), blocker.clone(), triage_lookup.clone());
+        let other_names = DhtOtherNameBlocker::new(blocked, triage_lookup.clone());
         let (triage, triage_stats) = DhtInfoHashTriageWorker::with_config(
             triage_receiver,
             get_peers_input,
@@ -453,7 +452,7 @@ impl DhtCrawlerDownstreamComposition {
         let (persist_torrent, persist_torrent_stats) = DhtPersistTorrentWorker::with_config(
             persist_torrent_receiver,
             persist_torrent_scrape_input,
-            save_filter,
+            other_names,
             torrent_lookup,
             torrent_writer,
             config.persist_torrent,
