@@ -20,6 +20,7 @@ mod crawler;
 mod database;
 mod drive;
 mod histories;
+mod imports;
 #[path = "../../../bitmagnet-db/tests/support/mod.rs"]
 mod proxy;
 mod rights;

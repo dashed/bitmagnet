@@ -1794,6 +1794,8 @@ test feed_parity::files::tests::only_a_saved_number_may_differ_from_go          
 test bitmagnet_torznab::xml::writer::tests::a_parser_reads_back_every_character       ok
 test bitmagnet_torznab::xml::writer::tests::text_is_escaped_as_go_escapes_it          ok
 
+test save_pg::imports::the_crawler_saves_first_beside_a_claim              ok
+test save_pg::imports::the_import_saves_first_beside_a_claim               ok
 test import_pg::cases::a_client_leaves_during_a_commit                                ok
 test import_pg::cases::a_client_leaves_with_an_unfinished_line                        ok
 test import_pg::cases::a_commit_on_its_way_when_a_stop_is_over_is_unknown             ok
