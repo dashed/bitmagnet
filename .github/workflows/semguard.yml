@@ -50,7 +50,9 @@ jobs:
       - name: Each rule finds a bypass
         run: .semguard/check.py
       - name: Semguard's own rules hold for the models in Spock
-        run: .semguard/models.py
+        run: |
+          python3 -B .semguard/models_test.py
+          .semguard/models.py
       # Also here, because rust.yml needn't start for a change of only a rule.
       - name: Each rule belongs to a guarantee
         run: ../docs/dev/rust-rewrite/spec/assurance.py check
