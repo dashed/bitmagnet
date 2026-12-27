@@ -104,4 +104,14 @@ def NothingIsLost : Prop := ∀ finds, (∀ f ∈ finds, f.isItsMetadata) → �
 def ChunksAreRight (α : Type) : Prop := ∀ (atMost : Nat) (rows : List α),
   (chunks atMost rows).flatten = rows ∧ ∀ c ∈ chunks atMost rows, 1 ≤ c.length ∧ c.length ≤ max 1 atMost
 
+/-- A page has a missing name just where the answer supplied none. A name that is present must
+itself be from that answer and no greater than any other name for that full hash. -/
+def LeastName (rows : List (Full × Name)) (key : Full) : Option Name → Prop
+  | none => ∀ n, (key, n) ∉ rows
+  | some n => (key, n) ∈ rows ∧ ∀ m, (key, m) ∈ rows → n ≤ m
+
+/-- All the answers remain associated with the same questions in order. -/
+def Resolves (asked : List Full) (rows : List (Full × Name)) (answer : List (Full × Option Name)) : Prop :=
+  answer.map Prod.fst = asked ∧ ∀ pair ∈ answer, LeastName rows pair.1 pair.2
+
 end Bitmagnet.SavePlan

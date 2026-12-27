@@ -1898,7 +1898,12 @@ generated metadata_admission                                 passed 1000 tests, 
 generated metadata_exchange                                  passed 1000 tests, seed 20261225
     reached Extensions; Got; ItsLength; ItsNumber; ItsSize; NoSuchPiece; OtherSize; Protocol
     reached Rejected; TimeIsUp; Torrent; Twice; Waits; WrongHash; given up
+generated crawler_places                                     passed 1000 tests, seed 20261227
+    reached a rounded split; all places used; no split fits; one place each
+    reached three different limits; unused places
 
+test bitmagnet_dht_crawler::app_config::tests::budget_histories::the_limits_match_the_rate_at_the_edges                         ok
+test bitmagnet_dht_crawler::app_config::tests::budget_histories::the_command_sets_the_limits_of_the_three_stages                ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::a_lost_reply_leaves_two_halves_to_ask_about    ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::histories_find_each_broken_crawler                ok
@@ -2444,6 +2449,7 @@ proof bitmagnet_routing_tree.gets_in_while_there_is_room  Classical.choice, Quot
 proof bitmagnet_routing_tree.origin_never_gets_in         Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.put_adds_or_changes_nothing  Classical.choice, Quot.sound, propext
 
+proof bitmagnet_save_plan.a_lookup_is_whole_and_keeps_the_least_names  Classical.choice, Quot.sound, propext
 proof bitmagnet_save_plan.each_find_has_one_verdict  Classical.choice, Quot.sound, propext
 proof bitmagnet_save_plan.each_row_is_in_one_chunk   Classical.choice, Quot.sound, propext
 proof bitmagnet_save_plan.it_follows_the_rule        Classical.choice, Quot.sound, propext
