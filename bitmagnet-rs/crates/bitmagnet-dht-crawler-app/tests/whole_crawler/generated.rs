@@ -170,6 +170,7 @@ fn case(g: &mut Source) -> Case {
             Trouble::LosesReply,
         ])),
         scaling_factor: SCALING_FACTOR,
+        read_after_exit: false,
     }
 }
 
