@@ -1,9 +1,6 @@
 //! The API executable, HTTP connections and a dedicated copy of the migrated test database.
 //! Only the import pool goes through the commit proxy. The observer connects directly.
 
-#[path = "../../../bitmagnet-processor/tests/worker_pg/commit_proxy.rs"]
-#[allow(dead_code, reason = "only the commit gate is needed here")]
-mod commit_proxy;
 #[path = "../../../bitmagnet-program/tests/support/refusal.rs"]
 mod refusal;
 #[path = "../../../bitmagnet-queue/tests/rights/mod.rs"]
@@ -30,8 +27,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
-use super::{Database, TEMPLATE_URL};
-use commit_proxy::{CommitProxy, Fate, Held};
+use super::commit_proxy::{CommitProxy, Fate, Held};
+use super::{holding_commits, Database, TEMPLATE_URL};
 use support::{a_free_address, ask, get, Running};
 
 const WITHIN: Duration = Duration::from_secs(15);
@@ -187,15 +184,7 @@ fn start(reads: &Url, imports: &Url) -> Server {
 }
 
 async fn held_server(access: &Access) -> (Server, CommitProxy) {
-    let mut url = access.imports.clone();
-    let host = (url.host_str().unwrap(), url.port().unwrap_or(5432));
-    let postgres = tokio::net::lookup_host(host).await.unwrap().next().unwrap();
-    let proxy = CommitProxy::before(postgres).await;
-    url.set_ip_host(proxy.address.ip()).unwrap();
-    url.set_port(Some(proxy.address.port())).unwrap();
-    url.set_query(Some("sslmode=disable"));
-    url.query_pairs_mut()
-        .append_pair("application_name", &proxy.address.to_string());
+    let (url, proxy) = holding_commits(access.imports.clone()).await;
     (start(&access.reads, &url), proxy)
 }
 
