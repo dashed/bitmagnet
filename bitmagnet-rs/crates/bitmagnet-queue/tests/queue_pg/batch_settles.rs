@@ -147,8 +147,15 @@ async fn a_batch_whose_jobs_are_refused_has_had_a_try() {
 #[path = "../reprocess/mod.rs"]
 mod reprocess;
 
+enum Expected {
+    Queued,
+    InvalidMode,
+    MissingConfig,
+}
+
 // The program reads both local and user settings. Give it an empty home and working directory.
-async fn command(args: &[String], code: i32) {
+async fn command(args: &[String], expected: Expected) {
+    const MISSING: &str = "missing.yml";
     let program = std::env::var("BITMAGNET_GO_PROGRAM").expect("the built Go executable");
     let home = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("reprocess-{}", std::process::id()));
@@ -164,6 +171,14 @@ async fn command(args: &[String], code: i32) {
         .args(args)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
+    let code = match expected {
+        Expected::Queued => 0,
+        Expected::InvalidMode => 1,
+        Expected::MissingConfig => {
+            go.env("EXTRA_CONFIG_FILES", MISSING);
+            1
+        }
+    };
     let result = tokio::time::timeout(Duration::from_secs(30), go.output()).await;
     std::fs::remove_dir_all(&home).expect("remove the command's own directory");
     let output = result.expect("the command ended").expect("run reprocess");
@@ -172,7 +187,17 @@ async fn command(args: &[String], code: i32) {
     if code == 0 {
         assert!(said == "Reprocess queued!\n", "expected acknowledgment");
     } else {
-        assert!(said.contains("invalid classifyMode") && !said.contains("Reprocess queued!"));
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(!said.contains("Reprocess queued!") && !errors.contains("Reprocess queued!"));
+        if matches!(expected, Expected::MissingConfig) {
+            // Settings can fail before the application logger is available.
+            assert!(
+                said.contains(MISSING) || errors.contains(MISSING),
+                "missing settings file"
+            );
+        } else {
+            assert!(said.contains("invalid classifyMode"));
+        }
     }
 }
 
@@ -182,7 +207,11 @@ async fn the_worker_settles_the_go_commands() {
     let pool = connect().await;
     let store = QueueStore::new(pool.clone());
     reset(&pool).await;
-    command(&["--classifyMode".into(), "invalid".into()], 1).await;
+    command(
+        &["--classifyMode".into(), "invalid".into()],
+        Expected::InvalidMode,
+    )
+    .await;
     let count = || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM queue_jobs").fetch_one(&pool);
     assert_eq!(count().await.unwrap(), 0, "a refused command added a job");
 
@@ -201,7 +230,10 @@ async fn the_worker_settles_the_go_commands() {
         .execute(&pool)
         .await
         .unwrap();
-        command(&child.args, 0).await;
+        // Retry the identical request with the missing file setting removed.
+        command(&child.args, Expected::MissingConfig).await;
+        assert_eq!(count().await.unwrap(), 0, "missing settings queued a job");
+        command(&child.args, Expected::Queued).await;
         assert_eq!(count().await.unwrap(), 1, "one batch");
         let parent: String = sqlx::query_scalar(
             "SELECT id FROM queue_jobs WHERE queue = 'process_torrent_batch' AND status = 'pending' \
