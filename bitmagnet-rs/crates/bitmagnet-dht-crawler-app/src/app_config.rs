@@ -210,6 +210,41 @@ mod tests {
     }
 
     #[test]
+    fn go_boolean_spellings_reach_the_torrent_piece_policy() {
+        let pieces = |value: Option<&'static str>| {
+            let mut args = required_args().to_vec();
+            if let Some(value) = value {
+                args.extend(["--dht-crawler-save-pieces", value]);
+            }
+            match try_parse_without_ambient_env(args) {
+                Ok(config) => {
+                    let downstream = config.projection().unwrap().crawler.downstream;
+                    Some(downstream.persist_torrent.plan_config.save_pieces)
+                }
+                Err(error) => {
+                    assert!(
+                        error.to_string().contains("--dht-crawler-save-pieces"),
+                        "{error}"
+                    );
+                    None
+                }
+            }
+        };
+        assert_eq!(pieces(None), Some(false));
+        for value in ["true", "1", "TRUE", "TrUe"] {
+            assert_eq!(pieces(Some(value)), Some(true), "save pieces {value:?}");
+        }
+        for value in ["false", "0", "FALSE", "FaLsE"] {
+            assert_eq!(pieces(Some(value)), Some(false), "save pieces {value:?}");
+        }
+        for value in [
+            "", " ", " true", "false ", "\t1", "0\n", "yes", "on", "01", "2", "tru",
+        ] {
+            assert_eq!(pieces(Some(value)), None, "save pieces {value:?}");
+        }
+    }
+
+    #[test]
     fn bare_go_http_port_and_distinct_bounded_budgets_parse() {
         let mut args = required_args().to_vec();
         args.extend([
