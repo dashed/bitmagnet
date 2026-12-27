@@ -826,6 +826,25 @@ needs = ["[#230](https://github.com/dashed/bitmagnet/issues/230)", "[#231](https
 '\bSaved \{ torrents\b' = ["bitmagnet-dht-crawler/src/batch_write.rs"]
 
 [[guarantee]]
+id = "crawler-hybrid-rows"
+part = "DHT crawler"
+promise = "The crawler saves the files, summary, pieces and source under the chosen name of each hybrid torrent and leaves jobs that read those versions"
+owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/persist_torrent_worker.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_v2_lookup.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/persist_torrent.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_save.rs"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [3]
+evidence = ["test save_pg::canonical::both_orders_keep_the_rows_and_jobs_of_each_canonical_name"]
+runs = { "test save_pg::canonical::both_orders_keep_the_rows_and_jobs_of_each_canonical_name" = "PgDhtTorrentBatchWriter" }
+planted = ["planted/crawler-saves.toml"]
+bounds = "One crawler, two orders of 104 finds for 101 hybrid torrents, two files each. The last lookup key has two stored names. The lookup limit is set to 100. One worker has already read the old row."
+missing = "A worker stands in for the classifier and records versions. The proof of the plan assumes a resolved lookup. This test does not cover simultaneous saves by two crawlers."
+change = "Use the selected torrents for both the rows and the jobs."
+technique = "A fresh PostgreSQL connection checks the committed rows and both job payloads. The old claim finishes and both new claims must read the expected versions and finish."
+accept = "Skipping the last lookup, giving each torrent the first set of pieces in its statement or repeating the first torrent in the last job must fail even at the same row counts."
+priority = "P0"
+target = 3
+needs = ["[#230](https://github.com/dashed/bitmagnet/issues/230)", "crawler-finds", "crawler-save", "queue-covers-change"]
+
+[[guarantee]]
 id = "crawler-source-counts"
 part = "DHT crawler"
 promise = "A scrape updates each existing torrent with its own first counts in the batch, once, and adds no classifier job"
