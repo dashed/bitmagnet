@@ -231,9 +231,9 @@ caught_by = [
 
 [[bugs]]
 name = "a deletion says done, and does nothing"
-file = "crates/bitmagnet-blocking/src/seen.rs"
+file = "crates/bitmagnet-blocking/src/deletion.rs"
 edits = [
-  { old = "            delete_held(&mut transaction, &held).await?;", new = "            delete_held(&mut transaction, &[]).await?;" },
+  { old = "                delete(&mut transaction, &hashes).await?;", new = "                delete(&mut transaction, &BTreeSet::new()).await?;" },
 ]
 caught_by = [
   { program = "pg", test = "a_deletion_takes_the_torrents_that_were_seen_and_blocks_them", message = "left: Object {\"deleted\": Number(2)} right: Object {\"deleted\": Number(0)}" },
@@ -242,9 +242,9 @@ caught_by = [
 
 [[bugs]]
 name = "a deletion does not block"
-file = "crates/bitmagnet-blocking/src/seen.rs"
+file = "crates/bitmagnet-blocking/src/filter.rs"
 edits = [
-  { old = "            if !deleted.is_empty() {", new = "            if deleted.len() > usize::MAX - 1 {" },
+  { old = "                if !deleted.is_empty() {", new = "                if deleted.len() > usize::MAX - 1 {" },
 ]
 caught_by = [
   { program = "pg", test = "a_deletion_takes_the_torrents_that_were_seen_and_blocks_them", message = "left: [] right: [1, 2]" },
@@ -255,7 +255,7 @@ caught_by = [
 name = "a deletion waits for a crawler that has one of its sources"
 file = "crates/bitmagnet-blocking/src/seen.rs"
 edits = [
-  { old = "            if !busy.is_empty() {", new = "            if busy.len() > usize::MAX - 1 {" },
+  { old = "        if !busy.is_empty() {", new = "        if busy.len() > usize::MAX - 1 {" },
 ]
 caught_by = [
   { program = "pg", test = "a_deletion_and_a_scrape_never_wait_for_each_other", message = "timed_out" },
