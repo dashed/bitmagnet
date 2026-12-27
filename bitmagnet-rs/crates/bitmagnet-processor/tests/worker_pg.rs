@@ -822,11 +822,14 @@ async fn abstained_jobs_are_left_untouched_for_go() {
     .expect("seed sourced hint");
     let store = QueueStore::new(pool.clone());
     let id = enqueue(&store, &supported_params(&[HASH_A])).await;
-    sqlx::query("UPDATE queue_jobs SET status = 'retry', retries = 1 WHERE id = $1")
-        .bind(&id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE queue_jobs SET status = 'retry', retries = 1, error = 'earlier attempt', \
+         ran_at = run_after - interval '17 seconds' WHERE id = $1",
+    )
+    .bind(&id)
+    .execute(&pool)
+    .await
+    .unwrap();
     let before = job_row(&pool, &id).await;
     let worker = worker(&pool, fast_config());
     let outcome = worker.run_once().await.unwrap();
@@ -850,14 +853,21 @@ async fn abstained_jobs_are_left_untouched_for_go() {
         worker.run_once().await.unwrap(),
         AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty)
     ));
-    // ...but its lock was released, so Go can claim it.
-    let go = QueueStore::new(pool.clone());
+    // ...but a second consumer can take the released job and finish the retry.
+    let peer = QueueStore::new(pool.clone());
     assert!(matches!(
-        consume_one(&go, PROCESS_TORRENT, |_| async { Ok::<_, String>(()) })
+        consume_one(&peer, PROCESS_TORRENT, |_| async { Ok::<_, String>(()) })
             .await
             .unwrap(),
-        ConsumeOutcome::Processed { job } if job.id == id
+        ConsumeOutcome::Processed { job } if job.id == id && job.retries == 2
     ));
+    let after = job_row(&pool, &id).await;
+    assert_eq!(after.status, "processed");
+    assert_eq!(after.retries, 2);
+    assert_eq!(after.error.as_deref(), Some("earlier attempt"));
+    assert_eq!(after.run_after, before.run_after);
+    let delta = after.run_after_minus_ran_at_seconds.expect("retry ran_at");
+    assert!(delta <= 0.0, "retry ran {delta}s before it was due");
 }
 
 #[tokio::test]
