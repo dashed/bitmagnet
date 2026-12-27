@@ -1635,6 +1635,17 @@ mod tests {
         std::mem::replace(places, one).get().get()
     }
 
+    mod budget_histories;
+
+    fn take_places(projection: &mut DhtCrawlerAppProjection) -> [usize; 3] {
+        let downstream = &mut projection.downstream;
+        [
+            take(&mut projection.maintenance.sample_infohashes_places),
+            take(&mut downstream.get_peers_lane.worker_max_inflight),
+            take(&mut downstream.request_meta_info_lane.worker_max_inflight),
+        ]
+    }
+
     #[test]
     fn a_budget_replaces_the_places_of_three_stages_and_nothing_else() {
         let places = |more: &[&'static str]| {
@@ -1642,12 +1653,7 @@ mod tests {
             args.extend(more);
             let config = DhtCrawlerAppConfig::try_parse_from(args).expect("typed places");
             let mut projection = config.projection().expect("enough places");
-            let downstream = &mut projection.downstream;
-            let three = [
-                take(&mut projection.maintenance.sample_infohashes_places),
-                take(&mut downstream.get_peers_lane.worker_max_inflight),
-                take(&mut downstream.request_meta_info_lane.worker_max_inflight),
-            ];
+            let three = take_places(&mut projection);
             (three, projection)
         };
         let (today, rest) = places(&[]);
