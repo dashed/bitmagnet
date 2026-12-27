@@ -16,17 +16,17 @@ vars == <<first, seen, version, fresh, jobs, priority, oldHeld, copyHeld,
 
 Init ==
     /\ first = "none" /\ seen = 0
-    /\ version = 1 /\ ~fresh
-    /\ jobs = 1 /\ priority = 0 /\ oldHeld /\ ~copyHeld
+    /\ version = 1 /\ fresh = FALSE
+    /\ jobs = 1 /\ priority = 0 /\ oldHeld = TRUE /\ copyHeld = FALSE
     /\ processed = 0 /\ readVersion = 0
 
-WaitFor(writer) ==
-    /\ seen = 0 /\ first' = writer /\ seen' = 1
+Wait ==
+    /\ seen = 0 /\ seen' = 1
     /\ UNCHANGED <<version, fresh, jobs, priority, oldHeld, copyHeld,
                    processed, readVersion>>
 
-WaitForImport == WaitFor("import")
-WaitForCrawler == WaitFor("crawler")
+WaitForImport == Wait /\ first' = "import"
+WaitForCrawler == Wait /\ first' = "crawler"
 
 \* Only a crawler writes a new version. Only an import changes the hints.
 \* A writer finds a waiting copy, or queues one at its own priority.
@@ -46,13 +46,13 @@ SecondCommit == seen = 2 /\ Commit(IF first = "crawler" THEN "import" ELSE "craw
 \* The test settles the old claim and makes the waiting copy due.
 ReadCopy ==
     /\ seen = 3 /\ jobs = 2 /\ ~copyHeld /\ ~NeverClaims
-    /\ seen' = 4 /\ ~oldHeld' /\ copyHeld' /\ processed' = 1
+    /\ seen' = 4 /\ oldHeld' = FALSE /\ copyHeld' = TRUE /\ processed' = 1
     /\ readVersion' = version
     /\ UNCHANGED <<first, version, fresh, jobs, priority>>
 
 Finish ==
     /\ seen = 4 /\ copyHeld
-    /\ seen' = 5 /\ ~copyHeld' /\ processed' = 2 /\ readVersion' = 0
+    /\ seen' = 5 /\ copyHeld' = FALSE /\ processed' = 2 /\ readVersion' = 0
     /\ UNCHANGED <<first, version, fresh, jobs, priority, oldHeld>>
 
 Next ==
