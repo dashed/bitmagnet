@@ -20,6 +20,7 @@ mod lost_client;
 mod network;
 mod peer;
 mod questions;
+mod replies;
 mod restarts;
 mod run;
 mod silence;
@@ -383,6 +384,7 @@ fn both_crawlers_save_the_same_torrents() {
         world,
         trouble: Trouble::None,
         scaling_factor: SCALING_FACTOR,
+        read_after_exit: true,
     };
     let cases = [small, crowded::case()];
     let outcomes = run::crawl(&cases);
@@ -400,6 +402,23 @@ fn both_crawlers_save_the_same_torrents() {
     );
     for (program, outcome) in Program::BOTH.iter().zip(&outcomes[0]) {
         assert_eq!(outcome.saved.len(), welcome.len(), "{program:?}");
+        // The last batch may settle during shutdown. Scrape counts can change.
+        let at_exit = outcome
+            .at_exit
+            .as_ref()
+            .expect("the small world after exit");
+        assert_eq!(at_exit.len(), welcome.len(), "{program:?} after exit");
+        for &number in &welcome {
+            let name = run::name(number);
+            let saved = at_exit
+                .get(&name)
+                .map(|row| (row.is_there(), row.jobs.len()));
+            assert_eq!(
+                saved,
+                Some((true, 1)),
+                "{program:?} row and jobs for {name} after exit"
+            );
+        }
         println!(
             "{program:?} saved {} torrents and their jobs in the small world.",
             outcome.saved.len()

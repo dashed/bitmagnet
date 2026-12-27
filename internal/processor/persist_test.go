@@ -93,14 +93,15 @@ func TestIndexBatchIndexesEachContentAndDeletesEachInfoHash(t *testing.T) {
 	f := &fakeSearchIndexer{}
 	c := processor{searchIndexer: f}
 
-	c.indexBatch(
-		context.Background(),
-		[]model.TorrentContent{testTorrentContent(0xAA), testTorrentContent(0xBB)},
-		[]protocol.ID{testInfoHash(0xCC)},
-	)
+	c.indexBatch(context.Background(), persistPayload{
+		saves:            []replacement{{content: testTorrentContent(0xBB)}, {content: testTorrentContent(0xAA)}},
+		deleteInfoHashes: []protocol.ID{testInfoHash(0xCC)},
+	})
 
 	require.Len(t, f.indexed, 2, "one IndexDocument per torrent_content")
-	assert.Len(t, f.deleted, 1, "one DeleteDocument per deleted info hash")
+	assert.Equal(t, testInfoHash(0xBB).Bytes(), f.indexed[0].GetInfoHash())
+	assert.Equal(t, testInfoHash(0xAA).Bytes(), f.indexed[1].GetInfoHash())
+	assert.Equal(t, [][]byte{testInfoHash(0xCC).Bytes()}, f.deleted)
 }
 
 func TestIndexToSearchSidecarDisabledIsNoOp(t *testing.T) {
@@ -112,7 +113,7 @@ func TestIndexToSearchSidecarDisabledIsNoOp(t *testing.T) {
 
 	assert.NotPanics(t, func() {
 		c.indexToSearchSidecar(context.Background(), persistPayload{
-			torrentContents: []model.TorrentContent{testTorrentContent(0xAA)},
+			saves: []replacement{{content: testTorrentContent(0xAA)}},
 		})
 	})
 }

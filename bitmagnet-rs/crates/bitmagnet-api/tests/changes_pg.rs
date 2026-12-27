@@ -9,12 +9,22 @@
 //!
 //! `user_changes.spock` has the same requests beside a worker.
 
+// The overlapping import keeps the complete worker poll in a timed join.
+// Its layout needs more than the default 128 nested compiler queries.
+#![recursion_limit = "256"]
+
+#[path = "../../bitmagnet-queue/tests/consume/batch.rs"]
+mod batch_worker;
 #[path = "../../bitmagnet-processor/tests/worker_pg/commit_proxy.rs"]
 #[allow(dead_code, reason = "only the commit gate is needed here")]
 mod commit_proxy;
+#[path = "../../bitmagnet-queue/tests/consume/mod.rs"]
+mod consume;
 #[path = "../../bitmagnet-processor/tests/drive/mod.rs"]
 #[allow(dead_code, reason = "only a program that spock starts needs all of it")]
 mod drive;
+#[path = "../../bitmagnet-queue/tests/reprocess/mod.rs"]
+mod reprocess;
 
 use std::panic::{resume_unwind, AssertUnwindSafe};
 use std::sync::Arc;
@@ -26,7 +36,9 @@ use axum::http::{header, Request, StatusCode};
 use axum::Router;
 use bitmagnet_api::{Api, Server};
 use bitmagnet_db::Reader;
-use bitmagnet_queue::{BatchPlanner, QueueStore, PROCESS_TORRENT};
+use bitmagnet_queue::{
+    AdmittedConsumeOutcome, BatchPlanner, QueueStore, PROCESS_TORRENT, PROCESS_TORRENT_BATCH,
+};
 use bitmagnet_service::catalog::Catalog;
 use bitmagnet_service::health::{Health, HealthConfig};
 use bitmagnet_service::{Changes, Search};
@@ -43,6 +55,7 @@ const TEMPLATE_URL: &str = "BITMAGNET_PROCESSOR_TEST_DATABASE_URL";
 const TIME_LIMIT: Duration = Duration::from_secs(4);
 /// A hash with this at its end is of no torrent.
 const GONE: u32 = 999;
+const BATCH_ROWS: &str = "SELECT to_jsonb(job)::text FROM queue_jobs AS job ORDER BY id";
 
 /// Only changes are sent.
 struct NoSearch;
@@ -431,28 +444,39 @@ async fn a_lost_batch_reply_can_be_retried() -> Result<()> {
         let (url, mut proxy) = holding_commits(Url::parse(role)?).await;
         let held = World::open(url.as_str(), admin).await?;
         let path = "/api/queue/reprocess";
+        let (_, _, batch) = requests_of_the_web_app()
+            .into_iter()
+            .find(|(_, route, _)| route == path)
+            .expect("a recorded batch");
+        let replies: Value = serde_json::from_str(&recorded("batchReplies.json"))?;
         let id = "00000000-0000-4000-8000-000000000001";
-        let request = json!({ "requestId": id, "torrents": "all", "search": "local" });
-        let jobs = "SELECT to_jsonb(job)::text FROM queue_jobs AS job";
+        let minimal = json!({ "requestId": id, "torrents": "all", "search": "local" });
         let pending = "SELECT concat_ws(' ', id, queue, status) FROM queue_jobs";
 
-        let refusal = "CREATE FUNCTION refuse_batch() RETURNS trigger LANGUAGE plpgsql AS $$ \
+        let refusal =
+            "CREATE OR REPLACE FUNCTION refuse_batch() RETURNS trigger LANGUAGE plpgsql AS $$ \
              BEGIN RAISE EXCEPTION 'batch refused'; END $$; \
              CREATE CONSTRAINT TRIGGER refuse_batch AFTER INSERT ON queue_jobs \
              DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_batch()";
 
-        for lost in [None, Some(Fate::RolledBack), Some(Fate::ReplyLost)] {
+        // The browser sends rematch explicitly. Other callers can leave it out.
+        let outcomes = [None, Some(Fate::RolledBack), Some(Fate::ReplyLost)];
+        for (request, lost) in [&minimal, &batch]
+            .into_iter()
+            .flat_map(|request| outcomes.map(|lost| (request, lost)))
+        {
+            let id = request["requestId"].as_str().expect("a batch ID");
             direct.sql("TRUNCATE queue_jobs").await;
             let (status, answer) = if let Some(fate) = lost {
                 // Both breaks look the same to the API. Only the observer knows which committed.
                 tokio::time::timeout(2 * TIME_LIMIT, async {
-                    let response = held.ask(path, &request);
+                    let response = held.ask(path, request);
                     tokio::pin!(response);
                     let commit = tokio::select! {
                         _ = &mut response => panic!("a reply before the commit"),
                         commit = proxy.held() => commit,
                     };
-                    assert!(direct.rows(jobs).await.is_empty());
+                    assert!(direct.rows(BATCH_ROWS).await.is_empty());
                     commit.end(fate).await;
                     tokio::select! {
                         _ = proxy.held() => panic!("the server repeated the batch on its own"),
@@ -464,7 +488,7 @@ async fn a_lost_batch_reply_can_be_retried() -> Result<()> {
             } else {
                 // A definite refusal at COMMIT, after the INSERT succeeded.
                 direct.sql(refusal).await;
-                let reply = direct.ask(path, &request).await;
+                let reply = direct.ask(path, request).await;
                 direct.sql("DROP TRIGGER refuse_batch ON queue_jobs").await;
                 reply
             };
@@ -482,11 +506,16 @@ async fn a_lost_batch_reply_can_be_retried() -> Result<()> {
             assert_eq!(error["temporary"], true);
             assert_eq!(message.contains("nothing has changed"), lost.is_none());
             assert!(answer.get("queued").is_none());
+            assert_eq!(
+                answer,
+                replies[status.as_str()],
+                "what the queue controls see"
+            );
 
             let committed = lost == Some(Fate::ReplyLost);
-            let before = direct.rows(jobs).await;
+            let before = direct.rows(BATCH_ROWS).await;
             assert_eq!(before.len(), usize::from(committed));
-            let retry = direct.done(path, &request).await;
+            let retry = direct.done(path, request).await;
             assert_eq!(retry, json!({ "queued": !committed }));
             assert_eq!(
                 direct.rows(pending).await,
@@ -494,7 +523,7 @@ async fn a_lost_batch_reply_can_be_retried() -> Result<()> {
             );
             if committed {
                 assert!(
-                    direct.rows(jobs).await == before,
+                    direct.rows(BATCH_ROWS).await == before,
                     "retry changed the committed batch"
                 );
             }
@@ -843,6 +872,75 @@ const CREATED: &str =
     "SELECT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') \
     FROM torrents ORDER BY info_hash";
 
+/// A filter made by another writer needs rights on the object as well as on its table.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
+async fn a_deletion_is_rolled_back_if_the_filter_cannot_be_written() -> Result<()> {
+    with_a_database("api_delete_rollback", async |world| {
+        let path = "/api/torrents/delete";
+        world
+            .sql(
+                "TRUNCATE deleted_torrents; \
+                 INSERT INTO torrent_tags (info_hash, name, created_at, updated_at) \
+                 SELECT info_hash, 'seen', now(), now() FROM torrents",
+            )
+            .await;
+        let created = world.rows(CREATED).await;
+        let seen = |n: u32| {
+            json!({ "torrents": [{ "infoHash": hash(n), "createdAt": created[n as usize - 1] }] })
+        };
+        let one = json!({ "deleted": 1 });
+        assert_eq!(world.done(path, &seen(1)).await, one);
+
+        // Only the writer could have made the object. Give it to the administrator of this copy.
+        let (oid, writer): (i64, String) = sqlx::query_as(
+            "SELECT f.oid::bigint, quote_ident(pg_get_userbyid(m.lomowner)) \
+             FROM bloom_filters f JOIN pg_largeobject_metadata m ON m.oid = f.oid \
+             WHERE f.key = 'blocked_torrents' AND pg_get_userbyid(m.lomowner) <> current_user",
+        )
+        .fetch_one(&world.admin)
+        .await
+        .expect("a filter owned by the separate writer");
+        // The object number is an integer and PostgreSQL quoted its owner's name.
+        let rights = async |sql: String| {
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&world.admin)
+                .await
+                .expect("set the rights on this filter");
+        };
+        rights(format!("ALTER LARGE OBJECT {oid} OWNER TO CURRENT_USER")).await;
+        rights(format!("GRANT SELECT ON LARGE OBJECT {oid} TO {writer}")).await;
+
+        // Only the pages that exist. The filter is sparse.
+        let pages = "SELECT to_jsonb(f)::text || to_jsonb(p)::text \
+                     FROM bloom_filters f JOIN pg_largeobject p ON p.loid = f.oid \
+                     WHERE f.key = 'blocked_torrents' ORDER BY p.pageno";
+        let before = world.rows(pages).await;
+        assert!(!before.is_empty());
+        let request = seen(2);
+        let (status, answer) = world.ask(path, &request).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(answer["error"]["code"], "unavailable");
+        assert_eq!(answer["error"]["temporary"], true);
+        assert!(answer.get("deleted").is_none());
+
+        let audit = "SELECT encode(info_hash, 'hex') FROM deleted_torrents ORDER BY info_hash";
+        assert_eq!(world.rows(NAMES).await, ["torrent 2", "torrent 3"]);
+        assert_eq!(world.tags().await, ["2 seen", "3 seen"]);
+        assert_eq!(world.rows(audit).await, hashes(&[1]));
+        assert!(world.rows(pages).await == before, "the filter changed");
+        assert_eq!(blocked(world).await, [1]);
+
+        rights(format!("GRANT UPDATE ON LARGE OBJECT {oid} TO {writer}")).await;
+        assert_eq!(world.done(path, &request).await, one);
+        assert_eq!(world.rows(NAMES).await, ["torrent 3"]);
+        assert_eq!(world.tags().await, ["3 seen"]);
+        assert_eq!(world.rows(audit).await, hashes(&[1, 2]));
+        assert_eq!(blocked(world).await, [1, 2]);
+    })
+    .await
+}
+
 #[tokio::test]
 #[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
 async fn a_deletion_takes_the_torrents_that_were_seen_and_blocks_them() -> Result<()> {
@@ -928,14 +1026,19 @@ async fn a_deletion_looks_after_it_has_waited() -> Result<()> {
     .await
 }
 
+fn recorded(name: &str) -> String {
+    let dir = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../webui-react/src/test/recorded"
+    );
+    let file = format!("{dir}/{name}");
+    std::fs::read_to_string(&file).unwrap_or_else(|error| panic!("{file}: {error}"))
+}
+
 /// What the web app sends for each change. Its test `changes.test.ts` writes the file, with the app's own
 /// client.
 fn requests_of_the_web_app() -> Vec<(String, String, Value)> {
-    let file = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../webui-react/src/test/recorded/changes.json"
-    );
-    let text = std::fs::read_to_string(file).unwrap_or_else(|error| panic!("{file}: {error}"));
+    let text = recorded("changes.json");
     let requests: Vec<Value> = serde_json::from_str(&text).expect("a list");
     let part = |request: &Value, name: &str| request[name].as_str().expect("a text").to_owned();
     let requests = requests.iter().map(|request| {
@@ -976,6 +1079,64 @@ async fn batch_child(world: &World, request: &Value) -> (i32, Value) {
     )
 }
 
+// A caller can repeat the request after a worker has already settled the batch.
+// Follow the order of the claims, which need not be the order of the requests.
+async fn settle_batches(world: &World, mut waiting: Vec<(Value, reprocess::Child)>) {
+    let store = QueueStore::new(world.admin.clone());
+    let mut before = world.rows(BATCH_ROWS).await;
+    while !waiting.is_empty() {
+        let outcome = batch_worker::run_batch(&store, chrono::Utc::now)
+            .await
+            .expect("run the batch");
+        let AdmittedConsumeOutcome::Enqueued {
+            job,
+            report,
+            already_active: 0,
+        } = outcome
+        else {
+            panic!("expected a new page");
+        };
+        assert!(report.done && !report.continued && report.child_jobs == 1);
+        let at = waiting
+            .iter()
+            .position(|(request, _)| request["requestId"] == job.id)
+            .expect("a recorded batch");
+        let (request, expected) = waiting.swap_remove(at);
+
+        let after = world.rows(BATCH_ROWS).await;
+        assert_eq!(after.len(), before.len() + 1);
+        let changed: Vec<Value> = after
+            .iter()
+            .filter(|row| !before.contains(row))
+            .map(|row| serde_json::from_str(row).expect("a job"))
+            .collect();
+        assert_eq!(changed.len(), 2, "only the batch and its page");
+        let parent = changed
+            .iter()
+            .find(|row| row["id"] == job.id)
+            .expect("the batch");
+        assert_eq!(parent["queue"], PROCESS_TORRENT_BATCH);
+        assert_eq!(parent["status"], "processed");
+        assert_eq!(parent["retries"], 0);
+        let child = changed
+            .iter()
+            .find(|row| row["queue"] == PROCESS_TORRENT)
+            .expect("the page");
+        assert_eq!(child["status"], "pending");
+        assert_eq!(child["max_retries"], 2);
+        assert_eq!(child["priority"], expected.priority, "{}", expected.name);
+        assert_eq!(child["payload"], expected.payload, "{}", expected.name);
+
+        let retry = world.done("/api/queue/reprocess", &request).await;
+        assert_eq!(retry, json!({ "queued": false }));
+        assert!(
+            world.rows(BATCH_ROWS).await == after,
+            "retry changed the settled batch or its page"
+        );
+        before = after;
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
 async fn the_web_app_changes_what_it_means_to() -> Result<()> {
@@ -1014,28 +1175,21 @@ async fn the_web_app_changes_what_it_means_to() -> Result<()> {
                  FROM torrents WHERE name IN ('torrent 1', 'torrent 2')",
             )
             .await;
-        for (wanted, priority, child) in [
-            (
-                "all torrents are classified again",
-                4,
-                json!({"ClassifierFlags": {"apis_enabled": false}, "InfoHashes": hashes(&[1, 2, 3])}),
-            ),
-            (
-                "those that never were are classified",
-                10,
-                json!({"InfoHashes": hashes(&[3])}),
-            ),
-            (
-                "films and unknown ones are classified again",
-                10,
-                json!({"ClassifyMode": 1, "InfoHashes": hashes(&[1, 2])}),
-            ),
-        ] {
-            let (request, answer) = next(wanted).await;
+        let mut batches = Vec::new();
+        for child in reprocess::children() {
+            let (request, answer) = next(&child.name).await;
             assert_eq!(answer, json!({ "queued": true }));
-            assert_eq!(batch_child(world, &request).await, (priority, child), "{wanted}");
+            let (priority, payload) = batch_child(world, &request).await;
+            assert_eq!(priority, child.priority, "{}", child.name);
+            assert_eq!(payload, child.payload, "{}", child.name);
+            batches.push((request, child));
         }
         assert_eq!(world.rows(jobs).await, ["process_torrent_batch 3"]);
+        settle_batches(world, batches).await;
+        assert_eq!(
+            world.rows(jobs).await,
+            ["process_torrent 3", "process_torrent_batch 3"]
+        );
         next("all jobs are forgotten").await;
         assert!(world.rows(jobs).await.is_empty());
 
@@ -1050,3 +1204,5 @@ async fn the_web_app_changes_what_it_means_to() -> Result<()> {
 
 #[path = "changes_pg/imports.rs"]
 mod imports;
+#[path = "changes_pg/tags.rs"]
+mod tags;

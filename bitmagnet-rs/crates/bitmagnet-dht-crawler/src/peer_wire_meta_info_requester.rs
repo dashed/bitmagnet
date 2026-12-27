@@ -235,6 +235,9 @@ impl DhtPeerWireMetaInfoRequesterError {
 
 impl From<DhtPeerWireMetaInfoRequesterError> for DhtMetaInfoFailure {
     fn from(error: DhtPeerWireMetaInfoRequesterError) -> Self {
+        if matches!(error, DhtPeerWireMetaInfoRequesterError::Refused(_)) {
+            return Self::before_request(error.reason(), error);
+        }
         Self::new(error.reason(), error)
     }
 }

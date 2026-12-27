@@ -66,3 +66,23 @@ edits = [
 caught_by = [
   { program = "bounded", test = "a_commit_without_an_answer_is_unknown", message = "Ok([])" },
 ]
+
+[[bugs]]
+name = "a confirmed commit is taken for an unknown result"
+file = "crates/bitmagnet-db/src/bounded.rs"
+edits = [
+  { old = "Ok(self.returned)", new = "Err(CommitError::Unknown(BoundedError::TimedOut))" },
+]
+caught_by = [
+  { program = "bounded", test = "a_commit_gives_out_what_it_has_written", message = "commit: Unknown(TimedOut)" },
+]
+
+[[bugs]]
+name = "a constraint refusal is taken for an unknown result"
+file = "crates/bitmagnet-db/src/bounded.rs"
+edits = [
+  { old = "Err(CommitError::RolledBack(error.into()))", new = "Err(CommitError::Unknown(error.into()))" },
+]
+caught_by = [
+  { program = "bounded", test = "a_commit_that_fails_gives_out_the_error", message = "Err(Unknown(Database(" },
+]
