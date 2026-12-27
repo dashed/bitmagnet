@@ -308,7 +308,7 @@ importer, the other workers and a user.
   | `without_a_lock_on_the_associations_a_change_is_missed` | the associations are locked, not only the torrent                          |
   | `without_for_update_a_hint_gets_in`                     | a torrent to delete is locked `FOR UPDATE`, not `FOR NO KEY UPDATE`        |
   | `without_one_snapshot_a_change_is_missed`               | the versions are read in the same snapshot as the rows that are classified |
-  | `known_limit_go_adds_an_association`                    | whoever adds an association must first lock the torrent                  |
+  | `known_limit_go_adds_an_association`                    | whoever adds an association must first lock the torrent                    |
 
 **Not true**, each shown by a `known_limit_` theorem:
 
