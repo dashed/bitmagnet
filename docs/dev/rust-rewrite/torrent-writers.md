@@ -41,6 +41,7 @@ These are all that there are. Each has a reason, or an end.
 | `internal/processor/processor.go` | 1 | a job for the torrents that failed | its own, before the result is saved | is one. It changes no torrent, so an equal job that already runs is enough |
 | `internal/processor/batch/queue/handler.go` | 1 | the next chunk of a batch | together with the jobs of its pages | the pages, in the same transaction |
 | `internal/blocking/manager.go` | 10 | deletes torrents, writes the filter of blocked ones, and limits its own session | its own | none, there is nothing left to read |
+| `internal/blocking/classified.go` | 8 | transaction limits, deletion of held torrents, the filter lock, object and marks | the caller's classified batch | none for a deleted torrent |
 | `internal/database/dao/torrent_tags.go` | 4 | tags, for the web UI | one for each request | none, the classifier doesn't read them |
 | `internal/queue/ensure_jobs.go` | 1 | the function that asks for the job | the caller's | is one |
 | `internal/queue/manager/enqueue_reprocess_torrents_batch.go` | 1 | a batch job. If somebody asks for it, `purge_jobs.go` empties the queue first | its own, together with the purge | is one. It changes no torrent |
