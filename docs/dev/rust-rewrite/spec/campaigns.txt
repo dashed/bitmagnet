@@ -2166,6 +2166,7 @@ test whole_crawler::both_crawlers_save_the_same_torrents                        
 test whole_crawler::generated::both_crawlers_save_the_same_of_generated_worlds  ok
 test whole_crawler::replies::what_a_missing_commit_reply_means                  ok
 test whole_crawler::restarts::what_a_crawler_says_it_saved_outlives_it          ok
+test whole_crawler::visits::when_counts_change_between_visits                   ok
 generated whole_crawler  passed 1 tests, seed 20261225
     reached a commit that is rolled back; a commit whose reply is lost; a hash from two nodes
     reached a hybrid under both hashes; a node that answers late
