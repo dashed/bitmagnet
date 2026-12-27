@@ -52,9 +52,9 @@ use crate::scrape::DhtScrapeWorkerCore;
 use crate::{
     dht_request_meta_info_channel_with_capacity, DhtGetPeersWorkerStatsHandle,
     DhtInfoHashBlockFilter, DhtInfoHashBlocker, DhtInfoHashTriageConfig, DhtInfoHashTriageWorker,
-    DhtLookupError, DhtMetaInfoRequester, DhtPersistSourceWorker, DhtPersistSourceWorkerConfig,
-    DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig, DhtRequestMetaInfoWorker,
-    DhtSaveFilter, DhtScrapeWorkerStatsHandle, DhtSourceWrite, DhtTorrentTriageLookup,
+    DhtLookupError, DhtMetaInfoRequester, DhtOtherNameBlocker, DhtPersistSourceWorker,
+    DhtPersistSourceWorkerConfig, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
+    DhtRequestMetaInfoWorker, DhtScrapeWorkerStatsHandle, DhtSourceWrite, DhtTorrentTriageLookup,
     DhtTorrentTriageRow, DhtTorrentV2Lookup, DhtTorrentWrite, SystemDhtInfoHashTriageClock,
 };
 
@@ -382,6 +382,13 @@ impl DhtInfoHashBlocker for Database {
 }
 
 #[async_trait::async_trait]
+impl crate::DhtOtherNameMarker for Database {
+    async fn mark_if_absent(&self, _: Id20, _: Id20) -> Result<bool, AnyError> {
+        unreachable!("no torrent here has a v2 hash")
+    }
+}
+
+#[async_trait::async_trait]
 impl DhtTorrentV2Lookup for Database {
     async fn lookup_existing_v2(
         &self,
@@ -576,7 +583,7 @@ impl Crawler {
         let (persist_torrent, torrent_stats) = DhtPersistTorrentWorker::with_config(
             torrent_receiver,
             scrape_input,
-            DhtSaveFilter::new(shared.clone(), shared.clone(), shared.clone()),
+            DhtOtherNameBlocker::new(shared.clone(), shared.clone()),
             shared.clone(),
             shared.clone(),
             DhtPersistTorrentWorkerConfig {

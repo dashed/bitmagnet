@@ -5,12 +5,13 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use bitmagnet_db::{PgPool, SaveError};
 use bitmagnet_dht::Id20;
+use bitmagnet_model::InfoHash;
 use bitmagnet_queue::{JobError, QueueJob};
 use sqlx::{Postgres, QueryBuilder};
 
 use crate::batch_write::DhtBatchWriter;
 use crate::persist_torrent::{classifier_jobs, DHT_TORRENT_SOURCE};
-use crate::pg_save::{inserts, Insert, PgSaveLimits, PgSaver};
+use crate::pg_save::{inserts, Insert, PgSaveLimits, PgSaver, Tried};
 use crate::{
     DhtTorrentFileSummaryWrite, DhtTorrentFileWrite, DhtTorrentPiecesWrite, DhtTorrentWrite,
 };
@@ -112,6 +113,9 @@ pub(crate) enum PgDhtTorrentBatchWriterError {
 /// - The rows and the jobs are made from the torrents of this batch, and from nothing else.
 /// - What PostgreSQL would refuse in the batch itself is an error before the transaction begins.
 /// - Each call is one try, with the limits of [`PgSaveLimits`]. Saving a batch again changes nothing.
+/// - A torrent that somebody has blocked under any of its names is left out. That is asked in the transaction
+///   itself, once it has written the torrents, so none that is deleted meanwhile comes back. If one is
+///   blocked, the others are written once more without it.
 /// - The torrents are written in the order of their info hashes. So two writers with the same torrents
 ///   wait for each other and don't deadlock.
 /// - The rows get the time of PostgreSQL, where Go sends its own. Only the time at which a job may run
@@ -142,10 +146,24 @@ impl PgDhtTorrentBatchWriter {
 #[async_trait]
 impl DhtBatchWriter<DhtTorrentWrite> for PgDhtTorrentBatchWriter {
     async fn write_batch(&self, torrents: &[DhtTorrentWrite]) -> Result<Vec<Id20>, SaveError> {
-        let prepared = Prepared::of(torrents).map_err(|error| SaveError::Rejected(error.into()))?;
-        self.saver.save(prepared.inserts(), &prepared.jobs).await?;
-        // It brings each torrent along.
-        Ok(vec![])
+        let mut left: Vec<_> = torrents.iter().collect();
+        let mut left_out = Vec::new();
+        loop {
+            let prepared = Prepared::of(left.iter().copied())
+                .map_err(|error| SaveError::Rejected(error.into()))?;
+            let names = left.iter().flat_map(|torrent| torrent.names());
+            let names = names.map(|name| InfoHash::new(*name.as_bytes())).collect();
+            let saves = self.saver.save(prepared.inserts(), names, &prepared.jobs);
+            let Tried::Blocked(blocked) = saves.await? else {
+                return Ok(left_out);
+            };
+            let is_blocked = |name: Id20| blocked.contains(&InfoHash::new(*name.as_bytes()));
+            let without = left.extract_if(.., |torrent| torrent.names().any(is_blocked));
+            left_out.extend(without.map(|torrent| torrent.info_hash));
+            if left.is_empty() {
+                return Ok(left_out);
+            }
+        }
     }
 
     async fn can_save(&self) -> bool {
@@ -165,15 +183,18 @@ struct Prepared<'a> {
 }
 
 impl<'a> Prepared<'a> {
-    fn of(torrents: &'a [DhtTorrentWrite]) -> Result<Self, PgDhtTorrentBatchWriterError> {
+    fn of(
+        torrents: impl IntoIterator<Item = &'a DhtTorrentWrite>,
+    ) -> Result<Self, PgDhtTorrentBatchWriterError> {
+        let torrents: Vec<_> = torrents.into_iter().collect();
         Ok(Self {
-            torrents: prepare_torrents(torrents)?,
-            files: prepare_files(torrents)?,
-            summaries: prepare_summaries(torrents)?,
-            pieces: rows_of(torrents, |torrent| &torrent.pieces)
+            torrents: prepare_torrents(&torrents)?,
+            files: prepare_files(&torrents)?,
+            summaries: prepare_summaries(&torrents)?,
+            pieces: rows_of(&torrents, |torrent| &torrent.pieces)
                 .map(|(_, torrent, row)| PreparedPieces { torrent, row })
                 .collect(),
-            jobs: classifier_jobs(torrents)?,
+            jobs: classifier_jobs(&torrents)?,
         })
     }
 
@@ -226,13 +247,13 @@ struct PreparedPieces<'a> {
     row: &'a DhtTorrentPiecesWrite,
 }
 
-fn prepare_torrents(
-    rows: &[DhtTorrentWrite],
-) -> Result<Vec<PreparedTorrent<'_>>, PgDhtTorrentBatchWriterError> {
+fn prepare_torrents<'a>(
+    rows: &[&'a DhtTorrentWrite],
+) -> Result<Vec<PreparedTorrent<'a>>, PgDhtTorrentBatchWriterError> {
     let table = TORRENTS;
     let mut first_indexes = HashMap::with_capacity(rows.len());
     let mut prepared = Vec::with_capacity(rows.len());
-    for (row_index, row) in rows.iter().enumerate() {
+    for (row_index, row) in rows.iter().copied().enumerate() {
         if let Some(first_index) = first_indexes.insert(row.info_hash, row_index) {
             return Err(PgDhtTorrentBatchWriterError::DuplicateTorrentInfoHash {
                 info_hash: row.info_hash,
@@ -274,10 +295,10 @@ fn prepare_torrents(
 }
 
 /// The rows that the torrents have in another table, each with the info hash of its torrent.
-fn rows_of<'a, R: 'a, I: IntoIterator<Item = &'a R>>(
-    torrents: &'a [DhtTorrentWrite],
+fn rows_of<'t, 'a: 't, R: 'a, I: IntoIterator<Item = &'a R> + 't>(
+    torrents: &'t [&'a DhtTorrentWrite],
     of: fn(&'a DhtTorrentWrite) -> I,
-) -> impl Iterator<Item = (usize, Id20, &'a R)> {
+) -> impl Iterator<Item = (usize, Id20, &'a R)> + 't {
     let rows = torrents.iter().flat_map(move |torrent| {
         let rows = of(torrent).into_iter();
         rows.map(move |row| (torrent.info_hash, row))
@@ -286,9 +307,9 @@ fn rows_of<'a, R: 'a, I: IntoIterator<Item = &'a R>>(
         .map(|(index, (torrent, row))| (index, torrent, row))
 }
 
-fn prepare_files(
-    torrents: &[DhtTorrentWrite],
-) -> Result<Vec<PreparedFile<'_>>, PgDhtTorrentBatchWriterError> {
+fn prepare_files<'a>(
+    torrents: &[&'a DhtTorrentWrite],
+) -> Result<Vec<PreparedFile<'a>>, PgDhtTorrentBatchWriterError> {
     let table = FILES;
     rows_of(torrents, |torrent| &torrent.files)
         .map(|(row_index, torrent, row)| {
@@ -303,9 +324,9 @@ fn prepare_files(
         .collect()
 }
 
-fn prepare_summaries(
-    torrents: &[DhtTorrentWrite],
-) -> Result<Vec<PreparedSummary<'_>>, PgDhtTorrentBatchWriterError> {
+fn prepare_summaries<'a>(
+    torrents: &[&'a DhtTorrentWrite],
+) -> Result<Vec<PreparedSummary<'a>>, PgDhtTorrentBatchWriterError> {
     let table = SUMMARIES;
     rows_of(torrents, |torrent| &torrent.summary)
         .map(|(row_index, torrent, row)| {
@@ -805,7 +826,7 @@ mod tests {
         empty.files_data = Some(Vec::new());
         empty.file_extensions = Some(Vec::new());
         let rows = [none, empty];
-        let prepared = prepare_torrents(&rows).unwrap();
+        let prepared = prepare_torrents(&rows.each_ref()).unwrap();
 
         assert!(prepared[0].row.files_data.is_none());
         assert!(prepared[1].row.files_data.as_ref().unwrap().is_empty());
@@ -824,7 +845,7 @@ mod tests {
         let mut blob_only = torrent(1);
         blob_only.file_extensions = None;
         assert!(matches!(
-            prepare_torrents(&[blob_only]),
+            prepare_torrents(&[&blob_only]),
             Err(PgDhtTorrentBatchWriterError::BlobExtensionPresenceMismatch {
                 torrent_index: 0,
                 info_hash,
@@ -837,7 +858,7 @@ mod tests {
         extensions_only.files_data = None;
         extensions_only.file_extensions = Some(Vec::new());
         assert!(matches!(
-            prepare_torrents(&[extensions_only]),
+            prepare_torrents(&[&extensions_only]),
             Err(PgDhtTorrentBatchWriterError::BlobExtensionPresenceMismatch {
                 torrent_index: 0,
                 info_hash,
@@ -865,7 +886,7 @@ mod tests {
             let mut row = torrent(1);
             row.file_extensions = Some(extensions);
             assert!(matches!(
-                prepare_torrents(&[row]),
+                prepare_torrents(&[&row]),
                 Err(PgDhtTorrentBatchWriterError::InvalidExtension {
                     table: TORRENTS,
                     row_index: 0,
@@ -881,7 +902,7 @@ mod tests {
             summary.extensions = vec!["srt".to_owned(), "mkv".to_owned()];
         });
         assert!(matches!(
-            prepare_summaries(&[unsorted]),
+            prepare_summaries(&[&unsorted]),
             Err(PgDhtTorrentBatchWriterError::ExtensionsNotStrictlySorted {
                 table: SUMMARIES,
                 row_index: 0,
@@ -896,7 +917,7 @@ mod tests {
         let mut duplicate = torrent(2);
         duplicate.file_extensions = Some(vec!["mkv".to_owned(), "mkv".to_owned()]);
         assert!(matches!(
-            prepare_torrents(&[duplicate]),
+            prepare_torrents(&[&duplicate]),
             Err(PgDhtTorrentBatchWriterError::ExtensionsNotStrictlySorted {
                 table: TORRENTS,
                 row_index: 0,
@@ -915,7 +936,7 @@ mod tests {
         valid_sorted.file_extensions =
             Some(vec!["1080p".to_owned(), "mkv".to_owned(), "srt".to_owned()]);
         let torrents = [valid_empty, valid_sorted];
-        let prepared = prepare_torrents(&torrents).unwrap();
+        let prepared = prepare_torrents(&torrents.each_ref()).unwrap();
         assert!(prepared[0].file_extensions.is_empty());
         assert_eq!(prepared[1].file_extensions, ["1080p", "mkv", "srt"]);
 
@@ -924,7 +945,7 @@ mod tests {
             summary.extensions = vec!["mp3".to_owned(), "srt".to_owned()];
         });
         assert_eq!(
-            prepare_summaries(&[empty_summary, sorted_summary])
+            prepare_summaries(&[&empty_summary, &sorted_summary])
                 .unwrap()
                 .len(),
             2
@@ -1019,7 +1040,7 @@ mod tests {
         hybrid_v2_primary.meta_version = 2;
 
         let rows = [v1, pure_v2, hybrid_v1_primary, hybrid_v2_primary];
-        let prepared = prepare_torrents(&rows).unwrap();
+        let prepared = prepare_torrents(&rows.each_ref()).unwrap();
         assert_eq!(
             prepared
                 .iter()
@@ -1033,7 +1054,7 @@ mod tests {
     fn identity_version_duplicate_and_numeric_validation_are_exact() {
         let duplicate = [torrent(1), torrent(2), torrent(1)];
         assert!(matches!(
-            prepare_torrents(&duplicate),
+            prepare_torrents(&duplicate.each_ref()),
             Err(PgDhtTorrentBatchWriterError::DuplicateTorrentInfoHash {
                 info_hash,
                 first_index: 0,
@@ -1044,7 +1065,7 @@ mod tests {
         let mut invalid_version = torrent(3);
         invalid_version.meta_version = 0;
         assert!(matches!(
-            prepare_torrents(&[invalid_version]),
+            prepare_torrents(&[&invalid_version]),
             Err(PgDhtTorrentBatchWriterError::InvalidMetaVersion {
                 torrent_index: 0,
                 meta_version: 0,
@@ -1055,7 +1076,7 @@ mod tests {
         let mut invalid_v1 = torrent(4);
         invalid_v1.info_hash_v1 = None;
         assert!(matches!(
-            prepare_torrents(&[invalid_v1]),
+            prepare_torrents(&[&invalid_v1]),
             Err(PgDhtTorrentBatchWriterError::InvalidTorrentIdentity {
                 torrent_index: 0,
                 meta_version: 1,
@@ -1068,7 +1089,7 @@ mod tests {
         invalid_v2.info_hash_v1 = None;
         invalid_v2.info_hash_v2 = None;
         assert!(matches!(
-            prepare_torrents(&[invalid_v2]),
+            prepare_torrents(&[&invalid_v2]),
             Err(PgDhtTorrentBatchWriterError::InvalidTorrentIdentity {
                 torrent_index: 0,
                 meta_version: 2,
@@ -1081,7 +1102,7 @@ mod tests {
         mismatch.info_hash_v1 = Some(id(66));
         mismatch.info_hash_v2 = Some([0x66; 32]);
         assert!(matches!(
-            prepare_torrents(&[mismatch]),
+            prepare_torrents(&[&mismatch]),
             Err(PgDhtTorrentBatchWriterError::InvalidTorrentIdentity {
                 torrent_index: 0,
                 meta_version: 2,

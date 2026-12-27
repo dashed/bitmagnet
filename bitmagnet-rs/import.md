@@ -99,6 +99,11 @@ Rust can return just the final line.
 Go stops at the first JSON error and can save the preceding records. Rust can save later
 records too and report `import incomplete` with HTTP 200.
 
+Both servers accept a complete file without a final newline. If a transfer promises that newline
+and stops just before it, Go can save the last object and Rust can leave it for the next upload.
+Check which records were saved before retrying. An import ID labels a request. An existing source
+link can keep an earlier ID when the publication time is unchanged.
+
 Before switching either way, pause new uploads, let the current one finish and check any
 uncertain results. Point the script at the chosen server for the next file. To switch back to
 Go, omit `X-Import-From-Line` and send only records that still need saving. Saved records and

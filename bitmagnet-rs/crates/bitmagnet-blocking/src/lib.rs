@@ -8,9 +8,10 @@
 //! [`delete_seen`] is for a user, and deletes a torrent only if it is the one that the
 //! user saw, whatever has been written about it since.
 //!
-//! The hashes are kept in one filter, which Go shares ([`blocked`] asks it).
-//! Nothing waits in memory: a hash is blocked once the transaction is committed, for
-//! every process at the same time.
+//! Go and Rust share a filter ([`blocked`] asks it). The Rust crawler calls [`blocked_until_the_end`]
+//! in the transaction that saves the torrents. A deletion here writes the filter before committing.
+//! [`block_other_name`] can add the other name of a blocked torrent without deleting anything.
+//! Go's crawler can still have an older copy in memory.
 
 mod deletion;
 mod filter;
@@ -18,6 +19,8 @@ mod seen;
 mod versions;
 
 pub use deletion::{delete_and_block, Doomed};
-pub use filter::{blocked, check_filter, BlockError, BlockStep};
+pub use filter::{
+    block_other_name, blocked, blocked_until_the_end, check_filter, BlockError, BlockStep,
+};
 pub use seen::{delete_seen, NotDeleted};
 pub use versions::{input_versions, InputVersion, UnchangedTorrents, Written};
