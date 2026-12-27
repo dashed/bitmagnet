@@ -23,7 +23,7 @@ func TestMaterializeTapeRerunBuildsCanonicalProcessorImage(t *testing.T) {
 			Subject: subject,
 			Attempt: 0,
 			ProcessorState: &tape.ProcessorState{ExistingContentIDs: []string{
-				"stale:b", keepID, "stale:a",
+				"stale:b", keepID, "stale:a", "stale:b", keepID,
 			}},
 		},
 		Torrent: model.Torrent{

@@ -440,6 +440,9 @@ const POLL: u32 = 3;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ByHand {
     Splits,
+    DelaysChildren,
+    MovesWaitingChild,
+    RetriesImmediately,
     LosesAChild,
     LosesTheFlags,
     /// It commits before it queues the children.
@@ -476,6 +479,29 @@ fn by_hand(sides: &Sides, scenario: &Scenario, how: ByHand) -> Polled {
             tx.commit().await.expect("commit");
             return Ok(Some((Fate::FailedForGood, "by hand".to_owned())));
         }
+        if how == ByHand::RetriesImmediately {
+            sqlx::query(
+                "UPDATE queue_jobs SET status = 'retry', ran_at = now(), run_after = now(), \
+                 error = 'job failed to process: missing 1 info hashes' WHERE id = $1",
+            )
+            .bind(&id)
+            .execute(&mut *tx)
+            .await
+            .expect("retry with no backoff");
+            tx.commit().await.expect("commit");
+            return Ok(Some((Fate::PutOff, String::new())));
+        }
+        if how == ByHand::MovesWaitingChild {
+            // Still eligible. Neither the status nor the outcome will tell.
+            let moved = sqlx::query(
+                "UPDATE queue_jobs SET run_after = run_after - interval '1 hour' WHERE id <> $1",
+            )
+            .bind(&id)
+            .execute(&mut *tx)
+            .await
+            .expect("change the waiting child");
+            assert_eq!(moved.rows_affected(), 1);
+        }
         const SETTLE: &str =
             "UPDATE queue_jobs SET status = 'processed', ran_at = now() WHERE id = $1";
         if [ByHand::SettlesFirst, ByHand::SettlesOnly].contains(&how) {
@@ -498,7 +524,10 @@ fn by_hand(sides: &Sides, scenario: &Scenario, how: ByHand) -> Polled {
         for hash in hashes {
             let params: ProcessTorrentParams =
                 serde_json::from_str(&request.republished(&[hash])).expect("a payload");
-            let options = QueueJobOptions::default().with_priority(scenario.job.priority);
+            let mut options = QueueJobOptions::default().with_priority(scenario.job.priority);
+            if how == ByHand::DelaysChildren {
+                options = options.with_delay(std::time::Duration::from_secs(86_400));
+            }
             let child = process_torrent_job(&params, options).expect("a job");
             insert_job_idempotent_with_executor(&mut *tx, &child)
                 .await
@@ -524,14 +553,11 @@ fn settled_by_hand(sides: &Sides, scenario: &Scenario, how: ByHand) -> Settled {
             sides.poll(scenario)
         }
     };
-    judge(
-        sides,
-        &unlisted(scenario),
-        scenario,
-        Around::default(),
-        &poll,
-    )
-    .rust
+    let around = Around {
+        child_waits: how == ByHand::MovesWaitingChild,
+        ..Around::default()
+    };
+    judge(sides, &unlisted(scenario), scenario, around, &poll).rust
 }
 
 /// The line and the reason of the model's refusal, if it is among `objections`.
@@ -569,6 +595,32 @@ fn broken_workers_are_rejected_for_what_they_do() {
     let beside_go = clashing(false);
     let fine = settled_by_hand(&sides, &beside_go, ByHand::GivesBack);
     assert_eq!(fine.objections, []);
+
+    let mut missing = scenario(vec![], true);
+    missing.job.missing = Some(true);
+    for (job, fault, message) in [
+        (
+            &split,
+            ByHand::DelaysChildren,
+            "a new job is not due after the poll",
+        ),
+        (
+            &split,
+            ByHand::MovesWaitingChild,
+            "the worker moved a waiting job",
+        ),
+        (
+            &missing,
+            ByHand::RetriesImmediately,
+            "a first retry does not wait for its backoff",
+        ),
+    ] {
+        let wrong = settled_by_hand(&sides, job, fault).objections;
+        let [Objection::Schedule(reason, _)] = &wrong[..] else {
+            panic!("{fault:?}: {wrong:#?}");
+        };
+        assert_eq!(*reason, message);
+    }
 
     // A child is missing: the queue lacks it, and the split is no step of the model.
     let lost = settled_by_hand(&sides, &split, ByHand::LosesAChild).objections;

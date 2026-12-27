@@ -8,6 +8,8 @@ use serde_json::{json, Value};
 
 use crate::Sides;
 
+mod peers;
+
 const HEALTH: &str = "{
   health { status checks { key status timestamp error } }
   workers { listAll { workers { key started } } }
@@ -51,6 +53,10 @@ fn it_passes_on_what_go_says() {
         workers.filter(move |worker| worker["started"] == started)
     };
     assert!(started(true).count() > 0 && started(false).count() > 0);
+    sides
+        .runtime
+        .block_on(peers::compare(&sides, &go))
+        .expect("health peers");
 }
 
 /// Ask both listeners directly, without following a redirect or using a proxy.
