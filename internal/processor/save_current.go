@@ -52,9 +52,10 @@ type saveLock struct {
 // result without an error means some input was gone, busy or changed and all
 // work was rolled back. Only a confirmed commit returns true.
 //
-// Both callbacks must use only this transaction and leave commit to the caller.
-// The first stages saves and any follow-up work. Only after every source is
-// held may the second delete and block the named hashes.
+// Both callbacks must use the supplied transaction for every write, including
+// follow-up jobs. Only writeIfCurrent may end the transaction. A busy source
+// can still undo the first callback's work before the second callback deletes
+// and blocks the named hashes. A commit error leaves the outcome uncertain.
 func writeIfCurrent(
 	ctx context.Context,
 	q *dao.Query,
