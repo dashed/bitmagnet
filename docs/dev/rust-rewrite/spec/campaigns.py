@@ -261,11 +261,13 @@ def from_spock_test(text, placed=None, seeds=None):
             ended, never = f"ok in {runs} runs, {actions}", report["missing_actions"]
         if placed and says_where:
             # The scratch copy expects ok. Only a failing run of this very test can locate the difference.
+            # drive_one asks for the whole sweep from zero, without --seed or --seed-start.
             seed = report["failed_seed"]
             covered, total = report["actions_covered"], report["actions_total"]
             if (driver(report) != placed or report["expected"] != "ok" or report["passed"] is not False
                     or not all(type(n) is int for n in (seed, runs, seeds, covered, total))
-                    or seed < 0 or not 1 <= runs <= seeds or not 0 <= covered <= total):
+                    or not 0 <= seed < seeds or not 1 <= runs <= seeds or not 0 <= covered <= total
+                    or (ended == "refused_enabled" and total == 0)):
                 raise NoVerdict(f"{placed}: no failing run of this test with `expect = ok;`")
             step, field = place(report["detail"])
             if not step:

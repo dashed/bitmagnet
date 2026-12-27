@@ -870,9 +870,19 @@ test ends_later {
             failed = report | {"expected": "ok", "passed": False}
             [(_, ended, _)] = campaigns.from_spock_test(json.dumps([failed]), placed, 300)
             self.assertEqual(ended, ends)
+            # Without any actions the initial state can still disagree, but no step can be enabled.
+            empty = json.dumps([failed | {"actions_total": 0, "missing_actions": []}])
+            if actual == "diverges":
+                [(_, ended, _)] = campaigns.from_spock_test(empty, placed, 300)
+                self.assertEqual(ended, ends)
+            else:
+                with self.subTest(actual=actual, total=0), self.assertRaisesRegex(
+                        campaigns.NoVerdict, "no failing run of this test"):
+                    list(campaigns.from_spock_test(empty, placed, 300))
             for change in ({"spec": "other.spock"}, {"name": "other"}, {"expected": actual},
                            {"passed": True}, {"failed_seed": None}, {"failed_seed": False}, {"failed_seed": ""},
-                           {"failed_seed": -1}, {"seeds_run": 0}, {"seeds_run": 301}, {"seeds_run": True},
+                           {"failed_seed": -1}, {"failed_seed": 300}, {"seeds_run": 0}, {"seeds_run": 301},
+                           {"seeds_run": True},
                            {"seeds_run": 1.5}, {"actions_covered": -1}, {"actions_covered": 8},
                            {"actions_total": True}, {"actions_covered": []}):
                 with self.subTest(actual=actual, change=change), self.assertRaisesRegex(
