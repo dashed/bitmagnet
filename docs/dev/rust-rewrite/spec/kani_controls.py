@@ -38,6 +38,7 @@ PARSER = "bitmagnet-metainfo", "src/lib.rs", "proofs"
 VERIFIED = "bitmagnet-metainfo", "src/verified.rs", "verified::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
 COURSE = "bitmagnet-dht-crawler", "src/course.rs", "course::proofs"
+NODES_LEFT = "bitmagnet-dht-crawler", "src/node_query.rs", "node_query::proofs"
 CRAWLER_EXIT = "bitmagnet-dht-crawler", "src/pipeline_supervisor.rs", "pipeline_supervisor::exit_proofs"
 ERRORS = "bitmagnet-queue", "src/cleanup.rs", "cleanup::proofs"
 SWEEP = "bitmagnet-queue", "src/cleanup/sweep.rs", "cleanup::sweep::proofs"
@@ -659,6 +660,32 @@ CONTROLS = {
          ("            && !self.is_broken\n", "")),
         ("what is said twice is taken back", "what_is_said_twice_changes_nothing", "course == before",
          ("Self(self.0 | Self::bit(part))", "Self(self.0 ^ Self::bit(part))")),
+    ],
+    NODES_LEFT: [
+        ("an accepted node goes uncounted", "every_remaining_node_has_one_outcome",
+         "every successful offer counts",
+         ("self.counts.nodes_queued.one();",
+          "")),
+        ("an accepted prefix gives up on every later node", "every_remaining_node_has_one_outcome",
+         "an accepted prefix keeps its suffix",
+         ("return (self.count != 0).then_some(self);",
+          "return None;")),
+        ("the deadline forgets its suffix", "every_remaining_node_has_one_outcome",
+         "only a deadline charges the timed out suffix",
+         ("WentBack::TooLate => &self.counts.nodes_timed_out,",
+          "WentBack::TooLate => { self.count = 0; return None; }")),
+        ("a closed route forgets its suffix", "every_remaining_node_has_one_outcome",
+         "a closed route charges the whole suffix",
+         ("WentBack::Closed => &self.counts.nodes_closed_dropped,",
+          "WentBack::Closed => { self.count = 0; return None; }")),
+        ("the task drops the same suffix twice", "every_remaining_node_has_one_outcome",
+         "only an interrupted task drops the suffix",
+         ("reason.add(std::mem::take(&mut self.count));",
+          "reason.add(self.count);")),
+        ("a cancelled offer loses all remaining nodes", "every_remaining_node_has_one_outcome",
+         "only an interrupted task drops the suffix",
+         ("self.counts.nodes_task_dropped.add(self.count);",
+          "self.counts.nodes_task_dropped.add(0);")),
     ],
     CRAWLER_EXIT: [
         ("a crawler that failed tells the frame it ended well",
