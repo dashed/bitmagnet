@@ -36,6 +36,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT messages | [Requests that wait for a busy address leave the places of the workers to the others](#dht-busy-address) | L1, L2 | L3 | P2 |
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3, L4 | L5 | P0 |
 | DHT crawler | [A get-peers or scrape plan offers the returned nodes in order and has one final outcome for the requested hash](#node-answers) | L1, L5 | L5 | P1 |
+| DHT crawler | [For one answer, a successful offer counts one node and keeps just the rest. A deadline, closure or interruption accounts for all nodes still waiting, including the one being offered](#returned-nodes) | L5 | L5 | P1 |
 | DHT crawler | [The stages never wait for each other in a circle, and a node on its way back waits for a second at most](#crawler-queues) | L1, L2, L3, L4 | L5 | P1 |
 | DHT crawler | [Whatever budget and stages it is given, the split stays within the budget, each stage has at least one place and none more than its rate limit, and no other such split is faster](#stage-split) | L1, L5 | L5 | P2 |
 | DHT crawler | [If a budget is set, the crawler's three stages have the places that the split gives them, for the proportions 1 : 2 : 4](#stage-places) | L3 | L3 | P2 |
@@ -327,6 +328,25 @@ A get-peers or scrape plan offers the returned nodes in order and has one final 
 - **Way to L5:** Lean compares the translated Rust decisions with the specified action list. The translation by Charon and Aeneas is trusted.
 - **Done when:** CI reproduces the translation, checks the seven theorems with Lean and refuses the planted changes to the decisions.
 - **Depends on:** [#227](https://github.com/dashed/bitmagnet/issues/227), crawler-stages, crawler-queues
+
+### returned-nodes
+
+For one answer, a successful offer counts one node and keeps just the rest. A deadline, closure or interruption accounts for all nodes still waiting, including the one being offered.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/node_query.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Ways around it:** The proof assumes that `send_back` starts with the right node count and passes on the queue result. Separate stage tests check the shared deadline for get-peers and scrape, and metadata delivery after the route closes for get-peers.
+- **Now:** L5. After the last success or a refusal there is no more to offer. Dropping a task with work left counts only the nodes that still await an outcome.
+- **Evidence:** `harness bitmagnet_dht_crawler::node_query::proofs::every_remaining_node_has_one_outcome`
+- **Proven:** One offer leaves a shorter suffix exactly when it succeeds with more nodes to send. A refusal or drop charges the correct count once to its own reason. (`harness bitmagnet_dht_crawler::node_query::proofs::every_remaining_node_has_one_outcome`)
+- **Refused:** 6 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
+- **About the controls:** Six changes omit a successful offer from the count, discard the rest after a success, lose the suffix at the deadline or at closure, count it twice or forget it on cancellation.
+- **Bounds:** One step for any nonempty answer length up to `usize::MAX` and any shorter accepted prefix. The counts start with this answer alone and have no concurrent writers. Kani uses an unwind bound of three.
+- **Missing:** This proof does not cover which nodes arrive, delivery, the deadline clock or totals over multiple answers. For recursion to end, new work must be finite, time must advance and tasks must run or be dropped.
+- **Architecture:** Use one decision on the remaining nodes for both stages.
+- **Way to L5:** Kani checks the production decision and its drop handler against a partition of the answer before and after dropping any remaining work.
+- **Done when:** All seven cases must be reached, including a final success and a drop after a successful offer. Each of the six changes must fail at its predicted assertion.
+- **Depends on:** node-answers, crawler-stages, crawler-queues
 
 ### crawler-queues
 

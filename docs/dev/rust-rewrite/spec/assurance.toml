@@ -456,6 +456,29 @@ where = "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/node_query.rs::send_back"
 watched = ["planted/node-answers.toml: the recursive nodes still waiting at the deadline disappear from the counts"]
 
 [[guarantee]]
+id = "returned-nodes"
+part = "DHT crawler"
+promise = "For one answer, a successful offer counts one node and keeps just the rest. A deadline, closure or interruption accounts for all nodes still waiting, including the one being offered"
+owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/node_query.rs"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [5]
+evidence = ["harness bitmagnet_dht_crawler::node_query::proofs::every_remaining_node_has_one_outcome"]
+planted = ["kani_controls.py"]
+state = "After the last success or a refusal there is no more to offer. Dropping a task with work left counts only the nodes that still await an outcome."
+controls = "Six changes omit a successful offer from the count, discard the rest after a success, lose the suffix at the deadline or at closure, count it twice or forget it on cancellation."
+bounds = "One step for any nonempty answer length up to `usize::MAX` and any shorter accepted prefix. The counts start with this answer alone and have no concurrent writers. Kani uses an unwind bound of three."
+bypasses = "The proof assumes that `send_back` starts with the right node count and passes on the queue result. Separate stage tests check the shared deadline for get-peers and scrape, and metadata delivery after the route closes for get-peers."
+missing = "This proof does not cover which nodes arrive, delivery, the deadline clock or totals over multiple answers. For recursion to end, new work must be finite, time must advance and tasks must run or be dropped."
+change = "Use one decision on the remaining nodes for both stages."
+technique = "Kani checks the production decision and its drop handler against a partition of the answer before and after dropping any remaining work."
+accept = "All seven cases must be reached, including a final success and a drop after a successful offer. Each of the six changes must fail at its predicted assertion."
+priority = "P1"
+target = 5
+needs = ["node-answers", "crawler-stages", "crawler-queues"]
+[guarantee.states]
+"harness bitmagnet_dht_crawler::node_query::proofs::every_remaining_node_has_one_outcome" = "One offer leaves a shorter suffix exactly when it succeeds with more nodes to send. A refusal or drop charges the correct count once to its own reason."
+
+[[guarantee]]
 id = "crawler-queues"
 rules = ["crawler-queues"]
 part = "DHT crawler"
