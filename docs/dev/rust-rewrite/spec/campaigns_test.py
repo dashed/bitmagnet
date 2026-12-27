@@ -1647,7 +1647,11 @@ case "$*" in
   *private*typo*) printf 'error[E0425]: cannot find it\n --> src/lib.rs:1:9\n\n' >&2 ;;
   esac
   case "$code" in
-  *private*) echo 'error: could not compile `one` (lib test) due to 1 previous error' >&2; exit 101 ;;
+  *types*) printf 'warning: unused\n\nerror[E0308]: mismatched types\n --> src/lib.rs:1:2\n  | ^ expected `%s`, found `u8`\n\n' \
+      "${code#*types }" >&2 ;;
+  esac
+  case "$code" in
+  *private* | *types*) echo 'error: could not compile `one` (lib test) due to 1 previous error' >&2; exit 101 ;;
   *unnoticed*) ;;
   *served*) echo "$code" > "$server"; echo fine > "$program" ;;
   *) echo fine > "$server"; echo "$code" > "$program" ;;
@@ -1925,6 +1929,39 @@ esac
                          "two: public.f is another one since 3_new.sql")
         self.assertEqual(plant("two", _2_f=creates("f", "g"))[0], "2_f.sql creates 2 functions, and a bug needs one")
         self.assertIn("`fine` is 0 times in the code", plant("two", _2_f=creates("f", body="other"))[0])
+
+    def test_the_reason_may_be_below_the_headline_of_the_error(self):
+        """Which types don't match is only there. What the compiler says about something else is no reason."""
+        for refused, caught, said in (
+                ("expected `Hash`, found `u8`", (True, False),
+                 ("error[E0308]: mismatched types … expected `Hash`, found `u8`",
+                  "the compiler says something else: error[E0308]: mismatched types")),
+                ("unused", (False, False), ("the compiler says something else: error[E0308]: mismatched types",) * 2),
+                ("could not compile", (False, False),
+                 ("the compiler says something else: error[E0308]: mismatched types",) * 2)):
+            with self.subTest(refused):
+                _, _, rows, *_ = self.plant("types Hash", "types Name", catch=f'program = "p", refused = "{refused}"')
+                self.assertEqual([(row["caught"], row["said"]) for row in rows], list(zip(caught, said, strict=True)))
+
+    def test_a_type_mismatch_needs_the_predicted_label_on_each_error(self):
+        reason = "expected type parameter `H`, found type parameter `I`"
+        catch = planted_bugs.Refused("p", reason)
+        error = "error[E0308]: mismatched types\n"
+        label = f"  |   ^^^^^ {reason}\n"
+        other = error + label.replace("`I`", "`A`")
+
+        def check(stderr):
+            failed = mock.Mock(returncode=101, stderr=stderr)
+            with mock.patch.object(subprocess, "run", return_value=failed), contextlib.redirect_stdout(io.StringIO()):
+                return planted_bugs.refusal(catch, "", ".")
+
+        self.assertIn(reason, check((error + label) * 2))
+        for stderr in (other, other + f"4 | // {reason}\n", other + f"  = note: {reason}\n",
+                       error + f"warning: {reason}\n", error + "help: try another type\n" + label,
+                       error + label + other, error + label + label, "error[E0451]: private\n" + label,
+                       error + label.rstrip() + " or something else\n", "error: could not compile `one`\n", ""):
+            with self.subTest(stderr=stderr), self.assertRaises(planted_bugs.NotCaught):
+                check(stderr)
 
     def test_helpers(self):
         builds = r'printf "#!/bin/sh\necho \"$PWD${CI-, no CI}\"" > "$OUT"'

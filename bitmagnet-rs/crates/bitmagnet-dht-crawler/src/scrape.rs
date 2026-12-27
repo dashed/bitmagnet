@@ -9,14 +9,13 @@ use std::{future::ready, net::SocketAddr};
 use bitmagnet_dht::queue::{self, QueueInput, WayBack};
 use bitmagnet_dht::{
     DhtDiscoverySender, DhtInfoHashTriageRequest, DhtRuntimeClient, DhtScrapeReceiver,
-    GetPeersScrapeResult, Id20, KTable,
+    GetPeersScrapeResult, KTable, ScrapeBloomFilter,
 };
 #[cfg(test)]
-use bitmagnet_dht::{KTableCommand, RoutingNode};
+use bitmagnet_dht::{Id20, KTableCommand, RoutingNode};
+use bitmagnet_node_answers::{after_scrape, Becomes, Ends, Found, NoCounts};
 
-use crate::node_query::{
-    Asked, BoxFuture, NodeAnswer, NodeQuery, NodeQueryCounts, Probes, Question,
-};
+use crate::node_query::{BoxFuture, NodeQuery, NodeQueryCounts, Probes, Question};
 use crate::search::Search;
 use crate::stage::{
     self, as_usize, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed, Held, Rest,
@@ -404,6 +403,13 @@ struct ScrapeStage {
     peer_values_ignored: Arc<Counter>,
 }
 
+/// Only the number of peer addresses survives the projection of a scrape response.
+struct Counts {
+    seeders_bloom: ScrapeBloomFilter,
+    peers_bloom: ScrapeBloomFilter,
+    ignored: usize,
+}
+
 impl Stage for ScrapeStage {
     type At = queue::Scrape;
     type Input = DhtInfoHashTriageRequest;
@@ -411,20 +417,39 @@ impl Stage for ScrapeStage {
     type Reason = Why;
 
     async fn work(&self, request: Self::Input, held: &mut Held<Self>) -> Rest<Why> {
-        let answer = match self.node.ask(&request, held).await {
-            Asked::Answer(answer) => answer,
-            Asked::NoAnswer => return Rest::Leave(Why::NoAnswer),
-            Asked::NotSent => return Rest::Leave(Why::NotSent),
-            Asked::Stopped => return Rest::GivenUp,
+        let reply = self
+            .node
+            .ask(&request, held, |r| {
+                (
+                    r.id,
+                    r.nodes,
+                    Counts {
+                        seeders_bloom: r.seeders_bloom,
+                        peers_bloom: r.peers_bloom,
+                        ignored: r.values.len(),
+                    },
+                )
+            })
+            .await;
+        let Ends { nodes, becomes } = after_scrape(reply.question, reply.asked);
+        let Found {
+            hash,
+            node,
+            knows: counts,
+        } = match becomes {
+            Becomes::GoesOn(found) => found,
+            Becomes::Leaves(NoCounts::NoAnswer) => return Rest::Leave(Why::NoAnswer),
+            Becomes::Leaves(NoCounts::NotSent) => return Rest::Leave(Why::NotSent),
+            Becomes::IsGivenUp => return Rest::GivenUp,
         };
-        self.peer_values_ignored.add(answer.values.len());
+        self.peer_values_ignored.add(counts.ignored);
         let found = held.found(DhtPersistSourceRequest {
-            info_hash: request.info_hash,
-            source_node_addr: request.source_node_addr,
-            seeders_bloom: answer.seeders_bloom,
-            peers_bloom: answer.peers_bloom,
+            info_hash: hash,
+            source_node_addr: node,
+            seeders_bloom: counts.seeders_bloom,
+            peers_bloom: counts.peers_bloom,
         });
-        self.node.send_back(answer.nodes, held).await;
+        self.node.send_back(nodes, held).await;
         Rest::GoOn(found)
     }
 
@@ -433,12 +458,6 @@ impl Stage for ScrapeStage {
             before(request.clone()).await;
         }
         Handed::to(&self.persist_source, request).await
-    }
-}
-
-impl NodeAnswer for GetPeersScrapeResult {
-    fn id(&self) -> Id20 {
-        self.id
     }
 }
 
@@ -453,7 +472,7 @@ mod tests {
 
     use bitmagnet_dht::{
         dht_discovery_channel, dht_scrape_channel, DhtAddressBusy, DhtDiscoveryReceiver,
-        DhtScrapeInput, KTableNodeOption, ScrapeBloomFilter,
+        DhtScrapeInput, KTableNodeOption,
     };
     use tokio::sync::{oneshot, Semaphore};
 
@@ -779,9 +798,8 @@ mod tests {
                     ready(())
                 },
                 move |command| {
-                    assert!(matches!(command, KTableCommand::PutNode { .. }));
                     observed_commands.lock().unwrap().push(command.clone());
-                    command_events.lock().unwrap().push("put_node");
+                    command_events.lock().unwrap().push("table");
                 },
             )
             .await,
@@ -792,9 +810,17 @@ mod tests {
             assert_eq!(discovery_receiver.recv().await, Some(*expected));
         }
         assert_eq!(persist_receiver.recv().await, Some(expected_source));
+        assert!(
+            commands
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|command| matches!(command, KTableCommand::PutNode { .. })),
+            "a scrape only updates the responding node"
+        );
         assert_eq!(
             *events.lock().unwrap(),
-            vec!["put_node", "reserve:0", "reserve:1", "reserve:2", "persist"]
+            vec!["table", "reserve:0", "reserve:1", "reserve:2", "persist"]
         );
         assert_eq!(
             *commands.lock().unwrap(),
@@ -854,7 +880,11 @@ mod tests {
         tokio::time::advance(RECURSIVE_FANOUT_TIMEOUT).await;
         assert_eq!(run.await.unwrap(), DhtScrapeWorkerExit::InputClosed);
         assert_eq!(discovery_receiver.recv().await, Some(node(1)));
-        assert_eq!(stats.snapshot().recursive_nodes_timed_out_dropped, 2);
+        assert_eq!(
+            stats.snapshot().recursive_nodes_timed_out_dropped,
+            2,
+            "the deadline accounts for every node still waiting"
+        );
         assert_eq!(
             persist_receiver.recv().await,
             Some(DhtPersistSourceRequest {

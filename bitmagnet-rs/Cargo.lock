@@ -1057,6 +1057,7 @@ dependencies = [
  "bitmagnet-metadata-rules",
  "bitmagnet-metainfo",
  "bitmagnet-model",
+ "bitmagnet-node-answers",
  "bitmagnet-queue",
  "bitmagnet-save-plan",
  "bitmagnet-stage-ledger",
@@ -1318,6 +1319,10 @@ dependencies = [
  "thiserror 2.0.18",
  "zstd",
 ]
+
+[[package]]
+name = "bitmagnet-node-answers"
+version = "0.1.0"
 
 [[package]]
 name = "bitmagnet-parquet"

@@ -2405,6 +2405,14 @@ proof bitmagnet_metadata_rules.what_a_busy_peer_has_is_saved                  Cl
 proof bitmagnet_metadata_rules.what_one_peer_has_is_saved                     Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.without_metadata_all_have_had_their_turns      Classical.choice, Quot.sound, propext
 
+proof bitmagnet_node_answers.a_hash_ends_once_and_last            Classical.choice, Quot.sound, propext
+proof bitmagnet_node_answers.each_named_node_goes_back            Classical.choice, Quot.sound, propext
+proof bitmagnet_node_answers.get_peers_does_exactly_this          Classical.choice, Quot.sound, propext
+proof bitmagnet_node_answers.it_is_about_what_was_asked           Classical.choice, Quot.sound, propext
+proof bitmagnet_node_answers.only_an_answer_goes_on               Classical.choice, Quot.sound, propext
+proof bitmagnet_node_answers.only_silence_is_held_against_a_node  Classical.choice, Quot.sound, propext
+proof bitmagnet_node_answers.scrape_does_exactly_this             Classical.choice, Quot.sound, propext
+
 proof bitmagnet_query_ids.a_query_is_refused_only_if_each_id_is_taken   Classical.choice, Quot.sound, propext
 proof bitmagnet_query_ids.an_id_is_free_after_its_rest                  Classical.choice, Quot.sound, propext
 proof bitmagnet_query_ids.an_id_is_given_out_again_only_after_its_rest  Classical.choice, Quot.sound, propext

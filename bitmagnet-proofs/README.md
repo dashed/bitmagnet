@@ -14,6 +14,7 @@ compare them with the code. `BatchPlan` uses one of those definitions as its spe
 | `bitmagnet-lock-order`        | Transactions that take their locks in this order never wait for each other in a circle                     | [`LockOrder`](LockOrder) ([below](#the-order-of-the-locks))                |
 | `bitmagnet-metadata-exchange` | Metadata from a peer is the pieces that it sent, in order, for the torrent that it was asked for           | [`MetadataExchange`](MetadataExchange) ([below](#metadata-from-a-peer))    |
 | `bitmagnet-metadata-rules`    | A torrent is saved exactly if it keeps the rules, and each peer is asked once, until one has the metadata  | [`MetadataRules`](MetadataRules) ([below](#which-metadata-is-saved))       |
+| `bitmagnet-node-answers`      | The plan for a node reply keeps the recursive nodes in order and chooses one outcome for the hash          | [`NodeAnswers`](NodeAnswers) ([below](#what-follows-from-an-answer))       |
 | `bitmagnet-query-ids`         | An ID belongs to one open query at a time, and only the first answer to it counts                          | [`QueryIds`](QueryIds) ([below](#the-ids-of-the-open-queries))             |
 | `bitmagnet-routing-tree`      | The tree is the set of the IDs that were admitted and not dropped, and answers like that set               | [`RoutingTree`](RoutingTree) ([below](#the-routing-tree))                  |
 | `bitmagnet-save-plan`         | Which finds of a batch are saved: each torrent once, under its own name, and none is lost                  | [`SavePlan`](SavePlan) ([below](#which-finds-of-a-batch-are-saved))        |
@@ -425,6 +426,39 @@ that the specification itself gives each torrent exactly one end, and that some 
 
 The planted bugs are those of [`metadata-rules.toml`](../docs/dev/rust-rewrite/spec/planted/metadata-rules.toml), see
 [above](#planted-bugs). The promises that the list names are false for the bug here too.
+
+## What follows from an answer
+
+The crawler asks who has a torrent (get-peers) or how many have it (scrape).
+`bitmagnet-node-answers` takes the question and one outcome, including a refusal to send or a stop.
+`Spec.lean` lists the planned table response to the node, the recursive nodes to offer and one outcome
+for the hash. It specifies that order independently of the Rust code. The hash and node ID have distinct
+type parameters. The crawler wraps the responding ID in `Respondent` on entry to these decisions.
+
+`Promises.lean` reads the results of `learns` and the stage decision as a single plan.
+The theorems quantify over the question and outcome.
+
+| Promise                                                                                                    | Theorem                                                   |
+| ---------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| 1. The decisions return the specified plan without a panic.                                                | `get_peers_does_exactly_this`, `scrape_does_exactly_this` |
+| 2. It is about the hash and the node of the question.                                                      | `it_is_about_what_was_asked`                              |
+| 3. The hash ends once: it goes on, leaves for a reason, or is given up because of a stop. That comes last. | `a_hash_ends_once_and_last`                               |
+| 4. The plan offers exactly the named nodes, in order and with duplicates.                                  | `each_named_node_goes_back`                               |
+| 5. A hash goes on only with an answer, and with what the answer said. Get-peers needs a peer.              | `only_an_answer_goes_on`                                  |
+| 6. A node counts as silent exactly if it was asked and didn't answer.                                      | `only_silence_is_held_against_a_node`                     |
+
+In `bitmagnet-dht-crawler`, `node_query.rs` uses `learns` on the same reply it passes on for
+`get_peers.rs` or `scrape.rs` to decide. A successful get-peers result carries peer values.
+Scrape carries the two bloom filters and a count of the ignored values. It cannot pass on their addresses.
+
+The caller still has to supply the right question, translate replies and carry out the plan. For example,
+it records a find before waiting for room to return nodes, and submits `PutHash` only after that wait
+on the get-peers path. These effects, queue delivery, cancellation during a wait and the limits on fan-out
+are outside these proofs. The recursive send uses one deadline for the whole answer. Quiescence also needs
+a finite supply of new work, the clock to advance and the tasks to run or be dropped.
+
+The planted bugs are those of [`node-answers.toml`](../docs/dev/rust-rewrite/spec/planted/node-answers.toml), see
+[above](#planted-bugs).
 
 ## The routing tree
 

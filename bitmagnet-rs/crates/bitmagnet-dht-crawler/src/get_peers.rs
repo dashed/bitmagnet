@@ -7,17 +7,16 @@ use std::sync::Arc;
 use std::{future::ready, net::SocketAddr};
 
 use bitmagnet_dht::queue::{self, QueueInput, WayBack};
-#[cfg(test)]
-use bitmagnet_dht::RoutingNode;
 use bitmagnet_dht::{
     DhtDiscoverySender, DhtGetPeersReceiver, DhtInfoHashTriageRequest, DhtLookupEnd,
-    DhtRuntimeClient, GetPeersResult, Id20, KTable, KTableCommand, KTableHashPeer,
+    DhtRuntimeClient, GetPeersResult, KTable, KTableCommand, KTableHashPeer,
 };
+#[cfg(test)]
+use bitmagnet_dht::{Id20, RoutingNode};
+use bitmagnet_node_answers::{after_get_peers, Becomes, Ends, Found, NoPeer};
 
 use crate::lookup_end::{EndsLookup, Lookups};
-use crate::node_query::{
-    Asked, BoxFuture, NodeAnswer, NodeQuery, NodeQueryCounts, Probes, Question,
-};
+use crate::node_query::{BoxFuture, NodeQuery, NodeQueryCounts, Probes, Question};
 use crate::search::Search;
 use crate::stage::{
     self, as_usize, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed, Held, Rest,
@@ -448,30 +447,37 @@ impl EndsLookup for Why {
 
 impl GetPeersStage {
     async fn look_up(&self, request: DhtInfoHashTriageRequest, held: &mut Held<Self>) -> Rest<Why> {
-        let GetPeersResult { nodes, values, .. } = match self.node.ask(&request, held).await {
-            Asked::Answer(answer) => answer,
-            Asked::NoAnswer => return Rest::Leave(Why::NoAnswer),
-            Asked::NotSent => return Rest::Leave(Why::NotSent),
-            Asked::Stopped => return Rest::GivenUp,
+        let reply = self
+            .node
+            .ask(&request, held, |r| (r.id, r.nodes, r.values))
+            .await;
+        let Ends { nodes, becomes } = after_get_peers(reply.question, reply.asked);
+        let Found {
+            hash,
+            node,
+            knows: values,
+        } = match becomes {
+            Becomes::GoesOn(found) => found,
+            Becomes::Leaves(NoPeer::NoPeers) => {
+                self.answers.without_peers.one();
+                self.node.send_back(nodes, held).await;
+                return Rest::Leave(Why::NoPeers);
+            }
+            Becomes::Leaves(NoPeer::NoAnswer) => return Rest::Leave(Why::NoAnswer),
+            Becomes::Leaves(NoPeer::NotSent) => return Rest::Leave(Why::NotSent),
+            Becomes::IsGivenUp => return Rest::GivenUp,
         };
-        if values.is_empty() {
-            self.answers.without_peers.one();
-            self.node.send_back(nodes, held).await;
-            return Rest::Leave(Why::NoPeers);
-        }
         self.answers.with_peers.one();
         self.answers.peer_values.add(values.len());
         let peers = values.iter().map(|&addr| KTableHashPeer { addr }).collect();
         let found = held.found(DhtMetaInfoRequest {
-            info_hash: request.info_hash,
-            source_node_addr: request.source_node_addr,
+            info_hash: hash,
+            source_node_addr: node,
             peers: values,
         });
         self.node.send_back(nodes, held).await;
-        self.node.tell_table(KTableCommand::PutHash {
-            id: request.info_hash,
-            peers,
-        });
+        self.node
+            .tell_table(KTableCommand::PutHash { id: hash, peers });
         self.answers.put_hash_commands.one();
         Rest::GoOn(found)
     }
@@ -495,12 +501,6 @@ impl Stage for GetPeersStage {
             before(request.clone()).await;
         }
         Handed::to(&self.meta_info, request).await
-    }
-}
-
-impl NodeAnswer for GetPeersResult {
-    fn id(&self) -> Id20 {
-        self.id
     }
 }
 
@@ -848,14 +848,13 @@ mod tests {
 
         assert_eq!(discovery_receiver.recv().await, Some(nodes[0]));
         assert_eq!(discovery_receiver.recv().await, Some(nodes[1]));
+        let metadata = meta_receiver.recv().await.expect("a request for metadata");
         assert_eq!(
-            meta_receiver.recv().await,
-            Some(DhtMetaInfoRequest {
-                info_hash: req.info_hash,
-                source_node_addr: req.source_node_addr,
-                peers: peers.clone(),
-            })
+            metadata.info_hash, req.info_hash,
+            "metadata keeps the requested hash"
         );
+        assert_eq!(metadata.source_node_addr, req.source_node_addr);
+        assert_eq!(metadata.peers, peers);
         let commands = commands.lock().unwrap();
         assert_eq!(commands.len(), 2);
         assert_eq!(
@@ -932,7 +931,11 @@ mod tests {
         tokio::time::advance(RECURSIVE_FANOUT_TIMEOUT).await;
         assert_eq!(run.await.unwrap(), DhtGetPeersWorkerExit::InputClosed);
         assert_eq!(discovery_receiver.recv().await, Some(node(1)));
-        assert_eq!(stats.snapshot().recursive_nodes_timed_out_dropped, 2);
+        assert_eq!(
+            stats.snapshot().recursive_nodes_timed_out_dropped,
+            2,
+            "the deadline accounts for every node still waiting"
+        );
         assert_eq!(stats.snapshot().put_hash_commands, 1);
         assert_eq!(meta_receiver.recv().await.unwrap().peers, vec![ipv4(60)]);
     }

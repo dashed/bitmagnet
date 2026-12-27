@@ -15,6 +15,7 @@ bitmagnet-metadata-exchange = { path = "../bitmagnet-metadata-exchange" }
 bitmagnet-metadata-rules = { path = "../bitmagnet-metadata-rules" }
 bitmagnet-metainfo = { path = "../bitmagnet-metainfo" }
 bitmagnet-model = { path = "../bitmagnet-model" }
+bitmagnet-node-answers = { path = "../bitmagnet-node-answers" }
 bitmagnet-queue = { path = "../bitmagnet-queue" }
 bitmagnet-save-plan = { path = "../bitmagnet-save-plan" }
 bitmagnet-stage-ledger = { path = "../bitmagnet-stage-ledger" }
