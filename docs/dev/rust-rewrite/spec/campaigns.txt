@@ -2068,6 +2068,8 @@ test changes_pg::tags_change_on_all_torrents_or_on_none                 ok
 test changes_pg::two_that_set_the_tags_leave_those_of_one               ok
 test changes_pg::a_tag_is_taken_away_beside_a_deletion                 ok
 test changes_pg::tags_are_added_beside_a_request_that_sets_them        ok
+test changes_pg::tags::the_scoped_tag_changes_match_go  ok
+test changes_pg::tags::a_refused_replacement_keeps_the_old_tags  ok
 test changes_pg::a_reprocess_leaves_a_job_that_is_due_for_each_torrent  ok
 test changes_pg::a_job_says_where_to_look                               ok
 test changes_pg::a_repeated_request_queues_one_batch                    ok
