@@ -41,9 +41,25 @@ pub(crate) struct Contents {
     pub(crate) suggestions: Option<Vec<String>>,
 }
 
+/// Interrupt just the search RPCs. The path index still reports that it is healthy.
+#[derive(Clone, Copy)]
+pub(super) enum Failure {
+    Paths,
+    Both,
+    PathsThenTimeout,
+}
+
+#[derive(Default)]
+struct Searches {
+    failure: Option<Failure>,
+    paths: u32,
+    files: u32,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Indexes {
     contents: Arc<Mutex<Contents>>,
+    calls: Arc<Mutex<Searches>>,
 }
 
 impl Indexes {
@@ -60,6 +76,23 @@ impl Indexes {
 
     pub(crate) fn contain(&self, contents: Contents) {
         *self.contents() = contents;
+    }
+
+    fn calls(&self) -> MutexGuard<'_, Searches> {
+        self.calls.lock().expect("no panic")
+    }
+
+    pub(super) fn answer_with(&self, failure: Option<Failure>) {
+        *self.calls() = Searches {
+            failure,
+            ..Searches::default()
+        };
+    }
+
+    /// Calls to find candidates and to search files, excluding the concurrent count.
+    pub(super) fn searches(&self) -> (u32, u32) {
+        let calls = self.calls();
+        (calls.paths, calls.files)
     }
 
     fn contents(&self) -> MutexGuard<'_, Contents> {
@@ -143,6 +176,13 @@ impl PathSearchService for Indexes {
         &self,
         asked: Request<PathCandidatesRequest>,
     ) -> Reply<PathCandidatesResponse> {
+        {
+            let mut calls = self.calls();
+            calls.paths += 1;
+            if calls.failure.is_some() {
+                return Err(Status::unavailable("no path index"));
+            }
+        }
         let text = asked.into_inner().query.trim().to_lowercase();
         let contents = self.contents();
         // Not in the order of the database.
@@ -192,6 +232,17 @@ impl PathSearchService for Indexes {
 #[tonic::async_trait]
 impl FileSearchService for Indexes {
     async fn search_files(&self, asked: Request<SearchFilesRequest>) -> Reply<SearchFilesResponse> {
+        {
+            let mut calls = self.calls();
+            calls.files += 1;
+            match calls.failure {
+                Some(Failure::Both) => return Err(Status::unavailable("no file index")),
+                Some(Failure::PathsThenTimeout) => {
+                    return Err(Status::deadline_exceeded("too late"))
+                }
+                _ => {}
+            }
+        }
         let asked = asked.into_inner();
         let limit = asked.pagination.unwrap_or_default().limit;
         let limit = usize::try_from(limit).expect("a few");

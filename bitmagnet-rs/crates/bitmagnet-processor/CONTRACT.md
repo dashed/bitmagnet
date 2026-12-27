@@ -1993,14 +1993,13 @@ torrent at once, but its hash waited in memory for a flush, for up to five minut
 - If the settle failed after the deletion, the job ran again, missed the torrent, and failed.
 
 **The rule.** The transaction that deletes a torrent also writes its hash into the filter. Both
-happen or neither. `block` in `bitmagnet-blocking` is the only code that writes the filter.
-It is the last thing that the transaction does before its commit:
+happen or neither. `block` in `bitmagnet-blocking` owns the filter update.
 
-1. It takes the advisory lock that Go's manager takes. The lock is the last one of the transaction,
-   because Go deletes its torrents first too. The other way round, the two could wait for each other.
+1. It takes the advisory lock that Go's manager takes, after deleting the torrents.
+   Taking the locks in the other order could make the two wait for each other.
 2. In a later statement it reads the parts of the large object that the hashes touch. A statement that
    waits for the lock and reads as well would read the filter as it was before the wait.
-3. It writes them, and commits.
+3. It writes them.
 
 A filter is 25 MB, and a hash touches about six of its pages of 2 kB. The result is byte for byte what
 Go's `Add` makes of the whole filter, for the same random numbers. A first filter is created whole.
@@ -2050,7 +2049,9 @@ wait longer for it. The `op` of a flush that ran out of time, which was `other`,
 
 - The filter forgets. It has a fixed size, and each new hash lowers a few cells of others. Go's has the
   same parameters, and both have to agree on them.
-- A torrent that is saved in the moment in which its hash is blocked stays, though it is blocked.
+- The Rust crawler checks the filter again after writing the torrents. A direct Rust deletion
+  also checks for a concurrent save under the lock. Go and other writers can still restore a blocked
+  row. See `blocked_while_saving.spock`.
 - Go still keeps hashes in memory. What Go deletes can still be lost.
 
 **How it is checked.**

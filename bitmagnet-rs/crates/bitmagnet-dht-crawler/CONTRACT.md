@@ -174,7 +174,8 @@ can inject an alternate clock.
 
 ### Blocked torrents
 
-`PgBlockedTorrents` implements `DhtInfoHashBlockFilter` and `DhtInfoHashBlocker`
+`PgBlockedTorrents` implements `DhtInfoHashBlockFilter`, `DhtInfoHashBlocker`
+and `DhtOtherNameMarker`
 on the filter that Go and the `process_torrent` worker write
 ([#34](https://github.com/dashed/bitmagnet/issues/34)). It keeps nothing in
 memory.
@@ -183,10 +184,12 @@ memory.
   and returns the hashes that are not blocked, in their order. So it knows a hash
   as soon as the transaction that blocked it is committed. Go's crawler reads the
   whole filter every five minutes and learns of it then.
-- To block a torrent that we don't want, it calls `delete_and_block`, which
+- To block rejected metadata, it calls `delete_and_block`, which
   has committed when it returns. Go hands the hash to its manager, which keeps it
   in memory until the next flush. So a stop has nothing to save, and a kill loses
   nothing.
+- For a second name it uses `block_other_name`. A separate bounded transaction
+  can add the requested mark to the filter. It never removes a torrent.
 
 The question has one time limit, for a connection and the answer: 60 seconds. After any
 error of the filter nobody can say which hashes are blocked, so it is always `NoAnswer`.
@@ -313,23 +316,29 @@ batcher, there is no separate output buffer.
 
 The stage itself has four steps:
 
-1. **Blocked torrents.** Somebody may have deleted and blocked a torrent under its
-   other hash, which the triage couldn't know. `DhtSaveFilter` asks the filter
-   for all hashes of each torrent and leaves out those of which one is blocked. The
-   hash that was asked for is blocked too, unless the database has the torrent: then
-   the filter is wrong, and blocking would delete it. If the filter can't be read,
-   nothing is left out.
-2. **Lookup.** It asks which v2 hashes of the batch the database has, in calls
+1. **Lookup.** It asks which v2 hashes of the batch the database has, in calls
    of up to 1,000 sorted hashes without repeats. The v2 index of the database is
    not unique, so one hash can have several rows. The smallest info hash counts
    then, while Go takes the row that happens to come last. After an unusable answer,
    or one with a hash that nobody asked for, that answer is thrown away and the
    remaining calls are left out. What is not known counts as new.
    While there is no answer at all, it asks the same again and the batch waits, as in
-   [triage](#public-rust-boundary). That goes for the filter of blocked torrents too:
-   nothing is saved of which nobody knows whether it is blocked.
-3. **Write.** The writer tries to save the batch, also when no torrent of it can
-   be saved. If that fails, the batch is tried again or halved, as below.
+   [triage](#public-rust-boundary).
+2. **Write.** The writer tries to save the batch, also when no torrent of it can
+   be saved. If that fails, the batch is tried again or halved, as below. In each try,
+   after writing the torrents and their sources and before queuing jobs, the writer
+   takes the shared filter lock. In a separate statement it asks the filter
+   for all hashes of each torrent. Somebody may have deleted and blocked one while the
+   batch was waiting, or under its other hash, which the triage couldn't know. If one is
+   blocked, the try is rolled back and the others go again without it. While the filter
+   can't be read, nothing is saved.
+3. **Blocked torrents.** The writer returns the hashes it left out. They count
+   as `blocked_dropped` and get no scrape. The stage also tries to block the requested
+   hash when the other name remains blocked. Only a genuine pair can qualify.
+   Under the exclusive filter lock a new transaction checks the filter and
+   looks for saved rows under either name. It only adds a missing mark if neither
+   row is there. Each requested hash gets at most one attempt in the batch,
+   which can fail or be interrupted after the writer returns.
 4. **Scrape.** Once the writer has said that a part is saved, its torrents go
    on to the next stage, in the order in which they came. After any other answer
    none does. Torrents that could not be planned go with the first part that is
@@ -370,7 +379,8 @@ known by then:
 
 | Where the batch was                                                 | Its torrents count as                                                                      |
 | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| filling up, or being looked up                                      | `shutdown_preplan_dropped`, without the blocked ones if they are known                     |
+| filling up, or looking up v2 hashes                                | `shutdown_preplan_dropped`                                                                 |
+| checking the other hashes after the writer answered                 | the answers already count, including `blocked_dropped` for torrents that were left out    |
 | being written, or waiting for the next try, and some may be saved   | `shutdown_write_abandoned`: they may be saved or not                                       |
 | waiting for the next try                                            | `shutdown_preplan_dropped`                                                                 |
 | saved, waiting for room at the scrapes                              | `projected_persisted`. Only the scrapes that are left count as `shutdown_scrape_abandoned` |

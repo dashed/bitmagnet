@@ -40,7 +40,9 @@ impl From<NotDeleted> for Stopped {
                 | BlockError::Commit(source)
                 | BlockError::Locked { source, .. }
                 | BlockError::Filter { source, .. } => source.into(),
-                BlockError::TimedOut(_) => Self::For(ChangeError::TimedOut),
+                BlockError::TimedOut(_) | BlockError::SavedAgain => {
+                    Self::For(ChangeError::TimedOut)
+                }
                 BlockError::Damaged(error) => sqlx::Error::Decode(error.into()).into(),
             },
         }

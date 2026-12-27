@@ -582,9 +582,12 @@ size below 2<sup>64</sup> and any tries.
 
 **Bounds and assumptions:**
 
-- **The database's answers are true.** `Honest` in `Promises.lean` says what that means, and promises 2 and 5 have it as
-  a condition: the answer is "saved" only if the try has saved its items, and if it has, the answer is "saved" or
-  "unknown". What an error means is decided in `save_error.rs`, which tests check, not Lean.
+- **The writer reports the outcome of the whole part.** Promises 2 and 5 assume `Honest` in `Promises.lean`.
+  A "saved" answer means the operation took effect. If it did, the answer is "saved" or "unknown".
+  Here "saved" applies to every item in a successful part. The crawler separately records blocked torrents
+  and sources without a torrent as left out. A successful part can therefore write no rows. The caller needs
+  the writer's list of omissions to tell which items were saved. The proof covers the loop. The database
+  tests check the omissions and the error classification in `save_error.rs`.
 - **The loop around it is written by hand**, in `Writing.lean`, whose head says what is assumed of the real one. The
   tests of `save_in_parts.rs` run that one.
 - **A database that is busy, or can't save anything, for ever holds the batch for ever.** Such tries don't count in
@@ -605,18 +608,26 @@ into the next statement.
 | 3. What is saved has the metadata of its name, and the database has it under no other name.    | `what_is_saved_is_right`                           |
 | 4. If all metadata is right, no find is lost: it is saved, or something that stands for it is. | `nothing_is_lost`                                  |
 | 5. Each row is in one chunk, in its place, and no chunk is empty or larger than the limit.     | `each_row_is_in_one_chunk`                         |
+| 6. The chunks keep the chosen names in order with the payload of each selected occurrence.     | `selected_rows_keep_their_payloads`                |
 
 **Bounds and assumptions:**
 
-- **The two loops are written by hand**, `verdicts` and `rowsFrom` in `Batch.lean`. In Rust they are where the metadata
-  and the rows are.
+- **The caller loops are written by hand** in `Batch.lean`. They follow `persist_torrent.rs`, `chunks.rs` and
+  `persist_source.rs`.
 - **What the database has under another name is only as true as the question before.** Someone else can save the
   same torrent under its other name between that question and the save. The database has no rule against it, see
   `torrent-two-names` in the matrix.
 - The first 20 bytes of two hashes of version 2 can be the same. Then both have the same name, and the one that came
   first is saved.
 - "Metadata of its name" compares hashes. That the hash was computed from the metadata is `crawler-metadata`.
-- `Names` alone also keeps the sources of a batch apart, in `persist_source.rs`. That use has no promise here.
+- `selected_rows_keep_their_payloads` composes the find and chunk decisions for a whole batch. A payload can
+  distinguish different occurrences of the same find. The caller must pass each chosen occurrence in order.
+  The theorem covers the plan before any exclusions by the writer. Making file and piece rows, binding
+  them to names, encoding job payloads and committing them need separate checks.
+- For scrapes, `keeps_the_first_scrape` uses the translated `Names::is_new`. For each 20-byte name, the selected
+  observations are exactly the first matching input, if any, with its payload. The caller must pass each observation
+  in order and keep both counts from the same one. Bloom filter estimates, conversion to SQL integers, binding
+  the arrays and writing the rows need their own checks. See `save_pg::sources` for the PostgreSQL comparison.
 
 The planted bugs are those of [`save-plan.toml`](../docs/dev/rust-rewrite/spec/planted/save-plan.toml), see
 [above](#planted-bugs).
