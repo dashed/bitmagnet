@@ -8,6 +8,8 @@
 #[cfg(kani)]
 mod proofs;
 
+use bitmagnet_job_plan::Consumer;
+
 use crate::process_torrent_pg::{
     ADMITTED_FLAGS_ON_PROCESS_TORRENT_CLAIM_SQL, ADMITTED_PROCESS_TORRENT_CLAIM_SQL,
     ORGANIC_PROCESS_TORRENT_CLAIM_SQL, SOLE_PROCESS_TORRENT_CLAIM_SQL,
@@ -78,6 +80,16 @@ impl ProcessTorrentAdmission {
                 organic_max_priority: None,
                 ..
             } => Self::FlagsOffOrOn,
+        }
+    }
+
+    /// Who can take a refused job after this claim. Use the admission of the
+    /// poll that took it, including when deciding how long to leave it alone.
+    #[must_use]
+    pub const fn consumer(self) -> Consumer {
+        match self {
+            Self::Sole => Consumer::Sole,
+            Self::FlagsOff | Self::FlagsOffOrOn | Self::Organic { .. } => Consumer::Shared,
         }
     }
 

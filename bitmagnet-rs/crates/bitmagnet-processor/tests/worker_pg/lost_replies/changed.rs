@@ -13,6 +13,9 @@ use crate::{
     stale,
 };
 
+#[path = "go.rs"]
+mod go;
+
 struct Run {
     parent: String,
     payload: Value,
@@ -219,20 +222,14 @@ async fn finish(run: &mut Run, pool: &PgPool, options: &PgConnectOptions) {
     second.kill().await;
 }
 
-async fn history(
-    url: &str,
-    options: &PgConnectOptions,
-    hashes: &[&str],
-    ends: (Fate, Fate),
-) -> Result<(Run, (Fate, Fate)), Refusal> {
-    let pool = connect().await;
-    deletes::seed_with_doomed(&pool).await;
+async fn seed(pool: &PgPool, hashes: &[&str]) -> Run {
+    deletes::seed_with_doomed(pool).await;
     // Rust drops repeats while building a job. Leave the Go-style raw request
     // intact until the worker reads it, including its order and repeated hash.
     let mut payload = serde_json::to_value(flags_on_params(hashes)).expect("an ordinary request");
     payload["InfoHashes"] = json!(hashes);
-    let parent = enqueue_raw_at(&pool, &payload.to_string(), 7).await;
-    let mut run = Run {
+    let parent = enqueue_raw_at(pool, &payload.to_string(), 7).await;
+    let run = Run {
         parent,
         payload,
         child: None,
@@ -241,6 +238,17 @@ async fn history(
         steps: Vec::new(),
     };
     assert_eq!(run.payload["InfoHashes"], json!(hashes));
+    run
+}
+
+async fn history(
+    url: &str,
+    options: &PgConnectOptions,
+    hashes: &[&str],
+    ends: (Fate, Fate),
+) -> Result<(Run, (Fate, Fate)), Refusal> {
+    let pool = connect().await;
+    let mut run = seed(&pool, hashes).await;
     let mut observer = Observer::start(url, TEST_DATABASE_NAME, process_torrent::TABLES)
         .await
         .expect("start recording");
@@ -296,13 +304,32 @@ fn model() -> Model<'static> {
     }
 }
 
+fn refuses(chart: &Model<'_>, steps: &[Value], n: usize, field: &str, bad: Value) {
+    let mut prefix = steps[..n].to_vec();
+    let step = &mut prefix[n - 1];
+    assert_ne!(step["state"][field], bad);
+    step["state"][field] = bad;
+    let name = steps[n - 1]["action"].as_str().expect("an action");
+    let refusal = chart
+        .allows(&prefix)
+        .expect_err("the model must refuse the change");
+    assert_eq!(refusal.reason(), format!("the model refuses {name}"));
+    assert!(
+        refusal
+            .shown()
+            .contains(&format!("line {n} (observation {n} of {n})")),
+        "{refusal}"
+    );
+}
+
 /// A permitted prefix alone cannot establish recovery. Check all ten rows and
 /// change a single observed fact at a time in the first generated schedule.
 fn replay(steps: &[Value], controls: bool) -> Result<(), Refusal> {
     if steps.len() != 10 || steps[9]["action"] != "Empty" {
         return Err(Refusal::new("an incomplete restart", json!(steps)));
     }
-    model().allows(steps)?;
+    let chart = model();
+    chart.allows(steps)?;
     if controls {
         for (n, field, bad) in [
             (3, "kind", json!("absent")),
@@ -311,21 +338,7 @@ fn replay(steps: &[Value], controls: bool) -> Result<(), Refusal> {
             (8, "kind", json!("ebook")),
             (9, "notes", json!(1)),
         ] {
-            let mut prefix = steps[..n].to_vec();
-            let step = &mut prefix[n - 1];
-            assert_ne!(step["state"][field], bad);
-            step["state"][field] = bad;
-            let name = steps[n - 1]["action"].as_str().expect("an action");
-            let refusal = model()
-                .allows(&prefix)
-                .expect_err("the model must refuse the change");
-            assert_eq!(refusal.reason(), format!("the model refuses {name}"));
-            assert!(
-                refusal
-                    .shown()
-                    .contains(&format!("line {n} (observation {n} of {n})")),
-                "{refusal}"
-            );
+            refuses(&chart, steps, n, field, bad);
         }
     }
     Ok(())

@@ -4,6 +4,10 @@
 //! exact disposable database name `bitmagnet_processor_writer_load_test` and
 //! explicit invocation with `--ignored --test-threads=1`.
 
+// The timed poll in stale::run_and_change needs more than the default 128
+// nested compiler queries to lay out the worker and its pending changes.
+#![recursion_limit = "256"]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::num::NonZeroUsize;
@@ -6474,11 +6478,16 @@ async fn torrents_that_a_sole_worker_cannot_reproduce_fail_once_and_alone() {
 /// [`HASH_UNKNOWN`] with 1,024 sources more than its one: past the loader's
 /// per-torrent bound, which refuses the whole load.
 async fn seed_too_many_sources(pool: &PgPool) {
+    seed_extra_sources(pool, HASH_UNKNOWN, 1_024).await;
+}
+
+async fn seed_extra_sources(pool: &PgPool, hash: &str, extra: i32) {
     sqlx::query(
         "INSERT INTO torrent_sources (key, name, created_at, updated_at) \
          SELECT 'synthetic-' || n, 'Synthetic ' || n, NOW(), NOW() \
-         FROM generate_series(1, 1024) AS n ON CONFLICT DO NOTHING",
+         FROM generate_series(1, $1::integer) AS n ON CONFLICT DO NOTHING",
     )
+    .bind(extra)
     .execute(pool)
     .await
     .expect("seed sources");
@@ -6486,9 +6495,10 @@ async fn seed_too_many_sources(pool: &PgPool) {
         "INSERT INTO torrents_torrent_sources \
          (source, info_hash, seeders, leechers, created_at, updated_at) \
          SELECT 'synthetic-' || n, decode($1, 'hex'), 1, 1, NOW(), NOW() \
-         FROM generate_series(1, 1024) AS n",
+         FROM generate_series(1, $2::integer) AS n",
     )
-    .bind(HASH_UNKNOWN)
+    .bind(hash)
+    .bind(extra)
     .execute(pool)
     .await
     .expect("seed torrent sources");

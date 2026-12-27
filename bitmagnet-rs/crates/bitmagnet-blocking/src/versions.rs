@@ -10,14 +10,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use bitmagnet_db::place::{After, Claim, Deletions, Films, Filter, Hints, Place};
+use bitmagnet_db::place::{After, Claim, Deletions, Films, Hints, Place};
 use bitmagnet_db::{BoundedError, Commit, OpenTransaction, Write};
 use bitmagnet_model::InfoHash;
 use bitmagnet_unchanged::{Hash, Held, Hold, Next, Rounds, Version};
 use sqlx::{PgConnection, PgPool, Row};
 use tokio::time::Instant;
 
-use crate::filter::{block, BlockError};
+use crate::deletion::statement::delete_held;
+use crate::filter::{BlockError, Limits};
 
 /// Nothing that is written here takes nearly as long. It ends a transaction whose program is stuck,
 /// or whose connection is.
@@ -124,29 +125,17 @@ where
     /// and commits. A torrent of which someone is writing a source right now counts
     /// as changed.
     pub async fn commit(self) -> Result<Written, BlockError> {
-        let deleted = self
-            .0
-            .step(Deletions, async |mut transaction, mut held: Written| {
-                let busy = lock_sources(&mut transaction, &held.deleted)
-                    .await
-                    .map_err(BlockError::Hold)?;
-                held.deleted.retain(|info_hash| !busy.contains(info_hash));
-                held.scraped = busy.len();
-                held.changed.extend(busy);
-                delete_held(&mut transaction, &held.deleted).await?;
-                Ok::<_, BlockError>(held)
-            });
-        let blocked = deleted.await?.step(Filter, async |mut transaction, held| {
-            if !held.deleted.is_empty() {
-                sqlx::raw_sql(NO_LIMITS_SQL)
-                    .execute(&mut *transaction)
-                    .await
-                    .map_err(BlockError::delete)?;
-                block(transaction, &held.deleted.iter().copied().collect()).await?;
-            }
-            Ok::<_, BlockError>(held)
+        let deleted = delete_held(self.0, async |transaction, mut held: Written| {
+            let busy = lock_sources(transaction, &held.deleted)
+                .await
+                .map_err(BlockError::Hold)?;
+            held.deleted.retain(|info_hash| !busy.contains(info_hash));
+            held.scraped = busy.len();
+            held.changed.extend(busy);
+            Ok::<_, BlockError>((held.deleted.iter().copied().collect(), held))
         });
-        match blocked.await?.commit().await {
+        let blocked = deleted.await?.block(Limits::Filter).await?;
+        match blocked.commit().await {
             Commit::Done(written) => Ok(written),
             // Whoever tries again compares the versions again, so it needs no answer to which of
             // the two it was.
@@ -220,19 +209,11 @@ const fn lock_sql(hold: Hold) -> LockSql {
     }
 }
 
-/// Whoever has set a limit for the session keeps it.
-const LOCK_LIMIT_SQL: &str = "SELECT pg_catalog.set_config('lock_timeout', '5s', true) \
-     WHERE pg_catalog.current_setting('lock_timeout') = '0'";
 const LOCK_SOURCES_SQL: &str = "SELECT info_hash, source FROM public.torrents_torrent_sources \
      WHERE info_hash = ANY($1::bytea[]) ORDER BY info_hash, source FOR UPDATE SKIP LOCKED";
 const OTHER_SOURCES_SQL: &str = "SELECT DISTINCT info_hash FROM public.torrents_torrent_sources \
      WHERE info_hash = ANY($1::bytea[]) \
      AND (info_hash, source) NOT IN (SELECT * FROM unnest($2::bytea[], $3::text[]))";
-/// [`Write`] gives a statement, and the wait for the next one, all the time that is left. That is too
-/// long for whoever has the filter's lock. Without limits, [`block`] sets its own, also if the session
-/// has others.
-const NO_LIMITS_SQL: &str =
-    "SET LOCAL statement_timeout = 0; SET LOCAL idle_in_transaction_session_timeout = 0";
 
 /// The current version of each of these torrents that exists.
 pub async fn input_versions(
@@ -320,23 +301,6 @@ pub(crate) async fn lock_sources(
         .iter()
         .map(info_hash)
         .collect()
-}
-
-/// Deletes torrents that are locked `FOR UPDATE`, and their sources by [`lock_sources`].
-pub(crate) async fn delete_held(
-    transaction: &mut PgConnection,
-    info_hashes: &[InfoHash],
-) -> Result<(), BlockError> {
-    if info_hashes.is_empty() {
-        return Ok(());
-    }
-    // Nobody has anything that goes with these torrents. If that is ever wrong, it doesn't wait for
-    // long.
-    sqlx::query(LOCK_LIMIT_SQL)
-        .execute(&mut *transaction)
-        .await
-        .map_err(BlockError::delete)?;
-    crate::deletion::delete(transaction, info_hashes).await
 }
 
 /// Locks what it can of these torrents, and returns the versions of the rows that it holds.
