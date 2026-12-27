@@ -69,6 +69,15 @@ struct Serve {
     #[arg(long, env = "HEALTH_PEER_GRAPHQL_URLS", value_delimiter = ',')]
     health_peers: Vec<String>,
 
+    /// Other servers' local JSON snapshots, separated by commas. Leave empty to ask none.
+    #[arg(
+        long,
+        env = "HEALTH_PEER_JSON_URLS",
+        default_value = "",
+        hide_env_values = true
+    )]
+    health_peer_json_urls: String,
+
     /// How long each of them has to answer. All are asked at once.
     #[arg(
         long,
@@ -198,6 +207,7 @@ async fn answer(api: Api, serve: Serve, start: &mut Start) -> Result<Work> {
     let expected = serve.expected_goose_version.context(
         "set BITMAGNET_API_EXPECTED_GOOSE_VERSION to the version of the schema that the database has",
     )?;
+    let peers = bitmagnet_api::json_peers(&serve.health_peer_json_urls)?;
     let react = serve.react.routes(start).await?;
     let database = DbConfig::from_compatible_env()?;
     let pool = bitmagnet_db::connect(&database)
@@ -239,7 +249,8 @@ async fn answer(api: Api, serve: Serve, start: &mut Start) -> Result<Work> {
             peer_limit: serve.health_peer_limit,
             ..HealthConfig::default()
         },
-    );
+    )
+    .with_local_peers(peers);
     let router = api.serve(Server {
         search: Arc::new(searches),
         catalog: Catalog::new(pool, search_limit),

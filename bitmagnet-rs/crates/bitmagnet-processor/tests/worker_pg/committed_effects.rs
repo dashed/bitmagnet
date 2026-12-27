@@ -18,6 +18,9 @@ use sqlx::{Connection as _, PgConnection};
 
 use super::*;
 
+#[path = "committed_effects/source_limit.rs"]
+mod source_limit;
+
 /// The most polls that a run here needs.
 const MAX_POLLS: usize = 12;
 

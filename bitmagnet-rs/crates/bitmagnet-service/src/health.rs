@@ -17,7 +17,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{interval, timeout, Instant, MissedTickBehavior};
 
 /// The check that names the servers that did not say how they are.
-const PEERS: &str = "status_peer";
+pub const PEERS: &str = "status_peer";
 
 /// What Go's servers answer to.
 const QUESTION: &str = "query HealthPeer { \
@@ -92,11 +92,31 @@ pub struct HealthReport {
     pub workers: Vec<Worker>,
 }
 
+/// The checks and workers of one process. A snapshot never asks that process's peers.
+pub struct Snapshot {
+    pub checks: Vec<HealthCheck>,
+    pub workers: Vec<Worker>,
+}
+
+/// A transport provides one local snapshot. All transports share the time limit and merge rules.
+#[async_trait::async_trait]
+pub trait LocalPeer: Send + Sync {
+    /// # Errors
+    /// Only a fixed reason, without the address, transport diagnostics or response contents.
+    async fn snapshot(&self) -> Result<Snapshot, &'static str>;
+}
+
+enum Target<'a> {
+    Go(&'a str),
+    Local(usize, &'a dyn LocalPeer),
+}
+
 pub struct Health {
     config: HealthConfig,
     postgresql: watch::Receiver<Heard>,
     asks: JoinHandle<()>,
     client: reqwest::Client,
+    local_peers: Vec<Box<dyn LocalPeer>>,
 }
 
 impl Drop for Health {
@@ -129,6 +149,26 @@ impl Health {
             postgresql,
             asks,
             client: reqwest::Client::new(),
+            local_peers: Vec::new(),
+        }
+    }
+
+    /// Also ask these servers for their own checks and workers.
+    #[must_use]
+    pub fn with_local_peers(mut self, peers: Vec<Box<dyn LocalPeer>>) -> Self {
+        self.local_peers = peers;
+        self
+    }
+
+    /// The same local observation for the web app and for another server. No I/O.
+    #[must_use]
+    pub fn local(&self) -> Snapshot {
+        Snapshot {
+            checks: vec![self.postgresql()],
+            workers: vec![Worker {
+                key: "http_server".to_owned(),
+                started: true,
+            }],
         }
     }
 
@@ -136,28 +176,38 @@ impl Health {
     pub async fn report(&self) -> HealthReport {
         let peers = self.config.peers.iter();
         let peers = peers.map(|url| url.trim()).filter(|url| !url.is_empty());
+        let local = self
+            .local_peers
+            .iter()
+            .enumerate()
+            .map(|(i, peer)| Target::Local(i + 1, peer.as_ref()));
         let limit = self.config.peer_limit;
-        let answers = peers.map(|url| async move {
-            let answer = match timeout(limit, self.ask(url)).await {
+        let answers = peers.map(Target::Go).chain(local).map(|target| async move {
+            let question = async {
+                match target {
+                    Target::Go(url) => self.ask(url).await,
+                    Target::Local(_, peer) => peer.snapshot().await.map_err(str::to_owned),
+                }
+            };
+            let answer = match timeout(limit, question).await {
                 Ok(answer) => answer,
                 Err(_) => Err(format!("no answer in {limit:?}")),
             };
-            answer.map_err(|error| format!("{url}: {error}"))
+            answer.map_err(|error| match target {
+                Target::Go(url) => format!("{url}: {error}"),
+                Target::Local(number, _) => format!("JSON peer {number}: {error}"),
+            })
         });
         let answers = join_all(answers).await;
 
         let mut checks = Checks::default();
-        checks.add(self.postgresql());
-        let mut workers = BTreeMap::from([("http_server".to_owned(), true)]);
+        let mut workers = BTreeMap::new();
         let mut silent = Vec::new();
-        for answer in answers {
+        for answer in std::iter::once(Ok(self.local())).chain(answers) {
             match answer {
                 Ok(peer) => {
-                    peer.health
-                        .checks
-                        .into_iter()
-                        .for_each(|check| checks.add(check));
-                    for worker in peer.workers.list_all.workers {
+                    peer.checks.into_iter().for_each(|check| checks.add(check));
+                    for worker in peer.workers {
                         *workers.entry(worker.key).or_default() |= worker.started;
                     }
                 }
@@ -197,7 +247,7 @@ impl Health {
         }
     }
 
-    async fn ask(&self, url: &str) -> Result<Peer, String> {
+    async fn ask(&self, url: &str) -> Result<Snapshot, String> {
         #[derive(Serialize)]
         struct Question {
             query: &'static str,
@@ -216,9 +266,13 @@ impl Health {
             let errors = answer.errors.into_iter().map(|error| error.message);
             return Err(errors.collect::<Vec<_>>().join("; "));
         }
-        answer
+        let peer = answer
             .data
-            .ok_or_else(|| "an answer without data".to_owned())
+            .ok_or_else(|| "an answer without data".to_owned())?;
+        Ok(Snapshot {
+            checks: peer.health.checks,
+            workers: peer.workers.list_all.workers,
+        })
     }
 }
 
