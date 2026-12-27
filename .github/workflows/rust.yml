@@ -1876,7 +1876,8 @@ jobs:
           cargo test -p bitmagnet-blocking --test filter_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test persist_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test writer_load_pg -- --ignored --test-threads=1
-          cargo test -p bitmagnet-processor --test worker_pg -- --ignored --test-threads=1
+          BITMAGNET_QUEUE_SERVER_TEST="$RUNNER_TEMP/cleanuporacle" \
+            cargo test -p bitmagnet-processor --test worker_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-processor --test batch_cleanup_pg -- --ignored
           cargo test --no-fail-fast -p bitmagnet-commit-trace --test observer_pg --test recorded -- --include-ignored --test-threads=1
           exit "${failed:-0}"

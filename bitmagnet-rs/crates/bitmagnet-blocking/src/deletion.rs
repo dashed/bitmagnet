@@ -2,16 +2,14 @@
 
 use std::collections::BTreeSet;
 
-use bitmagnet_db::OpenTransaction;
 use bitmagnet_model::InfoHash;
-use sqlx::{PgConnection, PgPool, PgTransaction};
+use sqlx::{PgPool, PgTransaction};
 
-use crate::filter::{block, has_torrent, BlockError, LIMITS_SQL};
+use crate::filter::{has_torrent, BlockError, LIMITS_SQL};
 
 /// Here each statement sees what was committed before it. The one that reads the
 /// filter must see what others wrote while we waited for its lock.
 const BEGIN_SQL: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
-const DELETE_SQL: &str = "DELETE FROM public.torrents WHERE info_hash = ANY($1::bytea[])";
 
 /// How often a deletion may begin. It begins anew if somebody has saved one of its torrents meanwhile, and
 /// then it finds that one. So it takes a new one each time to get further than the second.
@@ -73,13 +71,9 @@ async fn delete_and_block_what_is_there(
         .execute(&mut *transaction)
         .await
         .map_err(BlockError::Begin)?;
-    // One after the other, since one statement for all would lock them in an order
-    // that PostgreSQL chooses. Two of us would then be able to wait for each other.
-    for info_hash in info_hashes {
-        delete(&mut transaction, std::slice::from_ref(info_hash)).await?;
-    }
+    let deleted = statement::delete_in_order(transaction, info_hashes).await?;
+    let mut transaction = deleted.block().await?;
     if !info_hashes.is_empty() {
-        block(OpenTransaction::from(&mut transaction), info_hashes).await?;
         // Whoever saves one of them from now on waits for the filter, and then sees that it is blocked.
         let is_there = has_torrent(&mut transaction, bytes(info_hashes))
             .await
@@ -97,17 +91,72 @@ fn bytes<'a>(info_hashes: impl IntoIterator<Item = &'a InfoHash>) -> Vec<&'a [u8
     info_hashes.into_iter().map(InfoHash::as_slice).collect()
 }
 
-/// Deletes these torrents. If there are several, the transaction must hold them all.
-///
-/// Its callers block the hashes before committing the same transaction.
-pub(crate) async fn delete(
-    transaction: &mut PgConnection,
-    info_hashes: &[InfoHash],
-) -> Result<(), BlockError> {
-    sqlx::query(DELETE_SQL)
-        .bind(bytes(info_hashes))
-        .execute(transaction)
-        .await
-        .map(drop)
-        .map_err(BlockError::delete)
+/// Only these two operations can run the statement. Neither returns a transaction that can commit.
+pub(crate) mod statement {
+    use std::collections::BTreeSet;
+
+    use bitmagnet_db::place::{After, Deletions, Place};
+    use bitmagnet_db::{BoundedError, Write};
+    use bitmagnet_model::InfoHash;
+    use sqlx::{PgConnection, PgTransaction};
+
+    use super::bytes;
+    use crate::filter::{BlockError, Deleted};
+
+    const DELETE_SQL: &str = "DELETE FROM public.torrents WHERE info_hash = ANY($1::bytea[])";
+
+    pub(super) async fn delete_in_order<'a, 'h>(
+        mut transaction: PgTransaction<'a>,
+        info_hashes: &'h BTreeSet<InfoHash>,
+    ) -> Result<Deleted<(PgTransaction<'a>, &'h BTreeSet<InfoHash>)>, BlockError> {
+        // One after the other, since one statement for all would lock them in an order
+        // that PostgreSQL chooses. Two of us would then be able to wait for each other.
+        for info_hash in info_hashes {
+            delete(&mut transaction, std::slice::from_ref(info_hash)).await?;
+        }
+        Ok(Deleted::new((transaction, info_hashes)))
+    }
+
+    /// Whoever has set a limit for the session keeps it.
+    const LOCK_LIMIT_SQL: &str = "SELECT pg_catalog.set_config('lock_timeout', '5s', true) \
+     WHERE pg_catalog.current_setting('lock_timeout') = '0'";
+
+    /// The caller checks the held rows and sources. Only that selection is deleted, and the same set
+    /// must go to the filter before the caller can get its answer or commit.
+    pub(crate) async fn delete_held<At: Place, T, U, E>(
+        write: Write<At, T>,
+        choose: impl AsyncFnOnce(&mut PgConnection, T) -> Result<(BTreeSet<InfoHash>, U), E>,
+    ) -> Result<Deleted<Write<Deletions, (BTreeSet<InfoHash>, U)>>, E>
+    where
+        Deletions: After<At>,
+        E: From<BoundedError> + From<BlockError>,
+    {
+        let deleted = write.step(Deletions, async |mut transaction, held| {
+            let (hashes, answer) = choose(&mut transaction, held).await?;
+            if !hashes.is_empty() {
+                sqlx::query(LOCK_LIMIT_SQL)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(BlockError::delete)?;
+                delete(&mut transaction, &hashes).await?;
+            }
+            Ok::<_, E>((hashes, answer))
+        });
+        Ok(Deleted::new(deleted.await?))
+    }
+
+    /// Deletes these torrents. If there are several, the transaction must hold them all.
+    ///
+    /// Neither caller gives back the transaction until these hashes have been blocked.
+    async fn delete<'a>(
+        transaction: &mut PgConnection,
+        info_hashes: impl IntoIterator<Item = &'a InfoHash>,
+    ) -> Result<(), BlockError> {
+        sqlx::query(DELETE_SQL)
+            .bind(bytes(info_hashes))
+            .execute(transaction)
+            .await
+            .map(drop)
+            .map_err(BlockError::delete)
+    }
 }

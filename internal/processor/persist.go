@@ -18,44 +18,52 @@ import (
 const searchIndexTimeout = 30 * time.Second
 
 type persistPayload struct {
-	torrentContents  []model.TorrentContent
-	deleteIDs        []string
+	saves            []replacement
 	deleteInfoHashes []protocol.ID
-	addTags          map[protocol.ID]map[string]struct{}
 }
 
-func (c processor) persist(ctx context.Context, payload persistPayload) error {
-	contentsMap := make(map[model.ContentRef]struct{}, len(payload.torrentContents))
-	contentsPtr := make([]*model.Content, 0, len(payload.torrentContents))
-	torrentContentsPtr := make([]*model.TorrentContent, 0, len(payload.torrentContents))
-	torrentTagsPtr := make([]*model.TorrentTag, 0, len(payload.addTags))
+// The batches for the four statements that save classifications. Derive them
+// together from the same replacements, keeping full rows for the sidecar.
+type replacementRows struct {
+	contents        []*model.Content
+	deleteIDs       []string
+	torrentContents []*model.TorrentContent
+	tags            []*model.TorrentTag
+}
 
-	for _, tc := range payload.torrentContents {
-		tcCopy := tc
-		tcCopy.Torrent = model.Torrent{}
+func (p persistPayload) rows() replacementRows {
+	seen := make(map[model.ContentRef]struct{}, len(p.saves))
+	rows := replacementRows{
+		contents:        make([]*model.Content, 0, len(p.saves)),
+		torrentContents: make([]*model.TorrentContent, 0, len(p.saves)),
+	}
 
-		if tcCopy.ContentID.Valid && tcCopy.Content.CreatedAt.IsZero() {
-			contentRef := tcCopy.Content.Ref()
-			if _, ok := contentsMap[contentRef]; !ok {
-				contentsMap[contentRef] = struct{}{}
-				contentCopy := tcCopy.Content
-				contentsPtr = append(contentsPtr, &contentCopy)
+	for i := range p.saves {
+		save := &p.saves[i]
+		tc := save.content
+		tc.Torrent = model.Torrent{}
+
+		if tc.ContentID.Valid && tc.Content.CreatedAt.IsZero() {
+			ref := tc.Content.Ref()
+			if _, ok := seen[ref]; !ok {
+				seen[ref] = struct{}{}
+				content := tc.Content
+				rows.contents = append(rows.contents, &content)
 			}
 		}
 
-		tcCopy.Content = model.Content{}
-		torrentContentsPtr = append(torrentContentsPtr, &tcCopy)
-	}
-
-	for infoHash, tags := range payload.addTags {
-		for tag := range tags {
-			torrentTagsPtr = append(torrentTagsPtr, &model.TorrentTag{
-				InfoHash: infoHash,
-				Name:     tag,
-			})
+		tc.Content = model.Content{}
+		rows.torrentContents = append(rows.torrentContents, &tc)
+		rows.deleteIDs = append(rows.deleteIDs, save.deleteIDs...)
+		for tag := range save.tags {
+			rows.tags = append(rows.tags, &model.TorrentTag{InfoHash: tc.InfoHash, Name: tag})
 		}
 	}
 
+	return rows
+}
+
+func (c processor) persist(ctx context.Context, payload persistPayload) error {
 	if len(payload.deleteInfoHashes) > 0 {
 		if blockErr := c.blockingManager.Block(ctx, payload.deleteInfoHashes, false); blockErr != nil {
 			return blockErr
@@ -63,39 +71,40 @@ func (c processor) persist(ctx context.Context, payload persistPayload) error {
 	}
 
 	err := c.dao.Transaction(func(tx *dao.Query) error {
-		if len(contentsPtr) > 0 {
+		rows := payload.rows()
+		if len(rows.contents) > 0 {
 			if createContentErr := tx.Content.WithContext(ctx).Clauses(
 				clause.OnConflict{
 					UpdateAll: true,
-				}).CreateInBatches(contentsPtr, 100); createContentErr != nil {
+				}).CreateInBatches(rows.contents, 100); createContentErr != nil {
 				return createContentErr
 			}
 		}
 
-		if len(payload.deleteIDs) > 0 {
+		if len(rows.deleteIDs) > 0 {
 			if _, deleteErr := tx.TorrentContent.WithContext(ctx).Where(
-				c.dao.TorrentContent.ID.In(payload.deleteIDs...),
+				c.dao.TorrentContent.ID.In(rows.deleteIDs...),
 			).Delete(); deleteErr != nil {
 				return deleteErr
 			}
 		}
 
-		if len(torrentContentsPtr) > 0 {
+		if len(rows.torrentContents) > 0 {
 			if createErr := tx.TorrentContent.WithContext(ctx).Clauses(
 				clause.OnConflict{
 					UpdateAll: true,
 				},
-			).CreateInBatches(torrentContentsPtr, 100); createErr != nil {
+			).CreateInBatches(rows.torrentContents, 100); createErr != nil {
 				return createErr
 			}
 		}
 
-		if len(torrentTagsPtr) > 0 {
+		if len(rows.tags) > 0 {
 			if createErr := tx.TorrentTag.WithContext(ctx).Clauses(
 				clause.OnConflict{
 					DoNothing: true,
 				},
-			).CreateInBatches(torrentTagsPtr, 100); createErr != nil {
+			).CreateInBatches(rows.tags, 100); createErr != nil {
 				return createErr
 			}
 		}
@@ -131,7 +140,7 @@ func (c processor) persist(ctx context.Context, payload persistPayload) error {
 // returns an error to the caller (a failed dual-write must never fail crawling;
 // the periodic backfill reconciles any drift).
 //
-// Note: payload.deleteIDs (individual torrent_content removals) are not deleted
+// Individual torrent_content removals are not deleted
 // here — the sidecar deletes by info hash only — so a reclassification that drops
 // one of a torrent's contents leaves a stale document until the next backfill.
 // Mapping those to per-document deletes is a follow-up.
@@ -140,18 +149,15 @@ func (c processor) indexToSearchSidecar(ctx context.Context, payload persistPayl
 		return
 	}
 
-	if len(payload.torrentContents) == 0 && len(payload.deleteInfoHashes) == 0 {
+	if len(payload.saves) == 0 && len(payload.deleteInfoHashes) == 0 {
 		return
 	}
-
-	contents := payload.torrentContents
-	deleteInfoHashes := payload.deleteInfoHashes
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), searchIndexTimeout)
 		defer cancel()
 
-		c.indexBatch(ctx, contents, deleteInfoHashes)
+		c.indexBatch(ctx, payload)
 	}()
 }
 
@@ -159,18 +165,15 @@ func (c processor) indexToSearchSidecar(ctx context.Context, payload persistPayl
 // torrent_content and deletes each torrent by info hash. Split from
 // indexToSearchSidecar (which owns the goroutine + timeout) so it is directly
 // unit-testable. Errors are logged, never returned.
-func (c processor) indexBatch(
-	ctx context.Context,
-	contents []model.TorrentContent,
-	deleteInfoHashes []protocol.ID,
-) {
-	for i := range contents {
-		if _, err := c.searchIndexer.IndexDocument(ctx, tantivy.BuildDocument(contents[i])); err != nil {
+func (c processor) indexBatch(ctx context.Context, payload persistPayload) {
+	for i := range payload.saves {
+		doc := tantivy.BuildDocument(payload.saves[i].content)
+		if _, err := c.searchIndexer.IndexDocument(ctx, doc); err != nil {
 			c.logSearchIndexError("index", err)
 		}
 	}
 
-	for _, infoHash := range deleteInfoHashes {
+	for _, infoHash := range payload.deleteInfoHashes {
 		if _, err := c.searchIndexer.DeleteDocument(ctx, infoHash.Bytes()); err != nil {
 			c.logSearchIndexError("delete", err)
 		}

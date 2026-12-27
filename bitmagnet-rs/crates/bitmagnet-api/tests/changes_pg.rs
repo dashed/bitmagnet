@@ -9,6 +9,10 @@
 //!
 //! `user_changes.spock` has the same requests beside a worker.
 
+// The overlapping import keeps the complete worker poll in a timed join.
+// Its layout needs more than the default 128 nested compiler queries.
+#![recursion_limit = "256"]
+
 #[path = "../../bitmagnet-queue/tests/consume/batch.rs"]
 mod batch_worker;
 #[path = "../../bitmagnet-processor/tests/worker_pg/commit_proxy.rs"]
