@@ -164,7 +164,10 @@ theorem a_lookup_is_whole_and_keeps_the_least_names (asked : Slice (Array U8 32#
           Bitmagnet.SavePlan.Resolves (asked.val.map bytes) (rows.map LookupRow.pair) (choices answer) := by
   have h := resolve_spec asked rows unique
   cases e : resolve asked rows with
-  | ret result => rw [e] at h; exact ⟨result, rfl, (spec_ok _).1 h⟩
+  | ret result =>
+    rw [e] at h
+    have answer := (spec_ok result).1 h
+    exact ⟨result, rfl, answer⟩
   | vis x k => rw [e] at h; simp at h
   | div => rw [e] at h; simp at h
 

@@ -114,3 +114,25 @@ caught_by = [
   { proof = "with_row_spec", loses = ["a_lookup_is_whole_and_keeps_the_least_names"] },
   { program = "plan", test = "tests::a_lookup_uses_the_least_name_or_refuses_the_whole_answer", message = "all and only the least names" },
 ]
+
+[[bugs]]
+name = "only the first and last bytes decide the stored name"
+file = "crates/bitmagnet-save-plan/src/stored.rs"
+edits = [
+  { old = "if one[i] != other[i] {", new = "if one[i] != other[i] && (i == 0 || i == 19) {" },
+]
+caught_by = [
+  { proof = "smaller_spec", loses = ["a_lookup_is_whole_and_keeps_the_least_names"] },
+  { program = "plan", test = "tests::the_first_different_byte_decides_the_stored_name", message = "the first different byte decides at 1." },
+]
+
+[[bugs]]
+name = "an occupied slot accepts a different full hash"
+file = "crates/bitmagnet-save-plan/src/stored.rs"
+edits = [
+  { old = "if !names::is_same_full(&self.0[i].0, full) {", new = "if !names::is_same_full(&self.0[i].0, full) && matches!(self.0[i].1, None) {" },
+]
+caught_by = [
+  { proof = "with_row_spec", loses = ["a_lookup_is_whole_and_keeps_the_least_names"] },
+  { program = "plan", test = "tests::an_occupied_slot_still_checks_the_full_hash", message = "a wrong hash costs the whole reply at byte 0." },
+]

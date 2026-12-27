@@ -142,3 +142,46 @@ fn a_lookup_uses_the_least_name_or_refuses_the_whole_answer() {
         );
     }
 }
+
+#[test]
+fn the_first_different_byte_decides_the_stored_name() {
+    let key = full(1, 0);
+    for at in 0..20 {
+        let mut smaller = [0; 20];
+        let mut larger = [0; 20];
+        smaller[at] = 127;
+        larger[at] = 128;
+        // Every later byte would prefer the other name.
+        smaller[at + 1..].fill(255);
+        for order in [[smaller, larger], [larger, smaller]] {
+            let answer = order
+                .into_iter()
+                .try_fold(Lookup::new(&[key]), |answer, name| {
+                    answer.with_row(Some(0), &key, &name)
+                });
+            assert_eq!(
+                answer.map(Lookup::names),
+                Some(vec![(key, Some(smaller))]),
+                "the first different byte decides at {at}."
+            );
+        }
+    }
+}
+
+#[test]
+fn an_occupied_slot_still_checks_the_full_hash() {
+    let key = full(1, 0);
+    for at in 0..key.len() {
+        let mut other = key;
+        other[at] ^= 1;
+        for name in [hash(2), hash(1)] {
+            let used = Lookup::new(&[key])
+                .with_row(Some(0), &key, &hash(2))
+                .expect("a matching row is accepted");
+            assert!(
+                used.with_row(Some(0), &other, &name).is_none(),
+                "a wrong hash costs the whole reply at byte {at}."
+            );
+        }
+    }
+}

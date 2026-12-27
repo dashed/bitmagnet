@@ -92,8 +92,8 @@ theorem new_lookup_spec (q : Slice (Array U8 32#usize)) :
         intro added ha
         step as ⟨next, hn⟩
         refine ⟨by omega, ?_, by omega⟩
-        rw [ha, done, hn, List.take_add_one, List.getElem?_eq_getElem hi, hf]
-        simp [vacant]
+        rw [ha, done, hn, List.take_add_one, List.getElem?_eq_getElem hi, hf, List.map_append]
+        rfl
       · have eq : i.val = q.val.length := by scalar_tac
         simp only [more, ite_false, spec_ok]
         rw [done, eq, List.take_length]
@@ -121,7 +121,8 @@ private theorem put_spec (t : stored.Lookup) (i : Usize) (hi : i.val < t.val.len
   rintro ⟨⟨a, old⟩, back⟩ ⟨h, hb⟩
   change (a, old) = t.val[i.val] at h
   change back = alloc.vec.Vec.set t i at hb
-  simp only [spec_ok, hb, ← h]
+  rw [hb, ← h]
+  exact (spec_ok _).2 rfl
 
 theorem with_row_spec {t : stored.Lookup} {q : List Full} {seen : List (Full × Name)}
     (unique : q.Nodup) (h : Resolves q seen (choices t)) (row : LookupRow) :
@@ -170,13 +171,13 @@ theorem with_row_spec {t : stored.Lookup} {q : List Full} {seen : List (Full × 
           rintro value rfl
           refine ⟨correct, ?_⟩
           rw [put]
-          simpa only [LookupRow.pair, same, Option.map_some, nearer, if_pos lt] using more
+          simpa only [LookupRow.pair, same, Option.map_some, nearer, ite_eq_left lt] using more
         · simp only [lt, decide_false, Bool.false_eq_true, ite_false, spec_ok]
           refine ⟨correct, ?_⟩
           have keep : (choices t).set i.val (bytes a, some (bytes known)) = choices t := by
             simpa only [item, Option.map_some] using List.set_getElem_self hj
           have preserve : Resolves q ((bytes a, bytes n) :: seen) (choices t) := by
-            simpa only [Option.map_some, nearer, if_neg lt, keep] using more
+            simpa only [Option.map_some, nearer, ite_eq_right lt, keep] using more
           simpa only [LookupRow.pair, same] using preserve
     · simp only [same, decide_false, Bool.false_eq_true, ite_false, spec_ok]
       exact mt place.mp same
@@ -199,7 +200,7 @@ theorem takeRows_spec {t : stored.Lookup} {q : List Full} {seen : List (Full × 
     simp only [takeRows, List.map_nil, List.reverse_nil, List.nil_append]
     apply spec_bind ready
     rintro table rfl
-    exact (spec_ok _).2 ⟨fun _ member => by cases member, h⟩
+    exact (spec_ok _).2 ⟨fun _ member => False.elim (List.not_mem_nil member), h⟩
   | cons row later ih =>
     simp only [takeRows]
     apply spec_bind (with_row_spec unique h row)

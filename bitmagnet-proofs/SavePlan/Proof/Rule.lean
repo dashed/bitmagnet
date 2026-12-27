@@ -194,13 +194,13 @@ theorem LeastName.one_more {rows : List (Full × Name)} {key : Full} {old : Opti
     rw [LeastName] at h
     rw [nearer]
     by_cases smaller : n < old
-    · rw [if_pos smaller, LeastName]
+    · rw [ite_eq_left smaller, LeastName]
       refine ⟨.head _, fun m hm => ?_⟩
       rcases List.mem_cons.mp hm with e | earlier
       · have eq : m = n := congrArg Prod.snd e
         rw [eq]; exact List.le_refl n
       · exact List.le_trans (List.le_of_lt smaller) (h.2 m earlier)
-    · rw [if_neg smaller, LeastName]
+    · rw [ite_eq_right smaller, LeastName]
       refine ⟨.tail _ h.1, fun m hm => ?_⟩
       rcases List.mem_cons.mp hm with e | earlier
       · have eq : m = n := congrArg Prod.snd e
