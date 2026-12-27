@@ -609,11 +609,16 @@ into the next statement.
 | 4. If all metadata is right, no find is lost: it is saved, or something that stands for it is. | `nothing_is_lost`                                  |
 | 5. Each row is in one chunk, in its place, and no chunk is empty or larger than the limit.     | `each_row_is_in_one_chunk`                         |
 | 6. The chunks keep the chosen names in order with the payload of each selected occurrence.     | `selected_rows_keep_their_payloads`                |
+| 7. A misplaced row rejects the reply. Otherwise each full hash gets its least returned name.   | `a_lookup_is_whole_and_keeps_the_least_names`      |
 
 **Bounds and assumptions:**
 
-- **The caller loops are written by hand** in `Batch.lean`. They follow `persist_torrent.rs`, `chunks.rs` and
-  `persist_source.rs`.
+- **The caller loops are written by hand** in `Batch.lean`. They follow `persist_torrent.rs`, `chunks.rs`,
+  `persist_source.rs` and `persist_torrent_worker.rs`.
+- `Lookup` asks about distinct full hashes. Each row has a position, supplied by the caller. A missing position,
+  an index out of bounds or a different full hash there costs the whole reply. For a complete reply, the least
+  name in byte order counts for each hash that has one. The proof covers one reply. The worker tests cover search,
+  retries and which earlier replies are kept.
 - **What the database has under another name is only as true as the question before.** Someone else can save the
   same torrent under its other name between that question and the save. The database has no rule against it, see
   `torrent-two-names` in the matrix.

@@ -69,7 +69,7 @@ def chunks.chunk
       else ok (some { first, rows := at_most })
 
 /-- [bitmagnet_save_plan::Found]
-    Source: 'crates/bitmagnet-save-plan/src/lib.rs', lines 31:0-39:1
+    Source: 'crates/bitmagnet-save-plan/src/lib.rs', lines 33:0-41:1
     Visibility: public -/
 structure Found where
   «name» : Array Std.U8 20#usize
@@ -78,13 +78,13 @@ structure Found where
   stored : Option (Array Std.U8 20#usize)
 
 /-- [bitmagnet_save_plan::{impl core::clone::Clone for bitmagnet_save_plan::Found}::clone]:
-    Source: 'crates/bitmagnet-save-plan/src/lib.rs', lines 30:9-30:14
+    Source: 'crates/bitmagnet-save-plan/src/lib.rs', lines 32:9-32:14
     Visibility: public -/
 def Found.Insts.CoreCloneClone.clone (self : Found) : Result Found := do
   ok self
 
 /-- [bitmagnet_save_plan::Verdict]
-    Source: 'crates/bitmagnet-save-plan/src/lib.rs', lines 43:0-52:1
+    Source: 'crates/bitmagnet-save-plan/src/lib.rs', lines 45:0-54:1
     Visibility: public -/
 @[discriminant isize]
 inductive Verdict where
@@ -94,13 +94,13 @@ inductive Verdict where
 | WrongMetadata : Verdict
 
 /-- [bitmagnet_save_plan::{impl core::clone::Clone for bitmagnet_save_plan::Verdict}::clone]:
-    Source: 'crates/bitmagnet-save-plan/src/lib.rs', lines 42:9-42:14
+    Source: 'crates/bitmagnet-save-plan/src/lib.rs', lines 44:9-44:14
     Visibility: public -/
 def Verdict.Insts.CoreCloneClone.clone (self : Verdict) : Result Verdict := do
   ok self
 
 /-- [bitmagnet_save_plan::{impl core::cmp::PartialEq<bitmagnet_save_plan::Verdict> for bitmagnet_save_plan::Verdict}::eq]:
-    Source: 'crates/bitmagnet-save-plan/src/lib.rs', lines 42:29-42:38
+    Source: 'crates/bitmagnet-save-plan/src/lib.rs', lines 44:29-44:38
     Visibility: public -/
 def Verdict.Insts.CoreCmpPartialEqVerdict.eq
   (self : Verdict) (other : Verdict) : Result Bool := do
@@ -115,7 +115,7 @@ def Verdict.Insts.CoreCmpPartialEqVerdict.eq
 def names.Names := alloc.vec.Vec (Array Std.U8 20#usize)
 
 /-- [bitmagnet_save_plan::Batch]
-    Source: 'crates/bitmagnet-save-plan/src/lib.rs', lines 55:0-59:1
+    Source: 'crates/bitmagnet-save-plan/src/lib.rs', lines 57:0-61:1
     Visibility: public -/
 structure Batch where
   names : names.Names
@@ -128,7 +128,7 @@ def names.Names.none : Result names.Names := do
   ok (alloc.vec.Vec.new (Array Std.U8 20#usize))
 
 /-- [bitmagnet_save_plan::{bitmagnet_save_plan::Batch}::empty]:
-    Source: 'crates/bitmagnet-save-plan/src/lib.rs', lines 62:4-67:5
+    Source: 'crates/bitmagnet-save-plan/src/lib.rs', lines 64:4-69:5
     Visibility: public -/
 def Batch.empty : Result Batch := do
   let n ← names.Names.none
@@ -298,7 +298,7 @@ def names.Names.is_new
        ok (true, v)
 
 /-- [bitmagnet_save_plan::is_another]:
-    Source: 'crates/bitmagnet-save-plan/src/lib.rs', lines 106:0-111:1 -/
+    Source: 'crates/bitmagnet-save-plan/src/lib.rs', lines 108:0-113:1 -/
 def is_another
   (known : Option (Array Std.U8 20#usize)) («name» : Array Std.U8 20#usize) :
   Result Bool
@@ -348,7 +348,7 @@ def names.is_same_full
   names.is_same_full_loop one other 0#usize
 
 /-- [bitmagnet_save_plan::{bitmagnet_save_plan::Batch}::name_of]: loop body 0:
-    Source: 'crates/bitmagnet-save-plan/src/lib.rs', lines 95:8-103:5 -/
+    Source: 'crates/bitmagnet-save-plan/src/lib.rs', lines 97:8-105:5 -/
 @[rust_loop_body]
 def Batch.name_of_loop.body
   (self : Batch) (v2 : Array Std.U8 32#usize) (index : Std.Usize) :
@@ -368,7 +368,7 @@ def Batch.name_of_loop.body
   else ok (done none)
 
 /-- [bitmagnet_save_plan::{bitmagnet_save_plan::Batch}::name_of]: loop 0:
-    Source: 'crates/bitmagnet-save-plan/src/lib.rs', lines 95:8-103:5 -/
+    Source: 'crates/bitmagnet-save-plan/src/lib.rs', lines 97:8-105:5 -/
 @[rust_loop]
 def Batch.name_of_loop
   (self : Batch) (v2 : Array Std.U8 32#usize) (index : Std.Usize) :
@@ -379,7 +379,7 @@ def Batch.name_of_loop
     index
 
 /-- [bitmagnet_save_plan::{bitmagnet_save_plan::Batch}::name_of]:
-    Source: 'crates/bitmagnet-save-plan/src/lib.rs', lines 93:4-103:5 -/
+    Source: 'crates/bitmagnet-save-plan/src/lib.rs', lines 95:4-105:5 -/
 @[reducible]
 def Batch.name_of
   (self : Batch) (v2 : Array Std.U8 32#usize) :
@@ -388,7 +388,7 @@ def Batch.name_of
   Batch.name_of_loop self v2 0#usize
 
 /-- [bitmagnet_save_plan::{bitmagnet_save_plan::Batch}::find]:
-    Source: 'crates/bitmagnet-save-plan/src/lib.rs', lines 70:4-91:5
+    Source: 'crates/bitmagnet-save-plan/src/lib.rs', lines 72:4-93:5
     Visibility: public -/
 def Batch.find (self : Batch) (found : Found) : Result (Verdict × Batch) := do
   let is_its_metadata ← names.is_a_name_of found.name found.v1 found.v2
@@ -429,5 +429,151 @@ def Batch.find (self : Batch) (found : Found) : Result (Verdict × Batch) := do
       then ok (Verdict.Save, { self with names := n })
       else ok (Verdict.WrongMetadata, { self with names := n })
     else ok (Verdict.Again, { self with names := n })
+
+/-- [bitmagnet_save_plan::stored::Lookup]
+    Source: 'crates/bitmagnet-save-plan/src/stored.rs', lines 8:0-8:49
+    Visibility: public -/
+@[reducible]
+def stored.Lookup :=
+  alloc.vec.Vec ((Array Std.U8 32#usize) × (Option (Array Std.U8 20#usize)))
+
+/-- [bitmagnet_save_plan::stored::{bitmagnet_save_plan::stored::Lookup}::new]: loop body 0:
+    Source: 'crates/bitmagnet-save-plan/src/stored.rs', lines 15:8-18:9
+    Visibility: public -/
+@[rust_loop_body]
+def stored.Lookup.new_loop.body
+  (asked : Slice (Array Std.U8 32#usize))
+  (slots : alloc.vec.Vec ((Array Std.U8 32#usize) × (Option (Array Std.U8
+  20#usize)))) (i : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec ((Array Std.U8 32#usize) × (Option
+    (Array Std.U8 20#usize)))) × Std.Usize) (alloc.vec.Vec ((Array Std.U8
+    32#usize) × (Option (Array Std.U8 20#usize)))))
+  := do
+  let i1 := Slice.len asked
+  if i < i1
+  then
+    let a ← Slice.index_usize asked i
+    let slots1 ← alloc.vec.Vec.push slots (a, none)
+    let i2 ← i + 1#usize
+    ok (cont (slots1, i2))
+  else ok (done slots)
+
+/-- [bitmagnet_save_plan::stored::{bitmagnet_save_plan::stored::Lookup}::new]: loop 0:
+    Source: 'crates/bitmagnet-save-plan/src/stored.rs', lines 15:8-18:9
+    Visibility: public -/
+@[rust_loop]
+def stored.Lookup.new_loop
+  (asked : Slice (Array Std.U8 32#usize))
+  (slots : alloc.vec.Vec ((Array Std.U8 32#usize) × (Option (Array Std.U8
+  20#usize)))) (i : Std.Usize) :
+  Result (alloc.vec.Vec ((Array Std.U8 32#usize) × (Option (Array Std.U8
+    20#usize))))
+  := do
+  loop
+    (fun (slots1, i1) => stored.Lookup.new_loop.body asked slots1 i1)
+    (slots, i)
+
+/-- [bitmagnet_save_plan::stored::{bitmagnet_save_plan::stored::Lookup}::new]:
+    Source: 'crates/bitmagnet-save-plan/src/stored.rs', lines 12:4-20:5
+    Visibility: public -/
+def stored.Lookup.new
+  (asked : Slice (Array Std.U8 32#usize)) : Result stored.Lookup := do
+  let i := Slice.len asked
+  let slots :=
+    alloc.vec.Vec.with_capacity ((Array Std.U8 32#usize) × (Option (Array
+      Std.U8 20#usize))) i
+  let slots1 ← stored.Lookup.new_loop asked slots 0#usize
+  ok slots1
+
+/-- [bitmagnet_save_plan::stored::smaller]: loop body 0:
+    Source: 'crates/bitmagnet-save-plan/src/stored.rs', lines 50:4-57:1 -/
+@[rust_loop_body]
+def stored.smaller_loop.body
+  (one : Array Std.U8 20#usize) (other : Array Std.U8 20#usize) (i : Std.Usize)
+  :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  if i < 20#usize
+  then
+    let i1 ← Array.index_usize one i
+    let i2 ← Array.index_usize other i
+    if i1 != i2
+    then ok (done (i1 < i2))
+    else let i3 ← i + 1#usize
+         ok (cont i3)
+  else ok (done false)
+
+/-- [bitmagnet_save_plan::stored::smaller]: loop 0:
+    Source: 'crates/bitmagnet-save-plan/src/stored.rs', lines 50:4-57:1 -/
+@[rust_loop]
+def stored.smaller_loop
+  (one : Array Std.U8 20#usize) (other : Array Std.U8 20#usize) (i : Std.Usize)
+  :
+  Result Bool
+  := do
+  loop
+    (fun i1 => stored.smaller_loop.body one other i1)
+    i
+
+/-- [bitmagnet_save_plan::stored::smaller]:
+    Source: 'crates/bitmagnet-save-plan/src/stored.rs', lines 48:0-57:1 -/
+@[reducible]
+def stored.smaller
+  (one : Array Std.U8 20#usize) (other : Array Std.U8 20#usize) :
+  Result Bool
+  := do
+  stored.smaller_loop one other 0#usize
+
+/-- [bitmagnet_save_plan::stored::{bitmagnet_save_plan::stored::Lookup}::with_row]:
+    Source: 'crates/bitmagnet-save-plan/src/stored.rs', lines 24:4-39:5
+    Visibility: public -/
+def stored.Lookup.with_row
+  (self : stored.Lookup) («at» : Option Std.Usize)
+  (full : Array Std.U8 32#usize) («name» : Array Std.U8 20#usize) :
+  Result (Option stored.Lookup)
+  := do
+  match «at» with
+  | none => ok none
+  | some i =>
+    let i1 := alloc.vec.Vec.len self
+    if i < i1
+    then
+      let (a, o) ←
+        alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice ((Array
+          Std.U8 32#usize) × (Option (Array Std.U8 20#usize)))) self i
+      let b ← names.is_same_full a full
+      if b
+      then
+        match o with
+        | none =>
+          let ((a1, _), index_mut_back) ←
+            alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+              ((Array Std.U8 32#usize) × (Option (Array Std.U8 20#usize))))
+              self i
+          let v := index_mut_back (a1, some «name»)
+          ok (some v)
+        | some known =>
+          let b1 ← stored.smaller «name» known
+          if b1
+          then
+            let ((a1, _), index_mut_back) ←
+              alloc.vec.Vec.index_mut (core.slice.index.SliceIndexUsizeSlice
+                ((Array Std.U8 32#usize) × (Option (Array Std.U8 20#usize))))
+                self i
+            let v := index_mut_back (a1, some «name»)
+            ok (some v)
+          else ok (some self)
+      else ok none
+    else ok none
+
+/-- [bitmagnet_save_plan::stored::{bitmagnet_save_plan::stored::Lookup}::names]:
+    Source: 'crates/bitmagnet-save-plan/src/stored.rs', lines 42:4-44:5
+    Visibility: public -/
+def stored.Lookup.names
+  (self : stored.Lookup) :
+  Result (alloc.vec.Vec ((Array Std.U8 32#usize) × (Option (Array Std.U8
+    20#usize))))
+  := do
+  ok self
 
 end bitmagnet_save_plan

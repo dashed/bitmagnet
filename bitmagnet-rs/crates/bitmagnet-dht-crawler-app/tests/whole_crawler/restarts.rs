@@ -92,7 +92,7 @@ fn done(program: Program, end: Option<End>) -> String {
 struct Books<'a> {
     program: Program,
     runtime: &'a Runtime,
-    database: Database,
+    database: Database<'a>,
     names: BTreeMap<String, String>,
     /// How many it said that it saved in its earlier lives, and in this one.
     earlier: u64,
@@ -183,7 +183,7 @@ fn live(
     let mut books = Books {
         program,
         runtime,
-        database: runtime.block_on(Database::copy(&format!("life_{number}"))),
+        database: program.database(runtime, &format!("life_{number}")),
         names: names(world),
         earlier: 0,
         now: 0,
@@ -199,13 +199,12 @@ fn live(
             tokio::spawn(slow_saves(proxy, wants_it.then_some(sender)));
             door
         });
-        let address = books.database.address(door.address);
         // What the crawler has to save once the database is back, and how many torrents there were.
         let mut owes = None;
         let (began, born) = (Instant::now(), network.age());
         let mut crawler = program.start(
             enclosed,
-            &address,
+            (&books.database, door.address),
             network.first_node(),
             3_334 + number,
             SCALING_FACTOR,
@@ -350,7 +349,7 @@ fn live(
         "The model allows the {} commits of {program:?}.",
         history.commits.len()
     );
-    runtime.block_on(books.database.drop());
+    drop(books.database);
     has_done
 }
 
