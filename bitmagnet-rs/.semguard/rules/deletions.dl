@@ -6,6 +6,7 @@ door("bitmagnet_blocking::deletion::Doomed", "crates/bitmagnet-graphql/src/schem
 door("bitmagnet_blocking::deletion::delete_and_block", "crates/bitmagnet-dht-crawler/src/blocked_torrents.rs").
 door("bitmagnet_blocking::deletion::delete_and_block", "crates/bitmagnet-graphql/src/schema/torrent_delete_mutations.rs").
 door("bitmagnet_blocking::filter::block_other_name", "crates/bitmagnet-dht-crawler/src/blocked_torrents.rs").
-door("bitmagnet_blocking::deletion::delete", "crates/bitmagnet-blocking/src/versions.rs").
-door("bitmagnet_blocking::versions::delete_held", "crates/bitmagnet-blocking/src/seen.rs").
+door("bitmagnet_blocking::deletion::statement::delete_held", "crates/bitmagnet-blocking/src/versions.rs").
+door("bitmagnet_blocking::deletion::statement::delete_held", "crates/bitmagnet-blocking/src/seen.rs").
+door("bitmagnet_blocking::filter::Deleted", "crates/bitmagnet-blocking/src/deletion.rs").
 names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)
