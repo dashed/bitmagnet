@@ -94,7 +94,7 @@ func TestCrawlerAndResponderShareATable(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	network := busyNetwork{hashes: []protocol.ID{protocol.RandomNodeID(), protocol.RandomNodeID()}}
+	network := busyNetwork{hashes: []protocol.ID{{1}, {2}}}
 	table := ktable.New(ktable.Params{NodeID: protocol.RandomNodeID()}).Table
 	discovered := NewDiscoveredNodes(DiscoveredNodesParams{Config: NewDefaultConfig()}).DiscoveredNodes
 	c, _ := replyCrawler(replies{})
@@ -134,10 +134,14 @@ func TestCrawlerAndResponderShareATable(t *testing.T) {
 		case <-c.infoHashTriage.Out():
 		}
 	})
+
+	// A busy worker may finish only a few lookups. Give each hash a turn.
+	next := 0
 	always(func() {
 		select {
 		case <-ctx.Done():
-		case c.getPeers.In() <- nodeHasPeersForHash{infoHash: network.hashes[rand.Intn(2)], node: someAddr()}:
+		case c.getPeers.In() <- nodeHasPeersForHash{infoHash: network.hashes[next], node: someAddr()}:
+			next = (next + 1) % len(network.hashes)
 		}
 	})
 	always(func() {
@@ -147,8 +151,20 @@ func TestCrawlerAndResponderShareATable(t *testing.T) {
 		}
 	})
 
+	// runGetPeers updates the table before forwarding a hash with its peers.
+	// Retain the first handoff of each hash without blocking subsequent ones.
+	forwarded := make(map[protocol.ID]chan struct{}, len(network.hashes))
+	for _, hash := range network.hashes {
+		forwarded[hash] = make(chan struct{}, 1)
+	}
+
 	go func() {
-		_ = c.requestMetaInfo.Run(ctx, func(infoHashWithPeers) {})
+		_ = c.requestMetaInfo.Run(ctx, func(item infoHashWithPeers) {
+			select {
+			case forwarded[item.infoHash] <- struct{}{}:
+			default:
+			}
+		})
 	}()
 
 	respond := responder.New(responder.Params{
@@ -179,6 +195,23 @@ func TestCrawlerAndResponderShareATable(t *testing.T) {
 		}
 	}
 
+	// Let in-flight lookups finish before cancellation. A stalled worker must fail the test.
+	deadline, stop := context.WithTimeout(ctx, 3*time.Second)
+	defer stop()
+
+	for i, hash := range network.hashes {
+		select {
+		case <-forwarded[hash]:
+		case <-deadline.Done():
+			// An earlier hash may have used up the wait while this one was ready.
+			select {
+			case <-forwarded[hash]:
+			default:
+				t.Errorf("no metadata request for hash %d", i)
+			}
+		}
+	}
+
 	cancel()
 	wait.Wait()
 
@@ -186,5 +219,10 @@ func TestCrawlerAndResponderShareATable(t *testing.T) {
 		assert.NotZero(t, answered[q], q)
 	}
 
-	require.NotEmpty(t, table.GetHashOrClosestNodes(network.hashes[0]).Hash.Peers())
+	for i, hash := range network.hashes {
+		result := table.GetHashOrClosestNodes(hash)
+		require.True(t, result.Found, "no table entry for hash %d", i)
+		require.NotNil(t, result.Hash)
+		require.NotEmpty(t, result.Hash.Peers(), "no peers for hash %d", i)
+	}
 }
