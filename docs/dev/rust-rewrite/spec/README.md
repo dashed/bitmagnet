@@ -1325,6 +1325,25 @@ check in isolation. `stale_results` varies the competing writes and `lost_replie
 commit outcomes. Here only one rename can happen. The input then stays stable, the test
 advances the outstanding job's due time, and the replacement worker gets both replies.
 
+`go_finishes_the_delayed_child` hands the queue to Go after the committed split.
+Go gets no job ID to look for. The test moves the child's due time after checking
+the initial delay. Active Go leaves a future job alone. Standby leaves a recently
+due job alone. After a lost reply active Go finishes that job. In the acknowledged
+case standby finishes it once overdue. The handler must see just the child, update
+the renamed torrent and leave the parent and movie untouched. One more poll must
+find nothing. `GoNext` checks eight observations, including the rows after each Go
+poll. This checks a handoff without concurrent writers.
+
+To run this case from the repository root with the worker test database and
+Everystate ready, build the queue server tests in a temporary directory.
+
+```sh
+tmp=$(mktemp -d)
+go test -tags integration -c -o "$tmp/queue.test" ./internal/queue/server
+BITMAGNET_QUEUE_SERVER_TEST="$tmp/queue.test" cargo test --manifest-path bitmagnet-rs/Cargo.toml \
+  -p bitmagnet-processor --test worker_pg -- --ignored --exact lost_replies::changed::go::go_finishes_the_delayed_child
+```
+
 ## What our own importer saves
 
 `bitmagnet-import save` and the [HTTP endpoint](#an-http-upload) call the same
