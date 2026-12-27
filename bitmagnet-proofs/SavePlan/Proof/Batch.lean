@@ -251,4 +251,52 @@ theorem rows_spec {α : Type} (rows : List α) (all atMost : Usize) (ha : all.va
         · rw [List.take_of_length_le (i := c.rows.val) (by omega), List.take_of_length_le (i := max 1 atMost.val) (by omega),
             List.drop_eq_nil_of_le (i := c.rows.val) (by omega), List.drop_eq_nil_of_le (i := max 1 atMost.val) (by omega)]
 
+/-- A name already in the table contributes nothing. Otherwise the first observation wins. -/
+theorem selectSources_spec {α : Type} (table : names.Names) (xs : List (Observation α))
+    (room : table.length + xs.length ≤ Usize.max) :
+    selectSources table xs ⦃ kept => ∀ n : Bitmagnet.SavePlan.Name,
+      kept.filter (fun x => decide (n = bytes x.1)) =
+        if n ∈ table.val.map bytes then []
+        else (xs.filter fun x => decide (n = bytes x.1)).take 1 ⦄ := by
+  induction xs generalizing table with
+  | nil =>
+    simp only [selectSources, spec_ok]
+    intro n
+    simp
+  | cons first later ih =>
+    simp only [List.length_cons] at room
+    simp only [selectSources]
+    apply spec_bind (is_new_spec table first.1 (by omega))
+    rintro ⟨fresh, more⟩ ⟨decision, has, bound⟩
+    simp only at decision has bound ⊢
+    apply spec_bind (ih more (by omega))
+    intro kept answer
+    apply (spec_ok _).2
+    intro n
+    specialize answer n
+    by_cases same : n = bytes first.1
+    · subst n
+      have present : bytes first.1 ∈ more.val.map bytes := (has _).2 (Or.inr rfl)
+      rw [ite_eq_left present] at answer
+      by_cases old : bytes first.1 ∈ table.val.map bytes <;>
+        simp [decision, old, answer]
+    · have unchanged : n ∈ more.val.map bytes ↔ n ∈ table.val.map bytes := by
+        rw [has]
+        simp [same]
+      cases fresh <;> simpa [List.filter_cons, same, unchanged] using answer
+
+theorem firstSources_spec {α : Type} (xs : List (Observation α)) (room : xs.length ≤ Usize.max) :
+    firstSources xs ⦃ kept => ∀ n : Bitmagnet.SavePlan.Name,
+      kept.filter (fun x => decide (n = bytes x.1)) =
+        (xs.filter fun x => decide (n = bytes x.1)).take 1 ⦄ := by
+  have none : names.Names.none ⦃ t => t.val = [] ⦄ := (spec_ok _).2 rfl
+  unfold firstSources
+  apply spec_bind none
+  intro t empty
+  have size : t.length = t.val.length := rfl
+  rw [empty] at size
+  apply spec_mono (selectSources_spec t xs (by simpa [size] using room))
+  intro kept h n
+  simpa [empty] using h n
+
 end bitmagnet_save_plan

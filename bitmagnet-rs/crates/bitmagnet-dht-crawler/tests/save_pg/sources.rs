@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use bitmagnet_blocking::{input_versions, UnchangedTorrents};
 use bitmagnet_db::PgPool;
-use bitmagnet_dht::{Id20, ScrapeBloomFilter};
+use bitmagnet_dht::{Id20, ScrapeBloomFilter, SCRAPE_BLOOM_BYTES};
 use bitmagnet_dht_crawler::{
     dht_persist_source_channel, DhtPersistSourceRequest, DhtPersistSourceWorker,
     DhtPersistSourceWorkerStats, PgDhtSourceBatchWriter, PgSaveLimits,
@@ -34,15 +34,34 @@ async fn save(
     limits: PgSaveLimits,
     hashes: &[Id20],
 ) -> JoinHandle<DhtPersistSourceWorkerStats> {
+    save_observations(
+        pool,
+        limits,
+        hashes.iter().copied().map(|hash| (hash, 0, 0)),
+    )
+    .await
+}
+
+/// A hash and the first byte of each of its two filters. All other bytes are zero.
+async fn save_observations(
+    pool: PgPool,
+    limits: PgSaveLimits,
+    observations: impl IntoIterator<Item = (Id20, u8, u8)>,
+) -> JoinHandle<DhtPersistSourceWorkerStats> {
+    let bloom = |first| {
+        let mut bytes = [0; SCRAPE_BLOOM_BYTES];
+        bytes[0] = first;
+        ScrapeBloomFilter::from(bytes)
+    };
     let writer = PgDhtSourceBatchWriter::new(pool).with_limits(limits);
     let (input, requests) = dht_persist_source_channel();
     let (worker, stats) = DhtPersistSourceWorker::new(requests, Arc::new(writer));
-    for hash in hashes {
+    for (info_hash, seeders, peers) in observations {
         let request = DhtPersistSourceRequest {
-            info_hash: *hash,
+            info_hash,
             source_node_addr: SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 6_881)),
-            seeders_bloom: ScrapeBloomFilter::EMPTY,
-            peers_bloom: ScrapeBloomFilter::EMPTY,
+            seeders_bloom: bloom(seeders),
+            peers_bloom: bloom(peers),
         };
         input.send(request).await.expect("a request");
     }
@@ -210,6 +229,73 @@ async fn saved<const N: usize>(database: &Database) -> [Id20; N] {
     let mut hashes = batch.map(|torrent| torrent.info_hash);
     hashes.sort();
     hashes
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn each_scrape_keeps_the_first_counts_of_each_torrent_without_a_job() {
+    let database = Database::copy("source_counts").await;
+    let [a, b] = saved(&database).await;
+    let missing = torrent("not saved").info_hash;
+    let before = database.torrents().await;
+    // The first scrape updates a and inserts b. No pending job can hide a new one.
+    sqlx::query("DELETE FROM torrents_torrent_sources WHERE info_hash = $1")
+        .bind(b.as_bytes().as_slice())
+        .execute(&database.pool)
+        .await
+        .expect("remove the source of b");
+    sqlx::query("DELETE FROM queue_jobs")
+        .execute(&database.pool)
+        .await
+        .expect("remove the jobs of the initial save");
+
+    // Three set bits round to two. The second batch clears one count on each source.
+    for (batch, first, second, pass) in [
+        (
+            [(b, 0x3f, 0xff), (a, 3, 15), (b, 0xff, 3), (missing, 0, 0)],
+            (1, 2),
+            (3, 4),
+            1,
+        ),
+        (
+            [(a, 0x3f, 0), (missing, 0, 0), (b, 0, 7), (a, 0, 0)],
+            (3, 0),
+            (0, 2),
+            2,
+        ),
+    ] {
+        let stats = save_observations(pool(&database), PgSaveLimits::default(), batch)
+            .await
+            .await
+            .expect("the scrape");
+        assert_eq!(
+            (
+                stats.dequeued,
+                stats.input_duplicates_dropped,
+                stats.sources_persisted,
+                stats.sources_without_torrent
+            ),
+            (4, 1, 2, 1),
+        );
+        let rows: Vec<(Vec<u8>, i32, i32, i32)> = sqlx::query_as(
+            "SELECT info_hash, seeders, leechers, seen_count FROM torrents_torrent_sources \
+             WHERE source = 'dht' ORDER BY info_hash",
+        )
+        .fetch_all(&database.pool)
+        .await
+        .expect("read both sources");
+        assert_eq!(
+            rows,
+            [
+                (a.as_bytes().to_vec(), first.0, first.1, pass + 1),
+                (b.as_bytes().to_vec(), second.0, second.1, pass),
+            ],
+            "the counts must stay with their torrent"
+        );
+        assert_eq!(database.torrents().await, before);
+        assert!(database.jobs().await.is_empty(), "a scrape made a job");
+    }
+    database.drop().await;
 }
 
 /// A job of the worker that deletes these torrents, up to where it holds all of them.
