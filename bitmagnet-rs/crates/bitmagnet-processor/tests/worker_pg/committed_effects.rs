@@ -6,12 +6,15 @@
 //!
 //! With `SPOCK_TRACE_DIR` set, `campaigns.py traces` gives the same runs to the `spock` binary.
 
+use bitmagnet_campaign::prelude::{gens, Config, GenExt, Source};
+use bitmagnet_campaign::{assert_seen, Refusal, Seen};
 use bitmagnet_commit_trace::observer::{Commit, HistoryError, Look, Write};
 use bitmagnet_commit_trace::process_torrent::{
     Poll, Recorder, Reply, Run, Torrent, COMMITS, PRODUCER, UNOBSERVED, WORKER,
 };
 use bitmagnet_commit_trace::reader::{Campaign, Expected, Reason, Recording, Verdict};
 use serde_json::json;
+use sqlx::{Connection as _, PgConnection};
 
 use super::*;
 
@@ -519,102 +522,279 @@ async fn held_up(pool: &PgPool) {
 
 const HOLD: &str = "PERFORM pg_advisory_xact_lock(49);";
 
-/// The worker's own loop is told to stop in the middle of a split. However little time it has
-/// left, the queue then holds all of the split or none of it, and the next worker goes on from
-/// there.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
-async fn a_stop_during_a_split_leaves_all_of_it_or_nothing() {
-    let at_commit = format!("NEW.status = 'processed' AND {IS_PARENT}");
-    let whole = &["enqueue", "split_or_fail", "polled"][..];
-    let nothing = &["enqueue", "crash", "polled", "split_or_fail", "polled"][..];
-    // The worker tries to undo the note before returning. That waits on the COMMIT.
-    // In the lost reply case, make PostgreSQL finish it before noticing the disconnect.
-    // This setting ends with the transaction that runs the deferred trigger.
-    let finish = format!("SET LOCAL client_connection_check_interval = 0; {HOLD}");
-    for (run, trigger, gives_up, expected) in [
-        (
-            "stop-in-time",
-            ("AFTER UPDATE", &*at_commit, HOLD),
-            false,
-            whole,
-        ),
-        (
-            "stop-at-insert",
-            ("BEFORE INSERT", "TRUE", HOLD),
-            true,
-            nothing,
-        ),
-        (
-            "stop-at-commit",
-            ("AFTER UPDATE", &*at_commit, &*finish),
-            true,
-            whole,
-        ),
-    ] {
-        let mut stage = split_stage(&format!("commits-{run}")).await;
-        stage.enqueue(&[HASH_LOCAL, HASH_UNKNOWN, HASH_FOUND]).await;
-        let (when, condition, body) = trigger;
-        stage.fault(when, "queue_jobs", condition, body).await;
-        let mut hold = stage.outside.acquire().await.expect("a connection");
-        let lock = "SELECT pg_advisory_lock(49)";
-        sqlx::query(lock).execute(&mut *hold).await.expect("lock");
-        let release = async {
-            let unlock = "SELECT pg_advisory_unlock(49)";
-            sqlx::query(unlock)
-                .execute(&mut *hold)
-                .await
-                .expect("unlock");
-        };
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    Insert,
+    Commit,
+    InTime,
+}
 
-        let config = ProcessTorrentWorkerConfig {
-            shutdown_grace: Duration::from_secs(if gives_up { 0 } else { 60 }),
-            ..sole_config()
-        };
-        let tmdb = FakeTmdb::new(found_answers());
-        let stopped = tmdb_worker_retrying(&stage.worker_pool, &tmdb, 1, config, None);
-        let (told, was_told) = tokio::sync::oneshot::channel();
-        let stop = async {
-            held_up(&stage.outside).await;
-            told.send(()).expect("tell the test");
-        };
-        let (capture, logs) = capture_logs();
-        if gives_up {
-            stopped.run_until(stop).await;
-            release.await;
+/// Read every job on a new connection after one poll, before another worker can take one.
+/// The hashes come from the original request, not the queue's receipts.
+async fn after_stop(
+    recorder: &Recorder,
+    parent: &str,
+    hashes: &[&str],
+    wanted: &[&str],
+) -> Result<String, Refusal> {
+    let mut reader = PgConnection::connect_with(&recorder.connect_as("reader"))
+        .await
+        .expect("read after the stop");
+    let jobs = sqlx::query_as::<_, (String, String, Value, bool)>(
+        "SELECT id, status::text, payload, run_after <= clock_timestamp() AND priority = 0 \
+         AND retries = 0 AND max_retries = 2 AND queue = 'process_torrent' FROM queue_jobs",
+    )
+    .fetch_all(&mut reader)
+    .await
+    .expect("all the jobs");
+    let mut children: BTreeSet<_> = wanted.iter().copied().collect();
+    let mut status = None;
+    for (id, state, payload, due) in &jobs {
+        if id == parent {
+            if !due || *payload != json!({"InfoHashes": hashes}) {
+                return Err(Refusal::new(
+                    "the parent changed at the stop",
+                    format!("{jobs:?}"),
+                ));
+            }
+            status = Some(state.clone());
         } else {
-            tokio::join!(stopped.run_until(stop), async {
-                was_told.await.expect("the stop");
-                release.await;
-            });
+            let hash = payload["InfoHashes"][0].as_str().unwrap_or_default();
+            if !due
+                || state != "pending"
+                || !children.remove(hash)
+                || *payload != json!({"ClassifierWorkflow":"default","InfoHashes":[hash]})
+            {
+                return Err(Refusal::new(
+                    "an unexpected child at the stop",
+                    format!("{jobs:?}"),
+                ));
+            }
         }
-        drop(logs);
-        let gave_up = capture.text().contains("abandoning the in-flight");
-        assert_eq!(gave_up, gives_up, "{run}: {}", capture.text());
-
-        // The loop does not say what became of the job.
-        let look = stage.recorder.polled(Reply::Failed).await;
-        let look = look.expect("record the stopped worker");
-        // Undone are the three inserts of one statement. The settle would come after them.
-        let (commits, undone) = if expected == whole { (1, 0) } else { (0, 3) };
-        assert_eq!(
-            (look.commits.len(), look.undone),
-            (commits, Some(undone)),
-            "{run}"
-        );
-        drop(hold);
-        stage.repair().await;
-        let played = stage.play_out().await;
-        assert_eq!(
-            steps(&played.recording)[..expected.len()],
-            *expected,
-            "{run}"
-        );
-        let verdict = COMMITS.read(&played.recording);
-        assert!(matches!(verdict, Verdict::Conforms(_)), "{run}: {verdict}");
-        let children = played.jobs.iter().filter(|job| job.torrents.len() == 1);
-        assert_eq!(children.count(), 3, "{run}");
     }
+    if !children.is_empty() {
+        return Err(Refusal::new(
+            "a child is missing at the stop",
+            format!("{children:?}"),
+        ));
+    }
+    status.ok_or_else(|| Refusal::new("the parent is missing at the stop", parent))
+}
+
+async fn stop_during_split(run: &str, hashes: &[&str], at: Stop) -> Result<Seen, Refusal> {
+    let mut stage = split_stage(run).await;
+    let parent = stage.enqueue(hashes).await;
+    let at_commit = format!("NEW.status = 'processed' AND {IS_PARENT}");
+    // In the lost reply case let PostgreSQL finish before noticing the disconnect.
+    // The setting ends with the transaction that runs the deferred trigger.
+    let finish = format!("SET LOCAL client_connection_check_interval = 0; {HOLD}");
+    let (when, condition, body) = match at {
+        Stop::Insert => ("BEFORE INSERT", "TRUE", HOLD),
+        Stop::Commit => ("AFTER UPDATE", &*at_commit, &*finish),
+        Stop::InTime => ("AFTER UPDATE", &*at_commit, HOLD),
+    };
+    stage.fault(when, "queue_jobs", condition, body).await;
+    let gives_up = at != Stop::InTime;
+    let mut hold = stage.outside.acquire().await.expect("a connection");
+    let lock = "SELECT pg_advisory_lock(49)";
+    sqlx::query(lock).execute(&mut *hold).await.expect("lock");
+    let release = async {
+        let unlock = "SELECT pg_advisory_unlock(49)";
+        sqlx::query(unlock)
+            .execute(&mut *hold)
+            .await
+            .expect("unlock");
+    };
+
+    let config = ProcessTorrentWorkerConfig {
+        shutdown_grace: Duration::from_secs(if gives_up { 0 } else { 60 }),
+        ..sole_config()
+    };
+    let tmdb = FakeTmdb::new(found_answers());
+    let stopped = tmdb_worker_retrying(&stage.worker_pool, &tmdb, 1, config, None);
+    let (told, was_told) = tokio::sync::oneshot::channel();
+    let (capture, logs) = capture_logs();
+    let mut claimed = false;
+    let stop = async {
+        held_up(&stage.outside).await;
+        let messages = capture.text();
+        claimed = capture.claims() == [parent.as_str()]
+            && messages.contains(&format!(
+                "torrent {HASH_UNKNOWN} has 1025 source rows, above the 1024-row limit"
+            ))
+            && !messages.contains("process_torrent job split");
+        told.send(()).expect("tell the test");
+    };
+    if gives_up {
+        stopped.run_until(stop).await;
+        release.await;
+    } else {
+        tokio::join!(stopped.run_until(stop), async {
+            was_told.await.expect("the stop");
+            release.await;
+        });
+    }
+    drop(logs);
+    drop(hold);
+    // The loop does not say what became of the job. Wait for the transaction to
+    // finish, and take out the barriers even when Ephyra will try a smaller case.
+    let look = stage
+        .recorder
+        .polled(Reply::Failed)
+        .await
+        .expect("record the stopped worker");
+    stage.repair().await;
+    let messages = capture.text();
+    let gave_up = messages.contains("abandoning the in-flight");
+    let replied = messages.contains(&format!("process_torrent job split job_id={parent} "));
+    if !claimed
+        || capture.claims() != [parent.as_str()]
+        || gave_up != gives_up
+        || replied == gave_up
+    {
+        return Err(Refusal::new(
+            "the worker did not stop in the loader split",
+            messages,
+        ));
+    }
+
+    let committed = at != Stop::Insert;
+    let wanted = if committed { hashes } else { &[] };
+    let status = after_stop(&stage.recorder, &parent, hashes, wanted).await?;
+    worker_loop::split_exit(replied, &status)?;
+    let distinct: BTreeSet<_> = hashes.iter().copied().collect();
+    let count = distinct.len();
+    // Undone are the inserts of one statement. The settle would come after them.
+    let (commits, undone, state) = if committed {
+        (1, 0, "processed")
+    } else {
+        (0, count as i64, "pending")
+    };
+    if (look.commits.len(), look.undone, status.as_str()) != (commits, Some(undone), state) {
+        return Err(Refusal::new(
+            "the split stopped in the wrong state",
+            format!("{status} {look:?}"),
+        ));
+    }
+    let played = stage.play_out().await;
+    // Two new rows could also come from a carve. The recorder leaves the
+    // action unnamed then. Check the actual writes for both sizes.
+    let action = if count == 2 { "?" } else { "split_or_fail" };
+    let whole = ["enqueue", action, "polled"];
+    let retry = ["enqueue", "crash", "polled", action, "polled"];
+    let expected: &[&str] = if committed { &whole } else { &retry };
+    let actions = steps(&played.recording);
+    if !actions
+        .get(..expected.len())
+        .is_some_and(|first| first == expected)
+    {
+        return Err(Refusal::new(
+            "the next worker did not carry on",
+            format!("{actions:?}"),
+        ));
+    }
+    let split = &played.history.commits[1];
+    let mut wanted: Vec<_> = distinct.iter().copied().map(child_row).collect();
+    wanted.sort_by_key(|row| row["fingerprint"].to_string());
+    if split.author != WORKER || split.writes.len() != count + 1 || added_jobs(split) != wanted {
+        return Err(Refusal::new(
+            "the parent and all its children must commit together",
+            format!("{split:?}"),
+        ));
+    }
+    let verdict = COMMITS.read(&played.recording);
+    if !matches!(verdict, Verdict::Conforms(_)) {
+        return Err(Refusal::from_message(verdict));
+    }
+    let children = played
+        .jobs
+        .iter()
+        .filter(|job| job.torrents.len() == 1)
+        .count();
+    let good: BTreeSet<_> = distinct
+        .into_iter()
+        .filter(|hash| *hash != HASH_UNKNOWN)
+        .map(SpecTrace::label)
+        .collect();
+    let end = played
+        .recording
+        .end
+        .expect("the model checked the final read");
+    if children != count
+        || end["active"] != json!([])
+        || end["failed"] != json!(["unknown"])
+        || end["persisted"] != json!(good)
+    {
+        return Err(Refusal::new("the children did not finish as required", end));
+    }
+    let mut seen = Seen::nothing();
+    seen.mark(status == "pending", "the split rolls back");
+    seen.mark(
+        status == "processed" && gave_up,
+        "the split commits without a reply",
+    );
+    seen.mark(replied, "the split finishes in time");
+    seen.mark(children == 2, "two children");
+    seen.mark(children == 3, "three children");
+    seen.mark(children < hashes.len(), "a repeated hash gets one child");
+    Ok(seen)
+}
+
+/// The worker's own loop is told to stop in the middle of a split.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL, and everystate"]
+async fn a_stop_during_a_split_leaves_all_of_it_or_nothing() {
+    for (run, at) in [
+        ("commits-stop-in-time", Stop::InTime),
+        ("commits-stop-at-insert", Stop::Insert),
+        ("commits-stop-at-commit", Stop::Commit),
+    ] {
+        stop_during_split(run, &[HASH_LOCAL, HASH_UNKNOWN, HASH_FOUND], at)
+            .await
+            .unwrap_or_else(|why| panic!("{run}: {why}"));
+    }
+}
+
+#[test]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL, and everystate"]
+fn a_split_stopped_in_the_worker_keeps_every_torrent() {
+    let config = Config::default()
+        .name("split_stops")
+        .seed(20_261_227)
+        .tests(24)
+        .timeout(Duration::from_secs(180))
+        .no_regressions();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    // Keep the interruption point while shrinking, and require a good neighbour
+    // of the hash that exceeds the loader's limit even in the smallest case.
+    let stop = |g: &mut Source| *g.pick(&[Stop::Insert, Stop::Commit, Stop::InTime]);
+    let hashes = gens::vec(gens::pick_from(vec![HASH_LOCAL, HASH_FOUND, HASH_UNKNOWN]))
+        .len(2..=4)
+        .filter("a loader split", |hashes| {
+            hashes.contains(&HASH_UNKNOWN) && hashes.iter().any(|hash| *hash != HASH_UNKNOWN)
+        });
+    let mut run = 0;
+    let report = bitmagnet_campaign::run(&config, (stop, hashes), |(at, hashes)| {
+        run += 1;
+        runtime.block_on(stop_during_split(
+            &format!("split_stops/{run:05}"),
+            &hashes,
+            at,
+        ))
+    });
+    let wanted = [
+        "a repeated hash gets one child",
+        "the split commits without a reply",
+        "the split finishes in time",
+        "the split rolls back",
+        "three children",
+        "two children",
+    ];
+    assert_seen(&report, wanted.map(|label| (label, 1)));
 }
 
 /// A job that the worker gives back, here for a TMDB key that is not valid. The poll is on
@@ -767,6 +947,246 @@ async fn a_worker_that_loses_or_misplaces_something_is_refused() {
                 .all(|poll| matches!(poll.reply, Reply::Settled | Reply::Idle)),
             "{run}: {:?}",
             recorded.polls
+        );
+    }
+}
+
+async fn refuse_settle(stage: &Stage) {
+    stage
+        .fault(
+            "AFTER UPDATE",
+            "queue_jobs",
+            "NEW.status = 'processed'",
+            "RAISE EXCEPTION 'the settle does not commit';",
+        )
+        .await;
+}
+
+/// A single poll deletes a banned torrent and needs a retry job for another.
+/// The deletion commits before the worker tries to settle the parent.
+async fn deleting(run: &str, hashes: &[&str], rollback: bool) -> Result<Seen, Refusal> {
+    let pool = connect().await;
+    remove_fault(&pool).await;
+    deletes::seed_with_doomed(&pool).await;
+    let mut stage = Stage::set(
+        run,
+        pool,
+        vec![
+            torrent(HASH_A, "Doomed", None),
+            torrent(HASH_LOCAL, "Good", Some("movie/tmdb/42")),
+            torrent(HASH_UNKNOWN, "Flaky", None),
+        ],
+        vec![("query=Unknown", answer(500, None, "{}"))],
+    )
+    .await;
+    let parent = stage.enqueue(hashes).await;
+    let before = job_row(&stage.outside, &parent).await;
+    if rollback {
+        refuse_settle(&stage).await;
+    }
+    let (outcome, look) = stage.poll().await;
+    stage.repair().await;
+    let wanted: &[&str] = if rollback { &[] } else { &[HASH_UNKNOWN] };
+    let status = after_stop(&stage.recorder, &parent, hashes, wanted).await;
+    let after = job_row(&stage.outside, &parent).await;
+    let played = stage.end().await;
+    let deleted = deletes::left(HASH_A).await;
+    if deleted != deletes::DELETED {
+        return Err(Refusal::new(
+            "the deletion must be audited and blocked",
+            format!("{deleted:?}"),
+        ));
+    }
+    let status = status?;
+    let correct = if rollback {
+        matches!(&outcome, Err(error) if error.contains("the settle does not commit"))
+            && after == before
+            && status == "pending"
+            && look.commits.len() == 1
+            && look.undone == Some(2)
+    } else {
+        matches!(&outcome, Ok(AdmittedConsumeOutcome::Split { job, children: 1 }) if job.id == parent)
+            && status == "processed"
+            && look.undone == Some(0)
+            && matches!(look.commits.as_slice(), [_, settle]
+                if settle.author == WORKER && settle.writes.len() == 2
+                    && added_jobs(settle) == [child_row(HASH_UNKNOWN)])
+    };
+    if !correct {
+        return Err(Refusal::new(
+            "the settle must include its retry or roll back",
+            format!("{outcome:?} {after:?} {look:?}"),
+        ));
+    }
+    // A settle that adds one job has no action name. The model checks its rows.
+    let action = if rollback { "crash" } else { "?" };
+    let actions = steps(&played.recording);
+    if actions != ["enqueue", "persist", action, "polled"] {
+        return Err(Refusal::new(
+            "the deletion must commit before the settle",
+            format!("{actions:?}"),
+        ));
+    }
+    let verdict = COMMITS.read(&played.recording);
+    if !matches!(verdict, Verdict::Conforms(_)) {
+        return Err(Refusal::from_message(verdict));
+    }
+    let saved = hashes.contains(&HASH_LOCAL);
+    let persisted = if saved { json!(["local"]) } else { json!([]) };
+    let end = played
+        .recording
+        .end
+        .expect("the model checked the final read");
+    if end["persisted"] != persisted || end["deleted"] != json!(["a"]) {
+        return Err(Refusal::new(
+            "the write must leave the failed torrent alone",
+            end,
+        ));
+    }
+    let mut seen = Seen::nothing();
+    seen.mark(rollback, "the deletion survives a failed settle");
+    seen.mark(!rollback, "only the failed torrent gets a retry");
+    seen.mark(saved, "the deletion also saves a movie");
+    seen.mark(!saved, "the deletion needs no movie");
+    seen.mark(
+        hashes.len() > 2 + usize::from(saved),
+        "a hash occurs more than once",
+    );
+    Ok(seen)
+}
+
+#[test]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+fn a_deletion_commits_even_if_the_retry_job_does_not() {
+    let config = Config::default()
+        .name("deletion_commits")
+        .seed(20_261_227)
+        .tests(24)
+        .timeout(Duration::from_secs(180))
+        .no_regressions();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let rollback = |g: &mut Source| *g.pick(&[true, false]);
+    let hashes = gens::vec(gens::pick_from(vec![HASH_A, HASH_LOCAL, HASH_UNKNOWN]))
+        .len(2..=4)
+        .filter("a deletion beside a failure", |hashes| {
+            hashes.contains(&HASH_A) && hashes.contains(&HASH_UNKNOWN)
+        });
+    let mut run = 0;
+    let report = bitmagnet_campaign::run(&config, (rollback, hashes), |(fails, hashes)| {
+        run += 1;
+        runtime.block_on(deleting(
+            &format!("deletion_commits/{run:05}"),
+            &hashes,
+            fails,
+        ))
+    });
+    let wanted = [
+        "a hash occurs more than once",
+        "only the failed torrent gets a retry",
+        "the deletion also saves a movie",
+        "the deletion needs no movie",
+        "the deletion survives a failed settle",
+    ];
+    assert_seen(&report, wanted.map(|label| (label, 1)));
+}
+
+/// After the resolver recovers, the job due is either the parent or just the child.
+/// No worker should have to delete the same torrent twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn the_next_worker_finishes_what_failed_beside_a_deletion() {
+    for rollback in [false, true] {
+        let run = if rollback {
+            "commits-delete-parent"
+        } else {
+            "commits-delete-child"
+        };
+        let pool = connect().await;
+        remove_fault(&pool).await;
+        deletes::seed_with_doomed(&pool).await;
+        let mut stage = Stage::set(
+            run,
+            pool,
+            vec![
+                torrent(HASH_A, "Doomed", None),
+                torrent(HASH_FOUND, "Flaky", Some("movie/tmdb/777")),
+            ],
+            vec![("query=Found", answer(500, None, "{}"))],
+        )
+        .await;
+        let hashes = [HASH_A, HASH_FOUND];
+        let parent = stage.enqueue(&hashes).await;
+        if rollback {
+            refuse_settle(&stage).await;
+        }
+        let (first, look) = stage.poll().await;
+        stage.repair().await;
+        let children: &[&str] = if rollback { &[] } else { &[HASH_FOUND] };
+        let status = after_stop(&stage.recorder, &parent, &hashes, children)
+            .await
+            .unwrap_or_else(|why| panic!("{run}: {why}"));
+        if rollback {
+            assert!(first
+                .expect_err("the settle fails")
+                .contains("the settle does not commit"));
+            assert_eq!(status, "pending");
+            assert_eq!((look.commits.len(), look.undone), (1, Some(2)));
+        } else {
+            assert!(
+                matches!(first, Ok(AdmittedConsumeOutcome::Split { job, children: 1 }) if job.id == parent)
+            );
+            assert_eq!(status, "processed");
+            assert_eq!((look.commits.len(), look.undone), (2, Some(0)));
+        }
+        assert_eq!(deletes::left(HASH_A).await, deletes::DELETED);
+        // Read the ID to expect before another worker can claim it.
+        let due: String = sqlx::query_scalar("SELECT id FROM queue_jobs WHERE status = 'pending'")
+            .fetch_one(&stage.outside)
+            .await
+            .expect("the only pending job");
+        assert_eq!(due == parent, rollback);
+        let metric =
+            bitmagnet_processor::register_already_blocked_metric(&prometheus::Registry::new())
+                .expect("the counter");
+        let tmdb = FakeTmdb::new(found_answers());
+        stage.worker =
+            sole_worker(&stage.worker_pool, &tmdb).with_already_blocked_metric(metric.clone());
+        let (second, look) = stage.poll().await;
+        assert!(
+            matches!(&second, Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job })) if job.id == due),
+            "the replacement must process the waiting job: {second:?}"
+        );
+        assert_eq!(tmdb.count("query=Found"), 1);
+        assert_eq!(metric.get(), u64::from(rollback));
+        assert_eq!((look.commits.len(), look.undone), (2, Some(0)));
+        let settle = &look.commits[1];
+        assert_eq!(settle.writes.len(), 1);
+        assert_eq!(
+            row(write_to(settle, &due).new.as_ref())["status"],
+            "processed"
+        );
+
+        let played = stage.end().await;
+        let action = if rollback { "crash" } else { "?" };
+        assert_eq!(
+            steps(&played.recording),
+            ["enqueue", "persist", action, "polled", "persist", "settle", "polled"]
+        );
+        let verdict = COMMITS.read(&played.recording);
+        assert!(matches!(verdict, Verdict::Conforms(_)), "{run}: {verdict}");
+        let end = played.recording.end.expect("the last read");
+        assert_eq!(end["active"], json!([]));
+        assert_eq!(end["failed"], json!([]));
+        assert_eq!(end["persisted"], json!(["found"]));
+        assert_eq!(end["deleted"], json!(["a"]));
+        assert_eq!(
+            deletes::left(HASH_A).await,
+            deletes::DELETED,
+            "the retry must keep the audit and block"
         );
     }
 }

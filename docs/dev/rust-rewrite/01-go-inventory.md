@@ -127,16 +127,48 @@ Four surfaces (see §4 of the search deep-dive):
 ### 1.9 Config (`internal/config`)
 
 - Reflection walker: each feature registers a typed struct spec under a string key (`configfx.NewConfigModule[T]`). `config.go:122` walks struct fields → `strcase.ToSnake` keys; env key = `UPPER(join(path,"_"))` so `search` + `SampleRate` → **`SEARCH_SAMPLE_RATE`**.
-- **Current Go precedence** follows `configfx.New` and `config.New`. The first value for each field wins, starting with the environment, then the files in `EXTRA_CONFIG_FILES` from last to first, `./config.yml`, the XDG config file and finally the struct default.
+- **Current Go precedence** follows [`configfx.New`](../../../internal/config/configfx/module.go) and [`config.New`](../../../internal/config/config.go). The first value for each field wins, starting with the environment, then the files in `EXTRA_CONFIG_FILES` from last to first, `./config.yml`, the XDG config file and finally the struct default.
+- [The environment map test](../../../internal/config/parity_envmap_test.go) checks the typed settings of the Go app. The [entry point](../../../main.go) also tries to load `.env`. The extra file list and the [source identifiers for tape comparison](../../../internal/app/cmd/classifiercmd/tape_parity.go) are separate inputs.
 - **Fork float-coercion fix** (`coerce.go:33`): upstream had no float case → `SEARCH_SAMPLE_RATE=0.05` crash-looped startup; regression test `coerce_float_test.go`.
 
 ### 1.10 Telemetry / health / fx / worker / CLI
 
 - **Prometheus** registry `telemetry/prometheus/registry.go:22` (namespace `bitmagnet`), collects fx group `prometheus_collectors`, served `/metrics`. pprof at `httpserver/pprof.go`.
 - **Health** (`internal/health/`): `GET /status` (full checker, 200/503) + `GET /livez` (**fork liveness**, always 200). `peer_config.go` = fork federated peer health.
-- **fx is load-bearing** (`app/appfx/module.go:41`): ~26 sub-modules + two root decorators (`migrations.NewDecorator` auto-runs migrations on startup; `searchfx.Decorator` wraps PG search in the Tantivy Router). Heavy lifecycle use — gRPC client close hooks, background pollers (`registerDocCountReporter`, `registerPathsearchHealthReporter`), `lazy.Lazy[T]` for deferred construction/cycle-breaking.
-- **Current Go CLI** registers `worker`, `config`, `process`, `reprocess`, `classifier` and `blob-migration` in `internal/app/appfx/module.go`. The separate `bitmagnet-schema-migrator` program provides `version` and `migrate up/down`.
+- [`migrations.NewDecorator`](../../../internal/database/migrations/decorator.go) runs migrations on first use of the decorated database. The other root decorator, `searchfx.Decorator`, wraps PostgreSQL search in the Tantivy router. Fx also manages gRPC client closure, background pollers and lazy dependencies.
 - **Worker registry** (`worker/worker.go:49`): map of named workers each wrapping an `fx.Hook`; enable/disable/start/stop, injected via fx groups.
+
+#### Command results and side effects
+
+Go [registers six commands](../../../internal/app/appfx/module.go).
+[The app test](../../../internal/app/contract_test.go) checks the command paths, worker names and
+settings order without starting a worker. For a command that returns to the
+[dispatcher](../../../internal/app/cli/cli.go), success requests exit 0 and an error requests 1.
+Fx uses the first shutdown request. [Process tests](../../../main_test.go) cover help, unknown names
+and flags, worker selection, a busy HTTP address, termination, the classifier digest and tape replay.
+
+| Go command | What the caller gets | What to compare in Rust |
+| --- | --- | --- |
+| `worker list`, `worker run` | Sorted worker names, or the selected workers running until stopped. An unknown key or an empty selection fails. | Check readiness, progress and stop separately (#59), including queue drain (#53). |
+| `config show` | Resolved values, defaults and their sources. Keep the output private. | Compare the [registered names](../../../testdata/parity/config-env-map.golden) and how each program handles them. |
+| `process` | Calls the processor directly in rematch mode and returns its result. | The JSON API queues work. Compare the final rows after the worker finishes. |
+| `reprocess` | [Inserts a batch](../../../internal/app/cmd/reprocesscmd/command.go) and prints `Reprocess queued!` on success. An invalid classification mode returns 1 without queuing a job. | Compare the selection, child jobs and eventual worker effects. [Check the UI after returning to Go](json-api.md#checking-a-return-to-go). |
+| `classifier` | `show`, `schema` and `digest` print results. `tape-rerun` writes a new report. `tape-parity` runs both implementations and records agreement. | [The Rust replay test](../../../bitmagnet-rs/crates/bitmagnet-processor/tests/tape_rerun_cross_language.rs) checks the report for the same tape. |
+| `blob-migration` | `status` reports progress. `start`, `pause` and `resume` manage migration. `backfill-ext` and `backfill-bytes` can rewrite data. `verify` can record a timestamp. `cleanup` can drop the old table. | Decide how long the migration and `blob_consistency_checker` are needed. |
+
+The separate [Go schema migrator](../../../cmd/bitmagnet-schema-migrator/main.go) returns 0 on success
+and 1 on error. `version` reports the build without a database. `migrate up` and `migrate down` read
+`POSTGRES_DSN` directly and require [exact targets](../../../internal/schemamigrator/app.go).
+[Issue #42](https://github.com/dashed/bitmagnet/issues/42) tracks the migrator's future.
+[Issue #41](https://github.com/dashed/bitmagnet/issues/41) leaves open which commands to keep,
+replace or drop and whether to ship one Rust program or several.
+
+For the three [recorded batches](../../../webui-react/src/test/recorded/changes.json), keep
+[the API comparison](../../../bitmagnet-rs/crates/bitmagnet-api/tests/changes_pg.rs) beside
+[the Go command and Rust queue test](../../../bitmagnet-rs/crates/bitmagnet-queue/tests/queue_pg.rs).
+Both check the [same expected pages](../../../testdata/parity/queue/reprocess_children.json).
+The [worker comparison](../../../bitmagnet-rs/crates/bitmagnet-live-parity/tests/job_parity/controls.rs)
+replays those pages separately and checks that unselected torrents stay unchanged.
 
 ### 1.11 TMDB (`internal/tmdb`)
 
@@ -149,7 +181,7 @@ Resty-based TMDB API client feeding `attach_tmdb_content_by_{id,search}` classif
 These are the hard boundaries. Breaking any of them breaks a deployed consumer, dashboard, or the on-disk database.
 
 ### 2.1 Postgres schema + migrations
-- **goose**, version table default **`goose_db_version`** (no custom name; `internal/database/migrations/migrator.go:46`). Migrations embedded via `//go:embed *.sql` (`migrations/migrations.go`), **auto-run on startup** (`decorator.go`). Sequenced by `NNNNN_` filename.
+- Go embeds the SQL migrations from `migrations/`. [Goose](../../../internal/database/migrations/migrator.go) uses the default `goose_db_version` table and the `NNNNN_` filename order. The [Go decorator](../../../internal/database/migrations/decorator.go) checks for pending migrations on first use.
 - A rewrite must keep the same goose version table and never re-order/renumber applied migrations. New migrations continue at 00026+.
 - **Migration ledger** (fork-specific flagged 🔶):
 
@@ -237,7 +269,7 @@ Derived by the config walker (§1.9). Load-bearing families: `POSTGRES_*`, `DHT_
 
 The fork is +218 commits over upstream. `internal/search`, `bitmagnet-rs/`, `webui-react/`, and `internal/blobmigration` alone are +110k lines across 305 files (essentially all net-new). Enumerated additions:
 
-- **Blob storage / dual-write** (`internal/blobmigration`, migrations 00016/00020/00021/00022): `SerializeFiles`/`DeserializeFiles` (MessagePack→ZSTD), `BuildFileSummary`, `files_data`+`file_extensions`+`torrent_file_summary`, resumable K-worker range backfill, consistency checker, `blobmigration start/status/pause/resume/verify/backfill-ext/cleanup` CLI. Goal: retire `torrent_files`.
+- **Blob storage and dual writes** (`internal/blobmigration`, migrations 00016/00020/00021/00022) include `SerializeFiles` and `DeserializeFiles` (MessagePack and ZSTD), `BuildFileSummary`, `files_data`, `file_extensions`, `torrent_file_summary`, resumable parallel backfill, the consistency checker and [`blob-migration` commands](#command-results-and-side-effects). The goal is to retire `torrent_files`.
 - **BitTorrent v2 / hybrid (BEP-52)** (migration 00023, `metainfo/parse.go`, `dhtcrawler/persist.go`): `info_hash_v1/v2/meta_version`, v1-or-v2 hash verification, hybrid-collapse dedup (`torrents_dropped_total{reason="v2_duplicate"}`), v2-single-file classification fix.
 - **DHT seen-count + safe source upsert** (migration 00025, `dhtcrawler/persist.go:451`): `seen_count` increment, `WHERE EXISTS` FK-safe raw upsert, `torrent_file_summary` denormalized rollup.
 - **L1 follow contract** (migration 00024, `dhtcrawler`): `deleted_torrents` audit table + AFTER DELETE trigger + updated_at index — feeds the Rust sidecars' incremental follow loops.

@@ -463,10 +463,30 @@ fn spec_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/dev/rust-rewrite/spec/worker_loop")
 }
 
+/// At a split barrier the test has seen the parent claimed, signalled the stop, and
+/// waited for exit. The split may have been reported or its reply lost. Only the
+/// parent exists at the claim. Spock checks the children and what follows the exit.
+pub(super) fn split_exit(replied: bool, status: &str) -> Result<(), Refusal> {
+    let mut run = vec![
+        json!({"state":{"seen":0}}),
+        json!({"action":"SawClaim","params":[1],"state":{"seen":1}}),
+        json!({"action":"SawStop","state":{"seen":2}}),
+    ];
+    if replied {
+        run.push(json!({"action":"SawSettle","params":[1],"state":{"seen":3}}));
+    }
+    run.push(json!({"action":"SawExit","state":{"seen":run.len(),"status":[status]}}));
+    allows(&[Job::Plain], 1, &run)
+}
+
 /// Whether the model allows the run.
 fn conforms(schedule: &Schedule, run: &[Value]) -> Result<(), Refusal> {
+    allows(&schedule.jobs, schedule.max_excluded, run)
+}
+
+fn allows(jobs: &[Job], max_excluded: usize, run: &[Value]) -> Result<(), Refusal> {
     let numbers = |kind: fn(Job) -> bool| {
-        let jobs = schedule.jobs.iter().enumerate();
+        let jobs = jobs.iter().enumerate();
         let of_kind: Vec<String> = jobs
             .filter(|(_, job)| kind(**job))
             .map(|(number, _)| (number + 1).to_string())
@@ -482,7 +502,7 @@ fn conforms(schedule: &Schedule, run: &[Value]) -> Result<(), Refusal> {
         numbers(Job::deletes),
         numbers(|job| job == Job::Refused),
         numbers(|job| job == Job::Plain),
-        schedule.max_excluded,
+        max_excluded,
     );
     let model = Model {
         name: "worker-loop",

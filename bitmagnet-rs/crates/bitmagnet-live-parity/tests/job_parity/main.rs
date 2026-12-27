@@ -30,6 +30,8 @@
 
 mod controls;
 mod handoff;
+#[path = "../../../bitmagnet-queue/tests/reprocess/mod.rs"]
+mod reprocess;
 mod scenario;
 mod settlement;
 mod staging;
