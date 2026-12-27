@@ -843,6 +843,75 @@ const CREATED: &str =
     "SELECT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') \
     FROM torrents ORDER BY info_hash";
 
+/// A filter made by another writer needs rights on the object as well as on its table.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
+async fn a_deletion_is_rolled_back_if_the_filter_cannot_be_written() -> Result<()> {
+    with_a_database("api_delete_rollback", async |world| {
+        let path = "/api/torrents/delete";
+        world
+            .sql(
+                "TRUNCATE deleted_torrents; \
+                 INSERT INTO torrent_tags (info_hash, name, created_at, updated_at) \
+                 SELECT info_hash, 'seen', now(), now() FROM torrents",
+            )
+            .await;
+        let created = world.rows(CREATED).await;
+        let seen = |n: u32| {
+            json!({ "torrents": [{ "infoHash": hash(n), "createdAt": created[n as usize - 1] }] })
+        };
+        let one = json!({ "deleted": 1 });
+        assert_eq!(world.done(path, &seen(1)).await, one);
+
+        // Only the writer could have made the object. Give it to the administrator of this copy.
+        let (oid, writer): (i64, String) = sqlx::query_as(
+            "SELECT f.oid::bigint, quote_ident(pg_get_userbyid(m.lomowner)) \
+             FROM bloom_filters f JOIN pg_largeobject_metadata m ON m.oid = f.oid \
+             WHERE f.key = 'blocked_torrents' AND pg_get_userbyid(m.lomowner) <> current_user",
+        )
+        .fetch_one(&world.admin)
+        .await
+        .expect("a filter owned by the separate writer");
+        // The object number is an integer and PostgreSQL quoted its owner's name.
+        let rights = async |sql: String| {
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&world.admin)
+                .await
+                .expect("set the rights on this filter");
+        };
+        rights(format!("ALTER LARGE OBJECT {oid} OWNER TO CURRENT_USER")).await;
+        rights(format!("GRANT SELECT ON LARGE OBJECT {oid} TO {writer}")).await;
+
+        // Only the pages that exist. The filter is sparse.
+        let pages = "SELECT to_jsonb(f)::text || to_jsonb(p)::text \
+                     FROM bloom_filters f JOIN pg_largeobject p ON p.loid = f.oid \
+                     WHERE f.key = 'blocked_torrents' ORDER BY p.pageno";
+        let before = world.rows(pages).await;
+        assert!(!before.is_empty());
+        let request = seen(2);
+        let (status, answer) = world.ask(path, &request).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(answer["error"]["code"], "unavailable");
+        assert_eq!(answer["error"]["temporary"], true);
+        assert!(answer.get("deleted").is_none());
+
+        let audit = "SELECT encode(info_hash, 'hex') FROM deleted_torrents ORDER BY info_hash";
+        assert_eq!(world.rows(NAMES).await, ["torrent 2", "torrent 3"]);
+        assert_eq!(world.tags().await, ["2 seen", "3 seen"]);
+        assert_eq!(world.rows(audit).await, hashes(&[1]));
+        assert!(world.rows(pages).await == before, "the filter changed");
+        assert_eq!(blocked(world).await, [1]);
+
+        rights(format!("GRANT UPDATE ON LARGE OBJECT {oid} TO {writer}")).await;
+        assert_eq!(world.done(path, &request).await, one);
+        assert_eq!(world.rows(NAMES).await, ["torrent 3"]);
+        assert_eq!(world.tags().await, ["3 seen"]);
+        assert_eq!(world.rows(audit).await, hashes(&[1, 2]));
+        assert_eq!(blocked(world).await, [1, 2]);
+    })
+    .await
+}
+
 #[tokio::test]
 #[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
 async fn a_deletion_takes_the_torrents_that_were_seen_and_blocks_them() -> Result<()> {
