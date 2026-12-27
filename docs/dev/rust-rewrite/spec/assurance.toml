@@ -1674,9 +1674,9 @@ part = "Queue"
 promise = "The sole live process_torrent worker can claim jobs of every priority. Beside Go the organic claim respects the configured bound. Only a live classifier can take work that needs TMDB or search"
 owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/admission.rs"]
 programs = ["bitmagnet-processor"]
-spec = ["docs/dev/rust-rewrite/spec/queue_ownership.spock", "docs/dev/rust-rewrite/spec/both_workers.spock", "docs/dev/rust-rewrite/spec/priority_handoff/PriorityHandoff.tla"]
+spec = ["docs/dev/rust-rewrite/spec/queue_ownership.spock", "docs/dev/rust-rewrite/spec/both_workers.spock", "docs/dev/rust-rewrite/spec/priority_handoff/PriorityHandoff.tla", "docs/dev/rust-rewrite/spec/competing_jobs/Competing.tla", "bitmagnet-lean/Bitmagnet/Queue/Competing.lean"]
 levels = [1, 2, 3, 5]
-state = "Kani proves the admission variant and priority restriction for every setting and signed priority. A refused payload with no decoded names reaches a final failure only as the sole consumer. Spock checks reachability through a guarded handoff. Both workers run on PostgreSQL. Spock and Everystate replay the same observations from two successive jobs."
+state = "Kani proves the admission variant and priority restriction for every setting and signed priority. A refused payload with no decoded names reaches a final failure only as the sole consumer. Spock checks reachability through a guarded handoff. Both workers run on PostgreSQL. Spock and Everystate replay two successive jobs and a pair due together. Lean proves which of the pair the model chooses and when reducing signed priorities to three ranks preserves that choice."
 evidence = [
     "model queue_ownership::guarded_rollout",
     "model queue_ownership::bug_sole_has_a_priority_bound",
@@ -1692,18 +1692,25 @@ evidence = [
     "driver both_workers::bug_worker_ignores_sole",
     "driver both_workers::bug_go_ignores_off",
     "generated priority_handoff",
+    "generated competing_jobs",
+    "chart competing_jobs/both",
+    "chart competing_jobs/bug_still_bounded",
+    "chart competing_jobs/bug_unguarded",
+    "theorem Bitmagnet.Queue.Competing.first_claim",
+    "theorem Bitmagnet.Queue.Competing.rank_preserves_claim",
     "harness bitmagnet_queue::admission::proofs::*",
 ]
 planted = ["kani_controls.py"]
-bounds = "The payload proof starts with a refusal and no decoded names. It ends at the queue verdict. SQL, handler I/O, decoding and startup are outside the proof. A sole worker claims even unsupported payloads and fails them. With no live classifier the decision allows only flags off. At startup `--sole` requires `--admit-organic`, `--admit-flags-on` and a TMDB key. The rollout model has two jobs and five switches. Progress assumes fair service and eventual key repair. The 64 generated runs have at most one waiting job, a bound of 20 and a three-tick standby lag. Everystate replays those runs only. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
-missing = "No ordering among competing jobs is checked by these generated runs. A retry can wait as long as new jobs keep coming. Images from before [#71](https://github.com/dashed/bitmagnet/pull/71) still have a bound as the only consumer."
+bounds = "The payload proof starts with a refusal and no decoded names. It ends at the queue verdict. The proofs exclude SQL execution, statement text, handler I/O, decoding and startup. A sole worker claims even unsupported payloads and fails them. With no live classifier the decision allows only flags off. At startup `--sole` requires `--admit-organic`, `--admit-flags-on` and a TMDB key. The rollout model has two jobs and five switches. Progress assumes fair service and eventual key repair. The first 64 generated runs have at most one waiting job, a bound of 20 and a three-tick standby lag. Another 64 bring two supported jobs due together. One priority is below 20 and the other is at least 20. Only the job with the smaller number can be a retry. The competing chart allows four switches and assumes fair polls and successful finishes. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
+missing = "The generated pairs exclude ties and competitors in the same rank. A retry can wait as long as new jobs keep coming. Images from before [#71](https://github.com/dashed/bitmagnet/pull/71) still have a bound as the only consumer."
 change = "Each poll uses one admission for the claim, the handler and the exclusion after a refusal."
-technique = "Kani checks admission and the verdict of an unreadable job. Spock checks the guarded switches and drives both workers. Ephyra varies signed priorities and how Go returns to active service."
+technique = "Kani checks admission and the verdict of an unreadable job. Spock checks the guarded switches and drives both workers. Ephyra varies signed priorities, whether a retry competes with a pending job and how Go returns to active service."
 accept = "The harnesses and handoff campaigns pass. A bound on the sole worker strands a job in the model. A high bound beside Go changes a real claim. Both readers refuse each altered observation at its first wrong step."
 priority = "P0"
 target = 5
 needs = ["[#50](https://github.com/dashed/bitmagnet/issues/50)"]
 [guarantee.elsewhere]
+"generated competing_jobs" = "The handoff driver starts both handlers. The Rust worker runs ProcessTorrentAdmission::of through worker_pg. The observer reads the locked row before the handler runs and checks the written content and final queue rows after both settlements."
 "generated priority_handoff" = "job_parity starts drive-both-workers.sh. Its Go driver starts the Rust worker in worker_pg, where ProcessTorrentWorker chooses the claim through ProcessTorrentAdmission::of. The test observes locks and committed rows. The driver records which worker settled the job."
 [guarantee.states]
 "harness bitmagnet_queue::admission::proofs::the_only_consumer_leaves_no_priority_out" = "Sole settings never impose a priority bound. They select the Sole variant exactly when the classifier is live"

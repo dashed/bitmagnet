@@ -556,6 +556,20 @@ taking a retry early, crossing the bound in either direction, leaving a job abov
 bound while sole and reporting the wrong worker at settlement. Both models must refuse
 at the changed line. Spock must identify the field and Everystate the action.
 
+The `competing_jobs` campaign makes two jobs due together. One priority is below 20 and
+the other is at least 20. With two pending jobs the smaller signed number wins. If that
+job is a retry, an eligible pending job takes precedence. Beside Go, Rust first excludes
+jobs above the bound. The test observes the first lock before letting the handler run,
+changes which worker may take the remaining job and checks both committed queue rows
+and both content rows.
+
+Spock reads the whole run. [Everystate](competing_jobs/Competing.tla) follows every step from
+the two due jobs to the two empty polls. Both readers must refuse a different first lock or
+no first lock at that poll. The chart allows four switches, fair polls and successful finishes.
+[Lean](../../../../bitmagnet-lean/Bitmagnet/Queue/Competing.lean) proves that for this pair
+the three ranks preserve the model's first choice at any signed bound. The proof does not cover
+SQL execution, ties or different priorities within one rank.
+
 ### A job past its deadline
 
 A job can have a deadline. A worker that claims it later doesn't run it, and since a deadline doesn't
