@@ -2050,6 +2050,7 @@ test bitmagnet_search_query::search::both_ways::only_the_first_way_follows_the_o
 # What one change of the web app does alone.
 test changes_pg::a_deletion_and_a_scrape_never_wait_for_each_other  ok
 test changes_pg::a_deletion_takes_the_torrents_that_were_seen_and_blocks_them  ok
+test changes_pg::a_deletion_is_rolled_back_if_the_filter_cannot_be_written  ok
 test changes_pg::a_deletion_looks_after_it_has_waited  ok
 test changes_pg::a_deletion_has_no_hint_while_it_waits_for_a_torrent  ok
 test changes_pg::a_deletion_that_meets_an_importer_of_go_starts_again  ok
@@ -2163,6 +2164,7 @@ test program_pg::a_stop_waits_for_a_request_that_takes_nearly_its_whole_limit  o
 # Go's crawler and ours, as whole programs, on the same made-up DHT.
 test whole_crawler::both_crawlers_save_the_same_torrents                        ok
 test whole_crawler::generated::both_crawlers_save_the_same_of_generated_worlds  ok
+test whole_crawler::replies::what_a_missing_commit_reply_means                  ok
 test whole_crawler::restarts::what_a_crawler_says_it_saved_outlives_it          ok
 generated whole_crawler  passed 1 tests, seed 20261225
     reached a commit that is rolled back; a commit whose reply is lost; a hash from two nodes
