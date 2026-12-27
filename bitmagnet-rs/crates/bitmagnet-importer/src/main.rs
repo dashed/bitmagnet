@@ -38,11 +38,12 @@ enum Command {
         /// The lines, each a JSON object with one torrent. `-` is the standard input.
         file: PathBuf,
     },
-    /// Save the torrents, and name every line that is not saved.
+    /// Save the torrents and report the result.
     ///
-    /// The database is the one of the variables BITMAGNET_POSTGRES_*. The last line of the output is
-    /// `import complete`, or it says from which line to go on. It ends with 0 if all lines are saved,
-    /// and with 3 if not. To import a file again does no harm.
+    /// The BITMAGNET_POSTGRES_* variables select the database. A complete save ends with
+    /// `import complete` and exits with 0. An incomplete save exits with 3 and may say which
+    /// line to resume from. Check any unknown outcome before retrying. Replaying a file can
+    /// replace a newer hint.
     ///
     /// Whoever imports a file wants its torrents. So one that was deleted comes back, also if it was
     /// blocked.

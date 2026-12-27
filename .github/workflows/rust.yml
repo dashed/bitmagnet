@@ -1704,6 +1704,8 @@ jobs:
           GOFLAGS= cargo test --locked --manifest-path bitmagnet-rs/Cargo.toml \
             -p bitmagnet-api --test requests -- --ignored --exact react::every_built_file_and_deep_link_agrees_with_go
           test ! -e "$CAMPAIGNS/tests/shell.txt"
+          cargo test --locked --manifest-path bitmagnet-rs/Cargo.toml \
+            -p bitmagnet-api --test react_program_pg -- --ignored --exact serves_the_current_build_only_with_a_directory
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}

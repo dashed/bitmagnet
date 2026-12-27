@@ -2024,6 +2024,7 @@ test go_parity::what_was_found_before_is_equal  ok
 
 # The built React app served by Go and by Rust.
 test requests::react::every_built_file_and_deep_link_agrees_with_go  ok
+test react_program_pg::serves_the_current_build_only_with_a_directory  ok
 
 # The program of the JSON API, from its start to its end.
 test program_pg::a_server_changes_something_only_with_a_role_for_it  ok
