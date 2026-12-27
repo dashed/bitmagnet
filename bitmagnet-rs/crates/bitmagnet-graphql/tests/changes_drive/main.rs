@@ -20,8 +20,9 @@
 //! With `--each-happens`, it writes the file that `SPOCK_DRIVE_HAPPENED` names, with [`Ways`] at the
 //! end of the name, but only if all that [`Happened`] lists came up. With `--puts-back`, the file has
 //! `PutsBack` at the end of its name, and only that has to have come up. It removes the file first, so
-//! an old one says nothing. Whoever runs the test has to look for that file: spock does not mind how a
-//! driver ends.
+//! an old one says nothing. After dropping its database it writes one line, `user_changes NAME ok`,
+//! where NAME is the suffix. Whoever runs the test has to check it, as Spock can miss a driver's error
+//! when it ends.
 
 mod gate;
 
@@ -98,7 +99,6 @@ fn main() -> Result<()> {
 }
 
 async fn serve() -> Result<()> {
-    let mut database = Database::copy(TEMPLATE_URL, "bitmagnet_changes_drive").await?;
     let args = std::env::var("SPOCK_DRIVE_CHANGES")?;
     let args: Vec<_> = args.split_whitespace().collect();
     let has = |arg| args.contains(&arg);
@@ -108,38 +108,47 @@ async fn serve() -> Result<()> {
         (true, true) => Ways::EndpointsThatOnlyRead,
     };
     let shows = if has("--each-happens") {
-        Some(format!("{ways:?}"))
+        Some(match ways {
+            Ways::Mutations => "Mutations",
+            Ways::Endpoints => "Endpoints",
+            Ways::EndpointsThatOnlyRead => "EndpointsThatOnlyRead",
+        })
     } else if has("--puts-back") {
-        Some("PutsBack".to_owned())
+        Some("PutsBack")
     } else {
         None
     };
     let evidence = shows.and_then(|what| {
         let file = std::env::var("SPOCK_DRIVE_HAPPENED").ok()?;
-        Some(PathBuf::from(format!("{file}.{what}")))
+        Some((PathBuf::from(format!("{file}.{what}")), what))
     });
-    if let Some(file) = evidence.as_deref().filter(|file| file.exists()) {
+    if let Some((file, _)) = evidence.as_ref().filter(|(file, _)| file.exists()) {
         std::fs::remove_file(file)?;
     }
-    let answered = async {
+    let mut database = Database::copy(TEMPLATE_URL, "bitmagnet_changes_drive").await?;
+    let answered: Result<()> = async {
         let worker = database.roles("process_torrent.sql").await?;
         let mut world = World::start(&database.url, &worker, ways).await?;
         let answered = drive::answer(&mut world).await;
         world.stop().await?;
         answered?;
-        if let Some(file) = evidence {
+        if evidence.is_some() {
+            eprintln!("{:?}", world.happened);
             if has("--each-happens") {
                 world.happened.each(ways)?;
             } else {
                 ensure!(world.happened.put_back, "the worker put nothing back");
             }
-            std::fs::write(file, format!("{:?}\n", world.happened))?;
         }
         Ok(())
     }
     .await;
     database.drop().await?;
-    answered
+    answered?;
+    if let Some((file, what)) = evidence {
+        std::fs::write(file, format!("user_changes {what} ok\n"))?;
+    }
+    Ok(())
 }
 
 /// What a test has to come across, or it has shown little.
@@ -171,7 +180,6 @@ struct Happened {
 
 impl Happened {
     fn each(&self, ways: Ways) -> Result<()> {
-        eprintln!("{self:?}");
         // The purge of GraphQL can't be committed while a job runs. Its reprocess writes the torrent, and
         // then the worker puts that back. With the endpoints it takes a deletion and an import, which have
         // a test of their own.

@@ -660,9 +660,23 @@ def drivers():
     tests = json.loads(run(SPOCK, "test", "--list", "--json", str(SPEC)))
     started = {Path(test["entry"]).name for test in tests}
     ends = expected("driver")
-    others = ends.keys() - expected("driver", job=this_job()).keys()
-    only = only_for()
-    tests = [test for test in tests if driver(test) not in others and (not only or Path(test["spec"]).stem in only)]
+    job, only = this_job(), only_for()
+    others = ends.keys() - expected("driver", job=job).keys()
+
+    def selected(model):
+        return not only or model in only
+
+    tests = [test for test in tests if driver(test) not in others and selected(Path(test["spec"]).stem)]
+    # Spock can miss a driver's failure at shutdown. Require fresh reports whenever the model
+    # was requested, even if the driver itself is missing from the list that Spock returned.
+    changes = []
+    if job == "search-service-pg" and selected("user_changes"):
+        if not (base := os.environ.get("SPOCK_DRIVE_HAPPENED")):
+            raise NoVerdict("user_changes needs SPOCK_DRIVE_HAPPENED in search-service-pg")
+        changes = [(Path(f"{base}.{way}"), f"user_changes {way} ok\n".encode())
+                   for way in ("Mutations", "Endpoints", "PutsBack")]
+        for report, _ in changes:
+            report.unlink(missing_ok=True)
     broken = [f"no `test` block starts {script.name}"
               for script in sorted(SPEC.glob("drive-*.sh")) if script.name not in started]
     needed = {Path(test["entry"]).name for test in tests}
@@ -701,6 +715,11 @@ def drivers():
             yield from from_spock_test(*report or ["[]"])
         except NoVerdict as error:
             broken.append(str(error))
+    for report, marker in changes:
+        if report.is_file() and report.read_bytes() == marker:
+            print(marker.decode(), end="")
+        else:
+            broken.append(f"user_changes left no complete report in {report.name}")
     if broken:
         raise NoVerdict("; ".join(broken))
 
@@ -1098,13 +1117,27 @@ def verdict(job, directory):
                     yield result
 
     more, why = collect(recorded())
+    selected = []
     if only := only_for():
-        driven = {name.removeprefix("driver ").partition("::")[0] for name, *_ in results if name.startswith("driver ")}
+        def requested(name):
+            return name.startswith("driver ") and name.removeprefix("driver ").partition("::")[0] in only
+
+        selected = [result for result in results if requested(result[0])]
+        missing = {name for name in wanted if requested(name)} - {name for name, *_ in selected}
+        broken += [f"selected {name} did not run" for name in sorted(missing)]
         passed = {file.name for file in directory.glob("passed/*") if file.is_file()}
-        if not only.intersection(driven | passed):
+        if not selected and not only.intersection(passed):
             broken.append(f"nothing ran for {' '.join(sorted(only))}, so ask for another job or for other names")
     print(f"{job} at {os.environ.get('GITHUB_SHA', 'this revision')}")
-    return compare(job, wanted, results + more, broken + why)
+    code = compare(job, wanted, results + more, broken + why)
+    if code == 0 and selected:
+        # A manual selection can run only drivers. Keep their actual results in the upload
+        # directory beside any binary reports. The ignored-test check reads only *.txt.
+        output = directory / "tests"
+        output.mkdir(exist_ok=True)
+        with (output / "drivers.json").open("x") as file:
+            json.dump(selected, file)
+    return code
 
 
 KINDS = {

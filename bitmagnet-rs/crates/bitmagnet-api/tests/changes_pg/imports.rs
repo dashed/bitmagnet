@@ -4,6 +4,12 @@
 #[path = "../../../bitmagnet-processor/tests/worker_pg/commit_proxy.rs"]
 #[allow(dead_code, reason = "only the commit gate is needed here")]
 mod commit_proxy;
+#[path = "../../../bitmagnet-queue/tests/rights/mod.rs"]
+#[allow(
+    dead_code,
+    reason = "only the inventory outside table grants is needed here"
+)]
+mod rights;
 #[path = "../../../bitmagnet-program/tests/support/mod.rs"]
 mod support;
 
@@ -33,14 +39,119 @@ const UNKNOWN: &str = concat!(
 );
 const IMPORTS: &str = "BITMAGNET_API_IMPORT_POSTGRES_DSN";
 
-async fn isolated(name: &str, check: impl AsyncFnOnce(&str, &PgPool)) -> Result<()> {
-    let database = Database::copy(TEMPLATE_URL, name).await?;
+struct Access {
+    reads: Url,
+    imports: Url,
+}
+
+impl Access {
+    async fn for_test(database: &mut Database, observer: &PgPool) -> Result<Self> {
+        let imports = Url::parse(&database.roles("api_import.sql").await?)?;
+        let reader = format!("{}_reader", imports.path().trim_start_matches('/'));
+        let mut reads = imports.clone();
+        reads.set_username(&reader).unwrap();
+        let rights =
+            include_str!("../../rights.sql").replace("bitmagnet_api;", &format!("{reader};"));
+        sqlx::raw_sql(sqlx::AssertSqlSafe(rights))
+            .execute(observer)
+            .await?;
+        Ok(Self { reads, imports })
+    }
+
+    async fn check(&self, observer: &PgPool) {
+        let role = self.imports.username();
+        let names = [self.reads.username(), role];
+        let connected: i64 = sqlx::query_scalar(
+            "SELECT count(DISTINCT usename) FROM pg_stat_activity \
+             WHERE datname = current_database() AND usename = ANY($1)",
+        )
+        .bind(&names[..])
+        .fetch_one(observer)
+        .await
+        .unwrap();
+        assert_eq!(
+            connected, 2,
+            "the reader and importer have their own logins"
+        );
+
+        // Also check the effective rights at the named migration through a fresh login.
+        let writer = PgPool::connect(self.imports.as_str()).await.unwrap();
+        bitmagnet_db::admit_pg(&writer, NEWEST_MIGRATION)
+            .await
+            .unwrap();
+        bitmagnet_db::check_rights(
+            &writer,
+            include_str!("../../../../../testdata/roles/api_import.sql"),
+        )
+        .await
+        .unwrap();
+        writer.close().await;
+
+        let mut expected = std::collections::BTreeSet::new();
+        let mut columns = |on: &str, action: &str, names: &str| {
+            expected.extend(
+                names
+                    .split_whitespace()
+                    .map(|name| format!("{action} ({name}) ON {on}")),
+            );
+        };
+        columns("goose_db_version", "SELECT", "id version_id is_applied");
+        columns(
+            "torrent_sources",
+            "INSERT",
+            "key name created_at updated_at",
+        );
+        columns("torrents", "SELECT", "info_hash updated_at");
+        columns(
+            "torrents",
+            "INSERT",
+            "info_hash name size private files_status created_at updated_at",
+        );
+        columns("torrents", "UPDATE", "updated_at");
+        let hint = "content_type content_source content_id title release_year languages episodes \
+                    video_resolution video_source video_codec video_3d video_modifier release_group updated_at";
+        let link = "import_id published_at updated_at";
+        for (table, key, values) in [
+            ("torrent_hints", "info_hash", hint),
+            ("torrents_torrent_sources", "source info_hash", link),
+        ] {
+            columns(table, "SELECT", &format!("{key} {values}"));
+            columns(table, "INSERT", &format!("{key} {values} created_at"));
+            columns(table, "UPDATE", values);
+        }
+        columns("queue_jobs", "SELECT", "fingerprint status run_after");
+        columns("queue_jobs", "INSERT", "fingerprint queue status payload retries max_retries run_after \
+                                         ran_at error deadline archival_duration created_at priority");
+        columns("queue_jobs", "UPDATE", "run_after");
+
+        let grants: Vec<(String, String)> =
+            sqlx::query_as(include_str!("../../../../../testdata/roles/rights.sql"))
+                .bind(vec![role])
+                .bind(None::<&str>)
+                .fetch_all(observer)
+                .await
+                .unwrap();
+        for (right, _) in grants {
+            assert!(expected.remove(&right), "unexpected import grant {right}");
+        }
+        assert!(expected.is_empty(), "missing import grants {expected:?}");
+        let mut connection = observer.acquire().await.unwrap();
+        assert_eq!(
+            rights::rights_elsewhere(&mut connection, &[role]).await,
+            [format!("{role} has rights on schema public")]
+        );
+    }
+}
+
+async fn isolated(name: &str, check: impl AsyncFnOnce(&Access, &PgPool)) -> Result<()> {
+    let mut database = Database::copy(TEMPLATE_URL, name).await?;
     let result = AssertUnwindSafe(async {
         let observer = PgPool::connect(&database.url).await?;
         sqlx::raw_sql("TRUNCATE queue_jobs, torrents, torrent_sources CASCADE")
             .execute(&observer)
             .await?;
-        check(&database.url, &observer).await;
+        let access = Access::for_test(&mut database, &observer).await?;
+        check(&access, &observer).await;
         observer.close().await;
         Ok(())
     })
@@ -56,24 +167,25 @@ struct Server {
     metrics: SocketAddr,
 }
 
-fn start(reads: &str, imports: &str) -> Server {
+fn start(reads: &Url, imports: &Url) -> Server {
     let (http, metrics) = (a_free_address(), a_free_address());
     let mut api = Running::start(env!("CARGO_BIN_EXE_bitmagnet-api"), |cmd| {
-        cmd.env("BITMAGNET_POSTGRES_DSN", reads)
+        cmd.env("BITMAGNET_POSTGRES_DSN", reads.as_str())
+            .env_remove("BITMAGNET_API_CHANGES_POSTGRES_DSN")
             .env(
                 "BITMAGNET_API_EXPECTED_GOOSE_VERSION",
                 NEWEST_MIGRATION.to_string(),
             )
             .env("LISTEN_ADDR", http.to_string())
             .env("BITMAGNET_METRICS_ADDR", metrics.to_string())
-            .env(IMPORTS, imports);
+            .env(IMPORTS, imports.as_str());
     });
     api.runs_until("the API answers", || get(http, "/api/version").is_some());
     Server { api, http, metrics }
 }
 
-async fn held_server(database: &str) -> (Server, CommitProxy) {
-    let mut url = Url::parse(database).unwrap();
+async fn held_server(access: &Access) -> (Server, CommitProxy) {
+    let mut url = access.imports.clone();
     let host = (url.host_str().unwrap(), url.port().unwrap_or(5432));
     let postgres = tokio::net::lookup_host(host).await.unwrap().next().unwrap();
     let proxy = CommitProxy::before(postgres).await;
@@ -82,7 +194,7 @@ async fn held_server(database: &str) -> (Server, CommitProxy) {
     url.set_query(Some("sslmode=disable"));
     url.query_pairs_mut()
         .append_pair("application_name", &proxy.address.to_string());
-    (start(database, url.as_str()), proxy)
+    (start(&access.reads, &url), proxy)
 }
 
 fn line(n: i32) -> String {
@@ -121,8 +233,15 @@ async fn effects(pool: &PgPool, expected: &[i32]) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL"]
 async fn the_http_import_keeps_line_numbers_and_returns_a_verdict() -> Result<()> {
-    isolated("api_upload", async |url, pool| {
-        let Server { api, http, metrics } = start(url, url);
+    isolated("api_upload", async |access, pool| {
+        let Server { api, http, metrics } = start(&access.reads, &access.imports);
+        // Having a role for uploads does not enable changes from the web app.
+        let request = r#"{"queues":["there is none"],"statuses":null}"#;
+        let (status, answer) = ask(http, "POST /api/queue/purge", request).expect("an answer");
+        assert_eq!(status, 403, "the import role cannot authorize a web change");
+        let error: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(error["error"]["code"], "read_only");
+
         let endpoint = format!("http://{http}/import");
         let client = Client::builder()
             .no_proxy()
@@ -189,7 +308,9 @@ async fn the_http_import_keeps_line_numbers_and_returns_a_verdict() -> Result<()
             );
         }
         api.terminate();
-        assert!(!api.ends_with(0).contains(url));
+        let output = api.ends_with(0);
+        assert!(!output.contains(access.reads.as_str()));
+        assert!(!output.contains(access.imports.as_str()));
     })
     .await
 }
@@ -226,8 +347,8 @@ async fn answer(mut client: TcpStream, proxy: &mut CommitProxy) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL"]
 async fn the_last_line_waits_for_the_commit_and_preserves_a_missing_reply() -> Result<()> {
-    isolated("api_commit", async |url, pool| {
-        let (Server { api, http, .. }, mut proxy) = held_server(url).await;
+    isolated("api_commit", async |access, pool| {
+        let (Server { api, http, .. }, mut proxy) = held_server(access).await;
         let mut present = Vec::new();
         for (n, fate) in [
             (1, Fate::ReplyLost),
@@ -271,8 +392,8 @@ async fn paused(http: SocketAddr, proxy: &mut CommitProxy) -> (TcpStream, Held) 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL"]
 async fn a_stop_finishes_the_group_and_names_the_next_line() -> Result<()> {
-    isolated("api_upload_stop", async |url, pool| {
-        let (Server { mut api, http, .. }, mut proxy) = held_server(url).await;
+    isolated("api_upload_stop", async |access, pool| {
+        let (Server { mut api, http, .. }, mut proxy) = held_server(access).await;
         let (client, commit) = paused(http, &mut proxy).await;
         effects(pool, &[]).await;
         api.terminate();
@@ -310,8 +431,8 @@ fn another_upload(api: &mut Running, http: SocketAddr, file: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL"]
 async fn a_client_leaves_while_postgresql_has_the_group() -> Result<()> {
-    isolated("api_upload_gone", async |url, pool| {
-        let (Server { mut api, http, .. }, mut proxy) = held_server(url).await;
+    isolated("api_upload_gone", async |access, pool| {
+        let (Server { mut api, http, .. }, mut proxy) = held_server(access).await;
         let (client, commit) = paused(http, &mut proxy).await;
         drop(client);
         let (status, _) = ask(http, "POST /import", "").expect("a second client");
@@ -332,8 +453,8 @@ async fn a_client_leaves_while_postgresql_has_the_group() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL"]
 async fn the_client_can_read_progress_before_ending_the_upload() -> Result<()> {
-    isolated("api_upload_progress", async |url, pool| {
-        let Server { mut api, http, .. } = start(url, url);
+    isolated("api_upload_progress", async |access, pool| {
+        let Server { mut api, http, .. } = start(&access.reads, &access.imports);
         // A thousand records, with a single actual change. Wait for the progress line before
         // closing the connection. A server that waits for EOF cannot produce it here.
         let mut client = send(http, &line(1).repeat(1000), true).await;
@@ -397,9 +518,9 @@ async fn two_servers_import_the_same_torrent_when_one_commit_reply_is_lost() -> 
         .unwrap()
     }
 
-    isolated("api_upload_overlap", async |url, pool| {
-        let (one, mut first) = held_server(url).await;
-        let (two, mut second) = held_server(url).await;
+    isolated("api_upload_overlap", async |access, pool| {
+        let (one, mut first) = held_server(access).await;
+        let (two, mut second) = held_server(access).await;
         let a = send(one.http, &file("file", 1), false).await;
         let held = holds_commit(&mut first).await;
         let b = send(two.http, &file("other", 2), false).await;
@@ -468,11 +589,12 @@ async fn an_import_changes_a_hint_beside_a_running_job() -> Result<()> {
         .unwrap()
     }
 
-    isolated("api_import_worker", async |url, pool| {
-        let Server { mut api, http, .. } = start(url, url);
+    isolated("api_import_worker", async |access, pool| {
+        let Server { mut api, http, .. } = start(&access.reads, &access.imports);
         let hash = format!("{:040x}", 1);
         another_upload(&mut api, http, &line(1));
         effects(pool, &[1]).await;
+        access.check(pool).await;
         let [first]: [String; 1] = waiting(pool, &hash).await.try_into().unwrap();
         let core = Materializer::from_core_with_resolver(
             Arc::new(NullContentResolver),

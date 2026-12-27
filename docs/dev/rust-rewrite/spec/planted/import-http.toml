@@ -154,3 +154,13 @@ edits = [
 caught_by = [
   { program = "upload", test = "imports::the_client_can_read_progress_before_ending_the_upload", message = "an open upload still owns its place left: 200 right: 503" },
 ]
+
+[[bugs]]
+name = "the import fixture reads every column of the migration history"
+file = "../testdata/roles/api_import.sql"
+edits = [
+  { old = "GRANT USAGE ON SCHEMA public TO {runtime};", new = "GRANT USAGE ON SCHEMA public TO {runtime};\nGRANT SELECT ON public.goose_db_version TO {runtime};" },
+]
+caught_by = [
+  { program = "upload", test = "imports::an_import_changes_a_hint_beside_a_running_job", message = "unexpected import grant SELECT ON goose_db_version" },
+]

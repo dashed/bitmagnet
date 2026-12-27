@@ -2,11 +2,8 @@ package config_test
 
 // Parity golden: the config env-key → dot-path contract (§01 §2.6, phase0 B2).
 //
-// This is the ground-truth generator for `testdata/parity/config-env-map.golden`,
-// one of the five Phase-0 golden-file contract surfaces (00-overview §4 #3). It
-// drives the REAL config walker (config.New over the deployed root specs) so the
-// golden is, by construction, exactly the set of env keys the running Go binary
-// resolves — not a re-derivation that could silently drift from it.
+// Project the real app's registered settings onto testdata/parity/config-env-map.golden.
+// Each typed leaf contributes a name and a path. Values never enter the golden.
 //
 // How the two columns are produced, verbatim from the Go resolver:
 //   - dot.path : each leaf ResolvedNode.PathString, i.e.
@@ -21,38 +18,24 @@ package config_test
 //
 // Regenerate after an intentional config-surface change:
 //   go test ./internal/config/ -run TestConfigEnvMapGolden -update
-//
-// The Rust port (Lane A, bitmagnet-common A1) reads the SAME golden and must
-// resolve every ENV_KEY to the same dot.path node.
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"flag"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/bitmagnet-io/bitmagnet/internal/blobmigration"
-	"github.com/bitmagnet-io/bitmagnet/internal/classifier"
+	"github.com/bitmagnet-io/bitmagnet/internal/app/appfx"
 	"github.com/bitmagnet-io/bitmagnet/internal/config"
-	"github.com/bitmagnet-io/bitmagnet/internal/database/cache"
-	"github.com/bitmagnet-io/bitmagnet/internal/database/postgres"
-	"github.com/bitmagnet-io/bitmagnet/internal/database/search"
-	"github.com/bitmagnet-io/bitmagnet/internal/dhtcrawler"
-	"github.com/bitmagnet-io/bitmagnet/internal/health"
-	"github.com/bitmagnet-io/bitmagnet/internal/httpserver"
-	"github.com/bitmagnet-io/bitmagnet/internal/logging"
-	"github.com/bitmagnet-io/bitmagnet/internal/protocol/dht/server"
-	"github.com/bitmagnet-io/bitmagnet/internal/protocol/metainfo/metainforequester"
-	queueserver "github.com/bitmagnet-io/bitmagnet/internal/queue/server"
-	"github.com/bitmagnet-io/bitmagnet/internal/search/graphqlshadow"
-	"github.com/bitmagnet-io/bitmagnet/internal/search/searchfx"
-	"github.com/bitmagnet-io/bitmagnet/internal/tmdb"
-	"github.com/bitmagnet-io/bitmagnet/internal/torznab"
-	"github.com/bitmagnet-io/bitmagnet/internal/webui"
-	"github.com/go-playground/validator/v10"
+	"go.uber.org/fx"
 )
 
 // updateGolden regenerates the golden instead of asserting against it.
@@ -60,53 +43,78 @@ var updateGolden = flag.Bool("update", false, "update parity golden files")
 
 const configEnvMapGoldenRel = "testdata/parity/config-env-map.golden"
 
-// configSpecs is the deployed set of config root specs, one per
-// configfx.NewConfigModule call across the fx modules the application loads
-// (grep: `NewConfigModule` — 17 unique root keys; devfx re-registers "postgres"
-// with the same struct, so it adds no keys). Keep this list in lockstep with the
-// modules; a missing spec silently drops that section's env keys from the
-// contract, and the assert test below pins the known-good anchors as a tripwire.
-func configSpecs() []config.Spec {
-	return []config.Spec{
-		{Key: "postgres", DefaultValue: postgres.NewDefaultConfig()},
-		{Key: "gorm_cache", DefaultValue: cache.NewDefaultConfig()},
-		{Key: "search_features", DefaultValue: search.NewDefaultFeatureFlagsConfig()},
-		{Key: "webui", DefaultValue: webui.NewDefaultConfig()},
-		{Key: "health", DefaultValue: health.NewDefaultPeerConfig()},
-		{Key: "dht_server", DefaultValue: server.NewDefaultConfig()},
-		{Key: "tmdb", DefaultValue: tmdb.NewDefaultConfig()},
-		{Key: "metainfo_requester", DefaultValue: metainforequester.NewDefaultConfig()},
-		{Key: "search", DefaultValue: searchfx.NewDefaultConfig()},
-		{Key: "graphql_shadow", DefaultValue: graphqlshadow.NewDefaultConfig()},
-		{Key: "http_server", DefaultValue: httpserver.NewDefaultConfig()},
-		{Key: "classifier", DefaultValue: classifier.NewDefaultConfig()},
-		{Key: "dht_crawler", DefaultValue: dhtcrawler.NewDefaultConfig()},
-		{Key: "blob_migration", DefaultValue: blobmigration.NewDefaultConfig()},
-		{Key: "torznab", DefaultValue: torznab.NewDefaultConfig()},
-		{Key: "log", DefaultValue: logging.NewDefaultConfig()},
-		{Key: "queue_server", DefaultValue: queueserver.NewDefaultConfig()},
+// Pass back only the public names and counts. Settings and errors may contain secrets.
+type envMap struct {
+	Specs int      `json:"specs"`
+	Roots int      `json:"roots"`
+	Lines []string `json:"lines"`
+}
+
+const (
+	inspectEnvMap = "inspect-env-map"
+	envMapFile    = "names.json"
+)
+
+func writeEnvMap(t *testing.T) {
+	t.Helper()
+
+	// Fx registers all providers before running the modules' invokes in order.
+	// Stop in the first module, before the app publishes global settings or
+	// constructs the worker registry. A root-level Invoke would run too late.
+	var names envMap
+	complete := errors.New("collected setting names")
+	inspect := fx.Module("env-map", fx.Invoke(func(params config.Params, resolved config.ResolvedConfig) error {
+		names.Specs = len(params.Specs)
+		names.Roots = len(resolved.NodeMap)
+		for _, node := range resolved.Nodes() {
+			collectLeafEnvKeys(node, &names.Lines)
+		}
+		return complete
+	}))
+	app := fx.New(fx.NopLogger, inspect, appfx.New())
+	if !errors.Is(app.Err(), complete) {
+		t.Fatal("could not inspect the registered settings")
+	}
+
+	data, err := json.Marshal(names)
+	if err != nil || os.WriteFile(envMapFile, data, 0o600) != nil {
+		t.Fatal("could not write setting names")
 	}
 }
 
-// generateEnvMap resolves every root spec with the real walker (no resolvers, so
-// values stay at their defaults — only the path SHAPE matters) and emits the
-// sorted unique "ENV_KEY\tdot.path" lines.
+// XDG reads the environment at initialization. Run the walker in an empty
+// directory under a fresh home. Only the parent may update the golden.
 func generateEnvMap(t *testing.T) []string {
 	t.Helper()
 
-	resolved, err := config.New(config.Params{
-		Specs:    configSpecs(),
-		Validate: validator.New(),
-	})
+	home := t.TempDir()
+	self, err := os.Executable()
 	if err != nil {
-		t.Fatalf("config.New over root specs failed: %v", err)
+		t.Fatal("could not locate the test executable")
 	}
 
-	var lines []string
-	for _, node := range resolved.Resolved.Nodes() {
-		collectLeafEnvKeys(node, &lines)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, self, "-test.run=^TestConfigEnvMapGolden$", "--", inspectEnvMap)
+	cmd.Dir = home
+	cmd.Env = []string{
+		"HOME=" + home, "XDG_CONFIG_HOME=" + filepath.Join(home, "xdg"),
+		"TMDB_ENABLED=false", "TMDB_API_KEY=",
+	}
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("isolated settings inspection failed (%v)", err)
 	}
 
+	var names envMap
+	data, err := os.ReadFile(filepath.Join(home, envMapFile))
+	if err != nil || json.Unmarshal(data, &names) != nil || names.Roots == 0 || len(names.Lines) == 0 {
+		t.Fatal("missing or invalid registered setting names")
+	}
+	if names.Specs != names.Roots {
+		t.Fatalf("duplicate config root (%d registrations, %d roots)", names.Specs, names.Roots)
+	}
+
+	lines := names.Lines
 	sort.Strings(lines)
 
 	// Dedupe (paths are unique, but the contract mandates "sorted unique").
@@ -144,6 +152,11 @@ func goldenBytes(lines []string) []byte {
 // TestConfigEnvMapGolden regenerates (with -update) or asserts the env-map golden.
 func TestConfigEnvMapGolden(t *testing.T) {
 	t.Parallel()
+
+	if flag.Arg(0) == inspectEnvMap {
+		writeEnvMap(t)
+		return
+	}
 
 	lines := generateEnvMap(t)
 	got := goldenBytes(lines)

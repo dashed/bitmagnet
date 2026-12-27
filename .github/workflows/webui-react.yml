@@ -5,12 +5,16 @@ on:
     branches: [alberto/my-fork]
     paths:
       - webui-react/**
+      - internal/webui/**
+      - .github/go_tests.py
       - graphql/schema/**
       - bitmagnet-rs/crates/bitmagnet-api/openapi.json
       - .github/workflows/webui-react.yml
   pull_request:
     paths:
       - webui-react/**
+      - internal/webui/**
+      - .github/go_tests.py
       - graphql/schema/**
       - bitmagnet-rs/crates/bitmagnet-api/openapi.json
       - .github/workflows/webui-react.yml
@@ -150,8 +154,11 @@ jobs:
         run: pnpm build
       - name: Build tagged Go packages
         run: go build -tags webuireact ./...
-      - name: Test React embed package
-        run: go test -tags webuireact ./webui-react/...
+      - name: Test Go root selection and the embedded React app
+        run: |
+          .github/go_tests.py go test -count=1 -tags webuireact ./internal/webui ./webui-react/... | tee "$RUNNER_TEMP/go-shell"
+          grep -F -- '--- PASS: TestBuiltReactSelectionAtRoot ' "$RUNNER_TEMP/go-shell"
+          grep -F -- '--- PASS: TestHandlerNamesOperationsInTheRealPage ' "$RUNNER_TEMP/go-shell"
 
   lighthouse:
     # P0 records Lighthouse numbers as a soft gate. P0 exit reviews these
