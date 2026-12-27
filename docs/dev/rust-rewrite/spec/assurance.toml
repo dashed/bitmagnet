@@ -46,9 +46,9 @@ guarantees = ["commit-outcome"]
 name = "A batch that is saved in parts"
 owner = "bitmagnet-rs/crates/bitmagnet-db/src/save_in_parts.rs"
 rules_out = "One bad item that costs the others, a batch given up because the database was busy, one that may be saved and is counted as refused, an item that ends twice or never"
-state = "Both writers of the crawler and our own importer save with it. What follows from a try is decided in `bitmagnet-save-tries`. CI checks theorems about its translation into Lean, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). `save_error.rs` says what an error means."
-next = "`POST /import` of the JSON API, with the importer's own code, for [#40](https://github.com/dashed/bitmagnet/issues/40)."
-guarantees = ["crawler-save"]
+state = "Both crawler writers use this operation. The command line and `POST /import` share the importer that uses it. `bitmagnet-save-tries` decides what follows each attempt. CI checks theorems about its translation into Lean in [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). `save_error.rs` interprets database errors."
+next = "Model a valid line held past the save deadline in the importer."
+guarantees = ["crawler-save", "import-saves"]
 
 [[abstraction]]
 name = "One order for all locks"
@@ -2128,19 +2128,25 @@ needs = ["[#40](https://github.com/dashed/bitmagnet/issues/40)"]
 [[guarantee]]
 id = "import-saves"
 part = "Importer"
-promise = "Each line of an import ends as saved, as refused with its reason, or as unknown because no reply came to the commit, and whoever goes on from the line that the importer names loses none"
+promise = "The importer counts confirmed saves, refusals and unknown outcomes separately. Its restart line skips no unfinished or unknown work"
 owner = ["bitmagnet-rs/crates/bitmagnet-importer/src/import.rs", "bitmagnet-rs/crates/bitmagnet-importer/src/save.rs", "bitmagnet-rs/crates/bitmagnet-importer/src/rows.rs"]
 spec = ["docs/dev/rust-rewrite/spec/import_saves.spock"]
 programs = ["bitmagnet-api", "bitmagnet-importer"]
-state = "Spock has the model and the driver for two importers at once. What is unknown is not saved again, because somebody else may have changed the torrent since."
-bounds = "Two importers, two torrents and groups of two lines in the model. A file of 1,250 lines is a test, and so is an import that gives up on a save, because the database can't save for a minute or because the time of a stop is over."
-missing = "A run in CI. A good line that is not saved, such as one whose torrent somebody else holds for too long: the model has none. The importer counts it as refused, and says that it can be sent again. There is a test for that. An answer of the database to what became of a commit, so that fewer lines stay unknown."
-change = "None: `import` is the only way to save an item."
-technique = "Spock drives the real importer on PostgreSQL."
-accept = "An importer that refuses everything is refused, and so is one that takes a missing reply for success."
+levels = [1, 2, 3]
+evidence = ["model import_saves::import_saves", "model import_saves::one_importer_*", "model import_saves::bug_*", "driver import_saves::*", "test import_pg::cases::*"]
+planted = ["planted/import-saves.toml"]
+state = "The command line and `POST /import` use the same save operation. It leaves an unanswered commit unknown. Retrying it automatically could overwrite a later change. Blank lines and lines before the requested start have no save outcome. A stop can leave work unfinished."
+bounds = "The main model has two importers, two torrents, groups of two lines and one fault. Two more models use one importer with five lines in groups of two or four lines in one group. Each PostgreSQL driver runs 100 histories and exercises all eight actions. Separate integration tests include a file of 1,250 lines, an interrupted client and a lost commit reply."
+controls = "Five model changes must break their named checks. Three driver changes must disagree with the model when the importer refuses everything or confuses success with a missing reply."
+missing = "The model omits a valid line whose torrent is held past the deadline. A database test covers the refusal and manual retry. Check these refusals separately when resuming. The importer limits how many reasons it prints. It cannot determine the outcome of an unanswered commit."
+change = "Both callers save through `import`."
+technique = "Spock drives the shared importer on PostgreSQL. Separate tests check the verdict and the saved rows."
+accept = "Require successful saves as well as refusals. An unanswered commit must remain unknown and must not trigger an automatic retry."
 priority = "P1"
 target = 3
 needs = ["import-books", "every-change-asks"]
+[guarantee.runs]
+"test import_pg::cases::*" = "import"
 
 # ---- Web app ----
 
