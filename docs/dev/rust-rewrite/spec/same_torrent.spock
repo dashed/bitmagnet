@@ -3,8 +3,8 @@
 // Code: processor.Process and persist in internal/processor, and load_writer_torrents and
 // persist_write_set in bitmagnet-processor. Both read the torrent and its content rows, classify,
 // and then write in a second transaction: delete the rows they saw, except the one they write.
-// The claim locks the job, and nothing locks the torrent meanwhile. Only Rust looks whether
-// somebody has written the torrent since it was read. stale_results.spock has more about that.
+// The claim locks the job. At the write each worker compares the versions it read.
+// stale_results.spock has more about the Rust check and batches of several torrents.
 //
 // The torrent's type stands for all that a classification depends on. An import with a hint
 // changes it and queues a job in one transaction, whatever the workers are doing.
@@ -26,9 +26,9 @@ type WhenChanged =
     | FailsTheRun
     // It ends the job, and counts on another one.
     | EndsTheJob
-    // The job is run again from the start, as if this run had not been. The worker settles it and
-    // queues a new one for the torrent, in one transaction, which comes to the same. So here the
-    // new job goes by the old one's name.
+    // Go postpones the job. Rust settles it and queues a replacement in one transaction.
+    // Both have to read again. Here the replacement has the old name and time can advance
+    // to the next poll. SameTorrent.tla distinguishes the two settlements.
     | RunsAgain
 
 // Who runs.
@@ -256,7 +256,7 @@ impl State {
     }
 }
 
-// What production runs until Go stops.
+// The old Go worker beside a Rust worker that compares.
 model known_limit_two_rows_for_one_torrent {
     type Job = {j1, j2};
     const WORKERS = {Go, Rust};
@@ -292,7 +292,7 @@ model bug_only_rust_deletes_all_others {
     const DELETES_ALL_OTHERS = {Rust};
 }
 
-// Go alone would be, now that Rust compares. It is retired instead.
+// Changing only Go's deletion can leave one row with the wrong answer.
 model only_go_deletes_all_others {
     ..known_limit_two_rows_for_one_torrent;
     const DELETES_ALL_OTHERS = {Go};
@@ -382,17 +382,25 @@ model bug_nothing_is_ever_written {
     expect = invariant(State::each_run_has_a_cause);
 }
 
-// What the tests below steer the real code through.
+// The same rules with a worker of each kind. The driver has no stand-alone touch.
 model driven {
+    ..a_changed_torrent_runs_again;
+    const WORKERS = {Go, Rust};
+    const COMPARES = {Go, Rust};
+    const TOUCHES = 0;
+}
+
+// Leave the rules off these two so that only the real workers can refuse the model.
+model driven_with_the_old_go {
     ..known_limit_two_rows_for_one_torrent;
     type Job = {j1, j2, j3};
     invariants = [];
     expect = ok;
 }
 
-model driven_without_a_comparison {
-    ..driven;
-    const COMPARES = {};
+model driven_without_rust_comparing {
+    ..driven_with_the_old_go;
+    const COMPARES = {Go};
 }
 
 // spock picks each step, and drive-both-workers.sh takes it with the real handler of each worker,
@@ -411,17 +419,15 @@ test both_workers_on_one_torrent {
     coverage = partial;
 }
 
-// Go still writes its row beside the one that Rust wrote meanwhile, so a model in which only Go is
-// better must not match. This ends with Go. drive-two-rust-workers.sh has two workers that compare.
-test known_limit_go_leaves_two_rows {
+// Each worker must give way even if the other one already compares.
+test go_compares {
     ..both_workers_on_one_torrent;
-    model = only_go_deletes_all_others;
+    model = driven_with_the_old_go;
     expect = diverges;
 }
 
-// Nor must one in which Rust does not compare, as before #48.
 test rust_compares {
     ..both_workers_on_one_torrent;
-    model = driven_without_a_comparison;
+    model = driven_without_rust_comparing;
     expect = diverges;
 }

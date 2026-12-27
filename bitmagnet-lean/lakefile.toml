@@ -1,5 +1,5 @@
 name = "bitmagnet"
-defaultTargets = ["Bitmagnet", "batch-planner", "ensure-job", "versions", "rescrape"]
+defaultTargets = ["Bitmagnet", "batch-planner", "ensure-job", "versions", "competing", "rescrape"]
 
 [leanOptions]
 autoImplicit = false
@@ -19,6 +19,10 @@ root = "Conformance.EnsureJob"
 [[lean_exe]]
 name = "versions"
 root = "Conformance.Versions"
+
+[[lean_exe]]
+name = "competing"
+root = "Conformance.Competing"
 
 [[lean_exe]]
 name = "rescrape"

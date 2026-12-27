@@ -14,6 +14,8 @@ code does the same on the inputs that it tried. Where nothing compares the two, 
 | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
 | The batch planner                        | [`BatchPlan.lean`](Bitmagnet/Queue/BatchPlan.lean), [`BatchPlanner.lean`](Bitmagnet/Queue/BatchPlanner.lean) | `bitmagnet-batch-plan`. In `bitmagnet-queue`: `batch.rs`, parts of `batch_handler.rs`, `message.rs`    | [`Conformance/BatchPlanner.lean`](Conformance/BatchPlanner.lean) beside `tests/lean_batch_planner.rs`                         |
 | A job reads each change                  | [`Bitmagnet/Queue/EnsureJob.lean`](Bitmagnet/Queue/EnsureJob.lean)                                           | `ensure_process_torrent_jobs` of migration 45, and what `claim.rs` and Go's queue server do with a job | [`Conformance/EnsureJob.lean`](Conformance/EnsureJob.lean) beside `tests/lean_ensure_job.rs`, for a call that nobody disturbs |
+| A changed plan gives way                 | [`ChangedVerdict.lean`](Bitmagnet/Queue/ChangedVerdict.lean)                                                 | Go’s processor and queue server and the Rust classification worker                                     | [`Conformance/ChangedVerdict.lean`](Conformance/ChangedVerdict.lean) beside `Conformance/changed.py`                          |
+| Two jobs due together                    | [`Competing.lean`](Bitmagnet/Queue/Competing.lean)                                                          | the first Rust lock beside Go or alone in `job_parity::handoff::competition`                            | [`Conformance/Competing.lean`](Conformance/Competing.lean) on the recorded polls                                                |
 | A torrent is written only as it was read | [`Bitmagnet/Blocking/Versions.lean`](Bitmagnet/Blocking/Versions.lean)                                       | `hold_unchanged` in `versions.rs` of `bitmagnet-blocking`, beside any other transactions               | [`Conformance/Versions.lean`](Conformance/Versions.lean) beside `versions/beside_lean.rs`, step by step                       |
 | When the crawler asks for new counts     | [`Rescrape.lean`](Bitmagnet/Crawler/Rescrape.lean)                                                           | The crawler's command and `info_hash_triage.rs`                                                        | [`Conformance/Rescrape.lean`](Conformance/Rescrape.lean) beside `rescrape_histories.rs`                                       |
 
@@ -33,6 +35,41 @@ BITMAGNET_QUEUE_TEST_DATABASE_URL=postgres://... \
 BITMAGNET_LEAN_VERSIONS=$PWD/../bitmagnet-lean/.lake/build/bin/versions \
 BITMAGNET_BLOCKING_TEST_DATABASE_URL=postgres://... \
   cargo test -p bitmagnet-blocking --lib beside_lean -- --ignored     # the same
+```
+
+The full PostgreSQL job gives the `competing` reader the output of one test in isolation.
+The remaining parity tests run separately against the same disposable database.
+To repeat the comparison, use a disposable PostgreSQL instance.
+It needs `POSTGRES_DSN`, Go, Rust, Spock and Everystate. Run from the repository root with
+the official Lean toolchain. Keep the successful transcript for the optional second check.
+
+```sh
+set -eu
+polls=$(mktemp)
+(cd bitmagnet-lean && lake build competing)
+(cd bitmagnet-rs && cargo test --locked -p bitmagnet-live-parity --test job_parity -- \
+  handoff::competition::two_due_jobs_compete_through_a_handoff \
+  --exact --ignored --show-output --test-threads=1 --color never) >"$polls"
+bitmagnet-lean/.lake/build/bin/competing <"$polls"
+```
+
+The reader requires all 64 numbered polls. It compares each lock with the original and
+ranked Lean choices. Inputs may repeat. The proof assumes two distinct ranks with one
+priority below the bound and the other at or above it. The database test checks settlement.
+
+For an additional comparison, set `SLEAN` to the absolute path of a compatible SLean 4.36.0
+binary. Use the same transcript and a fresh directory, separate from the official build.
+
+```sh
+(
+  cd bitmagnet-lean
+  scratch=$(mktemp -d)
+  mkdir -p "$scratch/Bitmagnet/Queue"
+  export LEAN_PATH="$scratch"
+  "${SLEAN:?}" -DautoImplicit=false -o "$scratch/Bitmagnet/Queue/Competing.olean" \
+    Bitmagnet/Queue/Competing.lean
+  "$SLEAN" -DautoImplicit=false --run Conformance/Competing.lean <"$polls"
+)
 ```
 
 Every theorem that is not `private` is a promise and has a line in
@@ -298,6 +335,70 @@ the error, then the state, tries, time in hours and priority of each job after c
 successful commit it also checks that each requested payload has a newly added job or one held against
 another session's claim.
 
+## When a classification changes
+
+[ChangedVerdict](Bitmagnet/Queue/ChangedVerdict.lean) starts with a
+[version verdict](Bitmagnet/Blocking/Versions.lean) for each intended write. A Go plan has at least one
+save. A hash missing at the initial read may need another job but has no classified write to guard.
+
+- **Go** defers the whole plan on one changed or gone target. No edit or job for the failed subset commits.
+  With current targets, a confirmed rollback of the write transaction also leaves neither. The old rule and
+  a rule that queues failures before checking the plan each have a counterexample.
+- **Go's queue** settles separately. A direct deferral sets the due time to five seconds after the
+  decision and leaves the other fields unchanged. A lost reply can leave either due time. At a due
+  poll with a live deadline, a fresh successful answer finishes
+  the same job. A retry then counts once, even at the limit. Expiry prevents the call. Ordinary errors
+  follow the retry limit.
+- **Rust** can save a current movie while declining a changed deletion. In the two-commit scenario from
+  [ChangedReply](../docs/dev/rust-rewrite/spec/changed_reply/ChangedReply.tla), losing the persist reply
+  leaves the parent for retry if settlement commits. Losing the reply to a committed split leaves the child
+  waiting.
+
+Two theorems connect this rule to the existing models. In the version model, an admitted edit keeps
+its classified torrent and associations under its hold. A save can still admit a new hint. In
+[EnsureJob](Bitmagnet/Queue/EnsureJob.lean), returning an exclusive claim with the delayed turn leaves
+that payload waiting on the same row, absent a concurrent insertion or pull.
+
+The proof assumes complete, correct verdicts and the stated transaction boundaries. It does not derive those
+facts from Go, Rust or PostgreSQL. Progress needs another eligible poll, stable inputs and successful commits.
+The exact backoff, standby lag, concurrent pulls of the job and uncertain rollbacks of domain writes are outside
+this model.
+
+[The comparison](Conformance/changed.py) gives [the Lean program](Conformance/ChangedVerdict.lean)
+only the test inputs. The full PostgreSQL job in CI uses official Lean. A selection of individual
+crates by hand can omit the programs that record the runs, so it leaves this comparison out.
+
+To repeat it, use the same disposable PostgreSQL 16 setup and migrations as
+[the Rust workflow](../.github/workflows/rust.yml). The worker fixtures clear the database named
+`bitmagnet_processor_writer_load_test`. Start in the repository root with Go, Cargo, Everystate
+and the Lean toolchain installed. Use fresh build directories for separate runs with official
+Lean 4.36.0 and SLean 4.36.0-slean.1.12.0.
+
+```sh
+set -eu
+export SPOCK_TRACE_DIR=$(mktemp -d)
+export BITMAGNET_QUEUE_SERVER_TEST="$SPOCK_TRACE_DIR/queue"
+go test -tags integration -c -o "$BITMAGNET_QUEUE_SERVER_TEST" ./internal/queue/server
+go test -tags integration -count=1 -run '^(TestDeferredQueueObservations|TestAChangedSaveWaitsToQueueTheFailedSubset)$' ./internal/queue/server
+(
+  cd bitmagnet-rs
+  cargo test -p bitmagnet-live-parity --test job_parity -- --ignored --exact \
+    changed_batch::changes_and_insert_failures_leave_no_partial_classification
+  cargo test -p bitmagnet-processor --test worker_pg -- --ignored --test-threads=1 --exact \
+    lost_replies::the_changed_torrent_survives_a_lost_reply \
+    lost_replies::changed::go::go_finishes_the_delayed_child
+)
+cd bitmagnet-lean
+lake build --wfail Bitmagnet.Queue.ChangedVerdict
+python3 -IB Conformance/changed.py all "$SPOCK_TRACE_DIR" lake env lean
+```
+
+Expect 133 comparisons and three refused alterations. The eleven Go queue histories include a
+connection cut on each side of commit. A test handler supplies the decision. Four fixed and 96
+generated calls use the real Go handler, with one present torrent and one or more missing occurrences.
+The test checks the full subset request in SQL. For twenty Rust restarts and two handoffs to Go, Lean
+compares the first settlement. The statechart checks every step through the last empty poll.
+
 ## A torrent is written only as it was read
 
 A torrent is classified from rows that were read earlier. Whoever saves or deletes the result calls
@@ -336,17 +437,16 @@ importer, the other workers and a user.
   | `without_a_lock_on_the_associations_a_change_is_missed` | the associations are locked, not only the torrent                          |
   | `without_for_update_a_hint_gets_in`                     | a torrent to delete is locked `FOR UPDATE`, not `FOR NO KEY UPDATE`        |
   | `without_one_snapshot_a_change_is_missed`               | the versions are read in the same snapshot as the rows that are classified |
-  | `known_limit_go_adds_an_association`                    | whoever adds an association has locked the torrent. Go's worker does not   |
+  | `known_limit_go_adds_an_association`                    | whoever adds an association must first lock the torrent                    |
 
 **Not true**, each shown by a `known_limit_` theorem:
 
-- **Go's worker can add an association to a torrent that we hold to save it.** Its insert takes only the lock of the
-  foreign key, `FOR KEY SHARE`. So the theorems need a rule for everybody else: whoever adds a row to
-  `torrent_contents` has locked the torrent, at least `FOR NO KEY UPDATE`. **That is false today.** Until Go's worker
-  is retired, a torrent that both workers classify at the same time can keep both rows, which
-  `known_limit_go_leaves_two_rows` in [`same_torrent.spock`](../docs/dev/rust-rewrite/spec/same_torrent.spock) shows
-  with the real workers. A torrent that is held to delete it is not concerned, because `FOR UPDATE` makes Go wait.
-  Among the Rust programs only `persist.rs` writes that table, and it holds the torrent, so then the rule is true.
+- **A writer that skips the torrent lock can add an association during a save.** Its foreign key takes
+  `FOR KEY SHARE`, which a save permits. Whoever adds a row to `torrent_contents` must hold the torrent
+  at least `FOR NO KEY UPDATE`. The old Go worker is the counterexample. The mixed driver in
+  [`same_torrent.spock`](../docs/dev/rust-rewrite/spec/same_torrent.spock) checks the observable result
+  when either worker reads stale input. It cannot prove the SQL locks. A deletion takes `FOR UPDATE`,
+  which also makes an insert wait.
 - A hint can get into a save. Whoever adds one asks for a job that reads it.
 - A row that refers to a torrent and was there already, such as a source, can still be written before the torrent is
   deleted.
@@ -360,7 +460,7 @@ change.
 | Of the code around it                                                    | Who holds it                                                                                                                                                                                            |
 | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | The versions come from the same snapshot as the rows that are classified | `load_writer_torrents`, in a `REPEATABLE READ` transaction. `the_version_is_that_of_the_rows_that_were_loaded` in `writer_load_pg.rs` lets somebody add an association and commit between the two reads |
-| Whoever adds an association has locked the torrent                       | Only `persist.rs`, among the Rust programs. False as long as Go's worker runs, see above                                                                                                                |
+| Whoever adds an association has locked the torrent                       | Among Rust programs, only `persist.rs` adds associations. Go's worker has to take the same lock. See above                                                                                              |
 | Fewer than 2^32 transactions begin between the read and the comparison   | Nobody, see below                                                                                                                                                                                       |
 
 | Of PostgreSQL                                                                                                                              | From                                                                                                          |
@@ -402,7 +502,7 @@ both, in any order.
 
 - **1,500 generated histories**, with three torrents and up to three open transactions beside ours. Each kind of step
   and each answer has to come up in at least one of a hundred, or the test fails. In four of ten, others may add
-  associations without a lock on the torrent, as Go does.
+  associations without a lock on the torrent, as the old Go worker did.
 - **19 fixed runs**, each with the answer that the real rule has to give. Ten are those of the theorems about weaker
   rules and known limits. In two, somebody holds the torrent `FOR SHARE`, or `FOR KEY SHARE` because of a second write.
   The other seven are for what the code must not do and no theorem says: leave something unlocked that it holds, keep a
@@ -414,3 +514,39 @@ both, in any order.
 
 What it doesn't try: somebody who acts between two row locks of one statement. And the versions are read by the test,
 not by the worker. For that there is the loader's test, see the assumptions below.
+
+## The filter after a wait
+
+Two writers can change different cells on the same page. One deletes a torrent and commits while
+the other waits for the filter lock. The waiter needs the page as it stands **after** that commit.
+[`AfterWait.lean`](Bitmagnet/Blocking/AfterWait.lean) proves the resulting row and mark for every
+sequence of commits and refusals under that rule. A stale snapshot can leave the torrent gone and
+its mark absent. The theorem assumes the mark neither ages to zero nor aliases another hash.
+
+The generated `classified_filter` test runs Go's ordinary manager and Go's classified deletion in
+separate processes. The latter takes the immediate role called `rust` in `shared_filter.spock`.
+The original `ours_and_go` campaign continues to run both languages. In both tests Rust reads
+committed rows and the filter on PostgreSQL. The generated run tries both orders after a refusal
+and retry. Each history has three disjoint hashes whose five cells lie on the same five pages.
+A two-bit cell set to three survives the two later additions. Spock and Everystate check the
+observations through commit. The final separate read must match.
+
+Run from the repository root with `POSTGRES_DSN` pointing to a disposable server, Go, jq and
+Everystate available. The Go test creates a migrated template of its own. The Rust observer
+works in a copy. Both are dropped before the runner reports success.
+
+```sh
+set -eo pipefail
+out=$(mktemp)
+trap 'rm -f "$out"' EXIT
+(cd bitmagnet-rs && cargo test -p bitmagnet-live-parity --test job_parity -- \
+  --ignored --show-output --test-threads=1 --exact classified_filter::the_classified_writer_and_the_manager_keep_each_others_marks) | tee "$out"
+test "$(grep -c '^filter observations ' "$out")" = 8
+cd bitmagnet-lean
+lake build Bitmagnet.Blocking.AfterWait
+sed -n 's/^filter observations //p' "$out" | lake env lean --run Conformance/AfterWait.lean
+```
+
+Expect eight accepted histories. The comparison covers visible rows and marks. It leaves lock
+acquisition to the PostgreSQL waiter test and the replayed state machines. It assumes the caller
+has already authorized its classified deletion.

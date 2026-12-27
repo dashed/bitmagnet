@@ -1479,14 +1479,15 @@ jobs:
       - name: Run the Go blocking manager's PostgreSQL tests
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
-        run: .github/go_tests.py go test -tags integration -count=1 -run 'FailedDeletion|AFlushWithoutAConnection|LostCommit|FlushesWait|NothingIsWrittenIfNothingWasBlocked' ./internal/blocking
+        run: .github/go_tests.py go test -tags integration -count=1 -run 'FailedDeletion|AFlushWithoutAConnection|LostCommit|FlushesWait|NothingIsWrittenIfNothingWasBlocked|^TestClassifiedDeletion' ./internal/blocking
       - name: Run the Go queue's PostgreSQL tests, and drive the real programs through their Spock models
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         run: |
           .github/go_tests.py go test -tags integration -count=1 \
             ./internal/database/postgres ./internal/queue ./internal/queue/manager ./internal/queue/server \
-            ./internal/processor/batch/queue ./internal/dhtcrawler ./internal/metrics/...
+            ./internal/processor ./internal/processor/queue ./internal/processor/batch/queue \
+            ./internal/dhtcrawler ./internal/metrics/...
           docs/dev/rust-rewrite/spec/campaigns.py drivers
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
@@ -1891,8 +1892,18 @@ jobs:
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         background: true
         run: |
-          BITMAGNET_JOB_ORACLE="$RUNNER_TEMP/joboracle" \
-            cargo test -p bitmagnet-live-parity --test job_parity -- --ignored --nocapture
+          # Isolate one transcript for Lean. Keep both runs in the campaign record.
+          set -o pipefail
+          export BITMAGNET_QUEUE_SERVER_TEST="$RUNNER_TEMP/cleanuporacle"
+          export BITMAGNET_JOB_ORACLE="$RUNNER_TEMP/joboracle"
+          poll=handoff::competition::two_due_jobs_compete_through_a_handoff
+          code=0
+          cargo test -p bitmagnet-live-parity --test job_parity -- \
+            --ignored --nocapture --exact --skip "$poll" || code=$?
+          cargo test -p bitmagnet-live-parity --test job_parity -- \
+            --ignored --exact "$poll" --show-output --test-threads=1 --color never | \
+            tee "$RUNNER_TEMP/competing-polls" || code=$?
+          exit "$code"
       - name: Run process_torrent_batch PostgreSQL differential
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
@@ -2238,10 +2249,29 @@ jobs:
       # It fails if one of them did, and runs even if a step before it failed.
       - name: Wait for the steps in the background
         wait-all:
-      - name: Check the worker's recorded runs against the Spock models
+      - name: Record the Go queue's decisions on changed inputs
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        working-directory: ${{ github.workspace }}
+        run: go test -tags integration -count=1 -run '^(TestDeferredQueueObservations|TestAChangedSaveWaitsToQueueTheFailedSubset)$' ./internal/queue/server
+      - name: Check the recorded queue runs against the Spock models
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         run: docs/dev/rust-rewrite/spec/campaigns.py traces
+      # An explicit subset by hand can leave out the Rust tests that record the observations.
+      - uses: ./.github/actions/lean
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && !inputs.tests }}
+      - name: Compare the first lock of each competing pair with Lean
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && !inputs.tests }}
+        working-directory: bitmagnet-lean
+        run: |
+          lake build --wfail competing
+          .lake/build/bin/competing < "$RUNNER_TEMP/competing-polls"
+      - name: Compare changed classifications and settlements with Lean
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && !inputs.tests }}
+        working-directory: bitmagnet-lean
+        run: |
+          lake build --wfail Bitmagnet.Queue.ChangedVerdict
+          python3 -IB Conformance/changed.py all "$SPOCK_TRACE_DIR" lake env lean
       # A step above can pass although a model, a driver or a generated campaign is gone from it.
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}

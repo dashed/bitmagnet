@@ -21,6 +21,11 @@ type TorrentSearch interface {
 		infoHashes []protocol.ID,
 		options ...query.Option,
 	) (TorrentsWithMissingInfoHashesResult, error)
+	TorrentsForProcessing(
+		ctx context.Context,
+		hashes []protocol.ID,
+		preloads func(*dao.Query) []field.RelationField,
+	) (TorrentInputs, error)
 	TorrentSuggestTags(
 		ctx context.Context,
 		query SuggestTagsQuery,

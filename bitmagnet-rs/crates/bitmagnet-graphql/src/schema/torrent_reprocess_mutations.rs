@@ -187,7 +187,7 @@ impl TorrentReprocessMutationsRuntime for PgTorrentReprocessMutationsRuntime {
         // This writer's role has no rights on the filter of blocked torrents, which a
         // deletion needs. If nothing is classified, Go ignores the deletions, and so
         // does this; the queue worker does not. Otherwise refuse the plan
-        // before the retry publication, its first write.
+        // before saving any torrent or queuing any follow-up job.
         let write_set = plan.write_set();
         if !write_set.delete_info_hashes.is_empty() {
             if write_set.torrent_contents.is_empty() {

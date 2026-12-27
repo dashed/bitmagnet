@@ -34,7 +34,8 @@ func TestJobOracle(t *testing.T) {
 		"go":   databasetest.New(t, "bitmagnet_job_parity_go"),
 		"rust": databasetest.New(t, "bitmagnet_job_parity_rust"),
 	}
-	handle := NewHandler(t, databases["go"], tmdbURL)
+	ctx := context.Background()
+	handle := NewHandler(ctx, t, databases["go"], tmdbURL)
 
 	in := bufio.NewReader(os.Stdin)
 	out := json.NewEncoder(os.Stdout)
@@ -49,7 +50,7 @@ func TestJobOracle(t *testing.T) {
 		require.NoError(t, err)
 
 		var jobError *string
-		if handleErr := handle(context.Background(), model.QueueJob{
+		if handleErr := handle(ctx, model.QueueJob{
 			Queue:   processor.MessageName,
 			Payload: payload,
 		}); handleErr != nil {
