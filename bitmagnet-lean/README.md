@@ -280,8 +280,9 @@ save. A hash missing at the initial read may need another job but has no classif
 - **Go** defers the whole plan on one changed or gone target. No edit or job for the failed subset commits.
   With current targets, a confirmed rollback of the write transaction also leaves neither. The old rule and
   a rule that queues failures before checking the plan each have a counterexample.
-- **Go's queue** settles separately. A direct deferral moves just the due time, by five seconds. A lost
-  reply can leave either due time. At a due poll with a live deadline, a fresh successful answer finishes
+- **Go's queue** settles separately. A direct deferral sets the due time to five seconds after the
+  decision and leaves the other fields unchanged. A lost reply can leave either due time. At a due
+  poll with a live deadline, a fresh successful answer finishes
   the same job. A retry then counts once, even at the limit. Expiry prevents the call. Ordinary errors
   follow the retry limit.
 - **Rust** can save a current movie while declining a changed deletion. In the two-commit scenario from
