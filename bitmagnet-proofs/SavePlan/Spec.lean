@@ -66,6 +66,10 @@ def judge (finds : List Find) : Before :=
 /-- The finds of a batch that are saved. -/
 def saved (finds : List Find) : List Find := ((judge finds).filter fun g => g.2 = .save).map (·.1)
 
+/-- Attach each occurrence's payload to its own verdict, then keep the named rows in input order. -/
+def attached {α : Type} (decisions : Before) (payloads : List α) : List (Name × α) :=
+  ((decisions.zip payloads).filter fun x => x.1.2 = .save).map fun x => (x.1.1.name, x.2)
+
 /-- Rows that go into one statement, or torrents that go into one job: at most so many at a time, and at least
 one. -/
 def chunks {α : Type} (atMost : Nat) : List α → List (List α)
