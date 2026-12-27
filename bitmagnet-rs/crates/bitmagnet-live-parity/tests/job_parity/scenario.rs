@@ -108,6 +108,8 @@ pub(crate) enum Row {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Job {
+    /// A page names only these seeded torrents. Generated jobs name them all.
+    pub(crate) members: Option<BTreeSet<usize>>,
     pub(crate) rematch: bool,
     pub(crate) names_workflow: bool,
     /// `local_search_enabled`, `apis_enabled` and `tmdb_enabled`, where set.
@@ -178,7 +180,10 @@ impl Scenario {
     /// The payload, with keys in Go's order.
     pub(crate) fn payload(&self) -> String {
         let job = &self.job;
-        let mut hashes: Vec<String> = self.info_hashes().collect();
+        let mut hashes: Vec<String> = match &job.members {
+            Some(members) => members.iter().map(|&at| self.info_hash(at)).collect(),
+            None => self.info_hashes().collect(),
+        };
         if job.repeats {
             hashes.push(self.info_hash(0));
         }
@@ -487,6 +492,7 @@ pub(crate) fn scenario(g: &mut Source) -> Scenario {
         titles,
         torrents,
         job: Job {
+            members: None,
             rematch: g.bool_with(0.3),
             names_workflow: g.bool(),
             flags,

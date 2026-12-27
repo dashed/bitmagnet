@@ -144,6 +144,7 @@ impl Sides {
         let refused: BTreeSet<String> = (0..scenario.torrents.len())
             .filter(|torrent| scenario.is_refused(*torrent))
             .map(|torrent| scenario.info_hash(torrent))
+            .filter(|hash| hashes.contains(hash))
             .collect();
         let mut expected = Expected {
             fate: Fate::LeftToGo,

@@ -529,13 +529,13 @@ enum Stop {
     InTime,
 }
 
-/// Read every job on a new connection, before any worker can take another one.
+/// Read every job on a new connection after one poll, before another worker can take one.
 /// The hashes come from the original request, not the queue's receipts.
 async fn after_stop(
     recorder: &Recorder,
     parent: &str,
     hashes: &[&str],
-    committed: bool,
+    wanted: &[&str],
 ) -> Result<String, Refusal> {
     let mut reader = PgConnection::connect_with(&recorder.connect_as("reader"))
         .await
@@ -547,10 +547,7 @@ async fn after_stop(
     .fetch_all(&mut reader)
     .await
     .expect("all the jobs");
-    let mut children = BTreeSet::new();
-    if committed {
-        children.extend(hashes.iter().copied());
-    }
+    let mut children: BTreeSet<_> = wanted.iter().copied().collect();
     let mut status = None;
     for (id, state, payload, due) in &jobs {
         if id == parent {
@@ -662,7 +659,8 @@ async fn stop_during_split(run: &str, hashes: &[&str], at: Stop) -> Result<Seen,
     }
 
     let committed = at != Stop::Insert;
-    let status = after_stop(&stage.recorder, &parent, hashes, committed).await?;
+    let wanted = if committed { hashes } else { &[] };
+    let status = after_stop(&stage.recorder, &parent, hashes, wanted).await?;
     worker_loop::split_exit(replied, &status)?;
     let distinct: BTreeSet<_> = hashes.iter().copied().collect();
     let count = distinct.len();
@@ -949,6 +947,246 @@ async fn a_worker_that_loses_or_misplaces_something_is_refused() {
                 .all(|poll| matches!(poll.reply, Reply::Settled | Reply::Idle)),
             "{run}: {:?}",
             recorded.polls
+        );
+    }
+}
+
+async fn refuse_settle(stage: &Stage) {
+    stage
+        .fault(
+            "AFTER UPDATE",
+            "queue_jobs",
+            "NEW.status = 'processed'",
+            "RAISE EXCEPTION 'the settle does not commit';",
+        )
+        .await;
+}
+
+/// A single poll deletes a banned torrent and needs a retry job for another.
+/// The deletion commits before the worker tries to settle the parent.
+async fn deleting(run: &str, hashes: &[&str], rollback: bool) -> Result<Seen, Refusal> {
+    let pool = connect().await;
+    remove_fault(&pool).await;
+    deletes::seed_with_doomed(&pool).await;
+    let mut stage = Stage::set(
+        run,
+        pool,
+        vec![
+            torrent(HASH_A, "Doomed", None),
+            torrent(HASH_LOCAL, "Good", Some("movie/tmdb/42")),
+            torrent(HASH_UNKNOWN, "Flaky", None),
+        ],
+        vec![("query=Unknown", answer(500, None, "{}"))],
+    )
+    .await;
+    let parent = stage.enqueue(hashes).await;
+    let before = job_row(&stage.outside, &parent).await;
+    if rollback {
+        refuse_settle(&stage).await;
+    }
+    let (outcome, look) = stage.poll().await;
+    stage.repair().await;
+    let wanted: &[&str] = if rollback { &[] } else { &[HASH_UNKNOWN] };
+    let status = after_stop(&stage.recorder, &parent, hashes, wanted).await;
+    let after = job_row(&stage.outside, &parent).await;
+    let played = stage.end().await;
+    let deleted = deletes::left(HASH_A).await;
+    if deleted != deletes::DELETED {
+        return Err(Refusal::new(
+            "the deletion must be audited and blocked",
+            format!("{deleted:?}"),
+        ));
+    }
+    let status = status?;
+    let correct = if rollback {
+        matches!(&outcome, Err(error) if error.contains("the settle does not commit"))
+            && after == before
+            && status == "pending"
+            && look.commits.len() == 1
+            && look.undone == Some(2)
+    } else {
+        matches!(&outcome, Ok(AdmittedConsumeOutcome::Split { job, children: 1 }) if job.id == parent)
+            && status == "processed"
+            && look.undone == Some(0)
+            && matches!(look.commits.as_slice(), [_, settle]
+                if settle.author == WORKER && settle.writes.len() == 2
+                    && added_jobs(settle) == [child_row(HASH_UNKNOWN)])
+    };
+    if !correct {
+        return Err(Refusal::new(
+            "the settle must include its retry or roll back",
+            format!("{outcome:?} {after:?} {look:?}"),
+        ));
+    }
+    // A settle that adds one job has no action name. The model checks its rows.
+    let action = if rollback { "crash" } else { "?" };
+    let actions = steps(&played.recording);
+    if actions != ["enqueue", "persist", action, "polled"] {
+        return Err(Refusal::new(
+            "the deletion must commit before the settle",
+            format!("{actions:?}"),
+        ));
+    }
+    let verdict = COMMITS.read(&played.recording);
+    if !matches!(verdict, Verdict::Conforms(_)) {
+        return Err(Refusal::from_message(verdict));
+    }
+    let saved = hashes.contains(&HASH_LOCAL);
+    let persisted = if saved { json!(["local"]) } else { json!([]) };
+    let end = played
+        .recording
+        .end
+        .expect("the model checked the final read");
+    if end["persisted"] != persisted || end["deleted"] != json!(["a"]) {
+        return Err(Refusal::new(
+            "the write must leave the failed torrent alone",
+            end,
+        ));
+    }
+    let mut seen = Seen::nothing();
+    seen.mark(rollback, "the deletion survives a failed settle");
+    seen.mark(!rollback, "only the failed torrent gets a retry");
+    seen.mark(saved, "the deletion also saves a movie");
+    seen.mark(!saved, "the deletion needs no movie");
+    seen.mark(
+        hashes.len() > 2 + usize::from(saved),
+        "a hash occurs more than once",
+    );
+    Ok(seen)
+}
+
+#[test]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+fn a_deletion_commits_even_if_the_retry_job_does_not() {
+    let config = Config::default()
+        .name("deletion_commits")
+        .seed(20_261_227)
+        .tests(24)
+        .timeout(Duration::from_secs(180))
+        .no_regressions();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let rollback = |g: &mut Source| *g.pick(&[true, false]);
+    let hashes = gens::vec(gens::pick_from(vec![HASH_A, HASH_LOCAL, HASH_UNKNOWN]))
+        .len(2..=4)
+        .filter("a deletion beside a failure", |hashes| {
+            hashes.contains(&HASH_A) && hashes.contains(&HASH_UNKNOWN)
+        });
+    let mut run = 0;
+    let report = bitmagnet_campaign::run(&config, (rollback, hashes), |(fails, hashes)| {
+        run += 1;
+        runtime.block_on(deleting(
+            &format!("deletion_commits/{run:05}"),
+            &hashes,
+            fails,
+        ))
+    });
+    let wanted = [
+        "a hash occurs more than once",
+        "only the failed torrent gets a retry",
+        "the deletion also saves a movie",
+        "the deletion needs no movie",
+        "the deletion survives a failed settle",
+    ];
+    assert_seen(&report, wanted.map(|label| (label, 1)));
+}
+
+/// After the resolver recovers, the job due is either the parent or just the child.
+/// No worker should have to delete the same torrent twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn the_next_worker_finishes_what_failed_beside_a_deletion() {
+    for rollback in [false, true] {
+        let run = if rollback {
+            "commits-delete-parent"
+        } else {
+            "commits-delete-child"
+        };
+        let pool = connect().await;
+        remove_fault(&pool).await;
+        deletes::seed_with_doomed(&pool).await;
+        let mut stage = Stage::set(
+            run,
+            pool,
+            vec![
+                torrent(HASH_A, "Doomed", None),
+                torrent(HASH_FOUND, "Flaky", Some("movie/tmdb/777")),
+            ],
+            vec![("query=Found", answer(500, None, "{}"))],
+        )
+        .await;
+        let hashes = [HASH_A, HASH_FOUND];
+        let parent = stage.enqueue(&hashes).await;
+        if rollback {
+            refuse_settle(&stage).await;
+        }
+        let (first, look) = stage.poll().await;
+        stage.repair().await;
+        let children: &[&str] = if rollback { &[] } else { &[HASH_FOUND] };
+        let status = after_stop(&stage.recorder, &parent, &hashes, children)
+            .await
+            .unwrap_or_else(|why| panic!("{run}: {why}"));
+        if rollback {
+            assert!(first
+                .expect_err("the settle fails")
+                .contains("the settle does not commit"));
+            assert_eq!(status, "pending");
+            assert_eq!((look.commits.len(), look.undone), (1, Some(2)));
+        } else {
+            assert!(
+                matches!(first, Ok(AdmittedConsumeOutcome::Split { job, children: 1 }) if job.id == parent)
+            );
+            assert_eq!(status, "processed");
+            assert_eq!((look.commits.len(), look.undone), (2, Some(0)));
+        }
+        assert_eq!(deletes::left(HASH_A).await, deletes::DELETED);
+        // Read the ID to expect before another worker can claim it.
+        let due: String = sqlx::query_scalar("SELECT id FROM queue_jobs WHERE status = 'pending'")
+            .fetch_one(&stage.outside)
+            .await
+            .expect("the only pending job");
+        assert_eq!(due == parent, rollback);
+        let metric =
+            bitmagnet_processor::register_already_blocked_metric(&prometheus::Registry::new())
+                .expect("the counter");
+        let tmdb = FakeTmdb::new(found_answers());
+        stage.worker =
+            sole_worker(&stage.worker_pool, &tmdb).with_already_blocked_metric(metric.clone());
+        let (second, look) = stage.poll().await;
+        assert!(
+            matches!(&second, Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job })) if job.id == due),
+            "the replacement must process the waiting job: {second:?}"
+        );
+        assert_eq!(tmdb.count("query=Found"), 1);
+        assert_eq!(metric.get(), u64::from(rollback));
+        assert_eq!((look.commits.len(), look.undone), (2, Some(0)));
+        let settle = &look.commits[1];
+        assert_eq!(settle.writes.len(), 1);
+        assert_eq!(
+            row(write_to(settle, &due).new.as_ref())["status"],
+            "processed"
+        );
+
+        let played = stage.end().await;
+        let action = if rollback { "crash" } else { "?" };
+        assert_eq!(
+            steps(&played.recording),
+            ["enqueue", "persist", action, "polled", "persist", "settle", "polled"]
+        );
+        let verdict = COMMITS.read(&played.recording);
+        assert!(matches!(verdict, Verdict::Conforms(_)), "{run}: {verdict}");
+        let end = played.recording.end.expect("the last read");
+        assert_eq!(end["active"], json!([]));
+        assert_eq!(end["failed"], json!([]));
+        assert_eq!(end["persisted"], json!(["found"]));
+        assert_eq!(end["deleted"], json!(["a"]));
+        assert_eq!(
+            deletes::left(HASH_A).await,
+            deletes::DELETED,
+            "the retry must keep the audit and block"
         );
     }
 }

@@ -239,7 +239,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | A job whose process dies | `bitmagnet-queue` and migration 46, `bitmagnet-processor` | `lost_claims.spock` | `drive-lost-claims.sh`, `queue_worker_drive/lost_claims.rs`, `queue_pg/lost_claims.rs` | `campaigns.py drivers`, `cargo test --test queue_pg` |
 | When a queue worker claims, waits and stops | `bitmagnet-queue`, `bitmagnet-processor` and its two programs | `queue_worker.spock` | `drive-queue-worker.sh`, `queue_worker_drive.rs` | `campaigns.py drivers` |
 | The cleanup of finished jobs, and its switch from Go to Rust | `internal/queue/server`, `bitmagnet-queue`, `queue_delete_overdue_jobs()` | `queue_cleanup.spock`, `cleanup_owner.spock`, jobs in `cleanup_parity.rs` | `drive-queue-cleanup.sh`, `spock_cleanup_drive_integration_test.go`, `cleanup_drive.rs`, `cleanup_parity.rs`, `queue_pg.rs` | `campaigns.py drivers`, `cargo test --test cleanup_parity`, `--test queue_pg` |
-| Batches | `bitmagnet-queue`, migrations 37 to 39, and `internal/processor/batch/queue` | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs`, `handler_integration_test.go` | `campaigns.py drivers`, `go test` |
+| Batches | `bitmagnet-queue`, migrations 37 to 39, and `internal/processor/batch/queue` | `batch_queue.spock` | `drive-batch-worker.sh`, `batch_drive.rs`, `handler_integration_test.go`, `queue_pg/batch_settles.rs` | `campaigns.py drivers`, `go test`, [`queue_pg` with Go's command](../../../../bitmagnet-rs/crates/bitmagnet-queue/tests/queue_pg.rs) |
 | A job for each change | `bitmagnet-queue` and migration 38, beside itself and beside `internal/queue/server` | `ensure_job.spock` | `drive-ensure-job.sh`, `bitmagnet-queue/tests/ensure_job/`, `ensure_job_worker_integration_test.go` | `campaigns.py drivers`, `cargo test --test ensure_job` |
 | A job that is replaced by others, beside another one and the crawler's call | `bitmagnet-queue` and migration 45 | `job_splits.spock` | `drive-job-splits.sh`, `bitmagnet-queue/tests/ensure_job/splits_drive.rs`, `queue_pg/splits.rs` | `campaigns.py drivers`, `cargo test --test queue_pg` |
 | A job that is due now | `bitmagnet-queue` and migration 43, beside the crawler's call in Rust or Go | `job_due_now.spock` | `drive-job-due-now.sh`, `bitmagnet-queue/tests/ensure_job/due_now.rs`, `ensure_jobs_integration_test.go` | `campaigns.py drivers`, `cargo test --test ensure_job` |
@@ -417,6 +417,12 @@ another worker can take a job, a new connection reads the parent and every child
 checks the parent through the stop against `WorkerLoopTrace`. The same run in Spock includes the
 children and the next worker's commits. A smaller request must still hit the limit beside a good
 torrent.
+
+For one poll with a deletion, a failed lookup and sometimes a local movie, Ephyra varies the
+order and repeats hashes. The deletion and any movie are saved together. Then the worker settles
+the parent with one retry for the failed lookup, or that transaction rolls back and the parent
+still waits. In both cases the test reads the deletion audit and asks the filter about the hash.
+The run ends before another poll.
 
 The commands above run this too. Afterwards come the tests of the parts it is made of. One compares
 the reader with what `campaigns.txt` expects of the older runs in `/tmp/traces`:
