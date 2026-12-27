@@ -18,6 +18,10 @@ impl Roles {
             "api_changes.sql" => {
                 include_str!("../../../../../testdata/roles/api_changes.sql")
             }
+            "api_import.sql" => concat!(
+                "CREATE ROLE {reader} LOGIN PASSWORD 'test' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT; ",
+                include_str!("../../../../../testdata/roles/api_import.sql")
+            ),
             "process_torrent.sql" => {
                 include_str!("../../../../../testdata/roles/process_torrent.sql")
             }
@@ -31,7 +35,7 @@ impl Roles {
         let mut admin = PgConnection::connect(url.as_str()).await?;
         let database = url.path().trim_start_matches('/').to_owned();
         let mut made = Vec::new();
-        for role in ["owner", "runtime"] {
+        for role in ["owner", "runtime", "reader"] {
             let name = format!("{database}_{role}");
             let named = sql.replace(&format!("{{{role}}}"), &format!(r#""{name}""#));
             if named != sql {
