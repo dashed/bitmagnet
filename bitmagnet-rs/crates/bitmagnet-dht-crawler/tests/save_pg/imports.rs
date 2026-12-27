@@ -153,7 +153,7 @@ impl Pair {
         assert_eq!(jobs[0].id, old.id);
         assert_eq!(jobs[0].status, "pending");
         assert_eq!(jobs[0].row["priority"], 0);
-        assert_eq!(db.locked_jobs().await, [old.id.clone()]);
+        assert_eq!(db.locked_jobs().await, std::slice::from_ref(&old.id));
     }
 
     /// The second writer has reached COMMIT. It must have locked the waiting copy.
@@ -270,7 +270,7 @@ async fn save(db: &Database, first: First) {
 
     let jobs = pair.observe(db, 2, "new").await;
     assert_eq!(jobs, [old.clone(), copy.clone()]);
-    assert_eq!(db.locked_jobs().await, [old.id.clone()]);
+    assert_eq!(db.locked_jobs().await, std::slice::from_ref(&old.id));
     running.end(JobVerdict::Complete).await;
     let next = pair.claim(db, &copy.id, 2, "new").await;
     next.end(JobVerdict::Complete).await;
