@@ -2346,6 +2346,23 @@ theorem Bitmagnet.Queue.EnsureJob.without_a_look_a_change_is_lost               
 theorem Bitmagnet.Queue.EnsureJob.without_the_lock_until_the_end_a_change_is_lost  Quot.sound, propext
 theorem Bitmagnet.Queue.EnsureJob.without_the_name_a_change_is_lost               Quot.sound, propext
 
+theorem Bitmagnet.Queue.ChangedVerdict.a_changed_plan_can_finish_on_the_same_job             Quot.sound, propext
+theorem Bitmagnet.Queue.ChangedVerdict.a_committed_refusal_moves_only_the_due_time           propext
+theorem Bitmagnet.Queue.ChangedVerdict.a_lost_reply_preserves_either_due_time                no axioms
+theorem Bitmagnet.Queue.ChangedVerdict.a_stable_revisit_finishes                             propext
+theorem Bitmagnet.Queue.ChangedVerdict.an_early_enqueue_outlives_the_refusal                 no axioms
+theorem Bitmagnet.Queue.ChangedVerdict.an_ordinary_failure_still_uses_the_retry_limit        propext
+theorem Bitmagnet.Queue.ChangedVerdict.charging_for_a_change_can_exhaust_a_job               no axioms
+theorem Bitmagnet.Queue.ChangedVerdict.current_commits_or_rolls_back                         Quot.sound, propext
+theorem Bitmagnet.Queue.ChangedVerdict.every_admitted_edit_has_its_classified_rows           Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.ChangedVerdict.expiry_prevents_reclassification                      propext
+theorem Bitmagnet.Queue.ChangedVerdict.losing_the_persist_reply_retries_the_parent           propext
+theorem Bitmagnet.Queue.ChangedVerdict.losing_the_split_reply_keeps_the_child                propext
+theorem Bitmagnet.Queue.ChangedVerdict.no_call_before_due                                    propext
+theorem Bitmagnet.Queue.ChangedVerdict.one_change_stops_the_whole_plan                       Quot.sound, propext
+theorem Bitmagnet.Queue.ChangedVerdict.the_same_queue_row_waits_after_commit                 Quot.sound, propext
+theorem Bitmagnet.Queue.ChangedVerdict.without_comparison_a_stale_save_commits               no axioms
+
 theorem Bitmagnet.Blocking.AfterWait.every_commit_and_no_refusal_counts                      no axioms
 theorem Bitmagnet.Blocking.AfterWait.reading_before_the_wait_can_lose_the_mark               no axioms
 

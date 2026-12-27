@@ -14,6 +14,7 @@ code does the same on the inputs that it tried. Where nothing compares the two, 
 | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
 | The batch planner                        | [`BatchPlan.lean`](Bitmagnet/Queue/BatchPlan.lean), [`BatchPlanner.lean`](Bitmagnet/Queue/BatchPlanner.lean) | `bitmagnet-batch-plan`. In `bitmagnet-queue`: `batch.rs`, parts of `batch_handler.rs`, `message.rs`    | [`Conformance/BatchPlanner.lean`](Conformance/BatchPlanner.lean) beside `tests/lean_batch_planner.rs`                         |
 | A job reads each change                  | [`Bitmagnet/Queue/EnsureJob.lean`](Bitmagnet/Queue/EnsureJob.lean)                                           | `ensure_process_torrent_jobs` of migration 45, and what `claim.rs` and Go's queue server do with a job | [`Conformance/EnsureJob.lean`](Conformance/EnsureJob.lean) beside `tests/lean_ensure_job.rs`, for a call that nobody disturbs |
+| A changed plan gives way                 | [`ChangedVerdict.lean`](Bitmagnet/Queue/ChangedVerdict.lean)                                                 | Go’s processor and queue server and the Rust classification worker                                     | Hand model only                                                                                                               |
 | A torrent is written only as it was read | [`Bitmagnet/Blocking/Versions.lean`](Bitmagnet/Blocking/Versions.lean)                                       | `hold_unchanged` in `versions.rs` of `bitmagnet-blocking`, beside any other transactions               | [`Conformance/Versions.lean`](Conformance/Versions.lean) beside `versions/beside_lean.rs`, step by step                       |
 
 ## Running it
@@ -269,6 +270,34 @@ Most cases lower the two limits in the function, its only change. The comparison
 the error, then the state, tries, time in hours and priority of each job after commit or rollback. Before a
 successful commit it also checks that each requested payload has a newly added job or one held against
 another session's claim.
+
+## When a classification changes
+
+[ChangedVerdict](Bitmagnet/Queue/ChangedVerdict.lean) starts with a
+[version verdict](Bitmagnet/Blocking/Versions.lean) for each intended write. A Go plan has at least one
+save. A hash missing at the initial read may need another job but has no classified write to guard.
+
+- **Go** defers the whole plan on one changed or gone target. No edit or job for the failed subset commits.
+  With current targets, a confirmed rollback of the write transaction also leaves neither. The old rule and
+  a rule that queues failures before checking the plan each have a counterexample.
+- **Go's queue** settles separately. A direct deferral moves just the due time, by five seconds. A lost
+  reply can leave either due time. At a due poll with a live deadline, a fresh successful answer finishes
+  the same job. A retry then counts once, even at the limit. Expiry prevents the call. Ordinary errors
+  follow the retry limit.
+- **Rust** can save a current movie while declining a changed deletion. In the two-commit scenario from
+  [ChangedReply](../docs/dev/rust-rewrite/spec/changed_reply/ChangedReply.tla), losing the persist reply
+  leaves the parent for retry if settlement commits. Losing the reply to a committed split leaves the child
+  waiting.
+
+Two theorems connect this rule to the existing models. In the version model, an admitted edit keeps
+its classified torrent and associations under its hold. A save can still admit a new hint. In
+[EnsureJob](Bitmagnet/Queue/EnsureJob.lean), returning an exclusive claim with the delayed turn leaves
+that payload waiting on the same row, absent a concurrent insertion or pull.
+
+The proof assumes complete, correct verdicts and the stated transaction boundaries. It does not derive those
+facts from Go, Rust or PostgreSQL. Progress needs another eligible poll, stable inputs and successful commits.
+The exact backoff, standby lag, concurrent pulls of the job and uncertain rollbacks of domain writes are outside
+this model.
 
 ## A torrent is written only as it was read
 
