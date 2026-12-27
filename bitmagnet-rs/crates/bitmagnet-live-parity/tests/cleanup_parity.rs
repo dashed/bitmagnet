@@ -320,6 +320,16 @@ impl Sides {
             .expect("change Rust's function");
     }
 
+    /// What PostgreSQL says to the same jobs now, when nobody has locked any.
+    fn error_of_a_sweep(&self) -> Option<String> {
+        let sweep = sqlx::raw_sql("SELECT FROM public.queue_delete_overdue_jobs()");
+        let error = self.runtime.block_on(sweep.execute(&self.db)).err()?;
+        Some(match error.as_database_error() {
+            Some(error) => error.message().to_owned(),
+            None => error.to_string(),
+        })
+    }
+
     async fn fill(&self, jobs: &[Job]) {
         sqlx::query("TRUNCATE queue_jobs")
             .execute(&self.db)
@@ -462,6 +472,9 @@ fn has_to_say(gone: &[&Job]) -> (f64, Option<f64>) {
 }
 
 const GO_IS_WRONG: &str = "Go leaves other jobs";
+const RUST_IS_WRONG: &str = "Rust leaves other jobs";
+/// It then deletes nothing. So this is no evidence that Rust chooses the wrong jobs.
+const RUST_FAILS: &str = "a sweep of Rust fails";
 
 /// What the worker did, if both sides left the jobs that have to be left.
 fn judge(sides: &Sides, jobs: &[Job]) -> Result<Seen, Refusal> {
@@ -481,18 +494,21 @@ fn judge(sides: &Sides, jobs: &[Job]) -> Result<Seen, Refusal> {
     }
     let said = Mutex::new(Vec::new());
     let rust = sides.sweep_twice(jobs, &|| said.lock().unwrap().push(sides.rust_sweeps()));
+    let said = said.into_inner().unwrap();
+    if said.iter().any(|said| said.failures > 0.0) {
+        wrong.push(Refusal::new(RUST_FAILS, format!("{said:?}")));
+    }
     if rust != expected {
         let left = format!("{rust:?}, not {expected:?}");
-        wrong.push(Refusal::new("Rust leaves other jobs", left));
+        wrong.push(Refusal::new(RUST_IS_WRONG, left));
     }
-    for (said, locked) in said.into_inner().unwrap().iter().zip([false, true]) {
+    for (said, locked) in said.iter().zip([false, true]) {
         let gone: Vec<&Job> = (jobs.iter())
             .filter(|job| job.goes() && job.locked == locked)
             .collect();
         let (deleted, oldest) = has_to_say(&gone);
         let is_oldest = |oldest: f64| (said.oldest_overdue - oldest).abs() <= oldest * 1e-9;
-        let is_right = said.failures == 0.0 && said.deleted == deleted;
-        if !is_right || !oldest.is_none_or(is_oldest) {
+        if said.deleted != deleted || !oldest.is_none_or(is_oldest) {
             let said = format!("{said:?}, not {deleted}, {oldest:?}");
             wrong.push(Refusal::new("Rust says something else of a sweep", said));
         }
@@ -676,66 +692,101 @@ fn a_job_that_changes_during_a_sweep_is_looked_at_again() {
     assert_eq!(held(&rust), Left::from([(3, 1), (4, 1)]));
 }
 
-/// Rust's function with one thing wrong each. The same jobs have to show it.
+/// How a wrong function shows.
+enum Shows {
+    /// It gets through, and leaves other jobs.
+    OtherJobs,
+    /// PostgreSQL ends it with this error, and it would do so again.
+    Error(&'static str),
+    /// It waits for somebody until its time is up. Later it gets through.
+    Wait,
+}
+
+/// Rust's function with one thing wrong each. The same jobs have to show it, each in its own way: a
+/// function that PostgreSQL can't run at all leaves other jobs as well.
 #[test]
 #[ignore = "needs BITMAGNET_CLEANUP_ORACLE and POSTGRES_DSN"]
 fn a_wrong_cleanup_is_noticed() {
     const UNDATED: &str = "COALESCE(job.ran_at, GREATEST(job.run_after, job.created_at))";
     let sides = Sides::start();
-    for (mistake, from, to) in [
+    for (mistake, from, to, shows) in [
         (
             "deletes at the cutoff",
             "> job.archival_duration",
             ">= job.archival_duration",
+            Shows::OtherJobs,
         ),
         (
             "leaves failed jobs",
             "IN ('processed', 'failed')",
             "IN ('processed')",
+            Shows::OtherJobs,
         ),
         (
             "takes jobs that wait",
             "IN ('processed', 'failed')",
             "IN ('processed', 'failed', 'retry')",
+            Shows::OtherJobs,
         ),
-        ("leaves undated jobs", UNDATED, "job.ran_at"),
+        (
+            "leaves undated jobs",
+            UNDATED,
+            "job.ran_at",
+            Shows::OtherJobs,
+        ),
         (
             "does not look at run_after",
             UNDATED,
             "COALESCE(job.ran_at, job.created_at)",
+            Shows::OtherJobs,
         ),
         (
             "does not look at created_at",
             UNDATED,
             "COALESCE(job.ran_at, job.run_after)",
+            Shows::OtherJobs,
         ),
         (
             "trips over an endless time",
             "AND pg_catalog.isfinite(finished.at)",
             "",
+            Shows::Error("cannot subtract infinite timestamps"),
         ),
         (
             "adds to the date, as Go did",
             "clock.now() - finished.at > job.archival_duration",
             "finished.at + job.archival_duration < clock.now()",
+            Shows::Error("timestamp out of range"),
         ),
         (
             "waits for a lock",
             "FOR UPDATE OF job SKIP LOCKED",
             "FOR UPDATE OF job",
+            Shows::Wait,
         ),
-        ("stops after a batch", "pg_catalog.count(*) = 1000", "false"),
-        ("deletes nothing", "LIMIT 1000", "LIMIT 0"),
+        (
+            "stops after a batch",
+            "pg_catalog.count(*) = 1000",
+            "false",
+            Shows::OtherJobs,
+        ),
+        ("deletes nothing", "LIMIT 1000", "LIMIT 0", Shows::OtherJobs),
     ] {
         sides.define(&changed(&sides.sweep, from, to));
+        let (reason, error) = match shows {
+            Shows::OtherJobs => (RUST_IS_WRONG, None),
+            Shows::Error(error) => (RUST_FAILS, Some(error)),
+            Shows::Wait => (RUST_FAILS, None),
+        };
         let noticed = (0..600).find(|seed| {
             let judged = judge(&sides, &jobs(&mut Source::new(*seed, 100)));
             judged.is_err_and(|refusal| {
                 assert_ne!(refusal.reason(), GO_IS_WRONG, "{refusal}");
-                true
+                refusal.reason() == reason
             })
         });
         let run = noticed.unwrap_or_else(|| panic!("nothing shows that Rust {mistake}"));
-        println!("Rust {mistake}: seen in run {run}");
+        assert_eq!(sides.error_of_a_sweep().as_deref(), error, "Rust {mistake}");
+        println!("Rust {mistake}: seen in run {run}, {reason}");
     }
 }
