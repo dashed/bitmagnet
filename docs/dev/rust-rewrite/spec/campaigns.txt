@@ -1751,6 +1751,7 @@ test worker_pg::stale::only_what_is_written_is_locked_and_no_more_than_it_takes 
 test worker_pg::stale::each_torrent_of_a_job_ends_in_one_place  ok
 test worker_pg::lost_replies::each_commit_can_fail_or_go_unheard  ok
 test worker_pg::lost_replies::the_changed_torrent_survives_a_lost_reply  ok
+test worker_pg::lost_replies::changed::go::go_finishes_the_delayed_child  ok
 test worker_pg::start::the_program_takes_no_job_without_its_rights_on_the_filter  ok
 test worker_pg::resting::a_claim_ends_by_the_limit_of_its_role_and_another_worker_gets_the_job  ok
 test worker_pg::rights::the_worker_needs_all_its_rights_and_no_more  ok
