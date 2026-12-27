@@ -3,7 +3,8 @@
 
   verified.py head COMMIT           may this head of a pull request be merged?
   verified.py line COMMIT           has this commit of the main line had its complete run?
-  verified.py status COMMIT         writes the answer to GitHub, as the status `verified` of the commit
+  verified.py status [COMMIT...]    writes the answer to GitHub, as the status `verified` of the commit. Without a
+                                    commit, for each one whose status isn't about what GitHub shows now
   verified.py since COMMIT          the last verified commit of the main line before this one
   verified.py replaced COMMIT...    the unfinished runs of the main line that nobody needs. The tip needs
                                     its runs, and so do these commits
@@ -45,9 +46,13 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 from collections import Counter
+from datetime import datetime
 from fnmatch import fnmatchcase
+from functools import cache
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from zipfile import ZipFile
@@ -227,11 +232,13 @@ def starts(text, event, files):
     return asked is not None and ("paths" not in asked or any(fits(asked["paths"], file) for file in files))
 
 
+@cache
 def workflows(commit):
     listed = git("ls-tree", "--name-only", commit, WORKFLOWS).splitlines()
     return {path: git("show", f"{commit}:{path}") + "\n" for path in listed if path.endswith((".yml", ".yaml"))}
 
 
+@cache
 def changed(before, after):
     return git("diff", "--name-only", "--no-renames", "-z", before, after).split("\0")[:-1]
 
@@ -333,7 +340,7 @@ def judge_run(name, event, run, checks, record, verified):
     return wrong[1:] if wrong[0:1] == ended and any(kind == ended[0][0] for kind, _ in wrong[1:]) else wrong
 
 
-def lists_of(checks, jobs, artifacts):
+def lists_of(checks, jobs, artifacts, missing=None):
     """The lists that count, as {job: artifact}, the tests that are left out, and what is missing."""
     lists, left_out, wrong = {}, [], []
     for name, job in jobs.items():
@@ -345,6 +352,8 @@ def lists_of(checks, jobs, artifacts):
         # The list of an older attempt is from before this one.
         started = check["execution"][1]
         found = [it for it in artifacts if it["name"] == f"ran-{job}" and it["created_at"] >= started]
+        if not found and missing is not None:
+            missing.add(job)
         if len(found) != 1 or found[0]["expired"]:
             why = ("has expired, so all jobs of this run have to run again" if found and found[0]["expired"] else
                    "is not there, so look at why this job has uploaded none, and run it again")
@@ -360,7 +369,7 @@ ABOUT = """query($owner: String!, $name: String!, $commit: GitObjectID!, $endCur
     checkSuites(first: 50, after: $endCursor) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        id databaseId status conclusion
+        id databaseId status conclusion updatedAt
         workflowRun { databaseId event createdAt workflow { name } file { path } }
         checkRuns(first: 100, filterBy: {checkType: LATEST}) {
           totalCount nodes { id name status conclusion startedAt completedAt }
@@ -369,6 +378,23 @@ ABOUT = """query($owner: String!, $name: String!, $commit: GitObjectID!, $endCur
     }
   } } }
 }"""
+# All commits that can need a verdict, in one question: the heads of the open pull requests, and in `%s` the newest ones
+# of the main line. GitHub hangs each run of verified.yml on the tip, so that one can have more suites than fit in here.
+OVERVIEW = """query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: OPEN, first: 100) { totalCount nodes { commits(last: 1) { nodes { commit { ...State } } } } }
+    %s
+  }
+}
+fragment State on Commit {
+  oid
+  status { context(name: "verified") { state description targetUrl } }
+  checkSuites(first: 100) {
+    totalCount nodes { id status conclusion updatedAt workflowRun { event workflow { name } } }
+  }
+}"""
+# So many commits of the main line.
+NEWEST = 30
 # Of all attempts. If somebody runs only the failed jobs again, GitHub makes new checks for the others, too: with the
 # times of the old ones, but without their notices.
 NOTICES = """query($suite: ID!, $endCursor: String) {
@@ -402,20 +428,70 @@ def read_suite(suite, commit):
              "path": (run["file"] or {}).get("path", ""), **ended(suite)}], checks
 
 
+def its_own(suites):
+    """Without the runs that somebody starts by hand, or that a clock or another run starts. They say nothing about
+    the commit."""
+    return [suite for suite in suites
+            if not suite["workflowRun"] or suite["workflowRun"]["event"] in ("push", "pull_request")]
+
+
+def state_seen(suites, in_the_middle, state):
+    """A short name for what GitHub shows. Another run, or another end of one, makes another name, and so does the next
+    commit of the main line: whatever was stopped on this one is no fault then."""
+    said = sorted([suite["id"], suite["status"], suite["conclusion"] or "", suite["updatedAt"]]
+                  for suite in its_own(suites))
+    return sha256(json.dumps([said, in_the_middle, state]).encode()).hexdigest()[:16]
+
+
+def reference(commit, passed):
+    return commit + ("-ok" if passed else "-other")
+
+
 class GitHub:
     """What it says about commits, each asked only once."""
 
     def __init__(self):
-        self.known, self.records = {}, {}
+        self.known, self.records, self.suites, self.shown = {}, {}, {}, {}
+        self.missing_lists = set()
+        self.missing_details = False
+        self.survey, self.references, self.expiries = set(), set(), []
+
+    def overview(self, commits):
+        """The status `verified` of these commits, and of the heads of all open pull requests."""
+        owner, name = GITHUB.split("/")[1:]
+        asked = " ".join(f'c{number}: object(oid: "{commit}") {{ ...State }}' for number, commit in enumerate(commits))
+        said = answers("graphql", "-f", f"owner={owner}", "-f", f"name={name}", "-f",
+                       f"query={OVERVIEW % asked}")[0]["data"]["repository"]
+        pulls = said.pop("pullRequests")
+        if len(pulls["nodes"]) != pulls["totalCount"]:
+            raise SystemExit(f"there are {pulls['totalCount']} pull requests, and I only see {len(pulls['nodes'])}")
+        found = {}
+        for commit in [*said.values(), *(pull["commits"]["nodes"][0]["commit"] for pull in pulls["nodes"])]:
+            suites = commit["checkSuites"] or {"nodes": [], "totalCount": 0}
+            if len(suites["nodes"]) == suites["totalCount"]:
+                self.shown[commit["oid"]] = suites["nodes"]
+            found[commit["oid"]] = (commit["status"] or {}).get("context") or {}
+        self.survey = {reference(commit, current.get("state") == "SUCCESS") for commit, current in found.items()}
+        return found
+
+    def glance(self, commit):
+        """Its suites as the overview has them, without a question if they are all there."""
+        return self.shown[commit] if commit in self.shown else self.look(commit)
+
+    def look(self, commit):
+        """Its suites as the judgement sees them."""
+        self.about(commit)
+        return self.suites[commit]
 
     def about(self, commit):
         if commit not in self.known:
             owner, name = GITHUB.split("/")[1:]
-            runs, checks = [], []
+            runs, checks, self.suites[commit] = [], [], []
             for page in answers("graphql", "--paginate", "-f", f"owner={owner}", "-f", f"name={name}",
                                 "-f", f"commit={commit}", "-f", f"query={ABOUT}"):
                 # GitHub doesn't know a merge that isn't pushed yet.
                 for suite in ((page["data"]["repository"]["object"] or {}).get("checkSuites") or {}).get("nodes", ()):
+                    self.suites[commit].append(suite)
                     its_run, its_checks = read_suite(suite, commit)
                     self.read_notices(suite["id"], its_run, its_checks)
                     runs += its_run
@@ -444,6 +520,8 @@ class GitHub:
             it["conclusion"] = "timed_out"
 
     def record(self, check):
+        if not self.records[check]:
+            self.missing_details = True
         return self.records[check]
 
     def with_status(self, commits):
@@ -459,7 +537,9 @@ class GitHub:
                 if (((said[f"c{number}"] or {}).get("status") or {}).get("context") or {}).get("state") == "SUCCESS"]
 
     def has_status(self, commit):
-        return bool(self.with_status([commit]))
+        passed = bool(self.with_status([commit]))
+        self.references.add(reference(commit, passed))
+        return passed
 
     def compare(self, commit, run, checks):
         """What is wrong with the lists of the tests that the jobs of this run have run."""
@@ -472,7 +552,15 @@ class GitHub:
         said = github(f"actions/runs/{run['id']}/artifacts?per_page=100")[0]
         if len(said["artifacts"]) != said["total_count"]:
             raise SystemExit(f"a run has {said['total_count']} artifacts, and I only see {len(said['artifacts'])}")
-        lists, left_out, wrong = lists_of(checks, jobs, said["artifacts"])
+        lists, left_out, wrong = lists_of(checks, jobs, said["artifacts"], self.missing_lists)
+        for artifact in said["artifacts"]:
+            if artifact["id"] in lists.values():
+                # No expiry means another observation is needed at the next completion.
+                try:
+                    end = datetime.fromisoformat(artifact["expires_at"])
+                    self.expiries.append(int(end.timestamp()) if end.tzinfo else 0)
+                except (KeyError, ValueError, TypeError):
+                    self.expiries.append(0)
         return wrong or everywhere({job: zipped(number) for job, number in lists.items()}, left_out)
 
     def judge(self, commit, event, expected, only=False):
@@ -482,6 +570,9 @@ class GitHub:
             suites = {run["check_suite_id"] for run in runs if run["path"] in expected}
             runs = [run for run in runs if run["path"] in expected]
             checks = [check for check in checks if check["check_suite"]["id"] in suites]
+        known = {check["check_suite"]["id"] for check in checks}
+        if any(run["check_suite_id"] not in known for run in runs):
+            self.missing_details = True
         return list(judge(commit, event, expected, runs, checks, self.record, self.has_status,
                           lambda run, checks: self.compare(commit, run, checks)))
 
@@ -768,23 +859,96 @@ def on_the_line(commit):
     return tell(f"verified: {commit[:9]} of the main line", f"not verified: {commit[:9]} of the main line", wrong)
 
 
-def write_status(commit):
-    said, commits = GitHub(), line()
-    runs, _ = said.about(commit)
-    if running := sorted({run["name"] for run in runs
-                          if run["event"] in ("push", "pull_request") and run["status"] != "completed"}):
-        return say(commit, "pending", f"waits for {', '.join(running)}"[:140])
+def waits_for(suites):
+    if running := sorted({suite["workflowRun"]["workflow"]["name"] for suite in its_own(suites)
+                          if suite["workflowRun"] and suite["status"] != "COMPLETED"}):
+        return f"waits for {', '.join(running)}"[:140]
+    return None
+
+
+def needs(commit, commits):
+    """The commits with the runs that count for this one."""
+    return sorted({commit, *needed_by(commit, commits)[0].values()}) if commit in commits else [commit]
+
+
+def last_seen(status):
+    return (status.get("targetUrl") or "").rpartition("#")[2]
+
+
+def write_status(said, commit, commits, previous=None):
+    said.missing_lists.clear()
+    said.missing_details = False
+    said.references.clear()
+    said.expiries.clear()
+    if text := waits_for(said.look(commit)):
+        return say(commit, "pending", text, previous=previous)
     if commit in commits:
         wrong = judge_line(commit, commits, lambda at, paths, only: said.judge(at, "push", paths, only))
     else:
         wrong = said.judge(commit, "pull_request", expected_of(commit))
+    in_the_middle = commit in commits[1:]
+    state = state_of(wrong, in_the_middle)
+    # Bind the verdict to the suites this judgement saw. A previous status can have changed since then.
+    suites = [suite for at in needs(commit, commits) for suite in said.look(at)]
+    seen = state_seen(suites, in_the_middle, state.upper())
+    # A job can still be waiting inside a completed suite. It and its list can arrive without a suite change.
+    if said.missing_lists:
+        seen += "-lists"
+    elif any(kind == "waiting" or kind == "missing" and said.missing_details for kind, _ in wrong):
+        seen += "-waiting"
+    else:
+        # A previous commit that justifies skipped jobs can lose its status. A test list can expire.
+        seen += "".join("~" + ref for ref in sorted(said.references))
+        if said.expiries:
+            seen += "~" + str(min(said.expiries))
     # A workflow can be missing only because its turn hasn't come.
     order = [text for wanted in ("failed", "waiting", "missing", "absent") for kind, text in wrong if kind == wanted]
-    state = state_of(wrong, in_the_middle=commit in commits[1:])
-    if state == "pending" and commit in commits[1:]:
-        return say(commit, state, "has no complete run of its own, a later commit covers it")
-    more = f" (and {len(order) - 1} more)" if len(order) > 1 else ""
-    return say(commit, state, f"{order[0][:139 - len(more)]}{more}" if order else "all that it needs has passed")
+    if state == "pending" and in_the_middle:
+        text = "has no complete run of its own, a later commit covers it"
+    else:
+        more = f" (and {len(order) - 1} more)" if len(order) > 1 else ""
+        text = f"{order[0][:139 - len(more)]}{more}" if order else "all that it needs has passed"
+    return say(commit, state, text, seen, previous)
+
+
+def write_what_has_changed():
+    """The status of each commit that has another state than the one that its status is about.
+
+    GitHub drops most runs of verified.yml, and the next one judges for them. So this never asks which commit it was
+    started for, and it doesn't go by the time of the status: something can end while a run judges. See
+    verified_runs.spock."""
+    said, commits, failed = GitHub(), line(), []
+    found = said.overview(commits[:NEWEST])
+    git("fetch", "--quiet", "origin", *(commit for commit in found if commit not in commits))
+    for commit, status in found.items():
+        try:
+            write_if_changed(said, commit, commits, status)
+        except (subprocess.CalledProcessError, SystemExit) as error:
+            # After this one, each question would be another refusal.
+            if "rate limit" in (why := getattr(error, "stderr", "") or str(error)).lower():
+                raise
+            failed.append(f"{commit[:9]}: can't tell, {why.strip()}")
+    print(*failed, sep="\n", end="\n" if failed else "")
+    return 2 if failed else 0
+
+
+def write_if_changed(said, commit, commits, status):
+    suites = [suite for at in needs(commit, commits) for suite in said.glance(at)]
+    if not its_own(suites):
+        return
+    if text := waits_for(said.glance(commit)):
+        return say(commit, "pending", text, previous=status)
+    seen, *conditions = last_seen(status).split("~")
+    if (seen != state_seen(suites, commit in commits[1:], status.get("state"))
+            or any(not current(said, condition) for condition in conditions)):
+        write_status(said, commit, commits, status)
+
+
+def current(said, condition):
+    # Outside the survey, ask again. An expired list also needs a fresh verdict.
+    if condition.isdecimal() and len(condition) <= 12:
+        return time.time() < int(condition)
+    return condition in said.survey
 
 
 def state_of(wrong, in_the_middle):
@@ -795,8 +959,14 @@ def state_of(wrong, in_the_middle):
     return "failure" if "failed" in kinds or not in_the_middle and "waiting" not in kinds else "pending"
 
 
-def say(commit, state, text):
-    github(f"statuses/{commit}", "-f", f"state={state}", "-f", f"context={NAME}", "-f", f"description={text}")
+def say(commit, state, text, seen="", previous=None):
+    """`seen` is what this is about. It is empty as long as something runs."""
+    if previous and (previous.get("state"), previous.get("description"), last_seen(previous)) == (
+            state.upper(), text, seen):
+        return 0
+    link = f"https://github.com/{GITHUB.partition('/')[2]}/commit/{commit}/checks#{seen}"
+    github(f"statuses/{commit}", "-f", f"state={state}", "-f", f"context={NAME}", "-f", f"description={text}",
+           "-f", f"target_url={link}")
     print(f"{commit[:9]} {state}: {text}")
     return 0
 
@@ -824,11 +994,14 @@ def main(words):
             sys.dont_write_bytecode = True
             from verified_controls import controls
             return controls()
+        case ["status"]:
+            return write_what_has_changed()
         case [("head" | "line" | "status" | "since" | "replaced") as command, *named] if named or command == "replaced":
             commits = [git("rev-parse", "--verify", f"{name}^{{commit}}") for name in named]
             if command == "replaced":
                 return print_replaced(commits)
-            does = {"head": head, "line": on_the_line, "status": write_status, "since": since}[command]
+            does = {"head": head, "line": on_the_line, "since": since,
+                    "status": lambda commit: write_status(GitHub(), commit, line())}[command]
             return max(does(commit) for commit in commits)
         case _:
             raise SystemExit(__doc__)
