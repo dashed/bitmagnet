@@ -16,7 +16,7 @@ use tokio::runtime::Runtime;
 
 use super::commit_proxy::{CommitProxy, Fate};
 use super::crawlers::{Crawler, Program};
-use super::database::{Database, Saved};
+use super::database::Saved;
 use super::door::Door;
 use super::enclosed::{connected_to, Enclosed};
 use super::network::{Event, Network};
@@ -243,7 +243,7 @@ fn outlast(
 ) -> Outcome {
     let network = Network::start(world.clone(), in_the_namespace(6_881 + number));
     let network = runtime.block_on(network).expect("the network");
-    let database = runtime.block_on(Database::copy(&format!("silence_{number}")));
+    let database = program.database(runtime, &format!("silence_{number}"));
     let door = runtime.block_on(async {
         let proxy = CommitProxy::before(database.server()).await;
         let door = Arc::new(match silence.words() {
@@ -254,11 +254,10 @@ fn outlast(
         door
     });
     let port = door.address.port();
-    let address = database.address(door.address);
     let first_node = network.first_node();
     let mut crawler = program.start(
         enclosed,
-        &address,
+        (&database, door.address),
         first_node,
         3_334 + number,
         SCALING_FACTOR,
@@ -406,7 +405,7 @@ fn outlast(
         assert!(is_right, "{program:?} has {name} like this: {saved:?}");
     }
     assert_eq!(network.seen().strange, [""; 0], "{program:?}");
-    runtime.block_on(database.drop());
+    drop(database);
     let outcome = Outcome {
         program,
         silence,
