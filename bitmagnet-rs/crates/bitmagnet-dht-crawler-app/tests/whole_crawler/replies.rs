@@ -15,7 +15,7 @@ use super::commits::{self, WHOLE_CRAWLER};
 use super::crawlers::{Crawler, Program};
 use super::database::Everything;
 use super::enclosed::Enclosed;
-use super::network::Network;
+use super::network::{Event, Network};
 use super::{alone, in_the_namespace, restarts, run, runtime, what_it_said};
 
 #[derive(Clone, Copy)]
@@ -104,7 +104,12 @@ fn check(saved: &Everything, count: usize) {
     }
 }
 
-fn crawl(enclosed: &Enclosed, runtime: &Runtime, case: Case) -> [u64; 4] {
+struct Readings {
+    writes: [u64; 4],
+    found: Vec<[Option<u64>; 2]>,
+}
+
+fn crawl(enclosed: &Enclosed, runtime: &Runtime, case: Case) -> Readings {
     let world = Shape {
         nodes: 12,
         torrents: 1,
@@ -132,22 +137,26 @@ fn crawl(enclosed: &Enclosed, runtime: &Runtime, case: Case) -> [u64; 4] {
     );
     // Discovery and three stages that wait for a batch, then the retries.
     let until = Instant::now() + Duration::from_secs(420);
+    let mut found = Vec::new();
     for &(fate, before) in case.attempts {
         let held = saves
             .recv_timeout(until.saturating_duration_since(Instant::now()))
             .expect("a save");
         assert_eq!(status(&crawler), [0; 4], "while a save is held");
-        assert_eq!(crawler.save_outcomes(), [0; 2]);
+        let (writes, peers) = crawler.saves_and_peers();
+        assert_eq!(writes, [0; 2]);
+        found.push(peers);
         check(&runtime.block_on(database.everything(&names)), before);
         runtime.block_on(held.end(fate));
     }
     let until = Instant::now() + Duration::from_secs(60);
-    let mut counts = crawler.save_outcomes();
+    let (mut counts, mut peers) = crawler.saves_and_peers();
     while counts == [0; 2] {
         assert!(Instant::now() < until, "no outcome");
         std::thread::sleep(Duration::from_millis(50));
-        counts = crawler.save_outcomes();
+        (counts, peers) = crawler.saves_and_peers();
     }
+    found.push(peers);
     assert_eq!(counts, case.counts);
     let said = status(&crawler);
     crawler.running.terminate();
@@ -155,7 +164,9 @@ fn crawl(enclosed: &Enclosed, runtime: &Runtime, case: Case) -> [u64; 4] {
     stop.send(()).expect("the proxy");
     let attempts = runtime.block_on(passing).expect("all commits");
     assert_eq!(attempts, case.attempts.len());
-    assert_eq!(network.seen().strange, [""; 0]);
+    let seen = network.seen();
+    assert_eq!(seen.strange, [""; 0]);
+    assert_eq!(seen.count(|event| matches!(event, Event::Gave(0, 0))), 1);
     assert_eq!(
         restarts::given(&network, &world, Duration::ZERO, Duration::ZERO),
         [run::name(0)]
@@ -178,7 +189,10 @@ fn crawl(enclosed: &Enclosed, runtime: &Runtime, case: Case) -> [u64; 4] {
         "Case {} ended {attempts} saves, metrics {counts:?}, status {said:?}, torrents and jobs {} each.",
         case.number, saved.len()
     );
-    said
+    Readings {
+        writes: said,
+        found,
+    }
 }
 
 #[test]
@@ -192,10 +206,18 @@ fn what_a_missing_commit_reply_means() {
         all.map(|one| one.join().map_err(what_it_said))
     });
     enclosed.nobody_had_a_way_out();
+    let readings = readings.map(Result::unwrap);
     let expected = CASES.map(|case| [case.counts[0], case.counts[1], 0, 0]);
     assert_eq!(
-        readings.map(Result::unwrap),
+        readings.each_ref().map(|one| one.writes),
         expected,
         "final /status writes"
+    );
+    // The one peer had already answered before the first save. Count it once through all
+    // attempts, including the final reading even when no commit reply ever reached the crawler.
+    assert_eq!(
+        readings.map(|one| one.found),
+        CASES.map(|case| vec![[Some(1); 2]; case.attempts.len() + 1]),
+        "found count and sum at every save and its outcome"
     );
 }
