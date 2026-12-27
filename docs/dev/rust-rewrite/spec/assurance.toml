@@ -1347,21 +1347,39 @@ id = "crawler-rights"
 part = "Crawler"
 promise = "The crawler starts only with all rights that it needs in the database, and needs none that isn't listed"
 owner = ["bitmagnet-rs/crates/bitmagnet-db/src/rights.rs", "testdata/roles/dht_crawler.sql"]
-programs = ["bitmagnet-dht-crawler"]
-levels = []
-evidence = ["test save_pg::rights::*"]
-state = "The program contains the file and compares its role with it before it binds a socket. The test takes each right away once: each time one of the crawler's statements fails, and the check names exactly this right. All tests of `save_pg` run the crawler with the role from the file. The `process_torrent` worker makes the same check with its own file."
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [3]
+evidence = [
+  "test save_pg::rights::the_crawler_needs_all_its_rights_and_no_more",
+  "test save_pg::rights::a_second_mark_needs_no_delete_right",
+  "test save_pg::rights::a_filter_that_another_role_made_needs_a_grant",
+  "test whole_crawler::both_crawlers_save_the_same_torrents",
+  "test whole_crawler::generated::both_crawlers_save_the_same_of_generated_worlds",
+  "generated whole_crawler",
+  "test whole_crawler::restarts::what_a_crawler_says_it_saved_outlives_it",
+  "generated crawler_lives",
+  "test whole_crawler::silence::both_crawlers_save_again_after_a_silence",
+]
+state = "Rust checks the role file before opening its DHT socket. In `whole_crawler` each Rust crawler connects to its own copy with a role made from that file. Separate sessions read back the torrents and jobs for comparison with Go. The restart test also checks the commits against `crawler_save.spock`."
 planted = ["planted/rights.toml"]
 controls = "One right too many is noticed too. A filter that another role made is refused without `SELECT` or without `UPDATE` on it, and passes with both."
-bounds = "The statements that the test knows, on PostgreSQL 16. The check is made at the start only."
-missing = "The real program in a network, `whole_crawler`, still connects as a superuser. A statement that is new in the crawler and not in the test shows only there. The other programs make no such check."
+bounds = "PostgreSQL 16, the statements in `save_pg` and the enclosed worlds, including restarts and database silence. Go runs as the owner of another copy. The startup check runs once per process."
+missing = "A new statement outside these cases may need another right. The tests cover the crawler with the test role. They cannot establish what rights a running installation has."
 change = "None."
-technique = "One list, which the program, the tests and a deployment read. Each right is taken away once."
+technique = "Use the same file for the startup check and the disposable role. Check each listed right separately and exercise the real Rust program on a network that cannot reach outside."
 accept = "Every program that has a role compares it with its file when it starts."
 priority = "P1"
 target = 3
 [guarantee.runs]
-"test save_pg::rights::*" = "check_rights"
+"test save_pg::rights::the_crawler_needs_all_its_rights_and_no_more" = "check_rights"
+"test save_pg::rights::a_second_mark_needs_no_delete_right" = "testdata/roles/dht_crawler.sql"
+"test save_pg::rights::a_filter_that_another_role_made_needs_a_grant" = "check_rights"
+"test whole_crawler::both_crawlers_save_the_same_torrents" = "testdata/roles/dht_crawler.sql"
+"test whole_crawler::generated::both_crawlers_save_the_same_of_generated_worlds" = "testdata/roles/dht_crawler.sql"
+"generated whole_crawler" = "testdata/roles/dht_crawler.sql"
+"test whole_crawler::restarts::what_a_crawler_says_it_saved_outlives_it" = "testdata/roles/dht_crawler.sql"
+"generated crawler_lives" = "testdata/roles/dht_crawler.sql"
+"test whole_crawler::silence::both_crawlers_save_again_after_a_silence" = "testdata/roles/dht_crawler.sql"
 
 [[guarantee]]
 id = "queue-cleanup"
