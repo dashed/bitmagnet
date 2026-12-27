@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -105,6 +107,56 @@ func TestExitCodeSaysWhetherTheCommandFailed(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The Go command and bitmagnet-tape-rerun share this synthetic tape and report.
+// Check what callers see after each process has exited, including failed attempts.
+func TestClassifierTapeRerunCommand(t *testing.T) {
+	t.Parallel()
+
+	fixture, err := filepath.Abs("testdata/parity/classifier-tape-rerun/delete-content-types")
+	require.NoError(t, err)
+	want, err := os.ReadFile(filepath.Join(fixture, "go-report.json"))
+	require.NoError(t, err)
+	require.NotEmpty(t, want)
+	tape := filepath.Join(fixture, "tape")
+	dir := t.TempDir()
+	report := filepath.Join(dir, "report.json")
+
+	run := func(input, extra string, code int, reason string, published []byte) {
+		t.Helper()
+
+		cmd, output := program(t, "classifier", "tape-rerun", "--dir", input, "--output", report)
+		cmd.Env = append(cmd.Env, "TMDB_API_KEY=", "EXTRA_CONFIG_FILES="+extra)
+		require.Equal(t, code, exitCode(t, cmd.Run()))
+		if reason != "" && !strings.Contains(output.String(), reason) {
+			t.Fatalf("expected a refusal mentioning %q", reason)
+		}
+
+		files, readErr := os.ReadDir(dir)
+		require.NoError(t, readErr)
+		if published == nil {
+			require.Empty(t, files)
+			return
+		}
+		require.Len(t, files, 1)
+		require.True(t, files[0].Type().IsRegular())
+		got, readErr := os.ReadFile(report)
+		require.NoError(t, readErr)
+		if !bytes.Equal(got, published) {
+			t.Fatal("unexpected report contents")
+		}
+	}
+
+	const missing = "missing.yml"
+	run(tape, missing, 1, missing, nil)
+	run(dir, "", 1, "manifest.json", nil)
+
+	previous := []byte("previous report\n")
+	require.NoError(t, os.WriteFile(report, previous, 0o600))
+	run(tape, "", 1, "publish create-only JSON report", previous)
+	require.NoError(t, os.Remove(report))
+	run(tape, "", 0, "", want)
 }
 
 func TestWorkerRunsUntilItsSignal(t *testing.T) {
