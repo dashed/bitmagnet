@@ -16,7 +16,7 @@ Init ==
     /\ seen = 0 /\ parent = "pending" /\ retries = 0
     /\ child = "absent" /\ shape = "absent"
     /\ version = 0 /\ kind = "ebook" /\ other = "absent"
-    /\ ~blocked /\ ~audited /\ notes = 0
+    /\ blocked = FALSE /\ audited = FALSE /\ notes = 0
     /\ persist = "None" /\ report = "None"
 
 \* The rename has committed. The worker's persist is still held by the proxy.
