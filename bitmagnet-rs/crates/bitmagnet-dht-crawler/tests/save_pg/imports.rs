@@ -17,6 +17,9 @@ use super::commit_proxy::{CommitProxy, Fate};
 use super::crawler::{hashes, server, torrent, Crawler, Stop};
 use super::database::{Database, Job};
 use super::worker;
+use trace::{Observation, Trace};
+
+mod trace;
 
 struct Pair {
     batch: [DhtPersistTorrentRequest; 2],
@@ -99,7 +102,7 @@ impl Pair {
     }
 
     /// Read committed state on a new connection while both writers are at known stops.
-    async fn observe(&self, db: &Database, version: u64, title: &str) -> Vec<Job> {
+    async fn observe(&self, db: &Database, version: u64, title: &str) -> Observation {
         let db = db.reconnected().await;
         let rows: Vec<Value> = sqlx::query_scalar(
             "SELECT jsonb_build_array(encode(t.info_hash, 'hex'), t.name, t.size, t.files_status, \
@@ -144,16 +147,21 @@ impl Pair {
             assert_eq!(job.queue, "process_torrent");
             assert_eq!(job.row["payload"], json!({ "InfoHashes": self.hashes }));
         }
-        jobs
+        Observation::read(&db, &rows, jobs).await
     }
 
-    async fn original(&self, db: &Database, old: &Job) {
-        let jobs = self.observe(db, 1, "old").await;
+    async fn original(&self, db: &Database, old: &Job) -> Value {
+        let Observation {
+            jobs,
+            locked,
+            state,
+        } = self.observe(db, 1, "old").await;
         assert_eq!(jobs.len(), 1, "only the original job");
         assert_eq!(jobs[0].id, old.id);
         assert_eq!(jobs[0].status, "pending");
         assert_eq!(jobs[0].row["priority"], 0);
-        assert_eq!(db.locked_jobs().await, std::slice::from_ref(&old.id));
+        assert_eq!(locked, std::slice::from_ref(&old.id));
+        state
     }
 
     /// The second writer has reached COMMIT. It must have locked the waiting copy.
@@ -164,8 +172,12 @@ impl Pair {
         version: u64,
         title: &str,
         priority: i32,
-    ) -> Job {
-        let mut jobs = self.observe(db, version, title).await;
+    ) -> (Job, Value) {
+        let Observation {
+            mut jobs,
+            locked,
+            state,
+        } = self.observe(db, version, title).await;
         assert_eq!(jobs.len(), 2, "one more job beside the claim");
         let next = jobs.pop().unwrap();
         assert_eq!(jobs[0].id, old.id);
@@ -173,8 +185,8 @@ impl Pair {
         assert_ne!(next.fingerprint, old.fingerprint);
         assert_eq!(next.status, "pending");
         assert_eq!(next.row["priority"], priority);
-        assert_eq!(db.locked_jobs().await, [old.id.clone(), next.id.clone()]);
-        next
+        assert_eq!(locked, [old.id.clone(), next.id.clone()]);
+        (next, state)
     }
 }
 
@@ -205,7 +217,7 @@ enum First {
     Import,
 }
 
-async fn save(db: &Database, first: First) {
+async fn save(db: &Database, first: First) -> Trace {
     let pair = Pair::new();
     let mut seed = Crawler::start(db, "seed", 2).await;
     assert_eq!(seed.save(db, &pair.batch).await, Stop::Commits);
@@ -213,7 +225,7 @@ async fn save(db: &Database, first: First) {
     seed.kill(db).await;
     let [waiting]: [Job; 1] = db.jobs().await.try_into().unwrap();
     pair.upload(&db.pool, "old").await;
-    let [same]: [Job; 1] = pair.observe(db, 1, "old").await.try_into().unwrap();
+    let [same]: [Job; 1] = pair.observe(db, 1, "old").await.jobs.try_into().unwrap();
     assert_eq!(waiting, same, "the waiting job covers the first import");
     let running = pair.claim(db, &waiting.id, 1, "old").await;
     // The test worker made its job due before claiming it.
@@ -221,7 +233,7 @@ async fn save(db: &Database, first: First) {
     assert_eq!(waiting.id, old.id);
     // The very same input asks for nothing, even with no waiting job.
     pair.upload(&db.pool, "old").await;
-    pair.original(db, &old).await;
+    let mut trace = Trace::start(pair.original(db, &old).await);
 
     let mut crawler = Crawler::start(db, "again", 2).await;
     let mut proxy = CommitProxy::before(server(db).await).await;
@@ -241,10 +253,11 @@ async fn save(db: &Database, first: First) {
         match first {
             First::Crawler => {
                 wait_for(db, name, &crawler.name).await;
-                pair.original(db, &old).await;
+                trace.saw("WaitForCrawler", pair.original(db, &old).await);
                 commit(db, &mut crawler).await;
                 let held = proxy.held().await;
-                let copy = pair.beside(db, &old, 2, "old", 0).await;
+                let (copy, state) = pair.beside(db, &old, 2, "old", 0).await;
+                trace.saw("FirstCommit", state);
                 held.end(Fate::Acknowledged).await;
                 copy
             }
@@ -253,12 +266,13 @@ async fn save(db: &Database, first: First) {
                 let other = crawler.name.clone();
                 let release = async {
                     wait_for(db, &other, name).await;
-                    pair.original(db, &old).await;
+                    trace.saw("WaitForImport", pair.original(db, &old).await);
                     held.end(Fate::Acknowledged).await;
                 };
                 let (stop, ()) = tokio::join!(crawler.save(db, &pair.batch), release);
                 assert_eq!(stop, Stop::Commits);
-                let copy = pair.beside(db, &old, 1, "new", 20).await;
+                let (copy, state) = pair.beside(db, &old, 1, "new", 20).await;
+                trace.saw("FirstCommit", state);
                 commit(db, &mut crawler).await;
                 copy
             }
@@ -268,35 +282,50 @@ async fn save(db: &Database, first: First) {
     pool.close().await;
     crawler.kill(db).await;
 
-    let jobs = pair.observe(db, 2, "new").await;
+    let Observation {
+        jobs,
+        locked,
+        state,
+    } = pair.observe(db, 2, "new").await;
     assert_eq!(jobs, [old.clone(), copy.clone()]);
-    assert_eq!(db.locked_jobs().await, std::slice::from_ref(&old.id));
+    assert_eq!(locked, std::slice::from_ref(&old.id));
+    trace.saw("SecondCommit", state);
     running.end(JobVerdict::Complete).await;
     let next = pair.claim(db, &copy.id, 2, "new").await;
+    let mut claimed = pair.observe(db, 2, "new").await;
+    claimed.state["readVersion"] = json!(next
+        .read
+        .values()
+        .next()
+        .expect("the worker read both versions"));
+    trace.saw("ReadCopy", claimed.state);
     next.end(JobVerdict::Complete).await;
-    let jobs = pair.observe(db, 2, "new").await;
+    let Observation { jobs, state, .. } = pair.observe(db, 2, "new").await;
     assert_eq!(jobs.len(), 2);
     assert_eq!(jobs[0].id, old.id);
     assert_eq!(jobs[1].id, copy.id);
     assert!(jobs.iter().all(|job| job.status == "processed"));
+    trace.saw("Finish", state);
+    trace
 }
 
 async fn check(name: &str, first: First) {
     let db = Database::copy(name).await;
-    timeout(Duration::from_secs(60), save(&db, first))
+    let trace = timeout(Duration::from_secs(60), save(&db, first))
         .await
         .expect("both writers and both claims finish");
     db.drop().await;
+    trace.check();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL and everystate"]
 async fn the_crawler_saves_first_beside_a_claim() {
     check("crawler_first", First::Crawler).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL and everystate"]
 async fn the_import_saves_first_beside_a_claim() {
     check("import_first", First::Import).await;
 }

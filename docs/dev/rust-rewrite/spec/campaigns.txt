@@ -1033,6 +1033,9 @@ chart worker_loop/bug_claims_after_stop                   action-property Nothin
 chart worker_loop/bug_retries_at_once                     invariant NoSpin
 chart worker_loop/bug_waits_for_its_job                   liveness StopsWhenTold
 
+chart mixed_writes/both                                       ok in only 11 states
+chart mixed_writes/bug_no_work                                invariant EachChangeHasWork
+chart mixed_writes/bug_never_claims                           liveness BothFinish
 chart import_close/before_without_a_cancel                      ok
 chart import_close/before_without_faults                        ok
 chart import_close/bug_admits_after_close                       liveness ItemsGetAnOutcome
