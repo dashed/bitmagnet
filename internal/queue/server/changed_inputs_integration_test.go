@@ -37,7 +37,7 @@ func TestChangedInputsLeaveTheSameJobWaiting(t *testing.T) {
 	     priority, deadline, archival_duration, created_at)
 	    VALUES ($1, 'same-request', 'process_torrent', '{"options":["a","b"]}', 'retry',
 	           now()-'2 hours'::interval, now()-'3 hours'::interval, 1, 2, 'earlier error',
-	           21, now()+'1 day'::interval, '2 days', now()-'4 hours'::interval)`, key)
+	           21, now()+'1 day'::interval, $2, now()-'4 hours'::interval)`, key, model.Duration(48*time.Hour))
 	require.NoError(t, err)
 
 	read := func() (string, time.Time) {
@@ -130,8 +130,8 @@ func TestAnErrorAboutChangedInputsStillFails(t *testing.T) {
 		key := fmt.Sprintf("failed-%d", i)
 		require.NoError(t, db.Exec(`INSERT INTO queue_jobs
 		    (id, fingerprint, queue, payload, run_after, archival_duration, created_at)
-		    VALUES (?, ?, 'process_torrent', '{}', now()-interval '1 minute', '1 day', now())`,
-			key, key).Error)
+		    VALUES (?, ?, 'process_torrent', '{}', now()-interval '1 minute', ?, now())`,
+			key, key, model.Duration(24*time.Hour)).Error)
 		h := s.newServerHandler(handler.New("process_torrent", func(context.Context, model.QueueJob) error {
 			return failure
 		}), nil)
