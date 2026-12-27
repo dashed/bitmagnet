@@ -29,6 +29,8 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+# The same torrents go through both writers in tests/save_pg/imports.rs.
+bitmagnet-importer = { path = "../bitmagnet-importer" }
 bitmagnet-campaign = { path = "../bitmagnet-campaign" }
 anyhow.workspace = true
 bitmagnet-commit-trace = { path = "../bitmagnet-commit-trace" }
