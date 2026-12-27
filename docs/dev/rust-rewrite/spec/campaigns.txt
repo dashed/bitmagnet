@@ -1613,6 +1613,9 @@ generated worker_loop             passed 60 tests, seed 20261223
     reached a deletion fails; a deletion waits too long for the filter; a job settles
     reached a job that only deletes has deleted
     reached a refused job is claimed again, as the list is full; a stop abandons a job
+generated source_limit            passed 24 tests, seed 20261227
+    reached a repeated hash counts once; one extra source splits the job
+    reached one source below the limit; the full allowance in one job
 generated split_stops             passed 24 tests, seed 20261227
     reached a repeated hash gets one child; the split commits without a reply
     reached the split finishes in time; the split rolls back; three children; two children
@@ -1733,6 +1736,7 @@ test worker_pg::committed_effects::a_deletion_is_part_of_a_run_and_a_skipped_one
 test worker_pg::committed_effects::a_deletion_that_does_not_block_the_hash_is_refused  ok
 test worker_pg::committed_effects::a_stop_during_a_split_leaves_all_of_it_or_nothing  ok
 test worker_pg::committed_effects::a_split_stopped_in_the_worker_keeps_every_torrent  ok
+test worker_pg::committed_effects::source_limit::a_split_needs_one_source_too_many  ok
 test worker_pg::deletes::a_deletion_does_not_depend_on_the_other_torrents_of_its_job  ok
 test worker_pg::deletes::a_failed_deletion_is_tried_again_and_then_reported  ok
 test worker_pg::deletes::a_torrent_that_changed_since_it_was_read_is_not_deleted  ok
