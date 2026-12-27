@@ -1305,15 +1305,23 @@ upload once the writer has finished and the response stream has yielded its fina
 dropped. At shutdown the owner stops taking uploads and waits for the writer within the time left
 to the program.
 
-[Ephyra](../../../../bitmagnet-rs/crates/bitmagnet-live-parity/tests/import_parity.rs) compares one
-line at a time with Go. Spock drives the [saves](#what-our-own-importer-saves) and the
-[program's shutdown](#how-a-program-starts-runs-and-ends) separately. Neither drives the whole HTTP
-request. The [Everystate model](import_close/ImportClose.tla) follows Go's sender and lock.
+Spock drives the [saves](#what-our-own-importer-saves) and the
+[program's shutdown](#how-a-program-starts-runs-and-ends) separately.
+The [Everystate model](import_close/ImportClose.tla) follows Go's sender and lock.
+These models stop short of the HTTP exchange.
+
+Ephyra compares [one line at a time](../../../../bitmagnet-rs/crates/bitmagnet-live-parity/tests/import_parity.rs)
+and also runs [whole uploads](../../../../bitmagnet-rs/crates/bitmagnet-api/tests/go_parity/imports.rs)
+on both servers. The 100 generated files include broken JSON, changed hints and sizes around 100
+records. The 24 early ends stop at a line boundary or inside the next record. A separate example
+ends on the last closing brace, once with the promised byte count and once a byte short.
+Look at the answer and check the committed rows and jobs on another connection. A pause can
+split a group, so the record count alone cannot tell how many transactions committed.
 
 [The service tests](../../../../bitmagnet-rs/crates/bitmagnet-api/tests/changes_pg/imports.rs) start
 the API executable, hold a commit and let its reply through or lose it. They read the torrents, source
 links and pending jobs over another connection. They also stop the server, disconnect a client and
-read progress before the upload ends. These tests use fixed requests and the same database role
+read progress before the upload ends. These tests use fixed requests and separate database logins
 for reads and imports. The [planted bugs](planted/import-http.toml) include admitting a second writer
 and reporting success after a lost reply.
 
@@ -1321,6 +1329,10 @@ and reporting success after a lost reply.
 cd bitmagnet-rs
 export BITMAGNET_PROCESSOR_TEST_DATABASE_URL=...   # migrated, and used by nothing else
 cargo test --locked -p bitmagnet-api --test changes_pg -- imports:: --ignored --test-threads=1
+
+# To compare with Go, point BITMAGNET_GO_SERVER at the compiled Go executable.
+export BITMAGNET_SEARCH_TEST_DATABASE_URL="$BITMAGNET_PROCESSOR_TEST_DATABASE_URL"
+cargo test --locked -p bitmagnet-api --test go_parity -- imports:: --ignored --test-threads=1
 ```
 
 ## An import stream

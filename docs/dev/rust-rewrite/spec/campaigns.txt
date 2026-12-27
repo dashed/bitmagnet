@@ -2041,6 +2041,16 @@ generated file_search_parity  passed 300 tests, seed 20261225
     reached no suggestions without the index of paths; paths on the page
     reached suggestions from the files; suggestions of the index itself
     reached the index of paths has no answer
+generated import_cut_parity  passed 24 tests, seed 20261226
+    reached 100 complete records; 99 complete records; Go committed prefix; Rust committed prefix
+    reached Rust writer available again; one record; unexpected EOF; unexpected end of JSON input
+generated import_stream_parity  passed 100 tests, seed 20261226
+    reached 0 links; 1 links; 100 links; 101 links; 99 links; Go reply and committed effects
+    reached Go saved only the prefix; Rust reply and committed effects
+    reached Rust saved both valid lines; all hint fields; empty source; hint audiobook
+    reached hint comic; hint ebook; hint game; hint movie; hint music; hint software
+    reached hint tv_show; hint xxx; last record at EOF; last record with a newline
+    reached updated hint on one waiting job
 generated metrics_parity  passed 300 tests, seed 20261225
     reached a torrent that came back after exactly an hour; buckets of one day; buckets of one hour
     reached buckets of one minute; jobs by time and queue; jobs in several buckets
@@ -2077,8 +2087,11 @@ generated torrent_parity  passed 300 tests, seed 20261225
 test go_parity::both_find_the_same_torrents  ok
 test go_parity::files::both_find_the_same_files  ok
 test go_parity::health::it_passes_on_what_go_says  ok
+test go_parity::imports::a_last_object_without_a_newline_at_eof_and_on_a_cut  ok
 test go_parity::imports::both_import_the_whole_file  ok
 test go_parity::imports::both_keep_the_prefix_of_a_cut_upload  ok
+test go_parity::imports::cuts::both_endpoints_keep_only_complete_lines_on_a_cut  ok
+test go_parity::imports::streams::both_endpoints_account_for_the_imported_lines  ok
 test go_parity::jobs::a_job_that_is_kept_for_days_hides_no_other  ok
 test go_parity::jobs::both_list_the_same_jobs  ok
 test go_parity::metrics::both_count_the_same  ok
