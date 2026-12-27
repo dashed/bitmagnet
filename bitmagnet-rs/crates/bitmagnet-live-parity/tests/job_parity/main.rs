@@ -34,6 +34,7 @@
 //! ```
 
 mod changed_batch;
+mod classified_filter;
 mod controls;
 mod handoff;
 #[path = "../../../bitmagnet-queue/tests/reprocess/mod.rs"]

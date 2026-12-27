@@ -1676,7 +1676,7 @@ owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/admission.rs"]
 programs = ["bitmagnet-processor"]
 spec = ["docs/dev/rust-rewrite/spec/queue_ownership.spock", "docs/dev/rust-rewrite/spec/both_workers.spock", "docs/dev/rust-rewrite/spec/priority_handoff/PriorityHandoff.tla"]
 levels = [1, 2, 3, 5]
-state = "Kani proves the admission variant and priority restriction for every setting and signed priority. Spock checks reachability through a guarded handoff. Both workers run on PostgreSQL. Spock and Everystate replay the same observations from two successive jobs."
+state = "Kani proves the admission variant and priority restriction for every setting and signed priority. A refused payload with no decoded names reaches a final failure only as the sole consumer. Spock checks reachability through a guarded handoff. Both workers run on PostgreSQL. Spock and Everystate replay the same observations from two successive jobs."
 evidence = [
     "model queue_ownership::guarded_rollout",
     "model queue_ownership::bug_sole_has_a_priority_bound",
@@ -1695,10 +1695,10 @@ evidence = [
     "harness bitmagnet_queue::admission::proofs::*",
 ]
 planted = ["kani_controls.py"]
-bounds = "SQL text, execution and startup are outside the proof. A sole worker claims even unsupported payloads and fails them. With no live classifier the decision allows only flags off. At startup `--sole` requires `--admit-organic`, `--admit-flags-on` and a TMDB key. The rollout model has two jobs and five switches. Progress assumes fair service and eventual key repair. The 64 generated runs have at most one waiting job, a bound of 20 and a three-tick standby lag. Everystate replays those runs only. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
+bounds = "The payload proof starts with a refusal and no decoded names. It ends at the queue verdict. SQL, handler I/O, decoding and startup are outside the proof. A sole worker claims even unsupported payloads and fails them. With no live classifier the decision allows only flags off. At startup `--sole` requires `--admit-organic`, `--admit-flags-on` and a TMDB key. The rollout model has two jobs and five switches. Progress assumes fair service and eventual key repair. The 64 generated runs have at most one waiting job, a bound of 20 and a three-tick standby lag. Everystate replays those runs only. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
 missing = "No ordering among competing jobs is checked by these generated runs. A retry can wait as long as new jobs keep coming. Images from before [#71](https://github.com/dashed/bitmagnet/pull/71) still have a bound as the only consumer."
-change = "One function chooses the claim and one keeps its statement with its bound."
-technique = "Kani checks admission. Spock checks the guarded switches and drives both workers. Ephyra varies signed priorities and how Go returns to active service."
+change = "Each poll uses one admission for the claim, the handler and the exclusion after a refusal."
+technique = "Kani checks admission and the verdict of an unreadable job. Spock checks the guarded switches and drives both workers. Ephyra varies signed priorities and how Go returns to active service."
 accept = "The harnesses and handoff campaigns pass. A bound on the sole worker strands a job in the model. A high bound beside Go changes a real claim. Both readers refuse each altered observation at its first wrong step."
 priority = "P0"
 target = 5
@@ -1709,6 +1709,7 @@ needs = ["[#50](https://github.com/dashed/bitmagnet/issues/50)"]
 "harness bitmagnet_queue::admission::proofs::the_only_consumer_leaves_no_priority_out" = "Sole settings never impose a priority bound. They select the Sole variant exactly when the classifier is live"
 "harness bitmagnet_queue::admission::proofs::beside_go_the_bound_is_the_one_that_is_set" = "Beside Go the claim choice excludes a priority exactly when the classifier is live and the priority exceeds a configured bound"
 "harness bitmagnet_queue::admission::proofs::a_worker_claims_only_what_it_can_do" = "The admitted variant agrees with the live, sole and organic settings. Without a live classifier only FlagsOff is selected"
+"harness bitmagnet_queue::admission::proofs::a_bad_payload_is_final_only_for_the_sole_worker" = "With no decoded names a refused payload ends in FailNow for a live sole worker and Abstain for every other setting"
 
 [[guarantee]]
 id = "job-settlement"
@@ -1915,14 +1916,26 @@ rules = ["deletions"]
 part = "Classification and deletion"
 promise = "The hash of a deleted torrent is in the filter once the deletion is reported, whoever else writes it and whatever is killed"
 owner = ["bitmagnet-rs/crates/bitmagnet-blocking/src/deletion.rs", "bitmagnet-rs/crates/bitmagnet-blocking/src/seen.rs", "bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs", "bitmagnet-rs/crates/bitmagnet-blocking/src/filter.rs", "bitmagnet-rs/crates/bitmagnet-bloom/src/partial.rs"]
-spec = ["docs/dev/rust-rewrite/spec/blocked_hashes.spock", "docs/dev/rust-rewrite/spec/deletion_locks.spock", "docs/dev/rust-rewrite/spec/shared_filter.spock", "docs/dev/rust-rewrite/spec/stable_filter.spock"]
+spec = ["docs/dev/rust-rewrite/spec/blocked_hashes.spock", "docs/dev/rust-rewrite/spec/deletion_locks.spock", "docs/dev/rust-rewrite/spec/shared_filter.spock", "docs/dev/rust-rewrite/spec/stable_filter.spock", "docs/dev/rust-rewrite/spec/classified_filter/SharedFilter.tla", "bitmagnet-lean/Bitmagnet/Blocking/AfterWait.lean"]
 programs = ["bitmagnet-api", "bitmagnet-processor", "bitmagnet-dht-crawler-app", "bitmagnet-graphql"]
 levels = [1, 2, 3]
-state = "Every Rust caller hands over its transaction to delete torrents. Only the filter can give it back to commit. Dropping it rolls the deletion back."
-evidence = ["model blocked_hashes::*", "model deletion_locks::*", "model shared_filter::*", "driver shared_filter::*", "generated blocked_histories", "test filter_pg::*", "test save_pg::blocked::a_deletion_*", "test changes_pg::a_deletion_*"]
-controls = "The planted `delete-jobs` edit makes the filter report success without writing. `api-changes` omits the delete or its mark. `blocked-saves` skips the check for a concurrent save."
+state = "Every Rust caller hands over its transaction to delete torrents. Only the filter can give it back to commit. Dropping it rolls the deletion back. A waiter reads the page after the previous writer commits."
+evidence = [
+    "model blocked_hashes::*",
+    "model deletion_locks::*",
+    "model shared_filter::*",
+    "driver shared_filter::*",
+    "generated blocked_histories",
+    "test filter_pg::*",
+    "test save_pg::blocked::a_deletion_*",
+    "test changes_pg::a_deletion_*",
+    "generated classified_filter",
+    "theorem Bitmagnet.Blocking.AfterWait.every_commit_and_no_refusal_counts",
+    "theorem Bitmagnet.Blocking.AfterWait.reading_before_the_wait_can_lose_the_mark",
+]
+controls = "The planted `delete-jobs` edit makes the filter report success without writing. `api-changes` omits the delete or its mark. `blocked-saves` skips the check for a concurrent save. Spock and Everystate refuse changed observations of the failure, wait, row or mark. The driver also checks an independent final read. Reading too early breaks EveryDeletionMarked and never committing breaks BothFinish in the chart."
 bypasses = "Go has a buffer of its own, and loses what is in it when it is killed."
-bounds = "The filter forgets on purpose, so a hash can leave it again after some thousand others. One or two of our processes beside one of Go, and a few hashes."
+bounds = "The filter forgets on purpose, so a hash can leave it again after some thousand others. One or two of our processes beside one of Go, and a few hashes. The classified test runs both commit orders for four generated inputs after one refusal. The chart has only 13 states. Progress assumes the driver releases each commit. The Lean proof assumes no collisions or ageing to zero and a fresh snapshot after the wait."
 missing = "Go can still lose a buffered hash. Rust types cannot establish that the filter writer put the right bits on disk."
 change = "The private deletion statement returns a `Deleted` holding the transaction and the hashes. A direct request blocks even absent hashes and rechecks for concurrent saves. A checked request blocks only the rows it deletes."
 technique = "The filter owns the transaction until it has applied the block. The two lock steps stay in order. Other writers would need the same guarantee."
@@ -1938,6 +1951,7 @@ needs = ["[#34](https://github.com/dashed/bitmagnet/issues/34)", "[#101](https:/
 "test save_pg::blocked::a_deletion_*" = "delete_and_block"
 [guarantee.elsewhere]
 "test changes_pg::a_deletion_*" = "The API router handles a user's deletion through `delete_seen` and the tests check the committed rows with another connection."
+"generated classified_filter" = "job_parity starts drive-shared-filter.sh with two Go writers. The ordinary manager and WithClassifiedDeletion act on three hashes. Rust reads the committed rows and filter. The caller has already authorized the classified deletion."
 
 [[guarantee]]
 id = "filter-cells"

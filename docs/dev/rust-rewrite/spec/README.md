@@ -1196,6 +1196,17 @@ torrents there are and what is blocked, as PostgreSQL has them. Ours is broken o
 tests: it reads the filter before it waits, takes the filter before the torrents, deletes later what
 it has reported as failed, or refuses.
 
+The generated `classified_filter` test uses the same driver with **two Go writers**. The ordinary
+manager commits one deletion. The other process uses `WithClassifiedDeletion` for a row it already
+holds, in the immediate role called `rust` by the model. A trigger refuses its first deletion. After
+the trigger is cleared the test runs both commit orders. In each, the waiter must keep the mark
+that the first writer just published. Rust reads the committed rows, filter and waits independently.
+
+Spock and the [13-state chart](classified_filter/SharedFilter.tla) check the same observations.
+The final read must agree with the last commit. [Replay these histories in Lean](../../../../bitmagnet-lean/README.md#the-filter-after-a-wait)
+to compare the rows and marks after every step. This test begins after the caller has decided
+which torrent it may delete.
+
 Go's manager also keeps hashes that can wait, until a buffer is full or five minutes have passed. In the
 model that is `can_wait` and `interval_ends`. Nothing is written if nothing was blocked. The filter is read
 all the same, because others add to it. A deletion that failed is still owed, also if nobody blocks
@@ -3037,6 +3048,12 @@ says what must happen, and the test works it out from the request, before the wo
   worker runs the new jobs, and the result must be what Go commits for the torrents that are not
   refused.
 - **Failed for good:** only where each torrent is refused by itself.
+
+In these runs, no other producer updates the queue or changes a torrent during a poll.
+A job for a split or for just the torrents that failed must be due when the worker returns.
+If a child already waits, the worker leaves its scheduled time alone. A first retry of
+the whole job must wait for the backoff. The model has no clock, so the test checks these
+times in PostgreSQL.
 
 The rows are read on a new connection, not taken from the worker's answer. A tenth of the jobs
 get two torrents that can't be saved together, since chance makes almost none, and a few only delete,

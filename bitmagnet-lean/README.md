@@ -385,3 +385,39 @@ both, in any order.
 
 What it doesn't try: somebody who acts between two row locks of one statement. And the versions are read by the test,
 not by the worker. For that there is the loader's test, see the assumptions below.
+
+## The filter after a wait
+
+Two writers can change different cells on the same page. One deletes a torrent and commits while
+the other waits for the filter lock. The waiter needs the page as it stands **after** that commit.
+[`AfterWait.lean`](Bitmagnet/Blocking/AfterWait.lean) proves the resulting row and mark for every
+sequence of commits and refusals under that rule. A stale snapshot can leave the torrent gone and
+its mark absent. The theorem assumes the mark neither ages to zero nor aliases another hash.
+
+The generated `classified_filter` test runs Go's ordinary manager and Go's classified deletion in
+separate processes. The latter takes the immediate role called `rust` in `shared_filter.spock`.
+The original `ours_and_go` campaign continues to run both languages. In both tests Rust reads
+committed rows and the filter on PostgreSQL. The generated run tries both orders after a refusal
+and retry. Each history has three disjoint hashes whose five cells lie on the same five pages.
+A two-bit cell set to three survives the two later additions. Spock and Everystate check the
+observations through commit. The final separate read must match.
+
+Run from the repository root with `POSTGRES_DSN` pointing to a disposable server, Go, jq and
+Everystate available. The Go test creates a migrated template of its own. The Rust observer
+works in a copy. Both are dropped before the runner reports success.
+
+```sh
+set -eo pipefail
+out=$(mktemp)
+trap 'rm -f "$out"' EXIT
+(cd bitmagnet-rs && cargo test -p bitmagnet-live-parity --test job_parity -- \
+  --ignored --show-output --test-threads=1 --exact classified_filter::the_classified_writer_and_the_manager_keep_each_others_marks) | tee "$out"
+test "$(grep -c '^filter observations ' "$out")" = 8
+cd bitmagnet-lean
+lake build Bitmagnet.Blocking.AfterWait
+sed -n 's/^filter observations //p' "$out" | lake env lean --run Conformance/AfterWait.lean
+```
+
+Expect eight accepted histories. The comparison covers visible rows and marks. It leaves lock
+acquisition to the PostgreSQL waiter test and the replayed state machines. It assumes the caller
+has already authorized its classified deletion.

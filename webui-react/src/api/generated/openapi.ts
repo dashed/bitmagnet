@@ -539,6 +539,51 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/health/local": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** The checks and workers of this process alone. */
+    get: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path?: never;
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        /** @description The answer. */
+        200: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            "application/json": components["schemas"]["LocalHealth"];
+          };
+        };
+        /** @description Why there is none. */
+        default: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            "application/json": components["schemas"]["ErrorAnswer"];
+          };
+        };
+      };
+    };
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/api/torrents/tags": {
     parameters: {
       query?: never;
@@ -1738,6 +1783,16 @@ export interface components {
       /** @description For example `dht_crawler`. */
       key: string;
       started: boolean;
+    };
+    /** @description A peer cannot forward the checker's diagnostics or an aggregate answer. */
+    LocalHealth: {
+      checks: components["schemas"]["LocalCheck"][];
+      workers: components["schemas"]["Worker"][];
+    };
+    LocalCheck: {
+      key: string;
+      status: components["schemas"]["HealthStatus"];
+      checkedAt?: string | null;
     };
     /** @description Which torrents, and what happens to the tags of each. */
     ChangeTagsRequest: {

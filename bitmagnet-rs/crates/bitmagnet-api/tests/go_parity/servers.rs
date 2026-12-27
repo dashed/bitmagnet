@@ -121,6 +121,7 @@ impl Servers {
             .with_context(|| format!("set {GO} to the output of `go build -o PATH .`"))?;
         let mut go = Command::new(go);
         go.args(["worker", "run", "--keys=http_server"])
+            .env_remove("HEALTH_PEER_GRAPHQL_URLS")
             // Days begin at the same time in both.
             .env("TZ", "UTC")
             .env("POSTGRES_DSN", for_go)
@@ -133,6 +134,7 @@ impl Servers {
         let go = Server::start(&mut go, "HTTP_SERVER_LOCAL_ADDRESS")?;
         let mut rust = Command::new(env!("CARGO_BIN_EXE_bitmagnet-api"));
         rust.env("BITMAGNET_POSTGRES_DSN", for_rust)
+            .env_remove("HEALTH_PEER_JSON_URLS")
             // Both statements for a page start at once, and either may answer.
             .env("SEARCH_SECOND_AFTER", "0s")
             .env("HEALTH_PEER_GRAPHQL_URLS", go.graphql())
