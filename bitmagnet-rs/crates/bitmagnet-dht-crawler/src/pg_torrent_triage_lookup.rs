@@ -3,11 +3,14 @@
 use std::collections::HashSet;
 
 use async_trait::async_trait;
-use bitmagnet_db::{DbError, PgPool, Result as DbResult};
+use bitmagnet_db::{DbError, PgPool, Reader, Result as DbResult};
 use bitmagnet_dht::Id20;
 use bitmagnet_model::FilesStatus;
+use sqlx::{FromRow as _, Row as _};
+use tokio::time::{Duration, Instant};
 
-use crate::{DhtTorrentTriageLookup, DhtTorrentTriageRow, TriageCollaboratorError};
+use crate::questions::ANSWER_WITHIN;
+use crate::{DhtLookupError, DhtTorrentTriageLookup, DhtTorrentTriageRow};
 
 const DHT_SOURCE: &str = "dht";
 
@@ -54,10 +57,9 @@ struct RawTriageRow {
 /// PostgreSQL-backed [`DhtTorrentTriageLookup`].
 ///
 /// The adapter owns a cheap clone of an application-owned [`PgPool`]. It does
-/// not create or close the pool, start tasks, retry queries, open an explicit
-/// transaction, or impose a statement timeout. Dropping an in-flight lookup
-/// stops awaiting SQLx; it does not claim that PostgreSQL has synchronously
-/// stopped server-side work.
+/// not create or close the pool, start tasks, or retry queries. Each call has one
+/// time limit, for a connection and the answer ([`Reader`]). Whether there was no
+/// answer, or one that can't be used, is in the error.
 ///
 /// The static query binds the occurrence-preserving input as one `bytea[]`.
 /// This has the same membership behavior as Go's dynamic `IN` list, but exact
@@ -74,12 +76,28 @@ struct RawTriageRow {
 #[must_use = "the adapter must be installed as a triage lookup collaborator"]
 pub struct PgDhtTorrentTriageLookup {
     pool: PgPool,
+    answer_within: Duration,
 }
 
 impl PgDhtTorrentTriageLookup {
     /// Wrap an already configured, application-owned pool.
     pub const fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            answer_within: ANSWER_WITHIN,
+        }
+    }
+
+    /// The database has less time for an answer.
+    pub fn with_answer_within(self, answer_within: Duration) -> Self {
+        Self {
+            answer_within,
+            ..self
+        }
+    }
+
+    fn reader(&self) -> Reader<'_> {
+        Reader::until(&self.pool, Instant::now() + self.answer_within)
     }
 
     /// Access the shared pool used by this adapter.
@@ -88,30 +106,34 @@ impl PgDhtTorrentTriageLookup {
         &self.pool
     }
 
-    async fn lookup_db(&self, info_hashes: &[Id20]) -> DbResult<Vec<DhtTorrentTriageRow>> {
+    async fn lookup_db(
+        &self,
+        info_hashes: &[Id20],
+    ) -> Result<Vec<DhtTorrentTriageRow>, DhtLookupError> {
         if info_hashes.is_empty() {
             return Ok(Vec::new());
         }
 
         let bindings = lookup_bindings(info_hashes);
-        let rows = sqlx::query_as::<_, RawTriageRow>(LOOKUP_SQL)
-            .bind(DHT_SOURCE)
-            .bind(bindings)
-            .fetch_all(&self.pool)
-            .await?;
-        rows.into_iter().map(decode_row).collect()
+        let query = sqlx::query(LOOKUP_SQL).bind(DHT_SOURCE).bind(bindings);
+        let rows = self.reader().fetch_all(query).await?;
+        rows.iter()
+            .map(|row| decode_row(RawTriageRow::from_row(row)?))
+            .collect::<DbResult<_>>()
+            .map_err(DhtLookupError::unusable)
     }
 
-    async fn other_hash_db(&self, info_hashes: &[Id20]) -> DbResult<HashSet<Id20>> {
+    async fn other_hash_db(&self, info_hashes: &[Id20]) -> Result<HashSet<Id20>, DhtLookupError> {
         if info_hashes.is_empty() {
             return Ok(HashSet::new());
         }
 
-        let rows: Vec<Vec<u8>> = sqlx::query_scalar(OTHER_HASH_SQL)
-            .bind(lookup_bindings(info_hashes))
-            .fetch_all(&self.pool)
-            .await?;
-        rows.iter().map(|hash| decode_hash(hash)).collect()
+        let query = sqlx::query(OTHER_HASH_SQL).bind(lookup_bindings(info_hashes));
+        let rows = self.reader().fetch_all(query).await?;
+        rows.iter()
+            .map(|row| decode_hash(row.try_get(0)?))
+            .collect::<DbResult<_>>()
+            .map_err(DhtLookupError::unusable)
     }
 }
 
@@ -120,19 +142,15 @@ impl DhtTorrentTriageLookup for PgDhtTorrentTriageLookup {
     async fn lookup(
         &self,
         info_hashes: &[Id20],
-    ) -> Result<Vec<DhtTorrentTriageRow>, TriageCollaboratorError> {
-        self.lookup_db(info_hashes)
-            .await
-            .map_err(|error| Box::new(error) as TriageCollaboratorError)
+    ) -> Result<Vec<DhtTorrentTriageRow>, DhtLookupError> {
+        self.lookup_db(info_hashes).await
     }
 
     async fn saved_under_other_hash(
         &self,
         info_hashes: &[Id20],
-    ) -> Result<HashSet<Id20>, TriageCollaboratorError> {
-        self.other_hash_db(info_hashes)
-            .await
-            .map_err(|error| Box::new(error) as TriageCollaboratorError)
+    ) -> Result<HashSet<Id20>, DhtLookupError> {
+        self.other_hash_db(info_hashes).await
     }
 }
 
@@ -188,7 +206,7 @@ mod tests {
     use std::future::Future;
     use std::sync::Arc;
 
-    use bitmagnet_db::DbError;
+    use bitmagnet_db::{BoundedError, DbError};
     use sqlx::postgres::PgPoolOptions;
 
     use super::*;
@@ -339,9 +357,12 @@ mod tests {
         adapter.pool().close().await;
         assert!(adapter.pool().is_closed());
         let error = object.lookup(&[id(9)]).await.unwrap_err();
-        let database = error
-            .downcast::<DbError>()
-            .expect("adapter errors preserve the database error type");
-        assert!(matches!(*database, DbError::Sqlx(sqlx::Error::PoolClosed)));
+        let DhtLookupError::NoAnswer { source } = error else {
+            panic!("a pool that is closed says nothing about the question: {error:?}");
+        };
+        assert!(matches!(
+            source.downcast_ref(),
+            Some(BoundedError::Database(sqlx::Error::PoolClosed))
+        ));
     }
 }

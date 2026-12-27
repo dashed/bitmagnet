@@ -36,7 +36,7 @@ var updateDHTCrawlerRequestMetaInfoParity = flag.Bool(
 	"rewrite the DHT crawler request-metainfo parity fixture",
 )
 
-const crawlerRequestMetaInfoFixtureSHA256 = "7f5c919d9c6f74e289893bba573b13def5b7b1ccad6a84da6b2d017a71e40b84"
+const crawlerRequestMetaInfoFixtureSHA256 = "89e490e0939cd6750be735590cd47a2eb796ba031677e3f873845a942f8a3edf"
 
 var crawlerRequestMetaInfoFixtureIDs = [...]string{
 	"production_source_factory_and_lifecycle_contract",
@@ -68,7 +68,7 @@ var crawlerRequestMetaInfoExpectedNormalizedASTSHA256 = map[string]string{
 	"metainfo.ParsedInfo":                   "51664f615ffbaff8382bef86eadfc7d0b1c722acfd76b2ca86705a921d3065d0",
 	"requester.Requester":                   "f57bed7d9fea486c6fa441a1576432f9ec03a0914e79784b2b6092e810dd76dd",
 	"requester.Response":                    "f0d648b262ed782c5209bae6ab6b342a267aa597f33f47f301153454f36817f3",
-	"requestmeta.doRequestMetaInfo":         "82dbf87bd2d86b303c608c59c481f16d47de1c047ad9312665bdae462a36cfcd",
+	"requestmeta.doRequestMetaInfo":         "851cc67addfa52b4454fc17e9458cbac831dda3e694e25dfedc934bdf6de7c8d",
 	"requestmeta.runRequestMetaInfo":        "f7036d83a3ea337635da0f793d9835d07dc99336f5cb2a42f4ce3ca64dd5769d",
 }
 
@@ -738,9 +738,9 @@ func crawlerRequestMetaInfoPrerequisiteDigests(t *testing.T) map[string]string {
 
 	want := map[string]string{
 		"internal/protocol/metainfo/testdata/bittorrent-v2-hybrid-test.torrent": "8ba7575e64e9046cac74ca6523bff6445ff5c3e369d5d132607a793a1834e93f",
-		"testdata/parity/dht/dht_crawler_get_peers.jsonl":                       "742ac43be446d14665028737df2fc7f9a84c2a3e364f87843ef57df0cc2c6ad7",
-		"testdata/parity/dht/dht_crawler_info_hash_triage.jsonl":                "2a1ab4df1f25a027defae9dbc570c93806bf004c524be5d022dc5f086bc4df03",
-		"testdata/parity/dht/dht_info_hash_block_filter.jsonl":                  "49aba799ad843667105f3a1494f0e80989a8228e0e61d9b273c7981e53ff45bf",
+		"testdata/parity/dht/dht_crawler_get_peers.jsonl":                       "463425e58f80c5e6c5e93a2afb99d61f010565f22b8b0f86766b440ffe589464",
+		"testdata/parity/dht/dht_crawler_info_hash_triage.jsonl":                "367bd16dbbcc5c2021446bc1246dad5b997e2ae587e1cab28652422a68d10995",
+		"testdata/parity/dht/dht_info_hash_block_filter.jsonl":                  "a03a3f1edff65fd6089b18029cff4236e439be5c7459b101b2b214bd1a95f2e7",
 	}
 	crawlerRequestMetaInfoValidateDigests(t, want)
 	return want

@@ -6,6 +6,8 @@ use bitmagnet_live_parity::names::{free_text, release_name, Pieces};
 use bitmagnet_model::{file_extension_from_path, serialize_files, BlobFile};
 use sqlx::PgPool;
 
+use crate::files::{Files, FilesOf};
+
 const SEEDED: &str = "2024-01-02 03:04:05.123456+00";
 
 pub(crate) const TORRENTS: usize = 700;
@@ -81,7 +83,8 @@ pub(crate) const TITLES: &[(&str, &str, Option<&str>)] = &[
     ("movie", "205", Some("7")),
 ];
 
-pub(crate) async fn seed(pool: &PgPool) {
+/// Returns what the torrents say about their files.
+pub(crate) async fn seed(pool: &PgPool) -> FilesOf {
     for (content_type, id, imdb) in TITLES {
         let year = (*id != "103").then(|| "2021".to_owned());
         execute(
@@ -104,14 +107,18 @@ pub(crate) async fn seed(pool: &PgPool) {
         }
     }
     let mut source = Source::new(20_261_224, 10);
+    let mut files_of = FilesOf::new();
     for number in 0..TORRENTS {
-        seed_torrent(pool, &mut source, number).await;
+        let (hash, files) = seed_torrent(pool, &mut source, number).await;
+        files_of.insert(hash, files);
     }
-    seed_the_odd_codec(pool).await;
+    let (hash, files) = seed_the_odd_codec(pool).await;
+    files_of.insert(hash, files);
     execute(pool, "ANALYZE", &[]).await;
+    files_of
 }
 
-async fn seed_the_odd_codec(pool: &PgPool) {
+async fn seed_the_odd_codec(pool: &PgPool) -> (String, Files) {
     let hash = "f".repeat(40);
     execute(
         pool,
@@ -133,6 +140,11 @@ async fn seed_the_odd_codec(pool: &PgPool) {
         ],
     )
     .await;
+    let files = Files {
+        saved: None,
+        in_list: 0,
+    };
+    (hash, files)
 }
 
 fn name(g: &mut Source, number: usize) -> String {
@@ -146,7 +158,7 @@ fn name(g: &mut Source, number: usize) -> String {
     format!("{}{word} {number}", pieces.concat()).replace('\0', "")
 }
 
-async fn seed_torrent(pool: &PgPool, g: &mut Source, number: usize) {
+async fn seed_torrent(pool: &PgPool, g: &mut Source, number: usize) -> (String, Files) {
     let hash = format!("{:040x}", (number as u128 + 1) * 0x9e37_79b9_7f4a_7c15);
     let name = name(g, number);
     let size = *g.pick(&[0_i64, 1, 734_003_200, 8_589_934_592, i64::MAX]);
@@ -164,13 +176,16 @@ async fn seed_torrent(pool: &PgPool, g: &mut Source, number: usize) {
     let blob = g
         .bool_with(0.8)
         .then(|| serialize_files(&files).expect("a file list"));
+    let in_list = blob.as_ref().map_or(0, |_| files.len() as u32);
+    // The right number, none, 0, and one more than the list has or than there is a list for.
+    let saved = *g.pick(&[Some(in_list), None, Some(0), Some(in_list + 1)]);
     // Neither, one or both of the later hashes.
     let has_v1 = g.bool_with(0.2);
     let has_v2 = g.bool_with(0.1);
     sqlx::query(
         "INSERT INTO torrents (info_hash, name, size, private, files_status, files_data, \
-         info_hash_v1, info_hash_v2, created_at, updated_at) \
-         VALUES (decode($1, 'hex'), $2, $3, false, 'multi', $4, \
+         files_count, info_hash_v1, info_hash_v2, created_at, updated_at) \
+         VALUES (decode($1, 'hex'), $2, $3, false, 'multi', $4, $8, \
                  CASE WHEN $5 THEN decode($1, 'hex') END, \
                  CASE WHEN $6 THEN sha256(decode($1, 'hex')) END, \
                  $7::timestamptz, $7::timestamptz)",
@@ -182,10 +197,12 @@ async fn seed_torrent(pool: &PgPool, g: &mut Source, number: usize) {
     .bind(has_v1)
     .bind(has_v2)
     .bind(SEEDED)
+    .bind(saved.map(|saved| i32::try_from(saved).expect("a few")))
     .execute(pool)
     .await
     .unwrap_or_else(|error| panic!("torrent {number} {name:?}: {error}"));
-    if blob.is_some() {
+    // An older list can have no summary.
+    if blob.is_some() && g.bool_with(0.7) {
         execute(
             pool,
             "INSERT INTO torrent_file_summary (info_hash, file_count) \
@@ -270,6 +287,7 @@ async fn seed_torrent(pool: &PgPool, g: &mut Source, number: usize) {
         )
         .await;
     }
+    (hash, Files { saved, in_list })
 }
 
 async fn execute(pool: &PgPool, sql: &'static str, values: &[Option<String>]) {

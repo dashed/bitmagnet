@@ -88,6 +88,7 @@ COUNTS = {
         "docker build (filesearch sidecar)",
         "docker build (search sidecar)",
         "docker build (write-set and tape parity replay)",
+        "docker build and smoke (DHT crawler)",
         "docker build and smoke (DHT observer)",
         "docker build and smoke (GraphQL API, read default)",
         "docker build and smoke (JSON API)",
@@ -105,6 +106,7 @@ COUNTS = {
         "test",
         "which images have changed",
         "whole crawlers on a made-up DHT",
+        "whole crawlers whose database falls silent",
     },
     "schema-migrator.yml": {
         "bounded CLI and dependency contract",
@@ -336,7 +338,7 @@ def judge_run(name, event, run, checks, record, verified):
     return wrong[1:] if wrong[0:1] == ended and any(kind == ended[0][0] for kind, _ in wrong[1:]) else wrong
 
 
-def lists_of(checks, jobs, artifacts):
+def lists_of(checks, jobs, artifacts, missing=None):
     """The lists that count, as {job: artifact}, the tests that are left out, and what is missing."""
     lists, left_out, wrong = {}, [], []
     for name, job in jobs.items():
@@ -348,6 +350,8 @@ def lists_of(checks, jobs, artifacts):
         # The list of an older attempt is from before this one.
         started = check["execution"][1]
         found = [it for it in artifacts if it["name"] == f"ran-{job}" and it["created_at"] >= started]
+        if not found and missing is not None:
+            missing.add(job)
         if len(found) != 1 or found[0]["expired"]:
             why = ("has expired, so all jobs of this run have to run again" if found and found[0]["expired"] else
                    "is not there, so look at why this job has uploaded none, and run it again")
@@ -442,6 +446,7 @@ class GitHub:
 
     def __init__(self):
         self.known, self.records, self.suites, self.shown = {}, {}, {}, {}
+        self.missing_lists = set()
 
     def overview(self, commits):
         """The status `verified` of these commits, and of the heads of all open pull requests."""
@@ -534,7 +539,7 @@ class GitHub:
         said = github(f"actions/runs/{run['id']}/artifacts?per_page=100")[0]
         if len(said["artifacts"]) != said["total_count"]:
             raise SystemExit(f"a run has {said['total_count']} artifacts, and I only see {len(said['artifacts'])}")
-        lists, left_out, wrong = lists_of(checks, jobs, said["artifacts"])
+        lists, left_out, wrong = lists_of(checks, jobs, said["artifacts"], self.missing_lists)
         return wrong or everywhere({job: zipped(number) for job, number in lists.items()}, left_out)
 
     def judge(self, commit, event, expected, only=False):
@@ -842,7 +847,12 @@ def needs(commit, commits):
     return sorted({commit, *needed_by(commit, commits)[0].values()}) if commit in commits else [commit]
 
 
-def write_status(said, commit, commits):
+def last_seen(status):
+    return (status.get("targetUrl") or "").rpartition("#")[2]
+
+
+def write_status(said, commit, commits, previous=None):
+    said.missing_lists.clear()
     if text := waits_for(said.look(commit)):
         return say(commit, "pending", text)
     if commit in commits:
@@ -852,13 +862,21 @@ def write_status(said, commit, commits):
     in_the_middle = commit in commits[1:]
     # What the judgement has seen, and not what is there by now.
     seen = state_seen([suite for at in needs(commit, commits) for suite in said.look(at)], in_the_middle)
+    # A list can appear after the run ends without changing the suite. Check again on the next completion.
+    if said.missing_lists:
+        seen += "-lists"
     # A workflow can be missing only because its turn hasn't come.
     order = [text for wanted in ("failed", "waiting", "missing", "absent") for kind, text in wrong if kind == wanted]
     state = state_of(wrong, in_the_middle)
     if state == "pending" and in_the_middle:
-        return say(commit, state, "has no complete run of its own, a later commit covers it", seen)
-    more = f" (and {len(order) - 1} more)" if len(order) > 1 else ""
-    return say(commit, state, f"{order[0][:139 - len(more)]}{more}" if order else "all that it needs has passed", seen)
+        text = "has no complete run of its own, a later commit covers it"
+    else:
+        more = f" (and {len(order) - 1} more)" if len(order) > 1 else ""
+        text = f"{order[0][:139 - len(more)]}{more}" if order else "all that it needs has passed"
+    if previous and (previous.get("state"), previous.get("description"), last_seen(previous)) == (
+            state.upper(), text, seen):
+        return 0
+    return say(commit, state, text, seen)
 
 
 def write_what_has_changed():
@@ -889,8 +907,8 @@ def write_if_changed(said, commit, commits, status):
     if text := waits_for(said.glance(commit)):
         if (status.get("state"), status.get("description")) != ("PENDING", text):
             say(commit, "pending", text)
-    elif (status.get("targetUrl") or "").rpartition("#")[2] != state_seen(suites, commit in commits[1:]):
-        write_status(said, commit, commits)
+    elif last_seen(status) != state_seen(suites, commit in commits[1:]):
+        write_status(said, commit, commits, status)
 
 
 def state_of(wrong, in_the_middle):

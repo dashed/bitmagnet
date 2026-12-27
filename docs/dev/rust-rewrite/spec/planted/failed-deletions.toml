@@ -116,11 +116,7 @@ caught_by = [
 name = "the program starts without asking for its rights"
 file = "crates/bitmagnet-processor/src/bin/bitmagnet-process-torrent-worker.rs"
 edits = [
-  { old = """
-    bitmagnet_blocking::check_rights(&pool)
-        .await
-        .context("checking the rights on the filter of deleted torrents")?;
-""", new = "" },
+  { old = "check_rights(&pool, ROLE)", new = "check_rights(&pool, &ROLE[..0])" },
 ]
 caught_by = [
   { program = "worker_pg", test = "start::the_program_takes_no_job_without_its_rights_on_the_filter", message = "the worker runs with None" },
@@ -128,9 +124,9 @@ caught_by = [
 
 [[bugs]]
 name = "the program asks only for the right to read"
-file = "crates/bitmagnet-blocking/src/filter.rs"
+file = "crates/bitmagnet-db/src/rights.rs"
 edits = [
-  { old = "lo_open(f.oid, 131072)", new = "lo_open(f.oid, 262144)" },
+  { old = "lo_open($1::oid, 131072)", new = "lo_open($1::oid, 262144)" },
 ]
 caught_by = [
   { program = "worker_pg", test = "start::the_program_takes_no_job_without_its_rights_on_the_filter", message = 'the worker runs with Some("SELECT")' },

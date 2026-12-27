@@ -1,10 +1,16 @@
 % Only the loops that wait for their tasks have a set of tasks.
 %
 % A stage gives its work to stage.rs, which counts the places, hands the results on and waits at the end.
+% What that loop does next, the ledger decides. The proofs are about that decision, so no other loop may ask for it and
+% do something else.
+door("bitmagnet_stage_ledger::Next", "crates/bitmagnet-dht-crawler/src/stage.rs").
+door("bitmagnet_stage_ledger::Next", "crates/bitmagnet-dht-crawler/src/stage/books.rs").
 door("tokio::task::JoinSet", "crates/bitmagnet-dht-crawler/src/stage.rs").
 door("tokio::task::JoinSet", "crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs").
 door("tokio::task::JoinSet", "crates/bitmagnet-dht-crawler/src/observe_only_supervisor.rs").
 door("tokio::task::JoinSet", "crates/bitmagnet-program/src/http.rs").
+% The one owner of an HTTP import stops admission and joins its writer before closing the pool.
+door("tokio::task::JoinSet", "crates/bitmagnet-api/src/import/owner.rs").
 door("tokio::task::JoinSet", "crates/bitmagnet-dht/src/dht_concurrent_supervisor.rs").
 door("tokio::task::JoinSet", "crates/bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs").
 door("tokio::task::JoinSet", "crates/bitmagnet-dht/src/dht_discovered_node_find_worker.rs").

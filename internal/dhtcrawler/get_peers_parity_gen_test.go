@@ -35,7 +35,7 @@ var updateDHTCrawlerGetPeersParity = flag.Bool(
 	"rewrite the Rust DHT crawler get-peers parity fixture",
 )
 
-const crawlerGetPeersFixtureSHA256 = "742ac43be446d14665028737df2fc7f9a84c2a3e364f87843ef57df0cc2c6ad7"
+const crawlerGetPeersFixtureSHA256 = "463425e58f80c5e6c5e93a2afb99d61f010565f22b8b0f86766b440ffe589464"
 
 const crawlerGetPeersOrderSeed = 16
 
@@ -976,7 +976,7 @@ func crawlerGetPeersPrerequisiteDigests(t *testing.T) map[string]string {
 		"testdata/parity/dht/peer_sample_client.jsonl":           "8c432a1555587a0c3dff51af3191c689adb3a2eda8b6515975ee1470b4bdfe51",
 		"testdata/parity/dht/ktable_core.jsonl":                  "b49854c20df24afec5f9bf76c22b2bdd12ca0a629cd3f199a742d44adf99844e",
 		"testdata/parity/dht/ktable_temporal.jsonl":              "03178e62efbc40519ccc0496204a081469ef49cf6b1a2336cff39b474a745444",
-		"testdata/parity/dht/dht_crawler_info_hash_triage.jsonl": "2a1ab4df1f25a027defae9dbc570c93806bf004c524be5d022dc5f086bc4df03",
+		"testdata/parity/dht/dht_crawler_info_hash_triage.jsonl": "367bd16dbbcc5c2021446bc1246dad5b997e2ae587e1cab28652422a68d10995",
 		"testdata/parity/dht/dht_crawler_discovered_nodes.jsonl": "273a52438cf2238f4945d6364163164f94adfe53ca6d5ca45cf077be067ddbf0",
 	}
 	crawlerGetPeersValidateDigests(t, want)
@@ -992,7 +992,7 @@ func crawlerGetPeersSourceDigests(t *testing.T) map[string]string {
 		"internal/dhtcrawler/crawler.go":                      "cdbe9ec768c909309834ba30e2329980169d0058086e10d988d0f8b8cbd88360",
 		"internal/dhtcrawler/discovered_nodes.go":             "22806cabf39173df71010a54d874a4319458f1715308834be828dbdb99767027",
 		"internal/dhtcrawler/factory.go":                      "c21d0f76eacb3b5e8bac15bbcd8ca4d790d3c239da06b0668ca6f0c3da763d65",
-		"internal/dhtcrawler/get_peers.go":                    "e0bd0f78833cc1f09d1fcfe3e46cda705674ff27ad0e7b480ab9d450831cba74",
+		"internal/dhtcrawler/get_peers.go":                    "0f0b9be954a18119a9c6d8c690714067f5f6a4ce686b215ee284ab1cccf34eae",
 		"internal/protocol/id.go":                             "2258d8a0ef4ba12175248d5845227cdc957da969038d3a5d2d26aa3354d13ce3",
 		"internal/protocol/dht/client/interface.go":           "477139d727ea685538bccfb0be114ab4fa43556cbdb70d5492a074f24482389f",
 		"internal/protocol/dht/ktable/command.go":             "575e58a01856db0746281c3a66a95d6d5483452fb8ab20dc6379ffbc45cedf11",

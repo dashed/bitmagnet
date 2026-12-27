@@ -16,9 +16,6 @@ on:
       - WebUI React
       - WebUI React Client
     types: [completed]
-  # If the last run could not judge, because GitHub was down, or at one of its limits.
-  schedule:
-    - cron: "23 * * * *"
 
 permissions:
   actions: read

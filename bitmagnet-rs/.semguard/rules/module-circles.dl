@@ -14,10 +14,4 @@ known("bitmagnet_parquet::export", "bitmagnet_parquet::publish").
 known("bitmagnet_parquet::publish", "bitmagnet_parquet::export").
 known("bitmagnet_search::follow", "bitmagnet_search::pathsearch").
 known("bitmagnet_search::pathsearch", "bitmagnet_search::follow").
-known("bitmagnet_service::backends", "bitmagnet_service::torrents").
-known("bitmagnet_service::torrents", "bitmagnet_service::backends").
-known("bitmagnet_service::file_search_client", "bitmagnet_service::files").
-known("bitmagnet_service::files", "bitmagnet_service::file_search_client").
-known("bitmagnet_service::service", "bitmagnet_service::settings").
-known("bitmagnet_service::settings", "bitmagnet_service::service").
 in_a_circle(From, To, File, Line), !known(From, To)

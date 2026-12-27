@@ -3,9 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+use bitmagnet_hint::StoredHint;
 use bitmagnet_import_lines::Line;
 use bitmagnet_model::ContentType;
-use bitmagnet_processor::load::StoredHint;
 use bitmagnet_release::{Video3D, VideoCodec, VideoModifier, VideoResolution, VideoSource};
 use chrono::{DateTime, Utc};
 use serde::de::IgnoredAny;

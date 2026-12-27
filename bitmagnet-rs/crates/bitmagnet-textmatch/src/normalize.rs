@@ -71,6 +71,7 @@ const GO_WORD_CHAR_CLASS: &str = r"[\p{L}\d]";
 static WORD_TOKEN_PATTERN: LazyLock<String> =
     LazyLock::new(|| GO_WORD_TOKEN_PATTERN.replace(GO_WORD_CHAR_CLASS, WORD_CHAR_CLASS));
 
+/// The compiled port of Go's `regex.WordTokenRegex()`.
 static WORD_TOKEN_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&WORD_TOKEN_PATTERN).expect("wordTokenRegex is a valid pattern"));
 
@@ -79,12 +80,6 @@ static WORD_TOKEN_REGEX: LazyLock<Regex> =
 #[must_use]
 pub fn word_token_pattern() -> &'static str {
     &WORD_TOKEN_PATTERN
-}
-
-/// The compiled port of Go's `regex.WordTokenRegex()`.
-#[must_use]
-pub fn word_token_regex() -> &'static Regex {
-    &WORD_TOKEN_REGEX
 }
 
 /// Go's single-rune `unicode.ToLower` (what `strings.ToLower` maps with),

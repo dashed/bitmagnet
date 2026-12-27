@@ -5,7 +5,7 @@ Generated from the React catalog keys in `src/i18n/locales/en.ts` and the Angula
 ## Source Catalogs
 
 Angular catalogs (14): `ar.json`, `ca.json`, `de.json`, `en.json`, `es.json`, `fr.json`, `hi.json`, `ja.json`, `nl.json`, `pt.json`, `ru.json`, `tr.json`, `uk.json`, `zh.json`.
-React English keys: 442. Static inline defaults folded into English: 158.
+React English keys: 443. Static inline defaults folded into English: 158.
 
 ## P4 React-Only Keys
 
@@ -14,7 +14,9 @@ beyond-parity search surface. Angular never exposed file search, path
 typeahead, or collapse-path browsing, so there is no Angular Transloco source
 catalog to map from.
 
-`changes.*`, `outdated.*` and `health.neverChecked` are en-only too. They came with the client in `src/api`.
+`changes.*`, `outdated.*`, `health.neverChecked` and `search.moreMatch` are en-only too. They came with the client in `src/api`.
+
+The queue's page limit message (`queue.jobs.pageLimit`) also uses the English fallback.
 
 ## Mapping Summary
 
@@ -344,7 +346,6 @@ catalog to map from.
 | `queue.admin.reprocessLocalSearch`     | Match content by local search                                                            | `torrents.reprocess.match_content_by_local_search`        | exact         |
 | `queue.admin.reprocessOrphansOnly`     | Process orphaned torrents only                                                           | `dashboard.queues.process_orphaned_torrents_only`         | exact         |
 | `queue.admin.reprocessPending`         | Enqueuing jobs                                                                           | `dashboard.queues.jobs_enqueued`                          | corresponding |
-| `queue.admin.reprocessPurge`           | Purge queue jobs                                                                         | `dashboard.queues.purge_queue_jobs`                       | exact         |
 | `queue.admin.reprocessSuccess`         | Torrent processing batch enqueued                                                        | English fallback                                          | fallback      |
 | `queue.admin.statusScope`              | Status scope                                                                             | English fallback                                          | fallback      |
 | `queue.admin.title`                    | Admin                                                                                    | `routes.admin`                                            | exact         |

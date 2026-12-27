@@ -58,6 +58,27 @@ fn every_part_of_a_request_has_a_bound() {
             let Some(body) = operation.get("requestBody") else {
                 continue;
             };
+            if path == "/import" {
+                assert_eq!(method, "post");
+                let lines = &body["content"]["application/x-ndjson"]["schema"];
+                assert_eq!(lines["x-max-line-bytes"], bitmagnet_importer::LONGEST_LINE);
+                let headers = operation["parameters"].as_array().expect("headers");
+                assert_eq!(headers.len(), 2);
+                for header in headers {
+                    assert_eq!(header["in"], "header");
+                    parts += bounded(description, &header["schema"], path);
+                }
+                let answers = &operation["responses"];
+                assert_eq!(
+                    answers["200"]["content"]["text/plain"]["schema"]["type"],
+                    "string"
+                );
+                assert_eq!(
+                    answers["default"]["content"]["application/json"]["schema"]["$ref"],
+                    "#/components/schemas/ErrorAnswer"
+                );
+                continue;
+            }
             let schema = &body["content"]["application/json"]["schema"];
             let at = format!("{method} {path}");
             parts += bounded(description, schema, &at);

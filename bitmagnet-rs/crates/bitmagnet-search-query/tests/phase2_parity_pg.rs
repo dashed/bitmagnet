@@ -20,8 +20,8 @@ use bitmagnet_diff::{
     runner::{run, Options},
 };
 use bitmagnet_search_query::{
-    search, Aggregations, HydrateOptions, Reader, SearchBuildConfig, SearchOptions, SearchResult,
-    SearchResultItem, UnixMicros,
+    search, Aggregations, HydrateOptions, Racer, Reader, SearchBuildConfig, SearchOptions,
+    SearchResult, SearchResultItem, UnixMicros,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -50,7 +50,10 @@ impl Driver for Phase2SearchDriver {
 
     fn run(&self, input: &Value) -> Result<Value> {
         let input: FixtureInput = serde_json::from_value(input.clone())?;
+        // Both statements for a page start at once, and either may answer.
+        let racer = Racer::new(self.pool.clone(), Duration::ZERO, |_| {});
         let result = self.handle.block_on(search(
+            &racer,
             Reader::until(&self.pool, Instant::now() + Duration::from_secs(60)),
             &input.options,
             &input.config,

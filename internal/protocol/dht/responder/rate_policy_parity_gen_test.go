@@ -17,6 +17,7 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/concurrency"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/dht"
+	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/time/rate"
 )
 
@@ -26,7 +27,7 @@ var updateDHTResponderRatePolicyParity = flag.Bool(
 	"rewrite the Rust DHT responder rate-policy parity fixture",
 )
 
-const responderRatePolicyGoldenSHA256 = "a0134b10ebe37bd87059058e38c8bed984ca24cca3c77187ef186a8861990255"
+const responderRatePolicyGoldenSHA256 = "c8e036cfa06a80919bd7c0550b76dc9654a4322c5f3a66a635ae149fb4644fc8"
 
 var responderRatePolicyFixtureIDs = [...]string{
 	"inner_per_ip_denial_precedes_global",
@@ -53,8 +54,6 @@ type responderRatePolicyDefaults struct {
 	OverallBurst      int   `json:"overallBurst"`
 	PerIPEveryNanos   int64 `json:"perIpEveryNanos"`
 	PerIPBurst        int   `json:"perIpBurst"`
-	PerIPCapacity     int   `json:"perIpCapacity"`
-	PerIPTTLNanos     int64 `json:"perIpTtlNanos"`
 }
 
 type responderRatePolicyInput struct {
@@ -91,6 +90,8 @@ type responderRatePolicyScriptedKeyed struct {
 }
 
 var _ concurrency.KeyedLimiter = (*responderRatePolicyScriptedKeyed)(nil)
+
+func (*responderRatePolicyScriptedKeyed) Collector(string, string) prometheus.Collector { return nil }
 
 func (s *responderRatePolicyScriptedKeyed) Allow(key string) bool {
 	s.keys = append(s.keys, key)
@@ -157,7 +158,6 @@ func generateResponderRatePolicyFixtures(t *testing.T) []responderRatePolicyFixt
 	defaults := responderRatePolicyDefaults{
 		OverallEveryNanos: int64(time.Second / 50), OverallBurst: 20,
 		PerIPEveryNanos: int64(time.Second), PerIPBurst: 10,
-		PerIPCapacity: 1000, PerIPTTLNanos: int64(20 * time.Second),
 	}
 	runtime := responderRatePolicyRuntime{
 		Implementation: "production responderLimiter and limiter",

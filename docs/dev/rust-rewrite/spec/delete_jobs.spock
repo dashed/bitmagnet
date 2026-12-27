@@ -6,7 +6,7 @@
 // has the parts that this leaves out: splitting, and refused hints. blocked_hashes.spock has the filter
 // with several writers, and kills.
 //
-// Code: bitmagnet-processor writer_plan.rs (persist_writer_plan), persist.rs
+// Code: bitmagnet-job-plan, bitmagnet-processor writer_plan.rs (persist_for_job), persist.rs
 // (persist_write_set), rerun.rs, worker.rs, and bitmagnet-blocking (versions.rs, filter.rs).
 
 type Torrent;
@@ -585,6 +585,7 @@ test a_change {
 test a_second_run {
     ..a_change;
     model = a_second_run;
+    disabled_every = 0;
     seeds = 1;
 }
 

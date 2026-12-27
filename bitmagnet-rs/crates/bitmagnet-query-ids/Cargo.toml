@@ -1,0 +1,15 @@
+[package]
+name = "bitmagnet-query-ids"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "Which open query of the DHT has which transaction ID. Arithmetic only."
+
+# None, so that a proof tool has only this crate to read.
+[dependencies]
+
+[lints]
+workspace = true

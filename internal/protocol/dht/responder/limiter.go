@@ -36,17 +36,17 @@ type limiter struct {
 func NewLimiter(
 	overallRate rate.Limit,
 	overallBurst int,
-	perIPRate rate.Limit,
+	perIPInterval time.Duration,
 	perIPBurst int,
-	perIPSize int,
-	perIPTTL time.Duration,
 ) Limiter {
 	return &limiter{
 		limiter:      rate.NewLimiter(overallRate, overallBurst),
-		keyedLimiter: concurrency.NewKeyedLimiter(perIPRate, perIPBurst, perIPSize, perIPTTL),
+		keyedLimiter: concurrency.NewKeyedLimiter(perIPInterval, perIPBurst, 0),
 	}
 }
 
+// Allow looks first whether there is room for anybody. So the limiter for each address only knows those that may
+// get an answer.
 func (l *limiter) Allow(addr netip.Addr) bool {
-	return l.keyedLimiter.Allow(addr.String()) && l.limiter.Allow()
+	return l.limiter.Tokens() >= 1 && l.keyedLimiter.Allow(addr.String()) && l.limiter.Allow()
 }

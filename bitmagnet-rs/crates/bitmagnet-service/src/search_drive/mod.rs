@@ -1,17 +1,20 @@
 //! Takes the steps that `spock test` picks from `docs/dev/rust-rewrite/spec/search_route.spock`
-//! with the real torrent search. `docs/dev/rust-rewrite/spec/drive-search.sh` starts it.
+//! with the real searches for torrents and for files. `docs/dev/rust-rewrite/spec/drive-search.sh`
+//! starts it.
 //!
-//! What is real: the search service, the composer, the health check, the clients of both backends,
+//! What is real: the search service, the composer, the health check, the clients of all backends,
 //! and PostgreSQL with its search and its rows. One torrent has more paths than PostgreSQL's text
 //! of it has room for, so only the path index finds it by its last file.
-//! What stands in: the path index, which answers over the network when spock says so, and the
-//! clock. A relay on the network holds each statement of a search, and lets it go or closes its
-//! connection when spock says so.
+//! What stands in: the path index and the index of files, which answer over the network when spock
+//! says so, and the clock. A relay on the network holds each statement of a search, and lets it go or
+//! closes its connection when spock says so.
 //!
-//! The state is read back from both networks: whose question the index has, and which statement of
+//! The state is read back from the networks: whose question an index has, and which statement of
 //! whom waits for PostgreSQL. The driver counts only the time that it lets pass, and the faults
-//! that it causes. It also compares the torrents and the facets of each answer with what it wrote.
+//! that it causes. It also compares the torrents, the files and the facets of each answer with what
+//! it wrote.
 
+mod files;
 mod index;
 pub(crate) mod relay;
 mod runtime;
@@ -23,26 +26,34 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, ensure, Context as _, Result};
+use bitmagnet_model::InfoHash;
 use bitmagnet_proto::v1::path_search_health::ServingStatus;
-use bitmagnet_proto::v1::{PathCandidate, PathCandidatesResponse, PathSearchHealth};
+use bitmagnet_proto::v1::{FileHit, PathCandidate, PathCandidatesResponse, PathSearchHealth};
 use bitmagnet_search_query::{
-    FacetRequest, OrderDirection, TorrentContentFacet, TorrentContentOrder,
+    FacetRequest, OrderDirection, SearchResult, TorrentContentFacet, TorrentContentOrder,
     TorrentContentOrderField,
 };
-use bitmagnet_search_serve::{poll_once, Missing, Reason, Trust};
+use bitmagnet_search_serve::{
+    poll_once, FileOrder, FileOrderBy, FilePage, Filters, Missing, Reason, Trust,
+};
 use serde_json::{json, Value};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{ConnectOptions as _, PgPool};
 use tokio::task::JoinHandle;
 use tonic::Status;
 
+use files::FileIndex;
 use index::Index;
 use relay::{Kind, Relay, Verdict};
 use runtime::{Bug, Watched};
 
+use crate::error::Error;
+use crate::files::FileQuery;
+use crate::query::PageSize;
+use crate::route::{Answer, Source};
 use crate::service::Health;
 use crate::spock::{answer, option, stop_the_clock, Args, Driven, Outcome};
-use crate::torrents::{Error, Source, TorrentAnswer, TorrentQuery};
+use crate::torrents::TorrentQuery;
 
 /// Names a migrated database. The driver works in a copy of it.
 const TEMPLATE_URL: &str = "BITMAGNET_SEARCH_TEST_DATABASE_URL";
@@ -149,14 +160,15 @@ async fn answer_all(setup: Setup, database: PgConnectOptions) -> Result<()> {
     let server = host.to_socket_addrs()?.next().context("no address")?;
     let relay = Relay::start(server, torrents::request_of).await?;
     let (index, address) = Index::start(torrents::request_of).await?;
+    let (files, files_address) = FileIndex::start(torrents::request_of).await?;
     let through_relay = database
         .host(&relay.address.ip().to_string())
         .port(relay.address.port())
         // Each statement then goes through the relay with its text.
         .statement_cache_capacity(0);
     let pool = PgPoolOptions::new()
-        // A search of PostgreSQL's own has six statements at once.
-        .max_connections(6 * u32::try_from(setup.requests.len())?)
+        // A search of PostgreSQL's own has five statements at once beside the one for its page.
+        .max_connections(5 * u32::try_from(setup.requests.len())?)
         .idle_timeout(None)
         .max_lifetime(None)
         .connect_with(through_relay)
@@ -168,6 +180,8 @@ async fn answer_all(setup: Setup, database: PgConnectOptions) -> Result<()> {
         relay,
         index,
         address,
+        files,
+        files_address,
         pool,
     };
     answer(&mut Driver { world, run: None }).await
@@ -205,7 +219,32 @@ struct World {
     relay: Relay,
     index: Index,
     address: SocketAddr,
+    files: FileIndex,
+    files_address: SocketAddr,
     pool: PgPool,
+}
+
+/// What somebody searches for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Sort {
+    TorrentSearch,
+    FileSearch,
+}
+
+/// Which backends can answer it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Fit {
+    Both,
+    OnlyPathIndex,
+    OnlyTheOther,
+}
+
+/// The one of `all` that the model calls `name`.
+fn named<T: Copy + std::fmt::Debug>(all: &[T], name: Option<&Value>) -> Result<T> {
+    let name = name.and_then(Value::as_str).context("no name")?;
+    let mut all = all.iter();
+    let one = all.find(|one| format!("{one:?}") == name);
+    one.copied().with_context(|| format!("unknown name {name}"))
 }
 
 /// What a backend does with the questions that it has.
@@ -236,6 +275,7 @@ enum Phase {
         some: bool,
     },
     CountingFacets,
+    AskingFileIndex,
     Searching,
     Answered,
     /// Between two of the others.
@@ -243,12 +283,56 @@ enum Phase {
 }
 
 struct Search {
+    sort: Sort,
     query: String,
-    suits: bool,
+    fit: Fit,
     age: u32,
     waited: Option<u32>,
-    task: Option<JoinHandle<Result<TorrentAnswer, Error>>>,
-    answer: Option<Result<TorrentAnswer, Error>>,
+    task: Option<JoinHandle<Result<Answer<Found>, Error>>>,
+    answer: Option<Result<Answer<Found>, Error>>,
+}
+
+/// What the driver compares of an answer of either kind.
+struct Found {
+    torrents: Vec<InfoHash>,
+    /// The paths of the files, which a search for torrents doesn't have.
+    paths: Option<Vec<String>>,
+    /// How many torrents are in the facets.
+    in_facets: u64,
+    total_count: u64,
+}
+
+impl From<SearchResult> for Found {
+    fn from(result: SearchResult) -> Self {
+        let groups = result.aggregations.values();
+        let items = groups.flat_map(|group| group.items.values());
+        Self {
+            in_facets: items.map(|item| item.count).sum(),
+            torrents: result.items.iter().map(|item| item.info_hash).collect(),
+            paths: None,
+            total_count: result.total_count,
+        }
+    }
+}
+
+impl From<FilePage> for Found {
+    fn from(page: FilePage) -> Self {
+        // Each file comes with its torrent.
+        let torrents = page.rows.iter().map(|row| row.torrent_content.info_hash);
+        Self {
+            torrents: torrents.collect(),
+            paths: Some(page.rows.into_iter().map(|row| row.path).collect()),
+            in_facets: 0,
+            total_count: page.total_count,
+        }
+    }
+}
+
+fn found<T: Into<Found>>(answer: Answer<T>) -> Answer<Found> {
+    Answer {
+        result: answer.result.into(),
+        source: answer.source,
+    }
 }
 
 struct Check {
@@ -261,6 +345,7 @@ struct Run {
     service: Arc<Watched>,
     health: Health,
     index: Condition,
+    file_index: Condition,
     database: Condition,
     faults: u32,
     check: Option<Check>,
@@ -269,11 +354,17 @@ struct Run {
 
 impl Run {
     async fn start(world: &mut World, trusted: bool) -> Result<Self> {
-        let (service, health) = runtime::service(&world.setup, &world.pool, world.address)?;
+        let (service, health) = runtime::service(
+            &world.setup,
+            &world.pool,
+            world.address,
+            world.files_address,
+        )?;
         let mut run = Self {
             service: Arc::new(service),
             health,
             index: Condition::Up,
+            file_index: Condition::Up,
             database: Condition::Up,
             faults: 0,
             check: None,
@@ -307,6 +398,7 @@ impl Run {
 
     fn forget(&self, world: &World, request: &str) {
         world.index.forget(request);
+        world.files.forget(request);
         world.relay.forget(request);
         world.relay.open(request, false);
     }
@@ -320,7 +412,12 @@ impl Run {
         while still < STILL {
             self.collect().await?;
             let ended = self.searches.values().filter(|one| one.answer.is_some());
-            let now = Some((world.relay.moved(), world.index.moved(), ended.count()));
+            let now = Some((
+                world.relay.moved(),
+                world.index.moved(),
+                world.files.moved(),
+                ended.count(),
+            ));
             let requests = &world.setup.requests;
             let rests = world.relay.moved().is_some()
                 && (self.check.is_none() || world.index.is_checked())
@@ -365,11 +462,19 @@ impl Run {
         match self.phase(world, request) {
             Phase::Moving => false,
             Phase::Idle | Phase::Answered => {
-                world.relay.holds(request).is_none() && !world.index.is_asked(request)
+                world.relay.holds(request).is_none()
+                    && !world.index.is_asked(request)
+                    && world.files.waits_for(request) == 0
+            }
+            // It asks for the files and for their number.
+            Phase::AskingFileIndex => {
+                world.relay.holds(request).is_none() && world.files.waits_for(request) == 2
             }
             // PostgreSQL's own search asks for the page, the count and the facets at once, each with
             // a connection of its own. That of the page can still be on its way.
-            Phase::Searching => world.relay.seen(request, Kind::Page) > 0,
+            Phase::Searching if self.searches[request].sort == Sort::TorrentSearch => {
+                world.relay.seen(request, Kind::Page) > 0
+            }
             _ => true,
         }
     }
@@ -380,6 +485,16 @@ impl Run {
         };
         if search.answer.is_some() {
             return Phase::Answered;
+        }
+        // From then on PostgreSQL only reads the torrents of the files.
+        if world.files.seen(request) > 0 {
+            return if world.files.waits_for(request) > 0 {
+                Phase::AskingFileIndex
+            } else if world.relay.holds(request).is_some() {
+                Phase::Searching
+            } else {
+                Phase::Moving
+            };
         }
         match world.relay.holds(request) {
             Some(Kind::Counts) => return Phase::Counting,
@@ -416,6 +531,7 @@ impl Run {
         let abandoned = abandoned.filter(|request| world.index.is_given_up(request));
         Ok(json!({
             "index": format!("{:?}", self.index),
+            "file_index": format!("{:?}", self.file_index),
             "database": format!("{:?}", self.database),
             "faults": self.faults,
             "trust": match self.health.state.trust() {
@@ -432,13 +548,14 @@ impl Run {
     fn search_state(&self, world: &World, request: &str) -> Result<Value> {
         let Some(search) = self.searches.get(request) else {
             return Ok(json!({
+                "kind": "TorrentSearch",
                 "query": "Known",
-                "suits": true,
+                "fit": "Both",
                 "phase": "Idle",
                 "fallback": "None",
                 "age": 0,
                 "index_calls": 0,
-                "database_calls": 0,
+                "other_calls": 0,
             }));
         };
         let phase = match self.phase(world, request) {
@@ -454,13 +571,17 @@ impl Run {
             phase => json!(format!("{phase:?}")),
         };
         Ok(json!({
+            "kind": format!("{:?}", search.sort),
             "query": search.query,
-            "suits": search.suits,
+            "fit": format!("{:?}", search.fit),
             "phase": phase,
             "fallback": option(self.service.declined(request).map(reason_state)),
             "age": search.age,
             "index_calls": world.index.seen(request),
-            "database_calls": world.relay.seen(request, Kind::Page),
+            "other_calls": match search.sort {
+                Sort::TorrentSearch => world.relay.seen(request, Kind::Page),
+                Sort::FileSearch => world.files.seen(request),
+            },
         }))
     }
 
@@ -487,6 +608,12 @@ impl Run {
                     && self.may_become(&world.setup, condition)
                     && (condition != Condition::Behind || world.setup.falls_behind)
             }
+            "file_index_becomes" => {
+                let condition = Condition::parse(name)?;
+                condition != self.file_index
+                    && self.may_become(&world.setup, condition)
+                    && (condition != Condition::Behind || world.setup.falls_behind)
+            }
             "database_becomes" => {
                 let condition = Condition::parse(name)?;
                 condition != self.database
@@ -495,7 +622,11 @@ impl Run {
             }
             "check_starts" => self.check.is_none(),
             "check_ends" => self.check.is_some() && index_replies,
-            "start" => phase == Phase::Idle,
+            "start" => {
+                let asked = (named(&SORTS, args.get(1))?, named(&FITS, args.get(3))?);
+                // PostgreSQL can search for torrents whatever is asked.
+                phase == Phase::Idle && asked != (Sort::TorrentSearch, Fit::OnlyPathIndex)
+            }
             "index_replies" => {
                 phase == Phase::AskingIndex
                     && matches!(self.index, Condition::Up | Condition::Behind)
@@ -508,6 +639,13 @@ impl Run {
             "facets_arrive" => phase == Phase::CountingFacets && database_up,
             "facets_fail" => phase == Phase::CountingFacets && database_broken,
             "rows_fail" => (phase == Phase::Counting || reading) && database_broken,
+            "file_index_replies" => {
+                phase == Phase::AskingFileIndex
+                    && matches!(self.file_index, Condition::Up | Condition::Behind)
+            }
+            "file_index_fails" => {
+                phase == Phase::AskingFileIndex && self.file_index == Condition::Broken
+            }
             "database_replies" => phase == Phase::Searching && database_up,
             "database_fails" => phase == Phase::Searching && database_broken,
             "leave" => !matches!(phase, Phase::Idle | Phase::Answered),
@@ -527,6 +665,10 @@ impl Run {
                 self.index = Condition::parse(name)?;
                 self.faults += u32::from(self.index != Condition::Up);
             }
+            "file_index_becomes" => {
+                self.file_index = Condition::parse(name)?;
+                self.faults += u32::from(self.file_index != Condition::Up);
+            }
             "database_becomes" => {
                 self.database = Condition::parse(name)?;
                 self.faults += u32::from(self.database != Condition::Up);
@@ -537,9 +679,10 @@ impl Run {
             }
             "check_ends" => self.end_check(world),
             "start" => {
-                let query = args.get(1).and_then(Value::as_str).context("no query")?;
-                let suits = args.get(2).and_then(Value::as_bool).context("no suits")?;
-                self.start_search(world, name, query, suits);
+                let sort = named(&SORTS, args.get(1))?;
+                let query = args.get(2).and_then(Value::as_str).context("no query")?;
+                let fit = named(&FITS, args.get(3))?;
+                self.start_search(world, name, sort, query, fit)?;
             }
             "index_replies" => {
                 let query = &self.searches[name].query;
@@ -552,6 +695,12 @@ impl Run {
                 let broken = Err(Status::unavailable("broken"));
                 world.index.reply(name, false, &broken);
             }
+            "file_index_replies" => {
+                let query = &self.searches[name].query;
+                let finds = query != "New" || self.file_index == Condition::Up;
+                world.files.reply(name, hits(name, query, finds));
+            }
+            "file_index_fails" => world.files.fail(name, self.faults % 2 == 1),
             "late_reply" => {
                 let late = if self.index == Condition::Broken {
                     Err(Status::unavailable("broken"))
@@ -669,43 +818,38 @@ impl Run {
         });
     }
 
-    fn start_search(&mut self, world: &World, request: &str, query: &str, suits: bool) {
+    fn start_search(
+        &mut self,
+        world: &World,
+        request: &str,
+        sort: Sort,
+        query: &str,
+        fit: Fit,
+    ) -> Result<()> {
         self.forget(world, request);
         self.service.forget(request);
-        // Another order, or a short word: the index can answer neither.
-        let short = !suits && self.faults % 2 == 1;
-        let field = if suits || short {
-            TorrentContentOrderField::Relevance
-        } else {
-            TorrentContentOrderField::Size
-        };
-        let asked = TorrentQuery {
-            text: Some(torrents::word(request, query, short)),
-            order: vec![TorrentContentOrder {
-                field,
-                direction: OrderDirection::Descending,
-            }],
-            facets: vec![FacetRequest {
-                facet: TorrentContentFacet::ContentType,
-                aggregate: true,
-                logic: None,
-                filter: BTreeSet::new(),
-            }],
-            total_count: true,
-            has_next_page: true,
-            ..TorrentQuery::default()
-        };
         let service = Arc::clone(&self.service);
-        let task = tokio::spawn(async move { service.search(asked).await });
+        let task = match sort {
+            Sort::TorrentSearch => {
+                let asked = torrent_query(request, query, fit, self.faults % 2 == 1);
+                tokio::spawn(async move { service.torrents(asked).await.map(found) })
+            }
+            Sort::FileSearch => {
+                let asked = file_query(request, query, fit)?;
+                tokio::spawn(async move { service.files(asked).await.map(found) })
+            }
+        };
         let search = Search {
+            sort,
             query: query.to_owned(),
-            suits,
+            fit,
             age: 0,
             waited: None,
             task: Some(task),
             answer: None,
         };
         self.searches.insert(request.to_owned(), search);
+        Ok(())
     }
 
     /// Ends a search: the client has its answer, or goes away.
@@ -716,6 +860,74 @@ impl Run {
             let _ = task.await;
         }
     }
+}
+
+const SORTS: [Sort; 2] = [Sort::TorrentSearch, Sort::FileSearch];
+const FITS: [Fit; 3] = [Fit::Both, Fit::OnlyPathIndex, Fit::OnlyTheOther];
+
+/// The path index can answer neither another order nor a short word.
+fn torrent_query(request: &str, query: &str, fit: Fit, prefers_short: bool) -> TorrentQuery {
+    let short = fit == Fit::OnlyTheOther && prefers_short;
+    let field = if fit == Fit::OnlyTheOther && !short {
+        TorrentContentOrderField::Size
+    } else {
+        TorrentContentOrderField::Relevance
+    };
+    TorrentQuery {
+        text: Some(torrents::word(request, query, short)),
+        order: vec![TorrentContentOrder {
+            field,
+            direction: OrderDirection::Descending,
+        }],
+        facets: vec![FacetRequest {
+            facet: TorrentContentFacet::ContentType,
+            aggregate: true,
+            logic: None,
+            filter: BTreeSet::new(),
+        }],
+        total_count: true,
+        has_next_page: true,
+        ..TorrentQuery::default()
+    }
+}
+
+/// The path index can't look for a short word, and the index of files doesn't know the seeders.
+fn file_query(request: &str, query: &str, fit: Fit) -> Result<FileQuery> {
+    let by = if fit == Fit::OnlyPathIndex {
+        FileOrderBy::Seeders
+    } else {
+        FileOrderBy::Path
+    };
+    Ok(FileQuery {
+        filters: Filters {
+            query: torrents::word(request, query, fit == Fit::OnlyTheOther),
+            ..Filters::default()
+        },
+        order: vec![FileOrder {
+            by,
+            descending: true,
+        }],
+        limit: PageSize::new(10).context("a small page")?,
+        offset: 0,
+        total_count: true,
+    })
+}
+
+/// What the index of files says.
+fn hits(request: &str, query: &str, finds: bool) -> Vec<FileHit> {
+    if !finds {
+        return Vec::new();
+    }
+    let torrents = torrents::matching(request, query).into_iter();
+    torrents
+        .map(|info_hash| FileHit {
+            info_hash: info_hash.to_string(),
+            file_index: 1,
+            path: torrents::path(request, query),
+            extension: "mkv".to_owned(),
+            size: 1,
+        })
+        .collect()
 }
 
 fn candidates(request: &str, query: &str, finds: bool) -> PathCandidatesResponse {
@@ -739,15 +951,17 @@ fn candidates(request: &str, query: &str, finds: bool) -> PathCandidatesResponse
 }
 
 /// An answer as the model writes it.
-fn answer_state(answer: &Result<TorrentAnswer, Error>) -> Result<Value> {
+fn answer_state(answer: &Result<Answer<Found>, Error>) -> Result<Value> {
     let answer = match answer {
         Ok(answer) => answer,
         Err(Error::Busy) => return Ok(json!("Busy")),
         Err(Error::TimedOut) => return Ok(json!("TimedOut")),
-        Err(Error::Unavailable(_)) => return Ok(json!("Unavailable")),
+        Err(Error::Unavailable(_) | Error::NoPathIndex { .. }) => {
+            return Ok(json!("Unavailable"));
+        }
         Err(error) => bail!("an unexpected error: {error}"),
     };
-    let some = !answer.result.items.is_empty();
+    let some = !answer.result.torrents.is_empty();
     Ok(match &answer.source {
         Source::PathIndex { missing } => {
             let names = missing.iter().map(|part| match part {
@@ -758,8 +972,8 @@ fn answer_state(answer: &Result<TorrentAnswer, Error>) -> Result<Value> {
             let names = names.collect::<Result<Vec<_>>>()?;
             json!({ "FromIndex": { "some": some, "missing": names } })
         }
-        Source::PostgreSql { fallback } => json!({
-            "FromPostgreSql": {
+        Source::Other { fallback } => json!({
+            "FromTheOther": {
                 "some": some,
                 "fallback": option((*fallback).map(reason_state)),
             }
@@ -767,44 +981,45 @@ fn answer_state(answer: &Result<TorrentAnswer, Error>) -> Result<Value> {
     })
 }
 
-/// Fails if an answer has other torrents or facets than it should, and does not say so.
-fn check_content(request: &str, query: &str, answer: &TorrentAnswer) -> Result<()> {
-    let result = &answer.result;
-    let found: BTreeSet<_> = result.items.iter().map(|item| item.info_hash).collect();
+/// Fails if an answer has other torrents, files or facets than it should, and does not say so.
+fn check_content(request: &str, query: &str, answer: &Answer<Found>) -> Result<()> {
+    let Found {
+        torrents,
+        paths,
+        in_facets,
+        total_count,
+    } = &answer.result;
+    let found: BTreeSet<_> = torrents.iter().copied().collect();
     let expected = BTreeSet::from_iter(torrents::matching(request, query));
-    ensure!(
-        found.len() == result.items.len(),
-        "a torrent is there twice"
-    );
+    ensure!(found.len() == torrents.len(), "a torrent is there twice");
     ensure!(found.is_subset(&expected), "a torrent that doesn't match");
 
     let lacks = |part| match &answer.source {
         Source::PathIndex { missing } => missing.contains(&part),
-        Source::PostgreSql { .. } => false,
+        Source::Other { .. } => false,
     };
     ensure!(
         found.is_empty() || lacks(Missing::Time) || found == expected,
         "a torrent is lost"
     );
-    let facets: u64 = result
-        .aggregations
-        .values()
-        .flat_map(|group| group.items.values())
-        .map(|item| item.count)
-        .sum();
-    let counted = if lacks(Missing::Facets) {
+    // One file of each torrent matches.
+    let path = torrents::path(request, query);
+    ensure!(
+        paths.iter().flatten().all(|other| *other == path),
+        "a file that doesn't match: {paths:?}"
+    );
+    let counted = if paths.is_some() || lacks(Missing::Facets) {
         0
     } else {
         found.len()
     };
     ensure!(
-        facets == u64::try_from(counted)?,
-        "{facets} torrents in the facets"
+        *in_facets == u64::try_from(counted)?,
+        "{in_facets} torrents in the facets"
     );
     ensure!(
-        result.total_count == u64::try_from(found.len())?,
-        "{} torrents in the count",
-        result.total_count
+        *total_count == u64::try_from(found.len())?,
+        "{total_count} in the count"
     );
     Ok(())
 }

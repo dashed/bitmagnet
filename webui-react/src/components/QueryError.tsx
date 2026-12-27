@@ -1,6 +1,7 @@
 import { Alert } from "@mantine/core";
 import { useTranslation } from "react-i18next";
 
+import { ApiError } from "../api";
 import styles from "./QueryError.module.css";
 
 type QueryErrorProps = {
@@ -22,10 +23,13 @@ function getErrorMessage(error: unknown) {
 
 export function QueryError({ error, onRetry }: QueryErrorProps) {
   const { t } = useTranslation();
-  const message = getErrorMessage(error) ?? t("error.title");
+  // For example, the server has too much to do at the moment.
+  const isTemporary = error instanceof ApiError && error.temporary;
+  const title = t(isTemporary ? "error.temporary" : "error.title");
+  const message = getErrorMessage(error) ?? title;
 
   return (
-    <Alert color="red" radius="sm" title={t("error.title")} variant="light">
+    <Alert color={isTemporary ? "yellow" : "red"} radius="sm" title={title} variant="light">
       <div className={styles["content"]}>
         <p>{message}</p>
         {onRetry ? (

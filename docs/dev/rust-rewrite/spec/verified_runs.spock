@@ -3,7 +3,7 @@
 // Whenever a workflow has ended on a commit, GitHub starts verified.yml, which writes the status `verified`. With a
 // queue for each commit, that was a quarter of all runs, and each waited for a machine. In one queue at most one run
 // has its turn and one waits behind it. GitHub drops the one that waits as soon as there is another, so most ends of
-// a workflow have no run of their own. The next run has to judge for them, and there must always be one.
+// a workflow have no run of their own. The next run has to judge for them. A failed run may need another completion.
 //
 // Code: .github/workflows/verified.yml, and `write_what_has_changed` in .github/verified.py. What a verdict says is not in here.
 
@@ -22,12 +22,11 @@ const GOES_BY_TIME: Bool;
 const CANCELS: Bool;
 // A run can end without a verdict, for example at one of GitHub's limits.
 const CAN_FAIL: Bool;
-const HAS_A_CLOCK: Bool;
 
 type Run =
     | Nobody
     | For(Commit)
-    // For a commit that is of no interest any more, or by the clock.
+    // Another workflow ends, possibly on a commit no longer of interest.
     | Other
 
 type Step =
@@ -109,11 +108,6 @@ impl World {
         self.with(Other)
     }
 
-    action clock(self) -> World {
-        require HAS_A_CLOCK;
-        self.with(Other)
-    }
-
     action machine(self) -> World {
         require self.turn != Nobody && self.step == WaitsForAMachine;
         Self {
@@ -191,7 +185,6 @@ impl World {
         any {
             any c: Commit { self.end(c), self.again(c), },
             self.another(),
-            self.clock(),
             self.machine(),
             self.look(),
             self.write(),
@@ -228,7 +221,6 @@ model one_queue {
     const GOES_BY_TIME = false;
     const CANCELS = false;
     const CAN_FAIL = false;
-    const HAS_A_CLOCK = false;
     init = World::init;
     next = World::next;
     invariants = [World::nobody_waits_behind_nobody];
@@ -244,12 +236,12 @@ model one_queue {
 model one_queue_that_can_fail {
     ..one_queue;
     const CAN_FAIL = true;
-    const HAS_A_CLOCK = true;
     fairness = [
         weakly_fair(fn(w: World) { w.machine() }),
         weakly_fair(fn(w: World) { w.look() }),
         weakly_fair(fn(w: World) { w.write() }),
-        weakly_fair(fn(w: World) { w.clock() }),
+        // Continued completions are a sufficient assumption for recovery, not a promise by GitHub.
+        weakly_fair(fn(w: World) { w.another() }),
     ];
 }
 
@@ -289,7 +281,7 @@ model bug_a_new_run_takes_the_turn {
 }
 
 // The last run fails, and nothing ends any more.
-model bug_no_clock {
+model known_limit_no_later_completion {
     ..one_queue;
     const CAN_FAIL = true;
     expect = property(World::each_commit_gets_its_verdict);

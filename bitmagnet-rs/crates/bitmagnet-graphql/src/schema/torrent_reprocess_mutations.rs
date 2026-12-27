@@ -191,7 +191,7 @@ impl TorrentReprocessMutationsRuntime for PgTorrentReprocessMutationsRuntime {
         let write_set = plan.write_set();
         if !write_set.delete_info_hashes.is_empty() {
             if write_set.torrent_contents.is_empty() {
-                return if plan.retry_info_hashes().is_empty() {
+                return if plan.failures().is_empty() {
                     Ok(())
                 } else {
                     Err(TorrentReprocessMutationsError::AllFailed(

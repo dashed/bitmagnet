@@ -2,7 +2,7 @@
 # Takes the steps `spock test` picks from stage_ledger.spock with a real ledger of the crawler's
 # stages. The arguments are the model's constants.
 #
-#   drive-stage-ledger.sh limit=2 [bug=NAME]   # breaks it on purpose, see the end of the spec
+#   drive-stage-ledger.sh limit=2 size=2 [is=calm] [bug=NAME]   # breaks it on purpose, see the end of the spec
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../../../../bitmagnet-rs"

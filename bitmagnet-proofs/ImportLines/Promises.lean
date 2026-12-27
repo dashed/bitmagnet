@@ -1,11 +1,15 @@
 module
 public import ImportLines.Proof.Cutter
+public import ImportLines.Proof.Books
 /-!
-# The code cuts a text into its lines
+# The code cuts a text into its lines, and says what has become of each
 
 `bitmagnet_import_lines` is the Rust crate, translated by Aeneas. `f x ⦃ r => P r ⦄` says that the call `f x`
 ends, without a panic and without an overflow, and that its result has the property `P`. `numbers` and `means`
 only read the bytes and the lines of the code. A text has any length, and a line too.
+
+`Step.after [] steps` is what has become of each line after these steps, by `Spec/Fates.lean`. A step reads a line, or
+ends the first lines of those that wait. `Step.Possible` says that no more lines end than wait.
 -/
 
 @[expose] public section
@@ -100,3 +104,70 @@ theorem where_a_piece_ends_does_not_matter (c : Cutter) (first second : List U8)
     simp only [ih, bind_assoc_eq, bind_tc_ok, List.append_assoc]
 
 end bitmagnet_import_lines
+
+open Bitmagnet.Import
+
+namespace bitmagnet_import_lines.books
+
+/-- Calls the Rust code for a whole import. -/
+def Books.of (steps : List Step) : Result Books := do
+  let b ← Books.new
+  b.takeAll steps
+
+private theorem of_spec {steps : List Step} (few : steps.length + 2 ≤ Usize.max) (possible : Step.Possible [] steps) :
+    Books.of steps ⦃ b => b.Keeps (Step.after [] steps) ⦄ := by
+  unfold Books.of
+  apply spec_bind Books.new_spec
+  intro b h
+  exact Books.takeAll_spec steps h (by simpa using few) possible
+
+/-- **The counts are those of the lines.** Each line that was read counts once at most, as what has become of it. -/
+theorem the_counts_are_those_of_the_lines (steps : List Step) (few : steps.length + 2 ≤ Usize.max)
+    (possible : Step.Possible [] steps) :
+    Books.of steps ⦃ b => b.saved.val = (Step.after [] steps).count .saved ∧
+      b.refused.val = (Step.after [] steps).count .refused ∧ b.unknown.val = (Step.after [] steps).count .unknown ∧
+      b.next.val = (Step.after [] steps).length + 1 ⦄ :=
+  spec_mono (of_spec few possible) fun _ h => ⟨h.saved, h.refused, h.unknown, h.next⟩
+
+/-- **Whoever goes on from the line that the books name leaves none out.** Each line before it has ended, and it is
+known how. -/
+theorem going_on_leaves_no_line_out (steps : List Step) (few : steps.length + 2 ≤ Usize.max)
+    (possible : Step.Possible [] steps) :
+    (do let b ← Books.of steps; b.goes_on_from) ⦃ number => ∀ i line, (Step.after [] steps)[i]? = some line →
+      i + 1 < number.val → line = .nothing ∨ line = .saved ∨ line = .refused ⦄ := by
+  apply spec_bind (of_spec few possible)
+  intro b h
+  refine spec_mono (Books.goes_on_from_spec h) ?_
+  intro number eq i line there before
+  obtain ⟨inside, rfl⟩ := List.getElem?_eq_some_iff.1 there
+  rw [eq] at before
+  have ended := List.not_of_lt_findIdx (p := Fate.isOpen) (xs := Step.after [] steps) (i := i)
+    (by simpa [goesOnFrom] using before)
+  generalize (Step.after [] steps)[i] = line at ended ⊢
+  cases line <;> simp_all [Fate.isOpen]
+
+/-- **No line is sent again for nothing.** The line that the books name waits or is unknown, or it is the next one
+that has not been read. -/
+theorem going_on_begins_as_late_as_it_can (steps : List Step) (few : steps.length + 2 ≤ Usize.max)
+    (possible : Step.Possible [] steps) :
+    (do let b ← Books.of steps; b.goes_on_from) ⦃ number =>
+      (∃ i, number.val = i + 1 ∧
+        ((Step.after [] steps)[i]? = some .waits ∨ (Step.after [] steps)[i]? = some .unknown)) ∨
+      number.val = (Step.after [] steps).length + 1 ⦄ := by
+  apply spec_bind (of_spec few possible)
+  intro b h
+  refine spec_mono (Books.goes_on_from_spec h) ?_
+  intro number eq
+  rw [eq, goesOnFrom]
+  by_cases inside : (Step.after [] steps).findIdx Fate.isOpen < (Step.after [] steps).length
+  · left
+    refine ⟨_, rfl, ?_⟩
+    have is_open := List.findIdx_getElem (w := inside)
+    rw [List.getElem?_eq_getElem inside]
+    generalize (Step.after [] steps)[(Step.after [] steps).findIdx Fate.isOpen] = line at is_open ⊢
+    cases line <;> simp_all [Fate.isOpen]
+  · right
+    have := List.findIdx_le_length (p := Fate.isOpen) (xs := Step.after [] steps)
+    omega
+
+end bitmagnet_import_lines.books

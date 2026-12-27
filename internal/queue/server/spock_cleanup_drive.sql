@@ -16,6 +16,27 @@ CREATE TABLE drive.cleaner (
 );
 INSERT INTO drive.cleaner (side) VALUES ('Go'), ('Rust');
 
+-- A backend may briefly report no wait event while its lock request is still queued.
+-- Read the granted marker and the pending request from the same lock snapshot. The
+-- two-key marker belongs to begin_sweep. The one-key barrier belongs to end_sweep.
+-- Its bigint key sign-extends the 32-bit hash into the high word (classid).
+CREATE VIEW drive.cleaner_locks AS
+SELECT c.side, a.pid, a.backend_xid,
+       bool_or(l.granted AND l.locktype = 'advisory' AND l.objsubid = 2 AND l.classid = 1
+               AND l.mode = 'ShareLock' AND l.database = a.datid
+               AND l.objid = hashtext(c.side)::oid) AS opened,
+       bool_or(NOT l.granted AND l.locktype = 'advisory' AND l.objsubid = 1
+               AND l.mode = 'ShareLock' AND l.database = a.datid
+               AND l.classid = (hashtext(c.side) >> 31)::oid
+               AND l.objid = hashtext(c.side)::oid) AS sweeping,
+       bool_or(NOT l.granted AND l.locktype <> 'advisory') AS stuck,
+       bool_or(NOT l.granted) AS waiting
+FROM pg_stat_activity AS a
+JOIN drive.cleaner AS c ON c.side = a.application_name
+JOIN pg_locks AS l USING (pid)
+WHERE a.datname = current_database()
+GROUP BY c.side, a.pid, a.backend_xid;
+
 -- The sweeps that have committed.
 CREATE TABLE drive.sweeps (side text NOT NULL);
 -- The sweeps that have begun, whatever became of them: a rollback does not turn a sequence back.

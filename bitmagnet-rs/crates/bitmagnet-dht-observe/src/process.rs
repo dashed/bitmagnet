@@ -15,7 +15,7 @@ pub const DHT_OBSERVE_START_TIMEOUT: Duration = Duration::from_secs(20);
 /// Default whole-process drain budget.
 pub const DHT_OBSERVE_DEFAULT_SHUTDOWN_TIMEOUT_SECONDS: u16 = 20;
 /// Largest accepted whole-process drain budget.
-pub const DHT_OBSERVE_MAX_SHUTDOWN_TIMEOUT_SECONDS: u16 = 300;
+const DHT_OBSERVE_MAX_SHUTDOWN_TIMEOUT_SECONDS: u16 = 300;
 
 /// Validated positive, operationally bounded whole-process drain budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -29,7 +29,7 @@ impl DhtObserveShutdownTimeout {
     );
 
     /// Validate a timeout expressed in whole seconds.
-    pub const fn from_seconds(seconds: u64) -> Result<Self, DhtObserveShutdownTimeoutError> {
+    const fn from_seconds(seconds: u64) -> Result<Self, DhtObserveShutdownTimeoutError> {
         if seconds == 0 {
             return Err(DhtObserveShutdownTimeoutError::Zero);
         }

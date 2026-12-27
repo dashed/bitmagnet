@@ -127,7 +127,7 @@ Four surfaces (see §4 of the search deep-dive):
 ### 1.9 Config (`internal/config`)
 
 - Reflection walker: each feature registers a typed struct spec under a string key (`configfx.NewConfigModule[T]`). `config.go:122` walks struct fields → `strcase.ToSnake` keys; env key = `UPPER(join(path,"_"))` so `search` + `SampleRate` → **`SEARCH_SAMPLE_RATE`**.
-- **Precedence** (`configfx/module.go`): `EXTRA_CONFIG_FILES` yaml > env > `./config.yml` > XDG yaml > struct default.
+- **Current Go precedence** follows `configfx.New` and `config.New`. The first value for each field wins, starting with the environment, then the files in `EXTRA_CONFIG_FILES` from last to first, `./config.yml`, the XDG config file and finally the struct default.
 - **Fork float-coercion fix** (`coerce.go:33`): upstream had no float case → `SEARCH_SAMPLE_RATE=0.05` crash-looped startup; regression test `coerce_float_test.go`.
 
 ### 1.10 Telemetry / health / fx / worker / CLI
@@ -135,7 +135,7 @@ Four surfaces (see §4 of the search deep-dive):
 - **Prometheus** registry `telemetry/prometheus/registry.go:22` (namespace `bitmagnet`), collects fx group `prometheus_collectors`, served `/metrics`. pprof at `httpserver/pprof.go`.
 - **Health** (`internal/health/`): `GET /status` (full checker, 200/503) + `GET /livez` (**fork liveness**, always 200). `peer_config.go` = fork federated peer health.
 - **fx is load-bearing** (`app/appfx/module.go:41`): ~26 sub-modules + two root decorators (`migrations.NewDecorator` auto-runs migrations on startup; `searchfx.Decorator` wraps PG search in the Tantivy Router). Heavy lifecycle use — gRPC client close hooks, background pollers (`registerDocCountReporter`, `registerPathsearchHealthReporter`), `lazy.Lazy[T]` for deferred construction/cycle-breaking.
-- **CLI** (urfave/cli/v2, `app/cli/cli.go`): `worker run/list`, `classifier`, `config`, `process`, `reprocess`, `blobmigration`, `migrate`.
+- **Current Go CLI** registers `worker`, `config`, `process`, `reprocess`, `classifier` and `blob-migration` in `internal/app/appfx/module.go`. The separate `bitmagnet-schema-migrator` program provides `version` and `migrate up/down`.
 - **Worker registry** (`worker/worker.go:49`): map of named workers each wrapping an `fx.Hook`; enable/disable/start/stop, injected via fx groups.
 
 ### 1.11 TMDB (`internal/tmdb`)

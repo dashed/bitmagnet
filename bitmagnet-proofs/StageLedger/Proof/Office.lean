@@ -1,5 +1,6 @@
 module
-public import StageLedger.Proof.Books
+public import StageLedger.Proof.Loop
+public import StageLedger.Proof.End
 /-! The books together with the entries of all batches at work, beside the stage of `Spec.lean`. -/
 
 @[expose] public section
@@ -16,19 +17,24 @@ structure Office where
   entries : List (Nat × Entry) := []
   started : Nat := 0
 
-/-- A call of the crate. `done` is the only one that brings a number along. -/
+/-- A call of the crate. `next` is not one of them, since it changes nothing. -/
 inductive Call where
   | take
   | start
   | find (batch : Nat)
   | handOn (batch : Nat) (how : HandedOn)
-  | done (batch : Nat) (items : U64)
+  | leave (batch : Nat) (items : U64) (reason : Usize)
+  | pass (batch : Nat)
   | act (batch : Nat)
   | hasActed (batch : Nat)
   | holdBack (batch : Nat)
   | goOn (batch : Nat)
   | onlyHandsOn (batch : Nat)
   | finish (batch : Nat) (how : Ending)
+  | taskEnded (hasPanicked : Bool)
+  | nobodySends
+  | isDue
+  | timeIsUp
   | close
 
 /-- What happens to the stage of the specification at a call. -/
@@ -37,13 +43,18 @@ def Call.step : Call → Step
   | .start => .start
   | .find b => .find b
   | .handOn b how => .handOn b how.isTaken
-  | .done b n => .done b n.val
+  | .leave b n reason => .leave b n.val reason.val
+  | .pass b => .pass b
   | .act b => .act b
   | .hasActed b => .hasActed b
   | .holdBack b => .holdBack b
   | .goOn b => .goOn b
   | .onlyHandsOn b => .onlyHandsOn b
   | .finish b how => .finish b how.meant
+  | .taskEnded p => .taskEnded p
+  | .nobodySends => .nobodySends
+  | .isDue => .isDue
+  | .timeIsUp => .timeIsUp
   | .close => .close
 
 namespace Office
@@ -72,10 +83,15 @@ def call (o : Office) : Call → Result (Bool × Office)
     | some e => do
       let (answer, t, e) ← o.ledger.hand_on e how
       ok (answer, o.put b t e)
-  | .done b n => match o.entries.lookup b with
+  | .leave b n reason => match o.entries.lookup b with
     | none => ok (false, o)
     | some e => do
-      let (answer, t, e) ← o.ledger.done e n
+      let (answer, t, e) ← o.ledger.leave e n reason
+      ok (answer, o.put b t e)
+  | .pass b => match o.entries.lookup b with
+    | none => ok (false, o)
+    | some e => do
+      let (answer, t, e) ← o.ledger.pass e
       ok (answer, o.put b t e)
   | .act b => match o.entries.lookup b with
     | none => ok (false, o)
@@ -107,6 +123,18 @@ def call (o : Office) : Call → Result (Bool × Office)
     | some e => do
       let t ← o.ledger.end e how
       ok (true, { o with ledger := t, entries := o.entries.filter fun x => x.1 ≠ b })
+  | .taskEnded p => do
+    let (answer, t) ← o.ledger.task_ended p
+    ok (answer, { o with ledger := t })
+  | .nobodySends => do
+    let t ← Ledger.impl.nobody_sends o.ledger
+    ok (true, { o with ledger := t })
+  | .isDue => do
+    let t ← Ledger.impl.is_due o.ledger
+    ok (true, { o with ledger := t })
+  | .timeIsUp => do
+    let t ← o.ledger.time_is_up
+    ok (true, { o with ledger := t })
   | .close => do
     let t ← o.ledger.close
     ok (true, { o with ledger := t })
@@ -119,8 +147,8 @@ def calls (o : Office) : List Call → Result (List Bool × Office)
     ok (x :: xs, o)
 
 /-- The books and the entries are those of the stage `s`. -/
-structure Stands (limit : Nat) (o : Office) (s : Stage) : Prop where
-  shows : Shows limit o.ledger s
+structure Stands (limit full : Nat) (o : Office) (s : Stage) : Prop where
+  shows : Shows limit full o.ledger s
   started : o.started = s.started
   /-- Whoever has an entry has that of a batch at work, and each batch at work has one. -/
   entries : ∀ b, match o.entries.lookup b, s.batch b with
@@ -128,20 +156,20 @@ structure Stands (limit : Nat) (o : Office) (s : Stage) : Prop where
     | some e, some a => Of e s b a
     | _, _ => False
 
-variable {limit : Nat} {o : Office} {s : Stage}
+variable {limit full : Nat} {o : Office} {s : Stage}
 
-theorem Stands.at (h : Stands limit o s) (b : Nat) :
+theorem Stands.at (h : Stands limit full o s) (b : Nat) :
     (o.entries.lookup b = none ∧ s.batch b = none) ∨
       ∃ e a, o.entries.lookup b = some e ∧ s.batch b = some a ∧ Of e s b a := by
   have := h.entries b
   cases h1 : o.entries.lookup b <;> cases h2 : s.batch b <;> simp_all
 
 /-- After a call that is not about one batch. -/
-theorem Stands.keep (h : Stands limit o s) {t : Ledger} {s' : Stage} (hs : Shows limit t s')
+theorem Stands.keep (h : Stands limit full o s) {t : Ledger} {s' : Stage} (hs : Shows limit full t s')
     (h1 : s'.started = s.started) (h2 : ∀ b, s'.batch b = s.batch b)
     (h3 : ∀ b, s'.items.count (.atWork b) = s.items.count (.atWork b))
     (h4 : ∀ b, s'.results.count (.waiting b) = s.results.count (.waiting b)) :
-    Stands limit { o with ledger := t } s' := by
+    Stands limit full { o with ledger := t } s' := by
   refine ⟨hs, h.started.trans h1.symm, fun b => ?_⟩
   rcases h.at b with ⟨e1, e2⟩ | ⟨e, a, e1, e2, he⟩
   · simp only [e1, h2, e2]
@@ -149,12 +177,12 @@ theorem Stands.keep (h : Stands limit o s) {t : Ledger} {s' : Stage} (hs : Shows
     exact ⟨he.acts, he.place, by rw [h3]; exact he.items, by rw [h4]; exact he.waiting⟩
 
 /-- After a call about the batch `b`, which stays at work. -/
-theorem Stands.with (h : Stands limit o s) {t : Ledger} {e e' : Entry} {b : Nat} {a a' : Batch} {s' : Stage}
-    (he : o.entries.lookup b = some e) (ha : s.batch b = some a) (hs : Shows limit t s') (hb : Of e' s' b a')
+theorem Stands.with (h : Stands limit full o s) {t : Ledger} {e e' : Entry} {b : Nat} {a a' : Batch} {s' : Stage}
+    (he : o.entries.lookup b = some e) (ha : s.batch b = some a) (hs : Shows limit full t s') (hb : Of e' s' b a')
     (h1 : s'.started = s.started) (h2 : ∀ c, s'.batch c = if c = b then some a' else s.batch c)
     (h3 : ∀ c, c ≠ b → s'.items.count (.atWork c) = s.items.count (.atWork c))
     (h4 : ∀ c, c ≠ b → s'.results.count (.waiting c) = s.results.count (.waiting c)) :
-    Stands limit (o.put b t e') s' := by
+    Stands limit full (o.put b t e') s' := by
   refine ⟨hs, h.started.trans h1.symm, fun c => ?_⟩
   simp only [put, lookup_set, h2]
   by_cases hc : c = b
@@ -174,9 +202,9 @@ theorem batch_same {b : Nat} {a : Batch} (hb : s.batch b = some a) (c : Nat) :
   · rfl
 
 /-- Each call of the code goes with a step of the specification. -/
-theorem call_spec {limit : Nat} {o : Office} {s : Stage} (h : Stands limit o s) (c : Call)
+theorem call_spec {limit full : Nat} {o : Office} {s : Stage} (h : Stands limit full o s) (c : Call)
     (room : s.size < U64.max) :
-    o.call c ⦃ x => x.1 = (s.step limit c.step).1 ∧ Stands limit x.2 (s.step limit c.step).2 ⦄ := by
+    o.call c ⦃ x => x.1 = (s.step limit full c.step).1 ∧ Stands limit full x.2 (s.step limit full c.step).2 ⦄ := by
   cases c with
   | take =>
     simp only [call, Call.step]
@@ -185,24 +213,26 @@ theorem call_spec {limit : Nat} {o : Office} {s : Stage} (h : Stands limit o s) 
     refine (spec_ok _).2 ⟨h1, h.keep h2 ?_ ?_ ?_ ?_⟩ <;> intros <;> simp only [step] <;> split <;> simp [batch]
   | start =>
     simp only [call, Call.step]
-    apply spec_bind (start_spec h.shows)
+    apply spec_bind (start_spec h.shows room)
     rintro ⟨x, t⟩ ⟨h1, h2⟩
     cases x with
     | none =>
       obtain ⟨h2, h3⟩ := h2
-      have same : (s.step limit .start).2 = s := by
+      have same : (s.step limit full .start).2 = s := by
         simp only [step] at h2 ⊢; split <;> simp_all
       refine (spec_ok _).2 ⟨h2.symm, ?_⟩
       rw [same] at h1 ⊢
       exact h.keep h1 rfl (fun _ => rfl) (fun _ => rfl) (fun _ => rfl)
     | some e =>
       obtain ⟨h2, h3⟩ := h2
-      have hr : ¬(s.isClosed = true ∨ limit ≤ s.batches.length) := by
-        intro hr; simp [step, hr] at h2
+      have hr : s.Starts limit full := by
+        by_cases hr : s.Starts limit full
+        · exact hr
+        · simp [step, hr] at h2
       refine (spec_ok _).2 ⟨h2.symm, h1, ?_, fun c => ?_⟩
       · simp [step, hr, h.started]
-      · have ha : (s.step limit .start).2.batch c = if c = s.started then some {} else s.batch c := by
-          simp only [step, hr, ite_false, batch, List.lookup]
+      · have ha : (s.step limit full .start).2.batch c = if c = s.started then some {} else s.batch c := by
+          simp only [step, hr, ite_true, batch, List.lookup]
           by_cases hc : c = s.started
           · subst hc; simp
           · simp [hc, beq_eq_false_iff_ne.2 hc]
@@ -215,7 +245,7 @@ theorem call_spec {limit : Nat} {o : Office} {s : Stage} (h : Stands limit o s) 
           · simp only [e1, e2]
           · simp only [e1, e2]
             refine ⟨he.acts, he.place, ?_, by simpa [step, hr] using he.waiting⟩
-            simp only [step, hr, ite_false, items_of_new, hc, Nat.add_zero]
+            simp only [step, hr, ite_true, items_of_new, hc, ite_false, Nat.add_zero]
             exact he.items
   | find b =>
     rcases h.at b with ⟨e1, e2⟩ | ⟨e, a, e1, e2, he⟩
@@ -245,11 +275,27 @@ theorem call_spec {limit : Nat} {o : Office} {s : Stage} (h : Stands limit o s) 
       · exact fun _ _ => rfl
       · intro c hc
         exact results_of_other (by cases how <;> rfl) (by omega) hc
-  | done b n =>
+  | leave b n reason =>
     rcases h.at b with ⟨e1, e2⟩ | ⟨e, a, e1, e2, he⟩
     · simp only [call, e1, spec_ok, Call.step, step, e2]; exact ⟨trivial, h⟩
     · simp only [call, e1, Call.step]
-      apply spec_bind (done_spec h.shows he e2 n)
+      apply spec_bind (leave_spec h.shows he e2 n reason)
+      rintro ⟨x, t, e'⟩ ⟨h1, h2, h3⟩
+      refine (spec_ok _).2 ⟨h1, h.with e1 e2 h2 h3 ?_ ?_ ?_ ?_⟩ <;> simp only [step, e2] <;> split
+      · rfl
+      · rfl
+      · exact batch_same e2
+      · exact batch_same e2
+      · exact fun _ _ => rfl
+      · intro c hc
+        exact items_of_other rfl (by omega) hc
+      · exact fun _ _ => rfl
+      · exact fun _ _ => rfl
+  | pass b =>
+    rcases h.at b with ⟨e1, e2⟩ | ⟨e, a, e1, e2, he⟩
+    · simp only [call, e1, spec_ok, Call.step, step, e2]; exact ⟨trivial, h⟩
+    · simp only [call, e1, Call.step]
+      apply spec_bind (pass_spec h.shows he e2)
       rintro ⟨x, t, e'⟩ ⟨h1, h2, h3⟩
       refine (spec_ok _).2 ⟨h1, h.with e1 e2 h2 h3 ?_ ?_ ?_ ?_⟩ <;> simp only [step, e2] <;> split
       · rfl
@@ -323,7 +369,7 @@ theorem call_spec {limit : Nat} {o : Office} {s : Stage} (h : Stands limit o s) 
       apply spec_bind (end_spec h.shows he e2 how room)
       intro t h1
       refine (spec_ok _).2 ⟨by simp [step, e2], h1, by simp only [step, e2]; exact h.started, fun c => ?_⟩
-      have ha : (s.step limit (.finish b how.meant)).2.batch c = if c = b then none else s.batch c := by
+      have ha : (s.step limit full (.finish b how.meant)).2.batch c = if c = b then none else s.batch c := by
         simp only [step, e2]
         simp only [batch, lookup_filter]
       rw [ha]
@@ -337,6 +383,26 @@ theorem call_spec {limit : Nat} {o : Office} {s : Stage} (h : Stands limit o s) 
           refine ⟨he.acts, he.place, ?_, ?_⟩ <;> simp only [step, e2, moveAll]
           · rw [items_of_other (fate_cases _ _).1 (Nat.le_refl _) hc]; exact he.items
           · rw [results_of_other rfl (Nat.le_refl _) hc]; exact he.waiting
+  | taskEnded p =>
+    simp only [call, Call.step]
+    apply spec_bind (task_ended_spec h.shows p)
+    rintro ⟨x, t⟩ ⟨h1, h2⟩
+    refine (spec_ok _).2 ⟨h1, h.keep h2 ?_ ?_ ?_ ?_⟩ <;> intros <;> simp only [step] <;> split <;> simp [batch]
+  | nobodySends =>
+    simp only [call, Call.step]
+    apply spec_bind (nobody_sends_spec h.shows)
+    intro t h1
+    exact (spec_ok _).2 ⟨rfl, h.keep h1 rfl (fun _ => rfl) (fun _ => rfl) (fun _ => rfl)⟩
+  | isDue =>
+    simp only [call, Call.step]
+    apply spec_bind (is_due_spec h.shows)
+    intro t h1
+    exact (spec_ok _).2 ⟨rfl, h.keep h1 rfl (fun _ => rfl) (fun _ => rfl) (fun _ => rfl)⟩
+  | timeIsUp =>
+    simp only [call, Call.step]
+    apply spec_bind (time_is_up_spec h.shows)
+    intro t h1
+    exact (spec_ok _).2 ⟨rfl, h.keep h1 rfl (fun _ => rfl) (fun _ => rfl) (fun _ => rfl)⟩
   | close =>
     simp only [call, Call.step]
     apply spec_bind (close_spec h.shows)
@@ -348,17 +414,17 @@ end Office
 
 open Office
 
-theorem calls_spec {limit : Nat} : ∀ (cs : List Call) {o : Office} {s : Stage}, Stands limit o s →
+theorem calls_spec {limit full : Nat} : ∀ (cs : List Call) {o : Office} {s : Stage}, Stands limit full o s →
     s.size + cs.length ≤ U64.max →
-    o.calls cs ⦃ x => x.1 = (Stage.run limit s (cs.map Call.step)).1 ∧
-      Stands limit x.2 (Stage.run limit s (cs.map Call.step)).2 ⦄
+    o.calls cs ⦃ x => x.1 = (Stage.run limit full s (cs.map Call.step)).1 ∧
+      Stands limit full x.2 (Stage.run limit full s (cs.map Call.step)).2 ⦄
   | [], o, s, h, _ => by simp only [Office.calls, spec_ok]; exact ⟨rfl, h⟩
   | c :: cs, o, s, h, hc => by
     rw [List.length_cons] at hc
     simp only [Office.calls]
     apply spec_bind (call_spec h c (by omega))
     rintro ⟨x, o'⟩ ⟨h1, h2⟩
-    have := Stage.size_step (limit := limit) s c.step
+    have := Stage.size_step (limit := limit) (full := full) s c.step
     apply spec_bind (calls_spec cs h2 (by omega))
     rintro ⟨xs, o''⟩ ⟨h3, h4⟩
     refine (spec_ok _).2 ?_

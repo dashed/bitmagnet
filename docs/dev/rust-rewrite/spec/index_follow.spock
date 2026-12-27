@@ -116,7 +116,7 @@ type Failure =
     | SyncFails
     // The index has the batch, and the follower gets an error.
     | AnswerLost
-    // The watermark file cannot be written, which matters after the last batch.
+    // The injected save fails before the watermark rename, after the last batch.
     | SaveFails
     // The process is killed, before or after the index has the batch.
     | Killed
@@ -323,6 +323,10 @@ impl State {
         {t for t in self.deleted.keys() if self.deleted[t] <= upto}
     }
 
+    fn deletion_times(self) -> Set<Time> {
+        {self.deleted[t] for t in self.deleted.keys()}
+    }
+
     fn may_prune(self, upto: Time) -> Bool {
         PRUNES && upto + MARGIN <= self.now && self.old(upto) != {}
     }
@@ -498,13 +502,20 @@ impl State {
         {t -> if t in held.keys() { held[t] } else { self.index[t] } for t in kept | held.keys()}
     }
 
+    // Tantivy syncs the directory before it renames the new metadata. Even a failed
+    // rename makes the previous visible commit durable.
+    fn sync_directory(self) -> State {
+        Self {
+            ..self,
+            on_disk: self.index,
+        }
+    }
+
     action commit(self) -> State {
         require let Applying { since, until, after, rest, held } = self.phase;
         Self {
-            ..self,
+            ..self.sync_directory(),
             index: self.with(held),
-            // Tantivy syncs the directory before the rename, so the commit before is safe.
-            on_disk: self.index,
             asked: {},
             phase:
                 if DESIGN == SkipsTheSync {
@@ -519,8 +530,7 @@ impl State {
     action sync(self) -> State {
         require let Syncing { since, until, after, rest } = self.phase;
         Self {
-            ..self,
-            on_disk: self.index,
+            ..self.sync_directory(),
             phase: Reading { since, until, after: Some(after), rest },
         }
     }
@@ -659,8 +669,9 @@ impl State {
         any { self.next(), self.replace(), }
     }
 
-    // The process ends, and what was not synced may be lost: the last commit, and any renames of
-    // the watermark file, which the follower never syncs.
+    // A cut may lose a commit whose directory sync failed. Both followers sync the
+    // watermark file and its directory. Allowing an older watermark here also covers
+    // a marker that was lost or replaced. The driver keeps the marker across a cut.
     action cut_power(self, keeps_the_commit: Bool, watermark: Time) -> State {
         require self.failures < FAILURES && watermark <= self.watermark && !self.is_building();
         let left = if keeps_the_commit { self.index } else { self.on_disk };
@@ -695,12 +706,11 @@ impl State {
     }
 
     fn with_batch(self, after: Row, is_synced: Bool) -> State {
-        let index = self.with(self.held(after));
-        Self {
-            ..self,
-            index,
-            on_disk: if is_synced { index } else { self.index },
-        }
+        let visible = Self {
+            ..self.sync_directory(),
+            index: self.with(self.held(after)),
+        };
+        if is_synced { visible.sync_directory() } else { visible }
     }
 
     action refresh(self) -> State {
@@ -712,7 +722,13 @@ impl State {
         require self.failures < FAILURES;
         require let Asked { since, until, after, rest } = self.phase;
         let is_kept = how in {SyncFails, AnswerLost, SaveFails, KilledAfterCommit};
-        let left = if is_kept { self.with_batch(after, how != SyncFails) } else { self };
+        let left = if is_kept {
+            self.with_batch(after, how != SyncFails)
+        } else if how == RenameFails {
+            self.sync_directory()
+        } else {
+            self
+        };
         // The file is not written before the last batch, nor if a deletion was missed.
         let next = left.go_on(since, until, Some(after), rest);
         if how == SaveFails && (next.phase != Idle || next.stuck) {
@@ -756,6 +772,27 @@ impl State {
         any { self.drive(), any upto: Time { self.prune(upto), self.prune_in_vain(upto), }, }
     }
 
+    // Only the steps to a prune of what was just read: a window ends at the very time of a
+    // deletion, that row is pruned, and the follower looks again. Chance finds that seldom.
+    action drive_to_the_last_read(self) -> State {
+        any {
+            any t: Torrent {
+                self.delete(t, self.now)
+            },
+            self.take_up(),
+            self.refresh(),
+            any upto: Time {
+                require upto == self.watermark && upto in self.deletion_times();
+                self.prune(upto)
+            },
+            any is_done: Bool {
+                require is_done && self.phase == Idle && !self.is_behind();
+                require !(self.watermark in self.deletion_times());
+                self.pass_time()
+            },
+        }
+    }
+
     // The driver loses what it can, except for the watermark. Before the first window there is
     // nothing to lose, and a cut would use up a failure.
     action drive_with_cuts(self) -> State {
@@ -765,6 +802,28 @@ impl State {
                 require !keeps_the_commit && (self.phase != Idle || self.watermark > 0);
                 self.cut_power(keeps_the_commit, self.watermark)
             },
+        }
+    }
+
+    // A failed sync leaves a visible commit. The retry reaches the rename and fails there.
+    // Change the row in between to distinguish the first commit from the failed second write.
+    // Retry once more to check the watermark advances only after a successful batch.
+    action drive_retry(self) -> State {
+        require self.watermark == 0;
+        if self.now == 1 && self.changes == 0 {
+            self.put(0, 1)
+        } else if self.failures == 1 && self.changes == 1 {
+            self.put(0, self.now)
+        } else if self.now <= LAG || (self.failures == 1 && self.now <= 2 * LAG) {
+            self.pass_time()
+        } else if self.phase == Idle {
+            self.take_up()
+        } else if self.failures == 0 {
+            self.fail(SyncFails)
+        } else if self.failures == 1 {
+            self.fail(RenameFails)
+        } else {
+            self.refresh()
         }
     }
 
@@ -1051,6 +1110,16 @@ model driven_path_cuts {
     const WITH_CONTENTS = false;
 }
 
+model driven_retry {
+    ..driven_cuts;
+    next = State::drive_retry;
+}
+
+model driven_path_retry {
+    ..driven_path_cuts;
+    next = State::drive_retry;
+}
+
 // Deletions are pruned at any moment. A new index is not a step of the driver.
 model driven_prunes {
     ..driven;
@@ -1063,6 +1132,12 @@ model driven_prunes {
 model driven_path_prunes {
     ..driven_prunes;
     const WITH_CONTENTS = false;
+}
+
+// A follower that has read all that was pruned goes on.
+model driven_last_read {
+    ..driven_prunes;
+    next = State::drive_to_the_last_read;
 }
 
 model driven_late {
@@ -1129,6 +1204,7 @@ test path_follower {
 test main_follower_prunes {
     ..main_follower;
     model = driven_prunes;
+    disabled_every = 10;
     args = [
         "index=main",
         "torrents=2",
@@ -1143,9 +1219,17 @@ test main_follower_prunes {
     ];
 }
 
+// Refused steps are not tried: this model refuses to let time pass only to keep to its path, and the follower may.
+test main_follower_prunes_what_it_read_last {
+    ..main_follower_prunes;
+    model = driven_last_read;
+    disabled_every = 0;
+}
+
 test path_follower_prunes {
     ..main_follower;
     model = driven_path_prunes;
+    disabled_every = 10;
     args = [
         "index=path",
         "torrents=2",
@@ -1163,6 +1247,8 @@ test path_follower_prunes {
 test main_follower_power_cuts {
     ..main_follower;
     model = driven_cuts;
+    // The driver refuses a cut before the first window, too.
+    disabled_every = 10;
     args = [
         "index=main",
         "torrents=2",
@@ -1179,6 +1265,8 @@ test main_follower_power_cuts {
 test path_follower_power_cuts {
     ..main_follower;
     model = driven_path_cuts;
+    // The driver refuses a cut before the first window, too.
+    disabled_every = 10;
     args = [
         "index=path",
         "torrents=2",
@@ -1190,6 +1278,22 @@ test path_follower_power_cuts {
         "failures=2",
         "late=1"
     ];
+}
+
+test main_follower_retries_a_sync {
+    ..main_follower_power_cuts;
+    model = driven_retry;
+    disabled_every = 0;
+    seeds = 1;
+    steps = 13;
+}
+
+test path_follower_retries_a_sync {
+    ..path_follower_power_cuts;
+    model = driven_path_retry;
+    disabled_every = 0;
+    seeds = 1;
+    steps = 13;
 }
 
 // The rule before: a window with more deletions than the read limit fails, and nothing happens.

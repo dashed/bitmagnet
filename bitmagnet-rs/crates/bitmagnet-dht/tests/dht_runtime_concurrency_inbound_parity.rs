@@ -69,8 +69,6 @@ struct Limiter {
     overall_burst: i64,
     per_ip_limit_per_second: f64,
     per_ip_burst: i64,
-    per_ip_capacity: i64,
-    per_ip_ttl_nanos: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -229,7 +227,7 @@ fn assert_blocked_query_row(fixture: Fixture) {
     assert_eq!(tid_hex, "5231");
     assert_addr(expected_source, "198.51.100.2", 6_882, 0);
     assert_eq!(responder_kind, "fixed_success");
-    assert_limiter(limiter, "none", 0.0, 0, 0.0, 0, 0, 0);
+    assert_limiter(limiter, "none", 0.0, 0, 0.0, 0);
     assert_eq!(socket_kind, "scripted_receive_and_blocked_send");
 
     let Expected {
@@ -331,16 +329,7 @@ fn assert_limiter_denial_row(fixture: Fixture) {
     assert_eq!(tid_hex, "");
     assert_addr(expected_source, "", 0, 0);
     assert_eq!(responder_kind, "actual_limiter_exact_denial_adapter");
-    assert_limiter(
-        limiter,
-        "responder.NewLimiter",
-        0.0,
-        0,
-        0.0,
-        0,
-        1,
-        3_600_000_000_000,
-    );
+    assert_limiter(limiter, "responder.NewLimiter", 0.0, 0, 0.0, 0);
     assert_eq!(socket_kind, "capture_send_success");
 
     let Expected {
@@ -449,7 +438,6 @@ fn assert_input_message(
     assert_eq!(wire_hex, expected_wire);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn assert_limiter(
     limiter: Limiter,
     expected_kind: &str,
@@ -457,8 +445,6 @@ fn assert_limiter(
     expected_overall_burst: i64,
     expected_per_ip_limit: f64,
     expected_per_ip_burst: i64,
-    expected_per_ip_capacity: i64,
-    expected_per_ip_ttl_nanos: i64,
 ) {
     let Limiter {
         kind,
@@ -466,16 +452,12 @@ fn assert_limiter(
         overall_burst,
         per_ip_limit_per_second,
         per_ip_burst,
-        per_ip_capacity,
-        per_ip_ttl_nanos,
     } = limiter;
     assert_eq!(kind, expected_kind);
     assert_eq!(overall_limit_per_second, expected_overall_limit);
     assert_eq!(overall_burst, expected_overall_burst);
     assert_eq!(per_ip_limit_per_second, expected_per_ip_limit);
     assert_eq!(per_ip_burst, expected_per_ip_burst);
-    assert_eq!(per_ip_capacity, expected_per_ip_capacity);
-    assert_eq!(per_ip_ttl_nanos, expected_per_ip_ttl_nanos);
 }
 
 #[allow(clippy::too_many_arguments)]

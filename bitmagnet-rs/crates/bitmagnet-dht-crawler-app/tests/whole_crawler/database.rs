@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::str::FromStr as _;
 
-use bitmagnet_blocking::delete_and_block;
+use bitmagnet_blocking::{delete_and_block, Doomed};
+use bitmagnet_commit_trace::observer::Observer;
 use bitmagnet_crawler_network::{At, World};
 use bitmagnet_model::{deserialize_files, InfoHash};
 use serde_json::{json, Value};
@@ -84,6 +85,12 @@ impl Database {
         (sqlx::raw_sql(AssertSqlSafe(sql)).execute(&mut admin).await).expect("copy or drop it");
     }
 
+    /// Writes down every commit from now on.
+    pub(crate) async fn observe(&self, tables: &[&str]) -> Observer {
+        let observer = Observer::start(&self.address(self.server()), &self.name, tables).await;
+        observer.expect("watch the commits")
+    }
+
     /// The server that all databases of the test are on.
     pub(crate) fn server(&self) -> SocketAddr {
         let ip = self
@@ -143,9 +150,26 @@ impl Database {
             .expect("its counts");
         }
         if !blocked.is_empty() {
-            (delete_and_block(&pool, &blocked).await).expect("block them");
+            (delete_and_block(&pool, Doomed::AskedFor(&blocked)).await).expect("block them");
         }
         pool.close().await;
+    }
+
+    /// How to get to it, as its owner.
+    pub(crate) fn options(&self) -> PgConnectOptions {
+        self.server.clone().database(&self.name)
+    }
+
+    /// How many torrents there are.
+    pub(crate) async fn torrents(&self) -> usize {
+        let mut session =
+            (PgConnection::connect_with(&self.options()).await).expect("a new session");
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM public.torrents")
+            .fetch_one(&mut session)
+            .await
+            .expect("a count");
+        let _ = session.close().await;
+        usize::try_from(count).expect("a count")
     }
 
     /// Read over a connection that nobody has used before. `names` says what to call a hash: two

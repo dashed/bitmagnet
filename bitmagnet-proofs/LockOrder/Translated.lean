@@ -21,7 +21,7 @@ set_option maxRecDepth 2048
 namespace bitmagnet_lock_order
 
 /-- [bitmagnet_lock_order::Lock]
-    Source: 'crates/bitmagnet-lock-order/src/lib.rs', lines 25:0-50:1
+    Source: 'crates/bitmagnet-lock-order/src/lib.rs', lines 25:0-52:1
     Visibility: public -/
 @[discriminant isize]
 inductive Lock where
@@ -43,7 +43,7 @@ def Lock.Insts.CoreCloneClone.clone (self : Lock) : Result Lock := do
   ok self
 
 /-- [bitmagnet_lock_order::{bitmagnet_lock_order::Lock}::ALL]
-    Source: 'crates/bitmagnet-lock-order/src/lib.rs', lines 54:4-65:6
+    Source: 'crates/bitmagnet-lock-order/src/lib.rs', lines 56:4-67:6
     Visibility: public -/
 @[global_simps, irreducible]
 def Lock.ALL : Array Lock 10#usize :=
@@ -53,7 +53,7 @@ def Lock.ALL : Array Lock 10#usize :=
     ]
 
 /-- [bitmagnet_lock_order::{bitmagnet_lock_order::Lock}::rank]:
-    Source: 'crates/bitmagnet-lock-order/src/lib.rs', lines 69:4-82:5
+    Source: 'crates/bitmagnet-lock-order/src/lib.rs', lines 71:4-84:5
     Visibility: public -/
 def Lock.rank (self : Lock) : Result Std.U8 := do
   match self with
@@ -69,7 +69,7 @@ def Lock.rank (self : Lock) : Result Std.U8 := do
   | Lock.Settled => ok 10#u8
 
 /-- [bitmagnet_lock_order::{bitmagnet_lock_order::Lock}::may_wait_for]:
-    Source: 'crates/bitmagnet-lock-order/src/lib.rs', lines 86:4-88:5
+    Source: 'crates/bitmagnet-lock-order/src/lib.rs', lines 88:4-90:5
     Visibility: public -/
 def Lock.may_wait_for (self : Lock) (next : Lock) : Result Bool := do
   let i ← Lock.rank self

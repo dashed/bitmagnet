@@ -2,12 +2,14 @@ package dhtcrawler
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"testing"
 
 	"github.com/anacrolix/torrent/metainfo"
 	infohashv2 "github.com/anacrolix/torrent/types/infohash-v2"
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
+	"github.com/bitmagnet-io/bitmagnet/internal/processor"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
 	pmetainfo "github.com/bitmagnet-io/bitmagnet/internal/protocol/metainfo"
 	"github.com/stretchr/testify/assert"
@@ -165,4 +167,34 @@ func TestCreateTorrentModelV2OverThreshold(t *testing.T) {
 	assert.Equal(t, uint(total), torrent.FilesCount.Uint)
 	assert.Empty(t, torrent.Files)
 	assert.Nil(t, torrent.FilesData)
+}
+
+func TestEachTorrentGetsIntoOneJob(t *testing.T) {
+	t.Parallel()
+
+	for number, sizes := range map[int][]int{0: {}, 1: {1}, 100: {100}, 101: {100, 1}, 250: {100, 100, 50}} {
+		infoHashes := make([]protocol.ID, number)
+		for i := range infoHashes {
+			infoHashes[i] = protocol.ID{byte(i), 1}
+		}
+
+		jobs, err := classifyJobs(infoHashes)
+		require.NoError(t, err)
+
+		var read []protocol.ID
+
+		for i, job := range jobs {
+			var message processor.MessageParams
+
+			require.NoError(t, json.Unmarshal([]byte(job.Payload), &message))
+			require.Less(t, i, len(sizes))
+			assert.Len(t, message.InfoHashes, sizes[i])
+			assert.Equal(t, "process_torrent", job.Queue)
+
+			read = append(read, message.InfoHashes...)
+		}
+
+		assert.Len(t, jobs, len(sizes))
+		assert.ElementsMatch(t, infoHashes, read)
+	}
 }
