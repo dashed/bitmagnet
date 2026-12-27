@@ -1540,6 +1540,7 @@ driver torznab_newest::the_newest                       works  ok in 40 runs, 4 
 # spock trace: the runs of the real worker that worker_pg records, against models in the spec that
 # their folder names. A run whose name starts with a model's is checked against that model, and any
 # other against `traces`. In RUN~FIELD, the last step of the run leaves FIELD as it was.
+trace sole_settlement/attached-conflict::traces                              matches all 5 lines
 trace sole_settlement/carve::traces                                          matches all 5 lines
 trace sole_settlement/delete-alone::traces                                   matches all 3 lines
 trace sole_settlement/delete-beside-failed::traces                           matches all 3 lines
@@ -1565,6 +1566,7 @@ trace sole_settlement/delete-changed::traces_deletes_a_changed_torrent       div
 trace sole_settlement/delete-alone::traces_deletes_a_changed_torrent         matches all 3 lines
 trace sole_settlement/delete-redo::traces_misses_what_it_deleted             diverges at line 4
 
+trace sole_settlement/attached-conflict~persisted::traces                    diverges at line 5
 trace sole_settlement/split~persisted::traces                                diverges at line 6
 trace sole_settlement/transport-error~persisted::traces                      diverges at line 3
 
@@ -1691,6 +1693,7 @@ test save_pg::blocked::drive  ok
 test save_pg::blocked::the_first_attempt_sees_a_block_that_arrived_before_it_began  ok
 test save_pg::blocked::what_is_blocked_after_a_commit_without_a_reply_is_gone  ok
 test save_pg::blocked::what_is_blocked_while_its_batch_waits_is_left_out  ok
+test save_pg::canonical::both_orders_keep_the_rows_and_jobs_of_each_canonical_name  ok
 test save_pg::two_names::drive  ok
 test save_pg::two_names::the_triage_finds_the_other_hash_with_the_indexes  ok
 test save_pg::rights::a_filter_that_another_role_made_needs_a_grant       ok
@@ -2404,6 +2407,14 @@ proof bitmagnet_metadata_rules.what_a_busy_peer_has_is_saved                  Cl
 proof bitmagnet_metadata_rules.what_one_peer_has_is_saved                     Classical.choice, Quot.sound, propext
 proof bitmagnet_metadata_rules.without_metadata_all_have_had_their_turns      Classical.choice, Quot.sound, propext
 
+proof bitmagnet_node_answers.a_hash_ends_once_and_last            Classical.choice, Quot.sound, propext
+proof bitmagnet_node_answers.each_named_node_goes_back            Classical.choice, Quot.sound, propext
+proof bitmagnet_node_answers.get_peers_does_exactly_this          Classical.choice, Quot.sound, propext
+proof bitmagnet_node_answers.it_is_about_what_was_asked           Classical.choice, Quot.sound, propext
+proof bitmagnet_node_answers.only_an_answer_goes_on               Classical.choice, Quot.sound, propext
+proof bitmagnet_node_answers.only_silence_is_held_against_a_node  Classical.choice, Quot.sound, propext
+proof bitmagnet_node_answers.scrape_does_exactly_this             Classical.choice, Quot.sound, propext
+
 proof bitmagnet_query_ids.a_query_is_refused_only_if_each_id_is_taken   Classical.choice, Quot.sound, propext
 proof bitmagnet_query_ids.an_id_is_free_after_its_rest                  Classical.choice, Quot.sound, propext
 proof bitmagnet_query_ids.an_id_is_given_out_again_only_after_its_rest  Classical.choice, Quot.sound, propext
@@ -2439,6 +2450,7 @@ proof bitmagnet_save_plan.it_follows_the_rule        Classical.choice, Quot.soun
 proof bitmagnet_save_plan.keeps_the_first_scrape    Classical.choice, Quot.sound, propext
 proof bitmagnet_save_plan.no_torrent_is_saved_twice  Classical.choice, Quot.sound, propext
 proof bitmagnet_save_plan.nothing_is_lost            Classical.choice, Quot.sound, propext
+proof bitmagnet_save_plan.selected_rows_keep_their_payloads  Classical.choice, Quot.sound, propext
 proof bitmagnet_save_plan.what_is_saved_is_right     Classical.choice, Quot.sound, propext
 proof bitmagnet_save_tries.a_lost_reply_costs_no_other           Classical.choice, Quot.sound, propext
 proof bitmagnet_save_tries.each_item_is_there_once               Classical.choice, Quot.sound, propext

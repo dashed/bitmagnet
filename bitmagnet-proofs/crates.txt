@@ -14,3 +14,4 @@ bitmagnet-stage-places      StagePlaces
 bitmagnet-metadata-exchange MetadataExchange
 bitmagnet-metadata-rules    MetadataRules
 bitmagnet-unchanged         Unchanged
+bitmagnet-node-answers      NodeAnswers

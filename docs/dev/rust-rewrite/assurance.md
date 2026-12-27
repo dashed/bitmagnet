@@ -35,6 +35,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT messages | [One address gets no more than its share of our answers and of our queries, and all addresses together have a limit for answers too. A query that is refused uses up nothing](#dht-limits) | L1, L2, L3 | L5 | P2 |
 | DHT messages | [Requests that wait for a busy address leave the places of the workers to the others](#dht-busy-address) | L1, L2 | L3 | P2 |
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3, L4 | L5 | P0 |
+| DHT crawler | [A get-peers or scrape plan offers the returned nodes in order and has one final outcome for the requested hash](#node-answers) | L1, L5 | L5 | P1 |
 | DHT crawler | [The stages never wait for each other in a circle, and a node on its way back waits for a second at most](#crawler-queues) | L1, L2, L3, L4 | L5 | P1 |
 | DHT crawler | [Whatever budget and stages it is given, the split stays within the budget, each stage has at least one place and none more than its rate limit, and no other such split is faster](#stage-split) | L1, L5 | L5 | P2 |
 | DHT crawler | [If a budget is set, the crawler's three stages have the places that the split gives them, for the proportions 1 : 2 : 4](#stage-places) | none | L3 | P2 |
@@ -50,6 +51,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take](#program-end) | L1, L2, L3, L5 | L5 | P1 |
 | DHT crawler | [A stop takes no longer than its limit, the work has its share of it, and a pod is asked for a grace period that is enough](#stop-times) | L5 | L5 | P1 |
 | DHT crawler | [A torrent is saved together with a job that will read it, or not at all, and one that can't be saved costs no other](#crawler-save) | L1, L2, L3 | L5 | P0 |
+| DHT crawler | [The crawler saves the files, summary, pieces and source under the chosen name of each hybrid torrent and leaves jobs that read those versions](#crawler-hybrid-rows) | L3 | L3 | P0 |
 | DHT crawler | [A scrape updates each existing torrent with its own first counts in the batch, once, and adds no classifier job](#crawler-source-counts) | L3 | L3 | P0 |
 | DHT crawler | [For each name in a batch the name table selects the first observation, including its payload, exactly once](#crawler-source-plan) | L5 | L5 | P0 |
 | DHT crawler | [Of the finds of a batch, those are saved whose metadata is right and whose torrent is not saved under another name, each torrent once, and none is lost without a reason](#crawler-finds) | L1, L5 | L5 | P1 |
@@ -303,6 +305,28 @@ Each hash gets through the stages, or leaves for a reason that is counted.
 - **Way to L5:** The proofs cover the ledger and its decisions about the next step. The driver checks the asynchronous loop against the model. For each stage, move its decisions into a crate without Tokio.
 - **Done when:** Each stage uses the module, no stage has a queue or a set of tasks of its own, and a hash that is dropped without a reason does not compile or is counted.
 - **Depends on:** [#226](https://github.com/dashed/bitmagnet/issues/226), [#227](https://github.com/dashed/bitmagnet/issues/227), stage-books, stage-loop, [#38](https://github.com/dashed/bitmagnet/issues/38)
+
+### node-answers
+
+A get-peers or scrape plan offers the returned nodes in order and has one final outcome for the requested hash.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-node-answers/src/lib.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Choke points:** `\blearns\(` only in `bitmagnet-dht-crawler/src/node_query.rs`; `\bafter_get_peers\(` only in `bitmagnet-dht-crawler/src/get_peers.rs`; `\bafter_scrape\(` only in `bitmagnet-dht-crawler/src/scrape.rs`
+- **Ways around it:** none known
+- **Now:** L1, L5. A refusal to send and a stop leave the table alone. Get-peers can pass on peers. Scrape passes on counts.
+- **Specification:** `bitmagnet-proofs/NodeAnswers/Spec.lean`
+- **Evidence:** `proof bitmagnet_node_answers.*`
+- **Proven:** Get-peers returns the specified plan, including the no-peers outcome, without a panic (`proof bitmagnet_node_answers.get_peers_does_exactly_this`); Scrape returns the specified plan with the supplied counts on an answer, without a panic (`proof bitmagnet_node_answers.scrape_does_exactly_this`); The table update concerns the queried address and a result carries the requested hash and address (`proof bitmagnet_node_answers.it_is_about_what_was_asked`); The last action alone sends the hash on, records a reason to leave or gives it up on stop (`proof bitmagnet_node_answers.a_hash_ends_once_and_last`); The plan offers exactly the nodes in the answer, in order and including repeats (`proof bitmagnet_node_answers.each_named_node_goes_back`); Only an answer supplies a result and get-peers needs at least one peer (`proof bitmagnet_node_answers.only_an_answer_goes_on`); Only a question sent and left unanswered reports the queried address as silent (`proof bitmagnet_node_answers.only_silence_is_held_against_a_node`)
+- **Assumed:** The caller keeps the hash it asked about (`bitmagnet-rs/crates/bitmagnet-dht-crawler/src/node_query.rs::ask`, watched by `planted/node-answers.toml: the caller takes the responding node's ID for the requested hash`); The scrape caller keeps peer addresses out of the routing table (`bitmagnet-rs/crates/bitmagnet-dht-crawler/src/scrape.rs::work`, watched by `planted/node-answers.toml: a scrape puts its ignored peer values in the table`); Each stage counts the nodes still waiting at the shared deadline (`bitmagnet-rs/crates/bitmagnet-dht-crawler/src/node_query.rs::send_back`, watched by `planted/node-answers.toml: the recursive nodes still waiting at the deadline disappear from the counts`)
+- **Refused:** 5 bugs planted in the code by [`planted/node-answers.toml`](spec/planted/node-answers.toml), when somebody starts them
+- **About the controls:** Five changes to the decisions must break the proofs. The [separate Rust checks](https://github.com/dashed/bitmagnet/actions/runs/52046559556/job/160927445736) also cover mixing up a node ID and a hash, putting ignored scrape peers in the table and losing the count of nodes left at the deadline in either stage.
+- **Bounds:** One question and one outcome, for arbitrary hashes, node IDs, addresses, lists and scrape data.
+- **Missing:** The caller supplies the question and interprets the reply. The proof covers the plan. Table effects, queue delivery, limits on fan-out and cancellation while waiting need separate checks. For recursive work to end, new work must be finite, time must advance and tasks must run or be dropped.
+- **Architecture:** The two stages share the table decision and have separate decisions for peers and scrape counts.
+- **Way to L5:** Lean compares the translated Rust decisions with the specified action list. The translation by Charon and Aeneas is trusted.
+- **Done when:** CI reproduces the translation, checks the seven theorems with Lean and refuses the planted changes to the decisions.
+- **Depends on:** [#227](https://github.com/dashed/bitmagnet/issues/227), crawler-stages, crawler-queues
 
 ### crawler-queues
 
@@ -604,6 +628,23 @@ A torrent is saved together with a job that will read it, or not at all, and one
 - **Done when:** Theorems for batches of every size and answers in every order: a torrent counts as saved only after an answer that says so, one whose commit was not heard is never reported as not saved, none is forgotten when a batch is halved, and it comes to an end. The writer decides nothing by itself. `INSERT INTO queue_jobs` is left in one file of the workspace.
 - **Depends on:** [#230](https://github.com/dashed/bitmagnet/issues/230), [#231](https://github.com/dashed/bitmagnet/issues/231), queue-covers-change, [#39](https://github.com/dashed/bitmagnet/issues/39)
 
+### crawler-hybrid-rows
+
+The crawler saves the files, summary, pieces and source under the chosen name of each hybrid torrent and leaves jobs that read those versions.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/persist_torrent_worker.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_v2_lookup.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/persist_torrent.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_save.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Ways around it:** none known
+- **Now:** L3.
+- **Evidence:** `test save_pg::canonical::both_orders_keep_the_rows_and_jobs_of_each_canonical_name`
+- **Refused:** 3 bugs planted in the code by [`planted/crawler-saves.toml`](spec/planted/crawler-saves.toml), when somebody starts them
+- **Bounds:** One crawler, two orders of 104 finds for 101 hybrid torrents, two files each. The last lookup key has two stored names. The lookup limit is set to 100. One worker has already read the old row.
+- **Missing:** A worker stands in for the classifier and records versions. The proof of the plan assumes a resolved lookup. This test does not cover simultaneous saves by two crawlers.
+- **Architecture:** Use the selected torrents for both the rows and the jobs.
+- **Way to L3:** A fresh PostgreSQL connection checks the committed rows and both job payloads. The old claim finishes and both new claims must read the expected versions and finish.
+- **Done when:** Skipping the last lookup, giving each torrent the first set of pieces in its statement or repeating the first torrent in the last job must fail even at the same row counts.
+- **Depends on:** [#230](https://github.com/dashed/bitmagnet/issues/230), crawler-finds, crawler-save, queue-covers-change
+
 ### crawler-source-counts
 
 A scrape updates each existing torrent with its own first counts in the batch, once, and adds no classifier job.
@@ -650,12 +691,12 @@ Of the finds of a batch, those are saved whose metadata is right and whose torre
 - **Ways around it:** none known
 - **Now:** L1, L5. CI checks theorems about the translated code, for every batch and in any order, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). They rest on Charon and Aeneas for the translation, which nothing proves.
 - **Specification:** `bitmagnet-proofs/SavePlan/Spec.lean`
-- **Evidence:** `proof bitmagnet_save_plan.each_find_has_one_verdict`, `proof bitmagnet_save_plan.it_follows_the_rule`, `proof bitmagnet_save_plan.no_torrent_is_saved_twice`, `proof bitmagnet_save_plan.what_is_saved_is_right`, `proof bitmagnet_save_plan.nothing_is_lost`, `proof bitmagnet_save_plan.each_row_is_in_one_chunk`
-- **Proven:** Each find gets exactly one verdict, and nothing panics (`proof bitmagnet_save_plan.each_find_has_one_verdict`); The verdict is that of the written rule, which looks at all finds before (`proof bitmagnet_save_plan.it_follows_the_rule`); No two finds of a batch that are saved have the same name or are the same torrent (`proof bitmagnet_save_plan.no_torrent_is_saved_twice`); What is saved has the metadata of its name, and the database had it under no other name when it was asked (`proof bitmagnet_save_plan.what_is_saved_is_right`); If the metadata of all finds is right, each is saved, or its name is, or the same torrent under the name that came first, or the database has it under another name (`proof bitmagnet_save_plan.nothing_is_lost`); Each row is in one chunk, in its place, and no chunk is empty or larger than the limit (`proof bitmagnet_save_plan.each_row_is_in_one_chunk`)
+- **Evidence:** `proof bitmagnet_save_plan.each_find_has_one_verdict`, `proof bitmagnet_save_plan.it_follows_the_rule`, `proof bitmagnet_save_plan.no_torrent_is_saved_twice`, `proof bitmagnet_save_plan.what_is_saved_is_right`, `proof bitmagnet_save_plan.nothing_is_lost`, `proof bitmagnet_save_plan.each_row_is_in_one_chunk`, `proof bitmagnet_save_plan.selected_rows_keep_their_payloads`
+- **Proven:** Each find gets exactly one verdict, and nothing panics (`proof bitmagnet_save_plan.each_find_has_one_verdict`); The verdict is that of the written rule, which looks at all finds before (`proof bitmagnet_save_plan.it_follows_the_rule`); No two finds of a batch that are saved have the same name or are the same torrent (`proof bitmagnet_save_plan.no_torrent_is_saved_twice`); What is saved has the metadata of its name, and the database had it under no other name when it was asked (`proof bitmagnet_save_plan.what_is_saved_is_right`); If the metadata of all finds is right, each is saved, or its name is, or the same torrent under the name that came first, or the database has it under another name (`proof bitmagnet_save_plan.nothing_is_lost`); Each row is in one chunk, in its place, and no chunk is empty or larger than the limit (`proof bitmagnet_save_plan.each_row_is_in_one_chunk`); The exact chunks keep each chosen name once in order with its own occurrence payload (`proof bitmagnet_save_plan.selected_rows_keep_their_payloads`)
 - **Refused:** 7 bugs planted in the code by [`planted/save-plan.toml`](spec/planted/save-plan.toml), when somebody starts them
 - **About the controls:** CI plants bugs in the Rust code, translates it again, and Lean refuses the proofs.
 - **Bounds:** At most `usize::MAX` finds or rows.
-- **Missing:** The loops that ask the crate are written by hand in Lean: `persist_torrent.rs` shows a batch each find once, and `chunks.rs` goes through the rows. The driver of `crawler_save.spock` runs both. Two crawlers can still save a torrent under both of its names, see torrent-two-names.
+- **Missing:** The loops that ask the crate are written by hand in Lean: `persist_torrent.rs` shows a batch each find once, and `chunks.rs` goes through the rows. The driver of `crawler_save.spock` runs both. The handwritten caller pairs each occurrence with its own payload. File and piece projection, exclusions by the writer, job encoding and SQL commits need separate checks. Two crawlers can still save a torrent under both of its names, see torrent-two-names.
 - **Architecture:** Done: a crate of its own without dependencies.
 - **Way to L5:** Aeneas translates the real code into Lean. The specification looks at all finds before, and the code only at the names and pairs that it keeps.
 - **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and each planted bug in the Rust code breaks a proof.
@@ -865,7 +906,7 @@ Splitting, a retry, a crash or a lost reply never loses a torrent of a job.
 - **Specification:** `docs/dev/rust-rewrite/spec/sole_settlement.spock`, `docs/dev/rust-rewrite/spec/lost_replies.spock`
 - **Evidence:** `model sole_settlement::*`, `model lost_replies::*`, `driver lost_replies::*`, `trace sole_settlement/*`
 - **Runs too, and counts for no level:** `test worker_pg::committed_effects::*`
-- **Refused:** L2: 16 in the same campaigns; L3: 23 in the same campaigns
+- **Refused:** L2: 16 in the same campaigns; L3: 24 in the same campaigns
 - **Bounds:** Three torrents, two crashes or three faults.
 - **Missing:** A rule for any number of faults. What becomes of each torrent is decided and proven apart, see `job-plan`. That the worker tells the plan what the database has done is only tried.
 - **Architecture:** Done: the worker asks `bitmagnet-job-plan`, and has no other way to call a job done.
