@@ -438,7 +438,7 @@ impl State {
     // and no stops, every lookup finishes before the next one starts.
     action reads_texts(self) -> State {
         any {
-            self.finds(1),
+            self.finds(PEERS),
             self.asks(TheMetadata),
             self.blocks(true),
             self.another_hash({NoText}, true),
@@ -809,7 +809,13 @@ model driven_one_by_one {
 
 model driven_texts {
     ..driven;
+    const PEERS = 1;
     next = State::reads_texts;
+}
+
+model driven_texts_with_spare_peer {
+    ..driven_texts;
+    const PEERS = 2;
 }
 
 test real_lookups {
@@ -846,9 +852,16 @@ test real_lookups_check_texts {
     disabled_every = 0;
 }
 
+// A spare peer makes it visible if the crawler asks again after a refusal.
+test real_lookups_with_spare_peer {
+    ..real_lookups_check_texts;
+    model = driven_texts_with_spare_peer;
+    disabled_every = 0;
+}
+
 // Crawlers that are wrong.
 test bug_real_lookups_ask_on_after_a_refusal {
-    ..real_lookups;
+    ..real_lookups_with_spare_peer;
     args = ["asks-on-after-a-refusal"];
     shrink = false;
     expect = diverges;

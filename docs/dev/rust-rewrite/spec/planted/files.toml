@@ -101,6 +101,7 @@ edits = [
 ]
 caught_by = [
   { program = "go_parity", test = "files::both_find_the_same_files", property = "file_search_parity", message = "index of files.fallback:" },
+  { program = "go_parity", test = "recorded::the_file_search_recovers_after_a_failed_fallback", message = 'left: Null right: "index_failed"' },
 ]
 
 [[bugs]]
@@ -131,4 +132,24 @@ edits = [
 ]
 caught_by = [
   { program = "go_parity", test = "files::both_find_the_same_files", property = "file_search_parity", message = "suggestions.suggestions:" },
+]
+
+[[bugs]]
+name = "a file search that timed out after a fallback has an empty page"
+file = "crates/bitmagnet-service/src/files.rs"
+edits = [
+  { old = "hydrate(backends, backends.file_index(query).await?, until).await", new = "hydrate(backends, backends.file_index(query).await.unwrap_or_default(), until).await" },
+]
+caught_by = [
+  { program = "go_parity", test = "recorded::the_file_search_recovers_after_a_failed_fallback", message = "left: 200 right: 504" },
+]
+
+[[bugs]]
+name = "a file index that is down looks as if it ran out of time"
+file = "crates/bitmagnet-service/src/file_index.rs"
+edits = [
+  { old = "Code::DeadlineExceeded => Error::TimedOut,", new = "Code::DeadlineExceeded | Code::Unavailable => Error::TimedOut," },
+]
+caught_by = [
+  { program = "go_parity", test = "recorded::the_file_search_recovers_after_a_failed_fallback", message = "left: 504 right: 503" },
 ]

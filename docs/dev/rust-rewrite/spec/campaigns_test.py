@@ -699,8 +699,10 @@ test same {
         def drive(ends, details):
             def run(_, command, *rest, **__):
                 if "--list" in rest:
-                    return json.dumps([{"spec": str(file), "name": name, "seeds": 300, "entry": "docs/drive-a.sh"}
-                                       for name in ("good", "waits", "other", "same")])
+                    expected = {"good": "ok", "waits": "refused_enabled", "other": "diverges", "same": "refused_enabled"}
+                    return json.dumps([{"spec": str(file), "name": name, "seeds": 300,
+                                        "entry": "docs/drive-a.sh", "expect": end}
+                                       for name, end in expected.items()])
                 text, name = Path(rest[0]).read_text(), rest[2]
                 block = text.split(f"test {name} {{")[1].split("}")[0]
                 started.append((name, Path(rest[0]) == file, rest[4:], text.count("expect"), "expect" in block))
@@ -743,6 +745,22 @@ test same {
         self.assertIn("the test waits does not say `expect = diverges;`", broken[0])
         _, broken = drive(ends | {"same": "diverges at State::commit"}, details)
         self.assertIn("the test same does not say `expect = diverges;`", broken[0])
+        # One without a line says where as well, so the line to add has it.
+        for omitted in "other", "same":
+            without = {name: end for name, end in ends.items() if name != omitted}
+            self.assertEqual(drive(without, details), (ends, []))
+
+    def test_a_driver_line_has_to_say_where_the_driver_leaves_its_model(self):
+        for end in "diverges", "refused_enabled":
+            text = f"[job]\ndriver s::a  works  {end} at State::up\ndriver s::new  waits  {end}\n"
+            with tempfile.TemporaryDirectory() as scratch:
+                lines = Path(scratch) / "campaigns.txt"
+                lines.write_text(text)
+                with mock.patch.object(campaigns, "LIST", lines), self.assertRaises(campaigns.NoVerdict) as error:
+                    campaigns.time_of_drivers()
+            why = str(error.exception).splitlines()
+            self.assertIn("campaigns.txt has to say of each driver that leaves its model where it does.", why[0])
+            self.assertEqual(why[1:], [f"driver s::new  waits  {end}"])
 
     def test_a_driver_says_itself_how_often_it_offers_what_its_path_refuses(self):
         spec = """model whole {
@@ -848,9 +866,28 @@ test ends_later {
                 "actions_covered": 0, "missing_actions": ["State::take"], "failed_seed": 0}
             [(_, ended, _)] = campaigns.from_spock_test(json.dumps([report]))
             self.assertTrue(ended.startswith(f"error: `{actual}` with 0 of 7 actions. The line has to say"), ended)
-            [(_, ended, _)] = campaigns.from_spock_test(
-                json.dumps([report | {"expected": "ok", "passed": False}]), "driver s::bug", 300)
+            placed = "driver queue_standby::bug_short_lag"
+            failed = report | {"expected": "ok", "passed": False}
+            [(_, ended, _)] = campaigns.from_spock_test(json.dumps([failed]), placed, 300)
             self.assertEqual(ended, ends)
+            # Without any actions the initial state can still disagree, but no step can be enabled.
+            empty = json.dumps([failed | {"actions_total": 0, "missing_actions": []}])
+            if actual == "diverges":
+                [(_, ended, _)] = campaigns.from_spock_test(empty, placed, 300)
+                self.assertEqual(ended, ends)
+            else:
+                with self.subTest(actual=actual, total=0), self.assertRaisesRegex(
+                        campaigns.NoVerdict, "no failing run of this test"):
+                    list(campaigns.from_spock_test(empty, placed, 300))
+            for change in ({"spec": "other.spock"}, {"name": "other"}, {"expected": actual},
+                           {"passed": True}, {"failed_seed": None}, {"failed_seed": False}, {"failed_seed": ""},
+                           {"failed_seed": -1}, {"failed_seed": 300}, {"seeds_run": 0}, {"seeds_run": 301},
+                           {"seeds_run": True},
+                           {"seeds_run": 1.5}, {"actions_covered": -1}, {"actions_covered": 8},
+                           {"actions_total": True}, {"actions_covered": []}):
+                with self.subTest(actual=actual, change=change), self.assertRaisesRegex(
+                        campaigns.NoVerdict, "no failing run of this test"):
+                    list(campaigns.from_spock_test(json.dumps([failed | change]), placed, 300))
 
     def test_what_a_line_says_below(self):
         text = """[job]
@@ -911,7 +948,8 @@ model m  ok
         """And nothing fails for it."""
         runs = {"first": (1, 3), "early": (15, 150), "late": (41, 150), "bug_last": (150, 150), "fits": (150, 150)}
         fits = "ok in 150 runs, 6 of 7 actions\n    never State::stop: nobody stops it"
-        lines = "".join(f"driver s::{name}  works  {fits if name == 'fits' else 'diverges'}\n" for name in runs)
+        leaves = "diverges at State::up in n"
+        lines = "".join(f"driver s::{name}  works  {fits if name == 'fits' else leaves}\n" for name in runs)
 
         def run(_, command, *rest, **__):
             if "--list" in rest:
@@ -919,17 +957,21 @@ model m  ok
                                    for name, (_, seeds) in runs.items()])
             name = rest[2]
             report = json.loads(SPOCK_TEST)[name != "fits"] | {"spec": "s.spock", "name": name}
-            return json.dumps([report | {"seeds_run": runs[name][0]}
-                               | ({} if name == "fits" else {"failed_seed": runs[name][0] - 1})])
+            if name != "fits":
+                report |= {"expected": "ok", "passed": False, "failed_seed": runs[name][0] - 1, "detail":
+                           "no behavior of m matches line 2 of t\nthe spec's State::up(2) gives n = 2, and the line says n = 1"}
+            return json.dumps([report | {"seeds_run": runs[name][0]}])
 
         with tempfile.TemporaryDirectory() as scratch:
             (Path(scratch) / "campaigns.txt").write_text("[job]\n" + lines)
+            (Path(scratch) / "s.spock").write_text("".join(
+                f"test {name} {{\n    expect = diverges;\n}}\n" for name in runs))
             with (mock.patch.multiple(campaigns, SPEC=Path(scratch), LIST=Path(scratch) / "campaigns.txt", run=run,
                                       version=lambda _: ()), contextlib.redirect_stdout(io.StringIO()) as printed):
                 results, broken = campaigns.collect(campaigns.drivers())
                 self.assertEqual(campaigns.compare("job", campaigns.expected("driver"), results, broken), 0)
         printed = printed.getvalue()
-        self.assertIn("  driver s::early  diverges  (7 of 7 actions, run 15 of 150, 21 steps, 2 s)\n", printed)
+        self.assertIn("  driver s::early  diverges at State::up in n  (7 of 7 actions, run 15 of 150, 21 steps, 2 s)\n", printed)
         self.assertIn("Refused only late: 2. ", printed)
         self.assertEqual(printed.split("nothing fails for it.\n")[1].split("\n")[:3],
                          ["  driver s::late  run 41 of 150", "  driver s::bug_last  run 150 of 150",

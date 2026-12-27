@@ -1,9 +1,6 @@
 //! The API executable, HTTP connections and a dedicated copy of the migrated test database.
 //! Only the import pool goes through the commit proxy. The observer connects directly.
 
-#[path = "../../../bitmagnet-processor/tests/worker_pg/commit_proxy.rs"]
-#[allow(dead_code, reason = "only the commit gate is needed here")]
-mod commit_proxy;
 #[path = "../../../bitmagnet-program/tests/support/refusal.rs"]
 mod refusal;
 #[path = "../../../bitmagnet-queue/tests/rights/mod.rs"]
@@ -30,8 +27,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
-use super::{Database, TEMPLATE_URL};
-use commit_proxy::{CommitProxy, Fate, Held};
+use super::commit_proxy::{CommitProxy, Fate, Held};
+use super::{holding_commits, Database, TEMPLATE_URL};
 use support::{a_free_address, ask, get, Running};
 
 const WITHIN: Duration = Duration::from_secs(15);
@@ -187,15 +184,7 @@ fn start(reads: &Url, imports: &Url) -> Server {
 }
 
 async fn held_server(access: &Access) -> (Server, CommitProxy) {
-    let mut url = access.imports.clone();
-    let host = (url.host_str().unwrap(), url.port().unwrap_or(5432));
-    let postgres = tokio::net::lookup_host(host).await.unwrap().next().unwrap();
-    let proxy = CommitProxy::before(postgres).await;
-    url.set_ip_host(proxy.address.ip()).unwrap();
-    url.set_port(Some(proxy.address.port())).unwrap();
-    url.set_query(Some("sslmode=disable"));
-    url.query_pairs_mut()
-        .append_pair("application_name", &proxy.address.to_string());
+    let (url, proxy) = holding_commits(access.imports.clone()).await;
     (start(&access.reads, &url), proxy)
 }
 
@@ -409,6 +398,43 @@ async fn a_stop_finishes_the_group_and_names_the_next_line() -> Result<()> {
         );
         api.ends_with(0);
         effects(pool, &[1]).await;
+
+        // Someone corrected the source after the stop. Replaying line 1 would clear its date.
+        let updated = sqlx::query(
+            "UPDATE torrents_torrent_sources SET published_at = '2026-01-02T03:04:05Z' WHERE source = 'file'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        assert_eq!(updated.rows_affected(), 1);
+
+        let (_, from) = text.trim_end().rsplit_once(' ').unwrap();
+        let Server { api, http, .. } = start(&access.reads, &access.imports);
+        let response = Client::builder()
+            .no_proxy()
+            .timeout(WITHIN)
+            .build()
+            .unwrap()
+            .post(format!("http://{http}/import"))
+            .header("X-Import-From-Line", from)
+            .body(line(1) + &line(2))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.text().await.unwrap(), "import complete\n");
+        api.terminate();
+        api.ends_with(0);
+
+        let dated: Vec<i32> = sqlx::query_scalar(
+            "SELECT get_byte(info_hash, 19) FROM torrents_torrent_sources \
+             WHERE published_at = '2026-01-02T03:04:05Z'",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(dated, [1], "the resumed upload lost the later date");
+        effects(pool, &[1, 2]).await;
     })
     .await
 }

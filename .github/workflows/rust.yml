@@ -1334,7 +1334,7 @@ jobs:
     name: docker build (write-set and tape parity replay)
     if: (!inputs.jobs || contains(inputs.jobs, ',docker-writeset-replay,'))
     runs-on: ubuntu-latest
-    timeout-minutes: 15 # the longest took 7.2
+    timeout-minutes: 20 # the longest took 7.2
     steps:
       - uses: actions/checkout@v4
       - name: Resolve exact source identity

@@ -169,7 +169,14 @@ impl Driver {
             _ => panic!("{end} is no end of the model"),
         };
         let is_full = !self.has(&name, &node) && self.used() == ROOM;
-        if self.mistake == "full-forgets-the-new" && is_full {
+        // Only a lookup that needs a new rest can lose it. A find still has to be saved.
+        if self.mistake == "full-forgets-the-new"
+            && is_full
+            && matches!(
+                end,
+                DhtLookupEnd::Failed | DhtLookupEnd::Unreadable | DhtLookupEnd::Busy
+            )
+        {
             return true;
         }
         self.tried.ended(id(&name), addr(&node), end);
