@@ -93,16 +93,8 @@ type transition struct {
 func newTransition(t *testing.T) *transition {
 	t.Helper()
 
-	program := filepath.Join(t.TempDir(), "bitmagnet-schema-migrator")
-	output, err := exec.Command("go", "build", "-o", program, ".").CombinedOutput()
-	require.NoError(t, err, "%s", output)
-
-	dsn := databasetest.NewAt(t, "transition", schemamigrator.DownVersion)
-	db, err := sql.Open("pgx", dsn)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-
-	_, err = db.Exec(`
+	m := transitionAt(t, schemamigrator.DownVersion)
+	_, err := m.db.Exec(`
 		INSERT INTO torrents (info_hash, name, size, private, files_status, created_at, updated_at)
 		SELECT decode(lpad(to_hex(n), 40, '0'), 'hex'), 'torrent ' || n, n, false, 'no_info', now(), now()
 		FROM generate_series(1, 200) AS n;
@@ -119,6 +111,22 @@ func newTransition(t *testing.T) *transition {
 		FROM torrents, unnest(enum_range(NULL::queue_job_status)) AS status
 		WHERE status <> 'retry';`)
 	require.NoError(t, err)
+
+	return m
+}
+
+// transitionAt builds the command and an empty database at the given migration.
+func transitionAt(t *testing.T, version int64) *transition {
+	t.Helper()
+
+	program := filepath.Join(t.TempDir(), "bitmagnet-schema-migrator")
+	output, err := exec.Command("go", "build", "-o", program, ".").CombinedOutput()
+	require.NoError(t, err, "%s", output)
+
+	dsn := databasetest.NewAt(t, "transition", version)
+	db, err := sql.Open("pgx", dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
 
 	// A killed program can't tell PostgreSQL to stop. This makes PostgreSQL look.
 	config, err := url.Parse(dsn)
