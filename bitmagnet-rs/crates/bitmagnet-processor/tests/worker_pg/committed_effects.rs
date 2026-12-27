@@ -664,13 +664,8 @@ async fn stop_during_split(run: &str, hashes: &[&str], at: Stop) -> Result<Seen,
     let committed = at != Stop::Insert;
     let status = after_stop(&stage.recorder, &parent, hashes, committed).await?;
     worker_loop::split_exit(replied, &status)?;
-    let good: BTreeSet<_> = hashes
-        .iter()
-        .copied()
-        .filter(|hash| *hash != HASH_UNKNOWN)
-        .map(SpecTrace::label)
-        .collect();
-    let count = good.len() + 1;
+    let distinct: BTreeSet<_> = hashes.iter().copied().collect();
+    let count = distinct.len();
     // Undone are the inserts of one statement. The settle would come after them.
     let (commits, undone, state) = if committed {
         (1, 0, "processed")
@@ -684,11 +679,12 @@ async fn stop_during_split(run: &str, hashes: &[&str], at: Stop) -> Result<Seen,
         ));
     }
     let played = stage.play_out().await;
-    let expected = if committed {
-        &["enqueue", "split_or_fail", "polled"][..]
-    } else {
-        &["enqueue", "crash", "polled", "split_or_fail", "polled"][..]
-    };
+    // Two new rows could also come from a carve. The recorder leaves the
+    // action unnamed then. Check the actual writes for both sizes.
+    let action = if count == 2 { "?" } else { "split_or_fail" };
+    let whole = ["enqueue", action, "polled"];
+    let retry = ["enqueue", "crash", "polled", action, "polled"];
+    let expected: &[&str] = if committed { &whole } else { &retry };
     let actions = steps(&played.recording);
     if !actions
         .get(..expected.len())
@@ -697,6 +693,15 @@ async fn stop_during_split(run: &str, hashes: &[&str], at: Stop) -> Result<Seen,
         return Err(Refusal::new(
             "the next worker did not carry on",
             format!("{actions:?}"),
+        ));
+    }
+    let split = &played.history.commits[1];
+    let mut wanted: Vec<_> = distinct.iter().copied().map(child_row).collect();
+    wanted.sort_by_key(|row| row["fingerprint"].to_string());
+    if split.author != WORKER || split.writes.len() != count + 1 || added_jobs(split) != wanted {
+        return Err(Refusal::new(
+            "the parent and all its children must commit together",
+            format!("{split:?}"),
         ));
     }
     let verdict = COMMITS.read(&played.recording);
@@ -708,6 +713,11 @@ async fn stop_during_split(run: &str, hashes: &[&str], at: Stop) -> Result<Seen,
         .iter()
         .filter(|job| job.torrents.len() == 1)
         .count();
+    let good: BTreeSet<_> = distinct
+        .into_iter()
+        .filter(|hash| *hash != HASH_UNKNOWN)
+        .map(SpecTrace::label)
+        .collect();
     let end = played
         .recording
         .end
