@@ -302,16 +302,8 @@ fn defaults_constants_and_system_clock_are_sound() {
 #[test]
 fn a_hash_goes_on_for_what_the_database_lacks_of_it() {
     // It is 1,000 now, and counts are good for 100. Up to 100 files are saved.
-    let (worker, _stats) = DhtInfoHashTriageWorker::with_config(
-        dht_info_hash_triage_channel(NonZeroUsize::MIN).1,
-        dht_get_peers_channel().0,
-        dht_scrape_channel().0,
-        ScriptFilter::new([]),
-        ScriptLookup::new([]),
-        FixedClock::new(1_000),
-        config(1),
-    );
-    let lacks = |row: DhtTorrentTriageRow| worker.triage.lacks(Some(&row));
+    let policy = config(1);
+    let lacks = |row: DhtTorrentTriageRow| policy.lacks(Some(&row), || 1_000);
     let with_files = |status, count| row(1, status, count, Some(4), Some(5), 1_000);
     let with_counts = |seeders, leechers, updated_at| {
         row(
@@ -324,7 +316,10 @@ fn a_hash_goes_on_for_what_the_database_lacks_of_it() {
         )
     };
 
-    assert_eq!(worker.triage.lacks(None), Some(Lacks::Torrent));
+    assert_eq!(
+        policy.lacks(None, || panic!("no counts to date")),
+        Some(Lacks::Torrent)
+    );
     assert_eq!(
         lacks(with_files(FilesStatus::NoInfo, Some(3))),
         Some(Lacks::Files)

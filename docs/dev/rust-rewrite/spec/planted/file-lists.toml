@@ -68,7 +68,7 @@ caught_by = [
 name = "the triage has a limit of its own"
 file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
 edits = [
-  { old = "keeps_file_list(count, self.config.save_files_threshold)", new = "count < self.config.save_files_threshold" },
+  { old = "keeps_file_list(count, self.save_files_threshold)", new = "count < self.save_files_threshold" },
 ]
 caught_by = [
   { program = "crate", test = "info_hash_triage::tests::first_duplicate_filter_lookup_and_lazy_decision_matrix_are_exact", message = "192.0.2.2:7002 }] right: [DhtInfoHashTriageRequest" },
