@@ -594,6 +594,8 @@ mod parity_tests;
 
 #[cfg(test)]
 mod tests {
+    mod rescrape_histories;
+
     use std::collections::VecDeque;
     use std::future::pending;
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
