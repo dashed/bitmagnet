@@ -2149,6 +2149,7 @@ test program_pg::a_stop_waits_for_a_request_that_takes_nearly_its_whole_limit  o
 # Go's crawler and ours, as whole programs, on the same made-up DHT.
 test whole_crawler::both_crawlers_save_the_same_torrents                        ok
 test whole_crawler::generated::both_crawlers_save_the_same_of_generated_worlds  ok
+test whole_crawler::replies::what_a_missing_commit_reply_means                  ok
 test whole_crawler::restarts::what_a_crawler_says_it_saved_outlives_it          ok
 generated whole_crawler  passed 1 tests, seed 20261225
     reached a commit that is rolled back; a commit whose reply is lost; a hash from two nodes
