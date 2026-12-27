@@ -46,7 +46,7 @@ guarantees = ["commit-outcome"]
 name = "A batch that is saved in parts"
 owner = "bitmagnet-rs/crates/bitmagnet-db/src/save_in_parts.rs"
 rules_out = "One bad item that costs the others, a batch given up because the database was busy, one that may be saved and is counted as refused, an item that ends twice or never"
-state = "Both crawler writers use this operation. The command line and `POST /import` share the importer that uses it. `bitmagnet-save-tries` decides what follows each attempt. CI checks theorems about its translation into Lean in [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). `save_error.rs` interprets database errors."
+state = "Both crawler writers use this operation. The command line and `POST /import` share the importer that uses it. `bitmagnet-save-tries` decides what follows each attempt. Its successful answer covers the part. The crawler accounts separately for blocked torrents and sources without a torrent. CI checks theorems about its translation into Lean in [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). `save_error.rs` interprets database errors."
 next = "Model a valid line held past the save deadline in the importer."
 guarantees = ["crawler-save", "import-saves"]
 
@@ -813,7 +813,7 @@ programs = ["bitmagnet-dht-crawler-app"]
 levels = [1, 2, 3]
 evidence = ["model crawler_save::*", "driver crawler_save::*", "generated crawler_saves", "generated crawler_rows"]
 bounds = "Two torrents and up to three batches in the model, so a batch is halved once. The generated runs have batches of up to 180 torrents."
-missing = "For level 5, that function and the proof about it."
+missing = "The proof of the retry loop assumes an honest answer for the part. It does not prove which items the writer left out or which rows and jobs committed."
 change = "What the writer does after each answer of the database becomes a function without a database and without a clock, in a crate of its own."
 technique = "The answers are: saved, busy, refused, too much at once, failed for another reason, and unknown. The function says whether to try again, to halve the batch, to give up or that it is done. Aeneas translates it, and Lean proves it. **What PostgreSQL does stays at level 3**: Spock drives the real writer beside jobs that wait and run, and Ephyra compares it with Go."
 accept = "Theorems for batches of every size and answers in every order: a torrent counts as saved only after an answer that says so, one whose commit was not heard is never reported as not saved, none is forgotten when a batch is halved, and it comes to an end. The writer decides nothing by itself. `INSERT INTO queue_jobs` is left in one file of the workspace."
