@@ -1200,3 +1200,5 @@ async fn the_web_app_changes_what_it_means_to() -> Result<()> {
 
 #[path = "changes_pg/imports.rs"]
 mod imports;
+#[path = "changes_pg/tags.rs"]
+mod tags;
