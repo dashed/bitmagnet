@@ -17,7 +17,8 @@
 //! only exception: Go ignores the deletions of a job that classifies no torrent.
 //!
 //! [`handoff`]'s driver instead runs the two workers on one queue. It
-//! builds them from this checkout with Go, Cargo and jq.
+//! builds them from this checkout with Go, Cargo and jq. Replay of the
+//! recorded handoff also needs Everystate 0.4.6.
 //!
 //! Needs the Go oracle and a PostgreSQL server, where Go creates the databases:
 //!

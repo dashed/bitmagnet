@@ -1,5 +1,8 @@
 //! Two successive jobs on one queue, through a handoff and back.
 
+mod trace;
+
+use std::collections::BTreeMap;
 use std::process::Command;
 use std::time::Duration;
 
@@ -136,7 +139,12 @@ impl Walk<'_> {
         self.step("tick", json!([]), None)
     }
 
-    fn handoff(mut self, first: i32, late: i32, standby: bool) -> Result<Seen, Refusal> {
+    fn handoff(
+        mut self,
+        first: i32,
+        late: i32,
+        standby: bool,
+    ) -> Result<(Seen, Recording), Refusal> {
         let initial = self.observe(json!({"op":"reset"}))?;
         self.trace.lines.push(json!({"state":initial}).to_string());
 
@@ -153,12 +161,13 @@ impl Walk<'_> {
         self.go(None)?;
         self.tick()?;
         self.go(None)?;
-        self.rust((first <= 20).then_some("j1"))?;
-        if first <= 20 {
+        let beside = rank(first) <= 1;
+        self.rust(beside.then_some("j1"))?;
+        if beside {
             self.step("rust_finishes", json!([true]), None)?;
         }
         self.step("switch_rust", json!(["Sole"]), None)?;
-        if first > 20 {
+        if !beside {
             self.rust(Some("j1"))?;
             self.step("rust_finishes", json!([true]), None)?;
         }
@@ -216,7 +225,12 @@ impl Walk<'_> {
                 end,
             ));
         }
-        Ok(self.seen)
+        // A conforming prefix could end before the two empty polls.
+        let lines = 36 + usize::from(!beside) + usize::from(standby);
+        assert_eq!(self.trace.lines.len(), lines);
+        trace::check(&self.trace)?;
+        self.seen.mark(true, "replayed by Everystate");
+        Ok((self.seen, self.trace))
     }
 }
 
@@ -245,8 +259,9 @@ fn both_workers_observe_the_priority_bound_through_a_handoff() {
         gens::pick_from(LATE.to_vec()),
         gens::bool(),
     );
+    let mut examples = BTreeMap::new();
     let report = run(&config, inputs, |(first, late, standby)| {
-        Walk {
+        let (seen, recorded) = Walk {
             driver: &mut driver,
             checker: &mut checker,
             priorities: vec![],
@@ -256,13 +271,22 @@ fn both_workers_observe_the_priority_bound_through_a_handoff() {
                 end: None,
             },
         }
-        .handoff(first, late, standby)
+        .handoff(first, late, standby)?;
+        if matches!(first, 20 | 21) {
+            examples.entry(first).or_insert(recorded);
+        }
+        Ok(seen)
     });
     driver.finish().expect("the workers stopped and cleaned up");
     assert_seen(&report, FIRST.map(|p| (format!("first priority {p}"), 1)));
     assert_seen(&report, LATE.map(|p| (format!("late priority {p}"), 1)));
     assert_seen(
         &report,
-        [("active Go claimed", 1), ("standby Go claimed", 1)],
+        [
+            ("active Go claimed", 1),
+            ("standby Go claimed", 1),
+            ("replayed by Everystate", 64),
+        ],
     );
+    trace::controls(&mut checker, &examples[&20], &examples[&21]);
 }
