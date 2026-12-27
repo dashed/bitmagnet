@@ -5,6 +5,7 @@ package queue
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -32,9 +33,11 @@ func (a pageAnswers) Run(
 		return classification.Result{}, fmt.Errorf("unexpected torrent %s", torrent.InfoHash)
 	}
 
+	tag := strings.ReplaceAll(kind.String(), "_", "-")
+
 	return classification.Result{
 		ContentAttributes: classification.ContentAttributes{ContentType: model.NewNullContentType(kind)},
-		Tags:              map[string]struct{}{kind.String(): {}, "shared": {}},
+		Tags:              map[string]struct{}{tag: {}, "shared": {}},
 	}, nil
 }
 
@@ -97,7 +100,7 @@ func TestAPageKeepsTheEditsOfEachTorrentTogether(t *testing.T) {
 
 	before := a + ":ebook:?:?," + a + ":movie:?:?," + z + ":ebook:?:?"
 	check(before, a+":user")
-	require.NoError(t, b.db.Exec("ALTER TABLE torrent_tags ADD CONSTRAINT refuse_tv CHECK (name <> 'tv_show')").Error)
+	require.NoError(t, b.db.Exec("ALTER TABLE torrent_tags ADD CONSTRAINT refuse_tv CHECK (name <> 'tv-show')").Error)
 	require.ErrorContains(t, handler.Exec(ctx, work, page), "refuse_tv")
 	check(before, a+":user")
 	require.NoError(t, b.db.Exec("ALTER TABLE torrent_tags DROP CONSTRAINT refuse_tv").Error)
@@ -105,6 +108,6 @@ func TestAPageKeepsTheEditsOfEachTorrentTogether(t *testing.T) {
 	// Replaying the same page also exercises tags that already exist.
 	for range 2 {
 		require.NoError(t, handler.Exec(ctx, work, page))
-		check(a+":movie:?:?,"+z+":tv_show:?:?", a+":movie,"+a+":shared,"+a+":user,"+z+":shared,"+z+":tv_show")
+		check(a+":movie:?:?,"+z+":tv_show:?:?", a+":movie,"+a+":shared,"+a+":user,"+z+":shared,"+z+":tv-show")
 	}
 }
