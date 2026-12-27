@@ -453,6 +453,7 @@ class GitHub:
     def __init__(self):
         self.known, self.records, self.suites, self.shown = {}, {}, {}, {}
         self.missing_lists = set()
+        self.missing_details = False
         self.survey, self.references, self.expiries = set(), set(), []
 
     def overview(self, commits):
@@ -519,6 +520,8 @@ class GitHub:
             it["conclusion"] = "timed_out"
 
     def record(self, check):
+        if not self.records[check]:
+            self.missing_details = True
         return self.records[check]
 
     def with_status(self, commits):
@@ -567,6 +570,9 @@ class GitHub:
             suites = {run["check_suite_id"] for run in runs if run["path"] in expected}
             runs = [run for run in runs if run["path"] in expected]
             checks = [check for check in checks if check["check_suite"]["id"] in suites]
+        known = {check["check_suite"]["id"] for check in checks}
+        if any(run["check_suite_id"] not in known for run in runs):
+            self.missing_details = True
         return list(judge(commit, event, expected, runs, checks, self.record, self.has_status,
                           lambda run, checks: self.compare(commit, run, checks)))
 
@@ -871,10 +877,11 @@ def last_seen(status):
 
 def write_status(said, commit, commits, previous=None):
     said.missing_lists.clear()
+    said.missing_details = False
     said.references.clear()
     said.expiries.clear()
     if text := waits_for(said.look(commit)):
-        return say(commit, "pending", text)
+        return say(commit, "pending", text, previous=previous)
     if commit in commits:
         wrong = judge_line(commit, commits, lambda at, paths, only: said.judge(at, "push", paths, only))
     else:
@@ -887,7 +894,7 @@ def write_status(said, commit, commits, previous=None):
     # A job can still be waiting inside a completed suite. It and its list can arrive without a suite change.
     if said.missing_lists:
         seen += "-lists"
-    elif any(kind == "waiting" for kind, _ in wrong):
+    elif any(kind == "waiting" or kind == "missing" and said.missing_details for kind, _ in wrong):
         seen += "-waiting"
     else:
         # A previous commit that justifies skipped jobs can lose its status. A test list can expire.
@@ -901,10 +908,7 @@ def write_status(said, commit, commits, previous=None):
     else:
         more = f" (and {len(order) - 1} more)" if len(order) > 1 else ""
         text = f"{order[0][:139 - len(more)]}{more}" if order else "all that it needs has passed"
-    if previous and (previous.get("state"), previous.get("description"), last_seen(previous)) == (
-            state.upper(), text, seen):
-        return 0
-    return say(commit, state, text, seen)
+    return say(commit, state, text, seen, previous)
 
 
 def write_what_has_changed():
@@ -933,9 +937,7 @@ def write_if_changed(said, commit, commits, status):
     if not its_own(suites):
         return
     if text := waits_for(said.glance(commit)):
-        if (status.get("state"), status.get("description")) != ("PENDING", text):
-            say(commit, "pending", text)
-        return
+        return say(commit, "pending", text, previous=status)
     seen, *conditions = last_seen(status).split("~")
     if (seen != state_seen(suites, commit in commits[1:], status.get("state"))
             or any(not current(said, condition) for condition in conditions)):
@@ -957,8 +959,11 @@ def state_of(wrong, in_the_middle):
     return "failure" if "failed" in kinds or not in_the_middle and "waiting" not in kinds else "pending"
 
 
-def say(commit, state, text, seen=""):
+def say(commit, state, text, seen="", previous=None):
     """`seen` is what this is about. It is empty as long as something runs."""
+    if previous and (previous.get("state"), previous.get("description"), last_seen(previous)) == (
+            state.upper(), text, seen):
+        return 0
     link = f"https://github.com/{GITHUB.partition('/')[2]}/commit/{commit}/checks#{seen}"
     github(f"statuses/{commit}", "-f", f"state={state}", "-f", f"context={NAME}", "-f", f"description={text}",
            "-f", f"target_url={link}")

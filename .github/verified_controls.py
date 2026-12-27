@@ -1169,6 +1169,10 @@ def control_queue(folder):
         it.end(head, None)
         yield "it runs again", {"head": "pending"}
         yield "it still runs", {}
+        it.end(head, "SUCCESS")
+        it.before = lambda commit: commit == it.head and it.end(head, None)
+        yield "it runs again between the overview and the details", {}
+        it.before = lambda _: None
         it.end(head, "FAILURE")
         yield "it has failed", {"head": "failure"}
         it.end(head, None), it.end(head, "SUCCESS")
@@ -1271,9 +1275,12 @@ def control_delayed_list(it):
     checks = it.suites[it.head][-1]["checkRuns"]
     checks["nodes"] = [dict(checks["nodes"][0], name=job, id=i) for i, job in enumerate(("test", "pg"), 1)]
     checks["totalCount"] = 2
-    visible, asked = [], []
+    visible, asked, notices = [], [], []
 
     def answers(*words):
+        if f"suite={it.suites[it.head][-1]['id']}" in words and notices:
+            seen = dict(decider, annotations={"nodes": notices})
+            return [{"data": {"node": {"checkRuns": {"nodes": [seen]}}}}]
         if "/artifacts?" in words[-1]:
             asked.append(words[-1])
             return [{"artifacts": visible, "total_count": len(visible)}]
@@ -1281,6 +1288,16 @@ def control_delayed_list(it):
 
     with (patch.object(verified, "answers", answers), patch.object(verified, "zipped", str.upper),
           patch.object(verified, "everywhere", return_value=[]) as compare):
+        # First no jobs, then the job that decides what to skip, without its notice.
+        jobs = checks["nodes"]
+        checks.update(nodes=[], totalCount=0)
+        if (found := it.run())[0].get("head") != "failure" or found[2] != 0 or asked or compare.called:
+            yield f"no job details yet: found {found}"
+        decider = dict(jobs[0], name="which images have changed", id=3)
+        checks.update(nodes=[decider, *jobs], totalCount=3)
+        if (found := it.run())[0].get("head") != "failure" or found[2] != 0 or asked or compare.called:
+            yield f"the reason for skipping has not arrived: found {found}"
+        notices.append({"title": verified.RECORD, "message": '{"jobs": [], "since": null}'})
         job = checks["nodes"][-1]
         job.update(status="QUEUED", conclusion=None)
         if (found := it.run())[0].get("head") != "pending" or found[2] != 0 or asked or compare.called:
