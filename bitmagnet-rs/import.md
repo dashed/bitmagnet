@@ -111,11 +111,18 @@ queued jobs stay in place.
 
 ## Resume or switch off
 
-After a disconnect, complete lines can still be saved. If the answer says `go on from line N`,
-review any unknown lines first. Later lines may already have committed too. To resume at N, send
-the original file with `--from-line N` on `save` or the HTTP header `X-Import-From-Line: N`.
-Lines start at 1 and include blank lines. The server keeps no cursor. Earlier refusals still
-need attention.
+After a disconnect, complete lines can still be saved. A progress count cannot tell you where to
+resume. `go on from line N` gives the first line still waiting to be saved or with an unknown
+outcome. If there is no such line, N is the next input line. With separate commits, line 1 can
+have an unknown outcome even though line 2 was saved.
+
+Review uncertain outcomes and earlier refusals before retrying. A matching row may predate this
+upload. Another writer may since have changed a hint or deleted a torrent.
+
+- To retry selected records, copy them into a new file and start at line 1.
+- To replay everything from N onward, send the original file with `--from-line N` on `save` or
+  the HTTP header `X-Import-From-Line: N`. Lines start at 1 and include blank lines. The server
+  keeps no cursor.
 
 To turn off HTTP imports, stop new uploads and let current ones finish. Remove
 `BITMAGNET_API_IMPORT_POSTGRES_DSN` and any `--import-postgres-dsn` argument, then restart the API.
