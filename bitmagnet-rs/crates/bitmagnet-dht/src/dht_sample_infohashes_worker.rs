@@ -1,5 +1,5 @@
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::panic::resume_unwind;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -12,9 +12,9 @@ use crate::dht_discovered_node_scheduler::DhtDiscoveredNodeSampleInfoHashesWork;
 use crate::dht_runtime::DhtQuestionOutcome;
 use crate::{
     DhtAsked, DhtCrawlerTarget, DhtDiscoveredNodeSampleInfoHashesReceiver, DhtDiscoveryOffer,
-    DhtDiscoverySender, DhtInfoHashDeduper, DhtInfoHashTriageInput, DhtInfoHashTriageRequest,
-    DhtRuntimeClient, Id20, KTable, KTableCommand, KTableNodeOption, RoutingNode,
-    SampleInfoHashesResult,
+    DhtDiscoverySender, DhtInfoHashTriageInput, DhtInfoHashTriageRequest, DhtRuntimeClient,
+    DhtTriedInfoHashes, DhtWhichHashesRest, Id20, KTable, KTableCommand, KTableNodeOption,
+    RoutingNode, SampleInfoHashesResult,
 };
 
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(100).unwrap();
@@ -26,16 +26,19 @@ const RECURSIVE_FANOUT_TIMEOUT: Duration = Duration::from_secs(1);
 /// it can be asked for a sample again after a minute if there were new ones.
 const MOST_NEW_HASHES: usize = 20;
 
-/// Concurrency bound for accepted `sample_infohashes` work.
+/// Concurrency bound for accepted `sample_infohashes` work, and which hashes rest after a lookup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DhtSampleInfoHashesWorkerConfig {
     pub max_inflight: NonZeroUsize,
+    /// Without it, no hash rests.
+    pub rest_failed_hashes: Option<DhtWhichHashesRest>,
 }
 
 impl Default for DhtSampleInfoHashesWorkerConfig {
     fn default() -> Self {
         Self {
             max_inflight: DEFAULT_MAX_INFLIGHT,
+            rest_failed_hashes: None,
         }
     }
 }
@@ -192,12 +195,12 @@ impl DhtSampleInfoHashesWorkerStatsHandle {
 pub struct DhtSampleInfoHashesWorker {
     client: DhtRuntimeClient,
     target: DhtCrawlerTarget,
-    deduper: DhtInfoHashDeduper,
+    tried: DhtTriedInfoHashes,
     core: DhtSampleInfoHashesWorkerCore,
 }
 
 impl DhtSampleInfoHashesWorker {
-    /// Construct the fixed hundred-task worker with one fresh stable deduper.
+    /// Construct the fixed hundred-task worker, which has tried no hash yet.
     pub fn new(
         input: DhtDiscoveredNodeSampleInfoHashesReceiver,
         client: DhtRuntimeClient,
@@ -232,7 +235,7 @@ impl DhtSampleInfoHashesWorker {
             Self {
                 client,
                 target,
-                deduper: DhtInfoHashDeduper::new(),
+                tried: DhtTriedInfoHashes::new(config.rest_failed_hashes),
                 core: DhtSampleInfoHashesWorkerCore::new(
                     input,
                     table,
@@ -246,14 +249,15 @@ impl DhtSampleInfoHashesWorker {
         )
     }
 
-    pub(crate) fn tried_info_hashes(&self) -> DhtInfoHashDeduper {
-        self.deduper.clone()
+    pub(crate) fn tried_info_hashes(&self) -> DhtTriedInfoHashes {
+        self.tried.clone()
     }
 
     #[cfg(test)]
-    pub(crate) const fn config_for_test(&self) -> DhtSampleInfoHashesWorkerConfig {
+    pub(crate) fn config_for_test(&self) -> DhtSampleInfoHashesWorkerConfig {
         DhtSampleInfoHashesWorkerConfig {
             max_inflight: self.core.max_inflight,
+            rest_failed_hashes: self.tried.which_for_test(),
         }
     }
 
@@ -268,7 +272,7 @@ impl DhtSampleInfoHashesWorker {
     {
         let client = self.client.clone();
         let target = self.target.clone();
-        let deduper = self.deduper.clone();
+        let tried = self.tried.clone();
         self.core
             .run_with(
                 shutdown,
@@ -277,7 +281,7 @@ impl DhtSampleInfoHashesWorker {
                     let client = client.clone();
                     async move { client.sample_infohashes(remote, target).await }
                 },
-                move |info_hash| deduper.test_and_add(info_hash),
+                move |info_hash, sender| tried.goes_on(info_hash, sender),
                 Instant::now,
                 || tokio::time::Instant::now() + RECURSIVE_FANOUT_TIMEOUT,
                 |_, _| {},
@@ -324,12 +328,12 @@ impl DhtSampleInfoHashesWorkerCore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn run_with<F, T, Q, QF, D, N, FD, BT, BR>(
+    async fn run_with<F, T, Q, QF, G, N, FD, BT, BR>(
         &mut self,
         shutdown: F,
         target_snapshot: T,
         query: Q,
-        dedup: D,
+        goes_on: G,
         now: N,
         fanout_deadline: FD,
         before_triage_send: BT,
@@ -340,7 +344,7 @@ impl DhtSampleInfoHashesWorkerCore {
         T: Fn() -> Id20 + Clone + Send + Sync + 'static,
         Q: Fn(SocketAddr, Id20) -> QF + Clone + Send + Sync + 'static,
         QF: Future<Output: DhtQuestionOutcome<Answer = SampleInfoHashesResult>> + Send + 'static,
-        D: Fn(Id20) -> bool + Clone + Send + Sync + 'static,
+        G: Fn(Id20, IpAddr) -> bool + Clone + Send + Sync + 'static,
         N: Fn() -> Instant + Clone + Send + Sync + 'static,
         FD: Fn() -> tokio::time::Instant + Clone + Send + Sync + 'static,
         BT: Fn(usize, &DhtInfoHashTriageRequest) + Clone + Send + Sync + 'static,
@@ -385,7 +389,7 @@ impl DhtSampleInfoHashesWorkerCore {
                     let stats = self.stats.clone();
                     let target_snapshot = target_snapshot.clone();
                     let query = query.clone();
-                    let dedup = dedup.clone();
+                    let goes_on = goes_on.clone();
                     let now = now.clone();
                     let fanout_deadline = fanout_deadline.clone();
                     let before_triage_send = before_triage_send.clone();
@@ -405,7 +409,7 @@ impl DhtSampleInfoHashesWorkerCore {
                             shutdown_in_progress,
                             target_snapshot,
                             query,
-                            dedup,
+                            goes_on,
                             now,
                             fanout_deadline,
                             before_triage_send,
@@ -576,7 +580,7 @@ impl Drop for RecursiveFanoutGuard {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn finish_sample_work<T, Q, QF, D, N, FD, BT, BR>(
+async fn finish_sample_work<T, Q, QF, G, N, FD, BT, BR>(
     work: DhtDiscoveredNodeSampleInfoHashesWork,
     table: &KTable,
     triage: &DhtInfoHashTriageInput,
@@ -587,7 +591,7 @@ async fn finish_sample_work<T, Q, QF, D, N, FD, BT, BR>(
     shutdown_in_progress: Arc<AtomicBool>,
     target_snapshot: T,
     query: Q,
-    dedup: D,
+    goes_on: G,
     now: N,
     fanout_deadline: FD,
     before_triage_send: BT,
@@ -596,7 +600,7 @@ async fn finish_sample_work<T, Q, QF, D, N, FD, BT, BR>(
     T: Fn() -> Id20,
     Q: Fn(SocketAddr, Id20) -> QF,
     QF: Future<Output: DhtQuestionOutcome<Answer = SampleInfoHashesResult>>,
-    D: Fn(Id20) -> bool,
+    G: Fn(Id20, IpAddr) -> bool,
     N: Fn() -> Instant,
     FD: Fn() -> tokio::time::Instant,
     BT: Fn(usize, &DhtInfoHashTriageRequest),
@@ -641,23 +645,20 @@ async fn finish_sample_work<T, Q, QF, D, N, FD, BT, BR>(
 
     let samples = samples.unwrap_or_default();
     add_saturating(&stats.inner.sample_hashes_returned, samples.len());
-    let mut novel = Vec::new();
     // The client has put them in a random order.
     let mut samples = samples.into_iter();
-    for info_hash in samples.by_ref() {
-        if dedup(info_hash) {
-            increment_saturating(&stats.inner.sample_hashes_suppressed);
-        } else {
+    let novel = choose(&mut samples, MOST_NEW_HASHES, |info_hash| {
+        if goes_on(info_hash, work.sample_addr().ip()) {
             increment_saturating(&stats.inner.sample_hashes_novel);
-            novel.push(DhtInfoHashTriageRequest {
+            Some(DhtInfoHashTriageRequest {
                 info_hash,
                 source_node_addr: work.sample_addr(),
-            });
-            if novel.len() == MOST_NEW_HASHES {
-                break;
-            }
+            })
+        } else {
+            increment_saturating(&stats.inner.sample_hashes_suppressed);
+            None
         }
-    }
+    });
     add_saturating(&stats.inner.sample_hashes_left_out, samples.len());
 
     let novel_count = novel.len();
@@ -741,6 +742,15 @@ async fn finish_sample_work<T, Q, QF, D, N, FD, BT, BR>(
     increment_saturating(&stats.inner.tasks_completed);
 }
 
+/// Goes through a sample until so many of its hashes go on. The others are not even looked at.
+pub(crate) fn choose<T>(
+    samples: &mut impl Iterator<Item = Id20>,
+    most: usize,
+    goes_on: impl FnMut(Id20) -> Option<T>,
+) -> Vec<T> {
+    samples.filter_map(goes_on).take(most).collect()
+}
+
 fn effective_interval_duration_ns(raw_interval: i64, novel_count: usize) -> i64 {
     let effective = if novel_count > 0 && raw_interval > LONG_INTERVAL_THRESHOLD_SECONDS {
         ACTIVE_DISCOVERY_INTERVAL_SECONDS
@@ -750,7 +760,7 @@ fn effective_interval_duration_ns(raw_interval: i64, novel_count: usize) -> i64 
     effective.wrapping_mul(NANOS_PER_SECOND)
 }
 
-fn next_sample_at(now: Instant, raw_interval: i64, novel_count: usize) -> Instant {
+pub(crate) fn next_sample_at(now: Instant, raw_interval: i64, novel_count: usize) -> Instant {
     let duration_ns = effective_interval_duration_ns(raw_interval, novel_count);
     if duration_ns >= 0 {
         saturating_add_duration(now, Duration::from_nanos(duration_ns as u64))
@@ -1086,7 +1096,7 @@ mod tests {
                 ready(()),
                 || id(9),
                 |_, _| ready(Err::<SampleInfoHashesResult, ()>(())),
-                |_| false,
+                |_, _| true,
                 Instant::now,
                 || tokio::time::Instant::now() + Duration::from_secs(60),
                 |_, _| {},
@@ -1128,7 +1138,7 @@ mod tests {
                 pending(),
                 || id(9),
                 |_, _| ready(Err::<SampleInfoHashesResult, ()>(())),
-                |_| false,
+                |_, _| true,
                 Instant::now,
                 || tokio::time::Instant::now() + Duration::from_secs(60),
                 |_, _| {},
@@ -1173,7 +1183,7 @@ mod tests {
                 assert_eq!(target, id(44));
                 ready(Err::<SampleInfoHashesResult, ()>(()))
             },
-            |_| panic!("query error reached deduper"),
+            |_, _| panic!("query error reached the hashes"),
             Instant::now,
             || tokio::time::Instant::now() + Duration::from_secs(60),
             |_, _| {},
@@ -1217,7 +1227,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             || id(44),
             |_, _| ready(DhtAsked::<SampleInfoHashesResult>::NotSent),
-            |_| panic!("there is no sample"),
+            |_, _| panic!("there is no sample"),
             Instant::now,
             || tokio::time::Instant::now() + Duration::from_secs(60),
             |_, _| {},
@@ -1283,9 +1293,9 @@ mod tests {
                 Arc::new(AtomicBool::new(false)),
                 || id(90),
                 move |_, _| ready(DhtAsked::<_, ()>::Answer(answer.clone())),
-                move |info_hash| {
+                move |info_hash, _| {
                     asks.fetch_add(1, Ordering::SeqCst);
-                    is_known(info_hash)
+                    !is_known(info_hash)
                 },
                 Instant::now,
                 || tokio::time::Instant::now() + Duration::from_secs(60),
@@ -1355,11 +1365,11 @@ mod tests {
                     301,
                 )))
             },
-            move |info_hash| {
+            move |info_hash, _| {
                 dedup_order_clone.lock().unwrap().push(info_hash);
                 let next_port = 1007 + dedup_order_clone.lock().unwrap().len() as u16;
                 dedup_table.put_node(node(5, next_port));
-                dedup_results_clone.lock().unwrap().pop_front().unwrap()
+                !dedup_results_clone.lock().unwrap().pop_front().unwrap()
             },
             move || base,
             move || {
@@ -1446,7 +1456,7 @@ mod tests {
                     interval: 10,
                 }))
             },
-            |_| panic!("absent samples reached deduper"),
+            |_, _| panic!("absent samples reached the hashes"),
             move || base,
             move || {
                 deadline_calls_clone.fetch_add(1, Ordering::SeqCst);
@@ -1508,7 +1518,7 @@ mod tests {
                     10,
                 )))
             },
-            |_| false,
+            |_, _| true,
             Instant::now,
             || tokio::time::Instant::now() + Duration::from_secs(60),
             |_, _| {},
@@ -1551,7 +1561,7 @@ mod tests {
                     1,
                 )))
             },
-            |_| false,
+            |_, _| true,
             Instant::now,
             || tokio::time::Instant::now() + Duration::from_secs(60),
             |_, _| {},
@@ -1600,7 +1610,7 @@ mod tests {
                     1,
                 )))
             },
-            |_| false,
+            |_, _| true,
             move || now,
             move || {
                 deadline_calls_clone.fetch_add(1, Ordering::SeqCst);
@@ -1645,7 +1655,7 @@ mod tests {
                 },
                 || id(99),
                 |_, _| ready(Ok::<_, ()>(response([id(50), id(51)], [], 0, 1))),
-                |_| false,
+                |_, _| true,
                 Instant::now,
                 || tokio::time::Instant::now() + Duration::from_secs(60),
                 move |index, _| {
@@ -1704,7 +1714,7 @@ mod tests {
                     assert_eq!(target, id(99));
                     ready(Ok::<_, ()>(response([], [], 0, 1)))
                 },
-                |_| false,
+                |_, _| true,
                 Instant::now,
                 || tokio::time::Instant::now() + Duration::from_secs(60),
                 |_, _| {},
@@ -1750,7 +1760,7 @@ mod tests {
                         1,
                     )))
                 },
-                |_| false,
+                |_, _| true,
                 Instant::now,
                 || tokio::time::Instant::now() + Duration::from_secs(60),
                 |_, _| {},
@@ -1812,7 +1822,7 @@ mod tests {
                     }
                     pending::<Result<SampleInfoHashesResult, ()>>()
                 },
-                |_| false,
+                |_, _| true,
                 Instant::now,
                 || tokio::time::Instant::now() + Duration::from_secs(60),
                 |_, _| {},
@@ -1857,7 +1867,7 @@ mod tests {
                 let receiver = result_rx.lock().unwrap().take().unwrap();
                 async move { receiver.await.unwrap() }
             },
-            |_| false,
+            |_, _| true,
             Instant::now,
             || tokio::time::Instant::now() + Duration::from_secs(60),
             |_, _| {},
@@ -1914,7 +1924,7 @@ mod tests {
                         drops: Arc::clone(&query_drops),
                     }
                 },
-                |_| false,
+                |_, _| true,
                 Instant::now,
                 || tokio::time::Instant::now() + Duration::from_secs(60),
                 |_, _| {},
@@ -1956,7 +1966,7 @@ mod tests {
                 ready(()),
                 || id(99),
                 |_, _| ready(Err::<SampleInfoHashesResult, ()>(())),
-                |_| false,
+                |_, _| true,
                 Instant::now,
                 || tokio::time::Instant::now() + Duration::from_secs(60),
                 |_, _| {},
@@ -1994,7 +2004,7 @@ mod tests {
                 ready(()),
                 || id(99),
                 |_, _| ready(Err::<SampleInfoHashesResult, ()>(())),
-                |_| false,
+                |_, _| true,
                 Instant::now,
                 || tokio::time::Instant::now() + Duration::from_secs(60),
                 |_, _| {},
@@ -2055,7 +2065,7 @@ mod tests {
                         .await
                     }
                 },
-                |_| false,
+                |_, _| true,
                 Instant::now,
                 || tokio::time::Instant::now() + Duration::from_secs(60),
                 |_, _| {},

@@ -401,6 +401,7 @@ fn real_go_live_handles_options_and_temporal_queries_match_rust() {
                     let mut actual = table
                         .get_nodes_for_sample_infohashes(
                             NonZeroUsize::new(operation.limit).expect("positive candidate limit"),
+                            |_| 0,
                         )
                         .into_iter()
                         .map(|handle| handle.id())

@@ -461,6 +461,29 @@ mod tests {
         list.drain(..list.len().saturating_sub(limit));
     }
 
+    // A different port on a known host refreshes that peer. Count a new host only if it stays
+    // beside a host kept from an earlier announcement and absent from this one.
+    fn kept_old_and_new(before: &[Told], told: &[Told], kept: &HashSet<u32>) -> bool {
+        let kept_only_from = |these: &[Told], others: &[Told]| {
+            these.iter().any(|(host, _)| {
+                kept.contains(host) && !others.iter().any(|(other, _)| other == host)
+            })
+        };
+        kept_only_from(told, before) && kept_only_from(before, told)
+    }
+
+    #[test]
+    fn refreshing_a_peer_does_not_count_as_adding_one() {
+        let kept = HashSet::from([1, 2]);
+        let both = &[(1, 1), (2, 1)];
+        assert!(!kept_old_and_new(both, &[(1, 2)], &kept));
+        assert!(!kept_old_and_new(both, &[], &kept));
+        assert!(!kept_old_and_new(&[], both, &kept));
+        assert!(!kept_old_and_new(&[(1, 1)], both, &kept));
+        assert!(!kept_old_and_new(&[(1, 1)], &[(2, 2)], &HashSet::from([2])));
+        assert!(kept_old_and_new(&[(1, 1)], &[(2, 2)], &kept));
+    }
+
     #[test]
     fn many_peers_at_once_are_the_same_as_one_by_one() {
         let config = Config::default()
@@ -483,11 +506,14 @@ mod tests {
                     .collect();
                 core.put_hash(id(hash), &peers);
                 let list = want.entry(hash).or_default();
-                let had_some = !list.is_empty();
+                let kept = core.hashes.get(id(hash)).unwrap().iter().map(host_of);
+                let kept: HashSet<u32> = kept.collect();
+                seen.mark(kept.len() < told.len(), "fewer kept than it was told");
+                seen.mark(
+                    kept_old_and_new(list, &told, &kept),
+                    "a new peer beside one from before",
+                );
                 one_by_one(list, &told, limit);
-                let kept = core.hashes.get(id(hash)).unwrap().iter().count();
-                seen.mark(kept < told.len(), "fewer kept than it was told");
-                seen.mark(had_some && kept > 0, "a hash that had peers");
 
                 let mut known: HashMap<u32, HashSet<Id20>> = HashMap::new();
                 for (hash, list) in &want {
@@ -515,7 +541,7 @@ mod tests {
             &report,
             [
                 ("fewer kept than it was told", 1),
-                ("a hash that had peers", 1),
+                ("a new peer beside one from before", 1),
             ],
         );
     }

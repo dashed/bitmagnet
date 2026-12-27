@@ -37,15 +37,19 @@
 //! the core defaults, the live classifier resolves. It runs on Go's own
 //! `queue_jobs_claim_idx`, with the bound checked on the index tuples.
 //!
-//! A worker that is the queue's only consumer claims every due row up to the
-//! bound instead, whatever its payload ([`ProcessTorrentAdmission::Sole`]).
+//! A worker that is the queue's only consumer claims every due row instead,
+//! whatever its payload and its priority ([`ProcessTorrentAdmission::Sole`]).
 //! Its handler then settles a payload it cannot process as failed at once
 //! ([`JobVerdict::FailNow`]), so no row waits for a consumer that is not
 //! there. A job it cannot process whole it may instead replace with one job
 //! per torrent ([`JobVerdict::Split`]).
+//!
+//! [`ProcessTorrentAdmission::FlagsOffOrOn`]: crate::ProcessTorrentAdmission::FlagsOffOrOn
+//! [`ProcessTorrentAdmission::Organic`]: crate::ProcessTorrentAdmission::Organic
+//! [`ProcessTorrentAdmission::Sole`]: crate::ProcessTorrentAdmission::Sole
 
 use crate::pg::{ConsumeOutcome, DequeuedJob};
-use crate::QueueJob;
+use crate::{BatchReport, PlannedBatch, QueueJob};
 
 /// Go's claim with the fixed supported-subset admission predicate.
 ///
@@ -221,52 +225,6 @@ ORDER BY (status = 'retry'), priority, run_after \
 FOR UPDATE SKIP LOCKED \
 LIMIT 1";
 
-/// Which payloads an admitted claim takes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProcessTorrentAdmission {
-    /// Explicit `default` workflow with all three attach flags JSON `false`
-    /// ([`ADMITTED_PROCESS_TORRENT_CLAIM_SQL`], migration 00035).
-    FlagsOff,
-    /// [`Self::FlagsOff`], or the same with all three flags JSON `true`
-    /// ([`ADMITTED_FLAGS_ON_PROCESS_TORRENT_CLAIM_SQL`], migration 00036).
-    FlagsOffOrOn,
-    /// Every organic payload ([`ORGANIC_PAYLOAD_PREDICATE`]) at a priority of
-    /// at most `max_priority` ([`ORGANIC_PROCESS_TORRENT_CLAIM_SQL`]).
-    ///
-    /// Not a superset of [`Self::FlagsOffOrOn`]: an explicit payload above
-    /// the bound stays with Go.
-    Organic { max_priority: i32 },
-    /// Every payload at every priority ([`SOLE_PROCESS_TORRENT_CLAIM_SQL`]),
-    /// for a worker that is the queue's only consumer. The handler serves the
-    /// [`Self::Organic`] payloads and fails the rest.
-    ///
-    /// It takes no bound: a job above one would wait for ever, with nobody
-    /// else to claim it.
-    Sole,
-}
-
-impl ProcessTorrentAdmission {
-    /// The claim statement for this admission.
-    #[must_use]
-    pub(crate) const fn claim_sql(self) -> &'static str {
-        match self {
-            Self::FlagsOff => ADMITTED_PROCESS_TORRENT_CLAIM_SQL,
-            Self::FlagsOffOrOn => ADMITTED_FLAGS_ON_PROCESS_TORRENT_CLAIM_SQL,
-            Self::Organic { .. } => ORGANIC_PROCESS_TORRENT_CLAIM_SQL,
-            Self::Sole => SOLE_PROCESS_TORRENT_CLAIM_SQL,
-        }
-    }
-
-    /// The claim's priority bound, `$2`. Only the organic claim has one.
-    #[must_use]
-    pub(crate) const fn max_priority(self) -> Option<i32> {
-        match self {
-            Self::FlagsOff | Self::FlagsOffOrOn | Self::Sole => None,
-            Self::Organic { max_priority } => Some(max_priority),
-        }
-    }
-}
-
 /// A handler's decision for one claimed job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobVerdict {
@@ -278,18 +236,25 @@ pub enum JobVerdict {
     /// The job can never succeed: settle it failed now, with this exact error
     /// text, whatever retries it has left. Of the handlers, only that of a
     /// worker that is the queue's only consumer gives it
-    /// ([`ProcessTorrentAdmission::Sole`]), for a job no consumer will
+    /// ([`Sole`](crate::ProcessTorrentAdmission::Sole)), for a job no consumer will
     /// process. Go's have no such verdict. Every claim, in Go too, ends a job
     /// past its deadline this way, without its handler.
     FailNow(String),
-    /// The job is replaced by these jobs. The claim transaction settles the job
-    /// `processed`, and then makes sure that each of them runs
-    /// ([`ensure_jobs_after_commit`](crate::ensure_jobs_after_commit)): one that
-    /// waits already does, and one that runs now, or is the job itself, does not.
+    /// The job is replaced by these jobs. The claim transaction makes sure that
+    /// each of them runs, as
+    /// [`ensure_jobs_after_commit`](crate::ensure_jobs_after_commit) does, and then
+    /// settles the job `processed`. One that waits already does run, and one that
+    /// runs now, or is the job itself, does not, so there is a copy.
     /// All of it commits together or not at all, so a crash leaves the job to be
     /// claimed again and no replacement behind. Any admission may use it. Go has
     /// no such verdict.
     Split(Vec<QueueJob>),
+    /// A batch job has planned these jobs, and is done once they are there. The claim
+    /// transaction adds them and then settles the job `processed`, so there are
+    /// neither jobs of a batch job that runs again nor one that is done without
+    /// them. If PostgreSQL refuses them, none is there, and the job has failed as
+    /// with [`Self::Fail`]. Go adds them in a transaction of their own.
+    Enqueue(PlannedBatch),
     /// The handler cannot reproduce Go for this job and has caused no side
     /// effect. Roll back the claim and leave the row to another worker.
     Abstain(String),
@@ -305,6 +270,13 @@ pub enum AdmittedConsumeOutcome {
     /// The handler split the job into `children` others ([`JobVerdict::Split`]),
     /// and it settled `processed`.
     Split { job: DequeuedJob, children: usize },
+    /// The handler planned the jobs in `report` ([`JobVerdict::Enqueue`]). They are
+    /// there, `already_active` of them from before, and the job settled `processed`.
+    Enqueued {
+        job: DequeuedJob,
+        report: BatchReport,
+        already_active: u64,
+    },
 }
 
 #[cfg(test)]
@@ -353,41 +325,5 @@ mod tests {
         );
         assert!(!SOLE_PROCESS_TORRENT_CLAIM_SQL.contains("payload @>"));
         assert!(!SOLE_PROCESS_TORRENT_CLAIM_SQL.contains("CASE"));
-    }
-
-    #[test]
-    fn each_admission_has_its_own_claim() {
-        assert_eq!(
-            ProcessTorrentAdmission::FlagsOff.claim_sql(),
-            ADMITTED_PROCESS_TORRENT_CLAIM_SQL
-        );
-        assert_eq!(
-            ProcessTorrentAdmission::FlagsOffOrOn.claim_sql(),
-            ADMITTED_FLAGS_ON_PROCESS_TORRENT_CLAIM_SQL
-        );
-        assert_eq!(
-            ProcessTorrentAdmission::Organic { max_priority: 0 }.claim_sql(),
-            ORGANIC_PROCESS_TORRENT_CLAIM_SQL
-        );
-        assert_eq!(
-            ProcessTorrentAdmission::Sole.claim_sql(),
-            SOLE_PROCESS_TORRENT_CLAIM_SQL
-        );
-        for (admission, bound) in [
-            (ProcessTorrentAdmission::FlagsOff, None),
-            (ProcessTorrentAdmission::FlagsOffOrOn, None),
-            (
-                ProcessTorrentAdmission::Organic { max_priority: 4 },
-                Some(4),
-            ),
-            (ProcessTorrentAdmission::Sole, None),
-        ] {
-            assert_eq!(admission.max_priority(), bound, "{admission:?}");
-            assert_eq!(
-                admission.claim_sql().contains("priority <= $2"),
-                bound.is_some(),
-                "{admission:?}"
-            );
-        }
     }
 }

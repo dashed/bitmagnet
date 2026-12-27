@@ -1,0 +1,8 @@
+% Only the parser asks the rules whether metadata may be saved, and only the stage asks them which peer comes next.
+%
+% The parser reads the facts out of the metadata that it has just compared, and keeps the answer with it. Whoever asks
+% with facts of its own could save something else. The proofs are about a lookup that asks the peers whom the rules
+% name, in that order, and stops when they say so.
+door("bitmagnet_metadata_rules::check", "crates/bitmagnet-metainfo/src/admission.rs").
+door("bitmagnet_metadata_rules::lookup::begin", "crates/bitmagnet-dht-crawler/src/request_meta_info.rs").
+names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)

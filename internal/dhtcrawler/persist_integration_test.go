@@ -136,6 +136,41 @@ func TestADeadlockIsNoLostBatch(t *testing.T) {
 	require.EqualValues(t, 2, attempts)
 }
 
+// Nobody would classify a torrent that is saved without its job.
+func TestATorrentWithoutItsJobIsNotSaved(t *testing.T) {
+	db := openGorm(t, databasetest.New(t, "crawler_no_job"), nil)
+	require.NoError(t, db.Exec(`
+		CREATE FUNCTION no_job() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			RAISE disk_full;
+		END $$;
+		CREATE TRIGGER no_job BEFORE INSERT ON queue_jobs FOR EACH ROW EXECUTE FUNCTION no_job();
+	`).Error)
+
+	c, logged := newPersistingCrawler(db, 3)
+	persistBatch(t, c, []infoHashWithMetaInfo{crawled(0), crawled(1), crawled(2)})
+	require.Eventually(t, func() bool { return logged.Len() > 0 }, 30*time.Second, 20*time.Millisecond)
+
+	for _, table := range []string{
+		model.TableNameTorrent, model.TableNameTorrentFile, model.TableNameTorrentFileSummary,
+		model.TableNameTorrentsTorrentSource, model.TableNameQueueJob,
+	} {
+		require.Zero(t, countRows(t, db, table), table)
+	}
+
+	requireCounted(t, c, 0)
+
+	require.NoError(t, db.Exec("DROP TRIGGER no_job ON queue_jobs").Error)
+
+	for i := 3; i < 6; i++ {
+		c.persistTorrents.In() <- crawled(i)
+	}
+
+	requireCounted(t, c, 3)
+	require.EqualValues(t, 3, countRows(t, db, model.TableNameTorrent))
+	require.EqualValues(t, 1, countRows(t, db, model.TableNameQueueJob))
+}
+
 // A torrent that has only version 2 keeps the hashes of its pieces apart from its info dictionary, so
 // there are none to save. PostgreSQL refused the NULL that stood for them.
 func TestPiecesOfATorrentWithOnlyVersion2(t *testing.T) {

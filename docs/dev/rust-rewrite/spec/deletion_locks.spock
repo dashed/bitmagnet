@@ -12,9 +12,17 @@ const GO: Set<Process>;
 const TORRENTS: Nat;
 const IN_ORDER: Bool;
 const FILTER_LAST: Bool;
+// Who adds torrents and their hints instead. There can be one: two that only share a torrent don't
+// wait for each other, and here nothing is shared.
+const IMPORTERS: Set<Process>;
+// Which torrents have a hint already.
+const HINTED: Set<Nat>;
+// The deletion of what a user has seen asked for the hints first, and then for the torrents.
+const HINTS_FIRST: Bool;
 
 type Lock =
     | Row(Nat)
+    | Hint(Nat)
     | Filter
 
 struct State {
@@ -24,11 +32,28 @@ struct State {
     has: Map<Process, Set<Lock>>,
 }
 
+fn asks_for_hints_first(p: Process) -> Bool {
+    HINTS_FIRST && !(p in IMPORTERS)
+}
+
+fn needs_for(p: Process, rows: Set<Nat>) -> Set<Lock> {
+    let hints = {Hint(n) for n in rows & HINTED};
+    if !(p in IMPORTERS) {
+        {Row(n) for n in rows} | hints | {Filter}
+    } else if p in GO {
+        // It leaves a torrent alone that is there. But the first hint of one shares it, by the foreign
+        // key.
+        {Row(n) for n in rows - HINTED} | hints
+    } else {
+        {Row(n) for n in rows} | hints
+    }
+}
+
 impl State {
     action init() -> State {
         any rows in maps({p for p: Process}, (0..TORRENTS).subsets()) {
             State {
-                needs: {p -> {Row(n) for n in rows[p]} | {Filter} for p: Process},
+                needs: {p -> needs_for(p, rows[p]) for p: Process},
                 asks: {p -> None for p: Process},
                 has: {p -> {} for p: Process},
             }
@@ -43,6 +68,16 @@ impl State {
             || all other in self.needs[p] {
                 match other {
                     Row(m) => n <= m,
+                    Hint(_) => !asks_for_hints_first(p),
+                    Filter => true,
+                }
+            },
+            // Whoever has the torrents can take these in any order, as a cascade does.
+            Hint(n) => p in GO
+            || all other in self.needs[p] {
+                match other {
+                    Row(_) => asks_for_hints_first(p),
+                    Hint(m) => n <= m || !asks_for_hints_first(p),
                     Filter => true,
                 }
             },
@@ -108,6 +143,9 @@ model ours {
     const TORRENTS = 3;
     const IN_ORDER = true;
     const FILTER_LAST = true;
+    const IMPORTERS = {};
+    const HINTED = {};
+    const HINTS_FIRST = false;
     init = State::init;
     next = State::next;
     invariants = [State::one_has_each_lock];
@@ -156,4 +194,37 @@ model bug_the_filter_before_a_torrent_beside_go {
     type Process = {p, go};
     const FILTER_LAST = false;
     expect = deadlock;
+}
+
+// ---- What a user has seen is deleted beside an importer (`delete_seen` in seen.rs)
+
+// The first torrent has no hint yet.
+model beside_an_importer {
+    ..ours;
+    type Process = {p, importer};
+    const IMPORTERS = {importer};
+    const HINTED = {1, 2};
+    symmetry = [];
+}
+
+// The deletion has a hint and wants its torrent. The importer has the torrent and wants the hint.
+model bug_the_hints_before_the_torrents {
+    ..beside_an_importer;
+    const HINTS_FIRST = true;
+    expect = deadlock;
+}
+
+// Go's importer adds a first hint for one torrent, and then writes that of another one, which the
+// deletion has. The deletion wants the first torrent.
+model bug_the_hints_before_the_torrents_beside_go {
+    ..bug_the_hints_before_the_torrents;
+    const GO = {importer};
+    const TORRENTS = 2;
+    const HINTED = {1};
+}
+
+// The same two hints the other way round. PostgreSQL ends one of the two, and that one starts again.
+model known_limit_an_importer_of_go {
+    ..bug_the_hints_before_the_torrents_beside_go;
+    const HINTS_FIRST = false;
 }

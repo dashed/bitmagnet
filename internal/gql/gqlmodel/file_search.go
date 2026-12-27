@@ -311,7 +311,7 @@ func hydrateFileSearchResult(
 	}
 
 	byInfoHash := make(map[protocol.ID]search.TorrentContentResultItem, len(content.Items))
-	for _, item := range content.Items {
+	for _, item := range pathsearch.OneRowForEachTorrent(content.Items) {
 		byInfoHash[item.InfoHash] = item
 	}
 

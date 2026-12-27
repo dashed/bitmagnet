@@ -166,7 +166,7 @@ async fn a_batch_that_was_not_saved_is_saved_later_or_rejected() {
         lock: Duration::from_millis(200),
         ..PgSaveLimits::default()
     };
-    let crawler = save(database.pool.clone(), limits, &hashes).await;
+    let crawler = save(database.crawler_pool.clone(), limits, &hashes).await;
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(seen(&database).await, before);
     lock.rollback().await.expect("let go of the sources");
@@ -178,7 +178,12 @@ async fn a_batch_that_was_not_saved_is_saved_later_or_rejected() {
 
     // PostgreSQL refuses the COMMIT, except for the torrent that it doesn't have.
     database.refuse_commits().await;
-    let stats = save(database.pool.clone(), PgSaveLimits::default(), &hashes).await;
+    let stats = save(
+        database.crawler_pool.clone(),
+        PgSaveLimits::default(),
+        &hashes,
+    )
+    .await;
     let stats = stats.await.expect("the crawler");
     assert_eq!(
         (stats.writer_rejected_sources, stats.sources_without_torrent),
@@ -191,7 +196,7 @@ async fn a_batch_that_was_not_saved_is_saved_later_or_rejected() {
 
 /// Connections of a crawler that only saves sources.
 fn pool(database: &Database) -> PgPool {
-    let options = database.options.clone().application_name(NAME);
+    let options = (database.crawler_options.clone()).application_name(NAME);
     PgPoolOptions::new()
         .max_connections(2)
         .connect_lazy_with(options)
@@ -354,7 +359,8 @@ async fn scrapes_and_deletions_at_once_have_no_deadlock() {
         })
     });
     let deletions = (11..=12).map(|number| {
-        let pool = pool(&database);
+        // The worker has other rights than the crawler.
+        let pool = database.pool.clone();
         tokio::spawn(async move {
             let mut state = number;
             while Instant::now() < until {
@@ -374,7 +380,6 @@ async fn scrapes_and_deletions_at_once_have_no_deadlock() {
                 .await
                 .expect("the torrents again");
             }
-            pool.close().await;
         })
     });
     let (scrapes, deletions): (Vec<_>, Vec<_>) = (scrapes.collect(), deletions.collect());

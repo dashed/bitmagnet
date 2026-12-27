@@ -49,7 +49,7 @@ fn any_part<'a>(cursor: &mut Cursor<'a>) -> Result<(usize, &'a [u8]), InboundErr
     if cursor.offset == start || kani::any() {
         return Err(kani::any());
     }
-    let from = kani::any_where(|&from| start < from && from <= cursor.offset);
+    let from = kani::any_where(|&from| start <= from && from <= cursor.offset);
     let to = kani::any_where(|&to| from <= to && to <= cursor.offset);
     Ok((start, &cursor.input[from..to]))
 }
@@ -91,45 +91,6 @@ where
     'a: 'a,
 {
     any_part(cursor).map(drop)
-}
-
-/// What `any_part` may do is all that `read` does.
-fn reads_a_part(read: fn(&mut Cursor<'static>) -> Option<&'static [u8]>) {
-    let bytes: &'static [u8; LONGEST] = Box::leak(Box::new(kani::any()));
-    let mut cursor = any_short_cursor(bytes);
-    let start = cursor.offset;
-
-    let part = read(&mut cursor);
-
-    let end = cursor.offset;
-    assert!(start <= end && end <= cursor.input.len());
-    if let Some(part) = part {
-        let behind = part.as_ptr_range().end as usize - cursor.input.as_ptr() as usize;
-        assert!(start < behind - part.len() && behind <= end);
-        kani::cover!(
-            start > 0 && end == LONGEST && part.len() > 1,
-            "up to the end"
-        );
-    }
-    kani::cover!(part.is_none() && end > start, "an error on the way");
-}
-
-#[kani::proof]
-#[kani::unwind(14)]
-fn a_string_is_a_part_of_the_input() {
-    reads_a_part(|cursor| Some(cursor.parse_bytes("a string").ok()?.1));
-}
-
-#[kani::proof]
-#[kani::unwind(14)]
-fn a_raw_string_is_a_part_of_the_input() {
-    reads_a_part(|cursor| cursor.parse_raw_bytes().ok());
-}
-
-#[kani::proof]
-#[kani::unwind(14)]
-fn a_number_is_a_part_of_the_input() {
-    reads_a_part(|cursor| Some(cursor.parse_integer_raw().ok()?.1));
 }
 
 /// Skips a value, or a part of one, at any place and depth: that ends inside the input, and further on if

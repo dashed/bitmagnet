@@ -4,7 +4,7 @@
 // Code: webui-react/src/api. `useQuestion` asks, `useChange` changes something, and client.ts sends
 // the requests. Search, files, paths, torrents and queue all ask through them.
 //
-// A page is at one question, for example a search with its filters and its page number. It waits for
+// A page is at one question, for example a list with its filters and its page number. It waits for
 // one request at most. Until that has an answer, the page still shows the answer to the question
 // before, and says that it is busy. The server and the network can take any time, answer in another
 // order, or not at all.
@@ -12,13 +12,18 @@
 // A change is sent once. If its answer is lost, nobody knows whether the server has done it, or still
 // will. The app says just that, and asks for everything again, as it does after a yes and after a no.
 //
+// Over JSON, the server can do a large change in parts, as it deletes no more than some thousand jobs at
+// once. It says how much is left, and the app sends the same request again. Other programs can add
+// to it meanwhile, so the app stops if there isn't less left than before. After the first part, the app
+// says no more that nothing was done.
+//
 // While the JSON API is still growing, the server that delivers the page can list what the app shall ask
 // over it. All else goes over GraphQL, also what is on the list but not in this build of the app. That is
 // decided once, when the page is loaded. An error changes nothing about it.
 
 type Question;
 
-// All questions here are the same operation of the app, a search with different words.
+// All questions here are the same operation of the app, the list of jobs with different filters.
 type Operation =
     Asks
     | Changes;
@@ -33,6 +38,8 @@ const LISTS: Set<Set<Operation>>;
 const IN_THIS_BUILD: Set<Operation>;
 // How many requests the app may send in a run.
 const REQUESTS: Int;
+// How much of a change can be left after a part of it. 0: the server does each at once, as Go does.
+const MOST_LEFT: Int;
 
 type Flaw =
 // A request goes on, although nobody wants its answer any more.
@@ -51,6 +58,10 @@ type Flaw =
     | FallsBackToGraphQl
     // A change without an answer is sent once more, the other way.
     | SendsALostChangeTheOtherWay
+    // A no to the second part counts as a no to all.
+    | ForgetsTheFirstPart
+    // The app goes on for as long as something is left.
+    | GoesOnForever
 
 const FLAWS: Set<Flaw>;
 
@@ -58,6 +69,7 @@ const FLAWS: Set<Flaw>;
 type End =
     Done
     | NotDone
+    | Partly
     | Unknown;
 
 // `nr`: the number of the request that brought it.
@@ -97,6 +109,11 @@ struct State {
     is_changing: Bool,
     // How the last change went, once for each time that it was sent.
     change_went: Seq<Transport>,
+    // The server has done a part of it, and this much is left. The app hasn't heard of that yet.
+    part: Option<Int>,
+    // Of how many parts it has heard, and how much was left after the last one.
+    parts: Int,
+    left: Option<Int>,
     // The server has it, and hasn't done it or said no yet. It can do it after the app has given up.
     at_server: Bool,
     is_done: Bool,
@@ -126,6 +143,9 @@ impl State {
             tried: false,
             is_changing: false,
             change_went: [],
+            part: None,
+            parts: 0,
+            left: None,
             at_server: false,
             is_done: false,
             told: None,
@@ -168,6 +188,9 @@ impl State {
             ..self,
             is_changing: true,
             change_went: [self.way_of(Changes)],
+            part: None,
+            parts: 0,
+            left: None,
             at_server: true,
             is_done: false,
             told: None,
@@ -288,6 +311,35 @@ impl State {
         }
     }
 
+    // As others can add to it, there can be more left than before.
+    action do_part(self, left: Int) -> State {
+        require self.at_server && self.way_of(Changes) == Json && left in 1..=MOST_LEFT;
+        Self {
+            ..self,
+            at_server: false,
+            part: Some(left),
+        }
+    }
+
+    action say_part(self) -> State {
+        require self.is_changing && self.part != None;
+        let s = Self {
+            ..self,
+            part: None,
+            parts: self.parts + 1,
+            left: self.part,
+        };
+        if self.gets_on() || GoesOnForever in FLAWS {
+            Self {
+                ..s,
+                change_went: self.change_went.push(self.way_of(Changes)),
+                at_server: true,
+            }
+        } else {
+            s.change_ended(Partly)
+        }
+    }
+
     action say_done(self) -> State {
         require self.is_changing && self.is_done;
         self.change_ended(Done)
@@ -298,7 +350,9 @@ impl State {
         Self {
             ..self,
             at_server: false,
-        }.change_ended(NotDone)
+        }.change_ended(
+            if self.parts > 0 && !(ForgetsTheFirstPart in FLAWS) { Partly } else { NotDone }
+        )
     }
 
     // The connection breaks, something else answers, or the app has waited long enough.
@@ -314,7 +368,15 @@ impl State {
                 at_server: true,
             }
         } else {
-            self.change_ended(if TakesSilenceForANo in FLAWS { NotDone } else { Unknown })
+            self.change_ended(
+                if TakesSilenceForANo in FLAWS {
+                    NotDone
+                } else if self.parts > 0 {
+                    Partly
+                } else {
+                    Unknown
+                }
+            )
         }
     }
 
@@ -322,6 +384,16 @@ impl State {
 
     fn way_of(self, operation: Operation) -> Transport {
         if operation in self.list && operation in IN_THIS_BUILD { Json } else { GraphQl }
+    }
+
+    fn gets_on(self) -> Bool {
+        match self.part {
+            None => false,
+            Some(now) => match self.left {
+                None => true,
+                Some(before) => now < before,
+            },
+        }
     }
 
     // The app asks for everything again, also after a no: the server can have done a part of it.
@@ -443,6 +515,10 @@ impl State {
             self.again(),
             self.change(),
             self.do_change(),
+            any left in 1..=MOST_LEFT {
+                self.do_part(left)
+            },
+            self.say_part(),
             self.say_done(),
             self.say_no(),
             self.lose_the_end(),
@@ -450,6 +526,23 @@ impl State {
             any nr in 1..=self.sent { self.answer(nr), self.deny(nr), self.fail(nr) },
             self.pause_ends(),
             self.time_is_up(),
+        }
+    }
+
+    // Only what a change in parts needs. Among all steps, chance seldom picks these one after the other.
+    action next_of_a_change(self) -> State {
+        any {
+            self.load({Changes}),
+            any q in {q for q: Question if self.page == None && self.list != {}} {
+                self.ask(q)
+            },
+            self.change(),
+            any left in 1..=MOST_LEFT {
+                self.do_part(left)
+            },
+            self.say_part(),
+            // Not before the app has heard of a part.
+            any _parts in {self.parts} - {0} { self.say_no(), self.lose_the_end(), },
         }
     }
 
@@ -480,7 +573,11 @@ impl State {
     fn says_what_is_so(self) -> Bool {
         match self.told {
             Some(Done) => self.is_done,
-            Some(NotDone) => !self.is_done && !self.at_server,
+            Some(NotDone) => !self.is_done
+            && !self.at_server
+            && self.part == None
+            && self.parts == 0,
+            Some(Partly) => self.parts > 0,
             Some(Unknown) => true,
             None => true,
         }
@@ -493,9 +590,18 @@ impl State {
         }
     }
 
-    // So never both ways, whatever became of it.
+    // So never both ways, whatever became of it. It is sent again only after the server has said that
+    // it has done a part.
     fn sends_a_change_once(self) -> Bool {
-        self.change_went == [] || self.change_went == [self.way_of(Changes)]
+        self.change_went.len() <= self.parts + 1
+        && all nr in 1..=self.change_went.len() {
+            self.change_went[nr - 1] == self.way_of(Changes)
+        }
+    }
+
+    // There is less left each time, so this many requests are enough, whatever others add.
+    fn a_change_has_an_end(self) -> Bool {
+        self.change_went.len() <= MOST_LEFT + 1
     }
 
     // A page that is busy waits for something that ends.
@@ -549,6 +655,7 @@ model question {
     const LISTS = {};
     const IN_THIS_BUILD = {};
     const REQUESTS = 4;
+    const MOST_LEFT = 0;
     const FLAWS = {};
     init = State::init;
     next = State::next;
@@ -561,6 +668,7 @@ model question {
         State::waits_for_something,
         State::asks_as_it_was_told,
         State::sends_a_change_once,
+        State::a_change_has_an_end,
     ];
     step_properties = [
         State::a_late_answer_changes_nothing,
@@ -576,12 +684,16 @@ model both_ways {
     const LISTS = {{Asks}, {Changes}, {Asks, Changes}};
     const IN_THIS_BUILD = {Asks, Changes};
     const REQUESTS = 3;
+    const MOST_LEFT = 2;
 }
 
 model every_question_ends {
     ..question;
     type Question = {A, B};
+    const LISTS = {{Changes}};
+    const IN_THIS_BUILD = {Changes};
     const REQUESTS = 4;
+    const MOST_LEFT = 1;
     invariants = [];
     step_properties = [];
     symmetry = [];
@@ -647,13 +759,29 @@ model bug_sends_a_lost_change_the_other_way {
     expect = invariant(State::sends_a_change_once);
 }
 
-// What the real client is checked against below. It can't send a change over JSON yet.
+model bug_forgets_the_first_part {
+    ..both_ways;
+    const FLAWS = {ForgetsTheFirstPart};
+    expect = invariant(State::says_what_is_so);
+}
+
+model bug_goes_on_forever {
+    ..both_ways;
+    const FLAWS = {GoesOnForever};
+    expect = invariant(State::a_change_has_an_end);
+}
+
+// What the real client is checked against below.
 model driven {
     ..both_ways;
-    const IN_THIS_BUILD = {Asks};
     constraints = [];
     symmetry = [];
     view = State::is_only_for_tests;
+}
+
+model driven_in_parts {
+    ..driven;
+    next = State::next_of_a_change;
 }
 
 // The real client, with React Query and React, in a page without a browser.
@@ -667,6 +795,16 @@ test real_client {
     disabled_every = 5;
     coverage = strict;
     expect = ok;
+}
+
+// It isn't asked for a step that only this way leaves out, as it's right to take those.
+test real_client_in_parts {
+    ..real_client;
+    model = driven_in_parts;
+    // Otherwise Spock looks for new states, and a part that leaves as much as the one before is none.
+    strategy = random;
+    seeds = 20;
+    disabled_every = 0;
 }
 
 // Broken on purpose, with edits in the real source. `webui-react/scripts/drive.mjs` lists them.
@@ -703,6 +841,18 @@ test bug_falls_back_to_graphql_for_real {
 test bug_sends_a_lost_change_the_other_way_for_real {
     ..real_client;
     args = ["sends-a-lost-change-the-other-way"];
+    expect = diverges;
+}
+
+test bug_forgets_the_first_part_for_real {
+    ..real_client_in_parts;
+    args = ["forgets-the-first-part"];
+    expect = diverges;
+}
+
+test bug_goes_on_forever_for_real {
+    ..real_client_in_parts;
+    args = ["goes-on-forever"];
     expect = diverges;
 }
 

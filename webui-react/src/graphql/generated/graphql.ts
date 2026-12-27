@@ -1147,6 +1147,20 @@ export type QueuePurgeJobsMutation = {
   queue: { __typename?: "QueueMutation"; purgeJobs?: null | undefined | null };
 };
 
+export type TorrentContentCountQueryVariables = Exact<{ [key: string]: never }>;
+
+export type TorrentContentCountQuery = {
+  __typename?: "Query";
+  torrentContent: {
+    __typename?: "TorrentContentQuery";
+    search: {
+      __typename?: "TorrentContentSearchResult";
+      totalCount: number;
+      totalCountIsEstimate: boolean;
+    };
+  };
+};
+
 export type TorrentContentSearchQueryVariables = Exact<{
   cached?: InputMaybe<Scalars["Boolean"]["input"]>;
   facets?: InputMaybe<TorrentContentFacetsInput>;
@@ -1181,6 +1195,7 @@ export type TorrentContentSearchQuery = {
         publishedAt: string;
         torrent: {
           __typename?: "Torrent";
+          createdAt: string;
           fileExtensions: Array<string>;
           filesCount?: number | null;
           magnetUri: string;
@@ -1304,6 +1319,7 @@ export type TorrentDetailQuery = {
         episodes?: { __typename?: "Episodes"; label: string } | null;
         torrent: {
           __typename?: "Torrent";
+          createdAt: string;
           name: string;
           size: number;
           filesStatus: FilesStatus;
@@ -1608,6 +1624,21 @@ export const QueuePurgeJobsDocument = new TypedDocumentString(`
   }
 }
     `) as unknown as TypedDocumentString<QueuePurgeJobsMutation, QueuePurgeJobsMutationVariables>;
+export const TorrentContentCountDocument = new TypedDocumentString(`
+    query TorrentContentCount {
+  torrentContent {
+    search(
+      input: {cached: true, hasNextPage: false, limit: 1, page: 1, totalCount: true}
+    ) {
+      totalCount
+      totalCountIsEstimate
+    }
+  }
+}
+    `) as unknown as TypedDocumentString<
+  TorrentContentCountQuery,
+  TorrentContentCountQueryVariables
+>;
 export const TorrentContentSearchDocument = new TypedDocumentString(`
     query TorrentContentSearch($cached: Boolean, $facets: TorrentContentFacetsInput, $hasNextPage: Boolean, $limit: Int, $orderBy: [TorrentContentOrderByInput!], $page: Int, $queryString: String, $totalCount: Boolean) {
   torrentContent {
@@ -1629,6 +1660,7 @@ export const TorrentContentSearchDocument = new TypedDocumentString(`
         dhtLastSeenAt
         publishedAt
         torrent {
+          createdAt
           fileExtensions
           filesCount
           magnetUri
@@ -1739,6 +1771,7 @@ export const TorrentDetailDocument = new TypedDocumentString(`
           label
         }
         torrent {
+          createdAt
           name
           size
           filesStatus

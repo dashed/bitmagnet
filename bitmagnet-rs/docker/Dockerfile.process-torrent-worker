@@ -26,6 +26,7 @@ RUN apt-get update \
 WORKDIR /build
 COPY bitmagnet-rs ./bitmagnet-rs
 COPY internal/classifier/classifier.core.yml ./internal/classifier/classifier.core.yml
+COPY testdata/roles/process_torrent.sql ./testdata/roles/process_torrent.sql
 
 RUN cargo build --manifest-path bitmagnet-rs/Cargo.toml --locked --release \
       -p bitmagnet-processor --bin bitmagnet-process-torrent-worker \

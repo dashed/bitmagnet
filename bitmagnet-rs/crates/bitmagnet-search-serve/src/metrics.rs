@@ -8,6 +8,12 @@
 
 const PATH_PREFIX: &str = "bitmagnet_search_pathsearch";
 const SERVE_PREFIX: &str = "bitmagnet_search_serve";
+const SERVE_OUTCOMES: [&str; 4] = [
+    "served",
+    "fallback_error",
+    "fallback_empty",
+    "fallback_hydrate_error",
+];
 const PHASE_DURATION_BUCKET_START_SECONDS: f64 = 0.001;
 const PHASE_DURATION_BUCKET_FACTOR: f64 = 2.0;
 const PHASE_DURATION_BUCKET_COUNT: usize = 14;
@@ -113,7 +119,7 @@ impl RefineMetadataCandidateState {
 
 /// Stable labels for `bitmagnet_search_pathsearch_route_total`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RouteResult {
+pub(crate) enum RouteResult {
     /// L3 candidates and exact refine produced the served result.
     Served,
     /// The route declined cleanly and the resolver should use PostgreSQL.
@@ -131,30 +137,6 @@ impl RouteResult {
             Self::Fallback => "fallback",
             Self::Ineligible => "ineligible",
             Self::Error => "error",
-        }
-    }
-}
-
-/// Stable labels for `bitmagnet_search_serve_total`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ServeOutcome {
-    /// Tantivy returned hits that PostgreSQL hydrated and served.
-    Served,
-    /// The sidecar call failed and the router fell back to PostgreSQL.
-    FallbackError,
-    /// Tantivy returned an empty response that was not authoritative.
-    FallbackEmpty,
-    /// PostgreSQL could not hydrate the Tantivy hit set.
-    FallbackHydrateError,
-}
-
-impl ServeOutcome {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Served => "served",
-            Self::FallbackError => "fallback_error",
-            Self::FallbackEmpty => "fallback_empty",
-            Self::FallbackHydrateError => "fallback_hydrate_error",
         }
     }
 }
@@ -293,7 +275,7 @@ impl PathsearchMetrics {
     }
 
     /// Publishes the cached L3 health snapshot.
-    pub fn set_health(
+    pub(crate) fn set_health(
         &self,
         healthy: bool,
         doc_count: i64,
@@ -307,39 +289,39 @@ impl PathsearchMetrics {
     }
 
     /// Records one health-check outcome.
-    pub fn inc_health_check(&self, ok: bool) {
+    pub(crate) fn inc_health_check(&self, ok: bool) {
         self.health_checks
             .with_label_values(&[if ok { "ok" } else { "error" }])
             .inc();
     }
 
     /// Records one terminal composer route outcome.
-    pub fn inc_route(&self, result: RouteResult) {
+    pub(crate) fn inc_route(&self, result: RouteResult) {
         self.routes.with_label_values(&[result.label()]).inc();
     }
 
     /// Records one candidate declined before or after decode as oversized.
-    pub fn inc_refine_declined_oversized(&self) {
+    pub(crate) fn inc_refine_declined_oversized(&self) {
         self.refine_declined.inc();
     }
 
     /// Records one request stopped by a cumulative retained-file or byte cap.
-    pub fn inc_refine_retained_capped(&self) {
+    pub(crate) fn inc_refine_retained_capped(&self) {
         self.retained_capped.inc();
     }
 
     /// Records one request stopped by the whole-route deadline.
-    pub fn inc_refine_deadline_capped(&self) {
+    pub(crate) fn inc_refine_deadline_capped(&self) {
         self.deadline_capped.inc();
     }
 
     /// Records one multi-chunk request shed by the concurrency limiter.
-    pub fn inc_refine_shed(&self) {
+    pub(crate) fn inc_refine_shed(&self) {
         self.refine_shed.inc();
     }
 
     /// Records one non-deadline refined-set aggregation failure.
-    pub fn inc_refine_agg_error(&self) {
+    pub(crate) fn inc_refine_agg_error(&self) {
         self.refine_agg_error.inc();
     }
 
@@ -465,7 +447,7 @@ pub struct ServeMetrics {
 impl ServeMetrics {
     /// Constructs the canonical collectors without registering them.
     #[must_use]
-    pub fn new() -> Self {
+    fn new() -> Self {
         let metrics = Self {
             serve_total: int_counter_vec(
                 &format!("{SERVE_PREFIX}_total"),
@@ -481,13 +463,8 @@ impl ServeMetrics {
                 "Last observed main-search follow-loop watermark as Unix epoch seconds.",
             ),
         };
-        for outcome in [
-            ServeOutcome::Served,
-            ServeOutcome::FallbackError,
-            ServeOutcome::FallbackEmpty,
-            ServeOutcome::FallbackHydrateError,
-        ] {
-            metrics.serve_total.with_label_values(&[outcome.label()]);
+        for outcome in SERVE_OUTCOMES {
+            metrics.serve_total.with_label_values(&[outcome]);
         }
         metrics
     }
@@ -508,29 +485,12 @@ impl ServeMetrics {
         metrics
     }
 
-    /// Records one dormant/future Tantivy serve attempt.
-    pub fn inc_serve(&self, outcome: ServeOutcome) {
-        self.serve_total.with_label_values(&[outcome.label()]).inc();
-    }
-
-    /// Publishes the cached future serving gate and watermark.
-    pub fn set_health(&self, eligible: bool, watermark_epoch: i64) {
-        self.sidecar_healthy.set(i64::from(eligible));
-        self.watermark_epoch.set(watermark_epoch);
-    }
-
     fn collectors(&self) -> Vec<Box<dyn prometheus::core::Collector>> {
         vec![
             Box::new(self.serve_total.clone()),
             Box::new(self.sidecar_healthy.clone()),
             Box::new(self.watermark_epoch.clone()),
         ]
-    }
-}
-
-impl Default for ServeMetrics {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -701,36 +661,16 @@ mod tests {
     }
 
     #[test]
-    fn serve_facade_is_observable_without_enabling_c5() {
-        let metrics = ServeMetrics::new();
-        metrics.set_health(true, 1_700_000_000);
-        for outcome in [
-            ServeOutcome::Served,
-            ServeOutcome::FallbackError,
-            ServeOutcome::FallbackEmpty,
-            ServeOutcome::FallbackHydrateError,
-        ] {
-            metrics.inc_serve(outcome);
-            assert_eq!(
-                metrics
-                    .serve_total
-                    .with_label_values(&[outcome.label()])
-                    .get(),
-                1
-            );
-        }
-        assert_eq!(metrics.sidecar_healthy.get(), 1);
-        assert_eq!(metrics.watermark_epoch.get(), 1_700_000_000);
-    }
-
-    #[test]
     fn registered_collectors_are_exposed_by_common_metrics_layer() {
         let pathsearch = PathsearchMetrics::register();
         let serve = ServeMetrics::register();
         pathsearch.inc_route(RouteResult::Served);
         pathsearch.add_refine_metadata_candidates(RefineMetadataCandidateState::MissingSummary, 3);
         drop(pathsearch.start_phase_timer(PathsearchPhase::RouteTotal));
-        serve.inc_serve(ServeOutcome::FallbackEmpty);
+        serve
+            .serve_total
+            .with_label_values(&["fallback_empty"])
+            .inc();
 
         let text = bitmagnet_common::metrics::gather_text();
         assert!(text.lines().any(|line| {

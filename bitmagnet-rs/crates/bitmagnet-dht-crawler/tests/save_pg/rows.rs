@@ -206,15 +206,35 @@ fn info() -> BoxGen<Info> {
     )
         .map(
             |((name, other_name), content, is_private, (is_v2, before))| Info {
-                name,
-                other_name,
-                content,
+                name: long_enough(name),
+                other_name: other_name.map(long_enough),
+                content: large_enough(content),
                 is_private,
                 is_v2,
                 before,
             },
         )
         .boxed()
+}
+
+/// Rust admits no other torrent, and here only the rows are compared. Go checks before it comes to this part.
+fn long_enough(name: String) -> String {
+    if name.len() < 8 {
+        name + " Synthetic"
+    } else {
+        name
+    }
+}
+
+/// Of files with the same first name, version 2 has the first.
+fn large_enough(content: Content) -> Content {
+    match content {
+        Content::Single(size) => Content::Single(size.max(1_024)),
+        Content::Files(mut files) => {
+            files[0].1 = files[0].1.max(1_024);
+            Content::Files(files)
+        }
+    }
 }
 
 /// Go's crawler, with a database of its own.
@@ -463,7 +483,7 @@ async fn a_large_batch_has_the_rows_of_go() {
         .map(|n| Info {
             name: format!("Synthetic Story {n}"),
             other_name: None,
-            content: Content::Single(n),
+            content: Content::Single(1_024 + n),
             is_private: None,
             is_v2: false,
             before: Before::Nothing,

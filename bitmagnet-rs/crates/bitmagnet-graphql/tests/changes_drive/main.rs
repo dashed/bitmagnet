@@ -20,8 +20,9 @@
 //! With `--each-happens`, it writes the file that `SPOCK_DRIVE_HAPPENED` names, with [`Ways`] at the
 //! end of the name, but only if all that [`Happened`] lists came up. With `--puts-back`, the file has
 //! `PutsBack` at the end of its name, and only that has to have come up. It removes the file first, so
-//! an old one says nothing. Whoever runs the test has to look for that file: spock does not mind how a
-//! driver ends.
+//! an old one says nothing. After dropping its database it writes one line, `user_changes NAME ok`,
+//! where NAME is the suffix. Whoever runs the test has to check it, as Spock can miss a driver's error
+//! when it ends.
 
 mod gate;
 
@@ -38,9 +39,10 @@ use anyhow::{bail, ensure, Context as _, Result};
 use async_trait::async_trait;
 use axum::Router;
 use bitmagnet_api::{Api, Server};
-use bitmagnet_blocking::{blocked, delete_and_block};
+use bitmagnet_blocking::{blocked, delete_and_block, Doomed};
 use bitmagnet_classifier::resolver::tmdb;
 use bitmagnet_classifier::{ContentResolver, ContentResultItem, ResolveError};
+use bitmagnet_db::Reader;
 use bitmagnet_graphql::schema::{
     DeleteTagsRequest, PgQueueMutationsRuntime, PgTorrentDeleteMutationsRuntime,
     PgTorrentReprocessMutationsRuntime, PgTorrentTagMutationsRuntime, PurgeJobsRequest,
@@ -57,7 +59,7 @@ use bitmagnet_queue::{
 use bitmagnet_service::catalog::Catalog;
 use bitmagnet_service::health::{Health, HealthConfig};
 use bitmagnet_service::present::rfc3339;
-use bitmagnet_service::{TorrentAnswer, TorrentQuery, TorrentSearch};
+use bitmagnet_service::Search;
 use chrono::{DateTime, Utc};
 use drive::{Database, Drive};
 use gate::Gate;
@@ -79,6 +81,7 @@ const KILLS: u32 = 1;
 const NAME: &str = "Unknown Picture 2004 720p WEB-DL x264-GRP.mkv";
 const TAG: &str = "favourite";
 const READS_THE_HINTS: &str = "FROM torrent_hints";
+const REPLACES: &str = "claimed_fingerprint =>";
 const SETTLES: &str = "SET status = 'processed'";
 const TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -96,7 +99,6 @@ fn main() -> Result<()> {
 }
 
 async fn serve() -> Result<()> {
-    let mut database = Database::copy(TEMPLATE_URL, "bitmagnet_changes_drive").await?;
     let args = std::env::var("SPOCK_DRIVE_CHANGES")?;
     let args: Vec<_> = args.split_whitespace().collect();
     let has = |arg| args.contains(&arg);
@@ -106,38 +108,47 @@ async fn serve() -> Result<()> {
         (true, true) => Ways::EndpointsThatOnlyRead,
     };
     let shows = if has("--each-happens") {
-        Some(format!("{ways:?}"))
+        Some(match ways {
+            Ways::Mutations => "Mutations",
+            Ways::Endpoints => "Endpoints",
+            Ways::EndpointsThatOnlyRead => "EndpointsThatOnlyRead",
+        })
     } else if has("--puts-back") {
-        Some("PutsBack".to_owned())
+        Some("PutsBack")
     } else {
         None
     };
     let evidence = shows.and_then(|what| {
         let file = std::env::var("SPOCK_DRIVE_HAPPENED").ok()?;
-        Some(PathBuf::from(format!("{file}.{what}")))
+        Some((PathBuf::from(format!("{file}.{what}")), what))
     });
-    if let Some(file) = evidence.as_deref().filter(|file| file.exists()) {
+    if let Some((file, _)) = evidence.as_ref().filter(|(file, _)| file.exists()) {
         std::fs::remove_file(file)?;
     }
-    let answered = async {
+    let mut database = Database::copy(TEMPLATE_URL, "bitmagnet_changes_drive").await?;
+    let answered: Result<()> = async {
         let worker = database.roles("process_torrent.sql").await?;
         let mut world = World::start(&database.url, &worker, ways).await?;
         let answered = drive::answer(&mut world).await;
         world.stop().await?;
         answered?;
-        if let Some(file) = evidence {
+        if evidence.is_some() {
+            eprintln!("{:?}", world.happened);
             if has("--each-happens") {
                 world.happened.each(ways)?;
             } else {
                 ensure!(world.happened.put_back, "the worker put nothing back");
             }
-            std::fs::write(file, format!("{:?}\n", world.happened))?;
         }
         Ok(())
     }
     .await;
     database.drop().await?;
-    answered
+    answered?;
+    if let Some((file, what)) = evidence {
+        std::fs::write(file, format!("user_changes {what} ok\n"))?;
+    }
+    Ok(())
 }
 
 /// What a test has to come across, or it has shown little.
@@ -158,8 +169,9 @@ struct Happened {
     met_an_import: bool,
     /// A reprocess met a job that waits for its next try.
     met_a_delayed_job: bool,
-    /// The worker put a torrent back that had changed.
+    /// The worker settled a changed torrent with a replacement, and a fresh one without.
     put_back: bool,
+    processed: bool,
     /// A job failed because one connection of the worker broke.
     lost_a_connection: bool,
     /// A job failed because the search for films did.
@@ -168,7 +180,6 @@ struct Happened {
 
 impl Happened {
     fn each(&self, ways: Ways) -> Result<()> {
-        eprintln!("{self:?}");
         // The purge of GraphQL can't be committed while a job runs. Its reprocess writes the torrent, and
         // then the worker puts that back. With the endpoints it takes a deletion and an import, which have
         // a test of their own.
@@ -185,6 +196,7 @@ impl Happened {
                 && self.failed
                 && self.met_an_import
                 && self.met_a_delayed_job
+                && self.processed
                 && (self.put_back || !mutates)
                 && self.lost_a_connection
                 && self.found_no_film,
@@ -344,12 +356,7 @@ enum Ways {
 /// Nobody searches here.
 struct NoSearch;
 
-#[async_trait]
-impl TorrentSearch for NoSearch {
-    async fn search(&self, _: TorrentQuery) -> bitmagnet_service::Result<TorrentAnswer> {
-        unreachable!("only changes are sent")
-    }
-}
+impl Search for NoSearch {}
 
 /// The changes as the servers have them, with their own way to the database.
 struct Changes {
@@ -369,7 +376,7 @@ impl Changes {
         let endpoints = (ways != Ways::Mutations).then(|| {
             let changes = bitmagnet_service::Changes::new(pool.clone(), TIMEOUT / 2);
             Api::new().serve(Server {
-                torrents: Arc::new(NoSearch),
+                search: Arc::new(NoSearch),
                 catalog: Catalog::new(pool.clone(), TIMEOUT),
                 changes: (ways == Ways::Endpoints).then_some(changes),
                 health,
@@ -756,7 +763,7 @@ impl World {
         // Whoever makes the filter of deleted torrents owns its large object. If a request made
         // it, the worker could not ask it what a user has deleted.
         let owner = PgPool::connect(worker).await?;
-        delete_and_block(&owner, &[InfoHash::new([0; 20])]).await?;
+        delete_and_block(&owner, Doomed::AskedFor(&[InfoHash::new([0; 20])])).await?;
         owner.close().await;
         let (gate, worker_pool) = behind_a_gate("worker", &worker.parse()?).await?;
         let films = Arc::new(Films::default());
@@ -886,8 +893,9 @@ impl World {
 
     async fn look_at_the_filter(&mut self) -> Result<()> {
         let hash = self.info_hash()?;
-        let mut connection = self.pool.acquire().await?;
-        self.blocked = blocked(&mut connection, &[hash]).await?.contains(&hash);
+        let soon = tokio::time::Instant::now() + Duration::from_secs(60);
+        let reader = Reader::until(&self.pool, soon);
+        self.blocked = blocked(reader, &[hash]).await?.contains(&hash);
         Ok(())
     }
 
@@ -994,7 +1002,7 @@ impl World {
         .execute(&self.pool)
         .await?;
         let (version, read) = (self.version().await?, self.contents().await?);
-        self.gate.hold(&[READS_THE_HINTS, SETTLES]);
+        self.gate.hold(&[READS_THE_HINTS, REPLACES, SETTLES]);
         let worker = Arc::clone(&self.worker);
         let poll = async move { worker.run_once().await.map_err(|error| error.to_string()) };
         let poll = tokio::spawn(poll);
@@ -1044,7 +1052,6 @@ impl World {
         let job = self.job.as_mut().context("a job")?;
         // It has nothing to put back if it found no torrent, whatever was imported since.
         job.puts_back = job.found && before.is_some() && !wrote;
-        self.happened.put_back |= job.puts_back;
         Ok(true)
     }
 
@@ -1136,6 +1143,14 @@ impl World {
     }
 
     async fn settle(&mut self) -> Result<bool> {
+        // Stop before the first statement of settlement. Asking for a replacement
+        // can already lock a waiting copy, which would then look like a second
+        // running job to the observer. Let both statements run in this one step.
+        let replaces = self.gate.held() == Some(REPLACES);
+        if replaces {
+            self.gate.pass();
+            self.run_to_a_stop().await?;
+        }
         if self.gate.held() != Some(SETTLES) {
             return Ok(false);
         }
@@ -1146,9 +1161,12 @@ impl World {
             job.puts_back,
             ended.context("the worker did not end the job")??,
         ) {
-            (false, Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { .. }))) => {}
+            (false, Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { .. }))) => {
+                self.happened.processed |= !replaces;
+            }
             // The new job is due in a few seconds, which the model takes for now.
             (true, Ok(AdmittedConsumeOutcome::Split { .. })) => {
+                self.happened.put_back |= replaces;
                 sqlx::query(
                     "UPDATE queue_jobs SET run_after = now() WHERE status = 'pending' \
                      AND run_after BETWEEN now() AND now() + interval '1 minute'",
@@ -1271,7 +1289,9 @@ impl Drive for World {
                 let changed = job.found && self.version().await? != job.version;
                 json!({ "Working": { "found": job.found, "read": job.read, "changed": changed } })
             }
-            (Some(job), Some(SETTLES)) => json!({ "Settling": { "puts_back": job.puts_back } }),
+            (Some(job), Some(REPLACES | SETTLES)) => {
+                json!({ "Settling": { "puts_back": job.puts_back } })
+            }
             (_, held) => bail!("the worker is held at {held:?}"),
         };
         let requests: Vec<_> = (self.clients.iter())

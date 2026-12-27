@@ -41,6 +41,9 @@ const UNIT: Duration = Duration::from_secs(1);
 const HALF: Duration = Duration::from_millis(500);
 /// Real time in which each step must have done all that it does. After it the state is what it is.
 const PATIENCE: Duration = Duration::from_secs(20);
+/// The same after a step that did not. Something is broken then, and spock takes many more runs to find
+/// the fewest steps that show it.
+const LESS_PATIENCE: Duration = Duration::from_millis(250);
 /// What the relay calls the question whether PostgreSQL is there.
 const CHECK: &str = "check";
 
@@ -127,6 +130,7 @@ struct Driver {
     peers: Peers,
     pool: PgPool,
     run: Option<Run>,
+    patience: Duration,
 }
 
 struct Run {
@@ -175,6 +179,7 @@ impl Driver {
             peers,
             pool,
             run: None,
+            patience: PATIENCE,
         })
     }
 
@@ -210,7 +215,8 @@ impl Driver {
             if checks == run.check.is_some() && question_rests {
                 return Ok(());
             }
-            if began.elapsed() > PATIENCE {
+            if began.elapsed() > self.patience {
+                self.patience = LESS_PATIENCE;
                 eprintln!(
                     "PostgreSQL has a question: {checks}, and should have one: {}. The question for \
                      the others is where it stays: {question_rests}",
@@ -225,12 +231,18 @@ impl Driver {
     /// A check has ended, and the task has to say how.
     async fn hear(&mut self) -> Result<()> {
         let began = std::time::Instant::now();
+        let patience = self.patience;
         let run = self.run()?;
         run.check = None;
-        while !run.news.has_changed()? && began.elapsed() < PATIENCE {
+        let mut is_late = false;
+        while !run.news.has_changed()? && !is_late {
             tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_micros(250))).await?;
+            is_late = began.elapsed() > patience;
         }
         run.news.mark_unchanged();
+        if is_late {
+            self.patience = LESS_PATIENCE;
+        }
         Ok(())
     }
 

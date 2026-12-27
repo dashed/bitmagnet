@@ -39,6 +39,8 @@ COPY webui-react/package.json webui-react/pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 
 COPY webui-react ./
+# The client tests typechecked by pnpm build also read the API description.
+COPY bitmagnet-rs/crates/bitmagnet-api/openapi.json /src/bitmagnet-rs/crates/bitmagnet-api/openapi.json
 RUN pnpm build
 
 # build app with React webui

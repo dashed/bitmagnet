@@ -64,6 +64,8 @@ struct Save {
     groups: BTreeSet<usize>,
     /// The torrents come in the opposite order.
     is_reversed: bool,
+    /// The batch is only the first of them. No other one gets so small that it can end as unknown.
+    is_one: bool,
     /// The first tries, whichever part of the batch they are about.
     troubles: Vec<Trouble>,
     /// How many milliseconds pass before each commit.
@@ -99,22 +101,32 @@ impl Part {
 
     /// The rules, for a try that has failed. `None`: PostgreSQL refuses a torrent.
     fn ends(&mut self, says: Option<Says>) -> End {
-        let is_one = self.torrents.len() == 1;
-        match says {
-            Some(Says::Busy) => return End::Again,
-            None if !self.unheard => return if is_one { End::Rejected } else { End::Halved },
-            Some(Says::TooMuch) if !self.unheard => {
-                return if is_one { End::GivenUp } else { End::Halved };
+        let alone = match says {
+            Some(Says::Busy | Says::LittleAndStuck) => return End::Again,
+            None => End::Rejected,
+            Some(Says::TooMuch) => End::GivenUp,
+            Some(Says::Little) => {
+                self.failed += 1;
+                if self.failed < TRIES {
+                    return End::Again;
+                }
+                End::Rejected
             }
-            Some(Says::LittleAndStuck) => return End::Again,
-            _ => self.failed += 1,
+        };
+        match (self.torrents.len(), self.unheard) {
+            (1, false) => alone,
+            (1, true) => End::Unknown,
+            _ => End::Halved,
         }
-        match (self.failed == TRIES, self.unheard, is_one) {
-            (false, ..) => End::Again,
-            (true, true, _) => End::Unknown,
-            (true, false, true) => End::Rejected,
-            (true, false, false) => End::Halved,
-        }
+    }
+
+    /// The two halves, and each may be saved if the whole may be.
+    fn halves(&self) -> [Self; 2] {
+        let (first, second) = self.torrents.split_at(self.torrents.len() / 2);
+        [first, second].map(|half| Self {
+            unheard: self.unheard,
+            ..Self::new(half)
+        })
     }
 }
 
@@ -177,6 +189,7 @@ fn history(g: &mut Source) -> History {
             .map(|_| Save {
                 groups: g.draw(&groups()),
                 is_reversed: g.draw(&gens::bool()),
+                is_one: g.draw(&gens::int(0..=3)) == 0,
                 troubles: if g.draw(&gens::bool()) {
                     g.draw(&gens::vec(trouble()).len(1..=5))
                 } else {
@@ -304,6 +317,9 @@ impl Stage {
         if save.is_reversed {
             batch.reverse();
         }
+        if save.is_one {
+            batch.truncate(1);
+        }
         let mut troubles = save.troubles.iter().copied();
         let mut expected = Counted::default();
         // The next one is the last.
@@ -373,9 +389,12 @@ impl Stage {
                 End::Again => parts.push(part),
                 End::Halved => {
                     happened("a batch is halved");
+                    if part.unheard {
+                        happened("a batch in doubt is halved");
+                    }
                     expected.halved += 1;
-                    let (first, second) = part.torrents.split_at(count / 2);
-                    parts.extend([Part::new(second), Part::new(first)]);
+                    // The first one is next.
+                    parts.extend(part.halves().into_iter().rev());
                 }
                 End::Saved => {
                     happened("a batch is saved");
@@ -569,6 +588,7 @@ fn every_change_is_read_in_the_end() {
         "a crawler waits for the other",
         "a batch is saved",
         "a batch is halved",
+        "a batch in doubt is halved",
         "a torrent is refused",
         "an unknown outcome",
         "a crawler is killed",
