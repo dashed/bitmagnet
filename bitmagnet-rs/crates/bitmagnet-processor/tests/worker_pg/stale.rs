@@ -74,6 +74,17 @@ pub(super) async fn run_and_change(
     outside: &PgPool,
     write: impl AsyncFnOnce(&mut PgConnection),
 ) -> AdmittedConsumeOutcome {
+    after_snapshot(worker.run_once(), outside, write)
+        .await
+        .expect("run the job")
+}
+
+/// The same barrier when the poll stops at its first commit.
+pub(super) async fn after_snapshot<T>(
+    poll: impl std::future::Future<Output = T>,
+    outside: &PgPool,
+    write: impl AsyncFnOnce(&mut PgConnection),
+) -> T {
     // The worker's snapshot is older than its wait for this lock.
     let mut hold = outside.begin().await.expect("begin the lock holder");
     sqlx::query("LOCK TABLE torrent_hints IN ACCESS EXCLUSIVE MODE")
@@ -85,8 +96,8 @@ pub(super) async fn run_and_change(
         write(&mut hold).await;
         hold.commit().await.expect("commit the change");
     };
-    let (ran, ()) = tokio::join!(worker.run_once(), write);
-    ran.expect("run the job")
+    let (ran, ()) = tokio::join!(poll, write);
+    ran
 }
 
 /// [`seed_before`], and [`HASH_DOOMED`] is to be classified.

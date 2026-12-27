@@ -1310,6 +1310,21 @@ with a run in which nothing went wrong. There, the `observer` of
 [the commit recorder](#checking-each-commit-of-the-worker) says which transactions really committed,
 and it must agree with the proxy.
 
+The test combines this proxy with the snapshot barrier from `stale` in
+`the_changed_torrent_survives_a_lost_reply`. A second writer renames the deletion candidate
+after the handler's read. Another torrent in the job is unchanged. For each of four generated
+lists with a repeated hash, run five schedules. In the first both commits succeed. Then each
+commit in turn rolls back or succeeds without a reply. The test checks the parent, the exact
+follow-up request and which job the replacement worker finishes. The commit recorder must
+agree with the rows read over a separate connection.
+
+[`ChangedReply.tla`](changed_reply/ChangedReply.tla) checks ten observations per schedule
+with no hidden steps, ending in an empty poll. The test changes individual observations and
+requires refusal at the changed action. This combines two cases that the separate Spock drivers
+check in isolation. `stale_results` varies the competing writes and `lost_replies` varies the
+commit outcomes. Here only one rename can happen. The input then stays stable, the test
+advances the outstanding job's due time, and the replacement worker gets both replies.
+
 ## What our own importer saves
 
 `bitmagnet-import save` and the [HTTP endpoint](#an-http-upload) call the same

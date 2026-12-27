@@ -1629,6 +1629,8 @@ generated blocked_histories       passed 80 tests, seed 20261224
     reached a torrent that is twice in one list is deleted; another error; gave up its wait
     reached killed in its commit; killed while it waited; refused
     reached two deletions of one torrent succeed
+generated changed_reply           passed 4 tests, seed 20261227
+    reached a changed job restarts; a parent restarts; a repeated hash; all five commit schedules
 generated crawler_saves           passed 60 tests, seed 20261224
     reached a batch in doubt is halved; a batch is halved; a batch is saved
     reached a batch is saved without a blocked torrent; a crawler is killed
@@ -1748,6 +1750,7 @@ test worker_pg::stale::a_busy_torrent_is_left_alone_for_a_while  ok
 test worker_pg::stale::only_what_is_written_is_locked_and_no_more_than_it_takes  ok
 test worker_pg::stale::each_torrent_of_a_job_ends_in_one_place  ok
 test worker_pg::lost_replies::each_commit_can_fail_or_go_unheard  ok
+test worker_pg::lost_replies::the_changed_torrent_survives_a_lost_reply  ok
 test worker_pg::start::the_program_takes_no_job_without_its_rights_on_the_filter  ok
 test worker_pg::resting::a_claim_ends_by_the_limit_of_its_role_and_another_worker_gets_the_job  ok
 test worker_pg::rights::the_worker_needs_all_its_rights_and_no_more  ok
