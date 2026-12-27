@@ -529,6 +529,29 @@ The driver says which settings it asked for, so it is the queue that shows wheth
 After Go is turned off, Spock still has it poll, and it must take nothing. Two tests get a side that
 ignores its setting, and must fail: `bug_go_ignores_off` and `bug_worker_ignores_sole`.
 
+The generated `priority_handoff` campaign in `job_parity` runs both workers on one queue with a
+bound of 20 beside Go. Go tries a delayed job first. Rust takes the retry when due through 20
+and waits until sole above 20. Then a high priority job arrives after the first has settled.
+Go must leave it alone while disabled, even after the standby lag. Rust takes it and fails.
+On the way back, Go takes the retry either after the full lag or once active again.
+
+The test checks the signed priorities on every read, including the final read after both
+workers poll an empty queue. It maps them to below, at or above the bound for `driven_handoff`.
+At most one job is waiting, so this preserves every choice of job in these runs. It cannot
+check ordering among competitors or eventual service for retries under continuous arrivals.
+
+Everystate checks the very same observations against
+[`PriorityHandoff.tla`](priority_handoff/PriorityHandoff.tla), with no hidden steps.
+This is replay only. The chart follows the latest job by ID, its lock and its final writer,
+and counts settlements and writes across both jobs. It takes up to 40 steps. The test
+requires 36 to 38 lines including the initial state, depending on the two choices above.
+The final read must agree with the last line and adds no step.
+
+Ten controls alter a single observation in a recorded run at 20 or 21. These include
+taking a retry early, crossing the bound in either direction, leaving a job above the
+bound while sole and reporting the wrong worker at settlement. Both models must refuse
+at the changed line. Spock must identify the field and Everystate the action.
+
 ### A job past its deadline
 
 A job can have a deadline. A worker that claims it later doesn't run it, and since a deadline doesn't
@@ -1286,6 +1309,21 @@ and one that takes every success for silence. `each_commit_can_fail_or_go_unhear
 with a run in which nothing went wrong. There, the `observer` of
 [the commit recorder](#checking-each-commit-of-the-worker) says which transactions really committed,
 and it must agree with the proxy.
+
+The test combines this proxy with the snapshot barrier from `stale` in
+`the_changed_torrent_survives_a_lost_reply`. A second writer renames the deletion candidate
+after the handler's read. Another torrent in the job is unchanged. For each of four generated
+lists with a repeated hash, run five schedules. In the first both commits succeed. Then each
+commit in turn rolls back or succeeds without a reply. The test checks the parent, the exact
+follow-up request and which job the replacement worker finishes. The commit recorder must
+agree with the rows read over a separate connection.
+
+[`ChangedReply.tla`](changed_reply/ChangedReply.tla) checks ten observations per schedule
+with no hidden steps, ending in an empty poll. The test changes individual observations and
+requires refusal at the changed action. This combines two cases that the separate Spock drivers
+check in isolation. `stale_results` varies the competing writes and `lost_replies` varies the
+commit outcomes. Here only one rename can happen. The input then stays stable, the test
+advances the outstanding job's due time, and the replacement worker gets both replies.
 
 ## What our own importer saves
 

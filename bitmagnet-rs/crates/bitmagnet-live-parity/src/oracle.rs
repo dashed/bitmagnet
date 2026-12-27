@@ -38,13 +38,20 @@ impl GoProcess {
     pub fn start(path_env: &str, package: &str, test: &str, setting: (&str, &str)) -> Result<Self> {
         let path = std::env::var_os(path_env)
             .with_context(|| format!("set {path_env} to the output of `go test -c {package}`"))?;
-        let mut child = Command::new(&path)
-            .args([&format!("-test.run=^{test}$"), "-test.timeout=0"])
-            .env(setting.0, setting.1)
+        Self::spawn(
+            Command::new(&path)
+                .args([&format!("-test.run=^{test}$"), "-test.timeout=0"])
+                .env(setting.0, setting.1),
+        )
+        .with_context(|| format!("start {}", path.display()))
+    }
+
+    /// The caller can also start a driver that builds both workers together.
+    pub fn spawn(command: &mut Command) -> Result<Self> {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .spawn()
-            .with_context(|| format!("start {}", path.display()))?;
+            .spawn()?;
         let stdin = child.stdin.take();
         let stdout = BufReader::new(child.stdout.take().context("oracle stdout")?);
         Ok(Self {
@@ -60,6 +67,20 @@ impl GoProcess {
         stdin.flush()?;
         self.read()
             .with_context(|| format!("ask the Go oracle {request}"))
+    }
+
+    /// Close the request stream and check the test and its cleanup.
+    pub fn finish(mut self) -> Result<()> {
+        drop(self.stdin.take());
+        let mut end = String::new();
+        std::io::Read::read_to_string(&mut self.stdout, &mut end)?;
+        let status = self.child.wait()?;
+        ensure!(status.success(), "Go driver exited with {status}");
+        ensure!(
+            end.trim() == "PASS",
+            "Go driver did not report a clean pass"
+        );
+        Ok(())
     }
 
     /// The next line that Go writes.
