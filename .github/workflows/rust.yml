@@ -1356,19 +1356,33 @@ jobs:
             SOURCE_TREE=${{ steps.source.outputs.tree }}
       - name: Run exact Go and Rust tape parity gate
         working-directory: ${{ github.workspace }}
+        env:
+          SOURCE_COMMIT: ${{ steps.source.outputs.commit }}
+          SOURCE_TREE: ${{ steps.source.outputs.tree }}
         run: |
-          evidence_root="$(mktemp -d)"
+          fixture="$GITHUB_WORKSPACE/testdata/parity/classifier-tape-rerun/example"
+          evidence="$(mktemp -d)/evidence"
           make classifier-tape-parity \
             PARITY_IMAGE=bitmagnet-writeset-replay:ci \
-            TAPE_DIR="${{ github.workspace }}/testdata/parity/classifier-tape-rerun/example/tape" \
-            OUTPUT_DIR="$evidence_root/evidence"
-          jq -e '
-            .schema == "bitmagnet.classifier-tape-parity/v1" and
-            .reportSchema == "bitmagnet.classifier-tape-rerun/v2" and
-            .recordCount == 9 and
-            .reportsEqual == true and
-            .goReportSha256 == .rustReportSha256
-          ' "$evidence_root/evidence/receipt.json"
+            TAPE_DIR="$fixture/tape" \
+            OUTPUT_DIR="$evidence"
+          # Both rerunners must still match the committed Go example.
+          cmp -s "$fixture/go-report.json" "$evidence/go-report.json"
+          cmp -s "$fixture/go-report.json" "$evidence/rust-report.json"
+          report="$(sha256sum < "$fixture/go-report.json")"
+          jq -es --arg commit "$SOURCE_COMMIT" --arg tree "$SOURCE_TREE" \
+            --arg digest "sha256:${report%% *}" '
+            length == 1 and (.[0] |
+              .schema == "bitmagnet.classifier-tape-parity/v1" and
+              .reportSchema == "bitmagnet.classifier-tape-rerun/v2" and
+              .recordCount == 9 and
+              .reportsEqual == true and
+              .sourceCommit == $commit and
+              .sourceTree == $tree and
+              .goReportSha256 == $digest and
+              .rustReportSha256 == $digest
+            )
+          ' "$evidence/receipt.json"
 
   cargo-deny:
     name: cargo-deny
