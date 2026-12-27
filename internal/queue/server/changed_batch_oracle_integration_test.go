@@ -107,7 +107,7 @@ func classifyBatch(
 	// must finish before the local title service sends the first reply.
 	var once sync.Once
 	changed := make(chan error, 1)
-	handle := newProcessTorrent(t, dsn, func() {
+	handle := newProcessTorrent(ctx, t, dsn, func() {
 		once.Do(func() {
 			if change == 0 {
 				changed <- nil

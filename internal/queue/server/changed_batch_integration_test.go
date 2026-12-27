@@ -50,7 +50,7 @@ func TestAChangedSaveWaitsToQueueTheFailedSubset(t *testing.T) {
 	// input only on the first attempt, then leave it stable for the next one.
 	changed := make(chan error, 1)
 	var once sync.Once
-	handle := newProcessTorrent(t, dsn, func() {
+	handle := newProcessTorrent(ctx, t, dsn, func() {
 		once.Do(func() {
 			_, updateErr := db.ExecContext(ctx, `
                 UPDATE torrent_hints SET content_type = 'tv_show', updated_at = now()
