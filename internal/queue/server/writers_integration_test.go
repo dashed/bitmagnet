@@ -4,6 +4,7 @@ package server
 
 import (
 	"testing"
+	"time"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/database/databasetest"
 	"github.com/stretchr/testify/require"
@@ -130,11 +131,10 @@ func TestGoSavesTheCurrentClassification(t *testing.T) {
 	d.claimsForMovie(t)
 }
 
-// The known limit in same_torrent.spock, this time with two independent Go handlers.
-// Keep the TV row and its version observable even after the old movie arrives.
-func TestGoStillWritesTheOldMovieBesideTheShow(t *testing.T) {
+// A newer answer wins while the first worker waits at the resolver. The
+// delayed worker may only save after it has claimed the same job again.
+func TestGoReadsAgainAfterAnotherWorkerSaves(t *testing.T) {
 	t.Parallel()
-
 	dsn := databasetest.New(t, "queue_movie")
 	b := movieConsumer(t, dsn)
 	d := readingMovie(t, dsn)
@@ -143,20 +143,35 @@ func TestGoStillWritesTheOldMovieBesideTheShow(t *testing.T) {
 	require.Equal(t, "b", b.held)
 	d.claimsForMovie(t, "a", "b")
 	require.NoError(t, b.finish(true))
-	d.checkMovie(t, showType, []string{"a:pending", "b:processed"}, []string{showType})
+	waiting := []string{"a:pending", "b:processed"}
+	d.checkMovie(t, showType, waiting, []string{showType})
 	d.claimsForMovie(t, "a")
 
 	version := func() string {
 		t.Helper()
-
 		var xmin string
 		require.NoError(t, d.db.Raw("SELECT xmin::text FROM torrent_contents WHERE content_type = 'tv_show'").Row().Scan(&xmin))
 
 		return xmin
 	}
 	show := version()
+	start := time.Now()
 	require.NoError(t, d.goSide.finish(true))
-	d.checkMovie(t, showType, []string{jobADone, "b:processed"}, []string{movieType, showType})
+	d.checkMovie(t, showType, waiting, []string{showType})
 	d.claimsForMovie(t)
 	require.Equal(t, show, version())
+
+	var deferred bool
+	require.NoError(t, d.db.Raw(
+		`SELECT fingerprint='a' AND retries=0 AND ran_at IS NULL AND error IS NULL
+            AND run_after > ? FROM queue_jobs WHERE id='a'`, start,
+	).Row().Scan(&deferred))
+	require.True(t, deferred)
+	require.NoError(t, d.db.Exec("UPDATE queue_jobs SET run_after = now() - interval '1 second' WHERE id='a'").Error)
+	require.NoError(t, b.poll())
+	require.Equal(t, "a", b.held)
+	d.claimsForMovie(t, "a")
+	require.NoError(t, b.finish(true))
+	d.checkMovie(t, showType, []string{jobADone, "b:processed"}, []string{showType})
+	d.claimsForMovie(t)
 }

@@ -107,8 +107,8 @@ impl ContentPersistence {
 /// attached content and its additive associations in batches of 100, delete
 /// stale `torrent_contents`, upsert the classified rows, insert tags with
 /// `ON CONFLICT DO NOTHING`, then delete whole torrents. Last of all it blocks the
-/// hashes of those. Go does that in a transaction of its own, at once or minutes
-/// later.
+/// hashes of those. Go also commits a classified deletion and its mark with
+/// the saved rows. Go skips the deletion if it has no rows to save.
 ///
 /// `versions` holds, for exactly the torrents in `write_set`, the version that
 /// was classified. A torrent that was written since, or that someone is writing,

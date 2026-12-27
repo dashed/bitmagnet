@@ -16,6 +16,21 @@ use crate::{
 #[path = "go.rs"]
 mod go;
 
+/// Keep exactly the observations accepted by ChangedReply for the Lean comparison.
+fn recording(name: &str) -> impl FnMut(&[Value]) {
+    let mut out = std::env::var_os("SPOCK_TRACE_DIR").map(|dir| {
+        std::fs::create_dir_all(&dir).expect("create the trace directory");
+        std::fs::File::create_new(Path::new(&dir).join(name)).expect("a new changed-job trace")
+    });
+    move |steps| {
+        if let Some(file) = &mut out {
+            let mut line = serde_json::to_vec(steps).expect("encode the changed-job observations");
+            line.push(b'\n');
+            std::io::Write::write_all(file, &line).expect("record the changed-job observations");
+        }
+    }
+}
+
 struct Run {
     parent: String,
     payload: Value,
@@ -371,6 +386,7 @@ pub(super) fn check() {
     });
     let extra = gens::vec(gens::pick_from(vec![HASH_DOOMED, HASH_LOCAL])).len(1..=2);
     let mut checked = false;
+    let mut record = recording("changed_rust.jsonl");
     let report =
         bitmagnet_campaign::run(&config, (gens::bool(), extra), |(reverse, mut hashes)| {
             // Keep both versions and a duplicate through shrinking. For each
@@ -390,6 +406,7 @@ pub(super) fn check() {
             ] {
                 let (run, observed) = runtime.block_on(history(&url, &worker, &hashes, ends))?;
                 replay(&run.steps, !checked)?;
+                record(&run.steps);
                 checked = true;
                 completed.insert(observed);
                 seen.mark(run.repeated, "a repeated hash");

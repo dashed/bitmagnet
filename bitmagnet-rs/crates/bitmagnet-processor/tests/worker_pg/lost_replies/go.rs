@@ -61,6 +61,7 @@ async fn go_finishes_the_delayed_child() {
         config: "INIT Init\nNEXT GoNext\n".into(),
         ..model()
     };
+    let mut record = recording("changed_handoff.jsonl");
     for (end, mode) in [(Fate::ReplyLost, "Active"), (Fate::Acknowledged, "Standby")] {
         let mut run = seed(&pool, &[HASH_DOOMED, HASH_LOCAL, HASH_DOOMED]).await;
         let (roles, worker) = Roles::make(&url, "process_torrent.sql")
@@ -114,6 +115,7 @@ async fn go_finishes_the_delayed_child() {
 
         assert_eq!(run.steps.len(), 8);
         go.allows(&run.steps).expect("the observed handoff");
+        record(&run.steps);
         if end == Fate::ReplyLost {
             for (n, field, bad) in [
                 (5, "report", json!("Claimed")),

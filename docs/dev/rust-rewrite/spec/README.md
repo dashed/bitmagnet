@@ -18,7 +18,8 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `sole_settlement.spock` | Can splitting, a retry or a crash lose a torrent, fail a good one, fail one twice, skip a deletion or delete a torrent that changed? | No, with 3 torrents, up to 2 crashes and 1 change |
 | `queue_standby.spock` | Does Go on standby leave the worker its jobs until the lag has passed, and settle every job if the worker is gone? | Yes, with a lag of 3 ticks |
 | `both_workers.spock` | With Go and the worker on one queue, does each job settle once, written, whoever fails, disconnects or dies? And with Go off? | Yes, while both skip locked rows, and with Go off only if the worker is sole. That holds through the handoff and back, if the installs keep their guards |
-| `same_torrent.spock` | With two jobs for one torrent, one in each worker, does the torrent keep one content row? And with both in Rust? | **No,** as long as Go runs. With both in Rust, yes. See [below](#two-jobs-for-one-torrent) |
+| `same_torrent.spock` | With two jobs for one torrent, one in each worker, does the torrent keep one content row? And with both in Rust? | Yes, when both compare under lock and a changed job runs again. See [below](#two-jobs-for-one-torrent) |
+| `deferred_jobs.spock` | If the Go handler reports a changed input, can the queue keep the whole job without spending a retry? | Yes, for a pending job or either retry, with up to four handler calls. See [below](#a-job-that-has-to-read-again) |
 | `expired_jobs.spock` | A job is past its deadline, and has retries left. Does it end, without running? | Yes, at the next claim. Beside a Go from before [#249](https://github.com/dashed/bitmagnet/issues/249), once Rust claims it. See [below](#a-job-past-its-deadline) |
 | `stale_results.spock` | Two Rust workers have jobs that share torrents. Does each torrent end with the row for what it is now, without running the others again? | Yes, with 2 torrents, up to 3 jobs from outside and a crash. See [below](#two-jobs-for-one-torrent). |
 | `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, so that a job reads it after the request? | Yes, unless its insert fails three times in a row. See [below](#a-batch-that-meets-an-active-job) |
@@ -570,6 +571,19 @@ no first lock at that poll. The chart allows four switches, fair polls and succe
 the three ranks preserve the model's first choice at any signed bound. The proof does not cover
 SQL execution, ties or different priorities within one rank.
 
+### A job that has to read again
+
+[`deferred_jobs.spock`](deferred_jobs.spock) starts with one pending job or a retry with a limit
+of two. The handler can succeed, fail or say that an input changed before it wrote anything. In
+the last case the Go server postpones the whole request for five seconds. The claim bound of
+`expired_jobs.spock` covers ordinary attempts. A deferral can add a claim without using a retry.
+
+[`DeferredReply.tla`](deferred_reply/DeferredReply.tla) follows the locked row when one or both
+of two inputs changed. A rollback leaves it due. If the reply is lost, only the database can say
+which happened. The delay starts at the decision, so a slow commit can use it up. With no other
+writer, a live deadline and stable inputs, the next successful run finishes the same job. This
+assumes a handler that detects the change and asks for another run before writing.
+
 ### A job past its deadline
 
 A job can have a deadline. A worker that claims it later doesn't run it, and since a deadline doesn't
@@ -590,23 +604,27 @@ ends when Rust claims it (`every_job_ends_beside_an_old_go`).
 
 ### Two jobs for one torrent
 
-Each worker reads a torrent and its rows in `torrent_contents`, classifies it, and then writes: it
-deletes the rows it saw and inserts its own. The claim locks the job, and nothing locks the torrent.
-So if the torrent changes between the two reads, it can end with two rows:
+Two workers can read the same torrent before either writes. Each deletes the content rows it
+saw, except for the one it saves. The old Go worker could leave two rows
+(`known_limit_two_rows_for_one_torrent`).
 
-1. One worker claims a job and reads the torrent.
-2. An import adds a hint to the torrent, and queues a job for it.
-3. The other worker claims that job, reads the hint, and writes its row.
-4. The first worker writes the row for what it read. It has not seen the new row, so both stay.
+1. Go reads a movie and sees no rows.
+2. An import changes the hint to a show and queues a second job.
+3. Rust runs that job and saves a show.
+4. The old Go worker saves a movie. It never saw the show, so it leaves both rows.
 
-One Go process alone is safe, because it runs one `process_torrent` job at a time. So is one worker.
-The torrent keeps both rows until it is processed again. If both rows have a content match, the
-worker cannot tell which one Go would reuse, and can refuse that job.
+`drive-both-workers.sh same-torrent` runs the two real handlers. They pause at the first request
+to TMDB, after the read and before the save. Each worker has to compare versions and give way
+if the input changed, even if a rewrite left the hint's value alone. `go_compares` and
+`rust_compares` remove one comparison at a time from the model. Neither model may match.
 
-`drive-both-workers.sh same-torrent` takes the steps of `same_torrent.spock` with the real workers,
-which stop at their first request to TMDB, between the read and the write. They match the model, two
-rows included, and `known_limit_go_leaves_two_rows` keeps that on record. It happens
-when Go is the one that writes an old answer, and ends when Go is turned off.
+For this one-torrent fixture the jobs have distinct fingerprints. Go postpones the original
+job. Rust settles it and queues a replacement. The driver checks the committed rows, advances
+the waiting job's due time and gives a replacement the original name. [SameTorrent.tla](same_torrent/SameTorrent.tla)
+keeps the two settlements distinct. The other job can finish on either side of the refusal.
+Once it has finished and the waiting job is due, either worker can read again on stable inputs.
+The chart assumes progress of the workers and clock. The driver interleaves whole steps, so
+it cannot establish that the comparison and write hold the right locks.
 
 #### Two Rust workers
 
@@ -1191,6 +1209,17 @@ its commit, and kills processes with `SIGKILL`. After each step it compares who 
 torrents there are and what is blocked, as PostgreSQL has them. Ours is broken on purpose in four
 tests: it reads the filter before it waits, takes the filter before the torrents, deletes later what
 it has reported as failed, or refuses.
+
+The generated `classified_filter` test uses the same driver with **two Go writers**. The ordinary
+manager commits one deletion. The other process uses `WithClassifiedDeletion` for a row it already
+holds, in the immediate role called `rust` by the model. A trigger refuses its first deletion. After
+the trigger is cleared the test runs both commit orders. In each, the waiter must keep the mark
+that the first writer just published. Rust reads the committed rows, filter and waits independently.
+
+Spock and the [13-state chart](classified_filter/SharedFilter.tla) check the same observations.
+The final read must agree with the last commit. [Replay these histories in Lean](../../../../bitmagnet-lean/README.md#the-filter-after-a-wait)
+to compare the rows and marks after every step. This test begins after the caller has decided
+which torrent it may delete.
 
 Go's manager also keeps hashes that can wait, until a buffer is full or five minutes have passed. In the
 model that is `can_wait` and `interval_ends`. Nothing is written if nothing was blocked. The filter is read
