@@ -1052,6 +1052,7 @@ dependencies = [
  "bitmagnet-commit-trace",
  "bitmagnet-db",
  "bitmagnet-dht",
+ "bitmagnet-importer",
  "bitmagnet-metadata-exchange",
  "bitmagnet-metadata-rules",
  "bitmagnet-metainfo",

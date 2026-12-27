@@ -7,6 +7,10 @@ cargo = "-p bitmagnet-import-lines --lib"
 cargo = "-p bitmagnet-importer --test import_pg"
 databases = { BITMAGNET_IMPORTER_TEST_DATABASE_URL = "bitmagnet_import_test" }
 
+[programs.save_pg]
+cargo = "-p bitmagnet-dht-crawler --test save_pg"
+databases = { BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL = "bitmagnet_dht_crawler_test" }
+
 # The test goes through all short histories of the books. The first one with an unknown line has it after three
 # empty ones, so line 4 is the one to go on from.
 [[bugs]]
@@ -40,6 +44,7 @@ edits = [
 ]
 caught_by = [
   { program = "pg", test = "cases::the_same_file_again_changes_nothing_and_asks_for_nothing", message = '"import_id": String("later")' },
+  { program = "save_pg", test = "imports::the_crawler_saves_first_beside_a_claim", message = "only the original job left: 2 right: 1" },
 ]
 
 [[bugs]]
@@ -62,6 +67,7 @@ edits = [
 ]
 caught_by = [
   { program = "pg", test = "cases::a_torrent_that_is_there_keeps_its_row_and_its_numbers", message = '"content_type": String("music"), "jobs": Number(0)' },
+  { program = "save_pg", test = "imports::the_import_saves_first_beside_a_claim", message = "one more job beside the claim left: 1 right: 2" },
 ]
 
 [[bugs]]
