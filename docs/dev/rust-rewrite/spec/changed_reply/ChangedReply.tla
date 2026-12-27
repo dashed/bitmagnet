@@ -85,4 +85,29 @@ Next ==
     \/ Compared
     \/ \E fate \in ends : Persist(fate) \/ Settle(fate)
     \/ Restart \/ Ready \/ Reclaim \/ Rewrite \/ Finish \/ Empty
+
+\* A different replacement. Go starts after a committed split and has no
+\* start note. Its handler and settlement are observed after the poll returns.
+Future ==
+    /\ Step(3) /\ parent = "processed" /\ child = "pending"
+    /\ report' = "Empty"
+    /\ UNCHANGED <<jobs, domain, notes, persist>>
+
+StandbyWait ==
+    /\ Step(4)
+    /\ UNCHANGED <<jobs, domain, notes, persist, report>>
+
+GoTakes ==
+    /\ Step(5) /\ child' = "processed"
+    /\ kind' = "audiobook" /\ report' = "Claimed"
+    /\ UNCHANGED <<parent, retries, shape, version, other, blocked, audited, notes, persist>>
+
+Drained ==
+    /\ Step(6) /\ report' = "Empty"
+    /\ UNCHANGED <<jobs, domain, notes, persist>>
+
+GoNext ==
+    \/ Compared
+    \/ \E fate \in ends : Persist(fate) \/ Settle(fate)
+    \/ Future \/ StandbyWait \/ GoTakes \/ Drained
 =========================================================================
