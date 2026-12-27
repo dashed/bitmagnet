@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -215,6 +216,22 @@ def problems(rules, planted, report):
                 yield f"{rule}: {file} doesn't use {place} any more, so take it off the list"
 
 
+def lint_problems(files):
+    workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
+    manifests = {file for file in files if re.fullmatch(r"crates/[^/]+/Cargo\.toml", file)}
+    for member in workspace["members"]:
+        if f"{member}/Cargo.toml" not in manifests:
+            yield f"{member}/Cargo.toml: missing workspace manifest"
+    for file in sorted(manifests):
+        try:
+            lints = tomllib.loads((ROOT / file).read_text()).get("lints")
+        except (OSError, tomllib.TOMLDecodeError):
+            yield f"{file}: cannot read the manifest"
+            continue
+        if not isinstance(lints, dict) or lints.get("workspace") is not True:
+            yield f"{file} doesn't take the lints of the workspace"
+
+
 def main():
     semguard = shutil.which(sys.argv[1] if len(sys.argv) > 1 else "semguard") or sys.exit("semguard is not here")
     rules, known = doors(), known_steps()
@@ -236,6 +253,7 @@ def main():
     unread = sum(file.startswith("crates/") and file.endswith(".rs") for file in files) - read
     if unread > 0:
         wrong.append(f"semguard has read {read} files, {unread} fewer than there are")
+    wrong.extend(lint_problems(files))
     answers = report | {"violations": [v for v in report["violations"] if v["rule"] in ASKS]}
     for place, file in (MISSING, MISSING_ELSEWHERE):
         if len(list(problems({"no-such-rule": {place: {file}}}, {}, answers))) != 1:

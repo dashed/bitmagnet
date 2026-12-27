@@ -4,8 +4,11 @@ import json
 import py_compile
 import re
 import tempfile
-from io import BytesIO
+from contextlib import redirect_stdout
+from io import BytesIO, StringIO
 from pathlib import Path
+from subprocess import CalledProcessError
+from unittest.mock import patch
 from zipfile import ZipFile
 
 import verified
@@ -1064,6 +1067,270 @@ def control_line(folder):
             yield f"{what}: expected {expected}, found {found}"
 
 
+class Queue:
+    """What GitHub shows about two commits of the main line and the head of a pull request, and what it is asked."""
+
+    def __init__(self, folder):
+        repository = Repository(folder)
+        git("remote", "add", "origin", folder)
+        files = {f".github__workflows__{name}_yml": workflow(paths) for name, paths in (
+            ("always", ""), ("code", '    paths:\n      - "code/**"\n'))}
+        first = repository.commit()
+        self.older = repository.commit(code__x="1", **files)
+        self.tip = repository.commit(notes="1")
+        repository.push()
+        git("switch", "-q", "-c", "branch")
+        self.head = repository.commit(notes="2")
+        self.quiet = repository.commit(notes="3")
+        self.suites = {self.older: [self.suite("always"), self.suite("code")], self.tip: [self.suite("always")],
+                       self.head: [self.suite("always", "pull_request"), self.suite("code", "pull_request")],
+                       self.quiet: [], first: []}
+        self.status, self.asked, self.wrote, self.more, self.pulls = {}, 0, {}, 0, 2
+        self.after_the_look = self.before = lambda *_: None
+        self.next, self.repository = None, repository
+
+    made = 0
+
+    def goes_on(self):
+        """Another commit on the main line."""
+        git("switch", "-q", "line")
+        self.next = self.repository.commit(notes="4")
+        self.repository.push()
+        self.suites[self.next] = [self.suite("always")]
+
+    def suite(self, name, event="push", conclusion="SUCCESS"):
+        self.made += 1
+        suite = {"id": self.made, "databaseId": self.made, "workflowRun": {
+            "databaseId": self.made, "event": event, "createdAt": "2027-01-01T00:00:00Z", "workflow": {"name": name},
+            "file": {"path": f"{WORKFLOWS}{name}.yml"}}}
+        return self.end(suite, conclusion)
+
+    def end(self, suite, conclusion):
+        """Or it runs again, without a conclusion."""
+        self.made += 1
+        ended = {"status": "COMPLETED" if conclusion else "QUEUED", "conclusion": conclusion}
+        suite.update(updatedAt=f"T{self.made}", checkRuns={"totalCount": 1, "nodes": [
+            {"id": self.made, "name": "job", "startedAt": "T", "completedAt": "T", **ended}]}, **ended)
+        return suite
+
+    def answers(self, *words):
+        self.asked += 1
+        said = dict(word.split("=", 1) for word in words if "=" in word)
+        if words[-1].startswith(f"{verified.GITHUB}/statuses/"):
+            commit = words[-1].rpartition("/")[2]
+            self.wrote[commit] = said["state"]
+            self.status[commit] = {"state": said["state"].upper(), "description": said["description"],
+                                   "targetUrl": said["target_url"]}
+            return [{}]
+        if "suite" in said:  # Whether its limit has ended a job. None has here.
+            return [{"data": {"node": {"checkRuns": {"nodes": []}}}}]
+        if commit := said.get("commit"):
+            self.before(commit)
+            # As it is now, whatever happens to it later.
+            suites = json.loads(json.dumps(self.suites[commit]))
+            self.after_the_look(commit)
+            return [{"data": {"repository": {"object": {"checkSuites": {"nodes": suites}}}}}]
+        shown = {commit: {"oid": commit, "status": self.status.get(commit) and {"context": self.status[commit]},
+                          "checkSuites": {"nodes": suites, "totalCount": len(suites)}}
+                 for commit, suites in self.suites.items()}
+        shown[self.tip]["checkSuites"]["totalCount"] += self.more
+        pulls = [{"commits": {"nodes": [{"commit": shown[commit]}]}} for commit in (self.head, self.quiet)]
+        asked = dict(re.findall(r'(c\d+): object\(oid: "(\w+)"\)', said["query"]))
+        return [{"data": {"repository": {**{number: shown[commit] for number, commit in asked.items()},
+                                         "pullRequests": {"totalCount": self.pulls, "nodes": pulls}}}}]
+
+    def run(self):
+        """One run of verified.yml: which status it has written, how many questions it had, and how it ended."""
+        self.asked, self.wrote = 0, {}
+        with redirect_stdout(StringIO()):
+            try:
+                code = verified.main(["status"])
+            except (SystemExit, CalledProcessError) as error:
+                code = str(getattr(error, "stderr", None) or error)
+        called = {self.older: "older", self.tip: "tip", self.head: "head", self.next: "next"}
+        return {called.get(commit, commit): state for commit, state in self.wrote.items()}, self.asked, code
+
+
+def control_queue(folder):
+    """GitHub drops most runs of verified.yml. The next one has to write what they would have written."""
+    it, real = Queue(folder), verified.answers
+    verified.answers = it.answers
+    (always, code), (tip,), (head, _) = (it.suites[commit] for commit in (it.older, it.tip, it.head))
+
+    def refuses(why):
+        def refuse(commit):
+            if commit == it.head:
+                raise CalledProcessError(1, ["gh"], stderr=why)
+        return refuse
+
+    def steps():
+        yield "everything has ended", {"older": "success", "tip": "success", "head": "success"}
+        yield "nothing is new", {}
+        it.end(head, None)
+        yield "it runs again", {"head": "pending"}
+        yield "it still runs", {}
+        it.end(head, "SUCCESS")
+        it.before = lambda commit: commit == it.head and it.end(head, None)
+        yield "it runs again between the overview and the details", {}
+        it.before = lambda _: None
+        it.end(head, "FAILURE")
+        yield "it has failed", {"head": "failure"}
+        it.end(head, None), it.end(head, "SUCCESS")
+        yield "it has run again and ended, and no run has seen that it ran", {"head": "success"}
+        it.end(head, "SUCCESS")
+        it.after_the_look = lambda commit: commit == it.head and it.end(head, "FAILURE")
+        yield "it fails after this run has looked", {"head": "success"}
+        it.after_the_look = lambda _: None
+        yield "so the next one sees that", {"head": "failure"}
+        it.end(code, "FAILURE")
+        yield "the tip rests on an older run, and that has failed", {"older": "failure", "tip": "failure"}
+        it.end(code, None)
+        yield "that one runs again", {"older": "pending", "tip": "pending"}
+        it.end(code, "SUCCESS")
+        yield "and passes", {"older": "success", "tip": "success"}
+        it.suites[it.tip].append(it.suite("verified", "workflow_run", None))
+        it.suites[it.tip].append(it.suite("always", "schedule", "FAILURE"))
+        yield "a run that is not about the commit", {}
+        it.end(head, None), it.end(tip, None), it.end(always, "SUCCESS")
+        yield "three at once", {"older": "success", "tip": "pending", "head": "pending"}
+        it.end(head, "SUCCESS"), it.end(tip, "SUCCESS")
+        yield "two at once", {"tip": "success", "head": "success"}
+        it.suites[it.head].append({**it.suite("CodeQL", conclusion="FAILURE"), "workflowRun": None})
+        yield "CodeQL has found something, which is no run of a workflow", {"head": "failure"}
+        it.suites[it.head].pop()
+        yield "and that is gone", {"head": "success"}
+
+    for what, expected in steps():
+        if (found := it.run())[0] != expected or found[2] != 0:
+            yield f"when {what}: expected {expected}, found {found}"
+    if (found := it.run()) != ({}, 1, 0):
+        yield f"without anything new there is one question: found {found}"
+    it.more = 70
+    if (found := it.run()) != ({}, 2, 0):
+        yield f"not all runs of the tip fit into the answer: found {found}"
+    it.more = 0
+    it.end(tip, "FAILURE"), it.end(head, "FAILURE"), it.end(code, "FAILURE")
+    it.before = refuses("GitHub is down")
+    if (found := it.run()) != ({"tip": "failure", "older": "failure"}, found[1], 2):
+        yield f"no answer about one commit: found {found}"
+    it.before = lambda _: None
+    if (found := it.run()[0]) != {"head": "failure"}:
+        yield f"the run after that: found {found}"
+    it.end(tip, "SUCCESS"), it.end(head, "SUCCESS")
+    it.before = lambda _: refuses("HTTP 403: API rate limit exceeded")(it.head)
+    if (found := it.run()) != ({}, 2, "HTTP 403: API rate limit exceeded"):
+        yield f"at a limit the run ends at once, and says so: found {found}"
+    it.pulls = 101
+    if (found := it.run())[0] or "101 pull requests" not in str(found[2]):
+        yield f"more pull requests than one answer has: found {found}"
+    it.pulls, it.before = 2, lambda _: None
+    it.end(code, "SUCCESS"), it.run(), it.end(tip, "CANCELLED")
+    if (found := it.run()[0]) != {"tip": "failure"}:
+        yield f"the run of the tip is stopped: found {found}"
+    it.goes_on()
+    if (found := it.run()[0]) != {"next": "success", "tip": "pending"}:
+        yield f"but for the next commit, and that covers it: found {found}"
+    if (found := it.run()) != ({}, 1, 0):
+        yield f"nothing is new after that: found {found}"
+    yield from control_prerequisite(it)
+    yield from control_delayed_list(it)
+    verified.answers = real
+
+
+def control_prerequisite(it):
+    """A push left out jobs on the strength of a previous commit's status."""
+    suite = it.suites[it.next][0]
+    note = {"jobs": ["proofs"], "since": it.older}
+    it.end(suite, "SUCCESS")["checkRuns"]["nodes"][0]["name"] = "which proofs have to run"
+
+    def passed(commits):
+        return [commit for commit in commits if it.status[commit]["state"] == "SUCCESS"]
+
+    with (patch.object(verified.GitHub, "record", return_value=[note]),
+          patch.object(verified.GitHub, "with_status", side_effect=passed)):
+        if (found := it.run())[0] != {"next": "success"} or found[2] != 0:
+            yield f"the earlier commit is verified: found {found}"
+        if (found := it.run()) != ({}, 1, 0):
+            yield f"the earlier status still holds: found {found}"
+        # The newer commit is judged first. The same sweep restores the older one's verdict.
+        it.status[it.older]["state"] = "PENDING"
+        if (found := it.run())[0] != {"next": "failure", "older": "success"} or found[2] != 0:
+            yield f"the earlier commit is no longer verified: found {found}"
+        if (found := it.run())[0] != {"next": "success"} or found[2] != 0:
+            yield f"the earlier verdict has been restored: found {found}"
+    it.end(suite, "SUCCESS")
+
+
+def control_delayed_list(it):
+    """The tests ran but one list is not visible yet. No suite changes when it arrives."""
+    text = "on:\n  pull_request:\njobs:\n"
+    for job in ("test", "pg"):
+        text += f"  {job}:\n    name: {job}\n    steps:\n          name: ran-{job}\n"
+    it.next = it.repository.commit(**{".github__workflows__rust_yml": text})
+    it.suites[it.next] = [it.suite("always")]
+    it.repository.push()
+    git("switch", "-q", "-c", "later")
+    it.head = it.repository.commit(notes="5")
+    it.suites[it.head] = [it.suite(name, "pull_request") for name in ("always", "code", "rust")]
+    checks = it.suites[it.head][-1]["checkRuns"]
+    checks["nodes"] = [dict(checks["nodes"][0], name=job, id=i) for i, job in enumerate(("test", "pg"), 1)]
+    checks["totalCount"] = 2
+    visible, asked, notices = [], [], []
+
+    def answers(*words):
+        if f"suite={it.suites[it.head][-1]['id']}" in words and notices:
+            seen = dict(decider, annotations={"nodes": notices})
+            return [{"data": {"node": {"checkRuns": {"nodes": [seen]}}}}]
+        if "/artifacts?" in words[-1]:
+            asked.append(words[-1])
+            return [{"artifacts": visible, "total_count": len(visible)}]
+        return it.answers(*words)
+
+    with (patch.object(verified, "answers", answers), patch.object(verified, "zipped", str.upper),
+          patch.object(verified, "everywhere", return_value=[]) as compare):
+        # First no jobs, then the job that decides what to skip, without its notice.
+        jobs = checks["nodes"]
+        checks.update(nodes=[], totalCount=0)
+        if (found := it.run())[0].get("head") != "failure" or found[2] != 0 or asked or compare.called:
+            yield f"no job details yet: found {found}"
+        decider = dict(jobs[0], name="which images have changed", id=3)
+        checks.update(nodes=[decider, *jobs], totalCount=3)
+        if (found := it.run())[0].get("head") != "failure" or found[2] != 0 or asked or compare.called:
+            yield f"the reason for skipping has not arrived: found {found}"
+        notices.append({"title": verified.RECORD, "message": '{"jobs": [], "since": null}'})
+        job = checks["nodes"][-1]
+        job.update(status="QUEUED", conclusion=None)
+        if (found := it.run())[0].get("head") != "pending" or found[2] != 0 or asked or compare.called:
+            yield f"the suite ended before the last job was visible as complete: found {found}"
+        if (found := it.run())[0] or found[2] != 0 or asked or compare.called:
+            yield f"the same job is still waiting: found {found}"
+        job.update(status="COMPLETED", conclusion="SUCCESS")
+        if (found := it.run())[0].get("head") != "failure" or found[2] != 0 or compare.called:
+            yield f"without a test list: found {found}"
+        if (found := it.run())[0] or found[2] != 0 or compare.called or len(asked) != 2:
+            yield f"another completion and still no lists: found {found}"
+        lifetime = {"created_at": "T2", "expired": False, "expires_at": "2101-01-01T00:00:00Z"}
+        visible.append({"name": "ran-test", "id": "test", **lifetime})
+        if (found := it.run())[0] != {"head": "failure"} or found[2] != 0 or compare.called:
+            yield f"only one list is missing now: found {found}"
+        visible.append({"name": "ran-pg", "id": "pg", **lifetime, "expires_at": "2100-01-01T00:00:00Z"})
+        if (found := it.run())[0] != {"head": "success"} or found[2] != 0 or compare.call_count != 1:
+            yield f"the lists are there and the tests pass: found {found}"
+        if (found := it.run()) != ({}, 1, 0) or compare.call_count != 1:
+            yield f"the next completion after that: found {found}"
+        for count, state in enumerate(("PENDING", "FAILURE"), 2):
+            it.status[it.head]["state"] = state
+            if (found := it.run())[0] != {"head": "success"} or found[2] != 0 or compare.call_count != count:
+                yield f"the same target now says {state}: found {found}"
+        with patch.object(verified.time, "time", return_value=4102444799):
+            if (found := it.run()) != ({}, 1, 0):
+                yield f"before the first known expiry: found {found}"
+        visible[-1]["expired"] = True
+        with patch.object(verified.time, "time", return_value=4102444800):
+            if (found := it.run())[0] != {"head": "failure"} or found[2] != 0 or compare.call_count != 3:
+                yield f"an expired list on an unchanged suite: found {found}"
+
+
 def control_workflows():
     """What is written down here about the workflows still has to be so."""
     text = (verified.ROOT / WORKFLOWS / verified.LISTS).read_text()
@@ -1118,6 +1385,16 @@ def control_workflows():
     own = re.findall(r"(?m)^      - (.+)$", waits)
     if set(own) != listed:
         yield f"verified.yml does not wait for the same workflows: {set(own) ^ listed}"
+    text = (verified.ROOT / WORKFLOWS / "verified.yml").read_text()
+    if not re.search(r"(?m)^concurrency:\n  group: [\w-]+\n  cancel-in-progress: false\n", text):
+        yield "verified.yml: one run for all commits at a time, and no other one takes its turn"
+    if re.search(r"(?m)^ +(- )?if:", text):
+        yield "verified.yml: a run that does nothing can take the place of one that is needed"
+    triggers = text.partition("\non:\n")[2].partition("\npermissions:\n")[0]
+    if not re.fullmatch(r"  workflow_run:\n    workflows:\n(?:      - .+\n)+    types: \[completed\]\n", triggers):
+        yield "verified.yml: only completed workflows start the queue"
+    if len(own) != len(listed) or text.count("- run: .github/verified.py status\n") != 1:
+        yield "verified.yml: each completion has one trigger and each run judges all commits"
     for path in ("rust.yml", "proofs.yml", "ghcr.yml", "schema-migrator.yml", "semguard.yml", "checks.yml"):
         text = (verified.ROOT / WORKFLOWS / path).read_text()
         group = re.search(r"(?m)^concurrency:\n(?:  #.*\n)*  group: (.+)$", text)
@@ -1322,11 +1599,11 @@ def controls():
                                    control_workflows, control_by_hand, control_jobs_by_hand,
                                    control_own_page) for wrong in control()]
     here = verified.ROOT
-    for control in (control_merges, control_page, control_readme, control_rows, control_line):
+    for control in (control_merges, control_page, control_readme, control_rows, control_line, control_queue):
         with tempfile.TemporaryDirectory() as folder:
             verified.ROOT = Path(folder)
             wrong += control(folder)
     verified.ROOT = here
     print(*wrong, sep="\n", end="\n" if wrong else "")
-    print(f"{len(FAULTS)} answers of GitHub, and five small repositories: {len(wrong)} wrong")
+    print(f"{len(FAULTS)} answers of GitHub, and six small repositories: {len(wrong)} wrong")
     return 1 if wrong else 0

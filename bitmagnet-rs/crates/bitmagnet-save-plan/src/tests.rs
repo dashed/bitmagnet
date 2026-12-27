@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::*;
+use super::*;
 
 /// The rule once more, with maps and sets.
 #[derive(Default)]
