@@ -4,6 +4,8 @@
 #[path = "../../../bitmagnet-processor/tests/worker_pg/commit_proxy.rs"]
 #[allow(dead_code, reason = "only the commit gate is needed here")]
 mod commit_proxy;
+#[path = "../../../bitmagnet-program/tests/support/refusal.rs"]
+mod refusal;
 #[path = "../../../bitmagnet-queue/tests/rights/mod.rs"]
 #[allow(
     dead_code,
@@ -398,9 +400,7 @@ async fn a_stop_finishes_the_group_and_names_the_next_line() -> Result<()> {
         effects(pool, &[]).await;
         api.terminate();
         // Wait for the actual stop. The upload is still open and its transaction is still held.
-        api.runs_until("the listener is closed", || {
-            get(http, "/api/version").is_none()
-        });
+        refusal::wait_for_refusal(&mut api, http);
         commit.end(Fate::Acknowledged).await;
         let text = answer(client, &mut proxy).await;
         assert_eq!(
@@ -411,6 +411,25 @@ async fn a_stop_finishes_the_group_and_names_the_next_line() -> Result<()> {
         effects(pool, &[1]).await;
     })
     .await
+}
+
+#[test]
+fn only_a_refusal_proves_that_the_listener_closed() {
+    use std::io::ErrorKind;
+
+    let failed = |kind: ErrorKind| refusal::refused(Err(kind.into()));
+    assert!(!failed(ErrorKind::ConnectionReset).unwrap());
+    assert!(!refusal::refused(Ok(())).unwrap());
+    assert!(failed(ErrorKind::ConnectionRefused).unwrap());
+    for transient in [
+        ErrorKind::ConnectionAborted,
+        ErrorKind::Interrupted,
+        ErrorKind::TimedOut,
+    ] {
+        assert!(!failed(transient).unwrap());
+    }
+    let unexpected = ErrorKind::AddrNotAvailable;
+    assert_eq!(failed(unexpected).unwrap_err().kind(), unexpected);
 }
 
 /// Another upload may start as soon as the writer and its answer are gone.
