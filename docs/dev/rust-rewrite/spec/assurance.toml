@@ -826,6 +826,25 @@ needs = ["[#230](https://github.com/dashed/bitmagnet/issues/230)", "[#231](https
 '\bSaved \{ torrents\b' = ["bitmagnet-dht-crawler/src/batch_write.rs"]
 
 [[guarantee]]
+id = "crawler-source-counts"
+part = "DHT crawler"
+promise = "A scrape updates each existing torrent with its own first counts in the batch, once, and adds no classifier job"
+owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/persist_source.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_source_batch_writer.rs"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [3]
+evidence = ["test save_pg::sources::each_scrape_keeps_the_first_counts_of_each_torrent_without_a_job"]
+runs = { "test save_pg::sources::each_scrape_keeps_the_first_counts_of_each_torrent_without_a_job" = "PgDhtSourceBatchWriter" }
+planted = ["planted/crawler-saves.toml"]
+bounds = "Two batches in opposite orders, each with two stored torrents, one duplicate and one missing parent. One source starts absent."
+missing = "The proof of torrent names does not cover the projection of scrape counts or their association with the rows bound for PostgreSQL."
+change = "Keep the counts attached to each torrent through deduplication and sorting."
+technique = "The real source worker writes the observations. A separate connection reads each hash, both counts, the number of sightings, torrent versions and the queue after each batch."
+accept = "Reversing only the hashes in the SQL arguments fails even when the number of rows stays the same."
+priority = "P0"
+target = 3
+needs = ["[#230](https://github.com/dashed/bitmagnet/issues/230)", "every-change-asks"]
+
+[[guarantee]]
 id = "crawler-finds"
 part = "DHT crawler"
 promise = "Of the finds of a batch, those are saved whose metadata is right and whose torrent is not saved under another name, each torrent once, and none is lost without a reason"

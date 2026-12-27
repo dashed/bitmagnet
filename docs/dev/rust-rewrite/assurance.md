@@ -50,6 +50,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take](#program-end) | L1, L2, L3, L5 | L5 | P1 |
 | DHT crawler | [A stop takes no longer than its limit, the work has its share of it, and a pod is asked for a grace period that is enough](#stop-times) | L5 | L5 | P1 |
 | DHT crawler | [A torrent is saved together with a job that will read it, or not at all, and one that can't be saved costs no other](#crawler-save) | L1, L2, L3 | L5 | P0 |
+| DHT crawler | [A scrape updates each existing torrent with its own first counts in the batch, once, and adds no classifier job](#crawler-source-counts) | L3 | L3 | P0 |
 | DHT crawler | [Of the finds of a batch, those are saved whose metadata is right and whose torrent is not saved under another name, each torrent once, and none is lost without a reason](#crawler-finds) | L1, L5 | L5 | P1 |
 | DHT crawler | [Metadata from a peer is put together completely and in order, or not at all, and it is compared with the hash that this peer was asked for](#metadata-exchange) | L2, L3, L4, L5 | L5 | P1 |
 | DHT crawler | [A torrent is handed to the save exactly if its metadata has the hash that was asked for, can be saved and is wanted. Its hash is blocked only if it could be saved and isn't wanted. Each peer is asked at most once and in order, and one that was busy gets one more turn after all others, until one has the metadata or the time is up](#metadata-rules) | L1, L2, L3, L4, L5 | L5 | P1 |
@@ -601,6 +602,23 @@ A torrent is saved together with a job that will read it, or not at all, and one
 - **Way to L5:** The answers are: saved, busy, refused, too much at once, failed for another reason, and unknown. The function says whether to try again, to halve the batch, to give up or that it is done. Aeneas translates it, and Lean proves it. **What PostgreSQL does stays at level 3**: Spock drives the real writer beside jobs that wait and run, and Ephyra compares it with Go.
 - **Done when:** Theorems for batches of every size and answers in every order: a torrent counts as saved only after an answer that says so, one whose commit was not heard is never reported as not saved, none is forgotten when a batch is halved, and it comes to an end. The writer decides nothing by itself. `INSERT INTO queue_jobs` is left in one file of the workspace.
 - **Depends on:** [#230](https://github.com/dashed/bitmagnet/issues/230), [#231](https://github.com/dashed/bitmagnet/issues/231), queue-covers-change, [#39](https://github.com/dashed/bitmagnet/issues/39)
+
+### crawler-source-counts
+
+A scrape updates each existing torrent with its own first counts in the batch, once, and adds no classifier job.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/persist_source.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_source_batch_writer.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Ways around it:** none known
+- **Now:** L3.
+- **Evidence:** `test save_pg::sources::each_scrape_keeps_the_first_counts_of_each_torrent_without_a_job`
+- **Refused:** 1 bugs planted in the code by [`planted/crawler-saves.toml`](spec/planted/crawler-saves.toml), when somebody starts them
+- **Bounds:** Two batches in opposite orders, each with two stored torrents, one duplicate and one missing parent. One source starts absent.
+- **Missing:** The proof of torrent names does not cover the projection of scrape counts or their association with the rows bound for PostgreSQL.
+- **Architecture:** Keep the counts attached to each torrent through deduplication and sorting.
+- **Way to L3:** The real source worker writes the observations. A separate connection reads each hash, both counts, the number of sightings, torrent versions and the queue after each batch.
+- **Done when:** Reversing only the hashes in the SQL arguments fails even when the number of rows stays the same.
+- **Depends on:** [#230](https://github.com/dashed/bitmagnet/issues/230), every-change-asks
 
 ### crawler-finds
 
