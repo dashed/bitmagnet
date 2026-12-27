@@ -277,9 +277,9 @@ theorem selectSources_spec {α : Type} (table : names.Names) (xs : List (Observa
     by_cases same : n = bytes first.1
     · subst n
       have present : bytes first.1 ∈ more.val.map bytes := (has _).2 (Or.inr rfl)
-      rw [if_pos present] at answer
+      rw [ite_eq_left present] at answer
       by_cases old : bytes first.1 ∈ table.val.map bytes <;>
-        simp [decision, old, List.filter_cons, answer]
+        simp [decision, old, answer]
     · have unchanged : n ∈ more.val.map bytes ↔ n ∈ table.val.map bytes := by
         rw [has]
         simp [same]
