@@ -410,12 +410,13 @@ pub struct DhtCrawlerAppConfig {
     )]
     save_files_threshold: u64,
 
-    /// Whether torrent piece hashes are persisted by the current composition.
+    /// Save torrent piece hashes. Use true or false in any case, or 1 or 0.
     #[arg(
         long = "dht-crawler-save-pieces",
         env = "DHT_CRAWLER_SAVE_PIECES",
         default_value_t = DEFAULT_SAVE_PIECES,
-        action = clap::ArgAction::Set
+        action = clap::ArgAction::Set,
+        value_parser = bitmagnet_common::go::parse_go_bool
     )]
     save_pieces: bool,
 
