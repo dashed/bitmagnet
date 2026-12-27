@@ -13,6 +13,13 @@ fn api() -> Command {
     cmd
 }
 
+fn invalid_settings() -> Command {
+    let mut cmd = api();
+    cmd.env("LISTEN_ADDR", "invalid")
+        .env("BITMAGNET_API_EXPECTED_GOOSE_VERSION", "invalid");
+    cmd
+}
+
 fn closed_pipe() -> Stdio {
     let (output, gone) = UnixStream::pair().unwrap();
     drop(gone);
@@ -26,16 +33,11 @@ fn the_version_needs_no_server_settings() {
         ("-v", Some("v0-fixture"), "v0-fixture"),
         ("--version", Some(""), ""),
     ] {
-        let mut cmd = api();
+        let mut cmd = invalid_settings();
         if let Some(value) = setting {
             cmd.env("BITMAGNET_VERSION", value);
         }
-        let printed = cmd
-            .arg(flag)
-            .env("LISTEN_ADDR", "invalid")
-            .env("BITMAGNET_API_EXPECTED_GOOSE_VERSION", "invalid")
-            .output()
-            .unwrap();
+        let printed = cmd.arg(flag).output().unwrap();
         assert!(printed.status.success(), "standalone version failed");
         assert_eq!(
             printed.stdout,
@@ -49,6 +51,7 @@ fn the_version_needs_no_server_settings() {
 fn the_version_flag_must_stand_alone() {
     for args in [
         &["--version", "describe"][..],
+        &["describe", "--version"],
         &["--version", "-v"],
         &["--version=value"],
         &["-vv"],
@@ -67,10 +70,13 @@ fn a_version_that_nobody_gets_is_a_failure() {
 
 #[test]
 fn the_program_prints_the_description() {
-    let printed = api().arg("describe").output().unwrap();
-    assert!(printed.status.success(), "{printed:?}");
-    let printed: Value = serde_json::from_slice(&printed.stdout).unwrap();
-    assert!(&printed == Api::new().description());
+    for mut cmd in [api(), invalid_settings()] {
+        let printed = cmd.arg("describe").output().unwrap();
+        assert!(printed.status.success(), "standalone description failed");
+        assert!(printed.stderr.is_empty());
+        let printed: Value = serde_json::from_slice(&printed.stdout).unwrap();
+        assert!(&printed == Api::new().description());
+    }
 }
 
 /// Such as `describe | head`, or a full disk. The file is then not whole.

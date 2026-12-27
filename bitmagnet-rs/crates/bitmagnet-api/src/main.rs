@@ -17,7 +17,7 @@ use bitmagnet_program::{run, Ended, Program, Start, StopLimit, Work};
 use bitmagnet_service::catalog::Catalog;
 use bitmagnet_service::health::{Health, HealthConfig};
 use bitmagnet_service::{Changes, PathsearchMetrics, Service, Settings};
-use clap::{Parser, Subcommand};
+use clap::Parser;
 
 /// `bitmagnet-api` — the JSON API of the web app.
 #[derive(Debug, Parser)]
@@ -34,10 +34,18 @@ struct Args {
     serve: Serve,
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Parser)]
 enum Command {
     /// Print the OpenAPI description, and do nothing else.
     Describe,
+}
+
+impl Command {
+    fn print(self) -> Ended {
+        match self {
+            Self::Describe => Ended::after_printing(&format!("{:#}", Api::new().description())),
+        }
+    }
 }
 
 #[derive(Debug, clap::Args)]
@@ -154,20 +162,27 @@ fn reported_version() -> String {
 }
 
 fn main() -> Result<Ended> {
-    // A standalone version request must work even when a server setting cannot be parsed.
+    // Neither standalone command needs a valid server configuration.
     let args: Vec<_> = std::env::args_os().collect();
-    if matches!(args.as_slice(), [_, flag] if flag == "--version" || flag == "-v") {
-        return Ok(Ended::after_printing(&format!(
-            "bitmagnet-api version {}",
-            reported_version()
-        )));
-    }
-    let Args { command, serve } = Args::parse_from(args);
-    let api = Api::new();
-    if let Some(Command::Describe) = command {
-        return Ok(Ended::after_printing(&format!("{:#}", api.description())));
+    if let [_, flag] = args.as_slice() {
+        if flag == "--version" || flag == "-v" {
+            return Ok(Ended::after_printing(&format!(
+                "bitmagnet-api version {}",
+                reported_version()
+            )));
+        }
+        if let Ok(command) = Command::try_parse_from(&args) {
+            return Ok(command.print());
+        }
     }
 
+    // Explicit server options before a subcommand must still be checked.
+    let Args { command, serve } = Args::parse_from(args);
+    if let Some(command) = command {
+        return Ok(command.print());
+    }
+
+    let api = Api::new();
     bitmagnet_common::init_tracing();
     let program = Program {
         name: "bitmagnet-api",

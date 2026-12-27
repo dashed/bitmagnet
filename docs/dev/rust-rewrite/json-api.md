@@ -101,7 +101,8 @@ request. A statement that takes too long still gives 504 `timed_out`. A lost rep
 still gives 504 `outcome_unknown` because the change may already have taken effect.
 
 `openapi.json` in the crate describes all of it. It is made from the Rust types, and a test fails if
-it is not up to date, or if a list, text or number of a request has no bound:
+it is not up to date, or if a list, text or number of a request has no bound. Run `describe` on
+its own to print the description even when the server settings are invalid.
 
 ```sh
 cargo run -p bitmagnet-api -- describe > crates/bitmagnet-api/openapi.json
