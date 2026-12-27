@@ -588,7 +588,17 @@ caught_by = [
 name = "the counts of a scrape reach the torrents in reverse order"
 file = "crates/bitmagnet-dht-crawler/src/pg_source_batch_writer.rs"
 edits = [
-  { old = ".map(|one| one.info_hash.as_bytes().to_vec())", new = ".rev().map(|one| one.info_hash.as_bytes().to_vec())" },
+  { old = "sources.iter().map(number)", new = "sources.iter().rev().map(number)" },
+]
+caught_by = [
+  { program = "save_pg", test = "sources::each_scrape_keeps_the_first_counts_of_each_torrent_without_a_job", message = "the counts must stay with their torrent" },
+]
+
+[[bugs]]
+name = "the last scrape for a hash wins"
+file = "crates/bitmagnet-dht-crawler/src/persist_source.rs"
+edits = [
+  { old = "for request in batch {", new = "for request in batch.into_iter().rev() {" },
 ]
 caught_by = [
   { program = "save_pg", test = "sources::each_scrape_keeps_the_first_counts_of_each_torrent_without_a_job", message = "the counts must stay with their torrent" },

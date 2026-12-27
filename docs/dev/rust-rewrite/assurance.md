@@ -613,12 +613,12 @@ A scrape updates each existing torrent with its own first counts in the batch, o
 - **Ways around it:** none known
 - **Now:** L3.
 - **Evidence:** `test save_pg::sources::each_scrape_keeps_the_first_counts_of_each_torrent_without_a_job`
-- **Refused:** 1 bugs planted in the code by [`planted/crawler-saves.toml`](spec/planted/crawler-saves.toml), when somebody starts them
-- **Bounds:** Two batches in opposite orders, each with two stored torrents, one duplicate and one missing parent. One source starts absent.
+- **Refused:** 2 bugs planted in the code by [`planted/crawler-saves.toml`](spec/planted/crawler-saves.toml), when somebody starts them
+- **Bounds:** Two batches in opposite orders, each with two stored torrents, one duplicate and one missing parent. One source starts absent. The second batch clears a count on each source.
 - **Missing:** The name table selects observations. Computing scrape counts and binding them to PostgreSQL rows need this separate test.
 - **Architecture:** Keep the counts attached to each torrent through deduplication and sorting.
 - **Way to L3:** The real source worker writes the observations. A separate connection reads each hash, both counts, the number of sightings, torrent versions and the queue after each batch.
-- **Done when:** Reversing only the hashes in the SQL arguments fails even when the number of rows stays the same.
+- **Done when:** Reversing the count arrays or taking the last observation fails even when the number of rows stays the same.
 - **Depends on:** [#230](https://github.com/dashed/bitmagnet/issues/230), every-change-asks
 
 ### crawler-source-plan

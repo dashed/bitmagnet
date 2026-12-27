@@ -249,18 +249,18 @@ async fn each_scrape_keeps_the_first_counts_of_each_torrent_without_a_job() {
         .await
         .expect("remove the jobs of the initial save");
 
-    // Two, four, six and eight bits set give rounded counts of one, two, three and four.
+    // Three set bits round to two. The second batch clears one count on each source.
     for (batch, first, second, pass) in [
         (
-            [(b, 0x3f, 0xff), (a, 3, 15), (b, 0, 0), (missing, 0, 0)],
+            [(b, 0x3f, 0xff), (a, 3, 15), (b, 0xff, 3), (missing, 0, 0)],
             (1, 2),
             (3, 4),
             1,
         ),
         (
-            [(a, 0x3f, 0xff), (missing, 0, 0), (b, 3, 15), (a, 0, 0)],
-            (3, 4),
-            (1, 2),
+            [(a, 0x3f, 0), (missing, 0, 0), (b, 0, 7), (a, 0, 0)],
+            (3, 0),
+            (0, 2),
             2,
         ),
     ] {
