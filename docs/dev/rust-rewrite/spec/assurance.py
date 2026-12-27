@@ -4,9 +4,12 @@
   assurance.py check     Fails if a guarantee claims a level without the evidence for it, if there is
                          a way around an owner that the file does not name, if a guarantee names a
                          rule of Semguard that does not exist, if none names one that does, if a crate's
-                         clippy.toml lacks a line of the one for all, or if ../assurance.md is out of date.
+                         clippy.toml lacks a line of the one for all, if a crawler module with a branch is missing
+                         from the inventory, or if ../assurance.md is out of date.
   assurance.py write     Writes ../assurance.md.
-  assurance.py controls  Plants one wrong thing of each kind, and fails if one of them gets through.
+  assurance.py controls  Plants one wrong thing of each kind, and fails if one of them gets through, or if a
+                         harmless change doesn't.
+  assurance.py decisions Prints each module of the crawler that decides something, with the row or the issue for it.
 
 It runs nothing. What it takes for evidence are the lines of campaigns.txt, and campaigns.py fails
 if one of those did not run or ended in another way. evidence.py says what a line is about.
@@ -127,12 +130,13 @@ def vocabulary(text):
 
 
 @cache
-def unused(sources):
-    """The modules of programs and their libraries that nothing but tests uses.
+def uses(sources, programs=None):
+    """The modules of programs and their libraries, for all programs or for these, each with the others that use it.
 
-    A module is in use if another one, itself in use, has one of its public names and does not
-    define that name. So two things of one name can hide a module, but none is listed wrongly."""
-    programs = {file.parent.parent.name for file in CRATES.glob("*/src/main.rs")} \
+    A module counts as a caller if its body mentions a public name from another module and it does not
+    define that name itself. Only callers that are themselves in use count. An alias can hide a use and
+    unrelated items with the same name can suggest one."""
+    programs = programs or {file.parent.parent.name for file in CRATES.glob("*/src/main.rs")} \
         | {file.parent.parent.parent.name for file in CRATES.glob("*/src/bin/*.rs")}
     built = set().union(*(built_from(program) for program in programs))
     names, words = {}, {}
@@ -147,13 +151,62 @@ def unused(sources):
         for file in words.keys() - found:
             for word in words[file] - names[file]:
                 users.setdefault(word, set()).add(file)
-        more = {file for file in names.keys() - found
-                if names[file] and not any(
-                    users.get(name) or users.get(f"{Path(file).stem}::{name}")
-                    for name in names[file])}
+        used = {file: set().union(*(users.get(name, set()) | users.get(f"{Path(file).stem}::{name}", set())
+                                    for name in names[file])) for file in names.keys() - found}
+        more = {file for file, by in used.items() if names[file] and not by}
         if not more:
-            return found
+            return found, used
         found |= more
+
+
+def unused(sources, programs=None):
+    """The modules that nothing but tests uses."""
+    return uses(sources, programs)[0]
+
+
+FUNCTION = re.compile(r"^ *(?:pub(?:\([a-z]+\))? )?(?:const |async |unsafe )*fn (\w+)", re.M)
+BRANCH = re.compile(r"\b(?:match|if|while)\b|\b(?:select|matches)!|\.(?:filter|then|then_some|min|max|clamp|"
+                    r"unwrap_or\w*|map_or\w*|is_\w+_and|is_none_or|or_else|take_while|skip_while)\(")
+
+
+@cache
+def deciding(sources, program):
+    """The modules that a program uses and in which something can go one way or the other: the functions where."""
+    built, idle, found = built_from(program), unused(sources, (program,)), {}
+    for file, text in sources:
+        if file.partition("/src/")[0] in built and file not in idle:
+            starts = list(FUNCTION.finditer(text))
+            ends = [start.start() for start in starts[1:]] + [len(text)]
+            if functions := [start[1] for start, end in zip(starts, ends) if BRANCH.search(text, start.end(), end)]:
+                found[file] = functions
+    return found
+
+
+def without_a_row(guarantees, decisions, sources):
+    """The modules in which the program decides something, and nothing says where that is proven or to be proven."""
+    program, still_open, nothing = decisions["program"], decisions["open"], decisions["nothing"]
+    if program != "bitmagnet-dht-crawler-app":
+        yield "[decisions] must name bitmagnet-dht-crawler-app"
+        return
+    found = deciding(tuple(sources.items()), program)
+    if not found:
+        yield f"[decisions] found no modules of {program}"
+    rows = {path.removeprefix(f"{CRATES.relative_to(ROOT)}/") for guarantee in guarantees
+            if program in guarantee.get("programs", []) for path in guarantee.get("owner", [])}
+    for file in sorted(found.keys() - rows - still_open.keys() - nothing.keys()):
+        yield (f"{file}: {program} decides something here, in {', '.join(found[file])}, and nothing says where that is "
+               f"proven. It needs a row that names {program}, or a line under [decisions.open] or [decisions.nothing]")
+    for file in sorted(still_open.keys() | nothing.keys()):
+        if file not in found:
+            yield f"{file} is under [decisions], but {program} decides nothing there, or it is gone"
+        elif file in nothing and (file in rows or file in still_open):
+            yield f"{file} is under [decisions.nothing], but it has a row or an issue"
+    for file, what in still_open.items():
+        if vague(what.partition("[#")[0]) or not re.search(
+                r"\[#([1-9][0-9]*)\]\(https://github\.com/dashed/bitmagnet/issues/\1\)\.?$", what):
+            yield f"{file}: [decisions.open] has to say what is decided there, and then the issue that is about it"
+    yield from (f"{file}: [decisions.nothing] has to say why there is nothing to prove"
+                for file, why in nothing.items() if vague(why))
 
 
 @cache
@@ -330,7 +383,7 @@ def forbidden():
             for path in [CRATES.parent / "clippy.toml", *CRATES.glob("*/*clippy.toml")]}
 
 
-def problems(guarantees, abstractions, lines, sources, spare, calls, rules):
+def problems(guarantees, abstractions, lines, sources, spare, decisions, calls, rules):
     for crate, own in sorted(calls.items()):
         for call in sorted(calls[CRATES.parent.name] - own):
             yield f"{crate}: its clippy.toml takes the place of the one for all crates, and lacks {call}"
@@ -338,6 +391,7 @@ def problems(guarantees, abstractions, lines, sources, spare, calls, rules):
         yield f"{file}: " + ("is on the list of unused modules, but it is used or gone"
                              if file in spare else "no program uses this. Wire it up, delete it, or "
                              "say under [unused] why it is there")
+    yield from without_a_row(guarantees, decisions, sources)
     named = {rule for guarantee in guarantees for rule in guarantee.get("rules", [])}
     for rule in sorted(named ^ rules):
         yield f"Semguard's rule {rule}: " + ("is named by no guarantee" if rule in rules else
@@ -381,6 +435,20 @@ def problems(guarantees, abstractions, lines, sources, spare, calls, rules):
             yield from only_in(name, pattern, wanted, sources)
 
 
+def every_decision(guarantees, decisions, sources):
+    """A table of each module that decides something, what its functions are, and where it is proven or will be."""
+    program = decisions["program"]
+    users = uses(tuple(sources.items()), (program,))[1]
+    yield from ("| Module | Functions that decide | Modules with one of its names | Row or issue |",
+                "| --- | --- | --- | --- |")
+    for file, functions in sorted(deciding(tuple(sources.items()), program).items()):
+        rows = [f"{one['id']} ({short(one.get('levels', []))}, target L{one['target']})" for one in guarantees
+                if program in one["programs"] and f"{CRATES.relative_to(ROOT)}/{file}" in one["owner"]]
+        rows += [decisions[kind][file] for kind in ("open", "nothing") if file in decisions[kind]]
+        named = [", ".join(f"`{one}`" for one in some) for some in (functions, sorted(users[file]))]
+        yield f"| `{file}` | {named[0]} | {named[1]} | {'; '.join(rows)} |"
+
+
 def short(levels):
     return "none" if not levels else ", ".join(f"L{level}" for level in levels)
 
@@ -402,7 +470,7 @@ def refusals(guarantee, counted):
         yield f"{bugs} bugs planted in the code by [`{listed}`](spec/{listed}), {when}"
 
 
-def page(guarantees, abstractions, spare, lines):
+def page(guarantees, abstractions, spare, decisions, lines):
     yield from ("<!-- Written by spec/assurance.py from spec/assurance.toml. Change that file. -->", "",
                 "# How well each guarantee is established", "",
                 "A level belongs to one guarantee, not to a program. CI fails if a level here has no "
@@ -483,6 +551,16 @@ def page(guarantees, abstractions, spare, lines):
         yield (f"| **{one['name']}**<br>`{one['owner'].removeprefix('bitmagnet-rs/crates/')}` | "
                f"{one['rules_out']} | {one['state']}" + (f" Found in:{left}" if left else "")
                + f" | {one['next']} |")
+    yield from ("", "## Crawler decisions to review", "",
+                f"CI looks for branches in modules of `{decisions['program']}`. It uses names to estimate which modules "
+                "the program uses. "
+                "It fails if one has neither a row above that names this program nor a line here. "
+                "`python3 -B docs/dev/rust-rewrite/spec/assurance.py decisions` lists them all, with their functions. "
+                "A module with a row can still have a decision that the row is not about. Then it is here as well, "
+                "if somebody has noticed it: CI can't tell.", "", "Still open:", "")
+    yield from (f"- `{file}`: {what}" for file, what in decisions["open"].items())
+    yield from ("", "Modules outside the crawler’s decisions:", "")
+    yield from (f"- `{file}`: {why}" for file, why in decisions["nothing"].items())
     yield from ("", "## Modules that no program uses", "",
                 "CI fails if there is another one, or if one of these is wired up or gone.", "")
     yield from (f"- `{file}`: {why}" for file, why in spare.items())
@@ -516,6 +594,55 @@ NOT_THE_WEB_APP = [
     'cd "$(dirname "$0")/../webui-react"\nexec node -e 0 "$@"',
     'cd "$(dirname "$0")/../webui"\nexec node scripts/drive.mjs "$@"',
 ]
+
+
+FORK = "pub fn whither(way: u8) -> u8 {\n    match way {\n        1 => 2,\n        way => way,\n    }\n}\n"
+STRAIGHT = "pub fn whither(way: u8) -> u8 {\n    way\n}\n"
+ISSUE = "[#216](https://github.com/dashed/bitmagnet/issues/216)"
+
+
+def module(text, **more):
+    """A new module of the crawler, which one that it has already uses."""
+    def plant(at):
+        at["sources"]["bitmagnet-dht-crawler/src/new_route.rs"] = text
+        at["sources"]["bitmagnet-dht-crawler/src/stage.rs"] += "\nfn more() { new_route::whither(1) }\n"
+        for kind, says in more.items():
+            at["decisions"][kind]["bitmagnet-dht-crawler/src/new_route.rs"] = says
+    return plant
+
+
+def moved(old, new, *, keep_old_caller=False):
+    """Rename a module in the inventory and, unless testing a stale entry, in the lists of callers."""
+    def plant(at):
+        at["sources"][new] = at["sources"].pop(old)
+        for kind in ("open", "nothing"):
+            if old in at["decisions"][kind]:
+                at["decisions"][kind][new] = at["decisions"][kind].pop(old)
+        if not keep_old_caller:
+            for row in at["guarantee"]:
+                for callers in row.get("only_in", {}).values():
+                    if old in callers:
+                        callers[callers.index(old)] = new
+    return plant
+
+
+def straightened(file):
+    """A module of the crawler has nothing left to decide, and its line is gone."""
+    def plant(at):
+        at["sources"][file] = "\n".join(f"pub fn {name}() {{}}" for name in FUNCTION.findall(at["sources"][file]))
+        del at["decisions"]["open"][file]
+    return plant
+
+
+def harmless():
+    """Changes that nobody may be stopped from, and what they are."""
+    yield "a new module that decides something, with an issue", module(FORK, open=f"Where a hash goes next: {ISSUE}.")
+    yield "a new module that decides nothing", module(STRAIGHT)
+    yield "a file used only by other programs gets another name", moved(
+        "bitmagnet-common/src/settings.rs", "bitmagnet-common/src/other_settings.rs")
+    yield "a file with an open decision gets another name", moved(
+        "bitmagnet-dht-crawler/src/get_peers.rs", "bitmagnet-dht-crawler/src/who_has_it.rs")
+    yield "a module has nothing left to decide", straightened("bitmagnet-dht/src/dht_crawler_target.rs")
 
 
 def faults(lines, sources):
@@ -563,6 +690,29 @@ def faults(lines, sources):
     # A good rule cannot stand in for a missing list beside it.
     yield "does not watch over an assumption", assumes(
         watched=["rule stage-books", "planted/nobody.toml: a batch goes missing"])
+
+    # A decision of the crawler that nobody answers for.
+    yield "must name bitmagnet-dht-crawler-app", lambda at: at.update(
+        decisions={"program": "absent", "open": {}, "nothing": {}})
+    yield "has to say what is decided there, and then the issue", module(
+        FORK, open=f"Where a hash goes next: {ISSUE.replace('bitmagnet', 'another-project')}.")
+    yield "has to say what is decided there, and then the issue", module(
+        FORK, open=f"Where a hash goes next: {ISSUE.replace('216', '0')}.")
+    yield "new_route.rs: bitmagnet-dht-crawler-app decides something here, in whither", module(FORK)
+    yield "new_route.rs is under [decisions], but bitmagnet-dht-crawler-app decides nothing there", module(
+        STRAIGHT, open=f"Where a hash goes next: {ISSUE}.")
+    yield "has to say what is decided there, and then the issue", module(FORK, open="Where a hash goes next.")
+    yield "has to say what is decided there, and then the issue", module(FORK, open=f"Later: {ISSUE}.")
+    yield "has to say why there is nothing to prove", module(FORK, nothing="It is fine")
+    yield "new_route.rs is under [decisions.nothing], but it has a row or an issue", module(
+        FORK, open=f"Where a hash goes next: {ISSUE}.", nothing="It only has to do with other programs.")
+    yield "node-answers: bitmagnet-dht-crawler/src/who_has_it.rs goes around the owner", moved(
+        "bitmagnet-dht-crawler/src/get_peers.rs", "bitmagnet-dht-crawler/src/who_has_it.rs", keep_old_caller=True)
+    # A row that is gone, or no longer about this program.
+    yield "bitmagnet-metadata-exchange/src/lib.rs: bitmagnet-dht-crawler-app decides something here", lambda at: at.update(
+        guarantee=[one for one in at["guarantee"] if one["id"] != "metadata-exchange"])
+    yield "bitmagnet-bloom/src/lib.rs: bitmagnet-dht-crawler-app decides something here", lambda at: next(
+        one for one in at["guarantee"] if one["id"] == "filter-cells").update(programs=["bitmagnet-processor"])
 
     # A level without evidence, or with the wrong kind of it.
     yield "level 1 needs a `spec`", decoder(levels=[1])
@@ -714,10 +864,10 @@ def faults(lines, sources):
 
 
 def controls(file, lines, sources):
-    """Yields what a planted fault should have been called and was not."""
+    """Yields what a planted fault should have been called and was not, and what is said about a harmless change."""
     def found(at):
         return list(problems(at["guarantee"], at["abstraction"], at["lines"], at["sources"], at["unused"],
-                             at["calls"], semguard()))
+                             at["decisions"], at["calls"], semguard()))
 
     before = found({**file, "sources": sources, "lines": lines, "calls": forbidden()})
     yield from (f"Without a planted fault: {one}" for one in before)
@@ -737,11 +887,15 @@ def controls(file, lines, sources):
         now = found(planted)
         if not any(reason in one for one in now):
             yield f"PLANTED AND NOT FOUND: {reason}. It said {now or 'nothing'}"
+    for what, change in harmless():
+        changed = {**deepcopy(file), "sources": dict(sources), "lines": dict(lines), "calls": forbidden()}
+        change(changed)
+        yield from (f"REFUSED, ALTHOUGH IT IS HARMLESS: {what}. It said {one}" for one in found(changed))
 
 
 def main():
     command = sys.argv[1] if len(sys.argv) == 2 else ""
-    if command not in ("check", "write", "controls"):
+    if command not in ("check", "write", "controls", "decisions"):
         sys.exit(__doc__)
     file = tomllib.loads((SPEC / "assurance.toml").read_text())
     guarantees, abstractions, spare = file["guarantee"], file["abstraction"], file["unused"]
@@ -749,11 +903,15 @@ def main():
     if command == "controls":
         missed = list(controls(file, lines, sources))
         count = len(SAY_NOTHING) + len(NOT_THE_WEB_APP) + len(list(faults(lines, sources)))
-        print(*(missed or [f"Each of the {count} planted faults was found, for its own reason."]), sep="\n")
+        print(*(missed or [f"Each of the {count} planted faults was found, for its own reason, and none of the "
+                           f"{len(list(harmless()))} harmless changes was refused."]), sep="\n")
         return 1 if missed else 0
-    wrong = list(problems(guarantees, abstractions, lines, sources, spare, forbidden(), semguard()))
+    if command == "decisions":
+        print(*every_decision(guarantees, file["decisions"], sources), sep="\n")
+        return 0
+    wrong = list(problems(guarantees, abstractions, lines, sources, spare, file["decisions"], forbidden(), semguard()))
     if not wrong:
-        text = "\n".join(page(guarantees, abstractions, spare, lines))
+        text = "\n".join(page(guarantees, abstractions, spare, file["decisions"], lines))
         if command == "write":
             PAGE.write_bytes(text.encode())
         elif not PAGE.exists() or PAGE.read_bytes() != text.encode():
