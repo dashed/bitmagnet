@@ -18,8 +18,8 @@ import {
   versionAnswer,
 } from "./goAnswers";
 import { type GoServer, startGoServer } from "./goServer";
-import recorded from "./recorded/answers.json?raw";
 import paired from "./recorded/requests.json";
+import { startRecordedServer } from "./recordedServer";
 
 // Record the operations and variables each page sends to Go. The dashboard count has fixed
 // arguments in its query, which the recorded request in sameAnswers.test.ts checks.
@@ -78,41 +78,7 @@ function click(name: string | RegExp, parent: Pick<typeof screen, "getByRole"> =
 it("asks for the detail, then its files, using the selection on each new page", async () => {
   const film = "torrent: a film with several files";
   const files = "files: a film with several";
-  type Answer = { body: unknown; status: number };
-  const { answers } = JSON.parse(recorded) as {
-    answers: Record<string, Record<"graphql" | "json", Answer>>;
-  };
-  // Both servers can answer. A wrong choice can still render the same film and files.
-  const replies = new Map<string, { label: string; answer: Answer }>();
-  for (const name of ["version", film, files] as const) {
-    for (const api of ["graphql", "json"] as const) {
-      replies.set(JSON.stringify(paired[name][api]), {
-        label: api + " " + name,
-        answer: answers[name][api],
-      });
-    }
-  }
-
-  const sent: string[] = [];
-  vi.stubGlobal("fetch", (url: string, init: RequestInit) => {
-    const { pathname, search } = new URL(url);
-    const key = JSON.stringify({
-      body: typeof init.body === "string" ? (JSON.parse(init.body) as unknown) : null,
-      method: init.method,
-      path: pathname + search,
-    });
-    const reply = replies.get(key);
-    sent.push(reply?.label ?? "unrecorded");
-    return Promise.resolve(
-      reply
-        ? Response.json(reply.answer.body, { status: reply.answer.status })
-        : new Response("", { status: 400 }),
-    );
-  });
-
-  const tag = document.createElement("meta");
-  tag.name = "bitmagnet-api";
-  document.head.append(tag);
+  const { sent, tag, stop } = startRecordedServer(["version", film, files]);
   try {
     for (const [selection, detailApi, filesApi] of [
       ["graphql json=torrent", "json", "graphql"],
@@ -124,9 +90,10 @@ it("asks for the detail, then its files, using the selection on each new page", 
       await screen.findByRole("cell", { name: "a/10.srt" });
       screen.getByRole("cell", { name: "a/10.mkv" });
       screen.getByRole("heading", { level: 1, name: "Film 1" });
-      expect(sent, selection).toContain("graphql version");
+      const labels = sent.map(({ label }) => label);
+      expect(labels, selection).toContain("graphql version");
       expect(
-        sent.filter((item) => item !== "graphql version"),
+        labels.filter((item) => item !== "graphql version"),
         selection,
       ).toEqual([detailApi + " " + film, filesApi + " " + files]);
       expect(sent, selection).toHaveLength(3);
@@ -134,8 +101,7 @@ it("asks for the detail, then its files, using the selection on each new page", 
       sent.length = 0;
     }
   } finally {
-    tag.remove();
-    vi.unstubAllGlobals();
+    stop();
   }
 });
 
