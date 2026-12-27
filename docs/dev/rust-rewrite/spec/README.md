@@ -516,6 +516,17 @@ The driver says which settings it asked for, so it is the queue that shows wheth
 After Go is turned off, Spock still has it poll, and it must take nothing. Two tests get a side that
 ignores its setting, and must fail: `bug_go_ignores_off` and `bug_worker_ignores_sole`.
 
+The generated `priority_handoff` campaign in `job_parity` runs both workers on one queue with a
+bound of 20 beside Go. Go tries a delayed job first. Rust takes the retry when due through 20
+and waits until sole above 20. Then a high priority job arrives after the first has settled.
+Go must leave it alone while disabled, even after the standby lag. Rust takes it and fails.
+On the way back, Go takes the retry either after the full lag or once active again.
+
+The test checks the signed priorities on every read, including the final read after both
+workers poll an empty queue. It maps them to below, at or above the bound for `driven_handoff`.
+At most one job is waiting, so this preserves every choice of job in these runs. It cannot
+check ordering among competitors or eventual service for retries under continuous arrivals.
+
 ### A job past its deadline
 
 A job can have a deadline. A worker that claims it later doesn't run it, and since a deadline doesn't

@@ -16,6 +16,9 @@
 //! One difference is intended, and [`Sides::undo_go_skips_lone_deletes`] is its
 //! only exception: Go ignores the deletions of a job that classifies no torrent.
 //!
+//! [`handoff`]'s driver instead runs the two workers on one queue. It
+//! builds them from this checkout with Go, Cargo and jq.
+//!
 //! Needs the Go oracle and a PostgreSQL server, where Go creates the databases:
 //!
 //! ```sh
@@ -25,6 +28,7 @@
 //! ```
 
 mod controls;
+mod handoff;
 mod scenario;
 mod settlement;
 mod staging;
