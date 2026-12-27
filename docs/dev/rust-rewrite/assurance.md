@@ -79,7 +79,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Queue | [A job whose process has died pauses before it runs again, so the others get their turn. No try is counted for it](#lost-claims) | L1, L2, L3 | L3 | P0 |
 | Queue | [The only consumer of process_torrent claims jobs of every priority. Beside Go, a worker claims them up to the bound that is set, and no worker claims what it can't do](#claimed-priorities) | L5 | L5 | P0 |
 | Queue | [A claimed job runs unless it is late, can't be counted, or its last claim was lost. What its handler says decides how it ends, and each new try leaves one less](#job-settlement) | L5 | L5 | P0 |
-| Classification and deletion | [A commit whose reply is lost counts as unknown, never as done or as rolled back](#commit-outcome) | L1, L2 | L4 | P0 |
+| Classification and deletion | [A commit whose reply is lost counts as unknown, never as done or as rolled back](#commit-outcome) | L1, L2, L3 | L4 | P0 |
 | Classification and deletion | [Transactions that are written with `Write` never wait for each other in a circle](#lock-order) | L1, L2, L3 | L5 | P1 |
 | Classification and deletion | [A torrent that the classifier deletes goes away, and no other, nor one that changed since it was read](#deletions) | L1, L2, L3, L4 | L4 | P1 |
 | Classification and deletion | [Only unchanged torrents with the required locks are accepted. Each retry considers fewer hashes and each distinct hash gets one answer.](#version-decision) | L5 | L5 | P1 |
@@ -1171,14 +1171,14 @@ A commit whose reply is lost counts as unknown, never as done or as rolled back.
 - **Programs:** `bitmagnet-processor`, `bitmagnet-dht-crawler-app`
 - **Choke points:** Semguard's rule [`save-outcome`](../../../bitmagnet-rs/.semguard/rules/save-outcome.dl); `\b(pool(\(\))?|connection)\s*\.begin(_with)?\(` only in `bitmagnet-blocking/src/deletion.rs`, `bitmagnet-commit-trace/src/observer.rs`, `bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-graphql/src/schema/torrent_tag_mutations.rs`
 - **Ways around it:** Everybody who begins a transaction with sqlx: the files under `only_in`. One of them is no program's: `observer.rs` is a tool for tests, and writes only to a test database that is thrown away.
-- **Now:** L1, L2. The drivers lose replies on the commits of the real `process_torrent` worker, and those of `crawler_save.spock` on the crawler's. Both take a lost reply as unknown. The crawler and the worker commit through this owner, the worker's claim too. Two tests of its own lose a reply too, `a_commit_without_an_answer_is_unknown` and `a_write_says_what_became_of_it`.
+- **Now:** L1, L2, L3. The worker and crawler drivers lose replies to real commits. Independent PostgreSQL sessions in `bounded_pg` check a confirmed write, a deferred constraint refusal, and both possible database states when no answer arrives. An expired deadline before sending gives a known rollback. The tests must catch reporting either confirmed outcome as unknown, as well as turning silence into either outcome.
 - **Specification:** `docs/dev/rust-rewrite/spec/lost_replies.spock`
-- **Evidence:** `model lost_replies::*`, `driver lost_replies::*`
+- **Evidence:** `model lost_replies::*`, `driver lost_replies::*`, `test bounded_pg::a_commit_gives_out_what_it_has_written`, `test bounded_pg::a_commit_that_fails_gives_out_the_error`, `test bounded_pg::a_commit_without_an_answer_is_unknown`, `test bounded_pg::a_commit_that_is_answered_with_unknown_is_unknown`, `test bounded_pg::without_a_commit_nothing_is_written`
 - **Evidence from elsewhere:** `driver crawler_save::*`: The real crawler loses replies on its commits here, and they go through this owner
 - **Runs too, and counts for no level:** `test worker_pg::lost_replies::*`
-- **Refused:** L2: 3 in the same campaigns; L3: 6 in the same campaigns
+- **Refused:** L2: 3 in the same campaigns; L3: 6 in the same campaigns; 4 bugs planted in the code by [`planted/transactions.toml`](spec/planted/transactions.toml), when somebody starts them
 - **Bounds:** Up to three faults in a history of the worker, and in one of the crawler. The crawler's writer for sources has cases on PostgreSQL, but no model.
-- **Missing:** For level 3, a run of the list `transactions` of `planted_bugs.py`, which has two bugs in this owner. And the other writers have to use it.
+- **Missing:** Several writers can still begin transactions outside this owner. The database, the driver and the network are outside the model.
 - **Architecture:** Each write goes through `Write`, whose commit has three answers and a time limit.
 - **Way to L4:** The list of files that begin a transaction gets shorter with each change, and CI keeps it from growing.
 - **Done when:** Only `bitmagnet-db` begins a transaction that writes.
