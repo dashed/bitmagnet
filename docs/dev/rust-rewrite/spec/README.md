@@ -46,7 +46,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `cleanup_owner.spock` | Does the worker that cleans up get to it, with jobs all the time and with none, and do its jobs get their turn? | Yes, if every job ends. See [below](#cleaning-up-finished-jobs) |
 | `import_saves.spock` | Does our own importer say of each line what has become of it, and does a line that is saved again undo nothing? | Yes, with 2 importers and 2 torrents. It says so of a lost reply as well, and doesn't save those lines again. See [below](#what-our-own-importer-saves) |
 | `test_lists.spock` | Did every ignored test run in a job of `rust.yml`, although GitHub shows a list late, or that of an older attempt? | Yes, if `verified.py` compares the lists of the last attempts and wants one from each job. See [below](#what-ci-has-to-run) |
-| `import_stream.spock` | Is every item that `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
+| `import_stream.spock` | Is every item that Go's `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
 | `path_pages.spock` | Does a client that reads the path index or the main index page by page see each torrent once, although the index writes torrents again and merges its files in between? | Yes, as far as an offset can promise it. **Before #134 no,** and for the main index longer. See [below](#pages-of-the-path-index) |
 | `search_route.spock` | With an index that is behind, stalls or breaks, does each search for torrents or files get one answer in time, and is an error never shown as "no results"? | Yes in Rust. A path index that falls behind can still hide a new torrent until the next health check, and an index of files that is behind says nothing. See [below](#driving-the-real-searches-for-torrents-and-files) |
@@ -234,6 +234,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | A job that is due now | `bitmagnet-queue` and migration 43, beside the crawler's call in Rust or Go | `job_due_now.spock` | `drive-job-due-now.sh`, `bitmagnet-queue/tests/ensure_job/due_now.rs`, `ensure_jobs_integration_test.go` | `campaigns.py drivers`, `cargo test --test ensure_job` |
 | A job for each change, with any number of callers and workers | migration 38 | theorems in Lean, see [`bitmagnet-lean`](../../../../bitmagnet-lean/README.md) | `lean_ensure_job.rs`, for a call that nobody disturbs; for the steps in between, `drive-ensure-job.sh` | `campaigns.py theorems`, `cargo test --test lean_ensure_job`, in the job `lean` |
 | What the crawler saves | `bitmagnet-dht-crawler`, beside itself and beside the worker of `bitmagnet-queue` | `crawler_save.spock`, histories and rows in `save_pg/` | `drive-crawler-save.sh`, `save_pg/`, `persist_rows_integration_test.go` | `campaigns.py drivers`, `cargo test --test save_pg` |
+| [An HTTP upload](#an-http-upload) | `bitmagnet-api`, `bitmagnet-importer` | Fixed requests, stops and commit replies | `changes_pg/imports.rs` | `cargo test -p bitmagnet-api --test changes_pg -- imports:: --ignored` |
 | What our own importer saves | `bitmagnet-importer`, beside itself | `import_saves.spock` | `drive-import-saves.sh`, `import_pg/` | `campaigns.py drivers`, `cargo test --test import_pg` |
 | Torrents with two info hashes | `internal/dhtcrawler`, `internal/blocking`, `bitmagnet-dht-crawler`, `bitmagnet-blocking` | `torrent_two_names.spock` | `drive-two-names.sh`, `spock_two_names_drive_integration_test.go`, `other_hash_integration_test.go`, `drive-two-names-rust.sh`, `save_pg/two_names.rs` | `campaigns.py drivers`, `go test`, `cargo test --test save_pg` |
 | Deleted while it is saved | `bitmagnet-dht-crawler`, `bitmagnet-blocking` | `blocked_while_saving.spock` | `drive-blocked-while-saving.sh`, `save_pg/blocked.rs` | `campaigns.py drivers`, `cargo test --test save_pg` |
@@ -245,7 +246,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | How long a hash rests after a lookup, and what is remembered of it, for every history | `bitmagnet-hash-rest` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
 | The places of the crawler's stages, for every budget | `bitmagnet-stage-places` | theorems in Lean about the translated code, see [`bitmagnet-proofs`](../../../../bitmagnet-proofs/README.md) | none: it is the code | `campaigns.py proofs`, in `proofs.yml` |
 | The cells of the Bloom filter and of the scrape filter, compact addresses, nodes and IDs, both waits after a failure, the time of a stop, and the hash of metadata, for every value | `bitmagnet-bloom`, `bitmagnet-common`, `bitmagnet-dht`, `bitmagnet-metainfo`, `bitmagnet-program`, `bitmagnet-queue` | none: the harnesses in `proofs.rs` are about [the code itself](#proofs-about-the-rust-code-itself) | none: it is the code | `campaigns.py harnesses`, in `proofs.yml` |
-| An import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
+| Go's import stream | `internal/importer` | `import_stream.spock`, `import_close/`, streams in `importer_integration_test.go` | `drive-go-importer.sh`, `spock_drive_integration_test.go`, `importer_integration_test.go` | `campaigns.py drivers` and `charts`, `go test ./internal/importer/...` |
 | The followers of the search indexes | `bitmagnet-search`, `bitmagnet-db` | `index_follow.spock`, `index_follow/`, histories and schedules in `follow_pg/` | `drive-index-follower.sh`, `follow_drive.rs`, `follow_pg/` | `campaigns.py drivers` and `charts`, `cargo test --test follow_pg` |
 | The order of the path index and of the main index | `bitmagnet-search` | `path_pages.spock` | `drive-path-pages.sh`, `pages_drive.rs`, `pathsearch_order.rs`, `index_order.rs` | `campaigns.py drivers`, `cargo test --test pathsearch_order --test index_order` |
 | The open queries of the DHT | `bitmagnet-dht` | `dht_transactions.spock` | `drive-dht-transactions.sh`, `bitmagnet-dht/src/transaction/drive.rs` | `campaigns.py drivers` |
@@ -264,7 +265,7 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | A worker whose connections fall silent | the claim in `bitmagnet-queue`, `Resting` in `bitmagnet-db` | `silent_claims.spock` | `drive-silent-claims.sh`, `silent_drive.rs`; `worker_pg/resting.rs` for the limit of its role | `campaigns.py drivers`, `cargo test --test worker_pg` |
 | Connections that fall silent | `Connection` in `bitmagnet-db`, below everything that has a limit | `silent_connections.spock` | `drive-silent-connections.sh`, `connections_drive.rs`; `connections_pg.rs` with ten connections | `campaigns.py drivers`, `cargo test --test connections_pg` |
 | What a server says about its health | `bitmagnet-service` | `health.spock` | `drive-health.sh`, `bitmagnet-service/src/health/drive.rs` | `campaigns.py drivers` |
-| What a user changes, beside a worker | the changes in `bitmagnet-graphql`, `bitmagnet-processor`, `bitmagnet-queue`, `bitmagnet-blocking` | `user_changes.spock` | `drive-changes.sh`, `bitmagnet-graphql/tests/changes_drive/` | `campaigns.py drivers`, and a step that looks for the evidence |
+| What a user changes, beside a worker | the changes in `bitmagnet-graphql`, `bitmagnet-processor`, `bitmagnet-queue`, `bitmagnet-blocking` | `user_changes.spock` | `drive-changes.sh`, `bitmagnet-graphql/tests/changes_drive/` | `campaigns.py drivers` also checks the three final reports |
 | What a torrent search finds, over JSON and in Go | `bitmagnet-api`, `bitmagnet-service`, `bitmagnet-search-query`, `internal/gql` | `bitmagnet-api/tests/go_parity/` | `go_parity/main.rs`, which starts both servers | `cargo test --test go_parity` |
 | What the web app asks, and what it shows meanwhile | `webui-react/src/api` | `webui_question.spock` | `drive-webui-question.sh`, `webui-react/src/test/drive.tsx` | `campaigns.py drivers`, in the job `drive-webui` of `webui-react-client.yml` |
 | What the web app makes of the answers, over GraphQL and over JSON | `webui-react/src/api/graphql.ts` and `json.ts`, beside both servers | the requests of the app's own client, in `webui-react/src/test/recorded/requests.json` | `go_parity/recorded.rs`, which compares the answers of both servers with `answers.json`, and `sameAnswers.test.ts`, which reads them | `cargo test --test go_parity`, and `pnpm test` |
@@ -1257,8 +1258,10 @@ and it must agree with the proxy.
 
 ## What our own importer saves
 
-`bitmagnet-import save` reads lines and saves them in groups. `import_saves.spock` has two importers at
-once, each with a source of its own, and torrents that both have. The rules:
+`bitmagnet-import save` and the [HTTP endpoint](#an-http-upload) call the same
+[`import`](../../../../bitmagnet-rs/crates/bitmagnet-importer/src/import.rs) to read lines and save
+them in groups. [`import_saves.spock`](import_saves.spock) has two importers at once, each with a
+source of its own, and torrents that both have. It checks these rules.
 
 - What an importer says of a line is true: saved, refused, or unknown because no reply came to the commit.
 - A line is refused for what it is, and never for its neighbours.
@@ -1275,6 +1278,13 @@ holds each `BEGIN` and `COMMIT` until a step decides what becomes of it. What is
 connections. Three `bug_` tests must fail: an importer that saves nothing, and one each that takes a
 missing reply for success and success for a missing reply.
 
+The `breaks` step cuts the input in the middle of a line. In `real_importer` a read fails. In
+`real_importer_when_client_leaves` the client drops the receiver of the answer and leaves the input
+open. The owner still joins the import. Complete lines waiting for a save count. The unfinished line
+counts only on a clean end. Separate cases in `import_pg/` let a client leave during a commit and
+check what the owner learns both with and without a reply from PostgreSQL. These clients are in the
+test program. No HTTP connection is involved.
+
 A line that PostgreSQL refuses is one that a trigger of the test refuses, since the importer checks before
 what it can. A pause of the sender, larger groups, several lines of one torrent, a file that goes on from a
 line, a database out of reach, a commit on its way when the import gives up, and each column are cases in
@@ -1286,13 +1296,38 @@ export BITMAGNET_IMPORTER_TEST_DATABASE_URL=...   # migrated, and used by nothin
 spock test docs/dev/rust-rewrite/spec/import_saves.spock
 ```
 
+## An HTTP upload
+
+The Rust [`POST /import`](../json-api.md#importing-a-file) takes one upload at a time
+([#40](https://github.com/dashed/bitmagnet/issues/40)). A client can leave before the writer finishes.
+The [owner](../../../../bitmagnet-rs/crates/bitmagnet-api/src/import/owner.rs) can admit another
+upload once the writer has finished and the response stream has yielded its final line or been
+dropped. At shutdown the owner stops taking uploads and waits for the writer within the time left
+to the program.
+
+[Ephyra](../../../../bitmagnet-rs/crates/bitmagnet-live-parity/tests/import_parity.rs) compares one
+line at a time with Go. Spock drives the [saves](#what-our-own-importer-saves) and the
+[program's shutdown](#how-a-program-starts-runs-and-ends) separately. Neither drives the whole HTTP
+request. The [Everystate model](import_close/ImportClose.tla) follows Go's sender and lock.
+
+[The service tests](../../../../bitmagnet-rs/crates/bitmagnet-api/tests/changes_pg/imports.rs) start
+the API executable, hold a commit and let its reply through or lose it. They read the torrents, source
+links and pending jobs over another connection. They also stop the server, disconnect a client and
+read progress before the upload ends. These tests use fixed requests and the same database role
+for reads and imports. The [planted bugs](planted/import-http.toml) include admitting a second writer
+and reporting success after a lost reply.
+
+```sh
+cd bitmagnet-rs
+export BITMAGNET_PROCESSOR_TEST_DATABASE_URL=...   # migrated, and used by nothing else
+cargo test --locked -p bitmagnet-api --test changes_pg -- imports:: --ignored --test-threads=1
+```
+
 ## An import stream
 
-`POST /import` reads items and saves them in groups of 100, each with one job. This part exists only
-in Go, and [#40](https://github.com/dashed/bitmagnet/issues/40) decides whether it is ported. The
-models and the driver are meant to serve a Rust version too.
+Go's `POST /import` reads items and saves them in groups of up to 100, each with one job.
 
-`import_stream.spock` has what a group writes and what the caller is told. Its broken variant
+[`import_stream.spock`](import_stream.spock) has what a group writes and what the caller is told. Its broken variant
 `bug_notes_before_the_commit` is the code before
 [#55](https://github.com/dashed/bitmagnet/issues/55): the stream remembered a new source before the
 commit, so after a rollback the next group didn't create it, and failed too.
@@ -1817,6 +1852,14 @@ A worker also puts a torrent back that somebody has written since its read. A mu
 that often, so `as_before` has to come across it too. With the endpoints only an import after a deletion does.
 Chance seldom puts both between a read and a write, so `the_endpoints_beside_an_import` goes there directly,
 and has a file of its own.
+
+After checking what happened and dropping its database, each of these three drivers writes one line,
+`user_changes NAME ok`, ending in a newline. NAME is also the suffix of its file, `Mutations`, `Endpoints`
+or `PutsBack`. For a full run or a selection that includes `user_changes`, `campaigns.py drivers` in
+`search-service-pg` clears the old files first and checks all three lines.
+A manual selection of a model needs every driver listed for it in that job. When the verdict passes,
+`tests/drivers.json` keeps those results in the job's artifact even if no test binary was selected.
+A full job still needs its ordinary test output.
 
 The purge in parts is not driven, as one request deletes more jobs than there are here. `changes_pg.rs`
 of `bitmagnet-api` has it, with everything that one request does alone.

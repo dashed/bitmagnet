@@ -117,6 +117,7 @@ where
     });
 
     let mut at_the_end = Start {
+        stop: Some(stop.clone()),
         closers: Vec::new(),
         measures: outside.measures,
     };

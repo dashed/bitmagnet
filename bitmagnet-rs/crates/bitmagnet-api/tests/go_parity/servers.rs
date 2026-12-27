@@ -106,11 +106,16 @@ impl Drop for Server {
 }
 
 impl Servers {
+    pub(crate) fn addresses(&self) -> (SocketAddr, SocketAddr) {
+        (self.go.address(), self.rust.address())
+    }
+
     /// Both work on the same database. The address for Rust can name another role.
     pub(crate) async fn start(
         for_go: &str,
         for_rust: &str,
         settings: &[(&str, String)],
+        access: super::Access,
     ) -> Result<Self> {
         let go = std::env::var_os(GO)
             .with_context(|| format!("set {GO} to the output of `go build -o PATH .`"))?;
@@ -138,6 +143,12 @@ impl Servers {
             // Go's is empty, as nobody gives this build a tag.
             .env("BITMAGNET_VERSION", "v0-rust")
             .envs(settings.iter().cloned());
+        // Only the upload cases give Rust a writer on this disposable copy.
+        let imports = "BITMAGNET_API_IMPORT_POSTGRES_DSN";
+        rust.env_remove(imports);
+        if matches!(access, super::Access::Import) {
+            rust.env(imports, for_go);
+        }
         let mut servers = Self {
             http: Client::builder().timeout(Duration::from_secs(30)).build()?,
             go,

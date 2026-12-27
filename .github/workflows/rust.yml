@@ -1635,6 +1635,13 @@ jobs:
           workspaces: bitmagnet-rs
           shared-key: test-pg
           save-if: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: "10.10.0"
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.17.0"
       # From here on, a test binary in which no test runs fails its step.
       - name: Start the record of what runs
         id: record
@@ -1642,18 +1649,13 @@ jobs:
         run: |
           npm install --global spock-cli@0.18.0
           docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
-      # A driver's own failure at its end does not count for spock. So user_changes leaves a file for the
-      # mutations, one for the endpoints and one for an import beside them, if everything came up that it is
-      # about.
+      # Spock can miss a driver's failure at shutdown. When user_changes runs, campaigns.py also
+      # checks its final reports for mutations, endpoints and an import beside them.
       - name: Drive the real search and the web app's changes through their Spock models
         working-directory: ${{ github.workspace }}
         env:
           SPOCK_DRIVE_HAPPENED: ${{ runner.temp }}/changes-happened
-        run: |
-          rm -f "$SPOCK_DRIVE_HAPPENED".*
-          docs/dev/rust-rewrite/spec/campaigns.py drivers
-          cat "$SPOCK_DRIVE_HAPPENED".Mutations "$SPOCK_DRIVE_HAPPENED".Endpoints \
-            "$SPOCK_DRIVE_HAPPENED".PutsBack
+        run: docs/dev/rust-rewrite/spec/campaigns.py drivers
       # Also after a step before has failed, so that one run shows all that is wrong.
       - name: Make the web app's changes on PostgreSQL, with the role of a deployment
         if: ${{ !cancelled() && steps.record.outcome == 'success' }}
@@ -1693,6 +1695,17 @@ jobs:
           if-no-files-found: ignore
           overwrite: true
           retention-days: 7
+      - name: Compare every built React file and deep link with Go
+        if: ${{ !cancelled() && steps.record.outcome == 'success' }}
+        working-directory: ${{ github.workspace }}
+        run: |
+          (cd webui-react && pnpm install --frozen-lockfile && pnpm build)
+          # Only the Rust test is a test binary. Keep the Go helper's file contents out of the test record.
+          GOFLAGS= cargo test --locked --manifest-path bitmagnet-rs/Cargo.toml \
+            -p bitmagnet-api --test requests -- --ignored --exact react::every_built_file_and_deep_link_agrees_with_go
+          test ! -e "$CAMPAIGNS/tests/shell.txt"
+          cargo test --locked --manifest-path bitmagnet-rs/Cargo.toml \
+            -p bitmagnet-api --test react_program_pg -- --ignored --exact serves_the_current_build_only_with_a_directory
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}
@@ -2311,12 +2324,13 @@ jobs:
       - name: Start the record of what runs
         working-directory: ${{ github.workspace }}
         run: docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
+      # Print diagnostics after the results so each uploaded test result stays on one line.
       - name: Let both crawlers find the same torrents, where they can reach nobody else
         env:
           BITMAGNET_GO_PROGRAM: ${{ runner.temp }}/bitmagnet
         run: >-
           enclosed cargo test --locked --offline -p bitmagnet-dht-crawler-app --test whole_crawler
-          -- --ignored --nocapture --skip silence:: --skip lost_client::
+          -- --ignored --show-output --skip silence:: --skip lost_client::
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}
@@ -2355,7 +2369,7 @@ jobs:
           BITMAGNET_GO_PROGRAM: ${{ runner.temp }}/bitmagnet
         run: >-
           enclosed cargo test --locked --offline -p bitmagnet-dht-crawler-app --test whole_crawler
-          -- --ignored --nocapture silence:: lost_client::
+          -- --ignored --show-output silence:: lost_client::
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}

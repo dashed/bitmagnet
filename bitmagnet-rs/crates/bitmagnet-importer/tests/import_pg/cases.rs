@@ -297,6 +297,33 @@ async fn of_several_lines_of_a_torrent_the_last_one_counts() {
 
 #[tokio::test]
 #[ignore = "requires BITMAGNET_IMPORTER_TEST_DATABASE_URL"]
+async fn only_a_local_import_shows_what_postgresql_said() {
+    let database = Database::copy("refusal").await;
+    let file = line(1, &json!({ "contentType": "movie", "title": REFUSED }));
+    let public = Settings {
+        show_database_errors: false,
+        ..Settings::with_id(None)
+    };
+    assert!(public.id.parse::<u64>().is_ok());
+    let local = Settings::with_id(Some("my file".to_owned()));
+    assert_eq!(local.id, "my file");
+    let refused = Verdict {
+        refused: 1,
+        ..complete(0)
+    };
+    let (verdict, said) = load(&database, local, &file).await;
+    assert_eq!(verdict, refused);
+    assert_eq!(said.len(), 1);
+    assert!(said[0].contains("the test refuses this"));
+    let (verdict, said) = load(&database, public, &file).await;
+    assert_eq!(verdict, refused);
+    assert_eq!(said, ["line 1 refused: the database refused the line"]);
+    assert_eq!(database.saved().await, Saved::default());
+    database.drop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires BITMAGNET_IMPORTER_TEST_DATABASE_URL"]
 async fn a_large_file_loses_only_its_bad_lines() {
     let database = Database::copy("large").await;
     let mut file = String::new();
@@ -417,6 +444,128 @@ async fn a_pause_saves_what_has_come() {
     assert_eq!(importer.run(&database).await, complete(1));
     assert_eq!(importer.said(), Vec::<String>::new());
     importer.kill(&database).await;
+    database.drop().await;
+}
+
+/// Each of these torrents is new and saved in a group of its own.
+async fn expect_separate_saves(database: &Database, torrents: &[i32]) {
+    let expected = Saved {
+        links: torrents
+            .iter()
+            .map(|&torrent| ("test".to_owned(), torrent))
+            .collect(),
+        asked: torrents.iter().copied().collect(),
+        ..Saved::default()
+    };
+    assert_eq!(database.saved().await, expected);
+    let counts = database
+        .rows(
+            "SELECT count(*) AS torrents, (SELECT count(*) FROM queue_jobs) AS jobs FROM torrents",
+        )
+        .await;
+    assert_eq!(
+        counts,
+        [json!({"torrents": torrents.len(), "jobs": torrents.len()})]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires BITMAGNET_IMPORTER_TEST_DATABASE_URL"]
+async fn a_client_leaves_with_an_unfinished_line() {
+    let database = Database::copy("unfinished").await;
+    let patient = Settings {
+        pause: Duration::from_secs(3_600),
+        ..settings()
+    };
+    let mut importer = Importer::start(&database, patient).await;
+    // Both records are valid, but only the first line has its newline.
+    let file = line(1, &json!({})) + line(2, &json!({})).trim_end();
+    importer.send(Ok(file.as_bytes().to_vec()));
+    assert_eq!(importer.go_on(&database).await, Stop::Reads);
+    expect_separate_saves(&database, &[]).await;
+
+    importer.leave();
+    assert_eq!(
+        importer.go_on(&database).await,
+        Stop::Commits,
+        "save the complete line after the client leaves"
+    );
+    importer.commit(&database, Fate::Acknowledged).await;
+    let expected = Verdict {
+        goes_on_from: Some(2),
+        ..complete(1)
+    };
+    assert_eq!(
+        importer.go_on(&database).await,
+        Stop::Ended(expected),
+        "a cut upload must leave out the unfinished line"
+    );
+    assert!(importer.said().is_empty());
+    importer.kill(&database).await;
+    expect_separate_saves(&database, &[1]).await;
+
+    // The very same bytes with a clean end do include the last line.
+    let from = Settings {
+        from_line: 2,
+        ..settings()
+    };
+    assert_eq!(load(&database, from, &file).await, (complete(1), vec![]));
+    expect_separate_saves(&database, &[1, 2]).await;
+    database.drop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires BITMAGNET_IMPORTER_TEST_DATABASE_URL"]
+async fn a_client_leaves_during_a_commit() {
+    let database = Database::copy("leaves").await;
+    let saved = Verdict {
+        goes_on_from: Some(2),
+        ..complete(1)
+    };
+    let unknown = Verdict {
+        unknown: 1,
+        goes_on_from: Some(1),
+        ..complete(0)
+    };
+    for (fate, verdict, present) in [
+        (Fate::Acknowledged, saved, true),
+        (Fate::ReplyLost, unknown, true),
+        (Fate::RolledBack, unknown, false),
+    ] {
+        database.empty().await;
+        let one_by_one = Settings {
+            group: 1,
+            ..settings()
+        };
+        let mut importer = Importer::start(&database, one_by_one).await;
+        // The second line is already in the same piece when the first reaches COMMIT.
+        let piece = line(1, &json!({})) + &line(2, &json!({}));
+        importer.send(Ok(piece.into_bytes()));
+        assert_eq!(importer.go_on(&database).await, Stop::Commits);
+        assert_eq!(database.written_by(&importer.name).await, [1].into());
+        expect_separate_saves(&database, &[]).await;
+
+        importer.leave();
+        importer.commit(&database, fate).await;
+        let next = importer.go_on(&database).await;
+        assert_ne!(
+            next,
+            Stop::Commits,
+            "another commit after the client left: {fate:?}"
+        );
+        assert_eq!(
+            next,
+            Stop::Ended(verdict),
+            "the owner needs the commit outcome: {fate:?}"
+        );
+        if verdict == unknown {
+            assert_eq!(importer.said(), ["unknown whether saved: line 1"]);
+        } else {
+            assert!(importer.said().is_empty());
+        }
+        importer.kill(&database).await;
+        expect_separate_saves(&database, if present { &[1] } else { &[] }).await;
+    }
     database.drop().await;
 }
 

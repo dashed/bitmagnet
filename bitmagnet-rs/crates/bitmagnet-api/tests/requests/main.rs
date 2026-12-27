@@ -2,6 +2,7 @@
 
 mod files;
 mod outside;
+mod react;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -446,13 +447,15 @@ async fn a_page_of_another_site_cannot_ask_anything() {
             for origin in origins {
                 request = request.header(header::ORIGIN, *origin);
             }
-            // It isn't JSON. So whoever may ask hears about that, and nothing is searched.
+            // It isn't JSON. The upload is refused for lack of an import role.
             let (router, torrents) = server(Some(from_postgresql));
             let request = request.body(Body::from("{")).unwrap();
             let (status, _, answer) = send(router, request).await;
             let at = format!("{path} of {host:?} from {origins:?}: {answer}");
             let code = &answer["error"]["code"];
-            if is_ours {
+            if is_ours && path == "/import" {
+                assert_eq!((status.as_u16(), code), (403, &json!("read_only")), "{at}");
+            } else if is_ours {
                 assert_ne!(code, "foreign_page", "{at}");
                 assert!(method == "get" || status == StatusCode::BAD_REQUEST, "{at}");
             } else {
@@ -810,4 +813,32 @@ async fn the_version_is_that_of_the_server() {
         (status, answer),
         (StatusCode::OK, json!({ "version": "1.2.3" }))
     );
+}
+
+#[tokio::test]
+async fn import_refusals_do_not_read_any_input() {
+    let (api, _) = server(Some(from_postgresql));
+    for (origin, code) in [
+        ("https://ours", "read_only"),
+        ("https://other", "foreign_page"),
+    ] {
+        for _ in 0..2 {
+            let never = futures::stream::poll_fn::<std::io::Result<String>, _>(|_| {
+                panic!("read a refused upload")
+            });
+            let request = Request::post("/import")
+                .header(header::HOST, "ours")
+                .header(header::ORIGIN, origin)
+                .header("X-Import-From-Line", "0")
+                .body(Body::from_stream(never))
+                .unwrap();
+            let response = api.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            let failure: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(failure["error"]["code"], code);
+        }
+    }
 }

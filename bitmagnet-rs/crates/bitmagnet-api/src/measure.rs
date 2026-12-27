@@ -45,8 +45,12 @@ impl Measured {
         }
     }
 
-    pub(crate) fn ends_with(mut self, answer: Response) -> Response {
-        self.status = Some(answer.status());
+    pub(crate) fn sent(mut self, status: StatusCode) {
+        self.status = Some(status);
+    }
+
+    pub(crate) fn ends_with(self, answer: Response) -> Response {
+        self.sent(answer.status());
         answer
     }
 }

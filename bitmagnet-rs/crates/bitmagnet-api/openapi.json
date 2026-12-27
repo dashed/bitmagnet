@@ -613,6 +613,63 @@
           }
         }
       }
+    },
+    "/import": {
+      "post": {
+        "summary": "Import torrents, one JSON object per line.",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Import-Id",
+            "schema": {
+              "type": "string",
+              "maxLength": 1000
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Import-From-Line",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 18446744073709551615
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "A stream of lines. The last line may end at EOF.",
+          "content": {
+            "application/x-ndjson": {
+              "schema": {
+                "type": "string",
+                "x-max-line-bytes": 65536
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Progress followed by the verdict. Only a final import complete means success.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Why there is none.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {

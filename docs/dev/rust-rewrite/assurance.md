@@ -105,8 +105,8 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [If a search for words has more hits than are ranked, all its pages come from the same newest ones, and a page behind them is an error and not the end](#newest-hits) | L1, L2, L3 | L3 | P1 |
 | Importer | [The bytes of an import become the same lines wherever a piece of them ends, and no more than one line is held](#import-lines) | L1, L5 | L5 | P1 |
 | Importer | [The books of an import count each line as what has become of it, and whoever goes on from the line that they name leaves out none that waits or is unknown](#import-books) | L1, L5 | L5 | P1 |
-| Importer | [A line of an import becomes the torrent that Go makes of it, or is refused with a reason that names the field](#import-record) | none | L3 | P1 |
-| Importer | [Each line of an import ends as saved, as refused with its reason, or as unknown because no reply came to the commit, and whoever goes on from the line that the importer names loses none](#import-saves) | none | L3 | P1 |
+| Importer | [A line of an import becomes the torrent that Go makes of it, or is refused with a reason that names the field](#import-record) | L3 | L3 | P1 |
+| Importer | [The importer counts confirmed saves, refusals and unknown outcomes separately. Its restart line skips no unfinished or unknown work](#import-saves) | L1, L2, L3 | L3 | P1 |
 | Web app | [A page never shows an old answer as if it were the one to its question, and never waits forever](#webui-answers) | L1, L2, L3 | L3 | P2 |
 | Every program | [A program takes all its settings at the start, or ends there and names one that is bad, without showing its value](#settings) | L1, L2, L3 | L3 | P2 |
 
@@ -288,7 +288,7 @@ Each hash gets through the stages, or leaves for a reason that is counted.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs`, `bitmagnet-rs/crates/bitmagnet-stage-ledger/src/lib.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** Semguard's rule [`crawler-stages`](../../../bitmagnet-rs/.semguard/rules/crawler-stages.dl); Semguard's rule [`stage-books`](../../../bitmagnet-rs/.semguard/rules/stage-books.dl); `\bFound\(\(\)\)` only in `bitmagnet-dht-crawler/src/stage/books.rs`; `JoinSet::new\(` only in `bitmagnet-dht-crawler/src/stage.rs`, `bitmagnet-dht-crawler/src/pipeline_supervisor.rs`, `bitmagnet-dht-crawler/src/observe_only_supervisor.rs`, `bitmagnet-program/src/http.rs`, `bitmagnet-dht/src/dht_concurrent_supervisor.rs`, `bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs`, `bitmagnet-dht/src/dht_discovered_node_find_worker.rs`, `bitmagnet-dht/src/dht_discovered_node_ping_worker.rs`, `bitmagnet-dht/src/dht_sample_infohashes_worker.rs`
+- **Choke points:** Semguard's rule [`crawler-stages`](../../../bitmagnet-rs/.semguard/rules/crawler-stages.dl); Semguard's rule [`stage-books`](../../../bitmagnet-rs/.semguard/rules/stage-books.dl); `\bFound\(\(\)\)` only in `bitmagnet-dht-crawler/src/stage/books.rs`; `JoinSet::new\(` only in `bitmagnet-dht-crawler/src/stage.rs`, `bitmagnet-dht-crawler/src/pipeline_supervisor.rs`, `bitmagnet-dht-crawler/src/observe_only_supervisor.rs`, `bitmagnet-program/src/http.rs`, `bitmagnet-dht/src/dht_concurrent_supervisor.rs`, `bitmagnet-dht/src/dht_crawler_maintenance_supervisor.rs`, `bitmagnet-dht/src/dht_discovered_node_find_worker.rs`, `bitmagnet-dht/src/dht_discovered_node_ping_worker.rs`, `bitmagnet-dht/src/dht_sample_infohashes_worker.rs`, `bitmagnet-api/src/import/owner.rs`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3, L4. For one stage, the model is proven for every number of hashes, results and batches and every limit. In the code, all six stages use the module. Each has an enum of its reasons, and the books count them.
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`, `docs/dev/rust-rewrite/spec/stage_ledger.spock`
@@ -308,7 +308,7 @@ The stages never wait for each other in a circle, and a node on its way back wai
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/queue.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** Semguard's rule [`crawler-queues`](../../../bitmagnet-rs/.semguard/rules/crawler-queues.dl); `\bmpsc::channel\(` only in `bitmagnet-dht/src/queue.rs`, `bitmagnet-dht/src/dht_discovery.rs`, `bitmagnet-dht/src/dht_discovered_node_scheduler.rs`, `bitmagnet-dht/src/dht_concurrent_supervisor.rs`, `bitmagnet-filesearch/src/engine/duck.rs`, `bitmagnet-importer/src/main.rs`; `\bHandedOn::Refused\b` only in `bitmagnet-dht-crawler/src/stage.rs`, `bitmagnet-stage-ledger/src/lib.rs`
+- **Choke points:** Semguard's rule [`crawler-queues`](../../../bitmagnet-rs/.semguard/rules/crawler-queues.dl); `\bmpsc::channel\(` only in `bitmagnet-dht/src/queue.rs`, `bitmagnet-dht/src/dht_discovery.rs`, `bitmagnet-dht/src/dht_discovered_node_scheduler.rs`, `bitmagnet-dht/src/dht_concurrent_supervisor.rs`, `bitmagnet-filesearch/src/engine/duck.rs`, `bitmagnet-importer/src/main.rs`, `bitmagnet-api/src/import.rs`; `\bHandedOn::Refused\b` only in `bitmagnet-dht-crawler/src/stage.rs`, `bitmagnet-stage-ledger/src/lib.rs`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3, L4. One list has all queues between the stages, and one all ways back. The model and the driver have both, with queues for one or two hashes.
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`
@@ -804,7 +804,7 @@ At commit, each payload requested by `ensure_process_torrent_jobs` has a waiting
 Every program that changes a torrent calls `ensure_process_torrent_jobs` in the same transaction.
 
 - **Owner:** `migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql`
-- **Programs:** `bitmagnet-dht-crawler-app`, `bitmagnet-importer`
+- **Programs:** `bitmagnet-api`, `bitmagnet-dht-crawler-app`, `bitmagnet-importer`
 - **Choke points:** Semguard's rule [`every-change-asks`](../../../bitmagnet-rs/.semguard/rules/every-change-asks.dl); `INSERT INTO (public\.)?queue_jobs` only in `bitmagnet-queue/src/producer_pg.rs`; `(?i)\b(INSERT\s+INTO|UPDATE|MERGE\s+INTO|COPY)[\s\\]+(ONLY[\s\\]+)?(public\.)?[\\"]*(torrents|torrent_hints|torrent_files)\b` only in `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`, `bitmagnet-importer/src/rows.rs`; `(?i)\b(INSERT\s+INTO|UPDATE|MERGE\s+INTO|COPY)[\s\\]+(ONLY[\s\\]+)?(public\.)?[\\"]*torrents_torrent_sources\b` only in `bitmagnet-dht-crawler/src/pg_source_batch_writer.rs`, `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`, `bitmagnet-importer/src/rows.rs`; `(?i)\b(INSERT\s+INTO|UPDATE|MERGE\s+INTO|COPY)[\s\\]+(ONLY[\s\\]+)?(public\.)?[\\"]*\{` only in tests
 - **Ways around it:** Go's blob migration, its `extfix` and its live check write `files_data` without a job, and all three can change what the classifier sees: the first gives a torrent the list of files that stood only in `torrent_files`, the second fills in missing extensions, and the third takes a list away that has to be written again. The switch to Rust ends all three. A reprocess, from the command line or the web UI, changes no torrent, but inserts its batch job itself.
 - **Now:** none. Go's crawler and importer do ([#117](https://github.com/dashed/bitmagnet/pull/117)), and so do Rust's crawler ([#89](https://github.com/dashed/bitmagnet/pull/89)) and our own importer. [The list of all writers](torrent-writers.md) says what each changes, and in which transaction. A test counts the places in Go that can write, and the patterns here find those in Rust, so a new one is noticed. For both crawlers and Go's importer, a test lets the job fail and checks that no torrent is saved. The Rust importer tests read back the torrents and their jobs after each commit. New counts of seeders and leechers ask for no job on purpose: the built-in workflow doesn't look at them, and each scrape would add a job. So a content row shows the counts of its last processing, as with Go. A workflow of one's own could look at them.
@@ -1615,7 +1615,7 @@ If a search for words has more hits than are ranked, all its pages come from the
 The bytes of an import become the same lines wherever a piece of them ends, and no more than one line is held.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-import-lines/src/lib.rs`
-- **Programs:** `bitmagnet-importer`
+- **Programs:** `bitmagnet-api`, `bitmagnet-importer`
 - **Ways around it:** none known
 - **Now:** L1, L5. Taking one byte at a time makes the pieces irrelevant. CI checks theorems about the crate's translation, for texts and lines of any length: each line comes out once, in order and with its newline, no more is held than the limit, and where a piece ends makes no difference. They rest on Charon and Aeneas, which nothing proves. A test compares the lines of every text of up to seven bytes with the standard library's.
 - **Specification:** `bitmagnet-proofs/ImportLines/Spec.lean`
@@ -1635,7 +1635,7 @@ The bytes of an import become the same lines wherever a piece of them ends, and 
 The books of an import count each line as what has become of it, and whoever goes on from the line that they name leaves out none that waits or is unknown.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-import-lines/src/books.rs`
-- **Programs:** `bitmagnet-importer`
+- **Programs:** `bitmagnet-api`, `bitmagnet-importer`
 - **Ways around it:** none known
 - **Now:** L1, L5. The books keep only counts, the numbers of the lines that wait, and the first unknown one. CI checks theorems about their translation, for every history of an import: the counts are those of the lines, and the line to go on from is the first one that waits or is unknown. They rest on Charon and Aeneas, which nothing proves. A test goes through every history of up to five steps.
 - **Specification:** `bitmagnet-proofs/ImportLines/Spec/Fates.lean`
@@ -1655,35 +1655,36 @@ The books of an import count each line as what has become of it, and whoever goe
 A line of an import becomes the torrent that Go makes of it, or is refused with a reason that names the field.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-importer/src/record.rs`, `bitmagnet-rs/crates/bitmagnet-importer/src/json.rs`
-- **Programs:** `bitmagnet-importer`
+- **Programs:** `bitmagnet-api`, `bitmagnet-importer`
 - **Choke points:** `\bitem: Item \{` only in `bitmagnet-importer/src/record.rs`
 - **Ways around it:** none known
-- **Now:** none. 20,000 generated lines are compared with Go in CI. Here Go is the specification. The test has the list of what Rust refuses and Go takes, such as a hint that the worker can't read. What Rust takes and Go doesn't is a whole number where a text belongs. The comparison has found two planted bugs, and tests of the crate four others.
+- **Now:** L3. The comparison sends generated lines through Go and `Record::read`. It checks the resulting torrent or a permitted refusal. Cases which allow one reader to accept more are listed in the test.
 - **Evidence:** `generated import_line`
 - **Refused:** 2 bugs planted in the code by [`planted/import-check.toml`](spec/planted/import-check.toml), when somebody starts them
-- **Bounds:** 20,000 lines in each run. A fault that both have is not found.
-- **Missing:** `assurance.py` doesn't see yet that the comparison runs this crate, which is only a dependency of the tests.
+- **Bounds:** 20,000 generated lines per run. These exercise record conversion before the database write.
+- **Missing:** The generator omits some input shapes, including repeated episode fields. Agreement cannot identify mistakes common to both readers.
 - **Architecture:** None: `Record::read` is the only way to an item.
 - **Way to L3:** Ephyra, against the running Go code.
-- **Done when:** A reader that refuses everything is refused, and so is one that takes every hint.
+- **Done when:** The comparison must fail when Rust refuses every torrent or treats the Go zero time as a publication date. Direct record tests also exercise refused inputs.
 - **Depends on:** [#40](https://github.com/dashed/bitmagnet/issues/40)
 
 ### import-saves
 
-Each line of an import ends as saved, as refused with its reason, or as unknown because no reply came to the commit, and whoever goes on from the line that the importer names loses none.
+The importer counts confirmed saves, refusals and unknown outcomes separately. Its restart line skips no unfinished or unknown work.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-importer/src/import.rs`, `bitmagnet-rs/crates/bitmagnet-importer/src/save.rs`, `bitmagnet-rs/crates/bitmagnet-importer/src/rows.rs`
-- **Programs:** `bitmagnet-importer`
+- **Programs:** `bitmagnet-api`, `bitmagnet-importer`
 - **Ways around it:** none known
-- **Now:** none. Spock has the model and the driver for two importers at once. What is unknown is not saved again, because somebody else may have changed the torrent since.
+- **Now:** L1, L2, L3. The command line and `POST /import` use the same save operation. It leaves an unanswered commit unknown. Retrying it automatically could overwrite a later change. Blank lines and lines before the requested start have no save outcome. A stop can leave work unfinished.
 - **Specification:** `docs/dev/rust-rewrite/spec/import_saves.spock`
-- **Evidence:** none that gives a level
-- **Refused:** nothing yet
-- **Bounds:** Two importers, two torrents and groups of two lines in the model. A file of 1,250 lines is a test, and so is an import that gives up on a save, because the database can't save for a minute or because the time of a stop is over.
-- **Missing:** A run in CI. A good line that is not saved, such as one whose torrent somebody else holds for too long: the model has none. The importer counts it as refused, and says that it can be sent again. There is a test for that. An answer of the database to what became of a commit, so that fewer lines stay unknown.
-- **Architecture:** None: `import` is the only way to save an item.
-- **Way to L3:** Spock drives the real importer on PostgreSQL.
-- **Done when:** An importer that refuses everything is refused, and so is one that takes a missing reply for success.
+- **Evidence:** `model import_saves::import_saves`, `model import_saves::one_importer_*`, `model import_saves::bug_*`, `driver import_saves::*`, `test import_pg::cases::*`
+- **Refused:** L2: 5 in the same campaigns; L3: 3 in the same campaigns; 15 bugs planted in the code by [`planted/import-saves.toml`](spec/planted/import-saves.toml), when somebody starts them
+- **About the controls:** Five model changes must break their named checks. Three driver changes must disagree with the model when the importer refuses everything or confuses success with a missing reply.
+- **Bounds:** The main model has two importers, two torrents, groups of two lines and one fault. Two more models use one importer with five lines in groups of two or four lines in one group. Each PostgreSQL driver runs 100 histories and exercises all eight actions. Separate integration tests include a file of 1,250 lines, an interrupted client and a lost commit reply.
+- **Missing:** The model omits a valid line whose torrent is held past the deadline. A database test covers the refusal and manual retry. Check these refusals separately when resuming. The importer limits how many reasons it prints. It cannot determine the outcome of an unanswered commit.
+- **Architecture:** Both callers save through `import`.
+- **Way to L3:** Spock drives the shared importer on PostgreSQL. Separate tests check the verdict and the saved rows.
+- **Done when:** Require successful saves as well as refusals. An unanswered commit must remain unknown and must not trigger an automatic retry.
 - **Depends on:** import-books, every-change-asks
 
 ## Web app
@@ -1695,11 +1696,11 @@ A page never shows an old answer as if it were the one to its question, and neve
 - **Owner:** `webui-react/src/api/choose.ts`, `webui-react/src/api/client.ts`, `webui-react/src/api/questions.ts`, `webui-react/src/api/hooks.ts`
 - **Programs:** `webui-react`
 - **Ways around it:** A page that asks by itself. ESLint refuses `fetch`, React Query and the generated types outside `src/api`, and `src/api/bypass.test.ts` tries each of these. Someone could still switch the rule off for a line.
-- **Now:** L1, L2, L3. One client asks for all pages, over GraphQL or JSON. It gives up what nobody waits for, has the time limit, and asks again after a change, however that has ended. If the answer to a change is lost, it says that nobody knows. Which API each thing goes over is decided once, when the page is loaded, and a change is sent once, or once more after each part that the server has done.
+- **Now:** L1, L2, L3. One client serves all pages. It cancels requests with no listeners, limits their duration and asks again after a change, whatever its outcome. The client keeps its choice of API for the life of the mounted page. A valid trial saved in this browser overrides the choice served by Go or by the Rust API’s optional React directory. Without an override, an empty list leaves every operation on GraphQL. Only the client knows which names this build supports. It sends a change once and continues only while the server reports a smaller positive remainder. A lost reply leaves the result unknown, or partial if an earlier part was confirmed.
 - **Specification:** `docs/dev/rust-rewrite/spec/webui_question.spock`
 - **Evidence:** `model webui_question::*`, `driver webui_question::*`
 - **Refused:** L2: 10 in the same campaigns; L3: 11 in the same campaigns
-- **Bounds:** One page, 3 questions, 4 requests and one change at a time in the model. 3 requests with each list of what goes over JSON, and at most 2 left of a change after a part of it. 100 histories of 40 steps for the real client, and 20 with nothing but a change in parts. What an answer says is not in here.
+- **Bounds:** One page and one change at a time. The GraphQL model covers 3 questions and 4 requests. The model with both APIs covers 3 questions, 3 requests and a remaining count of at most 2. The progress check covers 2 questions, 4 requests and a remaining count of at most 1. The real client runs 100 histories of 40 steps and 20 focused on changes in parts. The model takes the operation list as input before requests start. It omits page delivery, browser storage and answer contents. The separate `react_program_pg` test checks the entry page and chunks with the mount off, on and off again, without running JavaScript in a browser.
 - **Missing:** Two pages with the same question at once. A change that the server makes only after the app has given up on it and asked again: the page says that this can be, but doesn't show it.
 - **Architecture:** None.
 - **Way to L3:** None beyond this.
@@ -1732,7 +1733,7 @@ A program takes all its settings at the start, or ends there and names one that 
 | Abstraction | Rules out | Now | Next |
 | --- | --- | --- | --- |
 | **A transaction with a limit and three answers**<br>`bitmagnet-db/src/bounded.rs` | A lost reply taken for success or for a rollback, a read that writes, a statement that hangs, a limit that somebody forgot | In use for reads, in which PostgreSQL refuses to write, for the cleanup of the queue, for both writers of the crawler, and as `Write` for the worker's save and deletion of torrents and for our own importer. Two answers only for `sqlx`, which is why the others have to move. | The claim. GraphQL's go with [#44](https://github.com/dashed/bitmagnet/issues/44). |
-| **A batch that is saved in parts**<br>`bitmagnet-db/src/save_in_parts.rs` | One bad item that costs the others, a batch given up because the database was busy, one that may be saved and is counted as refused, an item that ends twice or never | Both writers of the crawler and our own importer save with it. What follows from a try is decided in `bitmagnet-save-tries`. CI checks theorems about its translation into Lean, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). `save_error.rs` says what an error means. | `POST /import` of the JSON API, with the importer's own code, for [#40](https://github.com/dashed/bitmagnet/issues/40). |
+| **A batch that is saved in parts**<br>`bitmagnet-db/src/save_in_parts.rs` | One bad item that costs the others, a batch given up because the database was busy, one that may be saved and is counted as refused, an item that ends twice or never | Both crawler writers use this operation. The command line and `POST /import` share the importer that uses it. `bitmagnet-save-tries` decides what follows each attempt. CI checks theorems about its translation into Lean in [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). `save_error.rs` interprets database errors. | Model a valid line held past the save deadline in the importer. |
 | **One order for all locks**<br>`bitmagnet-db/src/write.rs` | Two transactions that wait for each other, also through a third one or through a second connection of the same program | The worker saves and deletes classified torrents, the importer saves torrents and the JSON API makes its changes through `Write`. A step for a lock that comes too early does not compile. | The crawler's saves, the other deletions and the claim. Then a rule that nobody begins a transaction that writes in another way. |
 | **A job for a change**<br>`bitmagnet-queue/src/producer_pg.rs` | A change that no job reads, a batch that fails because an equal job waits, two programs that disagree on what a duplicate is | One function in the database, so that Go and Rust share it, and rights can enforce it. | Every writer moves to it, and roles lose the right to insert jobs in any other way. |
 | **One loop for all queues**<br>`bitmagnet-queue/src/worker.rs` | A claim after a stop, a retry without a pause, a worker that ends on its first error | The batch worker and the `process_torrent` worker use it. The cleanup is a step of it. | Every new queue worker starts on it. |

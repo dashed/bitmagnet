@@ -30,6 +30,7 @@ mod address;
 mod database;
 mod files;
 mod health;
+mod imports;
 mod indexes;
 mod jobs;
 mod library;
@@ -63,6 +64,11 @@ const RIGHTS: &str = include_str!("../../rights.sql");
 /// More than any generated database has.
 const ALL: u32 = 100;
 
+enum Access {
+    Read,
+    Import,
+}
+
 struct Sides {
     runtime: Runtime,
     pool: PgPool,
@@ -80,12 +86,13 @@ struct Sides {
 
 impl Sides {
     fn start(test: &str) -> Result<Self> {
-        Self::start_with(test, |_| Ok(Vec::new()))
+        Self::start_with(test, Access::Read, |_| Ok(Vec::new()))
     }
 
     /// Gives both servers these settings.
     fn start_with(
         test: &str,
+        access: Access,
         settings: impl FnOnce(&Runtime) -> Result<Vec<(&'static str, String)>>,
     ) -> Result<Self> {
         let runtime = Runtime::new()?;
@@ -131,7 +138,7 @@ impl Sides {
         ensure!(who == *role, "the JSON API would run as {who}");
 
         sides.for_rust = address.to_string();
-        let servers = Servers::start(&for_go, &sides.for_rust, &settings);
+        let servers = Servers::start(&for_go, &sides.for_rust, &settings, access);
         let servers = sides.runtime.block_on(servers)?;
         sides.servers = Some(servers);
         Ok(sides)

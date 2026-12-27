@@ -773,7 +773,7 @@ async fn both_trust_the_index_of_paths(sides: &Sides) -> Result<()> {
 /// Both servers, which ask these two indexes and trust them.
 pub(crate) fn start_with_indexes(test: &str) -> Result<(Sides, Indexes)> {
     let mut indexes = None;
-    let sides = Sides::start_with(test, |runtime| {
+    let sides = Sides::start_with(test, super::Access::Read, |runtime| {
         let (started, address) = runtime.block_on(Indexes::start())?;
         indexes = Some(started);
         Ok(settings(address))

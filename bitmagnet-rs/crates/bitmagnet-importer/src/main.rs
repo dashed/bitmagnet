@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{bail, Context as _, Result};
 use bitmagnet_db::DbConfig;
@@ -38,11 +38,12 @@ enum Command {
         /// The lines, each a JSON object with one torrent. `-` is the standard input.
         file: PathBuf,
     },
-    /// Save the torrents, and name every line that is not saved.
+    /// Save the torrents and report the result.
     ///
-    /// The database is the one of the variables BITMAGNET_POSTGRES_*. The last line of the output is
-    /// `import complete`, or it says from which line to go on. It ends with 0 if all lines are saved,
-    /// and with 3 if not. To import a file again does no harm.
+    /// The BITMAGNET_POSTGRES_* variables select the database. A complete save ends with
+    /// `import complete` and exits with 0. An incomplete save exits with 3 and may say which
+    /// line to resume from. Check any unknown outcome before retrying. Replaying a file can
+    /// replace a newer hint.
     ///
     /// Whoever imports a file wants its torrents. So one that was deleted comes back, also if it was
     /// blocked.
@@ -87,7 +88,7 @@ fn main() -> Result<ExitCode> {
                 from_line,
                 names,
                 gives_up_after,
-                ..Settings::new(id.unwrap_or_else(now))
+                ..Settings::with_id(id)
             };
             let from = open(&file)?;
             let verdict = run_command(STOPS_WITHIN, |stop| save(from, settings, stop))?;
@@ -108,12 +109,6 @@ fn open(file: &Path) -> Result<Box<dyn Read + Send>> {
     }
     let opened = File::open(file).with_context(|| format!("could not open {}", file.display()))?;
     Ok(Box::new(opened))
-}
-
-/// The seconds since 1970.
-fn now() -> String {
-    let since = SystemTime::now().duration_since(UNIX_EPOCH);
-    since.unwrap_or_default().as_secs().to_string()
 }
 
 async fn save(from: Box<dyn Read + Send>, settings: Settings, stop: Stop) -> Result<Verdict> {
