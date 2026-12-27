@@ -865,7 +865,7 @@ Splitting, a retry, a crash or a lost reply never loses a torrent of a job.
 - **Specification:** `docs/dev/rust-rewrite/spec/sole_settlement.spock`, `docs/dev/rust-rewrite/spec/lost_replies.spock`
 - **Evidence:** `model sole_settlement::*`, `model lost_replies::*`, `driver lost_replies::*`, `trace sole_settlement/*`
 - **Runs too, and counts for no level:** `test worker_pg::committed_effects::*`
-- **Refused:** L2: 16 in the same campaigns; L3: 23 in the same campaigns
+- **Refused:** L2: 16 in the same campaigns; L3: 24 in the same campaigns
 - **Bounds:** Three torrents, two crashes or three faults.
 - **Missing:** A rule for any number of faults. What becomes of each torrent is decided and proven apart, see `job-plan`. That the worker tells the plan what the database has done is only tried.
 - **Architecture:** Done: the worker asks `bitmagnet-job-plan`, and has no other way to call a job done.

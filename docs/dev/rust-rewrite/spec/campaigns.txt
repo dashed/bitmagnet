@@ -1540,6 +1540,7 @@ driver torznab_newest::the_newest                       works  ok in 40 runs, 4 
 # spock trace: the runs of the real worker that worker_pg records, against models in the spec that
 # their folder names. A run whose name starts with a model's is checked against that model, and any
 # other against `traces`. In RUN~FIELD, the last step of the run leaves FIELD as it was.
+trace sole_settlement/attached-conflict::traces                              matches all 5 lines
 trace sole_settlement/carve::traces                                          matches all 5 lines
 trace sole_settlement/delete-alone::traces                                   matches all 3 lines
 trace sole_settlement/delete-beside-failed::traces                           matches all 3 lines
@@ -1565,6 +1566,7 @@ trace sole_settlement/delete-changed::traces_deletes_a_changed_torrent       div
 trace sole_settlement/delete-alone::traces_deletes_a_changed_torrent         matches all 3 lines
 trace sole_settlement/delete-redo::traces_misses_what_it_deleted             diverges at line 4
 
+trace sole_settlement/attached-conflict~persisted::traces                    diverges at line 5
 trace sole_settlement/split~persisted::traces                                diverges at line 6
 trace sole_settlement/transport-error~persisted::traces                      diverges at line 3
 
