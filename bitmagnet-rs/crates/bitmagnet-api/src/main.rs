@@ -21,7 +21,11 @@ use clap::{Parser, Subcommand};
 
 /// `bitmagnet-api` — the JSON API of the web app.
 #[derive(Debug, Parser)]
-#[command(name = "bitmagnet-api", about = "The JSON API of the web app")]
+#[command(
+    name = "bitmagnet-api",
+    about = "The JSON API of the web app",
+    after_help = "Use --version or -v alone to print the version reported by /api/version."
+)]
 struct Args {
     #[command(subcommand)]
     command: Option<Command>,
@@ -145,8 +149,20 @@ const CHANGES_AT_ONCE: u32 = 4;
 /// PostgreSQL has to answer in this time.
 const START_WITHIN: Duration = Duration::from_secs(30);
 
+fn reported_version() -> String {
+    std::env::var("BITMAGNET_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned())
+}
+
 fn main() -> Result<Ended> {
-    let Args { command, serve } = Args::parse();
+    // A standalone version request must work even when a server setting cannot be parsed.
+    let args: Vec<_> = std::env::args_os().collect();
+    if matches!(args.as_slice(), [_, flag] if flag == "--version" || flag == "-v") {
+        return Ok(Ended::after_printing(&format!(
+            "bitmagnet-api version {}",
+            reported_version()
+        )));
+    }
+    let Args { command, serve } = Args::parse_from(args);
     let api = Api::new();
     if let Some(Command::Describe) = command {
         return Ok(Ended::after_printing(&format!("{:#}", api.description())));
@@ -201,8 +217,6 @@ async fn answer(api: Api, serve: Serve, start: &mut Start) -> Result<Work> {
         }
         None => api,
     };
-    let version =
-        std::env::var("BITMAGNET_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned());
     let health = Health::start(
         pool.clone(),
         HealthConfig {
@@ -216,7 +230,7 @@ async fn answer(api: Api, serve: Serve, start: &mut Start) -> Result<Work> {
         catalog: Catalog::new(pool, search_limit),
         changes,
         health,
-        version,
+        version: reported_version(),
         time_limit: serve.time_limit,
     });
     let router = match react {

@@ -107,6 +107,11 @@ it is not up to date, or if a list, text or number of a request has no bound:
 cargo run -p bitmagnet-api -- describe > crates/bitmagnet-api/openapi.json
 ```
 
+Run `bitmagnet-api --version` or `bitmagnet-api -v` on its own to print the version without
+starting a server or checking its settings. Like `GET /api/version`, it reports
+`BITMAGNET_VERSION` when set to a UTF-8 string, including an empty one, and otherwise the
+crate's version. This command cannot tell you whether a server is ready.
+
 The server starts only if its database has the schema that `BITMAGNET_API_EXPECTED_GOOSE_VERSION`
 names, as the number of the newest migration, and it answers nothing before that. So `/api/version`
 says that a server is ready, and it asks no database for that. It never migrates one.
