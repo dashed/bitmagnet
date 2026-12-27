@@ -2038,6 +2038,7 @@ test changes_pg::tags_are_added_beside_a_request_that_sets_them        ok
 test changes_pg::a_reprocess_leaves_a_job_that_is_due_for_each_torrent  ok
 test changes_pg::a_job_says_where_to_look                               ok
 test changes_pg::a_repeated_request_queues_one_batch                    ok
+test changes_pg::a_lost_batch_reply_can_be_retried                      ok
 test changes_pg::a_purge_deletes_what_matches_and_nobody_has            ok
 test changes_pg::a_change_that_has_to_wait_too_long_changes_nothing     ok
 test changes_pg::a_change_that_loses_a_deadlock_starts_again            ok
@@ -2109,6 +2110,7 @@ generated torrent_parity  passed 300 tests, seed 20261225
     reached nobody knows how many files; tags that are level; the last page of several
 test go_parity::both_find_the_same_torrents  ok
 test go_parity::files::both_find_the_same_files  ok
+test go_parity::recorded::the_file_search_recovers_after_a_failed_fallback  ok
 test go_parity::health::it_passes_on_what_go_says  ok
 test go_parity::imports::a_last_object_without_a_newline_at_eof_and_on_a_cut  ok
 test go_parity::imports::both_import_the_whole_file  ok

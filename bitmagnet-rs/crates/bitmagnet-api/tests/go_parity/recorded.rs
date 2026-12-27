@@ -83,13 +83,18 @@ fn count_until_then(asked: &mut Asked) {
     }
 }
 
-/// Only searches for files and paths go to the servers with the indexes. The others find everything without.
-async fn ask(servers: &Servers, with_indexes: &Servers) -> Result<Recording> {
+fn client_requests() -> Result<BTreeMap<String, Asked>> {
     let requests = file("requests.json");
     let requests = std::fs::read_to_string(&requests)
         .with_context(|| format!("read {}", requests.display()))?;
     let mut requests: BTreeMap<String, Asked> = serde_json::from_str(&requests)?;
     requests.values_mut().for_each(count_until_then);
+    Ok(requests)
+}
+
+/// Only searches for files and paths go to the servers with the indexes. The others find everything without.
+async fn ask(servers: &Servers, with_indexes: &Servers) -> Result<Recording> {
+    let requests = client_requests()?;
     let mut answers = BTreeMap::new();
     for (name, asked) in &requests {
         let is_for_an_index = asked.json.path.starts_with("/api/files/");
@@ -267,4 +272,94 @@ pub(crate) async fn check(sides: &Sides, (with_indexes, indexes): &(Sides, Index
         today.display(),
     );
     Ok(())
+}
+
+/// The requests come from the client. A failed search must not look like the healthy empty page.
+#[test]
+#[ignore = "needs BITMAGNET_GO_SERVER and BITMAGNET_SEARCH_TEST_DATABASE_URL"]
+fn the_file_search_recovers_after_a_failed_fallback() -> Result<()> {
+    use crate::files::{file_alone, start_with_indexes};
+    use crate::indexes::Failure::{self, Both, Paths, PathsThenTimeout};
+    use serde_json::json;
+
+    let (sides, indexes) = start_with_indexes("file_route")?;
+    sides.runtime.block_on(async {
+        fill(&sides.pool).await?;
+        indexes.contain(contents(&sides.pool).await?);
+        let requests = client_requests()?;
+        let by_size = &requests["found files: by size"];
+        let servers = sides.servers();
+        let search = async |asked: &Asked, failure: Option<Failure>, file_calls: u32| {
+            assert_eq!(asked.json.path, "/api/files/search");
+            indexes.answer_with(failure);
+            let answer = servers.send_to_rust(&asked.json).await.expect("an answer");
+            assert_eq!(indexes.searches(), (1, file_calls));
+            answer
+        };
+        let files = |items: &Value| {
+            items
+                .as_array()
+                .expect("a page")
+                .iter()
+                .map(file_alone)
+                .collect::<Vec<_>>()
+        };
+        let healthy = async |asked: &Asked, count: usize| {
+            let rust = search(asked, None, 0).await;
+            let go = servers
+                .send_to_go(&asked.graphql)
+                .await
+                .expect("Go answers");
+            assert_eq!((rust.status, go.status), (200, 200));
+            assert!(go.body.get("errors").is_none());
+            let found = files(&rust.body["items"]);
+            assert_eq!(found.len(), count);
+            assert_eq!(
+                rust.body["total"],
+                json!({ "count": count, "isEstimate": false })
+            );
+            assert_eq!(
+                found,
+                files(&go.body["data"]["torrentContent"]["fileSearch"]["items"])
+            );
+            assert_eq!(rust.body["backend"], "path_index");
+            assert!(rust.body.get("fallback").is_none());
+            rust.body
+        };
+        let first = healthy(by_size, 7).await;
+        healthy(&requests["found files: nothing"], 0).await;
+
+        // Only the path index knows the single-file torrents. The others have stored rows.
+        let stored: Vec<Value> = sqlx::query_scalar(
+            "SELECT jsonb_build_array(encode(info_hash, 'hex'), index, path, 'mkv', size) \
+             FROM torrent_files WHERE path LIKE '%.mkv' ORDER BY size DESC, info_hash, index",
+        )
+        .fetch_all(&sides.pool)
+        .await?;
+        assert_eq!(stored.len(), 3);
+        let fallback = search(by_size, Some(Paths), 1).await;
+        assert_eq!(fallback.status, 200);
+        assert_eq!(fallback.body["backend"], "file_index");
+        assert_eq!(fallback.body["fallback"], "index_failed");
+        assert_eq!(files(&fallback.body["items"]), stored);
+        assert_eq!(
+            fallback.body["total"],
+            json!({ "count": 3, "isEstimate": false })
+        );
+
+        for (failure, status, code, temporary) in [
+            (PathsThenTimeout, 504_u16, "timed_out", false),
+            (Both, 503_u16, "unavailable", true),
+        ] {
+            let answer = search(by_size, Some(failure), 1).await;
+            assert_eq!(answer.status, status);
+            assert_eq!(answer.body["error"]["code"], code);
+            assert_eq!(answer.body["error"]["temporary"], temporary);
+            assert!(answer.body.get("items").is_none() && answer.body.get("total").is_none());
+        }
+        let restored = search(by_size, None, 0).await;
+        assert_eq!(restored.status, 200);
+        assert_eq!(restored.body, first);
+        Ok(())
+    })
 }
