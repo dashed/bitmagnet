@@ -82,6 +82,13 @@ async fn main() -> Result<()> {
         return Ok(());
     };
     let (other, mistake) = settings.split_once(' ').unwrap_or((&settings, ""));
+    // The classified Go writer takes the immediate role called rust in
+    // shared_filter. Its peer is the ordinary Go manager, unchanged.
+    let other = if settings == "classified" {
+        "go"
+    } else {
+        other
+    };
     ensure!(["go", "rust2"].contains(&other), "unknown process {other}");
     let database = Database::copy(TEMPLATE_URL, "bitmagnet_shared_filter").await?;
     let drive = SharedFilter::new(&database.url, ["rust", other], mistake).await;
@@ -341,6 +348,8 @@ impl Drive for SharedFilter {
                     .await?;
                 self.returned += 1;
             }
+            // The test campaign reads the final state again, without an action.
+            "read" => {}
             _ => return Ok("unsupported"),
         }
         Ok("took")
@@ -419,15 +428,20 @@ struct Process {
     owed: BTreeSet<u8>,
     url: String,
     mistake: String,
+    classified: bool,
 }
 
 impl Process {
     /// `url` is of the database. The process connects under its own name.
     fn start(name: &str, url: &str, mistake: &str) -> Result<Self> {
-        let mut command = if name == "go" {
+        let classified = name == "rust" && std::env::var(SETTINGS).as_deref() == Ok("classified");
+        let mut command = if name == "go" || classified {
             let mut go =
                 Command::new(std::env::var_os(GO).with_context(|| format!("{GO} not set"))?);
-            go.arg("-test.run=^TestSharedFilterProcess$");
+            go.arg("-test.run=^TestSharedFilterProcess$").env(
+                "SHARED_FILTER_CLASSIFIED",
+                if classified { "1" } else { "0" },
+            );
             go
         } else {
             Command::new(std::env::current_exe()?)
@@ -452,6 +466,7 @@ impl Process {
             owed: BTreeSet::new(),
             url: url.to_owned(),
             mistake: mistake.to_owned(),
+            classified,
         })
     }
 
@@ -495,6 +510,13 @@ impl Process {
         let reply = reply?.context("a process has ended")?;
         // Ours has nothing left to do later, and says nothing about it.
         let (answer, owed) = reply.split_once('\t').unwrap_or((&reply, ""));
+        let answer = if self.classified {
+            answer
+                .strip_prefix("classified ")
+                .context("the classified Go writer did not answer")?
+        } else {
+            answer
+        };
         match answer {
             "done" => {}
             "refused" => self.refused = true,

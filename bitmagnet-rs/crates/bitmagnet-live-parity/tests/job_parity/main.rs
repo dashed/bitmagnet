@@ -28,6 +28,7 @@
 //!   cargo test -p bitmagnet-live-parity --test job_parity -- --ignored
 //! ```
 
+mod classified_filter;
 mod controls;
 mod handoff;
 #[path = "../../../bitmagnet-queue/tests/reprocess/mod.rs"]

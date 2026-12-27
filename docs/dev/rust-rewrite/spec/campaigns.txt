@@ -1051,6 +1051,10 @@ chart worker_loop/bug_claims_after_stop                   action-property Nothin
 chart worker_loop/bug_retries_at_once                     invariant NoSpin
 chart worker_loop/bug_waits_for_its_job                   liveness StopsWhenTold
 
+chart classified_filter/both                  ok in only 13 states
+chart classified_filter/bug_reads_early       invariant EveryDeletionMarked
+chart classified_filter/bug_never_publishes   liveness BothFinish
+
 chart deferred_reply/deferred                            ok
 chart deferred_reply/before_deferral                     invariant NoRetry
 chart deferred_reply/bug_charges_retry                   invariant NoRetry
@@ -1683,6 +1687,9 @@ generated job_parity              passed 1500 tests, seed 20261223
     reached failed for good; filed under the title of its hint
     reached filed under the type of its hint; left to Go; processed; put off; refused in part
     reached replayed by Spock; split; the worker alone processes a job
+generated classified_filter       passed 4 tests, seed 20261227
+    reached replayed by Everystate and Spock; retried a refused deletion
+    reached the classified writer waited; the manager waited
 generated priority_handoff        passed 64 tests, seed 20261227
     reached active Go claimed; first priority -1; first priority -2147483648
     reached first priority 0; first priority 10; first priority 19; first priority 20
@@ -1866,6 +1873,7 @@ test observer_pg::it_runs_only_where_it_may_and_cleans_up                       
 test observer_pg::a_restart_forgets_what_came_before                                  ok
 test observer_pg::a_restart_waits_for_an_open_transaction                             ok
 
+test job_parity::classified_filter::the_classified_writer_and_the_manager_keep_each_others_marks  ok
 test job_parity::handoff::both_workers_observe_the_priority_bound_through_a_handoff  ok
 test job_parity::controls::each_outcome_is_a_run_of_the_model                         ok
 test job_parity::controls::a_deletion_does_not_depend_on_its_neighbours               ok
@@ -2325,6 +2333,9 @@ theorem Bitmagnet.Queue.EnsureJob.without_a_lock_a_change_is_lost               
 theorem Bitmagnet.Queue.EnsureJob.without_a_look_a_change_is_lost                 Quot.sound, propext
 theorem Bitmagnet.Queue.EnsureJob.without_the_lock_until_the_end_a_change_is_lost  Quot.sound, propext
 theorem Bitmagnet.Queue.EnsureJob.without_the_name_a_change_is_lost               Quot.sound, propext
+
+theorem Bitmagnet.Blocking.AfterWait.every_commit_and_no_refusal_counts                      no axioms
+theorem Bitmagnet.Blocking.AfterWait.reading_before_the_wait_can_lose_the_mark               no axioms
 
 theorem Bitmagnet.Blocking.Versions.a_held_torrent_is_as_it_was_read                        Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Blocking.Versions.a_torrent_that_nobody_touches_is_unchanged              Classical.choice, Quot.sound, propext
