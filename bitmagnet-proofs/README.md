@@ -577,15 +577,18 @@ into the next statement.
 
 **Bounds and assumptions:**
 
-- **The two loops are written by hand**, `verdicts` and `rowsFrom` in `Batch.lean`. In Rust they are where the metadata
-  and the rows are.
+- **The caller loops are written by hand** in `Batch.lean`. They follow `persist_torrent.rs`, `chunks.rs` and
+  `persist_source.rs`.
 - **What the database has under another name is only as true as the question before.** Someone else can save the
   same torrent under its other name between that question and the save. The database has no rule against it, see
   `torrent-two-names` in the matrix.
 - The first 20 bytes of two hashes of version 2 can be the same. Then both have the same name, and the one that came
   first is saved.
 - "Metadata of its name" compares hashes. That the hash was computed from the metadata is `crawler-metadata`.
-- `Names` alone also keeps the sources of a batch apart, in `persist_source.rs`. That use has no promise here.
+- For scrapes, `keeps_the_first_scrape` uses the translated `Names::is_new`. For each 20-byte name, the selected
+  observations are exactly the first matching input, if any, with its payload. The caller must pass each observation
+  in order and keep both counts from the same one. Bloom filter estimates, conversion to SQL integers, binding
+  the arrays and writing the rows need their own checks. See `save_pg::sources` for the PostgreSQL comparison.
 
 The planted bugs are those of [`save-plan.toml`](../docs/dev/rust-rewrite/spec/planted/save-plan.toml), see
 [above](#planted-bugs).

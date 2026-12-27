@@ -826,6 +826,46 @@ needs = ["[#230](https://github.com/dashed/bitmagnet/issues/230)", "[#231](https
 '\bSaved \{ torrents\b' = ["bitmagnet-dht-crawler/src/batch_write.rs"]
 
 [[guarantee]]
+id = "crawler-source-counts"
+part = "DHT crawler"
+promise = "A scrape updates each existing torrent with its own first counts in the batch, once, and adds no classifier job"
+owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/persist_source.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_source_batch_writer.rs"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [3]
+evidence = ["test save_pg::sources::each_scrape_keeps_the_first_counts_of_each_torrent_without_a_job"]
+runs = { "test save_pg::sources::each_scrape_keeps_the_first_counts_of_each_torrent_without_a_job" = "PgDhtSourceBatchWriter" }
+planted = ["planted/crawler-saves.toml"]
+bounds = "Two batches in opposite orders, each with two stored torrents, one duplicate and one missing parent. One source starts absent. The second batch clears a count on each source."
+missing = "The name table selects observations. Computing scrape counts and binding them to PostgreSQL rows need this separate test."
+change = "Keep the counts attached to each torrent through deduplication and sorting."
+technique = "The real source worker writes the observations. A separate connection reads each hash, both counts, the number of sightings, torrent versions and the queue after each batch."
+accept = "Reversing the count arrays or taking the last observation fails even when the number of rows stays the same."
+priority = "P0"
+target = 3
+needs = ["[#230](https://github.com/dashed/bitmagnet/issues/230)", "every-change-asks"]
+
+[[guarantee]]
+id = "crawler-source-plan"
+part = "DHT crawler"
+promise = "For each name in a batch the name table selects the first observation, including its payload, exactly once"
+owner = ["bitmagnet-rs/crates/bitmagnet-save-plan/src/names.rs"]
+spec = ["bitmagnet-proofs/SavePlan/Batch.lean"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [5]
+evidence = ["proof bitmagnet_save_plan.keeps_the_first_scrape"]
+planted = ["planted/save-plan.toml"]
+bounds = "At most `usize::MAX` observations in any order. Each name is 20 bytes. The payload is arbitrary."
+missing = "The loop in `persist_source.rs` is written by hand in Lean. It must start with an empty table, offer each name in order and keep the observation on a positive answer. Count estimates, SQL arguments and commits are outside the theorem."
+change = "Reuse the name table that decides whether a torrent name is new."
+technique = "For each name compare the selected observations with the first matching input, including its payload. The decision uses the translated Rust table."
+accept = "Lean proves the equality and a successful return for every batch within the bound. Omitting the insertion of a new name breaks that proof."
+priority = "P0"
+target = 5
+needs = ["[#230](https://github.com/dashed/bitmagnet/issues/230)", "crawler-source-counts"]
+[guarantee.states]
+"proof bitmagnet_save_plan.keeps_the_first_scrape" = "For any name the output contains exactly the first matching observation if present, with its payload, and nothing otherwise"
+
+[[guarantee]]
 id = "crawler-finds"
 part = "DHT crawler"
 promise = "Of the finds of a batch, those are saved whose metadata is right and whose torrent is not saved under another name, each torrent once, and none is lost without a reason"
@@ -833,7 +873,7 @@ owner = ["bitmagnet-rs/crates/bitmagnet-save-plan/src/lib.rs", "bitmagnet-rs/cra
 spec = ["bitmagnet-proofs/SavePlan/Spec.lean"]
 programs = ["bitmagnet-dht-crawler-app"]
 levels = [1, 5]
-evidence = ["proof bitmagnet_save_plan.*"]
+evidence = ["proof bitmagnet_save_plan.each_find_has_one_verdict", "proof bitmagnet_save_plan.it_follows_the_rule", "proof bitmagnet_save_plan.no_torrent_is_saved_twice", "proof bitmagnet_save_plan.what_is_saved_is_right", "proof bitmagnet_save_plan.nothing_is_lost", "proof bitmagnet_save_plan.each_row_is_in_one_chunk"]
 planted = ["planted/save-plan.toml"]
 controls = "CI plants bugs in the Rust code, translates it again, and Lean refuses the proofs."
 state = "CI checks theorems about the translated code, for every batch and in any order, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). They rest on Charon and Aeneas for the translation, which nothing proves."
