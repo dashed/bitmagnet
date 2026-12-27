@@ -83,4 +83,16 @@ theorem each_row_is_in_one_chunk {α : Type} (rows : List α) (all atMost : Usiz
   | vis x k => rw [e] at h; simp at h
   | div => rw [e] at h; simp at h
 
+/-- For **each name**, the caller of the translated table gets exactly the first scrape of that
+name, including its payload. The table cannot fail for a batch that fits in memory. -/
+theorem keeps_the_first_scrape {α : Type} (xs : List (Observation α)) (room : xs.length ≤ Usize.max) :
+    ∃ kept, firstSources xs = ok kept ∧ ∀ n : Bitmagnet.SavePlan.Name,
+      kept.filter (fun x => decide (n = bytes x.1)) =
+        (xs.filter fun x => decide (n = bytes x.1)).take 1 := by
+  have h := firstSources_spec xs room
+  cases e : firstSources xs with
+  | ret kept => rw [e] at h; exact ⟨kept, rfl, (spec_ok kept).1 h⟩
+  | vis x k => rw [e] at h; simp at h
+  | div => rw [e] at h; simp at h
+
 end bitmagnet_save_plan
