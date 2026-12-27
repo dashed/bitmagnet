@@ -529,13 +529,13 @@ enum Stop {
     InTime,
 }
 
-/// Read every job on a new connection, before any worker can take another one.
+/// Read every job on a new connection after one poll, before another worker can take one.
 /// The hashes come from the original request, not the queue's receipts.
 async fn after_stop(
     recorder: &Recorder,
     parent: &str,
     hashes: &[&str],
-    committed: bool,
+    wanted: &[&str],
 ) -> Result<String, Refusal> {
     let mut reader = PgConnection::connect_with(&recorder.connect_as("reader"))
         .await
@@ -547,10 +547,7 @@ async fn after_stop(
     .fetch_all(&mut reader)
     .await
     .expect("all the jobs");
-    let mut children = BTreeSet::new();
-    if committed {
-        children.extend(hashes.iter().copied());
-    }
+    let mut children: BTreeSet<_> = wanted.iter().copied().collect();
     let mut status = None;
     for (id, state, payload, due) in &jobs {
         if id == parent {
@@ -662,7 +659,8 @@ async fn stop_during_split(run: &str, hashes: &[&str], at: Stop) -> Result<Seen,
     }
 
     let committed = at != Stop::Insert;
-    let status = after_stop(&stage.recorder, &parent, hashes, committed).await?;
+    let wanted = if committed { hashes } else { &[] };
+    let status = after_stop(&stage.recorder, &parent, hashes, wanted).await?;
     worker_loop::split_exit(replied, &status)?;
     let distinct: BTreeSet<_> = hashes.iter().copied().collect();
     let count = distinct.len();
@@ -951,6 +949,145 @@ async fn a_worker_that_loses_or_misplaces_something_is_refused() {
             recorded.polls
         );
     }
+}
+
+/// A single poll deletes a banned torrent and needs a retry job for another.
+/// The deletion commits before the worker tries to settle the parent.
+async fn deleting(run: &str, hashes: &[&str], rollback: bool) -> Result<Seen, Refusal> {
+    let pool = connect().await;
+    remove_fault(&pool).await;
+    deletes::seed_with_doomed(&pool).await;
+    let mut stage = Stage::set(
+        run,
+        pool,
+        vec![
+            torrent(HASH_A, "Doomed", None),
+            torrent(HASH_LOCAL, "Good", Some("movie/tmdb/42")),
+            torrent(HASH_UNKNOWN, "Flaky", None),
+        ],
+        vec![("query=Unknown", answer(500, None, "{}"))],
+    )
+    .await;
+    let parent = stage.enqueue(hashes).await;
+    let before = job_row(&stage.outside, &parent).await;
+    if rollback {
+        stage
+            .fault(
+                "AFTER UPDATE",
+                "queue_jobs",
+                "NEW.status = 'processed'",
+                "RAISE EXCEPTION 'the settle does not commit';",
+            )
+            .await;
+    }
+    let (outcome, look) = stage.poll().await;
+    stage.repair().await;
+    let wanted: &[&str] = if rollback { &[] } else { &[HASH_UNKNOWN] };
+    let status = after_stop(&stage.recorder, &parent, hashes, wanted).await;
+    let after = job_row(&stage.outside, &parent).await;
+    let played = stage.end().await;
+    let deleted = deletes::left(HASH_A).await;
+    if deleted != deletes::DELETED {
+        return Err(Refusal::new(
+            "the deletion must be audited and blocked",
+            format!("{deleted:?}"),
+        ));
+    }
+    let status = status?;
+    let correct = if rollback {
+        matches!(&outcome, Err(error) if error.contains("the settle does not commit"))
+            && after == before
+            && status == "pending"
+            && look.commits.len() == 1
+            && look.undone == Some(2)
+    } else {
+        matches!(&outcome, Ok(AdmittedConsumeOutcome::Split { job, children: 1 }) if job.id == parent)
+            && status == "processed"
+            && look.undone == Some(0)
+            && matches!(look.commits.as_slice(), [_, settle]
+                if settle.author == WORKER && settle.writes.len() == 2
+                    && added_jobs(settle) == [child_row(HASH_UNKNOWN)])
+    };
+    if !correct {
+        return Err(Refusal::new(
+            "the settle must include its retry or roll back",
+            format!("{outcome:?} {after:?} {look:?}"),
+        ));
+    }
+    // A settle that adds one job has no action name. The model checks its rows.
+    let action = if rollback { "crash" } else { "?" };
+    let actions = steps(&played.recording);
+    if actions != ["enqueue", "persist", action, "polled"] {
+        return Err(Refusal::new(
+            "the deletion must commit before the settle",
+            format!("{actions:?}"),
+        ));
+    }
+    let verdict = COMMITS.read(&played.recording);
+    if !matches!(verdict, Verdict::Conforms(_)) {
+        return Err(Refusal::from_message(verdict));
+    }
+    let saved = hashes.contains(&HASH_LOCAL);
+    let persisted = if saved { json!(["local"]) } else { json!([]) };
+    let end = played
+        .recording
+        .end
+        .expect("the model checked the final read");
+    if end["persisted"] != persisted || end["deleted"] != json!(["a"]) {
+        return Err(Refusal::new(
+            "the write must leave the failed torrent alone",
+            end,
+        ));
+    }
+    let mut seen = Seen::nothing();
+    seen.mark(rollback, "the deletion survives a failed settle");
+    seen.mark(!rollback, "only the failed torrent gets a retry");
+    seen.mark(saved, "the deletion also saves a movie");
+    seen.mark(!saved, "the deletion needs no movie");
+    seen.mark(
+        hashes.len() > 2 + usize::from(saved),
+        "a hash occurs more than once",
+    );
+    Ok(seen)
+}
+
+#[test]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+fn a_deletion_commits_even_if_the_retry_job_does_not() {
+    let config = Config::default()
+        .name("deletion_commits")
+        .seed(20_261_227)
+        .tests(24)
+        .timeout(Duration::from_secs(180))
+        .no_regressions();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    let rollback = |g: &mut Source| *g.pick(&[true, false]);
+    let hashes = gens::vec(gens::pick_from(vec![HASH_A, HASH_LOCAL, HASH_UNKNOWN]))
+        .len(2..=4)
+        .filter("a deletion beside a failure", |hashes| {
+            hashes.contains(&HASH_A) && hashes.contains(&HASH_UNKNOWN)
+        });
+    let mut run = 0;
+    let report = bitmagnet_campaign::run(&config, (rollback, hashes), |(fails, hashes)| {
+        run += 1;
+        runtime.block_on(deleting(
+            &format!("deletion_commits/{run:05}"),
+            &hashes,
+            fails,
+        ))
+    });
+    let wanted = [
+        "a hash occurs more than once",
+        "only the failed torrent gets a retry",
+        "the deletion also saves a movie",
+        "the deletion needs no movie",
+        "the deletion survives a failed settle",
+    ];
+    assert_seen(&report, wanted.map(|label| (label, 1)));
 }
 
 /// A deletion is part of the commit that saves the rest of the job. A worker that skips it

@@ -408,6 +408,12 @@ checks the parent through the stop against `WorkerLoopTrace`. The same run in Sp
 children and the next worker's commits. A smaller request must still hit the limit beside a good
 torrent.
 
+For one poll with a deletion, a failed lookup and sometimes a local movie, Ephyra varies the
+order and repeats hashes. The deletion and any movie are saved together. Then the worker settles
+the parent with one retry for the failed lookup, or that transaction rolls back and the parent
+still waits. In both cases the test reads the deletion audit and asks the filter about the hash.
+The run ends before another poll.
+
 The commands above run this too. Afterwards come the tests of the parts it is made of. One compares
 the reader with what `campaigns.txt` expects of the older runs in `/tmp/traces`:
 
