@@ -90,6 +90,8 @@ def split(folder):
     restarts = [(ack, ack), (ack, lost), (ack, undo), (lost, ack), (undo, ack)] * 4
     handoffs = [(ack, lost), (ack, ack)]
     fields = "parent retries child shape other kind blocked audited report".split()
+    schema = dict.fromkeys(fields, str) | dict(persist=str, seen=int, retries=int, version=int, notes=int,
+                                            blocked=bool, audited=bool)
     for name, schedules_, suffix in (
         ("changed_rust", restarts, "Restart Ready Reclaim Rewrite Finish Empty"),
         ("changed_handoff", handoffs, "Future StandbyWait GoTakes Drained"),
@@ -97,13 +99,27 @@ def split(folder):
         for n, (steps, ends) in enumerate(zip(read(folder / f"{name}.jsonl", len(schedules_)),
                                              schedules_, strict=True), 1):
             actions = [None, "Compared", "Persist", "Settle", *suffix.split()]
-            require([s.get("action") for s in steps] == actions, f"incomplete {name} schedule")
-            require([s["state"]["seen"] for s in steps] == list(range(len(actions))), "out of order")
-            require([s["params"] for s in steps[2:4]] == [[ends[0]], [ends[1]]], "wrong fates")
+            label = f"{name}/{n}"
+            require(type(steps) is list and len(steps) == len(actions), f"{label}: wrong schedule length")
+            for i, (step, action) in enumerate(zip(steps, actions, strict=True)):
+                place = f"{label} step {i}"
+                keys = {"state"} if i == 0 else {"state", "action"}
+                if i in (2, 3):
+                    keys.add("params")
+                require(type(step) is dict and step.keys() == keys, f"{place}: wrong step fields")
+                if i:
+                    require(step["action"] == action, f"{place}: wrong action")
+                if i in (2, 3):
+                    require(step["params"] == [ends[i - 2]], f"{place}: wrong commit fate")
+                state = step["state"]
+                require(type(state) is dict and state.keys() == schema.keys(), f"{place}: wrong state fields")
+                for key, kind in schema.items():
+                    require(type(state[key]) is kind, f"{place}: wrong type for {key}")
+                require(state["seen"] == i, f"{place}: out of order")
             before, after = steps[2]["state"], steps[3]["state"]
             require(before["other"] == after["other"] and after["persist"] == ends[0], "persist drift")
             require(steps[-1]["state"]["report"] == "Empty", "missing final empty poll")
-            yield f"{name}/{n}", ["split", *ends], {k: after[k] for k in fields}
+            yield label, ["split", *ends], {k: after[k] for k in fields}
 
 
 def compare(cases, output):
@@ -142,8 +158,9 @@ def run(mode, folder, compiler):
     cases = [case for reader in chosen for case in reader(folder)]
     requests = "".join(encode(request) + "\n" for _, request, _ in cases)
     require(bool(compiler) and bool(requests), "compiler and observations required")
-    result = subprocess.run([*compiler, "--run", "Conformance/ChangedVerdict.lean"], text=True,
-                            input=requests, stdout=subprocess.PIPE, check=True, timeout=120)
+    command = [*compiler, "-DwarningAsError=true", "-DautoImplicit=false", "--run",
+               "Conformance/ChangedVerdict.lean"]
+    result = subprocess.run(command, text=True, input=requests, stdout=subprocess.PIPE, check=True, timeout=120)
     output = result.stdout.splitlines()
     compare(cases, output)
     if mode == "all":
