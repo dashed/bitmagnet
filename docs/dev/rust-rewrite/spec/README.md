@@ -266,9 +266,9 @@ in `late_because`. For the broken models in `campaigns.txt`, CI only shows which
 | How often the DHT programs answer and ask an address | `bitmagnet-dht` | `dht_limits.spock` | `drive-dht.sh`, `bitmagnet-dht/tests/dht_drive.rs` | `campaigns.py drivers` |
 | The table of the DHT | `bitmagnet-dht` | `dht_table.spock` | `drive-dht-table.sh`, `bitmagnet-dht/src/ktable_core_drive.rs` | `campaigns.py drivers` |
 | Hashes that rest | `bitmagnet-hash-rest`, `bitmagnet-dht` | `hash_rest.spock` | `drive-hash-rest-rust.sh`, `bitmagnet-dht/src/dht_tried_info_hashes_drive.rs` | `campaigns.py models` and `drivers` |
-| The stages of the crawler | `bitmagnet-dht-crawler` | `crawler_stages.spock`, histories in `crawler_stages_histories.rs` | `drive-crawler-stages.sh`, `crawler_stages_drive.rs`, `crawler_stages_histories.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
-| Metadata from one peer | `bitmagnet-metadata-exchange`, `bitmagnet-dht-crawler` | `metadata_exchange.spock`, histories in `peer_wire_meta_info_requester/histories.rs` | `drive-metadata-exchange.sh`, `peer_wire_meta_info_requester/drive.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
-| Which metadata is saved | `bitmagnet-metadata-rules`, `bitmagnet-metainfo`, `bitmagnet-dht-crawler` | `metadata_admission.spock`, histories in `request_meta_info/histories.rs` | `drive-metadata-admission.sh`, `request_meta_info/drive.rs` | `campaigns.py drivers`, `cargo test -p bitmagnet-dht-crawler --lib histories` |
+| The stages of the crawler | `bitmagnet-dht-crawler` | `crawler_stages.spock`, histories in `crawler_stages_histories.rs` | `drive-crawler-stages.sh`, `crawler_stages_drive.rs`, `crawler_stages_histories.rs` | `campaigns.py drivers`, [the generated histories](#driving-the-real-stages) |
+| Metadata from one peer | `bitmagnet-metadata-exchange`, `bitmagnet-dht-crawler` | `metadata_exchange.spock`, histories in `peer_wire_meta_info_requester/histories.rs` | `drive-metadata-exchange.sh`, `peer_wire_meta_info_requester/drive.rs` | `campaigns.py drivers`, [the generated histories](#driving-the-real-stages) |
+| Which metadata is saved | `bitmagnet-metadata-rules`, `bitmagnet-metainfo`, `bitmagnet-dht-crawler` | `metadata_admission.spock`, histories in `request_meta_info/histories.rs` | `drive-metadata-admission.sh`, `request_meta_info/drive.rs` | `campaigns.py drivers`, [the generated histories](#driving-the-real-stages) |
 | What whole crawlers find and save | `internal/dhtcrawler`, `bitmagnet-dht-crawler-app` and all that they are made of | worlds of `bitmagnet-crawler-network` | `bitmagnet-dht-crawler-app/tests/whole_crawler/`, which starts both programs | `cargo test --test whole_crawler`, in `crawler-network` and `crawler-silence` |
 | The books of one stage | `bitmagnet-stage-ledger` | `stage_ledger.spock` | `drive-stage-ledger.sh`, `bitmagnet-stage-ledger/src/drive.rs` | `campaigns.py models` and `drivers` |
 | How a search for torrents or files picks its backend | `bitmagnet-service`, `bitmagnet-search-serve`, `bitmagnet-search-query` | `search_route.spock` | `drive-search.sh`, `bitmagnet-service/src/search_drive` | `campaigns.py drivers` |
@@ -2305,9 +2305,15 @@ things are checked without the model: every hash gets through if nobody stops th
 stop the crawler waits only for the database and counts every hash. A history that fails is shrunk to a
 short one. `histories_find_each_broken_crawler` breaks the crawler in each way that the driver knows.
 
+The generated histories also [compare scrape ages with Lean](../../../../bitmagnet-lean/README.md#when-the-crawler-asks-for-new-counts).
+Build that program first.
+
 ```sh
 spock test docs/dev/rust-rewrite/spec/crawler_stages.spock     # needs no database
-cd bitmagnet-rs && cargo test --release -p bitmagnet-dht-crawler --lib histories -- --include-ignored --nocapture
+(cd bitmagnet-lean && lake build --wfail rescrape)
+cd bitmagnet-rs
+BITMAGNET_LEAN_RESCRAPE=$PWD/../bitmagnet-lean/.lake/build/bin/rescrape \
+  cargo test --release -p bitmagnet-dht-crawler --lib histories -- --include-ignored --nocapture
 ```
 
 ### The books of one stage

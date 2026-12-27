@@ -892,11 +892,12 @@ mod tests {
         assert_eq!(defaults.save_files_threshold, 100);
         assert_eq!(defaults.rescrape_threshold, Duration::from_secs(2_592_000));
         assert!(SystemDhtInfoHashTriageClock.now_unix_micros() > 0);
-        assert_eq!(system_time_unix_micros(UNIX_EPOCH), 0);
-        assert_eq!(
-            system_time_unix_micros(UNIX_EPOCH - Duration::from_micros(7)),
-            -7
-        );
+        // The system clock drops the fractional part of the distance from the epoch.
+        for (nanos, micros) in [(0, 0), (999, 0), (1_000, 1), (1_001, 1), (7_000, 7)] {
+            let offset = Duration::from_nanos(nanos);
+            assert_eq!(system_time_unix_micros(UNIX_EPOCH + offset), micros);
+            assert_eq!(system_time_unix_micros(UNIX_EPOCH - offset), -micros);
+        }
     }
 
     #[test]
