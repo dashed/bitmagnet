@@ -53,6 +53,7 @@ const (
 	// Where a run starts: the worker beside Go, or alone. Or whose steps it takes: those of
 	// same_torrent.spock or expired_jobs.spock.
 	bothBesideGo    = "beside-go"
+	bothPriorities  = "priorities"
 	bothSole        = "sole"
 	bothSameTorrent = "same-torrent"
 	bothExpired     = "expired"
@@ -89,7 +90,12 @@ var NewProcessTorrent func(t *testing.T, dsn string, askedTmdb func()) ProcessTo
 func TestSpockDriveBoth(t *testing.T) {
 	start, mistake := os.Getenv("SPOCK_DRIVE_BOTH"), os.Getenv("SPOCK_DRIVE_BOTH_MISTAKE")
 
+	maxPriority := bothMaxPriority
+
 	switch start {
+	case bothPriorities:
+		// job_parity uses the real producer priorities, including values above the bound.
+		maxPriority = 20
 	case "":
 		t.Skip("SPOCK_DRIVE_BOTH not set, run by spock test")
 	case bothBesideGo, bothSole, bothSameTorrent, bothExpired:
@@ -116,8 +122,9 @@ func TestSpockDriveBoth(t *testing.T) {
 		db:      query.QueueJob.UnderlyingDB(),
 		goSide:  &goSide{claims: openDriveQuery(t, driveDSN(t, name, bothGoClaims))},
 		rust: &rustSide{
-			mistake: mistake,
-			dsn:     databasetest.Roles(t, driveDSN(t, name, bothRust), "process_torrent.sql"),
+			maxPriority: maxPriority,
+			mistake:     mistake,
+			dsn:         databasetest.Roles(t, driveDSN(t, name, bothRust), "process_torrent.sql"),
 		},
 	}
 	d.goSide.pausesAtTmdb = start == bothSameTorrent
@@ -954,9 +961,10 @@ func (g *goSide) finish(works bool) error {
 
 // rustSide is the process that runs the real worker: tests/worker_pg/beside_go.rs.
 type rustSide struct {
-	mistake string
-	dsn     string
-	sole    bool
+	maxPriority int
+	mistake     string
+	dsn         string
+	sole        bool
 
 	process *exec.Cmd
 	in      io.WriteCloser
@@ -973,7 +981,7 @@ type rustReply struct {
 }
 
 func (r *rustSide) start() error {
-	maxPriority, maxExcluded := bothMaxPriority, 1_024
+	maxPriority, maxExcluded := r.maxPriority, 1_024
 
 	switch r.mistake {
 	case bothHighPriorityBound:

@@ -529,6 +529,29 @@ The driver says which settings it asked for, so it is the queue that shows wheth
 After Go is turned off, Spock still has it poll, and it must take nothing. Two tests get a side that
 ignores its setting, and must fail: `bug_go_ignores_off` and `bug_worker_ignores_sole`.
 
+The generated `priority_handoff` campaign in `job_parity` runs both workers on one queue with a
+bound of 20 beside Go. Go tries a delayed job first. Rust takes the retry when due through 20
+and waits until sole above 20. Then a high priority job arrives after the first has settled.
+Go must leave it alone while disabled, even after the standby lag. Rust takes it and fails.
+On the way back, Go takes the retry either after the full lag or once active again.
+
+The test checks the signed priorities on every read, including the final read after both
+workers poll an empty queue. It maps them to below, at or above the bound for `driven_handoff`.
+At most one job is waiting, so this preserves every choice of job in these runs. It cannot
+check ordering among competitors or eventual service for retries under continuous arrivals.
+
+Everystate checks the very same observations against
+[`PriorityHandoff.tla`](priority_handoff/PriorityHandoff.tla), with no hidden steps.
+This is replay only. The chart follows the latest job by ID, its lock and its final writer,
+and counts settlements and writes across both jobs. It takes up to 40 steps. The test
+requires 36 to 38 lines including the initial state, depending on the two choices above.
+The final read must agree with the last line and adds no step.
+
+Ten controls alter a single observation in a recorded run at 20 or 21. These include
+taking a retry early, crossing the bound in either direction, leaving a job above the
+bound while sole and reporting the wrong worker at settlement. Both models must refuse
+at the changed line. Spock must identify the field and Everystate the action.
+
 ### A job past its deadline
 
 A job can have a deadline. A worker that claims it later doesn't run it, and since a deadline doesn't
