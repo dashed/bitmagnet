@@ -1044,6 +1044,10 @@ chart worker_loop/bug_claims_after_stop                   action-property Nothin
 chart worker_loop/bug_retries_at_once                     invariant NoSpin
 chart worker_loop/bug_waits_for_its_job                   liveness StopsWhenTold
 
+chart competing_jobs/both                                     ok
+chart competing_jobs/bug_still_bounded                        liveness BothFinish
+chart competing_jobs/bug_unguarded                            invariant Safe
+
 chart mixed_writes/both                                       ok in only 11 states
 chart mixed_writes/bug_no_work                                invariant EachChangeHasWork
 chart mixed_writes/bug_never_claims                           liveness BothFinish
@@ -1656,6 +1660,11 @@ generated priority_handoff        passed 64 tests, seed 20261227
     reached first priority 0; first priority 10; first priority 19; first priority 20
     reached first priority 21; first priority 2147483647; first priority 4
     reached late priority 21; late priority 2147483647; replayed by Everystate; standby Go claimed
+generated competing_jobs          passed 64 tests, seed 20261227
+    reached Go takes remaining job; both pending; maximum signed priority
+    reached minimum signed priority; pending at the bound wins
+    reached replayed and both wrong polls refused; shared takes retry
+    reached sole takes above bound first
 generated cleanup_parity          passed 600 tests, seed 20261224
     reached a job goes; a microsecond early, and stays; a microsecond overdue, and goes
     reached deletes exactly a batch; deletes more than a batch; due right now, and stays
@@ -1834,6 +1843,7 @@ test observer_pg::it_runs_only_where_it_may_and_cleans_up                       
 test observer_pg::a_restart_forgets_what_came_before                                  ok
 test observer_pg::a_restart_waits_for_an_open_transaction                             ok
 
+test job_parity::handoff::competition::two_due_jobs_compete_through_a_handoff         ok
 test job_parity::handoff::both_workers_observe_the_priority_bound_through_a_handoff  ok
 test job_parity::controls::each_outcome_is_a_run_of_the_model                         ok
 test job_parity::controls::a_deletion_does_not_depend_on_its_neighbours               ok
@@ -2274,6 +2284,9 @@ theorem Bitmagnet.Queue.known_limit_chunk_size_zero_takes_a_page                
 theorem Bitmagnet.Queue.known_limit_finalize_without_a_page_repeats_the_message  no axioms
 theorem Bitmagnet.Queue.known_limit_page_size_zero_selects_nothing               Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Queue.known_limit_the_zero_hash_has_no_job                     Classical.choice, Quot.sound, propext
+
+theorem Bitmagnet.Queue.Competing.first_claim                                     Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.Competing.rank_preserves_claim                            Classical.choice, Quot.sound, propext
 
 theorem Bitmagnet.Queue.EnsureJob.a_call_adds_a_copy                              Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Queue.EnsureJob.a_call_adds_the_job                             Classical.choice, Quot.sound, propext
