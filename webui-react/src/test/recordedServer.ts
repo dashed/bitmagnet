@@ -56,7 +56,7 @@ export function startRecordedServer(names: readonly (keyof typeof paired)[]) {
   return {
     sent,
     tag,
-    stop() {
+    stop: () => {
       tag.remove();
       vi.unstubAllGlobals();
     },
