@@ -2997,6 +2997,10 @@ says what must happen, and the test works it out from the request, before the wo
   refused.
 - **Failed for good:** only where each torrent is refused by itself.
 
+A job added by the worker must be due, including the job for just the torrents that failed.
+A job already waiting keeps its time. When the whole job has to try again, its first retry
+must wait for the backoff. The model has no clock, so the test checks these times in PostgreSQL.
+
 The rows are read on a new connection, not taken from the worker's answer. A tenth of the jobs
 get two torrents that can't be saved together, since chance makes almost none, and a few only delete,
 beside a torrent that is gone. In some, a child is already waiting, or the first `COMMIT` fails.

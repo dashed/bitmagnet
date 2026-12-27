@@ -22,6 +22,9 @@ use crate::scenario::Scenario;
 use crate::store::{self, Committed};
 use crate::{differences, has_torrent, without_jobs, Run, Sides};
 
+#[path = "settlement/eligibility.rs"]
+mod eligibility;
+
 /// The models of the worker beside Go, and of the one that is alone.
 pub(crate) fn checkers() -> [Mutex<Checker>; 2] {
     ["generated_beside_go", "generated"].map(|model| {
@@ -324,6 +327,8 @@ pub(crate) enum Objection {
     NoWords(String),
     /// The columns of the job's row that are not as this end leaves them.
     Job(Vec<String>),
+    /// A job that is due at the wrong time.
+    Schedule(&'static str, Value),
     /// Jobs that should have been queued, and jobs that should not.
     Queue {
         missing: Vec<String>,
@@ -354,6 +359,7 @@ impl Objection {
             }
             Self::NoWords(_) => "a commit that no job leads to".into(),
             Self::Job(_) => "the row of the job is wrong".into(),
+            Self::Schedule(reason, _) => (*reason).into(),
             Self::Queue { .. } => "other jobs are queued".into(),
             Self::Wrote(tables) => {
                 let tables: Vec<&str> = tables.iter().map(String::as_str).collect();
@@ -528,8 +534,12 @@ impl Sides {
         reply: Reply,
         objections: &mut Vec<Objection>,
     ) -> BTreeSet<String> {
+        let before = jobs(recorder);
         match self.runtime.block_on(recorder.polled(reply)) {
             Ok(look) => {
+                if let Some(wrong) = self.schedule(recorder, &before) {
+                    objections.push(wrong);
+                }
                 let writes = look.commits.into_iter().flat_map(|commit| commit.writes);
                 writes
                     .map(|write| write.relation)
