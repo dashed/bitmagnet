@@ -85,6 +85,13 @@ model expired_jobs::driven_with_an_old_go                                 ok
 model expired_jobs::driven_with_an_old_rust                               ok
 model expired_jobs::driven_with_failures_only                             ok in only 25 states
 
+model deferred_jobs::traces                              ok
+model deferred_jobs::before_deferral                     step_property State::only_a_pause
+model deferred_jobs::bug_due_at_once                     step_property State::only_a_pause
+model deferred_jobs::bug_counts_a_retry                  step_property State::only_a_pause
+model deferred_jobs::bug_splits                          invariant State::same_job
+model deferred_jobs::bug_everything_waits                step_property State::a_stable_revisit_finishes
+
 model health::a_task_that_goes_on                       ok
 model health::bug_a_check_has_no_limit                  invariant State::a_fault_is_called_down
 model health::bug_a_failed_check_changes_nothing        invariant State::a_fault_is_called_down
@@ -1044,6 +1051,15 @@ chart worker_loop/bug_claims_after_stop                   action-property Nothin
 chart worker_loop/bug_retries_at_once                     invariant NoSpin
 chart worker_loop/bug_waits_for_its_job                   liveness StopsWhenTold
 
+chart deferred_reply/deferred                            ok
+chart deferred_reply/before_deferral                     invariant NoRetry
+chart deferred_reply/bug_charges_retry                   invariant NoRetry
+chart deferred_reply/bug_child                           invariant HoldsOneParent
+chart deferred_reply/bug_partial                         invariant NoPartialWrite
+chart deferred_reply/bug_restarts_timer                  invariant OnlyCommittedWaits
+chart deferred_reply/bug_no_wait                         invariant NoEarlyRun
+chart deferred_reply/bug_never_finishes                  liveness Progress
+
 chart mixed_writes/both                                       ok in only 11 states
 chart mixed_writes/bug_no_work                                invariant EachChangeHasWork
 chart mixed_writes/bug_never_claims                           liveness BothFinish
@@ -1537,9 +1553,25 @@ driver torznab_newest::the_newest                       works  ok in 40 runs, 4 
 
 [test-pg]
 
-# spock trace: the runs of the real worker that worker_pg records, against models in the spec that
-# their folder names. A run whose name starts with a model's is checked against that model, and any
+# spock trace: runs of the Go queue server and the Rust worker, against the models named
+# by their folders. A run whose name starts with a model's is checked against that model, and any
 # other against `traces`. In RUN~FIELD, the last step of the run leaves FIELD as it was.
+trace deferred_jobs/pending::traces                             matches all 6 lines
+trace deferred_jobs/retry::traces                               matches all 6 lines
+trace deferred_jobs/retry~retries::traces                       diverges at line 6
+trace deferred_jobs/retry-zero::traces                          matches all 6 lines
+trace deferred_jobs/expired::traces                             matches all 3 lines
+trace deferred_jobs/expires::traces                             matches all 7 lines
+trace deferred_jobs/expires~problem::traces                     diverges at line 7
+trace deferred_jobs/ordinary::traces                            matches all 3 lines
+trace deferred_jobs/exhausted::traces                           matches all 3 lines
+trace deferred_jobs/RolledBack::traces                          matches all 4 lines
+trace deferred_jobs/LostBefore::traces                          matches all 4 lines
+trace deferred_jobs/LostBefore~calls::traces                    diverges at line 4
+trace deferred_jobs/LostAfter::traces                           matches all 6 lines
+trace deferred_jobs/LostAfter~ran::traces                       diverges at line 6
+trace deferred_jobs/twice::traces                               matches all 7 lines
+
 trace sole_settlement/attached-conflict::traces                              matches all 5 lines
 trace sole_settlement/carve::traces                                          matches all 5 lines
 trace sole_settlement/delete-alone::traces                                   matches all 3 lines

@@ -19,6 +19,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `queue_standby.spock` | Does Go on standby leave the worker its jobs until the lag has passed, and settle every job if the worker is gone? | Yes, with a lag of 3 ticks |
 | `both_workers.spock` | With Go and the worker on one queue, does each job settle once, written, whoever fails, disconnects or dies? And with Go off? | Yes, while both skip locked rows, and with Go off only if the worker is sole. That holds through the handoff and back, if the installs keep their guards |
 | `same_torrent.spock` | With two jobs for one torrent, one in each worker, does the torrent keep one content row? And with both in Rust? | **No,** as long as Go runs. With both in Rust, yes. See [below](#two-jobs-for-one-torrent) |
+| `deferred_jobs.spock` | If the Go handler reports a changed input, can the queue keep the whole job without spending a retry? | Yes, for a pending job or either retry, with up to four handler calls. See [below](#a-job-that-has-to-read-again) |
 | `expired_jobs.spock` | A job is past its deadline, and has retries left. Does it end, without running? | Yes, at the next claim. Beside a Go from before [#249](https://github.com/dashed/bitmagnet/issues/249), once Rust claims it. See [below](#a-job-past-its-deadline) |
 | `stale_results.spock` | Two Rust workers have jobs that share torrents. Does each torrent end with the row for what it is now, without running the others again? | Yes, with 2 torrents, up to 3 jobs from outside and a crash. See [below](#two-jobs-for-one-torrent). |
 | `batch_queue.spock` | Does a `process_torrent_batch` job queue every torrent it selected, so that a job reads it after the request? | Yes, unless its insert fails three times in a row. See [below](#a-batch-that-meets-an-active-job) |
@@ -551,6 +552,19 @@ Ten controls alter a single observation in a recorded run at 20 or 21. These inc
 taking a retry early, crossing the bound in either direction, leaving a job above the
 bound while sole and reporting the wrong worker at settlement. Both models must refuse
 at the changed line. Spock must identify the field and Everystate the action.
+
+### A job that has to read again
+
+[`deferred_jobs.spock`](deferred_jobs.spock) starts with one pending job or a retry with a limit
+of two. The handler can succeed, fail or say that an input changed before it wrote anything. In
+the last case the Go server postpones the whole request for five seconds. The claim bound of
+`expired_jobs.spock` covers ordinary attempts. A deferral can add a claim without using a retry.
+
+[`DeferredReply.tla`](deferred_reply/DeferredReply.tla) follows the locked row when one or both
+of two inputs changed. A rollback leaves it due. If the reply is lost, only the database can say
+which happened. The delay starts at the decision, so a slow commit can use it up. With no other
+writer, a live deadline and stable inputs, the next successful run finishes the same job. This
+assumes a handler that detects the change and asks for another run before writing.
 
 ### A job past its deadline
 

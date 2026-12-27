@@ -2231,7 +2231,14 @@ jobs:
       # It fails if one of them did, and runs even if a step before it failed.
       - name: Wait for the steps in the background
         wait-all:
-      - name: Check the worker's recorded runs against the Spock models
+      - name: Record the Go queue's decisions on changed inputs
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        working-directory: ${{ github.workspace }}
+        run: |
+          if [[ -z "${ONLY_FOR//[[:space:]]/}" ]]; then
+            .github/go_tests.py go test -tags integration -count=1 -run '^TestDeferredQueueObservations$' ./internal/queue/server
+          fi
+      - name: Check the recorded queue runs against the Spock models
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         working-directory: ${{ github.workspace }}
         run: docs/dev/rust-rewrite/spec/campaigns.py traces
