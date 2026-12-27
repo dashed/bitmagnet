@@ -46,6 +46,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `cleanup_owner.spock` | Does the worker that cleans up get to it, with jobs all the time and with none, and do its jobs get their turn? | Yes, if every job ends. See [below](#cleaning-up-finished-jobs) |
 | `import_saves.spock` | Does our own importer say of each line what has become of it, and does a line that is saved again undo nothing? | Yes, with 2 importers and 2 torrents. It says so of a lost reply as well, and doesn't save those lines again. See [below](#what-our-own-importer-saves) |
 | `test_lists.spock` | Did every ignored test run in a job of `rust.yml`, although GitHub shows a list late, or that of an older attempt? | Yes, if `verified.py` compares the lists of the last attempts and wants one from each job. See [below](#what-ci-has-to-run) |
+| `verified_runs.spock` | Does each commit get its status `verified`, although GitHub drops most of the runs that would write it? | Each completion checks the queue. Recovery from a failed run needs another completion. See [below](#when-a-commit-is-verified) |
 | `import_stream.spock` | Is every item that Go's `POST /import` takes saved or reported, and does a group fail only for a reason of its own? | Yes, since each group creates its own sources. See [below](#an-import-stream) |
 | `index_follow.spock` | Does a search index have every change up to its follower's watermark, and catch up with a backlog of any size? | Yes, if no commit is later than the lag. See [below](#the-followers-of-the-search-indexes) |
 | `path_pages.spock` | Does a client that reads the path index or the main index page by page see each torrent once, although the index writes torrents again and merges its files in between? | Yes, as far as an offset can promise it. **Before #134 no,** and for the main index longer. See [below](#pages-of-the-path-index) |
@@ -290,7 +291,14 @@ What this does not show:
 ### When a commit is verified
 
 A commit is verified if every check that it needs has run on it and passed. `.github/verified.py` says so, and the
-workflow `Verified` writes it down as the status `verified`. These are a no:
+workflow `Verified` writes it down as the status `verified`. It has one queue for all commits, and each run judges
+the heads of open pull requests and the latest 30 commits of the main line whose checks have changed.
+If a completed job's test list is missing, the verdict stays visible. The next completion checks again even if
+the job itself has not changed. It writes another status only when the verdict, its explanation or its evidence
+changes. After a failed run or a late list, recovery requires another tracked workflow to complete while the
+commit is still in that set, and a run that can read the results and write the status.
+
+These prevent verification:
 
 - a workflow that should have started and didn't, or that is cancelled or still runs
 - a skipped job without a reason. `changed.py` leaves a notice with what it leaves out, and nothing else counts
