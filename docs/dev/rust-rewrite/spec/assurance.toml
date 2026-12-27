@@ -1744,12 +1744,23 @@ promise = "A commit whose reply is lost counts as unknown, never as done or as r
 owner = ["bitmagnet-rs/crates/bitmagnet-db/src/bounded.rs"]
 spec = ["docs/dev/rust-rewrite/spec/lost_replies.spock"]
 programs = ["bitmagnet-processor", "bitmagnet-dht-crawler-app"]
-levels = [1, 2]
-evidence = ["model lost_replies::*", "driver lost_replies::*", "test worker_pg::lost_replies::*", "driver crawler_save::*"]
-state = "The drivers lose replies on the commits of the real `process_torrent` worker, and those of `crawler_save.spock` on the crawler's. Both take a lost reply as unknown. The crawler and the worker commit through this owner, the worker's claim too. Two tests of its own lose a reply too, `a_commit_without_an_answer_is_unknown` and `a_write_says_what_became_of_it`."
+levels = [1, 2, 3]
+evidence = [
+  "model lost_replies::*",
+  "driver lost_replies::*",
+  "test worker_pg::lost_replies::*",
+  "driver crawler_save::*",
+  "test bounded_pg::a_commit_gives_out_what_it_has_written",
+  "test bounded_pg::a_commit_that_fails_gives_out_the_error",
+  "test bounded_pg::a_commit_without_an_answer_is_unknown",
+  "test bounded_pg::a_commit_that_is_answered_with_unknown_is_unknown",
+  "test bounded_pg::without_a_commit_nothing_is_written",
+]
+planted = ["planted/transactions.toml"]
+state = "The worker and crawler drivers lose replies to real commits. Independent PostgreSQL sessions in `bounded_pg` check a confirmed write, a deferred constraint refusal, and both possible database states when no answer arrives. An expired deadline before sending gives a known rollback. The tests must catch reporting either confirmed outcome as unknown, as well as turning silence into either outcome."
 bypasses = "Everybody who begins a transaction with sqlx: the files under `only_in`. One of them is no program's: `observer.rs` is a tool for tests, and writes only to a test database that is thrown away."
 bounds = "Up to three faults in a history of the worker, and in one of the crawler. The crawler's writer for sources has cases on PostgreSQL, but no model."
-missing = "For level 3, a run of the list `transactions` of `planted_bugs.py`, which has two bugs in this owner. And the other writers have to use it."
+missing = "Several writers can still begin transactions outside this owner. The database, the driver and the network are outside the model."
 change = "Each write goes through `Write`, whose commit has three answers and a time limit."
 technique = "The list of files that begin a transaction gets shorter with each change, and CI keeps it from growing."
 accept = "Only `bitmagnet-db` begins a transaction that writes."
@@ -1758,6 +1769,12 @@ target = 4
 needs = ["[#52](https://github.com/dashed/bitmagnet/issues/52)"]
 [guarantee.elsewhere]
 "driver crawler_save::*" = "The real crawler loses replies on its commits here, and they go through this owner"
+[guarantee.runs]
+"test bounded_pg::a_commit_gives_out_what_it_has_written" = "BoundedTransaction"
+"test bounded_pg::a_commit_that_fails_gives_out_the_error" = "BoundedTransaction"
+"test bounded_pg::a_commit_without_an_answer_is_unknown" = "BoundedTransaction"
+"test bounded_pg::a_commit_that_is_answered_with_unknown_is_unknown" = "BoundedTransaction"
+"test bounded_pg::without_a_commit_nothing_is_written" = "BoundedTransaction"
 [guarantee.only_in]
 '\b(pool(\(\))?|connection)\s*\.begin(_with)?\(' = [
   "bitmagnet-blocking/src/deletion.rs",
