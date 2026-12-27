@@ -1,8 +1,9 @@
 //! Only a complete, bounded snapshot can be mounted. The process test uses the real build.
 
-use std::ffi::OsStr;
 use std::fs;
 use std::path::PathBuf;
+
+use bitmagnet_api::ReactPage;
 
 use super::{load, MAX_BYTES, MAX_FILES};
 
@@ -19,7 +20,7 @@ fn the_build_is_flat_and_bounded() {
     let dir = std::env::temp_dir().join(format!("bitmagnet-api-react-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let build = Build(dir);
-    let load_page = |list: &str| load(&build.0, OsStr::new(list));
+    let load_page = |list: &str| load(&build.0, ReactPage::WithGo(list));
     let assets = build.0.join("assets");
     fs::create_dir(&assets).unwrap();
     fs::write(assets.join("main.js"), "export {};").unwrap();

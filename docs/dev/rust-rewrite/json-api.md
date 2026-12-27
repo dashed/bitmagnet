@@ -166,6 +166,17 @@ mounts the app. A name the browser does not know selects nothing and gives a con
 To return to Go, serve its app again and keep assets for open tabs available while they reload.
 Remove the directory setting and restart the API to withdraw its copy.
 
+For a React build that can ask every operation over JSON, the Rust server can set
+`BITMAGNET_API_REACT_JSON=true` or take `--react-json`. This requires the trusted directory
+above and an empty or absent `WEBUI_JSON_OPERATIONS`. It selects `json` in the page for
+all reads and changes, including health. It grants no permissions and starts no other services.
+Check the available health reports and roles before choosing it. A browser's own trial
+still takes precedence. The word `json` in the operation list remains an ordinary name.
+
+To return to the previous selection, clear the flag, restore the former list, and restart
+with Go's GraphQL available under the same host. Clear any browser trial and reload the page.
+The choice of `/` and the Angular app remain with Go.
+
 ## Importing a file
 
 See [Import torrents with Rust](../../../bitmagnet-rs/import.md) for a sample file, commands and recovery steps.
