@@ -2,14 +2,17 @@ package processor
 
 import (
 	"context"
-	"database/sql/driver"
+	"database/sql"
 	"time"
 
+	"github.com/bitmagnet-io/bitmagnet/internal/blocking"
 	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
+	"github.com/bitmagnet-io/bitmagnet/internal/database/search"
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
+	"github.com/bitmagnet-io/bitmagnet/internal/queue/handler"
 	"github.com/bitmagnet-io/bitmagnet/internal/search/tantivy"
-	"github.com/bitmagnet-io/bitmagnet/internal/slice"
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
@@ -20,6 +23,7 @@ const searchIndexTimeout = 30 * time.Second
 type persistPayload struct {
 	saves            []replacement
 	deleteInfoHashes []protocol.ID
+	child            *model.QueueJob
 }
 
 // The batches for the four statements that save classifications. Derive them
@@ -63,74 +67,98 @@ func (p persistPayload) rows() replacementRows {
 	return rows
 }
 
-func (c processor) persist(ctx context.Context, payload persistPayload) error {
-	if len(payload.deleteInfoHashes) > 0 {
-		if blockErr := c.blockingManager.Block(ctx, payload.deleteInfoHashes, false); blockErr != nil {
-			return blockErr
-		}
+// The processor and every caller of it share this write boundary. A changed
+// target invalidates the batch, including any job for a failed subset.
+func (c processor) persist(ctx context.Context, payload persistPayload, read map[protocol.ID]search.InputVersion) error {
+	targets := classifiedTargets{
+		saves:   make([]protocol.ID, len(payload.saves)),
+		deletes: payload.deleteInfoHashes,
+	}
+	for i, save := range payload.saves {
+		targets.saves[i] = save.content.InfoHash
 	}
 
-	err := c.dao.Transaction(func(tx *dao.Query) error {
-		rows := payload.rows()
-		if len(rows.contents) > 0 {
-			if createContentErr := tx.Content.WithContext(ctx).Clauses(
-				clause.OnConflict{
-					UpdateAll: true,
-				}).CreateInBatches(rows.contents, 100); createContentErr != nil {
-				return createContentErr
-			}
-		}
+	var (
+		committed bool
+		err       error
+	)
+	if len(targets.deletes) == 0 {
+		committed, err = writeIfCurrent(ctx, c.dao, targets, read, payload.save, nil)
+	} else {
+		// Lock the local filter before opening the transaction. Only the
+		// hashes checked and held by the writer may reach the deletion.
+		committed, err = blocking.WithClassifiedDeletion(c.blockingManager, func(remove blocking.DeleteHeld) (bool, error) {
+			return writeIfCurrent(ctx, c.dao, targets, read, payload.save, func(
+				ctx context.Context, tx *dao.Query, held []protocol.ID,
+			) error {
+				connection := tx.Torrent.WithContext(ctx).UnderlyingDB().Statement.ConnPool
+				current, ok := connection.(*sql.Tx)
+				if !ok {
+					return gorm.ErrInvalidTransaction
+				}
 
-		if len(rows.deleteIDs) > 0 {
-			if _, deleteErr := tx.TorrentContent.WithContext(ctx).Where(
-				c.dao.TorrentContent.ID.In(rows.deleteIDs...),
-			).Delete(); deleteErr != nil {
-				return deleteErr
-			}
-		}
-
-		if len(rows.torrentContents) > 0 {
-			if createErr := tx.TorrentContent.WithContext(ctx).Clauses(
-				clause.OnConflict{
-					UpdateAll: true,
-				},
-			).CreateInBatches(rows.torrentContents, 100); createErr != nil {
-				return createErr
-			}
-		}
-
-		if len(rows.tags) > 0 {
-			if createErr := tx.TorrentTag.WithContext(ctx).Clauses(
-				clause.OnConflict{
-					DoNothing: true,
-				},
-			).CreateInBatches(rows.tags, 100); createErr != nil {
-				return createErr
-			}
-		}
-
-		if len(payload.deleteInfoHashes) > 0 {
-			valuers := slice.Map(payload.deleteInfoHashes, func(infoHash protocol.ID) driver.Valuer {
-				return infoHash
+				return remove(ctx, current, held)
 			})
-
-			if _, deleteErr := tx.Torrent.WithContext(ctx).Where(
-				c.dao.Torrent.InfoHash.In(valuers...),
-			).Delete(); deleteErr != nil {
-				return deleteErr
-			}
-		}
-
-		return nil
-	})
-
-	// Dual-write to the search sidecar only after the Postgres transaction has
-	// committed, so the index never reflects rows that were rolled back.
-	if err == nil {
-		c.indexToSearchSidecar(ctx, payload)
+		})
+	}
+	if err != nil {
+		return err
+	}
+	if !committed {
+		return handler.ErrInputsChanged
 	}
 
-	return err
+	c.indexToSearchSidecar(ctx, payload)
+
+	return nil
+}
+
+// save stages the replacements and the failed subset on the same connection.
+// Neither can outlive a rollback, including a refusal of a later deletion.
+func (p persistPayload) save(ctx context.Context, tx *dao.Query) error {
+	rows := p.rows()
+	if len(rows.contents) > 0 {
+		if createContentErr := tx.Content.WithContext(ctx).Clauses(
+			clause.OnConflict{
+				UpdateAll: true,
+			}).CreateInBatches(rows.contents, 100); createContentErr != nil {
+			return createContentErr
+		}
+	}
+
+	if len(rows.deleteIDs) > 0 {
+		if _, deleteErr := tx.TorrentContent.WithContext(ctx).Where(
+			tx.TorrentContent.ID.In(rows.deleteIDs...),
+		).Delete(); deleteErr != nil {
+			return deleteErr
+		}
+	}
+
+	if len(rows.torrentContents) > 0 {
+		if createErr := tx.TorrentContent.WithContext(ctx).Clauses(
+			clause.OnConflict{
+				UpdateAll: true,
+			},
+		).CreateInBatches(rows.torrentContents, 100); createErr != nil {
+			return createErr
+		}
+	}
+
+	if len(rows.tags) > 0 {
+		if createErr := tx.TorrentTag.WithContext(ctx).Clauses(
+			clause.OnConflict{
+				DoNothing: true,
+			},
+		).CreateInBatches(rows.tags, 100); createErr != nil {
+			return createErr
+		}
+	}
+
+	if p.child != nil {
+		return tx.QueueJob.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(p.child)
+	}
+
+	return nil
 }
 
 // indexToSearchSidecar mirrors a just-committed persist into the Tantivy sidecar:
