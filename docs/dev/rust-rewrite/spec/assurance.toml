@@ -514,17 +514,27 @@ part = "DHT crawler"
 promise = "If a budget is set, the crawler's three stages have the places that the split gives them, for the proportions 1 : 2 : 4"
 owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage_places.rs"]
 programs = ["bitmagnet-dht-crawler-app"]
-levels = []
-controls = "The list [`stage-places`](spec/planted/stage-places.toml), started by hand, has 9 bugs in the code around the crate. A test has to notice each of them."
-state = "Tests in `stage_places.rs` and `app_config.rs` cover what the split is called with, and that each stage gets its part. The number of each stage has a type of its own, so two of them can't be swapped on the way to the stages, and Semguard finds whoever makes one elsewhere. Without a budget, each stage has as many places as in Go, or the number that somebody sets for it. With a budget and such a number, the program does not start."
-bounds = "The tests compare with Go's numbers for 20,000 scaling factors."
-missing = "Which part of the split goes to which stage is decided in this file, and only tested. Whether the split is a good one for a real network is not known: how long a torrent holds places in each stage has never been measured, and 1 : 2 : 4 is how Go divides its places. No stage has a rate limit set, because nobody has measured how long a piece of work takes."
+levels = [3]
+evidence = [
+  "test bitmagnet_dht_crawler::app_config::tests::budget_histories::the_limits_match_the_rate_at_the_edges",
+  "test bitmagnet_dht_crawler::app_config::tests::budget_histories::the_command_sets_the_limits_of_the_three_stages",
+  "generated crawler_places",
+]
+planted = ["planted/stage-places.toml"]
+controls = "The edge cases catch a swap and equal holding times in `stage_places.rs`. They also catch an ignored budget in `app_config.rs`."
+state = "The command line tests read back the limits for sampling, finding peers and requesting metadata. They check that the chosen rate fits, the next whole rate per four ticks does not, and no stage has more places than the rate needs. Other settings have to stay the same. Without a budget, each stage gets its Go default or an explicit limit. A budget and an explicit stage limit together are refused."
+bounds = "19 budgets at scale 1, including 0 and the largest u64. The generated test tries 1,000 pairs, with budgets drawn across the u64 range and scaling factors from 1 to 100. Separate tests compare the defaults with Go's numbers for 20,000 scaling factors."
+missing = "The tests stop at the configuration of each stage. They do not measure how many places a running worker uses. Whether the split is a good one for a real network is not known: how long a torrent holds places in each stage has never been measured, and 1 : 2 : 4 is how Go divides its places. No stage has a rate limit set, because nobody has measured how long a piece of work takes."
 change = "Done: one file makes the numbers of all three stages."
 technique = "A driver that builds the crawler's configuration from settings, and compares the places of each stage with the proven split."
 accept = "The driver runs in CI, and two stages that get each other's part, a wrong proportion and a budget that is ignored are each refused."
 priority = "P2"
 target = 3
 needs = ["[#225](https://github.com/dashed/bitmagnet/issues/225)", "[#235](https://github.com/dashed/bitmagnet/issues/235)"]
+[guarantee.runs]
+"test bitmagnet_dht_crawler::app_config::tests::budget_histories::the_limits_match_the_rate_at_the_edges" = "StagePlaces"
+"test bitmagnet_dht_crawler::app_config::tests::budget_histories::the_command_sets_the_limits_of_the_three_stages" = "StagePlaces"
+"generated crawler_places" = "StagePlaces"
 [guarantee.only_in]
 '\bStagePlaces \{' = ["bitmagnet-dht-crawler/src/stage_places.rs"]
 
@@ -883,8 +893,8 @@ planted = ["planted/crawler-saves.toml"]
 bounds = "One crawler, two orders of 104 finds for 101 hybrid torrents, two files each. The last lookup key has two stored names. The lookup limit is set to 100. One worker has already read the old row."
 missing = "A worker stands in for the classifier and records versions. The proof of the plan assumes a resolved lookup. This test does not cover simultaneous saves by two crawlers."
 change = "Use the selected torrents for both the rows and the jobs."
-technique = "A fresh PostgreSQL connection checks the committed rows and both job payloads. The old claim finishes and both new claims must read the expected versions and finish."
-accept = "Skipping the last lookup, giving each torrent the first set of pieces in its statement or repeating the first torrent in the last job must fail even at the same row counts."
+technique = "A fresh PostgreSQL connection checks the committed rows and both job payloads. The old claim finishes and both new claims must read the expected versions and finish. The scrape queue must carry each selected hash with the node that supplied it."
+accept = "Skipping the last lookup, mixing up pieces, using the last sender of a repeated hash or repeating the first torrent in the last job must fail even at the same row counts."
 priority = "P0"
 target = 3
 needs = ["[#230](https://github.com/dashed/bitmagnet/issues/230)", "crawler-finds", "crawler-save", "queue-covers-change"]
@@ -933,16 +943,16 @@ needs = ["[#230](https://github.com/dashed/bitmagnet/issues/230)", "crawler-sour
 id = "crawler-finds"
 part = "DHT crawler"
 promise = "Of the finds of a batch, those are saved whose metadata is right and whose torrent is not saved under another name, each torrent once, and none is lost without a reason"
-owner = ["bitmagnet-rs/crates/bitmagnet-save-plan/src/lib.rs", "bitmagnet-rs/crates/bitmagnet-save-plan/src/names.rs", "bitmagnet-rs/crates/bitmagnet-save-plan/src/chunks.rs"]
+owner = ["bitmagnet-rs/crates/bitmagnet-save-plan/src/lib.rs", "bitmagnet-rs/crates/bitmagnet-save-plan/src/names.rs", "bitmagnet-rs/crates/bitmagnet-save-plan/src/chunks.rs", "bitmagnet-rs/crates/bitmagnet-save-plan/src/stored.rs"]
 spec = ["bitmagnet-proofs/SavePlan/Spec.lean"]
 programs = ["bitmagnet-dht-crawler-app"]
 levels = [1, 5]
-evidence = ["proof bitmagnet_save_plan.each_find_has_one_verdict", "proof bitmagnet_save_plan.it_follows_the_rule", "proof bitmagnet_save_plan.no_torrent_is_saved_twice", "proof bitmagnet_save_plan.what_is_saved_is_right", "proof bitmagnet_save_plan.nothing_is_lost", "proof bitmagnet_save_plan.each_row_is_in_one_chunk", "proof bitmagnet_save_plan.selected_rows_keep_their_payloads"]
+evidence = ["proof bitmagnet_save_plan.a_lookup_is_whole_and_keeps_the_least_names", "proof bitmagnet_save_plan.each_find_has_one_verdict", "proof bitmagnet_save_plan.it_follows_the_rule", "proof bitmagnet_save_plan.no_torrent_is_saved_twice", "proof bitmagnet_save_plan.what_is_saved_is_right", "proof bitmagnet_save_plan.nothing_is_lost", "proof bitmagnet_save_plan.each_row_is_in_one_chunk", "proof bitmagnet_save_plan.selected_rows_keep_their_payloads"]
 planted = ["planted/save-plan.toml"]
 controls = "CI plants bugs in the Rust code, translates it again, and Lean refuses the proofs."
 state = "CI checks theorems about the translated code, for every batch and in any order, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). They rest on Charon and Aeneas for the translation, which nothing proves."
-bounds = "At most `usize::MAX` finds or rows."
-missing = "The loops that ask the crate are written by hand in Lean: `persist_torrent.rs` shows a batch each find once, and `chunks.rs` goes through the rows. The driver of `crawler_save.spock` runs both. The handwritten caller pairs each occurrence with its own payload. File and piece projection, exclusions by the writer, job encoding and SQL commits need separate checks. Two crawlers can still save a torrent under both of its names, see torrent-two-names."
+bounds = "At most `usize::MAX` finds or rows. Each lookup asks about distinct full hashes."
+missing = "The loops that ask the crate are written by hand in Lean: `persist_torrent.rs` shows a batch each find once, and `chunks.rs` goes through the rows. The driver of `crawler_save.spock` runs both. The handwritten caller pairs each occurrence with its own payload. The lookup proof covers one reply. The worker supplies positions and passes on names only after the last row. Binary search, database answers, retries and retaining earlier pages are outside the proof. File and piece projection, exclusions by the writer, job encoding and SQL commits need separate checks. Two crawlers can still save a torrent under both of its names, see torrent-two-names."
 change = "Done: a crate of its own without dependencies."
 technique = "Aeneas translates the real code into Lean. The specification looks at all finds before, and the code only at the names and pairs that it keeps."
 accept = "Official Lean accepts the proofs in CI, the translation is made again and compared there, and each planted bug in the Rust code breaks a proof."
@@ -950,6 +960,7 @@ priority = "P1"
 target = 5
 needs = ["[#230](https://github.com/dashed/bitmagnet/issues/230)", "crawler-save"]
 [guarantee.states]
+"proof bitmagnet_save_plan.a_lookup_is_whole_and_keeps_the_least_names" = "One misplaced row rejects the entire reply. Otherwise each full hash gets exactly the least primary name returned for it, if any."
 "proof bitmagnet_save_plan.each_find_has_one_verdict" = "Each find gets exactly one verdict, and nothing panics"
 "proof bitmagnet_save_plan.it_follows_the_rule" = "The verdict is that of the written rule, which looks at all finds before"
 "proof bitmagnet_save_plan.no_torrent_is_saved_twice" = "No two finds of a batch that are saved have the same name or are the same torrent"
@@ -958,6 +969,7 @@ needs = ["[#230](https://github.com/dashed/bitmagnet/issues/230)", "crawler-save
 "proof bitmagnet_save_plan.each_row_is_in_one_chunk" = "Each row is in one chunk, in its place, and no chunk is empty or larger than the limit"
 "proof bitmagnet_save_plan.selected_rows_keep_their_payloads" = "The exact chunks keep each chosen name once in order with its own occurrence payload"
 [guarantee.only_in]
+'\bLookup::new\(' = ["bitmagnet-dht-crawler/src/persist_torrent_worker.rs"]
 '\bBatch::empty\(' = ["bitmagnet-dht-crawler/src/persist_torrent.rs"]
 
 [[guarantee]]

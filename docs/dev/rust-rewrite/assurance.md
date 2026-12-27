@@ -38,7 +38,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [A get-peers or scrape plan offers the returned nodes in order and has one final outcome for the requested hash](#node-answers) | L1, L5 | L5 | P1 |
 | DHT crawler | [The stages never wait for each other in a circle, and a node on its way back waits for a second at most](#crawler-queues) | L1, L2, L3, L4 | L5 | P1 |
 | DHT crawler | [Whatever budget and stages it is given, the split stays within the budget, each stage has at least one place and none more than its rate limit, and no other such split is faster](#stage-split) | L1, L5 | L5 | P2 |
-| DHT crawler | [If a budget is set, the crawler's three stages have the places that the split gives them, for the proportions 1 : 2 : 4](#stage-places) | none | L3 | P2 |
+| DHT crawler | [If a budget is set, the crawler's three stages have the places that the split gives them, for the proportions 1 : 2 : 4](#stage-places) | L3 | L3 | P2 |
 | DHT crawler | [A hash rests only after a lookup that did not get its torrent, never for longer than six hours, and changes nothing for another hash, unless that one has to make room](#hash-rests) | L1, L2, L5 | L5 | P2 |
 | DHT crawler | [If failed hashes are set to rest, each end of a lookup is remembered for the hash that it was about, and a hash of a sample goes on only if it doesn't rest](#hash-rests-in-the-crawler) | L1, L2, L3 | L4 | P2 |
 | DHT crawler | [The books of a stage count each hash and each result once, and what each of its places does](#stage-books) | L1, L2, L3, L4, L5 | L5 | P0 |
@@ -376,12 +376,12 @@ If a budget is set, the crawler's three stages have the places that the split gi
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** Semguard's rule [`stage-places`](../../../bitmagnet-rs/.semguard/rules/stage-places.dl); `\bStagePlaces \{` only in `bitmagnet-dht-crawler/src/stage_places.rs`
 - **Ways around it:** none known
-- **Now:** none. Tests in `stage_places.rs` and `app_config.rs` cover what the split is called with, and that each stage gets its part. The number of each stage has a type of its own, so two of them can't be swapped on the way to the stages, and Semguard finds whoever makes one elsewhere. Without a budget, each stage has as many places as in Go, or the number that somebody sets for it. With a budget and such a number, the program does not start.
-- **Evidence:** none that gives a level
-- **Refused:** nothing yet
-- **About the controls:** The list [`stage-places`](spec/planted/stage-places.toml), started by hand, has 9 bugs in the code around the crate. A test has to notice each of them.
-- **Bounds:** The tests compare with Go's numbers for 20,000 scaling factors.
-- **Missing:** Which part of the split goes to which stage is decided in this file, and only tested. Whether the split is a good one for a real network is not known: how long a torrent holds places in each stage has never been measured, and 1 : 2 : 4 is how Go divides its places. No stage has a rate limit set, because nobody has measured how long a piece of work takes.
+- **Now:** L3. The command line tests read back the limits for sampling, finding peers and requesting metadata. They check that the chosen rate fits, the next whole rate per four ticks does not, and no stage has more places than the rate needs. Other settings have to stay the same. Without a budget, each stage gets its Go default or an explicit limit. A budget and an explicit stage limit together are refused.
+- **Evidence:** `test bitmagnet_dht_crawler::app_config::tests::budget_histories::the_limits_match_the_rate_at_the_edges`, `test bitmagnet_dht_crawler::app_config::tests::budget_histories::the_command_sets_the_limits_of_the_three_stages`, `generated crawler_places`
+- **Refused:** 2 bugs planted in the code by [`planted/stage-places.toml`](spec/planted/stage-places.toml), when somebody starts them
+- **About the controls:** The edge cases catch a swap and equal holding times in `stage_places.rs`. They also catch an ignored budget in `app_config.rs`.
+- **Bounds:** 19 budgets at scale 1, including 0 and the largest u64. The generated test tries 1,000 pairs, with budgets drawn across the u64 range and scaling factors from 1 to 100. Separate tests compare the defaults with Go's numbers for 20,000 scaling factors.
+- **Missing:** The tests stop at the configuration of each stage. They do not measure how many places a running worker uses. Whether the split is a good one for a real network is not known: how long a torrent holds places in each stage has never been measured, and 1 : 2 : 4 is how Go divides its places. No stage has a rate limit set, because nobody has measured how long a piece of work takes.
 - **Architecture:** Done: one file makes the numbers of all three stages.
 - **Way to L3:** A driver that builds the crawler's configuration from settings, and compares the places of each stage with the proven split.
 - **Done when:** The driver runs in CI, and two stages that get each other's part, a wrong proportion and a budget that is ignored are each refused.
@@ -637,12 +637,12 @@ The crawler saves the files, summary, pieces and source under the chosen name of
 - **Ways around it:** none known
 - **Now:** L3.
 - **Evidence:** `test save_pg::canonical::both_orders_keep_the_rows_and_jobs_of_each_canonical_name`
-- **Refused:** 3 bugs planted in the code by [`planted/crawler-saves.toml`](spec/planted/crawler-saves.toml), when somebody starts them
+- **Refused:** 4 bugs planted in the code by [`planted/crawler-saves.toml`](spec/planted/crawler-saves.toml), when somebody starts them
 - **Bounds:** One crawler, two orders of 104 finds for 101 hybrid torrents, two files each. The last lookup key has two stored names. The lookup limit is set to 100. One worker has already read the old row.
 - **Missing:** A worker stands in for the classifier and records versions. The proof of the plan assumes a resolved lookup. This test does not cover simultaneous saves by two crawlers.
 - **Architecture:** Use the selected torrents for both the rows and the jobs.
-- **Way to L3:** A fresh PostgreSQL connection checks the committed rows and both job payloads. The old claim finishes and both new claims must read the expected versions and finish.
-- **Done when:** Skipping the last lookup, giving each torrent the first set of pieces in its statement or repeating the first torrent in the last job must fail even at the same row counts.
+- **Way to L3:** A fresh PostgreSQL connection checks the committed rows and both job payloads. The old claim finishes and both new claims must read the expected versions and finish. The scrape queue must carry each selected hash with the node that supplied it.
+- **Done when:** Skipping the last lookup, mixing up pieces, using the last sender of a repeated hash or repeating the first torrent in the last job must fail even at the same row counts.
 - **Depends on:** [#230](https://github.com/dashed/bitmagnet/issues/230), crawler-finds, crawler-save, queue-covers-change
 
 ### crawler-source-counts
@@ -685,18 +685,18 @@ For each name in a batch the name table selects the first observation, including
 
 Of the finds of a batch, those are saved whose metadata is right and whose torrent is not saved under another name, each torrent once, and none is lost without a reason.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-save-plan/src/lib.rs`, `bitmagnet-rs/crates/bitmagnet-save-plan/src/names.rs`, `bitmagnet-rs/crates/bitmagnet-save-plan/src/chunks.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-save-plan/src/lib.rs`, `bitmagnet-rs/crates/bitmagnet-save-plan/src/names.rs`, `bitmagnet-rs/crates/bitmagnet-save-plan/src/chunks.rs`, `bitmagnet-rs/crates/bitmagnet-save-plan/src/stored.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** `\bBatch::empty\(` only in `bitmagnet-dht-crawler/src/persist_torrent.rs`
+- **Choke points:** `\bLookup::new\(` only in `bitmagnet-dht-crawler/src/persist_torrent_worker.rs`; `\bBatch::empty\(` only in `bitmagnet-dht-crawler/src/persist_torrent.rs`
 - **Ways around it:** none known
 - **Now:** L1, L5. CI checks theorems about the translated code, for every batch and in any order, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). They rest on Charon and Aeneas for the translation, which nothing proves.
 - **Specification:** `bitmagnet-proofs/SavePlan/Spec.lean`
-- **Evidence:** `proof bitmagnet_save_plan.each_find_has_one_verdict`, `proof bitmagnet_save_plan.it_follows_the_rule`, `proof bitmagnet_save_plan.no_torrent_is_saved_twice`, `proof bitmagnet_save_plan.what_is_saved_is_right`, `proof bitmagnet_save_plan.nothing_is_lost`, `proof bitmagnet_save_plan.each_row_is_in_one_chunk`, `proof bitmagnet_save_plan.selected_rows_keep_their_payloads`
-- **Proven:** Each find gets exactly one verdict, and nothing panics (`proof bitmagnet_save_plan.each_find_has_one_verdict`); The verdict is that of the written rule, which looks at all finds before (`proof bitmagnet_save_plan.it_follows_the_rule`); No two finds of a batch that are saved have the same name or are the same torrent (`proof bitmagnet_save_plan.no_torrent_is_saved_twice`); What is saved has the metadata of its name, and the database had it under no other name when it was asked (`proof bitmagnet_save_plan.what_is_saved_is_right`); If the metadata of all finds is right, each is saved, or its name is, or the same torrent under the name that came first, or the database has it under another name (`proof bitmagnet_save_plan.nothing_is_lost`); Each row is in one chunk, in its place, and no chunk is empty or larger than the limit (`proof bitmagnet_save_plan.each_row_is_in_one_chunk`); The exact chunks keep each chosen name once in order with its own occurrence payload (`proof bitmagnet_save_plan.selected_rows_keep_their_payloads`)
-- **Refused:** 7 bugs planted in the code by [`planted/save-plan.toml`](spec/planted/save-plan.toml), when somebody starts them
+- **Evidence:** `proof bitmagnet_save_plan.a_lookup_is_whole_and_keeps_the_least_names`, `proof bitmagnet_save_plan.each_find_has_one_verdict`, `proof bitmagnet_save_plan.it_follows_the_rule`, `proof bitmagnet_save_plan.no_torrent_is_saved_twice`, `proof bitmagnet_save_plan.what_is_saved_is_right`, `proof bitmagnet_save_plan.nothing_is_lost`, `proof bitmagnet_save_plan.each_row_is_in_one_chunk`, `proof bitmagnet_save_plan.selected_rows_keep_their_payloads`
+- **Proven:** One misplaced row rejects the entire reply. Otherwise each full hash gets exactly the least primary name returned for it, if any. (`proof bitmagnet_save_plan.a_lookup_is_whole_and_keeps_the_least_names`); Each find gets exactly one verdict, and nothing panics (`proof bitmagnet_save_plan.each_find_has_one_verdict`); The verdict is that of the written rule, which looks at all finds before (`proof bitmagnet_save_plan.it_follows_the_rule`); No two finds of a batch that are saved have the same name or are the same torrent (`proof bitmagnet_save_plan.no_torrent_is_saved_twice`); What is saved has the metadata of its name, and the database had it under no other name when it was asked (`proof bitmagnet_save_plan.what_is_saved_is_right`); If the metadata of all finds is right, each is saved, or its name is, or the same torrent under the name that came first, or the database has it under another name (`proof bitmagnet_save_plan.nothing_is_lost`); Each row is in one chunk, in its place, and no chunk is empty or larger than the limit (`proof bitmagnet_save_plan.each_row_is_in_one_chunk`); The exact chunks keep each chosen name once in order with its own occurrence payload (`proof bitmagnet_save_plan.selected_rows_keep_their_payloads`)
+- **Refused:** 12 bugs planted in the code by [`planted/save-plan.toml`](spec/planted/save-plan.toml), when somebody starts them
 - **About the controls:** CI plants bugs in the Rust code, translates it again, and Lean refuses the proofs.
-- **Bounds:** At most `usize::MAX` finds or rows.
-- **Missing:** The loops that ask the crate are written by hand in Lean: `persist_torrent.rs` shows a batch each find once, and `chunks.rs` goes through the rows. The driver of `crawler_save.spock` runs both. The handwritten caller pairs each occurrence with its own payload. File and piece projection, exclusions by the writer, job encoding and SQL commits need separate checks. Two crawlers can still save a torrent under both of its names, see torrent-two-names.
+- **Bounds:** At most `usize::MAX` finds or rows. Each lookup asks about distinct full hashes.
+- **Missing:** The loops that ask the crate are written by hand in Lean: `persist_torrent.rs` shows a batch each find once, and `chunks.rs` goes through the rows. The driver of `crawler_save.spock` runs both. The handwritten caller pairs each occurrence with its own payload. The lookup proof covers one reply. The worker supplies positions and passes on names only after the last row. Binary search, database answers, retries and retaining earlier pages are outside the proof. File and piece projection, exclusions by the writer, job encoding and SQL commits need separate checks. Two crawlers can still save a torrent under both of its names, see torrent-two-names.
 - **Architecture:** Done: a crate of its own without dependencies.
 - **Way to L5:** Aeneas translates the real code into Lean. The specification looks at all finds before, and the code only at the names and pairs that it keeps.
 - **Done when:** Official Lean accepts the proofs in CI, the translation is made again and compared there, and each planted bug in the Rust code breaks a proof.
