@@ -25,6 +25,7 @@ async-trait.workspace = true
 bendy.workspace = true
 clap.workspace = true
 getrandom.workspace = true
+prometheus.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

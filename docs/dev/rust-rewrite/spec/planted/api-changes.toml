@@ -204,6 +204,21 @@ caught_by = [
 ]
 
 [[bugs]]
+name = "a repeated request changes the batch after the worker has settled it"
+file = "crates/bitmagnet-service/src/changes/reprocess.rs"
+edits = [
+  { old = "Ok::<_, Stopped>(added.is_some())", new = """
+if added.is_none() {
+                sqlx::query("UPDATE queue_jobs SET retries = 1 WHERE id = $1 AND status = 'processed'")
+                    .bind(&self.id).execute(&mut *transaction).await?;
+            }
+            Ok::<_, Stopped>(added.is_some())""" },
+]
+caught_by = [
+  { program = "pg", test = "the_web_app_changes_what_it_means_to", message = "retry changed the settled batch or its page" },
+]
+
+[[bugs]]
 name = "a deletion takes a torrent that was imported since"
 file = "crates/bitmagnet-blocking/src/seen.rs"
 edits = [

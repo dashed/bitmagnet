@@ -587,6 +587,36 @@ async fn no_endpoint_can_take_longer_than_the_limit() {
 }
 
 #[tokio::test]
+async fn liveness_does_not_wait_for_dependencies() {
+    use futures::FutureExt as _;
+
+    // This server has no database and searches never finish.
+    let (api, search) = server(None);
+    for method in ["GET", "HEAD"] {
+        let request = Request::builder().method(method).uri("/livez");
+        let answer = api
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .now_or_never()
+            .expect("liveness must not wait for a dependency")
+            .unwrap();
+        assert_eq!(answer.status(), StatusCode::OK);
+        assert_eq!(answer.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(answer.headers()[header::CACHE_CONTROL], "no-store");
+        let body = to_bytes(answer.into_body(), 64).await.unwrap();
+        if method == "HEAD" {
+            assert!(body.is_empty());
+        } else {
+            assert_eq!(body.as_ref(), br#"{"status":"up"}"#);
+        }
+    }
+    let (status, _, answer) = post(api, "/livez", "{}").await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(answer["error"]["code"], "method_not_allowed");
+    assert!(search.queries.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn health_is_not_up_without_a_database() {
     let (router, _) = server(None);
     let request = Request::get("/api/health").body(Body::empty());

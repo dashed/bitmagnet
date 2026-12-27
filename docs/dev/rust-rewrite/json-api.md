@@ -101,15 +101,27 @@ request. A statement that takes too long still gives 504 `timed_out`. A lost rep
 still gives 504 `outcome_unknown` because the change may already have taken effect.
 
 `openapi.json` in the crate describes all of it. It is made from the Rust types, and a test fails if
-it is not up to date, or if a list, text or number of a request has no bound:
+it is not up to date, or if a list, text or number of a request has no bound. Run `describe` on
+its own to print the description even when the server settings are invalid.
 
 ```sh
 cargo run -p bitmagnet-api -- describe > crates/bitmagnet-api/openapi.json
 ```
 
+Run `bitmagnet-api --version` or `bitmagnet-api -v` on its own to print the version without
+starting a server or checking its settings. Like `GET /api/version`, it reports
+`BITMAGNET_VERSION` when set to a UTF-8 string, including an empty one, and otherwise the
+crate's version. This command cannot tell you whether a server is ready.
+
 The server starts only if its database has the schema that `BITMAGNET_API_EXPECTED_GOOSE_VERSION`
 names, as the number of the newest migration, and it answers nothing before that. So `/api/version`
 says that a server is ready, and it asks no database for that. It never migrates one.
+
+`GET /livez` on this same listener asks only whether the process can answer. Like Go it returns
+HTTP 200 and `{"status":"up"}`, even when `GET /api/health` reports a failed dependency. The request
+makes no database or peer check. Go sends `application/json; charset=utf-8` and `Cache-Control: no-cache`.
+The Rust API uses its usual `application/json` and `Cache-Control: no-store`. This path is at the root,
+outside `/api/`. A proxy that forwards only `/api/` leaves it out. Go still serves `/status`.
 
 With `BITMAGNET_METRICS_ADDR`, `/metrics` there has `bitmagnet_api_request_duration_seconds`: how many
 requests each path had, how long they took, and the status of their answers. `gone` stands for a

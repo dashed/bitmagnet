@@ -87,11 +87,16 @@ impl Crawler {
         Some(Self::count(&self.metrics()?, name).unwrap_or(0))
     }
 
-    /// The two gauges from one scrape. Rust names both even when they are zero.
-    pub(super) fn save_outcomes(&self) -> [u64; 2] {
+    /// The two writer gauges and the count and sum of successful lookups from one scrape.
+    pub(super) fn saves_and_peers(&self) -> ([u64; 2], [Option<u64>; 2]) {
         assert_eq!(self.program, Program::Rust);
         let metrics = self.metrics().expect("the crawler's metrics");
-        [PERSISTED, UNKNOWN].map(|name| Self::count(&metrics, name).expect(name))
+        let writes = [PERSISTED, UNKNOWN].map(|name| Self::count(&metrics, name).expect(name));
+        let found = [
+            r#"bitmagnet_dht_crawler_peers_asked_count{result="found"}"#,
+            r#"bitmagnet_dht_crawler_peers_asked_sum{result="found"}"#,
+        ];
+        (writes, found.map(|name| Self::count(&metrics, name)))
     }
 
     pub(super) fn status(&self) -> serde_json::Value {
