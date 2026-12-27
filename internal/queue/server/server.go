@@ -325,6 +325,21 @@ func (h *serverHandler) handleJob(
 			}
 			// execute the queue handler of this job
 			jobErr = handler.Exec(ctx, h.Handler, *job)
+			if handler.ShouldDefer(jobErr) {
+				// The claim still holds the row. Keep its identity, priority and
+				// retry history, including the attempt counted only in memory.
+				q := tx.QueueJob
+				updated, err := q.WithContext(ctx).Where(q.ID.Eq(job.ID)).
+					UpdateColumn(q.RunAfter, time.Now().Add(5*time.Second))
+				if err != nil {
+					return err
+				}
+				if updated.RowsAffected != 1 {
+					return errors.New("could not defer the claimed job")
+				}
+
+				return nil
+			}
 		}
 
 		job.RanAt = sql.NullTime{Time: time.Now(), Valid: true}
