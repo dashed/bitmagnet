@@ -6,14 +6,15 @@
 
 use std::collections::BTreeMap;
 
-use bitmagnet_db::place::{Deletions, Filter, Torrents};
+use bitmagnet_db::place::{Filter, Torrents};
 use bitmagnet_db::{BoundedError, OpenTransaction, Write};
 use bitmagnet_model::InfoHash;
 use chrono::{DateTime, Utc};
 use sqlx::Row as _;
 
-use crate::filter::{block, BlockError};
-use crate::versions::{delete_held, lock_sources};
+use crate::deletion::statement::delete_held;
+use crate::filter::{BlockError, Limits};
+use crate::versions::lock_sources;
 
 /// Why torrents that a user has seen were not deleted. Nothing was written, for the others neither.
 #[derive(Debug, thiserror::Error)]
@@ -60,27 +61,17 @@ pub async fn delete_seen(
     let held = write.without_a_job(Torrents, async |transaction, ()| {
         lock_and_compare(transaction, seen).await
     });
-    let deleted = held
-        .await?
-        .step(Deletions, async |mut transaction, held: Vec<InfoHash>| {
-            let busy = lock_sources(&mut transaction, &held)
-                .await
-                .map_err(BlockError::Hold)?;
-            if !busy.is_empty() {
-                return Err(NotDeleted::Busy(busy.into_iter().collect()));
-            }
-            delete_held(&mut transaction, &held).await?;
-            Ok(held)
-        });
-    let blocked = deleted
-        .await?
-        .step(Filter, async |transaction, deleted: Vec<InfoHash>| {
-            if !deleted.is_empty() {
-                block(transaction, &deleted.iter().copied().collect()).await?;
-            }
-            Ok::<_, NotDeleted>(deleted.len())
-        });
-    blocked.await
+    let deleted = delete_held(held.await?, async |transaction, held: Vec<InfoHash>| {
+        let busy = lock_sources(transaction, &held)
+            .await
+            .map_err(BlockError::Hold)?;
+        if !busy.is_empty() {
+            return Err(NotDeleted::Busy(busy.into_iter().collect()));
+        }
+        let count = held.len();
+        Ok::<_, NotDeleted>((held.into_iter().collect(), count))
+    });
+    Ok(deleted.await?.block(Limits::Request).await?)
 }
 
 /// Locks those of these torrents that are there, if each is the one that was seen.

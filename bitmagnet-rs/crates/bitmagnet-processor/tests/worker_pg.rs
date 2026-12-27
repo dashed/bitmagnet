@@ -4,6 +4,10 @@
 //! exact disposable database name `bitmagnet_processor_writer_load_test` and
 //! explicit invocation with `--ignored --test-threads=1`.
 
+// The timed poll in stale::run_and_change needs more than the default 128
+// nested compiler queries to lay out the worker and its pending changes.
+#![recursion_limit = "256"]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::num::NonZeroUsize;
