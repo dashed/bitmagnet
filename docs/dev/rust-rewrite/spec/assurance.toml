@@ -1840,14 +1840,17 @@ owner = ["bitmagnet-rs/crates/bitmagnet-service/src/route.rs"]
 spec = ["docs/dev/rust-rewrite/spec/search_route.spock"]
 programs = ["bitmagnet-api", "bitmagnet-graphql"]
 levels = [1, 2, 3]
-evidence = ["model search_route::*", "driver search_route::*"]
-bounds = "One or two searches at once. That the index falls behind is noticed at the next check, and the next page can come from the other backend. Nobody asks the index of files how far behind it is (`known_limit_*`)."
+evidence = ["model search_route::*", "driver search_route::*", "test go_parity::recorded::the_file_search_recovers_after_a_failed_fallback"]
+planted = ["planted/files.toml"]
+bounds = "One or two searches at once. That the index falls behind is noticed at the next check, and the next page can come from the other backend. Nobody asks the index of files how far behind it is (`known_limit_*`). The JSON file search test covers errors from the two indexes and the next request after recovery. The deadline error comes from a stand-in. This test does not measure elapsed time."
 missing = "A proof about the real choice between the backends."
 change = "The choice becomes a function without I/O, of what the index said and the time that is left."
 technique = "Kani on that function, for every answer of the index and every error."
 accept = "The routers that the model refuses are refused by the proof as well."
 priority = "P2"
 target = 5
+[guarantee.asks]
+"test go_parity::recorded::the_file_search_recovers_after_a_failed_fallback" = ["POST /api/files/search"]
 
 [[guarantee]]
 id = "torrent-reads"
@@ -1918,10 +1921,10 @@ promise = "A search for files or paths shows what the indexes and the database h
 owner = ["bitmagnet-rs/crates/bitmagnet-service/src/files.rs", "bitmagnet-rs/crates/bitmagnet-service/src/file_index.rs", "bitmagnet-rs/crates/bitmagnet-search-serve/src/composer.rs"]
 programs = ["bitmagnet-api", "bitmagnet-graphql"]
 levels = [3]
-evidence = ["generated file_search_parity", "test go_parity::files::both_find_the_same_files"]
+evidence = ["generated file_search_parity", "test go_parity::files::both_find_the_same_files", "test go_parity::recorded::the_file_search_recovers_after_a_failed_fallback"]
 planted = ["planted/files.toml"]
-state = "The comparison with Go runs against both servers. The [file search tests](https://github.com/dashed/bitmagnet/actions/runs/51926049164/job/160555856804) detected all 12 planted faults, with 13 failures matching the predictions."
-bounds = "300 generated databases with up to four torrents, some more that only the indexes still know, and four searches each, on the real servers, beside Go's. The two indexes are stand-ins that have the generated files. A search can show 500 files, and eight in this comparison."
+state = "The comparison with Go runs against both servers. The [file search tests](https://github.com/dashed/bitmagnet/actions/runs/51926049164/job/160555856804) detected the original 12 planted faults, with 13 failures matching the predictions."
+bounds = "300 generated databases with up to four torrents, some more that only the indexes still know, and four searches each, on the real servers, beside Go's. The two indexes are stand-ins that have the generated files. A search can show 500 files, and eight in this comparison. A separate test uses two requests from the React client on one database. It compares healthy pages with Go and the files after a fallback with the stored rows. The path index still reports that it is healthy."
 missing = "No model, because this only reads. What happens when an index is slow or away belongs to `search-answers`. What the real indexes find is not compared here."
 change = "None."
 technique = "Ephyra, against Go's server."
@@ -1931,6 +1934,7 @@ target = 3
 [guarantee.asks]
 "generated file_search_parity" = ["POST /api/files/search", "POST /api/files/paths/search", "POST /api/files/paths/suggest"]
 "test go_parity::files::both_find_the_same_files" = ["POST /api/files/search", "POST /api/files/paths/search", "POST /api/files/paths/suggest"]
+"test go_parity::recorded::the_file_search_recovers_after_a_failed_fallback" = ["POST /api/files/search"]
 
 [[guarantee]]
 id = "server-health"

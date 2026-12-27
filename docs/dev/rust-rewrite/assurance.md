@@ -883,7 +883,7 @@ Splitting, a retry, a crash or a lost reply never loses a torrent of a job.
 - **Specification:** `docs/dev/rust-rewrite/spec/sole_settlement.spock`, `docs/dev/rust-rewrite/spec/lost_replies.spock`
 - **Evidence:** `model sole_settlement::*`, `model lost_replies::*`, `driver lost_replies::*`, `trace sole_settlement/*`
 - **Runs too, and counts for no level:** `test worker_pg::committed_effects::*`
-- **Refused:** L2: 16 in the same campaigns; L3: 23 in the same campaigns
+- **Refused:** L2: 16 in the same campaigns; L3: 24 in the same campaigns
 - **Bounds:** Three torrents, two crashes or three faults.
 - **Missing:** A rule for any number of faults. What becomes of each torrent is decided and proven apart, see `job-plan`. That the worker tells the plan what the database has done is only tried.
 - **Architecture:** Done: the worker asks `bitmagnet-job-plan`, and has no other way to call a job done.
@@ -1404,9 +1404,10 @@ Each search for torrents or files gets one answer in time, an error is never an 
 - **Ways around it:** none known
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/search_route.spock`
-- **Evidence:** `model search_route::*`, `driver search_route::*`
-- **Refused:** L2: 13 in the same campaigns; L3: 10 in the same campaigns
-- **Bounds:** One or two searches at once. That the index falls behind is noticed at the next check, and the next page can come from the other backend. Nobody asks the index of files how far behind it is (`known_limit_*`).
+- **Evidence:** `model search_route::*`, `driver search_route::*`, `test go_parity::recorded::the_file_search_recovers_after_a_failed_fallback`
+- **Asks the real server for:** `POST /api/files/search`
+- **Refused:** L2: 13 in the same campaigns; L3: 10 in the same campaigns; 1 bugs planted in the code by [`planted/files.toml`](spec/planted/files.toml), when somebody starts them
+- **Bounds:** One or two searches at once. That the index falls behind is noticed at the next check, and the next page can come from the other backend. Nobody asks the index of files how far behind it is (`known_limit_*`). The JSON file search test covers errors from the two indexes and the next request after recovery. The deadline error comes from a stand-in. This test does not measure elapsed time.
 - **Missing:** A proof about the real choice between the backends.
 - **Architecture:** The choice becomes a function without I/O, of what the index said and the time that is left.
 - **Way to L5:** Kani on that function, for every answer of the index and every error.
@@ -1470,11 +1471,11 @@ A search for files or paths shows what the indexes and the database have, each f
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-service/src/files.rs`, `bitmagnet-rs/crates/bitmagnet-service/src/file_index.rs`, `bitmagnet-rs/crates/bitmagnet-search-serve/src/composer.rs`
 - **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
 - **Ways around it:** none known
-- **Now:** L3. The comparison with Go runs against both servers. The [file search tests](https://github.com/dashed/bitmagnet/actions/runs/51926049164/job/160555856804) detected all 12 planted faults, with 13 failures matching the predictions.
-- **Evidence:** `generated file_search_parity`, `test go_parity::files::both_find_the_same_files`
+- **Now:** L3. The comparison with Go runs against both servers. The [file search tests](https://github.com/dashed/bitmagnet/actions/runs/51926049164/job/160555856804) detected the original 12 planted faults, with 13 failures matching the predictions.
+- **Evidence:** `generated file_search_parity`, `test go_parity::files::both_find_the_same_files`, `test go_parity::recorded::the_file_search_recovers_after_a_failed_fallback`
 - **Asks the real server for:** `POST /api/files/search`, `POST /api/files/paths/search`, `POST /api/files/paths/suggest`
-- **Refused:** 9 bugs planted in the code by [`planted/files.toml`](spec/planted/files.toml), when somebody starts them
-- **Bounds:** 300 generated databases with up to four torrents, some more that only the indexes still know, and four searches each, on the real servers, beside Go's. The two indexes are stand-ins that have the generated files. A search can show 500 files, and eight in this comparison.
+- **Refused:** 11 bugs planted in the code by [`planted/files.toml`](spec/planted/files.toml), when somebody starts them
+- **Bounds:** 300 generated databases with up to four torrents, some more that only the indexes still know, and four searches each, on the real servers, beside Go's. The two indexes are stand-ins that have the generated files. A search can show 500 files, and eight in this comparison. A separate test uses two requests from the React client on one database. It compares healthy pages with Go and the files after a fallback with the stored rows. The path index still reports that it is healthy.
 - **Missing:** No model, because this only reads. What happens when an index is slow or away belongs to `search-answers`. What the real indexes find is not compared here.
 - **Architecture:** None.
 - **Way to L3:** Ephyra, against Go's server.

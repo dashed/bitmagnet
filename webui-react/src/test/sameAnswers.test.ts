@@ -16,18 +16,15 @@ import {
   parseTorrentSearchParams,
   TORRENT_SEARCH_FACET_KEYS,
 } from "../routes/searchParams";
-import recorded from "./recorded/answers.json?raw";
 import pairedRequests from "./recorded/requests.json";
-
-type Api = "graphql" | "json";
-type Answer = { body: unknown; status: number };
-
-type Answers = { graphql: Answer; json: Answer };
-
-const { answers, from_the_other_server: fromTheOtherServer } = JSON.parse(recorded) as {
-  answers: Record<string, Answers>;
-  from_the_other_server: Answers;
-};
+import {
+  type Api,
+  type Answer,
+  answers,
+  fromTheOtherServer,
+  request,
+  startRecordedServer,
+} from "./recordedServer";
 
 /** What the address of a page says, and whether all panels with filters are open. */
 const ADDRESSES: Record<string, [address: Record<string, unknown>, isOpen?: "open"]> = {
@@ -260,14 +257,6 @@ async function requestOf(api: Api, ask: (client: Client) => Promise<unknown>) {
   return request(path, init);
 }
 
-function request(path: string, init?: RequestInit) {
-  return {
-    body: init?.body ? (JSON.parse(init.body as string) as unknown) : null,
-    method: init?.method,
-    path,
-  };
-}
-
 const clientWith = (api: Api, { body, status }: Answer) =>
   createClient(choose(api, null).choice, "", () =>
     Promise.resolve(
@@ -299,30 +288,8 @@ function useMixedPage(again: number) {
 }
 
 it("keeps the four JSON reads until a new page puts them back on GraphQL", async () => {
-  const tag = document.createElement("meta");
-  tag.name = "bitmagnet-api";
+  const { sent, tag, stop } = startRecordedServer([...SELECTED, ...UNSELECTED]);
   tag.content = "graphql json=torrent,torrentFiles,jobs,countJobs";
-  document.head.append(tag);
-
-  const replies = new Map<string, Answer>();
-  for (const name of [...SELECTED, ...UNSELECTED]) {
-    for (const api of ["graphql", "json"] as const) {
-      replies.set(JSON.stringify(pairedRequests[name][api]), answers[name][api]);
-    }
-  }
-
-  const sent: ReturnType<typeof request>[] = [];
-  vi.stubGlobal("fetch", (url: string, init: RequestInit) => {
-    const asked = request(new URL(url).pathname, init);
-    sent.push(asked);
-    const answer = replies.get(JSON.stringify(asked));
-
-    return Promise.resolve(
-      answer
-        ? Response.json(answer.body, { status: answer.status })
-        : new Response("", { status: 400 }),
-    );
-  });
 
   async function check(page: { current: boolean }, selected: Api) {
     const expected = [
@@ -330,7 +297,7 @@ it("keeps the four JSON reads until a new page puts them back on GraphQL", async
       ...UNSELECTED.map((name) => pairedRequests[name].graphql),
     ];
     await waitFor(() => expect(sent.length).toBeGreaterThanOrEqual(expected.length));
-    expect(sent).toEqual(expect.arrayContaining(expected));
+    expect(sent.map(({ asked }) => asked)).toEqual(expect.arrayContaining(expected));
     await waitFor(() => expect(page.current).toBe(true));
     expect(sent).toHaveLength(expected.length);
     sent.length = 0;
@@ -346,8 +313,7 @@ it("keeps the four JSON reads until a new page puts them back on GraphQL", async
     first.unmount();
     await check(open().result, "graphql");
   } finally {
-    tag.remove();
-    vi.unstubAllGlobals();
+    stop();
   }
 });
 

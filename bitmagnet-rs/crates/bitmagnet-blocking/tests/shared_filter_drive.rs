@@ -553,6 +553,10 @@ async fn process(url: &str) -> Result<()> {
 
 /// What [`delete_and_block`] must not be.
 async fn broken(pool: &PgPool, hashes: &[InfoHash], mistake: &str) -> Result<()> {
+    // At an empty interval there is no filter update to put in the wrong order.
+    if hashes.is_empty() {
+        return Ok(delete_and_block(pool, Doomed::AskedFor(hashes)).await?);
+    }
     let filter = "SELECT oid, lo_get(oid) FROM bloom_filters WHERE key = 'blocked_torrents'";
     let lock =
         "SELECT pg_advisory_xact_lock(hashtextextended('bloom_filters:blocked_torrents', 0))";
