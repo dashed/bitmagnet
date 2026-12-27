@@ -4,7 +4,7 @@
 # database.
 # POSTGRES_DSN names a PostgreSQL server. The driver uses a database of its own there.
 #
-#   drive-both-workers.sh [beside-go | sole | same-torrent | expired] [MISTAKE]
+#   drive-both-workers.sh [beside-go | sole | priorities | same-torrent | expired] [MISTAKE]
 #
 # It starts with the worker beside Go, or with Go off and the worker sole, or takes the steps of
 # same_torrent.spock or expired_jobs.spock. MISTAKE misconfigures one of them: short-lag,

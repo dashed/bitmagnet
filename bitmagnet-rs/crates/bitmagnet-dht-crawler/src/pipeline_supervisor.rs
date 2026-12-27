@@ -444,6 +444,11 @@ pub struct DhtCrawlerPipelineObservabilityHandle {
 }
 
 impl DhtCrawlerPipelineObservabilityHandle {
+    /// A collector of peer counts per completed metadata lookup, shared with this pipeline.
+    pub fn peers_asked(&self) -> impl prometheus::core::Collector + 'static {
+        self.downstream.request_meta_info.peers_asked()
+    }
+
     /// Read every fixed constituent without spawning work.
     #[must_use]
     pub fn snapshot(&self) -> DhtCrawlerPipelineObservabilitySnapshot {

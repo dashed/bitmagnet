@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
+use std::ops::ControlFlow;
 use std::sync::Mutex;
 
 use bitmagnet_campaign::prelude::*;
@@ -118,6 +119,35 @@ fn lookups(g: &mut Source) -> Lookups {
     }
 }
 
+/// As in generation, at least one hash, each with a peer and its own torrent number.
+fn shrink(lookups: &Lookups, visit: &mut dyn FnMut(Lookups) -> ControlFlow<()>) -> ControlFlow<()> {
+    if lookups.hashes.len() > 1 {
+        for at in 0..lookups.hashes.len() {
+            let mut fewer = lookups.clone();
+            fewer.hashes.remove(at);
+            for (number, looked) in fewer.hashes.iter_mut().enumerate() {
+                looked.torrent.number = number;
+            }
+            visit(fewer)?;
+        }
+    }
+    for (hash, looked) in lookups.hashes.iter().enumerate() {
+        if looked.peers.len() > 1 {
+            for at in 0..looked.peers.len() {
+                let mut fewer = lookups.clone();
+                fewer.hashes[hash].peers.remove(at);
+                visit(fewer)?;
+            }
+        }
+    }
+    if lookups.places > 1 {
+        let mut fewer = lookups.clone();
+        fewer.places = 1;
+        visit(fewer)?;
+    }
+    ControlFlow::Continue(())
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Deserves {
     Save,
@@ -222,6 +252,37 @@ fn same<T: std::fmt::Debug + PartialEq>(what: &str, is: &T, should: &T) -> Resul
     Err(Refusal::new(reason, shown))
 }
 
+/// By the end all completed lookups must be in the histogram, even those with no save.
+fn check_peers(
+    stats: &DhtRequestMetaInfoWorkerStatsHandle,
+    expected: &BTreeMap<&str, (u64, f64)>,
+) -> Result<(), Refusal> {
+    use prometheus::core::Collector as _;
+
+    let families = stats.peers_asked().collect();
+    let [family] = families.as_slice() else {
+        return Err(Refusal::new("expected one peer histogram", families.len()));
+    };
+    let mut measured = BTreeMap::new();
+    for series in family.get_metric() {
+        let [label] = series.get_label() else {
+            return Err(Refusal::new(
+                "expected one result",
+                series.get_label().len(),
+            ));
+        };
+        same("the result label", &label.name(), &"result")?;
+        let histogram = series.get_histogram();
+        let totals = (histogram.get_sample_count(), histogram.get_sample_sum());
+        same(
+            "a repeated result",
+            &measured.insert(label.value(), totals),
+            &None,
+        )?;
+    }
+    same("peers asked per result", &measured, expected)
+}
+
 impl Lookups {
     /// Lets the real stage look for all of them. Says what it did, or what is wrong with that.
     fn play(&self) -> Result<Seen, Refusal> {
@@ -294,6 +355,7 @@ impl Lookups {
         let (mut to_save, mut to_block) = (BTreeSet::new(), Vec::new());
         let mut should = DhtRequestMetaInfoWorkerStats::default();
         let mut labels: BTreeMap<&str, u64> = BTreeMap::new();
+        let mut questions = BTreeMap::new();
         for (looked, peers) in self.hashes.iter().zip(started) {
             let hash = looked.torrent.hash();
             let found = looked.peers.iter().position(|peer| *peer == PeerIs::Right);
@@ -316,12 +378,22 @@ impl Lookups {
             should.request_attempts_started += asked as u64;
             should.request_attempts_failed += failed as u64;
             should.peer_occurrences_skipped += (looked.peers.len() - asked) as u64;
-            if found.is_none() {
+            // The peer can supply the torrent even when it must then be blocked.
+            let outcome = found.map(|_| looked.torrent.deserves());
+            let result = match outcome {
+                Some(Deserves::Save | Deserves::Block(_)) => "found",
+                None | Some(Deserves::Rest(_)) => "none",
+            };
+            let (count, total) = questions.entry(result).or_insert((0, 0.0));
+            *count += 1;
+            *total += asked as f64;
+
+            let Some(outcome) = outcome else {
                 should.all_peers_failed += 1;
                 continue;
-            }
+            };
             should.request_attempts_succeeded += 1;
-            match looked.torrent.deserves() {
+            match outcome {
                 Deserves::Save => {
                     to_save.insert(hash);
                     should.allowed += 1;
@@ -349,6 +421,7 @@ impl Lookups {
         should.dequeued = self.hashes.len() as u64;
         should.tasks_completed = should.dequeued;
 
+        check_peers(&stats, &questions)?;
         let mut stats = stats.snapshot();
         let mut counted: BTreeMap<&str, u64> = BTreeMap::new();
         for (label, count) in std::mem::take(&mut stats.refusals).by_reason() {
@@ -405,7 +478,7 @@ fn each_hash_gets_what_its_metadata_deserves() {
             // It takes seconds, but many on a machine that is busy with something else.
             .timeout(Duration::from_secs(1_200))
             .no_regressions(),
-        lookups,
+        lookups.with_shrink(shrink),
         |lookups: Lookups| lookups.play(),
     );
     assert_seen(&report, WANTED.map(|wanted| (wanted, 1)));

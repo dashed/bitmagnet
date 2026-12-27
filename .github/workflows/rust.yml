@@ -193,6 +193,9 @@ jobs:
       - name: No new call to PostgreSQL without a limit
         if: ${{ !cancelled() && steps.clippy.outcome == 'success' }}
         run: checks/pool_calls.py
+      - name: Check Cargo's dependencies for the service and both transports
+        if: ${{ !cancelled() && steps.clippy.outcome == 'success' }}
+        run: python3 ../docs/dev/rust-rewrite/spec/service_graph.py
 
   # Whether each guarantee has the evidence that docs/dev/rust-rewrite/assurance.md claims, and
   # whether there is a new way around the code that owns it.
@@ -1856,6 +1859,7 @@ jobs:
           cargo test --no-run -p bitmagnet-search-query --lib --test files_pg
           cargo test --no-run -p bitmagnet-graphql --test torrent_files_pg --test queue_jobs_pg --test torrent_tag_mutations_pg --test queue_mutations_pg --test torrent_delete_mutations_pg --test torrent_reprocess_mutations_pg --test metrics_pg --test full_reader_pg
           cd ..
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/bitmagnet" .
           CGO_ENABLED=0 go test -tags integration -c -o "$RUNNER_TEMP/joboracle" ./internal/processor/processortest
           CGO_ENABLED=0 go test -tags integration -c -o "$RUNNER_TEMP/feedoracle" ./internal/torznab
           CGO_ENABLED=0 go test -tags integration -c -o "$RUNNER_TEMP/crawlerrows" ./internal/dhtcrawler
@@ -1906,7 +1910,8 @@ jobs:
           cargo test -p bitmagnet-db -- --ignored
           cargo test -p bitmagnet-dht-crawler --test pipeline_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-dht-crawler-app --test process -- --ignored --test-threads=1
-          cargo test -p bitmagnet-queue --test queue_pg -- --ignored --test-threads=1
+          BITMAGNET_GO_PROGRAM="$RUNNER_TEMP/bitmagnet" \
+            cargo test -p bitmagnet-queue --test queue_pg -- --ignored --test-threads=1
           cargo test -p bitmagnet-queue --test ensure_job -- --ignored --test-threads=1
           cargo test --no-fail-fast -p bitmagnet-commit-trace --test reader -- --include-ignored --test-threads=1
           exit "${failed:-0}"

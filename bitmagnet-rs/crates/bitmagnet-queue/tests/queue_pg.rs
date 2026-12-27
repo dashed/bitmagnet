@@ -1,15 +1,28 @@
 //! Migration-backed PostgreSQL gate for the Lane Q runtime.
 //!
-//! This test truncates queue, torrent, and content tables. It requires the exact
-//! disposable, fully migrated database name `bitmagnet_queue_test`
-//! and explicit invocation with `--ignored --test-threads=1`.
+//! This suite truncates queue, torrent and content tables. Point
+//! `BITMAGNET_QUEUE_TEST_DATABASE_URL` at a fully migrated disposable
+//! database named exactly `bitmagnet_queue_test` and run the tests one at a time.
+//!
+//! The batch tests also run Go's `reprocess` command. Export `BITMAGNET_GO_PROGRAM`
+//! as an absolute path for the test executable. From the repository root run
+//!
+//! ```sh
+//! CGO_ENABLED=0 go build -o "$BITMAGNET_GO_PROGRAM" .
+//! cd bitmagnet-rs
+//! cargo test -p bitmagnet-queue --test queue_pg -- --ignored --test-threads=1
+//! ```
 
 use std::collections::VecDeque;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[path = "consume/batch.rs"]
+mod batch_worker;
 mod consume;
+
+use batch_worker::run_batch;
 
 use bitmagnet_queue::worker::{work, Event, Pace, QueueWork, WorkerCounts};
 use bitmagnet_queue::{
@@ -20,7 +33,7 @@ use bitmagnet_queue::{
     PROCESS_TORRENT_BATCH, PROCESS_TORRENT_SHADOW,
 };
 use chrono::Utc;
-use consume::{consume, consume_one, consume_process_torrent};
+use consume::{consume_one, consume_process_torrent};
 use prometheus::Encoder as _;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection as _, PgPool, Row};
@@ -101,25 +114,6 @@ async fn seed_batch(pool: &PgPool, id: &str, payload: &str) {
         payload,
     )
     .await;
-}
-
-/// The next `process_torrent_batch` job, as its worker runs it.
-async fn run_batch(
-    store: &QueueStore,
-    now: impl FnMut() -> chrono::DateTime<Utc> + Send,
-) -> Result<AdmittedConsumeOutcome, QueuePgError> {
-    consume(
-        store,
-        Claim::Next(PROCESS_TORRENT_BATCH),
-        |job| async move {
-            let planned = store.plan_process_torrent_batch_with_clock(&job.payload, now);
-            match planned.await {
-                Ok(batch) => JobVerdict::Enqueue(batch),
-                Err(error) => JobVerdict::Fail(error.to_string()),
-            }
-        },
-    )
-    .await
 }
 
 async fn make_ready(pool: &PgPool, id: &str) {

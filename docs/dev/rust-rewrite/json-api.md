@@ -163,8 +163,27 @@ Keep Go under the same host for `/`, `/webui` and `/graphql`. The built page ask
 With `WEBUI_JSON_OPERATIONS` it selects individual operations as described in the
 [React app guide](../../../webui-react/README.md#which-api-the-app-uses). The list alone never
 mounts the app. A name the browser does not know selects nothing and gives a console warning.
-To return to Go, serve its app again and keep assets for open tabs available while they reload.
-Remove the directory setting and restart the API to withdraw its copy.
+
+### Checking a return to Go
+
+Go needs to serve `/graphql` and [a React build](../../../webui-react/embed.go) at `/app/`
+with the `webuireact` build tag. Keep old assets available while open tabs reload. A page
+served by Go can still select JSON. For a full return to GraphQL, Go's effective `webui.json_operations`
+must be empty. An explicit empty `WEBUI_JSON_OPERATIONS` wins over
+[a list in a file](01-go-inventory.md#19-config-internalconfig). Removing the variable alone
+can expose that list again.
+
+1. End any [browser trial](../../../webui-react/README.md#which-api-the-app-uses) and reload each tab.
+   A new tab shares the browser override. Check that the `bitmagnet-api` meta tag says exactly `graphql`.
+2. On a test instance, open a [torrent with several files](../../../webui-react/src/test/requests.test.tsx).
+   Check that the page shows the files and that `TorrentDetail` and `TorrentFiles` both went to
+   `POST /graphql`. The `Version` query can already use Go during a mixed trial.
+3. Use reads only. If a batch reply was lost, check its outcome before requesting more work.
+   Another click creates a new request. Neither Go's GraphQL mutation nor its `reprocess` command
+   reuses the JSON request's `requestId`.
+
+Once Go serves the app again, remove `BITMAGNET_API_REACT_DIR` and restart the API to withdraw
+its copy.
 
 ## Importing a file
 
