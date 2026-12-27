@@ -44,7 +44,7 @@ edits = [
   { old = "        self.0.push(*name);\n", new = "" },
 ]
 caught_by = [
-  { proof = "is_new_spec", loses = ["each_find_has_one_verdict", "it_follows_the_rule", "no_torrent_is_saved_twice", "what_is_saved_is_right", "nothing_is_lost"] },
+  { proof = "is_new_spec", loses = ["each_find_has_one_verdict", "it_follows_the_rule", "no_torrent_is_saved_twice", "what_is_saved_is_right", "nothing_is_lost", "keeps_the_first_scrape"] },
   { program = "plan", test = "tests::every_small_batch_is_decided_as_with_maps", message = "left: WrongMetadata right: Again" },
 ]
 
