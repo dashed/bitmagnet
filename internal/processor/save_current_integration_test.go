@@ -53,8 +53,8 @@ func TestClassifiedSaveHoldsEveryInputUntilTheBatchEnds(t *testing.T) {
 	    VALUES ($1,'ebook',now(),now()) RETURNING xmin::text`)
 	read := map[protocol.ID]search.InputVersion{a: {Torrent: first}}
 	refresh := func() {
-		read[z] = search.InputVersion{Torrent: other, Hint: hint,
-			Contents: z.String() + ":ebook:?:?=" + book + " " + z.String() + ":movie:?:?=" + movie}
+		contents := z.String() + ":ebook:?:?=" + book + " " + z.String() + ":movie:?:?=" + movie
+		read[z] = search.InputVersion{Torrent: other, Hint: hint, Contents: contents}
 	}
 	refresh()
 	count := func(sql string) int {
