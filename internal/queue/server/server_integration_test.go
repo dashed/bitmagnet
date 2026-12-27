@@ -70,6 +70,15 @@ func TestHandleJobStandbyClaimsOnlyOverdueJobs(t *testing.T) {
 		}
 	}
 
+	// Read back the stored due time at PostgreSQL precision.
+	db := query.QueueJob.UnderlyingDB()
+	var due time.Time
+	if err := db.Raw(`UPDATE queue_jobs SET retries = 1, max_retries = 2,
+		error = 'earlier attempt', ran_at = run_after - interval '17 seconds'
+		WHERE id = 'overdue-retry' RETURNING run_after`).Row().Scan(&due); err != nil {
+		t.Fatalf("seed earlier retry: %v", err)
+	}
+
 	var ran []string
 
 	h := handler.New("process_torrent", func(_ context.Context, job model.QueueJob) error {
@@ -90,6 +99,23 @@ func TestHandleJobStandbyClaimsOnlyOverdueJobs(t *testing.T) {
 
 	if want := []string{"overdue", "overdue-retry"}; !reflect.DeepEqual(ran, want) {
 		t.Fatalf("standby claimed %v, want %v", ran, want)
+	}
+
+	var settled model.QueueJob
+	if err := db.Where("id = ?", "overdue-retry").Take(&settled).Error; err != nil {
+		t.Fatalf("read settled retry: %v", err)
+	}
+
+	if settled.Status != model.QueueJobStatusProcessed || settled.Retries != 2 {
+		t.Fatalf("settled retry: status %s, retries %d", settled.Status, settled.Retries)
+	}
+
+	if settled.Error != model.NewNullString("earlier attempt") || !settled.RunAfter.Equal(due) {
+		t.Fatalf("retry history changed: error %v, run_after %v, want %v", settled.Error, settled.RunAfter, due)
+	}
+
+	if !settled.RanAt.Valid || settled.RanAt.Time.Before(due) {
+		t.Fatalf("retry did not record its run: ran_at %v, due %v", settled.RanAt, due)
 	}
 
 	for _, id := range []string{"young-urgent", "young-retry"} {
