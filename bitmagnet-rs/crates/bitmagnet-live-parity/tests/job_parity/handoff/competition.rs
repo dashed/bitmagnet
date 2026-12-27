@@ -77,6 +77,7 @@ impl Walk<'_> {
 
     fn compete(
         mut self,
+        sample: usize,
         low: i32,
         high: i32,
         lower: usize,
@@ -184,7 +185,7 @@ impl Walk<'_> {
         let s = &picked["state"];
         println!(
             "competing {}",
-            json!({"priorities":self.priorities,"poll":s})
+            json!({"sample":sample,"priorities":self.priorities,"poll":s})
         );
         let mut seen = Seen::nothing();
         seen.mark(true, "replayed and both wrong polls refused");
@@ -227,8 +228,18 @@ fn two_due_jobs_compete_through_a_handoff() {
         gens::pick_from(vec![20, 21, i32::MAX]),
         (gens::bool(), gens::bool(), gens::bool()),
     );
+    // Generated inputs can repeat. Number each observation before running the case.
+    let mut sample = 0;
     let report = run(&config, inputs, |(low, high, (reverse, retry, sole))| {
-        Walk::new(&mut driver, &mut checker).compete(low, high, usize::from(reverse), retry, sole)
+        sample += 1;
+        Walk::new(&mut driver, &mut checker).compete(
+            sample,
+            low,
+            high,
+            usize::from(reverse),
+            retry,
+            sole,
+        )
     });
     driver.finish().expect("the workers stopped and cleaned up");
     assert_seen(
