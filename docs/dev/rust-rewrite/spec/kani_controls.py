@@ -760,6 +760,12 @@ CONTROLS = {
          ("(stop_grace / 2)", "(stop_grace)")),
     ],
     ADMISSION: [
+        ("the last worker leaves an unreadable job to nobody", "a_bad_payload_is_final_only_for_the_sole_worker",
+         "sole must fail the payload",
+         ("Self::Sole => Consumer::Sole,", "Self::Sole => Consumer::Shared,")),
+        ("a worker beside Go permanently fails an unreadable job", "a_bad_payload_is_final_only_for_the_sole_worker",
+         "shared must leave the payload",
+         ("Self::Organic { .. } => Consumer::Shared,", "Self::Organic { .. } => Consumer::Sole,")),
         ("the only consumer keeps to a bound that is set", "the_only_consumer_leaves_no_priority_out",
          "!is_above_the_bound(worker, priority)",
          ("Abilities { sole: true, .. } => Self::Sole,",

@@ -1,13 +1,35 @@
 //! Whether bitmagnet works.
 
+pub(crate) mod local;
+
 use bitmagnet_service::health::{self, HealthReport};
 use bitmagnet_service::present::rfc3339;
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::endpoint::Endpoint;
 use crate::failure::Failure;
 use crate::Server;
+
+pub(crate) struct GetLiveness;
+
+impl Endpoint for GetLiveness {
+    const PATH: &'static str = "/livez";
+    const SUMMARY: &'static str =
+        "Whether this process can answer without checking its dependencies.";
+    type Request = ();
+    type Answer = Liveness;
+
+    async fn call(_: &Server, (): ()) -> Result<Liveness, Failure> {
+        Ok(Liveness::Up)
+    }
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub(crate) enum Liveness {
+    Up,
+}
 
 pub(crate) struct GetHealth;
 
@@ -46,7 +68,7 @@ pub(crate) struct Health {
     read_only: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum HealthStatus {
     Up,
@@ -68,7 +90,7 @@ struct HealthCheck {
     error: Option<String>,
 }
 
-#[derive(Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct Worker {
     /// For example `dht_crawler`.

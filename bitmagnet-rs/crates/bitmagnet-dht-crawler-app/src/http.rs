@@ -240,13 +240,16 @@ fn writer_http_router_from_source(source: WriterStatusSource) -> Router {
         .with_state(source)
 }
 
-/// Register fresh-on-scrape gauges for the non-deployed writer process.
+/// Register the writer process's counters, gauges and peer histogram.
 ///
 /// # Panics
 ///
 /// Panics if called more than once in a process or if another collector has
 /// already registered one of these names.
 pub fn register_writer_metrics(handle: DhtCrawlerPipelineObservabilityHandle) {
+    bitmagnet_common::metrics::registry()
+        .register(Box::new(handle.peers_asked()))
+        .expect("one peer histogram per process");
     register_writer_metrics_from_source(WriterSnapshotSource::from_handle(handle));
 }
 

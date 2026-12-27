@@ -78,9 +78,9 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Queue | [A sweep of the cleanup is said to have got through only if it did, the next batch follows without a pause only after one that deleted something, and an error is reported as what it was](#cleanup-sweep) | L5 | L5 | P1 |
 | Queue | [The wait before a retry stays within its limits for every number of retries](#backoff) | L5 | L5 | P2 |
 | Queue | [A job whose process has died pauses before it runs again, so the others get their turn. No try is counted for it](#lost-claims) | L1, L2, L3 | L3 | P0 |
-| Queue | [The only consumer of process_torrent claims jobs of every priority. Beside Go, a worker claims them up to the bound that is set, and no worker claims what it can't do](#claimed-priorities) | L5 | L5 | P0 |
+| Queue | [The sole live process_torrent worker can claim jobs of every priority. Beside Go the organic claim respects the configured bound. Only a live classifier can take work that needs TMDB or search](#claimed-priorities) | L1, L2, L3, L5 | L5 | P0 |
 | Queue | [A claimed job runs unless it is late, can't be counted, or its last claim was lost. What its handler says decides how it ends, and each new try leaves one less](#job-settlement) | L5 | L5 | P0 |
-| Classification and deletion | [A commit whose reply is lost counts as unknown, never as done or as rolled back](#commit-outcome) | L1, L2 | L4 | P0 |
+| Classification and deletion | [A commit whose reply is lost counts as unknown, never as done or as rolled back](#commit-outcome) | L1, L2, L3 | L4 | P0 |
 | Classification and deletion | [Transactions that are written with `Write` never wait for each other in a circle](#lock-order) | L1, L2, L3 | L5 | P1 |
 | Classification and deletion | [A torrent that the classifier deletes goes away, and no other, nor one that changed since it was read](#deletions) | L1, L2, L3, L4 | L4 | P1 |
 | Classification and deletion | [Only unchanged torrents with the required locks are accepted. Each retry considers fewer hashes and each distinct hash gets one answer.](#version-decision) | L5 | L5 | P1 |
@@ -1148,20 +1148,22 @@ A job whose process has died pauses before it runs again, so the others get thei
 
 ### claimed-priorities
 
-The only consumer of process_torrent claims jobs of every priority. Beside Go, a worker claims them up to the bound that is set, and no worker claims what it can't do.
+The sole live process_torrent worker can claim jobs of every priority. Beside Go the organic claim respects the configured bound. Only a live classifier can take work that needs TMDB or search.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/admission.rs`
 - **Programs:** `bitmagnet-processor`
 - **Ways around it:** none known
-- **Now:** L5. Proven for all settings and every priority. One function chooses the claim from the worker's settings, and one has its statement together with the bound.
-- **Evidence:** `harness bitmagnet_queue::admission::proofs::*`
-- **Proven:** The claim of the only consumer has no bound, also if one is set. With a live classifier it takes every payload (`harness bitmagnet_queue::admission::proofs::the_only_consumer_leaves_no_priority_out`); Beside Go a job is left out for its priority exactly if that is above the bound that is set (`harness bitmagnet_queue::admission::proofs::beside_go_the_bound_is_the_one_that_is_set`); A worker claims every payload only as the only consumer, and one that needs TMDB or the search only with a live classifier (`harness bitmagnet_queue::admission::proofs::a_worker_claims_only_what_it_can_do`)
-- **Refused:** 5 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
-- **Bounds:** None for the settings and the priority. An only consumer without a live classifier would claim only the jobs that need none, and nobody else would do the others. The program refuses to start like that: `validate_args` in `bitmagnet-process-torrent-worker.rs` takes `--sole` only with `--admit-organic`, that only with `--admit-flags-on`, and that only with a TMDB key. This is tested, not proven. Which payloads a statement takes is SQL and outside: tests on PostgreSQL compare it with what the worker accepts. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
-- **Missing:** A retry is claimed only when no new job is due, in Go as well. So it waits for as long as new ones keep coming, and nothing here says that it gets its turn. Images from before [#71](https://github.com/dashed/bitmagnet/pull/71) still have a bound as the only consumer.
-- **Architecture:** Done: the choice was in the worker, and the statement and its bound came from two functions.
-- **Way to L5:** Kani, for every value.
-- **Done when:** The harnesses run in CI, and each planted bug is refused.
+- **Now:** L1, L2, L3, L5. Kani proves the admission variant and priority restriction for every setting and signed priority. A refused payload with no decoded names reaches a final failure only as the sole consumer. Spock checks reachability through a guarded handoff. Both workers run on PostgreSQL. Spock and Everystate replay the same observations from two successive jobs.
+- **Specification:** `docs/dev/rust-rewrite/spec/queue_ownership.spock`, `docs/dev/rust-rewrite/spec/both_workers.spock`, `docs/dev/rust-rewrite/spec/priority_handoff/PriorityHandoff.tla`
+- **Evidence:** `model queue_ownership::guarded_rollout`, `model queue_ownership::bug_sole_has_a_priority_bound`, `model queue_ownership::bug_sole_has_a_priority_bound_strands_a_job`, `model both_workers::driven_handoff`, `model both_workers::bug_unguarded_handoff`, `driver both_workers::both_workers`, `driver both_workers::bug_high_priority_bound`, `driver both_workers::bug_short_lag`, `driver both_workers::sole_worker`, `driver both_workers::bug_not_sole`, `driver both_workers::handoff`, `driver both_workers::bug_worker_ignores_sole`, `driver both_workers::bug_go_ignores_off`, `harness bitmagnet_queue::admission::proofs::*`
+- **Evidence from elsewhere:** `generated priority_handoff`: job_parity starts drive-both-workers.sh. Its Go driver starts the Rust worker in worker_pg, where ProcessTorrentWorker chooses the claim through ProcessTorrentAdmission::of. The test observes locks and committed rows. The driver records which worker settled the job.
+- **Proven:** Sole settings never impose a priority bound. They select the Sole variant exactly when the classifier is live (`harness bitmagnet_queue::admission::proofs::the_only_consumer_leaves_no_priority_out`); Beside Go the claim choice excludes a priority exactly when the classifier is live and the priority exceeds a configured bound (`harness bitmagnet_queue::admission::proofs::beside_go_the_bound_is_the_one_that_is_set`); The admitted variant agrees with the live, sole and organic settings. Without a live classifier only FlagsOff is selected (`harness bitmagnet_queue::admission::proofs::a_worker_claims_only_what_it_can_do`); With no decoded names a refused payload ends in FailNow for a live sole worker and Abstain for every other setting (`harness bitmagnet_queue::admission::proofs::a_bad_payload_is_final_only_for_the_sole_worker`)
+- **Refused:** L2: 3 in the same campaigns; L3: 5 in the same campaigns; 7 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
+- **Bounds:** The payload proof starts with a refusal and no decoded names. It ends at the queue verdict. SQL, handler I/O, decoding and startup are outside the proof. A sole worker claims even unsupported payloads and fails them. With no live classifier the decision allows only flags off. At startup `--sole` requires `--admit-organic`, `--admit-flags-on` and a TMDB key. The rollout model has two jobs and five switches. Progress assumes fair service and eventual key repair. The 64 generated runs have at most one waiting job, a bound of 20 and a three-tick standby lag. Everystate replays those runs only. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
+- **Missing:** No ordering among competing jobs is checked by these generated runs. A retry can wait as long as new jobs keep coming. Images from before [#71](https://github.com/dashed/bitmagnet/pull/71) still have a bound as the only consumer.
+- **Architecture:** Each poll uses one admission for the claim, the handler and the exclusion after a refusal.
+- **Way to L5:** Kani checks admission and the verdict of an unreadable job. Spock checks the guarded switches and drives both workers. Ephyra varies signed priorities and how Go returns to active service.
+- **Done when:** The harnesses and handoff campaigns pass. A bound on the sole worker strands a job in the model. A high bound beside Go changes a real claim. Both readers refuse each altered observation at its first wrong step.
 - **Depends on:** [#50](https://github.com/dashed/bitmagnet/issues/50)
 
 ### job-settlement
@@ -1188,17 +1190,17 @@ A claimed job runs unless it is late, can't be counted, or its last claim was lo
 A commit whose reply is lost counts as unknown, never as done or as rolled back.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/bounded.rs`
-- **Programs:** `bitmagnet-processor`
+- **Programs:** `bitmagnet-processor`, `bitmagnet-dht-crawler-app`
 - **Choke points:** Semguard's rule [`save-outcome`](../../../bitmagnet-rs/.semguard/rules/save-outcome.dl); `\b(pool(\(\))?|connection)\s*\.begin(_with)?\(` only in `bitmagnet-blocking/src/deletion.rs`, `bitmagnet-commit-trace/src/observer.rs`, `bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-graphql/src/schema/torrent_tag_mutations.rs`
 - **Ways around it:** Everybody who begins a transaction with sqlx: the files under `only_in`. One of them is no program's: `observer.rs` is a tool for tests, and writes only to a test database that is thrown away.
-- **Now:** L1, L2. The drivers lose replies on the commits of the real `process_torrent` worker, and those of `crawler_save.spock` on the crawler's. Both take a lost reply as unknown. The crawler and the worker commit through this owner, the worker's claim too. Two tests of its own lose a reply too, `a_commit_without_an_answer_is_unknown` and `a_write_says_what_became_of_it`.
+- **Now:** L1, L2, L3. The worker and crawler drivers lose replies to real commits. Independent PostgreSQL sessions in `bounded_pg` check a confirmed write, a deferred constraint refusal, and both possible database states when no answer arrives. An expired deadline before sending gives a known rollback. The tests must catch reporting either confirmed outcome as unknown, as well as turning silence into either outcome.
 - **Specification:** `docs/dev/rust-rewrite/spec/lost_replies.spock`
-- **Evidence:** `model lost_replies::*`, `driver lost_replies::*`
+- **Evidence:** `model lost_replies::*`, `driver lost_replies::*`, `test bounded_pg::a_commit_gives_out_what_it_has_written`, `test bounded_pg::a_commit_that_fails_gives_out_the_error`, `test bounded_pg::a_commit_without_an_answer_is_unknown`, `test bounded_pg::a_commit_that_is_answered_with_unknown_is_unknown`, `test bounded_pg::without_a_commit_nothing_is_written`
 - **Evidence from elsewhere:** `driver crawler_save::*`: The real crawler loses replies on its commits here, and they go through this owner
 - **Runs too, and counts for no level:** `test worker_pg::lost_replies::*`
-- **Refused:** L2: 3 in the same campaigns; L3: 6 in the same campaigns
+- **Refused:** L2: 3 in the same campaigns; L3: 6 in the same campaigns; 4 bugs planted in the code by [`planted/transactions.toml`](spec/planted/transactions.toml), when somebody starts them
 - **Bounds:** Up to three faults in a history of the worker, and in one of the crawler. The crawler's writer for sources has cases on PostgreSQL, but no model.
-- **Missing:** For level 3, a run of the list `transactions` of `planted_bugs.py`, which has two bugs in this owner. And the other writers have to use it.
+- **Missing:** Several writers can still begin transactions outside this owner. The database, the driver and the network are outside the model.
 - **Architecture:** Each write goes through `Write`, whose commit has three answers and a time limit.
 - **Way to L4:** The list of files that begin a transaction gets shorter with each change, and CI keeps it from growing.
 - **Done when:** Only `bitmagnet-db` begins a transaction that writes.
@@ -1309,20 +1311,21 @@ What a user is told of a deletion, a tag, a reprocess or a purge is true, a refu
 
 The hash of a deleted torrent is in the filter once the deletion is reported, whoever else writes it and whatever is killed.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-blocking/src/filter.rs`, `bitmagnet-rs/crates/bitmagnet-bloom/src/partial.rs`
-- **Programs:** `bitmagnet-processor`, `bitmagnet-dht-crawler-app`, `bitmagnet-graphql`
-- **Choke points:** `lo_put\(\$1|UPDATE (public\.)?bloom_filters|INSERT INTO (public\.)?bloom_filters` only in `bitmagnet-blocking/src/filter.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-blocking/src/deletion.rs`, `bitmagnet-rs/crates/bitmagnet-blocking/src/seen.rs`, `bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs`, `bitmagnet-rs/crates/bitmagnet-blocking/src/filter.rs`, `bitmagnet-rs/crates/bitmagnet-bloom/src/partial.rs`
+- **Programs:** `bitmagnet-api`, `bitmagnet-processor`, `bitmagnet-dht-crawler-app`, `bitmagnet-graphql`
+- **Choke points:** Semguard's rule [`deletions`](../../../bitmagnet-rs/.semguard/rules/deletions.dl); `lo_put\(\$1|UPDATE (public\.)?bloom_filters|INSERT INTO (public\.)?bloom_filters` only in `bitmagnet-blocking/src/filter.rs`
 - **Ways around it:** Go has a buffer of its own, and loses what is in it when it is killed.
-- **Now:** L1, L2, L3. The transaction that deletes a torrent writes its hash to the filter after taking the torrent locks. Nothing waits in memory.
+- **Now:** L1, L2, L3. Every Rust caller hands over its transaction to delete torrents. Only the filter can give it back to commit. Dropping it rolls the deletion back.
 - **Specification:** `docs/dev/rust-rewrite/spec/blocked_hashes.spock`, `docs/dev/rust-rewrite/spec/deletion_locks.spock`, `docs/dev/rust-rewrite/spec/shared_filter.spock`, `docs/dev/rust-rewrite/spec/stable_filter.spock`
-- **Evidence:** `model blocked_hashes::*`, `model deletion_locks::*`, `model shared_filter::*`, `driver shared_filter::*`
-- **Runs too, and counts for no level:** `generated blocked_histories`
+- **Evidence:** `model blocked_hashes::*`, `model deletion_locks::*`, `model shared_filter::*`, `driver shared_filter::*`, `generated blocked_histories`, `test filter_pg::*`, `test save_pg::blocked::a_deletion_*`
+- **Evidence from elsewhere:** `test changes_pg::a_deletion_*`: The API router handles a user's deletion through `delete_seen` and the tests check the committed rows with another connection.
 - **Refused:** L2: 19 in the same campaigns; L3: 5 in the same campaigns
+- **About the controls:** The planted `delete-jobs` edit makes the filter report success without writing. `api-changes` omits the delete or its mark. `blocked-saves` skips the check for a concurrent save.
 - **Bounds:** The filter forgets on purpose, so a hash can leave it again after some thousand others. One or two of our processes beside one of Go, and a few hashes.
-- **Missing:** For level 4: inside `bitmagnet-blocking`, a deletion that blocks nothing still compiles. The direct request and the two paths that check their rows use the same deletion statement. A direct request also looks for concurrent saves before committing.
-- **Architecture:** The statement gives back what it has deleted, as a value that only the filter takes.
-- **Way to L4:** Types for the parameter.
-- **Done when:** A deletion that doesn't block does not compile.
+- **Missing:** Go can still lose a buffered hash. Rust types cannot establish that the filter writer put the right bits on disk.
+- **Architecture:** The private deletion statement returns a `Deleted` holding the transaction and the hashes. A direct request blocks even absent hashes and rechecks for concurrent saves. A checked request blocks only the rows it deletes.
+- **Way to L4:** The filter owns the transaction until it has applied the block. The two lock steps stay in order. Other writers would need the same guarantee.
+- **Done when:** Every writer commits the deletion and the filter update together. A caller that skips the filter cannot commit.
 - **Depends on:** [#34](https://github.com/dashed/bitmagnet/issues/34), [#101](https://github.com/dashed/bitmagnet/issues/101)
 
 ### filter-cells
@@ -1844,6 +1847,121 @@ A program takes all its settings at the start, or ends there and names one that 
 | **The frame of a program**<br>`bitmagnet-program/src/frame.rs` | A signal that is missed, a metrics server that keeps a program from ending, a stop without a limit | The DHT crawler, the DHT observer, the JSON API, Torznab, the batch worker and the three search services run in it. GraphQL, the export to Parquet and the `process_torrent` worker wait for a signal by themselves, without a limit for their stop. Found in:<br>`bitmagnet-common/src/serve.rs`<br>`bitmagnet-graphql/src/main.rs`<br>`bitmagnet-parquet/src/bin/bitmagnet-parquet.rs`<br>`bitmagnet-processor/src/bin/bitmagnet-process-torrent-worker.rs` | The `process_torrent` worker. Then one program out of all, see [#41](https://github.com/dashed/bitmagnet/issues/41), whose parts are the work of one frame. |
 | **The HTTP server of a program**<br>`bitmagnet-program/src/http.rs` | A client that keeps a connection by sending nothing, or keeps a program from ending. A server that spins if the process has no file descriptor left | The frame makes it, so its four programs have it. GraphQL calls `axum::serve`, which sets no limit for a request's head. Found in:<br>`bitmagnet-graphql/src/main.rs` | None. GraphQL keeps its gap, because it goes away with [#44](https://github.com/dashed/bitmagnet/issues/44). |
 | **A decision without I/O**<br>`bitmagnet-batch-plan/src/lib.rs` | A rule that only a test with a database can check | The batch planner, the routing tree, the decoder, the filter and the books of the crawler's stages are like this already. The books are a crate without the standard library, so they can't do I/O. | The same for what the worker does with each torrent, and for the follower's next window. Only such code can be proven. |
+
+## Crawler decisions to review
+
+CI looks for branches in modules of `bitmagnet-dht-crawler-app`. It uses names to estimate which modules the program uses. It fails if one has neither a row above that names this program nor a line here. `python3 -B docs/dev/rust-rewrite/spec/assurance.py decisions` lists them all, with their functions. A module with a row can still have a decision that the row is not about. Then it is here as well, if somebody has noticed it: CI can't tell.
+
+Still open:
+
+- `bitmagnet-common/src/accept.rs`: After which errors a server of the program goes on taking connections, and after how long: [#232](https://github.com/dashed/bitmagnet/issues/232).
+- `bitmagnet-common/src/backoff.rs`: How long the receive loop of the DHT waits after an error. `follower-wait` has proofs about the same function, for other programs: [#222](https://github.com/dashed/bitmagnet/issues/222).
+- `bitmagnet-common/src/metrics.rs`: Whether the metrics have an address of their own, and what a request there gets: [#232](https://github.com/dashed/bitmagnet/issues/232).
+- `bitmagnet-common/src/serve.rs`: Which addresses the program can have, before it starts anything: [#232](https://github.com/dashed/bitmagnet/issues/232).
+- `bitmagnet-common/src/signals.rs`: Which signals ask for a stop, and what a second one does: [#233](https://github.com/dashed/bitmagnet/issues/233).
+- `bitmagnet-db/src/config.rs`: Which settings of the database count if there are several: [#232](https://github.com/dashed/bitmagnet/issues/232).
+- `bitmagnet-db/src/goose.rs`: Whether the database has the migration that the program needs: [#232](https://github.com/dashed/bitmagnet/issues/232).
+- `bitmagnet-db/src/pauses.rs`: How long the crawler waits before asking the database again: [#231](https://github.com/dashed/bitmagnet/issues/231).
+- `bitmagnet-db/src/save_error.rs`: Whether an error means that a batch is refused, that the database is busy, or that nobody knows: [#231](https://github.com/dashed/bitmagnet/issues/231).
+- `bitmagnet-db/src/save_in_parts.rs`: In which parts a batch is tried again, how long the pauses are, and when nothing can be saved at all: [#231](https://github.com/dashed/bitmagnet/issues/231).
+- `bitmagnet-dht/src/announce_token.rs`: Which token a peer gets, and for which address it is good: [#221](https://github.com/dashed/bitmagnet/issues/221).
+- `bitmagnet-dht/src/dht_bootstrap_ping_producer.rs`: Which bootstrap nodes are asked, at which of their addresses, and when again: [#224](https://github.com/dashed/bitmagnet/issues/224).
+- `bitmagnet-dht/src/dht_crawler_target.rs`: When the crawler looks for another random ID: [#224](https://github.com/dashed/bitmagnet/issues/224).
+- `bitmagnet-dht/src/dht_discovered_node_find_worker.rs`: What an answer to `find_node` changes, and how the worker ends: [#224](https://github.com/dashed/bitmagnet/issues/224).
+- `bitmagnet-dht/src/dht_discovered_node_ping_worker.rs`: What an answer to a ping changes, and how the worker ends: [#224](https://github.com/dashed/bitmagnet/issues/224).
+- `bitmagnet-dht/src/dht_discovered_node_scheduler.rs`: To which of the workers a discovered node goes, and what is dropped if there is no room: [#224](https://github.com/dashed/bitmagnet/issues/224).
+- `bitmagnet-dht/src/dht_discovery.rs`: What happens with a discovered node if nobody has room for it: [#224](https://github.com/dashed/bitmagnet/issues/224).
+- `bitmagnet-dht/src/dht_dispatch.rs`: Which message is a query, and which reply belongs to which question: [#221](https://github.com/dashed/bitmagnet/issues/221).
+- `bitmagnet-dht/src/dht_info_hash_deduper.rs`: Which sampled hashes count as known already. That the cells of the filter are right is `filter-cells`: [#224](https://github.com/dashed/bitmagnet/issues/224).
+- `bitmagnet-dht/src/dht_oldest_node_find_producer.rs`: Which old nodes are asked for other nodes, and when: [#224](https://github.com/dashed/bitmagnet/issues/224).
+- `bitmagnet-dht/src/dht_oldest_node_ping_producer.rs`: Which old nodes are asked whether they are still there, and when: [#224](https://github.com/dashed/bitmagnet/issues/224).
+- `bitmagnet-dht/src/dht_responder.rs`: What each query is answered, and what it changes in the tables: [#221](https://github.com/dashed/bitmagnet/issues/221).
+- `bitmagnet-dht/src/dht_runtime.rs`: How a question to a node ends, and what is still waited for at the end: [#220](https://github.com/dashed/bitmagnet/issues/220).
+- `bitmagnet-dht/src/dht_runtime_health.rs`: When the DHT counts as working: [#232](https://github.com/dashed/bitmagnet/issues/232).
+- `bitmagnet-dht/src/dht_sample_infohashes_producer.rs`: Which nodes are asked for a sample of hashes, and when: [#224](https://github.com/dashed/bitmagnet/issues/224).
+- `bitmagnet-dht/src/krpc.rs`: Which fields a message has on the wire: [#221](https://github.com/dashed/bitmagnet/issues/221).
+- `bitmagnet-dht/src/ktable.rs`: Which command changes which of the tables, and which nodes a question to them gets: [#219](https://github.com/dashed/bitmagnet/issues/219).
+- `bitmagnet-dht/src/node_table.rs`: Which nodes are the closest ones, and under which address a node counts: [#219](https://github.com/dashed/bitmagnet/issues/219).
+- `bitmagnet-dht/src/not_asked.rs`: Which counters show questions that wait and questions that were refused: [#216](https://github.com/dashed/bitmagnet/issues/216).
+- `bitmagnet-dht/src/receive.rs`: Which packets are taken, and which errors of the socket are waited out: [#222](https://github.com/dashed/bitmagnet/issues/222).
+- `bitmagnet-dht/src/scrape.rs`: Which length a filter of a scrape has to have: [#218](https://github.com/dashed/bitmagnet/issues/218).
+- `bitmagnet-dht/src/tokio_ipv4_udp.rs`: Which errors of the socket are about one peer alone: [#222](https://github.com/dashed/bitmagnet/issues/222).
+- `bitmagnet-dht-crawler/src/app_config.rs`: Which settings the crawler takes, and what they come to: [#225](https://github.com/dashed/bitmagnet/issues/225).
+- `bitmagnet-dht-crawler/src/batch_write.rs`: How each batch result affects item counts and the hashes passed to the next stage. See [#231](https://github.com/dashed/bitmagnet/issues/231).
+- `bitmagnet-dht-crawler/src/blocked_torrents.rs`: Which hashes are taken out because they are blocked: [#226](https://github.com/dashed/bitmagnet/issues/226).
+- `bitmagnet-dht-crawler/src/downstream_composition.rs`: Which sizes of queues and stages are refused: [#225](https://github.com/dashed/bitmagnet/issues/225).
+- `bitmagnet-dht-crawler/src/get_peers.rs`: How the get-peers stage hands the chosen peers to the next stage and accounts for a stop. See [#227](https://github.com/dashed/bitmagnet/issues/227).
+- `bitmagnet-dht-crawler/src/lookup_end.rs`: Which result of a stage ends a lookup, and what the next lookup learns from it: [#216](https://github.com/dashed/bitmagnet/issues/216).
+- `bitmagnet-dht-crawler/src/node_query.rs`: How the caller applies the table update and offers the returned nodes when a queue fills or closes. See [#227](https://github.com/dashed/bitmagnet/issues/227).
+- `bitmagnet-dht-crawler/src/observe_info_hash.rs`: How the mode that saves nothing takes its hashes, and when it ends: [#232](https://github.com/dashed/bitmagnet/issues/232).
+- `bitmagnet-dht-crawler/src/observe_only_supervisor.rs`: In which order the mode that saves nothing starts and ends, and whether that end is a good one: [#232](https://github.com/dashed/bitmagnet/issues/232).
+- `bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs`: Which messages of a peer are taken, and when it is given up: [#228](https://github.com/dashed/bitmagnet/issues/228).
+- `bitmagnet-dht-crawler/src/persist_source.rs`: Which scrape for a hash supplies both counts and how the two filters become counts. See [#230](https://github.com/dashed/bitmagnet/issues/230).
+- `bitmagnet-dht-crawler/src/persist_torrent.rs`: Which rows a torrent gets, which of its files are left out, and which job: [#230](https://github.com/dashed/bitmagnet/issues/230).
+- `bitmagnet-dht-crawler/src/persist_torrent_worker.rs`: How the worker supplies positions for a v2 reply, keeps earlier pages after a failed lookup and hands on scrapes. See [#230](https://github.com/dashed/bitmagnet/issues/230).
+- `bitmagnet-dht-crawler/src/pg_save.rs`: What becomes of a batch after each answer of the database: [#231](https://github.com/dashed/bitmagnet/issues/231).
+- `bitmagnet-dht-crawler/src/pg_source_batch_writer.rs`: Which duplicate hashes or out-of-range counts cause rejection before a source write. See [#230](https://github.com/dashed/bitmagnet/issues/230).
+- `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`: Which torrent identities and file rows are refused before the writer starts a transaction. See [#230](https://github.com/dashed/bitmagnet/issues/230).
+- `bitmagnet-dht-crawler/src/pg_torrent_triage_lookup.rs`: What the database already has of a hash: [#226](https://github.com/dashed/bitmagnet/issues/226).
+- `bitmagnet-dht-crawler/src/pg_torrent_v2_lookup.rs`: Which v2 rows reach the worker and when a decoding error invalidates the reply. See [#230](https://github.com/dashed/bitmagnet/issues/230).
+- `bitmagnet-dht-crawler/src/questions.rs`: Which failures of a read the crawler retries, and which errors end the wait: [#216](https://github.com/dashed/bitmagnet/issues/216).
+- `bitmagnet-dht-crawler/src/rate_limited_meta_info_requester.rs`: Whether it is a peer's turn: [#223](https://github.com/dashed/bitmagnet/issues/223).
+- `bitmagnet-dht-crawler/src/refusals.rs`: Which counters record a refusal of metadata, and which reasons count together: [#216](https://github.com/dashed/bitmagnet/issues/216).
+- `bitmagnet-dht-crawler/src/scrape.rs`: How the scrape stage delivers counts to the source writer and accounts for a stop. See [#227](https://github.com/dashed/bitmagnet/issues/227).
+- `bitmagnet-dht-crawler/src/search.rs`: Whether nodes and peers are still asked after a stop: [#227](https://github.com/dashed/bitmagnet/issues/227).
+- `bitmagnet-dht-crawler/src/stage/books.rs`: Which call of the ledger belongs to what a stage does, and what is counted if a batch is dropped: [#38](https://github.com/dashed/bitmagnet/issues/38).
+- `bitmagnet-dht-crawler-app/src/app_config.rs`: Which deadlines for the stop are refused: [#232](https://github.com/dashed/bitmagnet/issues/232).
+- `bitmagnet-dht-crawler-app/src/http.rs`: When the crawler says that it is ready: [#232](https://github.com/dashed/bitmagnet/issues/232).
+- `bitmagnet-dht-crawler-app/src/process.rs`: How the crawler turns a shutdown snapshot into its exit result, see `program-end`: [#233](https://github.com/dashed/bitmagnet/issues/233).
+- `bitmagnet-metainfo/src/cost.rs`: How much of the memory limit an info takes, see `peer-memory`: [#38](https://github.com/dashed/bitmagnet/issues/38).
+- `bitmagnet-metainfo/src/info.rs`: How the parser selects names, files and lengths before the metadata rules use those values. The proof assumes decoded inputs. See [#216](https://github.com/dashed/bitmagnet/issues/216).
+- `bitmagnet-model/src/enums.rs`: Which kind of file a name stands for: [#230](https://github.com/dashed/bitmagnet/issues/230).
+- `bitmagnet-program/src/http.rs`: How long the last requests are still served: [#232](https://github.com/dashed/bitmagnet/issues/232).
+- `bitmagnet-program/src/lib.rs`: Which work the program will start under the given time limits, see `program-end`: [#233](https://github.com/dashed/bitmagnet/issues/233).
+- `bitmagnet-program/src/task.rs`: Whether a task of the frame ends before the deadline: [#233](https://github.com/dashed/bitmagnet/issues/233).
+- `bitmagnet-save-tries/src/lib.rs`: What follows after each try to save a part: the same again, half of it, or the end: [#231](https://github.com/dashed/bitmagnet/issues/231).
+- `bitmagnet-save-tries/src/maybe_saved.rs`: What a part counts as if an earlier try may have saved it: [#231](https://github.com/dashed/bitmagnet/issues/231).
+
+Modules outside the crawler’s decisions:
+
+- `bitmagnet-batch-plan/src/lib.rs`: Of the queue workers, see `batch-plan`. The crawler adds jobs and runs none.
+- `bitmagnet-common/src/go.rs`: Reads settings of other programs. The crawler has a reader of its own in `app_config.rs`.
+- `bitmagnet-common/src/lib.rs`: Sets up what is printed. Nothing is done because of it.
+- `bitmagnet-common/src/on_disk.rs`: For files on the disk. The crawler writes none.
+- `bitmagnet-common/src/seldom.rs`: How often a warning is printed. Nothing is done because of it.
+- `bitmagnet-common/src/settings.rs`: Other programs read arguments and variables here. The crawler calls `DhtCrawlerWriterAppConfig::parse`.
+- `bitmagnet-db/src/bounded/resting.rs`: The queue worker sets aside a claim transaction. The crawler claims no jobs.
+- `bitmagnet-db/src/changed.rs`: The workers ask for jobs from the rows changed by `Write`. The crawler saves through `pg_save.rs`.
+- `bitmagnet-db/src/racer.rs`: Reads with two statements, see `second-statement`. The crawler has no such read.
+- `bitmagnet-db/src/reader.rs`: The crawler uses ordinary reads here. Only the reader that can try a second statement uses `Snapshot::attempt`.
+- `bitmagnet-db/src/write.rs`: Transactions of the workers, see `lock-order`. The crawler doesn't save through it yet.
+- `bitmagnet-fts/src/lib.rs`: The text search of other programs. The crawler writes no search text.
+- `bitmagnet-fts/src/tokenizer.rs`: The text search of other programs. The crawler writes no search text.
+- `bitmagnet-job-plan/src/lib.rs`: A worker decides the outcome of a claimed job. The crawler only adds jobs.
+- `bitmagnet-lock-order/src/lib.rs`: Of the workers' transactions, see `lock-order`. The crawler doesn't save through it yet.
+- `bitmagnet-metainfo/src/short_text.rs`: Where a text in an error is cut. Nothing is done because of it.
+- `bitmagnet-model/src/blob.rs`: What can go one way or the other here is the reading of a list of files. The crawler only writes them.
+- `bitmagnet-model/src/info_hash.rs`: Reads a hash from text. The crawler gets its hashes as bytes.
+- `bitmagnet-model/src/torrent.rs`: Reads a torrent from the database. The crawler only writes them.
+- `bitmagnet-program/src/grpc.rs`: For programs that answer gRPC. The crawler has no such server.
+- `bitmagnet-program/src/measures.rs`: Puts the numbers of the work beside those of the process. Nothing is done because of them.
+- `bitmagnet-queue/src/admission.rs`: Workers decide whether to claim a job. The crawler claims none.
+- `bitmagnet-queue/src/backoff.rs`: Of the queue workers, see `backoff`. The crawler adds jobs and runs none.
+- `bitmagnet-queue/src/batch.rs`: A worker collects pages for a batch job. The crawler adds only `process_torrent` jobs.
+- `bitmagnet-queue/src/batch_handler.rs`: A worker plans a batch job. The crawler adds only `process_torrent` jobs.
+- `bitmagnet-queue/src/batch_pg.rs`: A worker reads a page for a batch job. The crawler adds only `process_torrent` jobs.
+- `bitmagnet-queue/src/claim.rs`: Of the queue workers, see `queue-one-owner`. The crawler adds jobs and runs none.
+- `bitmagnet-queue/src/cleanup/sweep.rs`: Of the queue workers, see `cleanup-sweep`. The crawler adds jobs and runs none.
+- `bitmagnet-queue/src/cleanup.rs`: Of the queue workers, see `queue-cleanup`. The crawler adds jobs and runs none.
+- `bitmagnet-queue/src/error_text.rs`: What is saved of an error of a job. The crawler adds jobs and runs none.
+- `bitmagnet-queue/src/job.rs`: How a status is written as text. The crawler's jobs all have the same one.
+- `bitmagnet-queue/src/message.rs`: What can go one way or the other here are the jobs for batches and for lists of files. The crawler adds neither.
+- `bitmagnet-queue/src/pause.rs`: A lost claim postpones a job. The crawler runs no jobs.
+- `bitmagnet-queue/src/pg.rs`: Reads the status of a job. The crawler adds jobs and reads none.
+- `bitmagnet-queue/src/settlement.rs`: Of the queue workers, see `job-settlement`. The crawler adds jobs and runs none.
+- `bitmagnet-queue/src/started.rs`: A worker records which claimed jobs it has started. The crawler claims none.
+- `bitmagnet-queue/src/worker.rs`: Of the queue workers, see `worker-loop`. The crawler adds jobs and runs none.
+- `bitmagnet-unchanged/src/lib.rs`: The classifier checks the versions of rows that it read. The crawler never writes a classification.
 
 ## Modules that no program uses
 

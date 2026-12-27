@@ -181,11 +181,11 @@ impl AbstainReason {
 
     /// Whether the process that abstains could never do better. A job is left alone
     /// for as long as the process runs then, and only for the cool-off otherwise.
-    const fn lasts(self, sole: bool) -> bool {
+    const fn lasts(self, consumer: Consumer) -> bool {
         match self {
             // The queue's only consumer abstains only when TMDB has refused its key,
             // and it has no other. Beside Go, any failure of a resolver ends here.
-            Self::Resolver => sole,
+            Self::Resolver => matches!(consumer, Consumer::Sole),
             Self::Payload
             | Self::Hint
             | Self::Ambiguous
@@ -714,10 +714,7 @@ impl ProcessTorrentWorker {
         admission: ProcessTorrentAdmission,
         notes: &JobNotes,
     ) -> JobVerdict {
-        let consumer = match admission {
-            ProcessTorrentAdmission::Sole => Consumer::Sole,
-            _ => Consumer::Shared,
-        };
+        let consumer = admission.consumer();
         let params = match read_payload(&job.payload, consumer) {
             Ok(params) => params,
             // Nobody can say which torrents it names.
@@ -727,7 +724,7 @@ impl ProcessTorrentWorker {
                     .verdict(job, &nothing, consumer, notes);
             }
         };
-        match self.write(job, &params, admission, consumer, notes).await {
+        match self.write(job, &params, admission, notes).await {
             Ok((ended, failures)) => {
                 let text = format!("{GO_HANDLER_ERROR_PREFIX}{failures}");
                 verdict_of(&ended, text, job_of)
@@ -743,9 +740,9 @@ impl ProcessTorrentWorker {
         job: &DequeuedJob,
         params: &'a ProcessTorrentParams,
         admission: ProcessTorrentAdmission,
-        consumer: Consumer,
         notes: &JobNotes,
     ) -> Result<(Plan<&'a ProcessTorrentParams>, WriterFailures), Stopped> {
+        let consumer = admission.consumer();
         let pool = self.store.pool();
         let asked = job_plan(params, job.priority);
         let plan = if self.materializer.is_live() {
@@ -894,10 +891,6 @@ impl ProcessTorrentWorker {
         recorded
     }
 
-    fn is_sole(&self) -> bool {
-        matches!(self.admission(), ProcessTorrentAdmission::Sole)
-    }
-
     /// Count and log how a poll ended.
     fn observe(&self, outcome: &Result<AdmittedConsumeOutcome, QueuePgError>, notes: &JobNotes) {
         match outcome {
@@ -1041,7 +1034,7 @@ impl QueueWork for Polls<'_> {
                 // It has just noted why, for this job and no other.
                 let reason = notes.refused.get().copied();
                 let reason = reason.unwrap_or(AbstainReason::Unsupported);
-                reason.lasts(self.worker.is_sole())
+                reason.lasts(self.admission.consumer())
             }
             RefusedBy::PostgreSql => {
                 let _ = notes.settle_refused.set(());
@@ -2113,12 +2106,13 @@ mod tests {
                 tokio::runtime::Handle::current(),
             );
             worker.materializer = Arc::new(live.expect("a live materializer"));
-            assert_eq!(worker.is_sole(), sole);
+            let consumer = worker.polls().admission.consumer();
+            assert_eq!(consumer == Consumer::Sole, sole);
             for (job, reason) in [
                 ("refused key", AbstainReason::Resolver),
                 ("locked filter", AbstainReason::Filter),
             ] {
-                assert!(worker.exclude(job, reason.lasts(sole)));
+                assert!(worker.exclude(job, reason.lasts(consumer)));
             }
             worker.excluded_ids()
         };
@@ -2126,7 +2120,10 @@ mod tests {
         assert!(excluded_after_the_cooloff(false).is_empty());
 
         let worker = idle_worker(Duration::from_secs(1));
-        assert!(worker.exclude("locked filter", AbstainReason::Filter.lasts(false)));
+        assert!(worker.exclude(
+            "locked filter",
+            AbstainReason::Filter.lasts(Consumer::Shared)
+        ));
         assert_eq!(worker.excluded_ids(), ["locked filter"]);
     }
 

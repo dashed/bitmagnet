@@ -83,6 +83,9 @@ func serveQueue(t *testing.T, db *gorm.DB, d queueDriver) {
 		var err error
 
 		switch request.Op {
+		case "read":
+			// Observe the committed rows and locks again without moving a retry.
+			return d.state()
 		case spockdrive.Reset:
 			err = d.reset()
 		case spockdrive.Step:

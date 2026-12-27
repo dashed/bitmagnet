@@ -587,6 +587,36 @@ async fn no_endpoint_can_take_longer_than_the_limit() {
 }
 
 #[tokio::test]
+async fn liveness_does_not_wait_for_dependencies() {
+    use futures::FutureExt as _;
+
+    // This server has no database and searches never finish.
+    let (api, search) = server(None);
+    for method in ["GET", "HEAD"] {
+        let request = Request::builder().method(method).uri("/livez");
+        let answer = api
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .now_or_never()
+            .expect("liveness must not wait for a dependency")
+            .unwrap();
+        assert_eq!(answer.status(), StatusCode::OK);
+        assert_eq!(answer.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(answer.headers()[header::CACHE_CONTROL], "no-store");
+        let body = to_bytes(answer.into_body(), 64).await.unwrap();
+        if method == "HEAD" {
+            assert!(body.is_empty());
+        } else {
+            assert_eq!(body.as_ref(), br#"{"status":"up"}"#);
+        }
+    }
+    let (status, _, answer) = post(api, "/livez", "{}").await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(answer["error"]["code"], "method_not_allowed");
+    assert!(search.queries.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn health_is_not_up_without_a_database() {
     let (router, _) = server(None);
     let request = Request::get("/api/health").body(Body::empty());
@@ -605,6 +635,29 @@ async fn health_is_not_up_without_a_database() {
         json!([{ "key": "http_server", "started": true }])
     );
     assert_eq!(health["readOnly"], true);
+}
+
+#[tokio::test]
+async fn local_health_shares_only_the_checks_and_workers_of_this_process() {
+    let (api, search) = server(None);
+    let request = Request::get("/api/health/local")
+        .body(Body::empty())
+        .unwrap();
+    let (status, _, body) = send(api.clone(), request).await;
+    assert_eq!(status, StatusCode::OK);
+    let check = &body["checks"][0];
+    assert!(matches!(check["status"].as_str(), Some("unknown" | "down")));
+    assert_eq!(
+        body,
+        json!({
+            "checks": [{"key":"postgres", "status":check["status"], "checkedAt":check["checkedAt"]}],
+            "workers": [{"key":"http_server", "started":true}]
+        })
+    );
+    let (status, _, error) = post(api, "/api/health/local", "{}").await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(error["error"]["code"], "method_not_allowed");
+    assert!(search.queries.lock().unwrap().is_empty());
 }
 
 /// "No such torrent" and "no files" would be wrong here: nobody has looked.

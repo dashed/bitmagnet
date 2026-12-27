@@ -17,11 +17,15 @@ use bitmagnet_program::{run, Ended, Program, Start, StopLimit, Work};
 use bitmagnet_service::catalog::Catalog;
 use bitmagnet_service::health::{Health, HealthConfig};
 use bitmagnet_service::{Changes, PathsearchMetrics, Service, Settings};
-use clap::{Parser, Subcommand};
+use clap::Parser;
 
 /// `bitmagnet-api` — the JSON API of the web app.
 #[derive(Debug, Parser)]
-#[command(name = "bitmagnet-api", about = "The JSON API of the web app")]
+#[command(
+    name = "bitmagnet-api",
+    about = "The JSON API of the web app",
+    after_help = "Use --version or -v alone to print the version reported by /api/version."
+)]
 struct Args {
     #[command(subcommand)]
     command: Option<Command>,
@@ -30,10 +34,18 @@ struct Args {
     serve: Serve,
 }
 
-#[derive(Debug, Subcommand)]
+#[derive(Debug, Parser)]
 enum Command {
     /// Print the OpenAPI description, and do nothing else.
     Describe,
+}
+
+impl Command {
+    fn print(self) -> Ended {
+        match self {
+            Self::Describe => Ended::after_printing(&format!("{:#}", Api::new().description())),
+        }
+    }
 }
 
 #[derive(Debug, clap::Args)]
@@ -56,6 +68,15 @@ struct Serve {
     /// Other servers to ask how they are, by the address of their GraphQL, with commas between them.
     #[arg(long, env = "HEALTH_PEER_GRAPHQL_URLS", value_delimiter = ',')]
     health_peers: Vec<String>,
+
+    /// Other servers' local JSON snapshots, separated by commas. Leave empty to ask none.
+    #[arg(
+        long,
+        env = "HEALTH_PEER_JSON_URLS",
+        default_value = "",
+        hide_env_values = true
+    )]
+    health_peer_json_urls: String,
 
     /// How long each of them has to answer. All are asked at once.
     #[arg(
@@ -145,13 +166,32 @@ const CHANGES_AT_ONCE: u32 = 4;
 /// PostgreSQL has to answer in this time.
 const START_WITHIN: Duration = Duration::from_secs(30);
 
+fn reported_version() -> String {
+    std::env::var("BITMAGNET_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned())
+}
+
 fn main() -> Result<Ended> {
-    let Args { command, serve } = Args::parse();
-    let api = Api::new();
-    if let Some(Command::Describe) = command {
-        return Ok(Ended::after_printing(&format!("{:#}", api.description())));
+    // Neither standalone command needs a valid server configuration.
+    let args: Vec<_> = std::env::args_os().collect();
+    if let [_, flag] = args.as_slice() {
+        if flag == "--version" || flag == "-v" {
+            return Ok(Ended::after_printing(&format!(
+                "bitmagnet-api version {}",
+                reported_version()
+            )));
+        }
+        if let Ok(command) = Command::try_parse_from(&args) {
+            return Ok(command.print());
+        }
     }
 
+    // Explicit server options before a subcommand must still be checked.
+    let Args { command, serve } = Args::parse_from(args);
+    if let Some(command) = command {
+        return Ok(command.print());
+    }
+
+    let api = Api::new();
     bitmagnet_common::init_tracing();
     let program = Program {
         name: "bitmagnet-api",
@@ -167,6 +207,7 @@ async fn answer(api: Api, serve: Serve, start: &mut Start) -> Result<Work> {
     let expected = serve.expected_goose_version.context(
         "set BITMAGNET_API_EXPECTED_GOOSE_VERSION to the version of the schema that the database has",
     )?;
+    let peers = bitmagnet_api::json_peers(&serve.health_peer_json_urls)?;
     let react = serve.react.routes(start).await?;
     let database = DbConfig::from_compatible_env()?;
     let pool = bitmagnet_db::connect(&database)
@@ -201,8 +242,6 @@ async fn answer(api: Api, serve: Serve, start: &mut Start) -> Result<Work> {
         }
         None => api,
     };
-    let version =
-        std::env::var("BITMAGNET_VERSION").unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned());
     let health = Health::start(
         pool.clone(),
         HealthConfig {
@@ -210,13 +249,14 @@ async fn answer(api: Api, serve: Serve, start: &mut Start) -> Result<Work> {
             peer_limit: serve.health_peer_limit,
             ..HealthConfig::default()
         },
-    );
+    )
+    .with_local_peers(peers);
     let router = api.serve(Server {
         search: Arc::new(searches),
         catalog: Catalog::new(pool, search_limit),
         changes,
         health,
-        version,
+        version: reported_version(),
         time_limit: serve.time_limit,
     });
     let router = match react {

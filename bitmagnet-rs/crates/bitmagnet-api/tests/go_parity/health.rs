@@ -8,6 +8,8 @@ use serde_json::{json, Value};
 
 use crate::Sides;
 
+mod peers;
+
 const HEALTH: &str = "{
   health { status checks { key status timestamp error } }
   workers { listAll { workers { key started } } }
@@ -17,6 +19,10 @@ const HEALTH: &str = "{
 #[ignore = "needs BITMAGNET_GO_SERVER and BITMAGNET_SEARCH_TEST_DATABASE_URL"]
 fn it_passes_on_what_go_says() {
     let sides = Sides::start("health").expect("start both servers");
+    sides
+        .runtime
+        .block_on(liveness(&sides))
+        .expect("both answer GET /livez");
     let (go, rust) = sides
         .runtime
         .block_on(both(&sides))
@@ -47,6 +53,38 @@ fn it_passes_on_what_go_says() {
         workers.filter(move |worker| worker["started"] == started)
     };
     assert!(started(true).count() > 0 && started(false).count() > 0);
+    sides
+        .runtime
+        .block_on(peers::compare(&sides, &go))
+        .expect("health peers");
+}
+
+/// Ask both listeners directly, without following a redirect or using a proxy.
+async fn liveness(sides: &Sides) -> Result<()> {
+    use reqwest::header;
+
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    let (go, rust) = sides.servers().addresses();
+    for (address, content, cache) in [
+        (go, "application/json; charset=utf-8", "no-cache"),
+        (rust, "application/json", "no-store"),
+    ] {
+        let answer = http.get(format!("http://{address}/livez")).send().await?;
+        assert_eq!(answer.status(), reqwest::StatusCode::OK);
+        let headers = answer.headers();
+        assert_eq!(headers[header::CONTENT_TYPE], content);
+        assert_eq!(headers[header::CACHE_CONTROL], cache);
+        if address == go {
+            assert_eq!(headers[header::PRAGMA], "no-cache");
+            assert_eq!(headers[header::EXPIRES], "Thu, 01 Jan 1970 00:00:00 GMT");
+        }
+        assert_eq!(answer.json::<Value>().await?, json!({ "status": "up" }));
+    }
+    Ok(())
 }
 
 /// What both say while Go says the same before and after, once Go has asked PostgreSQL.

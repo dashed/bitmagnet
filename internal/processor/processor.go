@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
+	"maps"
 	"sync"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/blocking"
@@ -93,13 +95,10 @@ func (c processor) Process(ctx context.Context, params MessageParams) error {
 		mtx                sync.Mutex
 		wg                 sync.WaitGroup
 		errs               []error
-		idsToDelete        []string
 		infoHashesToDelete []protocol.ID
 	)
 
-	tcs := make([]model.TorrentContent, 0, len(searchResult.Torrents))
-
-	tagsToAdd := make(map[protocol.ID]map[string]struct{})
+	saves := make([]replacement, 0, len(searchResult.Torrents))
 
 	failedHashes := make([]protocol.ID, 0, len(searchResult.MissingInfoHashes))
 	failedHashes = append(failedHashes, searchResult.MissingInfoHashes...)
@@ -164,20 +163,7 @@ func (c processor) Process(ctx context.Context, params MessageParams) error {
 					errs = append(errs, classifyErr)
 				}
 			} else {
-				torrentContent := newTorrentContent(torrent, cl)
-
-				tcID := torrentContent.InferID()
-				for id := range thisDeleteIDs {
-					if id != tcID {
-						idsToDelete = append(idsToDelete, id)
-					}
-				}
-
-				tcs = append(tcs, torrentContent)
-
-				if len(cl.Tags) > 0 {
-					tagsToAdd[torrent.InfoHash] = cl.Tags
-				}
+				saves = append(saves, newReplacement(torrent, cl, maps.Keys(thisDeleteIDs)))
 			}
 		}(torrent)
 	}
@@ -185,7 +171,7 @@ func (c processor) Process(ctx context.Context, params MessageParams) error {
 	wg.Wait()
 
 	if len(failedHashes) > 0 {
-		if len(tcs) == 0 {
+		if len(saves) == 0 {
 			return errors.Join(errs...)
 		}
 
@@ -206,16 +192,34 @@ func (c processor) Process(ctx context.Context, params MessageParams) error {
 		}
 	}
 
-	if len(tcs) == 0 {
+	if len(saves) == 0 {
 		return nil
 	}
 
-	return c.persist(ctx, persistPayload{
-		torrentContents:  tcs,
-		deleteIDs:        idsToDelete,
-		deleteInfoHashes: infoHashesToDelete,
-		addTags:          tagsToAdd,
-	})
+	return c.persist(ctx, persistPayload{saves: saves, deleteInfoHashes: infoHashesToDelete})
+}
+
+// A successful classification replaces associations for one torrent. Keep its
+// edits with the row until the transaction chooses the rows to write.
+type replacement struct {
+	content   model.TorrentContent
+	deleteIDs []string
+	tags      map[string]struct{}
+}
+
+// The live processor snapshots the IDs before classification. A tape supplies
+// them separately because they are absent from the recorded classifier input.
+func newReplacement(t model.Torrent, result classification.Result, previous iter.Seq[string]) replacement {
+	content := newTorrentContent(t, result)
+	keep := content.InferID()
+	var obsolete []string
+	for id := range previous {
+		if id != keep {
+			obsolete = append(obsolete, id)
+		}
+	}
+
+	return replacement{content: content, deleteIDs: obsolete, tags: result.Tags}
 }
 
 func newTorrentContent(t model.Torrent, c classification.Result) model.TorrentContent {

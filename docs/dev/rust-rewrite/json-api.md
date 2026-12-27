@@ -27,7 +27,7 @@ The 12 queries are in `webui-react/src/graphql/operations/`. The Rust files are 
 | `FileSearch`           | search page, "files" mode                        | `schema/search_resolvers.rs`: the path index, or the `filesearch` service                                                                | `POST /api/files/search`                                     |
 | `PathTypeahead`        | search page, "paths" mode                        | `schema/search_resolvers.rs`: suggest, the path index, or the `filesearch` service, in this order                                        | `GET /api/paths`                                             |
 | `CollapsePaths`        | search page, "paths" mode                        | `schema/search_resolvers.rs`: the path index only                                                                                        | `POST /api/paths/collapse`                                   |
-| `HealthCheck` | dashboard, health page | `health.rs` in `bitmagnet-service`, for both APIs: PostgreSQL, this process, and other servers that it asks over GraphQL | `GET /api/health` |
+| `HealthCheck` | dashboard, health page | `health.rs` in `bitmagnet-service` combines PostgreSQL, this process and GraphQL peers. The JSON API can also ask JSON peers. | `GET /api/health` |
 | `Version`              | every page                                       | `schema/roots.rs`                                                                                                                        | `GET /api/version`                                           |
 
 Not in the answer of the Rust GraphQL server to `TorrentDetail`, but in that of the JSON API: `releaseDate`, `attributes`, `collections` and
@@ -57,7 +57,7 @@ A request names from 1 to 100 torrents, as many as a page of the app can have. O
 | ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------- | --------------------------------------------------------------------- |
 | the Angular app (`webui/src/environments`)                                     | the 8 queries of `graphql/queries` and the 7 mutations of `graphql/mutations` | it stays on Go, and goes with it                                      |
 | Go's health check (`internal/gql/resolvers/health_peer.go`)                    | health and workers, to the addresses in `peer_graphql_urls`                   | a Rust process in that list needs `/graphql`, or Go needs another way |
-| Rust's health check (`bitmagnet-service/src/health.rs`)                        | the same                                                                      | the same, while it asks a Go process                                  |
+| Rust's health check (`bitmagnet-service/src/health.rs`)                        | the same                                                                      | The Rust JSON API can ask for [local JSON snapshots](#what-a-server-says-about-its-health). The Rust GraphQL server still asks over GraphQL. |
 | Go's shadow gate (`internal/search/graphqlshadow`), off by default             | a copy of the torrent searches that it answered, to a Rust server             | goes with the Rust GraphQL server, with its alert rules               |
 | the memory benchmark (`bench/graphql-rss`)                                     | searches, to the Rust GraphQL image                                           | goes with the image, or moves to the JSON API                         |
 | Go tests (`internal/gql`)                                                      | requests to the handler                                                       | stay with Go                                                          |
@@ -101,15 +101,27 @@ request. A statement that takes too long still gives 504 `timed_out`. A lost rep
 still gives 504 `outcome_unknown` because the change may already have taken effect.
 
 `openapi.json` in the crate describes all of it. It is made from the Rust types, and a test fails if
-it is not up to date, or if a list, text or number of a request has no bound:
+it is not up to date, or if a list, text or number of a request has no bound. Run `describe` on
+its own to print the description even when the server settings are invalid.
 
 ```sh
 cargo run -p bitmagnet-api -- describe > crates/bitmagnet-api/openapi.json
 ```
 
+Run `bitmagnet-api --version` or `bitmagnet-api -v` on its own to print the version without
+starting a server or checking its settings. Like `GET /api/version`, it reports
+`BITMAGNET_VERSION` when set to a UTF-8 string, including an empty one, and otherwise the
+crate's version. This command cannot tell you whether a server is ready.
+
 The server starts only if its database has the schema that `BITMAGNET_API_EXPECTED_GOOSE_VERSION`
 names, as the number of the newest migration, and it answers nothing before that. So `/api/version`
 says that a server is ready, and it asks no database for that. It never migrates one.
+
+`GET /livez` on this same listener asks only whether the process can answer. Like Go it returns
+HTTP 200 and `{"status":"up"}`, even when `GET /api/health` reports a failed dependency. The request
+makes no database or peer check. Go sends `application/json; charset=utf-8` and `Cache-Control: no-cache`.
+The Rust API uses its usual `application/json` and `Cache-Control: no-store`. This path is at the root,
+outside `/api/`. A proxy that forwards only `/api/` leaves it out. Go still serves `/status`.
 
 With `BITMAGNET_METRICS_ADDR`, `/metrics` there has `bitmagnet_api_request_duration_seconds`: how many
 requests each path had, how long they took, and the status of their answers. `gone` stands for a
@@ -157,8 +169,27 @@ Keep Go under the same host for `/`, `/webui` and `/graphql`. The built page ask
 With `WEBUI_JSON_OPERATIONS` it selects individual operations as described in the
 [React app guide](../../../webui-react/README.md#which-api-the-app-uses). The list alone never
 mounts the app. A name the browser does not know selects nothing and gives a console warning.
-To return to Go, serve its app again and keep assets for open tabs available while they reload.
-Remove the directory setting and restart the API to withdraw its copy.
+
+### Checking a return to Go
+
+Go needs to serve `/graphql` and [a React build](../../../webui-react/embed.go) at `/app/`
+with the `webuireact` build tag. Keep old assets available while open tabs reload. A page
+served by Go can still select JSON. For a full return to GraphQL, Go's effective `webui.json_operations`
+must be empty. An explicit empty `WEBUI_JSON_OPERATIONS` wins over
+[a list in a file](01-go-inventory.md#19-config-internalconfig). Removing the variable alone
+can expose that list again.
+
+1. End any [browser trial](../../../webui-react/README.md#which-api-the-app-uses) and reload each tab.
+   A new tab shares the browser override. Check that the `bitmagnet-api` meta tag says exactly `graphql`.
+2. On a test instance, open a [torrent with several files](../../../webui-react/src/test/requests.test.tsx).
+   Check that the page shows the files and that `TorrentDetail` and `TorrentFiles` both went to
+   `POST /graphql`. The `Version` query can already use Go during a mixed trial.
+3. Use reads only. If a batch reply was lost, check its outcome before requesting more work.
+   Another click creates a new request. Neither Go's GraphQL mutation nor its `reprocess` command
+   reuses the JSON request's `requestId`.
+
+Once Go serves the app again, remove `BITMAGNET_API_REACT_DIR` and restart the API to withdraw
+its copy.
 
 ## Importing a file
 
@@ -278,8 +309,14 @@ These reads change nothing, so there is no Spock model of them.
 
 `Health` in `bitmagnet-service` asks PostgreSQL every 30 seconds, and gives it 5 seconds for an answer.
 A request for the health does not wait for PostgreSQL. It gets what the last check said, and the time of
-that check. Other servers (`HEALTH_PEER_GRAPHQL_URLS`) are asked for each request, all at once, and each
-has 1.5 seconds.
+that check. Each request to `GET /api/health` asks the configured peers concurrently. Each peer
+has its own timer, set by `HEALTH_PEER_TIMEOUT` for both GraphQL and JSON. The default is
+1.5 seconds. Zero also selects the default.
+
+The whole request has a separate limit, `BITMAGNET_API_TIME_LIMIT` (22 seconds by default).
+Keep the peer timeout shorter to leave time for the rest of the request. If the whole request
+times out first, the caller gets HTTP 504 `timed_out`. Otherwise the report uses HTTP 200
+even when a check is down.
 
 - What PostgreSQL said more than 40 seconds ago is not known any more, and the status is `unknown`. So
   a check that hangs, or a task that has ended, can't look like a database that is up.
@@ -290,6 +327,29 @@ has 1.5 seconds.
 `spec/health.spock` has this as a model, and its [driver](spec/README.md#driving-the-real-health-check)
 compares the code with it. The Rust GraphQL server uses the same code. Before, it asked one server after
 the other, and an `up` that was heard once counted for ever.
+
+A Rust API can also ask other JSON servers. Set `HEALTH_PEER_JSON_URLS` to a comma-separated
+list of up to 32 complete HTTP or HTTPS addresses ending at `/api/health/local`. Leave it empty
+to ask none. An invalid address, credentials, query, fragment or other path prevents startup.
+The original `HEALTH_PEER_GRAPHQL_URLS` list works alone or alongside it. A worker runs if
+any server reports it running. The report's `readOnly` describes whether this API refuses
+changes from the web app. Peer settings and the separate import role have no effect on it.
+
+`GET /api/health/local` reports only this process's checks and workers. It reads the same
+PostgreSQL check as the dashboard, including the rule for an old answer. It never asks a peer
+or includes error messages. This keeps mutual subscriptions to one hop. Checks and workers each
+need distinct keys made of ASCII letters, digits, dots, hyphens or underscores. An `up` check needs
+a timestamp. The client refuses redirects, snapshots over 64 KiB, empty snapshots and
+malformed replies. A silent or invalid JSON peer makes `status_peer` down and is identified by
+its position, starting at 1.
+
+To stop asking JSON peers, clear `HEALTH_PEER_JSON_URLS` and restart. The GraphQL list stays
+in effect. The local endpoint remains available even with neither list set. Before rolling a
+server back to a version without that endpoint, remove it from the JSON lists of other servers
+and restart those clients.
+
+The existing model and driver exercise the deadline and merge through the original GraphQL
+client. The Go comparison in `go_parity/health.rs` also exercises JSON peers and both transports together.
 
 ## How the API changes something
 
@@ -328,11 +388,11 @@ only then has an answer. So:
   `bitmagnet_changes_started_again_total` counts both. Its `circle` has to stay at 0 once Go writes nothing
   any more.
 
-A server changes something only if `BITMAGNET_API_CHANGES_POSTGRES_DSN` names a role for it. That role
+Only a server with `BITMAGNET_API_CHANGES_POSTGRES_DSN` can make these web app changes. That role
 needs the rights in `testdata/roles/api_changes.sql`, and the tests run with these and no others. The
-database behind it must have the expected schema as well, or the server doesn't start. Without the
-setting, the server says so once as it starts, and every change is refused with `read_only`. There is one
-place for that, and no endpoint can pass it by: a server that only reads has nothing that could write.
+database behind it must have the expected schema as well, or the server doesn't start. Without this
+setting, `Change` refuses these operations with `read_only`. The server logs that it only reads
+at startup when neither this role nor the [import role](#importing-a-file) is set.
 
 `BITMAGNET_API_CHANGE_TIME_LIMIT` is 10 seconds by default.
 

@@ -12,6 +12,7 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/app/appfx"
 	"github.com/bitmagnet-io/bitmagnet/internal/config/configfx"
 	"github.com/bitmagnet-io/bitmagnet/internal/validation/validationfx"
+	"github.com/bitmagnet-io/bitmagnet/internal/webui"
 	"github.com/bitmagnet-io/bitmagnet/internal/worker"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v2"
@@ -25,6 +26,7 @@ func TestGoAppContract(t *testing.T) {
 	if flag.Arg(0) == child {
 		t.Run("registrations", checkRegistrations)
 		t.Run("settings", checkSettings)
+		t.Run("operations", checkOperations)
 		return
 	}
 
@@ -36,6 +38,7 @@ func TestGoAppContract(t *testing.T) {
 		"config.yml":               "probe:\n  local: 2\n  first: 2\n",
 		"first.yml":                "probe:\n  first: 3\n  second: 3\n",
 		"second.yml":               "probe:\n  second: 4\n  value: 4\n",
+		"webui.yml":                "webui:\n  json_operations: torrent,torrentFiles\n",
 		"broken.yml":               "probe: [",
 	} {
 		require.NoError(t, os.WriteFile(filepath.Join(home, file), []byte(data), 0o600))
@@ -56,6 +59,7 @@ func TestGoAppContract(t *testing.T) {
 	require.NoError(t, err, "%s", out)
 	require.Contains(t, string(out), "--- PASS: "+t.Name()+"/registrations ")
 	require.Contains(t, string(out), "--- PASS: "+t.Name()+"/settings ")
+	require.Contains(t, string(out), "--- PASS: "+t.Name()+"/operations ")
 }
 
 // Ask the production graph for its registrations without starting a command or worker.
@@ -132,4 +136,36 @@ func checkSettings(t *testing.T) {
 	t.Setenv("PROBE_VALUE", "bad")
 	_, err = load()
 	require.ErrorContains(t, err, "PROBE_VALUE")
+}
+
+// A file can keep a JSON selection after an environment override is removed.
+// Give the real setting an absent, an empty and then a nonempty override.
+func checkOperations(t *testing.T) {
+	t.Helper()
+	t.Setenv("EXTRA_CONFIG_FILES", "webui.yml")
+	read := func() string {
+		t.Helper()
+		var page webui.Config
+		app := fx.New(
+			fx.NopLogger, configfx.New(), validationfx.New(),
+			configfx.NewConfigModule[webui.Config]("webui", webui.NewDefaultConfig()),
+			fx.Populate(&page),
+		)
+		if app.Err() != nil {
+			t.Fatal("could not load the test web UI settings")
+		}
+		return page.JSONOperations
+	}
+
+	if read() != "torrent,torrentFiles" {
+		t.Fatal("missing override must leave the file selection")
+	}
+	t.Setenv("WEBUI_JSON_OPERATIONS", "")
+	if read() != "" {
+		t.Fatal("empty override must clear the file selection")
+	}
+	t.Setenv("WEBUI_JSON_OPERATIONS", "version")
+	if read() != "version" {
+		t.Fatal("nonempty override must replace the file selection")
+	}
 }

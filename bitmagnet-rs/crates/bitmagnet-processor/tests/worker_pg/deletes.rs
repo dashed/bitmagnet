@@ -23,9 +23,9 @@ pub(super) struct Left {
     torrent: bool,
     pub(super) associations: i64,
     /// Its row in `deleted_torrents`, which the search index follows.
-    audited: bool,
+    pub(super) audited: bool,
     /// Whether its hash is, which the crawler asks.
-    blocked: bool,
+    pub(super) blocked: bool,
 }
 
 pub(super) const DELETED: Left = Left {

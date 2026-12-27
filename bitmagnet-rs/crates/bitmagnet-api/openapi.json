@@ -402,6 +402,33 @@
         }
       }
     },
+    "/api/health/local": {
+      "get": {
+        "summary": "The checks and workers of this process alone.",
+        "responses": {
+          "200": {
+            "description": "The answer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocalHealth"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Why there is none.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/torrents/tags": {
       "post": {
         "summary": "Adds tags to torrents, takes some away, or replaces them.",
@@ -597,6 +624,33 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Version"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Why there is none.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorAnswer"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/livez": {
+      "get": {
+        "summary": "Whether this process can answer without checking its dependencies.",
+        "responses": {
+          "200": {
+            "description": "The answer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Liveness"
                 }
               }
             }
@@ -3300,6 +3354,51 @@
           "started"
         ]
       },
+      "LocalHealth": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LocalCheck"
+            }
+          },
+          "workers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Worker"
+            }
+          }
+        },
+        "required": [
+          "checks",
+          "workers"
+        ],
+        "description": "A peer cannot forward the checker's diagnostics or an aggregate answer."
+      },
+      "LocalCheck": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/HealthStatus"
+          },
+          "checkedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "key",
+          "status"
+        ]
+      },
       "ChangeTagsRequest": {
         "type": "object",
         "additionalProperties": false,
@@ -3687,6 +3786,22 @@
           "version"
         ],
         "description": "The version of this server."
+      },
+      "Liveness": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "status": {
+                "type": "string",
+                "const": "up"
+              }
+            },
+            "required": [
+              "status"
+            ]
+          }
+        ]
       }
     }
   }

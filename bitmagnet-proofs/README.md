@@ -44,6 +44,40 @@ with the list. It fails on any axiom besides `propext`, `Classical.choice` and `
 lemma or the translation. So it fails on `sorry`, on `native_decide`, and on a function that Aeneas could only
 name and not translate.
 
+### Optional comparison with SLean
+
+CI uses official Lean 4.36.0. In [one comparison](https://github.com/dashed/bitmagnet/actions/runs/52087281220/job/161057556410)
+SLean 1.12.0 could not reuse the prepared Aeneas build. After a rebuild from the pinned source,
+[SLean](https://github.com/dashed/bitmagnet/actions/runs/52089241283/job/161063843300) and
+[official Lean](https://github.com/dashed/bitmagnet/actions/runs/52087752420/job/161059151436) reported
+the same 168 promise names and axiom lists on [the revision in #531](https://github.com/dashed/bitmagnet/commit/6175a89e9d030e87c4c114283dc95f15082f0f95).
+For each of 228 changes to the Rust code, the same proofs failed.
+
+Use a separate fresh copy of the repository. Start in `bitmagnet-proofs` with official Lean 4.36.0 on
+`PATH`. Set `SLEAN` to the absolute installation directory of the verified
+[Linux x86_64 release](https://github.com/vjeux/slean/releases/tag/v4.36.0-slean.1.12.0).
+
+```sh
+(
+  set -eu
+  test ! -e .lake
+  ./tools.sh translator
+  ./translate.sh --check
+  ./tools.sh libraries
+  unset CI REPOSITORY
+  export PATH="$SLEAN/bin:$PATH" LAKE="$SLEAN/bin/lake"
+  test "$(command -v lake)" = "$LAKE"
+  test "$(lake env lean --print-prefix)" = "$SLEAN"
+  mv .lake/packages/aeneas/backends/lean/.lake/build .lake/aeneas-official
+  timeout -k 30s 26m lake build Aeneas
+  lake build --no-build Aeneas
+  ../docs/dev/rust-rewrite/spec/campaigns.py proofs
+  ../docs/dev/rust-rewrite/spec/proof_controls.py NodeAnswers
+)
+```
+
+The last command checks the five changed versions of `NodeAnswers`. Omit `NodeAnswers` to run every group.
+
 ### Adding a crate
 
 1. The code goes into a small crate of its own, without dependencies, I/O or a clock. Other crates wrap it. See

@@ -55,3 +55,35 @@ fn a_worker_claims_only_what_it_can_do() {
     }
     kani::cover!(worker.live && !worker.sole && worker.organic_max_priority.is_none());
 }
+
+/// If decoding fails there are no names to split apart. With any settings
+/// and any job priority follow that refusal to the verdict given to the queue.
+#[kani::proof]
+#[kani::unwind(3)]
+fn a_bad_payload_is_final_only_for_the_sole_worker() {
+    use bitmagnet_job_plan::{Job, Refusal, Stop};
+
+    use crate::{verdict_of, JobVerdict};
+
+    let worker: Abilities = kani::any();
+    let priority: i32 = kani::any();
+    let admission = ProcessTorrentAdmission::of(worker);
+    let refused = Stop::Refused(Refusal::Payload);
+    let plan = Job::new(&[], priority, ()).stopped(refused, admission.consumer());
+    let verdict = verdict_of(&plan, String::new(), |_, _| Err("no child"));
+    if worker.live && worker.sole {
+        assert!(
+            matches!(verdict, JobVerdict::FailNow(_)),
+            "sole must fail the payload"
+        );
+    } else {
+        assert!(
+            matches!(verdict, JobVerdict::Abstain(_)),
+            "shared must leave the payload"
+        );
+    }
+    kani::cover!(matches!(admission, ProcessTorrentAdmission::Sole) && priority == i32::MAX);
+    kani::cover!(matches!(admission, ProcessTorrentAdmission::FlagsOff) && worker.sole);
+    kani::cover!(matches!(admission, ProcessTorrentAdmission::FlagsOffOrOn));
+    kani::cover!(matches!(admission, ProcessTorrentAdmission::Organic { .. }));
+}

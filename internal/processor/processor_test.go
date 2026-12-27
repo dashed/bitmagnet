@@ -117,13 +117,12 @@ func TestIndexBatchIndexesBlobHydratedFiles(t *testing.T) {
 
 	f := &fakeSearchIndexer{}
 	c := processor{searchIndexer: f}
-	c.indexBatch(context.Background(), []model.TorrentContent{
-		newTorrentContent(torrent, classification.Result{
-			ContentAttributes: classification.ContentAttributes{
-				ContentType: model.NewNullContentType(model.ContentTypeMovie),
-			},
-		}),
-	}, nil)
+	tc := newTorrentContent(torrent, classification.Result{
+		ContentAttributes: classification.ContentAttributes{
+			ContentType: model.NewNullContentType(model.ContentTypeMovie),
+		},
+	})
+	c.indexBatch(context.Background(), persistPayload{saves: []replacement{{content: tc}}})
 
 	require.Len(t, f.indexed, 1)
 	assert.Equal(t, []string{"movie/feature.mkv", "movie/subtitle.srt"}, f.indexed[0].GetFilePaths())

@@ -1,33 +1,92 @@
-//! The OpenAPI description: that the file in the repository is the current one, that the program prints
-//! it, and that no request is without bounds.
+//! What the program prints, and the bounds and accuracy of its OpenAPI description.
 
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
 
 use bitmagnet_api::Api;
 use serde_json::Value;
 
-fn describe(output: Stdio) -> Output {
-    let mut api = Command::new(env!("CARGO_BIN_EXE_bitmagnet-api"));
-    let api = api.arg("describe").stdout(output).stderr(Stdio::piped());
-    api.spawn().unwrap().wait_with_output().unwrap()
+fn api() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_bitmagnet-api"));
+    cmd.env_clear();
+    cmd
+}
+
+fn invalid_settings() -> Command {
+    let mut cmd = api();
+    cmd.env("LISTEN_ADDR", "invalid")
+        .env("BITMAGNET_API_EXPECTED_GOOSE_VERSION", "invalid");
+    cmd
+}
+
+fn closed_pipe() -> Stdio {
+    let (output, gone) = UnixStream::pair().unwrap();
+    drop(gone);
+    OwnedFd::from(output).into()
+}
+
+#[test]
+fn the_version_needs_no_server_settings() {
+    for (flag, setting, version) in [
+        ("--version", None, env!("CARGO_PKG_VERSION")),
+        ("-v", Some("v0-fixture"), "v0-fixture"),
+        ("--version", Some(""), ""),
+    ] {
+        let mut cmd = invalid_settings();
+        if let Some(value) = setting {
+            cmd.env("BITMAGNET_VERSION", value);
+        }
+        let printed = cmd.arg(flag).output().unwrap();
+        assert!(printed.status.success(), "standalone version failed");
+        assert_eq!(
+            printed.stdout,
+            format!("bitmagnet-api version {version}\n").as_bytes()
+        );
+        assert!(printed.stderr.is_empty());
+    }
+}
+
+#[test]
+fn the_version_flag_must_stand_alone() {
+    for args in [
+        &["--version", "describe"][..],
+        &["describe", "--version"],
+        &["--version", "-v"],
+        &["--version=value"],
+        &["-vv"],
+    ] {
+        let refused = api().args(args).output().unwrap();
+        assert_eq!(refused.status.code(), Some(2));
+        assert!(refused.stdout.is_empty());
+    }
+}
+
+#[test]
+fn a_version_that_nobody_gets_is_a_failure() {
+    let failed = api().arg("-v").stdout(closed_pipe()).output().unwrap();
+    assert_eq!(failed.status.code(), Some(1));
 }
 
 #[test]
 fn the_program_prints_the_description() {
-    let printed = describe(Stdio::piped());
-    assert!(printed.status.success(), "{printed:?}");
-    let printed: Value = serde_json::from_slice(&printed.stdout).unwrap();
-    assert!(&printed == Api::new().description());
+    for mut cmd in [api(), invalid_settings()] {
+        let printed = cmd.arg("describe").output().unwrap();
+        assert!(printed.status.success(), "standalone description failed");
+        assert!(printed.stderr.is_empty());
+        let printed: Value = serde_json::from_slice(&printed.stdout).unwrap();
+        assert!(&printed == Api::new().description());
+    }
 }
 
 /// Such as `describe | head`, or a full disk. The file is then not whole.
 #[test]
 fn a_description_that_nobody_gets_is_a_failure() {
-    let (output, gone) = UnixStream::pair().unwrap();
-    drop(gone);
-    let failed = describe(OwnedFd::from(output).into());
+    let failed = api()
+        .arg("describe")
+        .stdout(closed_pipe())
+        .output()
+        .unwrap();
     assert_eq!(failed.status.code(), Some(1), "{failed:?}");
 }
 

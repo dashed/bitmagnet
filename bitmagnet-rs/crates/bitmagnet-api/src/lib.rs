@@ -32,6 +32,7 @@ use bitmagnet_service::{Changes, Search};
 use change::Change;
 
 pub use endpoint::Api;
+pub use health::local::json_peers;
 pub use react::ReactPage;
 
 /// What the endpoints work with.
@@ -67,12 +68,14 @@ impl Api {
             .add::<metrics::GetQueueMetrics>()
             .add::<metrics::GetTorrentMetrics>()
             .add::<health::GetHealth>()
+            .add::<health::local::GetLocal>()
             .add::<Change<change::ChangeTags>>()
             .add::<Change<change::ReprocessTorrents>>()
             .add::<Change<change::DeleteTorrents>>()
             .add::<Change<change::PurgeQueue>>()
             .add::<Change<change::ReprocessMany>>()
             .add::<version::GetVersion>()
+            .add::<health::GetLiveness>()
             .add_import()
             .build()
     }
