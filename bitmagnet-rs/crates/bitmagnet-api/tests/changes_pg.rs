@@ -433,22 +433,34 @@ async fn a_lost_batch_reply_can_be_retried() -> Result<()> {
         let (url, mut proxy) = holding_commits(Url::parse(role)?).await;
         let held = World::open(url.as_str(), admin).await?;
         let path = "/api/queue/reprocess";
+        let (_, _, batch) = requests_of_the_web_app()
+            .into_iter()
+            .find(|(_, route, _)| route == path)
+            .expect("a recorded batch");
+        let replies: Value = serde_json::from_str(&recorded("batchReplies.json"))?;
         let id = "00000000-0000-4000-8000-000000000001";
-        let request = json!({ "requestId": id, "torrents": "all", "search": "local" });
+        let minimal = json!({ "requestId": id, "torrents": "all", "search": "local" });
         let jobs = "SELECT to_jsonb(job)::text FROM queue_jobs AS job";
         let pending = "SELECT concat_ws(' ', id, queue, status) FROM queue_jobs";
 
-        let refusal = "CREATE FUNCTION refuse_batch() RETURNS trigger LANGUAGE plpgsql AS $$ \
+        let refusal =
+            "CREATE OR REPLACE FUNCTION refuse_batch() RETURNS trigger LANGUAGE plpgsql AS $$ \
              BEGIN RAISE EXCEPTION 'batch refused'; END $$; \
              CREATE CONSTRAINT TRIGGER refuse_batch AFTER INSERT ON queue_jobs \
              DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_batch()";
 
-        for lost in [None, Some(Fate::RolledBack), Some(Fate::ReplyLost)] {
+        // The browser sends rematch explicitly. Other callers can leave it out.
+        let outcomes = [None, Some(Fate::RolledBack), Some(Fate::ReplyLost)];
+        for (request, lost) in [&minimal, &batch]
+            .into_iter()
+            .flat_map(|request| outcomes.map(|lost| (request, lost)))
+        {
+            let id = request["requestId"].as_str().expect("a batch ID");
             direct.sql("TRUNCATE queue_jobs").await;
             let (status, answer) = if let Some(fate) = lost {
                 // Both breaks look the same to the API. Only the observer knows which committed.
                 tokio::time::timeout(2 * TIME_LIMIT, async {
-                    let response = held.ask(path, &request);
+                    let response = held.ask(path, request);
                     tokio::pin!(response);
                     let commit = tokio::select! {
                         _ = &mut response => panic!("a reply before the commit"),
@@ -466,7 +478,7 @@ async fn a_lost_batch_reply_can_be_retried() -> Result<()> {
             } else {
                 // A definite refusal at COMMIT, after the INSERT succeeded.
                 direct.sql(refusal).await;
-                let reply = direct.ask(path, &request).await;
+                let reply = direct.ask(path, request).await;
                 direct.sql("DROP TRIGGER refuse_batch ON queue_jobs").await;
                 reply
             };
@@ -484,11 +496,16 @@ async fn a_lost_batch_reply_can_be_retried() -> Result<()> {
             assert_eq!(error["temporary"], true);
             assert_eq!(message.contains("nothing has changed"), lost.is_none());
             assert!(answer.get("queued").is_none());
+            assert_eq!(
+                answer,
+                replies[status.as_str()],
+                "what the queue controls see"
+            );
 
             let committed = lost == Some(Fate::ReplyLost);
             let before = direct.rows(jobs).await;
             assert_eq!(before.len(), usize::from(committed));
-            let retry = direct.done(path, &request).await;
+            let retry = direct.done(path, request).await;
             assert_eq!(retry, json!({ "queued": !committed }));
             assert_eq!(
                 direct.rows(pending).await,
@@ -930,14 +947,19 @@ async fn a_deletion_looks_after_it_has_waited() -> Result<()> {
     .await
 }
 
+fn recorded(name: &str) -> String {
+    let dir = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../webui-react/src/test/recorded"
+    );
+    let file = format!("{dir}/{name}");
+    std::fs::read_to_string(&file).unwrap_or_else(|error| panic!("{file}: {error}"))
+}
+
 /// What the web app sends for each change. Its test `changes.test.ts` writes the file, with the app's own
 /// client.
 fn requests_of_the_web_app() -> Vec<(String, String, Value)> {
-    let file = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../webui-react/src/test/recorded/changes.json"
-    );
-    let text = std::fs::read_to_string(file).unwrap_or_else(|error| panic!("{file}: {error}"));
+    let text = recorded("changes.json");
     let requests: Vec<Value> = serde_json::from_str(&text).expect("a list");
     let part = |request: &Value, name: &str| request[name].as_str().expect("a text").to_owned();
     let requests = requests.iter().map(|request| {
