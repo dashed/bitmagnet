@@ -105,7 +105,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Importer | [The bytes of an import become the same lines wherever a piece of them ends, and no more than one line is held](#import-lines) | L1, L5 | L5 | P1 |
 | Importer | [The books of an import count each line as what has become of it, and whoever goes on from the line that they name leaves out none that waits or is unknown](#import-books) | L1, L5 | L5 | P1 |
 | Importer | [A line of an import becomes the torrent that Go makes of it, or is refused with a reason that names the field](#import-record) | L3 | L3 | P1 |
-| Importer | [Each line of an import ends as saved, as refused with its reason, or as unknown because no reply came to the commit, and whoever goes on from the line that the importer names loses none](#import-saves) | none | L3 | P1 |
+| Importer | [The importer counts confirmed saves, refusals and unknown outcomes separately. Its restart line skips no unfinished or unknown work](#import-saves) | L1, L2, L3 | L3 | P1 |
 | Web app | [A page never shows an old answer as if it were the one to its question, and never waits forever](#webui-answers) | L1, L2, L3 | L3 | P2 |
 | Every program | [A program takes all its settings at the start, or ends there and names one that is bad, without showing its value](#settings) | L1, L2, L3 | L3 | P2 |
 
@@ -1651,20 +1651,21 @@ A line of an import becomes the torrent that Go makes of it, or is refused with 
 
 ### import-saves
 
-Each line of an import ends as saved, as refused with its reason, or as unknown because no reply came to the commit, and whoever goes on from the line that the importer names loses none.
+The importer counts confirmed saves, refusals and unknown outcomes separately. Its restart line skips no unfinished or unknown work.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-importer/src/import.rs`, `bitmagnet-rs/crates/bitmagnet-importer/src/save.rs`, `bitmagnet-rs/crates/bitmagnet-importer/src/rows.rs`
 - **Programs:** `bitmagnet-api`, `bitmagnet-importer`
 - **Ways around it:** none known
-- **Now:** none. Spock has the model and the driver for two importers at once. What is unknown is not saved again, because somebody else may have changed the torrent since.
+- **Now:** L1, L2, L3. The command line and `POST /import` use the same save operation. It leaves an unanswered commit unknown. Retrying it automatically could overwrite a later change. Blank lines and lines before the requested start have no save outcome. A stop can leave work unfinished.
 - **Specification:** `docs/dev/rust-rewrite/spec/import_saves.spock`
-- **Evidence:** none that gives a level
-- **Refused:** nothing yet
-- **Bounds:** Two importers, two torrents and groups of two lines in the model. A file of 1,250 lines is a test, and so is an import that gives up on a save, because the database can't save for a minute or because the time of a stop is over.
-- **Missing:** A run in CI. A good line that is not saved, such as one whose torrent somebody else holds for too long: the model has none. The importer counts it as refused, and says that it can be sent again. There is a test for that. An answer of the database to what became of a commit, so that fewer lines stay unknown.
-- **Architecture:** None: `import` is the only way to save an item.
-- **Way to L3:** Spock drives the real importer on PostgreSQL.
-- **Done when:** An importer that refuses everything is refused, and so is one that takes a missing reply for success.
+- **Evidence:** `model import_saves::import_saves`, `model import_saves::one_importer_*`, `model import_saves::bug_*`, `driver import_saves::*`, `test import_pg::cases::*`
+- **Refused:** L2: 5 in the same campaigns; L3: 3 in the same campaigns; 15 bugs planted in the code by [`planted/import-saves.toml`](spec/planted/import-saves.toml), when somebody starts them
+- **About the controls:** Five model changes must break their named checks. Three driver changes must disagree with the model when the importer refuses everything or confuses success with a missing reply.
+- **Bounds:** The main model has two importers, two torrents, groups of two lines and one fault. Two more models use one importer with five lines in groups of two or four lines in one group. Each PostgreSQL driver runs 100 histories and exercises all eight actions. Separate integration tests include a file of 1,250 lines, an interrupted client and a lost commit reply.
+- **Missing:** The model omits a valid line whose torrent is held past the deadline. A database test covers the refusal and manual retry. Check these refusals separately when resuming. The importer limits how many reasons it prints. It cannot determine the outcome of an unanswered commit.
+- **Architecture:** Both callers save through `import`.
+- **Way to L3:** Spock drives the shared importer on PostgreSQL. Separate tests check the verdict and the saved rows.
+- **Done when:** Require successful saves as well as refusals. An unanswered commit must remain unknown and must not trigger an automatic retry.
 - **Depends on:** import-books, every-change-asks
 
 ## Web app
@@ -1713,7 +1714,7 @@ A program takes all its settings at the start, or ends there and names one that 
 | Abstraction | Rules out | Now | Next |
 | --- | --- | --- | --- |
 | **A transaction with a limit and three answers**<br>`bitmagnet-db/src/bounded.rs` | A lost reply taken for success or for a rollback, a read that writes, a statement that hangs, a limit that somebody forgot | In use for reads, in which PostgreSQL refuses to write, for the cleanup of the queue, for both writers of the crawler, and as `Write` for the worker's save and deletion of torrents and for our own importer. Two answers only for `sqlx`, which is why the others have to move. | The claim. GraphQL's go with [#44](https://github.com/dashed/bitmagnet/issues/44). |
-| **A batch that is saved in parts**<br>`bitmagnet-db/src/save_in_parts.rs` | One bad item that costs the others, a batch given up because the database was busy, one that may be saved and is counted as refused, an item that ends twice or never | Both writers of the crawler and our own importer save with it. What follows from a try is decided in `bitmagnet-save-tries`. CI checks theorems about its translation into Lean, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). `save_error.rs` says what an error means. | `POST /import` of the JSON API, with the importer's own code, for [#40](https://github.com/dashed/bitmagnet/issues/40). |
+| **A batch that is saved in parts**<br>`bitmagnet-db/src/save_in_parts.rs` | One bad item that costs the others, a batch given up because the database was busy, one that may be saved and is counted as refused, an item that ends twice or never | Both crawler writers use this operation. The command line and `POST /import` share the importer that uses it. `bitmagnet-save-tries` decides what follows each attempt. CI checks theorems about its translation into Lean in [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). `save_error.rs` interprets database errors. | Model a valid line held past the save deadline in the importer. |
 | **One order for all locks**<br>`bitmagnet-db/src/write.rs` | Two transactions that wait for each other, also through a third one or through a second connection of the same program | The worker saves and deletes classified torrents, the importer saves torrents and the JSON API makes its changes through `Write`. A step for a lock that comes too early does not compile. | The crawler's saves, the other deletions and the claim. Then a rule that nobody begins a transaction that writes in another way. |
 | **A job for a change**<br>`bitmagnet-queue/src/producer_pg.rs` | A change that no job reads, a batch that fails because an equal job waits, two programs that disagree on what a duplicate is | One function in the database, so that Go and Rust share it, and rights can enforce it. | Every writer moves to it, and roles lose the right to insert jobs in any other way. |
 | **One loop for all queues**<br>`bitmagnet-queue/src/worker.rs` | A claim after a stop, a retry without a pause, a worker that ends on its first error | The batch worker and the `process_torrent` worker use it. The cleanup is a step of it. | Every new queue worker starts on it. |
