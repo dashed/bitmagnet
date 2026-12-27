@@ -14,7 +14,7 @@ code does the same on the inputs that it tried. Where nothing compares the two, 
 | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
 | The batch planner                        | [`BatchPlan.lean`](Bitmagnet/Queue/BatchPlan.lean), [`BatchPlanner.lean`](Bitmagnet/Queue/BatchPlanner.lean) | `bitmagnet-batch-plan`. In `bitmagnet-queue`: `batch.rs`, parts of `batch_handler.rs`, `message.rs`    | [`Conformance/BatchPlanner.lean`](Conformance/BatchPlanner.lean) beside `tests/lean_batch_planner.rs`                         |
 | A job reads each change                  | [`Bitmagnet/Queue/EnsureJob.lean`](Bitmagnet/Queue/EnsureJob.lean)                                           | `ensure_process_torrent_jobs` of migration 45, and what `claim.rs` and Go's queue server do with a job | [`Conformance/EnsureJob.lean`](Conformance/EnsureJob.lean) beside `tests/lean_ensure_job.rs`, for a call that nobody disturbs |
-| A changed plan gives way                 | [`ChangedVerdict.lean`](Bitmagnet/Queue/ChangedVerdict.lean)                                                 | Go’s processor and queue server and the Rust classification worker                                     | Hand model only                                                                                                               |
+| A changed plan gives way                 | [`ChangedVerdict.lean`](Bitmagnet/Queue/ChangedVerdict.lean)                                                 | Go’s processor and queue server and the Rust classification worker                                     | [`Conformance/ChangedVerdict.lean`](Conformance/ChangedVerdict.lean) beside `Conformance/changed.py`                          |
 | A torrent is written only as it was read | [`Bitmagnet/Blocking/Versions.lean`](Bitmagnet/Blocking/Versions.lean)                                       | `hold_unchanged` in `versions.rs` of `bitmagnet-blocking`, beside any other transactions               | [`Conformance/Versions.lean`](Conformance/Versions.lean) beside `versions/beside_lean.rs`, step by step                       |
 
 ## Running it
@@ -298,6 +298,41 @@ The proof assumes complete, correct verdicts and the stated transaction boundari
 facts from Go, Rust or PostgreSQL. Progress needs another eligible poll, stable inputs and successful commits.
 The exact backoff, standby lag, concurrent pulls of the job and uncertain rollbacks of domain writes are outside
 this model.
+
+[The comparison](Conformance/changed.py) gives [the Lean program](Conformance/ChangedVerdict.lean)
+only the test inputs. The full PostgreSQL job in CI uses official Lean. A selection of individual
+crates by hand can omit the programs that record the runs, so it leaves this comparison out.
+
+To repeat it, use the same disposable PostgreSQL 16 setup and migrations as
+[the Rust workflow](../.github/workflows/rust.yml). The worker fixtures clear the database named
+`bitmagnet_processor_writer_load_test`. Start in the repository root with Go, Cargo, Everystate
+and the Lean toolchain installed. Use fresh build directories for separate runs with official
+Lean 4.36.0 and SLean 4.36.0-slean.1.12.0.
+
+```sh
+set -eu
+export SPOCK_TRACE_DIR=$(mktemp -d)
+export BITMAGNET_QUEUE_SERVER_TEST="$SPOCK_TRACE_DIR/queue"
+go test -tags integration -c -o "$BITMAGNET_QUEUE_SERVER_TEST" ./internal/queue/server
+go test -tags integration -count=1 -run '^(TestDeferredQueueObservations|TestAChangedSaveWaitsToQueueTheFailedSubset)$' ./internal/queue/server
+(
+  cd bitmagnet-rs
+  cargo test -p bitmagnet-live-parity --test job_parity -- --ignored --exact \
+    changed_batch::changes_and_insert_failures_leave_no_partial_classification
+  cargo test -p bitmagnet-processor --test worker_pg -- --ignored --test-threads=1 --exact \
+    lost_replies::the_changed_torrent_survives_a_lost_reply \
+    lost_replies::changed::go::go_finishes_the_delayed_child
+)
+cd bitmagnet-lean
+lake build --wfail Bitmagnet.Queue.ChangedVerdict
+python3 -IB Conformance/changed.py all "$SPOCK_TRACE_DIR" lake env lean
+```
+
+Expect 133 comparisons and three refused alterations. The eleven Go queue histories include a
+connection cut on each side of commit. A test handler supplies the decision. Four fixed and 96
+generated calls use the real Go handler, with one present torrent and one or more missing occurrences.
+The test checks the full subset request in SQL. For twenty Rust restarts and two handoffs to Go, Lean
+compares the first settlement. The statechart checks every step through the last empty poll.
 
 ## A torrent is written only as it was read
 
