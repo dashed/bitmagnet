@@ -155,7 +155,8 @@ func (v *batchEffects) observe(
                (SELECT count(*) FROM torrent_tags),
                EXISTS (SELECT FROM torrent_contents WHERE info_hash = $1 AND content_type = 'tv_show'),
                EXISTS (SELECT FROM queue_jobs WHERE queue = $2 AND status = 'pending' AND retries = 0
-                   AND payload = $3::jsonb AND fingerprint = $4 AND max_retries = $5)`,
+                   AND payload = $3::jsonb AND fingerprint = $4 AND max_retries = $5 AND priority=0
+                   AND ran_at IS NULL AND run_after <= clock_timestamp())`,
 		present.Bytes(), child.Queue, child.Payload, child.Fingerprint, child.MaxRetries,
 	).Scan(&correctHint, &v.Saved, &v.Jobs, &v.Tags, &v.Current, &v.Subset)
 	if err != nil {
