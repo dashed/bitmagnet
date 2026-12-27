@@ -23,6 +23,8 @@ class SourceChecks(unittest.TestCase):
         self.assertTrue(problems())
         self.assertTrue(problems(hit, hit))
         for change in (dict(file="different.spock"), dict(line=8), dict(rule="spock/no-hole"),
+                       dict(file="different.spock", bindings=dict(hit["bindings"], File="different.spock")),
+                       dict(line=8, bindings=dict(hit["bindings"], Line=8)),
                        dict(bindings=dict(hit["bindings"], Name="is_only_for_tests"))):
             with self.subTest(change=change):
                 self.assertTrue(problems(dict(hit, **change)))
