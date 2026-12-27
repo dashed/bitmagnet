@@ -90,6 +90,11 @@ func New(queue string, f Func, opts ...Option) (h Handler) {
 	return
 }
 
+// ErrInputsChanged asks the server to leave the original job waiting. A handler
+// may return it directly only when starting again is safe and it has committed
+// no work. A failure during rollback, for instance, is an ordinary error.
+var ErrInputsChanged = errors.New("job inputs changed")
+
 // Exec executes handler functions with a concrete timeout
 func Exec(ctx context.Context, handler Handler, job model.QueueJob) (err error) {
 	timeoutCtx, cancel := context.WithTimeout(ctx, handler.JobTimeout)
