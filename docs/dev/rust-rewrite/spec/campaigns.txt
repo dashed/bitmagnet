@@ -1579,6 +1579,8 @@ trace sole_settlement/commits-lost-reply::commits                            mat
 trace sole_settlement/commits-stop-at-commit::commits                        matches all 13 lines
 trace sole_settlement/commits-stop-at-insert::commits                        matches all 15 lines
 trace sole_settlement/commits-stop-in-time::commits                          matches all 13 lines
+trace sole_settlement/commits-delete-child::commits                          matches all 8 lines
+trace sole_settlement/commits-delete-parent::commits                         matches all 8 lines
 trace sole_settlement/commits-deletes-alone::commits                         matches all 5 lines
 trace sole_settlement/commits-deletes-beside-good::commits                   matches all 5 lines
 trace sole_settlement/commits-missing-parent::commits                        diverges at line 3
@@ -1718,6 +1720,7 @@ test worker_pg::committed_effects::an_error_is_no_evidence_of_a_rollback  ok
 test worker_pg::committed_effects::a_worker_that_loses_or_misplaces_something_is_refused  ok
 test worker_pg::committed_effects::a_cut_or_malformed_run_is_told_from_a_refused_one  ok
 test worker_pg::committed_effects::a_deletion_commits_even_if_the_retry_job_does_not  ok
+test worker_pg::committed_effects::the_next_worker_finishes_what_failed_beside_a_deletion  ok
 test worker_pg::committed_effects::a_deletion_is_part_of_a_run_and_a_skipped_one_is_refused  ok
 test worker_pg::committed_effects::a_deletion_that_does_not_block_the_hash_is_refused  ok
 test worker_pg::committed_effects::a_stop_during_a_split_leaves_all_of_it_or_nothing  ok
