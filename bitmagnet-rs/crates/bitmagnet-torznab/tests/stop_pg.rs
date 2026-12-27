@@ -1,9 +1,10 @@
 //! A stop of the real program while PostgreSQL still works on a feed.
 
+#[path = "../../bitmagnet-program/tests/support/refusal.rs"]
+mod refusal;
 #[path = "../../bitmagnet-program/tests/support/mod.rs"]
 mod support;
 
-use std::net::TcpStream;
 use std::time::Duration;
 
 use sqlx::{Connection as _, Executor as _, PgConnection};
@@ -47,9 +48,7 @@ async fn a_stop_waits_for_a_feed_that_is_under_way() {
         .expect("the search gets to PostgreSQL");
 
     program.terminate();
-    program.runs_until("it takes no new client", || {
-        TcpStream::connect(address).is_err()
-    });
+    refusal::wait_for_refusal(&mut program, address);
     // A frame that hurries its clients gives them little more than a second.
     std::thread::sleep(Duration::from_secs(3));
     assert!(!feed.is_finished(), "PostgreSQL has not answered yet");
