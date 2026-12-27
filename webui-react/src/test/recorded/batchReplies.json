@@ -1,0 +1,16 @@
+{
+  "503": {
+    "error": {
+      "code": "unavailable",
+      "message": "The database did not do it, and nothing has changed.",
+      "temporary": true
+    }
+  },
+  "504": {
+    "error": {
+      "code": "outcome_unknown",
+      "message": "Nobody knows whether this was done. Send the same request again.",
+      "temporary": true
+    }
+  }
+}

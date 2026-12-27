@@ -85,10 +85,19 @@ fn serves_the_current_build_only_with_a_directory() {
         assert_eq!(status, 200);
         let version: serde_json::Value = serde_json::from_str(&version).unwrap();
         assert_eq!(version["version"], "react-fixture");
-        for path in ["/", "/webui", "/graphql", "/app/assets/absent.js"] {
+        assert_eq!(get(http, "/livez").unwrap().0, 200);
+        for path in [
+            "/",
+            "/webui",
+            "/graphql",
+            "/app/assets/absent.js",
+            "/status",
+            "/api/livez",
+            "/livez/",
+        ] {
             assert_eq!(get(http, path).unwrap().0, 404, "{path}");
         }
-        for path in ["/app/", "/app/queue"] {
+        for path in ["/app/", "/app/queue", "/app/livez"] {
             let (status, body) = get(http, path).unwrap();
             assert_eq!(
                 status,
@@ -122,11 +131,13 @@ fn serves_the_current_build_only_with_a_directory() {
         api.terminate();
         api.ends_with(0);
         assert!(get(http, "/api/version").is_none());
+        assert!(get(http, "/livez").is_none());
     }
 
     for (dir, list) in [(dist.join("assets"), None), (dist, Some("version,version"))] {
         let said = start(Some(&dir), list).ends_with(1);
         assert!(said.contains("React"));
         assert!(get(http, "/api/version").is_none());
+        assert!(get(http, "/livez").is_none());
     }
 }

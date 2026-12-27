@@ -73,6 +73,7 @@ impl Api {
             .add::<Change<change::PurgeQueue>>()
             .add::<Change<change::ReprocessMany>>()
             .add::<version::GetVersion>()
+            .add::<health::GetLiveness>()
             .add_import()
             .build()
     }

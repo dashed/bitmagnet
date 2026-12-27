@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use bitmagnet_dht::queue::{self, QueueInput};
 use bitmagnet_dht::{DhtLookupEnd, Id20};
 use bitmagnet_metadata_rules::{begin, then, Next, Reason, Then};
+use prometheus::{HistogramOpts, HistogramVec};
 use tokio::time::{timeout_at, Instant};
 
 use crate::budget::DhtHeldInfo;
@@ -49,12 +50,28 @@ pub(crate) type RequestMetaInfoCollaboratorError = Box<dyn Error + Send + Sync +
 pub struct DhtMetaInfoFailure {
     reason: Reason,
     error: RequestMetaInfoCollaboratorError,
+    asked: bool,
 }
 
 impl DhtMetaInfoFailure {
     pub(crate) fn new(reason: Reason, error: impl Into<RequestMetaInfoCollaboratorError>) -> Self {
         let error = error.into();
-        Self { reason, error }
+        Self {
+            reason,
+            error,
+            asked: true,
+        }
+    }
+
+    /// The requester declined this attempt before asking the peer.
+    pub(crate) fn before_request(
+        reason: Reason,
+        error: impl Into<RequestMetaInfoCollaboratorError>,
+    ) -> Self {
+        Self {
+            asked: false,
+            ..Self::new(reason, error)
+        }
     }
 
     /// It was about this peer or the way to it. Another one may have the torrent.
@@ -180,9 +197,54 @@ reasons! {
     }
 }
 
+/// One distribution per worker. Only completed lookups make observations.
+struct PeersAsked(HistogramVec);
+
+impl Default for PeersAsked {
+    fn default() -> Self {
+        let options = HistogramOpts::new(
+            "bitmagnet_dht_crawler_peers_asked",
+            "How many peers were asked for the metadata of a torrent, by result.",
+        )
+        .buckets(vec![1., 2., 5., 10., 20., 30., 60., 100., 200.]);
+        Self(HistogramVec::new(options, &["result"]).expect("fixed names and buckets"))
+    }
+}
+
+/// Go's doRequestMetaInfo measures the peers asked, before the check for a ban.
+/// This can have a different answer from what to do with the hash. A timeout
+/// after a memory refusal counts as time, and the hash still gets another turn.
+#[derive(Default)]
+struct Questions {
+    asked: usize,
+    late: bool,
+    no_room: bool,
+    busy: bool,
+}
+
+impl Questions {
+    fn record(&self, into: &PeersAsked, found: bool) {
+        let result = if found {
+            "found"
+        } else if self.late {
+            "time"
+        } else if self.no_room {
+            "no_room"
+        } else if self.busy {
+            "busy"
+        } else {
+            "none"
+        };
+        into.0
+            .with_label_values(&[result])
+            .observe(self.asked as f64);
+    }
+}
+
 /// What became of the peers, and of the torrents that they gave.
 #[derive(Default)]
 struct PeerCounts {
+    asked: PeersAsked,
     peers: Counter,
     attempts: Counter,
     failed: Counter,
@@ -300,6 +362,10 @@ pub struct DhtRequestMetaInfoWorkerStats {
 }
 
 impl DhtRequestMetaInfoWorkerStatsHandle {
+    pub(crate) fn peers_asked(&self) -> impl prometheus::core::Collector + 'static {
+        self.peers.asked.0.clone()
+    }
+
     #[must_use]
     pub(crate) fn places(&self) -> DhtCrawlerStagePlaces {
         self.items.places()
@@ -505,11 +571,13 @@ impl MetaInfoStage {
     async fn look_up(&self, request: DhtMetaInfoRequest, held: &mut Held<Self>) -> Rest<Why> {
         self.peers.peers.add(request.peers.len());
         if request.peers.is_empty() {
+            Questions::default().record(&self.peers.asked, false);
             return Rest::Leave(Why::NoPeers);
         }
         let answer = {
             let mut attempts = Attempts {
                 left: request.peers.len(),
+                questions: Questions::default(),
                 is_running: false,
                 counts: &self.peers,
                 held,
@@ -524,6 +592,10 @@ impl MetaInfoStage {
                 attempts.stopped();
                 return Rest::GivenUp;
             };
+            attempts.questions.record(
+                &self.peers.asked,
+                matches!(answer, Ok(_) | Err(Why::Banned)),
+            );
             answer
         };
         match answer {
@@ -593,6 +665,7 @@ pub(super) trait RequestMetaInfoAttemptObserver: Send {
 /// counted when this is dropped.
 struct Attempts<'a> {
     left: usize,
+    questions: Questions,
     is_running: bool,
     counts: &'a PeerCounts,
     held: &'a mut Held<MetaInfoStage>,
@@ -612,7 +685,9 @@ impl RequestMetaInfoAttemptObserver for Attempts<'_> {
         self.is_running = false;
         self.left -= 1;
         self.counts.failed.one();
+        self.questions.asked += usize::from(failure.asked);
         if failure.reason() == Reason::NoRoom {
+            self.questions.no_room = true;
             self.counts.no_memory.one();
         }
     }
@@ -621,6 +696,7 @@ impl RequestMetaInfoAttemptObserver for Attempts<'_> {
         self.is_running = false;
         self.counts.busy_attempts.one();
         if is_over {
+            self.questions.busy = true;
             self.left -= 1;
             self.counts.busy.one();
         }
@@ -629,6 +705,7 @@ impl RequestMetaInfoAttemptObserver for Attempts<'_> {
     fn metadata_came(&mut self, refused: Option<DhtMetaInfoFailure>) {
         self.is_running = false;
         self.counts.succeeded.one();
+        self.questions.asked += 1;
         self.counts.skipped.add(self.left - 1);
         self.left = 0;
         if let Some(refused) = refused {
@@ -637,6 +714,7 @@ impl RequestMetaInfoAttemptObserver for Attempts<'_> {
     }
 
     fn time_is_up(&mut self) {
+        self.questions.late = true;
         self.counts.too_late.add(std::mem::take(&mut self.left));
     }
 }
@@ -1365,6 +1443,144 @@ mod tests {
         assert_eq!(snapshot.request_attempts_failed, 1);
         assert_eq!((snapshot.allowed, snapshot.refused), (1, 0));
         assert_normal_conservation(snapshot);
+    }
+
+    /// The text seen by a collector, as in internal/dhtcrawler/reply_limits_test.go TestPeersAsked.
+    fn peers_asked(result: &str, asked: &[usize]) -> String {
+        use std::fmt::Write as _;
+
+        let name = "bitmagnet_dht_crawler_peers_asked";
+        let mut text = format!(
+            "# HELP {name} How many peers were asked for the metadata of a torrent, by result.\n\
+             # TYPE {name} histogram\n"
+        );
+        let label = format!("result=\"{result}\"");
+        for limit in [1, 2, 5, 10, 20, 30, 60, 100, 200] {
+            let count = asked.iter().filter(|&&n| n <= limit).count();
+            writeln!(text, "{name}_bucket{{{label},le=\"{limit}\"}} {count}").unwrap();
+        }
+        let count = asked.len();
+        let sum: usize = asked.iter().sum();
+        writeln!(text, "{name}_bucket{{{label},le=\"+Inf\"}} {count}").unwrap();
+        writeln!(text, "{name}_sum{{{label}}} {sum}").unwrap();
+        writeln!(text, "{name}_count{{{label}}} {count}").unwrap();
+        text
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn how_many_peers_were_asked_for_each_hash() {
+        use DhtPeerWireMetaInfoRequesterError::{Budget, Refused};
+
+        const FAIL: u16 = 1;
+        const FOUND: u16 = 2;
+        const WAIT: u16 = 3;
+        const BUSY: u16 = 4;
+        const FULL: u16 = 5;
+        const SKIP: u16 = 6;
+        const BANNED: u16 = 7;
+        const UNREADABLE: u16 = 8;
+
+        // Peer replies, result, peers asked and calls including the turns that asked nobody.
+        for (answers, result, asked, calls) in [
+            (
+                vec![FAIL, FAIL, FOUND, FAIL, FAIL, FAIL, FAIL],
+                "found",
+                3,
+                3,
+            ),
+            (vec![FAIL; 7], "none", 7, 7),
+            (vec![FAIL, FAIL, FAIL, WAIT, FAIL, FAIL, FAIL], "time", 4, 4),
+            (
+                vec![FAIL, FAIL, FAIL, WAIT, FAIL, FAIL, FAIL],
+                "stopped",
+                0,
+                4,
+            ),
+            (vec![BUSY], "busy", 0, 2),
+            (vec![BUSY, FOUND], "found", 1, 2),
+            (vec![BUSY, FULL], "no_room", 1, 3),
+            (vec![FULL, WAIT], "time", 2, 2),
+            (vec![SKIP, FOUND], "found", 1, 2),
+            (vec![BANNED, FAIL], "found", 1, 1),
+            (vec![UNREADABLE, FOUND], "none", 1, 1),
+            (vec![], "none", 0, 0),
+        ] {
+            let count = Arc::new(TestAtomicUsize::new(0));
+            let started = Arc::clone(&count);
+            let (input, worker, stats, mut output, _) = worker(
+                1,
+                requester(move |_, peer| {
+                    started.fetch_add(1, TestOrdering::Relaxed);
+                    Box::pin(ready(match peer.port() - 10_000 {
+                        FOUND => Ok(valid_info()),
+                        WAIT => return Box::pin(pending()),
+                        BUSY => Err(busy()),
+                        FULL => Err(Budget(BudgetError::NoRoom).into()),
+                        SKIP => Err(Refused(bitmagnet_dht::NotPublic(peer)).into()),
+                        BANNED => Err(not_wanted()),
+                        UNREADABLE => Err(refused(ParseInfoError::TooLarge)),
+                        _ => Err(peer_failed("no answer")),
+                    }))
+                }),
+                successful_blocker(),
+            );
+            let registry = prometheus::Registry::new();
+            registry.register(Box::new(stats.peers_asked())).unwrap();
+            let peers = answers.iter().copied().map(addr).collect();
+            input.send(request(1, peers)).await.unwrap();
+            if result == "stopped" {
+                let stop = yield_until(|| count.load(TestOrdering::Relaxed) == calls);
+                assert!(matches!(
+                    worker.run(stop).await,
+                    DhtRequestMetaInfoWorkerExit::Shutdown { .. }
+                ));
+                assert!(registry.gather().is_empty(), "an interrupted lookup");
+                continue;
+            }
+            drop(input);
+            assert_eq!(
+                worker.run(pending()).await,
+                DhtRequestMetaInfoWorkerExit::InputClosed
+            );
+            assert_eq!(count.load(TestOrdering::Relaxed), calls, "{answers:?}");
+            assert_eq!(
+                output.try_recv().is_ok(),
+                answers.contains(&FOUND) && result == "found"
+            );
+            if answers == [FULL, WAIT] {
+                assert_eq!(stats.snapshot().all_peers_failed, 1);
+            }
+            let text = prometheus::TextEncoder::new()
+                .encode_to_string(&registry.gather())
+                .unwrap();
+            assert_eq!(text, peers_asked(result, &[asked]), "{answers:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_scrapes_keep_all_completed_lookups() {
+        let (input, worker, stats, _output, _) = worker(
+            2,
+            requester(|_, _| Box::pin(ready(Err(peer_failed("no answer"))))),
+            successful_blocker(),
+        );
+        for n in [2, 5, 200] {
+            input
+                .send(request(n, vec![addr(1); usize::from(n)]))
+                .await
+                .unwrap();
+        }
+        drop(input);
+        worker.run(pending()).await;
+
+        let registry = prometheus::Registry::new();
+        registry.register(Box::new(stats.peers_asked())).unwrap();
+        for _ in 0..2 {
+            let text = prometheus::TextEncoder::new()
+                .encode_to_string(&registry.gather())
+                .unwrap();
+            assert_eq!(text, peers_asked("none", &[2, 5, 200]));
+        }
     }
 
     /// The ports say how a peer answers. What a lookup ends with comes from all of its peers, until one had the
