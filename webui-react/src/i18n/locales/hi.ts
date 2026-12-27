@@ -192,7 +192,6 @@ const hi = {
       reprocessLocalSearch: "स्थानीय खोज से सामग्री का मिलान करें",
       reprocessOrphansOnly: "केवल अनाथ टोरेंट्स को प्रोसेस करें",
       reprocessPending: "जॉब्स कतार में लगाई गईं",
-      reprocessPurge: "कतार के जॉब्स को साफ़ करें",
       title: "प्रशासक",
     },
     facets: {

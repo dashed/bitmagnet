@@ -1,0 +1,86 @@
+# The two statements for a page of PostgreSQL's own search. What becomes of the slower one is in
+# two-statements.toml.
+
+[programs.query]
+cargo = "-p bitmagnet-search-query --lib"
+
+[programs.pages]
+cargo = "-p bitmagnet-search-query --lib"
+databases = { BITMAGNET_POSTGRES_DSN = "search_pages" }
+
+[programs.limit]
+cargo = "-p bitmagnet-service --test limit_pg"
+databases = { BITMAGNET_SEARCH_TEST_DATABASE_URL = "search_pages_limit" }
+
+[[bugs]]
+name = "the second statement has a row too many"
+file = "crates/bitmagnet-search-query/src/search.rs"
+edits = [
+  { old = "let every_row = SearchQuery::new(BASE_SELECT, Vec::new());", new = """let every_row = SearchQuery::new(BASE_SELECT, Vec::new());
+        let window = &window.replace("LIMIT", "LIMIT 1 +");""" },
+]
+caught_by = [
+  { program = "pages", test = "search::both_ways::both_ways_have_the_same_page", message = "is wrong about whether there is a next page" },
+]
+
+[[bugs]]
+name = "the second statement leaves equal rows in any order"
+file = "crates/bitmagnet-search-query/src/search.rs"
+edits = [
+  { old = "let every_row = SearchQuery::new(BASE_SELECT, Vec::new());", new = """let every_row = SearchQuery::new(BASE_SELECT, Vec::new());
+        let first = order.split(',').next().unwrap_or_default();""" },
+  { old = "OFFSET 0) AS hits{order}{window}", new = "OFFSET 0) AS hits{first}{window}" },
+]
+caught_by = [
+  { program = "pages", test = "search::both_ways::both_ways_have_the_same_page", message = "has other hits, or in another order" },
+]
+
+[[bugs]]
+name = "the second statement goes the same way as the first one"
+file = "crates/bitmagnet-search-query/src/search.rs"
+edits = [
+  { old = "{ids}\\nOFFSET 0) AS hits", new = "{ids}) AS hits" },
+]
+caught_by = [
+  { program = "pages", test = "search::both_ways::only_the_first_way_follows_the_order", message = "torrent_contents_published_at_idx" },
+]
+
+[[bugs]]
+name = "the second statement may read the whole table for a word"
+file = "crates/bitmagnet-search-query/src/search.rs"
+edits = [
+  { old = "Some(_) => &[\"enable_seqscan\"],", new = "Some(_) => &[]," },
+]
+caught_by = [
+  { program = "query", test = "search::both_ways::a_page_has_a_second_way_if_that_can_help", message = "right: Some([\"enable_seqscan\"])" },
+]
+
+[[bugs]]
+name = "a page has a second statement although that can't help, and keeps it from others"
+file = "crates/bitmagnet-search-query/src/search.rs"
+edits = [
+  { old = "if !self.two_ways {", new = "if false {" },
+]
+caught_by = [
+  { program = "query", test = "search::both_ways::a_page_has_a_second_way_if_that_can_help", message = "right: None" },
+]
+
+[[bugs]]
+name = "no page has a second statement"
+file = "crates/bitmagnet-search-query/src/search.rs"
+edits = [
+  { old = "(any_way, Some(all_hits)) => racer.fetch_all(until, any_way, all_hits).await?,", new = "(any_way, Some(_)) => racer.snapshot(until).await?.fetch_all(any_way.query).await?," },
+]
+caught_by = [
+  { program = "limit", test = "after_the_answer_no_search_still_runs", message = "the search has ended, and not both of its statements ran" },
+]
+
+[[bugs]]
+name = "pages take their connections from the pool of the counts"
+file = "crates/bitmagnet-service/src/pages.rs"
+edits = [
+  { old = "Racer::beside(pool, self.connections, self.second_after, count)", new = "Racer::new(pool.clone(), self.second_after, count)" },
+]
+caught_by = [
+  { program = "limit", test = "a_page_is_found_while_all_other_connections_are_busy", message = "in time" },
+]

@@ -9,9 +9,9 @@ spec = "dht_loop"
 
 [[bugs]]
 name = "a program whose work was dropped says that it ended well"
-file = "crates/bitmagnet-program/src/frame.rs"
+file = "crates/bitmagnet-program/src/order.rs"
 edits = [
-  { old = "WorkEnd::NeverBegan | WorkEnd::Ended(Ok(()))", new = "WorkEnd::NeverBegan | WorkEnd::Dropped | WorkEnd::Ended(Ok(()))" },
+  { old = "WorkEnd::NeverBegan | WorkEnd::Ended)", new = "WorkEnd::NeverBegan | WorkEnd::Dropped | WorkEnd::Ended)" },
 ]
 caught_by = [
   { program = "frame", driver = "frame_drops_the_work", ends = "diverges", at = "metrics_end" },
@@ -21,7 +21,7 @@ caught_by = [
 name = "the frame closes what dropped work still uses"
 file = "crates/bitmagnet-program/src/frame.rs"
 edits = [
-  { old = "None => match work.ends_before(stop.end()).await {", new = "None => match Some(()) {" },
+  { old = "let mut is_gone = in_time.is_some() || work.ends_before(stop.end()).await.is_some();", new = "let mut is_gone = true;" },
 ]
 caught_by = [
   { program = "frame", driver = "frame_drops_the_work", ends = "diverges", at = "tick" },
@@ -29,9 +29,9 @@ caught_by = [
 
 [[bugs]]
 name = "what was opened first is closed first"
-file = "crates/bitmagnet-program/src/frame.rs"
+file = "crates/bitmagnet-program/src/order.rs"
 edits = [
-  { old = ".into_iter().rev()", new = ".into_iter()" },
+  { old = "self.left.next_back()", new = "self.left.next()" },
 ]
 caught_by = [
   { program = "frame", driver = "frame_drops_the_work", ends = "diverges", at = "dropped_work_goes" },
@@ -49,15 +49,9 @@ caught_by = [
 
 [[bugs]]
 name = "nothing is closed after a handler panicked"
-file = "crates/bitmagnet-program/src/http.rs"
+file = "crates/bitmagnet-program/src/order.rs"
 edits = [
-  { old = """
-            Self::StillThere => true,
-            Self::Closed | Self::Cut | Self::Broken => false,
-""", new = """
-            Self::StillThere | Self::Broken => true,
-            Self::Closed | Self::Cut => false,
-""" },
+  { old = "so_far.http != HttpEnd::StillThere;", new = "!matches!(so_far.http, HttpEnd::StillThere | HttpEnd::Broken);" },
 ]
 caught_by = [
   { program = "frame", driver = "frame_loses_its_http_server", ends = "diverges", at = "work_ends" },

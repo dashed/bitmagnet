@@ -1,0 +1,72 @@
+# A batch job and the jobs that it adds are committed together, or not at all.
+
+[programs.queue_pg]
+cargo = "-p bitmagnet-queue --test queue_pg"
+databases = { BITMAGNET_QUEUE_TEST_DATABASE_URL = "bitmagnet_queue_test" }
+
+[programs.batch_queue]
+spec = "batch_queue"
+databases = { BITMAGNET_QUEUE_TEST_DATABASE_URL = "bitmagnet_batch_queue" }
+
+# A process that dies in between leaves the jobs, and the batch job that adds them again.
+[[bugs]]
+name = "the jobs of a batch are committed before it settles, as in Go"
+file = "crates/bitmagnet-queue/src/claim.rs"
+edits = [
+  { old = """
+                    savepoint.commit().await?;
+                    Ok(Ok(added))
+""", new = """
+                    savepoint.commit().await?;
+                    for sql in ["COMMIT", "BEGIN"] {
+                        sqlx::query(sql).execute(&mut **tx).await?;
+                    }
+                    Ok(Ok(added))
+""" },
+]
+caught_by = [
+  { program = "queue_pg", test = "batch_settles::a_batch_that_is_not_settled_has_added_nothing", message = "left: 3 right: 0" },
+  { program = "batch_queue", driver = "batch_worker", ends = "diverges", at = "kill" },
+]
+
+# The model's `bug_a_refusal_ends_the_settle`: the batch job comes first again for ever.
+[[bugs]]
+name = "a refused job ends the claim, and no try is counted"
+file = "crates/bitmagnet-queue/src/claim.rs"
+edits = [
+  { old = """
+                Err(refused) => match savepoint.rollback().await {
+                    Ok(()) => Ok(Err(refused.to_string())),
+                    // The connection is gone, and the claim with it.
+                    Err(_) => Err(refused),
+                },
+""", new = """
+                Err(refused) => Err(refused),
+""" },
+]
+caught_by = [
+  { program = "queue_pg", test = "batch_settles::a_batch_whose_jobs_are_refused_has_had_a_try", message = "it is settled: " },
+]
+
+# The rest of the batch would be lost, and nobody would see it.
+[[bugs]]
+name = "a batch job whose jobs are refused is done"
+file = "crates/bitmagnet-queue/src/claim.rs"
+edits = [
+  { old = "(Said::Again, refused, Instead::Nothing)", new = "(Said::Done, refused, Instead::Nothing)" },
+]
+caught_by = [
+  { program = "queue_pg", test = "batch_settles::a_batch_whose_jobs_are_refused_has_had_a_try", message = "Settled(Processed" },
+  { program = "batch_queue", driver = "batch_worker", ends = "diverges", at = "fail" },
+]
+
+[[bugs]]
+name = "the worker plans the jobs and adds none"
+file = "crates/bitmagnet-processor/src/bin/bitmagnet-process-torrent-batch.rs"
+edits = [
+  { old = "Ok(batch) => JobVerdict::Enqueue(batch),", new = "Ok(_) => JobVerdict::Complete," },
+]
+caught_by = [
+  { program = "batch_queue", driver = "batch_worker", ends = "diverges", at = "fail" },
+  { program = "batch_queue", driver = "batch_worker_with_slow_pages", ends = "diverges", at = "run" },
+]

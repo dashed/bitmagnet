@@ -323,10 +323,6 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn subject(&self) -> &str {
-        &self.subject
-    }
-
     pub fn attempt(&self) -> i64 {
         self.attempt
     }

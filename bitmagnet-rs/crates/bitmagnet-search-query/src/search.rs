@@ -8,12 +8,14 @@
 use crate::facets::{build_base_query, fetch_aggregations, fetch_total_count, BASE_SELECT};
 use crate::order::{total_order, OrderDirection, TorrentContentOrder, TorrentContentOrderField};
 use crate::query::{
-    Bind, BuildState, CriteriaCtx, HydrateOptions, Result, SearchQuery, SearchQueryError,
+    self, rank_column, Bind, BuildState, CriteriaCtx, HydrateOptions, Result, SearchQuery,
+    SearchQueryError,
 };
-use crate::result::SearchResult;
+use crate::result::{SearchResult, SearchResultItem};
 use crate::{SearchBuildConfig, SearchOptions};
-use bitmagnet_db::Reader;
+use bitmagnet_db::{Racer, Reader, Statement};
 use chrono::{DateTime, Utc};
+use tokio::time::Instant;
 
 /// Build the GraphQL torrent-content membership query without executing it.
 ///
@@ -26,7 +28,7 @@ pub fn build_search_query(
     options: &SearchOptions,
     config: &SearchBuildConfig,
 ) -> Result<SearchQuery> {
-    build_search_query_at(options, config, Utc::now())
+    Ok(Page::new(options, config, Utc::now())?.query())
 }
 
 /// Execute the complete Phase-2 PostgreSQL search contract.
@@ -34,14 +36,18 @@ pub fn build_search_query(
 /// Relative-time criteria share one `now` across membership, total-count, and
 /// facet queries. `has_next_page` uses Go's `limit + 1` over-fetch and removes
 /// the sentinel row before returning the hydrated page.
+///
+/// `rows` finds the page, and may take two statements for it. `reader` is for the
+/// numbers, and has the time limit of all of them.
 pub async fn search(
+    rows: &Racer,
     reader: Reader<'_>,
     options: &SearchOptions,
     config: &SearchBuildConfig,
     hydrate: HydrateOptions,
 ) -> Result<SearchResult> {
     let now = Utc::now();
-    let membership = build_search_query_at(options, config, now)?;
+    let page = Page::new(options, config, now)?;
 
     // Go runs items, total count, and aggregations concurrently. Keep that
     // execution shape here: each branch owns an independent pooled connection,
@@ -52,8 +58,7 @@ pub async fn search(
         if options.limit == Some(0) && !options.has_next_page {
             Ok(Vec::new())
         } else {
-            let snapshot = reader.snapshot().await?;
-            membership.fetch_with(snapshot, hydrate).await
+            page.fetch(rows, reader.limit(), hydrate).await
         }
     };
 
@@ -103,8 +108,8 @@ pub async fn search_candidates(
     hydrate: HydrateOptions,
 ) -> Result<SearchResult> {
     validate_candidate_options(options)?;
-    let membership = build_search_query_at(options, config, Utc::now())?;
-    let items = membership.fetch_candidates_with(reader, hydrate).await?;
+    let candidates = Page::new(options, config, Utc::now())?.query();
+    let items = candidates.fetch_candidates_with(reader, hydrate).await?;
     Ok(SearchResult {
         total_count: 0,
         total_count_is_estimate: false,
@@ -133,61 +138,155 @@ fn validate_candidate_options(options: &SearchOptions) -> Result<()> {
     Ok(())
 }
 
-fn build_search_query_at(
-    options: &SearchOptions,
-    config: &SearchBuildConfig,
-    now: DateTime<Utc>,
-) -> Result<SearchQuery> {
-    let orders = effective_orders(options, config);
-    let require_torrents_for_order = orders
-        .iter()
-        .any(|order| order.field == TorrentContentOrderField::Name);
-    let ctx = CriteriaCtx::new(config, now);
-    let mut state = BuildState::default();
-    let base = build_base_query(
-        options,
-        &ctx,
-        None,
-        None,
-        require_torrents_for_order,
-        &mut state,
-    )?;
-    let tsquery_placeholder = state
-        .binds()
-        .iter()
-        .position(|bind| matches!(bind, Bind::Tsquery(_)))
-        .map(|index| format!("${}", index + 1));
+/// One page of the hits of a search.
+///
+/// PostgreSQL has two ways to it, and nobody can say beforehand which is faster. It can follow an
+/// index that has the order, and stop when the page is full: fast if there are many hits. Or it can
+/// collect all hits and sort them: fast if there are few. It guesses how many there are, and where
+/// they are. That guess is often wrong: it has numbers only for the most common words, and none for
+/// two of them together.
+///
+/// Both statements are made of the same hits and the same order, so both have the same page.
+struct Page {
+    /// All of them, in no order, with what the page sorts by as `_order_0` and so on.
+    hits: SearchQuery,
+    order: String,
+    /// Which rows of that order.
+    window: String,
+    /// Whether there are two ways to the page: to follow an index, and to collect all hits first.
+    two_ways: bool,
+}
 
-    let columns = total_order(&orders, tsquery_placeholder.as_deref());
+impl Page {
+    fn new(
+        options: &SearchOptions,
+        config: &SearchBuildConfig,
+        now: DateTime<Utc>,
+    ) -> Result<Self> {
+        let orders = effective_orders(options, config);
+        let require_torrents_for_order = orders
+            .iter()
+            .any(|order| order.field == TorrentContentOrderField::Name);
+        let ctx = CriteriaCtx::new(config, now);
+        let mut state = BuildState::default();
+        let base = build_base_query(
+            options,
+            &ctx,
+            None,
+            None,
+            require_torrents_for_order,
+            &mut state,
+        )?;
+        let tsquery_placeholder = state
+            .binds()
+            .iter()
+            .position(|bind| matches!(bind, Bind::Tsquery(_)))
+            .map(|index| format!("${}", index + 1));
 
-    let mut select = "SELECT torrent_contents.info_hash".to_owned();
-    for (index, column) in columns.iter().enumerate() {
-        select.push_str(&format!(
-            ",\n       {} AS _order_{index}",
-            column.expression
-        ));
-    }
-    let mut sql = base.replacen(BASE_SELECT, &format!("{select}\nFROM torrent_contents"), 1);
+        let columns = total_order(&orders, tsquery_placeholder.as_deref());
 
-    sql.push_str("\nORDER BY ");
-    sql.push_str(
-        &columns
+        let mut select = "SELECT torrent_contents.info_hash".to_owned();
+        for (index, column) in columns.iter().enumerate() {
+            select.push_str(&format!(
+                ",\n       {} AS _order_{index}",
+                column.expression
+            ));
+        }
+        let hits = base
+            .sql
+            .replacen(BASE_SELECT, &format!("{select}\nFROM torrent_contents"), 1);
+
+        let directions = columns
             .iter()
             .enumerate()
-            .map(|(index, column)| format!("_order_{index} {}", column.direction_sql()))
-            .collect::<Vec<_>>()
-            .join(", "),
-    );
+            .map(|(index, column)| format!("_order_{index} {}", column.direction_sql()));
+        let order = format!("\nORDER BY {}", directions.collect::<Vec<_>>().join(", "));
+        let mut window = String::new();
+        if let Some(limit) = options.limit {
+            let over_fetch = u64::from(options.has_next_page);
+            window.push_str(&format!("\nLIMIT {}", u64::from(limit) + over_fetch));
+        }
+        if options.offset > 0 {
+            window.push_str(&format!("\nOFFSET {}", options.offset));
+        }
 
-    if let Some(limit) = options.limit {
-        let over_fetch = u64::from(options.has_next_page);
-        sql.push_str(&format!("\nLIMIT {}", u64::from(limit) + over_fetch));
-    }
-    if options.offset > 0 {
-        sql.push_str(&format!("\nOFFSET {}", options.offset));
+        Ok(Self {
+            hits: SearchQuery::new(hits, state.binds().to_vec()),
+            order,
+            window,
+            // There is an index for each order but this. Without an order, the newest come first. And
+            // to collect all torrents is never faster.
+            two_ways: base.has_conditions
+                && orders
+                    .first()
+                    .is_none_or(|order| order.field != TorrentContentOrderField::Relevance),
+        })
     }
 
-    Ok(SearchQuery::new(sql, state.binds().to_vec()))
+    /// The page, which PostgreSQL finds as it likes.
+    fn query(&self) -> SearchQuery {
+        let sql = format!("{}{}{}", self.hits.sql(), self.order, self.window);
+        SearchQuery::new(sql, self.hits.binds().to_vec())
+    }
+
+    async fn fetch(
+        &self,
+        racer: &Racer,
+        until: Instant,
+        hydrate: HydrateOptions,
+    ) -> Result<Vec<SearchResultItem>> {
+        let (rows, snapshot) = match self.statements()? {
+            (any_way, Some(all_hits)) => racer.fetch_all(until, any_way, all_hits).await?,
+            (only, None) => {
+                let snapshot = racer.snapshot(until).await?;
+                snapshot.fetch_all(only.query).await?
+            }
+        };
+        query::hydrate(&rows, self.hits.words().is_some(), snapshot, hydrate).await
+    }
+
+    /// One statement that PostgreSQL runs as it likes, and one that collects all hits first, if that
+    /// can be another way.
+    fn statements(&self) -> Result<(Statement<'_>, Option<Statement<'_>>)> {
+        let Self {
+            hits,
+            order,
+            window,
+            ..
+        } = self;
+        let words = hits.words();
+        let rank = words.as_deref().map(rank_column);
+        let rows = hits.rows_sql(rank.as_deref())?;
+        let any_way = Statement {
+            query: hits.bound(format!("{rows}{order}{window}")),
+            without: &[],
+        };
+        // All reads share one place for a second statement. So a read has none if it can't help.
+        if !self.two_ways {
+            return Ok((any_way, None));
+        }
+        // PostgreSQL plans a query with an `OFFSET` by itself. It knows nothing there of the order
+        // and the window outside, so it looks for the fastest way to all hits. Of each it takes only
+        // the id and what it sorts by: to rank them all as well would take most of the time.
+        let ids = hits
+            .sql()
+            .replacen("torrent_contents.info_hash", "torrent_contents.id", 1);
+        let every_row = SearchQuery::new(BASE_SELECT, Vec::new());
+        let rows = every_row.rows_sql(rank.as_deref())?;
+        let all_hits = format!(
+            "WITH page AS (\nSELECT * FROM (\n{ids}\nOFFSET 0) AS hits{order}{window}\n)\n\
+             {rows}\nINNER JOIN page USING (id){order}"
+        );
+        let all_hits = Statement {
+            query: hits.bound(all_hits),
+            without: match words {
+                // There is always an index for them, and the whole table takes longer.
+                Some(_) => &["enable_seqscan"],
+                None => &[],
+            },
+        };
+        Ok((any_way, Some(all_hits)))
+    }
 }
 
 /// Reproduce `maps.InsertMap`: first insertion fixes position and a duplicate
@@ -230,6 +329,9 @@ fn effective_orders(
 
     orders
 }
+
+#[cfg(test)]
+mod both_ways;
 
 #[cfg(test)]
 mod tests {

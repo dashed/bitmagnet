@@ -8,6 +8,7 @@ repository.workspace = true
 description = "B′ enrichment parity — local (PostgreSQL) content lookup backing the classifier's attach_local_* actions."
 
 [dependencies]
+bitmagnet-db = { path = "../bitmagnet-db" }
 bitmagnet-model = { path = "../bitmagnet-model" }
 bitmagnet-fts = { path = "../bitmagnet-fts" }
 # For `ContentResultItem` and `ResolveError` only: `PgContentSearch` deliberately

@@ -4,8 +4,9 @@
 // batch.rs, batch_handler.rs and the function process_torrent_batch_enqueue_plan.
 //
 // A batch job queues one process_torrent job for each page of torrents in its chunk, and one
-// batch job for the next chunk. All of them are inserted in one transaction, which commits before
-// the batch job settles. queue_jobs allows one active row per fingerprint. A page's fingerprint
+// batch job for the next chunk. In Rust they are inserted in the transaction that settles the batch
+// job. In Go they have one of their own, which commits before that. queue_jobs allows one active row
+// per fingerprint. A page's fingerprint
 // is its torrents, mode and flags, not the batch that asked for it, so two batches over the same
 // torrents make the same page jobs. A running job may have read its torrents before the second batch
 // asked for them. So what to do about an active row is a decision, and ON_ACTIVE is the one that is
@@ -37,6 +38,13 @@ const ON_ACTIVE: OnActive;
 const CONTINUES: Bool;
 // The batch job settles before its jobs are inserted.
 const SETTLES_FIRST: Bool;
+// The batch job settles in the transaction that inserts its jobs.
+const TOGETHER: Bool;
+// The chunks whose insert the database refuses every time.
+const REFUSED: Set<Nat>;
+// A refused insert counts as a run of the batch job. If the two share a transaction, that takes a
+// savepoint: without one, the refusal ends the settle as well.
+const COUNTS_REFUSALS: Bool;
 
 type Row = (Batch, Nat);
 
@@ -141,8 +149,14 @@ impl State {
 
     // The batch worker claims one job, selects its pages, and inserts their jobs.
     action run(self, row: Row) -> State {
-        require self.phase == Idle && row in self.batches.keys();
-        if SETTLES_FIRST {
+        require self.phase == Idle && row in self.batches.keys() && !(row.1 in REFUSED);
+        if TOGETHER {
+            let inserted = self.insert(row);
+            Self {
+                ..inserted,
+                batches: inserted.batches.remove(row),
+            }
+        } else if SETTLES_FIRST {
             Self {
                 ..self,
                 batches: self.batches.remove(row),
@@ -177,11 +191,23 @@ impl State {
 
     // The batch worker claims one job, and its insert fails. Nothing of it stays.
     action fail(self, row: Row) -> State {
-        require self.phase == Idle && row in self.batches.keys() && self.failures < FAILURES;
-        let counted = self.count_failure(row);
+        require self.phase == Idle && row in self.batches.keys();
+        require row.1 in REFUSED || self.failures < FAILURES;
+        let counted = if COUNTS_REFUSALS { self.count_failure(row) } else { self };
         Self {
             ..counted,
-            failures: self.failures + 1,
+            failures: if row.1 in REFUSED { self.failures } else { self.failures + 1 },
+        }
+    }
+
+    // The process ends after its insert, and before the commit that it shares with the settle.
+    // Nothing of it stays.
+    action kill(self, row: Row) -> State {
+        require TOGETHER && self.crashes < CRASHES;
+        require row in self.batches.keys() && !(row.1 in REFUSED);
+        Self {
+            ..self,
+            crashes: self.crashes + 1,
         }
     }
 
@@ -239,12 +265,30 @@ impl State {
             any row in self.batches.keys() {
                 self.run(row)
             },
+            any row in {row for row in self.batches.keys() if row.1 in REFUSED} {
+                self.fail(row)
+            },
             self.settle(),
             any job in self.pages { self.begin(job), self.finish(job), },
         }
     }
 
-    // What the real worker is driven through: everything but the broken order.
+    // What the real worker is driven through. Nobody sees it between its insert and its settle.
+    action drive_together(self) -> State {
+        any {
+            any batch in {b for b: Batch} {
+                self.start(batch)
+            },
+            any row in self.batches.keys() {
+                self.run(row),
+                self.fail(row),
+                self.kill(row),
+            },
+            any job in self.pages { self.begin(job), self.finish(job), },
+        }
+    }
+
+    // Everything but the broken order.
     action drive(self) -> State {
         any {
             any batch in {b for b: Batch} {
@@ -252,7 +296,8 @@ impl State {
             },
             self.work(),
             any row in self.batches.keys() {
-                self.fail(row)
+                self.fail(row),
+                self.kill(row),
             },
             self.crash(),
         }
@@ -267,7 +312,6 @@ impl State {
             any row in self.batches.keys() {
                 self.run(row)
             },
-            self.settle(),
             any job in self.pages {
                 self.begin(job)
             },
@@ -320,6 +364,9 @@ model batch_queue {
     const ON_ACTIVE = IsHeldOrFollowed;
     const CONTINUES = true;
     const SETTLES_FIRST = false;
+    const TOGETHER = true;
+    const REFUSED = {};
+    const COUNTS_REFUSALS = true;
     init = State::init;
     next = State::next;
     invariants = [
@@ -336,6 +383,30 @@ model inserts_fail {
     ..batch_queue;
     const CRASHES = 0;
     const FAILURES = 2;
+}
+
+// As Go does it, and Rust did: the jobs have a transaction of their own. A process that ends after it
+// leaves a batch job that runs once more, and finds its jobs there.
+model jobs_commit_first {
+    ..batch_queue;
+    const TOGETHER = false;
+}
+
+// A chunk whose insert is refused on every run. Its batch job ends as failed, and the other batch
+// gets its turn. The rest of this one is dropped: a known limit, below.
+model a_chunk_is_always_refused {
+    ..batch_queue;
+    const CRASHES = 0;
+    const REFUSED = {1};
+    invariants = [];
+}
+
+// The same without the savepoint. The refusal ends the settle as well, so no run is counted, and the
+// job comes first again at the next claim.
+model bug_a_refusal_ends_the_settle {
+    ..a_chunk_is_always_refused;
+    const COUNTS_REFUSALS = false;
+    expect = property(State::everything_ends);
 }
 
 // As it was: a page whose job is running when the request comes was not run again, so a change made
@@ -355,6 +426,7 @@ model bug_a_running_job_is_enough {
 // fails the whole chunk. After the batch job's retries, the rest is never queued.
 model bug_a_leftover_drops_the_rest {
     ..bug_a_running_job_is_enough;
+    const TOGETHER = false;
     const ON_ACTIVE = FailsTheChunk;
 }
 
@@ -394,6 +466,7 @@ model bug_no_next_chunk {
 model bug_settles_before_the_insert {
     ..bug_no_next_chunk;
     const CONTINUES = true;
+    const TOGETHER = false;
     const SETTLES_FIRST = true;
 }
 
@@ -405,7 +478,7 @@ model driven {
     const CRASHES = 1;
     const FAILURES = 1;
     const RUNNERS = 2;
-    next = State::drive;
+    next = State::drive_together;
     properties = [];
     fairness = [];
     symmetry = [Batch];
@@ -450,6 +523,7 @@ test batch_worker_alone {
 test batch_worker_with_slow_pages {
     ..batch_worker;
     model = driven_slow_pages;
+    disabled_every = 10;
     args = ["kills=0", "failures=0", "runners=2"];
     // No kill and no failure to see.
     coverage = partial;

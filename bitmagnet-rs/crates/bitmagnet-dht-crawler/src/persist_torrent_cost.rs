@@ -5,7 +5,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use bitmagnet_dht::Id20;
-use bitmagnet_metainfo::{check_default_banning, CheckedInfo};
+use bitmagnet_metainfo::CheckedInfo;
 use sha1::{Digest as _, Sha1};
 use sha2::Sha256;
 
@@ -161,13 +161,12 @@ fn the_cost_is_above_the_memory() {
             drop(pieces);
             let checked = CheckedInfo::new(hash, &arrived).expect(name);
             let cost = checked.cost() as isize;
-            let parsed = checked.decode().expect(name);
+            let admitted = checked.admit().expect(name);
             drop(arrived);
-            assert!(check_default_banning(parsed.info()).is_ok(), "{name}");
             let request = DhtPersistTorrentRequest {
                 info_hash: Id20::from_slice(&hash).unwrap(),
                 source_node_addr: SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 6_881)),
-                meta_info: Arc::new(parsed.into()),
+                meta_info: Arc::new(admitted.into()),
             };
             let plan = planner.plan(std::slice::from_ref(&request), &existing);
             (cost, request, plan)
@@ -178,6 +177,6 @@ fn the_cost_is_above_the_memory() {
             cost - peak
         );
         assert!(peak < cost + SLACK, "{name}");
-        assert_eq!(plan.transaction.torrents.len(), 1, "{name}");
+        assert_eq!(plan.torrents.len(), 1, "{name}");
     }
 }

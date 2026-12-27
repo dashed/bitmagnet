@@ -1,6 +1,8 @@
 //! Requests over HTTP, answered by a search that says what the test wants.
 
+mod files;
 mod outside;
+mod react;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,14 +19,13 @@ use bitmagnet_service::query::{
     AggregationGroup, AggregationItem, Criteria, FacetLogic, OrderDirection, SearchResult,
     SearchResultItem, TorrentContentFacet, TorrentContentOrderField,
 };
-use bitmagnet_service::{
-    Error, Missing, Reason, Result, Source, TorrentAnswer, TorrentQuery, TorrentSearch,
-};
+use bitmagnet_service::{Error, Missing, Reason, Result, Search, Source, TorrentQuery};
 use outside::Schema;
 use serde_json::{json, Value};
 use tower::ServiceExt as _;
 
-type Answer = fn() -> Result<TorrentAnswer>;
+type Found = bitmagnet_service::Answer<SearchResult>;
+type Answer = fn() -> Result<Found>;
 
 /// Notes each query, and gives the same answer to all. Without one it never answers.
 struct Scripted {
@@ -33,8 +34,8 @@ struct Scripted {
 }
 
 #[async_trait]
-impl TorrentSearch for Scripted {
-    async fn search(&self, query: TorrentQuery) -> Result<TorrentAnswer> {
+impl Search for Scripted {
+    async fn torrents(&self, query: TorrentQuery) -> Result<Found> {
         self.queries.lock().unwrap().push(query);
         match self.answer {
             Some(answer) => answer(),
@@ -48,25 +49,29 @@ fn server(answer: Option<Answer>) -> (Router, Arc<Scripted>) {
         answer,
         queries: Mutex::default(),
     });
+    (serve(torrents.clone()), torrents)
+}
+
+/// A server without a database.
+fn serve(search: Arc<dyn Search>) -> Router {
     let nobody = PgPool::connect_lazy("postgres://127.0.0.1:1/nobody").expect("a valid address");
-    let router = Api::new().serve(Server {
-        torrents: torrents.clone(),
+    Api::new().serve(Server {
+        search,
         catalog: Catalog::new(nobody.clone(), Duration::from_secs(5)),
         changes: None,
         health: Health::start(nobody, HealthConfig::default()),
         version: "1.2.3".to_owned(),
         time_limit: Duration::from_secs(30),
-    });
-    (router, torrents)
+    })
 }
 
-fn nothing(source: Source) -> Result<TorrentAnswer> {
+fn nothing(source: Source) -> Result<Found> {
     let result = SearchResult::default();
-    Ok(TorrentAnswer { result, source })
+    Ok(Found { result, source })
 }
 
-fn from_postgresql() -> Result<TorrentAnswer> {
-    nothing(Source::PostgreSql { fallback: None })
+fn from_postgresql() -> Result<Found> {
+    nothing(Source::Other { fallback: None })
 }
 
 async fn send(router: Router, request: Request<Body>) -> (StatusCode, bool, Value) {
@@ -236,6 +241,51 @@ async fn a_request_that_makes_no_sense_is_refused_and_says_where() {
     }
 }
 
+#[tokio::test]
+async fn a_time_that_makes_no_sense_is_refused() {
+    for path in ["/api/queue/metrics", "/api/torrents/metrics"] {
+        for (request, field) in [
+            (json!({}), None),
+            (json!({ "bucket": "week" }), Some("bucket")),
+            (
+                json!({ "bucket": "day", "from": "2024-01-31" }),
+                Some("from"),
+            ),
+            (
+                json!({ "bucket": "day", "until": "2024-02-30T00:00:00Z" }),
+                Some("until"),
+            ),
+            (
+                // An hour later, though it looks earlier.
+                json!({
+                    "bucket": "day",
+                    "from": "2024-01-31T23:00:00-02:00",
+                    "until": "2024-02-01T00:00:00Z",
+                }),
+                Some("until"),
+            ),
+        ] {
+            refused(path, &request.to_string(), field).await;
+        }
+    }
+}
+
+/// Go counts them from the beginning if nobody says from when.
+#[tokio::test]
+async fn torrents_are_not_counted_for_a_long_time() {
+    let from = "2024-01-01T00:00:00Z";
+    for (request, field) in [
+        (json!({ "bucket": "day" }), None),
+        (json!({ "bucket": "day", "from": from }), Some("from")),
+        (
+            json!({ "bucket": "day", "from": from, "until": "2024-01-09T00:00:00.000001Z" }),
+            Some("from"),
+        ),
+    ] {
+        refused("/api/torrents/metrics", &request.to_string(), field).await;
+    }
+}
+
 /// The endpoint refuses `request` because of `field`, and calls nothing.
 async fn refused(path: &str, request: &str, field: Option<&str>) {
     let refusal = refusal(path, request).await;
@@ -397,13 +447,15 @@ async fn a_page_of_another_site_cannot_ask_anything() {
             for origin in origins {
                 request = request.header(header::ORIGIN, *origin);
             }
-            // It isn't JSON. So whoever may ask hears about that, and nothing is searched.
+            // It isn't JSON. The upload is refused for lack of an import role.
             let (router, torrents) = server(Some(from_postgresql));
             let request = request.body(Body::from("{")).unwrap();
             let (status, _, answer) = send(router, request).await;
             let at = format!("{path} of {host:?} from {origins:?}: {answer}");
             let code = &answer["error"]["code"];
-            if is_ours {
+            if is_ours && path == "/import" {
+                assert_eq!((status.as_u16(), code), (403, &json!("read_only")), "{at}");
+            } else if is_ours {
                 assert_ne!(code, "foreign_page", "{at}");
                 assert!(method == "get" || status == StatusCode::BAD_REQUEST, "{at}");
             } else {
@@ -480,7 +532,13 @@ async fn a_server_that_only_reads_refuses_every_change() {
 
 #[tokio::test]
 async fn a_failure_is_never_an_empty_page() {
-    let cases: [(Answer, u16, &str, bool); 5] = [
+    let cases: [(Answer, u16, &str, bool); 6] = [
+        (
+            || Err(bitmagnet_db::BoundedError::NoConnection.into()),
+            503,
+            "unavailable",
+            true,
+        ),
         (|| Err(Error::Busy), 503, "busy", true),
         (|| Err(Error::TimedOut), 504, "timed_out", false),
         (
@@ -490,7 +548,7 @@ async fn a_failure_is_never_an_empty_page() {
             true,
         ),
         (
-            || Err(Error::NotConfigured("secret")),
+            || Err(Error::NotConfigured("torrent search")),
             503,
             "unavailable",
             false,
@@ -553,18 +611,25 @@ async fn health_is_not_up_without_a_database() {
 #[tokio::test(start_paused = true)]
 async fn a_database_that_is_away_is_no_empty_answer() {
     let one = json!({ "infoHash": "0123456789abcdef0123456789abcdef01234567" });
+    let (from, until) = ("2024-01-31T00:00:00Z", "2024-02-01T00:00:00Z");
+    let a_day = json!({ "bucket": "hour", "from": from, "until": until });
     for (path, body) in [
         ("/api/torrents/detail", &one),
         ("/api/torrents/files", &one),
         ("/api/torrents/tags/suggest", &json!({})),
+        ("/api/queue/jobs", &json!({})),
+        ("/api/queue/metrics", &json!({ "bucket": "day" })),
+        ("/api/torrents/metrics", &a_day),
     ] {
         let since = tokio::time::Instant::now();
-        let (status, _, answer) = post(server(None).0, path, body.to_string()).await;
-        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{path}: {answer}");
-        assert_eq!(answer["error"]["code"], "timed_out", "{path}");
-        assert_eq!(answer.as_object().map(serde_json::Map::len), Some(1));
-        // The limit of a read, and not that of the whole request.
+        let (status, retry_after, answer) = post(server(None).0, path, body.to_string()).await;
+        // The wait for a connection ends at the read deadline.
         assert_eq!(since.elapsed().as_secs(), 5, "{path}");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {answer}");
+        assert_eq!(answer["error"]["code"], "unavailable", "{path}");
+        assert_eq!(answer["error"]["temporary"], true, "{path}");
+        assert!(retry_after, "{path}");
+        assert_eq!(answer.as_object().map(serde_json::Map::len), Some(1));
     }
 }
 
@@ -614,8 +679,8 @@ async fn an_answer_says_what_it_lacks() {
     assert!(answer.get("fallback").is_none());
 }
 
-fn fallback(reason: Reason) -> Result<TorrentAnswer> {
-    nothing(Source::PostgreSql {
+fn fallback(reason: Reason) -> Result<Found> {
+    nothing(Source::Other {
         fallback: Some(reason),
     })
 }
@@ -640,8 +705,8 @@ async fn an_item_and_its_torrent_have_their_own_numbers() {
             items: vec![item],
             ..SearchResult::default()
         };
-        let source = Source::PostgreSql { fallback: None };
-        Ok(TorrentAnswer { result, source })
+        let source = Source::Other { fallback: None };
+        Ok(Found { result, source })
     };
     let (_, _, answer) = search(server(Some(answer)).0, "{}").await;
     let item = &answer["items"][0];
@@ -682,8 +747,8 @@ async fn facets_have_the_order_of_their_labels_and_unknown_at_the_end() {
             aggregations: aggregations.into(),
             ..SearchResult::default()
         };
-        let source = Source::PostgreSql { fallback: None };
-        Ok(TorrentAnswer { result, source })
+        let source = Source::Other { fallback: None };
+        Ok(Found { result, source })
     };
     let (_, _, answer) = search(server(Some(answer)).0, "{}").await;
     let values = |facet: &str| {
@@ -723,8 +788,8 @@ async fn a_guessed_number_does_not_look_counted() {
             aggregations: [(TorrentContentFacet::TorrentTag.key().to_owned(), group)].into(),
             ..SearchResult::default()
         };
-        let source = Source::PostgreSql { fallback: None };
-        Ok(TorrentAnswer { result, source })
+        let source = Source::Other { fallback: None };
+        Ok(Found { result, source })
     };
     let (_, _, answer) = search(server(Some(answer)).0, "{}").await;
     assert_eq!(
@@ -748,4 +813,32 @@ async fn the_version_is_that_of_the_server() {
         (status, answer),
         (StatusCode::OK, json!({ "version": "1.2.3" }))
     );
+}
+
+#[tokio::test]
+async fn import_refusals_do_not_read_any_input() {
+    let (api, _) = server(Some(from_postgresql));
+    for (origin, code) in [
+        ("https://ours", "read_only"),
+        ("https://other", "foreign_page"),
+    ] {
+        for _ in 0..2 {
+            let never = futures::stream::poll_fn::<std::io::Result<String>, _>(|_| {
+                panic!("read a refused upload")
+            });
+            let request = Request::post("/import")
+                .header(header::HOST, "ours")
+                .header(header::ORIGIN, origin)
+                .header("X-Import-From-Line", "0")
+                .body(Body::from_stream(never))
+                .unwrap();
+            let response = api.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            let failure: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(failure["error"]["code"], code);
+        }
+    }
 }

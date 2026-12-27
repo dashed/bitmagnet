@@ -1,6 +1,6 @@
 //! What the web UI can ask and change, as functions from a typed request to a typed answer.
 //!
-//! This crate knows neither HTTP nor GraphQL. A transport reads a request, calls [`TorrentSearch`]
+//! This crate knows neither HTTP nor GraphQL. A transport reads a request, calls [`Search`]
 //! and writes the answer. Which backend answers, how long it may take and what happens when one
 //! fails is decided here: a transport cannot choose it, and sees only what the answer says of it.
 //!
@@ -8,7 +8,11 @@
 
 mod backends;
 mod changes;
-mod file_search_client;
+mod error;
+mod file_index;
+mod file_query;
+mod pages;
+mod route;
 #[cfg(test)]
 mod search_drive;
 mod service;
@@ -30,6 +34,9 @@ pub use changes::{
     Change, ChangeError, ChangeTags, Changes, Classify, ContentSearch, DeleteTorrents, JobScope,
     PurgeQueue, Purged, QueueJobStatus, ReprocessMany, ReprocessTorrents, Tag, TagChange, Which,
 };
-pub use service::{Service, StartError};
+pub use error::{Error, Result, StartError};
+pub use query::PageSize;
+pub use route::{Answer, Source};
+pub use service::{Search, Service};
 pub use settings::Settings;
-pub use torrents::{Error, PageSize, Result, Source, TorrentAnswer, TorrentQuery, TorrentSearch};
+pub use torrents::TorrentQuery;

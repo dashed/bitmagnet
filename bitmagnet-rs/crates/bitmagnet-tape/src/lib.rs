@@ -49,7 +49,7 @@ mod replay;
 pub use canonical::marshal;
 pub use format::{
     ActionEntry, Desync, Manifest, Observation, ObservationError, ProcessorState, Record,
-    RecordOutcome, RecordOutcomeKind, TapeError, MANIFEST_FILE_NAME, OUTCOME_ERROR, OUTCOME_OK,
-    SCHEMA, TAPE_FILE_NAME,
+    RecordOutcome, RecordOutcomeKind, TapeError, MANIFEST_FILE_NAME, OUTCOME_OK, SCHEMA,
+    TAPE_FILE_NAME,
 };
 pub use replay::{decode_records, Answer, Replay, Session};

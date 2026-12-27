@@ -1,0 +1,126 @@
+[
+  {
+    "body": {
+      "change": {
+        "add": [
+          "good",
+          "seen"
+        ]
+      },
+      "infoHashes": [
+        "0000000000000000000000000000000000000001",
+        "0000000000000000000000000000000000000002"
+      ]
+    },
+    "name": "two torrents get two tags",
+    "path": "/api/torrents/tags"
+  },
+  {
+    "body": {
+      "change": {
+        "remove": [
+          "seen"
+        ]
+      },
+      "infoHashes": [
+        "0000000000000000000000000000000000000001",
+        "0000000000000000000000000000000000000002"
+      ]
+    },
+    "name": "both lose one of them",
+    "path": "/api/torrents/tags"
+  },
+  {
+    "body": {
+      "change": {
+        "set": [
+          "new"
+        ]
+      },
+      "infoHashes": [
+        "0000000000000000000000000000000000000002"
+      ]
+    },
+    "name": "one gets another one instead",
+    "path": "/api/torrents/tags"
+  },
+  {
+    "body": {
+      "infoHashes": [
+        "0000000000000000000000000000000000000001",
+        "0000000000000000000000000000000000000002"
+      ],
+      "rematch": true,
+      "search": "none"
+    },
+    "name": "both are classified again",
+    "path": "/api/torrents/reprocess"
+  },
+  {
+    "body": {
+      "queues": [
+        "process_torrent"
+      ],
+      "statuses": [
+        "pending"
+      ]
+    },
+    "name": "all that wait to be classified are forgotten",
+    "path": "/api/queue/purge"
+  },
+  {
+    "body": {
+      "rematch": false,
+      "requestId": "01010101-0101-0101-0101-010101010101",
+      "search": "local",
+      "torrents": "all"
+    },
+    "name": "all torrents are classified again",
+    "path": "/api/queue/reprocess"
+  },
+  {
+    "body": {
+      "rematch": false,
+      "requestId": "02020202-0202-0202-0202-020202020202",
+      "search": "apis",
+      "torrents": "orphans"
+    },
+    "name": "those that never were are classified",
+    "path": "/api/queue/reprocess"
+  },
+  {
+    "body": {
+      "rematch": true,
+      "requestId": "03030303-0303-0303-0303-030303030303",
+      "search": "apis",
+      "torrents": {
+        "contentTypes": [
+          "movie",
+          null
+        ]
+      }
+    },
+    "name": "films and unknown ones are classified again",
+    "path": "/api/queue/reprocess"
+  },
+  {
+    "body": {
+      "queues": null,
+      "statuses": null
+    },
+    "name": "all jobs are forgotten",
+    "path": "/api/queue/purge"
+  },
+  {
+    "body": {
+      "torrents": [
+        {
+          "createdAt": "2024-01-31T12:00:00.123456Z",
+          "infoHash": "0000000000000000000000000000000000000001"
+        }
+      ]
+    },
+    "name": "one torrent is deleted",
+    "path": "/api/torrents/delete"
+  }
+]

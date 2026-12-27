@@ -4,11 +4,16 @@ import type { Change, Changes, Question, Questions } from "./types";
 
 type Send = (url: string, init: RequestInit) => Promise<Response>;
 
-/** `unknown`: no answer came. The server may have done it, or may still do it. */
-export type Outcome = "done" | "unknown";
+/**
+ * `partly`: the server has done a part of it. Whether it has done more, or still will, is open.
+ * `unknown`: no answer came. The server may have done it, or may still do it.
+ */
+export type Outcome = "done" | "partly" | "unknown";
 
 /** The one way from the app to a server. */
 export type Client = {
+  /** The selected server's page limit for this question, if any. */
+  lastPage: (question: Question) => number | undefined;
   /** Ends with an answer or an `ApiError`, or with the reason of `signal` once that is aborted. */
   ask: <Q extends Question>(
     question: Q,
@@ -16,8 +21,8 @@ export type Client = {
     signal?: AbortSignal,
   ) => Promise<Questions[Q][1]>;
   /**
-   * Ends with an `ApiError` only if the server said no. Has no signal, as nobody could say what became
-   * of a change that was given up.
+   * Ends with an `ApiError` only if the server said no to all of it. Has no signal, as nobody could say
+   * what became of a change that was given up.
    */
   change: <C extends Change>(change: C, request: Changes[C]) => Promise<Outcome>;
   /** Why only a new page can go on, or `null` as long as this one can. */
@@ -42,11 +47,16 @@ export function createClient(
   const listeners = new Set<() => void>();
   let end: EndOfPage | null = null;
 
+  function selected(name: OperationName) {
+    const backend = choice[name] as Backend;
+
+    return { backend, operation: backend.operations[name] };
+  }
+
   async function call(name: OperationName, request: never, signal?: AbortSignal): Promise<unknown> {
     signal?.throwIfAborted();
 
-    const backend = choice[name] as Backend;
-    const operation = backend.operations[name];
+    const { backend, operation } = selected(name);
     const { body, method, path } = operation.ask(request);
     const stop = new AbortController();
     const cancel = () => stop.abort();
@@ -99,7 +109,7 @@ export function createClient(
     }
 
     try {
-      return operation.read(answer);
+      return operation.read(answer, request);
     } catch {
       throw new ApiError({
         message: "The server gave an answer that this page doesn't understand.",
@@ -110,18 +120,40 @@ export function createClient(
   }
 
   return {
+    lastPage: (question) => selected(question).operation.lastPage,
     ask: (question, request, signal) => call(question, request as never, signal) as never,
     change: async (change, request) => {
-      try {
-        await call(change, request as never);
+      for (let left = Infinity; ; ) {
+        let nowLeft: number;
 
-        return "done";
-      } catch (error) {
-        if (error instanceof ApiError && !IS_A_NO[error.reason]) {
-          return "unknown";
+        try {
+          nowLeft = (await call(change, request as never)) as number;
+        } catch (error) {
+          if (!(error instanceof ApiError)) {
+            throw error;
+          }
+
+          if (left < Infinity) {
+            return "partly";
+          }
+
+          if (!IS_A_NO[error.reason]) {
+            return "unknown";
+          }
+
+          throw error;
         }
 
-        throw error;
+        if (nowLeft === 0) {
+          return "done";
+        }
+
+        // Something can add to it as fast as the server gets on. So this ends in any case.
+        if (nowLeft >= left) {
+          return "partly";
+        }
+
+        left = nowLeft;
       }
     },
     endOfPage: () => end,

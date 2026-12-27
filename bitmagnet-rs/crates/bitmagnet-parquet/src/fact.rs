@@ -28,6 +28,7 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 
 use crate::decode::FileRow;
+use crate::duck::SortLimits;
 use crate::schema::fact_schema;
 
 /// Rows per Parquet row group. ARCH-C found 1 M the best pruning granularity.
@@ -47,7 +48,7 @@ pub enum SortMode {
     /// `COPY … ORDER BY extension, size` post-pass rewrites the fact
     /// (full-corpus safe; needs the `duckdb-sort` feature — see
     /// [`crate::export`]). At the WRITER level this behaves like [`Self::None`].
-    External,
+    External(SortLimits),
 }
 
 /// ZSTD level mirroring the blob serializer / `bench/blob_export`.
@@ -114,7 +115,7 @@ impl FactWriter {
     /// Append one file row.
     pub(crate) fn push(&mut self, row: FileRow) -> Result<()> {
         match self.mode {
-            SortMode::None | SortMode::External => self.append_now(&row)?,
+            SortMode::None | SortMode::External(_) => self.append_now(&row)?,
             SortMode::InMemory => self.buffer.push(row),
         }
         Ok(())
