@@ -400,7 +400,7 @@ impl DhtCrawlerDownstreamComposition {
 
         let blocked = Arc::new(PgBlockedTorrents::new(pool.clone()));
         let block_filter: Arc<dyn DhtInfoHashBlockFilter> = blocked.clone();
-        let blocker: Arc<dyn DhtInfoHashBlocker> = blocked;
+        let blocker: Arc<dyn DhtInfoHashBlocker> = blocked.clone();
 
         let triage_lookup: Arc<dyn DhtTorrentTriageLookup> =
             Arc::new(PgDhtTorrentTriageLookup::new(pool.clone()));
@@ -420,7 +420,7 @@ impl DhtCrawlerDownstreamComposition {
         let peers_not_asked = requester.not_asked();
         let requester: Arc<dyn DhtMetaInfoRequester> = Arc::new(requester);
 
-        let other_names = DhtOtherNameBlocker::new(blocker.clone(), triage_lookup.clone());
+        let other_names = DhtOtherNameBlocker::new(blocked, triage_lookup.clone());
         let (triage, triage_stats) = DhtInfoHashTriageWorker::with_config(
             triage_receiver,
             get_peers_input,

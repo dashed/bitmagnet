@@ -174,7 +174,8 @@ can inject an alternate clock.
 
 ### Blocked torrents
 
-`PgBlockedTorrents` implements `DhtInfoHashBlockFilter` and `DhtInfoHashBlocker`
+`PgBlockedTorrents` implements `DhtInfoHashBlockFilter`, `DhtInfoHashBlocker`
+and `DhtOtherNameMarker`
 on the filter that Go and the `process_torrent` worker write
 ([#34](https://github.com/dashed/bitmagnet/issues/34)). It keeps nothing in
 memory.
@@ -183,10 +184,12 @@ memory.
   and returns the hashes that are not blocked, in their order. So it knows a hash
   as soon as the transaction that blocked it is committed. Go's crawler reads the
   whole filter every five minutes and learns of it then.
-- To block a torrent that we don't want, it calls `delete_and_block`, which
+- To block rejected metadata, it calls `delete_and_block`, which
   has committed when it returns. Go hands the hash to its manager, which keeps it
   in memory until the next flush. So a stop has nothing to save, and a kill loses
   nothing.
+- For a second name it uses `block_other_name`. A separate bounded transaction
+  can add the requested mark to the filter. It never removes a torrent.
 
 The question has one time limit, for a connection and the answer: 60 seconds. After any
 error of the filter nobody can say which hashes are blocked, so it is always `NoAnswer`.
@@ -331,9 +334,11 @@ The stage itself has four steps:
    can't be read, nothing is saved.
 3. **Blocked torrents.** The writer returns the hashes it left out. They count
    as `blocked_dropped` and get no scrape. The stage also tries to block the requested
-   hash unless it finds a row under either hash. It does this once per requested
-   hash in the batch, and only when the metadata belongs to that hash. Each block
-   has its own transaction and can fail or be interrupted after the writer returns.
+   hash when the other name remains blocked. Only a genuine pair can qualify.
+   Under the exclusive filter lock a new transaction checks the filter and
+   looks for saved rows under either name. It only adds a missing mark if neither
+   row is there. Each requested hash gets at most one attempt in the batch,
+   which can fail or be interrupted after the writer returns.
 4. **Scrape.** Once the writer has said that a part is saved, its torrents go
    on to the next stage, in the order in which they came. After any other answer
    none does. Torrents that could not be planned go with the first part that is

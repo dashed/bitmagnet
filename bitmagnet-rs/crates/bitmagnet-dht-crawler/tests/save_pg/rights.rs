@@ -11,12 +11,12 @@ use std::time::Duration;
 
 use bitmagnet_blocking::{delete_and_block, Doomed};
 use bitmagnet_db::{check_rights, RightsError};
-use bitmagnet_dht::{dht_scrape_channel, ScrapeBloomFilter};
+use bitmagnet_dht::{dht_scrape_channel, Id20, ScrapeBloomFilter};
 use bitmagnet_dht_crawler::{
     dht_persist_source_channel, dht_persist_torrent_channel, DhtInfoHashBlockFilter as _,
-    DhtPersistSourceRequest, DhtPersistSourceWorker, DhtPersistTorrentRequest,
-    DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig, DhtTorrentPlanConfig,
-    DhtTorrentTriageLookup as _, PgBlockedTorrents, PgDhtSourceBatchWriter,
+    DhtOtherNameMarker as _, DhtPersistSourceRequest, DhtPersistSourceWorker,
+    DhtPersistTorrentRequest, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
+    DhtTorrentPlanConfig, DhtTorrentTriageLookup as _, PgBlockedTorrents, PgDhtSourceBatchWriter,
     PgDhtTorrentBatchWriter, PgDhtTorrentTriageLookup, PgDhtTorrentV2Lookup,
 };
 use bitmagnet_model::InfoHash;
@@ -206,6 +206,63 @@ async fn the_crawler_needs_all_its_rights_and_no_more() {
         ["DELETE ON torrent_files"]
     );
     everything(&database, 0).await.expect("all rights are back");
+    database.drop().await;
+}
+
+/// A separate mark can be made without the right to remove any torrent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn a_second_mark_needs_no_delete_right() {
+    let database = Database::copy("mark_rights").await;
+    let item = torrent("secondary");
+    let requested = item.info_hash;
+    let v2 = item.meta_info.info_hash_v2().expect("a hybrid");
+    let other = Id20::from_slice(&v2[..20]).expect("20 bytes");
+    let pool = &database.crawler_pool;
+    let marker = PgBlockedTorrents::new(pool.clone());
+    assert!(
+        !marker.mark_if_absent(requested, other).await.unwrap(),
+        "an unmarked name cannot authorize a mark"
+    );
+    assert_eq!(
+        marker.filter(&[requested, other]).await.unwrap(),
+        [requested, other]
+    );
+    delete_and_block(
+        pool,
+        Doomed::CrawlerBlock(&[InfoHash::new(*other.as_bytes())]),
+    )
+    .await
+    .expect("mark the other name");
+    let role = database.crawler_options.get_username();
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        r#"REVOKE DELETE ON public.torrents FROM "{role}""#
+    )))
+    .execute(&database.pool)
+    .await
+    .expect("remove the right");
+    let can_delete: bool =
+        sqlx::query_scalar("SELECT has_table_privilege('public.torrents', 'DELETE')")
+            .fetch_one(pool)
+            .await
+            .expect("check the effective right");
+    assert!(!can_delete);
+    // The full crawler still needs this right for a direct metadata rejection.
+    assert_eq!(missing(&database).await, ["DELETE ON torrents"]);
+    assert_eq!(
+        marker.filter(&[requested, other]).await.unwrap(),
+        [requested]
+    );
+    assert!(!marker.mark_if_absent(other, other).await.unwrap());
+    assert!(
+        marker.mark_if_absent(requested, other).await.unwrap(),
+        "the missing name must be marked"
+    );
+    assert!(
+        !marker.mark_if_absent(requested, other).await.unwrap(),
+        "a second call must not rewrite the mark"
+    );
+    assert!(marker.filter(&[requested, other]).await.unwrap().is_empty());
     database.drop().await;
 }
 

@@ -16,14 +16,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context as _, Result};
-use bitmagnet_blocking::{delete_and_block, BlockError, Doomed};
-use bitmagnet_db::{PgPool, Reader, SaveError};
+use bitmagnet_blocking::{blocked_until_the_end, delete_and_block, BlockError, Doomed};
+use bitmagnet_db::{OpenTransaction, PgPool, Reader, SaveError};
 use bitmagnet_dht::Id20;
-use bitmagnet_dht_crawler::{DhtBatchWriter as _, DhtTorrentWrite, PgDhtTorrentBatchWriter};
+use bitmagnet_dht_crawler::{
+    DhtBatchWriter as _, DhtOtherNameMarker as _, DhtTorrentWrite, PgBlockedTorrents,
+    PgDhtTorrentBatchWriter,
+};
 use bitmagnet_model::{FilesStatus, InfoHash};
 use serde_json::{json, Value};
 use sha1::{Digest as _, Sha1};
-use sqlx::postgres::PgQueryResult;
+use sqlx::postgres::{PgPoolOptions, PgQueryResult};
 use sqlx::Row as _;
 use tokio::task::JoinHandle;
 
@@ -312,6 +315,74 @@ async fn what_is_blocked_while_its_batch_waits_is_left_out() -> Result<()> {
     assert!(database.torrents().await.contains_key(&hex(stays)));
 
     crawler.kill(&database).await;
+    database.drop().await;
+    Ok(())
+}
+
+/// The filter and both rows must be read after the wait, in a new statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn a_second_mark_waits_for_current_rows_and_filter() -> Result<()> {
+    let database = with_long_waits("second_mark").await?;
+    let options = database
+        .crawler_options
+        .clone()
+        .application_name("secondary");
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await?;
+    let item = torrent("two names");
+    let requested = item.info_hash;
+    let v2 = item.meta_info.info_hash_v2().context("a hybrid")?;
+    let other = Id20::from_slice(&v2[..20]).context("20 bytes")?;
+    let pair = [requested, other];
+    for saved in [Some(requested), Some(other), None] {
+        database.empty().await;
+        database.forget_the_filter(false).await;
+        delete_and_block(
+            &database.crawler_pool,
+            Doomed::AskedFor(&[model_hash(other)]),
+        )
+        .await?;
+        assert_eq!(blocked(&database, &pair).await?, [other]);
+        let mut earlier = database.pool.begin().await?;
+        if let Some(under) = saved {
+            // An independent writer can save a row even with a filter hit. Hold
+            // the same shared lock as a save until the new row is committed.
+            save_row(&mut *earlier, under).await?;
+            let open = OpenTransaction::from(&mut earlier);
+            let marks = blocked_until_the_end(open, &pair.map(model_hash)).await?;
+            assert_eq!(marks, [model_hash(other)].into());
+        } else {
+            // Stand in for a filter rewrite that forgets the earlier indication.
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('bloom_filters:blocked_torrents', 0))")
+                .execute(&mut *earlier).await?;
+            sqlx::query("DELETE FROM bloom_filters WHERE key = 'blocked_torrents'")
+                .execute(&mut *earlier)
+                .await?;
+        }
+        let marker = PgBlockedTorrents::new(pool.clone());
+        let mut marking =
+            tokio::spawn(async move { marker.mark_if_absent(requested, other).await });
+        tokio::select! {
+            () = database.waits_for_an_advisory_lock("secondary") => (),
+            result = &mut marking => panic!("the second mark did not wait: {result:?}"),
+        }
+        earlier.commit().await?;
+        let added = marking.await?.expect("a decision about the other name");
+        assert!(!added, "a mark based on a stale answer");
+        let rows = database.torrents().await;
+        if let Some(under) = saved {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[&hex(under)].version, 1);
+            assert_eq!(blocked(&database, &pair).await?, [other]);
+        } else {
+            assert!(rows.is_empty());
+            assert!(blocked(&database, &pair).await?.is_empty());
+        }
+    }
+    pool.close().await;
     database.drop().await;
     Ok(())
 }
@@ -950,7 +1021,7 @@ fn with_one_file(info_hash: Id20) -> DhtTorrentWrite {
 }
 
 /// Somebody else saves it, and nothing beside its row.
-async fn save_row(
+pub(super) async fn save_row(
     to: impl sqlx::PgExecutor<'_>,
     info_hash: Id20,
 ) -> Result<PgQueryResult, sqlx::Error> {

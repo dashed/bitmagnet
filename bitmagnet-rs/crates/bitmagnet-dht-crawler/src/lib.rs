@@ -73,7 +73,7 @@ pub use app_config::{
     DhtCrawlerObserveOnlyAppConfig,
 };
 pub use batch_write::DhtBatchWriter;
-pub use blocked_torrents::PgBlockedTorrents;
+pub use blocked_torrents::{DhtOtherNameMarker, PgBlockedTorrents};
 pub use budget::{DhtBudgetStats, DhtHeldInfo};
 pub use course::DhtCrawlerPipelineLifecycle;
 pub use info_hash_triage::{

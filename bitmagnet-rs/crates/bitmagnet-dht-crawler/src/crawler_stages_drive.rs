@@ -382,6 +382,13 @@ impl DhtInfoHashBlocker for Database {
 }
 
 #[async_trait::async_trait]
+impl crate::DhtOtherNameMarker for Database {
+    async fn mark_if_absent(&self, _: Id20, _: Id20) -> Result<bool, AnyError> {
+        unreachable!("no torrent here has a v2 hash")
+    }
+}
+
+#[async_trait::async_trait]
 impl DhtTorrentV2Lookup for Database {
     async fn lookup_existing_v2(
         &self,

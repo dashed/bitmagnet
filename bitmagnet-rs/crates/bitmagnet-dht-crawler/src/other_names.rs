@@ -14,7 +14,7 @@ use bitmagnet_dht::Id20;
 
 use crate::persist_torrent::{is_its_metadata, names};
 use crate::questions::Questions;
-use crate::{DhtInfoHashBlocker, DhtPersistTorrentRequest, DhtTorrentTriageLookup};
+use crate::{DhtOtherNameMarker, DhtPersistTorrentRequest, DhtTorrentTriageLookup};
 
 fn names_of(torrent: &DhtPersistTorrentRequest) -> impl Iterator<Item = Id20> {
     let info = &torrent.meta_info;
@@ -26,23 +26,24 @@ fn names_of(torrent: &DhtPersistTorrentRequest) -> impl Iterator<Item = Id20> {
 /// asked for it again.
 #[derive(Clone)]
 pub struct DhtOtherNameBlocker {
-    blocker: Arc<dyn DhtInfoHashBlocker>,
+    marker: Arc<dyn DhtOtherNameMarker>,
     saved: Arc<dyn DhtTorrentTriageLookup>,
 }
 
 impl DhtOtherNameBlocker {
     pub fn new(
-        blocker: Arc<dyn DhtInfoHashBlocker>,
+        marker: Arc<dyn DhtOtherNameMarker>,
         saved: Arc<dyn DhtTorrentTriageLookup>,
     ) -> Self {
-        Self { blocker, saved }
+        Self { marker, saved }
     }
 
     /// `left_out` are the torrents of the batch that aren't saved because somebody has blocked them.
     ///
     /// The filter takes about 1 of 1,000 hashes for a blocked one that isn't, and so a torrent with two
     /// hashes is left out wrongly about twice as often as one with a single hash. We accept that. But
-    /// blocking also deletes the torrent, so that is not done if we have it.
+    /// a second mark must leave any saved row untouched. This first lookup can
+    /// only remove work. The final decision belongs to the filter writer.
     pub(crate) async fn block(
         &self,
         left_out: &[Id20],
@@ -58,16 +59,21 @@ impl DhtOtherNameBlocker {
         // blocked torrent can authorize a block, at most once for each name in the batch.
         let left_out: HashSet<_> = left_out.iter().copied().collect();
         let mut asked = HashSet::new();
-        let torrents: Vec<_> = batch
+        let pairs: Vec<_> = batch
             .iter()
             .filter(|torrent| is_its_metadata(torrent))
             .filter(|torrent| names_of(torrent).any(|name| left_out.contains(&name)))
             .filter(|torrent| asked.insert(torrent.info_hash))
+            .filter_map(|torrent| {
+                let requested = torrent.info_hash;
+                let other = names_of(torrent).find(|name| *name != requested)?;
+                Some([requested, other])
+            })
             .collect();
-        if torrents.is_empty() {
+        if pairs.is_empty() {
             return;
         }
-        let blocking = self.block_unless_saved(&torrents, questions, pause);
+        let blocking = self.block_unless_saved(&pairs, questions, pause);
         if let Err(error) = blocking.await {
             tracing::warn!(%error, "the other hash of a blocked torrent could not be blocked");
         }
@@ -75,20 +81,19 @@ impl DhtOtherNameBlocker {
 
     async fn block_unless_saved(
         &self,
-        torrents: &[&DhtPersistTorrentRequest],
+        pairs: &[[Id20; 2]],
         questions: &Questions,
         pause: Duration,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let all: Vec<_> = torrents.iter().copied().flat_map(names_of).collect();
-        let rows = questions.ask(pause, || self.saved.lookup(&all)).await?;
+        let rows = questions
+            .ask(pause, || self.saved.lookup(pairs.as_flattened()))
+            .await?;
         let saved: HashSet<_> = rows.into_iter().map(|row| row.info_hash).collect();
-        let to_block: Vec<_> = torrents
+        let to_block = pairs
             .iter()
-            .filter(|torrent| !names_of(torrent).any(|name| saved.contains(&name)))
-            .map(|torrent| torrent.info_hash)
-            .collect();
-        for info_hash in to_block {
-            self.blocker.block(info_hash).await?;
+            .filter(|pair| !pair.iter().any(|name| saved.contains(name)));
+        for &[requested, other] in to_block {
+            self.marker.mark_if_absent(requested, other).await?;
         }
         Ok(())
     }
@@ -118,16 +123,20 @@ pub(crate) mod tests {
 
     #[derive(Default)]
     struct Database {
-        blocked: Mutex<Vec<Id20>>,
+        blocked: Mutex<Vec<(Id20, Id20)>>,
         saved: Vec<Id20>,
         fails: bool,
     }
 
     #[async_trait]
-    impl DhtInfoHashBlocker for Database {
-        async fn block(&self, info_hash: Id20) -> Result<(), RequestMetaInfoCollaboratorError> {
-            self.blocked.lock().unwrap().push(info_hash);
-            Ok(())
+    impl DhtOtherNameMarker for Database {
+        async fn mark_if_absent(
+            &self,
+            requested: Id20,
+            other: Id20,
+        ) -> Result<bool, RequestMetaInfoCollaboratorError> {
+            self.blocked.lock().unwrap().push((requested, other));
+            Ok(true)
         }
     }
 
@@ -208,14 +217,28 @@ pub(crate) mod tests {
             .block(&left_out, &batch, &Questions::default(), Duration::ZERO)
             .await;
         let blocked = database.blocked.lock().unwrap();
-        assert!(!blocked.contains(&unrelated), "blocked an unrelated hash");
-        assert_eq!(*blocked, [v1, v2], "expected one block per name");
+        assert!(
+            blocked.iter().all(|(hash, _)| *hash != unrelated),
+            "blocked an unrelated hash"
+        );
+        assert_eq!(
+            *blocked,
+            [(v1, v2), (v2, v1)],
+            "expected one block per name"
+        );
     }
 
     #[tokio::test]
     async fn what_is_left_out_is_blocked_under_the_hash_that_was_asked_for() {
         let (torrent, v1, v2) = hybrid("a hybrid torrent");
         let (other, ..) = hybrid("another torrent");
+        let raw = b"d6:lengthi1e4:name3:one12:piece lengthi16384e6:pieces20:ppppppppppppppppppppe";
+        let hash: [u8; 20] = Sha1::digest(raw).into();
+        let single = DhtPersistTorrentRequest {
+            info_hash: hash.into(),
+            source_node_addr: torrent.source_node_addr,
+            meta_info: Arc::new(CheckedInfo::new(hash, raw).unwrap().admit().unwrap().into()),
+        };
         let under_v2 = DhtPersistTorrentRequest {
             info_hash: v2,
             ..torrent.clone()
@@ -225,19 +248,22 @@ pub(crate) mod tests {
 
         for (torrents, left_out, saved, fails, blocked) in [
             (vec![&torrent], None, None, false, vec![]),
-            (vec![&torrent], Some(v1), None, false, vec![v1]),
-            (vec![&under_v2], Some(v2), None, false, vec![v2]),
+            (vec![&single], Some(single.info_hash), None, false, vec![]),
+            (vec![&torrent], Some(v1), None, false, vec![(v1, v2)]),
+            (vec![&under_v2], Some(v2), None, false, vec![(v2, v1)]),
             // The writer has only got the first of them.
             (
                 vec![&torrent, &under_v2],
                 Some(v1),
                 None,
                 false,
-                vec![v1, v2],
+                vec![(v1, v2), (v2, v1)],
             ),
             // The filter is wrong, since a blocked torrent has no row.
             (vec![&torrent], Some(v1), Some(v1), false, vec![]),
+            (vec![&torrent], Some(v1), Some(v2), false, vec![]),
             (vec![&under_v2], Some(v2), Some(v1), false, vec![]),
+            (vec![&under_v2], Some(v2), Some(v2), false, vec![]),
             // Nobody knows whether we have it.
             (vec![&torrent], Some(v1), None, true, vec![]),
         ] {

@@ -37,8 +37,8 @@ ON public.torrents_torrent_sources TO {runtime};
 -- PostgreSQL wants UPDATE of one column.
 GRANT SELECT, INSERT, UPDATE (run_after) ON public.queue_jobs TO {runtime};
 
--- It blocks a torrent that somebody has blocked under its other hash. That deletes it, if it is there,
--- and a trigger keeps a record of the deletion, with the rights of whoever deletes.
+-- Rejected metadata can cause a direct deletion. The audit trigger uses the rights of whoever deletes.
+-- Adding a second name to the filter needs no deletion rights.
 GRANT DELETE ON public.torrents TO {runtime};
 GRANT
   SELECT (info_hash),

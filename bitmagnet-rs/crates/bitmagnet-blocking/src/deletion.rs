@@ -6,15 +6,12 @@ use bitmagnet_db::OpenTransaction;
 use bitmagnet_model::InfoHash;
 use sqlx::{PgConnection, PgPool, PgTransaction};
 
-use crate::filter::{block, BlockError, LIMITS_SQL};
+use crate::filter::{block, has_torrent, BlockError, LIMITS_SQL};
 
 /// Here each statement sees what was committed before it. The one that reads the
 /// filter must see what others wrote while we waited for its lock.
 const BEGIN_SQL: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 const DELETE_SQL: &str = "DELETE FROM public.torrents WHERE info_hash = ANY($1::bytea[])";
-/// One that this transaction has not deleted: nobody had committed it at that time.
-const IS_THERE_SQL: &str =
-    "SELECT EXISTS (SELECT FROM public.torrents WHERE info_hash = ANY($1::bytea[]))";
 
 /// How often a deletion may begin. It begins anew if somebody has saved one of its torrents meanwhile, and
 /// then it finds that one. So it takes a new one each time to get further than the second.
@@ -35,8 +32,8 @@ const ROUNDS: usize = 4;
 pub enum Doomed<'a> {
     /// A user has named these hashes.
     AskedFor(&'a [InfoHash]),
-    /// The crawler has requested a block. This covers both a metadata decision
-    /// and a second hash of a torrent the crawler has already filtered out.
+    /// The crawler has rejected the metadata itself. A second name uses
+    /// [`crate::block_other_name`] and carries no authority to delete.
     CrawlerBlock(&'a [InfoHash]),
 }
 
@@ -84,9 +81,7 @@ async fn delete_and_block_what_is_there(
     if !info_hashes.is_empty() {
         block(OpenTransaction::from(&mut transaction), info_hashes).await?;
         // Whoever saves one of them from now on waits for the filter, and then sees that it is blocked.
-        let is_there: bool = sqlx::query_scalar(IS_THERE_SQL)
-            .bind(bytes(info_hashes))
-            .fetch_one(&mut *transaction)
+        let is_there = has_torrent(&mut transaction, bytes(info_hashes))
             .await
             .map_err(BlockError::delete)?;
         if is_there {

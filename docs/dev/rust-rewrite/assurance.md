@@ -672,15 +672,15 @@ A torrent is handed to the save exactly if its metadata has the hash that was as
 
 A torrent with two info hashes is saved once, is not asked for again, and does not come back under one hash after it was blocked under the other.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/other_names.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/info_hash_triage.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/other_names.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/info_hash_triage.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/blocked_torrents.rs`, `bitmagnet-rs/crates/bitmagnet-blocking/src/filter.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** `\bsaved_under_other_hash\(` only in `bitmagnet-dht-crawler/src/info_hash_triage.rs`, `bitmagnet-dht-crawler/src/pg_torrent_triage_lookup.rs`; `\bDhtOtherNameBlocker::new\(` only in `bitmagnet-dht-crawler/src/downstream_composition.rs`
+- **Choke points:** Semguard's rule [`deletions`](../../../bitmagnet-rs/.semguard/rules/deletions.dl); `\bsaved_under_other_hash\(` only in `bitmagnet-dht-crawler/src/info_hash_triage.rs`, `bitmagnet-dht-crawler/src/pg_torrent_triage_lookup.rs`; `\bDhtOtherNameBlocker::new\(` only in `bitmagnet-dht-crawler/src/downstream_composition.rs`; `\bmark_if_absent\(` only in `bitmagnet-dht-crawler/src/blocked_torrents.rs`, `bitmagnet-dht-crawler/src/other_names.rs`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/torrent_two_names.spock`
-- **Evidence:** `model torrent_two_names::*`, `driver torrent_two_names::*rust_crawler*`
-- **Refused:** L2: 11 in the same campaigns; L3: 4 in the same campaigns
-- **Bounds:** One or two torrents and one crawler, in the model and in the driver.
+- **Evidence:** `model torrent_two_names::*`, `driver torrent_two_names::*rust_crawler*`, `test save_pg::rights::a_second_mark_needs_no_delete_right`, `test save_pg::blocked::a_second_mark_waits_for_current_rows_and_filter`, `test save_pg::two_names::a_second_mark_preserves_a_row_saved_after_the_lookup`
+- **Refused:** L2: 11 in the same campaigns; L3: 4 in the same campaigns; 3 bugs planted in the code by [`planted/two-names.toml`](spec/planted/two-names.toml), when somebody starts them
+- **Bounds:** One or two torrents and one crawler in the model and driver. They treat the lookup and a second mark as one step. Separate PostgreSQL cases cover a row committed after the first lookup and changes while waiting for the filter. An independent writer can still add a row after the deciding read.
 - **Missing:** Nothing for level 3. Two crawlers that save at the same time can still save a torrent under both of its hashes: the database has no rule against it, and no run tries it.
 - **Architecture:** None.
 - **Way to L3:** Spock drives the real triage, the real save and the real filter on PostgreSQL, with the model that also holds the Go crawler.
