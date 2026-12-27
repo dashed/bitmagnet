@@ -1394,7 +1394,7 @@ mod tests {
                 );
                 assert_eq!(
                     database.written(),
-                    [saved.clone()],
+                    std::slice::from_ref(&saved),
                     "save under the selected names"
                 );
                 assert_eq!(end.scrapes, saved, "scrape the saved names");
