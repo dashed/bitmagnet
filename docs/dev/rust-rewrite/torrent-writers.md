@@ -45,7 +45,7 @@ These are all that there are. Each has a reason, or an end.
 | `internal/queue/ensure_jobs.go` | 1 | the function that asks for the job | the caller's | is one |
 | `internal/queue/manager/enqueue_reprocess_torrents_batch.go` | 1 | a batch job. If somebody asks for it, `purge_jobs.go` empties the queue first | its own, together with the purge | is one. It changes no torrent |
 | `internal/queue/manager/purge_jobs.go` | 4 | deletes jobs, if somebody asks for it, and limits how long that takes | its own, or that of the batch job | takes them away. A torrent whose job was deleted needs `reprocess` |
-| `internal/queue/server/server.go` | 5 | the state of jobs, and deletes old ones | one for each job | none |
+| `internal/queue/server/server.go` | 6 | job state, including `run_after` for a deferred claim, and removal of old jobs | the claim's transaction for a deferral | keeps the same job |
 | `internal/gql/resolvers/mutation.resolvers.go` | 1 | tags, through `torrent_tags.go` | one for each request | none |
 | `internal/app/cmd/reprocesscmd/command.go` | 1 | a batch job | none | is one. It changes no torrent |
 | `internal/database/postgres/silence.go` | 1 | a setting of each new connection | none | none |
