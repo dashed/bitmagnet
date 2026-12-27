@@ -83,6 +83,63 @@ theorem each_row_is_in_one_chunk {α : Type} (rows : List α) (all atMost : Usiz
   | vis x k => rw [e] at h; simp at h
   | div => rw [e] at h; simp at h
 
+private theorem selected_attached {α : Type} (xs : List (Found × α)) (vs : List Verdict) :
+    selectedRows xs vs = Bitmagnet.SavePlan.attached
+      (((xs.map Prod.fst).map Found.means).zip (vs.map Verdict.means)) (xs.map Prod.snd) := by
+  induction xs generalizing vs with
+  | nil => simp [selectedRows, Bitmagnet.SavePlan.attached]
+  | cons x xs ih =>
+    cases vs with
+    | nil => simp [selectedRows, Bitmagnet.SavePlan.attached]
+    | cons v vs =>
+      have h := ih vs
+      unfold selectedRows Bitmagnet.SavePlan.attached at h ⊢
+      simp only [List.map_cons, List.zip_cons_cons, List.filter_cons]
+      split
+      · exact congrArg (List.cons (x.1.means.name, x.2)) h
+      · exact h
+
+private theorem selected_names {α : Type} (xs : List (Found × α)) (vs : List Verdict) :
+    (selectedRows xs vs).map Prod.fst = (saved (xs.map Prod.fst) vs).map (·.name) := by
+  rw [selectedRows, saved, List.map_map (f := @Prod.fst Found α) (g := Found.means), List.zip_map,
+    List.filter_map, List.map_map, List.map_map, List.map_map]
+  rfl
+
+/-- **The chosen names go into the exact chunks, once and in order, with their own payloads.**
+The caller hands each selected occurrence to the chunk loop before any exclusions by the writer. -/
+theorem selected_rows_keep_their_payloads {α : Type} (xs : List (Found × α)) (atMost : Usize)
+    (room : xs.length ≤ Usize.max) :
+    ∃ vs all cs, verdicts (xs.map Prod.fst) = ok vs ∧
+      rowsFrom (selectedRows xs vs) all atMost 0#usize ((selectedRows xs vs).length + 1) = ok cs ∧
+      all.val = (selectedRows xs vs).length ∧
+      cs = Bitmagnet.SavePlan.chunks atMost.val (Bitmagnet.SavePlan.attached
+        (judge ((xs.map Prod.fst).map Found.means)) (xs.map Prod.snd)) ∧
+      (cs.map (List.map Prod.fst)).flatten =
+        (Bitmagnet.SavePlan.saved ((xs.map Prod.fst).map Found.means)).map (·.name) ∧
+      (cs.flatten.map Prod.fst).Nodup := by
+  have fit : (xs.map Prod.fst).length ≤ Usize.max := by simpa using room
+  obtain ⟨vs, decided, _⟩ := each_find_has_one_verdict _ fit
+  let rows := selectedRows xs vs
+  have small : rows.length ≤ Usize.max := by
+    change (selectedRows xs vs).length ≤ Usize.max
+    rw [selectedRows, List.length_map]
+    exact (List.length_filter_le _ _).trans (by rw [List.length_zip]; exact (Nat.min_le_left _ _).trans room)
+  let all : Usize := UScalar.ofNatCore rows.length
+    (Nat.lt_of_le_of_lt small (by simp [Usize.max, Usize.numBits]))
+  have ha : all.val = rows.length := by simp [all]
+  obtain ⟨cs, sent, flat, _⟩ := each_row_is_in_one_chunk rows all atMost ha
+  have grouped := rows_spec rows all atMost ha (rows.length + 1) 0#usize (by simp) (by simp)
+  rw [sent] at grouped
+  have exactChunks : cs = Bitmagnet.SavePlan.chunks atMost.val rows := by simpa using (spec_ok cs).1 grouped
+  have keys : rows.map Prod.fst = (saved (xs.map Prod.fst) vs).map (·.name) := selected_names xs vs
+  refine ⟨vs, all, cs, decided, sent, ha, ?_, ?_, ?_⟩
+  · rw [exactChunks]
+    change Bitmagnet.SavePlan.chunks atMost.val (selectedRows xs vs) = _
+    rw [selected_attached, (known fit decided).2]
+  · rw [← List.map_flatten, flat, keys, saved_is fit decided]
+  · rw [flat, keys, List.nodup_iff_pairwise_ne, List.pairwise_map]
+    exact (no_torrent_is_saved_twice fit decided).imp fun pair => pair.1
+
 /-- For **each name**, the caller of the translated table gets exactly the first scrape of that
 name, including its payload. The table cannot fail for a batch that fits in memory. -/
 theorem keeps_the_first_scrape {α : Type} (xs : List (Observation α)) (room : xs.length ≤ Usize.max) :

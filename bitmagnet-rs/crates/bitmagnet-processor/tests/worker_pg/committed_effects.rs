@@ -393,6 +393,7 @@ async fn a_split_that_is_rolled_back() -> Run {
         panic!("the child was not queued");
     };
     stage.recorder.committed().await.expect("record the child");
+    let outside = stage.outside.clone();
     let run = stage.play_out().await;
     // The split that did not commit, and the one that did. One child waits already then, so it
     // adds a single job, as a settle can too, and has no name.
@@ -408,6 +409,42 @@ async fn a_split_that_is_rolled_back() -> Run {
     );
     assert_eq!(run.jobs.len(), 3);
     assert_eq!((&run.jobs[0].id, &run.jobs[1].id), (&parent, &waiting));
+
+    // The waiting child refreshes the seeded movie. The child that finds it
+    // locally then attaches it without writing the movie a second time.
+    assert_eq!(
+        row(write_to(&run.history.commits[4], &waiting).new.as_ref())["status"],
+        "processed"
+    );
+    let movie = run.history.commits[3]
+        .writes
+        .iter()
+        .find(|write| write.relation == "content")
+        .expect("the hinted child updates the movie");
+    assert_eq!(
+        row(movie.old.as_ref()).get("original_language"),
+        Some(&Value::Null)
+    );
+    assert_eq!(row(movie.new.as_ref())["original_language"], "en");
+    assert_eq!(
+        run.history
+            .commits
+            .iter()
+            .flat_map(|commit| &commit.writes)
+            .filter(|write| write.relation == "content")
+            .count(),
+        1,
+        "local reuse rewrote the movie"
+    );
+    let language = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT original_language FROM content \
+         WHERE type = 'movie' AND source = 'tmdb' AND id = '42'",
+    )
+    .fetch_one(&outside)
+    .await
+    .expect("read the movie after both children settled");
+    assert_eq!(language.as_deref(), Some("en"));
+
     assert_eq!(
         run.recording.end,
         Some(json!({
