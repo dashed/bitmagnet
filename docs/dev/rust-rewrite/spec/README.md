@@ -88,6 +88,8 @@ with `campaigns.txt`. It fails if
 - another file does what only the owner may do, for example `INSERT INTO queue_jobs`
 - a guarantee names a rule of [Semguard](../../../../bitmagnet-rs/.semguard/README.md) that doesn't exist, or no guarantee names one that does
 - a module is used by no program and isn't on the list of those
+- the crawler can decide something in a module that has no row and is not under `[decisions]` with an issue, or with
+  the reason why there is nothing to prove
 
 **To move a guarantee up, or to close a way around its owner, change its block in `assurance.toml` and
 run `assurance.py write`.** Guard the place with a rule of Semguard if you can: that resolves names, so it
@@ -97,11 +99,19 @@ are explained at the top of that file, and `evidence.py` says what a campaign is
 
 **What it can't see:** whether a theorem or a model says what the promise means, and whether a driver gets to
 the owner's code or only has it built in. For level 5 a row says in words what each proof states, so that a
-reviewer can compare. The rest is up to the reviewer too.
+reviewer can compare. The rest is up to the reviewer too. Nor can it see a new decision in a module that has a row
+already. The row says what its proofs are about, and `assurance.py decisions` prints the functions beside it.
+
+The crawler inventory uses names and workspace dependencies to estimate which modules the program uses.
+It looks for branches such as `if`, `match`, `select!` and `filter` in named functions. It can miss decisions,
+including the order of two calls, or list a module used only by another program. Review each match against
+the actual callers. The table leaves callers blank for crate roots. A module can have a row for one
+decision and an issue for another. CI checks the form of the issue link. A reviewer checks what the issue covers.
 
 ```sh
 docs/dev/rust-rewrite/spec/assurance.py check
-docs/dev/rust-rewrite/spec/assurance.py controls   # plants one wrong thing of each kind
+docs/dev/rust-rewrite/spec/assurance.py controls    # plants one wrong thing of each kind
+docs/dev/rust-rewrite/spec/assurance.py decisions   # each module and function in which the crawler decides something
 ```
 
 ## What CI has to run
@@ -400,6 +410,19 @@ one poll can commit several times, so a job whose row is gone looks like one tha
 split succeeds. The `COMMIT` of another fails, and it succeeds at the next poll, beside a child that
 is queued already. In three more, the worker's own loop is told to stop in the middle of the split.
 The queue then holds all of it or nothing, and the next worker goes on from there.
+
+Ephyra also stops the worker during a split caused by the loader's limit on sources. It varies the
+order and number of hashes, whether a hash occurs twice, and when the worker is stopped. Before
+another worker can take a job, a new connection reads the parent and every child. Everystate
+checks the parent through the stop against `WorkerLoopTrace`. The same run in Spock includes the
+children and the next worker's commits. A smaller request must still hit the limit beside a good
+torrent.
+
+For one poll with a deletion, a failed lookup and sometimes a local movie, Ephyra varies the
+order and repeats hashes. The deletion and any movie are saved together. Then the worker settles
+the parent with one retry for the failed lookup, or that transaction rolls back and the parent
+still waits. In both cases the test reads the deletion audit and asks the filter about the hash.
+The run ends before another poll.
 
 The commands above run this too. Afterwards come the tests of the parts it is made of. One compares
 the reader with what `campaigns.txt` expects of the older runs in `/tmp/traces`:

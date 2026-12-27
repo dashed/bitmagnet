@@ -13,6 +13,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bitmagnet_dht::queue::{self, QueueInput};
 use bitmagnet_dht::{DhtInfoHashTriageRequest, DhtScrapeInput, Id20};
+use bitmagnet_save_plan::Lookup;
 
 use crate::batch_write::{self, Answer, DhtBatchWriter, Writes};
 use crate::budget::Budget;
@@ -407,26 +408,31 @@ impl SaveTorrentStage {
         let mut existing = DhtResolvedExistingV2::new();
         let asked = self.planner.v2_lookup_keys(batch);
         for (_, asked) in chunks(&asked, self.lookup_chunk_limit.get()) {
-            let was_asked = |row: &DhtExistingV2Row| asked.binary_search(&row.info_hash_v2).is_ok();
             let question = || self.lookup.lookup_existing_v2(asked);
             let rows = match self.questions.ask(self.pause, question).await {
-                Ok(rows) if rows.iter().all(was_asked) => rows,
-                Ok(_) => {
-                    self.plans.lookup_failures.one();
-                    tracing::warn!("the lookup of v2 hashes gave one that nobody asked for");
-                    break;
-                }
+                Ok(rows) if rows.is_empty() => continue,
+                Ok(rows) => rows,
                 Err(error) => {
                     self.plans.lookup_failures.one();
                     tracing::warn!(%error, "the lookup of v2 hashes failed");
                     break;
                 }
             };
-            for row in rows {
-                existing
-                    .entry(row.info_hash_v2)
-                    .and_modify(|smallest| *smallest = row.primary_info_hash.min(*smallest))
-                    .or_insert(row.primary_info_hash);
+            let answer = rows
+                .into_iter()
+                .try_fold(Lookup::new(asked), |answer, row| {
+                    let at = asked.binary_search(&row.info_hash_v2).ok();
+                    answer.with_row(at, &row.info_hash_v2, row.primary_info_hash.as_bytes())
+                });
+            let Some(answer) = answer else {
+                self.plans.lookup_failures.one();
+                tracing::warn!("the lookup of v2 hashes gave one that nobody asked for");
+                break;
+            };
+            for (full, name) in answer.names() {
+                if let Some(name) = name {
+                    existing.insert(full, Id20::from(name));
+                }
             }
         }
         existing
@@ -1333,6 +1339,87 @@ mod tests {
             assert_eq!(end.stats.projected_persisted, u64::from(is_saved));
             assert_eq!(end.stats.planner_v2_dropped, u64::from(!is_saved));
         }
+    }
+
+    /// Several rows for each of the first two names, then the second lookup has to be retried.
+    /// A bad answer must leave exactly the first lookup in force.
+    #[tokio::test(start_paused = true)]
+    async fn only_complete_answers_choose_the_stored_names() {
+        let mut requests = [1, 2, 3, 4, 5].map(v2_request);
+        requests.sort_unstable_by_key(|r| r.meta_info.info_hash_v2().unwrap());
+        let keys = requests
+            .each_ref()
+            .map(|r| r.meta_info.info_hash_v2().unwrap());
+        let [a, b, c, d, e] = requests.each_ref().map(|r| r.info_hash);
+        let mut input: Vec<_> = requests.into_iter().rev().collect();
+        input.push(input[3].clone()); // b again
+        let larger = Id20::from_slice(&[0xff; 20]).unwrap();
+        assert!(Id20::ZERO < a && b < larger);
+        let mut first = vec![
+            stored(keys[0], a),
+            stored(keys[0], Id20::ZERO),
+            stored(keys[1], larger),
+            stored(keys[1], b),
+            stored(keys[1], b),
+        ];
+        let before = stored(keys[1], Id20::ZERO);
+        let here = stored(keys[2], Id20::ZERO);
+        let after = stored(keys[4], Id20::ZERO);
+        for _ in 0..2 {
+            for (second, failed, saved) in [
+                (Gives(vec![here]), false, vec![d, b]),
+                (Gives(vec![]), false, vec![d, c, b]),
+                (Fails("unusable"), true, vec![e, d, c, b]),
+                (Gives(vec![here, before]), true, vec![e, d, c, b]),
+                (Gives(vec![after, here]), true, vec![e, d, c, b]),
+            ] {
+                let lookups = [
+                    Gives(first.clone()),
+                    Unheard,
+                    Unheard,
+                    second,
+                    Gives(vec![after]),
+                ];
+                let database = Database::new(lookups, []);
+                let end = run(&database, input.clone(), 6, Some(10)).await;
+                let middle = &keys[2..4];
+                let mut asked = vec![&keys[..2], middle, middle, middle];
+                if !failed {
+                    asked.push(&keys[4..]);
+                }
+                assert_eq!(
+                    database.looked_up(),
+                    asked,
+                    "repeat only unanswered lookups"
+                );
+                assert_eq!(
+                    database.written(),
+                    std::slice::from_ref(&saved),
+                    "save under the selected names"
+                );
+                assert_eq!(end.scrapes, saved, "scrape the saved names");
+                assert_eq!(end.exit, DhtPersistTorrentWorkerExit::InputClosed);
+                assert_eq!(end.stats.asked_again, 2);
+                assert_eq!(end.stats.lookup_failures, u64::from(failed));
+                assert_eq!(end.stats.planner_primary_dropped, 1);
+                assert_eq!(end.stats.projected_persisted, saved.len() as u64);
+                assert_eq!(end.stats.planner_v2_dropped, 5 - saved.len() as u64);
+                assert_each_is_counted_once(end.stats);
+            }
+            first.reverse();
+        }
+
+        let never = std::iter::repeat_with(|| Unheard).take(1_000);
+        let database = Database::new(std::iter::once(Gives(first)).chain(never), []);
+        let end = run(&database, input, 6, Some(10)).await;
+        let asked = database.looked_up();
+        assert!(asked.len() > 2);
+        assert_eq!(asked[0], keys[..2]);
+        assert!(asked[1..].iter().all(|page| page == &keys[2..4]));
+        assert!(database.written().is_empty());
+        assert!(end.scrapes.is_empty());
+        assert_eq!(end.stats.shutdown_preplan_dropped, 6);
+        assert_each_is_counted_once(end.stats);
     }
 
     #[test]

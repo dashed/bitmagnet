@@ -1579,6 +1579,8 @@ trace sole_settlement/commits-lost-reply::commits                            mat
 trace sole_settlement/commits-stop-at-commit::commits                        matches all 13 lines
 trace sole_settlement/commits-stop-at-insert::commits                        matches all 15 lines
 trace sole_settlement/commits-stop-in-time::commits                          matches all 13 lines
+trace sole_settlement/commits-delete-child::commits                          matches all 8 lines
+trace sole_settlement/commits-delete-parent::commits                         matches all 8 lines
 trace sole_settlement/commits-deletes-alone::commits                         matches all 5 lines
 trace sole_settlement/commits-deletes-beside-good::commits                   matches all 5 lines
 trace sole_settlement/commits-missing-parent::commits                        diverges at line 3
@@ -1611,6 +1613,13 @@ generated worker_loop             passed 60 tests, seed 20261223
     reached a deletion fails; a deletion waits too long for the filter; a job settles
     reached a job that only deletes has deleted
     reached a refused job is claimed again, as the list is full; a stop abandons a job
+generated split_stops             passed 24 tests, seed 20261227
+    reached a repeated hash gets one child; the split commits without a reply
+    reached the split finishes in time; the split rolls back; three children; two children
+generated deletion_commits        passed 24 tests, seed 20261227
+    reached a hash occurs more than once; only the failed torrent gets a retry
+    reached the deletion also saves a movie; the deletion needs no movie
+    reached the deletion survives a failed settle
 generated deletes                 passed 80 tests, seed 20261223
     reached a job deletes, and classifies another torrent
     reached a job deletes, and fails for another torrent; a job only deletes
@@ -1711,9 +1720,12 @@ test worker_pg::committed_effects::a_job_that_is_given_back_leaves_no_commit  ok
 test worker_pg::committed_effects::an_error_is_no_evidence_of_a_rollback  ok
 test worker_pg::committed_effects::a_worker_that_loses_or_misplaces_something_is_refused  ok
 test worker_pg::committed_effects::a_cut_or_malformed_run_is_told_from_a_refused_one  ok
+test worker_pg::committed_effects::a_deletion_commits_even_if_the_retry_job_does_not  ok
+test worker_pg::committed_effects::the_next_worker_finishes_what_failed_beside_a_deletion  ok
 test worker_pg::committed_effects::a_deletion_is_part_of_a_run_and_a_skipped_one_is_refused  ok
 test worker_pg::committed_effects::a_deletion_that_does_not_block_the_hash_is_refused  ok
 test worker_pg::committed_effects::a_stop_during_a_split_leaves_all_of_it_or_nothing  ok
+test worker_pg::committed_effects::a_split_stopped_in_the_worker_keeps_every_torrent  ok
 test worker_pg::deletes::a_deletion_does_not_depend_on_the_other_torrents_of_its_job  ok
 test worker_pg::deletes::a_failed_deletion_is_tried_again_and_then_reported  ok
 test worker_pg::deletes::a_torrent_that_changed_since_it_was_read_is_not_deleted  ok
@@ -1898,7 +1910,12 @@ generated metadata_admission                                 passed 1000 tests, 
 generated metadata_exchange                                  passed 1000 tests, seed 20261225
     reached Extensions; Got; ItsLength; ItsNumber; ItsSize; NoSuchPiece; OtherSize; Protocol
     reached Rejected; TimeIsUp; Torrent; Twice; Waits; WrongHash; given up
+generated crawler_places                                     passed 1000 tests, seed 20261227
+    reached a rounded split; all places used; no split fits; one place each
+    reached three different limits; unused places
 
+test bitmagnet_dht_crawler::app_config::tests::budget_histories::the_limits_match_the_rate_at_the_edges                         ok
+test bitmagnet_dht_crawler::app_config::tests::budget_histories::the_command_sets_the_limits_of_the_three_stages                ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::a_lost_reply_leaves_two_halves_to_ask_about    ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::histories_find_each_broken_crawler                ok
@@ -2033,6 +2050,7 @@ test bitmagnet_search_query::search::both_ways::only_the_first_way_follows_the_o
 # What one change of the web app does alone.
 test changes_pg::a_deletion_and_a_scrape_never_wait_for_each_other  ok
 test changes_pg::a_deletion_takes_the_torrents_that_were_seen_and_blocks_them  ok
+test changes_pg::a_deletion_is_rolled_back_if_the_filter_cannot_be_written  ok
 test changes_pg::a_deletion_looks_after_it_has_waited  ok
 test changes_pg::a_deletion_has_no_hint_while_it_waits_for_a_torrent  ok
 test changes_pg::a_deletion_that_meets_an_importer_of_go_starts_again  ok
@@ -2146,6 +2164,7 @@ test program_pg::a_stop_waits_for_a_request_that_takes_nearly_its_whole_limit  o
 # Go's crawler and ours, as whole programs, on the same made-up DHT.
 test whole_crawler::both_crawlers_save_the_same_torrents                        ok
 test whole_crawler::generated::both_crawlers_save_the_same_of_generated_worlds  ok
+test whole_crawler::replies::what_a_missing_commit_reply_means                  ok
 test whole_crawler::restarts::what_a_crawler_says_it_saved_outlives_it          ok
 generated whole_crawler  passed 1 tests, seed 20261225
     reached a commit that is rolled back; a commit whose reply is lost; a hash from two nodes
@@ -2444,6 +2463,7 @@ proof bitmagnet_routing_tree.gets_in_while_there_is_room  Classical.choice, Quot
 proof bitmagnet_routing_tree.origin_never_gets_in         Classical.choice, Quot.sound, propext
 proof bitmagnet_routing_tree.put_adds_or_changes_nothing  Classical.choice, Quot.sound, propext
 
+proof bitmagnet_save_plan.a_lookup_is_whole_and_keeps_the_least_names  Classical.choice, Quot.sound, propext
 proof bitmagnet_save_plan.each_find_has_one_verdict  Classical.choice, Quot.sound, propext
 proof bitmagnet_save_plan.each_row_is_in_one_chunk   Classical.choice, Quot.sound, propext
 proof bitmagnet_save_plan.it_follows_the_rule        Classical.choice, Quot.sound, propext

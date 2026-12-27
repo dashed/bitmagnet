@@ -18,6 +18,7 @@ extern crate alloc;
 
 mod chunks;
 mod names;
+mod stored;
 #[cfg(test)]
 mod tests;
 
@@ -25,6 +26,7 @@ use alloc::vec::Vec;
 
 pub use chunks::{chunk, Chunk};
 pub use names::{is_a_name_of, FullHash, Hash, Names};
+pub use stored::Lookup;
 
 /// A torrent as the crawler has found it.
 #[derive(Clone, Copy)]

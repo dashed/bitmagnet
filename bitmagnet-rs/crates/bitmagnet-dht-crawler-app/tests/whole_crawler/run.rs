@@ -48,6 +48,8 @@ pub(crate) struct Case {
     pub(crate) trouble: Trouble,
     /// How much the crawlers do at once. See [`SCALING_FACTOR`].
     pub(crate) scaling_factor: u8,
+    /// Whether to read the copy once more after the crawler has stopped.
+    pub(crate) read_after_exit: bool,
 }
 
 /// What both take without a setting.
@@ -96,6 +98,7 @@ pub(crate) struct Outcome {
     /// How many commits had the trouble of the case.
     pub(crate) troubled: usize,
     pub(crate) saved: Everything,
+    pub(crate) at_exit: Option<Everything>,
     pub(crate) seen: Seen,
     /// Its log.
     pub(crate) said: String,
@@ -207,12 +210,14 @@ fn late(seen: &Seen, world: &World) -> Option<String> {
     Some(told)
 }
 
-struct Run {
+struct Run<'a> {
+    read_after_exit: bool,
     troubled: Arc<AtomicUsize>,
     names: BTreeMap<String, String>,
-    database: Database,
-    network: Network,
+    // On failure the program must be gone before its database.
     crawler: Crawler,
+    database: Database<'a>,
+    network: Network,
 }
 
 /// What a crawler makes of a torrent that it finds.
@@ -247,33 +252,35 @@ pub(crate) fn wanted(world: &World, torrent: usize) -> Wanted {
 pub(crate) fn crawl(cases: &[Case]) -> Vec<[Outcome; 2]> {
     let enclosed = Enclosed::check();
     let runtime = runtime();
-    let mut runs: Vec<(&World, Run)> = Vec::new();
+    let mut runs: Vec<(&World, Run<'_>)> = Vec::new();
     for Case {
         world,
         trouble,
         scaling_factor,
+        read_after_exit,
     } in cases
     {
         for program in Program::BOTH {
             let number = u16::try_from(runs.len()).expect("a few");
-            let database = runtime.block_on(Database::copy(&number.to_string()));
+            let database = program.database(&runtime, &number.to_string());
             let network = Network::start(world.clone(), in_the_namespace(6_881 + number));
             let network = runtime.block_on(network).expect("the network");
             let troubled = Arc::new(AtomicUsize::new(0));
             let address = runtime.block_on(async {
                 database.prepare(world).await;
                 let proxy = CommitProxy::before(database.server()).await;
-                let address = database.address(proxy.address);
+                let address = proxy.address;
                 tokio::spawn(end_commits(proxy, *trouble, troubled.clone()));
                 address
             });
             let first_node = network.first_node();
             let run = Run {
+                read_after_exit: *read_after_exit,
                 troubled,
                 names: names(world),
                 crawler: program.start(
                     &enclosed,
-                    &address,
+                    (&database, address),
                     first_node,
                     3_334 + number,
                     *scaling_factor,
@@ -322,10 +329,14 @@ pub(crate) fn crawl(cases: &[Case]) -> Vec<[Outcome; 2]> {
             }
             run.crawler.running.terminate();
             let said = run.crawler.running.ends_with(0);
-            runtime.block_on(run.database.drop());
+            let at_exit = run
+                .read_after_exit
+                .then(|| runtime.block_on(run.database.everything(&run.names)));
+            drop(run.database);
             Outcome {
                 troubled: run.troubled.load(Ordering::Relaxed),
                 saved,
+                at_exit,
                 seen,
                 said,
             }

@@ -1,6 +1,7 @@
 //! Two names per torrent. One old job has already read the last torrent.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::panic::{resume_unwind, AssertUnwindSafe};
 use std::sync::Arc;
@@ -62,7 +63,11 @@ impl Hybrid {
     }
 }
 
-async fn save(db: &Database, batch: Vec<DhtPersistTorrentRequest>) -> Vec<String> {
+fn node(n: u8) -> SocketAddr {
+    SocketAddr::from(([192, 0, 2, n], 6_800 + u16::from(n)))
+}
+
+async fn save(db: &Database, batch: Vec<DhtPersistTorrentRequest>) -> Vec<(String, SocketAddr)> {
     let (input, requests) = dht_persist_torrent_channel();
     let (scrape, mut output) =
         dht_scrape_channel_with_capacity(NonZeroUsize::new(batch.len()).unwrap());
@@ -100,7 +105,7 @@ async fn save(db: &Database, batch: Vec<DhtPersistTorrentRequest>) -> Vec<String
     assert_eq!(counts.scrape_sent, 101);
     let mut sent = Vec::new();
     while let Ok(item) = output.try_recv() {
-        sent.push(hex(item.info_hash));
+        sent.push((hex(item.info_hash), item.source_node_addr));
     }
     sent
 }
@@ -161,6 +166,9 @@ async fn run(db: &Database, first: usize) {
     batch.push(fresh[0].names[1 - first].clone());
     batch.push(fresh[0].names[first].clone());
     batch.push(stored.names[low].clone());
+    for (request, n) in batch.iter_mut().zip(1..) {
+        request.source_node_addr = node(n);
+    }
     let sent = save(db, batch).await;
     running.end(JobVerdict::Complete).await;
 
@@ -191,9 +199,12 @@ async fn run(db: &Database, first: usize) {
         );
     }
     assert!(rows.is_empty());
+    // Node 1 supplied the larger stored name. Nodes 102 and 103 both named the first fresh torrent again.
+    let nodes = (2..=101).chain([104]).map(node);
+    let expected: Vec<_> = names.iter().chain([&last]).cloned().zip(nodes).collect();
     assert_eq!(
-        sent,
-        [names.as_slice(), std::slice::from_ref(&last)].concat()
+        sent, expected,
+        "each scrape keeps the node of the selected request"
     );
 
     let jobs = read.jobs().await;
