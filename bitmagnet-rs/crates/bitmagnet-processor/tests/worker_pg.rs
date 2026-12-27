@@ -4149,7 +4149,8 @@ async fn order_dependent_associations_abstain_as_ambiguous() {
 }
 
 /// A sourced hint TMDB finds as content the job also attaches from the local
-/// table: Go writes both images, Rust leaves the job to Go.
+/// table. Beside Go, Rust leaves the job to Go. As the only consumer it
+/// splits the job and attaches both torrents to the same content row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
 async fn a_found_hint_conflicting_with_a_local_attach_abstains() {
@@ -4166,25 +4167,100 @@ async fn a_found_hint_conflicting_with_a_local_attach_abstains() {
         ("/find/tt0000042", answer(200, None, FIND_42)),
         ("/movie/42", answer(200, None, DETAILS_42)),
     ]);
+    let mut trace = SpecTrace::start(
+        &pool,
+        "attached-conflict",
+        &[(HASH_LOCAL, "Clashing"), (HASH_UNKNOWN, "Clashing")],
+    )
+    .await;
     let id = enqueue(
         &QueueStore::new(pool.clone()),
         &flags_on_params(&[HASH_LOCAL, HASH_UNKNOWN]),
     )
     .await;
+    trace.enqueued(&pool).await;
     let before = job_row(&pool, &id).await;
     let image_before = live_image(&pool).await;
-    let outcome = tmdb_worker(&pool, &tmdb, 1).run_once().await.unwrap();
+    let (metrics, sole, registry) = sole_metrics();
+    let shared = tmdb_worker(&pool, &tmdb, 1).with_metrics(metrics.clone());
+    let outcome = shared.run_once().await.unwrap();
     let AdmittedConsumeOutcome::Abstained { job, reason } = outcome else {
         panic!("expected an abstention, got {outcome:?}");
     };
     assert_eq!(job.id, id);
-    assert!(
-        reason.contains("conflicting attached content images for movie:tmdb:42"),
-        "{reason}"
+    assert_eq!(
+        reason,
+        "conflicting attached content images for movie:tmdb:42"
+    );
+    assert_eq!(
+        metrics
+            .with_label_values(&["abstained", "unsupported"])
+            .get(),
+        1
     );
     assert_eq!(job_row(&pool, &id).await, before);
     assert_eq!(live_image(&pool).await, image_before);
     assert_eq!(queue_job_count(&pool).await, 1);
+
+    // The same pending job now has just one consumer. The trace starts with
+    // the enqueue because the shared poll changed nothing in the database.
+    let worker = sole_worker(&pool, &tmdb)
+        .with_metrics(metrics)
+        .with_sole_metrics(sole);
+    let outcome = worker.run_once().await.unwrap();
+    trace.polled(&pool).await;
+    let AdmittedConsumeOutcome::Split { job, children } = outcome else {
+        panic!("expected separate jobs for the conflicting attachments, got {outcome:?}");
+    };
+    assert_eq!(job.id, id);
+    assert_eq!(children, 2);
+    let parent = job_row(&pool, &id).await;
+    assert_eq!(
+        (parent.status.as_str(), parent.retries, parent.error),
+        ("processed", 0, None)
+    );
+    assert_eq!(live_image(&pool).await, image_before);
+    assert_eq!(
+        sole_counts(&registry),
+        BTreeMap::from([("split/unsupported".to_owned(), 1)])
+    );
+
+    // Keep the explicit flags on both singletons, whatever their claim order.
+    let expected = |status: &str| {
+        BTreeMap::from([HASH_LOCAL, HASH_UNKNOWN].map(|hash| {
+            let child =
+                process_torrent_job(&flags_on_params(&[hash]), QueueJobOptions::default()).unwrap();
+            (child.fingerprint, (status.to_owned(), 0, 2, 0))
+        }))
+    };
+    assert_eq!(queue_job_count(&pool).await, 3);
+    assert_eq!(other_jobs(&pool, &id).await, expected("pending"));
+    for _ in 0..2 {
+        let outcome = worker.run_once().await.unwrap();
+        trace.polled(&pool).await;
+        assert!(
+            matches!(
+                outcome,
+                AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { .. })
+            ),
+            "expected a processed child, got {outcome:?}"
+        );
+    }
+    assert!(matches!(
+        worker.run_once().await.unwrap(),
+        AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty)
+    ));
+    assert_eq!(queue_job_count(&pool).await, 3);
+    assert_eq!(other_jobs(&pool, &id).await, expected("processed"));
+    for hash in [HASH_LOCAL, HASH_UNKNOWN] {
+        let rows = associations(&pool, hash).await;
+        let [(Some(id), row)] = rows.as_slice() else {
+            panic!("expected one attachment for {hash}, got {rows:?}");
+        };
+        assert_eq!(id, "42");
+        assert_eq!(row["content_type"], "movie");
+        assert_eq!(row["content_source"], "tmdb");
+    }
 }
 
 /// Every row of Go's decode fixture, stored and loaded back through the
