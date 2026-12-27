@@ -49,12 +49,12 @@ GoPoll ==
     /\ UNCHANGED <<settings, rows, rust>>
 
 Finish(job) ==
-    /\ Observe /\ job # 0 /\ rust' = 0 /\ go' = 0
+    /\ job # 0 /\ rust' = 0 /\ go' = 0
     /\ low' = IF job = 1 THEN "Processed" ELSE low
     /\ high' = IF job = 2 THEN "Processed" ELSE high
     /\ written' = written + 1 /\ UNCHANGED <<settings, rank>>
-RustFinish == Finish(rust)
-GoFinish == Finish(go)
+RustFinish == Observe /\ Finish(rust)
+GoFinish == Observe /\ Finish(go)
 
 Next ==
     \/ RustPoll \/ GoPoll \/ RustFinish \/ GoFinish
