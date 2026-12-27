@@ -20,14 +20,20 @@
 //! builds them from this checkout with Go, Cargo and jq. Replay of the
 //! recorded handoff also needs Everystate 0.4.6.
 //!
+//! [`changed_batch`] uses the Go queue server tests to compare committed
+//! edits with a generated request after an intervening write or refusal.
+//!
 //! Needs the Go oracle and a PostgreSQL server, where Go creates the databases:
 //!
 //! ```sh
 //! go test -tags integration -c -o /tmp/joboracle ./internal/processor/processortest
+//! go test -tags integration -c -o /tmp/queueoracle ./internal/queue/server
+//! BITMAGNET_QUEUE_SERVER_TEST=/tmp/queueoracle \
 //! BITMAGNET_JOB_ORACLE=/tmp/joboracle POSTGRES_DSN=postgres://... \
 //!   cargo test -p bitmagnet-live-parity --test job_parity -- --ignored
 //! ```
 
+mod changed_batch;
 mod controls;
 mod handoff;
 #[path = "../../../bitmagnet-queue/tests/reprocess/mod.rs"]

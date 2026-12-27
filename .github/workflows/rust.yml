@@ -1885,6 +1885,7 @@ jobs:
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         background: true
         run: |
+          BITMAGNET_QUEUE_SERVER_TEST="$RUNNER_TEMP/cleanuporacle" \
           BITMAGNET_JOB_ORACLE="$RUNNER_TEMP/joboracle" \
             cargo test -p bitmagnet-live-parity --test job_parity -- --ignored --nocapture
       - name: Run process_torrent_batch PostgreSQL differential
