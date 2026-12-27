@@ -468,8 +468,12 @@ pub(super) fn pool_through(proxy: &CommitProxy, database: &Database, name: &str)
 /// A torrent of versions 1 and 2 with two files, as another peer sent it. So the crawler asks whether we
 /// have it under its other hash.
 pub(super) fn torrent(marker: &str) -> DhtPersistTorrentRequest {
-    let name = format!("Synthetic Story {marker}");
     let files = [("story.mkv", 4_096), ("story.srt", 512)];
+    request(&hybrid_info(&format!("Synthetic Story {marker}"), files, 7))
+}
+
+/// The raw dictionary so a test can request either name of the same two-file torrent.
+pub(super) fn hybrid_info(name: &str, files: [(&str, u64); 2], piece: u8) -> Vec<u8> {
     let root = "r".repeat(32);
     let of_v2 = files.map(|(path, length)| {
         format!(
@@ -487,9 +491,9 @@ pub(super) fn torrent(marker: &str) -> DhtPersistTorrentRequest {
         name.len()
     )
     .into_bytes();
-    raw.extend_from_slice(&[7; 20]);
+    raw.extend_from_slice(&[piece; 20]);
     raw.push(b'e');
-    request(&raw)
+    raw
 }
 
 /// The torrent with this info dictionary.

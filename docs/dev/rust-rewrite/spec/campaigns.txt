@@ -1687,6 +1687,7 @@ test save_pg::blocked::drive  ok
 test save_pg::blocked::the_first_attempt_sees_a_block_that_arrived_before_it_began  ok
 test save_pg::blocked::what_is_blocked_after_a_commit_without_a_reply_is_gone  ok
 test save_pg::blocked::what_is_blocked_while_its_batch_waits_is_left_out  ok
+test save_pg::canonical::both_orders_keep_the_rows_and_jobs_of_each_canonical_name  ok
 test save_pg::two_names::drive  ok
 test save_pg::two_names::the_triage_finds_the_other_hash_with_the_indexes  ok
 test save_pg::rights::a_filter_that_another_role_made_needs_a_grant       ok
