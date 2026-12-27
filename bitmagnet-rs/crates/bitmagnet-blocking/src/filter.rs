@@ -20,12 +20,13 @@ use bitmagnet_bloom::{
     Addition, PartLayout, PartialStableBloomFilter, RandomDecrementStartSource,
     StableBloomCodecError, StableBloomFilter, StableBloomGeometry,
 };
-use bitmagnet_db::{place::Filter, BoundedError, OpenTransaction, Reader, Write};
+use bitmagnet_db::place::{Deletions, Filter};
+use bitmagnet_db::{BoundedError, OpenTransaction, Reader, Write};
 use bitmagnet_model::InfoHash;
 use sqlx::postgres::types::Oid;
 use sqlx::postgres::{PgArguments, PgRow};
 use sqlx::query::Query;
-use sqlx::{PgConnection, Postgres, Row};
+use sqlx::{PgConnection, PgTransaction, Postgres, Row};
 use thiserror::Error;
 
 const KEY: &str = "blocked_torrents";
@@ -310,10 +311,63 @@ pub async fn block_other_name(
         .await
 }
 
+/// A deletion keeps the whole transaction here. Dropping it rolls the deletion back.
+/// Only blocking the selected hashes returns a transaction that can commit.
+#[must_use = "a deletion cannot commit until its hashes have been blocked"]
+pub(crate) struct Deleted<T>(T);
+
+impl<T> Deleted<T> {
+    pub(crate) fn new(transaction: T) -> Self {
+        Self(transaction)
+    }
+}
+
+impl<'a> Deleted<(PgTransaction<'a>, &BTreeSet<InfoHash>)> {
+    pub(crate) async fn block(self) -> Result<PgTransaction<'a>, BlockError> {
+        let (mut transaction, requested) = self.0;
+        if !requested.is_empty() {
+            block(OpenTransaction::from(&mut transaction), requested).await?;
+        }
+        Ok(transaction)
+    }
+}
+
+/// [`Write`] gives a statement, and the wait for the next one, all the time that is left. That is too
+/// long for whoever has the filter's lock. Without limits, [`block`] sets its own, also if the session
+/// has others.
+const NO_LIMITS_SQL: &str =
+    "SET LOCAL statement_timeout = 0; SET LOCAL idle_in_transaction_session_timeout = 0";
+
+/// Respect the request deadline. The classifier instead uses the filter writer's limits.
+pub(crate) enum Limits {
+    Request,
+    Filter,
+}
+
+impl<T> Deleted<Write<Deletions, (BTreeSet<InfoHash>, T)>> {
+    pub(crate) async fn block(self, limits: Limits) -> Result<Write<Filter, T>, BlockError> {
+        let blocked = self
+            .0
+            .step(Filter, async |mut transaction, (deleted, answer)| {
+                if !deleted.is_empty() {
+                    if matches!(limits, Limits::Filter) {
+                        sqlx::raw_sql(NO_LIMITS_SQL)
+                            .execute(&mut *transaction)
+                            .await
+                            .map_err(BlockError::delete)?;
+                    }
+                    block(transaction, &deleted).await?;
+                }
+                Ok::<_, BlockError>(answer)
+            });
+        blocked.await
+    }
+}
+
 /// Blocks these hashes in the transaction that deletes them.
 ///
 /// The transaction must be `READ COMMITTED`.
-pub(crate) async fn block(
+async fn block(
     mut transaction: OpenTransaction<'_>,
     info_hashes: &BTreeSet<InfoHash>,
 ) -> Result<(), BlockError> {
