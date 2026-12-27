@@ -1480,7 +1480,7 @@ jobs:
         run: |
           .github/go_tests.py go test -tags integration -count=1 \
             ./internal/database/postgres ./internal/queue ./internal/queue/manager ./internal/queue/server \
-            ./internal/processor ./internal/processor/batch/queue \
+            ./internal/processor ./internal/processor/queue ./internal/processor/batch/queue \
             ./internal/dhtcrawler ./internal/metrics/...
           docs/dev/rust-rewrite/spec/campaigns.py drivers
       - name: Compare what ran with campaigns.txt
