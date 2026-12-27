@@ -1,0 +1,166 @@
+# What the import endpoint accepts, the lifetime of the writer and the last line of the response.
+
+[programs.api]
+cargo = "-p bitmagnet-api --lib"
+
+[programs.requests]
+cargo = "-p bitmagnet-api --test requests"
+
+[programs.server]
+cargo = "-p bitmagnet-api --test program_pg"
+databases = { BITMAGNET_SEARCH_TEST_DATABASE_URL = "bitmagnet_import_role" }
+
+[programs.upload]
+cargo = "-p bitmagnet-api --test changes_pg"
+databases = { BITMAGNET_PROCESSOR_TEST_DATABASE_URL = "bitmagnet_import_http" }
+
+[[bugs]]
+name = "the upload ignores the common origin decision"
+file = "crates/bitmagnet-api/src/endpoint.rs"
+edits = [
+  { old = "let (measured, allowed) = begin(import::PATH, &request);", new = "let (measured, _) = begin(import::PATH, &request); let allowed: Result<(), Failure> = Ok(());" },
+]
+caught_by = [
+  { program = "requests", test = "import_refusals_do_not_read_any_input", message = "left: String(\"read_only\") right: \"foreign_page\"" },
+]
+
+[[bugs]]
+name = "the upload reads its body before it can refuse the request"
+file = "crates/bitmagnet-api/src/endpoint.rs"
+edits = [
+  { old = "let (measured, allowed) = begin(import::PATH, &request);", new = "let (parts, body) = request.into_parts(); let bytes = axum::body::to_bytes(body, LARGEST_REQUEST).await.expect(\"read the body\"); let request = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes)); let (measured, allowed) = begin(import::PATH, &request);" },
+]
+caught_by = [
+  { program = "requests", test = "import_refusals_do_not_read_any_input", message = "read a refused upload" },
+]
+
+[[bugs]]
+name = "a server with only the changes role accepts an import"
+file = "crates/bitmagnet-api/src/main.rs"
+edits = [
+  { old = "let api = match serve.import_postgres_dsn {", new = "let api = match serve.import_postgres_dsn.or(serve.changes.changes_postgres_dsn) {" },
+]
+caught_by = [
+  { program = "server", test = "a_server_changes_something_only_with_a_role_for_it", message = "the changes role cannot authorize an import left: 200 right: 403" },
+]
+
+[[bugs]]
+name = "a resumed upload saves lines before its starting point"
+file = "crates/bitmagnet-api/src/import.rs"
+edits = [
+  { old = "        from_line,\n        show_database_errors: false,", new = "        from_line: from_line.min(1),\n        show_database_errors: false," },
+]
+caught_by = [
+  { program = "upload", test = "imports::the_http_import_keeps_line_numbers_and_returns_a_verdict", message = "left: Some(\"import incomplete: 2 saved, 1 refused, 0 unknown\") right: Some(\"import incomplete: 1 saved, 1 refused, 0 unknown\")" },
+]
+
+[[bugs]]
+name = "a broken upload is called a clean end"
+file = "crates/bitmagnet-api/src/import.rs"
+edits = [
+  { old = "Ok(Some(Err(_))) => Err(io::Error::other(\"the upload was cut off\")),", new = "Ok(Some(Err(_))) => return None," },
+]
+caught_by = [
+  { program = "api", test = "import::tests::an_idle_or_broken_upload_is_incomplete_and_another_can_start", message = "left: \"import complete\\n\" right: \"could not read: the upload was cut off\\nimport incomplete: 0 saved, 0 refused, 0 unknown; go on from line 1\\n\"" },
+]
+
+[[bugs]]
+name = "a full answer no longer stops intake"
+file = "crates/bitmagnet-api/src/import.rs"
+edits = [
+  { old = "_ = too_slow => {},", new = "_ = async { let _ = too_slow.await; std::future::pending::<()>().await } => {}," },
+]
+caught_by = [
+  { program = "api", test = "import::tests::a_full_progress_buffer_cuts_intake_and_preserves_the_verdict", message = "the final answer must say where intake stopped" },
+]
+
+[[bugs]]
+name = "a lost commit reply gets a successful final line"
+file = "crates/bitmagnet-api/src/import.rs"
+edits = [
+  { old = "Ok(format!(\"{note}{verdict}\\n\"))", new = "Ok(if verdict.unknown == 0 { format!(\"{note}{verdict}\\n\") } else { \"import complete\\n\".to_owned() })" },
+]
+caught_by = [
+  { program = "upload", test = "imports::the_last_line_waits_for_the_commit_and_preserves_a_missing_reply", message = "ReplyLost left: \"unknown whether saved: line 1\\nimport complete\\n\" right: \"unknown whether saved: line 1\\nimport incomplete: 0 saved, 0 refused, 1 unknown; go on from line 1\\n\"" },
+]
+
+[[bugs]]
+name = "the metrics count a completed upload as gone"
+file = "crates/bitmagnet-api/src/import.rs"
+edits = [
+  { old = "measured.sent(StatusCode::OK);", new = "drop(measured);" },
+]
+caught_by = [
+  { program = "upload", test = "imports::the_http_import_keeps_line_numbers_and_returns_a_verdict", message = "_duration_seconds_count{path=\"/import\",status=\"200\"} 1" },
+]
+
+[[bugs]]
+name = "a lost reader gives away a live writer's place"
+file = "crates/bitmagnet-api/src/import/owner.rs"
+edits = [
+  { old = "if !open.writer.is_empty()\n            || open.reader.upgrade().is_some()", new = "if open.reader.upgrade().is_some()" },
+]
+caught_by = [
+  { program = "api", test = "import::owner::tests::leaving_does_not_free_a_live_writer_or_let_shutdown_pass_it", message = "a live writer still owns its slot" },
+]
+
+[[bugs]]
+name = "an unread answer leaves room for a second one"
+file = "crates/bitmagnet-api/src/import/owner.rs"
+edits = [
+  { old = "            || open.reader.upgrade().is_some()\n", new = "" },
+]
+caught_by = [
+  { program = "api", test = "import::tests::a_completed_but_unread_answer_holds_its_place", message = "a second upload would retain another answer" },
+]
+
+[[bugs]]
+name = "the owner takes work after a stop"
+file = "crates/bitmagnet-api/src/import/owner.rs"
+edits = [
+  { old = "|| asked.now_or_never().is_some()", new = "|| asked.now_or_never().is_some_and(|()| false)" },
+]
+caught_by = [
+  { program = "api", test = "import::owner::tests::a_stop_closes_admission_before_the_owner_drains", message = "a stop must end intake" },
+]
+
+[[bugs]]
+name = "shutdown drops an outstanding writer instead of joining it"
+file = "crates/bitmagnet-api/src/import/owner.rs"
+edits = [
+  { old = "while let Some(ended) = open.writer.join_next().await {", new = "while let Some(ended) = open.writer.try_join_next() {" },
+]
+caught_by = [
+  { program = "api", test = "import::owner::tests::leaving_does_not_free_a_live_writer_or_let_shutdown_pass_it", message = "shutdown must join the writer" },
+]
+
+[[bugs]]
+name = "collecting a finished writer skips the stop check"
+file = "crates/bitmagnet-api/src/import/owner.rs"
+edits = [
+  { old = "if let Some(ended) = open.writer.try_join_next() {\n            joined(ended);\n        }", new = "let stopping = if let Some(ended) = open.writer.try_join_next() { joined(ended); false } else { asked.now_or_never().is_some() };" },
+  { old = "|| asked.now_or_never().is_some()", new = "|| stopping" },
+]
+caught_by = [
+  { program = "api", test = "import::owner::tests::two_uploads_across_a_stop", message = "second admission [Stop, Finished, Released, Request] left: true right: false" },
+]
+
+[[bugs]]
+name = "only an abandoned writer keeps another upload out"
+file = "crates/bitmagnet-api/src/import/owner.rs"
+edits = [
+  { old = "if !open.writer.is_empty()\n            || open.reader.upgrade().is_some()", new = "if !open.writer.is_empty() && open.reader.upgrade().is_none()" },
+]
+caught_by = [
+  { program = "upload", test = "imports::the_client_can_read_progress_before_ending_the_upload", message = "an open upload still owns its place left: 200 right: 503" },
+]
+
+[[bugs]]
+name = "the import fixture reads every column of the migration history"
+file = "../testdata/roles/api_import.sql"
+edits = [
+  { old = "GRANT USAGE ON SCHEMA public TO {runtime};", new = "GRANT USAGE ON SCHEMA public TO {runtime};\nGRANT SELECT ON public.goose_db_version TO {runtime};" },
+]
+caught_by = [
+  { program = "upload", test = "imports::an_import_changes_a_hint_beside_a_running_job", message = "unexpected import grant SELECT ON goose_db_version" },
+]

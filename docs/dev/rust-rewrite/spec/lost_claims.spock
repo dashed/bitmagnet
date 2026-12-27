@@ -1,0 +1,775 @@
+// A job whose claim is lost, because its process died or its session with PostgreSQL ended.
+//
+// The code is in bitmagnet-rs/crates/bitmagnet-queue/src: claim.rs, started.rs and pause.rs.
+// `spock test` takes two real workers through it, on PostgreSQL (drive-lost-claims.sh).
+//
+// A claim holds the row of its job in an open transaction. If the process dies, the row is free again
+// and as it was: no try is counted, and it comes first again. If that happens each time, no other job
+// gets its turn.
+//
+// So the worker writes a note on a second connection once it has claimed, before the handler runs. It
+// has the job and the claim. The settle removes it in its own transaction. Whoever claims a job and
+// finds the note of another claim knows that this one is gone, as it would still hold the row. Then
+// the job pauses, and the next one is taken. No try is counted, since the job may have nothing to do
+// with it.
+
+type Job;
+
+type Worker;
+
+// The process dies each time that it runs one of these, and they come first whenever they are due.
+const LOST_EACH_TIME: Set<Job>;
+// How often a process dies for another reason, how often a session ends under a running handler, how
+// often a worker stops in order, and how often a handler fails, so that its job is tried again.
+const DEATHS: Nat;
+const CUTS: Nat;
+const STOPS: Nat;
+const FAILURES: Nat;
+// The longest pause, counted in claims of others. It starts at 1 and doubles.
+const LONGEST: Nat;
+const MAX_RETRIES: Nat;
+// There is also a worker that knows of no notes. It takes a job if the row is free and it's due.
+const GO: Bool;
+// What is planned, and what could be done instead:
+// A job whose claim was lost pauses.
+const PAUSES: Bool;
+// The handler starts only once the note is written.
+const NOTES_FIRST: Bool;
+// The settle removes the note.
+const REMOVES: Bool;
+// A note alone does not mean that a claim is lost. The row has to be free as well.
+const LOOKS_AT_THE_ROW: Bool;
+// A worker that stops in order removes its note in the commit that gives up the row.
+const REMOVES_BEFORE_IT_LETS_GO: Bool;
+// A worker whose session has ended removes only its own note.
+const KNOWS_ITS_NOTE: Bool;
+// A lost claim counts as a try of the job.
+const COUNTS_AS_A_TRY: Bool;
+// A pause deals with the note. The claim after it finds none.
+const A_PAUSE_ANSWERS_THE_NOTE: Bool;
+// A stop can come while the note is on its way, and the note can still arrive. The worker takes it
+// back in that case too.
+const TAKES_BACK_AN_UNHEARD_NOTE: Bool;
+// A note that is older than the last settle of its job says nothing. The worker that knows of no
+// notes leaves such ones.
+const IGNORES_OLD_NOTES: Bool;
+
+type At =
+    | Idle
+    // It holds the row. The handler runs, unless it waits for the note.
+    | Holds { job: Job, noted: Bool }
+    // The handler runs, and the session that held the row has ended.
+    | Runs { job: Job }
+    // Only without REMOVES_BEFORE_IT_LETS_GO: it has let go, and its note is still there.
+    | LetGo { job: Job }
+    | Dead
+
+struct State {
+    at: Map<Worker, At>,
+    done: Set<Job>,
+    failed: Set<Job>,
+    tries: Map<Job, 0..=MAX_RETRIES>,
+    // Who wrote the note of a job that has been started. A dead process never comes back as itself, so
+    // a worker that is up again finds a note of another.
+    notes: Map<Job, Worker>,
+    // Those whose job has been settled since, by the worker that knows of no notes.
+    old: Set<Job>,
+    // How long the next pause of a job is, if it has had one. This is in the note as well.
+    longer: Map<Job, 1..=LONGEST>,
+    // The jobs that pause, and for how many claims from now.
+    pauses: Map<Job, 1..=LONGEST>,
+    // What really happened. No worker can read these.
+    lost: Set<Job>,
+    paused_for_nothing: Bool,
+    // The jobs with which a process has died, and which have not paused since.
+    died: Set<Job>,
+    died_twice: Bool,
+    deaths: 0..=DEATHS,
+    cuts: 0..=CUTS,
+    stops: 0..=STOPS,
+    failures: 0..=FAILURES,
+}
+
+fn least(a: Nat, b: Nat) -> Nat {
+    if a < b { a } else { b }
+}
+
+impl State {
+    action init() -> State {
+        State {
+            at: {w -> Idle for w: Worker},
+            done: {},
+            failed: {},
+            tries: {j -> 0 for j: Job},
+            notes: {},
+            old: {},
+            longer: {},
+            pauses: {},
+            lost: {},
+            paused_for_nothing: false,
+            died: {},
+            died_twice: false,
+            deaths: 0,
+            cuts: 0,
+            stops: 0,
+            failures: 0,
+        }
+    }
+
+    fn held(self) -> Set<Job> {
+        {
+            j for j: Job if exists w: Worker {
+                match self.at[w] {
+                    Holds { job,.. } => job == j,
+                    _ => false
+                }
+            }
+        }
+    }
+
+    fn open(self) -> Set<Job> {
+        {j for j: Job if !(j in self.done | self.failed)}
+    }
+
+    fn due(self) -> Set<Job> {
+        self.open() - self.pauses.keys()
+    }
+
+    // Those that a claim can take. Those that are lost each time have the best priority, which is the
+    // worst order.
+    fn first(self) -> Set<Job> {
+        let free = if LOOKS_AT_THE_ROW {
+            self.due() - self.held()
+        } else {
+            self.due() - {j for j in self.held() if !(j in self.notes.keys())}
+        };
+        if free & LOST_EACH_TIME == {} { free } else { free & LOST_EACH_TIME }
+    }
+
+    fn time_goes_on(self) -> State {
+        let still = {j for j in self.pauses.keys() if self.pauses[j] > 1};
+        Self {
+            ..self,
+            pauses: {j -> self.pauses[j] - 1 for j in still},
+        }
+    }
+
+    fn moves(self, w: Worker, to: At) -> State {
+        Self {
+            ..self,
+            at: self.at.update(w, to),
+        }
+    }
+
+    fn without_note(self, j: Job) -> State {
+        Self {
+            ..self,
+            notes: self.notes.remove(j),
+            old: self.old - {j},
+        }
+    }
+
+    // One transaction claims the job, and does this if there is a note. The worker goes on to the next.
+    fn pause(self, j: Job) -> State {
+        let length = if j in self.longer.keys() { self.longer[j] } else { 1 };
+        let fails = COUNTS_AS_A_TRY && self.tries[j] == MAX_RETRIES;
+        let read = if A_PAUSE_ANSWERS_THE_NOTE { self.without_note(j) } else { self };
+        Self {
+            ..read,
+            longer: self.longer.update(j, least(2 * length, LONGEST)),
+            pauses: self.pauses.update(j, length),
+            tries:
+                if COUNTS_AS_A_TRY && !fails {
+                    self.tries.update(j, self.tries[j] + 1)
+                } else {
+                    self.tries
+                },
+            failed: if fails { self.failed | {j} } else { self.failed },
+            paused_for_nothing: self.paused_for_nothing || !(j in self.lost),
+            lost: self.lost - {j},
+            died: self.died - {j},
+        }
+    }
+
+    action claim(self, w: Worker) -> State {
+        require self.at[w] == Idle && self.first() != {};
+        let j = one_of(self.first());
+        let later = self.time_goes_on();
+        let says_nothing = IGNORES_OLD_NOTES && j in self.old;
+        if j in self.notes.keys() && !says_nothing && PAUSES {
+            later.pause(j)
+        } else {
+            let claimed = later.moves(w, Holds { job: j, noted: false });
+            Self {
+                ..claimed,
+                lost: claimed.lost - {j},
+            }
+        }
+    }
+
+    // Nothing is due, and the pauses end.
+    action wait(self) -> State {
+        require self.due() - self.held() == {} && self.pauses.keys() != {};
+        self.time_goes_on()
+    }
+
+    action note(self, w: Worker) -> State {
+        require let Holds { job, noted: false } = self.at[w];
+        let noted = self.moves(w, Holds { job, noted: true });
+        Self {
+            ..noted,
+            notes: noted.notes.update(job, w),
+            old: noted.old - {job},
+        }
+    }
+
+    // The job that this worker runs.
+    fn running(self, w: Worker) -> Set<Job> {
+        match self.at[w] {
+            Holds { job, noted } => if noted || !NOTES_FIRST { {job} } else { {} },
+            Runs { job } => ({job}),
+            _ => ({}),
+        }
+    }
+
+    fn die(self, w: Worker, jobs: Set<Job>) -> State {
+        let dead = self.moves(w, Dead);
+        Self {
+            ..dead,
+            lost: dead.lost | jobs,
+        }
+    }
+
+    action dies_again(self, w: Worker) -> State {
+        let jobs = self.running(w) & LOST_EACH_TIME;
+        require jobs != {};
+        let dead = self.die(w, jobs);
+        Self {
+            ..dead,
+            died: dead.died | jobs,
+            died_twice: dead.died_twice || jobs & dead.died != {},
+        }
+    }
+
+    action dies(self, w: Worker) -> State {
+        require self.deaths < DEATHS;
+        require let Holds { job,.. } = self.at[w];
+        let dead = self.die(w, {job});
+        Self {
+            ..dead,
+            deaths: self.deaths + 1,
+        }
+    }
+
+    action starts_again(self, w: Worker) -> State {
+        require self.at[w] == Dead;
+        self.moves(w, Idle)
+    }
+
+    fn settled(self, w: Worker, j: Job) -> State {
+        let idle = self.moves(w, Idle);
+        let settled = Self {
+            ..idle,
+            longer: idle.longer.remove(j),
+        };
+        if REMOVES { settled.without_note(j) } else { settled }
+    }
+
+    action finishes(self, w: Worker) -> State {
+        require let Holds { job,.. } = self.at[w];
+        require job in self.running(w) - LOST_EACH_TIME;
+        let settled = self.settled(w, job);
+        Self {
+            ..settled,
+            done: settled.done | {job},
+        }
+    }
+
+    // The handler says that it failed, and the job is tried again.
+    action fails(self, w: Worker) -> State {
+        require let Holds { job,.. } = self.at[w];
+        require job in self.running(w) - LOST_EACH_TIME;
+        require self.failures < FAILURES && self.tries[job] < MAX_RETRIES;
+        let settled = self.settled(w, job);
+        Self {
+            ..settled,
+            tries: settled.tries.update(job, settled.tries[job] + 1),
+            failures: self.failures + 1,
+        }
+    }
+
+    // It gives its job back. The row stays as it was.
+    action stops(self, w: Worker) -> State {
+        require self.stops < STOPS;
+        require let Holds { job, noted } = self.at[w];
+        let stopped = if !noted && !TAKES_BACK_AN_UNHEARD_NOTE {
+            let idle = self.moves(w, Idle);
+            Self {
+                ..idle,
+                notes: idle.notes.update(job, w),
+            }
+        } else if REMOVES_BEFORE_IT_LETS_GO {
+            self.moves(w, Idle).without_note(job)
+        } else {
+            self.moves(w, LetGo { job })
+        };
+        Self {
+            ..stopped,
+            stops: self.stops + 1,
+        }
+    }
+
+    // PostgreSQL ends the session, or the connection breaks, and the handler goes on.
+    action is_cut_off(self, w: Worker) -> State {
+        require self.cuts < CUTS;
+        require let Holds { job, noted: true } = self.at[w];
+        let cut = self.moves(w, Runs { job });
+        Self {
+            ..cut,
+            lost: cut.lost | {job},
+            cuts: self.cuts + 1,
+        }
+    }
+
+    // It can't settle any more, but it is alive and knows that. So it removes the note, unless somebody
+    // has found it already.
+    action ends_in_vain(self, w: Worker) -> State {
+        let job = match self.at[w] {
+            Runs { job } => if job in LOST_EACH_TIME { {} } else { {job} },
+            LetGo { job } => ({job}),
+            _ => ({}),
+        };
+        require job != {};
+        let j = one_of(job);
+        let idle = self.moves(w, Idle);
+        if j in self.notes.keys() && (self.notes[j] == w || !KNOWS_ITS_NOTE) {
+            idle.without_note(j)
+        } else {
+            idle
+        }
+    }
+
+    // A worker without notes takes one of these. It never dies here, or nothing would help.
+    fn for_go(self) -> Set<Job> {
+        if GO { self.due() - self.held() - LOST_EACH_TIME } else { {} }
+    }
+
+    // It settles a job, and leaves the note if there is one.
+    fn settled_by_go(self, j: Job) -> State {
+        Self {
+            ..self,
+            old: if j in self.notes.keys() { self.old | {j} } else { self.old },
+            lost: self.lost - {j},
+        }
+    }
+
+    action go_finishes(self) -> State {
+        let j = one_of(self.for_go());
+        let settled = self.settled_by_go(j);
+        Self {
+            ..settled,
+            done: settled.done | {j},
+        }
+    }
+
+    action go_fails(self) -> State {
+        let j = one_of(self.for_go());
+        require self.failures < FAILURES && self.tries[j] < MAX_RETRIES;
+        let settled = self.settled_by_go(j);
+        Self {
+            ..settled,
+            tries: settled.tries.update(j, settled.tries[j] + 1),
+            failures: self.failures + 1,
+        }
+    }
+
+    action works(self, w: Worker) -> State {
+        any {
+            self.claim(w),
+            self.note(w),
+            self.dies_again(w),
+            self.starts_again(w),
+            self.finishes(w),
+            self.ends_in_vain(w),
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any w: Worker {
+                self.works(w),
+                self.dies(w),
+                self.fails(w),
+                self.stops(w),
+                self.is_cut_off(w),
+            },
+            self.wait(),
+            self.go_finishes(),
+            self.go_fails(),
+        }
+    }
+
+    // Those that can do a step in a run with real workers. A worker waits ten seconds for its note and
+    // no longer, and the steps of others could take more than that. So nobody does one in between.
+    fn may_go_on(self) -> Set<Worker> {
+        let noting = {
+            w for w: Worker if match self.at[w] {
+                Holds { noted: false,.. } => true,
+                _ => false,
+            }
+        };
+        if noting == {} { {w for w: Worker} } else { noting }
+    }
+
+    action next_driven(self) -> State {
+        any {
+            any w in self.may_go_on() {
+                self.claim(w),
+                self.note(w),
+                self.dies_again(w),
+                self.starts_again(w),
+                self.finishes(w),
+                self.ends_in_vain(w),
+                self.dies(w),
+                self.fails(w),
+                self.stops(w),
+                self.is_cut_off(w),
+            },
+            self.wait(),
+        }
+    }
+
+    // Two workers record their starts. The first holds the job that always
+    // dies, so only the second can fail a job. Then the first worker stops.
+    // Each step must remove just the note of the job it gives back.
+    action next_failure_then_stop(self) -> State {
+        require self.stops == 0;
+        any w in self.may_go_on() {
+            {
+                require self.failures == 0;
+                self.claim(w)
+            },
+            self.note(w),
+            self.fails(w),
+            {
+                require self.failures == 1;
+                self.stops(w)
+            },
+        }
+    }
+
+    // Two processes never die of the same job without a pause between them.
+    fn a_pause_lies_between(self) -> Bool {
+        !self.died_twice
+    }
+
+    fn only_a_lost_claim_pauses(self) -> Bool {
+        !self.paused_for_nothing
+    }
+
+    fn no_other_job_fails(self) -> Bool {
+        self.failed <= LOST_EACH_TIME
+    }
+
+    // As long as it holds the row. So if its process dies, the next claim finds the note.
+    fn a_handler_has_its_note(self) -> Bool {
+        all w: Worker {
+            match self.at[w] {
+                Holds { job, noted: true } => job in self.notes.keys() && self.notes[job] == w,
+                _ => true,
+            }
+        }
+    }
+
+    // Only so that the check of the model below ends. A run with real workers is short anyway.
+    fn few_pauses(self) -> Bool {
+        all j in self.longer.keys() {
+            self.longer[j] <= 8
+        }
+    }
+
+    // Whoever does the job last removes its note.
+    fn a_note_has_a_job(self) -> Bool {
+        self.notes.keys() <= self.open()
+    }
+
+    fn every_other_job_is_done() -> Temporal {
+        eventually(
+            always(
+                fn(s: State) {
+                    all j: Job {
+                        j in s.done || j in LOST_EACH_TIME
+                    }
+                }
+            )
+        )
+    }
+}
+
+model lost_claims {
+    type Job = {lost, a, b};
+    type Worker = {v, w};
+    const LOST_EACH_TIME = {lost};
+    const DEATHS = 1;
+    const CUTS = 0;
+    const STOPS = 1;
+    const FAILURES = 1;
+    const LONGEST = 2;
+    const MAX_RETRIES = 1;
+    const GO = false;
+    const PAUSES = true;
+    const NOTES_FIRST = true;
+    const REMOVES = true;
+    const LOOKS_AT_THE_ROW = true;
+    const REMOVES_BEFORE_IT_LETS_GO = true;
+    const KNOWS_ITS_NOTE = true;
+    const COUNTS_AS_A_TRY = false;
+    const A_PAUSE_ANSWERS_THE_NOTE = true;
+    const TAKES_BACK_AN_UNHEARD_NOTE = true;
+    const IGNORES_OLD_NOTES = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::a_pause_lies_between,
+        State::only_a_lost_claim_pauses,
+        State::no_other_job_fails,
+        State::a_handler_has_its_note,
+        State::a_note_has_a_job,
+    ];
+    properties = [State::every_other_job_is_done];
+    fairness = [
+        all w: Worker {
+            weakly_fair(fn(s: State) { s.works(w) })
+        },
+        weakly_fair(fn(s: State) { s.wait() }),
+    ];
+    deadlock = false;
+}
+
+model alone {
+    ..lost_claims;
+    type Worker = {w};
+    const DEATHS = 2;
+}
+
+// The free row says that the claim is gone, and not that the process is. If a session ends under a
+// handler, that one goes on, and can't settle any more. The job pauses, which costs it time and nothing
+// else.
+model sessions_end {
+    ..lost_claims;
+    const DEATHS = 0;
+    const CUTS = 2;
+    invariants = [
+        State::only_a_lost_claim_pauses,
+        State::no_other_job_fails,
+        State::a_handler_has_its_note,
+        State::a_note_has_a_job,
+    ];
+}
+
+// But its note is gone by then. If its process dies after all, nobody sees that, and the job runs once
+// more after the pause that it had already.
+model known_limit_a_handler_without_its_row_dies_unseen {
+    ..sessions_end;
+    const CUTS = 1;
+    invariants = [State::a_pause_lies_between];
+    properties = [];
+    fairness = [];
+    expect = invariant(State::a_pause_lies_between);
+}
+
+// Go reads no notes and removes none, so the note of a job that it has done stays. A pause holds Go
+// as well, since it's in the row.
+model beside_go {
+    ..lost_claims;
+    const GO = true;
+    invariants = [
+        State::a_pause_lies_between,
+        State::only_a_lost_claim_pauses,
+        State::no_other_job_fails,
+        State::a_handler_has_its_note,
+    ];
+}
+
+model two_are_lost_each_time {
+    ..lost_claims;
+    type Job = {lost, lost2, a};
+    const LOST_EACH_TIME = {lost, lost2};
+    const DEATHS = 0;
+    const STOPS = 0;
+    const FAILURES = 0;
+    const LONGEST = 4;
+}
+
+// This is why the pause doubles. If it stays short, one of them is due again whenever the other pauses.
+model bug_the_pause_stays_short {
+    ..two_are_lost_each_time;
+    const LONGEST = 1;
+    invariants = [];
+    expect = property(State::every_other_job_is_done);
+}
+
+// As it was before there were notes.
+model bug_no_pause {
+    ..lost_claims;
+    const PAUSES = false;
+    invariants = [];
+    expect = property(State::every_other_job_is_done);
+}
+
+model bug_the_other_worker_dies_at_once {
+    ..bug_no_pause;
+    invariants = [State::a_pause_lies_between];
+    properties = [];
+    fairness = [];
+    expect = invariant(State::a_pause_lies_between);
+}
+
+model bug_the_handler_does_not_wait_for_the_note {
+    ..lost_claims;
+    const NOTES_FIRST = false;
+    invariants = [];
+    expect = property(State::every_other_job_is_done);
+}
+
+model bug_the_note_stays {
+    ..lost_claims;
+    const REMOVES = false;
+    invariants = [State::a_note_has_a_job];
+    properties = [];
+    fairness = [];
+    expect = invariant(State::a_note_has_a_job);
+}
+
+// The harm that it does: a job that failed as usual pauses as if a process had died.
+model bug_the_note_of_a_failure_stays {
+    ..bug_the_note_stays;
+    invariants = [State::only_a_lost_claim_pauses];
+    expect = invariant(State::only_a_lost_claim_pauses);
+}
+
+// For example, if a note counted as lost after some time. A slow job would pause while it runs.
+model bug_a_note_is_enough {
+    ..bug_the_note_of_a_failure_stays;
+    const REMOVES = true;
+    const LOOKS_AT_THE_ROW = false;
+}
+
+model bug_it_lets_go_before_the_note_is_gone {
+    ..bug_a_note_is_enough;
+    const LOOKS_AT_THE_ROW = true;
+    const REMOVES_BEFORE_IT_LETS_GO = false;
+}
+
+model bug_it_removes_the_note_of_another {
+    ..bug_a_note_is_enough;
+    const LOOKS_AT_THE_ROW = true;
+    const CUTS = 1;
+    const KNOWS_ITS_NOTE = false;
+    invariants = [State::a_handler_has_its_note];
+    expect = invariant(State::a_handler_has_its_note);
+}
+
+// The job would never run again.
+model bug_a_pause_leaves_its_note {
+    ..bug_a_note_is_enough;
+    const LOOKS_AT_THE_ROW = true;
+    const A_PAUSE_ANSWERS_THE_NOTE = false;
+}
+
+// For example, if the note were written with the claim. A stop drops a claim that is on its way, and
+// nobody would know of the note.
+model bug_a_note_that_nobody_heard_of_stays {
+    ..bug_a_note_is_enough;
+    const LOOKS_AT_THE_ROW = true;
+    const TAKES_BACK_AN_UNHEARD_NOTE = false;
+}
+
+// A claim is lost, the worker without notes does the job and it fails as usual. Its next claim here
+// would pause it for a death that is long over.
+model bug_an_old_note_counts {
+    ..beside_go;
+    const IGNORES_OLD_NOTES = false;
+    invariants = [State::only_a_lost_claim_pauses];
+    properties = [];
+    fairness = [];
+    expect = invariant(State::only_a_lost_claim_pauses);
+}
+
+// With two tries, two restarts are enough to end a job that has done nothing.
+model bug_a_lost_claim_is_a_try {
+    ..bug_a_note_is_enough;
+    const LOOKS_AT_THE_ROW = true;
+    const DEATHS = 2;
+    const COUNTS_AS_A_TRY = true;
+    invariants = [State::no_other_job_fails];
+    expect = invariant(State::no_other_job_fails);
+}
+
+// ---- With real workers
+
+// Here 1 stands for the ten minutes of the first pause, so the longest one is a day.
+model driven {
+    ..lost_claims;
+    const CUTS = 1;
+    const LONGEST = 144;
+    next = State::next_driven;
+    invariants = [
+        State::only_a_lost_claim_pauses,
+        State::no_other_job_fails,
+        State::a_handler_has_its_note,
+        State::a_note_has_a_job,
+    ];
+    properties = [];
+    fairness = [];
+    constraints = [State::few_pauses];
+}
+
+model failure_then_stop {
+    ..driven;
+    next = State::next_failure_then_stop;
+}
+
+test process_torrent_workers {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-lost-claims.sh";
+    // The model's bounds.
+    args = ["deaths=1", "cuts=1", "stops=1", "failures=1"];
+    seeds = 12;
+    steps = 30;
+    strategy = random;
+    disabled_every = 10;
+    // The driver can't give what no worker can read, such as `lost`.
+    coverage = partial;
+}
+
+test failure_then_stop {
+    ..process_torrent_workers;
+    model = failure_then_stop;
+    seeds = 1;
+    // The order of failure and stop is a choice of this test.
+    disabled_every = 0;
+}
+
+// Broken on purpose, so the tests must fail. No note gets into the table, as before there were any:
+test bug_without_notes {
+    ..process_torrent_workers;
+    args = ["deaths=1", "cuts=1", "stops=1", "failures=1", "without-notes"];
+    expect = diverges;
+}
+
+// No note ever leaves it:
+test bug_keeps_its_notes {
+    ..process_torrent_workers;
+    args = ["deaths=1", "cuts=1", "stops=1", "failures=1", "keeps-notes"];
+    expect = diverges;
+}
+
+// No note can be written, so no job runs:
+test bug_refuses_everything {
+    ..process_torrent_workers;
+    args = ["deaths=1", "cuts=1", "stops=1", "failures=1", "refuses-everything"];
+    expect = diverges;
+}

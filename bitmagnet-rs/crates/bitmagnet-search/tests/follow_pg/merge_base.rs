@@ -6,7 +6,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use bitmagnet_db::DeletionsAfter;
-use bitmagnet_search::watermark::current_epoch;
+use bitmagnet_search::pathsearch::watermark::current_epoch;
 use bitmagnet_search::SearchServer;
 use serde_json::Value;
 

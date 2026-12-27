@@ -68,7 +68,7 @@ edits = [
   { old = "children[1 - branch].closest_without_path(origin, limit, found);", new = "children[1 - branch].closest_without_path(origin, if limit < 1_000 { limit + found.len() } else { limit }, found);" },
 ]
 caught_by = [
-  { proof = "closest_spec", loses = ["closest_is_distinct_members", "closest_is_the_first"] },
+  { proof = "TrieNode.closest_spec", loses = ["closest_is_distinct_members", "closest_is_the_first"] },
   { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as closest_is_distinct_members says" },
 ]
 
@@ -101,7 +101,7 @@ edits = [
   { old = "children[1 - branch].closest_without_path(origin, limit, found);", new = "children[branch].closest_without_path(origin, limit, found);" },
 ]
 caught_by = [
-  { proof = "closest_spec", loses = ["closest_is_distinct_members", "closest_is_the_first"] },
+  { proof = "TrieNode.closest_spec", loses = ["closest_is_distinct_members", "closest_is_the_first"] },
   { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as closest_is_the_first says" },
 ]
 
@@ -127,7 +127,7 @@ edits = [
   { old = "children[branch].contains(id, depth + 1)", new = "children[branch].contains(id, depth)" },
 ]
 caught_by = [
-  { proof = "contains_spec", loses = ["every_history", "put_adds_or_changes_nothing", "admission_rule", "origin_never_gets_in", "gets_in_while_there_is_room", "contains_is_membership"] },
+  { proof = "TrieNode.contains_spec", loses = ["every_history", "put_adds_or_changes_nothing", "admission_rule", "origin_never_gets_in", "gets_in_while_there_is_room", "contains_is_membership"] },
   { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as contains_is_membership says" },
 ]
 
@@ -226,7 +226,7 @@ edits = [
                 children[branch].get(id, depth + 1)''' },
 ]
 caught_by = [
-  { proof = "get_spec", loses = ["get_is_the_value"] },
+  { proof = "TrieNode.get_spec", loses = ["get_is_the_value"] },
   { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as get_is_the_value says" },
 ]
 
@@ -243,6 +243,42 @@ edits = [
                 let branch''' },
 ]
 caught_by = [
-  { proof = "closest_spec", loses = ["closest_is_distinct_members", "closest_is_the_first", "all_is_every_member"] },
+  { proof = "TrieNode.closest_spec", loses = ["closest_is_distinct_members", "closest_is_the_first", "all_is_every_member"] },
   { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as all_is_every_member says" },
+]
+
+[[bugs]]
+name = "get_mut gives the value of the leaf that it ends at, whatever its ID"
+file = "crates/bitmagnet-routing-tree/src/lib.rs"
+edits = [
+  { old = '''
+            Self::Leaf(existing, value) => {
+                if *existing == id {
+                    Some(value)
+                } else {
+                    None
+                }
+            }
+            Self::Branch { children, .. } => {
+                let branch = usize::from(bit(id, depth));
+                children[branch].get_mut(id, depth + 1)''', new = '''
+            Self::Leaf(_, value) => Some(value),
+            Self::Branch { children, .. } => {
+                let branch = usize::from(bit(id, depth));
+                children[branch].get_mut(id, depth + 1)''' },
+]
+caught_by = [
+  { proof = "TrieNode.get_mut_spec", loses = ["every_history", "get_mut_changes_one_value"] },
+  { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as get_mut_changes_one_value says" },
+]
+
+[[bugs]]
+name = "the count of a branch is that of its second child, twice"
+file = "crates/bitmagnet-routing-tree/src/lib.rs"
+edits = [
+  { old = "Self::Branch { counts, .. } => counts[0] + counts[1],", new = "Self::Branch { counts, .. } => counts[1] + counts[1]," },
+]
+caught_by = [
+  { proof = "TrieNode.count_spec", loses = ["every_history", "count_is_true", "put_adds_or_changes_nothing", "admission_rule", "origin_never_gets_in", "gets_in_while_there_is_room", "drop_removes_exactly"] },
+  { program = "specification", test = "each_answer_is_that_of_the_specification", message = "not as count_is_true says" },
 ]

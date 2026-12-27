@@ -2,7 +2,7 @@
 //!
 //! Both servers read one database, with torrents that [`store`] makes. Ephyra generates the
 //! requests, and each goes to the real Go server and to the Rust router over HTTP. The status, the
-//! content type and the body must be the same. [`Answer::allows`] has the exceptions.
+//! content type and the body must be the same. [`Answer::allows`] and [`files`] have the exceptions.
 //!
 //! Needs the Go oracle and a PostgreSQL server, where Go creates the database:
 //!
@@ -12,6 +12,7 @@
 //!   cargo test -p bitmagnet-live-parity --test feed_parity -- --ignored
 //! ```
 
+mod files;
 mod request;
 mod store;
 
@@ -24,11 +25,12 @@ use std::time::Duration;
 use bitmagnet_campaign::prelude::*;
 use bitmagnet_campaign::{assert_seen, run, Refusal, Seen};
 use bitmagnet_live_parity::oracle::GoProcess;
-use bitmagnet_torznab::{pg_router, Config as FeedConfig, Profile};
+use bitmagnet_torznab::{pg_router, Config as FeedConfig, Profile, SearchLimits};
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
 use tokio::runtime::Runtime;
 
+use files::{without_differences, FilesOf};
 use request::{has_a_broken_path, has_an_id_that_is_no_text, request, target, Request};
 use store::ODD_CODEC;
 
@@ -41,6 +43,13 @@ struct Answer {
 }
 
 impl Answer {
+    fn page(&self) -> Option<Vec<files::Row<'_>>> {
+        if self.status != "200" {
+            return None;
+        }
+        files::page(std::str::from_utf8(&self.body).ok()?)
+    }
+
     fn failed(&self) -> bool {
         self.status == "500" && self.body.starts_with(b"failed to search: ")
     }
@@ -77,6 +86,7 @@ struct Servers {
     _go: GoProcess,
     go: String,
     rust: String,
+    files_of: FilesOf,
 }
 
 fn profiles() -> Vec<Profile> {
@@ -133,25 +143,27 @@ impl Servers {
         .expect("start the Go oracle");
         let started: BTreeMap<String, String> = go.read().expect("a database and an address");
         let runtime = Runtime::new().expect("a runtime");
-        let rust = runtime.block_on(async {
+        let (rust, files_of) = runtime.block_on(async {
             let pool = PgPoolOptions::new()
                 .max_connections(4)
                 .connect(&started["database"])
                 .await
                 .expect("connect to the database");
-            store::seed(&pool).await;
+            let files_of = store::seed(&pool).await;
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await;
             let listener = listener.expect("a free port");
             let address = listener.local_addr().expect("an address").to_string();
-            let router = pg_router(config.merge_defaults(), pool, Duration::from_secs(60));
+            let limits = SearchLimits::within(Duration::from_secs(60));
+            let router = pg_router(config.merge_defaults(), pool, limits);
             tokio::spawn(async { axum::serve(listener, router).await });
-            address
+            (address, files_of)
         });
         Self {
             _runtime: runtime,
             _go: go,
             go: started["server"].replace("http://", ""),
             rust,
+            files_of,
         }
     }
 
@@ -192,22 +204,97 @@ fn get(address: &str, target: &str) -> Answer {
     }
 }
 
+/// Diagnose changes in membership and order independently of text escaping and file counts.
+/// The ordinary byte comparison of these answers still follows.
+fn check_pages([page, second, untyped]: &[(Answer, Answer); 3]) {
+    let (go, rust) = page;
+    let first = go.page().expect("Go's first page");
+    let ours = rust.page().expect("Rust's first page");
+    assert_eq!(first.len(), 100);
+    // The newest date in this fixture is a whole second. Its group fits on one page.
+    let date = first[0].date;
+    let mut tied: Vec<_> = first.iter().take_while(|row| row.date == date).collect();
+    let mut returned: Vec<_> = ours.iter().take_while(|row| row.date == date).collect();
+    assert!((2..100).contains(&tied.len()));
+    if tied != returned {
+        tied.sort_unstable();
+        returned.sort_unstable();
+        if tied == returned {
+            panic!("Rust reordered the same torrents on the newest date");
+        }
+    }
+
+    let (go, rust) = second;
+    let next = go.page().expect("Go's second page");
+    assert_eq!(next.len(), 100);
+    assert!(first != next);
+    if ours == first && rust.page().expect("Rust's second page") == ours {
+        panic!("Rust repeated the entire first page for {SECOND}");
+    }
+
+    let (go, rust) = untyped;
+    let unknown = go.page().expect("Go's Other category");
+    assert_eq!(unknown.len(), 5);
+    assert!(unknown.iter().all(|row| row.category == "8000"));
+    if !ours.is_empty() && rust.page().expect("Rust's Other category").is_empty() {
+        panic!("Rust dropped every untyped torrent for {UNTYPED}");
+    }
+}
+
+/// A generated request can have several cat parameters. Remove just the last one, keeping
+/// the profile, function and pagination. The ordered rows must agree again without it.
+fn ignored_category(
+    servers: &Servers,
+    target: &str,
+    go: &Answer,
+    rust: &Answer,
+) -> Option<&'static str> {
+    let (earlier, last) = target.rsplit_once("&cat=")?;
+    if !earlier.contains("&cat=") {
+        return None;
+    }
+    let rest = last.find('&').map_or("", |start| &last[start..]);
+    let (without_go, without_rust) = servers.ask(&format!("{earlier}{rest}"));
+    let reduced = without_go.page()?;
+    (go.page()? != reduced && rust.page()? == reduced && without_rust.page()? == reduced)
+        .then_some("an extra cat parameter changes only the Go page")
+}
+
 /// What the answers to `target` are, if they may be these.
-fn judge(target: &str, go: &Answer, rust: &Answer) -> Result<Seen, Refusal> {
-    if go.allows(rust, target) {
-        return Ok(describe(rust));
+fn judge(target: &str, servers: &Servers, go: Answer, rust: Answer) -> Result<Seen, Refusal> {
+    let mut seen = describe(&rust);
+    let texts = (
+        std::str::from_utf8(&go.body),
+        std::str::from_utf8(&rust.body),
+    );
+    let (go, rust) = match texts {
+        (Ok(of_go), Ok(of_rust)) if go.status == "200" && rust.status == "200" => {
+            let compared = without_differences(of_go, of_rust, &servers.files_of, &mut seen);
+            let (of_go, of_rust) = compared.map_err(|refusal| refusal.with(target))?;
+            let with = |answer: Answer, body: String| Answer {
+                body: body.into_bytes(),
+                ..answer
+            };
+            (with(go, of_go), with(rust, of_rust))
+        }
+        _ => (go, rust),
+    };
+    if go.allows(&rust, target) {
+        return Ok(seen);
     }
     let reason = if go.status != rust.status {
         format!("Go answers {}, and Rust {}", go.status, rust.status)
     } else if go.content_type != rust.content_type {
         "another content type".to_owned()
+    } else if let Some(reason) = ignored_category(servers, target, &go, &rust) {
+        reason.to_owned()
     } else {
         let items = |answer: &Answer| {
             String::from_utf8_lossy(&answer.body)
                 .matches("<item>")
                 .count()
         };
-        match items(rust).cmp(&items(go)) {
+        match items(&rust).cmp(&items(&go)) {
             Ordering::Less => "Rust leaves an item out",
             Ordering::Greater => "Rust has one item more",
             Ordering::Equal => "another text",
@@ -216,7 +303,7 @@ fn judge(target: &str, go: &Answer, rust: &Answer) -> Result<Seen, Refusal> {
     };
     Err(Refusal::new(
         reason,
-        format!("{target}{}", difference(go, rust)),
+        format!("{target}{}", difference(&go, &rust)),
     ))
 }
 
@@ -268,9 +355,14 @@ const REACHED: &[&str] = &[
     "an error of the protocol",
     "capabilities",
     "no such profile",
+    "another number of files than the list has",
 ];
 
-/// The smallest requests that Go and Rust once answered differently.
+const FIRST: &str = "/torznab/api?t=search&limit=100";
+const SECOND: &str = "/torznab/api?t=search&limit=100&offset=100";
+const UNTYPED: &str = "/torznab/api?t=search&cat=8000&limit=5";
+
+/// Fixed requests, including the smallest ones that Go and Rust once answered differently.
 const DIFFERED: &[&str] = &[
     // Rust knew the path only with its slash.
     "/torznab?t=caps",
@@ -293,9 +385,6 @@ const DIFFERED: &[&str] = &[
     // A profile whose name needs escaping was not found. This one is ſmall.
     "/torznab/sm%61ll/api?t=caps",
     "/torznab/%C5%BFmall?t=caps",
-    // Names with a control character were in the XML as they are, so that no client could read it.
-    "/torznab/api?t=search&limit=100",
-    "/torznab/api?t=search&limit=100&offset=100",
     // Rust found nothing for a text without a word. Go leaves it out, and still orders by relevance.
     "/torznab/api?t=search&q=*",
     "/torznab/api?t=search&q=%22%22&limit=3&offset=2",
@@ -306,9 +395,13 @@ const DIFFERED: &[&str] = &[
 #[ignore = "needs BITMAGNET_FEED_ORACLE and POSTGRES_DSN"]
 fn go_and_rust_answer_the_same() {
     let servers = Servers::start();
-    for target in DIFFERED {
-        let (go, rust) = servers.ask(target);
-        if let Err(refusal) = judge(target, &go, &rust) {
+    // The full pages also have names whose control characters once broke the XML.
+    let pages = [FIRST, SECOND, UNTYPED];
+    let answers = pages.map(|target| servers.ask(target));
+    check_pages(&answers);
+    let fixed = DIFFERED.iter().map(|&target| (target, servers.ask(target)));
+    for (target, (go, rust)) in fixed.chain(pages.into_iter().zip(answers)) {
+        if let Err(refusal) = judge(target, &servers, go, rust) {
             panic!("{refusal}");
         }
     }
@@ -320,7 +413,7 @@ fn go_and_rust_answer_the_same() {
     let report = run(&config, request(), |request: Request| {
         let target = target(&request);
         let (go, rust) = servers.ask(&target);
-        judge(&target, &go, &rust)
+        judge(&target, &servers, go, rust)
     });
     let one_percent = report.tests.div_ceil(100);
     assert_seen(&report, REACHED.iter().map(|label| (label, one_percent)));

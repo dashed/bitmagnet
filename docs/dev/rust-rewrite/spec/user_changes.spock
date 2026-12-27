@@ -467,15 +467,14 @@ impl State {
 
     action settle(self) -> State {
         require let Settling { puts_back } = self.worker;
-        let ended = Self {
+        Self {
             ..self,
+            // A replacement is chosen while the worker still holds the old job.
+            // Neither change is visible until the two commit together.
+            waiting: if puts_back { self.with_a_job() } else { self.waiting },
             running: {},
             worker: Idle,
             half: self.half || self.running == {},
-        };
-        Self {
-            ..ended,
-            waiting: if puts_back { ended.with_a_job() } else { ended.waiting },
         }
     }
 
@@ -592,6 +591,62 @@ impl State {
                 self.write()
             },
             _ => self.work(),
+        }
+    }
+
+    // Reach a particular commit in each run, using the same requests, jobs and observations as next.
+    action one_change(self, change: Change) -> State {
+        any r: Request {
+            if all q: Request {
+                self.requests[q] == New
+            } {
+                self.send(r, change)
+            } else {
+                any { self.commit(r), self.answer(r), }
+            }
+        }
+    }
+
+    action add_a_tag(self) -> State {
+        self.one_change(Tag)
+    }
+
+    action retry_now(self) -> State {
+        if self.kills == 0 {
+            any { self.claim(1), self.fail(), }
+        } else {
+            self.one_change(Reprocess)
+        }
+    }
+
+    // One client deletes the torrent. The other may remove its tag, but cannot reprocess it.
+    action after_a_deletion(self, change: Change) -> State {
+        if self.torrent {
+            self.one_change(Delete)
+        } else {
+            any r: Request { self.send(r, change), self.commit(r), self.answer(r), }
+        }
+    }
+
+    action reprocess_after_delete(self) -> State {
+        self.after_a_deletion(Reprocess)
+    }
+
+    action untag_after_delete(self) -> State {
+        self.after_a_deletion(Untag)
+    }
+
+    action delete_again(self) -> State {
+        if !self.torrent {
+            self.import()
+        } else if self.imports == 0 {
+            self.one_change(Delete)
+        } else if self.repeats == 0 {
+            any r: Request {
+                self.repeat(r)
+            }
+        } else {
+            any r: Request { self.commit(r), self.answer(r), }
         }
     }
 
@@ -785,6 +840,31 @@ model an_import_meets_a_job {
     next = State::an_import_comes;
 }
 
+model a_tag_is_saved {
+    ..endpoints;
+    next = State::add_a_tag;
+}
+
+model a_failed_job_is_due_again {
+    ..endpoints;
+    next = State::retry_now;
+}
+
+model no_job_for_a_missing_torrent {
+    ..endpoints;
+    next = State::reprocess_after_delete;
+}
+
+model no_tag_on_a_missing_torrent {
+    ..endpoints;
+    next = State::untag_after_delete;
+}
+
+model an_import_survives_a_repeated_deletion {
+    ..endpoints;
+    next = State::delete_again;
+}
+
 // The seven changes as they were written after Go. The invariants that are left hold for them.
 model driven_as_before {
     ..driven;
@@ -969,6 +1049,40 @@ test the_endpoints_beside_an_import {
     steps = 15;
     // The model refuses most steps only to keep to its way.
     disabled_every = 0;
+}
+
+// Each path leaves out other legal requests. A skipped step is not a forbidden operation.
+test a_tag_is_saved {
+    ..as_before;
+    model = a_tag_is_saved;
+    args = ["--endpoints"];
+    seeds = 5;
+    steps = 7;
+    disabled_every = 0;
+}
+
+test a_failed_job_is_due_again {
+    ..a_tag_is_saved;
+    disabled_every = 0;
+    model = a_failed_job_is_due_again;
+}
+
+test no_job_for_a_missing_torrent {
+    ..a_tag_is_saved;
+    disabled_every = 0;
+    model = no_job_for_a_missing_torrent;
+}
+
+test no_tag_on_a_missing_torrent {
+    ..a_tag_is_saved;
+    disabled_every = 0;
+    model = no_tag_on_a_missing_torrent;
+}
+
+test an_import_survives_a_repeated_deletion {
+    ..a_tag_is_saved;
+    disabled_every = 0;
+    model = an_import_survives_a_repeated_deletion;
 }
 
 // A server without a role for changes says no to each. Its answer is the difference. The worker takes its

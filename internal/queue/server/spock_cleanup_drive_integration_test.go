@@ -52,11 +52,7 @@ const (
 	cleanupRoles = "testdata/roles/process_torrent_batch.sql"
 	// Both sides have this metric. It is 0 before their first sweep.
 	cleanupMetric = "bitmagnet_queue_cleanup_last_success_timestamp_seconds"
-	// The connections of a cleaner that have a sweep open. Other tests have a Go and a Rust on the same
-	// server, each in a database of its own.
-	openSweeps = `FROM pg_stat_activity JOIN pg_locks USING (pid)
-		WHERE datname = current_database() AND application_name = ?
-			AND locktype = 'advisory' AND classid = 1`
+	openSweeps    = "FROM drive.cleaner_locks WHERE side = ? AND opened"
 )
 
 // cleanupStage gives each cleaner a clock that the driver sets, and stops its sweeps where the driver
@@ -545,16 +541,16 @@ func (d *cleanupDrive) letGo(side *cleanupSide) error {
 func (d *cleanupDrive) fail(side *cleanupSide) error {
 	d.errors++
 
-	var broken int64
+	var cancelled bool
 	if err := d.db.Raw(
-		"SELECT count(pg_cancel_backend(pid)) "+bothConnections+" AND state = 'active' AND wait_event = 'advisory'",
+		"SELECT CASE WHEN count(*) = 1 THEN pg_cancel_backend(min(pid)) ELSE false END "+openSweeps+" AND sweeping",
 		side.name,
-	).Scan(&broken).Error; err != nil {
+	).Scan(&cancelled).Error; err != nil {
 		return err
 	}
 
-	if broken != 1 {
-		return fmt.Errorf("%s has %d held sweeps, want 1", side.name, broken)
+	if !cancelled {
+		return fmt.Errorf("could not cancel exactly one held sweep of %s", side.name)
 	}
 
 	if err := d.awaitNoWait(side); err != nil {
@@ -747,10 +743,10 @@ func (d *cleanupDrive) at(side *cleanupSide) (cleanupAt, error) {
 	}
 
 	err := d.db.Raw(
-		`WITH cleaner AS (SELECT DISTINCT pid, backend_xid, wait_event_type, wait_event `+openSweeps+`)
+		`WITH cleaner AS (SELECT backend_xid, sweeping, stuck `+openSweeps+`)
 		 SELECT EXISTS (SELECT FROM cleaner) AS open,
-		   EXISTS (SELECT FROM cleaner WHERE wait_event_type = 'Lock' AND wait_event = 'advisory') AS sweeping,
-		   EXISTS (SELECT FROM cleaner WHERE wait_event_type = 'Lock' AND wait_event <> 'advisory') AS stuck,
+		   EXISTS (SELECT FROM cleaner WHERE sweeping) AS sweeping,
+		   EXISTS (SELECT FROM cleaner WHERE stuck) AS stuck,
 		   (SELECT coalesce(string_agg(id, ',' ORDER BY id), '') FROM queue_jobs
 		    WHERE xmax::text IN (SELECT backend_xid::text FROM cleaner)) AS rows`,
 		side.name,
@@ -877,7 +873,7 @@ func (d *cleanupDrive) goesOn(side *cleanupSide) error {
 
 func (d *cleanupDrive) awaitNoWait(side *cleanupSide) error {
 	return d.awaitTrue(
-		"SELECT count(*) = 0 "+bothConnections+" AND wait_event_type = 'Lock'",
+		"SELECT count(*) = 0 "+openSweeps+" AND waiting",
 		"the sweep still waits for a lock", side.name,
 	)
 }
@@ -1397,5 +1393,84 @@ func (p *cleanupProxy) relay(client net.Conn, address string) {
 
 			return
 		}
+	}
+}
+
+// The wait event is a sample. Its absence cannot turn an outstanding request into
+// a finished sweep. Keep PostgreSQL's real locks, withhold only the sample, then
+// release the barrier and check that the very same sweep commits.
+func TestCleanupSeesAHeldSweepWithoutAWaitEvent(t *testing.T) {
+	db := newIntegrationQuery(t).QueueJob.UnderlyingDB()
+
+	const blind = "SET LOCAL search_path = observer, pg_catalog, public"
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec(`CREATE SCHEMA observer;
+			CREATE VIEW observer.pg_stat_activity AS
+			SELECT pid, datid, datname, application_name, backend_xid, state,
+			       NULL::text AS wait_event_type, NULL::text AS wait_event
+			FROM pg_catalog.pg_stat_activity;` + blind).Error; err != nil {
+			return err
+		}
+
+		return tx.Exec(cleanupStage).Error
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var database string
+	if err := db.Raw("SELECT current_database()").Scan(&database).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	pool, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	holds, err := pool.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holds.Close() }()
+
+	d := cleanupDrive{db: db, holds: holds, now: time.Now().UTC()}
+	side := &cleanupSide{name: cleanupGo, cleaner: &goCleaner{t: t, dsn: cleanerDSN(t, database, cleanupGo, "")}}
+	defer side.cleaner.kill()
+
+	if err := d.start(side); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := d.hold(side); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec(blind).Error; err != nil {
+			return err
+		}
+
+		observer := cleanupDrive{db: tx}
+		at, err := observer.at(side)
+		if err != nil {
+			return err
+		}
+
+		if !at.open || !at.sweeping || at.stuck {
+			return fmt.Errorf("Go has a held sweep without a wait event, got %+v", at)
+		}
+
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := d.letGo(side); err != nil {
+		t.Fatal(err)
+	}
+
+	committed, err := d.committed(side)
+	if err != nil || committed != 2 {
+		t.Fatalf("committed %d sweeps, want the initial and the released one, err %v", committed, err)
 	}
 }

@@ -4,10 +4,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use async_graphql::{Context, Error, MaybeUndefined, Result, ID};
 use bitmagnet_model::{file_extension_from_path, ContentType as ModelContentType, UnixMicros};
-use bitmagnet_service::files::{
-    FileFacetsRequest, FilePathTypeaheadRequest, FileRowSort, FileRowsResult, FileSearchRequest,
-    Filters, SearchRuntime,
-};
+use bitmagnet_service::files::{FileOrder, FileOrderBy, FilePage, FileQuery, Filters};
 use bitmagnet_service::present::{
     by_label, bytes_hex, episodes_label, file_extensions, magnet_uri, rfc3339_micros,
 };
@@ -16,7 +13,7 @@ use bitmagnet_service::query::{
     SearchResult, SearchResultItem, TorrentContentFacet, TorrentContentOrder,
     TorrentContentOrderField,
 };
-use bitmagnet_service::{PageSize, TorrentQuery};
+use bitmagnet_service::{PageSize, Search, TorrentQuery};
 
 use super::enums::{
     ContentType, FacetLogic as GraphqlFacetLogic, FileFacetField, FileType, FilesStatus, Language,
@@ -63,7 +60,7 @@ pub(super) async fn search(
 }
 
 async fn search_with_runtime(
-    runtime: &dyn SearchRuntime,
+    search: &dyn Search,
     input: TorrentContentSearchQueryInput,
     include_files: bool,
 ) -> Result<TorrentContentSearchResult> {
@@ -72,7 +69,7 @@ async fn search_with_runtime(
         ..torrent_query(&input)?
     };
     let asks_for_next_page = query.has_next_page;
-    let mut result = runtime.search(query).await.map_err(backend_error)?.result;
+    let mut result = search.torrents(query).await.map_err(backend_error)?.result;
     if input.limit.value() == Some(&0) {
         // See `torrent_query`. The one torrent that it asked for is on the next page.
         result.has_next_page |= asks_for_next_page && !result.items.is_empty();
@@ -85,46 +82,21 @@ pub(super) async fn collapse_paths(
     ctx: &Context<'_>,
     input: TorrentContentCollapsePathsInput,
 ) -> Result<TorrentContentCollapsePathsResult> {
-    let runtime = runtime(ctx)?;
-    collapse_paths_with_runtime(runtime.as_ref(), input).await
+    let search = runtime(ctx)?;
+    collapse_paths_with_runtime(search.as_ref(), input).await
 }
 
 async fn collapse_paths_with_runtime(
-    runtime: &dyn SearchRuntime,
+    search: &dyn Search,
     input: TorrentContentCollapsePathsInput,
 ) -> Result<TorrentContentCollapsePathsResult> {
-    if !runtime.collapse_enabled() || !runtime.healthy() {
-        return Err(Error::new("path collapse unavailable"));
-    }
-    if !runtime.eligible(&input.query_string) {
-        return Err(Error::new("path collapse query too short"));
-    }
-
-    let raw_limit = optional_nonnegative_u32(&input.limit, "limit")?.unwrap_or(0);
-    let limit = if raw_limit == 0 {
-        PageSize::default().rows()
-    } else {
-        raw_limit.min(PageSize::MOST)
-    };
+    let limit = optional_nonnegative_u32(&input.limit, "limit")?.unwrap_or(0);
+    let limit = page_size(limit, PageSize::default().rows(), PageSize::MOST);
     let offset = optional_nonnegative_u32(&input.offset, "offset")?.unwrap_or(0);
-    let (groups, served) = runtime
-        .collapse_paths(
-            Filters {
-                query: input.query_string,
-                ..Filters::default()
-            },
-            limit,
-            offset,
-        )
-        .await
-        .map_err(backend_error)?;
-    if !served {
-        return Err(Error::new("path collapse unavailable"));
-    }
-
+    let found = search.path_groups(input.query_string, limit, offset).await;
+    let groups = found.map_err(backend_error)?.result.groups.into_iter();
     Ok(TorrentContentCollapsePathsResult {
         groups: groups
-            .into_iter()
             .map(|group| TorrentContentPathGroup {
                 path: group.path,
                 info_hashes: group
@@ -141,97 +113,35 @@ pub(super) async fn file_search(
     ctx: &Context<'_>,
     input: FileSearchInput,
 ) -> Result<FileSearchResult> {
-    let runtime = runtime(ctx)?;
-    file_search_with_runtime(runtime.as_ref(), input).await
-}
-
-async fn file_search_with_runtime(
-    runtime: &dyn SearchRuntime,
-    input: FileSearchInput,
-) -> Result<FileSearchResult> {
-    if !runtime.features().file_search_enabled {
-        return Err(Error::new("file search is not enabled"));
-    }
-
-    let request = normalize_file_search_input(input)?;
-    let has_torrent_sort = request
-        .sort
-        .iter()
-        .any(|sort| is_torrent_file_sort(&sort.field));
-    let should_route = !request.query.trim().is_empty()
-        && request.info_hash.is_none()
-        && runtime.file_search_route_text_enabled()
-        && runtime.healthy()
-        && runtime.eligible(&request.query);
-
-    if should_route {
-        let filters = Filters {
-            query: request.query.clone(),
-            extensions: request.extensions.clone(),
-            min_size: request.min_size,
-            max_size: request.max_size,
-        };
-        let (result, served) = runtime
-            .search_file_rows(filters, request.limit, request.offset, request.sort.clone())
-            .await
-            .map_err(backend_error)?;
-        if served {
-            return map_file_rows_result(result);
-        }
-    }
-
-    if has_torrent_sort {
-        return Err(Error::new(
-            "file search torrent-field sorts require the routed text-search path",
-        ));
-    }
-
-    let result = runtime.file_search(request).await.map_err(backend_error)?;
-    map_file_rows_result(result)
+    let query = file_query(input)?;
+    let found = runtime(ctx)?.files(query).await.map_err(backend_error)?;
+    map_file_page(found.result)
 }
 
 pub(super) async fn file_search_facets(
     ctx: &Context<'_>,
     input: FileSearchFacetsInput,
 ) -> Result<FileSearchFacetsResult> {
-    let runtime = runtime(ctx)?;
-    file_search_facets_with_runtime(runtime.as_ref(), input).await
-}
-
-async fn file_search_facets_with_runtime(
-    runtime: &dyn SearchRuntime,
-    input: FileSearchFacetsInput,
-) -> Result<FileSearchFacetsResult> {
-    let features = runtime.features();
-    if !features.file_search_enabled || !features.file_search_facets_enabled {
-        return Err(Error::new("file search facets are not enabled"));
-    }
-
-    let request = normalize_file_facets_input(input)?;
-    let result = runtime
-        .file_search_facets(request)
-        .await
-        .map_err(backend_error)?;
+    let filters = file_filters(
+        &input.query,
+        input.extensions,
+        &input.min_size,
+        &input.max_size,
+    )?;
+    let extensions = runtime(ctx)?.extensions(filters).await;
+    let buckets = extensions.map_err(backend_error)?.into_iter();
     Ok(FileSearchFacetsResult {
-        facets: result
-            .facets
-            .into_iter()
-            .filter_map(|facet| {
-                (facet.field == "extension").then(|| FileFacetAgg {
-                    field: FileFacetField::Extension,
-                    buckets: facet
-                        .buckets
-                        .into_iter()
-                        .map(|bucket| FileFacetBucketAgg {
-                            value: bucket.value,
-                            count: bounded_i64(bucket.count),
-                            total_size: bounded_i64(bucket.total_size),
-                            is_estimate: false,
-                        })
-                        .collect(),
+        facets: vec![FileFacetAgg {
+            field: FileFacetField::Extension,
+            buckets: buckets
+                .map(|bucket| FileFacetBucketAgg {
+                    value: bucket.extension,
+                    count: bounded_i64(bucket.files),
+                    total_size: bounded_i64(bucket.bytes),
+                    is_estimate: false,
                 })
-            })
-            .collect(),
+                .collect(),
+        }],
     })
 }
 
@@ -239,48 +149,14 @@ pub(super) async fn path_typeahead(
     ctx: &Context<'_>,
     input: PathTypeaheadInput,
 ) -> Result<PathTypeaheadResult> {
-    let runtime = runtime(ctx)?;
-    path_typeahead_with_runtime(runtime.as_ref(), input).await
+    let (prefix, limit) = path_prefix(input)?;
+    let found = runtime(ctx)?.suggest_paths(prefix, limit).await;
+    Ok(PathTypeaheadResult {
+        suggestions: found.map_err(backend_error)?.result,
+    })
 }
 
-async fn path_typeahead_with_runtime(
-    runtime: &dyn SearchRuntime,
-    input: PathTypeaheadInput,
-) -> Result<PathTypeaheadResult> {
-    if !runtime.features().file_search_enabled {
-        return Err(Error::new("file search is not enabled"));
-    }
-
-    let request = normalize_typeahead_input(input)?;
-    if runtime.features().file_search_typeahead_rpc_enabled {
-        if let Ok((suggestions, true)) =
-            runtime.suggest(request.prefix.clone(), request.limit).await
-        {
-            return Ok(PathTypeaheadResult { suggestions });
-        }
-    }
-
-    if runtime.typeahead_enabled() && runtime.healthy() {
-        if !runtime.eligible(&request.prefix) {
-            return Err(Error::new("typeahead prefix too short"));
-        }
-        let (suggestions, served) = runtime
-            .path_typeahead(request.prefix.clone(), request.limit)
-            .await
-            .map_err(backend_error)?;
-        if served {
-            return Ok(PathTypeaheadResult { suggestions });
-        }
-    }
-
-    let suggestions = runtime
-        .file_path_typeahead(request)
-        .await
-        .map_err(backend_error)?;
-    Ok(PathTypeaheadResult { suggestions })
-}
-
-fn runtime(ctx: &Context<'_>) -> Result<std::sync::Arc<dyn SearchRuntime>> {
+fn runtime(ctx: &Context<'_>) -> Result<std::sync::Arc<dyn Search>> {
     Ok(ctx.data::<SearchRuntimeData>()?.shared())
 }
 
@@ -554,105 +430,82 @@ fn optional_nonnegative_u32(value: &MaybeUndefined<i32>, field: &str) -> Result<
         .transpose()
 }
 
-fn normalize_file_search_input(input: FileSearchInput) -> Result<FileSearchRequest> {
-    let query = cap_chars(
-        input
-            .query
-            .value()
-            .map(String::as_str)
-            .unwrap_or_default()
-            .trim(),
-        FILE_SEARCH_MAX_QUERY_CHARS,
-    );
-    let extensions = normalize_extensions(input.extensions.unwrap_or_default());
-    let min_size = optional_nonnegative_u64(&input.min_size, "minSize")?.unwrap_or(0);
-    let max_size = optional_nonnegative_u64(&input.max_size, "maxSize")?.unwrap_or(0);
-    let info_hash = input.info_hash.value().map(parse_hash20).transpose()?;
-    let sort = input
-        .sort
-        .unwrap_or_default()
-        .into_iter()
-        .map(|sort| FileRowSort {
-            field: sort.field,
+/// One search for files.
+fn file_query(input: FileSearchInput) -> Result<FileQuery> {
+    let filters = file_filters(
+        &input.query,
+        input.extensions,
+        &input.min_size,
+        &input.max_size,
+    )?;
+    // No index can look for the files of one torrent. `torrent.files` has them.
+    if input.info_hash.value().is_some() {
+        return Err(Error::new("file search has no filter by info hash"));
+    }
+    if filters == Filters::default() {
+        return Err(Error::new(
+            "file search requires a query, extension or size bound",
+        ));
+    }
+    let order = input.sort.unwrap_or_default().into_iter();
+    let order = order.map(|sort| {
+        Ok(FileOrder {
+            by: file_order(&sort.field)?,
             descending: sort.descending.value().copied().unwrap_or(false),
         })
-        .collect::<Vec<_>>();
-    if query.is_empty() && sort.iter().any(|sort| is_torrent_file_sort(&sort.field)) {
-        return Err(Error::new(
-            "file search torrent-field sorts require a non-empty text query",
-        ));
-    }
-    if query.is_empty()
-        && extensions.is_empty()
-        && min_size == 0
-        && max_size == 0
-        && info_hash.is_none()
-    {
-        return Err(Error::new(
-            "file search requires a query, extension, size bound or info hash",
-        ));
-    }
-    let limit = clamp_limit(
-        optional_nonnegative_u32(&input.limit, "limit")?.unwrap_or(0),
-        FILE_SEARCH_DEFAULT_LIMIT,
-        FILE_SEARCH_MAX_LIMIT,
-    );
-    let offset = optional_nonnegative_u32(&input.offset, "offset")?.unwrap_or(0);
-    Ok(FileSearchRequest {
-        query_like_pattern: escape_like(&query),
-        query,
-        extensions,
-        min_size,
-        max_size,
-        info_hash,
-        sort,
-        limit,
-        offset,
-        skip_total_count: input.total_count.value().is_some_and(|value| !value),
+    });
+    let limit = optional_nonnegative_u32(&input.limit, "limit")?.unwrap_or(0);
+    Ok(FileQuery {
+        filters,
+        order: order.collect::<Result<_>>()?,
+        limit: page_size(limit, FILE_SEARCH_DEFAULT_LIMIT, FILE_SEARCH_MAX_LIMIT),
+        offset: optional_nonnegative_u32(&input.offset, "offset")?.unwrap_or(0),
+        total_count: input.total_count.value().copied().unwrap_or(true),
     })
 }
 
-fn normalize_file_facets_input(input: FileSearchFacetsInput) -> Result<FileFacetsRequest> {
-    let query = cap_chars(
-        input
-            .query
-            .value()
-            .map(String::as_str)
-            .unwrap_or_default()
-            .trim(),
-        FILE_SEARCH_MAX_QUERY_CHARS,
-    );
-    let fields = if input.facets.unwrap_or_default().is_empty() {
-        Vec::new()
-    } else {
-        vec!["extension".to_owned()]
-    };
-    Ok(FileFacetsRequest {
-        query_like_pattern: escape_like(&query),
-        query,
-        extensions: normalize_extensions(input.extensions.unwrap_or_default()),
-        min_size: optional_nonnegative_u64(&input.min_size, "minSize")?.unwrap_or(0),
-        max_size: optional_nonnegative_u64(&input.max_size, "maxSize")?.unwrap_or(0),
-        fields,
+/// 0 bytes at most means that there is no limit, as in Go.
+fn file_filters(
+    query: &MaybeUndefined<String>,
+    extensions: Option<Vec<String>>,
+    min_size: &MaybeUndefined<i64>,
+    max_size: &MaybeUndefined<i64>,
+) -> Result<Filters> {
+    let query = query.value().map_or("", |query| query.trim());
+    Ok(Filters {
+        query: cap_chars(query, FILE_SEARCH_MAX_QUERY_CHARS),
+        extensions: normalize_extensions(extensions.unwrap_or_default()),
+        min_size: optional_nonnegative_u64(min_size, "minSize")?.unwrap_or(0),
+        max_size: optional_nonnegative_u64(max_size, "maxSize")?.filter(|size| *size > 0),
     })
 }
 
-fn normalize_typeahead_input(input: PathTypeaheadInput) -> Result<FilePathTypeaheadRequest> {
+/// By what files have an order. Go takes the size for a name that it does not know.
+fn file_order(field: &str) -> Result<FileOrderBy> {
+    Ok(match field.trim().to_lowercase().as_str() {
+        "size" => FileOrderBy::Size,
+        "path" => FileOrderBy::Path,
+        "extension" => FileOrderBy::Extension,
+        "index" => FileOrderBy::Index,
+        "info_hash" | "infohash" => FileOrderBy::InfoHash,
+        "last_seen" | "dht_last_seen_at" | "dhtlastseenat" => FileOrderBy::LastSeen,
+        "seeders" => FileOrderBy::Seeders,
+        "published_at" => FileOrderBy::PublishedAt,
+        "updated_at" => FileOrderBy::UpdatedAt,
+        _ => return Err(Error::new(format!("files have no order by {field:?}"))),
+    })
+}
+
+fn path_prefix(input: PathTypeaheadInput) -> Result<(String, PageSize)> {
     let prefix = input.prefix.trim();
     if prefix.chars().count() < TYPEAHEAD_MIN_PREFIX_CHARS {
         return Err(Error::new("typeahead prefix too short"));
     }
-    let prefix = cap_chars(prefix, TYPEAHEAD_MAX_PREFIX_CHARS);
-    let limit = clamp_limit(
-        optional_nonnegative_u32(&input.limit, "limit")?.unwrap_or(0),
-        TYPEAHEAD_DEFAULT_LIMIT,
-        TYPEAHEAD_MAX_LIMIT,
-    );
-    Ok(FilePathTypeaheadRequest {
-        prefix_like_pattern: escape_like(&prefix),
-        prefix,
-        limit,
-    })
+    let limit = optional_nonnegative_u32(&input.limit, "limit")?.unwrap_or(0);
+    Ok((
+        cap_chars(prefix, TYPEAHEAD_MAX_PREFIX_CHARS),
+        page_size(limit, TYPEAHEAD_DEFAULT_LIMIT, TYPEAHEAD_MAX_LIMIT),
+    ))
 }
 
 fn optional_nonnegative_u64(value: &MaybeUndefined<i64>, field: &str) -> Result<Option<u64>> {
@@ -684,34 +537,13 @@ fn cap_chars(value: &str, max: usize) -> String {
     value.chars().take(max).collect()
 }
 
-fn escape_like(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_")
+/// As many rows as `asked`, but `most` at the most, and `usual` for 0.
+fn page_size(asked: u32, usual: u32, most: u32) -> PageSize {
+    let rows = if asked == 0 { usual } else { asked.min(most) };
+    PageSize::new(rows).expect("no maximum here is larger than that of a page")
 }
 
-fn clamp_limit(value: u32, default: u32, max: u32) -> u32 {
-    if value == 0 {
-        default
-    } else {
-        value.min(max)
-    }
-}
-
-fn is_torrent_file_sort(field: &str) -> bool {
-    let field = field.trim().to_lowercase();
-    let field = match field.as_str() {
-        "dhtlastseenat" => "dht_last_seen_at",
-        value => value,
-    };
-    matches!(
-        field,
-        "last_seen" | "dht_last_seen_at" | "seeders" | "published_at" | "updated_at"
-    )
-}
-
-fn map_file_rows_result(result: FileRowsResult) -> Result<FileSearchResult> {
+fn map_file_page(result: FilePage) -> Result<FileSearchResult> {
     Ok(FileSearchResult {
         items: result
             .rows
@@ -1382,56 +1214,33 @@ fn all_languages() -> &'static [(&'static str, Language, &'static str)] {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::Mutex;
 
     use bitmagnet_model::{Content as ModelContent, FilesStatus as ModelFilesStatus};
-    use bitmagnet_service::files::{
-        FileFacet, FileFacetBucket, FileFacetsResult, PathGroup, SearchFeatures,
-    };
+    use bitmagnet_service::files::PathGroups;
     use bitmagnet_service::present::query_escape;
     use bitmagnet_service::query::{
         AggregationGroup, TorrentSourceInfo as RuntimeTorrentSourceInfo,
     };
-    use bitmagnet_service::{Source, TorrentAnswer, TorrentSearch};
+    use bitmagnet_service::{Answer, Source};
 
     use super::*;
-    use crate::schema::inputs::FileSearchSortInput;
 
     #[derive(Default)]
     struct MockRuntime {
         /// How many a search finds.
         torrents: u32,
-        file_route_served: bool,
-        collapse_served: bool,
-        typeahead_served: bool,
-        suggest_served: bool,
-        eligible: bool,
-        healthy: bool,
-        typeahead_enabled: bool,
-        file_route_enabled: bool,
-        collapse_enabled: bool,
-        features: SearchFeatures,
-        file_result: FileRowsResult,
-        collapse_groups: Vec<PathGroup>,
-        typeahead_result: Vec<String>,
-        suggest_result: Vec<String>,
-        file_facets_result: FileFacetsResult,
-        l2_typeahead_result: Vec<String>,
-        file_route_calls: AtomicUsize,
-        l2_file_calls: AtomicUsize,
-        collapse_calls: AtomicUsize,
-        typeahead_calls: AtomicUsize,
-        suggest_calls: AtomicUsize,
-        l2_typeahead_calls: AtomicUsize,
         captured_torrents: Mutex<Vec<TorrentQuery>>,
-        captured_file: Mutex<Vec<FileSearchRequest>>,
-        captured_collapse: Mutex<Vec<(Filters, u32, u32)>>,
+        /// The text, the rows of a page and those before it.
+        captured_paths: Mutex<Vec<(String, u32, u32)>>,
     }
 
     #[async_trait::async_trait]
-    impl TorrentSearch for MockRuntime {
-        async fn search(&self, query: TorrentQuery) -> bitmagnet_service::Result<TorrentAnswer> {
+    impl Search for MockRuntime {
+        async fn torrents(
+            &self,
+            query: TorrentQuery,
+        ) -> bitmagnet_service::Result<Answer<SearchResult>> {
             let end = query.offset + query.limit.rows();
             let result = SearchResult {
                 items: (query.offset..end.min(self.torrents))
@@ -1441,105 +1250,21 @@ mod tests {
                 ..SearchResult::default()
             };
             self.captured_torrents.lock().unwrap().push(query);
-            Ok(TorrentAnswer {
+            Ok(Answer {
                 result,
-                source: Source::PostgreSql { fallback: None },
+                source: Source::Other { fallback: None },
             })
         }
-    }
 
-    #[async_trait::async_trait]
-    impl SearchRuntime for MockRuntime {
-        async fn collapse_paths(
+        async fn path_groups(
             &self,
-            filters: Filters,
-            limit: u32,
+            text: String,
+            limit: PageSize,
             offset: u32,
-        ) -> bitmagnet_service::Result<(Vec<PathGroup>, bool)> {
-            self.collapse_calls.fetch_add(1, AtomicOrdering::Relaxed);
-            self.captured_collapse
-                .lock()
-                .unwrap()
-                .push((filters, limit, offset));
-            Ok((self.collapse_groups.clone(), self.collapse_served))
-        }
-
-        async fn search_file_rows(
-            &self,
-            _filters: Filters,
-            _limit: u32,
-            _offset: u32,
-            _sort_by: Vec<FileRowSort>,
-        ) -> bitmagnet_service::Result<(FileRowsResult, bool)> {
-            self.file_route_calls.fetch_add(1, AtomicOrdering::Relaxed);
-            Ok((self.file_result.clone(), self.file_route_served))
-        }
-
-        async fn file_search(
-            &self,
-            request: FileSearchRequest,
-        ) -> bitmagnet_service::Result<FileRowsResult> {
-            self.l2_file_calls.fetch_add(1, AtomicOrdering::Relaxed);
-            self.captured_file.lock().unwrap().push(request);
-            Ok(self.file_result.clone())
-        }
-
-        async fn file_search_facets(
-            &self,
-            _request: FileFacetsRequest,
-        ) -> bitmagnet_service::Result<FileFacetsResult> {
-            Ok(self.file_facets_result.clone())
-        }
-
-        async fn path_typeahead(
-            &self,
-            _prefix: String,
-            _limit: u32,
-        ) -> bitmagnet_service::Result<(Vec<String>, bool)> {
-            self.typeahead_calls.fetch_add(1, AtomicOrdering::Relaxed);
-            Ok((self.typeahead_result.clone(), self.typeahead_served))
-        }
-
-        async fn suggest(
-            &self,
-            _prefix: String,
-            _limit: u32,
-        ) -> bitmagnet_service::Result<(Vec<String>, bool)> {
-            self.suggest_calls.fetch_add(1, AtomicOrdering::Relaxed);
-            Ok((self.suggest_result.clone(), self.suggest_served))
-        }
-
-        async fn file_path_typeahead(
-            &self,
-            _request: FilePathTypeaheadRequest,
-        ) -> bitmagnet_service::Result<Vec<String>> {
-            self.l2_typeahead_calls
-                .fetch_add(1, AtomicOrdering::Relaxed);
-            Ok(self.l2_typeahead_result.clone())
-        }
-
-        fn eligible(&self, _query: &str) -> bool {
-            self.eligible
-        }
-
-        fn healthy(&self) -> bool {
-            self.healthy
-        }
-
-        fn typeahead_enabled(&self) -> bool {
-            self.typeahead_enabled
-        }
-
-        fn file_search_route_text_enabled(&self) -> bool {
-            self.file_route_enabled
-        }
-
-        fn collapse_enabled(&self) -> bool {
-            self.collapse_enabled
-        }
-
-        fn features(&self) -> SearchFeatures {
-            self.features
+        ) -> bitmagnet_service::Result<Answer<PathGroups>> {
+            let asked = (text, limit.rows(), offset);
+            self.captured_paths.lock().unwrap().push(asked);
+            Err(bitmagnet_service::Error::Unavailable("no index".to_owned()))
         }
     }
 
@@ -1567,11 +1292,9 @@ mod tests {
             );
 
             let sizes = serde_json::json!({ "minSize": size, "maxSize": size });
-            let files = normalize_file_search_input(parse_input(sizes.clone())).unwrap();
-            let facets = normalize_file_facets_input(parse_input(sizes)).unwrap();
+            let files = file_query(parse_input(sizes)).unwrap().filters;
             let size = u64::try_from(size).unwrap();
-            assert_eq!((files.min_size, files.max_size), (size, size));
-            assert_eq!((facets.min_size, facets.max_size), (size, size));
+            assert_eq!((files.min_size, files.max_size), (size, Some(size)));
         }
     }
 
@@ -1957,169 +1680,78 @@ mod tests {
         assert!(mapped.video_source.unwrap().last().unwrap().value.is_none());
     }
 
-    #[tokio::test]
-    async fn file_search_routes_text_then_falls_back_to_l2() {
-        let runtime = MockRuntime {
-            eligible: true,
-            healthy: true,
-            file_route_enabled: true,
-            features: SearchFeatures {
-                file_search_enabled: true,
-                ..SearchFeatures::default()
+    #[test]
+    fn a_file_search_becomes_the_query_that_it_says() {
+        let query = |input| file_query(parse_input(input));
+        let asked = query(serde_json::json!({
+            "query": " movie% ",
+            "extensions": [".MKV"],
+            "limit": 500,
+            "offset": 3,
+            "maxSize": 0,
+            "totalCount": false,
+            "sort": [
+                { "field": " dhtLastSeenAt ", "descending": true },
+                { "field": "info_hash" },
+            ],
+        }));
+        let order = |by, descending| FileOrder { by, descending };
+        let expected = FileQuery {
+            filters: Filters {
+                query: "movie%".to_owned(),
+                extensions: vec!["mkv".to_owned()],
+                ..Filters::default()
             },
-            ..MockRuntime::default()
+            order: vec![
+                order(FileOrderBy::LastSeen, true),
+                order(FileOrderBy::InfoHash, false),
+            ],
+            limit: PageSize::new(FILE_SEARCH_MAX_LIMIT).unwrap(),
+            offset: 3,
+            total_count: false,
         };
-        let input = FileSearchInput {
-            extensions: Some(vec![".MKV".into()]),
-            info_hash: MaybeUndefined::Undefined,
-            limit: MaybeUndefined::Value(500),
-            max_size: MaybeUndefined::Undefined,
-            min_size: MaybeUndefined::Undefined,
-            offset: MaybeUndefined::Undefined,
-            query: MaybeUndefined::Value(" movie% ".into()),
-            sort: None,
-            total_count: MaybeUndefined::Value(false),
-        };
-        file_search_with_runtime(&runtime, input).await.unwrap();
-        assert_eq!(runtime.file_route_calls.load(AtomicOrdering::Relaxed), 1);
-        assert_eq!(runtime.l2_file_calls.load(AtomicOrdering::Relaxed), 1);
-        let request = runtime.captured_file.lock().unwrap();
-        assert_eq!(request[0].query, "movie%");
-        assert_eq!(request[0].query_like_pattern, "movie\\%");
-        assert_eq!(request[0].extensions, vec!["mkv"]);
-        assert_eq!(request[0].limit, FILE_SEARCH_MAX_LIMIT);
-        assert!(request[0].skip_total_count);
+        assert_eq!(asked.unwrap(), expected);
+
+        for (wrong, why) in [
+            (serde_json::json!({}), "requires"),
+            (serde_json::json!({ "maxSize": 0 }), "requires"),
+            (serde_json::json!({ "minSize": -1 }), "non-negative"),
+            (
+                serde_json::json!({ "query": "a", "sort": [{ "field": "name" }] }),
+                "no order by",
+            ),
+            (
+                serde_json::json!({
+                    "query": "a",
+                    "infoHash": "0123456789abcdef0123456789abcdef01234567",
+                }),
+                "info hash",
+            ),
+        ] {
+            let error = query(wrong).expect_err(why);
+            assert!(error.message.contains(why), "{}", error.message);
+        }
     }
 
     #[tokio::test]
-    async fn routed_only_file_sort_never_leaks_to_l2() {
-        let runtime = MockRuntime {
-            eligible: true,
-            healthy: true,
-            file_route_enabled: true,
-            features: SearchFeatures {
-                file_search_enabled: true,
-                ..SearchFeatures::default()
-            },
-            ..MockRuntime::default()
-        };
-        let input = FileSearchInput {
-            extensions: None,
-            info_hash: MaybeUndefined::Undefined,
-            limit: MaybeUndefined::Undefined,
-            max_size: MaybeUndefined::Undefined,
-            min_size: MaybeUndefined::Undefined,
-            offset: MaybeUndefined::Undefined,
-            query: MaybeUndefined::Value("movie".into()),
-            sort: Some(vec![FileSearchSortInput {
-                descending: MaybeUndefined::Value(true),
-                field: "seeders".into(),
-            }]),
-            total_count: MaybeUndefined::Undefined,
-        };
-        let error = file_search_with_runtime(&runtime, input)
-            .await
-            .err()
-            .expect("routed-only sort should reject L2 fallback");
-        assert!(error.message.contains("routed text-search path"));
-        assert_eq!(runtime.l2_file_calls.load(AtomicOrdering::Relaxed), 0);
-    }
-
-    #[tokio::test]
-    async fn collapse_clamps_limit_and_has_no_pg_fallback() {
-        let runtime = MockRuntime {
-            eligible: true,
-            healthy: true,
-            collapse_enabled: true,
-            collapse_served: false,
-            ..MockRuntime::default()
-        };
-        let error = collapse_paths_with_runtime(
-            &runtime,
-            TorrentContentCollapsePathsInput {
-                limit: MaybeUndefined::Value(10_000),
-                offset: MaybeUndefined::Value(4),
-                query_string: "movie".into(),
-            },
-        )
-        .await
-        .err()
-        .expect("unserved collapse should be unavailable");
-        assert!(error.message.contains("unavailable"));
-        let calls = runtime.captured_collapse.lock().unwrap();
-        assert_eq!(calls[0].1, PageSize::MOST);
-        assert_eq!(calls[0].2, 4);
-        assert!(runtime.captured_torrents.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn typeahead_falls_through_suggest_and_composer_to_l2() {
-        let runtime = MockRuntime {
-            eligible: true,
-            healthy: true,
-            typeahead_enabled: true,
-            features: SearchFeatures {
-                file_search_enabled: true,
-                file_search_typeahead_rpc_enabled: true,
-                ..SearchFeatures::default()
-            },
-            l2_typeahead_result: vec!["Movies/".into()],
-            ..MockRuntime::default()
-        };
-        let result = path_typeahead_with_runtime(
-            &runtime,
-            PathTypeaheadInput {
-                limit: MaybeUndefined::Value(999),
-                prefix: " Movies ".into(),
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.suggestions, vec!["Movies/"]);
-        assert_eq!(runtime.suggest_calls.load(AtomicOrdering::Relaxed), 1);
-        assert_eq!(runtime.typeahead_calls.load(AtomicOrdering::Relaxed), 1);
-        assert_eq!(runtime.l2_typeahead_calls.load(AtomicOrdering::Relaxed), 1);
+    async fn paths_that_nobody_can_look_for_are_an_error() {
+        let runtime = MockRuntime::default();
+        let input = serde_json::json!({ "limit": 10_000, "offset": 4, "queryString": "movie" });
+        let answer = collapse_paths_with_runtime(&runtime, parse_input(input)).await;
+        let error = answer.err().expect("the index is away");
+        assert!(error.message.contains("no index"));
+        let asked = runtime.captured_paths.lock().unwrap();
+        assert_eq!(*asked, [("movie".to_owned(), PageSize::MOST, 4)]);
     }
 
     #[test]
-    fn file_facet_mapping_skips_unknown_fields() {
-        let runtime = MockRuntime {
-            features: SearchFeatures {
-                file_search_enabled: true,
-                file_search_facets_enabled: true,
-                ..SearchFeatures::default()
-            },
-            file_facets_result: FileFacetsResult {
-                facets: vec![
-                    FileFacet {
-                        field: "future".into(),
-                        buckets: Vec::new(),
-                    },
-                    FileFacet {
-                        field: "extension".into(),
-                        buckets: vec![FileFacetBucket {
-                            value: "mkv".into(),
-                            count: 2,
-                            total_size: 10,
-                        }],
-                    },
-                ],
-            },
-            ..MockRuntime::default()
+    fn a_prefix_has_two_characters_and_a_page_its_maximum() {
+        let prefix = |prefix: &str| {
+            let input = serde_json::json!({ "prefix": prefix, "limit": 999 });
+            path_prefix(parse_input(input))
         };
-        let result =
-            tokio::runtime::Runtime::new()
-                .unwrap()
-                .block_on(file_search_facets_with_runtime(
-                    &runtime,
-                    FileSearchFacetsInput {
-                        extensions: None,
-                        facets: None,
-                        max_size: MaybeUndefined::Undefined,
-                        min_size: MaybeUndefined::Undefined,
-                        query: MaybeUndefined::Undefined,
-                    },
-                ));
-        assert_eq!(result.unwrap().facets.len(), 1);
+        let most = PageSize::new(TYPEAHEAD_MAX_LIMIT).unwrap();
+        assert_eq!(prefix(" Movies ").unwrap(), ("Movies".to_owned(), most));
+        assert!(prefix(" M ").is_err());
     }
 }

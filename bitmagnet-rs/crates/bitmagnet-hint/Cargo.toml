@@ -1,0 +1,17 @@
+[package]
+name = "bitmagnet-hint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "The shared format of stored torrent hints, independent of the classifier."
+
+[dependencies]
+bitmagnet-model = { path = "../bitmagnet-model" }
+bitmagnet-release = { path = "../bitmagnet-release" }
+serde_json.workspace = true
+
+[lints]
+workspace = true

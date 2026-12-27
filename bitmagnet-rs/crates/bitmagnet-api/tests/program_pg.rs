@@ -49,6 +49,10 @@ fn a_server_changes_something_only_with_a_role_for_it() {
         all.extend_from_slice(settings);
         let mut api = start(NEWEST_MIGRATION, &all);
         api.runs_until("it answers", || get(http, "/api/version").is_some());
+        // A server with the changes role still needs an import role to accept an upload.
+        let (status, answer) = ask(http, "POST /import", "{}").expect("an answer");
+        assert_eq!(status, 403, "the changes role cannot authorize an import");
+        assert!(answer.contains("read_only"), "{answer}");
         let request = r#"{"queues":["there is none"],"statuses":null}"#;
         let answer = ask(http, "POST /api/queue/purge", request).expect("an answer");
         let (_, health) = get(http, "/api/health").expect("an answer");

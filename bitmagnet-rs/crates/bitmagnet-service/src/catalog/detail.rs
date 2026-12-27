@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 
 use bitmagnet_db::Reader;
 use bitmagnet_model::{Content, ContentType, FileType, FilesStatus, InfoHash, UnixMicros};
-use bitmagnet_search_query::{derive_title, natural_cmp, Episodes, TorrentSourceInfo};
+use bitmagnet_search_query::{
+    derive_title, natural_cmp, number_of_files, numbers_of_files, Episodes, TorrentSourceInfo,
+};
 use serde::de::IgnoredAny;
 use sqlx::types::Json;
 use sqlx::FromRow;
@@ -59,8 +61,8 @@ pub struct ExternalLink {
     pub url: String,
 }
 
-/// One statement, so it sees one moment. If a torrent has two contents, it takes the one that was
-/// saved last.
+/// Both reads use the same snapshot. For a torrent with two contents,
+/// take the one that was saved last.
 const DETAIL: &str = r#"
 SELECT t.name, t.size, t.files_status::text AS files_status, t.files_count::bigint AS files_count, t.extension,
        t.info_hash_v1, t.info_hash_v2,
@@ -162,10 +164,19 @@ struct Row {
 
 pub(super) async fn read(reader: Reader<'_>, info_hash: InfoHash) -> Result<Option<TorrentDetail>> {
     let query = sqlx::query(DETAIL).bind(info_hash.as_slice().to_vec());
-    match reader.fetch_all(query).await?.first() {
-        Some(row) => Ok(Some(detail(Row::from_row(row)?, info_hash)?)),
-        None => Ok(None),
+    let (rows, snapshot) = reader.snapshot().await?.fetch_all(query).await?;
+    let Some(row) = rows.first() else {
+        snapshot.end().await?;
+        return Ok(None);
+    };
+    let mut detail = detail(Row::from_row(row)?, info_hash)?;
+    if detail.files_count.is_none() {
+        let mut numbers = numbers_of_files(snapshot, &[info_hash]).await?;
+        detail.files_count = numbers.remove(&info_hash);
+    } else {
+        snapshot.end().await?;
     }
+    Ok(Some(detail))
 }
 
 fn detail(row: Row, info_hash: InfoHash) -> Result<TorrentDetail> {
@@ -227,7 +238,7 @@ fn detail(row: Row, info_hash: InfoHash) -> Result<TorrentDetail> {
         seeders,
         leechers,
         files_status: files_status.map_err(|_| damaged(info_hash, "a files status is unknown"))?,
-        files_count: number(row.files_count)?,
+        files_count: number_of_files(number(row.files_count)?, None, None),
         file_type: row.extension.as_deref().and_then(FileType::from_extension),
         sources,
         classified,

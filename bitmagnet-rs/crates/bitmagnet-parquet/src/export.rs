@@ -5,6 +5,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use bitmagnet_db::{stream_changed_torrents, stream_torrents_with_files, PgPool};
 
+use crate::duck::SortLimits;
 use crate::fact::SortMode;
 #[cfg(any(test, feature = "duckdb-sort"))]
 use crate::generation::artifact;
@@ -16,10 +17,10 @@ pub use crate::sinks::{BuildStats, Sinks};
 /// memory. Readers then skip most row groups, which makes a query for one extension many times
 /// faster.
 #[cfg(feature = "duckdb-sort")]
-fn sort_on_disk(dir: &Path) -> Result<()> {
+fn sort_on_disk(dir: &Path, limits: SortLimits) -> Result<()> {
     let fact = dir.join(artifact::FACT);
     let sorted = dir.join("sorted.parquet");
-    crate::duck::with_duckdb(dir, |duckdb| {
+    crate::duck::with_duckdb(dir, limits, |duckdb| {
         let sort = format!(
             "COPY (SELECT info_hash, file_index, path, extension, size, is_padding \
              FROM read_parquet('{}') ORDER BY extension, size) \
@@ -34,7 +35,7 @@ fn sort_on_disk(dir: &Path) -> Result<()> {
 }
 
 #[cfg(not(feature = "duckdb-sort"))]
-fn sort_on_disk(_dir: &Path) -> Result<()> {
+fn sort_on_disk(_: &Path, _: SortLimits) -> Result<()> {
     anyhow::bail!("`--sort external` needs a build with the `duckdb-sort` feature")
 }
 
@@ -146,8 +147,8 @@ fn publish_base(
     sort: SortMode,
 ) -> Result<BuildStats> {
     let stats = sinks.finish(draft.dir())?;
-    if sort == SortMode::External {
-        sort_on_disk(draft.dir())?;
+    if let SortMode::External(limits) = sort {
+        sort_on_disk(draft.dir(), limits)?;
     }
     let base = draft.finish()?;
     layout.publish(Change::Rebuild { base, until })?;
@@ -235,7 +236,7 @@ mod tests {
 
         let temporary = tempfile::tempdir().unwrap();
         let d = temporary.path();
-        let mut s = Sinks::create(d, SortMode::External, false).unwrap();
+        let mut s = Sinks::create(d, SortMode::External(SortLimits::default()), false).unwrap();
         // Arrival order deliberately unsorted; includes a NULL-ext and a pad.
         s.push_torrent("aa", Ok(files(&[("z.srt", 5), ("a.mkv", 9), ("noext", 1)])))
             .unwrap();

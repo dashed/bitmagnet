@@ -32,6 +32,7 @@ bitmagnet-blocking = { path = "../bitmagnet-blocking" }
 # tests/job_parity records what the worker commits, and gives it to Spock.
 bitmagnet-commit-trace = { path = "../bitmagnet-commit-trace" }
 bitmagnet-content-search = { path = "../bitmagnet-content-search" }
+bitmagnet-db = { path = "../bitmagnet-db" }
 bitmagnet-processor = { path = "../bitmagnet-processor" }
 bitmagnet-queue = { path = "../bitmagnet-queue" }
 bitmagnet-resolver = { path = "../bitmagnet-resolver" }

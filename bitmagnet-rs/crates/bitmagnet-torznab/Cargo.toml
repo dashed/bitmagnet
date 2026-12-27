@@ -13,6 +13,11 @@ name = "feed_drive"
 path = "tests/feed_drive.rs"
 harness = false
 
+[[test]]
+name = "newest_drive"
+path = "tests/newest_drive.rs"
+harness = false
+
 [dependencies]
 bitmagnet-common = { path = "../bitmagnet-common" }
 bitmagnet-db = { path = "../bitmagnet-db" }
@@ -43,7 +48,5 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
 
-# This crate doesn't take the lints of the workspace. So it says here too that its tests wait as they
-# like, see ../../clippy.toml.
-[lints.clippy]
-disallowed_methods = "allow"
+[lints]
+workspace = true

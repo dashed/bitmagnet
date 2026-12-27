@@ -1,10 +1,10 @@
 //! The queue.
 
-use bitmagnet_db::BoundedTransaction;
+use bitmagnet_db::{place::Jobs, Write};
 use bitmagnet_queue::JobScope;
 use sqlx::Row as _;
 
-use super::{number, Change, ChangeError};
+use super::{number, Steps, Stopped};
 
 /// The most jobs that one request deletes.
 const MOST: u32 = 10_000;
@@ -25,32 +25,22 @@ pub struct Purged {
     pub done: bool,
 }
 
-impl Change for PurgeQueue {
-    type Answer = Purged;
+impl Steps for PurgeQueue {
+    type Told = Purged;
+    type End = Jobs;
 
-    async fn take(
-        &self,
-        transaction: BoundedTransaction,
-    ) -> Result<BoundedTransaction<Purged>, ChangeError> {
+    async fn take(&self, write: Write) -> Result<Write<Jobs, Purged>, Stopped> {
         let Self(jobs) = self;
-        let (mut deleted, mut more) = (0, false);
-        let transaction = transaction
-            .fetch_all(jobs.delete_some(MOST))
-            .await?
-            .check(|rows| {
-                (deleted, more) = (number(rows[0].get(0)), rows[0].get(1));
-                Ok::<_, ChangeError>(())
+        let purged = write.step(Jobs, async |mut transaction, ()| {
+            let deleted = jobs.delete_some(MOST).fetch_one(&mut *transaction).await?;
+            let more: bool = deleted.get(1);
+            let left = jobs.count().fetch_one(&mut *transaction).await?;
+            Ok::<_, Stopped>(Purged {
+                deleted: number(deleted.get(0)),
+                left: number(left.get(0)),
+                done: !more,
             })
-            .await?;
-        let counted = transaction.fetch_all(jobs.count()).await?;
-        counted
-            .check(|rows| {
-                Ok(Purged {
-                    deleted,
-                    left: number(rows[0].get(0)),
-                    done: !more,
-                })
-            })
-            .await
+        });
+        purged.await
     }
 }

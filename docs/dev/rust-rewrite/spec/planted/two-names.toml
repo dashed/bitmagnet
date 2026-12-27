@@ -97,7 +97,7 @@ caught_by = [
 name = "a blocked torrent is not counted"
 file = "crates/bitmagnet-dht-crawler/src/persist_torrent_worker.rs"
 edits = [
-  { old = "        self.plans.blocked.add(taken - batch.len());\n", new = "" },
+  { old = "        held.leave(taken - batch.len(), Why::Blocked);\n", new = "" },
 ]
 caught_by = [
   { program = "crawler", test = "persist_torrent_worker::tests::a_blocked_torrent_is_not_saved_and_not_scraped", message = "left: 0 right: 1" },

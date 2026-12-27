@@ -34,7 +34,7 @@ ROOT = Path(__file__).resolve().parent.parent
 LIST = Path(__file__).with_suffix(".txt")
 EXAMPLE = "pool_calls"
 # The one file that puts a limit on what it does with a pool.
-LIMITED = "crates/bitmagnet-db/src/bounded.rs:"
+LIMITED = "crates/bitmagnet-db/src/connection.rs:"
 POOL = r"(?:\w+::)*Pool<(?:\w+::)*Postgres>"
 # What a pool can do without asking PostgreSQL. A program that ends closes it, and has a limit for that.
 HARMLESS = {"clone", "close", "close_event", "connect_options", "is_closed", "num_idle", "options", "size"}

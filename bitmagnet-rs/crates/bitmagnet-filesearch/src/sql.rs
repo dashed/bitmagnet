@@ -14,51 +14,26 @@
 //! ordered `params`. The engine binds them; nothing user-supplied reaches the
 //! SQL string.
 
+use crate::generation::LayerPaths;
 use crate::query::{CountQuery, FileQuery, Filters, SortDir, SortField};
 
 /// A bound parameter value (DuckDB positional `?`).
 #[derive(Debug, Clone, PartialEq)]
-pub enum Param {
+pub(crate) enum Param {
     Text(String),
     U64(u64),
 }
 
 /// SQL text with positional `?` placeholders and the ordered bound parameters.
 #[derive(Debug, Clone, PartialEq)]
-pub struct SafeQuery {
+pub(crate) struct SafeQuery {
     pub sql: String,
     pub params: Vec<Param>,
 }
 
-/// One layer's server-controlled Parquet paths. The base layer has no
-/// tombstones; every newer layer is torrent-granular and carries them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LayerPaths {
-    pub fact: String,
-    pub agg_torrent_ext: String,
-    pub tombstones: Option<String>,
-}
-
-/// Ordered filesearch layers: rank 0 is base, newer ranks are segments, and the
-/// last rank is the current delta.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LayerSet {
-    pub layers: Vec<LayerPaths>,
-}
-
-impl LayerSet {
-    pub fn new(layers: Vec<LayerPaths>) -> Self {
-        Self { layers }
-    }
-
-    pub fn segment_count(&self) -> usize {
-        self.layers.len().saturating_sub(2)
-    }
-}
-
 /// Escape an `ILIKE` pattern body so user `\`, `%`, `_` match literally. Pair
 /// with `ESCAPE '\'`. (Order matters: escape the escape char first.)
-pub fn escape_like(input: &str) -> String {
+fn escape_like(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 8);
     for ch in input.chars() {
         match ch {
@@ -73,7 +48,7 @@ pub fn escape_like(input: &str) -> String {
 
 /// Single-quote-escape a server-controlled string literal (Parquet path). Never
 /// used for user input — that path goes through [`Param`].
-pub fn quote_literal(s: &str) -> String {
+fn quote_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
@@ -116,7 +91,7 @@ fn legacy_att_cte(
 
 /// The N-way `files` CTE. The two-layer degenerate path is intentionally routed
 /// through the legacy formatter so absent-manifest mode remains byte-identical.
-pub fn files_cte(layers: &LayerSet) -> String {
+fn files_cte(layers: &[LayerPaths]) -> String {
     if let Some((base, delta)) = legacy_pair(layers) {
         return legacy_files_cte(
             &base.fact,
@@ -133,7 +108,7 @@ pub fn files_cte(layers: &LayerSet) -> String {
 }
 
 /// The N-way `att` CTE over `agg_torrent_ext` rollups.
-fn att_cte(layers: &LayerSet) -> String {
+fn att_cte(layers: &[LayerPaths]) -> String {
     if let Some((base, delta)) = legacy_pair(layers) {
         return legacy_att_cte(
             &base.agg_torrent_ext,
@@ -149,8 +124,8 @@ fn att_cte(layers: &LayerSet) -> String {
     )
 }
 
-fn legacy_pair(layers: &LayerSet) -> Option<(&LayerPaths, &LayerPaths)> {
-    match layers.layers.as_slice() {
+fn legacy_pair(layers: &[LayerPaths]) -> Option<(&LayerPaths, &LayerPaths)> {
+    match layers {
         [base, delta] if base.tombstones.is_none() && delta.tombstones.is_some() => {
             Some((base, delta))
         }
@@ -176,16 +151,12 @@ fn legacy_pair(layers: &LayerSet) -> Option<(&LayerPaths, &LayerPaths)> {
 fn layered_cte(
     name: &str,
     columns: &str,
-    layers: &LayerSet,
+    layers: &[LayerPaths],
     path: impl Fn(&LayerPaths) -> &str,
 ) -> String {
-    assert!(
-        layers.layers.len() >= 2,
-        "LayerSet must contain at least base and delta"
-    );
-    let data: Vec<(usize, &str)> = layers.layers.iter().map(path).enumerate().collect();
+    assert!(layers.len() >= 2, "there must be at least base and delta");
+    let data: Vec<(usize, &str)> = layers.iter().map(path).enumerate().collect();
     let tombstones: Vec<(usize, &str)> = layers
-        .layers
         .iter()
         .enumerate()
         .skip(1)
@@ -293,7 +264,7 @@ fn order_by(field: SortField, dir: SortDir) -> &'static str {
 }
 
 /// File-rows search (collapse = false). Always LIMIT-bounded.
-pub fn build_search_files(q: &FileQuery, layers: &LayerSet) -> SafeQuery {
+pub(crate) fn build_search_files(q: &FileQuery, layers: &[LayerPaths]) -> SafeQuery {
     let mut params = Vec::new();
     let pred = predicate(&q.filters, &mut params);
     let where_clause = if pred.is_empty() {
@@ -315,7 +286,7 @@ pub fn build_search_files(q: &FileQuery, layers: &LayerSet) -> SafeQuery {
 /// exact SET + max (hydrate count/total via [`build_group_aggregates`]) under
 /// [`RollupPlan::ExactSetApproxAggs`]; NEVER for [`RollupPlan::FactOnly`]
 /// shapes (use [`build_collapse_fact`]). Returns one row per torrent.
-pub fn build_collapse_rollup(q: &FileQuery, layers: &LayerSet) -> SafeQuery {
+pub(crate) fn build_collapse_rollup(q: &FileQuery, layers: &[LayerPaths]) -> SafeQuery {
     let mut params = Vec::new();
     let pred = predicate_rollup(&q.filters, &mut params);
     let where_clause = if pred.is_empty() {
@@ -354,7 +325,7 @@ pub fn build_collapse_rollup(q: &FileQuery, layers: &LayerSet) -> SafeQuery {
 /// The `InMemoryEngine` is the reference semantics this routing must converge
 /// to (it always computes matching-file aggregates exactly).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RollupPlan {
+pub(crate) enum RollupPlan {
     /// Rollup serves the query exactly.
     Exact,
     /// Rollup gives the exact torrent set + max, approximate count/total —
@@ -365,7 +336,7 @@ pub enum RollupPlan {
 }
 
 /// Decide the [`RollupPlan`] for `filters` (pure; unit-tested without DuckDB).
-pub fn rollup_plan(filters: &Filters) -> RollupPlan {
+pub(crate) fn rollup_plan(filters: &Filters) -> RollupPlan {
     // include_padding: the rollups are built PADDING-FREE — only the fact
     // (which keeps flagged padding rows) can serve a pads-included query.
     if filters.path_query.is_some() || filters.size_max.is_some() || filters.include_padding {
@@ -416,7 +387,7 @@ fn predicate_rollup(filters: &Filters, params: &mut Vec<Param>) -> String {
 /// filter shapes the rollup cannot serve ([`RollupPlan::FactOnly`]): exact
 /// matching-file aggregates per torrent, same ordering contract as the rollup
 /// form (`matching_max_size DESC, info_hash ASC`).
-pub fn build_collapse_fact(q: &FileQuery, layers: &LayerSet) -> SafeQuery {
+pub(crate) fn build_collapse_fact(q: &FileQuery, layers: &[LayerPaths]) -> SafeQuery {
     let mut params = Vec::new();
     let pred = predicate(&q.filters, &mut params);
     let where_clause = if pred.is_empty() {
@@ -435,33 +406,13 @@ pub fn build_collapse_fact(q: &FileQuery, layers: &LayerSet) -> SafeQuery {
     SafeQuery { sql, params }
 }
 
-/// Exact matching-file aggregates for ONE torrent (a bounded point query) —
-/// hydrates a rollup-served group's `file_count`/`total_size`/`max_size` under
-/// [`RollupPlan::ExactSetApproxAggs`]. `info_hash` comes from an engine result
-/// row (server data) but is bound as a parameter anyway.
-pub fn build_group_aggregate(info_hash: &str, filters: &Filters, layers: &LayerSet) -> SafeQuery {
-    let mut params = vec![Param::Text(info_hash.to_owned())];
-    let pred = predicate(filters, &mut params);
-    let and_clause = if pred.is_empty() {
-        String::new()
-    } else {
-        format!(" AND {pred}")
-    };
-    let sql = format!(
-        "{cte} SELECT count(*) AS c, sum(size) AS ts, max(size) AS ms \
-         FROM files WHERE info_hash = ?{and_clause}",
-        cte = files_cte(layers),
-    );
-    SafeQuery { sql, params }
-}
-
 /// Exact matching-file aggregates for MANY torrents in one fact scan — the
 /// sorted-layout fix for [`RollupPlan::ExactSetApproxAggs`]. `info_hashes` are
 /// server-side result rows, but still bound as parameters.
-pub fn build_group_aggregates(
+pub(crate) fn build_group_aggregates(
     info_hashes: &[String],
     filters: &Filters,
-    layers: &LayerSet,
+    layers: &[LayerPaths],
 ) -> SafeQuery {
     if info_hashes.is_empty() {
         return SafeQuery {
@@ -492,11 +443,11 @@ pub fn build_group_aggregates(
 /// Matching-file previews for MANY torrents in one fact scan. The `IN` filter
 /// runs before the window, so `row_number()` partitions only the requested
 /// torrents' matching files.
-pub fn build_previews(
+pub(crate) fn build_previews(
     info_hashes: &[String],
     filters: &Filters,
     limit: u32,
-    layers: &LayerSet,
+    layers: &[LayerPaths],
 ) -> SafeQuery {
     if info_hashes.is_empty() {
         return SafeQuery {
@@ -533,7 +484,7 @@ pub fn build_previews(
 /// Per-extension facet over the fact CTE — the correct path whenever size/path
 /// filters are present (facet buckets count MATCHING FILES; the rollup form
 /// would drop the path filter and mis-handle size bounds).
-pub fn build_facet_fact(filters: &Filters, layers: &LayerSet) -> SafeQuery {
+pub(crate) fn build_facet_fact(filters: &Filters, layers: &[LayerPaths]) -> SafeQuery {
     let mut params = Vec::new();
     let pred = predicate(filters, &mut params);
     let where_clause = if pred.is_empty() {
@@ -552,7 +503,7 @@ pub fn build_facet_fact(filters: &Filters, layers: &LayerSet) -> SafeQuery {
 /// COUNT — files (collapse=false) or distinct torrents (collapse=true). The
 /// distinct-torrent count uses the rollup whenever the plan is not
 /// [`RollupPlan::FactOnly`] (set membership stays exact under `size_min`).
-pub fn build_count(q: &CountQuery, layers: &LayerSet) -> SafeQuery {
+pub(crate) fn build_count(q: &CountQuery, layers: &[LayerPaths]) -> SafeQuery {
     let mut params = Vec::new();
     if q.collapse_to_torrent && rollup_plan(&q.filters) != RollupPlan::FactOnly {
         let pred = predicate_rollup(&q.filters, &mut params);
@@ -587,7 +538,7 @@ pub fn build_count(q: &CountQuery, layers: &LayerSet) -> SafeQuery {
 }
 
 /// Per-extension facet over the rollup (`<3 ms` lever).
-pub fn build_facet_ext(filters: &Filters, layers: &LayerSet) -> SafeQuery {
+pub(crate) fn build_facet_ext(filters: &Filters, layers: &[LayerPaths]) -> SafeQuery {
     let mut params = Vec::new();
     let pred = predicate_rollup(filters, &mut params);
     let where_clause = if pred.is_empty() {
@@ -608,8 +559,8 @@ mod tests {
     use super::*;
     use crate::query::{Filters, Sort};
 
-    fn paths() -> LayerSet {
-        LayerSet::new(vec![
+    fn paths() -> Vec<LayerPaths> {
+        vec![
             LayerPaths {
                 fact: "/g/base/v1/fact.parquet".into(),
                 agg_torrent_ext: "/g/base/v1/agg_torrent_ext.parquet".into(),
@@ -620,11 +571,11 @@ mod tests {
                 agg_torrent_ext: "/g/delta/v1/agg_torrent_ext.parquet".into(),
                 tombstones: Some("/g/delta/v1/tombstones.parquet".into()),
             },
-        ])
+        ]
     }
 
-    fn paths_with_two_segments() -> LayerSet {
-        LayerSet::new(vec![
+    fn paths_with_two_segments() -> Vec<LayerPaths> {
+        vec![
             LayerPaths {
                 fact: "/g/base/v100/fact.parquet".into(),
                 agg_torrent_ext: "/g/base/v100/agg_torrent_ext.parquet".into(),
@@ -645,7 +596,7 @@ mod tests {
                 agg_torrent_ext: "/g/delta/v130/agg_torrent_ext.parquet".into(),
                 tombstones: Some("/g/delta/v130/tombstones.parquet".into()),
             },
-        ])
+        ]
     }
 
     fn count(haystack: &str, needle: &str) -> usize {
@@ -719,7 +670,7 @@ mod tests {
     fn layered_cte_has_one_scan_per_artifact_kind_at_any_depth() {
         // The plan must not grow with the layer count: one data scan, one
         // tombstone scan, one anti-join, no CTE chain or correlated subquery.
-        let mut layers = paths_with_two_segments().layers;
+        let mut layers = paths_with_two_segments();
         let delta = layers.pop().unwrap();
         for v in 0..40 {
             layers.push(LayerPaths {
@@ -729,7 +680,7 @@ mod tests {
             });
         }
         layers.push(delta);
-        let cte = files_cte(&LayerSet::new(layers));
+        let cte = files_cte(&layers);
         assert_eq!(count(&cte, "read_parquet("), 2);
         assert_eq!(count(&cte, "ANTI JOIN"), 1);
         assert_eq!(count(&cte, "NOT EXISTS"), 0);
@@ -957,27 +908,6 @@ mod tests {
     }
 
     #[test]
-    fn group_aggregate_binds_info_hash_first() {
-        let f = Filters {
-            extensions: vec!["mkv".into()],
-            size_min: Some(1_000_000_000),
-            ..Default::default()
-        };
-        let sq = build_group_aggregate("aabb", &f, &paths());
-        assert!(sq.sql.contains("WHERE info_hash = ?"));
-        assert!(sq.sql.contains("count(*)"));
-        assert!(sq.sql.contains("WITH files AS"));
-        assert_eq!(
-            sq.params,
-            vec![
-                Param::Text("aabb".into()),
-                Param::Text("mkv".into()),
-                Param::U64(1_000_000_000),
-            ]
-        );
-    }
-
-    #[test]
     fn group_aggregates_batch_binds_hashes_before_filters() {
         let f = Filters {
             extensions: vec!["mkv".into()],
@@ -1089,6 +1019,22 @@ mod tests {
         assert!(!sq.sql.contains("WITH att AS"));
         assert!(sq.sql.contains("GROUP BY extension"));
         assert!(sq.sql.contains("ILIKE ? ESCAPE"));
+    }
+
+    #[test]
+    fn facet_ext_sums_the_rollup() {
+        let f = Filters {
+            extensions: vec!["mkv".into()],
+            ..Default::default()
+        };
+        let sq = build_facet_ext(&f, &paths());
+        assert!(sq.sql.contains("WITH att AS"));
+        assert!(!sq.sql.contains("/fact.parquet"));
+        assert!(sq
+            .sql
+            .contains("sum(file_count) AS c, sum(total_size) AS ts"));
+        assert!(sq.sql.contains("GROUP BY extension"));
+        assert_eq!(sq.params, vec![Param::Text("mkv".into())]);
     }
 
     #[test]

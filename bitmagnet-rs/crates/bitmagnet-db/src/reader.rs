@@ -6,7 +6,7 @@ use sqlx::{PgPool, Postgres};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::Instant;
 
-use crate::{BoundedError, BoundedTransaction};
+use crate::{BoundedError, BoundedTransaction, OpenTransaction};
 
 /// A pool to read from, and until when. For what is written, see [`BoundedTransaction`].
 ///
@@ -23,6 +23,12 @@ impl<'a> Reader<'a> {
     #[must_use]
     pub const fn until(pool: &'a PgPool, until: Instant) -> Self {
         Self { pool, until }
+    }
+
+    /// When each read has to be done.
+    #[must_use]
+    pub const fn limit(&self) -> Instant {
+        self.until
     }
 
     /// Waits for a connection, for queries that belong together. All of them, and the wait, have to
@@ -44,7 +50,7 @@ impl<'a> Reader<'a> {
     ///
     /// # Errors
     ///
-    /// [`BoundedError::TimedOut`] at the limit, and otherwise what PostgreSQL reports.
+    /// As [`BoundedTransaction::begin`].
     pub async fn fetch_all(
         self,
         query: Query<'_, Postgres, PgArguments>,
@@ -98,6 +104,44 @@ impl Snapshot {
         let (rows, transaction) = self.transaction.fetch_all(query).await?.split();
         let place = self.place;
         Ok((rows, Self { transaction, place }))
+    }
+
+    /// Has `work` run its reads, such as those of another crate, and gives out what it returns.
+    ///
+    /// # Errors
+    ///
+    /// What `work` says, or that the time is over.
+    pub async fn work<U, E: From<BoundedError>>(
+        self,
+        work: impl AsyncFnOnce(OpenTransaction<'_>) -> Result<U, E>,
+    ) -> Result<(U, Self), E> {
+        let read = self.transaction.step(async |open, ()| work(open).await);
+        let (read, transaction) = read.await?.split();
+        let place = self.place;
+        Ok((read, Self { transaction, place }))
+    }
+
+    /// As [`Self::fetch_all`], for a query that PostgreSQL may refuse. The snapshot stays as it was then.
+    ///
+    /// # Errors
+    ///
+    /// If there is no snapshot any more, for one of the reasons of [`Self::fetch_all`].
+    pub(crate) async fn attempt(
+        self,
+        query: Query<'_, Postgres, PgArguments>,
+    ) -> Result<(Result<Vec<PgRow>, sqlx::Error>, Self), BoundedError> {
+        let work = async |mut open: OpenTransaction<'_>, ()| {
+            let mut part = open.begin().await?;
+            let answer = query.fetch_all(&mut **part).await;
+            match answer {
+                Ok(_) => part.commit().await?,
+                Err(_) => part.rollback().await?,
+            }
+            Ok::<_, BoundedError>(answer)
+        };
+        let (answer, transaction) = self.transaction.step(work).await?.split();
+        let place = self.place;
+        Ok((answer, Self { transaction, place }))
     }
 
     /// Gives the connection back.
