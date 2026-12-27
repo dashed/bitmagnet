@@ -603,3 +603,35 @@ edits = [
 caught_by = [
   { program = "save_pg", test = "sources::each_scrape_keeps_the_first_counts_of_each_torrent_without_a_job", message = "the counts must stay with their torrent" },
 ]
+
+# Same row counts, other attachments or work.
+
+[[bugs]]
+name = "the last v2 lookup is left out of a two-part batch"
+file = "crates/bitmagnet-dht-crawler/src/persist_torrent_worker.rs"
+edits = [
+  { old = "for (_, asked) in chunks(&asked, self.lookup_chunk_limit.get()) {", new = "for (_, asked) in chunks(&asked, self.lookup_chunk_limit.get()).take(1) {" },
+]
+caught_by = [
+  { program = "save_pg", test = "canonical::both_orders_keep_the_rows_and_jobs_of_each_canonical_name", message = "leave the larger stored name untouched" },
+]
+
+[[bugs]]
+name = "each torrent gets the pieces of the first one in its statement"
+file = "crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs"
+edits = [
+  { old = ".push_bind(row.row.pieces.as_slice())", new = ".push_bind(rows[0].row.pieces.as_slice())" },
+]
+caught_by = [
+  { program = "save_pg", test = "canonical::both_orders_keep_the_rows_and_jobs_of_each_canonical_name", message = "the files and pieces belong to" },
+]
+
+[[bugs]]
+name = "the last classifier job repeats the first torrent of the batch"
+file = "crates/bitmagnet-dht-crawler/src/persist_torrent.rs"
+edits = [
+  { old = "let hashes = group.iter().map(|torrent| *torrent.info_hash.as_bytes());", new = "let hashes = group.iter().map(|torrent| if group.len() == 1 { *torrents[0].info_hash.as_bytes() } else { *torrent.info_hash.as_bytes() });" },
+]
+caught_by = [
+  { program = "save_pg", test = "canonical::both_orders_keep_the_rows_and_jobs_of_each_canonical_name", message = "one classifier job for each canonical chunk" },
+]
