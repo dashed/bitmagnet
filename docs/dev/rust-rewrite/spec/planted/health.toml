@@ -14,7 +14,7 @@ edits = [
   { old = "Heard::now(HealthStatus::Unknown, None)", new = "Heard::now(HealthStatus::Up, None)" },
 ]
 caught_by = [
-  { program = "health", driver = "the_real_health_check_without_an_end", ends = "diverges", at = "no action" },
+  { program = "health", driver = "the_real_health_check_without_an_end", ends = "diverges", at = "init" },
 ]
 
 [[bugs]]
