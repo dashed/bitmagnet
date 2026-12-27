@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"testing"
@@ -107,6 +108,57 @@ func TestExitCodeSaysWhetherTheCommandFailed(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The processor parity scripts read this preflight from stdout. A running
+// worker reports its own cached source when it starts.
+func TestClassifierDigestCommand(t *testing.T) {
+	t.Parallel()
+
+	line := regexp.MustCompile("^sha256:[0-9a-f]{64}\n$")
+	run := func(xdg, local, workflow string, code int) string {
+		t.Helper()
+
+		cmd, stdout := program(t, "classifier", "digest")
+		var stderr strings.Builder
+		cmd.Stderr = &stderr
+		config := filepath.Join(cmd.Dir, "xdg")
+		cmd.Env = append(cmd.Env, "LOG_LEVEL=error", "TMDB_API_KEY=", "XDG_CONFIG_HOME="+config)
+		if workflow != "" {
+			cmd.Env = append(cmd.Env, "CLASSIFIER_WORKFLOW="+workflow)
+		}
+		for dir, source := range map[string]string{filepath.Join(config, "bitmagnet"): xdg, cmd.Dir: local} {
+			if source != "" {
+				require.NoError(t, os.MkdirAll(dir, 0o700))
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "classifier.yml"), []byte(source), 0o600))
+			}
+		}
+
+		require.Equal(t, code, exitCode(t, cmd.Run()))
+		if code != 0 {
+			both := stdout.String() + stderr.String()
+			if !strings.Contains(both, "default workflow 'missing' not found") || strings.Contains(both, "sha256:") {
+				t.Fatal("expected a missing workflow and no classifier digest")
+			}
+			return ""
+		}
+
+		if !line.MatchString(stdout.String()) {
+			t.Fatal("expected a single classifier digest on stdout")
+		}
+		return stdout.String()
+	}
+
+	base := run("", "", "", 0)
+	const off = "flags: {local_search_enabled: false}"
+	const on = "flags: {local_search_enabled: true, tmdb_enabled: true}"
+	require.NotEqual(t, base, run(off, "", "", 0))
+	require.Equal(t, base, run(off, on, "", 0))
+	require.Equal(t, base, run("", "flags: {tmdb_enabled: false}", "", 0))
+
+	const extra = "workflows: {alternate: [unmatched]}"
+	require.NotEqual(t, run("", extra, "", 0), run("", extra, "alternate", 0))
+	run("", "", "missing", 1)
 }
 
 // The Go command and bitmagnet-tape-rerun share this synthetic tape and report.
