@@ -103,6 +103,7 @@ private theorem selected_names {α : Type} (xs : List (Found × α)) (vs : List 
     (selectedRows xs vs).map Prod.fst = (saved (xs.map Prod.fst) vs).map (·.name) := by
   rw [selectedRows, saved, List.map_map (f := @Prod.fst Found α) (g := Found.means), List.zip_map,
     List.filter_map, List.map_map, List.map_map, List.map_map]
+  rfl
 
 /-- **The chosen names go into the exact chunks, once and in order, with their own payloads.**
 The caller hands each selected occurrence to the chunk loop before any exclusions by the writer. -/
