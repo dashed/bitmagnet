@@ -35,7 +35,7 @@ export type Choice = { readonly [Name in OperationName]: Backend<Name> };
 type Rules = {
   /** Why this isn't an answer, or `null` if it is one. */
   failure: (status: number, body: unknown) => Failure | null;
-  /** After this time nobody waits for an answer any more. It is longer than the server's own limit. */
+  /** How long this browser waits for the answer, independently of server settings. */
   timeLimitMs: number;
 };
 

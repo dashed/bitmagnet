@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/classifier"
@@ -211,10 +212,11 @@ func MaterializeTapeRerun(replay classifier.TapeReplayResult) (TapeRerunWriteSet
 			)
 		}
 
-		torrentContent := newTorrentContent(replay.Torrent, replay.Classification)
+		saved := newReplacement(replay.Torrent, replay.Classification,
+			slices.Values(replay.Record.ProcessorState.ExistingContentIDs))
 		writeSet.TorrentContents = append(
 			writeSet.TorrentContents,
-			newTapeRerunTorrentContentWrite(torrentContent),
+			newTapeRerunTorrentContentWrite(saved.content),
 		)
 		if replay.Classification.Content != nil {
 			writeSet.Contents = append(
@@ -223,18 +225,13 @@ func MaterializeTapeRerun(replay classifier.TapeReplayResult) (TapeRerunWriteSet
 			)
 		}
 
-		keepID := torrentContent.InferID()
-		for _, existingID := range replay.Record.ProcessorState.ExistingContentIDs {
-			if existingID != keepID {
-				writeSet.DeleteIDs = append(writeSet.DeleteIDs, existingID)
-			}
-		}
-		if len(replay.Classification.Tags) > 0 {
-			tags := make([]string, 0, len(replay.Classification.Tags))
-			for tag := range replay.Classification.Tags {
+		writeSet.DeleteIDs = append(writeSet.DeleteIDs, saved.deleteIDs...)
+		if len(saved.tags) > 0 {
+			tags := make([]string, 0, len(saved.tags))
+			for tag := range saved.tags {
 				tags = append(tags, tag)
 			}
-			writeSet.AddTags[infoHash] = tags
+			writeSet.AddTags[saved.content.InfoHash.String()] = tags
 		}
 	default:
 		return TapeRerunWriteSet{}, fmt.Errorf(

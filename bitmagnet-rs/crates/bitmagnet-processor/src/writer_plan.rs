@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bitmagnet_blocking::Written;
-use bitmagnet_job_plan::{Child, Hash, Job, Plan, Seen, Verdict, Why, Workflow};
+use bitmagnet_job_plan::{Child, Consumer, Hash, Job, Plan, Seen, Verdict, Why, Workflow};
 use bitmagnet_model::InfoHash;
 use bitmagnet_queue::{
     process_torrent_job, JobError, ProcessTorrentAdmission, ProcessTorrentParams, ProtocolId,
@@ -373,9 +373,9 @@ pub(crate) async fn load_live_writer_plan(
     let admission = served_admission(materializer, admission);
     validate_supported_params(params, admission)?;
     let loaded = load_writer_torrents(pool, params).await?;
-    let scope = Arc::new(match admission {
-        ProcessTorrentAdmission::Sole => ResolveScope::sole(),
-        _ => ResolveScope::default(),
+    let scope = Arc::new(match admission.consumer() {
+        Consumer::Sole => ResolveScope::sole(),
+        Consumer::Shared => ResolveScope::default(),
     });
     let _stop = StopOnDrop(Arc::clone(&scope));
     let materializer = Arc::clone(materializer);
@@ -440,7 +440,7 @@ fn compose_writer_plan_in(
     validate_supported_params(params, admission)?;
     // The queue's only consumer names every torrent that it can't take, so that it
     // can go on with the others. Any other worker leaves the whole job to Go.
-    if matches!(admission, ProcessTorrentAdmission::Sole) {
+    if admission.consumer() == Consumer::Sole {
         let refused = refused_torrents(params, loaded, materializer.is_live());
         if !refused.is_empty() {
             return Err(WriterPlanError::TorrentsRefused(refused));
