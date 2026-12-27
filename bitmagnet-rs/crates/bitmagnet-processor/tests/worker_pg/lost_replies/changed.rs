@@ -315,7 +315,7 @@ fn replay(steps: &[Value], controls: bool) -> Result<(), Refusal> {
             let step = &mut prefix[n - 1];
             assert_ne!(step["state"][field], bad);
             step["state"][field] = bad;
-            let name = step["action"].as_str().expect("an action");
+            let name = steps[n - 1]["action"].as_str().expect("an action");
             let refusal = model()
                 .allows(&prefix)
                 .expect_err("the model must refuse the change");
