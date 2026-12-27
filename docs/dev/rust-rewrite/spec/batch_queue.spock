@@ -551,9 +551,10 @@ test bug_resets_active {
     expect = refused_enabled;
 }
 
-// A worker that settles its jobs and queues nothing:
+// A worker that settles its jobs and queues nothing. With no fault on the insert,
+// the first difference is the missing work, even if the worker never tries the insert.
 test bug_queues_nothing {
-    ..batch_worker;
-    args = ["kills=1", "failures=1", "runners=2", "queues-nothing"];
+    ..batch_worker_with_slow_pages;
+    args = ["kills=0", "failures=0", "runners=2", "queues-nothing"];
     expect = diverges;
 }

@@ -376,7 +376,7 @@ fn list(of: &Value) -> Result<&Vec<Value>> {
 }
 
 /// What a file is, without its torrent.
-fn file_alone(file: &Value) -> Value {
+pub(super) fn file_alone(file: &Value) -> Value {
     json!([
         file["infoHash"],
         file["index"],

@@ -9,6 +9,9 @@
 //!
 //! `user_changes.spock` has the same requests beside a worker.
 
+#[path = "../../bitmagnet-processor/tests/worker_pg/commit_proxy.rs"]
+#[allow(dead_code, reason = "only the commit gate is needed here")]
+mod commit_proxy;
 #[path = "../../bitmagnet-processor/tests/drive/mod.rs"]
 #[allow(dead_code, reason = "only a program that spock starts needs all of it")]
 mod drive;
@@ -27,8 +30,10 @@ use bitmagnet_queue::{BatchPlanner, QueueStore, PROCESS_TORRENT};
 use bitmagnet_service::catalog::Catalog;
 use bitmagnet_service::health::{Health, HealthConfig};
 use bitmagnet_service::{Changes, Search};
+use commit_proxy::{CommitProxy, Fate};
 use drive::Database;
 use futures::FutureExt as _;
+use reqwest::Url;
 use serde_json::{json, Value};
 use sqlx::{PgConnection, PgPool};
 use tower::ServiceExt as _;
@@ -51,6 +56,24 @@ struct World {
 }
 
 impl World {
+    async fn open(role: &str, admin: PgPool) -> Result<Self> {
+        Ok(Self {
+            api: Api::new().serve(Server {
+                search: Arc::new(NoSearch),
+                catalog: Catalog::new(PgPool::connect_lazy(role)?, TIME_LIMIT),
+                changes: Some(Changes::new(PgPool::connect(role).await?, TIME_LIMIT)),
+                // Nobody asks for it here, so it gets no connection to this database.
+                health: Health::start(
+                    PgPool::connect_lazy("postgres://127.0.0.1:1/nobody")?,
+                    HealthConfig::default(),
+                ),
+                version: String::new(),
+                time_limit: 2 * TIME_LIMIT,
+            }),
+            admin,
+        })
+    }
+
     async fn ask(&self, path: &str, body: &Value) -> (StatusCode, Value) {
         let request = Request::post(path)
             .header(header::CONTENT_TYPE, "application/json")
@@ -127,39 +150,50 @@ async fn with_a_database_set_up(
     set_up: &'static str,
     test: impl AsyncFnOnce(&World),
 ) -> Result<()> {
+    with_a_copy(name, async |role, admin| {
+        sqlx::raw_sql(set_up).execute(&admin).await?;
+        let world = World::open(role, admin).await?;
+        world
+            .sql(
+                "TRUNCATE queue_jobs, torrents CASCADE; \
+                 INSERT INTO torrents (info_hash, name, size, private, created_at, updated_at) \
+                 SELECT decode(lpad(n::text, 40, '0'), 'hex'), 'torrent ' || n, 1, false, now(), now() \
+                 FROM generate_series(1, 3) AS n",
+            )
+            .await;
+        test(&world).await;
+        Ok(())
+    })
+    .await
+}
+
+async fn with_a_copy(
+    name: &str,
+    check: impl AsyncFnOnce(&str, PgPool) -> Result<()>,
+) -> Result<()> {
     let mut database = Database::copy(TEMPLATE_URL, name).await?;
-    let role = database.roles("api_changes.sql").await?;
-    let admin = PgPool::connect(&database.url).await?;
-    sqlx::raw_sql(set_up).execute(&admin).await?;
-    let world = World {
-        api: Api::new().serve(Server {
-            search: Arc::new(NoSearch),
-            catalog: Catalog::new(PgPool::connect_lazy(&role)?, TIME_LIMIT),
-            changes: Some(Changes::new(PgPool::connect(&role).await?, TIME_LIMIT)),
-            // Nobody asks for it here, so it gets no connection to this database.
-            health: Health::start(
-                PgPool::connect_lazy("postgres://127.0.0.1:1/nobody")?,
-                HealthConfig::default(),
-            ),
-            version: String::new(),
-            time_limit: 2 * TIME_LIMIT,
-        }),
-        admin,
-    };
-    world
-        .sql(
-            "TRUNCATE queue_jobs, torrents CASCADE; \
-             INSERT INTO torrents (info_hash, name, size, private, created_at, updated_at) \
-             SELECT decode(lpad(n::text, 40, '0'), 'hex'), 'torrent ' || n, 1, false, now(), now() \
-             FROM generate_series(1, 3) AS n",
-        )
-        .await;
-    let ended = AssertUnwindSafe(test(&world)).catch_unwind().await;
+    let ended = AssertUnwindSafe(async {
+        let role = database.roles("api_changes.sql").await?;
+        let admin = PgPool::connect(&database.url).await?;
+        check(&role, admin).await
+    })
+    .catch_unwind()
+    .await;
     database.drop().await?;
-    if let Err(panic) = ended {
-        resume_unwind(panic);
-    }
-    Ok(())
+    ended.unwrap_or_else(|panic| resume_unwind(panic))
+}
+
+/// Only the connection of the writer goes this way. The observer goes directly.
+async fn holding_commits(mut url: Url) -> (Url, CommitProxy) {
+    let host = (url.host_str().unwrap(), url.port().unwrap_or(5432));
+    let postgres = tokio::net::lookup_host(host).await.unwrap().next().unwrap();
+    let proxy = CommitProxy::before(postgres).await;
+    url.set_ip_host(proxy.address.ip()).unwrap();
+    url.set_port(Some(proxy.address.port())).unwrap();
+    url.set_query(Some("sslmode=disable"));
+    url.query_pairs_mut()
+        .append_pair("application_name", &proxy.address.to_string());
+    (url, proxy)
 }
 
 #[tokio::test]
@@ -385,6 +419,87 @@ async fn a_repeated_request_queues_one_batch() -> Result<()> {
         let types = json!({ "ContentTypes": ["tv_show", null] });
         let asked = json!({ "contentTypes": ["tv_show", null] });
         assert_eq!(payload(3, asked).await, expected(types));
+    })
+    .await
+}
+
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
+async fn a_lost_batch_reply_can_be_retried() -> Result<()> {
+    with_a_copy("api_batch_reply", async |role, admin| {
+        let direct = World::open(role, admin.clone()).await?;
+        let (url, mut proxy) = holding_commits(Url::parse(role)?).await;
+        let held = World::open(url.as_str(), admin).await?;
+        let path = "/api/queue/reprocess";
+        let id = "00000000-0000-4000-8000-000000000001";
+        let request = json!({ "requestId": id, "torrents": "all", "search": "local" });
+        let jobs = "SELECT to_jsonb(job)::text FROM queue_jobs AS job";
+        let pending = "SELECT concat_ws(' ', id, queue, status) FROM queue_jobs";
+
+        let refusal = "CREATE FUNCTION refuse_batch() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN RAISE EXCEPTION 'batch refused'; END $$; \
+             CREATE CONSTRAINT TRIGGER refuse_batch AFTER INSERT ON queue_jobs \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_batch()";
+
+        for lost in [None, Some(Fate::RolledBack), Some(Fate::ReplyLost)] {
+            direct.sql("TRUNCATE queue_jobs").await;
+            let (status, answer) = if let Some(fate) = lost {
+                // Both breaks look the same to the API. Only the observer knows which committed.
+                tokio::time::timeout(2 * TIME_LIMIT, async {
+                    let response = held.ask(path, &request);
+                    tokio::pin!(response);
+                    let commit = tokio::select! {
+                        _ = &mut response => panic!("a reply before the commit"),
+                        commit = proxy.held() => commit,
+                    };
+                    assert!(direct.rows(jobs).await.is_empty());
+                    commit.end(fate).await;
+                    tokio::select! {
+                        _ = proxy.held() => panic!("the server repeated the batch on its own"),
+                        answer = response => answer,
+                    }
+                })
+                .await
+                .expect("one commit and one reply")
+            } else {
+                // A definite refusal at COMMIT, after the INSERT succeeded.
+                direct.sql(refusal).await;
+                let reply = direct.ask(path, &request).await;
+                direct.sql("DROP TRIGGER refuse_batch ON queue_jobs").await;
+                reply
+            };
+
+            let error = &answer["error"];
+            let message = error["message"].as_str().expect("a message");
+            if lost.is_some() {
+                assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+                assert_eq!(error["code"], "outcome_unknown");
+                assert!(message.contains("same request"));
+            } else {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(error["code"], "unavailable");
+            }
+            assert_eq!(error["temporary"], true);
+            assert_eq!(message.contains("nothing has changed"), lost.is_none());
+            assert!(answer.get("queued").is_none());
+
+            let committed = lost == Some(Fate::ReplyLost);
+            let before = direct.rows(jobs).await;
+            assert_eq!(before.len(), usize::from(committed));
+            let retry = direct.done(path, &request).await;
+            assert_eq!(retry, json!({ "queued": !committed }));
+            assert_eq!(
+                direct.rows(pending).await,
+                [format!("{id} process_torrent_batch pending")]
+            );
+            if committed {
+                assert!(
+                    direct.rows(jobs).await == before,
+                    "retry changed the committed batch"
+                );
+            }
+        }
+        Ok(())
     })
     .await
 }
