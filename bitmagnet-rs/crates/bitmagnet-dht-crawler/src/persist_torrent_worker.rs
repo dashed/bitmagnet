@@ -13,6 +13,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bitmagnet_dht::queue::{self, QueueInput};
 use bitmagnet_dht::{DhtInfoHashTriageRequest, DhtScrapeInput, Id20};
+use bitmagnet_save_plan::Lookup;
 
 use crate::batch_write::{self, Answer, DhtBatchWriter, Writes};
 use crate::budget::Budget;
@@ -407,26 +408,31 @@ impl SaveTorrentStage {
         let mut existing = DhtResolvedExistingV2::new();
         let asked = self.planner.v2_lookup_keys(batch);
         for (_, asked) in chunks(&asked, self.lookup_chunk_limit.get()) {
-            let was_asked = |row: &DhtExistingV2Row| asked.binary_search(&row.info_hash_v2).is_ok();
             let question = || self.lookup.lookup_existing_v2(asked);
             let rows = match self.questions.ask(self.pause, question).await {
-                Ok(rows) if rows.iter().all(was_asked) => rows,
-                Ok(_) => {
-                    self.plans.lookup_failures.one();
-                    tracing::warn!("the lookup of v2 hashes gave one that nobody asked for");
-                    break;
-                }
+                Ok(rows) if rows.is_empty() => continue,
+                Ok(rows) => rows,
                 Err(error) => {
                     self.plans.lookup_failures.one();
                     tracing::warn!(%error, "the lookup of v2 hashes failed");
                     break;
                 }
             };
-            for row in rows {
-                existing
-                    .entry(row.info_hash_v2)
-                    .and_modify(|smallest| *smallest = row.primary_info_hash.min(*smallest))
-                    .or_insert(row.primary_info_hash);
+            let answer = rows
+                .into_iter()
+                .try_fold(Lookup::new(asked), |answer, row| {
+                    let at = asked.binary_search(&row.info_hash_v2).ok();
+                    answer.with_row(at, &row.info_hash_v2, row.primary_info_hash.as_bytes())
+                });
+            let Some(answer) = answer else {
+                self.plans.lookup_failures.one();
+                tracing::warn!("the lookup of v2 hashes gave one that nobody asked for");
+                break;
+            };
+            for (full, name) in answer.names() {
+                if let Some(name) = name {
+                    existing.insert(full, Id20::from(name));
+                }
             }
         }
         existing
