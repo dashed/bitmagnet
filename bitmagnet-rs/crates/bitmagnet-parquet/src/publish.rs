@@ -32,10 +32,10 @@ use anyhow::{bail, ensure, Context as _, Result};
 use bitmagnet_common::on_disk::{self, OnDisk, Synced};
 use tracing::{info, warn};
 
-use crate::export::Sinks;
 use crate::fact::SortMode;
 use crate::generation::{number_of, Kind, Layer, Layout, Names};
 use crate::manifest::{BaseEntry, Manifest, SegmentEntry};
+use crate::sinks::Sinks;
 
 /// How long a command waits for another one that publishes or prunes.
 const PATIENCE: Duration = Duration::from_secs(60);

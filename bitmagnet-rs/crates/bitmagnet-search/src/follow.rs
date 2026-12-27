@@ -61,10 +61,10 @@ use bitmagnet_db::{
 use bitmagnet_model::{BlobFile, InfoHash};
 use tracing::{info, warn};
 
-use crate::pathsearch::watermark::{current_epoch, read_watermark, write_watermark};
 use crate::proto::TorrentDocument;
 use crate::server::{SearchServer, TorrentDocumentReplacement};
 use crate::transform::build_document;
+use crate::watermark::{current_epoch, read_watermark, write_watermark};
 use crate::writer::OnDisk;
 
 pub const DEFAULT_FOLLOW_INTERVAL_SECS: u64 = 15;
@@ -606,7 +606,7 @@ mod tests {
         carve_window, follow_sleep_secs, seed_watermark, window_has_backlog, Checkpoint,
         FollowWindow, BACKFILL_OVERLAP_SECS, DEFAULT_FOLLOW_MAX_WINDOW_SECS,
     };
-    use crate::pathsearch::watermark::read_watermark;
+    use crate::watermark::read_watermark;
     use crate::writer::commit;
 
     #[test]

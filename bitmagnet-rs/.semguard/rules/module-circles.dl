@@ -10,8 +10,4 @@ known("bitmagnet_dht_crawler::pipeline_supervisor", "bitmagnet_dht_crawler::app_
 known("bitmagnet_dht_crawler::app_config", "bitmagnet_dht_crawler::downstream_composition").
 known("bitmagnet_dht_crawler::downstream_composition", "bitmagnet_dht_crawler::pipeline_supervisor").
 known("bitmagnet_dht_crawler::pipeline_supervisor", "bitmagnet_dht_crawler::downstream_composition").
-known("bitmagnet_parquet::export", "bitmagnet_parquet::publish").
-known("bitmagnet_parquet::publish", "bitmagnet_parquet::export").
-known("bitmagnet_search::follow", "bitmagnet_search::pathsearch").
-known("bitmagnet_search::pathsearch", "bitmagnet_search::follow").
 in_a_circle(From, To, File, Line), !known(From, To)
