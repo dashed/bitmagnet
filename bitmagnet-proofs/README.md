@@ -548,9 +548,12 @@ size below 2<sup>64</sup> and any tries.
 
 **Bounds and assumptions:**
 
-- **The database's answers are true.** `Honest` in `Promises.lean` says what that means, and promises 2 and 5 have it as
-  a condition: the answer is "saved" only if the try has saved its items, and if it has, the answer is "saved" or
-  "unknown". What an error means is decided in `save_error.rs`, which tests check, not Lean.
+- **The writer reports the outcome of the whole part.** Promises 2 and 5 assume `Honest` in `Promises.lean`.
+  A "saved" answer means the operation took effect. If it did, the answer is "saved" or "unknown".
+  Here "saved" applies to every item in a successful part. The crawler separately records blocked torrents
+  and sources without a torrent as left out. A successful part can therefore write no rows. The caller needs
+  the writer's list of omissions to tell which items were saved. The proof covers the loop. The database
+  tests check the omissions and the error classification in `save_error.rs`.
 - **The loop around it is written by hand**, in `Writing.lean`, whose head says what is assumed of the real one. The
   tests of `save_in_parts.rs` run that one.
 - **A database that is busy, or can't save anything, for ever holds the batch for ever.** Such tries don't count in

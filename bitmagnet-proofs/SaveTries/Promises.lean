@@ -117,17 +117,19 @@ theorem it_is_not_tried_again (hm : many.val = items.length) (once : items.Nodup
   have all : (Batch.run twice items tries).all = items := Batch.keeps_each_item (α := α) twice items tries
   exact (s.told (by rw [all]; exact once)).apart
 
-/-- What this assumes of the answers. `did` is what the database has really done: whether a try has saved its items.
-Whoever saves answers with `SaveError` of `bitmagnet-db`, which says the same of each of its cases. That it is so
-is not proven here. The row `commit-outcome` of the assurance matrix is about that. -/
+/-- `did` records whether a try carried out the writer's operation on the part. For the crawler that operation
+saves the eligible items and accounts for those left out. It can succeed with every item left out. The predicate
+applies to the whole part and cannot say which rows were written. The writer accounts for those separately.
+These assumptions about the answers of the writer are checked outside this proof. See `commit-outcome`,
+`crawler-save` and `deleted-while-saved` in the assurance matrix. -/
 structure Honest (did : List α × Try → Prop) (log : List (List α × Try)) : Prop where
-  /-- "Saved" is said only if it has. -/
+  /-- A successful answer requires the operation to have taken effect. -/
   saved : ∀ e ∈ log, e.2.answer = .saved → did e
-  /-- If it has, the answer is "saved" or "unknown", never that nothing was saved. -/
+  /-- If the operation took effect, the writer can report success or uncertainty. -/
   told : ∀ e ∈ log, did e → e.2.answer = .saved ∨ e.2.answer = .unknown
 
-/-- **What is said of an item is true of the database**, if the database's answers are. An item that ends as saved
-is saved. And an item that any try has saved ends as saved or as unknown, never as given up. -/
+/-- **The loop accounts for each item in a successful part.** An item that ends as saved belongs to a part
+on which the operation took effect. Each item in such a part ends as saved or as unknown. -/
 theorem what_it_says_is_true (hm : many.val = items.length) (once : items.Nodup)
     (h : write items many twice tries = ok w) {did : List α × Try → Prop} (honest : Honest did w.log)
     {x : α} {how : End} (hx : (x, how) ∈ w.ended) :
@@ -148,8 +150,8 @@ theorem what_it_says_is_true (hm : many.val = items.length) (once : items.Nodup)
     · exact absurd (.inr rfl) no
     · exact .inr rfl
 
-/-- **What must not be saved twice is not**, if the database's answers are true: of any two tries that have saved
-something, no item was in both. -/
+/-- **When a repeated save matters**, any two tries that took effect have disjoint items,
+provided the writer's answers satisfy `Honest`. -/
 theorem nothing_is_saved_twice (hm : many.val = items.length) (once : items.Nodup)
     (h : write items many false tries = ok w) {did : List α × Try → Prop} (honest : Honest did w.log) :
     w.log.Pairwise fun later earlier => did later → did earlier → ∀ x ∈ later.1, x ∉ earlier.1 :=

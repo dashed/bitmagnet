@@ -29,8 +29,8 @@ pub(crate) const PAUSE: Duration = Duration::from_secs(1);
 #[async_trait]
 pub trait DhtBatchWriter<T>: Send + Sync {
     /// Tries once to save the batch. All of it is saved, or nothing. `Ok` says that it is saved, but for
-    /// the torrents that it names: the database doesn't have them, or not any more, and what belongs to a
-    /// torrent can't be saved without it.
+    /// the torrents that it names. Somebody has blocked them, or the database doesn't have them, and what
+    /// belongs to a torrent can't be saved without it.
     ///
     /// Every batch gets a call, also an empty one. When the time is up, the call is dropped wherever it
     /// waits.
@@ -48,12 +48,20 @@ pub(crate) trait OfTorrent: Send + Sync {
     fn torrent(&self) -> Id20;
 }
 
-/// The items that the writer has confirmed.
-pub(crate) struct Saved(BTreeSet<Id20>);
+/// What the writer has said about a part that is saved: the torrents that it has confirmed, and those that
+/// it has left out.
+pub(crate) struct Saved {
+    torrents: BTreeSet<Id20>,
+    left_out: Vec<Id20>,
+}
 
 impl Saved {
     pub(crate) fn has(&self, torrent: &Id20) -> bool {
-        self.0.contains(torrent)
+        self.torrents.contains(torrent)
+    }
+
+    pub(crate) fn left_out(&self) -> &[Id20] {
+        &self.left_out
     }
 }
 
@@ -62,8 +70,8 @@ impl Saved {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Answer {
     Saved,
-    /// Left out of a part that is saved, as the database doesn't have the torrent.
-    WithoutTorrent,
+    /// Left out of a part that is saved, because the torrent is blocked or the source has no torrent.
+    LeftOut,
     /// The database refuses it, or each try has failed.
     Rejected,
     /// One item took too long by itself.
@@ -214,13 +222,14 @@ where
         let (answer, error) = self.count(end);
         self.answer = answer;
         let Some(error) = error else {
-            let mut saved: BTreeSet<_> = items.iter().map(T::torrent).collect();
-            for torrent in &self.left_out {
-                saved.remove(torrent);
+            let mut torrents: BTreeSet<_> = items.iter().map(T::torrent).collect();
+            let left_out = std::mem::take(&mut self.left_out);
+            for torrent in &left_out {
+                torrents.remove(torrent);
             }
-            self.leave(items.len() - saved.len(), Answer::WithoutTorrent);
-            self.leave(saved.len(), answer);
-            return (self.on_saved)(self.held, &Saved(saved));
+            self.leave(items.len() - torrents.len(), Answer::LeftOut);
+            self.leave(torrents.len(), answer);
+            return (self.on_saved)(self.held, &Saved { torrents, left_out });
         };
         self.leave(items.len(), answer);
         if let [item] = &items[..] {

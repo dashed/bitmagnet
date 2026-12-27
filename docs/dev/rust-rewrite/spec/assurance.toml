@@ -46,7 +46,7 @@ guarantees = ["commit-outcome"]
 name = "A batch that is saved in parts"
 owner = "bitmagnet-rs/crates/bitmagnet-db/src/save_in_parts.rs"
 rules_out = "One bad item that costs the others, a batch given up because the database was busy, one that may be saved and is counted as refused, an item that ends twice or never"
-state = "Both crawler writers use this operation. The command line and `POST /import` share the importer that uses it. `bitmagnet-save-tries` decides what follows each attempt. CI checks theorems about its translation into Lean in [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). `save_error.rs` interprets database errors."
+state = "Both crawler writers use this operation. The command line and `POST /import` share the importer that uses it. `bitmagnet-save-tries` decides what follows each attempt. Its successful answer covers the part. The crawler accounts separately for blocked torrents and sources without a torrent. CI checks theorems about its translation into Lean in [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). `save_error.rs` interprets database errors."
 next = "Model a valid line held past the save deadline in the importer."
 guarantees = ["crawler-save", "import-saves"]
 
@@ -813,7 +813,7 @@ programs = ["bitmagnet-dht-crawler-app"]
 levels = [1, 2, 3]
 evidence = ["model crawler_save::*", "driver crawler_save::*", "generated crawler_saves", "generated crawler_rows"]
 bounds = "Two torrents and up to three batches in the model, so a batch is halved once. The generated runs have batches of up to 180 torrents."
-missing = "For level 5, that function and the proof about it."
+missing = "The proof of the retry loop assumes an honest answer for the part. It does not prove which items the writer left out or which rows and jobs committed."
 change = "What the writer does after each answer of the database becomes a function without a database and without a clock, in a crate of its own."
 technique = "The answers are: saved, busy, refused, too much at once, failed for another reason, and unknown. The function says whether to try again, to halve the batch, to give up or that it is done. Aeneas translates it, and Lean proves it. **What PostgreSQL does stays at level 3**: Spock drives the real writer beside jobs that wait and run, and Ephyra compares it with Go."
 accept = "Theorems for batches of every size and answers in every order: a torrent counts as saved only after an answer that says so, one whose commit was not heard is never reported as not saved, none is forgotten when a batch is halved, and it comes to an end. The writer decides nothing by itself. `INSERT INTO queue_jobs` is left in one file of the workspace."
@@ -823,7 +823,7 @@ needs = ["[#230](https://github.com/dashed/bitmagnet/issues/230)", "[#231](https
 [guarantee.only_in]
 'INSERT INTO (public\.)?torrents\b' = ["bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs", "bitmagnet-importer/src/rows.rs"]
 # A scrape needs a `Saved`. Semguard sees to it that only a lost commit is an unknown outcome.
-'(?<!:)\bSaved\(' = ["bitmagnet-dht-crawler/src/batch_write.rs"]
+'\bSaved \{ torrents\b' = ["bitmagnet-dht-crawler/src/batch_write.rs"]
 
 [[guarantee]]
 id = "crawler-finds"
@@ -932,25 +932,54 @@ needs = ["crawler-metadata", "metadata-exchange", "[#229](https://github.com/das
 
 [[guarantee]]
 id = "torrent-two-names"
+rules = ["deletions"]
 part = "DHT crawler"
 promise = "A torrent with two info hashes is saved once, is not asked for again, and does not come back under one hash after it was blocked under the other"
-owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/save_filter.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"]
+owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/other_names.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/info_hash_triage.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/blocked_torrents.rs", "bitmagnet-rs/crates/bitmagnet-blocking/src/filter.rs"]
 spec = ["docs/dev/rust-rewrite/spec/torrent_two_names.spock"]
 programs = ["bitmagnet-dht-crawler-app"]
 levels = [1, 2, 3]
-evidence = ["model torrent_two_names::*", "driver torrent_two_names::*rust_crawler*"]
-bounds = "One or two torrents and one crawler, in the model and in the driver."
-missing = "**Before the Rust crawler goes into production:** a torrent that somebody deletes and blocks while its batch waits for the database is saved all the same, because the save asks only once, before its first try. The save has to ask in each try, inside its own transaction. Nothing for level 3. Two crawlers that save at the same time can still save a torrent under both of its hashes: the database has no rule against it, and no run tries it."
+evidence = ["model torrent_two_names::*", "driver torrent_two_names::*rust_crawler*", "test save_pg::rights::a_second_mark_needs_no_delete_right", "test save_pg::blocked::a_second_mark_waits_for_current_rows_and_filter", "test save_pg::two_names::a_second_mark_preserves_a_row_saved_after_the_lookup"]
+planted = ["planted/two-names.toml"]
+by_construction = "The stage that saves a torrent receives only DhtOtherNameMarker for its second name. Its transaction can add a missing mark after checking the filter and both rows under the exclusive filter lock. The direct deletion of rejected metadata belongs to the stage that requests it."
+bounds = "One or two torrents and one crawler in the model and driver. They treat the lookup and a second mark as one step. Separate PostgreSQL cases cover a row committed after the first lookup and changes while waiting for the filter. An independent writer can still add a row after the deciding read."
+missing = "Nothing for level 3. Two crawlers that save at the same time can still save a torrent under both of its hashes: the database has no rule against it, and no run tries it."
 change = "None."
 technique = "Spock drives the real triage, the real save and the real filter on PostgreSQL, with the model that also holds the Go crawler."
 accept = "The driver refuses the triage and the save as they were, and a save that blocks a torrent which is here."
 priority = "P1"
 target = 3
-needs = ["crawler-save", "[#230](https://github.com/dashed/bitmagnet/issues/230)"]
+needs = ["crawler-save", "deleted-while-saved"]
+[guarantee.runs]
+"test save_pg::rights::a_second_mark_needs_no_delete_right" = "PgBlockedTorrents"
+"test save_pg::blocked::a_second_mark_waits_for_current_rows_and_filter" = "PgBlockedTorrents"
+"test save_pg::two_names::a_second_mark_preserves_a_row_saved_after_the_lookup" = "PgBlockedTorrents"
 [guarantee.only_in]
-# One place asks for the other hash, and one takes out what is blocked under it.
+# One place asks for the other hash, and one blocks it.
 '\bsaved_under_other_hash\(' = ["bitmagnet-dht-crawler/src/info_hash_triage.rs", "bitmagnet-dht-crawler/src/pg_torrent_triage_lookup.rs"]
-'\.take_out\(' = ["bitmagnet-dht-crawler/src/persist_torrent_worker.rs"]
+'\bDhtOtherNameBlocker::new\(' = ["bitmagnet-dht-crawler/src/downstream_composition.rs"]
+'\bmark_if_absent\(' = ["bitmagnet-dht-crawler/src/blocked_torrents.rs", "bitmagnet-dht-crawler/src/other_names.rs"]
+
+[[guarantee]]
+id = "deleted-while-saved"
+part = "DHT crawler"
+promise = "A torrent that somebody deletes and blocks while a crawler saves it doesn't come back, and costs the others of its batch nothing"
+owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_save.rs", "bitmagnet-rs/crates/bitmagnet-blocking/src/deletion.rs", "bitmagnet-rs/crates/bitmagnet-blocking/src/filter.rs"]
+spec = ["docs/dev/rust-rewrite/spec/blocked_while_saving.spock"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [1, 2, 3]
+evidence = ["model blocked_while_saving::*", "driver blocked_while_saving::*"]
+by_construction = "One function of the crawler begins a save of torrents, and one of `bitmagnet-blocking` deletes and blocks. Each asks or looks again inside its own transaction."
+planted = ["planted/blocked-saves.toml"]
+bypasses = "Go's deletion doesn't look again, and Go's crawler asks only before it saves. Beside them a blocked torrent can come back."
+bounds = "One contested hash, two crawlers, two direct deletions and two faults in the model and driver. Each real save also has a different, uncontested torrent. The filter forgets on purpose, so a hash can leave it again after some thousand others."
+missing = "For level 4: whoever writes torrents with SQL of their own doesn't have to ask."
+change = "A value that only the question to the filter gives out, and that the save needs to commit."
+technique = "Spock drives the real writer and the real deletion on PostgreSQL, statement by statement."
+accept = "The driver refuses a save without the lock or without the question, and a deletion that doesn't look again."
+priority = "P1"
+target = 4
+needs = ["crawler-save", "blocked-stays-blocked"]
 
 [[guarantee]]
 id = "crawler-metadata"
@@ -1600,11 +1629,11 @@ owner = ["bitmagnet-rs/crates/bitmagnet-blocking/src/filter.rs", "bitmagnet-rs/c
 spec = ["docs/dev/rust-rewrite/spec/blocked_hashes.spock", "docs/dev/rust-rewrite/spec/deletion_locks.spock", "docs/dev/rust-rewrite/spec/shared_filter.spock", "docs/dev/rust-rewrite/spec/stable_filter.spock"]
 programs = ["bitmagnet-processor", "bitmagnet-dht-crawler-app", "bitmagnet-graphql"]
 levels = [1, 2, 3]
-state = "The transaction that deletes a torrent writes its hash to the filter as its last act. Nothing waits in memory."
+state = "The transaction that deletes a torrent writes its hash to the filter after taking the torrent locks. Nothing waits in memory."
 evidence = ["model blocked_hashes::*", "model deletion_locks::*", "model shared_filter::*", "driver shared_filter::*", "generated blocked_histories"]
 bypasses = "Go has a buffer of its own, and loses what is in it when it is killed."
 bounds = "The filter forgets on purpose, so a hash can leave it again after some thousand others. One or two of our processes beside one of Go, and a few hashes."
-missing = "For level 4: inside `bitmagnet-blocking`, a deletion that blocks nothing still compiles. Three functions there call the one statement, and each writes the filter afterwards. Whoever has the filter's lock can only write the filter and commit already."
+missing = "For level 4: inside `bitmagnet-blocking`, a deletion that blocks nothing still compiles. The direct request and the two paths that check their rows use the same deletion statement. A direct request also looks for concurrent saves before committing."
 change = "The statement gives back what it has deleted, as a value that only the filter takes."
 technique = "Types for the parameter."
 accept = "A deletion that doesn't block does not compile."

@@ -8,9 +8,11 @@ use std::future::Future;
 use std::str::FromStr as _;
 use std::time::{Duration, Instant};
 
-use bitmagnet_blocking::{blocked, delete_and_block, BlockError, BlockStep, Doomed};
+use bitmagnet_blocking::{
+    blocked, blocked_until_the_end, delete_and_block, BlockError, BlockStep, Doomed,
+};
 use bitmagnet_bloom::{StableBloomCodecError, StableBloomFilter, StableBloomGeometry};
-use bitmagnet_db::Reader;
+use bitmagnet_db::{OpenTransaction, Reader};
 use bitmagnet_model::InfoHash;
 use sqlx::postgres::types::Oid;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -431,6 +433,40 @@ async fn keeps_what_was_written_during_the_wait() {
                 .await
                 .expect("read");
         assert_eq!(kept, vec![vec![0xff]; bytes.len()]);
+    })
+    .await;
+}
+
+/// Several can save at once. Whoever blocks a hash waits for all of them, and whoever saves later hears of it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL"]
+async fn a_deletion_waits_for_all_who_save() {
+    with_database("saves", |pool| async move {
+        let mut saves = Vec::new();
+        for _ in 0..2 {
+            let mut save = pool.begin().await.expect("begin");
+            let open = OpenTransaction::from(&mut save);
+            let answer = blocked_until_the_end(open, &[hash(1)]).await;
+            assert_eq!(answer.expect("an answer"), [].into());
+            saves.push(save);
+        }
+        let deletion = tokio::spawn({
+            let pool = pool.clone();
+            async move { delete_and_block(&pool, Doomed::AskedFor(&[hash(1)])).await }
+        });
+        for save in saves {
+            while waiting_for_locks(&pool).await == 0 {
+                assert!(!deletion.is_finished(), "it doesn't wait");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            save.commit().await.expect("commit");
+        }
+        deletion.await.expect("a task").expect("block");
+
+        let mut save = pool.begin().await.expect("begin");
+        let open = OpenTransaction::from(&mut save);
+        let answer = blocked_until_the_end(open, &[hash(1), hash(2)]).await;
+        assert_eq!(answer.expect("an answer"), [hash(1)].into());
     })
     .await;
 }

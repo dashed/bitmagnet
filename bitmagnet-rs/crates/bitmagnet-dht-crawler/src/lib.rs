@@ -26,6 +26,7 @@ mod lookup_end;
 mod node_query;
 mod observe_info_hash;
 mod observe_only_supervisor;
+mod other_names;
 mod peer_wire_meta_info_requester;
 mod persist_source;
 mod persist_torrent;
@@ -41,7 +42,6 @@ mod rate_limited_meta_info_requester;
 mod refusals;
 mod request_meta_info;
 mod routes;
-mod save_filter;
 mod scrape;
 mod search;
 mod stage;
@@ -73,7 +73,7 @@ pub use app_config::{
     DhtCrawlerObserveOnlyAppConfig,
 };
 pub use batch_write::DhtBatchWriter;
-pub use blocked_torrents::PgBlockedTorrents;
+pub use blocked_torrents::{DhtOtherNameMarker, PgBlockedTorrents};
 pub use budget::{DhtBudgetStats, DhtHeldInfo};
 pub use course::DhtCrawlerPipelineLifecycle;
 pub use info_hash_triage::{
@@ -85,6 +85,7 @@ pub use observe_only_supervisor::{
     DhtCrawlerObserveOnlyObservabilityHandle, DhtCrawlerObserveOnlyObservabilitySnapshot,
     DhtCrawlerObserveOnlySupervisor,
 };
+pub use other_names::DhtOtherNameBlocker;
 pub use persist_source::{
     DhtPersistSourceWorker, DhtPersistSourceWorkerExit, DhtPersistSourceWorkerStats,
     DhtSourceBatchWriter,
@@ -116,7 +117,6 @@ pub use routes::{
     dht_persist_source_channel, dht_persist_torrent_channel, DhtPersistSourceRequest,
     DhtPersistTorrentInput, DhtPersistTorrentRequest,
 };
-pub use save_filter::DhtSaveFilter;
 pub use stage::DhtCrawlerStagePlaces;
 
 pub(crate) use app_config::DhtCrawlerAppProjectionError;
