@@ -59,20 +59,89 @@ func (d *sameTorrentDrive) step(action string, args []json.RawMessage) error {
 	switch action + " " + worker {
 	case "reads Go":
 		return d.goSide.poll()
-	case "writes Go":
-		return d.goSide.finish(true)
 	case "reads Rust":
 		return d.rustAnswers("poll")
-	case "writes Rust":
-		return d.rustWrites()
+	case "writes Go", "writes Rust":
+		before, err := d.associations()
+		if err != nil {
+			return err
+		}
+		if worker == "Go" {
+			return d.goWrites(before)
+		}
+
+		return d.rustWrites(before)
 	default:
 		return fmt.Errorf("unknown step %q of %q", action, worker)
 	}
 }
 
+// No other writer runs during this step. Even an update that leaves the
+// kind alone gives an association a different xmin.
+func (d *sameTorrentDrive) associations() (string, error) {
+	var versions string
+	err := d.db.Raw(
+		`SELECT coalesce(jsonb_object_agg(id, xmin::text), '{}'::jsonb)::text
+         FROM torrent_contents WHERE info_hash = decode(?, 'hex')`,
+		bothInfoHash(sameTorrent),
+	).Scan(&versions).Error
+
+	return versions, err
+}
+
+func (d *sameTorrentDrive) noWrite(before string) error {
+	after, err := d.associations()
+	if err != nil {
+		return err
+	}
+	if before != after {
+		return errors.New("a changed job wrote an association before giving way")
+	}
+
+	return nil
+}
+
+// goWrites lets Go finish. A changed input leaves the original job waiting.
+// Check the committed parent before advancing to the next eligible poll.
+func (d *sameTorrentDrive) goWrites(before string) error {
+	id, started := d.goSide.held, time.Now()
+	if err := d.goSide.finish(true); err != nil {
+		return err
+	}
+
+	var job model.QueueJob
+	if err := d.db.Where("id = ?", id).First(&job).Error; err != nil {
+		return err
+	}
+	if job.Status == model.QueueJobStatusProcessed {
+		return nil
+	}
+	if job.Status != model.QueueJobStatusPending || job.Fingerprint != id || !job.RunAfter.After(started) ||
+		job.Retries != 0 || job.RanAt.Valid || job.Error.Valid {
+		return fmt.Errorf("job %q was neither processed nor postponed intact", id)
+	}
+
+	if err := d.noWrite(before); err != nil {
+		return err
+	}
+
+	advanced := d.db.Exec(
+		"UPDATE queue_jobs SET run_after = ? WHERE id = ? AND run_after = ?",
+		time.Now().Add(-time.Second), id, job.RunAfter,
+	)
+	if advanced.Error != nil {
+		return advanced.Error
+	}
+	if advanced.RowsAffected != 1 {
+		return fmt.Errorf("could not advance job %q", id)
+	}
+
+	return nil
+}
+
 // rustWrites lets the Rust worker end its job. If the torrent was written since the worker read it,
 // the worker splits the job: it settles it, and queues a new one for the torrent.
-func (d *sameTorrentDrive) rustWrites() error {
+func (d *sameTorrentDrive) rustWrites(before string) error {
 	reply, err := d.rust.ask("finish up")
 	if err != nil {
 		return err
@@ -82,6 +151,10 @@ func (d *sameTorrentDrive) rustWrites() error {
 	case "processed":
 		return nil
 	case "split":
+		if err := d.noWrite(before); err != nil {
+			return err
+		}
+
 		return d.runsAgain(reply.Job)
 	default:
 		return fmt.Errorf("unexpected outcome %q: %s", reply.Outcome, reply.Error)

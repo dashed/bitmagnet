@@ -308,17 +308,16 @@ importer, the other workers and a user.
   | `without_a_lock_on_the_associations_a_change_is_missed` | the associations are locked, not only the torrent                          |
   | `without_for_update_a_hint_gets_in`                     | a torrent to delete is locked `FOR UPDATE`, not `FOR NO KEY UPDATE`        |
   | `without_one_snapshot_a_change_is_missed`               | the versions are read in the same snapshot as the rows that are classified |
-  | `known_limit_go_adds_an_association`                    | whoever adds an association has locked the torrent. Go's worker does not   |
+  | `known_limit_go_adds_an_association`                    | whoever adds an association must first lock the torrent                  |
 
 **Not true**, each shown by a `known_limit_` theorem:
 
-- **Go's worker can add an association to a torrent that we hold to save it.** Its insert takes only the lock of the
-  foreign key, `FOR KEY SHARE`. So the theorems need a rule for everybody else: whoever adds a row to
-  `torrent_contents` has locked the torrent, at least `FOR NO KEY UPDATE`. **That is false today.** Until Go's worker
-  is retired, a torrent that both workers classify at the same time can keep both rows, which
-  `known_limit_go_leaves_two_rows` in [`same_torrent.spock`](../docs/dev/rust-rewrite/spec/same_torrent.spock) shows
-  with the real workers. A torrent that is held to delete it is not concerned, because `FOR UPDATE` makes Go wait.
-  Among the Rust programs only `persist.rs` writes that table, and it holds the torrent, so then the rule is true.
+- **A writer that skips the torrent lock can add an association during a save.** Its foreign key takes
+  `FOR KEY SHARE`, which a save permits. Whoever adds a row to `torrent_contents` must hold the torrent
+  at least `FOR NO KEY UPDATE`. The old Go worker is the counterexample. The mixed driver in
+  [`same_torrent.spock`](../docs/dev/rust-rewrite/spec/same_torrent.spock) checks the observable result
+  when either worker reads stale input. It cannot prove the SQL locks. A deletion takes `FOR UPDATE`,
+  which also makes an insert wait.
 - A hint can get into a save. Whoever adds one asks for a job that reads it.
 - A row that refers to a torrent and was there already, such as a source, can still be written before the torrent is
   deleted.
@@ -332,7 +331,7 @@ change.
 | Of the code around it                                                    | Who holds it                                                                                                                                                                                            |
 | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | The versions come from the same snapshot as the rows that are classified | `load_writer_torrents`, in a `REPEATABLE READ` transaction. `the_version_is_that_of_the_rows_that_were_loaded` in `writer_load_pg.rs` lets somebody add an association and commit between the two reads |
-| Whoever adds an association has locked the torrent                       | Only `persist.rs`, among the Rust programs. False as long as Go's worker runs, see above                                                                                                                |
+| Whoever adds an association has locked the torrent                       | Among Rust programs, only `persist.rs` adds associations. Go's worker has to take the same lock. See above                                                                                              |
 | Fewer than 2^32 transactions begin between the read and the comparison   | Nobody, see below                                                                                                                                                                                       |
 
 | Of PostgreSQL                                                                                                                              | From                                                                                                          |
@@ -374,7 +373,7 @@ both, in any order.
 
 - **1,500 generated histories**, with three torrents and up to three open transactions beside ours. Each kind of step
   and each answer has to come up in at least one of a hundred, or the test fails. In four of ten, others may add
-  associations without a lock on the torrent, as Go does.
+  associations without a lock on the torrent, as the old Go worker did.
 - **19 fixed runs**, each with the answer that the real rule has to give. Ten are those of the theorems about weaker
   rules and known limits. In two, somebody holds the torrent `FOR SHARE`, or `FOR KEY SHARE` because of a second write.
   The other seven are for what the code must not do and no theorem says: leave something unlocked that it holds, keep a

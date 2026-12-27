@@ -1254,18 +1254,18 @@ A result is saved only for the version of the torrent that it was made from, and
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-unchanged/src/lib.rs`, `bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs`, `bitmagnet-rs/crates/bitmagnet-processor/src/persist.rs`
 - **Programs:** `bitmagnet-processor`
 - **Choke points:** `(INSERT INTO|UPDATE|DELETE FROM) (public\.)?torrent_contents\b` only in `bitmagnet-processor/src/persist.rs`
-- **Ways around it:** Go's worker, for as long as it runs. It adds a row to `torrent_contents` without a lock on the torrent, so if both workers classify a torrent at the same time, both rows can stay: `known_limit_go_leaves_two_rows` shows it with the real workers, and `known_limit_go_adds_an_association` in Lean. Two Rust workers leave one row.
+- **Ways around it:** A Go worker from before the comparison can leave an extra row. The historical control is `known_limit_two_rows_for_one_torrent`. Lean's `known_limit_go_adds_an_association` explains why the foreign key alone cannot protect a save. The mixed driver observes the results of both workers at step boundaries and cannot prove that each writer holds its locks.
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/stale_results.spock`, `docs/dev/rust-rewrite/spec/same_torrent.spock`, `bitmagnet-lean/Bitmagnet/Blocking/Versions.lean`
 - **Evidence:** `proof bitmagnet_unchanged.*`, `model stale_results::*`, `driver stale_results::*`, `model same_torrent::*`, `driver same_torrent::*`, `theorem Bitmagnet.Blocking.Versions.*`, `test bitmagnet_blocking::versions::beside_lean::*`
 - **Runs too, and counts for no level:** `test worker_pg::stale::*`, `generated versions`, `test writer_load_pg::the_version_is_that_of_the_rows_that_were_loaded`
-- **Refused:** L2: 22 in the same campaigns; L3: 7 in the same campaigns
+- **Refused:** L2: 22 in the same campaigns; L3: 8 in the same campaigns
 - **About the controls:** In the same campaigns, and bugs planted in the Rust code, one at a time and started by hand: those of [`stale-results`](spec/planted/stale-results.toml) and [`versioned-mutation`](spec/planted/versioned-mutation.toml), in `hold_unchanged` and in the loader that reads the versions
-- **Bounds:** None for the theorems, but they take it that whoever adds a row to `torrent_contents` has locked the torrent, that the versions come from the same snapshot as the rows that are classified, and that no transaction number comes back between a read and its comparison, for which 2^32 transactions would have to begin. Two workers, two torrents and up to three requests in the model. 30 histories for each setup on PostgreSQL, and 1,500 generated ones of other transactions beside `hold_unchanged`.
+- **Bounds:** None for the theorems, but they take it that whoever adds a row to `torrent_contents` has locked the torrent, that the versions come from the same snapshot as the rows that are classified, and that no transaction number comes back between a read and its comparison, for which 2^32 transactions would have to begin. Two workers, two torrents and up to three requests in the model. On PostgreSQL, 30 histories per Rust pair setup and 100 for one Go and one Rust worker on one torrent. The mixed driver advances due times. The 1,500 generated histories of other transactions beside `hold_unchanged` exercise the Rust check.
 - **Missing:** A proof about the SQL itself, and a save without a comparison that does not compile.
 - **Architecture:** None for this level. The save and the deletion share one comparison, `UnchangedTorrents`.
 - **Way to L3:** Lean proves the rule of versions for any number of writers, about a definition that is compared with the code.
-- **Done when:** `known_limit_go_leaves_two_rows` is gone from campaigns.txt, together with Go's worker. Then the theorems' assumption about writers of `torrent_contents` is true: only `persist.rs` is left, and CI looks for others.
+- **Done when:** The mixed driver must refuse each unchecked model. Once Go's worker is retired, CI must find only `persist.rs` writing `torrent_contents`.
 - **Depends on:** queue-covers-change, [#48](https://github.com/dashed/bitmagnet/issues/48), [#85](https://github.com/dashed/bitmagnet/pull/85)
 
 ### user-changes

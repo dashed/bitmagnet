@@ -662,7 +662,8 @@ model same_torrent::bug_a_change_ends_the_job                             invari
 model same_torrent::bug_one_of_them_does_not_compare                      invariant State::at_most_one_row
 model same_torrent::bug_nothing_is_ever_written                           invariant State::each_run_has_a_cause
 model same_torrent::driven                                                ok
-model same_torrent::driven_without_a_comparison                           ok
+model same_torrent::driven_with_the_old_go                                ok
+model same_torrent::driven_without_rust_comparing                         ok
 
 model stale_results::stale_results                                        ok
 model stale_results::stopped_before_it_ends                               ok
@@ -1060,6 +1061,13 @@ chart deferred_reply/bug_restarts_timer                  invariant OnlyCommitted
 chart deferred_reply/bug_no_wait                         invariant NoEarlyRun
 chart deferred_reply/bug_never_finishes                  liveness Progress
 
+chart same_torrent/both                                  ok in only 50 states
+chart same_torrent/before_go_compared                    invariant OneRow
+chart same_torrent/bug_value_only                        invariant NoStaleSave
+chart same_torrent/bug_splits_both                       invariant Settlement
+chart same_torrent/bug_reuses_answer                     invariant Current
+chart same_torrent/bug_never_finishes                    liveness BothFinish
+
 chart mixed_writes/both                                       ok in only 11 states
 chart mixed_writes/bug_no_work                                invariant EachChangeHasWork
 chart mixed_writes/bug_never_claims                           liveness BothFinish
@@ -1136,7 +1144,7 @@ driver queue_standby::bug_worker_without_a_lock                   works  diverge
 
 driver same_torrent::both_workers_on_one_torrent                  works  ok in 100 runs, 3 of 4 actions
     never State::touch: TOUCHES is 0, and stale_results has touches with real workers
-driver same_torrent::known_limit_go_leaves_two_rows                works  diverges at State::writes in rows
+driver same_torrent::go_compares                                 works  diverges at State::writes in waiting
 driver same_torrent::rust_compares                                works  diverges at State::writes in waiting
 
 driver stale_results::two_rust_workers                            works  ok in 30 runs, 9 of 14 actions
