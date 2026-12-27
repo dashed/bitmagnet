@@ -645,3 +645,13 @@ edits = [
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::only_complete_answers_choose_the_stored_names", message = "save under the selected names" },
 ]
+
+[[bugs]]
+name = "a scrape goes to the last node that named the same primary"
+file = "crates/bitmagnet-dht-crawler/src/persist_torrent.rs"
+edits = [
+  { old = "source_node_addr: request.source_node_addr,", new = "source_node_addr: requests.iter().rfind(|r| r.info_hash == primary).unwrap().source_node_addr," },
+]
+caught_by = [
+  { program = "save_pg", test = "canonical::both_orders_keep_the_rows_and_jobs_of_each_canonical_name", message = "each scrape keeps the node of the selected request" },
+]

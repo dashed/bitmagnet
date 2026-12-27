@@ -614,12 +614,12 @@ The crawler saves the files, summary, pieces and source under the chosen name of
 - **Ways around it:** none known
 - **Now:** L3.
 - **Evidence:** `test save_pg::canonical::both_orders_keep_the_rows_and_jobs_of_each_canonical_name`
-- **Refused:** 3 bugs planted in the code by [`planted/crawler-saves.toml`](spec/planted/crawler-saves.toml), when somebody starts them
+- **Refused:** 4 bugs planted in the code by [`planted/crawler-saves.toml`](spec/planted/crawler-saves.toml), when somebody starts them
 - **Bounds:** One crawler, two orders of 104 finds for 101 hybrid torrents, two files each. The last lookup key has two stored names. The lookup limit is set to 100. One worker has already read the old row.
 - **Missing:** A worker stands in for the classifier and records versions. The proof of the plan assumes a resolved lookup. This test does not cover simultaneous saves by two crawlers.
 - **Architecture:** Use the selected torrents for both the rows and the jobs.
-- **Way to L3:** A fresh PostgreSQL connection checks the committed rows and both job payloads. The old claim finishes and both new claims must read the expected versions and finish.
-- **Done when:** Skipping the last lookup, giving each torrent the first set of pieces in its statement or repeating the first torrent in the last job must fail even at the same row counts.
+- **Way to L3:** A fresh PostgreSQL connection checks the committed rows and both job payloads. The old claim finishes and both new claims must read the expected versions and finish. The scrape queue must carry each selected hash with the node that supplied it.
+- **Done when:** Skipping the last lookup, mixing up pieces, using the last sender of a repeated hash or repeating the first torrent in the last job must fail even at the same row counts.
 - **Depends on:** [#230](https://github.com/dashed/bitmagnet/issues/230), crawler-finds, crawler-save, queue-covers-change
 
 ### crawler-source-counts
