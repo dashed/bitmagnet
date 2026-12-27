@@ -574,6 +574,7 @@ into the next statement.
 | 3. What is saved has the metadata of its name, and the database has it under no other name.    | `what_is_saved_is_right`                           |
 | 4. If all metadata is right, no find is lost: it is saved, or something that stands for it is. | `nothing_is_lost`                                  |
 | 5. Each row is in one chunk, in its place, and no chunk is empty or larger than the limit.     | `each_row_is_in_one_chunk`                         |
+| 6. The chunks keep the chosen names in order with the payload of each selected occurrence.     | `selected_rows_keep_their_payloads`                |
 
 **Bounds and assumptions:**
 
@@ -585,6 +586,10 @@ into the next statement.
 - The first 20 bytes of two hashes of version 2 can be the same. Then both have the same name, and the one that came
   first is saved.
 - "Metadata of its name" compares hashes. That the hash was computed from the metadata is `crawler-metadata`.
+- `selected_rows_keep_their_payloads` composes the find and chunk decisions for a whole batch. A payload can
+  distinguish different occurrences of the same find. The caller must pass each chosen occurrence in order.
+  The theorem covers the plan before any exclusions by the writer. Making file and piece rows, binding
+  them to names, encoding job payloads and committing them need separate checks.
 - For scrapes, `keeps_the_first_scrape` uses the translated `Names::is_new`. For each 20-byte name, the selected
   observations are exactly the first matching input, if any, with its payload. The caller must pass each observation
   in order and keep both counts from the same one. Bloom filter estimates, conversion to SQL integers, binding

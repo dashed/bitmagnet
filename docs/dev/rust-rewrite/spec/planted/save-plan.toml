@@ -11,7 +11,7 @@ edits = [
   { old = "if is_another(&found.stored, &found.name) {", new = "if false && is_another(&found.stored, &found.name) {" },
 ]
 caught_by = [
-  { proof = "find_spec", loses = ["each_find_has_one_verdict", "it_follows_the_rule", "no_torrent_is_saved_twice", "what_is_saved_is_right", "nothing_is_lost"] },
+  { proof = "find_spec", loses = ["each_find_has_one_verdict", "it_follows_the_rule", "no_torrent_is_saved_twice", "what_is_saved_is_right", "nothing_is_lost", "selected_rows_keep_their_payloads"] },
   { program = "plan", test = "tests::every_small_batch_is_decided_as_with_maps", message = "left: Save right: HasAnotherName" },
 ]
 
@@ -22,7 +22,7 @@ edits = [
   { old = "                self.full.push((v2, found.name));\n", new = "" },
 ]
 caught_by = [
-  { proof = "find_spec", loses = ["each_find_has_one_verdict", "it_follows_the_rule", "no_torrent_is_saved_twice", "what_is_saved_is_right", "nothing_is_lost"] },
+  { proof = "find_spec", loses = ["each_find_has_one_verdict", "it_follows_the_rule", "no_torrent_is_saved_twice", "what_is_saved_is_right", "nothing_is_lost", "selected_rows_keep_their_payloads"] },
   { program = "plan", test = "tests::every_small_batch_is_decided_as_with_maps", message = "left: Save right: HasAnotherName" },
 ]
 
@@ -33,7 +33,7 @@ edits = [
   { old = "        if is_its_metadata {\n            Verdict::Save\n", new = "        if is_its_metadata || matches!(found.v1, None) {\n            Verdict::Save\n" },
 ]
 caught_by = [
-  { proof = "find_spec", loses = ["each_find_has_one_verdict", "it_follows_the_rule", "no_torrent_is_saved_twice", "what_is_saved_is_right", "nothing_is_lost"] },
+  { proof = "find_spec", loses = ["each_find_has_one_verdict", "it_follows_the_rule", "no_torrent_is_saved_twice", "what_is_saved_is_right", "nothing_is_lost", "selected_rows_keep_their_payloads"] },
   { program = "plan", test = "tests::every_small_batch_is_decided_as_with_maps", message = "left: Save right: WrongMetadata" },
 ]
 
@@ -44,7 +44,7 @@ edits = [
   { old = "        self.0.push(*name);\n", new = "" },
 ]
 caught_by = [
-  { proof = "is_new_spec", loses = ["each_find_has_one_verdict", "it_follows_the_rule", "no_torrent_is_saved_twice", "what_is_saved_is_right", "nothing_is_lost", "keeps_the_first_scrape"] },
+  { proof = "is_new_spec", loses = ["each_find_has_one_verdict", "it_follows_the_rule", "no_torrent_is_saved_twice", "what_is_saved_is_right", "nothing_is_lost", "keeps_the_first_scrape", "selected_rows_keep_their_payloads"] },
   { program = "plan", test = "tests::every_small_batch_is_decided_as_with_maps", message = "left: WrongMetadata right: Again" },
 ]
 
@@ -55,7 +55,7 @@ edits = [
   { old = "    while index < 32 {", new = "    while index < 20 {" },
 ]
 caught_by = [
-  { proof = "is_same_full_spec", loses = ["each_find_has_one_verdict", "it_follows_the_rule", "no_torrent_is_saved_twice", "what_is_saved_is_right", "nothing_is_lost"] },
+  { proof = "is_same_full_spec", loses = ["each_find_has_one_verdict", "it_follows_the_rule", "no_torrent_is_saved_twice", "what_is_saved_is_right", "nothing_is_lost", "selected_rows_keep_their_payloads"] },
   { program = "plan", test = "tests::every_small_batch_is_decided_as_with_maps", message = "left: HasAnotherName right: Again" },
 ]
 
@@ -66,7 +66,7 @@ edits = [
   { old = "    if first >= all {", new = "    if first >= all || (first > 0 && all - first < at_most) {" },
 ]
 caught_by = [
-  { proof = "chunk_spec", loses = ["each_row_is_in_one_chunk"] },
+  { proof = "chunk_spec", loses = ["each_row_is_in_one_chunk", "selected_rows_keep_their_payloads"] },
   { program = "plan", test = "tests::chunks_have_each_row_once_and_in_order", message = "left: None right: Some(1)" },
 ]
 
@@ -77,6 +77,6 @@ edits = [
   { old = "    } else if left < at_most {\n        left\n", new = "    } else if left <= at_most + 1 {\n        left\n" },
 ]
 caught_by = [
-  { proof = "chunk_spec", loses = ["each_row_is_in_one_chunk"] },
+  { proof = "chunk_spec", loses = ["each_row_is_in_one_chunk", "selected_rows_keep_their_payloads"] },
   { program = "plan", test = "tests::chunks_have_each_row_once_and_in_order", message = "(1..=at_most.max(1)).contains(&chunk.rows)" },
 ]

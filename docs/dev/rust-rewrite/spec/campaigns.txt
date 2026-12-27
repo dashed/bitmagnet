@@ -1692,6 +1692,7 @@ test save_pg::blocked::drive  ok
 test save_pg::blocked::the_first_attempt_sees_a_block_that_arrived_before_it_began  ok
 test save_pg::blocked::what_is_blocked_after_a_commit_without_a_reply_is_gone  ok
 test save_pg::blocked::what_is_blocked_while_its_batch_waits_is_left_out  ok
+test save_pg::canonical::both_orders_keep_the_rows_and_jobs_of_each_canonical_name  ok
 test save_pg::two_names::drive  ok
 test save_pg::two_names::the_triage_finds_the_other_hash_with_the_indexes  ok
 test save_pg::rights::a_filter_that_another_role_made_needs_a_grant       ok
@@ -2439,6 +2440,7 @@ proof bitmagnet_save_plan.it_follows_the_rule        Classical.choice, Quot.soun
 proof bitmagnet_save_plan.keeps_the_first_scrape    Classical.choice, Quot.sound, propext
 proof bitmagnet_save_plan.no_torrent_is_saved_twice  Classical.choice, Quot.sound, propext
 proof bitmagnet_save_plan.nothing_is_lost            Classical.choice, Quot.sound, propext
+proof bitmagnet_save_plan.selected_rows_keep_their_payloads  Classical.choice, Quot.sound, propext
 proof bitmagnet_save_plan.what_is_saved_is_right     Classical.choice, Quot.sound, propext
 proof bitmagnet_save_tries.a_lost_reply_costs_no_other           Classical.choice, Quot.sound, propext
 proof bitmagnet_save_tries.each_item_is_there_once               Classical.choice, Quot.sound, propext
