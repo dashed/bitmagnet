@@ -1579,6 +1579,8 @@ trace sole_settlement/commits-lost-reply::commits                            mat
 trace sole_settlement/commits-stop-at-commit::commits                        matches all 13 lines
 trace sole_settlement/commits-stop-at-insert::commits                        matches all 15 lines
 trace sole_settlement/commits-stop-in-time::commits                          matches all 13 lines
+trace sole_settlement/commits-delete-child::commits                          matches all 8 lines
+trace sole_settlement/commits-delete-parent::commits                         matches all 8 lines
 trace sole_settlement/commits-deletes-alone::commits                         matches all 5 lines
 trace sole_settlement/commits-deletes-beside-good::commits                   matches all 5 lines
 trace sole_settlement/commits-missing-parent::commits                        diverges at line 3
@@ -1614,6 +1616,10 @@ generated worker_loop             passed 60 tests, seed 20261223
 generated split_stops             passed 24 tests, seed 20261227
     reached a repeated hash gets one child; the split commits without a reply
     reached the split finishes in time; the split rolls back; three children; two children
+generated deletion_commits        passed 24 tests, seed 20261227
+    reached a hash occurs more than once; only the failed torrent gets a retry
+    reached the deletion also saves a movie; the deletion needs no movie
+    reached the deletion survives a failed settle
 generated deletes                 passed 80 tests, seed 20261223
     reached a job deletes, and classifies another torrent
     reached a job deletes, and fails for another torrent; a job only deletes
@@ -1665,6 +1671,7 @@ generated newest_pg_large         passed 12 tests, seed 20261225
 test queue_pg::rights::the_batch_worker_needs_all_its_rights_and_no_more  ok
 test queue_pg::batch_settles::a_batch_that_is_not_settled_has_added_nothing  ok
 test queue_pg::batch_settles::a_batch_whose_jobs_are_refused_has_had_a_try  ok
+test queue_pg::batch_settles::the_worker_settles_the_go_commands            ok
 test queue_pg::lost_claims::a_job_whose_claim_was_lost_pauses_and_the_next_one_runs  ok
 test queue_pg::lost_claims::each_pause_is_longer_until_the_job_is_settled  ok
 test queue_pg::lost_claims::a_job_that_a_stop_drops_does_not_pause  ok
@@ -1713,6 +1720,8 @@ test worker_pg::committed_effects::a_job_that_is_given_back_leaves_no_commit  ok
 test worker_pg::committed_effects::an_error_is_no_evidence_of_a_rollback  ok
 test worker_pg::committed_effects::a_worker_that_loses_or_misplaces_something_is_refused  ok
 test worker_pg::committed_effects::a_cut_or_malformed_run_is_told_from_a_refused_one  ok
+test worker_pg::committed_effects::a_deletion_commits_even_if_the_retry_job_does_not  ok
+test worker_pg::committed_effects::the_next_worker_finishes_what_failed_beside_a_deletion  ok
 test worker_pg::committed_effects::a_deletion_is_part_of_a_run_and_a_skipped_one_is_refused  ok
 test worker_pg::committed_effects::a_deletion_that_does_not_block_the_hash_is_refused  ok
 test worker_pg::committed_effects::a_stop_during_a_split_leaves_all_of_it_or_nothing  ok
@@ -1815,6 +1824,7 @@ test observer_pg::a_restart_waits_for_an_open_transaction                       
 test job_parity::controls::each_outcome_is_a_run_of_the_model                         ok
 test job_parity::controls::a_deletion_does_not_depend_on_its_neighbours               ok
 test job_parity::controls::broken_workers_are_rejected_for_what_they_do               ok
+test job_parity::controls::reprocess_page_jobs                                        ok
 
 test files_pg::all_searches_know_how_many_files_there_are                             ok
 test feed_parity::files::tests::only_a_saved_number_may_differ_from_go                ok
@@ -2040,6 +2050,7 @@ test bitmagnet_search_query::search::both_ways::only_the_first_way_follows_the_o
 # What one change of the web app does alone.
 test changes_pg::a_deletion_and_a_scrape_never_wait_for_each_other  ok
 test changes_pg::a_deletion_takes_the_torrents_that_were_seen_and_blocks_them  ok
+test changes_pg::a_deletion_is_rolled_back_if_the_filter_cannot_be_written  ok
 test changes_pg::a_deletion_looks_after_it_has_waited  ok
 test changes_pg::a_deletion_has_no_hint_while_it_waits_for_a_torrent  ok
 test changes_pg::a_deletion_that_meets_an_importer_of_go_starts_again  ok
