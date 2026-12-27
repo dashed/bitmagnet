@@ -4,10 +4,13 @@ public import SavePlan.Spec
 /-!
 # What a batch asks the translated code
 
-The caller loops in `persist_torrent.rs`, `persist_source.rs` and `chunks.rs` are written here by hand.
+The caller loops in `persist_torrent.rs`, `persist_torrent_worker.rs`, `persist_source.rs` and `chunks.rs`
+are written here by hand.
 
 **What this assumes of them:**
 
+- A lookup asks for distinct full hashes. Each reply row goes to the same lookup, with the position returned by
+  binary search. Only a complete reply contributes any names. The database and the search are outside the proof.
 - A scrape batch offers each hash once per occurrence to a new name table. It keeps the whole observation when the table says yes.
 - A new `Batch` gets one find after the other, each once, and what it says is done.
 - `chunks` asks for the first chunk from row 0 on, then for the one after it, until there is none. It hands on the
@@ -81,5 +84,40 @@ def selectSources {α : Type} (table : names.Names) : List (Observation α) → 
 def firstSources {α : Type} (xs : List (Observation α)) : Result (List (Observation α)) := do
   let table ← names.Names.none
   selectSources table xs
+
+/-- One row from a lookup, with the position supplied by the caller's binary search.
+An absent or wrong position is an input to the check. -/
+structure LookupRow where
+  position : Option Usize
+  full : Array U8 32#usize
+  primary : Array U8 20#usize
+
+def LookupRow.pair (r : LookupRow) : Bitmagnet.SavePlan.Full × Bitmagnet.SavePlan.Name :=
+  (bytes r.full, bytes r.primary)
+
+def LookupRow.placed (r : LookupRow) (asked : List Bitmagnet.SavePlan.Full) : Prop :=
+  match r.position with
+  | none => False
+  | some i => asked[i.val]? = some (bytes r.full)
+
+def choices (slots : stored.Lookup) : List (Bitmagnet.SavePlan.Full × Option Bitmagnet.SavePlan.Name) :=
+  slots.val.map fun p => (bytes p.1, p.2.map bytes)
+
+/-- The worker's short-circuit fold. It only reads the result after the last row. -/
+def takeRows (slots : stored.Lookup) : List LookupRow → Result (Option stored.Lookup)
+  | [] => do
+    let answer ← stored.Lookup.names slots
+    ok (some answer)
+  | row :: rest => do
+    let more ← stored.Lookup.with_row slots row.position row.full row.primary
+    match more with
+    | none => ok none
+    | some next => takeRows next rest
+
+/-- A fresh lookup for one question. With no rows the worker skips the allocation entirely.
+The resulting empty set of names to insert is the same. -/
+def resolve (asked : Slice (Array U8 32#usize)) (rows : List LookupRow) : Result (Option stored.Lookup) := do
+  let slots ← stored.Lookup.new asked
+  takeRows slots rows
 
 end bitmagnet_save_plan

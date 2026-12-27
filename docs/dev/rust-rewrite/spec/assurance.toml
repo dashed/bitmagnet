@@ -883,8 +883,8 @@ planted = ["planted/crawler-saves.toml"]
 bounds = "One crawler, two orders of 104 finds for 101 hybrid torrents, two files each. The last lookup key has two stored names. The lookup limit is set to 100. One worker has already read the old row."
 missing = "A worker stands in for the classifier and records versions. The proof of the plan assumes a resolved lookup. This test does not cover simultaneous saves by two crawlers."
 change = "Use the selected torrents for both the rows and the jobs."
-technique = "A fresh PostgreSQL connection checks the committed rows and both job payloads. The old claim finishes and both new claims must read the expected versions and finish."
-accept = "Skipping the last lookup, giving each torrent the first set of pieces in its statement or repeating the first torrent in the last job must fail even at the same row counts."
+technique = "A fresh PostgreSQL connection checks the committed rows and both job payloads. The old claim finishes and both new claims must read the expected versions and finish. The scrape queue must carry each selected hash with the node that supplied it."
+accept = "Skipping the last lookup, mixing up pieces, using the last sender of a repeated hash or repeating the first torrent in the last job must fail even at the same row counts."
 priority = "P0"
 target = 3
 needs = ["[#230](https://github.com/dashed/bitmagnet/issues/230)", "crawler-finds", "crawler-save", "queue-covers-change"]
@@ -933,16 +933,16 @@ needs = ["[#230](https://github.com/dashed/bitmagnet/issues/230)", "crawler-sour
 id = "crawler-finds"
 part = "DHT crawler"
 promise = "Of the finds of a batch, those are saved whose metadata is right and whose torrent is not saved under another name, each torrent once, and none is lost without a reason"
-owner = ["bitmagnet-rs/crates/bitmagnet-save-plan/src/lib.rs", "bitmagnet-rs/crates/bitmagnet-save-plan/src/names.rs", "bitmagnet-rs/crates/bitmagnet-save-plan/src/chunks.rs"]
+owner = ["bitmagnet-rs/crates/bitmagnet-save-plan/src/lib.rs", "bitmagnet-rs/crates/bitmagnet-save-plan/src/names.rs", "bitmagnet-rs/crates/bitmagnet-save-plan/src/chunks.rs", "bitmagnet-rs/crates/bitmagnet-save-plan/src/stored.rs"]
 spec = ["bitmagnet-proofs/SavePlan/Spec.lean"]
 programs = ["bitmagnet-dht-crawler-app"]
 levels = [1, 5]
-evidence = ["proof bitmagnet_save_plan.each_find_has_one_verdict", "proof bitmagnet_save_plan.it_follows_the_rule", "proof bitmagnet_save_plan.no_torrent_is_saved_twice", "proof bitmagnet_save_plan.what_is_saved_is_right", "proof bitmagnet_save_plan.nothing_is_lost", "proof bitmagnet_save_plan.each_row_is_in_one_chunk", "proof bitmagnet_save_plan.selected_rows_keep_their_payloads"]
+evidence = ["proof bitmagnet_save_plan.a_lookup_is_whole_and_keeps_the_least_names", "proof bitmagnet_save_plan.each_find_has_one_verdict", "proof bitmagnet_save_plan.it_follows_the_rule", "proof bitmagnet_save_plan.no_torrent_is_saved_twice", "proof bitmagnet_save_plan.what_is_saved_is_right", "proof bitmagnet_save_plan.nothing_is_lost", "proof bitmagnet_save_plan.each_row_is_in_one_chunk", "proof bitmagnet_save_plan.selected_rows_keep_their_payloads"]
 planted = ["planted/save-plan.toml"]
 controls = "CI plants bugs in the Rust code, translates it again, and Lean refuses the proofs."
 state = "CI checks theorems about the translated code, for every batch and in any order, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). They rest on Charon and Aeneas for the translation, which nothing proves."
-bounds = "At most `usize::MAX` finds or rows."
-missing = "The loops that ask the crate are written by hand in Lean: `persist_torrent.rs` shows a batch each find once, and `chunks.rs` goes through the rows. The driver of `crawler_save.spock` runs both. The handwritten caller pairs each occurrence with its own payload. File and piece projection, exclusions by the writer, job encoding and SQL commits need separate checks. Two crawlers can still save a torrent under both of its names, see torrent-two-names."
+bounds = "At most `usize::MAX` finds or rows. Each lookup asks about distinct full hashes."
+missing = "The loops that ask the crate are written by hand in Lean: `persist_torrent.rs` shows a batch each find once, and `chunks.rs` goes through the rows. The driver of `crawler_save.spock` runs both. The handwritten caller pairs each occurrence with its own payload. The lookup proof covers one reply. The worker supplies positions and passes on names only after the last row. Binary search, database answers, retries and retaining earlier pages are outside the proof. File and piece projection, exclusions by the writer, job encoding and SQL commits need separate checks. Two crawlers can still save a torrent under both of its names, see torrent-two-names."
 change = "Done: a crate of its own without dependencies."
 technique = "Aeneas translates the real code into Lean. The specification looks at all finds before, and the code only at the names and pairs that it keeps."
 accept = "Official Lean accepts the proofs in CI, the translation is made again and compared there, and each planted bug in the Rust code breaks a proof."
@@ -950,6 +950,7 @@ priority = "P1"
 target = 5
 needs = ["[#230](https://github.com/dashed/bitmagnet/issues/230)", "crawler-save"]
 [guarantee.states]
+"proof bitmagnet_save_plan.a_lookup_is_whole_and_keeps_the_least_names" = "One misplaced row rejects the entire reply. Otherwise each full hash gets exactly the least primary name returned for it, if any."
 "proof bitmagnet_save_plan.each_find_has_one_verdict" = "Each find gets exactly one verdict, and nothing panics"
 "proof bitmagnet_save_plan.it_follows_the_rule" = "The verdict is that of the written rule, which looks at all finds before"
 "proof bitmagnet_save_plan.no_torrent_is_saved_twice" = "No two finds of a batch that are saved have the same name or are the same torrent"
@@ -958,6 +959,7 @@ needs = ["[#230](https://github.com/dashed/bitmagnet/issues/230)", "crawler-save
 "proof bitmagnet_save_plan.each_row_is_in_one_chunk" = "Each row is in one chunk, in its place, and no chunk is empty or larger than the limit"
 "proof bitmagnet_save_plan.selected_rows_keep_their_payloads" = "The exact chunks keep each chosen name once in order with its own occurrence payload"
 [guarantee.only_in]
+'\bLookup::new\(' = ["bitmagnet-dht-crawler/src/persist_torrent_worker.rs"]
 '\bBatch::empty\(' = ["bitmagnet-dht-crawler/src/persist_torrent.rs"]
 
 [[guarantee]]

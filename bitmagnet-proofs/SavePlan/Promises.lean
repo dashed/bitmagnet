@@ -1,5 +1,6 @@
 module
 public import SavePlan.Proof.Batch
+public import SavePlan.Proof.Lookup
 /-!
 # What the code promises about the finds of a batch
 
@@ -149,6 +150,24 @@ theorem keeps_the_first_scrape {α : Type} (xs : List (Observation α)) (room : 
   have h := firstSources_spec xs room
   cases e : firstSources xs with
   | ret kept => rw [e] at h; exact ⟨kept, rfl, (spec_ok kept).1 h⟩
+  | vis x k => rw [e] at h; simp at h
+  | div => rw [e] at h; simp at h
+
+/-- **One wrong row costs the whole reply. Otherwise each full hash has its least name.**
+The positions are inputs, so even an incorrect search result must be refused. -/
+theorem a_lookup_is_whole_and_keeps_the_least_names (asked : Slice (Array U8 32#usize))
+    (rows : List LookupRow) (unique : (asked.val.map bytes).Nodup) :
+    ∃ r, resolve asked rows = ok r ∧
+      match r with
+      | none => ∃ bad ∈ rows, ¬ bad.placed (asked.val.map bytes)
+      | some answer => (∀ row ∈ rows, row.placed (asked.val.map bytes)) ∧
+          Bitmagnet.SavePlan.Resolves (asked.val.map bytes) (rows.map LookupRow.pair) (choices answer) := by
+  have h := resolve_spec asked rows unique
+  cases e : resolve asked rows with
+  | ret result =>
+    rw [e] at h
+    have answer := (spec_ok result).1 h
+    exact ⟨result, rfl, answer⟩
   | vis x k => rw [e] at h; simp at h
   | div => rw [e] at h; simp at h
 
