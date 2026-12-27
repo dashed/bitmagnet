@@ -15,10 +15,10 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/database/search"
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
+	"github.com/bitmagnet-io/bitmagnet/internal/queue/handler"
 	"github.com/bitmagnet-io/bitmagnet/internal/search/tantivy/pb"
 	"go.uber.org/zap"
 	"gorm.io/gen/field"
-	"gorm.io/gorm/clause"
 )
 
 // SearchIndexer is the slice of the Tantivy sidecar client the dual-write needs
@@ -143,33 +143,32 @@ func (c processor) Process(ctx context.Context, params MessageParams) error {
 
 	wg.Wait()
 
-	if len(failedHashes) > 0 {
-		if len(saves) == 0 {
-			return errors.Join(errs...)
-		}
+	// Only a saved result starts a write. Preserve the existing disposition
+	// of requests that consist entirely of failed or deleted hashes.
+	if len(saves) == 0 {
+		return errors.Join(errs...)
+	}
 
-		republishJob, republishJobErr := NewQueueJob(MessageParams{
+	payload := persistPayload{saves: saves, deleteInfoHashes: infoHashesToDelete}
+	if len(failedHashes) > 0 {
+		child, err := NewQueueJob(MessageParams{
 			InfoHashes:         failedHashes,
 			ClassifyMode:       params.ClassifyMode,
 			ClassifierWorkflow: workflowName,
 			ClassifierFlags:    params.ClassifierFlags,
 		})
-		if republishJobErr != nil {
-			return errors.Join(append(errs, republishJobErr)...)
-		}
-
-		if err := c.dao.QueueJob.WithContext(ctx).Clauses(clause.OnConflict{
-			DoNothing: true,
-		}).Create(&republishJob); err != nil {
+		if err != nil {
 			return errors.Join(append(errs, err)...)
 		}
+		payload.child = &child
 	}
 
-	if len(saves) == 0 {
-		return nil
+	err := c.persist(ctx, payload, searchResult.Versions)
+	if err != nil && !handler.ShouldDefer(err) && len(errs) > 0 {
+		return errors.Join(append(errs, err)...)
 	}
 
-	return c.persist(ctx, persistPayload{saves: saves, deleteInfoHashes: infoHashesToDelete})
+	return err
 }
 
 // A successful classification replaces associations for one torrent. Keep its
