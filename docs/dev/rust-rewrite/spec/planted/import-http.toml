@@ -52,6 +52,7 @@ edits = [
 ]
 caught_by = [
   { program = "upload", test = "imports::the_http_import_keeps_line_numbers_and_returns_a_verdict", message = "left: Some(\"import incomplete: 2 saved, 1 refused, 0 unknown\") right: Some(\"import incomplete: 1 saved, 1 refused, 0 unknown\")" },
+  { program = "upload", test = "imports::a_stop_finishes_the_group_and_names_the_next_line", message = "the resumed upload lost the later date left: [] right: [1]" },
 ]
 
 [[bugs]]

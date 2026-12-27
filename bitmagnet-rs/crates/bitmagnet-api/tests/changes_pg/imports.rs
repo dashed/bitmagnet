@@ -409,6 +409,43 @@ async fn a_stop_finishes_the_group_and_names_the_next_line() -> Result<()> {
         );
         api.ends_with(0);
         effects(pool, &[1]).await;
+
+        // Someone corrected the source after the stop. Replaying line 1 would clear its date.
+        let updated = sqlx::query(
+            "UPDATE torrents_torrent_sources SET published_at = '2026-01-02T03:04:05Z' WHERE source = 'file'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        assert_eq!(updated.rows_affected(), 1);
+
+        let (_, from) = text.trim_end().rsplit_once(' ').unwrap();
+        let Server { api, http, .. } = start(&access.reads, &access.imports);
+        let response = Client::builder()
+            .no_proxy()
+            .timeout(WITHIN)
+            .build()
+            .unwrap()
+            .post(format!("http://{http}/import"))
+            .header("X-Import-From-Line", from)
+            .body(line(1) + &line(2))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.text().await.unwrap(), "import complete\n");
+        api.terminate();
+        api.ends_with(0);
+
+        let dated: Vec<i32> = sqlx::query_scalar(
+            "SELECT get_byte(info_hash, 19) FROM torrents_torrent_sources \
+             WHERE published_at = '2026-01-02T03:04:05Z'",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(dated, [1], "the resumed upload lost the later date");
+        effects(pool, &[1, 2]).await;
     })
     .await
 }
