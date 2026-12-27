@@ -23,6 +23,7 @@ use axum::http::{header, Request, StatusCode};
 use axum::Router;
 use bitmagnet_api::{Api, Server};
 use bitmagnet_db::Reader;
+use bitmagnet_queue::{BatchPlanner, QueueStore, PROCESS_TORRENT};
 use bitmagnet_service::catalog::Catalog;
 use bitmagnet_service::health::{Health, HealthConfig};
 use bitmagnet_service::{Changes, Search};
@@ -829,6 +830,37 @@ fn requests_of_the_web_app() -> Vec<(String, String, Value)> {
     requests.collect()
 }
 
+// Follow the batch that the browser queued up to the job a worker would prepare.
+// Every selection in this fixture fits in one page.
+async fn batch_child(world: &World, request: &Value) -> (i32, Value) {
+    let payload: String = sqlx::query_scalar(
+        "SELECT payload::text FROM queue_jobs WHERE queue = 'process_torrent_batch' AND id::text = $1",
+    )
+    .bind(request["requestId"].as_str().expect("a batch ID"))
+    .fetch_one(&world.admin)
+    .await
+    .expect("the committed batch");
+
+    let mut batch = BatchPlanner::new(serde_json::from_str(&payload).expect("a batch"));
+    assert!(batch.should_query());
+    let page = QueueStore::new(world.admin.clone())
+        .select_process_torrent_batch_page(&batch.selection())
+        .await
+        .expect("the worker's page");
+    batch.add_page(&page).expect("an ordered page");
+    assert!(!batch.should_query());
+    let plan = batch.finalize().expect("a plan");
+    assert!(plan.done);
+    let [job] = &plan.jobs[..] else {
+        panic!("expected exactly one child");
+    };
+    assert_eq!(job.queue, PROCESS_TORRENT);
+    (
+        job.priority,
+        serde_json::from_str(&job.payload).expect("a child"),
+    )
+}
+
 #[tokio::test]
 #[ignore = "requires a live PostgreSQL (set BITMAGNET_PROCESSOR_TEST_DATABASE_URL)"]
 async fn the_web_app_changes_what_it_means_to() -> Result<()> {
@@ -842,7 +874,8 @@ async fn the_web_app_changes_what_it_means_to() -> Result<()> {
         let mut next = async |wanted: &str| {
             let (name, path, body) = requests.next().expect("another request");
             assert_eq!(name, wanted);
-            world.done(&path, &body).await
+            let answer = world.done(&path, &body).await;
+            (body, answer)
         };
 
         next("two torrents get two tags").await;
@@ -857,22 +890,42 @@ async fn the_web_app_changes_what_it_means_to() -> Result<()> {
         next("all that wait to be classified are forgotten").await;
         assert!(world.rows(jobs).await.is_empty());
 
-        // Each of them is a batch of its own.
-        for wanted in [
-            "all torrents are classified again",
-            "those that never were are classified",
-            "films and unknown ones are classified again",
+        // A torrent with no content row is different from one with a row of unknown type.
+        world
+            .sql(
+                "UPDATE torrents SET updated_at = created_at; \
+                 INSERT INTO torrent_contents (info_hash, content_type, created_at, updated_at) \
+                 SELECT info_hash, CASE WHEN name = 'torrent 1' THEN 'movie' END, now(), now() \
+                 FROM torrents WHERE name IN ('torrent 1', 'torrent 2')",
+            )
+            .await;
+        for (wanted, priority, child) in [
+            (
+                "all torrents are classified again",
+                4,
+                json!({"ClassifierFlags": {"apis_enabled": false}, "InfoHashes": hashes(&[1, 2, 3])}),
+            ),
+            (
+                "those that never were are classified",
+                10,
+                json!({"InfoHashes": hashes(&[3])}),
+            ),
+            (
+                "films and unknown ones are classified again",
+                10,
+                json!({"ClassifyMode": 1, "InfoHashes": hashes(&[1, 2])}),
+            ),
         ] {
-            assert_eq!(next(wanted).await, json!({ "queued": true }));
+            let (request, answer) = next(wanted).await;
+            assert_eq!(answer, json!({ "queued": true }));
+            assert_eq!(batch_child(world, &request).await, (priority, child), "{wanted}");
         }
         assert_eq!(world.rows(jobs).await, ["process_torrent_batch 3"]);
         next("all jobs are forgotten").await;
         assert!(world.rows(jobs).await.is_empty());
 
-        assert_eq!(
-            next("one torrent is deleted").await,
-            json!({ "deleted": 1 })
-        );
+        let (_, deletion) = next("one torrent is deleted").await;
+        assert_eq!(deletion, json!({ "deleted": 1 }));
         assert_eq!(world.rows(NAMES).await, ["torrent 2", "torrent 3"]);
         assert_eq!(blocked(world).await, [1]);
         assert!(requests.next().is_none(), "one that this test doesn't know");
