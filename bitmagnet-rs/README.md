@@ -8,6 +8,8 @@ The first deliverable is a **Tantivy search sidecar** exposed over gRPC, which
 also becomes the foundation for the incremental Rust port. See the full plan in
 [`docs/rust-rewrite-plan.md`](../docs/rust-rewrite-plan.md).
 
+[Import torrents from a file](import.md) with the Rust command or the HTTP API.
+
 ## Layout
 
 ```

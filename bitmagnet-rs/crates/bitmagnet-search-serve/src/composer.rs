@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use bitmagnet_model::{BlobError, BlobFile, InfoHash, Torrent};
 use bitmagnet_proto::v1::{PathCandidatesRequest, SortBy, SuggestRequest};
+use bitmagnet_search_query::one_row_for_each_torrent;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::{timeout_at, Instant};
 
@@ -21,7 +22,7 @@ use crate::answer::{Missing, PathAnswer, Reason, Trust};
 use crate::api::SearchServe;
 use crate::candidates::{CandidateSource, HealthGate};
 use crate::config::{ComposerConfig, DEFAULT_MAX_CANDIDATES, DEFAULT_MAX_DECODE_CANDIDATES};
-use crate::filters::{FileRow, FileRowSort, FileRowsResult, Filters, PathGroup};
+use crate::filters::{FileOrder, FileOrderBy, FilePage, FileRow, Filters, PathGroup, PathGroups};
 use crate::metrics::{PathsearchMetrics, PathsearchPhase, RouteResult};
 use crate::pg::{
     empty_result, Aggregations, HydrateOptions, PgSearchBackend, QueryOptions, RefineMetadata,
@@ -93,10 +94,23 @@ enum Refused {
     Failed(crate::Error),
 }
 
+impl Refused {
+    fn answer<T>(self) -> crate::Result<PathAnswer<T>> {
+        match self {
+            Self::Unsuited => Ok(PathAnswer::Unsuited),
+            Self::Declined(reason) => Ok(PathAnswer::Declined(reason)),
+            Self::Failed(error) => Err(error),
+        }
+    }
+}
+
 /// Files that match, in the order of the candidates.
+#[derive(Default)]
 struct Matching {
     files: Vec<MatchingFile>,
-    candidate_total: u64,
+    /// The index named more torrents than were read.
+    more_match: bool,
+    missing: BTreeSet<Missing>,
 }
 
 struct RefineAccum<'a> {
@@ -255,6 +269,11 @@ impl Composer {
         }
     }
 
+    /// Whether the text is long enough for the index.
+    fn eligible(&self, query: &str) -> bool {
+        query.trim().len() >= usize::try_from(self.config.min_query_length).unwrap_or(usize::MAX)
+    }
+
     fn trust(&self) -> Trust {
         self.health.as_ref().map_or(Trust::Trusted, |gate| gate())
     }
@@ -334,6 +353,14 @@ impl Composer {
         budget.try_into().unwrap_or(u32::MAX)
     }
 
+    /// How many torrents a search for files reads, whatever page it wants.
+    ///
+    /// Files are put in order after they were read. With more torrents for a later page, as Go has it,
+    /// each page would come from another list: some files would be on two pages, and some on none.
+    fn files_budget(&self) -> u32 {
+        self.decode_latency_cap().min(self.max_candidates_cap())
+    }
+
     // Bounds the refined id set fed to the decode-free facet aggregation to the
     // shallow decode ceiling. Deep pagination lets `refined` grow toward
     // `max_candidates`, but Go's facet path costs an EXPLAIN over an IN(refined)
@@ -379,12 +406,10 @@ impl Composer {
     async fn candidate_ids(
         &self,
         filters: &Filters,
-        limit: u32,
-        offset: u32,
+        budget: u32,
         sorts: Vec<SortBy>,
         deadline: Instant,
     ) -> Result<(Vec<InfoHash>, u64), Refused> {
-        let budget = self.candidate_budget(limit, offset);
         let request = PathCandidatesRequest {
             query: filters.query.clone(),
             limit: budget,
@@ -668,42 +693,41 @@ impl Composer {
     /// This is the Rust port of Go's `visitMatchingFiles`. Collapse, file rows,
     /// and typeahead all share this path so none can bypass the candidate,
     /// per-torrent, chunk, retained, concurrency, or whole-route bounds.
+    /// The files that match, of the torrents that the index names first. Those of one torrent are in the
+    /// order of their paths, as in Go.
     async fn collect_matching_files(
         &self,
         filters: &Filters,
         options: &QueryOptions,
-        limit: u32,
-        offset: u32,
-        sorts: Vec<SortBy>,
-        allow_byte_capped_prefix: bool,
     ) -> Result<Matching, Refused> {
         let predicate = filters.predicate();
         self.admit(filters, &predicate)?;
         let deadline = self.route_deadline(Instant::now());
         let (ids, candidate_total) = self
-            .candidate_ids(filters, limit, offset, sorts, deadline)
+            .candidate_ids(filters, self.files_budget(), Vec::new(), deadline)
             .await?;
         if ids.is_empty() {
             self.inc_route(RouteResult::Served);
-            return Ok(Matching {
-                files: Vec::new(),
-                candidate_total,
-            });
+            return Ok(Matching::default());
         }
 
+        let read = ids.len();
+        let more_match = candidate_total > u64::try_from(read).unwrap_or(u64::MAX);
+        let mut missing = BTreeSet::new();
         let metadata = self.refine_metadata(&ids, deadline).await?;
         let (kept, preflight_byte_capped) = self.decline_oversized(ids, &metadata);
+        if kept.len() < read {
+            missing.insert(Missing::LargeTorrents);
+        }
         if kept.is_empty() {
             if preflight_byte_capped {
                 self.record_refine_cap(RefineCap::DecodedBytes);
-                if !allow_byte_capped_prefix {
-                    return Err(self.declines(RouteResult::Fallback, Reason::CandidatesUnreadable));
-                }
             }
             self.inc_route(RouteResult::Served);
             return Ok(Matching {
                 files: Vec::new(),
-                candidate_total,
+                more_match,
+                missing,
             });
         }
         let chunks = self.chunk_by_file_budget(kept, &metadata);
@@ -714,11 +738,7 @@ impl Composer {
         let file_cap = u64::from(self.effective_file_cap());
         let mut matching = Vec::new();
         let mut retained_bytes = 0_u64;
-        let mut cap = if preflight_byte_capped {
-            RefineCap::DecodedBytes
-        } else {
-            RefineCap::None
-        };
+        let mut cap = RefineCap::None;
 
         'refine: for chunk in chunks {
             let mut chunk_decoded_bytes = 0_u64;
@@ -740,7 +760,7 @@ impl Composer {
                 }
             };
 
-            for mut item in items {
+            for mut item in one_row_for_each_torrent(items) {
                 if Instant::now() >= deadline {
                     cap = RefineCap::Deadline;
                     break 'refine;
@@ -749,7 +769,10 @@ impl Composer {
                     .bounded_files_for_refine(&item.torrent, &mut chunk_decoded_bytes)
                 {
                     Ok(Some(decoded)) => decoded,
-                    Err(RefineCap::OversizedCandidate) => continue,
+                    Err(RefineCap::OversizedCandidate) => {
+                        missing.insert(Missing::LargeTorrents);
+                        continue;
+                    }
                     Ok(None) | Err(RefineCap::None) => {
                         tracing::warn!(
                             info_hash = %item.info_hash,
@@ -764,7 +787,7 @@ impl Composer {
                         break 'refine;
                     }
                 };
-                let files = decoded.files;
+                let mut files = decoded.files;
                 let file_count = u64::try_from(files.len()).unwrap_or(u64::MAX);
                 if file_count > file_cap {
                     if let Some(metrics) = &self.metrics {
@@ -776,6 +799,7 @@ impl Composer {
                         cap = file_cap,
                         "pathsearch declining file-row candidate whose decoded file count exceeds cap"
                     );
+                    missing.insert(Missing::LargeTorrents);
                     continue;
                 }
 
@@ -784,6 +808,10 @@ impl Composer {
                 item.torrent.files_data = None;
                 item.refine_files.clear();
                 let item = Arc::new(item);
+                files.sort_unstable_by(|left, right| {
+                    let compared = left.path.cmp(&right.path);
+                    compared.then(left.index.cmp(&right.index))
+                });
                 for file in files {
                     if Instant::now() >= deadline {
                         cap = RefineCap::Deadline;
@@ -814,20 +842,16 @@ impl Composer {
             }
         }
 
-        self.capped(cap, matching.len(), retained_bytes)?;
-        if !allow_byte_capped_prefix
-            && matches!(cap, RefineCap::DecodedBytes | RefineCap::RetainedBytes)
-        {
-            tracing::warn!(
-                ?cap,
-                "pathsearch route has no estimate signal for a byte-capped prefix; declining"
-            );
-            return Err(self.declines(RouteResult::Fallback, Reason::CandidatesUnreadable));
+        if cap == RefineCap::None && preflight_byte_capped {
+            self.record_refine_cap(RefineCap::DecodedBytes);
         }
+        self.capped(cap, matching.len(), retained_bytes)?;
+        missing.extend(cap.missing());
         self.inc_route(RouteResult::Served);
         Ok(Matching {
             files: matching,
-            candidate_total,
+            more_match,
+            missing,
         })
     }
 
@@ -958,9 +982,7 @@ impl Composer {
             .await
         {
             Ok((result, missing)) => Ok(PathAnswer::Served { result, missing }),
-            Err(Refused::Unsuited) => Ok(PathAnswer::Unsuited),
-            Err(Refused::Declined(reason)) => Ok(PathAnswer::Declined(reason)),
-            Err(Refused::Failed(error)) => Err(error),
+            Err(refused) => refused.answer(),
         }
     }
 
@@ -977,7 +999,8 @@ impl Composer {
         let deadline = self.route_deadline(Instant::now());
         let (ids, candidate_total) = {
             let _candidate_ids = self.phase_timer(PathsearchPhase::CandidateIds);
-            self.candidate_ids(&filters, limit, offset, sorts, deadline)
+            let budget = self.candidate_budget(limit, offset);
+            self.candidate_ids(&filters, budget, sorts, deadline)
                 .await?
         };
         let mut missing = BTreeSet::new();
@@ -1101,43 +1124,25 @@ impl Composer {
     }
 }
 
-fn compare_matching_file(
-    left: &MatchingFile,
-    right: &MatchingFile,
-    sort: &FileRowSort,
-) -> Option<Ordering> {
-    match sort.field.to_lowercase().as_str() {
-        "size" => Some(left.file.size.cmp(&right.file.size)),
-        "path" => Some(left.file.path.cmp(&right.file.path)),
-        "extension" => Some(left.extension.cmp(&right.extension)),
-        "index" => Some(left.file.index.cmp(&right.file.index)),
-        "info_hash" | "infohash" => Some(
-            left.torrent_content
-                .info_hash
-                .cmp(&right.torrent_content.info_hash),
-        ),
-        "last_seen" | "dht_last_seen_at" | "dhtlastseenat" => Some(
-            left.torrent_content
-                .dht_last_seen_at
-                .cmp(&right.torrent_content.dht_last_seen_at),
-        ),
-        "seeders" => Some(
-            left.torrent_content
-                .torrent_content
-                .seeders
-                .cmp(&right.torrent_content.torrent_content.seeders),
-        ),
-        "published_at" => Some(
-            left.torrent_content
-                .published_at
-                .cmp(&right.torrent_content.published_at),
-        ),
-        "updated_at" => Some(
-            left.torrent_content
-                .torrent_content_updated_at
-                .cmp(&right.torrent_content.torrent_content_updated_at),
-        ),
-        _ => None,
+fn compare_matching_file(left: &MatchingFile, right: &MatchingFile, by: FileOrderBy) -> Ordering {
+    let (left_torrent, right_torrent) = (&left.torrent_content, &right.torrent_content);
+    match by {
+        FileOrderBy::Size => left.file.size.cmp(&right.file.size),
+        FileOrderBy::Path => left.file.path.cmp(&right.file.path),
+        FileOrderBy::Extension => left.extension.cmp(&right.extension),
+        FileOrderBy::Index => left.file.index.cmp(&right.file.index),
+        FileOrderBy::InfoHash => left_torrent.info_hash.cmp(&right_torrent.info_hash),
+        FileOrderBy::LastSeen => left_torrent
+            .dht_last_seen_at
+            .cmp(&right_torrent.dht_last_seen_at),
+        FileOrderBy::Seeders => left_torrent
+            .torrent_content
+            .seeders
+            .cmp(&right_torrent.torrent_content.seeders),
+        FileOrderBy::PublishedAt => left_torrent.published_at.cmp(&right_torrent.published_at),
+        FileOrderBy::UpdatedAt => left_torrent
+            .torrent_content_updated_at
+            .cmp(&right_torrent.torrent_content_updated_at),
     }
 }
 
@@ -1153,39 +1158,33 @@ fn compare_matching_file_tie(left: &MatchingFile, right: &MatchingFile) -> Order
         .then_with(|| left.file.index.cmp(&right.file.index))
 }
 
-fn sort_matching_file_rows(rows: &mut [MatchingFile], sort_by: &[FileRowSort]) {
-    let default_sort = FileRowSort {
-        field: "size".to_owned(),
+fn sort_matching_file_rows(rows: &mut [MatchingFile], order: &[FileOrder]) {
+    const LARGEST_FIRST: FileOrder = FileOrder {
+        by: FileOrderBy::Size,
         descending: true,
     };
-    let sorts = if sort_by.is_empty() {
-        std::slice::from_ref(&default_sort)
+    let order: &[FileOrder] = if order.is_empty() {
+        &[LARGEST_FIRST]
     } else {
-        sort_by
+        order
     };
-
     rows.sort_by(|left, right| {
-        for sort in sorts {
-            let Some(ordering) = compare_matching_file(left, right, sort) else {
-                continue;
-            };
-            if ordering != Ordering::Equal {
-                return if sort.descending {
-                    ordering.reverse()
-                } else {
-                    ordering
-                };
+        let compared = order.iter().map(|order| {
+            let compared = compare_matching_file(left, right, order.by);
+            if order.descending {
+                compared.reverse()
+            } else {
+                compared
             }
-        }
-        compare_matching_file_tie(left, right)
+        });
+        compared
+            .fold(Ordering::Equal, Ordering::then)
+            .then_with(|| compare_matching_file_tie(left, right))
     });
 }
 
-fn page_matching_file_rows(
-    rows: Vec<MatchingFile>,
-    offset: u32,
-    limit: u32,
-) -> (Vec<MatchingFile>, bool) {
+/// One page of `rows`, and whether there is another one.
+fn page<T>(rows: Vec<T>, offset: u32, limit: u32) -> (Vec<T>, bool) {
     let end = u64::from(offset) + u64::from(limit);
     let has_next_page = u64::try_from(rows.len()).unwrap_or(u64::MAX) > end;
     (paginate(rows, offset, limit), has_next_page)
@@ -1235,27 +1234,26 @@ impl SearchServe for Composer {
             .await
     }
 
-    async fn collapse_paths(
+    async fn path_groups(
         &self,
         filters: Filters,
         options: QueryOptions,
         limit: u32,
         offset: u32,
-        sorts: Vec<SortBy>,
-    ) -> crate::Result<(Vec<PathGroup>, bool)> {
-        let matching = match self
-            .collect_matching_files(&filters, &options, limit, offset, sorts, false)
-            .await
-        {
-            Ok(matching) => matching.files,
-            Err(Refused::Unsuited | Refused::Declined(_)) => return Ok((Vec::new(), false)),
-            Err(Refused::Failed(error)) => return Err(error),
+    ) -> crate::Result<PathAnswer<PathGroups>> {
+        let Matching {
+            files,
+            more_match,
+            missing,
+        } = match self.collect_matching_files(&filters, &options).await {
+            Ok(matching) => matching,
+            Err(refused) => return refused.answer(),
         };
 
         let mut groups = Vec::<PathGroup>::new();
         let mut group_index = HashMap::<String, usize>::new();
         let mut seen_torrent_path = HashSet::<(String, InfoHash)>::new();
-        for row in matching {
+        for row in files {
             let info_hash = row.torrent_content.info_hash;
             let path = row.file.path;
             if !seen_torrent_path.insert((path.clone(), info_hash)) {
@@ -1275,41 +1273,38 @@ impl SearchServe for Composer {
             groups[index].info_hashes.push(info_hash);
         }
 
-        Ok((paginate(groups, offset, limit), true))
+        let (groups, has_next_page) = page(groups, offset, limit);
+        Ok(PathAnswer::Served {
+            result: PathGroups {
+                groups,
+                has_next_page,
+                more_match,
+            },
+            missing,
+        })
     }
 
-    async fn search_file_rows(
+    async fn files(
         &self,
         filters: Filters,
         options: QueryOptions,
         limit: u32,
         offset: u32,
-        sort_by: Vec<FileRowSort>,
-    ) -> crate::Result<(FileRowsResult, bool)> {
+        order: Vec<FileOrder>,
+    ) -> crate::Result<PathAnswer<FilePage>> {
         let Matching {
-            files: mut matching,
-            candidate_total,
-        } = match self
-            .collect_matching_files(
-                &filters,
-                &options,
-                limit.saturating_add(1),
-                offset,
-                Vec::new(),
-                true,
-            )
-            .await
-        {
+            mut files,
+            more_match,
+            missing,
+        } = match self.collect_matching_files(&filters, &options).await {
             Ok(matching) => matching,
-            Err(Refused::Unsuited | Refused::Declined(_)) => {
-                return Ok((FileRowsResult::default(), false))
-            }
-            Err(Refused::Failed(error)) => return Err(error),
+            Err(refused) => return refused.answer(),
         };
 
-        sort_matching_file_rows(&mut matching, &sort_by);
-        let (page, has_next_page) = page_matching_file_rows(matching, offset, limit);
-        let rows = page
+        sort_matching_file_rows(&mut files, &order);
+        let total_count = u64::try_from(files.len()).unwrap_or(u64::MAX);
+        let (rows, has_next_page) = page(files, offset, limit);
+        let rows = rows
             .into_iter()
             .map(|row| FileRow {
                 info_hash: row.torrent_content.info_hash,
@@ -1321,15 +1316,17 @@ impl SearchServe for Composer {
             })
             .collect();
 
-        Ok((
-            FileRowsResult {
+        Ok(PathAnswer::Served {
+            result: FilePage {
                 rows,
-                total_count: candidate_total,
-                total_count_is_estimate: true,
+                // Go has the number of torrents here.
+                total_count,
+                total_count_is_estimate: more_match || !missing.is_empty(),
                 has_next_page,
+                more_match,
             },
-            true,
-        ))
+            missing,
+        })
     }
 
     async fn path_typeahead(
@@ -1337,23 +1334,19 @@ impl SearchServe for Composer {
         prefix: String,
         options: QueryOptions,
         limit: u32,
-    ) -> crate::Result<(Vec<String>, bool)> {
+    ) -> crate::Result<PathAnswer<Vec<String>>> {
         let filters = Filters {
             query: prefix.clone(),
             ..Filters::default()
         };
-        let matching = match self
-            .collect_matching_files(&filters, &options, limit, 0, Vec::new(), false)
-            .await
-        {
-            Ok(matching) => matching.files,
-            Err(Refused::Unsuited | Refused::Declined(_)) => return Ok((Vec::new(), false)),
-            Err(Refused::Failed(error)) => return Err(error),
+        let matching = match self.collect_matching_files(&filters, &options).await {
+            Ok(matching) => matching,
+            Err(refused) => return refused.answer(),
         };
 
         let mut buckets = Vec::<TypeaheadBucket>::new();
         let mut bucket_index = HashMap::<String, usize>::new();
-        for row in matching {
+        for row in matching.files {
             let Some(segment) = next_path_segment(&prefix, &row.file.path) else {
                 continue;
             };
@@ -1384,42 +1377,33 @@ impl SearchServe for Composer {
         });
         buckets.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
 
-        Ok((
-            buckets.into_iter().map(|bucket| bucket.text).collect(),
-            true,
-        ))
+        Ok(PathAnswer::Served {
+            result: buckets.into_iter().map(|bucket| bucket.text).collect(),
+            missing: matching.missing,
+        })
     }
 
-    async fn suggest(&self, prefix: String, limit: u32) -> crate::Result<(Vec<String>, bool)> {
-        if !self.healthy() {
-            return Ok((Vec::new(), false));
+    async fn suggest(&self, prefix: String, limit: u32) -> crate::Result<PathAnswer<Vec<String>>> {
+        if let Some(reason) = self.trust().declined() {
+            return Ok(PathAnswer::Declined(reason));
         }
         match self
             .candidates
             .suggest(SuggestRequest { prefix, limit })
             .await
         {
-            Ok(response) => Ok((
-                response
-                    .suggestions
-                    .into_iter()
-                    .map(|suggestion| suggestion.value)
-                    .collect(),
-                true,
-            )),
+            Ok(response) => {
+                let suggestions = response.suggestions.into_iter();
+                Ok(PathAnswer::Served {
+                    result: suggestions.map(|suggestion| suggestion.value).collect(),
+                    missing: BTreeSet::new(),
+                })
+            }
             Err(error) => {
                 tracing::warn!(%error, "pathsearch suggest failed; declining route");
-                Ok((Vec::new(), false))
+                Ok(PathAnswer::Declined(Reason::IndexFailed))
             }
         }
-    }
-
-    fn eligible(&self, query: &str) -> bool {
-        query.trim().len() >= usize::try_from(self.config.min_query_length).unwrap_or(usize::MAX)
-    }
-
-    fn healthy(&self) -> bool {
-        self.trust() == Trust::Trusted
     }
 
     fn typeahead_enabled(&self) -> bool {
@@ -1865,7 +1849,7 @@ mod tests {
         assert_eq!(answer, PathAnswer::Declined(reason));
     }
 
-    fn served(answer: crate::Result<PathAnswer<SearchResult>>) -> (SearchResult, Vec<Missing>) {
+    fn served<T: std::fmt::Debug>(answer: crate::Result<PathAnswer<T>>) -> (T, Vec<Missing>) {
         match answer.expect("an answer") {
             PathAnswer::Served { result, missing } => (result, missing.into_iter().collect()),
             other => panic!("not served: {other:?}"),
@@ -2527,7 +2511,7 @@ mod tests {
             Err(crate::Error::TimedOut)
         ));
         let rows = composer
-            .search_file_rows(
+            .files(
                 Filters {
                     query: "inception".to_owned(),
                     ..Filters::default()
@@ -2614,12 +2598,10 @@ mod tests {
             ..Filters::default()
         };
         let rows = composer
-            .search_file_rows(filters.clone(), query_options(), 10, 0, Vec::new())
+            .files(filters.clone(), query_options(), 10, 0, Vec::new())
             .await;
         assert!(matches!(rows, Err(crate::Error::Busy)));
-        let paths = composer
-            .collapse_paths(filters, query_options(), 10, 0, Vec::new())
-            .await;
+        let paths = composer.path_groups(filters, query_options(), 10, 0).await;
         assert!(matches!(paths, Err(crate::Error::Busy)));
         drop(held);
 
@@ -2940,8 +2922,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn file_rows_exact_refine_sort_page_and_candidate_total_match_go() {
-        let candidates = Arc::new(FakeCandidates::returning(&[id(1), id(2), id(3)], 42));
+    async fn files_are_checked_ordered_paged_and_counted() {
+        let candidates = Arc::new(FakeCandidates::returning(&[id(1), id(2), id(3)], 3));
         let pg = Arc::new(FakePg::new(
             vec![
                 item_with_files(
@@ -2952,35 +2934,36 @@ mod tests {
                         file(2, "Movies/Zeta/tiny-movie.mkv", "mkv", 100),
                     ],
                 ),
-                item_with_files(2, vec![file(0, "Movies/Other/other.mkv", "mkv", 800)]),
+                item_with_files(2, vec![file(0, "Shows/Other/other.mkv", "mkv", 800)]),
                 item_with_files(3, vec![file(0, "Movies/Alpha/movie.mkv", "", 500)]),
             ],
             HashMap::from([(id(1), 3), (id(2), 1), (id(3), 1)]),
         ));
         let composer = Composer::new(candidates.clone(), pg, config(), None);
 
-        let (result, served) = composer
-            .search_file_rows(
+        let answer = composer
+            .files(
                 Filters {
                     query: "movie".to_owned(),
                     extensions: vec!["MKV".to_owned()],
                     min_size: 200,
-                    max_size: 1_000,
+                    max_size: Some(1_000),
                 },
                 query_options(),
                 1,
                 0,
-                vec![FileRowSort {
-                    field: "path".to_owned(),
+                vec![FileOrder {
+                    by: FileOrderBy::Path,
                     descending: false,
                 }],
             )
-            .await
-            .unwrap();
+            .await;
 
-        assert!(served);
-        assert_eq!(result.total_count, 42);
-        assert!(result.total_count_is_estimate);
+        let (result, missing) = served(answer);
+        assert_eq!(missing, []);
+        assert_eq!(result.total_count, 2);
+        assert!(!result.total_count_is_estimate);
+        assert!(!result.more_match);
         assert!(result.has_next_page);
         assert_eq!(result.rows.len(), 1);
         assert_eq!(result.rows[0].info_hash, id(3));
@@ -2989,11 +2972,94 @@ mod tests {
         assert_eq!(result.rows[0].size, 500);
         assert!(result.rows[0].torrent_content.torrent.files_data.is_none());
         assert!(result.rows[0].torrent_content.refine_files.is_empty());
-        assert_eq!(candidates.requested_limit.load(Ordering::Relaxed), 8);
+        // The page has one file, and still all torrents are read that may be.
+        assert_eq!(
+            candidates.requested_limit.load(Ordering::Relaxed),
+            config().max_decode_candidates
+        );
+    }
+
+    /// Pages of files, one after the other, are the one list.
+    #[tokio::test]
+    async fn all_pages_of_files_and_paths_come_from_the_same_torrents() {
+        let numbers: Vec<u8> = (1..=9).collect();
+        let ids: Vec<_> = numbers.iter().map(|number| id(*number)).collect();
+        let torrents = numbers.iter().map(|number| {
+            // The later the index names a torrent, the larger is its file, and so it comes earlier.
+            let path = format!("movie-{number}.mkv");
+            item_with_files(*number, vec![file(0, &path, "mkv", u64::from(*number))])
+        });
+        let pg = FakePg::new(
+            torrents.collect(),
+            ids.iter().map(|hash| (*hash, 1)).collect(),
+        );
+        let mut cfg = config();
+        cfg.max_decode_candidates = 7;
+        let candidates = Arc::new(FakeCandidates::returning(&ids, 9));
+        let composer = Composer::new(candidates, Arc::new(pg), cfg, None);
+        let filters = Filters {
+            query: "movie".to_owned(),
+            ..Filters::default()
+        };
+
+        let (mut files, mut paths) = (Vec::new(), Vec::new());
+        for offset in [0, 3, 6, 9] {
+            let answer = composer.files(filters.clone(), query_options(), 3, offset, Vec::new());
+            let (page, missing) = served(answer.await);
+            assert_eq!(missing, []);
+            assert_eq!((page.total_count, page.total_count_is_estimate), (7, true));
+            assert!(page.more_match);
+            assert_eq!(page.has_next_page, offset < 6, "after {offset} files");
+            files.extend(page.rows.into_iter().map(|row| row.size));
+
+            let answer = composer.path_groups(filters.clone(), query_options(), 3, offset);
+            let (page, missing) = served(answer.await);
+            assert_eq!(missing, []);
+            assert!(page.more_match);
+            assert_eq!(page.has_next_page, offset < 6, "after {offset} paths");
+            paths.extend(page.groups.into_iter().map(|group| group.info_hashes));
+        }
+        assert_eq!(files, [7, 6, 5, 4, 3, 2, 1]);
+        let read = ids[..7].iter().map(|hash| vec![*hash]);
+        assert_eq!(paths, read.collect::<Vec<_>>());
+    }
+
+    /// It has a row for each of them, with the same files.
+    #[tokio::test]
+    async fn the_files_of_a_torrent_with_two_contents_are_there_once() {
+        let files = || {
+            vec![
+                file(0, "movie-1.mkv", "mkv", 2),
+                file(1, "movie-2.mkv", "mkv", 1),
+            ]
+        };
+        let row = |title: &str, saved| {
+            let mut row = item_with_files(1, files());
+            row.title = title.to_owned();
+            row.torrent_content_updated_at = UnixMicros(saved);
+            row
+        };
+        let rows = vec![row("first", 1), row("last", 3), row("second", 2)];
+        let pg = FakePg::new(rows, HashMap::from([(id(1), 2)]));
+        let candidates = Arc::new(FakeCandidates::returning(&[id(1)], 1));
+        let composer = Composer::new(candidates, Arc::new(pg), config(), None);
+        let filters = Filters {
+            query: "movie".to_owned(),
+            ..Filters::default()
+        };
+        let answer = composer.files(filters, query_options(), 10, 0, Vec::new());
+        let (page, _) = served(answer.await);
+        let rows: Vec<_> = page
+            .rows
+            .iter()
+            .map(|row| (row.path.as_str(), row.torrent_content.title.as_str()))
+            .collect();
+        assert_eq!(rows, [("movie-1.mkv", "last"), ("movie-2.mkv", "last")]);
+        assert_eq!(page.total_count, 2);
     }
 
     #[tokio::test]
-    async fn file_rows_default_size_and_torrent_field_sorts_are_deterministic() {
+    async fn files_have_an_order_by_themselves_and_by_their_torrents() {
         let mut missing = item_with_files(1, vec![file(0, "movie-missing.mkv", "mkv", 100)]);
         // The numbers of the sources would give the opposite order.
         missing.torrent_content.seeders = None;
@@ -3025,11 +3091,11 @@ mod tests {
             ..Filters::default()
         };
 
-        let (default, served) = composer
-            .search_file_rows(filters.clone(), query_options(), 3, 0, Vec::new())
-            .await
-            .unwrap();
-        assert!(served);
+        let (default, _) = served(
+            composer
+                .files(filters.clone(), query_options(), 3, 0, Vec::new())
+                .await,
+        );
         assert_eq!(
             default
                 .rows
@@ -3039,26 +3105,18 @@ mod tests {
             vec![id(2), id(3), id(1)]
         );
 
-        for (field, expected) in [
-            ("last_seen", vec![id(2), id(3), id(1)]),
-            ("seeders", vec![id(2), id(3), id(1)]),
-            ("published_at", vec![id(2), id(3), id(1)]),
-            ("updated_at", vec![id(1), id(3), id(2)]),
+        for (by, expected) in [
+            (FileOrderBy::LastSeen, vec![id(2), id(3), id(1)]),
+            (FileOrderBy::Seeders, vec![id(2), id(3), id(1)]),
+            (FileOrderBy::PublishedAt, vec![id(2), id(3), id(1)]),
+            (FileOrderBy::UpdatedAt, vec![id(1), id(3), id(2)]),
         ] {
-            let (result, served) = composer
-                .search_file_rows(
-                    filters.clone(),
-                    query_options(),
-                    3,
-                    0,
-                    vec![FileRowSort {
-                        field: field.to_owned(),
-                        descending: true,
-                    }],
-                )
-                .await
-                .unwrap();
-            assert!(served, "{field} route must serve");
+            let order = vec![FileOrder {
+                by,
+                descending: true,
+            }];
+            let answer = composer.files(filters.clone(), query_options(), 3, 0, order);
+            let (result, _) = served(answer.await);
             assert_eq!(
                 result
                     .rows
@@ -3066,7 +3124,7 @@ mod tests {
                     .map(|row| row.info_hash)
                     .collect::<Vec<_>>(),
                 expected,
-                "unexpected {field} ordering"
+                "ordered by {by:?}"
             );
         }
     }
@@ -3084,17 +3142,23 @@ mod tests {
                         file(2, "a/Movie.mkv", "mkv", 1),
                     ],
                 ),
-                item_with_files(2, vec![file(0, "b/movie.mkv", "mkv", 2)]),
+                item_with_files(
+                    2,
+                    vec![
+                        file(0, "c/movie.mkv", "mkv", 2),
+                        file(1, "b/movie.mkv", "mkv", 2),
+                    ],
+                ),
                 item_with_files(3, vec![file(0, "a/Movie.mkv", "mkv", 3)]),
             ],
-            HashMap::from([(id(1), 3), (id(2), 1), (id(3), 1)]),
+            HashMap::from([(id(1), 3), (id(2), 2), (id(3), 1)]),
         ));
         let mut cfg = config();
         cfg.max_chunk_torrents = 1;
         let composer = Composer::new(candidates, pg, cfg, None);
 
-        let (groups, served) = composer
-            .collapse_paths(
+        let answer = composer
+            .path_groups(
                 Filters {
                     query: "movie".to_owned(),
                     ..Filters::default()
@@ -3102,16 +3166,14 @@ mod tests {
                 query_options(),
                 10,
                 0,
-                Vec::new(),
             )
-            .await
-            .unwrap();
+            .await;
 
-        assert!(served);
-        assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0].path, "a/Movie.mkv");
+        let (PathGroups { groups, .. }, missing) = served(answer);
+        assert_eq!(missing, []);
+        let paths: Vec<_> = groups.iter().map(|group| group.path.as_str()).collect();
+        assert_eq!(paths, ["a/Movie.mkv", "b/movie.mkv", "c/movie.mkv"]);
         assert_eq!(groups[0].info_hashes, vec![id(1), id(3)]);
-        assert_eq!(groups[1].path, "b/movie.mkv");
         assert_eq!(groups[1].info_hashes, vec![id(2)]);
     }
 
@@ -3134,13 +3196,14 @@ mod tests {
         ));
         let composer = Composer::new(candidates, pg, config(), None);
 
-        let (suggestions, served) = composer
+        let answer = composer
             .path_typeahead("Movies/I".to_owned(), query_options(), 2)
-            .await
-            .unwrap();
+            .await;
 
-        assert!(served);
-        assert_eq!(suggestions, vec!["Inception", "Interstellar"]);
+        let (suggestions, missing) = served(answer);
+        assert_eq!(missing, []);
+        // Capital letters come first.
+        assert_eq!(suggestions, vec!["INCEPTION", "Interstellar"]);
         assert_eq!(
             next_path_segment("Movies/", "Movies/Inception/movie.mkv"),
             Some("Inception".to_owned())
@@ -3166,8 +3229,8 @@ mod tests {
         let composer =
             Composer::new(candidates, pg.clone(), cfg, None).with_metrics(Arc::clone(&metrics));
 
-        let (result, served) = composer
-            .search_file_rows(
+        let answer = composer
+            .files(
                 Filters {
                     query: "inception".to_owned(),
                     ..Filters::default()
@@ -3177,10 +3240,10 @@ mod tests {
                 0,
                 Vec::new(),
             )
-            .await
-            .unwrap();
+            .await;
 
-        assert!(served);
+        let (result, missing) = served(answer);
+        assert_eq!(missing, [Missing::Memory]);
         assert_eq!(result.rows.len(), 5);
         assert!(result.total_count_is_estimate);
         let hydrate_calls = pg
@@ -3197,7 +3260,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn c4_byte_cap_is_estimated_for_file_rows_but_declined_elsewhere() {
+    async fn each_answer_says_that_there_was_no_memory_for_all() {
         let candidates = Arc::new(FakeCandidates::returning(&[id(1)], 1));
         let pg = Arc::new(FakePg::new(
             vec![item_with_files(
@@ -3215,31 +3278,24 @@ mod tests {
             ..Filters::default()
         };
 
-        let (file_rows, served) = composer
-            .search_file_rows(filters.clone(), query_options(), 10, 0, Vec::new())
-            .await
-            .unwrap();
-        assert!(served);
-        assert!(file_rows.rows.is_empty());
-        assert!(file_rows.total_count_is_estimate);
+        let answer = composer.files(filters.clone(), query_options(), 10, 0, Vec::new());
+        let (files, missing) = served(answer.await);
+        assert_eq!(missing, [Missing::Memory]);
+        assert!(files.rows.is_empty());
+        assert!(files.total_count_is_estimate);
 
-        let (groups, served) = composer
-            .collapse_paths(filters, query_options(), 10, 0, Vec::new())
-            .await
-            .unwrap();
-        assert!(!served);
-        assert!(groups.is_empty());
+        let answer = composer.path_groups(filters, query_options(), 10, 0);
+        let (paths, missing) = served(answer.await);
+        assert_eq!(missing, [Missing::Memory]);
+        assert_eq!(paths, PathGroups::default());
 
-        let (suggestions, served) = composer
-            .path_typeahead("inception".to_owned(), query_options(), 10)
-            .await
-            .unwrap();
-        assert!(!served);
+        let answer = composer.path_typeahead("inception".to_owned(), query_options(), 10);
+        let (suggestions, missing) = served(answer.await);
+        assert_eq!(missing, [Missing::Memory]);
         assert!(suggestions.is_empty());
 
         assert_eq!(metrics.retained_capped_count(), 3);
-        assert_eq!(metrics.route_count(RouteResult::Served), 1);
-        assert_eq!(metrics.route_count(RouteResult::Fallback), 2);
+        assert_eq!(metrics.route_count(RouteResult::Served), 3);
     }
 
     #[tokio::test(start_paused = true)]
@@ -3258,8 +3314,8 @@ mod tests {
         let composer = Composer::new(candidates, Arc::new(fake_pg), cfg, None)
             .with_metrics(Arc::clone(&metrics));
 
-        let (result, served) = composer
-            .search_file_rows(
+        let answer = composer
+            .files(
                 Filters {
                     query: "inception".to_owned(),
                     ..Filters::default()
@@ -3269,9 +3325,9 @@ mod tests {
                 0,
                 Vec::new(),
             )
-            .await
-            .unwrap();
-        assert!(served);
+            .await;
+        let (result, missing) = served(answer);
+        assert_eq!(missing, [Missing::Time]);
         assert_eq!(result.rows.len(), 1);
         assert_eq!(result.rows[0].info_hash, id(1));
         assert_eq!(metrics.deadline_capped_count(), 1);
@@ -3287,10 +3343,12 @@ mod tests {
             config(),
             None,
         );
-        let (_, served) = composer
+        let answer = composer
             .path_typeahead("inception".to_owned(), query_options(), 10)
-            .await
-            .unwrap();
-        assert!(!served);
+            .await;
+        assert_eq!(
+            answer.expect("no error"),
+            PathAnswer::Declined(Reason::IndexFailed)
+        );
     }
 }

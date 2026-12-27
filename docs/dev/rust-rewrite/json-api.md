@@ -4,10 +4,11 @@ The Rust port has no GraphQL in the end (#35, #36, #44). It answers the React ap
 HTTP, with one endpoint for each thing the app does. Go keeps `/graphql` until Go is retired, and
 stays the reference for what an answer contains.
 
-The API is `bitmagnet-rs/crates/bitmagnet-api`. It answers `Version`, `TorrentContentSearch`,
-`TorrentDetail`, `TorrentFiles`, `TorrentSuggestTags`, `QueueJobs` and `HealthCheck` so far. It has no
-image, and no user: the React app still sends GraphQL. The tables below were read from the code at
-`62570c98`.
+`bitmagnet-api` has a [Dockerfile](../../../bitmagnet-rs/docker/Dockerfile.api) and an
+[OpenAPI description](../../../bitmagnet-rs/crates/bitmagnet-api/openapi.json) that includes the
+[upload stream](#importing-a-file). React
+[chooses a backend for each operation](../../../webui-react/src/api/choose.ts). The tables below
+describe the GraphQL callers at `62570c98`.
 
 ## What the React app reads
 
@@ -20,8 +21,8 @@ The 12 queries are in `webui-react/src/graphql/operations/`. The Rust files are 
 | `TorrentDetail`        | torrent page, for one info hash                  | the same search, by info hash, always from PostgreSQL. Four fields of `content` stay empty, see below. The JSON API: `catalog/detail.rs` | `POST /api/torrents/detail`                                  |
 | `TorrentFiles`         | torrent page, for one info hash                  | `catalog/stored_files.rs` in `bitmagnet-service`, for both APIs                                                                          | `POST /api/torrents/files`                                   |
 | `TorrentSuggestTags`   | tag editor                                       | `catalog.rs` in `bitmagnet-service`, for both APIs, at most 10                                                                           | `POST /api/torrents/tags/suggest`                            |
-| `TorrentMetrics`       | dashboard                                        | `schema/metrics.rs` and `schema/torrent_sources.rs`, PostgreSQL                                                                          | `GET /api/torrents/metrics`                                  |
-| `QueueMetrics`         | dashboard, queue page                            | `schema/metrics.rs`, PostgreSQL                                                                                                          | `GET /api/queue/metrics`                                     |
+| `TorrentMetrics` | dashboard | `catalog/metrics.rs` in `bitmagnet-service`, for both APIs | `POST /api/torrents/metrics` |
+| `QueueMetrics` | dashboard, queue page | the same | `POST /api/queue/metrics` |
 | `QueueJobs` | dashboard, queue page | `catalog/queue_jobs.rs` in `bitmagnet-service`, for both APIs | `POST /api/queue/jobs` |
 | `FileSearch`           | search page, "files" mode                        | `schema/search_resolvers.rs`: the path index, or the `filesearch` service                                                                | `POST /api/files/search`                                     |
 | `PathTypeahead`        | search page, "paths" mode                        | `schema/search_resolvers.rs`: suggest, the path index, or the `filesearch` service, in this order                                        | `GET /api/paths`                                             |
@@ -72,9 +73,9 @@ does not know is possible.
 "search torrents", which owns the time limit, the choice between the backends, and the report of what
 is missing. `bitmagnet-api` and `bitmagnet-graphql` only translate for it.
 
-Every endpoint goes through one function (`endpoint.rs`): read the request, call the service within
-the time limit, and answer. An endpoint says only its path, its request, its answer and what to call.
-So none can forget a limit, or have errors of its own.
+Every endpoint goes through the origin check and measurement in `endpoint.rs`. For an ordinary JSON
+request, one function reads the body, calls the service within the time limit and answers. The upload
+at `/import` reads a stream and has a limit per line and per wait for input.
 
 A request that makes no sense is refused with status 400 and the name of the field: an unknown field
 or value, a text that is empty or too long, more than 100 values in a list, a page after 10,000, a
@@ -94,6 +95,11 @@ size range that ends before it starts. Each error has the same form:
 `temporary` says whether the same request can work a little later. What PostgreSQL said is only in the
 log.
 
+If a request fails because no database connection became available in time, the API returns
+503 `unavailable` with `temporary: true` and a `Retry-After` header. The client can retry the same
+request. A statement that takes too long still gives 504 `timed_out`. A lost reply to a commit
+still gives 504 `outcome_unknown` because the change may already have taken effect.
+
 `openapi.json` in the crate describes all of it. It is made from the Rust types, and a test fails if
 it is not up to date, or if a list, text or number of a request has no bound:
 
@@ -112,13 +118,61 @@ client that did not wait for its answer.
 The login of the web app is a cookie, which a browser adds to a request from any page. So the function that
 all requests go through also looks who asks:
 
-- What is in a body needs `Content-Type: application/json`. No form can send that.
+- The JSON endpoints under `/api/` need `Content-Type: application/json` for their bodies. No form can send that.
 - If there is an `Origin`, it has to name the host that the request is for. Otherwise the error is
   `foreign_page`, for every endpoint and before anything of the request is read. A browser sends `Origin`
   with every POST. A program sends none, and is let through.
 
 This needs a proxy that leaves `Host` as it was. A server that people reach without a login has no
 protection from it: a page can give its own name the address of the server, and then the two agree.
+
+## Serving the React app during the move from Go
+
+By default the API serves no web app. To serve React at `/app` on its existing listener, set
+`BITMAGNET_API_REACT_DIR` to a trusted, read-only copy of `webui-react/dist` from `pnpm build`.
+The API image does not include that directory. The server reads it once during startup. Changing
+the files or the selection takes a restart.
+
+Use the whole build, including lazy chunks. The snapshot takes up to 256 regular, nonempty files
+and 16 MiB in total before compression. It expects `index.html` and a flat `assets` directory of
+JavaScript and CSS. An unreadable or unsupported build prevents startup. Check that the files
+belong to the same build before attaching them.
+
+Keep Go under the same host for `/`, `/webui` and `/graphql`. The built page asks Go by default.
+With `WEBUI_JSON_OPERATIONS` it selects individual operations as described in the
+[React app guide](../../../webui-react/README.md#which-api-the-app-uses). The list alone never
+mounts the app. A name the browser does not know selects nothing and gives a console warning.
+To return to Go, serve its app again and keep assets for open tabs available while they reload.
+Remove the directory setting and restart the API to withdraw its copy.
+
+## Importing a file
+
+See [Import torrents with Rust](../../../bitmagnet-rs/import.md) for a sample file, commands and recovery steps.
+
+`POST /import` takes one JSON object per line, as does `bitmagnet-import save`. Existing senders can
+keep their content type. A line has at most 64 KiB. An upload can be much larger than the 256 KiB
+allowed for a single JSON request. `BITMAGNET_API_TIME_LIMIT` limits the wait for more input. A pause of
+half a second saves a group even when it has fewer than 100 lines.
+
+Only a server configured with a separate `BITMAGNET_API_IMPORT_POSTGRES_DSN` accepts imports.
+Otherwise it answers 403 `read_only`, even with the web app's changes enabled. The origin check runs
+first. An invalid header gives 400. Each server takes one upload at a time and answers 503 `busy` until
+both the writer and its answer are done. The API does not provide a login. Keep access restricted.
+
+`X-Import-Id` names the import. Its default is the number of seconds since 1970.
+`X-Import-From-Line` is a positive line number, by default 1. Send each header at most once.
+`BITMAGNET_API_IMPORT_NAMES` limits the number of refusals named. `BITMAGNET_API_IMPORT_GIVES_UP_AFTER`
+ends a file that starts with that many refusals. Both default to 1,000.
+
+Once admitted, an upload gets HTTP 200 and lines of text. Only a final `import complete` means success.
+An incomplete answer reports saved, refused and unknown lines, and the first line to resume from when
+there is one. A missing final line leaves the result uncertain too. If the upload ends abruptly, the
+importer finishes its accepted group and leaves out any unfinished line. A clean end includes a final
+line without a newline. A slow reader that fills the progress buffer stops intake. Space for the final
+answer is separate. A missing reply to a commit stays unknown. The server never retries it blindly.
+
+[The upload tests](spec/README.md#an-http-upload) check the final answer and use a separate
+connection to see what PostgreSQL saved.
 
 ## What is known about one torrent
 
@@ -179,6 +233,32 @@ but for this, which is meant:
 A job that has not run counts as the latest if the list is ordered by `ranAt`, in Go too. This read
 changes nothing, so there is no Spock model of it.
 
+## How many jobs and torrents there were
+
+`Catalog::job_metrics` and `Catalog::torrent_metrics` count by minute, hour or day. A bucket is named by
+its first moment, and a day begins at midnight UTC. A bucket in which nothing happened is not in the
+answer. An answer that would have more than 50,000 buckets is refused, since a part of it would look like
+all of it. The answer about torrents also lists every source, as the dashboard shows both together.
+
+`go_parity/metrics.rs` compares the answers with Go's. They are equal but for the form of one value: how
+long jobs waited is a number of seconds (`waitedSeconds`), where Go writes `PT1M11.5S`.
+
+The time of a job is when it ran, or when it was made if it is `pending`. With a start or an end, Go
+used to count jobs of any time, queue and status, because its conditions with `OR` had no parentheses.
+That is repaired in Go too.
+
+**Torrents are counted for eight days at once at the most.** This differs from Go, which counts them from
+the beginning if a request has no start time. Each torrent of that time is read, so on a large database all
+of them would take longer than a request may, and every such request would end without an answer. The API
+refuses it at once and says why. The longest time that the dashboard needs is a week. To count all of them,
+the database would have to keep a number for each day.
+
+One request at a time counts torrents, as PostgreSQL can work on a week for seconds. Another one waits for a
+quarter of the time limit, and then gets `busy`. A count whose request has ended keeps its turn until
+PostgreSQL has finished, so asking again and again does not start several.
+
+These reads change nothing, so there is no Spock model of them.
+
 ## What a server says about its health
 
 `Health` in `bitmagnet-service` asks PostgreSQL every 30 seconds, and gives it 5 seconds for an answer.
@@ -224,11 +304,14 @@ only then has an answer. So:
   three of them. A deletion has `createdAt`. A reprocess finds the job that waits already. If the job has run in the meantime, the torrent
   is classified once more, with the same result. And for the job that goes through many torrents the
   client makes an ID, `requestId`, which becomes the ID of the job.
-- A change locks its torrents, in the order of their hashes, before it writes anything of theirs. Whoever
-  writes tags has the torrent alone. So no two changes wait for each other's rows, and none waits like that
-  for a deletion by the worker.
-- If PostgreSQL ends a change all the same, because it and another transaction wait for each other, it starts
-  again, within the same time limit.
+- A change waits for its locks in the order that all our transactions have, and one that doesn't is not
+  compiled (`bitmagnet_db::Write`). First come its torrents, in the order of their hashes, and whoever writes
+  tags or deletes has them alone. So no two of our transactions wait for each other in a circle.
+- Go's transactions have orders of their own. If PostgreSQL ends a change because it and another one wait for
+  each other, it starts again after a short, random pause, within the same time limit. So it does if a crawler
+  is writing the seeders of a torrent to delete: a deletion waits for none of those rows.
+  `bitmagnet_changes_started_again_total` counts both. Its `circle` has to stay at 0 once Go writes nothing
+  any more.
 
 A server changes something only if `BITMAGNET_API_CHANGES_POSTGRES_DSN` names a role for it. That role
 needs the rights in `testdata/roles/api_changes.sql`, and the tests run with these and no others. The
@@ -263,7 +346,7 @@ has made it, such as Go's, this one needs `SELECT` and `UPDATE` on that object t
 ## How a torrent search picks its backend
 
 `spec/search_route.spock` has this as a model, and its
-[driver](spec/README.md#driving-the-real-torrent-search) compares the code with it. The JSON API says
+[driver](spec/README.md#driving-the-real-searches-for-torrents-and-files) compares the code with it. The JSON API says
 where an answer came from. The Rust GraphQL server uses the same search, and leaves that out.
 
 The path index finds torrents by the files in them. It names candidates, and the search reads their
@@ -344,7 +427,8 @@ same conditions, the same order and the same window, so they find the same page.
 - **Pages have connections of their own** (`SEARCH_PAGE_CONNECTIONS`, 6), so no page waits for
   another search that counts. One of the six is for second statements, so five pages are looked for at
   once. More searches wait for their turn, which counts for their time limit. If several pages take
-  long, their second statements run one after the other.
+  long, their second statements run one after the other. A page of the index of files takes one of
+  these connections as well, to read its torrents.
 - `bitmagnet_search_slow_pages_total` counts the pages that took longer, by what became of the second
   statement: `won`, `lost`, `not_started` or `no_answer`.
 
@@ -355,6 +439,38 @@ the other role.
 Go starts up to three statements for a page: the plain one, after a quarter of a second the same
 without sequential scans, and for some searches at once one that collects all hits first. That one gives
 up if there are 50,000 or more, and ours has no such bound. Go has no bound for all searches together.
+
+## Files, and the paths that they have
+
+`POST /api/files/search`, `/api/files/paths/search` and `/api/files/paths/suggest` ask the path index
+first, by the same rules as a search for torrents (`first_the_path_index` in `bitmagnet-service`). The
+same model and the same driver cover them. What differs is who stands in:
+
+- **For files, the index of files does** (`backend: "file_index"`). It names files, and PostgreSQL reads
+  their torrents. It knows the orders by size and path, but nothing about the torrent. So a search that
+  is ordered by the seeders fails with `unavailable` when the path index does not answer.
+- **For paths and suggestions, nobody does.** They fail in the same way.
+- **Nobody asks the index of files how far behind it is.** A new file can be missing there, and the
+  answer does not say so.
+
+**The pages end, and the answer says so.** The index of files gives the first 500 files of a search, and
+the path index names a limited number of torrents. Go offers a next page after the 500th file, and then
+refuses it. Here `hasNextPage` is `false` on the last page that can be shown, and `moreMatch` is `true`
+if more files match. Only a search for less finds those, for example with a filter. If `total` is an
+estimate, only the last page that can be shown says that more match, because an estimate can be too high.
+
+Other differences from Go, all of them meant:
+
+- **Every page looks at the same torrents.** Go looks at more torrents for a later page and then sorts
+  their files, so a file can be on two pages or on none.
+- **`total` counts files.** For an answer of the path index, Go gives the number of torrents that it
+  named. Here it is the number of matching files in the torrents that were read, and an estimate if any
+  torrent was left out. Go also hides that the index of files only estimated a count.
+- **A file whose torrent is gone is left out,** so a page can have fewer files than `limit`. In Go the
+  whole page is an error.
+- **A size of at most 0 finds empty files.** Go takes it for no limit.
+- **What there was no memory for is said** (`memory` in `incomplete`). Go gives up on the path index then.
+- **A time limit is `timed_out`,** also that of the index of files. Go calls it a failure like any other.
 
 ## Torrents with an equal value are in the order of their `id`
 

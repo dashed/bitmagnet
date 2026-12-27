@@ -15,11 +15,11 @@ use crate::generation::LoadedGeneration;
 use crate::query::{CountQuery, FileQuery, Filters, Sort, SortDir, SortField};
 
 pub const DEFAULT_REPS: usize = 5;
-pub const DEFAULT_LIMIT: u32 = 100;
-pub const DEFAULT_PREVIEW_LIMIT: u32 = 5;
-pub const DEFAULT_SAMPLE_INFO_HASHES: usize = 8;
-pub const DEFAULT_DEADLINE_SECS: u64 = 60;
-pub const DEFAULT_EXTENSIONS: &[&str] = &["mkv", "mp4", "srt", "avi", "m4v"];
+const DEFAULT_LIMIT: u32 = 100;
+const DEFAULT_PREVIEW_LIMIT: u32 = 5;
+const DEFAULT_SAMPLE_INFO_HASHES: usize = 8;
+const DEFAULT_DEADLINE_SECS: u64 = 60;
+const DEFAULT_EXTENSIONS: &[&str] = &["mkv", "mp4", "srt", "avi", "m4v"];
 
 /// One stable battery case.
 #[derive(Debug, Clone)]
@@ -58,7 +58,7 @@ pub enum CompareMode {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value")]
-pub enum Cell {
+enum Cell {
     Null,
     Text(String),
     U64(u64),
@@ -66,12 +66,12 @@ pub enum Cell {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Row(pub Vec<Cell>);
+struct Row(Vec<Cell>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompareOutcome {
-    pub equal: bool,
-    pub first_divergence: Option<String>,
+struct CompareOutcome {
+    equal: bool,
+    first_divergence: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -253,7 +253,7 @@ fn file_query(filters: Filters, sort: Sort, collapse_to_torrent: bool) -> FileQu
 }
 
 pub fn validate_generation_artifacts(gen: &LoadedGeneration) -> Result<()> {
-    for (idx, layer) in gen.layers.layers.iter().enumerate() {
+    for (idx, layer) in gen.layers.iter().enumerate() {
         validate_artifact(idx, "fact", &layer.fact)?;
         validate_artifact(idx, "agg_torrent_ext", &layer.agg_torrent_ext)?;
         if let Some(tombstones) = &layer.tombstones {
@@ -289,7 +289,7 @@ pub fn run_battery_pair<E: Engine>(
         .collect()
 }
 
-pub fn run_case_pair<E: Engine>(
+fn run_case_pair<E: Engine>(
     engine: &E,
     gen_a: &LoadedGeneration,
     gen_b: &LoadedGeneration,
@@ -474,7 +474,7 @@ fn optional_text(value: Option<String>) -> Cell {
     value.map_or(Cell::Null, Cell::Text)
 }
 
-pub fn compare_rows(a: &[Row], b: &[Row], mode: CompareMode) -> CompareOutcome {
+fn compare_rows(a: &[Row], b: &[Row], mode: CompareMode) -> CompareOutcome {
     match mode {
         CompareMode::Exact => compare_exact(a, b),
         CompareMode::Multiset => compare_multiset(a, b, "rows"),
@@ -482,7 +482,7 @@ pub fn compare_rows(a: &[Row], b: &[Row], mode: CompareMode) -> CompareOutcome {
     }
 }
 
-pub fn compare_tie_aware(a: &[Row], b: &[Row], sort_column: usize) -> CompareOutcome {
+fn compare_tie_aware(a: &[Row], b: &[Row], sort_column: usize) -> CompareOutcome {
     if a.len() != b.len() {
         return divergence(format!("row count differs: a={} b={}", a.len(), b.len()));
     }

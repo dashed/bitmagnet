@@ -7,13 +7,15 @@
 //! the claim and the settle of each `process_torrent` job, by `QueueStore`.
 //! What stands in: the handler of a `process_torrent` job only reads its
 //! torrents, and the driver decides which job is due, so that the worker takes
-//! the one that spock named.
+//! the one that spock named. For the same reason, a trigger puts off the job for
+//! the next chunk, which would be due as soon as it is committed.
 //!
 //! The worker has the rights that it has in a deployment, and no others
 //! (`testdata/roles/process_torrent_batch.sql`).
 //!
-//! The worker is stopped between its insert and its settle by a trigger in the
-//! test database, which waits for a lock that the driver holds.
+//! A trigger in the test database stops the worker after its insert and before its
+//! settle, at a lock that the driver holds. The driver kills it there, and then
+//! nothing of it may be left, or lets it go on.
 //!
 //! Every reply is read back from the database. The driver keeps no copy of the
 //! model's state; it counts only the kills and the failures it caused.
@@ -167,6 +169,14 @@ impl Worker {
              CREATE TRIGGER drive_barrier BEFORE UPDATE ON public.queue_jobs FOR EACH ROW \
                WHEN (NEW.status = 'processed' AND OLD.queue = '{PROCESS_TORRENT_BATCH}') \
                EXECUTE FUNCTION public.drive_barrier(); \
+             CREATE FUNCTION public.drive_later() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               NEW.run_after := pg_catalog.clock_timestamp() + interval '1 day'; \
+               RETURN NEW; \
+             END $$; \
+             CREATE TRIGGER drive_later BEFORE INSERT ON public.queue_jobs FOR EACH ROW \
+               WHEN (NEW.queue = '{PROCESS_TORRENT_BATCH}') \
+               EXECUTE FUNCTION public.drive_later(); \
              CREATE FUNCTION public.drive_fault() RETURNS trigger LANGUAGE plpgsql AS $$ \
              BEGIN \
                IF EXISTS (SELECT FROM public.drive_fault) THEN \
@@ -215,7 +225,7 @@ impl Drive for Worker {
         if !self.locked(PROCESS_TORRENT_BATCH).await?.is_empty() {
             self.kill().await?;
         }
-        sqlx::raw_sql("TRUNCATE queue_jobs, torrents CASCADE")
+        sqlx::raw_sql("TRUNCATE queue_jobs, queue_job_starts, torrents CASCADE")
             .execute(&self.pool)
             .await?;
         for torrent in 1..=TORRENTS {
@@ -246,8 +256,7 @@ impl Drive for Worker {
             "start" => self.start(args[0].as_str().context("a batch")?).await?,
             "run" => self.run(row()?).await?,
             "fail" => self.fail(row()?).await?,
-            "settle" => self.settle().await?,
-            "crash" => self.crash().await?,
+            "kill" => self.crash(row()?).await?,
             "begin" => self.begin(serde_json::from_value(args[0].clone())?).await?,
             "finish" => {
                 self.finish(serde_json::from_value(args[0].clone())?)
@@ -294,18 +303,7 @@ impl Drive for Worker {
         let locked = self.locked(PROCESS_TORRENT).await?;
         let running = locked.iter().map(page_job).collect::<Result<Vec<_>>>()?;
 
-        let phase = if self.at_barrier().await? {
-            let claimed = self.locked(PROCESS_TORRENT_BATCH).await?;
-            let [job] = claimed.as_slice() else {
-                bail!(
-                    "the worker waits to settle, with {} jobs claimed",
-                    claimed.len()
-                );
-            };
-            json!({ "Inserted": { "row": row_of(&job.payload)? } })
-        } else {
-            json!("Idle")
-        };
+        ensure!(!self.at_barrier().await?, "the worker waits to settle");
         let unread: Vec<_> = self
             .requested
             .iter()
@@ -327,7 +325,8 @@ impl Drive for Worker {
             "unread": unread,
             "started": started,
             "failed": failed,
-            "phase": phase,
+            // Nobody sees a batch job between its insert and its settle.
+            "phase": "Idle",
             "crashes": self.kills,
             "failures": self.failures,
         }))
@@ -361,9 +360,6 @@ impl Worker {
     /// Lets the worker claim this job, and waits until it has inserted and wants to settle, or
     /// has settled because the insert failed. Refused if it waits for a running job instead.
     async fn claim_batch(&mut self, row: &(String, u64)) -> Result<bool> {
-        if self.at_barrier().await? {
-            return Ok(false);
-        }
         let Some(job) = self.batch_jobs().await?.remove(row) else {
             return Ok(false);
         };
@@ -390,9 +386,21 @@ impl Worker {
         }
     }
 
+    /// Observe the committed result in both `run` and `fail`. A worker that skips the
+    /// insert also skips the fault on it and reaches the barrier for a successful settle.
+    async fn finish_batch(&mut self, row: &(String, u64)) -> Result<bool> {
+        if !self.claim_batch(row).await? {
+            return Ok(false);
+        }
+        if self.at_barrier().await? {
+            self.settle().await?;
+        }
+        Ok(true)
+    }
+
     async fn run(&mut self, row: (String, u64)) -> Result<bool> {
         let before = self.active_page_jobs().await?;
-        if !self.claim_batch(&row).await? {
+        if !self.finish_batch(&row).await? {
             return Ok(false);
         }
         let after = self.active_page_jobs().await?;
@@ -417,7 +425,7 @@ impl Worker {
         sqlx::raw_sql("INSERT INTO drive_fault DEFAULT VALUES")
             .execute(&self.pool)
             .await?;
-        let took = self.claim_batch(&row).await;
+        let took = self.finish_batch(&row).await;
         sqlx::raw_sql("TRUNCATE drive_fault")
             .execute(&self.pool)
             .await?;
@@ -434,28 +442,40 @@ impl Worker {
         Ok(true)
     }
 
-    async fn settle(&mut self) -> Result<bool> {
-        if !self.at_barrier().await? {
-            return Ok(false);
-        }
-        // Not the next chunk's job yet: that is a step of its own.
-        self.make_due(PROCESS_TORRENT_BATCH, None).await?;
+    /// Lets the worker go on from the barrier until it has settled.
+    async fn settle(&mut self) -> Result<()> {
         let (id, ran_at) = self.claimed_batch_job().await?;
         self.unlock().await?;
         self.wait_until("the worker did not settle", async |drive| {
             Ok(drive.runs_of(&id).await? != ran_at)
         })
         .await?;
-        lock(&mut self.barrier).await?;
-        Ok(true)
+        lock(&mut self.barrier).await
     }
 
-    async fn crash(&mut self) -> Result<bool> {
-        if self.kills == self.most_kills || !self.at_barrier().await? {
+    /// Kills the worker between its insert and its settle.
+    async fn crash(&mut self, row: (String, u64)) -> Result<bool> {
+        if self.kills == self.most_kills {
             return Ok(false);
         }
-        self.make_due(PROCESS_TORRENT_BATCH, None).await?;
+        if !self.claim_batch(&row).await? {
+            return Ok(false);
+        }
+        ensure!(self.at_barrier().await?, "it settled before it was killed");
+        let (id, _) = self.claimed_batch_job().await?;
         self.kill().await?;
+        // Only this job would pause now. lost_claims.spock checks the pause.
+        let start = sqlx::query(
+            "DELETE FROM queue_job_starts \
+             WHERE queue = $1 AND job_id = $2 AND claim IS NOT NULL AND pauses = 0 \
+             AND NOT EXISTS (SELECT FROM queue_job_starts WHERE queue = $1 AND job_id <> $2)",
+        )
+        .bind(PROCESS_TORRENT_BATCH)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        ensure!(start.rows_affected() == 1, "expected the batch job's start");
+        self.make_due(PROCESS_TORRENT_BATCH, None).await?;
         self.kills += 1;
         Ok(true)
     }
@@ -608,6 +628,7 @@ impl Worker {
     async fn claimed_batch_job(&self) -> Result<(String, Option<String>)> {
         let mut claimed = self.locked(PROCESS_TORRENT_BATCH).await?;
         let job = claimed.pop().context("no claimed batch job")?;
+        ensure!(claimed.is_empty(), "more than one claimed batch job");
         Ok((job.id, job.ran_at))
     }
 

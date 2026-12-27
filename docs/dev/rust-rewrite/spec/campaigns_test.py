@@ -28,6 +28,9 @@ import planted_bugs
 import planted_runs
 import proof_controls
 
+# These tests also run in the jobs that somebody starts by hand for some crates only.
+os.environ.pop("ONLY_FOR", None)
+
 LIST = """
 [job]
 model queue_standby::standby  ok
@@ -260,6 +263,36 @@ def crates_with(package, lock):
             if package in {needed.split()[0] for needed in crate.get("dependencies", [])}}
 
 
+class Together:
+    """Drivers that go on until `enough` of them run at the same time. If they went on for a length of time, a busy
+    machine could begin the last one after the first has ended. Without enough they end after ten seconds."""
+
+    def __init__(self, enough):
+        self.enough, self.seen, self.running = enough, [], set()
+        self.changed, self.ends = threading.Condition(), time.monotonic() + 10
+
+    def drive(self, name):
+        with self.changed:
+            self.running.add(name)
+            self.seen.append(frozenset(self.running))
+            self.changed.notify_all()
+            self.changed.wait_for(lambda: any(map(self.enough, self.seen)), max(0, self.ends - time.monotonic()))
+        time.sleep(0.02)  # One too many would come now.
+        with self.changed:
+            self.running.remove(name)
+
+
+def only_late_if(stands_still):
+    """campaigns.py, where only a command that stands still reaches its limit. Each other has a minute, because a busy
+    machine can take longer for it than the short limit of a test."""
+    within = campaigns.within
+
+    def patient(seconds, command, **around):
+        return within(seconds if stands_still(list(map(str, command)), around) else 60, command, **around)
+
+    return mock.patch.object(campaigns, "within", patient)
+
+
 class GeneratedCampaigns(unittest.TestCase):
     def test_only_one_crate_can_run_them(self):
         """So each takes its labels from what the code did, and is made smaller for one reason."""
@@ -294,6 +327,192 @@ class Verdict(unittest.TestCase):
         code, printed = verdict(reports(), LIST.replace("[job]", "[renamed]"))
         self.assertEqual(code, 2)
         self.assertIn("NO LINE", printed)
+
+    def test_somebody_asks_for_some_tests_by_hand(self):
+        line = next(line for line in LIST.splitlines() if line.startswith("test "))
+        more = LIST.replace(line, line + "\n" + line.replace("::", "::and_", 1))
+        code, printed = verdict(reports(), more)
+        self.assertEqual(code, 2, printed)
+        self.assertIn("DID NOT RUN", printed)
+        with mock.patch.dict(os.environ, {"ONLY_FOR": "bitmagnet-queue queue_standby"}):
+            code, printed = verdict(reports(), more)
+            self.assertEqual(code, 0, printed)
+            self.assertNotIn("DID NOT RUN", printed)
+            self.assertNotRegex(printed, r"(?m)^All ")
+            self.assertRegex(printed, r"ran for bitmagnet-queue queue_standby ended as .* This is no verdict about job: 1 of")
+            # What did run still has to end as its line says.
+            for name, report, old, new, want_code, want in CASES:
+                if new is not None and "DID NOT RUN" not in want:
+                    with self.subTest(name):
+                        altered = reports()
+                        altered[report] = altered[report].replace(old, new)
+                        code, printed = verdict(altered)
+                        self.assertIn(want, printed)
+                        self.assertEqual(code, want_code, printed)
+
+    def test_a_manual_run_needs_a_test_or_driver_that_was_requested(self):
+        for reports, passed, code in (
+                ({}, "", 2),
+                ({"helper": "starting"}, "", 2),
+                ({"helper": "starting"}, "bitmagnet-db", 2),
+                ({"helper": WORKER_PG}, "bitmagnet-queue", 0)):
+            with self.subTest(passed, files=sorted(reports)), tempfile.TemporaryDirectory() as scratch:
+                campaigns_txt, kept = Path(scratch, "campaigns.txt"), Path(scratch, "kept")
+                campaigns_txt.write_text(LIST)
+                (kept / "tests").mkdir(parents=True)
+                (kept / "tests/server.test.txt").write_text("--- PASS: TestA (0.00s)\nPASS\n")
+                for name, printed in reports.items():
+                    (kept / f"tests/{name}.txt").write_text(printed)
+                if passed:
+                    (kept / "passed").mkdir()
+                    (kept / "passed" / passed).touch()
+                with (mock.patch.multiple(campaigns, LIST=campaigns_txt, of_no_job=lambda: []),
+                      mock.patch.dict(os.environ, {"ONLY_FOR": "bitmagnet-queue"}),
+                      contextlib.redirect_stdout(io.StringIO()) as printed):
+                    self.assertEqual(campaigns.verdict("job", kept), code, printed.getvalue())
+                self.assertEqual("nothing ran for bitmagnet-queue" in printed.getvalue(), code == 2)
+
+    def test_selected_drivers_leave_their_results_with_the_tests_to_upload(self):
+        drivers = list(campaigns.from_spock_test(SPOCK_TEST))
+        wrong = [drivers[0], (drivers[1][0], "ok", "")]
+        for requested, binary, ran, broken, code in (
+                ("queue_standby", False, drivers, [], 0),
+                ("queue_standby bitmagnet-queue", True, drivers, [], 0),
+                ("bitmagnet-queue", True, [], [], 0),
+                ("queue_standby", False, drivers[:1], [], 2),
+                ("queue_standby bitmagnet-queue", True, [], [], 2),
+                ("queue_standby", False, [], [], 2),
+                ("queue_standby", False, wrong, [], 1),
+                ("queue_standby", False, drivers, ["missing final report"], 2)):
+            with (self.subTest(asked=requested, ran=ran, broken=broken), tempfile.TemporaryDirectory() as scratch,
+                  mock.patch.dict(os.environ, {"ONLY_FOR": requested}), contextlib.redirect_stdout(io.StringIO()) as log):
+                here = Path(scratch)
+                listed = here / "campaigns.txt"
+                listed.write_text(LIST)
+                (here / "drivers.json").write_text(json.dumps({"results": ran, "broken": broken}))
+                output = here / "tests"
+                if binary:
+                    (here / "passed").mkdir()
+                    (here / "passed/bitmagnet-queue").touch()
+                    output.mkdir()
+                    (output / "worker_pg.txt").write_text(WORKER_PG)
+                with mock.patch.multiple(campaigns, LIST=listed, of_no_job=lambda: []):
+                    self.assertEqual(campaigns.verdict("job", here), code, log.getvalue())
+                if binary:
+                    self.assertEqual((output / "worker_pg.txt").read_text(), WORKER_PG)
+                evidence = output / "drivers.json"
+                if code == 0 and ran:
+                    self.assertTrue(evidence.is_file(), "the upload must include the selected drivers")
+                    self.assertEqual(json.loads(evidence.read_text()), list(map(list, drivers)))
+                else:
+                    self.assertFalse(evidence.exists())
+
+    def test_other_commands_do_nothing_then(self):
+        for command in campaigns.KINDS.keys() - {"drivers"}:
+            with (self.subTest(command), mock.patch.dict(os.environ, {"ONLY_FOR": "bitmagnet-queue"}),
+                  mock.patch.object(sys, "argv", ["campaigns.py", command]),
+                  mock.patch.object(campaigns, "collect", side_effect=AssertionError("it ran")),
+                  contextlib.redirect_stdout(io.StringIO()) as printed):
+                self.assertEqual(campaigns.main(), 0)
+                self.assertIn("Left out", printed.getvalue())
+
+    def test_only_the_drivers_of_some_models(self):
+        listed = [{"spec": f"{model}.spock", "name": "a", "seeds": 300, "entry": f"drive-{model}.sh"} for model in "st"]
+        seen = []
+
+        def run(_, command, *rest, **__):
+            if "--list" in rest:
+                return json.dumps(listed)
+            seen.append(Path(rest[0]).stem)
+            return json.dumps([json.loads(SPOCK_TEST)[0] | {"spec": rest[0], "name": "a"}])
+
+        for asked, expected in (("", ["s", "t"]), ("t", ["t"]), ("bitmagnet-queue t", ["t"]), ("bitmagnet-queue", [])):
+            seen.clear()
+            with (self.subTest(asked), tempfile.TemporaryDirectory() as scratch,
+                  mock.patch.dict(os.environ, {"ONLY_FOR": asked})):
+                for model in "st":
+                    Path(scratch, f"{model}.spock").write_text("test a {\n}\n")
+                    Path(scratch, f"drive-{model}.sh").touch()
+                Path(scratch, "campaigns.txt").write_text("[job]\n")
+                with mock.patch.multiple(campaigns, SPEC=Path(scratch), LIST=Path(scratch, "campaigns.txt"), run=run,
+                                         version=lambda _: ()):
+                    _, broken = campaigns.collect(campaigns.drivers())
+                self.assertEqual((sorted(seen), broken), (expected, []))
+
+    def test_only_user_changes_needs_its_final_reports(self):
+        names = ["search_route", "user_changes"]
+        listed = [{"spec": f"{name}.spock", "name": "a", "seeds": 300, "entry": f"drive-{name}.sh"}
+                  for name in names]
+        ways = ("Mutations", "Endpoints", "PutsBack")
+
+        def marker(way):
+            return f"user_changes {way} ok\n".encode()
+
+        def run(_, command, *args, **__):
+            if "--list" in args:
+                return json.dumps(listed)
+            name = Path(args[0]).stem
+            seen.append(name)
+            if name == "user_changes":
+                for way in ways:
+                    if way != bad or replacement is not None:
+                        report(way).write_bytes(replacement if way == bad else marker(way))
+            return json.dumps([json.loads(SPOCK_TEST)[0] | {"spec": args[0], "name": "a"}])
+
+        variants = [(None, None)]
+        for way in ways:
+            other = next(name for name in ways if name != way)
+            wrong = (None, b" \n", b"\xff", marker(way)[:-1], marker(way) + b"x", marker(other))
+            variants += [(way, data) for data in wrong]
+        for asked, selected in (("", names), (" \t ", names), ("user_changes", ["user_changes"]),
+                                ("bitmagnet-api\tuser_changes", ["user_changes"]),
+                                ("search_route", ["search_route"]), ("bitmagnet-api", []),
+                                ("user_changes_more", [])):
+            for bad, replacement in variants if "user_changes" in selected else [(None, None)]:
+                with self.subTest(asked=asked, bad=bad, data=replacement), tempfile.TemporaryDirectory() as scratch:
+                    here = Path(scratch)
+                    seen = []
+                    files = here / "campaigns.txt"
+                    files.write_text("[search-service-pg]\ntool spock  0.18.0\n")
+                    env = {"ONLY_FOR": asked, "GITHUB_JOB": "search-service-pg",
+                           "SPOCK_DRIVE_HAPPENED": str(here / "seen")}
+
+                    def report(way):
+                        return here / f"seen.{way}"
+
+                    if bad:
+                        report(bad).write_bytes(marker(bad))  # A valid report, but from an earlier run.
+                    with (mock.patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()),
+                          mock.patch.multiple(campaigns, SPEC=here, LIST=files, run=run, version=lambda _: ())):
+                        _, broken = campaigns.collect(campaigns.drivers())
+                    self.assertEqual(sorted(seen), selected)
+                    if bad:
+                        self.assertEqual(len(broken), 1)
+                        self.assertIn(report(bad).name, broken[0])
+                    else:
+                        self.assertEqual(broken, [])
+
+    def test_a_missing_model_cannot_waive_the_reports(self):
+        with tempfile.TemporaryDirectory() as scratch, contextlib.redirect_stdout(io.StringIO()):
+            here = Path(scratch)
+            files = here / "campaigns.txt"
+            files.write_text("[search-service-pg]\ntool spock  0.18.0\n")
+            for base, why in (("", "SPOCK_DRIVE_HAPPENED"), (str(here / "seen"), "seen.PutsBack")):
+                env = {"ONLY_FOR": "bitmagnet-api user_changes", "GITHUB_JOB": "search-service-pg",
+                       "SPOCK_DRIVE_HAPPENED": base}
+                with (self.subTest(base=base), mock.patch.dict(os.environ, env),
+                      mock.patch.multiple(campaigns, SPEC=here, LIST=files, run=lambda *_: "[]", version=lambda _: ())):
+                    _, broken = campaigns.collect(campaigns.drivers())
+                    self.assertEqual(len(broken), 1)
+                    self.assertIn(why, broken[0])
+
+    def test_the_service_workflow_leaves_the_report_check_to_the_driver_runner(self):
+        workflow = (campaigns.SPEC.parents[3] / ".github/workflows/rust.yml").read_text()
+        job = workflow.split("\n  search-service-pg:\n")[1]
+        step = job.split("SPOCK_DRIVE_HAPPENED: ", 1)[1].split("\n      - ", 1)[0]
+        commands = [line.strip() for line in step.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+        self.assertEqual(commands, [
+            "${{ runner.temp }}/changes-happened", "run: docs/dev/rust-rewrite/spec/campaigns.py drivers"])
 
     def test_a_missing_tool_is_no_verdict(self):
         results, broken = campaigns.collect(campaigns.version("/nonexistent/spock"))
@@ -525,6 +744,77 @@ test same {
         _, broken = drive(ends | {"same": "diverges at State::commit"}, details)
         self.assertIn("the test same does not say `expect = diverges;`", broken[0])
 
+    def test_a_driver_says_itself_how_often_it_offers_what_its_path_refuses(self):
+        spec = """model whole {
+    init = State::init;
+    next = State::next;
+}
+
+model larger {
+    ..whole;
+    const SIZE = 3;
+}
+
+model to_the_end {
+    ..larger;
+    next = State::to_the_end;
+}
+
+model to_a_later_end {
+    ..to_the_end;
+    const SIZE = 4;
+}
+
+test worker {
+    model = whole;
+    mode = drive;
+    disabled_every = 10;
+}
+
+test larger_worker {
+    ..worker;
+    model = larger;
+}
+
+test ends {
+    ..larger_worker;
+    model = to_the_end;
+}
+
+test ends_later {
+    ..ends;
+    model = to_a_later_end;
+}
+"""
+        def wrong(before="", after=""):
+            self.assertIn(before, spec)
+            return [re.match(r"the test (\w+) takes `disabled_every = 10` over from worker,", line)[1]
+                    for line in campaigns.refused_elsewhere(spec.replace(before, after, 1))]
+
+        self.assertEqual(wrong(), ["ends", "ends_later"])
+        for number in 0, 10:
+            says = f"    model = to_the_end;\n    disabled_every = {number};\n"
+            self.assertEqual(wrong("    model = to_the_end;\n", says), [])
+            # What a comment says is no number.
+            self.assertEqual(wrong("    model = to_the_end;\n", says.replace("disabled", "// disabled")),
+                             ["ends", "ends_later"])
+        # No such step is offered if nobody asks for it, and only to a driver.
+        self.assertEqual(wrong("    disabled_every = 10;\n"), [])
+        self.assertEqual(wrong("mode = drive", "mode = dst"), [])
+        with self.assertRaisesRegex(campaigns.NoVerdict, "there is no `larger` that says `next`"):
+            wrong("model larger {", "model another {")
+
+        with tempfile.TemporaryDirectory() as scratch:
+            (Path(scratch) / "s.spock").write_text(spec)
+            with (mock.patch.multiple(campaigns, SPEC=Path(scratch), run=mock.DEFAULT) as fakes,
+                  self.assertRaisesRegex(campaigns.NoVerdict, "s: the test ends takes .* So say it in ends: 0 ")):
+                list(campaigns.drivers())
+        fakes["run"].assert_not_called()
+
+    def test_our_drivers_say_it(self):
+        self.assertEqual([why for file in sorted(campaigns.SPEC.glob("*.spock"))
+                          for why in campaigns.refused_elsewhere(file.read_text())], [])
+
     def test_a_driver_that_can_not_work_refuses_nothing(self):
         """With what spock 0.18.0 says of a driver without its database, of a script that ends at once, of
         one that ends at the first step, of a program that is not there, and of one that supports no step.
@@ -652,21 +942,17 @@ model m  ok
         listed = [{"spec": "s.spock", "name": f"n{number}", "seeds": 300, "entry": entries[number % 4]}
                   for number in range(24)]
         passes = json.loads(SPOCK_TEST)[0] | {"spec": "s.spock"}
-        running, most, lock = set(), {}, threading.Lock()
+
+        def in_real_time(names):
+            return sum(entries[int(name[1:]) % 4] in campaigns.REAL_TIME for name in names)
+
+        drivers = Together(lambda names: (in_real_time(names), len(names)) == (campaigns.REAL_TIME_AT_ONCE, 8))
 
         def run(_, command, *rest, **__):
             if "--list" in rest:
                 return json.dumps(listed)
-            name = rest[2]
-            kind = Path(entries[int(name[1:]) % 4]).name in campaigns.REAL_TIME
-            with lock:
-                running.add((kind, name))
-                most[kind] = max(most.get(kind, 0), sum(k == kind for k, _ in running))
-                most["all"] = max(most.get("all", 0), len(running))
-            time.sleep(0.02)
-            with lock:
-                running.remove((kind, name))
-            return json.dumps([passes | {"name": name}])
+            drivers.drive(rest[2])
+            return json.dumps([passes | {"name": rest[2]}])
 
         with (tempfile.TemporaryDirectory() as scratch,
               mock.patch.multiple(campaigns, SPEC=Path(scratch), run=run, version=lambda _: ()),
@@ -674,26 +960,21 @@ model m  ok
             results, broken = campaigns.collect(campaigns.drivers())
         self.assertEqual(broken, [])
         self.assertEqual([name for name, *_ in results], [f"driver s::n{n}" for n in range(24)])
-        self.assertEqual((most[True], most["all"]), (campaigns.REAL_TIME_AT_ONCE, 8))
+        self.assertEqual((max(map(in_real_time, drivers.seen)), max(map(len, drivers.seen))),
+                         (campaigns.REAL_TIME_AT_ONCE, 8))
 
-    def drive(self, text, seconds):
-        """Runs drivers with this list on 4 processors: (what `drivers` gave, which ones ran whenever
+    def drive(self, text, names, enough=lambda _: True):
+        """Runs drivers with this list on 4 processors, see `Together`: (what `drivers` gave, which ones ran whenever
         one began)."""
-        listed = [{"spec": "s.spock", "name": name, "seeds": 300, "entry": "drive-a.sh"} for name in seconds]
+        listed = [{"spec": "s.spock", "name": name, "seeds": 300, "entry": "drive-a.sh"} for name in names]
         passes = json.loads(SPOCK_TEST)[0] | {"spec": "s.spock"}
-        running, seen, lock = set(), [], threading.Lock()
+        drivers = Together(enough)
 
         def run(_, command, *rest, **__):
             if "--list" in rest:
                 return json.dumps(listed)
-            name = rest[2]
-            with lock:
-                running.add(name)
-                seen.append(set(running))
-            time.sleep(seconds[name])
-            with lock:
-                running.remove(name)
-            return json.dumps([passes | {"name": name}])
+            drivers.drive(rest[2])
+            return json.dumps([passes | {"name": rest[2]}])
 
         with tempfile.TemporaryDirectory() as scratch:
             lines = Path(scratch) / "campaigns.txt"
@@ -702,15 +983,19 @@ model m  ok
                                       version=lambda _: ()),
                   mock.patch.object(os, "sched_getaffinity", lambda _: range(4)),
                   mock.patch.dict(os.environ, GITHUB_JOB="job")):
-                return campaigns.collect(campaigns.drivers()), seen
+                return campaigns.collect(campaigns.drivers()), drivers.seen
 
     def test_two_drivers_that_wait_run_beside_those_that_work(self):
         works, waits = [f"work{n}" for n in range(8)], [f"wait{n}" for n in range(8)]
         text = "[job]\n" + "".join(f"driver s::{name}  {'works' if name in works else 'waits'}  ok in 300 runs\n"
                                    for name in works + waits)
-        (results, broken), seen = self.drive(text, dict.fromkeys(works, 0.1) | dict.fromkeys(waits, 0.02))
+
+        def kinds(names):
+            return len(names & set(works)), len(names & set(waits))
+
+        (results, broken), seen = self.drive(text, works + waits, lambda names: kinds(names) == (4, 2))
         self.assertEqual((len(results), broken), (16, []))
-        at_once = {(len(names & set(works)), len(names & set(waits))) for names in seen}
+        at_once = set(map(kinds, seen))
         self.assertIn((4, 2), at_once)
         self.assertEqual({(work, wait) for work, wait in at_once if work > 4 or work + wait > 6}, set())
         self.assertEqual({(work, wait) for work, wait in at_once if work == 4 and wait > 2}, set())
@@ -718,13 +1003,13 @@ model m  ok
     def test_who_has_no_more_work_helps_with_those_that_wait(self):
         waits = [f"wait{n}" for n in range(6)]
         text = "[job]\n" + "".join(f"driver s::{name}  waits  ok in 300 runs\n" for name in waits)
-        (results, broken), seen = self.drive(text, dict.fromkeys(waits, 0.1))
+        (results, broken), seen = self.drive(text, waits, lambda names: len(names) == 6)
         self.assertEqual((len(results), broken), (6, []))
         self.assertIn(set(waits), seen)
 
     def test_a_driver_line_has_to_say_whether_it_works_or_waits(self):
         text = "[job]\ndriver s::a  works  ok in 300 runs\ndriver s::new  ok in 300 runs\n"
-        (results, (why,)), seen = self.drive(text, {"a": 0, "new": 0})
+        (results, (why,)), seen = self.drive(text, ["a", "new"])
         self.assertEqual((results, seen), ([], []))
         self.assertIn("campaigns.txt has to say of each driver whether it works or waits.", why)
         self.assertEqual(why.splitlines()[1:], ["driver s::new  works  ok in 300 runs"])
@@ -761,8 +1046,9 @@ esac
 """)
             (scratch / "spock").chmod(0o755)
             began = time.monotonic()
-            with mock.patch.multiple(campaigns, SPEC=scratch, LIST=scratch / "campaigns.txt", SPOCK=scratch / "spock",
-                                     DRIVER_MINUTES=0.05, PATIENCE=1):
+            with (only_late_if(lambda command, _: "stands" in command),
+                  mock.patch.multiple(campaigns, SPEC=scratch, LIST=scratch / "campaigns.txt", SPOCK=scratch / "spock",
+                                      DRIVER_MINUTES=0.05, PATIENCE=1)):
                 results, broken = campaigns.collect(campaigns.drivers())
             self.assertLess(time.monotonic() - began, 40)
             self.assertEqual([name for name, *_ in results], ["tool spock", "driver s::goes_on"])
@@ -780,6 +1066,7 @@ esac
                 script = subprocess.Popen([campaigns.SPEC / "campaigns.py", "models"],
                                           env=os.environ | {"SPOCK": f"{scratch}/spock"})
                 while not child.exists() or not child.read_text().strip():
+                    self.assertIsNone(script.poll(), "it has ended without starting anything")
                     time.sleep(0.05)
                 script.send_signal(sent)
                 self.assertEqual(script.wait(timeout=30), 128 + sent)
@@ -1302,7 +1589,7 @@ class KaniControls(unittest.TestCase):
 
 class PlantedBugs(unittest.TestCase):
     """With stand-ins for cargo, Spock, go and psql. The code that they get says how the only test ends, and
-    the only driver."""
+    the only driver. A function in the database can say it too."""
 
     CARGO = r"""#!/bin/sh
 program="$CARGO_TARGET_DIR/program" server="$CARGO_TARGET_DIR/server"
@@ -1338,7 +1625,7 @@ fails() {
   exit 101
 }
 elsewhere() { panicked worker "it is 2"; panicked a::b "it is 3"; }
-case "$(cat "$program" "$server")" in
+case "$(cat "$program" "$server" "$CARGO_TARGET_DIR/function" 2>/dev/null)" in
 *two*) fails panicked a::b "it is 2, not 1" ;;
 *sides*) fails panicked a::b "the sides differ
   left: 2
@@ -1346,7 +1633,7 @@ case "$(cat "$program" "$server")" in
 *three*) fails panicked a::b "it is 3" ;;
 *elsewhere*) fails elsewhere ;;
 *silent*) fails true ;;
-*hangs*) sleep 60 ;;
+*hangs*) exec sleep 60 ;;
 *aborts*) echo "it is 2" ;;
 *nameless*) printf 'test result: ok. 0 passed; 0 failed; 0 ignored\n' ;;
 *) printf 'test a::b ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored\n' ;;
@@ -1405,7 +1692,16 @@ cd "$(dirname "$0")/../../bitmagnet-rs"
 driver="$(cargo test -p one --no-run)"
 cat crates/one/src/lib.rs
 """
-    def plant(self, *bugs, code="fine", also="", command="run", catch=None, program="", first=None):
+    PSQL = """#!/bin/sh
+echo "$*" >> "$CARGO_TARGET_DIR/../sql"
+case "$*" in
+*"CREATE DATABASE"*) rm -f "$CARGO_TARGET_DIR/function" ;;
+*) echo "$*" > "$CARGO_TARGET_DIR/function" ;;
+esac
+"""
+
+    def plant(self, *bugs, code="fine", also="", command="run", catch=None, program="", first=None,
+              file="crates/one/src/lib.rs", migrations=()):
         """The exit code, what was printed, the results, and the databases."""
         listed = (f'{also if also.startswith("bugs_on") else ""}[programs.p]\ncargo = "-p one"\nlimit = 2\n'
                   f'databases = {{ DATABASE = "some_test" }}\n{program}\n[programs.d]\nspec = "some"\nlimit = 2\n'
@@ -1413,19 +1709,21 @@ cat crates/one/src/lib.rs
         for bug in bugs:
             message = "left: 2 right: 1" if bug == "sides" else "it is 2"
             catches = catch or f'program = "p", test = "a::b", message = "{message}"'
-            listed += (f'[[bugs]]\nname = "{bug}"\nfile = "crates/one/src/lib.rs"\n'
+            listed += (f'[[bugs]]\nname = "{bug}"\nfile = "{file}"\n'
                        f'edits = [{{ old = "fine", new = "{bug}" }}]\ncaught_by = [{{ {catches} }}]\n')
         with tempfile.TemporaryDirectory() as scratch:
             scratch = Path(scratch)
             source = scratch / "repository/bitmagnet-rs/crates/one/src/lib.rs"
             spec = scratch / "repository/docs/spec"
-            for folder in (scratch / "bin", scratch / "target", source.parent, spec):
+            for folder in (scratch / "bin", scratch / "target", source.parent, spec, scratch / "repository/migrations"):
                 folder.mkdir(parents=True)
+            for name, text in dict(migrations).items():
+                (scratch / "repository/migrations" / name).write_text(text)
             source.write_text(code)
             (scratch / "some.toml").write_text(listed)
             for file, does in ((scratch / "bin/cargo", self.CARGO), (scratch / "bin/spock", self.SPOCK),
                                (spec / "drive-one.sh", self.SCRIPT),
-                               (scratch / "bin/psql", f'#!/bin/sh\necho "$*" >> {scratch}/sql\n')):
+                               (scratch / "bin/psql", self.PSQL)):
                 file.write_text(does)
                 file.chmod(0o755)
             around = {"PATH": f"{scratch}/bin:{os.environ['PATH']}", "CARGO_TARGET_DIR": str(scratch / "target"),
@@ -1433,7 +1731,12 @@ cat crates/one/src/lib.rs
                       "HELPERS": str(scratch / "helpers"), "CI": "true"}
             arguments = [command, "some", *(["1/1", str(scratch / "results")] if command == "run" else [])]
             planted_bugs.driver.cache_clear()
-            with (mock.patch.multiple(campaigns, WORKSPACE=scratch / "repository/bitmagnet-rs", SPEC=spec),
+
+            def stands_still(command, around):
+                return "--no-run" not in command and any(
+                    "hangs" in file.read_text() for file in Path(around["cwd"]).rglob("lib.rs"))
+
+            with (only_late_if(stands_still), mock.patch.multiple(campaigns, WORKSPACE=scratch / "repository/bitmagnet-rs", SPEC=spec),
                   mock.patch.object(planted_bugs, "LISTS", scratch),
                   mock.patch.dict(os.environ, around), mock.patch.object(sys, "argv", ["planted_bugs.py", *arguments]),
                   contextlib.redirect_stdout(io.StringIO()) as printed):
@@ -1444,6 +1747,9 @@ cat crates/one/src/lib.rs
                 except SystemExit as error:
                     ended = str(error.code)
             self.assertEqual(source.read_text(), code)
+
+            for name, text in dict(migrations).items():
+                self.assertEqual((scratch / "repository/migrations" / name).read_text(), text)
 
             def kept(name):
                 return (scratch / name).read_text() if (scratch / name).exists() else ""
@@ -1540,6 +1846,43 @@ cat crates/one/src/lib.rs
             "broken": (False, "the compiler says something else: error: it is broken"),
             "killed": (False, "the compiler says something else: it does not build: cargo says no more"),
             "two": (False, "the compiler takes it")}))
+
+    def test_only_a_numbered_migration_can_replace_a_function_in_a_test_database(self):
+        for file in ("../migrations/f.sql", "../migrations/2_f.txt", "../other/2_f.sql",
+                     "../migrations/sub/2_f.sql", "../migrations/../other/2_f.sql"):
+            with self.subTest(file=file):
+                ended, _, rows, _, sql = self.plant("two", file=file)
+                self.assertEqual(ended, "some.toml: two: expected a workspace file, a role or a numbered SQL migration")
+                self.assertEqual((rows, sql), ([], ""))
+        ended, _, rows, _, sql = self.plant(
+            "two", file="../migrations/2_f.sql", catch='program = "d", driver = "t", ends = "diverges", at = "up"')
+        self.assertEqual(ended, "some.toml: two: a migration needs a test database for each check")
+        self.assertEqual((rows, sql), ([], ""))
+
+    def test_a_bug_in_a_function_of_the_database(self):
+        def creates(*functions, down="", body="fine"):
+            return "-- +goose Up\n" + "".join(
+                f"CREATE FUNCTION public.{name}(\n) RETURNS bigint\nAS $function$\n{body}\n$function$;\n"
+                for name in functions) + f"-- +goose Down\nCREATE FUNCTION public.old(\n) {body}\n{down}"
+
+        def plant(*bugs, **migrations):
+            return self.plant(*bugs, file="../migrations/2_f.sql",
+                              migrations={f"{name[1:]}.sql": text for name, text in migrations.items()})
+
+        ended, _, rows, databases, sql = plant("two", "three", "well", _2_f=creates("f"))
+        self.assertEqual((ended, {row["bug"]: row["said"] for row in rows}), (1, {
+            "two": "it is 2, not 1", "three": "the test says something else: it is 3", "well": "the test passes"}))
+        # Each has its own database, and the first run has the function as it is.
+        changed = [part.split("\nAS $function$\n")[1].split("\n")[0]
+                   for part in sql.split("CREATE OR REPLACE FUNCTION public.f(")[1:]]
+        self.assertEqual((databases.count("some_test"), sql.count("CREATE DATABASE"), changed),
+                         (4, 4, ["two", "three", "well"]))
+        # A later one that has the function only on its way back doesn't matter.
+        self.assertEqual(plant("two", _2_f=creates("f"), _1_f=creates("f"), _3_g=creates("g", down="public.f("))[0], 0)
+        self.assertEqual(plant("two", _2_f=creates("f"), _3_new=creates("f"))[0],
+                         "two: public.f is another one since 3_new.sql")
+        self.assertEqual(plant("two", _2_f=creates("f", "g"))[0], "2_f.sql creates 2 functions, and a bug needs one")
+        self.assertIn("`fine` is 0 times in the code", plant("two", _2_f=creates("f", body="other"))[0])
 
     def test_helpers(self):
         builds = r'printf "#!/bin/sh\necho \"$PWD${CI-, no CI}\"" > "$OUT"'
@@ -1708,27 +2051,50 @@ class Evidence(unittest.TestCase):
         root = Path(scratch.name)
         for name, text in files.items():
             file = root / name.replace("__", "/").replace("_rs", ".rs").replace("_sh", ".sh").replace("_spock", ".spock")
+            file = file.with_name(file.name.replace("_json", ".json"))
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text(text)
         patched = mock.patch.multiple(evidence, ROOT=root, CRATES=root / "bitmagnet-rs/crates", SPEC=root / "spec")
-        cached = evidence.is_in, evidence.module_of, evidence.driven, evidence.built_from
+        cached = (evidence.is_in, evidence.module_of, evidence.driven, evidence.built_from, evidence.behind,
+                  evidence.routes, evidence.test_programs)
         for one in cached:
             one.cache_clear()
             self.addCleanup(one.cache_clear)
         patched.start()
         self.addCleanup(patched.stop)
 
+    WITH_A_TEST = ('[programs.p]\ncargo = "-p one"\n[[bugs]]\nname = "seen"\nfile = "crates/one/src/lib.rs"\n'
+                   'edits = [{ old = "a", new = "b" }]\ncaught_by = [{ program = "p", test = "t", message = "m" }]\n')
+
+    def test_an_assumption_needs_a_test_even_when_a_proof_notices_the_bug(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / "stage.rs").write_text("fn run() {}")
+            lists = root / "planted"
+            lists.mkdir()
+            (lists / "some.toml").write_text(self.WITH_A_TEST + PlantedBugs.ONLY_A_PROOF)
+            evidence.noticed_by_tests.cache_clear()
+            self.addCleanup(evidence.noticed_by_tests.cache_clear)
+            with (mock.patch.multiple(assurance, ROOT=root, SPEC=root),
+                  mock.patch.object(planted_bugs, "LISTS", lists)):
+                watched = ["planted/some.toml: seen"]
+                assumes = [{"what": "Each batch goes to work", "where": "stage.rs::run", "watched": watched}]
+                self.assertEqual(list(assurance.unwatched({"assumes": assumes}, {}, set())), [])
+                watched.append("planted/some.toml: nobody sees it")
+                errors = list(assurance.unwatched({"assumes": assumes}, {}, set()))
+                self.assertEqual(len(errors), 1)
+                self.assertIn(f"`{watched[1]}` does not watch over an assumption", errors[0])
+
     def test_no_level_5_with_a_bug_that_no_test_notices(self):
         owner, line = "bitmagnet-rs/crates/one/src/lib.rs", "proof one.it_adds"
         guarantee = {"owner": [owner], "levels": [1, 5], "states": {line: "Both numbers come out as their sum"}}
         counted = [(line, "one", True), ("proof one.it_is_wrong", "one", False)]
-        bug = ('[programs.p]\ncargo = "-p one"\n[[bugs]]\nname = "seen"\nfile = "crates/one/src/lib.rs"\n'
-               'edits = [{ old = "a", new = "b" }]\ncaught_by = [{ program = "p", test = "t", message = "m" }]\n')
         for file, why in (("one", [f"level 5 needs a test that notices each bug planted in {owner}, and "
                                    "planted/some.toml has none for `nobody sees it`"]), ("two", [])):
             with (self.subTest(file), tempfile.TemporaryDirectory() as scratch,
                   mock.patch.object(planted_bugs, "LISTS", Path(scratch))):
-                Path(scratch, "some.toml").write_text(bug + PlantedBugs.ONLY_A_PROOF.replace("/one/", f"/{file}/"))
+                proof = PlantedBugs.ONLY_A_PROOF.replace("/one/", f"/{file}/")
+                Path(scratch, "some.toml").write_text(self.WITH_A_TEST + proof)
                 evidence.without_a_test.cache_clear()
                 self.addCleanup(evidence.without_a_test.cache_clear)
                 self.assertEqual(list(assurance.without_proof(guarantee, counted, 5)), why)
@@ -1744,6 +2110,66 @@ class Evidence(unittest.TestCase):
             self.repository(**{"bitmagnet-rs__crates__one__src__lib_rs": says,
                                "bitmagnet-rs__crates__one__src__proofs_rs": "fn holds() {}\n"})
             self.assertEqual(evidence.is_in("one::proofs::holds", "bitmagnet-rs/crates/one/src/lib.rs"), belongs, says)
+
+    def test_a_request_counts_only_if_this_test_sends_it_to_the_real_server(self):
+        starts, asks = 'env!("CARGO_BIN_EXE_one");\n', 'ask("/api/jobs");\n'
+        for main, jobs, why in (
+                (starts, asks, None),
+                (starts, 'format!("http://{address}/api/jobs");\n', None),
+                ("", asks, "does not start"),
+                (f"// {starts}", asks, "does not start"),
+                ('env!("CARGO_BIN_EXE_other");\n', asks, "does not start"),
+                # Only another test asks for it.
+                (starts + asks, "", "does not ask"),
+                (starts, f"// {asks}", "does not ask"),
+                (starts, f"other(); // {asks}", "does not ask"),
+                (starts, f"/* It was\n{asks}*/\n", "does not ask"),
+                (starts, 'ask("/api/jobs/old");\n', "does not ask"),
+                (starts, 'ask("/old/api/jobs");\n', "does not ask")):
+            self.repository(**{
+                "bitmagnet-rs__crates__one__openapi_json": '{"paths": {"/api/jobs": {"post": {}}}}',
+                "bitmagnet-rs__crates__one__tests__go__main_rs": f"mod jobs;\n{main}",
+                "bitmagnet-rs__crates__one__tests__go__jobs_rs": f'config("jobs_parity");\n{jobs}'})
+            for line in "generated jobs_parity", "test go::jobs::both":
+                with self.subTest(line=line, main=main, jobs=jobs), mock.patch.object(evidence, "noticed", return_value=1):
+                    said = evidence.not_asked(line, ["POST /api/jobs"], {"owner": [], "planted": ["planted/jobs.toml"]})
+                    self.assertTrue(said is None if why is None else said and why in said, said)
+
+    def test_a_test_runs_what_its_own_crate_needs_for_tests_and_not_what_a_crate_below_needs_for_them(self):
+        def crate(name, **tables):
+            lines = [f'[package]\nname = "{name}"']
+            lines += [f"[{table}]\n" + "\n".join(f'{one} = "1"' for one in names) for table, names in tables.items()]
+            return {f"bitmagnet-rs__crates__{name}__Cargo.toml": "\n".join([*lines, ""]),
+                    f"bitmagnet-rs__crates__{name}__src__lib_rs": ""}
+
+        self.repository(**{
+            **crate("top", dependencies=["below", "serde"], **{"dev-dependencies": ["helper", "tokio"]}),
+            **crate("below", **{"dev-dependencies": ["unseen"]}),
+            **crate("helper", dependencies=["deeper"], **{"dev-dependencies": ["unseen"]}),
+            **crate("deeper"), **crate("unseen"),
+            "bitmagnet-rs__crates__top__tests__whole_rs": 'fn whole() { Config::new().name("whole_runs"); }\n'})
+        for line in ("generated whole_runs", "test whole::whole"):
+            self.assertEqual(evidence.crates_run(line), {"top", "below", "helper", "deeper"}, line)
+        self.assertEqual(evidence.built_from("top"), {"top", "below"})
+        self.assertEqual(evidence.crates_run("generated nobody"), set())
+
+    def test_a_server_answers_with_what_it_is_built_from_and_not_with_what_its_tests_need(self):
+        self.repository(**{
+            "bitmagnet-rs__crates__one__Cargo.toml": """
+[dependencies]
+two = { path = "../two" }
+
+[dev-dependencies]
+three = { path = "../three" }
+""",
+            "bitmagnet-rs__crates__two__Cargo.toml": "", "bitmagnet-rs__crates__three__Cargo.toml": "",
+            "bitmagnet-rs__crates__one__openapi_json": '{"paths": {"/api/jobs": {"post": {}}}}',
+            "bitmagnet-rs__crates__one__tests__go_rs": 'env!("CARGO_BIN_EXE_one"); config("jobs"); ask("/api/jobs");\n'})
+        self.assertEqual(evidence.crates_run("generated jobs"), {"one", "two", "three"})
+        with mock.patch.object(evidence, "noticed", return_value=1):
+            for owner, why in {"two": None, "three": "the program one is built without three"}.items():
+                row = {"owner": [f"bitmagnet-rs/crates/{owner}/src/lib.rs"], "planted": ["planted/jobs.toml"]}
+                self.assertEqual(evidence.not_asked("generated jobs", ["POST /api/jobs"], row), why)
 
     def test_each_driver_says_something_about_the_crates_that_it_starts_itself(self):
         manifest = "[dependencies]\n"
@@ -2136,6 +2562,70 @@ class TestBinaries(unittest.TestCase):
         ]:
             with self.subTest(prints):
                 self.assertEqual(self.ran(name, prints, code), want)
+
+    def test_it_leaves_out_what_nobody_has_asked_for(self):
+        rust, go = "worker_pg-7646659738e172a8", "server.test"
+        for name, package, asked, runs in (
+                (rust, "bitmagnet-queue", "bitmagnet-queue", True),
+                (rust, "bitmagnet-queue", "bitmagnet-db bitmagnet-queue", True),
+                (rust, "bitmagnet-queue", "bitmagnet-db\tbitmagnet-queue", True),
+                (rust, "bitmagnet-queue", "", True),
+                (rust, "bitmagnet-queue", " \t ", True),
+                (rust, "bitmagnet-queue", "bitmagnet-db", False),
+                (rust, "bitmagnet-queue", "bitmagnet-queue-more", False),
+                (go, None, "bitmagnet-db", True)):
+            with self.subTest(f"{name} {package}, {asked}"), mock.patch.dict(os.environ, {"ONLY_FOR": asked}):
+                os.environ.pop("CARGO_PKG_NAME", None)
+                if package:
+                    os.environ["CARGO_PKG_NAME"] = package
+                prints = WORKER_PG if name == rust else "--- PASS: TestA (0.00s)\nPASS"
+                code, _, kept = self.ran(name, prints)
+                self.assertEqual((code, bool(kept)), (0, runs))
+
+    def test_torrent_delete_runs_the_whole_round_trip_or_none_of_it(self):
+        repo = campaigns.SPEC.parents[3]
+        workflow = (repo / ".github/workflows/rust.yml").read_text()
+        step = workflow.split("name: Run GraphQL torrent-delete Go-Rust-Go differential\n")[1].split("\n      - name:")[0]
+        self.assertIn("--test torrent_delete_mutations_pg", step)
+        self.assertIn("TestTorrentDeleteParityGoVerifyAfterRust", step)
+        shell = next((line.split("shell: ", 1)[1] for line in step.splitlines() if line.strip().startswith("shell: ")),
+                     "bash --noprofile --norc -eo pipefail {0}")
+        command = shell.split()
+        self.assertEqual(command.pop(), "{0}")
+        good = ["seed", "write", "verify"]
+        for asked, fail, code, want in [
+                ("bitmagnet-queue ensure_job", False, 0, []),
+                ("bitmagnet-graphql-extra", False, 0, []),
+                ("", False, 0, good),
+                (" \t ", False, 0, good),
+                ("bitmagnet-queue\tbitmagnet-graphql", False, 0, good),
+                ("bitmagnet-graphql", True, 1, ["seed", "write"])]:
+            with self.subTest(asked=asked, fail=fail), tempfile.TemporaryDirectory() as scratch:
+                script = Path(scratch) / "run.sh"
+                script.write_text("echo seed\necho write\n" + ("false | true\n" if fail else "") + "echo verify\n")
+                result = subprocess.run([*command, script], cwd=repo, env=os.environ | {"ONLY_FOR": asked},
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, code, result.stderr)
+                ran = [line for line in result.stdout.splitlines() if not line.startswith("LEFT OUT: ")]
+                self.assertEqual(ran, want)
+
+    def test_a_missing_round_trip_is_an_error_even_when_filtered_out(self):
+        for args in ([], ["", "missing"], ["bitmagnet-graphql", "missing"]):
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as scratch:
+                done = subprocess.run([campaigns.SPEC / "ran.sh", "--for-crate", *args], cwd=scratch,
+                                      env=os.environ | {"ONLY_FOR": "bitmagnet-queue"}, capture_output=True)
+                self.assertEqual(done.returncode, 2)
+
+    def test_only_a_successful_rust_test_counts_toward_a_manual_selection(self):
+        for text, code, passed in (("helper output", 0, False), (WORKER_PG, 1, False), (WORKER_PG, 0, True)):
+            with self.subTest(text, code=code), tempfile.TemporaryDirectory() as scratch:
+                binary = Path(scratch) / "worker_pg"
+                binary.write_text(f"#!/bin/sh\ncat <<'EOF'\n{text}\nEOF\nexit {code}\n")
+                binary.chmod(0o755)
+                env = os.environ | {"CAMPAIGNS": scratch, "ONLY_FOR": "bitmagnet-queue", "CARGO_PKG_NAME": "bitmagnet-queue"}
+                result = subprocess.run([campaigns.SPEC / "ran.sh", binary], env=env, capture_output=True)
+                self.assertEqual(result.returncode, code)
+                self.assertEqual(Path(scratch, "passed/bitmagnet-queue").is_file(), passed)
 
     def test_each_binary_has_a_file_for_ephyra(self):
         with tempfile.TemporaryDirectory() as scratch:

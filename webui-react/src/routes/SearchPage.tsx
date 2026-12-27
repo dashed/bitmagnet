@@ -1178,18 +1178,20 @@ export function SearchPage() {
     [pageInfoHashes, selectedInfoHashes],
   );
   const selectedItems = useMemo<TorrentActionItem[]>(() => {
-    const items: TorrentActionItem[] = [];
+    // A torrent can be on the page several times, once for each content.
+    const items = new Map<string, TorrentActionItem>();
 
-    for (const item of pageItems) {
-      if (selectedInfoHashes.has(item.infoHash)) {
-        items.push({
-          infoHash: item.infoHash,
-          magnetUri: item.torrent.magnetUri,
+    for (const { infoHash, torrent } of pageItems) {
+      if (selectedInfoHashes.has(infoHash)) {
+        items.set(infoHash, {
+          createdAt: torrent.createdAt,
+          infoHash,
+          magnetUri: torrent.magnetUri,
         });
       }
     }
 
-    return items;
+    return [...items.values()];
   }, [pageItems, selectedInfoHashes]);
   const resultCount = result?.total.count ?? 0;
   const isBrowse = search.query.length === 0;

@@ -42,15 +42,10 @@ pub struct Deadline {
 
 impl Deadline {
     /// Start a budget that expires `budget` from now. Call this ONCE per request.
-    pub fn starting_now(budget: Duration) -> Self {
+    pub(crate) fn starting_now(budget: Duration) -> Self {
         Self {
             at: Instant::now() + budget,
         }
-    }
-
-    /// Build a deadline from an explicit absolute instant (mainly for tests).
-    pub fn at(at: Instant) -> Self {
-        Self { at }
     }
 
     /// Time left until the shared deadline; saturates at zero once elapsed, so an
@@ -177,7 +172,8 @@ pub struct InMemoryEngine {
 }
 
 impl InMemoryEngine {
-    pub fn new(rows: Vec<FileHitRow>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(rows: Vec<FileHitRow>) -> Self {
         Self { rows }
     }
 
@@ -352,8 +348,8 @@ pub mod duck;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::generation::LayerPaths;
     use crate::query::{Filters, Sort, SortDir, SortField};
-    use crate::sql::{LayerPaths, LayerSet};
 
     fn row(ih: &str, idx: u32, path: &str, ext: Option<&str>, size: u64) -> FileHitRow {
         FileHitRow {
@@ -367,7 +363,7 @@ mod tests {
 
     fn gen() -> LoadedGeneration {
         LoadedGeneration {
-            layers: LayerSet::new(vec![
+            layers: vec![
                 LayerPaths {
                     fact: "x".into(),
                     agg_torrent_ext: "x".into(),
@@ -378,7 +374,7 @@ mod tests {
                     agg_torrent_ext: "x".into(),
                     tombstones: Some("x".into()),
                 },
-            ]),
+            ],
             base_version: "v1".into(),
             manifest_version: 0,
             segment_count: 0,

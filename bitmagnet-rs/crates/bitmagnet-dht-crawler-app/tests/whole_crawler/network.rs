@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::net::{SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,8 +20,9 @@ use tokio::time::{sleep, Instant};
 
 use super::peer;
 
-/// How many hashes a node names at once.
-const SAMPLES: usize = 20;
+/// How many hashes a node names at once, besides [`a_rumour`]. With that they are 20, and a crawler takes no more
+/// new ones from one answer.
+const NAMES: usize = 19;
 const NODES: usize = 8;
 /// A crawler waits for four seconds.
 const LATE: Duration = Duration::from_secs(6);
@@ -38,9 +40,9 @@ const _: () = assert!(COMPANY / 10 > 5 + 1);
 /// What a hash that nobody has starts with.
 const RUMOUR: [u8; 12] = *b"nobody has: ";
 
-/// A hash that no node has named before, and that no peer has. Both crawlers leave a node alone for
-/// more than five minutes after an answer without a new hash. What appears in that time would be found
-/// after the end of the test.
+/// A hash that no node has named before, and that no peer has. It is in every answer about hashes, because both
+/// crawlers leave a node alone for five minutes longer after one without a new hash. What appears in that time
+/// would be found late, or after the end of the test.
 fn a_rumour(node: usize, nth: usize) -> Hash {
     let mut hash = [0; 20];
     hash[..12].copy_from_slice(&RUMOUR);
@@ -114,11 +116,15 @@ pub(crate) struct Played {
     pub(crate) directory: Directory,
     places: Places,
     began: Instant,
+    /// How often each node was asked for hashes.
+    samples: Vec<AtomicUsize>,
     seen: Mutex<Seen>,
 }
 
 pub(crate) struct Network {
     pub(crate) played: Arc<Played>,
+    /// Those of the nodes, by their numbers.
+    sockets: Vec<Arc<UdpSocket>>,
     /// They end with the network.
     _tasks: JoinSet<()>,
 }
@@ -137,16 +143,18 @@ impl Network {
         world.nodes.extend(company.world().nodes);
         let played = Arc::new(Played {
             directory: Directory::of(&world),
+            samples: world.nodes.iter().map(|_| AtomicUsize::new(0)).collect(),
             world,
             own_nodes,
             places,
             began: Instant::now(),
             seen: Mutex::default(),
         });
-        let mut tasks = JoinSet::new();
+        let (mut tasks, mut sockets) = (JoinSet::new(), Vec::new());
         for number in 0..played.world.nodes.len() {
-            let socket = UdpSocket::bind(places.nodes.address(number)).await?;
-            tasks.spawn(node(played.clone(), number, Arc::new(socket)));
+            let socket = Arc::new(UdpSocket::bind(places.nodes.address(number)).await?);
+            tasks.spawn(node(played.clone(), number, socket.clone()));
+            sockets.push(socket);
         }
         for (torrent, is) in played.world.torrents.iter().enumerate() {
             for (number, does) in is.peers.iter().enumerate() {
@@ -159,12 +167,25 @@ impl Network {
         }
         Ok(Self {
             played,
+            sockets,
             _tasks: tasks,
         })
     }
 
     pub(crate) fn first_node(&self) -> SocketAddrV4 {
         self.played.places.nodes.address(0)
+    }
+
+    /// This node asks the crawler whether it is there. The answer is an [`Event::Answers`]. Before a
+    /// crawler has asked anybody, nobody knows where it is, and nothing happens.
+    pub(crate) async fn ping(&self, node: usize) -> bool {
+        let is = &self.played.world.nodes[node];
+        assert!(is.asks_too, "its network takes no answers for node {node}");
+        let crawler = self.played.seen.lock().unwrap().askers.first().copied();
+        let Some(crawler) = crawler else {
+            return false;
+        };
+        (self.sockets[node].send_to(&a_ping(&is.id), crawler).await).is_ok()
     }
 
     /// How long it has been there. The times in [`Seen`] count from the same moment.
@@ -250,16 +271,7 @@ async fn node(played: Arc<Played>, number: usize, socket: Arc<UdpSocket>) {
             Speaks::Garbles => b"d1:t2:".to_vec(),
         };
         let (socket, is_late) = (socket.clone(), is.speaks == Speaks::Late);
-        let question = (is.asks_too && questions == 1).then(|| {
-            let id = Value::dictionary([("id", Value::bytes(is.id))]);
-            Value::dictionary([
-                ("a", id),
-                ("q", Value::bytes("ping")),
-                ("t", Value::bytes("zz")),
-                ("y", Value::bytes("q")),
-            ])
-            .encode()
-        });
+        let question = (is.asks_too && questions == 1).then(|| a_ping(&is.id));
         tokio::spawn(async move {
             if is_late {
                 sleep(LATE).await;
@@ -270,6 +282,17 @@ async fn node(played: Arc<Played>, number: usize, socket: Arc<UdpSocket>) {
             }
         });
     }
+}
+
+fn a_ping(id: &Hash) -> Vec<u8> {
+    let id = Value::dictionary([("id", Value::bytes(*id))]);
+    Value::dictionary([
+        ("a", id),
+        ("q", Value::bytes("ping")),
+        ("t", Value::bytes("zz")),
+        ("y", Value::bytes("q")),
+    ])
+    .encode()
 }
 
 impl Played {
@@ -403,12 +426,13 @@ impl Played {
             let there: Vec<_> = (is.names.iter())
                 .filter(|name| self.world.torrents[name.torrent].appears_at <= now)
                 .collect();
-            let names = (0..SAMPLES.min(there.len())).flat_map(|n| {
+            // Each time the next ones, so that a crawler hears of all.
+            let turn = self.samples[node].fetch_add(1, Ordering::Relaxed);
+            let names = (0..NAMES.min(there.len())).flat_map(|n| {
                 self.directory
-                    .hash(*there[(nth * SAMPLES + n) % there.len()])
+                    .hash(*there[(turn * NAMES + n) % there.len()])
             });
-            let rumour = (there.len() < SAMPLES).then(|| a_rumour(node, nth));
-            let names = names.chain(rumour.into_iter().flatten());
+            let names = names.chain(a_rumour(node, turn));
             answer.push(("samples", Value::Bytes(names.collect())));
             let count = i64::try_from(there.len()).expect("a count");
             answer.push(("num", Value::Number(count)));

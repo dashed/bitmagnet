@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::future::pending;
-use std::io;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,7 +28,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_info_hash_triage.jsonl"
 ));
-const FIXTURE_SHA256: &str = "2a1ab4df1f25a027defae9dbc570c93806bf004c524be5d022dc5f086bc4df03";
+const FIXTURE_SHA256: &str = "367bd16dbbcc5c2021446bc1246dad5b997e2ae587e1cab28652422a68d10995";
 const FIXTURE_IDS: [&str; 7] = [
     "production_source_factory_and_lifecycle_contract",
     "dedup_filter_lookup_and_decision_matrix",
@@ -111,7 +110,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 15] = [
     (
         "internal/blocking/manager.go",
         include_bytes!("../../../../internal/blocking/manager.go"),
-        "b8c884eb05b4e847f66dca73500623e63f06ae7f74be8c7b76d4b3bfeb988a73",
+        "7a4a3fef444b6c7e18de4332b216b3966609752f989c8ed4d1f9f5f5a229e9bb",
     ),
     (
         "internal/concurrency/batching_channel.go",
@@ -333,7 +332,7 @@ impl ScriptFilter {
 
 #[async_trait]
 impl DhtInfoHashBlockFilter for ScriptFilter {
-    async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, TriageCollaboratorError> {
+    async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, DhtLookupError> {
         self.calls.lock().unwrap().push(info_hashes.to_vec());
         match self
             .steps
@@ -343,7 +342,8 @@ impl DhtInfoHashBlockFilter for ScriptFilter {
             .expect("scripted filter step")
         {
             Step::Ok(result) => Ok(result),
-            Step::Err(message) => Err(Box::new(io::Error::other(message))),
+            // Go drops the batch after every error. Here that is so after an answer that can't be used.
+            Step::Err(message) => Err(DhtLookupError::unusable(message)),
         }
     }
 }
@@ -371,7 +371,7 @@ impl DhtTorrentTriageLookup for ScriptLookup {
     async fn lookup(
         &self,
         info_hashes: &[Id20],
-    ) -> Result<Vec<DhtTorrentTriageRow>, TriageCollaboratorError> {
+    ) -> Result<Vec<DhtTorrentTriageRow>, DhtLookupError> {
         self.calls.lock().unwrap().push(info_hashes.to_vec());
         match self
             .steps
@@ -381,14 +381,12 @@ impl DhtTorrentTriageLookup for ScriptLookup {
             .expect("scripted lookup step")
         {
             Step::Ok(result) => Ok(result),
-            Step::Err(message) => Err(Box::new(io::Error::other(message))),
+            // Go drops the batch after every error. Here that is so after an answer that can't be used.
+            Step::Err(message) => Err(DhtLookupError::unusable(message)),
         }
     }
 
-    async fn saved_under_other_hash(
-        &self,
-        _: &[Id20],
-    ) -> Result<HashSet<Id20>, TriageCollaboratorError> {
+    async fn saved_under_other_hash(&self, _: &[Id20]) -> Result<HashSet<Id20>, DhtLookupError> {
         Ok(HashSet::new())
     }
 }
@@ -779,6 +777,7 @@ fn worker_config(input: &Input) -> DhtInfoHashTriageConfig {
         rescrape_threshold: Duration::from_secs(
             input.rescrape_threshold_seconds.try_into().unwrap(),
         ),
+        pause: Duration::ZERO,
     }
 }
 
@@ -1250,9 +1249,6 @@ async fn replay_blocked_route(fixture: &Fixture, expected_route: Route) -> Repla
     let prefix_len = match expected_route {
         Route::New => DHT_GET_PEERS_ROUTE_CAPACITY,
         Route::Scraped => DHT_SCRAPE_ROUTE_CAPACITY,
-        Route::Known | Route::KnownOtherName | Route::Blocked => {
-            unreachable!("nothing holds it up")
-        }
     };
     for index in 0..prefix_len {
         let value = DhtInfoHashTriageRequest {

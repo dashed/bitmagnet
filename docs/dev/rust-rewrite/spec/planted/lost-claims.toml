@@ -1,0 +1,120 @@
+# What becomes of a job whose process dies, and what a worker does with the note that says so.
+
+[programs.queue_pg]
+cargo = "-p bitmagnet-queue --test queue_pg"
+databases = { BITMAGNET_QUEUE_TEST_DATABASE_URL = "bitmagnet_queue_test" }
+
+[programs.lost_claims]
+spec = "lost_claims"
+databases = { BITMAGNET_QUEUE_TEST_DATABASE_URL = "bitmagnet_lost_claims" }
+
+# The job comes first again, so the test sees that it runs, and the driver that its worker holds it.
+[[bugs]]
+name = "nobody looks for a note, as before"
+file = "crates/bitmagnet-queue/src/claim.rs"
+edits = [
+  { old = "let lost = lost_claim(settle.notes, &mut tx, &id).await?;", new = "let lost = lost_claim(settle.notes, &mut tx, &id).await?.and(None);" },
+]
+caught_by = [
+  { program = "queue_pg", test = "lost_claims::a_job_whose_claim_was_lost_pauses_and_the_next_one_runs", message = 'left: [Claimed("first"), Ended("first")] right: [Claimed("second"), Ended("second")]' },
+  { program = "lost_claims", driver = "process_torrent_workers", ends = "diverges", at = "claim" },
+]
+
+# The note is still on its way when the handler starts. If the process dies then, nobody knows.
+# Pick the schedule in which the spawned task runs after the handler has let go of Started.
+# Otherwise the driver can see either the note or the handler first at the same claim.
+[[bugs]]
+name = "the handler doesn't wait for its note"
+file = "crates/bitmagnet-queue/src/started.rs"
+edits = [
+  { old = "    _note: &'a Note,\n", new = "    _note: &'a Note,\n    _in_handler: tokio::sync::oneshot::Receiver<()>,\n" },
+  { old = """
+        let note = self.call(self.statements.start);
+        write(pool, note, NOTE_LIMIT)
+            .await
+            .map_err(QueuePgError::NotNoted)?;
+        Ok(Started { _note: self })
+""", new = """
+        let start = self.statements.start;
+        let (pool, job_id, claim) = (pool.clone(), self.job_id.clone(), self.claim.clone());
+        let (mut after, in_handler) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            after.closed().await;
+            let note = sqlx::query(start)
+                .bind(job_id)
+                .bind(claim);
+            write(&pool, note, NOTE_LIMIT)
+                .await
+                .map_err(QueuePgError::NotNoted)
+        });
+        Ok(Started { _note: self, _in_handler: in_handler })
+""" },
+]
+caught_by = [
+  { program = "queue_pg", test = "lost_claims::a_handler_does_not_run_without_its_note", message = 'left: [Claimed("first"), Ended("first")] right: []' },
+  { program = "lost_claims", driver = "process_torrent_workers", ends = "diverges", at = "claim" },
+]
+
+# A job that has failed as usual would pause at its next try, as if a process had died.
+[[bugs]]
+name = "a settle leaves the note"
+file = "crates/bitmagnet-queue/src/claim.rs"
+edits = [
+  { old = "                if !matches!(settlement, Settlement::Pause { .. }) {\n", new = "                if matches!(settlement, Settlement::Unchanged) {\n" },
+]
+caught_by = [
+  { program = "queue_pg", test = "lost_claims::each_pause_is_longer_until_the_job_is_settled", message = "left: Some((true, 3)) right: None" },
+  { program = "lost_claims", driver = "failure_then_stop", ends = "diverges", at = "fails" },
+]
+
+# Each stop with a job would cost that job ten minutes.
+[[bugs]]
+name = "a worker that gives its job back leaves the note"
+file = "crates/bitmagnet-queue/src/claim.rs"
+edits = [
+  { old = "                if let Some(note) = note {\n", new = "                if let Some(note) = note.filter(|_| false) {\n" },
+]
+caught_by = [
+  { program = "queue_pg", test = "lost_claims::a_job_that_a_stop_drops_does_not_pause", message = "left: Some((true, 0)) right: None" },
+  { program = "queue_pg", test = "lost_claims::a_job_that_its_handler_leaves_does_not_pause", message = "left: Some((true, 0)) right: None" },
+  { program = "lost_claims", driver = "failure_then_stop", ends = "diverges", at = "stops" },
+]
+
+# The same for each session that ends, although the process lives.
+[[bugs]]
+name = "a worker whose settle failed leaves the note"
+file = "crates/bitmagnet-queue/src/claim.rs"
+edits = [
+  { old = """
+            // The process lives, so this claim is not lost.
+            note.take_back(pool).await;
+""", new = """
+            tracing::debug!("the settle failed");
+""" },
+]
+caught_by = [
+  { program = "queue_pg", test = "lost_claims::a_job_whose_settle_failed_does_not_pause", message = "left: Some((true, 0)) right: None" },
+  { program = "lost_claims", driver = "process_torrent_workers", ends = "diverges", at = "ends_in_vain" },
+]
+
+# If the process of the other one dies, nobody knows.
+[[bugs]]
+name = "a worker takes back whatever note is there"
+file = "crates/bitmagnet-queue/src/started.rs"
+edits = [
+  { old = "self.call(self.statements.undo)", new = "sqlx::query(self.statements.settled).bind(&self.job_id)" },
+]
+caught_by = [
+  { program = "queue_pg", test = "lost_claims::a_worker_takes_back_no_note_of_another", message = "left: None right: Some((true, 0))" },
+]
+
+# Then no job would ever show more than one lost claim, as each is found by a new process.
+[[bugs]]
+name = "each process counts the lost claims from one"
+file = "crates/bitmagnet-queue/src/worker.rs"
+edits = [
+  { old = "lost_claims.set(i64::from(pauses) + 1);", new = "lost_claims.inc();" },
+]
+caught_by = [
+  { program = "queue_pg", test = "lost_claims::a_job_whose_claim_was_lost_pauses_and_the_next_one_runs", message = 'bitmagnet_queue_worker_job_lost_claims{job_id="first",queue="worker_loop_test"} 1' },
+]

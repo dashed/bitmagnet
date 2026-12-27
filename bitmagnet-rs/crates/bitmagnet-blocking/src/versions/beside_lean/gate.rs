@@ -11,7 +11,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinSet;
 
-use super::super::{Hold, INPUT_VERSIONS_SQL};
+use super::super::{lock_sql, Hold, INPUT_VERSIONS_SQL};
 
 /// Stops a statement of `hold_unchanged` before PostgreSQL sees it.
 pub(super) struct Gate {
@@ -30,7 +30,7 @@ fn name_of(sql: &str) -> Option<&'static str> {
     }
     [Hold::Save, Hold::Delete]
         .into_iter()
-        .map(Hold::lock_sql)
+        .map(lock_sql)
         .find_map(|locks| {
             [
                 (Some(locks.contents), "contents"),

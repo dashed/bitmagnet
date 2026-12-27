@@ -38,7 +38,7 @@ mod testsupport;
 
 pub use content_type::ContentType;
 pub use episodes::{parse_episodes, Episodes};
-pub use keywords::{regex_pattern_from_keywords, rex_tokens_from_keywords, KeywordError};
+pub use keywords::{regex_pattern_from_keywords, KeywordError};
 pub use language::{infer_languages, parse_language, slice_order};
 pub use title::{parse_title_year_episodes_dispatch, parse_video_content, ContentAttributes};
 pub use video::{

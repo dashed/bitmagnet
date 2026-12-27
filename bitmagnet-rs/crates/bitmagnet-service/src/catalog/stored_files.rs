@@ -9,6 +9,7 @@ use bitmagnet_db::Reader;
 use bitmagnet_model::{
     deserialize_files_bounded, file_extension_from_path, BlobError, BlobFile, FilesStatus, InfoHash,
 };
+use bitmagnet_search_query::number_of_files;
 use sqlx::postgres::PgRow;
 use sqlx::{FromRow, Row as _};
 
@@ -77,7 +78,7 @@ impl StoredFiles {
         let listed = files.len();
         FilePage {
             status: self.status,
-            total: total(self.status, self.count, listed),
+            total: total(self.count, listed),
             listed,
             files: files.into_iter().skip(offset).take(limit).collect(),
             has_next: listed > offset.saturating_add(limit),
@@ -87,12 +88,9 @@ impl StoredFiles {
 
 /// How many files a torrent has: the `count` that was saved with it, and never less than are
 /// `listed`.
-fn total(status: FilesStatus, count: Option<u32>, listed: usize) -> Option<u32> {
+fn total(count: Option<u32>, listed: usize) -> Option<u32> {
     let listed = u32::try_from(listed).unwrap_or(u32::MAX);
-    match status {
-        FilesStatus::Single | FilesStatus::Multi => Some(count.unwrap_or(0).max(listed)),
-        FilesStatus::NoInfo | FilesStatus::OverThreshold => count.map(|count| count.max(listed)),
-    }
+    number_of_files(count, None, Some(listed)).map(|number| number.max(listed))
 }
 
 impl FileOrder {
@@ -348,6 +346,10 @@ mod tests {
             (Single, Some(1), vec![file(0, "a", 1)], (Some(1), 1)),
             (Multi, Some(2), two(), (Some(2), 2)),
             (Multi, None, two(), (Some(2), 2)),
+            // No torrent has 0 files, so nobody knows it.
+            (Multi, Some(0), two(), (Some(2), 2)),
+            (Multi, Some(0), vec![], (None, 0)),
+            (Multi, None, vec![], (None, 0)),
             // Above the limit of the crawler. It has saved some of them, or none.
             (OverThreshold, Some(1001), two(), (Some(1001), 2)),
             (OverThreshold, Some(1001), vec![], (Some(1001), 0)),

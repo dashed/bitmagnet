@@ -1,0 +1,15 @@
+[package]
+name = "bitmagnet-hash-rest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "Whether an info hash rests before its next lookup, small enough to be proven."
+
+# No dependency, ever: Aeneas translates this crate into Lean, and the proofs are about all of it.
+[dependencies]
+
+[lints]
+workspace = true

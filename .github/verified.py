@@ -85,6 +85,7 @@ COUNTS = {
         "docker build (filesearch sidecar)",
         "docker build (search sidecar)",
         "docker build (write-set and tape parity replay)",
+        "docker build and smoke (DHT crawler)",
         "docker build and smoke (DHT observer)",
         "docker build and smoke (GraphQL API, read default)",
         "docker build and smoke (JSON API)",
@@ -102,6 +103,7 @@ COUNTS = {
         "test",
         "which images have changed",
         "whole crawlers on a made-up DHT",
+        "whole crawlers whose database falls silent",
     },
     "schema-migrator.yml": {
         "bounded CLI and dependency contract",
