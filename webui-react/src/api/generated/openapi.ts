@@ -829,6 +829,51 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/livez": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** Whether this process can answer without checking its dependencies. */
+    get: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path?: never;
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        /** @description The answer. */
+        200: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            "application/json": components["schemas"]["Liveness"];
+          };
+        };
+        /** @description Why there is none. */
+        default: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            "application/json": components["schemas"]["ErrorAnswer"];
+          };
+        };
+      };
+    };
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/import": {
     parameters: {
       query?: never;
@@ -1824,6 +1869,10 @@ export interface components {
     /** @description The version of this server. */
     Version: {
       version: string;
+    };
+    Liveness: {
+      /** @constant */
+      status: "up";
     };
   };
   responses: never;
