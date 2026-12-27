@@ -2015,6 +2015,7 @@ test changes_pg::tags_are_added_beside_a_request_that_sets_them        ok
 test changes_pg::a_reprocess_leaves_a_job_that_is_due_for_each_torrent  ok
 test changes_pg::a_job_says_where_to_look                               ok
 test changes_pg::a_repeated_request_queues_one_batch                    ok
+test changes_pg::a_lost_batch_reply_can_be_retried                      ok
 test changes_pg::a_purge_deletes_what_matches_and_nobody_has            ok
 test changes_pg::a_change_that_has_to_wait_too_long_changes_nothing     ok
 test changes_pg::a_change_that_loses_a_deadlock_starts_again            ok
