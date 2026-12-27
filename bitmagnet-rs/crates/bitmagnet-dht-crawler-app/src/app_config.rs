@@ -245,6 +245,43 @@ mod tests {
     }
 
     #[test]
+    fn the_minimum_age_of_a_scrape_can_be_zero() {
+        let flag = "--dht-crawler-rescrape-threshold";
+        for (value, expected) in [
+            ("1us", Duration::from_micros(1)),
+            ("1h30m", Duration::from_secs(5_400)),
+            ("0", Duration::ZERO),
+            ("0s", Duration::ZERO),
+            ("+0", Duration::ZERO),
+            ("0h0.0m", Duration::ZERO),
+        ] {
+            let args = required_args().into_iter().chain([flag, value]);
+            let config = try_parse_without_ambient_env(args).unwrap_or_else(|error| {
+                panic!("minimum scrape age {value:?} was refused: {error}")
+            });
+            let triage = config.projection().unwrap().crawler.downstream.triage;
+            assert_eq!(triage.rescrape_threshold, expected, "age {value:?}");
+        }
+    }
+
+    #[test]
+    fn timers_stay_positive_and_a_negative_age_is_refused() {
+        for option in [
+            "--dht-server-query-timeout=0",
+            "--dht-crawler-reseed-bootstrap-nodes-interval=0s",
+            "--metainfo-requester-request-timeout=0",
+            "--dht-crawler-rescrape-threshold=-1s",
+            "--dht-crawler-rescrape-threshold=0.9ns",
+            "--dht-crawler-rescrape-threshold= 0",
+        ] {
+            let args = required_args().into_iter().chain([option]);
+            let error = try_parse_without_ambient_env(args).expect_err(option);
+            let (flag, _) = option.split_once('=').unwrap();
+            assert!(error.to_string().contains(flag), "{error}");
+        }
+    }
+
+    #[test]
     fn bare_go_http_port_and_distinct_bounded_budgets_parse() {
         let mut args = required_args().to_vec();
         args.extend([
