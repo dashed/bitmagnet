@@ -1295,12 +1295,14 @@ The hash of a deleted torrent is in the filter once the deletion is reported, wh
 - **Programs:** `bitmagnet-processor`, `bitmagnet-dht-crawler-app`, `bitmagnet-graphql`
 - **Choke points:** `lo_put\(\$1|UPDATE (public\.)?bloom_filters|INSERT INTO (public\.)?bloom_filters` only in `bitmagnet-blocking/src/filter.rs`
 - **Ways around it:** Go has a buffer of its own, and loses what is in it when it is killed.
-- **Now:** L1, L2, L3. The transaction that deletes a torrent writes its hash to the filter after taking the torrent locks. Nothing waits in memory.
-- **Specification:** `docs/dev/rust-rewrite/spec/blocked_hashes.spock`, `docs/dev/rust-rewrite/spec/deletion_locks.spock`, `docs/dev/rust-rewrite/spec/shared_filter.spock`, `docs/dev/rust-rewrite/spec/stable_filter.spock`
-- **Evidence:** `model blocked_hashes::*`, `model deletion_locks::*`, `model shared_filter::*`, `driver shared_filter::*`
+- **Now:** L1, L2, L3. In Rust the transaction that deletes a torrent writes its hash to the filter after taking the torrent locks. Nothing waits in memory. A waiter reads the page after the previous writer commits.
+- **Specification:** `docs/dev/rust-rewrite/spec/blocked_hashes.spock`, `docs/dev/rust-rewrite/spec/deletion_locks.spock`, `docs/dev/rust-rewrite/spec/shared_filter.spock`, `docs/dev/rust-rewrite/spec/stable_filter.spock`, `docs/dev/rust-rewrite/spec/classified_filter/SharedFilter.tla`, `bitmagnet-lean/Bitmagnet/Blocking/AfterWait.lean`
+- **Evidence:** `model blocked_hashes::*`, `model deletion_locks::*`, `model shared_filter::*`, `driver shared_filter::*`, `theorem Bitmagnet.Blocking.AfterWait.every_commit_and_no_refusal_counts`, `theorem Bitmagnet.Blocking.AfterWait.reading_before_the_wait_can_lose_the_mark`
+- **Evidence from elsewhere:** `generated classified_filter`: job_parity starts drive-shared-filter.sh with two Go writers. The ordinary manager and WithClassifiedDeletion act on three hashes. Rust reads the committed rows and filter. The caller has already authorized the classified deletion.
 - **Runs too, and counts for no level:** `generated blocked_histories`
 - **Refused:** L2: 19 in the same campaigns; L3: 5 in the same campaigns
-- **Bounds:** The filter forgets on purpose, so a hash can leave it again after some thousand others. One or two of our processes beside one of Go, and a few hashes.
+- **About the controls:** Spock and Everystate refuse changed observations of the failure, wait, row or mark. The driver also checks an independent final read. Reading too early breaks EveryDeletionMarked and never committing breaks BothFinish in the chart.
+- **Bounds:** The filter forgets on purpose, so a hash can leave it again after some thousand others. The original drivers use two writers and a few hashes. The classified test runs both commit orders for four generated inputs after one refusal. The chart has only 13 states. Progress assumes the driver releases each commit. The Lean proof assumes no collisions or ageing to zero and a fresh snapshot after the wait.
 - **Missing:** For level 4: inside `bitmagnet-blocking`, a deletion that blocks nothing still compiles. The direct request and the two paths that check their rows use the same deletion statement. A direct request also looks for concurrent saves before committing.
 - **Architecture:** The statement gives back what it has deleted, as a value that only the filter takes.
 - **Way to L4:** Types for the parameter.

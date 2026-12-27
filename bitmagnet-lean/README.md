@@ -412,7 +412,8 @@ set -eo pipefail
 out=$(mktemp)
 trap 'rm -f "$out"' EXIT
 (cd bitmagnet-rs && cargo test -p bitmagnet-live-parity --test job_parity -- \
-  --ignored --nocapture --exact classified_filter::the_classified_writer_and_the_manager_keep_each_others_marks) | tee "$out"
+  --ignored --show-output --test-threads=1 --exact classified_filter::the_classified_writer_and_the_manager_keep_each_others_marks) | tee "$out"
+test "$(grep -c '^filter observations ' "$out")" = 8
 cd bitmagnet-lean
 lake build Bitmagnet.Blocking.AfterWait
 sed -n 's/^filter observations //p' "$out" | lake env lean --run Conformance/AfterWait.lean
