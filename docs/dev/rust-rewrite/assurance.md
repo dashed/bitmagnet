@@ -35,6 +35,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT messages | [One address gets no more than its share of our answers and of our queries, and all addresses together have a limit for answers too. A query that is refused uses up nothing](#dht-limits) | L1, L2, L3 | L5 | P2 |
 | DHT messages | [Requests that wait for a busy address leave the places of the workers to the others](#dht-busy-address) | L1, L2 | L3 | P2 |
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3, L4 | L5 | P0 |
+| DHT crawler | [A get-peers or scrape plan offers the returned nodes in order and has one final outcome for the requested hash](#node-answers) | L1, L5 | L5 | P1 |
 | DHT crawler | [The stages never wait for each other in a circle, and a node on its way back waits for a second at most](#crawler-queues) | L1, L2, L3, L4 | L5 | P1 |
 | DHT crawler | [Whatever budget and stages it is given, the split stays within the budget, each stage has at least one place and none more than its rate limit, and no other such split is faster](#stage-split) | L1, L5 | L5 | P2 |
 | DHT crawler | [If a budget is set, the crawler's three stages have the places that the split gives them, for the proportions 1 : 2 : 4](#stage-places) | none | L3 | P2 |
@@ -304,6 +305,28 @@ Each hash gets through the stages, or leaves for a reason that is counted.
 - **Way to L5:** The proofs cover the ledger and its decisions about the next step. The driver checks the asynchronous loop against the model. For each stage, move its decisions into a crate without Tokio.
 - **Done when:** Each stage uses the module, no stage has a queue or a set of tasks of its own, and a hash that is dropped without a reason does not compile or is counted.
 - **Depends on:** [#226](https://github.com/dashed/bitmagnet/issues/226), [#227](https://github.com/dashed/bitmagnet/issues/227), stage-books, stage-loop, [#38](https://github.com/dashed/bitmagnet/issues/38)
+
+### node-answers
+
+A get-peers or scrape plan offers the returned nodes in order and has one final outcome for the requested hash.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-node-answers/src/lib.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Choke points:** `\blearns\(` only in `bitmagnet-dht-crawler/src/node_query.rs`; `\bafter_get_peers\(` only in `bitmagnet-dht-crawler/src/get_peers.rs`; `\bafter_scrape\(` only in `bitmagnet-dht-crawler/src/scrape.rs`
+- **Ways around it:** none known
+- **Now:** L1, L5. A refusal to send and a stop leave the table alone. Get-peers can pass on peers. Scrape passes on counts.
+- **Specification:** `bitmagnet-proofs/NodeAnswers/Spec.lean`
+- **Evidence:** `proof bitmagnet_node_answers.*`
+- **Proven:** Get-peers returns the specified plan, including the no-peers outcome, without a panic (`proof bitmagnet_node_answers.get_peers_does_exactly_this`); Scrape returns the specified plan with the supplied counts on an answer, without a panic (`proof bitmagnet_node_answers.scrape_does_exactly_this`); The table update concerns the queried address and a result carries the requested hash and address (`proof bitmagnet_node_answers.it_is_about_what_was_asked`); The last action alone sends the hash on, records a reason to leave or gives it up on stop (`proof bitmagnet_node_answers.a_hash_ends_once_and_last`); The plan offers exactly the nodes in the answer, in order and including repeats (`proof bitmagnet_node_answers.each_named_node_goes_back`); Only an answer supplies a result and get-peers needs at least one peer (`proof bitmagnet_node_answers.only_an_answer_goes_on`); Only a question sent and left unanswered reports the queried address as silent (`proof bitmagnet_node_answers.only_silence_is_held_against_a_node`)
+- **Assumed:** The caller keeps the hash it asked about (`bitmagnet-rs/crates/bitmagnet-dht-crawler/src/node_query.rs::ask`, watched by `planted/node-answers.toml: the caller takes the responding node's ID for the requested hash`); The scrape caller keeps peer addresses out of the routing table (`bitmagnet-rs/crates/bitmagnet-dht-crawler/src/scrape.rs::work`, watched by `planted/node-answers.toml: a scrape puts its ignored peer values in the table`); Each stage counts the nodes still waiting at the shared deadline (`bitmagnet-rs/crates/bitmagnet-dht-crawler/src/node_query.rs::send_back`, watched by `planted/node-answers.toml: the recursive nodes still waiting at the deadline disappear from the counts`)
+- **Refused:** 5 bugs planted in the code by [`planted/node-answers.toml`](spec/planted/node-answers.toml), when somebody starts them
+- **About the controls:** Five changes to the decisions must break the proofs. The [separate Rust checks](https://github.com/dashed/bitmagnet/actions/runs/52046559556/job/160927445736) also cover mixing up a node ID and a hash, putting ignored scrape peers in the table and losing the count of nodes left at the deadline in either stage.
+- **Bounds:** One question and one outcome, for arbitrary hashes, node IDs, addresses, lists and scrape data.
+- **Missing:** The caller supplies the question and interprets the reply. The proof covers the plan. Table effects, queue delivery, limits on fan-out and cancellation while waiting need separate checks. For recursive work to end, new work must be finite, time must advance and tasks must run or be dropped.
+- **Architecture:** The two stages share the table decision and have separate decisions for peers and scrape counts.
+- **Way to L5:** Lean compares the translated Rust decisions with the specified action list. The translation by Charon and Aeneas is trusted.
+- **Done when:** CI reproduces the translation, checks the seven theorems with Lean and refuses the planted changes to the decisions.
+- **Depends on:** [#227](https://github.com/dashed/bitmagnet/issues/227), crawler-stages, crawler-queues
 
 ### crawler-queues
 
