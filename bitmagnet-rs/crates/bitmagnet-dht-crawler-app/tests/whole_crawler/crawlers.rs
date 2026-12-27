@@ -12,6 +12,8 @@ use super::enclosed::Enclosed;
 use super::support::{a_free_address, get, Running};
 
 const GO: &str = "BITMAGNET_GO_PROGRAM";
+const PERSISTED: &str = "bitmagnet_dht_crawler_torrents_persisted";
+const UNKNOWN: &str = "bitmagnet_dht_crawler_torrent_writer_outcomes_unknown";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Program {
@@ -32,7 +34,7 @@ impl Crawler {
     pub(crate) fn says_it_saved(&self) -> Option<u64> {
         self.metric(match self.program {
             Program::Go => r#"bitmagnet_dht_crawler_persisted_total{entity="Torrent"}"#,
-            Program::Rust => "bitmagnet_dht_crawler_torrents_persisted",
+            Program::Rust => PERSISTED,
         })
     }
 
@@ -40,7 +42,7 @@ impl Crawler {
     /// them.
     pub(crate) fn says_it_does_not_know(&self) -> Option<u64> {
         assert_eq!(self.program, Program::Rust);
-        self.metric("bitmagnet_dht_crawler_torrent_writer_outcomes_unknown")
+        self.metric(UNKNOWN)
     }
 
     /// How many connections it has closed because they gave no answer when they were given back.
@@ -49,21 +51,41 @@ impl Crawler {
         self.metric("bitmagnet_postgres_silent_connections_total")
     }
 
-    fn metric(&self, name: &str) -> Option<u64> {
+    fn metrics(&self) -> Option<String> {
         let (status, metrics) = get(self.metrics, "/metrics")?;
         assert_eq!(status, 200, "{metrics}");
-        let count = (metrics.lines()).find_map(|line| line.strip_prefix(name)?.strip_prefix(' '));
+        Some(metrics)
+    }
+
+    fn count(metrics: &str, name: &str) -> Option<u64> {
+        let count =
+            (metrics.lines()).find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))?;
+        Some(count.parse().expect(count))
+    }
+
+    fn metric(&self, name: &str) -> Option<u64> {
         // Go names it only once there is one.
-        Some(count.map_or(0, |count| count.parse().expect(count)))
+        Some(Self::count(&self.metrics()?, name).unwrap_or(0))
+    }
+
+    /// The two gauges from one scrape. Rust names both even when they are zero.
+    pub(super) fn save_outcomes(&self) -> [u64; 2] {
+        assert_eq!(self.program, Program::Rust);
+        let metrics = self.metrics().expect("the crawler's metrics");
+        [PERSISTED, UNKNOWN].map(|name| Self::count(&metrics, name).expect(name))
+    }
+
+    pub(super) fn status(&self) -> serde_json::Value {
+        assert_eq!(self.program, Program::Rust, "Go doesn't say that");
+        // It answers 503 as long as the database is away.
+        let (_, status) = get(self.status, "/status").expect("the crawler's status");
+        serde_json::from_str(&status).expect(&status)
     }
 
     /// How long it has had torrents to save, and the database gave no answer, by its own account. That is
     /// since its first try failed, whether it asked what may be saved, or saved.
     pub(crate) fn cannot_save_for(&self) -> Duration {
-        assert_eq!(self.program, Program::Rust, "Go doesn't say that");
-        // It answers 503 as long as the database is away.
-        let (_, status) = get(self.status, "/status").expect("the crawler's status");
-        let status: serde_json::Value = serde_json::from_str(&status).expect(&status);
+        let status = self.status();
         let seconds = &status["writes"]["torrents_not_saved_for_seconds"];
         if seconds.is_null() {
             return Duration::ZERO;

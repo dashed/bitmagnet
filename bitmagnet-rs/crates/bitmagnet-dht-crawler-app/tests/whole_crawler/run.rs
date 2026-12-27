@@ -48,6 +48,8 @@ pub(crate) struct Case {
     pub(crate) trouble: Trouble,
     /// How much the crawlers do at once. See [`SCALING_FACTOR`].
     pub(crate) scaling_factor: u8,
+    /// Whether to read the copy once more after the crawler has stopped.
+    pub(crate) read_after_exit: bool,
 }
 
 /// What both take without a setting.
@@ -96,6 +98,7 @@ pub(crate) struct Outcome {
     /// How many commits had the trouble of the case.
     pub(crate) troubled: usize,
     pub(crate) saved: Everything,
+    pub(crate) at_exit: Option<Everything>,
     pub(crate) seen: Seen,
     /// Its log.
     pub(crate) said: String,
@@ -208,6 +211,7 @@ fn late(seen: &Seen, world: &World) -> Option<String> {
 }
 
 struct Run<'a> {
+    read_after_exit: bool,
     troubled: Arc<AtomicUsize>,
     names: BTreeMap<String, String>,
     // On failure the program must be gone before its database.
@@ -253,6 +257,7 @@ pub(crate) fn crawl(cases: &[Case]) -> Vec<[Outcome; 2]> {
         world,
         trouble,
         scaling_factor,
+        read_after_exit,
     } in cases
     {
         for program in Program::BOTH {
@@ -270,6 +275,7 @@ pub(crate) fn crawl(cases: &[Case]) -> Vec<[Outcome; 2]> {
             });
             let first_node = network.first_node();
             let run = Run {
+                read_after_exit: *read_after_exit,
                 troubled,
                 names: names(world),
                 crawler: program.start(
@@ -323,10 +329,14 @@ pub(crate) fn crawl(cases: &[Case]) -> Vec<[Outcome; 2]> {
             }
             run.crawler.running.terminate();
             let said = run.crawler.running.ends_with(0);
+            let at_exit = run
+                .read_after_exit
+                .then(|| runtime.block_on(run.database.everything(&run.names)));
             drop(run.database);
             Outcome {
                 troubled: run.troubled.load(Ordering::Relaxed),
                 saved,
+                at_exit,
                 seen,
                 said,
             }

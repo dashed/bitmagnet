@@ -12,10 +12,11 @@ use bitmagnet_commit_trace::reader::{Campaign, Expected as Covers, Reason, Verdi
 use bitmagnet_queue::{
     insert_job_idempotent_with_executor, process_torrent_job, ProcessTorrentParams, QueueJobOptions,
 };
+use serde_json::Value;
 
-use crate::scenario::{Details, Hint, Job, Kind, Scenario, Title, Torrent};
+use crate::scenario::{Details, Hint, Job, Kind, Row, Scenario, Title, Torrent};
 use crate::settlement::{Around, Fate, Objection, Polled, Settled};
-use crate::{has_torrent, judge, store, unlisted, Judged, Sides};
+use crate::{has_torrent, judge, reprocess, settlement, store, unlisted, Judged, Sides};
 
 fn torrent(name: &str) -> Torrent {
     Torrent {
@@ -233,6 +234,99 @@ fn each_outcome_is_a_run_of_the_model() {
         ],
         unobserved: UNOBSERVED,
     });
+}
+
+// Keep the three torrents present even when the page names just one. Only the
+// ordinal hashes change, so the two modes and each case have separate filters.
+fn page(mut child: reprocess::Child, salt: i64, sole: bool) -> Scenario {
+    let mut movie = torrent("It.2021.mkv");
+    movie.rows.push(Row::Unmatched(Some("movie")));
+    let mut unknown = torrent("The.Matrix.1999.1080p.mkv");
+    unknown.rows.push(Row::Unmatched(None));
+    let orphan = torrent("Stalker.1999.1080p.mkv");
+    let mut page = scenario(vec![movie, unknown, orphan], sole);
+    page.salt = salt;
+    let hashes = child.payload["InfoHashes"].as_array_mut().expect("a page");
+    assert!(!hashes.is_empty());
+    let mut members = BTreeSet::new();
+    for hash in hashes {
+        let ordinal = hash.as_str().expect("an ordinal hash");
+        let at = (0..page.torrents.len())
+            .find(|i| format!("{:040}", i + 1) == ordinal)
+            .expect("an ordinal in the fixture");
+        assert!(members.insert(at), "a repeated hash");
+        *hash = Value::String(page.info_hash(at));
+    }
+    let apis = child.payload["ClassifierFlags"]["apis_enabled"].as_bool();
+    page.job = Job {
+        members: Some(members),
+        rematch: child.payload["ClassifyMode"] == 1,
+        flags: [None, apis, None],
+        priority: child.priority,
+        sole,
+        ..Job::default()
+    };
+    let sent: Value = serde_json::from_str(&page.payload()).expect("the page payload");
+    assert_eq!(sent, child.payload, "{}: page payload", child.name);
+    page
+}
+
+#[test]
+#[ignore = "needs BITMAGNET_JOB_ORACLE and POSTGRES_DSN"]
+fn reprocess_page_jobs() {
+    let sides = Sides::start();
+    for sole in [false, true] {
+        for (index, child) in (0..).zip(reprocess::children()) {
+            let salt = 0x5e77_2000 + if sole { 3 } else { 0 } + index;
+            let scenario = page(child, salt, sole);
+            // Without a handler call the oracle gives the original, seeded rows.
+            let before = sides.ask_go(&scenario, &[]).committed;
+            let Judged {
+                expected,
+                rust,
+                wrong,
+                ..
+            } = judge(
+                &sides,
+                &unlisted(&scenario),
+                &scenario,
+                Around::default(),
+                &|| sides.poll(&scenario),
+            );
+            assert_eq!(expected.fate, Fate::Processed);
+            assert!(expected.others.is_none() && !expected.excluded);
+            assert_eq!(rust.fate, Fate::Processed);
+            assert!(wrong.is_empty(), "case {index}, sole={sole}: {wrong:#?}");
+            assert!(matches!(rust.verdict, Some(Verdict::Conforms(_))));
+            assert!(rust.run.committed["queue_jobs"].is_empty());
+            if scenario.job.flags[1] == Some(false) {
+                assert!(rust.run.asked.is_empty());
+            }
+
+            // The model sees only the requested hashes. Independently compare
+            // the others, even if the two implementations were to agree.
+            let after = sides.runtime.block_on(store::read(&sides.rust_db, ""));
+            let requested = scenario.requested();
+            for hash in scenario.info_hashes() {
+                assert!(has_torrent(&after, &hash));
+                if requested.contains(&hash) {
+                    assert!(settlement::filed(&after, &hash).is_some(), "unfiled member");
+                } else {
+                    for table in ["torrents", "torrent_contents", "torrents_torrent_sources"] {
+                        let same = |row: &&String| row.contains(&hash);
+                        assert!(
+                            before[table]
+                                .iter()
+                                .filter(same)
+                                .eq(after[table].iter().filter(same)),
+                            "nonmember changed in {table}"
+                        );
+                    }
+                }
+            }
+            println!("Replayed reprocess case {index} sole={sole}");
+        }
+    }
 }
 
 /// The worker deletes a torrent whatever else its job names, unless the whole job
