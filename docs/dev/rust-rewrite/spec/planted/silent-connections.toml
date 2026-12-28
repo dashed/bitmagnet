@@ -54,7 +54,7 @@ edits = [
 ''', new = "" },
 ]
 caught_by = [
-  { program = "bounded", test = "without_a_commit_nothing_is_written", message = "no transaction is left" },
+  { program = "bounded", test = "without_a_commit_nothing_is_written", message = "the next transaction saw the abandoned insert: 1 read, 1 committed" },
 ]
 
 [[bugs]]
