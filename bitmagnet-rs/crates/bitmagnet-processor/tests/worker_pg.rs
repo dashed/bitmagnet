@@ -49,6 +49,8 @@ mod batch;
 mod beside_go;
 #[path = "worker_pg/claims_first.rs"]
 mod claims_first;
+#[path = "worker_pg/cleanup_restart.rs"]
+mod cleanup_restart;
 #[path = "worker_pg/commit_proxy.rs"]
 #[allow(dead_code)] // Its other user needs more of it.
 mod commit_proxy;

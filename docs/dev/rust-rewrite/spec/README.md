@@ -1139,13 +1139,88 @@ nothing, or delete a job at the moment it is due, or the Rust worker never start
 that PostgreSQL has. What must go is worked out beside them. It also breaks Rust's function in eleven
 ways, each of which the same jobs must show, and changes jobs in the middle of a sweep.
 
-There is no TLA+ statechart of the switch. `spock check` goes through every order of its events within
-the bounds of the model, a kill, an error and a lost answer among them. The driver has the real
-processes start, stop and overlap in some of those orders, which `spock test` picks.
-
 What is not in the models: how long a statement takes, and how many jobs fit in a batch. The tests in
 `queue_pg.rs` and `cleanup_integration_test.go` have a backlog of several batches, and a table that
 stays locked. A job that takes long makes a sweep wait, for up to the job timeout.
+
+### Who deletes old jobs through a restart?
+
+[CleanupRestart](cleanup_restart/CleanupRestart.tla) checks one cleanup handoff and
+rollback for #59. The Go queue registry starts with both job handlers disabled.
+A successful batch job alone cannot release Go. An old binary ignoring the cleanup
+setting could do that much. Each new cleaner must commit the deletion of a freshly
+overdue job. With Rust the deletion has to precede the batch settlement.
+
+The controller can kill Rust once, before or after stopping Go. The latter order
+leaves cleanup unattended until Rust restarts. On the way back the Go registry
+has to sweep again before Rust stops. The chart assumes successful starts,
+a responsive database and fair scheduling of the remaining steps.
+`bug_credits_a_poll` leaves no cleaner after the default worker settles a batch.
+`bug_never_restarts` prevents recovery.
+
+Run the rehearsal from the repository root with Everystate on PATH and
+`BITMAGNET_PROCESSOR_TEST_DATABASE_URL` set to a migrated, **disposable**
+`bitmagnet_processor_writer_load_test`. It empties the worker tables.
+
+```sh
+tmp=$(mktemp -d)
+go test -tags integration -c -o "$tmp/queue.test" ./internal/queue/server
+BITMAGNET_QUEUE_SERVER_TEST="$tmp/queue.test" cargo test --manifest-path bitmagnet-rs/Cargo.toml \
+  -p bitmagnet-processor --test worker_pg -- --ignored --exact cleanup_restart::startup_and_recovery
+```
+
+Ephyra varies the stop order, the optional poll with cleanup off and the time
+left before expiry. The test starts the batch executable, checks each writer
+in the commit log and reads the final queue independently. Everystate replays
+the controller steps, including the number of deletions and settled jobs.
+`queue_cleanup::driven` in Spock replays the marker through each sweep, kill and
+restart. Each checker has to refuse a trace with a missing deletion.
+
+The rehearsal uses an empty batch page and a pending single job that must stay
+untouched. It covers the startup sweep, assumes no second scheduled sweep and
+uses a Go test process with the real registry. Full application startup, queue
+ownership for ordinary work and schema changes remain separate.
+
+### Can Go finish the next child from the Rust batch worker?
+
+The second #59 rehearsal uses the same server binary, disposable database and
+prerequisites as the cleanup test above. Run this one with
+
+```sh
+BITMAGNET_QUEUE_SERVER_TEST="$tmp/queue.test" cargo test --manifest-path bitmagnet-rs/Cargo.toml \
+  -p bitmagnet-processor --test worker_pg -- --ignored --exact \
+  cleanup_restart::owners::rust_handles_one_child_and_go_handles_the_next
+```
+
+The Go registry first has its single handler enabled. Rust starts the batch
+executable with cleanup enabled. The single worker uses the real
+`ProcessTorrentWorker::run_once` with an in-process resolver that must receive
+no calls. The controller selects sole admission before Go stops.
+
+With **Go absent**, two one-torrent pages settle. Each page must create exactly
+one child in its settlement transaction. External lookups are off. Both children
+are produced at priority 4. To exercise previously stored jobs in #50 the test
+explicitly varies priority after checking the payload and fingerprint.
+
+* Rust settles the first child, including examples stored at 21 and the largest
+  signed 32-bit priority. Sole admission must ignore the old bound of 20.
+* Go returns on standby and removes an overdue job. After the last page
+  settles, the Rust batch worker stops. The Rust single worker respects the
+  shared priority limit again and must leave the second child for Go.
+* Before the standby lag elapses Go returns to active service and settles that
+  same child. Its handling must preserve the first job and content row versions.
+
+A lock on the torrents table exposes each claim before the worker can write.
+The test records the waiting session, whether another connection can lock the
+job and the visible content and job rows. Both
+[`both_workers::driven_handoff`](both_workers.spock) and
+[PriorityHandoff](priority_handoff/PriorityHandoff.tla) check the same single-job
+steps. Removing the observed Rust claim must fail both checks. A separate commit
+observer checks cleanup, parent and child commits, and settled job identities.
+
+These finite histories assume a responsive database and no other producers.
+They do not measure service under sustained arrivals, API availability,
+deployment settings or recovery of an interrupted write.
 
 ## Driving the real worker through deletions
 

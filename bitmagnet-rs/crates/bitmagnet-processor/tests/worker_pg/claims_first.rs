@@ -17,7 +17,10 @@ async fn one_job(pool: &PgPool) -> String {
     enqueue(&QueueStore::new(pool.clone()), &supported_params(&[HASH_A])).await
 }
 
-async fn lock(outside: &PgPool, table: &str) -> sqlx::Transaction<'static, sqlx::Postgres> {
+pub(super) async fn lock(
+    outside: &PgPool,
+    table: &str,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
     let mut holder = outside.begin().await.expect("begin");
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"
@@ -29,7 +32,7 @@ async fn lock(outside: &PgPool, table: &str) -> sqlx::Transaction<'static, sqlx:
 }
 
 /// Wait until somebody waits for this table.
-async fn until_one_waits_for(outside: &PgPool, table: &str) {
+pub(super) async fn until_one_waits_for(outside: &PgPool, table: &str) {
     for _ in 0..1_000 {
         let waits: bool = sqlx::query_scalar(
             "SELECT EXISTS ( \
