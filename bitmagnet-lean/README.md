@@ -17,6 +17,7 @@ code does the same on the inputs that it tried. Where nothing compares the two, 
 | A changed plan gives way                 | [`ChangedVerdict.lean`](Bitmagnet/Queue/ChangedVerdict.lean)                                                 | Go’s processor and queue server and the Rust classification worker                                     | [`Conformance/ChangedVerdict.lean`](Conformance/ChangedVerdict.lean) beside `Conformance/changed.py`                          |
 | Two jobs due together                    | [`Competing.lean`](Bitmagnet/Queue/Competing.lean)                                                           | the first Rust lock beside Go or alone in `job_parity::handoff::competition`                           | [`Conformance/Competing.lean`](Conformance/Competing.lean) on the recorded polls                                              |
 | A torrent is written only as it was read | [`Bitmagnet/Blocking/Versions.lean`](Bitmagnet/Blocking/Versions.lean)                                       | `hold_unchanged` in `versions.rs` of `bitmagnet-blocking`, beside any other transactions               | [`Conformance/Versions.lean`](Conformance/Versions.lean) beside `versions/beside_lean.rs`, step by step                       |
+| When the crawler asks for new counts     | [`Rescrape.lean`](Bitmagnet/Crawler/Rescrape.lean)                                                           | The crawler's command and `info_hash_triage.rs`                                                        | [`Conformance/Rescrape.lean`](Conformance/Rescrape.lean) beside `rescrape_histories.rs`                                       |
 
 ## Running it
 
@@ -77,6 +78,33 @@ theorem has no line or a line has no theorem. It also fails, whatever the list s
 `propext`, `Classical.choice` and `Quot.sound`, so on `sorry` and `native_decide`, and on a definition for which
 the compiler is told to run other code. The list has the names, not the statements: a theorem that got weaker
 under its old name shows only in the diff.
+
+## When the crawler asks for new counts
+
+For an unblocked hash with complete file information, a missing count or timestamp means that the
+crawler asks for counts. With both counts present, even when zero, it asks only if they are **older**
+than the configured age. The proof covers all signed Unix microseconds for the clock and timestamp
+and every nonnegative number of nanoseconds for the age. Comparing elapsed nanoseconds gives the same
+answer as subtracting the age in whole microseconds from the clock and testing strictly before that
+cutoff. In particular, zero keeps counts from now or later.
+
+The Rust comparison takes 512 generated cases from the command line through the worker's output
+channels. It checks the exact projected duration too. Rounding the option down to whole microseconds
+would leave every route unchanged. Each of 18 cases has to be seen at least six times, including
+the two sides of the cutoff, negative timestamps and the largest option, 2⁶³ − 1 nanoseconds.
+
+The clock is fixed and the lookup scripted. PostgreSQL supplies microseconds through `EXTRACT(EPOCH)`
+times a million, and the worker's clock also gives whole microseconds. The signed limits and a missing
+time with both counts present exercise the worker's input types beyond ordinary lookup results.
+The comparison leaves submicrosecond clock readings outside its scope. The crawler stage histories
+cover delivery and cancellation, and `whole_crawler::visits` checks repeated visits on PostgreSQL.
+
+```sh
+(cd bitmagnet-lean && lake build --wfail rescrape)
+cd bitmagnet-rs
+BITMAGNET_LEAN_RESCRAPE=$PWD/../bitmagnet-lean/.lake/build/bin/rescrape \
+  cargo test -p bitmagnet-dht-crawler --lib rescrape_histories -- --ignored --nocapture
+```
 
 ## The batch planner
 

@@ -1991,9 +1991,16 @@ generated metadata_exchange                                  passed 1000 tests, 
 generated crawler_places                                     passed 1000 tests, seed 20261227
     reached a rounded split; all places used; no split fits; one place each
     reached three different limits; unused places
+generated rescrape  passed 512 tests, seed 20261224
+    reached age above i64; at the cutoff; at the longest cutoff; before the epoch
+    reached below a microsecond; cutoff below i64; future counts; missing leechers
+    reached missing seeders; missing time; one microsecond earlier; one microsecond later
+    reached one nanosecond at the epoch; one nanosecond older; one nanosecond younger
+    reached past the longest cutoff; zero asks for older counts; zero keeps counts from now
 
 test bitmagnet_dht_crawler::app_config::tests::budget_histories::the_limits_match_the_rate_at_the_edges                         ok
 test bitmagnet_dht_crawler::app_config::tests::budget_histories::the_command_sets_the_limits_of_the_three_stages                ok
+test bitmagnet_dht_crawler::info_hash_triage::tests::rescrape_histories::the_worker_asks_for_counts_only_when_needed  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::a_lost_reply_leaves_two_halves_to_ask_about    ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::histories_find_each_broken_crawler                ok
@@ -2313,6 +2320,10 @@ tool lean        4.36.0
 
 # Each theorem of bitmagnet-lean that is not private, with the axioms that its proof rests on. These
 # three are the usual ones of Lean. Any other fails the job, also with a line here.
+theorem Bitmagnet.Crawler.Rescrape.at_or_after_cutoff                            Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Crawler.Rescrape.before_cutoff                                 Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Crawler.Rescrape.missing                                       no axioms
+theorem Bitmagnet.Crawler.Rescrape.zero_only_if_older                            Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Queue.addPage_appends                                          Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Queue.addPage_moves_the_cursor_forward                         Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Queue.addPage_refusal_changes_nothing                          Classical.choice, Quot.sound, propext

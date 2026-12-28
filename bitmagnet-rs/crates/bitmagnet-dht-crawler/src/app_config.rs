@@ -917,4 +917,7 @@ fn parse_nonnegative_go_duration(value: &str) -> Result<Duration, String> {
 }
 
 #[cfg(test)]
+pub(crate) use tests::try_parse_without_environment;
+
+#[cfg(test)]
 mod tests;
