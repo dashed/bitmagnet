@@ -48,10 +48,12 @@ fn each_row_has_the_right_route() {
     };
     let has_files = found && files_present;
     let counted = row.dht_seeders.is_some() && row.dht_leechers.is_some();
-    let fresh = row.dht_updated_at_unix_micros.is_some_and(|then| {
-        let age_ns = (i128::from(now) - i128::from(then)) * 1_000;
-        age_ns <= i128::from(seconds) * 1_000_000_000 + i128::from(nanos)
-    });
+    // Timestamps lie on a microsecond grid. Rescrape.lean proves that this
+    // elapsed-time test agrees with the full nanosecond comparison.
+    let age = i128::try_from(policy.rescrape_threshold.as_micros()).unwrap();
+    let fresh = row
+        .dht_updated_at_unix_micros
+        .is_some_and(|then| i128::from(now) - i128::from(then) <= age);
     let route = need.map(Lacks::route);
     assert!(
         (route == Some(Route::New)) == !has_files,
@@ -83,6 +85,20 @@ fn each_row_has_the_right_route() {
     assert!(
         (need == Some(Lacks::Counts)) == (has_files && !counted),
         "distinguish missing counts from old counts"
+    );
+
+    assert!(
+        (need == Some(Lacks::SavedFiles))
+            == (found
+                && status == FilesStatus::OverThreshold
+                && row
+                    .files_count
+                    .is_some_and(|n| n <= policy.save_files_threshold)),
+        "retrieve an omitted list only if it now fits"
+    );
+    assert!(
+        (need == Some(Lacks::NewCounts)) == (has_files && counted && !fresh),
+        "distinguish stale counts from missing counts"
     );
 
     kani::cover!(need == Some(Lacks::Torrent));

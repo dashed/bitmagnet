@@ -2322,6 +2322,8 @@ tool lean        4.36.0
 # three are the usual ones of Lean. Any other fails the job, also with a line here.
 theorem Bitmagnet.Crawler.Rescrape.at_or_after_cutoff                            Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Crawler.Rescrape.before_cutoff                                 Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Crawler.Rescrape.duration_parts                                Quot.sound, propext
+theorem Bitmagnet.Crawler.Rescrape.elapsed_microseconds                          Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Crawler.Rescrape.missing                                       no axioms
 theorem Bitmagnet.Crawler.Rescrape.zero_only_if_older                            Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Queue.addPage_appends                                          Classical.choice, Quot.sound, propext
