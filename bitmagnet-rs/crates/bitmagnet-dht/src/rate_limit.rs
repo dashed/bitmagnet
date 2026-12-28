@@ -1,10 +1,11 @@
 //! How often we answer an address, how often we answer in all, and how often we ask an address.
 //!
-//! A bucket of tokens is kept as one point in time: when it is full again. A token that is taken
-//! moves that point on by one interval. A bucket that is full has nothing to remember, so it is
-//! dropped, and no other is: an address does not get a new one by waiting, or because many others
-//! come. That needs no bound on their number. We only have buckets for what we answered or asked,
-//! and not for longer than twice the time that it takes to fill one.
+//! Only full buckets may be dropped. We check for them when taking a token, at intervals of
+//! at least one refill time for the whole burst. A retained bucket's last reservation is then
+//! younger than the longest wait plus twice that refill time. For incoming queries this is
+//! 20 seconds. The global limit therefore bounds the number of these buckets at 1,019.
+//!
+//! What a bucket gives out is decided in `rate`, without a clock and without a lock.
 
 use std::collections::HashMap;
 use std::future::{pending, ready, Future};
@@ -15,18 +16,13 @@ use std::time::Duration;
 
 use tokio::time::{sleep_until, Instant};
 
-const INBOUND_PER_ADDRESS: Rate = Rate {
-    interval: Duration::from_secs(1),
-    burst: 10,
-};
-const INBOUND_TOTAL: Rate = Rate {
-    interval: Duration::from_millis(20),
-    burst: 20,
-};
-const OUTBOUND_PER_ADDRESS: Rate = Rate {
-    interval: Duration::from_secs(1),
-    burst: 4,
-};
+mod rate;
+
+use rate::{both, Bucket, Nanos, Rate, Token};
+
+const INBOUND_PER_ADDRESS: Rate = Rate::new(Duration::from_secs(1), 10);
+const INBOUND_TOTAL: Rate = Rate::new(Duration::from_millis(20), 20);
+const OUTBOUND_PER_ADDRESS: Rate = Rate::new(Duration::from_secs(1), 4);
 /// One sample has up to twenty hashes, and we ask the same node for the peers of each. So the last
 /// of them has to wait for about as many seconds.
 const OUTBOUND_LONGEST_WAIT: Duration = Duration::from_secs(20);
@@ -41,8 +37,8 @@ pub struct DhtInboundRateLimiter(Arc<Mutex<Inbound>>);
 
 struct Inbound {
     per_address: Buckets,
-    /// When the bucket for all of them is full.
-    total: Instant,
+    /// The bucket for all of them.
+    total: Bucket,
 }
 
 /// Which limit has refused a query.
@@ -60,7 +56,7 @@ impl DhtInboundRateLimiter {
     pub fn new() -> Self {
         Self(Arc::new(Mutex::new(Inbound {
             per_address: Buckets::new(INBOUND_PER_ADDRESS),
-            total: Instant::now(),
+            total: Bucket::default(),
         })))
     }
 
@@ -71,18 +67,13 @@ impl DhtInboundRateLimiter {
 
     /// Admits one query now, or says which limit refuses it.
     pub fn admit(&self, addr: SocketAddr) -> Result<(), DhtInboundRateLimitDenial> {
-        let now = Instant::now();
         let mut limits = lock(&self.0);
+        let now = limits.per_address.now();
         let own = limits.per_address.next(addr, now);
-        if own.ready > now {
-            return Err(DhtInboundRateLimitDenial::PerIp);
-        }
-        let total = INBOUND_TOTAL.next(limits.total, now);
-        if total.ready > now {
-            return Err(DhtInboundRateLimitDenial::Global);
-        }
+        let total = INBOUND_TOTAL.next(Some(limits.total), now);
+        both(own, total, now)?;
         limits.per_address.take(addr, own, now);
-        limits.total = total.full;
+        limits.total = total.left;
         Ok(())
     }
 }
@@ -93,11 +84,11 @@ impl Default for DhtInboundRateLimiter {
     }
 }
 
-/// When we may ask an address: four queries at once, and one a second.
+/// By default each address gets four turns at once, then one a second.
 ///
-/// They go in the order in which they asked to wait. Nobody waits for longer than the longest wait
-/// of the limiter: whoever would have to is refused at once. A waiting caller mostly has one of a
-/// limited number of places, so this also limits how many of them one address can have.
+/// The limiter assigns turns in reservation order. It refuses a request immediately if
+/// the turn would exceed the maximum wait. Callers may resume after their turns and in
+/// a different order.
 #[derive(Clone)]
 pub struct DhtOutboundRateLimiter {
     buckets: Arc<Mutex<Buckets>>,
@@ -156,7 +147,7 @@ impl DhtOutboundRateLimiter {
         interval: Duration,
         longest_wait: Duration,
     ) -> Result<Self, DhtOutboundRateLimiterConfigError> {
-        let maximum = OUTBOUND_PER_ADDRESS.interval;
+        let maximum = OUTBOUND_PER_ADDRESS.interval();
         if interval.is_zero() {
             return Err(DhtOutboundRateLimiterConfigError::ZeroInterval);
         }
@@ -165,10 +156,7 @@ impl DhtOutboundRateLimiter {
                 DhtOutboundRateLimiterConfigError::IntervalExceedsDhtDefault { interval, maximum },
             );
         }
-        let rate = Rate {
-            interval,
-            ..OUTBOUND_PER_ADDRESS
-        };
+        let rate = OUTBOUND_PER_ADDRESS.with_interval(interval);
         Ok(Self::with_rate(rate, longest_wait))
     }
 
@@ -192,8 +180,8 @@ impl DhtOutboundRateLimiter {
         self.counts.refused.load(Ordering::Relaxed)
     }
 
-    /// Waits until `addr` may be asked. If that would take too long, it fails at once and uses
-    /// nothing. Dropping this future gives the place back.
+    /// Waits for a turn to ask `addr`. A refusal is immediate and uses nothing. Dropping a
+    /// pending wait gives its place back only if it is still the latest for this address.
     pub async fn wait(&self, addr: SocketAddr) -> Result<(), DhtAddressBusy> {
         let turn = self.wait_with(addr, None, pending()).await;
         turn.map_err(|error| match error {
@@ -202,7 +190,7 @@ impl DhtOutboundRateLimiter {
         })
     }
 
-    /// Waits as [`Self::wait`] does, if that is not after the deadline.
+    /// Waits as [`Self::wait`] does, but refuses a turn after `deadline`.
     pub async fn wait_until(
         &self,
         addr: SocketAddr,
@@ -214,8 +202,8 @@ impl DhtOutboundRateLimiter {
     /// Waits as [`Self::wait_until`] does, or until `cancellation` is ready, which goes first if
     /// both are.
     ///
-    /// A wait that is given up gives its place back, if nobody else has asked for a later one. The
-    /// later ones keep their time.
+    /// As with [`Self::wait`], only the latest reservation can go back. Later turns keep
+    /// their assigned times if an earlier wait is cancelled.
     pub async fn wait_with<F>(
         &self,
         addr: SocketAddr,
@@ -235,7 +223,7 @@ impl DhtOutboundRateLimiter {
         let place = self.reserve(addr, deadline)?;
         let _waits = Waits::begin(&self.counts.waiting);
         #[expect(clippy::disallowed_methods, reason = "a rate limit")]
-        let its_turn = sleep_until(place.token.ready);
+        let its_turn = sleep_until(place.ready);
         tokio::select! {
             biased;
             () = &mut cancellation => Err(DhtRateLimitWaitError::Cancelled),
@@ -251,11 +239,12 @@ impl DhtOutboundRateLimiter {
         addr: SocketAddr,
         deadline: Option<Instant>,
     ) -> Result<Place<'_>, DhtRateLimitWaitError> {
-        let now = Instant::now();
         let mut buckets = lock(&self.buckets);
+        let now = buckets.now();
         let token = buckets.next(addr, now);
-        let too_long = token.ready - now > self.longest_wait;
-        if too_long || deadline.is_some_and(|deadline| token.ready > deadline) {
+        let ready = buckets.start + Duration::from_nanos(token.ready);
+        let too_long = Duration::from_nanos(token.ready - now) > self.longest_wait;
+        if too_long || deadline.is_some_and(|deadline| ready > deadline) {
             self.counts.refused.fetch_add(1, Ordering::Relaxed);
             return Err(DhtRateLimitWaitError::WouldExceedDeadline);
         }
@@ -264,6 +253,7 @@ impl DhtOutboundRateLimiter {
             buckets: &self.buckets,
             addr,
             token,
+            ready,
         })
     }
 }
@@ -295,6 +285,7 @@ struct Place<'a> {
     buckets: &'a Mutex<Buckets>,
     addr: SocketAddr,
     token: Token,
+    ready: Instant,
 }
 
 impl Place<'_> {
@@ -313,69 +304,46 @@ impl Drop for Place<'_> {
     }
 }
 
-/// One token an interval, and so many at once.
-#[derive(Clone, Copy)]
-struct Rate {
-    interval: Duration,
-    burst: u32,
-}
-
-/// The next token of a bucket.
-#[derive(Clone, Copy)]
-struct Token {
-    ready: Instant,
-    /// When the bucket is full if this one is taken.
-    full: Instant,
-}
-
-impl Rate {
-    fn next(self, full: Instant, now: Instant) -> Token {
-        let full = full.max(now) + self.interval;
-        let ready = full.checked_sub(self.interval * self.burst);
-        Token {
-            ready: ready.map_or(now, |ready| ready.max(now)),
-            full,
-        }
-    }
-}
-
 struct Buckets {
     rate: Rate,
-    /// When each is full.
-    full: HashMap<(IpAddr, u32), Instant>,
-    /// When the full ones were last dropped.
-    looked_at: Instant,
+    /// Those that were not full when we last looked, and those that came since.
+    buckets: HashMap<(IpAddr, u32), Bucket>,
+    looked_at: Nanos,
+    start: Instant,
 }
 
 impl Buckets {
     fn new(rate: Rate) -> Self {
         Self {
             rate,
-            full: HashMap::new(),
-            looked_at: Instant::now(),
+            buckets: HashMap::new(),
+            looked_at: 0,
+            start: Instant::now(),
         }
     }
 
-    fn next(&self, addr: SocketAddr, now: Instant) -> Token {
-        let full = self.full.get(&key(addr));
-        self.rate.next(full.copied().unwrap_or(now), now)
+    /// Ask for it while you hold the lock, so that it never goes back.
+    fn now(&self) -> Nanos {
+        Nanos::try_from(self.start.elapsed().as_nanos()).expect("less than 584 years")
     }
 
-    fn take(&mut self, addr: SocketAddr, token: Token, now: Instant) {
-        if now - self.looked_at >= self.rate.interval * self.rate.burst {
-            self.full.retain(|_, full| *full > now);
-            self.full.shrink_to_fit();
+    fn next(&self, addr: SocketAddr, now: Nanos) -> Token {
+        self.rate.next(self.buckets.get(&key(addr)).copied(), now)
+    }
+
+    fn take(&mut self, addr: SocketAddr, token: Token, now: Nanos) {
+        if self.rate.looks_again(self.looked_at, now) {
+            self.buckets.retain(|_, bucket| !bucket.is_full(now));
+            self.buckets.shrink_to_fit();
             self.looked_at = now;
         }
-        self.full.insert(key(addr), token.full);
+        self.buckets.insert(key(addr), token.left);
     }
 
     /// Only the last token that was taken can go back: the later ones already have their time.
     fn give_back(&mut self, addr: SocketAddr, token: Token) {
-        if let Some(full) = self.full.get_mut(&key(addr)) {
-            if *full == token.full {
-                *full -= self.rate.interval;
-            }
+        if let Some(bucket) = self.buckets.get_mut(&key(addr)) {
+            *bucket = self.rate.after_return(*bucket, token);
         }
     }
 }
@@ -411,7 +379,7 @@ mod tests {
         }
         // One is full after a second, a thousand others take as long, and every four seconds the
         // full ones go.
-        assert!(lock(&limiter.buckets).full.len() <= 5_000);
+        assert!(lock(&limiter.buckets).buckets.len() <= 5_000);
 
         let busy = address(100_000);
         tokio::time::advance(Duration::from_secs(3)).await;
@@ -420,7 +388,7 @@ mod tests {
         }
         tokio::time::advance(Duration::from_secs(1)).await;
         limiter.wait(busy).await.unwrap();
-        assert_eq!(lock(&limiter.buckets).full.len(), 1);
+        assert_eq!(lock(&limiter.buckets).buckets.len(), 1);
         let soon = Instant::now() + Duration::from_millis(999);
         assert_eq!(
             limiter.wait_until(busy, soon).await,
@@ -434,10 +402,10 @@ mod tests {
         for number in 0..100_000 {
             limiter.wait(address(number)).await.unwrap();
         }
-        assert!(lock(&limiter.buckets).full.capacity() >= 100_000);
+        assert!(lock(&limiter.buckets).buckets.capacity() >= 100_000);
         tokio::time::advance(Duration::from_secs(4)).await;
         limiter.wait(address(0)).await.unwrap();
-        assert!(lock(&limiter.buckets).full.capacity() < 100);
+        assert!(lock(&limiter.buckets).buckets.capacity() < 100);
     }
 
     #[tokio::test(start_paused = true)]
@@ -445,7 +413,35 @@ mod tests {
         let limiter = DhtInboundRateLimiter::new();
         let admitted = (0..10_000).filter(|number| limiter.allow(address(*number)));
         assert_eq!(admitted.count(), 20);
-        assert_eq!(lock(&limiter.0).per_address.full.len(), 20);
+        assert_eq!(lock(&limiter.0).per_address.buckets.len(), 20);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_crowd_never_has_more_than_1019_buckets() {
+        let limiter = DhtInboundRateLimiter::new();
+        let mut most = 0;
+        for number in 0..20_000 {
+            limiter.allow(address(number));
+            most = most.max(lock(&limiter.0).per_address.buckets.len());
+            tokio::time::advance(Duration::from_millis(5)).await;
+        }
+        // Twenty at once and fifty a second. Every ten seconds the full ones go.
+        assert!((520..=1_019).contains(&most), "{most}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_deadline_that_is_over_is_too_early_for_any_token() {
+        let before = Instant::now();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let limiter = DhtOutboundRateLimiter::new();
+        for deadline in [before, Instant::now() - Duration::from_nanos(1)] {
+            assert_eq!(
+                limiter.wait_until(address(1), deadline).await,
+                Err(DhtRateLimitWaitError::WouldExceedDeadline)
+            );
+        }
+        assert_eq!(limiter.wait_until(address(1), Instant::now()).await, Ok(()));
+        assert_eq!(lock(&limiter.buckets).buckets.len(), 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -609,6 +605,41 @@ mod tests {
             limiter.wait(address(1)).await.unwrap();
             assert_eq!(start.elapsed(), Duration::from_secs(next_turn));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_at_the_first_turn_leaves_the_second_and_its_waiter() {
+        let limits = DhtOutboundRateLimiter::new();
+        let other = limits.clone();
+        let second = Duration::from_secs(1);
+        let start = Instant::now();
+        for _ in 0..4 {
+            limits.wait(address(1)).await.unwrap();
+        }
+
+        let cancel = tokio::time::sleep_until(start + second);
+        let mut first = Box::pin(limits.wait_with(address(1), None, cancel));
+        let mut second_wait = Box::pin(other.wait_until(address(1), start + 2 * second));
+        assert_eq!(now(&mut first).await, None);
+        assert_eq!(now(&mut second_wait).await, None);
+        assert_eq!(other.waiting(), 2);
+
+        tokio::time::advance(second).await;
+        assert_eq!(first.await, Err(DhtRateLimitWaitError::Cancelled));
+        assert_eq!(now(&mut second_wait).await, None);
+        assert_eq!((limits.waiting(), limits.refused()), (1, 0));
+        assert_eq!(
+            limits.wait_until(address(1), start + 2 * second).await,
+            Err(DhtRateLimitWaitError::WouldExceedDeadline)
+        );
+        other.wait(address(2)).await.unwrap();
+        assert_eq!(start.elapsed(), second);
+
+        second_wait.await.unwrap();
+        assert_eq!(start.elapsed(), 2 * second);
+        assert_eq!((other.waiting(), other.refused()), (0, 1));
+        limits.wait(address(1)).await.unwrap();
+        assert_eq!(start.elapsed(), 3 * second);
     }
 
     /// What it says now, if it does.

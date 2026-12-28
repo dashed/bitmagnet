@@ -150,12 +150,20 @@ struct Sender {
 }
 
 impl SentQueries {
+    // All reservations use the paused clock, including the limiter's starting instant.
+    fn limiter_on(runtime: &Runtime) -> DhtOutboundRateLimiter {
+        let _clock = runtime.enter();
+        DhtOutboundRateLimiter::new()
+    }
+
     pub(crate) fn new(bug: &[&str]) -> Outcome<Self> {
+        let runtime = stopped_clock()?;
+        let limiter = Self::limiter_on(&runtime);
         Ok(Self {
-            runtime: stopped_clock()?,
+            runtime,
             run: Sender {
                 bug: Bug::parse(bug)?,
-                limiter: DhtOutboundRateLimiter::new(),
+                limiter,
                 asked: BTreeMap::new(),
                 queries: 0,
             },
@@ -206,7 +214,7 @@ impl Drive for SentQueries {
             .flatten()
             .for_each(JoinHandle::abort);
         self.run.asked = ADDRESSES.map(|name| (name, Vec::new())).into();
-        self.run.limiter = DhtOutboundRateLimiter::new();
+        self.run.limiter = Self::limiter_on(&self.runtime);
         self.run.queries = 0;
         Ok(())
     }
