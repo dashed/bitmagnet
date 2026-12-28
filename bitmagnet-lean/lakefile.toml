@@ -1,5 +1,5 @@
 name = "bitmagnet"
-defaultTargets = ["Bitmagnet", "batch-planner", "ensure-job", "versions", "competing", "rescrape"]
+defaultTargets = ["Bitmagnet", "batch-planner", "ensure-job", "versions", "competing", "rescrape", "crawler-flow"]
 
 [leanOptions]
 autoImplicit = false
@@ -27,3 +27,7 @@ root = "Conformance.Competing"
 [[lean_exe]]
 name = "rescrape"
 root = "Conformance.Rescrape"
+
+[[lean_exe]]
+name = "crawler-flow"
+root = "Conformance.Flow"

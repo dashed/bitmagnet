@@ -1,17 +1,14 @@
 //! Follow the minimum age from the command line to a worker with complete file information.
 //! The fixed clock and scripted lookup both speak signed Unix microseconds.
 
-#[path = "../../../../bitmagnet-queue/tests/lean_program/mod.rs"]
-mod lean_program;
-
 use bitmagnet_campaign::prelude::gens;
 use bitmagnet_campaign::{run, Refusal, Seen};
-use lean_program::{assert_agreed, config as campaign, Definition};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::app_config::try_parse_without_environment;
+use crate::lean_program::{assert_agreed, config as campaign, Definition};
 
 #[derive(Clone, Copy, Debug)]
 struct Case {

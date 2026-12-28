@@ -272,6 +272,15 @@ fn failed(what: &str) -> AnyError {
     what.to_owned().into()
 }
 
+/// Only the generated source check records replies and attempts. Other
+/// scenarios keep their empty filters.
+#[derive(Clone, Copy, Debug)]
+enum SourceEvent {
+    Reply(DhtSourceWrite),
+    Attempt(DhtSourceWrite),
+    Split(DhtSourceWrite),
+}
+
 /// The database: what the stages ask it, and what it has.
 #[derive(Clone)]
 struct Database {
@@ -282,6 +291,7 @@ struct Database {
     lookups: Desk<Vec<usize>, Result<Vec<DhtTorrentTriageRow>, DhtLookupError>>,
     torrent_writes: Writer,
     source_writes: Writer,
+    source_events: Arc<Mutex<Option<Vec<SourceEvent>>>>,
     torrents: Arc<Mutex<BTreeSet<usize>>>,
     sources: Arc<Mutex<BTreeSet<usize>>>,
 }
@@ -415,7 +425,17 @@ impl DhtBatchWriter<DhtTorrentWrite> for Database {
 impl DhtBatchWriter<DhtSourceWrite> for Database {
     async fn write_batch(&self, rows: &[DhtSourceWrite]) -> Result<Vec<Id20>, SaveError> {
         let items = rows.iter().map(|row| self.items[&row.info_hash]);
-        self.source_writes.write(items.collect(), 1).await?;
+        if let Some(events) = self.source_events.lock().unwrap().as_mut() {
+            events.extend(rows.iter().copied().map(SourceEvent::Attempt));
+        }
+        let result = self.source_writes.write(items.collect(), 1).await;
+        // A definite refusal of the pair makes the writer try each alone.
+        if rows.len() == 2 && matches!(result, Err(SaveError::Rejected(_))) {
+            if let Some(events) = self.source_events.lock().unwrap().as_mut() {
+                events.extend(rows.iter().copied().map(SourceEvent::Split));
+            }
+        }
+        result?;
         Ok(vec![])
     }
 
@@ -524,6 +544,7 @@ impl Crawler {
                 ..Writer::default()
             },
             source_writes: Writer::default(),
+            source_events: Arc::default(),
             torrents: Arc::default(),
             sources: Arc::default(),
         };
@@ -993,6 +1014,32 @@ impl Crawler {
         )
     }
 
+    fn counts(&self, item: usize) -> [ScrapeBloomFilter; 2] {
+        let mut events = self.database.source_events.lock().unwrap();
+        let Some(events) = events.as_mut() else {
+            return [ScrapeBloomFilter::EMPTY; 2];
+        };
+        // A real zero reply on the direct route. Up to 16, two bits per
+        // unit give a BEP-33 estimate rounding to exactly the chosen value.
+        let i = u32::try_from(item).unwrap();
+        let [seeders, leechers] = if self.setup.rescrape.contains(&item) {
+            [0, 0]
+        } else {
+            [i + 1, i + 9]
+        };
+        events.push(SourceEvent::Reply(DhtSourceWrite {
+            info_hash: hash(item),
+            seeders,
+            leechers,
+        }));
+        [seeders, leechers].map(|count| {
+            assert!(count <= 16);
+            let mut bits = [0; 256];
+            bits[..count as usize].fill(3);
+            ScrapeBloomFilter::from(bits)
+        })
+    }
+
     fn answered(&self, stage: &str, item: usize, peers: bool, nodes: bool) -> bool {
         let node = |port| RoutingNode {
             id: hash(self.setup.items + 1),
@@ -1017,12 +1064,13 @@ impl Crawler {
             "Scrape" if peers => self.scrapes.answer(
                 |i| *i == item,
                 |_| {
+                    let [seeders_bloom, peers_bloom] = self.counts(item);
                     Ok(GetPeersScrapeResult {
                         id,
                         values: Vec::new(),
                         nodes,
-                        peers_bloom: ScrapeBloomFilter::default(),
-                        seeders_bloom: ScrapeBloomFilter::default(),
+                        peers_bloom,
+                        seeders_bloom,
                     })
                 },
             ),
