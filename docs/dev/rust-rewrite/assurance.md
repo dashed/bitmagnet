@@ -541,14 +541,14 @@ A stop ends the crawler in time, from outside or inside, also with a silent data
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** `OwnedPermit|mpsc::Permit` only in `bitmagnet-dht/src/dht_discovered_node_scheduler.rs`, `bitmagnet-dht/src/dht_discovery.rs`
 - **Ways around it:** A stage takes any future for its stop, also one that never ends.
-- **Now:** L1, L2, L3. The clock starts in one place for all three triggers. It is the clock of the program, which also hears the second signal. A stage on the module ends in one place, and the books refuse a hash or a batch after that, whatever its loop does.
-- **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`, `docs/dev/rust-rewrite/spec/stage_ledger.spock`
-- **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `inductive stage_ledger::*`, `driver stage_ledger::*`
+- **Now:** L1, L2, L3. The supervisor starts one clock whether the first trigger comes from outside, the runtime, maintenance or a downstream child. It is the clock of the program, which also hears the second signal. A stage on the module ends in one place, and the books refuse a hash or a batch after that, whatever its loop does.
+- **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`, `docs/dev/rust-rewrite/spec/stage_ledger.spock`, `docs/dev/rust-rewrite/spec/crawler_drain/Drain.tla`, `docs/dev/rust-rewrite/spec/crawler_lifecycle/Lifecycle.tla`
+- **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `inductive stage_ledger::*`, `driver stage_ledger::*`, `chart crawler_drain/*`, `chart crawler_lifecycle/*`, `generated crawler_drain`, `generated crawler_lifecycle`
 - **Runs too, and counts for no level:** `generated crawler_histories`, `generated crawler_histories::*`
-- **Refused:** L2: 23 in the same campaigns; L3: 11 in the same campaigns
-- **Bounds:** One stop for each run, with a paused clock. That nothing starts once a stage is closed holds for every size. That a closed stage ends is checked for two batches.
-- **Missing:** For level 4, a value for the stop that only the supervisor's clock makes. For level 5, the proof about what a stage does next.
-- **Architecture:** All stages use the module, so none can miss the stop. What is left is that value, and that the ledger decides what the loop of a stage does next, `Ledger::next`.
+- **Refused:** L2: 30 in the same campaigns; L3: 11 in the same campaigns
+- **Bounds:** One stop for each run, with a paused clock. In 96 serial histories a stop can arrive before readiness or at any step among four hashes. Another 96 histories stop both writers with two items per batch and one in each queue. The drivers deliver a deadline if replies stop. Both use external, runtime and maintenance triggers and read `check_exit` with in-memory answers. That nothing starts once a stage is closed holds for every size. That a closed stage ends is checked for two batches.
+- **Missing:** For level 4, a value for the stop that only the supervisor's clock makes. The proof of `Ledger::next` in `stage-loop` assumes the loop follows its decisions. How each stage hears this clock and reports its last items is checked on bounded runs.
+- **Architecture:** All stages ask `Ledger::next` through the same module. Restrict the stop value that module accepts.
 - **Way to L5:** Types, as in crawler-stages. Aeneas and Lean for `Ledger::next`. Kani for how the time of a stop is shared out, see [#205](https://github.com/dashed/bitmagnet/pull/205). That a task ends when it is dropped, and that the clock is heard, is up to Tokio and stays at level 3.
 - **Done when:** A stage can't be started without the stop and its clock. A theorem for every history: once a stage is closed nothing starts, and its loop ends when nobody can send any more and each batch at work has ended or was dropped. A proof for every limit that the parts of a stop add up to it.
 - **Depends on:** crawler-stages, crawler-order

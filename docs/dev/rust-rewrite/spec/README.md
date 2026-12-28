@@ -2380,6 +2380,19 @@ if a writer stays silent. The database in these histories saves the pair before 
 A refused retry of either half therefore ends as unknown, separately from work interrupted at
 shutdown. An internal stop fails even if the writers drain.
 
+In `crawler_lifecycle.rs` the supervisor starts with confirmation from maintenance still pending.
+Ephyra picks a stop before readiness or at any step of a serial run. The four sample hashes are
+blocked, known, due for a scrape and new. Each is offered at most once, with room for one item per stage.
+Spock checks the stages from readiness on. [Everystate](crawler_lifecycle/Lifecycle.tla) also
+checks the initial wait, the first trigger, the closing stages, the fate of each occurrence and the
+result of `check_exit`. No offer succeeds after a stop.
+
+If a database request is pending at the stop, the test sends another input and checks that the
+original deadline still works. A late save can succeed even when the next search cannot run.
+The model assumes a stop, that later input when needed and an eventual deadline if the answer
+never comes. The test drives real channels and stages with a paused clock, scripted maintenance,
+network and database replies. The hashes enter at the triage queue, after sampling.
+
 The generated histories also [compare scrape ages with Lean](../../../../bitmagnet-lean/README.md#when-the-crawler-asks-for-new-counts).
 Build that program first.
 
