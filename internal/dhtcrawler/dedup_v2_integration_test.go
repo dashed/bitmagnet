@@ -4,9 +4,13 @@ package dhtcrawler
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
+	"github.com/bitmagnet-io/bitmagnet/internal/database/databasetest"
+	"github.com/bitmagnet-io/bitmagnet/internal/model"
+	"github.com/bitmagnet-io/bitmagnet/internal/processor"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
 	pmetainfo "github.com/bitmagnet-io/bitmagnet/internal/protocol/metainfo"
 	"github.com/prometheus/client_golang/prometheus"
@@ -178,4 +182,39 @@ func TestV2DedupCounterIncrements(t *testing.T) {
 	got := testutil.ToFloat64(c.torrentsDropped.WithLabelValues("v2_duplicate"))
 	assert.InDelta(t, 1, got, 0,
 		`torrents_dropped_total{reason="v2_duplicate"} must equal the dropped count`)
+}
+
+// Each half of a refused batch is planned again. The second half must see
+// that the first has now saved the hybrid under its other name.
+func TestV2DedupAfterSplittingARefusedBatch(t *testing.T) {
+	db := openGorm(t, databasetest.New(t, "crawler_split"), nil)
+	require.NoError(t, db.Exec("ALTER TABLE torrents ADD CHECK (info_hash <> info_hash_v1)").Error)
+
+	first, full, other, parsed := hybridIdentities(t)
+	a, b := itemDiscoveredAs(first, parsed), itemDiscoveredAs(other, parsed)
+	c, logged := newPersistingCrawler(db, 4)
+	c.persistTorrentsInParts(context.Background(), []infoHashWithMetaInfo{a, b, a, b})
+
+	// The root drops b twice, the left half drops b and the right drops a.
+	// Without a fresh lookup the count is still four, but a is refused twice.
+	require.InDelta(t, 1, testutil.ToFloat64(c.torrentsDropped.WithLabelValues("refused_by_database")), 0)
+	require.InDelta(t, 4, testutil.ToFloat64(c.torrentsDropped.WithLabelValues("v2_duplicate")), 0)
+	require.InDelta(t, 2, testutil.ToFloat64(c.persistedTotal.WithLabelValues("Torrent")), 0)
+	require.Equal(t, 1, logged.Len())
+	require.Equal(t, "23514", logged.All()[0].ContextMap()["sqlState"])
+
+	var saved []model.Torrent
+
+	require.NoError(t, db.Select("info_hash", "info_hash_v2").Find(&saved).Error)
+	require.Len(t, saved, 1)
+	require.Equal(t, other, saved[0].InfoHash)
+	require.Equal(t, &full, saved[0].InfoHashV2)
+
+	var jobs []model.QueueJob
+
+	require.NoError(t, db.Select("queue", "status", "payload").Find(&jobs).Error)
+	require.Len(t, jobs, 1)
+	require.Equal(t, processor.MessageName, jobs[0].Queue)
+	require.Equal(t, model.QueueJobStatusPending, jobs[0].Status)
+	require.JSONEq(t, fmt.Sprintf(`{"InfoHashes":["%s"]}`, other), jobs[0].Payload)
 }

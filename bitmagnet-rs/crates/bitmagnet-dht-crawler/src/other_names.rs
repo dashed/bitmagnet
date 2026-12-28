@@ -171,7 +171,7 @@ pub(crate) mod tests {
     }
 
     /// A torrent of both versions, and its two hashes.
-    fn hybrid(name: &str) -> (DhtPersistTorrentRequest, Id20, Id20) {
+    pub(crate) fn hybrid(name: &str) -> (DhtPersistTorrentRequest, Id20, Id20) {
         let length = name.len();
         let mut raw = format!("d9:file treed{length}:{name}d0:d6:lengthi1024e11:pieces root32:");
         raw.push_str(&"r".repeat(32));
