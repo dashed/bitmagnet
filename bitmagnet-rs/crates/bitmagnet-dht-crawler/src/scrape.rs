@@ -354,6 +354,16 @@ impl DhtScrapeWorkerCore {
             .await
     }
 
+    #[cfg(test)]
+    pub(super) async fn run_asking(
+        &mut self,
+        time_is_up: impl Future<Output = ()>,
+        question: Question<GetPeersScrapeResult>,
+    ) -> DhtScrapeWorkerExit {
+        self.run(time_is_up, question, Probes::default(), None)
+            .await
+    }
+
     async fn run(
         &mut self,
         time_is_up: impl Future<Output = ()>,

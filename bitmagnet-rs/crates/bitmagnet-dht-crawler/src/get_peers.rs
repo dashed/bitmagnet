@@ -380,6 +380,16 @@ impl DhtGetPeersWorkerCore {
             .await
     }
 
+    #[cfg(test)]
+    pub(super) async fn run_asking(
+        &mut self,
+        time_is_up: impl Future<Output = ()>,
+        question: Question<GetPeersResult>,
+    ) -> DhtGetPeersWorkerExit {
+        self.run(time_is_up, question, Probes::default(), None)
+            .await
+    }
+
     async fn run(
         &mut self,
         time_is_up: impl Future<Output = ()>,
