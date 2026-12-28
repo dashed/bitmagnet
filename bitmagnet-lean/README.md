@@ -15,6 +15,7 @@ code does the same on the inputs that it tried. Where nothing compares the two, 
 | The batch planner                        | [`BatchPlan.lean`](Bitmagnet/Queue/BatchPlan.lean), [`BatchPlanner.lean`](Bitmagnet/Queue/BatchPlanner.lean) | `bitmagnet-batch-plan`. In `bitmagnet-queue`: `batch.rs`, parts of `batch_handler.rs`, `message.rs`    | [`Conformance/BatchPlanner.lean`](Conformance/BatchPlanner.lean) beside `tests/lean_batch_planner.rs`                         |
 | A job reads each change                  | [`Bitmagnet/Queue/EnsureJob.lean`](Bitmagnet/Queue/EnsureJob.lean)                                           | `ensure_process_torrent_jobs` of migration 45, and what `claim.rs` and Go's queue server do with a job | [`Conformance/EnsureJob.lean`](Conformance/EnsureJob.lean) beside `tests/lean_ensure_job.rs`, for a call that nobody disturbs |
 | A changed plan gives way                 | [`ChangedVerdict.lean`](Bitmagnet/Queue/ChangedVerdict.lean)                                                 | Go’s processor and queue server and the Rust classification worker                                     | [`Conformance/ChangedVerdict.lean`](Conformance/ChangedVerdict.lean) beside `Conformance/changed.py`                          |
+| Two jobs due together                    | [`Competing.lean`](Bitmagnet/Queue/Competing.lean)                                                           | the first Rust lock beside Go or alone in `job_parity::handoff::competition`                           | [`Conformance/Competing.lean`](Conformance/Competing.lean) on the recorded polls                                              |
 | A torrent is written only as it was read | [`Bitmagnet/Blocking/Versions.lean`](Bitmagnet/Blocking/Versions.lean)                                       | `hold_unchanged` in `versions.rs` of `bitmagnet-blocking`, beside any other transactions               | [`Conformance/Versions.lean`](Conformance/Versions.lean) beside `versions/beside_lean.rs`, step by step                       |
 
 ## Running it
@@ -33,6 +34,41 @@ BITMAGNET_QUEUE_TEST_DATABASE_URL=postgres://... \
 BITMAGNET_LEAN_VERSIONS=$PWD/../bitmagnet-lean/.lake/build/bin/versions \
 BITMAGNET_BLOCKING_TEST_DATABASE_URL=postgres://... \
   cargo test -p bitmagnet-blocking --lib beside_lean -- --ignored     # the same
+```
+
+The full PostgreSQL job gives the `competing` reader the output of one test in isolation.
+The remaining parity tests run separately against the same disposable database.
+To repeat the comparison, use a disposable PostgreSQL instance.
+It needs `POSTGRES_DSN`, Go, Rust, Spock and Everystate. Run from the repository root with
+the official Lean toolchain. Keep the successful transcript for the optional second check.
+
+```sh
+set -eu
+polls=$(mktemp)
+(cd bitmagnet-lean && lake build competing)
+(cd bitmagnet-rs && cargo test --locked -p bitmagnet-live-parity --test job_parity -- \
+  handoff::competition::two_due_jobs_compete_through_a_handoff \
+  --exact --ignored --show-output --test-threads=1 --color never) >"$polls"
+bitmagnet-lean/.lake/build/bin/competing <"$polls"
+```
+
+The reader requires all 64 numbered polls. It compares each lock with the original and
+ranked Lean choices. Inputs may repeat. The proof assumes two distinct ranks with one
+priority below the bound and the other at or above it. The database test checks settlement.
+
+For an additional comparison, set `SLEAN` to the absolute path of a compatible SLean 4.36.0
+binary. Use the same transcript and a fresh directory, separate from the official build.
+
+```sh
+(
+  cd bitmagnet-lean
+  scratch=$(mktemp -d)
+  mkdir -p "$scratch/Bitmagnet/Queue"
+  export LEAN_PATH="$scratch"
+  "${SLEAN:?}" -DautoImplicit=false -o "$scratch/Bitmagnet/Queue/Competing.olean" \
+    Bitmagnet/Queue/Competing.lean
+  "$SLEAN" -DautoImplicit=false --run Conformance/Competing.lean <"$polls"
+)
 ```
 
 Every theorem that is not `private` is a promise and has a line in
