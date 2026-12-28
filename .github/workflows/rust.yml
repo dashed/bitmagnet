@@ -816,7 +816,18 @@ jobs:
           else
             docker image tag bitmagnet-graphql:ci "$image_ref"
             docker image push "$image_ref"
-            remote_inspect="$(docker buildx imagetools inspect "$image_ref")"
+            # The registry can acknowledge a push before the tag is readable.
+            # Retry only that lookup. A failed push or a different error is final.
+            for delay in 1 2 4 0; do
+              if remote_inspect="$(docker buildx imagetools inspect "$image_ref" 2>"$inspect_error")"; then
+                break
+              fi
+              if [ "$delay" = 0 ] || ! grep -Eqi 'manifest unknown|not found' "$inspect_error"; then
+                cat "$inspect_error" >&2
+                exit 1
+              fi
+              sleep "$delay"
+            done
           fi
           printf '%s\n' "$remote_inspect"
           digest="$(printf '%s\n' "$remote_inspect" | awk '$1 == "Digest:" { print $2; exit }')"
