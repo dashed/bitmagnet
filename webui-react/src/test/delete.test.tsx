@@ -68,7 +68,7 @@ async function confirm(page: string | undefined, reply: Response) {
 
   const message = (await screen.findByRole("status")).textContent;
   expect(send, "one confirmation").toHaveBeenCalledTimes(1);
-  const request = sent(...send.mock.calls[0]!);
+  const request = sent(...send.mock.calls[0]);
   for (const key of cached) {
     expect(queryClient.getQueryState(key)?.isInvalidated, "refresh after deletion").toBe(true);
   }
