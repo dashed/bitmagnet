@@ -39,6 +39,8 @@ WAIT = "bitmagnet-common", "src/backoff.rs", "backoff::proofs"
 PARSER = "bitmagnet-metainfo", "src/lib.rs", "proofs"
 VERIFIED = "bitmagnet-metainfo", "src/verified.rs", "verified::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
+SOURCE_END = "bitmagnet-dht-crawler", "src/persist_source.rs", "persist_source::proofs"
+TORRENT_END = "bitmagnet-dht-crawler", "src/persist_torrent_worker.rs", "persist_torrent_worker::proofs"
 IN_DOUBT = "bitmagnet-dht-crawler", "src/batch_write.rs", "batch_write::proofs"
 BUDGET = "bitmagnet-dht-crawler", "src/budget.rs", "budget::proofs"
 TRIAGE = "bitmagnet-dht-crawler", "src/info_hash_triage.rs", "info_hash_triage::proofs"
@@ -653,7 +655,48 @@ CONTROLS = {
         ("a draw can be its limit", "every_draw_is_below_its_limit", "drawn < limit",
          ("(z % u64::from(max)) as u32", "(z % (u64::from(max) + 1)) as u32")),
     ],
+    SOURCE_END: [
+        ("a source in doubt counts as saved",
+         "each_source_has_one_reason_even_at_a_stop", "the reason for this item",
+         ("Answer::Unconfirmed(Problem::Unknown) => Self::Unknown,",
+          "Answer::Unconfirmed(Problem::Unknown) => Self::Saved,")),
+        ("a source left out counts as refused",
+         "each_source_has_one_reason_even_at_a_stop", "the reason for this item",
+         ("Answer::LeftOut => Self::WithoutTorrent,",
+          "Answer::LeftOut => Self::Rejected,")),
+    ],
+    TORRENT_END: [
+        ("a torrent in doubt counts as saved",
+         "each_torrent_has_one_reason_even_at_a_stop", "the reason for this item",
+         ("Answer::Unconfirmed(Problem::Unknown) => Self::Unknown,",
+          "Answer::Unconfirmed(Problem::Unknown) => Self::Saved,")),
+        ("a torrent left out counts as refused",
+         "each_torrent_has_one_reason_even_at_a_stop", "the reason for this item",
+         ("Answer::LeftOut => Self::Blocked,",
+          "Answer::LeftOut => Self::Rejected,")),
+    ],
     IN_DOUBT: [
+        ("a lost answer is counted as a saved part",
+         "a_part_has_one_end_and_keeps_the_last_error", "one part in the right category",
+         ("(&mut self.unknown, Err((Problem::Unknown, error)))",
+          "(&mut self.saved, Err((Problem::Unknown, error)))")),
+        ("a lost answer authorizes scrapes",
+         "a_part_has_one_end_and_keeps_the_last_error", "only a confirmed part can yield a scrape",
+         ("Ended::Unknown(error) => (&mut self.unknown, Err((Problem::Unknown, error))),",
+          "Ended::Unknown(_) => (&mut self.unknown, Ok(())),")),
+        ("a part in doubt says it was refused",
+         "a_part_has_one_end_and_keeps_the_last_error", "reason for a torrent",
+         ("Err((problem, _)) => Self::Unconfirmed(*problem),",
+          "Err((Problem::Unknown, _)) => Self::Unconfirmed(Problem::Rejected),\n"
+          "            Err((problem, _)) => Self::Unconfirmed(*problem),")),
+        ("the last error is replaced",
+         "a_part_has_one_end_and_keeps_the_last_error", "last error category kept",
+         ("Ended::TooSlow(error) => (&mut self.too_slow, Err((Problem::TooSlow, error))),",
+          "Ended::TooSlow(_) => (&mut self.too_slow, Err((Problem::TooSlow, SaveError::TooMuch(Box::new(std::fmt::Error))))),")),
+        ("even a confirmed part is refused",
+         "a_part_has_one_end_and_keeps_the_last_error", "only a confirmed part can yield a scrape",
+         ("Ended::Saved => (&mut self.saved, Ok(())),",
+          "Ended::Saved => (&mut self.saved, Err((Problem::Rejected, SaveError::Rejected(Box::new(std::fmt::Error))))),")),
         ("a smaller lost reply forgets the earlier one",
          "only_items_still_in_doubt_keep_the_group_unsure", "an unheard try adds exactly its own items",
          ("self.maybe_saved.max(items)", "items")),

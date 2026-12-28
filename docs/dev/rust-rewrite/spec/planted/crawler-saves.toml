@@ -37,7 +37,7 @@ caught_by = [
 name = "a batch that may be saved or not is counted as saved"
 file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
 edits = [
-  { old = "Ended::Unknown(error) => (&mut counts.unknown, Answer::Unknown, Some(error)),", new = "Ended::Unknown(error) => (&mut counts.saved, Answer::Saved, Some(error))," },
+  { old = "Ended::Unknown(error) => (&mut self.unknown, Err((Problem::Unknown, error))),", new = "Ended::Unknown(_) => (&mut self.saved, Ok(()))," },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: saved or not" },
@@ -95,7 +95,7 @@ edits = [
   { old = "        let tried = self.held.act(", new = """
         self.writes.lock().saved += 1;
         let tried = self.held.act(""" },
-  { old = "Ended::Saved => (&mut counts.saved, Answer::Saved, None),", new = "Ended::Saved => return (Answer::Saved, None)," },
+  { old = "Ended::Saved => (&mut self.saved, Ok(())),", new = "Ended::Saved => return Ok(())," },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::whatever_becomes_of_a_batch_each_request_is_counted_once", message = "failed: refused" },

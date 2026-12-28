@@ -533,3 +533,182 @@ async fn a_list_that_is_saved_stays() {
     crawler.kill(&database).await;
     database.drop().await;
 }
+
+/// The writer reports the same uncertainty for all eight sequences. Inspect
+/// both durable effects separately before letting any consumer read the new job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn three_unheard_attempts_leave_both_effects_or_neither() {
+    let database = Database::copy("pair").await;
+    for old in [false, true] {
+        for mask in 0_u8..8 {
+            database.empty().await;
+            let batch = torrents("the same input", 1);
+            let names = hashes(&batch);
+            let running = if old {
+                assert!(worker::request(&database, &names).await);
+                let id = database.jobs().await[0].id.clone();
+                let running = worker::claim(&database, &id).await.expect("the first read");
+                assert!(running.read.is_empty());
+                Some(running)
+            } else {
+                None
+            };
+            let mut first = Crawler::start(&database, "first", 1).await;
+            assert_eq!(first.save(&database, &batch).await, Stop::Commits);
+            let mut version = 0;
+            let mut waiting = None;
+            for step in 0..3 {
+                let fate = if mask & (1 << step) == 0 {
+                    Fate::RolledBack
+                } else {
+                    version += 1;
+                    Fate::ReplyLost
+                };
+                let stop = first.end(&database, fate).await;
+                assert_eq!(stop, if step == 2 { Stop::Ended } else { Stop::Rests });
+                let job =
+                    waiting_for_version(&database, &names, running.as_ref(), version, mask, step)
+                        .await;
+                if waiting.is_some() {
+                    assert_eq!(waiting, job, "an unanswered retry keeps the waiting job");
+                }
+                waiting = job;
+                if step != 2 {
+                    assert_eq!(first.again(&database).await, Stop::Commits);
+                }
+            }
+            assert_eq!(
+                first.counted(),
+                Counted {
+                    unknown: 1,
+                    ..Counted::default()
+                }
+            );
+            first.kill(&database).await;
+            if let Some(prior) = running {
+                prior.end(JobVerdict::Complete).await;
+            }
+            assert!(database.locked_jobs().await.is_empty());
+
+            // Closed fixture with a retained request. No other writers, no earlier
+            // torrent and no outstanding transaction. A general restart cannot use
+            // the absence of these rows to attribute a previous write.
+            let none = database.torrents().await.is_empty();
+            if none {
+                assert!(database.jobs().await.iter().all(|job| !job.is_active()));
+                let mut next = Crawler::start(&database, "next", 1).await;
+                assert_eq!(next.save(&database, &batch).await, Stop::Commits);
+                commit(&database, &mut next, &batch).await;
+                next.kill(&database).await;
+                version += 1;
+            }
+            assert_eq!(none, mask == 0);
+            let rows = database.torrents().await;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[&names[0]].parts, PARTS);
+            assert_eq!(rows[&names[0]].version, version);
+            let jobs = database.jobs().await;
+            let active: Vec<_> = jobs.iter().filter(|job| job.is_active()).collect();
+            let [job] = active[..] else {
+                panic!("expected one waiting job")
+            };
+            assert_eq!(job.queue, "process_torrent");
+            assert_eq!(job.row["payload"], serde_json::json!({"InfoHashes": names}));
+            if let Some(id) = waiting {
+                assert_eq!(id, job.id, "same obligation after the restart");
+            } else {
+                assert_eq!(job.fingerprint, worker::job(&names).fingerprint);
+            }
+            let copy = worker::claim(&database, &job.id)
+                .await
+                .expect("the current job");
+            assert_eq!(copy.read.len(), 1);
+            let read = copy.read[&names[0]];
+            assert_eq!(read, version, "reader saw the final write");
+            copy.end(JobVerdict::Complete).await;
+            let done = database.jobs().await;
+            assert_eq!(done.len(), 1 + usize::from(old));
+            assert!(done.iter().map(|j| &j.id).eq(jobs.iter().map(|j| &j.id)));
+            assert!(
+                done.iter().all(|job| job.status == "processed"),
+                "each claimed copy completed"
+            );
+            let left = done.iter().filter(|job| job.is_active()).count();
+            assert!(database.locked_jobs().await.is_empty());
+            println!("END {old} {mask} {none} {read} {left}");
+        }
+    }
+    database.drop().await;
+}
+
+/// A locked row can still appear pending. Exclude only the old reader's
+/// independently observed lock, and require the exact copy and payload.
+async fn waiting_for_version(
+    database: &Database,
+    names: &[String],
+    running: Option<&worker::Running>,
+    version: u64,
+    mask: u8,
+    step: u8,
+) -> Option<String> {
+    let old = running.is_some();
+    let rows = database.torrents().await;
+    let jobs = database.jobs().await;
+    let locked = database.locked_jobs().await;
+    let original = worker::job(names);
+    if let Some(prior) = running {
+        assert_eq!(
+            locked.as_slice(),
+            std::slice::from_ref(&prior.id),
+            "only the old reader holds a job"
+        );
+        let prior = jobs.iter().find(|job| job.id == prior.id).expect("old job");
+        assert!(prior.is_active());
+        assert_eq!(prior.fingerprint, original.fingerprint);
+        assert_eq!(
+            prior.row["payload"],
+            serde_json::json!({"InfoHashes": names})
+        );
+    } else {
+        assert!(locked.is_empty());
+    }
+    let active: Vec<_> = jobs
+        .iter()
+        .filter(|j| j.is_active() && !locked.contains(&j.id))
+        .collect();
+    let present = usize::from(version > 0);
+    assert_eq!(rows.len(), present, "only the requested torrent");
+    assert_eq!(
+        jobs.len(),
+        present + usize::from(old),
+        "one job for the current version"
+    );
+    assert_eq!(
+        active.len(),
+        present,
+        "a waiting job only for a committed torrent"
+    );
+    if version != 0 {
+        let row = &rows[&names[0]];
+        assert_eq!(row.parts, PARTS);
+        assert_eq!(row.version, version, "every committed attempt");
+        let job = active[0];
+        assert_eq!(job.queue, "process_torrent");
+        assert_eq!(job.row["payload"], serde_json::json!({"InfoHashes": names}));
+        let expected = if old {
+            bitmagnet_queue::fingerprint(&original.queue, &format!("{}#2", original.payload))
+        } else {
+            original.fingerprint
+        };
+        assert_eq!(job.fingerprint, expected);
+    }
+    println!(
+        "STEP {old} {mask} {step} {} {} {} {}",
+        rows.len(),
+        rows.get(&names[0]).map_or(0, |row| row.version),
+        jobs.len(),
+        active.len()
+    );
+    active.first().map(|job| job.id.clone())
+}
