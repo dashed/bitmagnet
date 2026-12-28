@@ -2199,9 +2199,9 @@ owner = ["bitmagnet-rs/crates/bitmagnet-service/src/route.rs"]
 spec = ["docs/dev/rust-rewrite/spec/search_route.spock"]
 programs = ["bitmagnet-api", "bitmagnet-graphql"]
 levels = [1, 2, 3]
-evidence = ["model search_route::*", "driver search_route::*", "test go_parity::recorded::the_file_search_recovers_after_a_failed_fallback"]
+evidence = ["model search_route::*", "driver search_route::*", "test go_parity::recorded::the_file_search_recovers_after_a_failed_fallback", "test go_parity::recorded::the_torrent_search_uses_the_index_again_after_falling_back"]
 planted = ["planted/files.toml"]
-bounds = "One or two searches at once. That the index falls behind is noticed at the next check, and the next page can come from the other backend. Nobody asks the index of files how far behind it is (`known_limit_*`). The JSON file search test covers errors from the two indexes and the next request after recovery. The deadline error comes from a stand-in. This test does not measure elapsed time."
+bounds = "One or two searches at once. That the index falls behind is noticed at the next check, and the next page can come from the other backend. Nobody asks the index of files how far behind it is (`known_limit_*`). The JSON torrent search test checks the rows and facets before and after a path index failure, an empty result and a return to the index. It also holds a path request until the real deadline, checks that the receiver is gone and searches again. When a health check reports a lagging index, the next page must come from PostgreSQL without asking the index. The first page after recovery must ask it again. The JSON file search test covers errors from the two indexes and the next request after recovery. Its deadline error comes from a stand-in. Neither test measures elapsed time."
 missing = "A proof about the real choice between the backends."
 change = "The choice becomes a function without I/O, of what the index said and the time that is left."
 technique = "Kani on that function, for every answer of the index and every error."
@@ -2209,6 +2209,7 @@ accept = "The routers that the model refuses are refused by the proof as well."
 priority = "P2"
 target = 5
 [guarantee.asks]
+"test go_parity::recorded::the_torrent_search_uses_the_index_again_after_falling_back" = ["POST /api/torrents/search", "POST /api/files/paths/search"]
 "test go_parity::recorded::the_file_search_recovers_after_a_failed_fallback" = ["POST /api/files/search"]
 
 [[guarantee]]

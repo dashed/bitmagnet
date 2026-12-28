@@ -2,8 +2,9 @@
 //! them, and answer by the rules of the real ones: the same files, order and limits.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bitmagnet_model::file_extension_from_path;
 use bitmagnet_proto::v1::{
@@ -41,12 +42,13 @@ pub(crate) struct Contents {
     pub(crate) suggestions: Option<Vec<String>>,
 }
 
-/// Interrupt just the search RPCs. The path index still reports that it is healthy.
-#[derive(Clone, Copy)]
+/// Interrupt just the search RPCs, independently of health checks.
 pub(super) enum Failure {
     Paths,
     Both,
     PathsThenTimeout,
+    /// Keep a candidates RPC open until the test tries to answer it.
+    HoldPaths(tokio::sync::oneshot::Receiver<PathCandidatesResponse>),
 }
 
 #[derive(Default)]
@@ -60,6 +62,8 @@ struct Searches {
 pub(crate) struct Indexes {
     contents: Arc<Mutex<Contents>>,
     calls: Arc<Mutex<Searches>>,
+    behind: Arc<AtomicBool>,
+    checked: Arc<tokio::sync::Notify>,
 }
 
 impl Indexes {
@@ -93,6 +97,12 @@ impl Indexes {
     pub(super) fn searches(&self) -> (u32, u32) {
         let calls = self.calls();
         (calls.paths, calls.files)
+    }
+
+    /// Wait for a check. Either server may have asked, and the reply may still be on its way.
+    pub(super) async fn report_behind(&self, behind: bool) {
+        self.behind.store(behind, Ordering::Relaxed);
+        self.checked.notified().await;
     }
 
     fn contents(&self) -> MutexGuard<'_, Contents> {
@@ -176,12 +186,24 @@ impl PathSearchService for Indexes {
         &self,
         asked: Request<PathCandidatesRequest>,
     ) -> Reply<PathCandidatesResponse> {
-        {
+        let held = {
             let mut calls = self.calls();
             calls.paths += 1;
-            if calls.failure.is_some() {
-                return Err(Status::unavailable("no path index"));
+            match calls.failure.take() {
+                None => None,
+                Some(Failure::HoldPaths(reply)) => Some(reply),
+                failure => {
+                    // The file index still needs to know how to answer.
+                    calls.failure = failure;
+                    return Err(Status::unavailable("no path index"));
+                }
             }
+        };
+        if let Some(reply) = held {
+            return reply
+                .await
+                .map(Response::new)
+                .map_err(|_| Status::unavailable("the test dropped the answer"));
         }
         let text = asked.into_inner().query.trim().to_lowercase();
         let contents = self.contents();
@@ -219,10 +241,16 @@ impl PathSearchService for Indexes {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("after 1970");
+        let watermark = if self.behind.load(Ordering::Relaxed) {
+            now.saturating_sub(Duration::from_secs(3600))
+        } else {
+            now
+        };
+        self.checked.notify_waiters();
         Ok(Response::new(PathSearchHealth {
             status: path_search_health::ServingStatus::Serving.into(),
             doc_count: 1,
-            watermark_epoch: now.as_secs().try_into().expect("a time"),
+            watermark_epoch: watermark.as_secs().try_into().expect("a time"),
             writable: true,
             ..PathSearchHealth::default()
         }))
