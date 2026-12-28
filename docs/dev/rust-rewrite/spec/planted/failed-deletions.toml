@@ -119,7 +119,7 @@ edits = [
   { old = "check_rights(&pool, ROLE)", new = "check_rights(&pool, &ROLE[..0])" },
 ]
 caught_by = [
-  { program = "worker_pg", test = "start::the_program_takes_no_job_without_its_rights_on_the_filter", message = "the worker runs with None" },
+  { program = "worker_pg", test = "start::the_program_takes_no_job_without_its_rights_on_the_filter", message = "worker tried to start a job with no rights on the filter" },
 ]
 
 [[bugs]]
@@ -129,5 +129,5 @@ edits = [
   { old = "lo_open($1::oid, 131072)", new = "lo_open($1::oid, 262144)" },
 ]
 caught_by = [
-  { program = "worker_pg", test = "start::the_program_takes_no_job_without_its_rights_on_the_filter", message = 'the worker runs with Some("SELECT")' },
+  { program = "worker_pg", test = "start::the_program_takes_no_job_without_its_rights_on_the_filter", message = 'worker tried to start a job with SELECT on the filter' },
 ]

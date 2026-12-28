@@ -1072,6 +1072,10 @@ chart same_torrent/bug_splits_both                       invariant Settlement
 chart same_torrent/bug_reuses_answer                     invariant Current
 chart same_torrent/bug_never_finishes                    liveness BothFinish
 
+chart competing_jobs/both                                     ok
+chart competing_jobs/bug_still_bounded                        liveness BothFinish
+chart competing_jobs/bug_unguarded                            invariant Safe
+
 chart mixed_writes/both                                       ok in only 11 states
 chart mixed_writes/bug_no_work                                invariant EachChangeHasWork
 chart mixed_writes/bug_never_claims                           liveness BothFinish
@@ -1707,6 +1711,11 @@ generated changed_batch           passed 96 tests, seed 20261228
     reached deferred with none; deferred with queue_jobs; deferred with torrent_contents
     reached equal hint rewritten; missing occurrences kept in order; ordinary with queue_jobs
     reached ordinary with torrent_contents; repeated present ID saved once; success with none
+generated competing_jobs          passed 64 tests, seed 20261227
+    reached Go takes remaining job; both pending; maximum signed priority
+    reached minimum signed priority; pending at the bound wins
+    reached replayed and both wrong polls refused; shared takes retry
+    reached sole takes above bound first
 generated cleanup_parity          passed 600 tests, seed 20261224
     reached a job goes; a microsecond early, and stays; a microsecond overdue, and goes
     reached deletes exactly a batch; deletes more than a batch; due right now, and stays
@@ -1805,6 +1814,7 @@ test worker_pg::stale::a_busy_torrent_is_left_alone_for_a_while  ok
 test worker_pg::stale::only_what_is_written_is_locked_and_no_more_than_it_takes  ok
 test worker_pg::stale::each_torrent_of_a_job_ends_in_one_place  ok
 test worker_pg::lost_replies::each_commit_can_fail_or_go_unheard  ok
+test worker_pg::lost_replies::the_worker_locks_the_torrent_only_after_the_lookup  ok
 test worker_pg::lost_replies::the_changed_torrent_survives_a_lost_reply  ok
 test worker_pg::lost_replies::changed::go::go_finishes_the_delayed_child  ok
 test worker_pg::start::the_program_takes_no_job_without_its_rights_on_the_filter  ok
@@ -1886,6 +1896,7 @@ test observer_pg::a_restart_forgets_what_came_before                            
 test observer_pg::a_restart_waits_for_an_open_transaction                             ok
 
 test job_parity::classified_filter::the_classified_writer_and_the_manager_keep_each_others_marks  ok
+test job_parity::handoff::competition::two_due_jobs_compete_through_a_handoff         ok
 test job_parity::handoff::both_workers_observe_the_priority_bound_through_a_handoff  ok
 test job_parity::changed_batch::changes_and_insert_failures_leave_no_partial_classification  ok
 test job_parity::controls::each_outcome_is_a_run_of_the_model                         ok
@@ -1918,6 +1929,7 @@ test import_pg::cases::of_several_lines_of_a_torrent_the_last_one_counts        
 test import_pg::cases::only_a_local_import_shows_what_postgresql_said                 ok
 test import_pg::cases::the_same_file_again_changes_nothing_and_asks_for_nothing       ok
 test import_pg::cases::the_wrong_file_ends_soon_and_not_every_line_is_named           ok
+test import_pg::cases::without_a_job_only_the_unchanged_line_is_saved                 ok
 
 [drive-pg]
 
@@ -1981,9 +1993,16 @@ generated metadata_exchange                                  passed 1000 tests, 
 generated crawler_places                                     passed 1000 tests, seed 20261227
     reached a rounded split; all places used; no split fits; one place each
     reached three different limits; unused places
+generated rescrape  passed 512 tests, seed 20261224
+    reached age above i64; at the cutoff; at the longest cutoff; before the epoch
+    reached below a microsecond; cutoff below i64; future counts; missing leechers
+    reached missing seeders; missing time; one microsecond earlier; one microsecond later
+    reached one nanosecond at the epoch; one nanosecond older; one nanosecond younger
+    reached past the longest cutoff; zero asks for older counts; zero keeps counts from now
 
 test bitmagnet_dht_crawler::app_config::tests::budget_histories::the_limits_match_the_rate_at_the_edges                         ok
 test bitmagnet_dht_crawler::app_config::tests::budget_histories::the_command_sets_the_limits_of_the_three_stages                ok
+test bitmagnet_dht_crawler::info_hash_triage::tests::rescrape_histories::the_worker_asks_for_counts_only_when_needed  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::a_lost_reply_leaves_two_halves_to_ask_about    ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::histories_find_each_broken_crawler                ok
@@ -2303,6 +2322,10 @@ tool lean        4.36.0
 
 # Each theorem of bitmagnet-lean that is not private, with the axioms that its proof rests on. These
 # three are the usual ones of Lean. Any other fails the job, also with a line here.
+theorem Bitmagnet.Crawler.Rescrape.at_or_after_cutoff                            Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Crawler.Rescrape.before_cutoff                                 Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Crawler.Rescrape.missing                                       no axioms
+theorem Bitmagnet.Crawler.Rescrape.zero_only_if_older                            Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Queue.addPage_appends                                          Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Queue.addPage_moves_the_cursor_forward                         Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Queue.addPage_refusal_changes_nothing                          Classical.choice, Quot.sound, propext
@@ -2328,6 +2351,9 @@ theorem Bitmagnet.Queue.known_limit_chunk_size_zero_takes_a_page                
 theorem Bitmagnet.Queue.known_limit_finalize_without_a_page_repeats_the_message  no axioms
 theorem Bitmagnet.Queue.known_limit_page_size_zero_selects_nothing               Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Queue.known_limit_the_zero_hash_has_no_job                     Classical.choice, Quot.sound, propext
+
+theorem Bitmagnet.Queue.Competing.first_claim                                     Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.Competing.rank_preserves_claim                            Classical.choice, Quot.sound, propext
 
 theorem Bitmagnet.Queue.EnsureJob.a_call_adds_a_copy                              Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Queue.EnsureJob.a_call_adds_the_job                             Classical.choice, Quot.sound, propext
@@ -2769,6 +2795,7 @@ harness bitmagnet_dht_crawler::course::proofs::the_network_is_told_to_end_exactl
 harness bitmagnet_dht_crawler::course::proofs::what_is_said_twice_changes_nothing                                          1 covers
 harness bitmagnet_dht_crawler::course::proofs::whatever_happens_leads_to_a_possible_state                                  2 covers
 harness bitmagnet_dht_crawler::course::proofs::whatever_still_runs_has_been_told_to_end                                    3 covers
+harness bitmagnet_dht_crawler::node_query::proofs::every_remaining_node_has_one_outcome                                     7 covers
 harness bitmagnet_dht_crawler::pipeline_supervisor::exit_proofs::a_clean_exit_requires_a_complete_drain                     6 covers
 
 harness bitmagnet_metainfo::proofs::metadata_is_read_exactly_if_it_has_the_hash_that_was_asked_for    3 covers, finds_nothing for in_whole, any_sha1 for sha1, any_sha256 for sha256

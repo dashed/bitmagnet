@@ -45,6 +45,7 @@ edits = [
 caught_by = [
   { program = "pg", test = "cases::the_same_file_again_changes_nothing_and_asks_for_nothing", message = '"import_id": String("later")' },
   { program = "save_pg", test = "imports::the_crawler_saves_first_beside_a_claim", message = "only the original job left: 2 right: 1" },
+  { program = "pg", test = "cases::without_a_job_only_the_unchanged_line_is_saved", message = "only the unchanged line can be saved left: Verdict { saved: 0, refused: 4, unknown: 0, goes_on_from: None }" },
 ]
 
 [[bugs]]
@@ -56,6 +57,7 @@ edits = [
 ]
 caught_by = [
   { program = "pg", test = "cases::a_torrent_that_is_there_keeps_its_row_and_its_numbers", message = '"jobs": Number(0)' },
+  { program = "pg", test = "cases::without_a_job_only_the_unchanged_line_is_saved", message = "only the unchanged line can be saved left: Verdict { saved: 2, refused: 2, unknown: 0, goes_on_from: None }" },
 ]
 
 [[bugs]]
@@ -68,6 +70,7 @@ edits = [
 caught_by = [
   { program = "pg", test = "cases::a_torrent_that_is_there_keeps_its_row_and_its_numbers", message = '"content_type": String("music"), "jobs": Number(0)' },
   { program = "save_pg", test = "imports::the_import_saves_first_beside_a_claim", message = "one more job beside the claim left: 1 right: 2" },
+  { program = "pg", test = "cases::without_a_job_only_the_unchanged_line_is_saved", message = "only the unchanged line can be saved left: Verdict { saved: 2, refused: 2, unknown: 0, goes_on_from: None }" },
 ]
 
 [[bugs]]

@@ -1,5 +1,6 @@
-//! Two successive jobs on one queue, through a handoff and back.
+//! Two jobs on one queue, through a handoff and back.
 
+mod competition;
 mod trace;
 
 use std::collections::BTreeMap;
@@ -34,8 +35,8 @@ const MODEL: Reader = Reader {
     ],
 };
 
-// Only one job can be due at a time. Its relation to the bound is all the model
-// needs. Check the actual signed priorities before reducing them to those three cases.
+// When both jobs are due they have different ranks. Verify the signed
+// priorities on every read before reducing them to the three model values.
 fn rank(priority: i32) -> i32 {
     match priority.cmp(&20) {
         std::cmp::Ordering::Less => 0,
@@ -58,7 +59,20 @@ struct Walk<'a> {
     seen: Seen,
 }
 
-impl Walk<'_> {
+impl<'a> Walk<'a> {
+    fn new(driver: &'a mut GoProcess, checker: &'a mut Checker) -> Self {
+        Self {
+            driver,
+            checker,
+            priorities: vec![],
+            seen: Seen::nothing(),
+            trace: Recording {
+                lines: vec![],
+                end: None,
+            },
+        }
+    }
+
     fn observe(&mut self, request: Value) -> Result<Value, Refusal> {
         let Reply { mut state } = self.driver.ask(&request.to_string()).expect("both workers");
         let fields = state.as_object().expect("a state");
@@ -234,20 +248,24 @@ impl Walk<'_> {
     }
 }
 
-#[test]
-#[ignore = "needs POSTGRES_DSN, Go and the Rust worker"]
-fn both_workers_observe_the_priority_bound_through_a_handoff() {
-    const FIRST: [i32; 9] = [20, 21, 4, 10, 0, 19, -1, i32::MIN, i32::MAX];
-    const LATE: [i32; 2] = [21, i32::MAX];
-    let mut checker = MODEL.open().expect("the handoff model");
-    let mut driver = GoProcess::spawn(
+fn workers() -> GoProcess {
+    GoProcess::spawn(
         Command::new(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../../docs/dev/rust-rewrite/spec/drive-both-workers.sh"
         ))
         .arg("priorities"),
     )
-    .expect("start both workers");
+    .expect("start both workers")
+}
+
+#[test]
+#[ignore = "needs POSTGRES_DSN, Go and the Rust worker"]
+fn both_workers_observe_the_priority_bound_through_a_handoff() {
+    const FIRST: [i32; 9] = [20, 21, 4, 10, 0, 19, -1, i32::MIN, i32::MAX];
+    const LATE: [i32; 2] = [21, i32::MAX];
+    let mut checker = MODEL.open().expect("the handoff model");
+    let mut driver = workers();
     let config = Config::default()
         .name("priority_handoff")
         .seed(20_261_227)
@@ -261,17 +279,8 @@ fn both_workers_observe_the_priority_bound_through_a_handoff() {
     );
     let mut examples = BTreeMap::new();
     let report = run(&config, inputs, |(first, late, standby)| {
-        let (seen, recorded) = Walk {
-            driver: &mut driver,
-            checker: &mut checker,
-            priorities: vec![],
-            seen: Seen::nothing(),
-            trace: Recording {
-                lines: vec![],
-                end: None,
-            },
-        }
-        .handoff(first, late, standby)?;
+        let (seen, recorded) =
+            Walk::new(&mut driver, &mut checker).handoff(first, late, standby)?;
         if matches!(first, 20 | 21) {
             examples.entry(first).or_insert(recorded);
         }

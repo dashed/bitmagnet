@@ -78,12 +78,16 @@ fn supported_args() -> Vec<&'static str> {
 }
 
 fn parse_without_environment(args: &[&str]) -> DhtCrawlerAppConfig {
+    try_parse_without_environment(args).expect("parse config without ambient environment")
+}
+
+pub(crate) fn try_parse_without_environment(
+    args: &[&str],
+) -> Result<DhtCrawlerAppConfig, clap::Error> {
     let command = DhtCrawlerAppConfig::command()
         .mut_args(|argument| argument.env(Option::<&'static str>::None));
-    let matches = command
-        .try_get_matches_from(args)
-        .expect("parse config without ambient environment");
-    DhtCrawlerAppConfig::from_arg_matches(&matches).expect("build typed config")
+    let matches = command.try_get_matches_from(args)?;
+    DhtCrawlerAppConfig::from_arg_matches(&matches)
 }
 
 fn parse_observe_without_environment(args: &[&str]) -> DhtCrawlerObserveOnlyAppConfig {

@@ -1150,6 +1150,48 @@ mod tests {
         assert_eq!(snapshot.shutdown_meta_info_dropped, 1);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_way_back_counts_only_the_suffix_and_still_forwards_metadata() {
+        let (input, mut core, stats, _, _, mut metadata, discovery) = core(1, 1);
+        let discovery = Arc::new(Mutex::new(discovery));
+        let req = request(8);
+        input.send(req).await.unwrap();
+        drop(input);
+
+        let exit = core
+            .run_with(
+                pending(),
+                |_, _| {
+                    ready(Ok::<_, ()>(GetPeersResult {
+                        id: id(80),
+                        values: vec![ipv4(60)],
+                        nodes: vec![node(1), node(2), node(3)],
+                    }))
+                },
+                deadline,
+                move |index, _| {
+                    if index == 1 {
+                        let mut receiver = discovery.lock().unwrap();
+                        assert_eq!(receiver.try_recv(), Ok(node(1)));
+                        receiver.close();
+                    }
+                    ready(())
+                },
+                |_| ready(()),
+                |_| {},
+            )
+            .await;
+
+        assert_eq!(exit, DhtGetPeersWorkerExit::InputClosed);
+        let counts = stats.snapshot();
+        assert_eq!(counts.recursive_nodes, 3);
+        assert_eq!(counts.recursive_nodes_queued, 1);
+        assert_eq!(counts.recursive_nodes_closed_dropped, 2);
+        assert_eq!(counts.recursive_nodes_timed_out_dropped, 0);
+        assert_eq!(counts.shutdown_recursive_nodes_dropped, 0);
+        assert_eq!(metadata.try_recv().unwrap().info_hash, req.info_hash);
+    }
+
     #[tokio::test]
     async fn closed_discovery_classifies_whole_suffix_then_still_puts_hash_and_metadata() {
         let (input, mut core, stats, table, _, mut meta_receiver, discovery_receiver) = core(1, 1);

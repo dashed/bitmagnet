@@ -573,6 +573,29 @@ where = "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/node_query.rs::send_back"
 watched = ["planted/node-answers.toml: the recursive nodes still waiting at the deadline disappear from the counts"]
 
 [[guarantee]]
+id = "returned-nodes"
+part = "DHT crawler"
+promise = "For one answer, a successful offer counts one node and keeps just the rest. A deadline, closure or interruption accounts for all nodes still waiting, including the one being offered"
+owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/node_query.rs"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [5]
+evidence = ["harness bitmagnet_dht_crawler::node_query::proofs::every_remaining_node_has_one_outcome"]
+planted = ["kani_controls.py"]
+state = "After the last success or a refusal there is no more to offer. Dropping a task with work left counts only the nodes that still await an outcome."
+controls = "Six changes omit a successful offer from the count, discard the rest after a success, lose the suffix at the deadline or at closure, count it twice or forget it on cancellation."
+bounds = "One step for any nonempty answer length up to `usize::MAX` and any shorter accepted prefix. The counts start with this answer alone and have no concurrent writers. Kani uses an unwind bound of three."
+bypasses = "The proof assumes that `send_back` starts with the right node count and passes on the queue result. Separate stage tests check the shared deadline for get-peers and scrape, and metadata delivery after the route closes for get-peers."
+missing = "This proof does not cover which nodes arrive, delivery, the deadline clock or totals over multiple answers. For recursion to end, new work must be finite, time must advance and tasks must run or be dropped."
+change = "Use one decision on the remaining nodes for both stages."
+technique = "Kani checks the production decision and its drop handler against a partition of the answer before and after dropping any remaining work."
+accept = "All seven cases must be reached, including a final success and a drop after a successful offer. Each of the six changes must fail at its predicted assertion."
+priority = "P1"
+target = 5
+needs = ["node-answers", "crawler-stages", "crawler-queues"]
+[guarantee.states]
+"harness bitmagnet_dht_crawler::node_query::proofs::every_remaining_node_has_one_outcome" = "One offer leaves a shorter suffix exactly when it succeeds with more nodes to send. A refusal or drop charges the correct count once to its own reason."
+
+[[guarantee]]
 id = "crawler-queues"
 rules = ["crawler-queues"]
 part = "DHT crawler"
@@ -1343,7 +1366,7 @@ part = "Queue"
 promise = "Every program that changes a torrent calls `ensure_process_torrent_jobs` in the same transaction"
 owner = ["migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"]
 programs = ["bitmagnet-api", "bitmagnet-dht-crawler-app", "bitmagnet-importer"]
-state = "Go's crawler and importer do ([#117](https://github.com/dashed/bitmagnet/pull/117)), and so do Rust's crawler ([#89](https://github.com/dashed/bitmagnet/pull/89)) and our own importer. [The list of all writers](torrent-writers.md) says what each changes, and in which transaction. A test counts the places in Go that can write, and the patterns here find those in Rust, so a new one is noticed. For both crawlers and Go's importer, a test lets the job fail and checks that no torrent is saved. The Rust importer tests read back the torrents and their jobs after each commit. New counts of seeders and leechers ask for no job on purpose: the built-in workflow doesn't look at them, and each scrape would add a job. So a content row shows the counts of its last processing, as with Go. A workflow of one's own could look at them."
+state = "Go's crawler and importer do ([#117](https://github.com/dashed/bitmagnet/pull/117)), and so do Rust's crawler ([#89](https://github.com/dashed/bitmagnet/pull/89)) and our own importer. [The list of all writers](torrent-writers.md) says what each changes, and in which transaction. A test counts the places in Go that can write, and the patterns here find those in Rust, so a new one is noticed. For each writer, a test lets the job fail and checks that its changes roll back. The Rust importer also retries the same file and checks that the new job names only the changed torrents. New counts of seeders and leechers ask for no job on purpose: the built-in workflow doesn't look at them, and each scrape would add a job. So a content row shows the counts of its last processing, as with Go. A workflow of one's own could look at them."
 bypasses = "Go's blob migration, its `extfix` and its live check write `files_data` without a job, and all three can change what the classifier sees: the first gives a torrent the list of files that stood only in `torrent_files`, the second fills in missing extensions, and the third takes a list away that has to be written again. The switch to Rust ends all three. A reprocess, from the command line or the web UI, changes no torrent, but inserts its batch job itself."
 missing = "Roles that can't insert into `queue_jobs`: `ensure_process_torrent_jobs` runs with the rights of its caller, so that takes a function around it that runs with those of its owner, as the batch job has one."
 change = "Each writer calls the function in the transaction that makes its change, and none inserts jobs by itself."
@@ -1674,9 +1697,9 @@ part = "Queue"
 promise = "The sole live process_torrent worker can claim jobs of every priority. Beside Go the organic claim respects the configured bound. Only a live classifier can take work that needs TMDB or search"
 owner = ["bitmagnet-rs/crates/bitmagnet-queue/src/admission.rs"]
 programs = ["bitmagnet-processor"]
-spec = ["docs/dev/rust-rewrite/spec/queue_ownership.spock", "docs/dev/rust-rewrite/spec/both_workers.spock", "docs/dev/rust-rewrite/spec/priority_handoff/PriorityHandoff.tla"]
+spec = ["docs/dev/rust-rewrite/spec/queue_ownership.spock", "docs/dev/rust-rewrite/spec/both_workers.spock", "docs/dev/rust-rewrite/spec/priority_handoff/PriorityHandoff.tla", "docs/dev/rust-rewrite/spec/competing_jobs/Competing.tla", "bitmagnet-lean/Bitmagnet/Queue/Competing.lean"]
 levels = [1, 2, 3, 5]
-state = "Kani proves the admission variant and priority restriction for every setting and signed priority. A refused payload with no decoded names reaches a final failure only as the sole consumer. Spock checks reachability through a guarded handoff. Both workers run on PostgreSQL. Spock and Everystate replay the same observations from two successive jobs."
+state = "Kani proves the admission variant and priority restriction for every setting and signed priority. A refused payload with no decoded names reaches a final failure only as the sole consumer. Spock checks reachability through a guarded handoff. Both workers run on PostgreSQL. Spock and Everystate replay two successive jobs and a pair due together. Lean proves which of the pair the model chooses and when reducing signed priorities to three ranks preserves that choice."
 evidence = [
     "model queue_ownership::guarded_rollout",
     "model queue_ownership::bug_sole_has_a_priority_bound",
@@ -1692,18 +1715,25 @@ evidence = [
     "driver both_workers::bug_worker_ignores_sole",
     "driver both_workers::bug_go_ignores_off",
     "generated priority_handoff",
+    "generated competing_jobs",
+    "chart competing_jobs/both",
+    "chart competing_jobs/bug_still_bounded",
+    "chart competing_jobs/bug_unguarded",
+    "theorem Bitmagnet.Queue.Competing.first_claim",
+    "theorem Bitmagnet.Queue.Competing.rank_preserves_claim",
     "harness bitmagnet_queue::admission::proofs::*",
 ]
 planted = ["kani_controls.py"]
-bounds = "The payload proof starts with a refusal and no decoded names. It ends at the queue verdict. SQL, handler I/O, decoding and startup are outside the proof. A sole worker claims even unsupported payloads and fails them. With no live classifier the decision allows only flags off. At startup `--sole` requires `--admit-organic`, `--admit-flags-on` and a TMDB key. The rollout model has two jobs and five switches. Progress assumes fair service and eventual key repair. The 64 generated runs have at most one waiting job, a bound of 20 and a three-tick standby lag. Everystate replays those runs only. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
-missing = "No ordering among competing jobs is checked by these generated runs. A retry can wait as long as new jobs keep coming. Images from before [#71](https://github.com/dashed/bitmagnet/pull/71) still have a bound as the only consumer."
+bounds = "The payload proof starts with a refusal and no decoded names. It ends at the queue verdict. The proofs exclude SQL execution, statement text, handler I/O, decoding and startup. A sole worker claims even unsupported payloads and fails them. With no live classifier the decision allows only flags off. At startup `--sole` requires `--admit-organic`, `--admit-flags-on` and a TMDB key. The rollout model has two jobs and five switches. Progress assumes fair service and eventual key repair. The first 64 generated runs have at most one waiting job, a bound of 20 and a three-tick standby lag. Another 64 bring two supported jobs due together. One priority is below 20 and the other is at least 20. Only the job with the smaller number can be a retry. The competing chart allows four switches and assumes fair polls and successful finishes. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
+missing = "The generated pairs exclude ties and competitors in the same rank. A retry can wait as long as new jobs keep coming. Images from before [#71](https://github.com/dashed/bitmagnet/pull/71) still have a bound as the only consumer."
 change = "Each poll uses one admission for the claim, the handler and the exclusion after a refusal."
-technique = "Kani checks admission and the verdict of an unreadable job. Spock checks the guarded switches and drives both workers. Ephyra varies signed priorities and how Go returns to active service."
+technique = "Kani checks admission and the verdict of an unreadable job. Spock checks the guarded switches and drives both workers. Ephyra varies signed priorities, whether a retry competes with a pending job and how Go returns to active service."
 accept = "The harnesses and handoff campaigns pass. A bound on the sole worker strands a job in the model. A high bound beside Go changes a real claim. Both readers refuse each altered observation at its first wrong step."
 priority = "P0"
 target = 5
 needs = ["[#50](https://github.com/dashed/bitmagnet/issues/50)"]
 [guarantee.elsewhere]
+"generated competing_jobs" = "The handoff driver starts both handlers. The Rust worker runs ProcessTorrentAdmission::of through worker_pg. The observer reads the locked row before the handler runs and checks the written content and final queue rows after both settlements."
 "generated priority_handoff" = "job_parity starts drive-both-workers.sh. Its Go driver starts the Rust worker in worker_pg, where ProcessTorrentWorker chooses the claim through ProcessTorrentAdmission::of. The test observes locks and committed rows. The driver records which worker settled the job."
 [guarantee.states]
 "harness bitmagnet_queue::admission::proofs::the_only_consumer_leaves_no_priority_out" = "Sole settings never impose a priority bound. They select the Sole variant exactly when the classifier is live"
@@ -1891,6 +1921,7 @@ evidence = [
   "model stale_results::*",
   "driver stale_results::*",
   "test worker_pg::stale::*",
+  "test worker_pg::lost_replies::the_worker_locks_the_torrent_only_after_the_lookup",
   "model same_torrent::*",
   "driver same_torrent::*",
   "chart same_torrent/*",
@@ -1920,6 +1951,7 @@ needs = ["queue-covers-change", "[#48](https://github.com/dashed/bitmagnet/issue
 [guarantee.elsewhere]
 "generated changed_batch" = "The Rust test drives Go's classification handler and checks the committed association, tags and job for the failed subset"
 "generated changed_reply" = "The Rust worker retries the parent or splits off the changed target. Separate reads check the associations, queue rows and start notes through restart"
+"test worker_pg::lost_replies::the_worker_locks_the_torrent_only_after_the_lookup" = "An independent connection checks which rows the Rust worker holds during a slow lookup, before each commit and after settlement"
 "test worker_pg::lost_replies::changed::go::go_finishes_the_delayed_child" = "Go takes over a delayed child after Rust commits a split. The test reads the final rows and checks that both jobs finish"
 [guarantee.only_in]
 '(INSERT INTO|UPDATE|DELETE FROM) (public\.)?torrent_contents\b' = ["bitmagnet-processor/src/persist.rs"]
