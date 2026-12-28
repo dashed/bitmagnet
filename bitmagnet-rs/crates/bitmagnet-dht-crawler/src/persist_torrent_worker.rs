@@ -15,7 +15,7 @@ use bitmagnet_dht::queue;
 use bitmagnet_dht::{DhtInfoHashTriageRequest, DhtScrapeInput, Id20};
 use bitmagnet_save_plan::Lookup;
 
-use crate::batch_write::{self, Answer, DhtBatchWriter, Writes};
+use crate::batch_write::{self, Answer, DhtBatchWriter, Problem, Writes};
 use crate::budget::Budget;
 use crate::chunks::chunks;
 use crate::other_names::DhtOtherNameBlocker;
@@ -109,14 +109,31 @@ reasons! {
     }
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::Why;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn each_torrent_has_one_reason_even_at_a_stop() {
+        crate::batch_write::proofs::two_ends([
+            Why::Saved,
+            Why::Blocked,
+            Why::Rejected,
+            Why::TooSlow,
+            Why::Unknown,
+        ]);
+    }
+}
+
 impl From<Answer> for Why {
     fn from(answer: Answer) -> Self {
         match answer {
             Answer::Saved => Self::Saved,
             Answer::LeftOut => Self::Blocked,
-            Answer::Rejected => Self::Rejected,
-            Answer::TooSlow => Self::TooSlow,
-            Answer::Unknown => Self::Unknown,
+            Answer::Unconfirmed(Problem::Rejected) => Self::Rejected,
+            Answer::Unconfirmed(Problem::TooSlow) => Self::TooSlow,
+            Answer::Unconfirmed(Problem::Unknown) => Self::Unknown,
         }
     }
 }

@@ -1799,6 +1799,7 @@ test save_pg::blocked::drive  ok
 test save_pg::blocked::the_first_attempt_sees_a_block_that_arrived_before_it_began  ok
 test save_pg::blocked::what_is_blocked_after_a_commit_without_a_reply_is_gone  ok
 test save_pg::blocked::what_is_blocked_while_its_batch_waits_is_left_out  ok
+test save_pg::cases::three_unheard_attempts_leave_both_effects_or_neither  ok
 test save_pg::canonical::both_orders_keep_the_rows_and_jobs_of_each_canonical_name  ok
 test save_pg::two_names::drive  ok
 test save_pg::two_names::the_triage_finds_the_other_hash_with_the_indexes  ok
@@ -2860,6 +2861,7 @@ harness bitmagnet_dht::rate_limit::rate::proofs::there_are_never_more_than_1019_
 harness bitmagnet_dht::scrape::proofs::an_index_sets_its_own_bit_and_no_other        4 covers
 harness bitmagnet_dht::scrape::proofs::only_strings_of_256_bytes_are_scrape_filters  3 covers
 
+harness bitmagnet_dht_crawler::batch_write::proofs::a_part_has_one_end_and_keeps_the_last_error                           6 covers
 harness bitmagnet_dht_crawler::batch_write::proofs::only_items_still_in_doubt_keep_the_group_unsure                        5 covers
 harness bitmagnet_dht_crawler::budget::proofs::each_share_uses_only_the_room_left_for_it                                    9 covers
 harness bitmagnet_dht_crawler::course::proofs::a_course_begins_in_a_possible_state_and_has_told_nothing                    1 covers
@@ -2881,6 +2883,8 @@ harness bitmagnet_dht_crawler::node_query::proofs::every_remaining_node_has_one_
 harness bitmagnet_dht_crawler::info_hash_triage::batch::proofs::each_question_keeps_its_first_occurrence                    3 covers
 harness bitmagnet_dht_crawler::info_hash_triage::batch::proofs::the_first_request_survives_the_filter                       6 covers
 harness bitmagnet_dht_crawler::info_hash_triage::batch::proofs::each_key_gets_its_last_row_or_another_question              3 covers
+harness bitmagnet_dht_crawler::persist_source::proofs::each_source_has_one_reason_even_at_a_stop                          4 covers
+harness bitmagnet_dht_crawler::persist_torrent_worker::proofs::each_torrent_has_one_reason_even_at_a_stop                 4 covers
 harness bitmagnet_dht_crawler::pipeline_supervisor::exit_proofs::a_clean_exit_requires_a_complete_drain                     6 covers
 
 harness bitmagnet_metainfo::proofs::metadata_is_read_exactly_if_it_has_the_hash_that_was_asked_for    3 covers, finds_nothing for in_whole, any_sha1 for sha1, any_sha256 for sha256

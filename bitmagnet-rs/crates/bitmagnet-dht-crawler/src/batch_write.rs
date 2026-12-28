@@ -72,12 +72,30 @@ pub(crate) enum Answer {
     Saved,
     /// Left out of a part that is saved, because the torrent is blocked or the source has no torrent.
     LeftOut,
+    /// The writer has not confirmed the part.
+    Unconfirmed(Problem),
+}
+
+/// Why a part ended without a confirmation. Uncertainty can survive a later refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Problem {
     /// The database refuses it, or each try has failed.
     Rejected,
     /// One item took too long by itself.
     TooSlow,
     /// Saved or not.
     Unknown,
+}
+
+type Outcome = Result<(), (Problem, SaveError)>;
+
+impl Answer {
+    fn of(outcome: &Outcome) -> Self {
+        match outcome {
+            Ok(()) => Self::Saved,
+            Err((problem, _)) => Self::Unconfirmed(*problem),
+        }
+    }
 }
 
 /// The parts of batches. There is one for each batch, and one more for each time that something was halved.
@@ -97,6 +115,21 @@ pub(crate) struct WriteCounts {
     pub(crate) busy: u64,
     /// Since when a batch waits for a database that can't save. `None` if none does.
     pub(crate) not_saving_since: Option<Instant>,
+}
+
+impl WriteCounts {
+    /// Count one terminal part. Only a confirmed part can give rise to scrapes.
+    /// For anything else keep both the decision and the last error.
+    fn finish(&mut self, end: Ended) -> Outcome {
+        let (parts, result) = match end {
+            Ended::Saved => (&mut self.saved, Ok(())),
+            Ended::Refused(error) => (&mut self.rejected, Err((Problem::Rejected, error))),
+            Ended::TooSlow(error) => (&mut self.too_slow, Err((Problem::TooSlow, error))),
+            Ended::Unknown(error) => (&mut self.unknown, Err((Problem::Unknown, error))),
+        };
+        *parts += 1;
+        result
+    }
 }
 
 /// The writes of a stage.
@@ -147,7 +180,7 @@ impl Writes {
             on_saved,
             left_out: vec![],
             in_doubt: InDoubt::default(),
-            answer: Answer::Unknown,
+            answer: Answer::Unconfirmed(Problem::Unknown),
         };
         let database = Database(writer);
         self.in_parts.save(&mut saving, batch, &database).await;
@@ -236,9 +269,10 @@ where
     }
 
     fn ended(&mut self, items: Vec<T>, end: Ended) {
-        let (answer, error) = self.count(end);
+        let outcome = self.writes.lock().finish(end);
+        let answer = Answer::of(&outcome);
         self.answer = answer;
-        let Some(error) = error else {
+        let Err((_, error)) = outcome else {
             let mut torrents: BTreeSet<_> = items.iter().map(T::torrent).collect();
             let left_out = std::mem::take(&mut self.left_out);
             for torrent in &left_out {
@@ -263,19 +297,6 @@ where
     S: Stage,
     S::Reason: From<Answer>,
 {
-    /// Counts the end of a part, and says why its items leave. The error is `None` if they are saved.
-    fn count(&self, end: Ended) -> (Answer, Option<SaveError>) {
-        let mut counts = self.writes.lock();
-        let (parts, answer, error) = match end {
-            Ended::Saved => (&mut counts.saved, Answer::Saved, None),
-            Ended::Refused(error) => (&mut counts.rejected, Answer::Rejected, Some(error)),
-            Ended::TooSlow(error) => (&mut counts.too_slow, Answer::TooSlow, Some(error)),
-            Ended::Unknown(error) => (&mut counts.unknown, Answer::Unknown, Some(error)),
-        };
-        *parts += 1;
-        (answer, error)
-    }
-
     /// So many items have ended. They are the first of those that have not.
     fn leave(&mut self, items: usize, answer: Answer) {
         self.held.leave(items, answer.into());
@@ -284,4 +305,4 @@ where
 }
 
 #[cfg(kani)]
-mod proofs;
+pub(crate) mod proofs;

@@ -8,7 +8,7 @@ use std::time::Duration;
 use bitmagnet_dht::{queue, Id20};
 use bitmagnet_save_plan::Names;
 
-use crate::batch_write::{self, Answer, DhtBatchWriter, OfTorrent, Writes};
+use crate::batch_write::{self, Answer, DhtBatchWriter, OfTorrent, Problem, Writes};
 use crate::routes::{DhtPersistSourceReceiver, DhtPersistSourceRequest};
 use crate::stage::{
     self, as_usize, reasons, Batch, Batches, Books, DhtCrawlerStagePlaces, Ended, Handed, Handoff,
@@ -86,14 +86,31 @@ reasons! {
     }
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::Why;
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn each_source_has_one_reason_even_at_a_stop() {
+        crate::batch_write::proofs::two_ends([
+            Why::Saved,
+            Why::WithoutTorrent,
+            Why::Rejected,
+            Why::TooSlow,
+            Why::Unknown,
+        ]);
+    }
+}
+
 impl From<Answer> for Why {
     fn from(answer: Answer) -> Self {
         match answer {
             Answer::Saved => Self::Saved,
             Answer::LeftOut => Self::WithoutTorrent,
-            Answer::Rejected => Self::Rejected,
-            Answer::TooSlow => Self::TooSlow,
-            Answer::Unknown => Self::Unknown,
+            Answer::Unconfirmed(Problem::Rejected) => Self::Rejected,
+            Answer::Unconfirmed(Problem::TooSlow) => Self::TooSlow,
+            Answer::Unconfirmed(Problem::Unknown) => Self::Unknown,
         }
     }
 }
