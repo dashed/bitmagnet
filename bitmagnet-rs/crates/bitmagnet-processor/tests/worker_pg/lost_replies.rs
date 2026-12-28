@@ -49,6 +49,10 @@ impl Driven {
         options: PgConnectOptions,
         tmdb: Vec<(&'static str, Answer)>,
     ) -> Self {
+        Self::with_transport(options, FakeTmdb::new(tmdb)).await
+    }
+
+    async fn with_transport(options: PgConnectOptions, tmdb: impl Transport + 'static) -> Self {
         let server: SocketAddr = tokio::net::lookup_host((options.get_host(), options.get_port()))
             .await
             .expect("look up PostgreSQL")
@@ -69,7 +73,7 @@ impl Driven {
                     rate_limit: Duration::ZERO,
                     ..TmdbConfig::new("test-key")
                 },
-                FakeTmdb::new(tmdb),
+                tmdb,
             )),
         );
         let worker = ProcessTorrentWorker::new(
@@ -393,6 +397,145 @@ async fn each_commit_can_fail_or_go_unheard() {
         .drop(&mut admin)
         .await
         .expect("drop the worker's role");
+}
+
+/// Stop the real resolver at the movie search, after its local lookup.
+struct SlowSearch {
+    answers: Arc<FakeTmdb>,
+    waiting: tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
+}
+
+#[async_trait]
+impl Transport for SlowSearch {
+    async fn execute(&self, url: &Url) -> Answer {
+        if url.path().ends_with("/search/movie") {
+            let (answer, wait) = tokio::sync::oneshot::channel();
+            self.waiting.send(answer).expect("a search");
+            let _ = wait.await; // A failed probe must also release the worker.
+        }
+        self.answers.execute(url).await
+    }
+}
+
+/// Require the exact row. NO KEY UPDATE on the torrent lets a foreign key's
+/// KEY SHARE through and conflicts with the lock the writer must hold.
+async fn check_locks(pool: &PgPool, id: &str, phase: &str, job: bool, rows: bool) {
+    let torrent = "SELECT info_hash FROM torrents WHERE info_hash = decode($1, 'hex') \
+                   FOR NO KEY UPDATE NOWAIT";
+    let association = "SELECT id FROM torrent_contents WHERE info_hash = decode($1, 'hex') \
+                       FOR UPDATE NOWAIT";
+    let probes = [
+        (
+            "job",
+            id,
+            job,
+            "SELECT id FROM queue_jobs WHERE id = $1 FOR UPDATE NOWAIT",
+        ),
+        ("torrent", HASH_FOUND, rows, torrent),
+        ("association", HASH_FOUND, rows, association),
+    ];
+    for (name, value, held, sql) in probes {
+        let mut tx = pool.begin().await.expect("begin probe");
+        let probe = sqlx::query(sql).bind(value).fetch_all(&mut *tx).await;
+        tx.rollback().await.expect("release probe");
+        let blocked = match probe {
+            Ok(found) => {
+                assert_eq!(found.len(), 1, "{phase} {name} row");
+                false
+            }
+            Err(error) => {
+                let code = error.as_database_error().and_then(|e| e.code());
+                assert_eq!(code.as_deref(), Some("55P03"), "{phase} {name} probe");
+                true
+            }
+        };
+        assert_eq!(blocked, held, "{phase} {name} lock");
+    }
+}
+
+/// A slow lookup holds only the claim. The worker must release the torrent
+/// and its answer as soon as the save commits, even before settlement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+async fn the_worker_locks_the_torrent_only_after_the_lookup() {
+    use std::time::Instant;
+
+    let pool = connect().await;
+    seed_tmdb_fixture(&pool).await;
+    seed_association(&pool, HASH_FOUND, "audiobook", None, None).await;
+    let prior = associations(&pool, HASH_FOUND).await;
+    assert_eq!(prior.len(), 1);
+    assert_eq!(prior[0].1["content_type"], "audiobook");
+    let id = enqueue(
+        &QueueStore::new(pool.clone()),
+        &flags_on_params(&[HASH_FOUND]),
+    )
+    .await;
+    let (waiting, mut searches) = tokio::sync::mpsc::unbounded_channel();
+    let transport = SlowSearch {
+        answers: FakeTmdb::new(found_answers()),
+        waiting,
+    };
+    let mut worker = Driven::with_transport((*pool.connect_options()).clone(), transport).await;
+
+    let delay = async {
+        let answer = tokio::time::timeout(Duration::from_secs(30), searches.recv())
+            .await
+            .expect("the resolver must ask")
+            .expect("one search");
+        let start = Instant::now();
+        check_locks(&pool, &id, "resolving", true, false).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let before = Instant::now();
+        check_locks(&pool, &id, "waiting", true, false).await;
+        let wait = start.elapsed();
+        answer.send(()).expect("answer the search");
+        (wait, before)
+    };
+    let (stopped, (wait, before)) = tokio::join!(worker.poll(), delay);
+    assert!(stopped.is_none());
+    assert_eq!(
+        worker.held.as_ref().expect("persist").commit,
+        Commit::Persist
+    );
+
+    // Bound the final continuous lock interval. These bounds include the
+    // observer's own delay at the commit. Neither is a performance target.
+    let locked = Instant::now();
+    check_locks(&pool, &id, "persist", true, true).await;
+    assert_eq!(associations(&pool, HASH_FOUND).await, prior);
+    let lower = locked.elapsed();
+    assert!(worker.end_commit(Fate::Acknowledged).await.is_none());
+    let upper = before.elapsed();
+    assert_eq!(worker.held.as_ref().expect("settle").commit, Commit::Settle);
+    check_locks(&pool, &id, "settle", true, false).await;
+    assert_eq!(job_status(&pool, &id).await, "pending");
+    let movie = associations(&pool, HASH_FOUND).await;
+    assert_eq!(movie.len(), 1);
+    assert_eq!(movie[0].0.as_deref(), Some("777"));
+    assert_eq!(movie[0].1["content_source"], "tmdb");
+    assert_eq!(movie[0].1["content_type"], "movie");
+    let result = worker.end_commit(Fate::Acknowledged).await;
+    let Some(Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Processed { job }))) = result
+    else {
+        panic!("one processed job");
+    };
+    assert_eq!(job.id, id);
+    worker.kill().await;
+
+    check_locks(&pool, &id, "finished", false, false).await;
+    let job = job_row(&pool, &id).await;
+    assert_eq!(job.status, "processed");
+    assert_eq!(job.retries, 0);
+    assert!(job.ran_at_set && job.error.is_none());
+    assert_eq!(queue_job_count(&pool).await, 1);
+    assert_eq!(associations(&pool, HASH_FOUND).await, movie);
+    println!(
+        "resolver_us={} held_min_us={} held_max_us={}",
+        wait.as_micros(),
+        lower.as_micros(),
+        upper.as_nanos().div_ceil(1_000)
+    );
 }
 
 const DRIVE_REPLIES: &str = "SPOCK_DRIVE_REPLIES";

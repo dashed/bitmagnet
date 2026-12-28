@@ -80,10 +80,12 @@ it("asks for the detail, then its files, using the selection on each new page", 
   const files = "files: a film with several";
   const { sent, tag, stop } = startRecordedServer(["version", film, files]);
   try {
-    for (const [selection, detailApi, filesApi] of [
-      ["graphql json=torrent", "json", "graphql"],
-      ["graphql json=torrent,torrentFiles", "json", "json"],
-      ["graphql", "graphql", "graphql"],
+    for (const [selection, versionApi, detailApi, filesApi] of [
+      ["graphql json=torrent", "graphql", "json", "graphql"],
+      ["graphql json=torrentFiles", "graphql", "graphql", "json"],
+      ["json", "json", "json", "json"],
+      ["graphql json=torrent,torrentFiles", "graphql", "json", "json"],
+      ["graphql", "graphql", "graphql", "graphql"],
     ]) {
       tag.content = selection;
       await open(`/app/torrents/${paired[film].json.body.infoHash}`);
@@ -91,9 +93,10 @@ it("asks for the detail, then its files, using the selection on each new page", 
       screen.getByRole("cell", { name: "a/10.mkv" });
       screen.getByRole("heading", { level: 1, name: "Film 1" });
       const labels = sent.map(({ label }) => label);
-      expect(labels, selection).toContain("graphql version");
+      const version = versionApi + " version";
+      expect(labels, selection).toContain(version);
       expect(
-        labels.filter((item) => item !== "graphql version"),
+        labels.filter((item) => item !== version),
         selection,
       ).toEqual([detailApi + " " + film, filesApi + " " + files]);
       expect(sent, selection).toHaveLength(3);

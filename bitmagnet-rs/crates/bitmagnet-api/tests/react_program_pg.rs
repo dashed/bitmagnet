@@ -20,10 +20,7 @@ fn serves_the_current_build_only_with_a_directory() {
         .unwrap();
     let page = fs::read_to_string(dist.join("index.html")).unwrap();
     assert_eq!(page.matches(TAG).count(), 1);
-    let selected = page.replace(
-        TAG,
-        &TAG.replace("graphql", &format!("graphql json={FOUR}")),
-    );
+    let mixed = format!("graphql json={FOUR}");
     let assets: Vec<_> = fs::read_dir(dist.join("assets"))
         .unwrap()
         .map(|entry| {
@@ -37,7 +34,7 @@ fn serves_the_current_build_only_with_a_directory() {
 
     let database = std::env::var("BITMAGNET_SEARCH_TEST_DATABASE_URL").unwrap();
     let http = a_free_address();
-    let start = |dir: Option<&Path>, list: Option<&str>| {
+    let start = |dir: Option<&Path>, list: Option<&str>, json: Option<bool>| {
         Running::start(env!("CARGO_BIN_EXE_bitmagnet-api"), |cmd| {
             cmd.env("BITMAGNET_POSTGRES_DSN", &database)
                 .env(
@@ -52,17 +49,25 @@ fn serves_the_current_build_only_with_a_directory() {
             if let Some(list) = list {
                 cmd.env("WEBUI_JSON_OPERATIONS", list);
             }
+            if let Some(json) = json {
+                cmd.env("BITMAGNET_API_REACT_JSON", json.to_string());
+            }
         })
     };
 
     let copy = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("react-{}", std::process::id()));
-    for (mounted, list) in [
-        (false, None),
-        (true, None),
-        (true, Some(FOUR)),
-        (false, Some(FOUR)),
+    for (mounted, list, json, choice) in [
+        (false, None, None, "graphql"),
+        (true, None, None, "graphql"),
+        (true, Some(FOUR), None, mixed.as_str()),
+        (false, Some(FOUR), None, "graphql"),
+        (true, Some("json"), Some(false), "graphql json=json"),
+        (true, None, Some(true), "json"),
+        (true, Some(""), Some(true), "json"),
+        (true, None, Some(false), "graphql"),
     ] {
-        let snapshot = mounted && list.is_some();
+        let expected = page.replace(TAG, &TAG.replace("graphql", choice));
+        let snapshot = mounted && (list == Some(FOUR) || json == Some(true));
         let dir = if snapshot {
             fs::create_dir(&copy).unwrap();
             fs::create_dir(copy.join("assets")).unwrap();
@@ -75,7 +80,7 @@ fn serves_the_current_build_only_with_a_directory() {
         } else {
             &dist
         };
-        let mut api = start(mounted.then_some(dir.as_path()), list);
+        let mut api = start(mounted.then_some(dir.as_path()), list, json);
         api.runs_until("the API answers", || get(http, "/api/version").is_some());
         if snapshot {
             // Only our disposable copy. The compiled files stay available as the oracle.
@@ -105,8 +110,7 @@ fn serves_the_current_build_only_with_a_directory() {
                 "mount={mounted} {path}"
             );
             if mounted {
-                let expected = if list.is_some() { &selected } else { &page };
-                assert!(&body == expected, "{path}");
+                assert!(body == expected, "wrong React choice {choice} at {path}");
             }
         }
         for name in &assets {
@@ -134,9 +138,14 @@ fn serves_the_current_build_only_with_a_directory() {
         assert!(get(http, "/livez").is_none());
     }
 
-    for (dir, list) in [(dist.join("assets"), None), (dist, Some("version,version"))] {
-        let said = start(Some(&dir), list).ends_with(1);
-        assert!(said.contains("React"));
+    for (dir, list, json, reason) in [
+        (Some(dist.join("assets")), None, None, "React"),
+        (Some(dist.clone()), Some("version,version"), None, "React"),
+        (None, None, Some(true), "BITMAGNET_API_REACT_DIR"),
+        (Some(dist), Some(FOUR), Some(true), "WEBUI_JSON_OPERATIONS"),
+    ] {
+        let said = start(dir.as_deref(), list, json).ends_with(1);
+        assert!(said.contains(reason), "wrong refusal for {reason}");
         assert!(get(http, "/api/version").is_none());
         assert!(get(http, "/livez").is_none());
     }
