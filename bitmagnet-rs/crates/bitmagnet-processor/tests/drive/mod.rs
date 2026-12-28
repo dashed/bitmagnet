@@ -7,7 +7,7 @@ use anyhow::{bail, Context as _, Result};
 use serde_json::{json, Value};
 use sqlx::{Connection as _, PgConnection};
 
-mod roles;
+pub(crate) mod roles;
 
 use roles::Roles;
 

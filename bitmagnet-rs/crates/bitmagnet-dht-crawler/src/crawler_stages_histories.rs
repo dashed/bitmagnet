@@ -16,6 +16,9 @@ use bitmagnet_commit_trace::reader::{Checker, Reader, Recording};
 
 use super::*;
 
+#[path = "crawler_drain.rs"]
+mod drain;
+
 const ITEMS: usize = 8;
 const FIELDS: &[&str] = &[
     "asks",
@@ -463,6 +466,10 @@ impl Models {
             run.make(*step, &history.silent)?;
         }
         run.finish()?;
+        self.check(run)
+    }
+
+    fn check(&self, run: Run) -> Result<Seen, Refusal> {
         let mut end = run.crawler.state();
         end.as_object_mut()
             .unwrap()
@@ -471,7 +478,7 @@ impl Models {
             lines: run.lines,
             end: Some(end),
         };
-        let model = &self.0[usize::from(history.has_room_for_two)];
+        let model = &self.0[run.crawler.setup.batch.get() - 1];
         let refusal = model
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

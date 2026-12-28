@@ -1056,6 +1056,11 @@ chart classified_filter/both                  ok in only 13 states
 chart classified_filter/bug_reads_early       invariant EveryDeletionMarked
 chart classified_filter/bug_never_publishes   liveness BothFinish
 
+chart crawler_drain/both                 ok
+chart crawler_drain/bug_current_only     invariant Accounted
+chart crawler_drain/bug_loses_tail       invariant Accounted
+chart crawler_drain/bug_waits            liveness Progress
+
 chart deferred_reply/deferred                            ok
 chart deferred_reply/before_deferral                     invariant NoRetry
 chart deferred_reply/bug_charges_retry                   invariant NoRetry
@@ -1778,6 +1783,7 @@ test save_pg::two_names::the_triage_finds_the_other_hash_with_the_indexes  ok
 test save_pg::rights::a_filter_that_another_role_made_needs_a_grant       ok
 test writer_load_pg::the_version_is_that_of_the_rows_that_were_loaded              ok
 test writer_load_pg::raw_snapshots_share_the_loaded_keyset_and_preserve_database_values  ok
+test worker_pg::batch_restart::a_settled_page_survives_a_restart  ok
 test worker_pg::worker_loop::the_hard_cases_follow_the_model     ok
 test worker_pg::worker_loop::an_altered_run_is_refused           ok
 test worker_pg::worker_loop::the_workers_loop_follows_its_model  ok
@@ -1962,6 +1968,10 @@ generated shared_bloom_pages  passed 100 tests, seed 20261224
     reached a run over a border changes several parts
     reached a run over the end changes several parts
 
+generated crawler_drain  passed 96 tests, seed 20261224
+    reached both pairs in doubt; clean signal; internal drain
+    reached last source in doubt; one final unknown; saved half awaiting scrape
+
 # The broken crawlers have to be found: the number of histories before that is always the same.
 generated crawler_histories                                  passed 1000 tests, seed 20261224
     reached a stop from inside; a stop while a node or a peer is asked
@@ -1993,6 +2003,9 @@ generated metadata_exchange                                  passed 1000 tests, 
 generated crawler_places                                     passed 1000 tests, seed 20261227
     reached a rounded split; all places used; no split fits; one place each
     reached three different limits; unused places
+generated triage_handoffs  passed 256 tests, seed 20261228
+    reached both queues close; both sends resume; one refused then stop
+    reached peers after refusal; scrape after refusal; two still held
 generated triage_replies  passed 512 tests, seed 20261227
     reached all blocked; failed filter; failed lookup; foreign answer; last row kept
     reached other name found; other name unavailable; reordered peer requests
@@ -2006,11 +2019,14 @@ generated rescrape  passed 512 tests, seed 20261224
 
 test bitmagnet_dht_crawler::app_config::tests::budget_histories::the_limits_match_the_rate_at_the_edges                         ok
 test bitmagnet_dht_crawler::app_config::tests::budget_histories::the_command_sets_the_limits_of_the_three_stages                ok
+test bitmagnet_dht_crawler::info_hash_triage::tests::handoff_histories::closing_one_route_preserves_its_prefix_and_the_other_route  ok
+test bitmagnet_dht_crawler::info_hash_triage::tests::handoff_histories::every_handoff_to_a_full_route_is_counted_once  ok
 test bitmagnet_dht_crawler::info_hash_triage::tests::reply_histories::each_batch_matches_all_twenty_bytes_of_a_hash  ok
 test bitmagnet_dht_crawler::info_hash_triage::tests::reply_histories::each_occurrence_has_one_destination_or_reason  ok
 test bitmagnet_dht_crawler::info_hash_triage::tests::reply_histories::repeated_answers_keep_the_first_request_and_last_row  ok
 test bitmagnet_dht_crawler::info_hash_triage::tests::rescrape_histories::the_worker_asks_for_counts_only_when_needed  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::a_lost_reply_leaves_two_halves_to_ask_about    ok
+test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::drain::each_writer_accounts_for_its_batch_and_queue_at_a_stop  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::histories_find_each_broken_crawler                ok
 test bitmagnet_dht_crawler::peer_wire_meta_info_requester::histories::every_conversation_ends_as_it_should                             ok
@@ -2794,6 +2810,7 @@ harness bitmagnet_dht::inbound::any_message_proofs::the_text_of_any_number_stays
 harness bitmagnet_dht::scrape::proofs::an_index_sets_its_own_bit_and_no_other        4 covers
 harness bitmagnet_dht::scrape::proofs::only_strings_of_256_bytes_are_scrape_filters  3 covers
 
+harness bitmagnet_dht_crawler::batch_write::proofs::only_items_still_in_doubt_keep_the_group_unsure                        5 covers
 harness bitmagnet_dht_crawler::course::proofs::a_course_begins_in_a_possible_state_and_has_told_nothing                    1 covers
 harness bitmagnet_dht_crawler::course::proofs::a_course_goes_only_forward                                                  2 covers
 harness bitmagnet_dht_crawler::course::proofs::a_stop_begins_once_with_the_first_thing_that_ends_the_crawler               2 covers

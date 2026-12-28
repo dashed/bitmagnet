@@ -1160,6 +1160,83 @@ mod tests {
         }
     }
 
+    /// Losing a reply for the first half must not erase a lost reply for the whole.
+    #[tokio::test(start_paused = true)]
+    async fn a_narrower_lost_reply_keeps_the_rest_in_doubt() {
+        let requests: Vec<_> = (1..=4).map(v1_request).collect();
+        let all = hashes(&requests);
+        for whole in [false, true] {
+            let writes = whole
+                .then_some(Unheard)
+                .into_iter()
+                .chain([TooMuch, Unheard, Gives(())])
+                .chain(std::iter::repeat_with(|| Busy).take(1_000));
+            let database = Database::new([], writes);
+            let end = run(&database, requests.clone(), 4, Some(4)).await;
+            let calls = database.written();
+            let start = 1 + usize::from(whole);
+            assert!(calls[..start].iter().all(|batch| batch == &all));
+            assert_eq!(calls[start], all[..2]);
+            assert_eq!(calls[start + 1], all[..2]);
+            assert!(end.stats.writer_busy > 0);
+            let waiting = &calls[start + 2..];
+            assert_eq!(waiting.len() as u64, end.stats.writer_busy);
+            assert!(waiting.iter().all(|batch| batch == &all[2..]));
+            assert_eq!(
+                end.exit,
+                DhtPersistTorrentWorkerExit::Shutdown {
+                    queued_dropped: 0,
+                    preplan_dropped: if whole { 0 } else { 2 },
+                    write_abandoned: if whole { 2 } else { 0 },
+                    scrape_abandoned: 2,
+                },
+                "only a lost reply for the whole covers the second half"
+            );
+            assert_eq!(end.stats.shutdown_writer_calls_abandoned, u64::from(whole));
+            assert_eq!(end.stats.projected_persisted, 2);
+            assert_eq!(end.stats.writer_successes, 1);
+            assert_eq!(end.stats.writer_outcomes_unknown, 0);
+            assert!(end.scrapes.is_empty());
+            assert_each_is_counted_once(end.stats);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_later_answer_confirms_only_its_own_torrents() {
+        let requests = [1, 2, 3, 4].map(v1_request);
+        let [a, b, _, d] = requests.each_ref().map(|request| request.info_hash);
+        let database = Database::new(
+            [],
+            [
+                Unheard,
+                TooMuch,
+                Unheard,
+                Gives(()),
+                Fails("split the second half"),
+                Fails("refuse the third"),
+                Gives(()),
+            ],
+        );
+        let end = run(&database, requests.into(), 4, Some(4)).await;
+        assert_eq!(end.exit, DhtPersistTorrentWorkerExit::InputClosed);
+        assert_eq!(end.scrapes, [a, b, d]);
+        assert_eq!(
+            end.stats,
+            DhtPersistTorrentWorkerStats {
+                dequeued: 4,
+                writer_calls: 1,
+                writer_halvings: 2,
+                writer_successes: 2,
+                writer_outcomes_unknown: 1,
+                projected_persisted: 3,
+                writer_outcome_unknown_projected: 1,
+                scrape_sent: 3,
+                ..DhtPersistTorrentWorkerStats::default()
+            }
+        );
+        assert_each_is_counted_once(end.stats);
+    }
+
     /// Nothing can drop a task that never waits. Its stage would go on for as long as the database is busy.
     #[tokio::test]
     async fn also_without_a_pause_between_the_tries_the_stage_ends_when_its_time_is_up() {

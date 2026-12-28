@@ -5,7 +5,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use bitmagnet_commit_trace::reader::Verdict;
-use bitmagnet_crawler_network::Shape;
+use bitmagnet_crawler_network::{Shape, World};
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 
@@ -13,9 +13,9 @@ use super::commit_proxy::Fate::{Acknowledged, ReplyLost, RolledBack};
 use super::commit_proxy::{CommitProxy, Fate, Held};
 use super::commits::{self, WHOLE_CRAWLER};
 use super::crawlers::{Crawler, Program};
-use super::database::Everything;
+use super::database::{Database, Everything, Saved};
 use super::enclosed::Enclosed;
-use super::network::{Event, Network};
+use super::network::{Asks, Event, Network};
 use super::{alone, in_the_namespace, restarts, run, runtime, what_it_said};
 
 #[derive(Clone, Copy)]
@@ -104,6 +104,63 @@ fn check(saved: &Everything, count: usize) {
     }
 }
 
+// Offer the same hash to a fresh process. Only this fixture promises another
+// discovery. A known single-file torrent still lacks its source counts.
+fn rediscover(
+    enclosed: &Enclosed,
+    runtime: &Runtime,
+    database: &Database<'_>,
+    case: Case,
+    mut world: World,
+) {
+    world.torrents[0].seeders = 4;
+    world.torrents[0].leechers = 2;
+    let names = run::names(&world);
+    let port = 3 + case.number;
+    let network = Network::start(world, in_the_namespace(6_881 + port));
+    let network = runtime.block_on(network).expect("the second network");
+    let mut crawler = Program::Rust.start(
+        enclosed,
+        (database, database.server()),
+        network.first_node(),
+        3_334 + port,
+        run::SCALING_FACTOR,
+        None,
+    );
+    let until = Instant::now() + run::PATIENCE;
+    let saved = loop {
+        let next = Instant::now() + run::BETWEEN_LOOKS;
+        crawler
+            .running
+            .runs_until("time to look", || Instant::now() >= next);
+        let saved = runtime.block_on(database.everything(&names));
+        if saved.get(&run::name(0)).and_then(Saved::counts) == Some((4, 2)) {
+            break saved;
+        }
+        assert!(Instant::now() < until, "no counts after rediscovery");
+    };
+    let missing = case.after == 0;
+    let persisted = u64::from(missing);
+    let writes = crawler.saves_and_peers().0;
+    assert_eq!(writes, [persisted, 0], "restart metrics");
+    assert_eq!(status(&crawler), [persisted, 0, 0, 0], "restart status");
+    crawler.running.terminate();
+    crawler.running.ends_with(0);
+    let after = runtime.block_on(database.everything(&names));
+    check(&after, 1);
+    assert_eq!(after, saved, "what the second process left");
+    let seen = network.seen();
+    assert!(seen.strange.is_empty());
+    assert!(seen.asked_about(0, Asks::Scrape) > 0);
+    assert_eq!(seen.asked_about(0, Asks::GetPeers) > 0, missing);
+    let given = seen.count(|event| matches!(event, Event::Gave(0, 0)));
+    assert_eq!(given, usize::from(missing), "metadata after restart");
+    println!(
+        "Case {} offered again, metadata {given}, metrics {writes:?}, one torrent and one job.",
+        case.number
+    );
+}
+
 struct Readings {
     writes: [u64; 4],
     found: Vec<[Option<u64>; 2]>,
@@ -121,7 +178,7 @@ fn crawl(enclosed: &Enclosed, runtime: &Runtime, case: Case) -> Readings {
     let network = runtime.block_on(network).expect("the network");
     let names = run::names(&world);
     let database = Program::Rust.database(runtime, "replies");
-    let observer = runtime.block_on(database.observe(&commits::TABLES));
+    let mut observer = runtime.block_on(database.observe(&commits::TABLES));
     let proxy = runtime.block_on(CommitProxy::before(database.server()));
     let address = proxy.address;
     let (sender, saves) = mpsc::channel();
@@ -173,18 +230,28 @@ fn crawl(enclosed: &Enclosed, runtime: &Runtime, case: Case) -> Readings {
     );
     let saved = runtime.block_on(database.everything(&names));
     check(&saved, case.after);
-    let history = runtime.block_on(observer.finish()).expect("all commits");
+    let first = runtime.block_on(observer.history()).expect("first exit");
     for table in commits::TABLES {
-        assert_eq!(history.start.rows(table).count(), 0, "{table}");
-        assert_eq!(history.end.rows(table).count(), case.after, "{table}");
+        assert_eq!(first.start.rows(table).count(), 0, "{table}");
+        assert_eq!(first.end.rows(table).count(), case.after, "{table}");
     }
-    if case.after == 0 {
-        assert!(history.commits.is_empty());
-    } else {
-        assert!(!history.commits.is_empty());
-        let verdict = WHOLE_CRAWLER.read(&commits::recording(&history));
-        assert!(matches!(verdict, Verdict::Conforms(_)), "{verdict}");
+    assert_eq!(first.commits.len(), case.after);
+    if case.counts[1] == 1 {
+        assert_eq!(seen.asked_about(0, Asks::Scrape), 0);
+        assert_eq!(saved.get(&run::name(0)).and_then(Saved::counts), None);
+        rediscover(enclosed, runtime, &database, case, world);
     }
+    let history = runtime.block_on(observer.finish()).expect("all commits");
+    assert_eq!(history.commits.len(), 1, "one save across both processes");
+    for table in commits::TABLES {
+        assert_eq!(history.end.rows(table).count(), 1, "{table}");
+    }
+    if case.after == 1 {
+        // The observer keeps the full rows, including the job ID and fingerprint.
+        assert_eq!(history.end, first.end, "the original torrent and job");
+    }
+    let verdict = WHOLE_CRAWLER.read(&commits::recording(&history));
+    assert!(matches!(verdict, Verdict::Conforms(_)), "{verdict}");
     println!(
         "Case {} ended {attempts} saves, metrics {counts:?}, status {said:?}, torrents and jobs {} each.",
         case.number, saved.len()
