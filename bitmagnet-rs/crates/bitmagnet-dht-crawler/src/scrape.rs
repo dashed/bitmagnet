@@ -145,6 +145,13 @@ impl DhtScrapeWorkerStatsHandle {
         self.items.places()
     }
 
+    /// The stage's own reasons, independent of the node query counters.
+    #[cfg(test)]
+    pub(super) fn endings(&self) -> (u64, u64, u64) {
+        let c = self.items.counts();
+        (c.left(Why::NoAnswer), c.left(Why::NotSent), c.gave_up)
+    }
+
     /// The counts of requests and results are of one moment, so their sums are right
     /// then. The others are read one by one, and theirs are right once the worker has
     /// ended.
@@ -368,9 +375,10 @@ impl DhtScrapeWorkerCore {
         &mut self,
         time_is_up: impl Future<Output = ()>,
         question: Question<GetPeersScrapeResult>,
+        probes: Probes,
+        before: BeforeHandOn,
     ) -> DhtScrapeWorkerExit {
-        self.run(time_is_up, question, Probes::default(), None)
-            .await
+        self.run(time_is_up, question, probes, Some(before)).await
     }
 
     async fn run(

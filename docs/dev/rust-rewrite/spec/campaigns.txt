@@ -2015,7 +2015,8 @@ generated crawler_drain  passed 96 tests, seed 20261224
     reached room on the way back; the way back closed; the way back timed out
 
 generated crawler_flow  passed 64 tests, seed 20261224
-    reached a refused write; a saved source; a write still in doubt; both ways to scrape
+    reached a refused write; a saved source; a stopped scrape; a write still in doubt
+    reached an unanswered scrape; both ways to scrape; two torrents saved together
 
 generated crawler_lifecycle  passed 96 tests, seed 20261224
     reached all six stages; clean signal; internal trigger

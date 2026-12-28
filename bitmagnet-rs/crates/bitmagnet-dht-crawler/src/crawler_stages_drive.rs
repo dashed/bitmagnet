@@ -27,7 +27,8 @@ use bitmagnet_db::SaveError;
 use bitmagnet_dht::{
     dht_discovery_channel, dht_get_peers_channel_with_capacity, dht_info_hash_triage_channel,
     dht_scrape_channel_with_capacity, DhtInfoHashTriageRequest, DhtOutboundRateLimiter, Door,
-    GetPeersResult, GetPeersScrapeResult, Id20, NotAsked, RoutingNode, ScrapeBloomFilter,
+    GetPeersResult, GetPeersScrapeResult, Id20, KTableCommand, NotAsked, RoutingNode,
+    ScrapeBloomFilter,
 };
 use bitmagnet_metadata_rules::{Reason, Unwanted};
 use bitmagnet_metainfo::{Admitted, CheckedInfo};
@@ -52,10 +53,11 @@ use crate::scrape::DhtScrapeWorkerCore;
 use crate::{
     dht_request_meta_info_channel_with_capacity, DhtGetPeersWorkerStatsHandle,
     DhtInfoHashBlockFilter, DhtInfoHashBlocker, DhtInfoHashTriageConfig, DhtInfoHashTriageWorker,
-    DhtLookupError, DhtMetaInfoRequester, DhtOtherNameBlocker, DhtPersistSourceWorker,
-    DhtPersistSourceWorkerConfig, DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig,
-    DhtRequestMetaInfoWorker, DhtScrapeWorkerStatsHandle, DhtSourceWrite, DhtTorrentTriageLookup,
-    DhtTorrentTriageRow, DhtTorrentV2Lookup, DhtTorrentWrite, SystemDhtInfoHashTriageClock,
+    DhtLookupError, DhtMetaInfoRequester, DhtOtherNameBlocker, DhtPersistSourceRequest,
+    DhtPersistSourceWorker, DhtPersistSourceWorkerConfig, DhtPersistTorrentWorker,
+    DhtPersistTorrentWorkerConfig, DhtRequestMetaInfoWorker, DhtScrapeWorkerStatsHandle,
+    DhtSourceWrite, DhtTorrentTriageLookup, DhtTorrentTriageRow, DhtTorrentV2Lookup,
+    DhtTorrentWrite, SystemDhtInfoHashTriageClock,
 };
 
 #[path = "crawler_stages_histories.rs"]
@@ -165,7 +167,7 @@ impl<A: Send + 'static> Desk<(usize, SocketAddr), Result<A, ()>> {
     }
 
     /// Replace only admission and the node's reply. Let the stage itself
-    /// choose its deadline and send the result without a test callback.
+    /// choose its deadline and send the result through its own queue.
     fn questions(
         self,
         items: BTreeMap<Id20, usize>,
@@ -299,13 +301,29 @@ fn failed(what: &str) -> AnyError {
     what.to_owned().into()
 }
 
-/// Only the generated source check records replies and attempts. Other
-/// scenarios keep their empty filters.
-#[derive(Clone, Copy, Debug)]
+/// Only the source checks record this. A question starts even if search
+/// has ended already and its future will never be polled.
+#[derive(Clone, Debug)]
 enum SourceEvent {
-    Reply(DhtSourceWrite),
+    First(DhtInfoHashTriageRequest),
+    Direct(Id20),
+    Saved(Id20),
+    Started(DhtInfoHashTriageRequest),
+    Silent(Id20),
+    Reply(DhtSourceWrite, Id20, Box<[ScrapeBloomFilter; 2]>),
+    Told(KTableCommand),
+    Sending(Box<DhtPersistSourceRequest>),
     Attempt(DhtSourceWrite),
     Split(DhtSourceWrite),
+    Settled(bool, (u64, u64, u64)),
+}
+
+type SourceEvents = Arc<Mutex<Option<Vec<SourceEvent>>>>;
+
+fn record(events: &SourceEvents, event: SourceEvent) {
+    if let Some(events) = events.lock().unwrap().as_mut() {
+        events.push(event);
+    }
 }
 
 /// The database: what the stages ask it, and what it has.
@@ -318,7 +336,7 @@ struct Database {
     lookups: Desk<Vec<usize>, Result<Vec<DhtTorrentTriageRow>, DhtLookupError>>,
     torrent_writes: Writer,
     source_writes: Writer,
-    source_events: Arc<Mutex<Option<Vec<SourceEvent>>>>,
+    source_events: SourceEvents,
     torrents: Arc<Mutex<BTreeSet<usize>>>,
     sources: Arc<Mutex<BTreeSet<usize>>>,
 }
@@ -760,9 +778,37 @@ impl Crawler {
                 let question = scrape_desk
                     .clone()
                     .questions(items, setup.has_bug("scrape-panics"));
+                let starts = Arc::clone(&database.source_events);
+                let told = Arc::clone(&starts);
+                let sends = Arc::clone(&starts);
+                let probes = crate::node_query::Probes {
+                    told_table: Some(Box::new(move |command| {
+                        record(&told, SourceEvent::Told(command.clone()));
+                    })),
+                    ..Default::default()
+                };
                 move |stop| {
                     noting(&over, STAGES[4], async move {
-                        scrape.run_asking(wait_for_stop(stop), question).await
+                        scrape
+                            .run_asking(
+                                wait_for_stop(stop),
+                                Box::new(move |source_node_addr, info_hash| {
+                                    record(
+                                        &starts,
+                                        SourceEvent::Started(DhtInfoHashTriageRequest {
+                                            info_hash,
+                                            source_node_addr,
+                                        }),
+                                    );
+                                    question(source_node_addr, info_hash)
+                                }),
+                                probes,
+                                Box::new(move |request| {
+                                    record(&sends, SourceEvent::Sending(Box::new(request)));
+                                    Box::pin(std::future::ready(()))
+                                }),
+                            )
+                            .await
                     })
                 }
             }),
@@ -840,6 +886,12 @@ impl Crawler {
             let now = self.state();
             same = if now == before { same + 1 } else { 0 };
             if same == 20 {
+                if let Some(events) = self.database.source_events.lock().unwrap().as_mut() {
+                    events.push(SourceEvent::Settled(
+                        self.is_stopped(),
+                        self.stats.scrape.endings(),
+                    ));
+                }
                 return;
             }
             before = now;
@@ -880,7 +932,13 @@ impl Crawler {
             "answered" => self.answered(word(0), item(1), yes(2), yes(3)),
             "no_answer" => match word(0) {
                 "GetPeers" => self.get_peers.answer(|(i, _)| *i == item(1), |_| Err(())),
-                "Scrape" => self.scrapes.answer(|(i, _)| *i == item(1), |_| Err(())),
+                "Scrape" => self.scrapes.answer(
+                    |(i, _)| *i == item(1),
+                    |(i, _)| {
+                        record(&self.database.source_events, SourceEvent::Silent(hash(*i)));
+                        Err(())
+                    },
+                ),
                 _ => false,
             },
             "got_torrent" => self.peers.requests.answer(
@@ -985,8 +1043,8 @@ impl Crawler {
             })
             .await
         });
-        if took {
-            self.offered.insert(item);
+        if took && self.offered.insert(item) {
+            record(&self.database.source_events, SourceEvent::First(request));
         }
         took
     }
@@ -995,6 +1053,12 @@ impl Crawler {
         let row = |item: &usize| {
             let rescrape = self.setup.rescrape.contains(item);
             let known = self.setup.known.contains(item) || self.setup.has_bug("knows-everything");
+            if rescrape && !known {
+                record(
+                    &self.database.source_events,
+                    SourceEvent::Direct(hash(*item)),
+                );
+            }
             (rescrape || known).then(|| DhtTorrentTriageRow {
                 info_hash: hash(*item),
                 files_status: FilesStatus::Single,
@@ -1017,7 +1081,7 @@ impl Crawler {
         )
     }
 
-    fn counts(&self, item: usize) -> [ScrapeBloomFilter; 2] {
+    fn counts(&self, item: usize, id: Id20) -> [ScrapeBloomFilter; 2] {
         let mut events = self.database.source_events.lock().unwrap();
         let Some(events) = events.as_mut() else {
             return [ScrapeBloomFilter::EMPTY; 2];
@@ -1030,17 +1094,19 @@ impl Crawler {
         } else {
             [i + 1, i + 9]
         };
-        events.push(SourceEvent::Reply(DhtSourceWrite {
+        let counts = DhtSourceWrite {
             info_hash: hash(item),
             seeders,
             leechers,
-        }));
-        [seeders, leechers].map(|count| {
+        };
+        let raw = [seeders, leechers].map(|count| {
             assert!(count <= 16);
             let mut bits = [0; 256];
             bits[..count as usize].fill(3);
             ScrapeBloomFilter::from(bits)
-        })
+        });
+        events.push(SourceEvent::Reply(counts, id, Box::new(raw)));
+        raw
     }
 
     fn answered(&self, stage: &str, item: usize, peers: bool, nodes: bool) -> bool {
@@ -1067,7 +1133,7 @@ impl Crawler {
             "Scrape" if peers => self.scrapes.answer(
                 |(i, _)| *i == item,
                 |_| {
-                    let [seeders_bloom, peers_bloom] = self.counts(item);
+                    let [seeders_bloom, peers_bloom] = self.counts(item, id);
                     Ok(GetPeersScrapeResult {
                         id,
                         values: Vec::new(),
@@ -1100,6 +1166,13 @@ impl Crawler {
         writer.desk.answer(
             |_| true,
             |items| {
+                // An unheard commit also updates the test database, but
+                // only a positive acknowledgement licenses a new scrape.
+                if stage == "SaveTorrent" && matches!(wrote, Wrote::Saved) {
+                    if let Some(events) = self.database.source_events.lock().unwrap().as_mut() {
+                        events.extend(items.iter().map(|&i| SourceEvent::Saved(hash(i))));
+                    }
+                }
                 if !matches!(wrote, Wrote::Refused) {
                     table.lock().unwrap().extend(items);
                 }
