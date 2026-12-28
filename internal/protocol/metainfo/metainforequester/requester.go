@@ -24,6 +24,7 @@ type Requester interface {
 }
 
 type requester struct {
+	checks   infoChecks
 	clientID protocol.ID
 	timeout  time.Duration
 	dialer   *net.Dialer
@@ -109,6 +110,10 @@ func (r requester) Request(
 		_ = conn.Close()
 	}()
 
+	return r.exchange(timeoutCtx, conn, infoHash)
+}
+
+func (r requester) exchange(timeoutCtx context.Context, conn io.ReadWriter, infoHash protocol.ID) (Response, error) {
 	hsInfo, btHandshakeErr := btHandshake(conn, infoHash, r.clientID)
 	if btHandshakeErr != nil {
 		return Response{}, btHandshakeErr
@@ -139,9 +144,9 @@ func (r requester) Request(
 		return Response{}, readAllPiecesErr
 	}
 
-	parsed, parseErr := metainfo.ParseMetaInfoWithin(infoHash, pieces, func(size int) error {
+	parsed, parseErr := metainfo.ParsePeerInfo(infoHash, pieces, func(size int) error {
 		return share.Resize(timeoutCtx, size)
-	})
+	}, r.checks.record)
 	if parseErr != nil {
 		return Response{}, parseErr
 	}

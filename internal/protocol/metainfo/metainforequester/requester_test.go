@@ -14,8 +14,10 @@ import (
 	"testing/iotest"
 	"time"
 
+	"github.com/anacrolix/torrent/peer_protocol"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/untrusted"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -94,6 +96,7 @@ func requestWithin(
 // requesterOfThisMachine asks peers on this machine too, which the door would refuse.
 func requesterOfThisMachine(timeout time.Duration, budget *untrusted.Budget) requester {
 	return requester{
+		checks:  newInfoChecks(),
 		timeout: timeout,
 		dialer:  &net.Dialer{},
 		budget:  budget,
@@ -111,6 +114,52 @@ func handshake(metadataSize int) string {
 
 func data(piece int, bytes string) string {
 	return fmt.Sprintf("d8:msg_typei1e5:piecei%dee%s", piece, bytes)
+}
+
+func TestInfoHashChecks(t *testing.T) {
+	t.Parallel()
+
+	r := requesterOfThisMachine(time.Second, untrusted.NewBudget(heldLimit))
+	expect := func(matched, mismatched float64) {
+		t.Helper()
+		require.InDelta(t, matched, testutil.ToFloat64(r.checks.matched), 0)
+		require.InDelta(t, mismatched, testutil.ToFloat64(r.checks.mismatched), 0)
+	}
+	ask := func(hash protocol.ID, raw string) error {
+		t.Helper()
+		hello := append([]byte(peer_protocol.Protocol), myExBits[:]...)
+		hello = append(hello, hash[:]...)
+		hello = append(hello, r.clientID[:]...)
+		answer := bytes.NewBuffer(hello)
+		if raw != "" {
+			answer.Write(extensionMessage(0, handshake(len(raw))))
+			answer.Write(extensionMessage(1, data(0, raw)))
+		}
+
+		wire := struct {
+			io.Reader
+			io.Writer
+		}{answer, io.Discard}
+		res, err := r.exchange(context.Background(), wire, hash)
+		res.Held.Release()
+		require.Zero(t, r.budget.Held())
+
+		return err
+	}
+
+	const good = "d6:lengthi131072e4:name8:a series12:piece lengthi16384e6:pieces0:e"
+	const unreadable = "x"
+
+	hash := protocol.ID(sha1.Sum([]byte(good)))
+	expect(0, 0)
+	require.Error(t, ask(hash, "")) // Nothing assembled.
+	expect(0, 0)
+	require.Error(t, ask(hash, unreadable))
+	expect(0, 1)
+	require.Error(t, ask(protocol.ID(sha1.Sum([]byte(unreadable))), unreadable))
+	expect(1, 1)
+	require.NoError(t, ask(hash, good))
+	expect(2, 1)
 }
 
 func TestRequest(t *testing.T) {

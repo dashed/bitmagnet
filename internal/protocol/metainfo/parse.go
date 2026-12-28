@@ -43,6 +43,17 @@ func ParseMetaInfoWithin(
 	metaInfoBytes []byte,
 	reserve func(size int) error,
 ) (ParsedInfo, error) {
+	return ParsePeerInfo(infoHash, metaInfoBytes, reserve, func(bool) {})
+}
+
+// ParsePeerInfo reports whether the complete bytes match the requested hash.
+// This decision stands even if decoding or reserving room fails.
+func ParsePeerInfo(
+	infoHash protocol.ID,
+	metaInfoBytes []byte,
+	reserve func(size int) error,
+	verified func(matched bool),
+) (ParsedInfo, error) {
 	// Hash the raw received bytes (never a re-marshal) under both schemes and
 	// require a match against the requested hash BEFORE trusting the contents.
 	v1 := protocol.ID(mi.HashBytes(metaInfoBytes))
@@ -53,8 +64,11 @@ func ParseMetaInfoWithin(
 	matchedV2 := v2Short == infoHash
 
 	if !matchedV1 && !matchedV2 {
+		verified(false)
 		return ParsedInfo{}, errors.New("info bytes have wrong hash")
 	}
+
+	verified(true)
 
 	checked, rest, checkErr := untrusted.Check(metaInfoBytes)
 	if checkErr != nil {

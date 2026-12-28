@@ -205,7 +205,7 @@ pub(super) async fn request(
     );
     let hash_to_ask = Id20::from_slice(&hash).unwrap();
     let result = requester.ask_anybody(hash_to_ask, address).await;
-    match result {
+    let outcome = match result {
         Ok(info) if info.info_hash_v1() == Some(hash) => "Got",
         Ok(_) => "it has got the metadata of another torrent",
         // It wanted to hear more, and the peer has closed its side.
@@ -238,7 +238,17 @@ pub(super) async fn request(
         Err(Error::DuplicatePiece { .. }) => "Twice",
         Err(Error::InvalidPieceLength { .. }) => "ItsLength",
         Err(error) => panic!("no peer here causes this: {error}"),
-    }
+    };
+    // These conversations use valid info. Only two outcomes reach the raw check.
+    assert_eq!(
+        requester.checks.counters().map(|n| n.get()),
+        [
+            u64::from(outcome == "Got"),
+            u64::from(outcome == "WrongHash")
+        ],
+        "info checks for {outcome}"
+    );
+    outcome
 }
 
 /// The hello of a peer that was asked for this torrent.

@@ -278,6 +278,7 @@ pub struct DhtCrawlerDownstreamStatsHandle {
     pub persist_source: DhtPersistSourceWorkerStatsHandle,
     pub(crate) budget: Budget,
     pub(crate) peers_not_asked: NotAsked,
+    pub(crate) info_checks: crate::peer_wire_meta_info_requester::InfoChecks,
 }
 
 impl DhtCrawlerDownstreamStatsHandle {
@@ -411,12 +412,13 @@ impl DhtCrawlerDownstreamComposition {
         let torrent_writer: Arc<DhtTorrentBatchWriter> =
             Arc::new(PgDhtTorrentBatchWriter::new(pool.clone()));
         let budget = Budget::new(HELD_LIMIT);
-        let requester =
-            DhtRateLimitedMetaInfoRequester::new(DhtPeerWireMetaInfoRequester::with_config(
-                metainfo_peer_id,
-                budget.clone(),
-                config.metainfo_requester,
-            ));
+        let wire = DhtPeerWireMetaInfoRequester::with_config(
+            metainfo_peer_id,
+            budget.clone(),
+            config.metainfo_requester,
+        );
+        let info_checks = wire.checks.clone();
+        let requester = DhtRateLimitedMetaInfoRequester::new(wire);
         let peers_not_asked = requester.not_asked();
         let requester: Arc<dyn DhtMetaInfoRequester> = Arc::new(requester);
 
@@ -489,6 +491,7 @@ impl DhtCrawlerDownstreamComposition {
                 persist_source: persist_source_stats,
                 budget,
                 peers_not_asked,
+                info_checks,
             },
         }
     }
