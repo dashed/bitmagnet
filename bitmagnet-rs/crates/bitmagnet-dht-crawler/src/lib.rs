@@ -48,6 +48,10 @@ mod stage;
 mod stage_places;
 
 #[cfg(test)]
+#[path = "../../bitmagnet-queue/tests/lean_program/mod.rs"]
+mod lean_program;
+
+#[cfg(test)]
 mod composition_parity;
 
 #[cfg(test)]

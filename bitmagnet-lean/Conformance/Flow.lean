@@ -1,0 +1,57 @@
+import Bitmagnet.Crawler.Flow
+import Lean.Data.Json
+
+open Lean (Json FromJson fromJson?)
+open Bitmagnet.Crawler.Flow
+
+namespace Conformance.Flow
+
+private def stages := ["Triage", "GetPeers", "MetaInfo", "SaveTorrent", "Scrape", "SaveSource"]
+
+private def counts {α : Type} [FromJson α] (state : Json) (key : String)
+    (names := stages) : Except String (List α) := do
+  let pairs : List (String × α) ← fromJson? (← state.getObjVal? key)
+  unless pairs.map Prod.fst == names do throw s!"unexpected names in {key}"
+  return pairs.map Prod.snd
+
+/-- One settled observation from the crawler driver, including the independent
+desks of the database, nodes and peers. A saved torrent is still on its way
+to Scrape. The other way there comes straight from Triage. -/
+def answer (line : String) : Except String Bool := do
+  let (drained, state) : Bool × Json ← fromJson? (← Json.parse line)
+  let offered : List Nat ← fromJson? (← state.getObjVal? "offered")
+  let sent ← counts (α := Nat) state "sent"
+  let [inputs, peers, metadata, torrents, scrapes, sources] := sent | throw "expected six stages"
+  let [fresh, direct, known, blocked] ← counts (α := Nat) state "routed"
+    ["New", "Scraped", "Known", "Blocked"] | throw "expected four routes"
+  let [seen, filtered, miss, node, noneFound, info, late, unwanted, refused, lost, skipped,
+       saved, rejected, unheard] ← counts (α := Nat) state "ended"
+    ["IsKnown", "IsBlocked", "NotLookedUp", "NoNode", "NoPeers", "NoInfo", "OutOfTime",
+     "IsBanned", "TorrentRefused", "TorrentUnheard", "NotScraped",
+     "SourceSaved", "SourceRefused", "SourceUnheard"] | throw "expected all exits"
+  unless inputs == offered.length && fresh == peers && direct ≤ scrapes &&
+      known == seen && blocked == filtered do return false
+  let passed := [fresh + direct, metadata, torrents, scrapes - direct, sources, 0]
+  let ended := [seen + filtered + miss, node + noneFound, info + late + unwanted,
+    refused + lost, skipped, saved + rejected + unheard]
+  let taken ← counts (α := Nat) state "taken"
+  let dropped ← counts (α := Nat) state "dropped"
+  let unsure ← counts (α := Nat) state "unsure"
+  let asks ← counts (α := List Nat) state "asks"
+  let [0, 0, 0, _, 0, _] := unsure | return false
+  let mut books := []
+  for r in sent, t in taken, p in passed, e in ended, d in dropped, u in unsure, a in asks do
+    books := (⟨r, t, p, e, d, u, a.length⟩ : Stage) :: books
+  return accepts drained offered.length books
+
+end Conformance.Flow
+
+partial def main : IO UInt32 := do
+  let line ← (← IO.getStdin).getLine
+  if line.isEmpty then return 0
+  match Conformance.Flow.answer line with
+  | .error _ => return 2
+  | .ok ok =>
+    (← IO.getStdout).putStrLn (Json.bool ok).compress
+    (← IO.getStdout).flush
+    main
