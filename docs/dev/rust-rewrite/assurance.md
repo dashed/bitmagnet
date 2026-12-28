@@ -361,15 +361,15 @@ The stages never wait for each other in a circle, and a node on its way back wai
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** Semguard's rule [`crawler-queues`](../../../bitmagnet-rs/.semguard/rules/crawler-queues.dl); `\bmpsc::channel\(` only in `bitmagnet-dht/src/queue.rs`, `bitmagnet-dht/src/dht_discovery.rs`, `bitmagnet-dht/src/dht_discovered_node_scheduler.rs`, `bitmagnet-dht/src/dht_concurrent_supervisor.rs`, `bitmagnet-filesearch/src/engine/duck.rs`, `bitmagnet-importer/src/main.rs`, `bitmagnet-api/src/import.rs`; `\bHandedOn::Refused\b` only in `bitmagnet-dht-crawler/src/stage.rs`, `bitmagnet-stage-ledger/src/lib.rs`
 - **Ways around it:** none known
-- **Now:** L1, L2, L3, L4. Lean proves that every nonempty path in a list of forward queues leads higher. A test instantiates it on every edge of the compiled list. The model and the driver exercise forwarding and timed returns with room for one or two hashes.
+- **Now:** L1, L2, L3, L4. Lean proves that forward paths rise and a cycle of active declared edges needs a tested return. The test passes the compiled lists and the positions of the workers that returned an ordered prefix, charged the suffix at the deadline and sent one result forward. The model and the driver exercise forwarding and timed returns with room for one or two hashes.
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`, `bitmagnet-lean/Bitmagnet/Crawler/Queues.lean`
 - **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `theorem Bitmagnet.Crawler.Queues.*`, `test bitmagnet_dht_crawler::stage::tests::forward_queue_histories_have_no_circle`
 - **Runs too, and counts for no level:** `generated crawler_histories`, `generated crawler_histories::*`
 - **Refused:** L2: 18 in the same campaigns; L3: 8 in the same campaigns
-- **Bounds:** The proof covers only the declared forward queues. The deadline on ways back, the maintenance scheduler, other waits such as locks and the use of senders by the stages are outside it.
-- **Missing:** Clippy flags sends outside the sampler and the stage handoff. A sender kept alive without sending can still delay closure. The forward proof leaves return deadlines and scheduling open.
+- **Bounds:** Any finite path in a subset of the declared edges. The paused-clock checks use one four-node answer per worker with room for one node, then one slot freed at 750 ms. Lean does not prove the worker, timing, scheduling, other waits such as locks or the channels inside maintenance.
+- **Missing:** Clippy flags sends outside the sampler and the stage handoff. A sender kept alive without sending can still delay closure. Expiry needs a running clock and a poll of the waiting task.
 - **Architecture:** Done: one type for all queues between the stages.
-- **Way to L5:** Lean induction on forward paths, instantiated from QUEUES and Position::rank.
+- **Way to L5:** Lean induction on paths, instantiated from QUEUES, WAYS_BACK, Position::rank and observations from get-peers and scrape.
 - **Done when:** A queue that leads backwards does not compile, and no stage has a channel of its own.
 - **Depends on:** crawler-stages, [#239](https://github.com/dashed/bitmagnet/issues/239)
 

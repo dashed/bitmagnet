@@ -505,6 +505,9 @@ impl Stage for GetPeersStage {
 }
 
 #[cfg(test)]
+pub(crate) use tests::checked_return;
+
+#[cfg(test)]
 mod tests {
     use std::future::{pending, ready};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV6};
@@ -520,7 +523,7 @@ mod tests {
     use tokio::sync::{oneshot, Semaphore};
 
     use super::*;
-    use crate::node_query::WAY_BACK_TIMEOUT as RECURSIVE_FANOUT_TIMEOUT;
+    use crate::node_query::{returning, WAY_BACK_TIMEOUT as RECURSIVE_FANOUT_TIMEOUT};
     use crate::{
         dht_request_meta_info_channel, DhtRequestMetaInfoInput, DhtRequestMetaInfoReceiver,
     };
@@ -903,28 +906,23 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn one_absolute_discovery_deadline_keeps_prefix_and_times_out_suffix() {
-        let (input, mut core, stats, _, _, mut meta_receiver, mut discovery_receiver) = core(1, 1);
+        checked_return().await;
+    }
+
+    pub(crate) async fn checked_return() -> queue::Position {
+        let (input, mut core, stats, _, _, mut meta_receiver, discovery_receiver) = core(1, 1);
         let req = request(8);
-        let nodes = vec![node(1), node(2), node(3)];
+        let question = returning::answering(GetPeersResult {
+            id: id(80),
+            values: vec![ipv4(60)],
+            nodes: vec![node(1), node(2), node(3), node(4)],
+        });
         input.send(req).await.unwrap();
         drop(input);
-        let run = tokio::spawn(async move {
-            core.run_with(
-                pending(),
-                move |_, _| {
-                    ready(Ok::<_, ()>(GetPeersResult {
-                        id: id(80),
-                        values: vec![ipv4(60)],
-                        nodes: nodes.clone(),
-                    }))
-                },
-                deadline,
-                |_, _| ready(()),
-                |_| ready(()),
-                |_| {},
-            )
-            .await
-        });
+        let run =
+            tokio::spawn(
+                async move { core.run(pending(), question, Probes::default(), None).await },
+            );
         yield_until(|| stats.snapshot().recursive_nodes_queued == 1).await;
         let places = stats.places();
         assert_eq!(places.handing_on, 1, "it waits for the maintenance");
@@ -933,9 +931,11 @@ mod tests {
             Err(tokio::sync::mpsc::error::TryRecvError::Empty),
             "a result went forward while its nodes were still on the way back"
         );
-        tokio::time::advance(RECURSIVE_FANOUT_TIMEOUT).await;
-        assert_eq!(run.await.unwrap(), DhtGetPeersWorkerExit::InputClosed);
-        assert_eq!(discovery_receiver.recv().await, Some(node(1)));
+        assert_eq!(
+            returning::after_two(discovery_receiver, [node(1), node(2)], run).await,
+            DhtGetPeersWorkerExit::InputClosed
+        );
+        assert_eq!(stats.snapshot().recursive_nodes_queued, 2);
         assert_eq!(
             stats.snapshot().recursive_nodes_timed_out_dropped,
             2,
@@ -955,6 +955,7 @@ mod tests {
             Err(tokio::sync::mpsc::error::TryRecvError::Disconnected),
             "one answer must go forward exactly once"
         );
+        <<GetPeersStage as Stage>::At as queue::At>::POSITION
     }
 
     #[tokio::test]

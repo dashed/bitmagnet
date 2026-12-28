@@ -1097,20 +1097,31 @@ mod tests {
         assert_eq!((places.in_queue, places.queue_limit), (2, 10));
     }
 
-    /// Lean checks every edge that Rust compiled, including the second way out of triage.
-    /// The stage number and its rank travel together. A proof about paths in this list says
-    /// nothing about who can retain a sender, or how soon a return to maintenance ends.
-    #[test]
+    /// Each worker exercises the way back before its position is sent to Lean.
+    /// A proof about these lists says nothing about who can retain a sender
+    /// or how soon the worker is polled after a deadline.
+    #[tokio::test(start_paused = true)]
     #[ignore = "needs Lean as in test-long"]
-    fn forward_queue_histories_have_no_circle() {
+    async fn forward_queue_histories_have_no_circle() {
         use std::io::Write;
         use std::process::{Command, Stdio};
 
-        use bitmagnet_dht::queue::{Position, QUEUES};
+        use bitmagnet_dht::queue::{Position, QUEUES, WAYS_BACK};
 
         let stage = |p: Position| (p as usize, p.rank());
-        let edges: Vec<_> = QUEUES.iter().map(|&(a, b)| (stage(a), stage(b))).collect();
+        let encode = |list: &[(Position, Position)]| {
+            list.iter()
+                .map(|&(a, b)| (stage(a), stage(b)))
+                .collect::<Vec<_>>()
+        };
+        let edges = encode(QUEUES);
+        let returns = encode(WAYS_BACK);
         assert!(!edges.is_empty());
+        let observed = [
+            crate::get_peers::checked_return().await,
+            crate::scrape::checked_return().await,
+        ]
+        .map(|from| (stage(from), stage(Position::Maintenance)));
 
         let mut lean = Command::new("lean")
             .args(["--stdin", "-DautoImplicit=false", "-DwarningAsError=true"])
@@ -1122,14 +1133,19 @@ mod tests {
             lean.stdin.take().unwrap(),
             "{}
     open Bitmagnet.Crawler.Queues
-    def compiled : List ((Nat × Nat) × (Nat × Nat)) := {edges:?}
-    #eval IO.println (checkedLength compiled (no_circle compiled Prod.snd (by decide)))",
+    abbrev Edges := List ((Nat × Nat) × (Nat × Nat))
+    def compiled : Edges := {edges:?}
+    def returns : Edges := {returns:?}
+    def observed : Edges := {observed:?}
+    #eval IO.println (checkedLength compiled returns observed
+      (no_circle compiled Prod.snd (by decide))
+      (uses_return compiled Prod.snd returns observed (by decide) (by decide)))",
             include_str!("../../../../bitmagnet-lean/Bitmagnet/Crawler/Queues.lean")
         )
         .unwrap();
         let answer = lean.wait_with_output().unwrap();
         let checked = String::from_utf8(answer.stdout).unwrap();
         assert!(answer.status.success(), "{checked}");
-        assert_eq!(checked.trim(), QUEUES.len().to_string());
+        assert_eq!(checked.trim(), (QUEUES.len() + observed.len()).to_string());
     }
 }

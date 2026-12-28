@@ -230,5 +230,44 @@ impl Drop for NodesLeft<'_> {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod returning {
+    use super::{BoxFuture, Duration, Instant, Question, RoutingNode};
+    use bitmagnet_dht::DhtDiscoveryReceiver;
+    use std::future::ready;
+    use tokio::sync::mpsc::error::TryRecvError;
+    use tokio::task::JoinHandle;
+
+    pub(crate) fn answering<A: Clone + Send + Sync + 'static>(answer: A) -> Question<A> {
+        Box::new(move |_, _| {
+            let reply: BoxFuture<_> = Box::pin(ready(Some(answer.clone())));
+            Box::pin(ready(Ok(reply)))
+        })
+    }
+
+    /// The one slot is full. Making room once uses up most of the second
+    /// allowed for the whole answer. Leave a tick for the paused timer to wake.
+    pub(crate) async fn after_two<T>(
+        mut nodes: DhtDiscoveryReceiver,
+        [first, second]: [RoutingNode; 2],
+        task: JoinHandle<T>,
+    ) -> T {
+        let start = Instant::now();
+        tokio::time::advance(Duration::from_millis(750)).await;
+        assert_eq!(nodes.try_recv(), Ok(first));
+        let result = tokio::time::timeout_at(start + Duration::from_millis(1010), task)
+            .await
+            .expect("room for one node must not restart the deadline")
+            .unwrap();
+        assert!(
+            start.elapsed() >= Duration::from_secs(1),
+            "the answer still has time to send its nodes"
+        );
+        assert_eq!(nodes.try_recv(), Ok(second));
+        assert_eq!(nodes.try_recv(), Err(TryRecvError::Disconnected));
+        result
+    }
+}
+
 #[cfg(kani)]
 mod proofs;
