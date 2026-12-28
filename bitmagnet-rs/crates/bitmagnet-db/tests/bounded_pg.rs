@@ -227,7 +227,48 @@ async fn without_a_commit_nothing_is_written() {
     let insert = || sqlx::query(table.sql("INSERT INTO NAME VALUES (1)"));
 
     // The caller leaves between two steps.
-    drop(table.begin(SOON).await.fetch_all(insert()).await);
+    let abandoned = table
+        .begin(SOON)
+        .await
+        .fetch_all(insert())
+        .await
+        .expect("insert");
+    let before = table.proxy.connections();
+    drop(abandoned);
+
+    // Check the very next transaction. A later timeout can hide a forgotten rollback.
+    let read = sqlx::query(table.sql("SELECT number FROM NAME"));
+    let next = table
+        .begin(SOON)
+        .await
+        .fetch_all(read)
+        .await
+        .expect("read after drop");
+    let rows = next.commit().await.expect("commit the read");
+    let committed = table.numbers().await;
+    assert!(
+        rows.is_empty() && committed.is_empty(),
+        "the next transaction saw the abandoned insert: {} read, {} committed",
+        rows.len(),
+        committed.len()
+    );
+    assert_eq!(
+        table.proxy.connections(),
+        before + 1,
+        "replace the abandoned connection"
+    );
+    table
+        .begin(SOON)
+        .await
+        .commit()
+        .await
+        .expect("reuse after commit");
+    assert_eq!(
+        table.proxy.connections(),
+        before + 1,
+        "reuse the clean connection"
+    );
+
     // The statement takes longer than it may.
     let late = "INSERT INTO NAME SELECT 2 FROM pg_sleep(60)";
     let late = table
