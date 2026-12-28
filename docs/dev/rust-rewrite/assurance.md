@@ -36,6 +36,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT messages | [Requests that wait for a busy address leave the places of the workers to the others](#dht-busy-address) | L1, L2 | L3 | P2 |
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3, L4 | L5 | P0 |
 | DHT crawler | [A get-peers or scrape plan offers the returned nodes in order and has one final outcome for the requested hash](#node-answers) | L1, L5 | L5 | P1 |
+| DHT crawler | [The stage decision keeps a successful result, gives up a stopped question and distinguishes a busy address from an unanswered request and an empty get-peers answer](#node-question-end) | L5 | L5 | P1 |
 | DHT crawler | [For one answer, a successful offer counts one node and keeps just the rest. A deadline, closure or interruption accounts for all nodes still waiting, including the one being offered](#returned-nodes) | L5 | L5 | P1 |
 | DHT crawler | [The stages never wait for each other in a circle, and a node on its way back waits for a second at most](#crawler-queues) | L1, L2, L3, L4 | L5 | P1 |
 | DHT crawler | [Whatever budget and stages it is given, the split stays within the budget, each stage has at least one place and none more than its rate limit, and no other such split is faster](#stage-split) | L1, L5 | L5 | P2 |
@@ -333,6 +334,26 @@ A get-peers or scrape plan offers the returned nodes in order and has one final 
 - **Way to L5:** Lean compares the translated Rust decisions with the specified action list. The translation by Charon and Aeneas is trusted.
 - **Done when:** CI reproduces the translation, checks the seven theorems with Lean and refuses the planted changes to the decisions.
 - **Depends on:** [#227](https://github.com/dashed/bitmagnet/issues/227), crawler-stages, crawler-queues
+
+### node-question-end
+
+The stage decision keeps a successful result, gives up a stopped question and distinguishes a busy address from an unanswered request and an empty get-peers answer.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/node_query.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Choke points:** `\bfor_stage\(` only in `bitmagnet-dht-crawler/src/get_peers.rs`, `bitmagnet-dht-crawler/src/scrape.rs`
+- **Ways around it:** The workers must use this decision and give its outcome to the books. Unit tests run the workers to input closure and read the counts.
+- **Now:** L5. A scrape with counts may go on even without peers. Only silence and an empty answer end a get-peers lookup here.
+- **Evidence:** `harness bitmagnet_dht_crawler::node_query::proofs::how_a_node_question_ends_in_the_stage`
+- **Proven:** One question yields the original result, a distinct reason for leaving or a stop. A busy address leaves the lookup open. (`harness bitmagnet_dht_crawler::node_query::proofs::how_a_node_question_ends_in_the_stage`)
+- **Refused:** 1 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
+- **About the controls:** Four changes discard all results, confuse an empty answer with silence, end a lookup at a busy address or charge an unsent scrape as unanswered.
+- **Bounds:** One question, arbitrary byte values for the hash, source, peer and counts, zero or one peer and no returned nodes. Kani uses an unwind bound of three.
+- **Missing:** This proof stops at the decision. It does not cover the task loop, actual delivery, table updates, interruption during a handoff or multiple questions.
+- **Architecture:** Use one conversion from the plan to a result or a stage outcome for both workers.
+- **Way to L5:** Kani runs both Rust planners and the conversion with each worker's reasons. It checks the resulting values, distinct reason slots and the get-peers lookup disposition.
+- **Done when:** All five cases must be reached, including a result with distinct hash, source and peer. Each planted change must fail its stated assertion.
+- **Depends on:** node-answers, stage-books, crawler-stages
 
 ### returned-nodes
 

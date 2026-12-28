@@ -47,6 +47,8 @@ TRIAGE = "bitmagnet-dht-crawler", "src/info_hash_triage.rs", "info_hash_triage::
 TRIAGE_BATCH = "bitmagnet-dht-crawler", "src/info_hash_triage/batch.rs", "info_hash_triage::batch::proofs"
 COURSE = "bitmagnet-dht-crawler", "src/course.rs", "course::proofs"
 NODES_LEFT = "bitmagnet-dht-crawler", "src/node_query.rs", "node_query::proofs"
+PEER_END = "bitmagnet-dht-crawler", "src/get_peers.rs", "node_query::proofs"
+SCRAPE_END = "bitmagnet-dht-crawler", "src/scrape.rs", "node_query::proofs"
 CRAWLER_EXIT = "bitmagnet-dht-crawler", "src/pipeline_supervisor.rs", "pipeline_supervisor::exit_proofs"
 ERRORS = "bitmagnet-queue", "src/cleanup.rs", "cleanup::proofs"
 SWEEP = "bitmagnet-queue", "src/cleanup/sweep.rs", "cleanup::sweep::proofs"
@@ -828,6 +830,9 @@ CONTROLS = {
          ("Self(self.0 | Self::bit(part))", "Self(self.0 ^ Self::bit(part))")),
     ],
     NODES_LEFT: [
+        ("a stage gives up even with a result", "how_a_node_question_ends_in_the_stage",
+         "get-peers keeps its result or the right reason",
+         ("Becomes::GoesOn(found) => Ok(found),", "Becomes::GoesOn(_) => Err(Rest::GivenUp),")),
         ("an accepted node goes uncounted", "every_remaining_node_has_one_outcome",
          "every successful offer counts",
          ("self.counts.nodes_queued.one();",
@@ -852,6 +857,19 @@ CONTROLS = {
          "only an interrupted task drops the suffix",
          ("self.counts.nodes_task_dropped.add(self.count);",
           "self.counts.nodes_task_dropped.add(0);")),
+    ],
+    PEER_END: [
+        ("an empty answer counts as silence", "how_a_node_question_ends_in_the_stage",
+         "get-peers keeps its result or the right reason",
+         ("NoPeer::NoPeers => Self::NoPeers,", "NoPeer::NoPeers => Self::NoAnswer,")),
+        ("a busy address ends a lookup", "how_a_node_question_ends_in_the_stage",
+         "only an empty answer or silence ends the lookup here",
+         ("Self::NotSent => None,", "Self::NotSent => Some(DhtLookupEnd::Failed),")),
+    ],
+    SCRAPE_END: [
+        ("an unsent scrape counts as unanswered", "how_a_node_question_ends_in_the_stage",
+         "scrape keeps its counts or the right reason",
+         ("NoCounts::NotSent => Self::NotSent,", "NoCounts::NotSent => Self::NoAnswer,")),
     ],
     CRAWLER_EXIT: [
         ("a crawler that failed tells the frame it ended well",

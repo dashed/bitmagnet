@@ -17,11 +17,13 @@ use bitmagnet_dht::{
     DhtAddressBusy, DhtAsked, DhtInfoHashTriageRequest, Id20, KTable, KTableCommand,
     KTableNodeOption, RoutingNode,
 };
-use bitmagnet_node_answers::{learns, Answer, Asked, Learns, Question as AnswerQuestion};
+use bitmagnet_node_answers::{
+    learns, Answer, Asked, Becomes, Found, Learns, Question as AnswerQuestion,
+};
 use tokio::time::{sleep_until, Instant};
 
 use crate::search::Search;
-use crate::stage::{Counter, Held, Stage};
+use crate::stage::{Counter, Held, Rest, Stage};
 
 /// How long the nodes of one answer wait for room.
 pub(crate) const WAY_BACK_TIMEOUT: Duration = Duration::from_secs(1);
@@ -66,6 +68,17 @@ pub(crate) struct Respondent(Id20);
 pub(crate) struct Reply<T> {
     pub(crate) question: AnswerQuestion<Id20, SocketAddr>,
     pub(crate) asked: Asked<Answer<Respondent, RoutingNode, T>>,
+}
+
+/// Keep the result to hand on, or tell the books how this question ended.
+pub(crate) fn for_stage<H, A, T, W, R: From<W>>(
+    end: Becomes<H, A, T, W>,
+) -> Result<Found<H, A, T>, Rest<R>> {
+    match end {
+        Becomes::GoesOn(found) => Ok(found),
+        Becomes::Leaves(why) => Err(Rest::Leave(why.into())),
+        Becomes::IsGivenUp => Err(Rest::GivenUp),
+    }
 }
 
 /// Where the tests watch and hold up a stage that asks nodes.
