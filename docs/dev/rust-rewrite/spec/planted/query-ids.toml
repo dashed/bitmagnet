@@ -76,7 +76,7 @@ edits = [
 ]
 caught_by = [
   { proof = "answer_spec", loses = ["every_history", "an_id_is_given_out_again_only_after_its_rest", "no_query_is_answered_twice", "the_first_answer_reaches_its_own_query"] },
-  { program = "ids", test = "each_answer_is_that_of_the_specification", message = "First(0), not a mismatch" },
+  { program = "ids", test = "each_answer_is_that_of_the_specification", message = "First(2), not a mismatch" },
 ]
 
 [[bugs]]
