@@ -14,6 +14,7 @@ use bitmagnet_metadata_exchange::{
 };
 use bitmagnet_metadata_rules::{Reason, Unreadable};
 use bitmagnet_metainfo::{Admitted, CheckedInfo, ParseInfoError, ShortText};
+use prometheus::IntCounter;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::{timeout, timeout_at, Instant};
 
@@ -242,6 +243,36 @@ impl From<DhtPeerWireMetaInfoRequesterError> for DhtMetaInfoFailure {
     }
 }
 
+/// A complete raw check stands even if decoding or reserving room fails later.
+#[derive(Clone, Debug)]
+pub(crate) struct InfoChecks {
+    matched: IntCounter,
+    mismatched: IntCounter,
+}
+
+impl Default for InfoChecks {
+    fn default() -> Self {
+        Self {
+            matched: IntCounter::new(
+                "bitmagnet_meta_info_requester_info_hash_matched_total",
+                "Completed metadata checks where the raw info bytes match the requested hash.",
+            )
+            .expect("fixed counter name"),
+            mismatched: IntCounter::new(
+                "bitmagnet_meta_info_requester_info_hash_mismatched_total",
+                "Completed metadata checks where the raw info bytes do not match the requested hash.",
+            )
+            .expect("fixed counter name"),
+        }
+    }
+}
+
+impl InfoChecks {
+    pub(crate) fn counters(&self) -> [IntCounter; 2] {
+        [self.matched.clone(), self.mismatched.clone()]
+    }
+}
+
 /// Concrete IPv4 peer-wire implementation of [`DhtMetaInfoRequester`].
 ///
 /// What a peer sends counts against the budget as it arrives.
@@ -254,6 +285,7 @@ pub(crate) struct DhtPeerWireMetaInfoRequester {
     budget: Budget,
     config: DhtPeerWireMetaInfoRequesterConfig,
     door: Door,
+    pub(crate) checks: InfoChecks,
 }
 
 impl DhtPeerWireMetaInfoRequester {
@@ -268,6 +300,7 @@ impl DhtPeerWireMetaInfoRequester {
             budget,
             config,
             door: Door::default(),
+            checks: InfoChecks::default(),
         }
     }
 
@@ -299,6 +332,7 @@ impl DhtPeerWireMetaInfoRequester {
                 peer,
                 info_hash,
                 self.peer_id,
+                &self.checks,
                 &mut share,
                 until,
             )
@@ -345,6 +379,7 @@ async fn request_over_stream<S>(
     peer: SocketAddrV4,
     info_hash: Id20,
     peer_id: Id20,
+    checks: &InfoChecks,
     share: &mut Share,
     until: Instant,
 ) -> Result<Admitted, DhtPeerWireMetaInfoRequesterError>
@@ -358,8 +393,14 @@ where
     let metadata = read_pieces(stream, peer, assembly, share, until)
         .await?
         .join();
-    let checked = CheckedInfo::new(metadata.hash(), metadata.bytes())
-        .map_err(DhtPeerWireMetaInfoRequesterError::Parse)?;
+    // CheckedInfo first verifies the bytes, then checks the dictionary and estimates its cost.
+    let checked = CheckedInfo::new(metadata.hash(), metadata.bytes());
+    if matches!(checked, Err(ParseInfoError::WrongHash)) {
+        checks.mismatched.inc();
+    } else {
+        checks.matched.inc();
+    }
+    let checked = checked.map_err(DhtPeerWireMetaInfoRequesterError::Parse)?;
     share.resize(checked.cost(), until).await?;
     checked
         .admit()
@@ -1118,16 +1159,19 @@ mod tests {
         });
         let budget = Budget::new(HELD_LIMIT);
         let mut share = budget.share();
+        let checks = InfoChecks::default();
         let parsed = request_over_stream(
             &mut client,
             test_peer(),
             requested,
             local_peer_id,
+            &checks,
             &mut share,
             later(),
         )
         .await
         .expect("integrated stream request");
+        assert_eq!(checks.counters().map(|n| n.get()), [1, 0]);
         // An info of one file takes no more than its bytes while they are put together.
         assert_eq!(budget.stats().held, 2 * raw_size, "{budget:?}");
         assert_eq!(parsed.info_hash_v1(), Some(*requested.as_bytes()));
@@ -1323,6 +1367,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn info_checks_precede_decoding_and_local_policy() {
+        let requester = DhtPeerWireMetaInfoRequester::new(id(1));
+        let raw: &[u8] = b"d6:lengthi131072e4:name8:a series12:piece lengthi16384e6:pieces0:e";
+        let small: &[u8] = b"d6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces0:e";
+        let hash = |bytes: &[u8]| Id20::from_slice(&Sha1::digest(bytes)).unwrap();
+        for (requested, bytes, succeeds, counts) in [
+            (hash(raw), &b"x"[..], false, [0, 1]),
+            (hash(b"x"), &b"x"[..], false, [1, 1]),
+            (hash(small), small, false, [2, 1]),
+            (hash(raw), raw, true, [3, 1]),
+        ] {
+            let (client, _peer) = peer_with(requested, bytes).await;
+            let response = requester
+                .request_ipv4_with_connector(requested, test_peer(), async { Ok(client) })
+                .await;
+            assert_eq!(response.is_ok(), succeeds);
+            assert_eq!(requester.checks.counters().map(|n| n.get()), counts);
+        }
+    }
+
+    #[tokio::test]
     async fn an_info_has_its_part_of_the_memory_until_it_is_dropped() {
         let files = "d6:lengthi9e4:pathl5:a.txtee".repeat(400);
         let raw = format!("d5:filesl{files}e4:name8:a series12:piece lengthi16384e6:pieces0:e");
@@ -1378,6 +1443,7 @@ mod tests {
                 BudgetError::NoRoom
             ))
         ));
+        assert_eq!(requester.checks.counters().map(|n| n.get()), [0, 0]);
         assert_eq!(began.elapsed(), DHT_PEER_WIRE_REQUEST_TIMEOUT);
         assert_eq!(budget.stats().waits, 1);
         drop(others);

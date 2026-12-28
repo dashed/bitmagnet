@@ -28,6 +28,8 @@ type Result struct {
 	fx.Out
 	Requester           Requester
 	Budget              *untrusted.Budget
+	InfoHashMatched     prometheus.Collector `group:"prometheus_collectors"`
+	InfoHashMismatched  prometheus.Collector `group:"prometheus_collectors"`
 	RequestDuration     prometheus.Collector `group:"prometheus_collectors"`
 	RequestSuccessTotal prometheus.Collector `group:"prometheus_collectors"`
 	RequestErrorTotal   prometheus.Collector `group:"prometheus_collectors"`
@@ -42,7 +44,9 @@ type Result struct {
 func New(p Params) Result {
 	budget := untrusted.NewBudget(heldLimit)
 	door := outbound.NewDoor(namespace, subsystem)
+	checks := newInfoChecks()
 	collector := newPrometheusCollector(requester{
+		checks:   checks,
 		clientID: protocol.RandomPeerID(),
 		timeout:  p.Config.RequestTimeout,
 		dialer: &net.Dialer{
@@ -67,6 +71,8 @@ func New(p Params) Result {
 		Requester:           requester,
 		Limiter:             limiter.Collector(namespace, subsystem),
 		RefusedAddresses:    door.Collector(),
+		InfoHashMatched:     checks.matched,
+		InfoHashMismatched:  checks.mismatched,
 		RequestDuration:     collector.requestDuration,
 		RequestSuccessTotal: collector.requestSuccessTotal,
 		RequestErrorTotal:   collector.requestErrorTotal,

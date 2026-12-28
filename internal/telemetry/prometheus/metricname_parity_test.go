@@ -94,7 +94,7 @@ func coveredCollectors(t *testing.T) []prometheus.Collector {
 	cs = append(cs,
 		mr.RequestDuration, mr.RequestSuccessTotal,
 		mr.RequestErrorTotal, mr.RequestConcurrency, mr.RefusedAddresses, mr.Limiter,
-		mr.HeldBytes, mr.WaitsTotal, mr.NoRoomTotal,
+		mr.HeldBytes, mr.WaitsTotal, mr.NoRoomTotal, mr.InfoHashMatched, mr.InfoHashMismatched,
 	)
 
 	// dht server: the collectors are built eagerly; the Responder + socket live

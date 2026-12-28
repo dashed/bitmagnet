@@ -12,6 +12,31 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
+type infoChecks struct {
+	matched, mismatched prometheus.Counter
+}
+
+func newInfoChecks() infoChecks {
+	return infoChecks{
+		matched: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: namespace, Subsystem: subsystem,
+			Name: "info_hash_matched_total", Help: "Completed metadata checks where the raw info bytes match the requested hash.",
+		}),
+		mismatched: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: namespace, Subsystem: subsystem,
+			Name: "info_hash_mismatched_total", Help: "Completed metadata checks where the raw info bytes do not match the requested hash.",
+		}),
+	}
+}
+
+func (c infoChecks) record(matched bool) {
+	if matched {
+		c.matched.Inc()
+	} else {
+		c.mismatched.Inc()
+	}
+}
+
 type prometheusCollector struct {
 	requester           Requester
 	requestDuration     prometheus.Histogram

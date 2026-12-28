@@ -444,6 +444,11 @@ pub struct DhtCrawlerPipelineObservabilityHandle {
 }
 
 impl DhtCrawlerPipelineObservabilityHandle {
+    /// Completed raw metadata checks at the peer-wire requester.
+    pub fn info_checks(&self) -> [impl prometheus::core::Collector + 'static; 2] {
+        self.downstream.info_checks.counters()
+    }
+
     /// Local metadata decisions, counted before the block request or the save handoff.
     pub fn metadata_policy(&self) -> [impl prometheus::core::Collector + 'static; 2] {
         self.downstream.request_meta_info.metadata_policy()
