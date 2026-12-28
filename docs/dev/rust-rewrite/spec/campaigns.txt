@@ -2030,6 +2030,7 @@ test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::histories_find_each_broken_crawler                ok
 test bitmagnet_dht_crawler::peer_wire_meta_info_requester::histories::every_conversation_ends_as_it_should                             ok
+test bitmagnet_dht_crawler::stage::tests::forward_queue_histories_have_no_circle  ok
 test bitmagnet_dht_crawler::request_meta_info::histories::each_hash_gets_what_its_metadata_deserves                              ok
 
 [stores-pg]
@@ -2346,6 +2347,8 @@ tool lean        4.36.0
 
 # Each theorem of bitmagnet-lean that is not private, with the axioms that its proof rests on. These
 # three are the usual ones of Lean. Any other fails the job, also with a line here.
+theorem Bitmagnet.Crawler.Queues.no_circle                                       Quot.sound, propext
+theorem Bitmagnet.Crawler.Queues.rises                                           Quot.sound, propext
 theorem Bitmagnet.Crawler.Rescrape.at_or_after_cutoff                            Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Crawler.Rescrape.before_cutoff                                 Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Crawler.Rescrape.duration_parts                                Quot.sound, propext
