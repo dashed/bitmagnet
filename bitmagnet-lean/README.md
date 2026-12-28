@@ -121,7 +121,20 @@ a torrent. The receivers report what they took, including queued items discarded
 at shutdown. Pending requests at the scripted database, nodes and peers independently
 give a lower bound on what each stage still holds.
 
-Lean checks each settled step. On a fresh read after the supervisor exits, no
+Lean checks the settled steps in order. A take, handoff or exit cannot disappear.
+The two routes into Scrape are checked separately. For example, replacing
+a previously saved source with a drop balances the last observation alone.
+It must fail when compared with the earlier one.
+
+Each accepted occurrence costs at most twelve moves, one take and one handoff
+or exit per stage. A direct scrape skips six moves. An early exit skips the
+remaining stages. The proof counts repeated occurrences separately. After
+intake closes, suppose that whenever work remains, a take, handoff or exit
+eventually occurs. The bound then implies that every occurrence eventually
+leaves and the pipeline stays empty. This permits arbitrary waits between moves.
+A stalled worker or a stop deadline that never runs can violate the assumption.
+
+On a fresh read after the supervisor exits, no
 occurrences may remain at any stage, even after an interruption. This permits
 reported drops and uncertain writes. A successful drain needs the crawler's
 separate exit checks. Moving one saved source to an earlier stage's exit count

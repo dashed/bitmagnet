@@ -1063,7 +1063,9 @@ chart classified_filter/bug_never_publishes   liveness BothFinish
 chart crawler_drain/both                 ok
 chart crawler_drain/bug_current_only     invariant Accounted
 chart crawler_drain/bug_loses_tail       invariant Accounted
+chart crawler_drain/bug_misses_route     invariant Accounted
 chart crawler_drain/bug_waits            liveness Progress
+chart crawler_drain/bug_waits_for_room   liveness Progress
 
 chart crawler_lifecycle/startup             ok
 chart crawler_lifecycle/bug_closes_first    invariant Ordered
@@ -2009,6 +2011,7 @@ generated shared_bloom_pages  passed 100 tests, seed 20261224
 generated crawler_drain  passed 96 tests, seed 20261224
     reached both pairs in doubt; clean signal; internal drain
     reached last source in doubt; one final unknown; saved half awaiting scrape
+    reached room on the way back; the way back closed; the way back timed out
 
 generated crawler_flow  passed 64 tests, seed 20261224
     reached a refused write; a saved source; a write still in doubt; both ways to scrape
@@ -2396,6 +2399,8 @@ tool lean        4.36.0
 
 # Each theorem of bitmagnet-lean that is not private, with the axioms that its proof rests on. These
 # three are the usual ones of Lean. Any other fails the job, also with a line here.
+theorem Bitmagnet.Crawler.Flow.Pipeline.budget                                  Quot.sound, propext
+theorem Bitmagnet.Crawler.Flow.Pipeline.drains                                  Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Crawler.Flow.counted                                          Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Crawler.Queues.no_circle                                       Quot.sound, propext
 theorem Bitmagnet.Crawler.Queues.rises                                           Quot.sound, propext
