@@ -24,6 +24,7 @@ const en = {
       dialogTitle_other: "Delete {{count}} torrents?",
       error: "Error deleting torrents: {{error}}",
       open: "Delete",
+      previous: "The delete request for your previous selection completed.",
       success: "Deleted {{count}} torrent",
       success_other: "Deleted {{count}} torrents",
       title: "Delete",
