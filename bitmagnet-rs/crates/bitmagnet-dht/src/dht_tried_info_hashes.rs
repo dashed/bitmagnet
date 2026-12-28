@@ -1,8 +1,8 @@
 //! Which hashes of a sample go on to a lookup.
 //!
-//! One doesn't if it went on a short time ago, whatever has become of it. If the crawler is
-//! set so, one whose lookup has failed rests as well, longer after each failure and never
-//! longer than six hours.
+//! A process-local filter can suppress a new hash or forget an old one.
+//! A lookup that ran out of room can get a retry. If configured, a failed
+//! lookup can also start a separate timed rest of up to six hours.
 //!
 //! Every stage in which a lookup can end says so here, with [`DhtTriedInfoHashes::ended`].
 //! Nobody else decides whether a hash gets another turn. How long a rest is, and what is
@@ -30,15 +30,15 @@ const PLACES_OF_A_BUCKET: usize = 8;
 /// Knows which hashes have had their turn. Every clone has the same memory.
 #[derive(Clone)]
 pub struct DhtTriedInfoHashes {
-    /// The hashes that went on lately. One that turns up often is in it for as long as it does.
+    /// Every inspected hash refreshes this filter, even when it is suppressed.
     lately: DhtInfoHashDeduper,
     resting: Option<Arc<Resting>>,
 }
 
 struct Resting {
     which: DhtWhichHashesRest,
-    /// The same for the hashes that can rest. It forgets each of them, or one that turns up
-    /// often would have no turn after its rest.
+    /// For groups that can rest, a hit here does not extend its own lifetime.
+    /// A hash still in this filter may be suppressed after its timed rest ends.
     lately: DhtInfoHashDeduper,
     /// Another one in each process, so nobody can look for a hash that another is taken for.
     key: RandomState,
@@ -78,7 +78,8 @@ impl DhtTriedInfoHashes {
         }
     }
 
-    /// Whether a hash goes on that the node at `sender` has named.
+    /// Whether a hash named by the node at `sender` passes this stage.
+    /// The later persistent block filter and lookup still decide how triage routes it.
     #[must_use]
     pub fn goes_on(&self, info_hash: Id20, sender: IpAddr) -> bool {
         // Also for a hash that rests: this filter forgets faster, the more is added to it, and
@@ -242,6 +243,9 @@ impl Counts {
 #[cfg(test)]
 #[path = "dht_tried_info_hashes_drive.rs"]
 mod drive;
+#[cfg(test)]
+#[path = "dht_tried_info_hashes_stable.rs"]
+mod stable;
 #[cfg(test)]
 #[path = "dht_tried_info_hashes_tests.rs"]
 mod tests;

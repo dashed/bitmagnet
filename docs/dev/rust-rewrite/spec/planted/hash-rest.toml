@@ -195,6 +195,7 @@ edits = [
 ]
 caught_by = [
   { program = "dht", test = "dht_tried_info_hashes::tests::a_hash_that_turns_up_often_has_its_turn_once_the_filter_has_forgotten_it", message = "left: 1000 right: 90" },
+  { program = "dht", test = "dht_tried_info_hashes::stable::the_two_filters_treat_repeats_differently", message = "Sample by_hash=true before=(2, false) want=2 got=(3, false)" },
   { program = "model", driver = "rust_crawler", ends = "diverges", at = "sample" },
 ]
 
@@ -268,4 +269,34 @@ edits = [
 ]
 caught_by = [
   { program = "crawler", test = "app_config::tests::no_hash_rests_unless_it_is_set", message = "left: Some(All) right: Some(Half)" },
+]
+
+[[bugs]]
+name = "a repeat does not refresh the ordinary filter"
+file = "crates/bitmagnet-dht/src/dht_tried_info_hashes.rs"
+edits = [
+  { old = "self.lately.test_and_add(info_hash)", new = "self.lately.test_or_add(info_hash)" },
+]
+caught_by = [
+  { program = "dht", test = "dht_tried_info_hashes::stable::the_two_filters_treat_repeats_differently", message = "Sample by_hash=false before=(2, false) want=3 got=(2, false)" },
+]
+
+[[bugs]]
+name = "a retry survives a miss in the ordinary filter"
+file = "crates/bitmagnet-dht/src/dht_info_hash_deduper.rs"
+edits = [
+  { old = "let again = state.again.remove(&info_hash);\n        is_known && !again", new = "is_known && !state.again.remove(&info_hash)" },
+]
+caught_by = [
+  { program = "dht", test = "dht_tried_info_hashes::stable::the_two_filters_treat_repeats_differently", message = "Sample by_hash=false before=(0, true) want=false got=(3, true)" },
+]
+
+[[bugs]]
+name = "a retry survives a miss in the filter for hashes that can rest"
+file = "crates/bitmagnet-dht/src/dht_info_hash_deduper.rs"
+edits = [
+  { old = "let again = state.again.remove(&info_hash);\n        if state.filter.test(info_hash) && !again {", new = "if state.filter.test(info_hash) && !state.again.remove(&info_hash) {" },
+]
+caught_by = [
+  { program = "dht", test = "dht_tried_info_hashes::stable::the_two_filters_treat_repeats_differently", message = "Sample by_hash=true before=(0, true) want=false got=(3, true)" },
 ]

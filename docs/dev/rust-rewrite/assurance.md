@@ -481,8 +481,8 @@ If failed hashes are set to rest, each end of a lookup is remembered for the has
 - **Specification:** `docs/dev/rust-rewrite/spec/hash_rest.spock`
 - **Evidence:** `model hash_rest::*`, `driver hash_rest::*`
 - **Refused:** L2: 19 in the same campaigns; L3: 9 in the same campaigns
-- **About the controls:** The driver runs the real code with nine mistakes planted, and Spock notices each. The list [`hash-rest`](spec/planted/hash-rest.toml) has 10 more in the code around the crate, each with the test that has to notice it. They have not run yet.
-- **Bounds:** 100 histories with a few hashes, with a clock that the driver sets.
+- **About the controls:** The driver runs the real code with nine mistakes planted, and Spock notices each. The list [`hash-rest`](spec/planted/hash-rest.toml) has 13 more in the surrounding code, each with a test that must notice it.
+- **Bounds:** The driver runs 100 histories with a few hashes and forgets them on a clock. Separate unit tests exercise the stable filters with fixed decrement starts, one sample slot and no active rest.
 - **Missing:** That the stages tell each end is only tested, and so is which end an error counts as. The filter for hashes that went on a short time ago may take a new hash for a known one.
 - **Architecture:** The work of a stage ends with a result or a reason, see `crawler-stages`. Then the reason says how the lookup has ended, and no stage can forget it.
 - **Way to L4:** Types, as in `crawler-stages`.
