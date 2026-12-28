@@ -16,11 +16,11 @@ use super::network::{Asks, Event, Network, Seen};
 use super::{in_the_namespace, questions, runtime};
 
 /// The longest wait of a crawler for a full batch is 60 seconds. After that, nothing more comes.
-const QUIET: Duration = Duration::from_secs(70);
-const BETWEEN_LOOKS: Duration = Duration::from_secs(3);
+pub(super) const QUIET: Duration = Duration::from_secs(70);
+pub(super) const BETWEEN_LOOKS: Duration = Duration::from_secs(3);
 /// How long a crawler may take to find everything. Usually it needs five minutes, since it waits for three
 /// batches, one after the other.
-const PATIENCE: Duration = Duration::from_secs(900);
+pub(super) const PATIENCE: Duration = Duration::from_secs(900);
 /// So long it may take to save what it was given last: 60 seconds for the batch, and then the commit, which
 /// is slow or breaks in some cases. A crawler that is still within this time has lost nothing yet.
 const SAVES_WITHIN: Duration = Duration::from_secs(120);
