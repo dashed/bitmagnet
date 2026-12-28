@@ -37,6 +37,7 @@ WAIT = "bitmagnet-common", "src/backoff.rs", "backoff::proofs"
 PARSER = "bitmagnet-metainfo", "src/lib.rs", "proofs"
 VERIFIED = "bitmagnet-metainfo", "src/verified.rs", "verified::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
+IN_DOUBT = "bitmagnet-dht-crawler", "src/batch_write.rs", "batch_write::proofs"
 TRIAGE = "bitmagnet-dht-crawler", "src/info_hash_triage.rs", "info_hash_triage::proofs"
 COURSE = "bitmagnet-dht-crawler", "src/course.rs", "course::proofs"
 NODES_LEFT = "bitmagnet-dht-crawler", "src/node_query.rs", "node_query::proofs"
@@ -604,6 +605,20 @@ CONTROLS = {
           "    deterministic_seconds(retry_count) + u64::from(jitter) * u64::from(retry_count)\n")),
         ("a draw can be its limit", "every_draw_is_below_its_limit", "drawn < limit",
          ("(z % u64::from(max)) as u32", "(z % (u64::from(max) + 1)) as u32")),
+    ],
+    IN_DOUBT: [
+        ("a smaller lost reply forgets the earlier one",
+         "only_items_still_in_doubt_keep_the_group_unsure", "an unheard try adds exactly its own items",
+         ("self.maybe_saved.max(items)", "items")),
+        ("a busy writer makes the group unsure",
+         "only_items_still_in_doubt_keep_the_group_unsure", "only a nonempty unheard prefix makes the group unsure",
+         ("Some(SaveError::Unknown(_))", "Some(SaveError::Unknown(_) | SaveError::Busy(_))")),
+        ("ending part of a prefix clears the whole",
+         "only_items_still_in_doubt_keep_the_group_unsure", "only outstanding items retain uncertainty",
+         ("self.maybe_saved.saturating_sub(items)", "0")),
+        ("the last item never leaves the uncertain prefix",
+         "only_items_still_in_doubt_keep_the_group_unsure", "the group clears exactly when the last uncertain item leaves",
+         ("self.maybe_saved.saturating_sub(items)", "self.maybe_saved.saturating_sub(items.saturating_sub(1))")),
     ],
     TRIAGE: [
         ("a missing row never reaches peers", "each_row_has_the_right_route",

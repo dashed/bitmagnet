@@ -1021,6 +1021,29 @@ target = 5
 "harness bitmagnet_program::stop::proofs::a_stop_leaves_a_request_its_time_if_that_is_less_than_a_day" = "A program that only answers requests leaves each its time and a second more, for limits up to a second less than a day"
 
 [[guarantee]]
+id = "save-in-doubt"
+part = "DHT crawler"
+promise = "Between tries a batch is unsure on shutdown exactly while some outstanding item belongs to an attempt whose commit reply was lost"
+owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/batch_write.rs"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [5]
+evidence = ["harness bitmagnet_dht_crawler::batch_write::proofs::only_items_still_in_doubt_keep_the_group_unsure"]
+planted = ["kani_controls.py"]
+state = "A lost reply adds the attempted prefix. A smaller retry cannot erase its siblings. Items leave in order, including any left out of a successful part. While a nonempty prefix remains, the stage treats the whole remaining group as unsure on shutdown."
+controls = "Kani must refuse keeping only the latest width, treating a busy reply as unknown, clearing all doubt on a partial release or keeping the last item in doubt after it leaves."
+bounds = "The initial state and one reply and release from any prior prefix. All usize lengths and positions, success and all five error kinds with a fixed cause. The unwind bound is three."
+bypasses = "This assumes every try and release starts at the front. Saving must pass the actual widths and answer to InDoubt and forward both decisions to the stage. A writer still in flight is a separate side effect in the stage ledger."
+missing = "This decision does not establish which writes committed, how the writer classified a database error, which identities it left out or whether a retry can finish."
+change = "Keep the pending prefix in InDoubt and tell the stage after each reply and release."
+technique = "Kani compares the Rust decisions with membership of an arbitrary position in either unheard prefix after accounting for the items that left. Worker tests check a stop between tries and the actual scrape requests when retries finish."
+accept = "A lost reply for a half must preserve doubt about its sibling only if that sibling was already in doubt. Once the last affected item leaves, a busy retry alone must not make the group unsure."
+priority = "P0"
+target = 5
+needs = ["[#231](https://github.com/dashed/bitmagnet/issues/231)", "crawler-save", "stage-books"]
+[guarantee.states]
+"harness bitmagnet_dht_crawler::batch_write::proofs::only_items_still_in_doubt_keep_the_group_unsure" = "The prefix has exactly the outstanding positions from unheard tries. The decision returns whether that prefix is nonempty."
+
+[[guarantee]]
 id = "crawler-save"
 rules = ["save-outcome"]
 part = "DHT crawler"
