@@ -3,9 +3,15 @@
 package dhtcrawler
 
 import (
+	"context"
+	"flag"
 	"fmt"
+	"io"
+	"os"
+	"os/exec"
 	"runtime"
 	"runtime/debug"
+	"runtime/metrics"
 	"strings"
 	"testing"
 	"time"
@@ -20,14 +26,33 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The cost that an info is accepted for is more than the memory that it takes until it can be saved. This
-// one runs alone, since it measures memory.
+// A collection for this test must see the live objects at one instant.
+// Concurrent marking also retains allocations made while the collector runs.
+// Use a fresh process for each info so unrelated buffers cannot disappear
+// from the baseline while the info is in use.
 //
 //nolint:paralleltest
 func TestCostIsAboveTheMemory(t *testing.T) {
-	const size = 1_000_000
+	const (
+		size  = 1_000_000
+		child = "measure-info"
+	)
+	if flag.Arg(0) == child {
+		defer debug.SetGCPercent(debug.SetGCPercent(10))
 
-	defer debug.SetGCPercent(debug.SetGCPercent(10))
+		raw, err := io.ReadAll(os.Stdin)
+		require.NoError(t, err)
+		cost, peak := costAndPeak(t, raw)
+		_, err = fmt.Fprintf(os.Stdout, "info %d, cost %d, at the peak %d, left %d\n", len(raw), cost, peak, cost-peak)
+		require.NoError(t, err)
+		require.Positive(t, peak)
+		assert.Less(t, peak, cost)
+
+		return
+	}
+
+	self, err := os.Executable()
+	require.NoError(t, err)
 
 	numbered := func(format string, size int) string {
 		var b strings.Builder
@@ -63,22 +88,24 @@ func TestCostIsAboveTheMemory(t *testing.T) {
 			numbered("6:%06dd1:ad1:bd1:cd1:dd0:d6:lengthi123456e"+root+"eeeeee", size/2) + "e" + v2,
 	} {
 		t.Run(name, func(t *testing.T) {
-			// What is no longer in use counts until the collector has seen that. This can only make the peak
-			// higher, so one run that stays below is enough.
-			for try := 1; ; try++ {
-				cost, peak := costAndPeak(t, []byte(raw))
-				t.Logf("info %d, cost %d, at the peak %d, left %d", len(raw), cost, peak, cost-peak)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
 
-				if peak < cost || try == 30 {
-					assert.Less(t, peak, cost)
-					return
-				}
-			}
+			cmd := exec.CommandContext(ctx, self, "-test.run=^TestCostIsAboveTheMemory$", "--", child)
+			cmd.Env = []string{"GOMAXPROCS=1", "GODEBUG=gcstoptheworld=2"}
+			cmd.Stdin = strings.NewReader(raw)
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, "%s", out)
+
+			report, _, _ := strings.Cut(string(out), "\n")
+			require.Contains(t, report, fmt.Sprintf("info %d, cost ", len(raw)))
+			t.Log(report)
 		})
 	}
 }
 
-// costAndPeak returns what an info is accepted for, and the most memory that it takes until it is saved.
+// costAndPeak returns the reservation and the largest sampled live heap
+// increase through preparing the file rows. The caller already owns info.
 func costAndPeak(t *testing.T, info []byte) (cost, peak int) {
 	t.Helper()
 
@@ -91,14 +118,17 @@ func costAndPeak(t *testing.T, info []byte) (cost, peak int) {
 	h := infohashv2.HashBytes(info)
 	hash := protocol.ID(*h.ToShort())
 	checker := banning.New(banning.Params{}).Checker
+	// Read what was marked, excluding allocations after the collection.
+	live := []metrics.Sample{{Name: "/gc/heap/live:bytes"}}
 	inUse := func() int {
-		var now runtime.MemStats
-
 		runtime.GC()
-		runtime.ReadMemStats(&now)
+		metrics.Read(live)
 
-		return int(now.HeapAlloc)
+		return int(live[0].Value.Uint64())
 	}
+
+	// Warm the reader and drop temporary pool entries before the baseline.
+	inUse()
 	before, stop, done := inUse(), make(chan struct{}), make(chan struct{})
 
 	go func() {
@@ -136,7 +166,12 @@ func costAndPeak(t *testing.T, info []byte) (cost, peak int) {
 	<-done
 
 	peak = max(peak, inUse()-before)
+	// TotalLength flattens the tree once more after serializing the files.
+	// Retain the same expanded view while the model and rows are still live.
+	expanded := parsed.Info.UpvertedFiles()
+	peak = max(peak, inUse()-before)
 
+	runtime.KeepAlive(expanded)
 	runtime.KeepAlive(parsed)
 	runtime.KeepAlive(torrent)
 	runtime.KeepAlive(rows)
