@@ -3,6 +3,7 @@
 package server_test
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -14,11 +15,14 @@ import (
 )
 
 func init() {
-	server.NewProcessTorrent = newProcessTorrent
+	server.NewProcessTorrent = func(t *testing.T, dsn string, askedTmdb func()) server.ProcessTorrent {
+		t.Helper()
+		return newProcessTorrent(context.Background(), t, dsn, askedTmdb)
+	}
 }
 
 // newProcessTorrent is the real handler over a TMDB that knows no title.
-func newProcessTorrent(t *testing.T, dsn string, askedTmdb func()) server.ProcessTorrent {
+func newProcessTorrent(ctx context.Context, t *testing.T, dsn string, askedTmdb func()) server.ProcessTorrent {
 	t.Helper()
 
 	noTitles := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -29,7 +33,7 @@ func newProcessTorrent(t *testing.T, dsn string, askedTmdb func()) server.Proces
 	t.Cleanup(noTitles.Close)
 
 	return server.ProcessTorrent{
-		Handler: processortest.NewHandler(t, dsn, noTitles.URL),
+		Handler: processortest.NewHandler(ctx, t, dsn, noTitles.URL),
 		Payload: func(infoHash string) (string, error) {
 			id, err := protocol.ParseID(infoHash)
 			if err != nil {

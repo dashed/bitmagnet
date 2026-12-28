@@ -326,7 +326,7 @@ pub(super) const RUNS: [(&str, &str, &str); 19] = [
         "yes",
         "gone",
     ),
-    // As Go's worker does it, without a lock on the torrent.
+    // The old Go worker added an association without locking the torrent.
     ("reads, save, next, next, next, adds second", "yes", "saved"),
     // Whoever holds the torrent `FOR SHARE` is in the way as well.
     (

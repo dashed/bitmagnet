@@ -662,7 +662,8 @@ model same_torrent::bug_a_change_ends_the_job                             invari
 model same_torrent::bug_one_of_them_does_not_compare                      invariant State::at_most_one_row
 model same_torrent::bug_nothing_is_ever_written                           invariant State::each_run_has_a_cause
 model same_torrent::driven                                                ok
-model same_torrent::driven_without_a_comparison                           ok
+model same_torrent::driven_with_the_old_go                                ok
+model same_torrent::driven_without_rust_comparing                         ok
 
 model stale_results::stale_results                                        ok
 model stale_results::stopped_before_it_ends                               ok
@@ -1064,6 +1065,13 @@ chart deferred_reply/bug_restarts_timer                  invariant OnlyCommitted
 chart deferred_reply/bug_no_wait                         invariant NoEarlyRun
 chart deferred_reply/bug_never_finishes                  liveness Progress
 
+chart same_torrent/both                                  ok in only 50 states
+chart same_torrent/before_go_compared                    invariant OneRow
+chart same_torrent/bug_value_only                        invariant NoStaleSave
+chart same_torrent/bug_splits_both                       invariant Settlement
+chart same_torrent/bug_reuses_answer                     invariant Current
+chart same_torrent/bug_never_finishes                    liveness BothFinish
+
 chart mixed_writes/both                                       ok in only 11 states
 chart mixed_writes/bug_no_work                                invariant EachChangeHasWork
 chart mixed_writes/bug_never_claims                           liveness BothFinish
@@ -1140,8 +1148,8 @@ driver queue_standby::bug_worker_without_a_lock                   works  diverge
 
 driver same_torrent::both_workers_on_one_torrent                  works  ok in 100 runs, 3 of 4 actions
     never State::touch: TOUCHES is 0, and stale_results has touches with real workers
-driver same_torrent::known_limit_go_leaves_two_rows                works  diverges at State::writes in rows
-driver same_torrent::rust_compares                                works  diverges at State::writes in waiting
+driver same_torrent::go_compares                                 works  diverges at State::writes in waiting
+driver same_torrent::rust_compares                                works  diverges at State::writes in rows
 
 driver stale_results::two_rust_workers                            works  ok in 30 runs, 9 of 14 actions
     never State::crashes_before_it_ends, State::fails, State::reads_and_is_slow, State::runs_out_of_time, State::splits: the model has no split, crash or timeout here, and other tests have failures
@@ -1695,6 +1703,10 @@ generated priority_handoff        passed 64 tests, seed 20261227
     reached first priority 0; first priority 10; first priority 19; first priority 20
     reached first priority 21; first priority 2147483647; first priority 4
     reached late priority 21; late priority 2147483647; replayed by Everystate; standby Go claimed
+generated changed_batch           passed 96 tests, seed 20261228
+    reached deferred with none; deferred with queue_jobs; deferred with torrent_contents
+    reached equal hint rewritten; missing occurrences kept in order; ordinary with queue_jobs
+    reached ordinary with torrent_contents; repeated present ID saved once; success with none
 generated cleanup_parity          passed 600 tests, seed 20261224
     reached a job goes; a microsecond early, and stays; a microsecond overdue, and goes
     reached deletes exactly a batch; deletes more than a batch; due right now, and stays
@@ -1875,6 +1887,7 @@ test observer_pg::a_restart_waits_for_an_open_transaction                       
 
 test job_parity::classified_filter::the_classified_writer_and_the_manager_keep_each_others_marks  ok
 test job_parity::handoff::both_workers_observe_the_priority_bound_through_a_handoff  ok
+test job_parity::changed_batch::changes_and_insert_failures_leave_no_partial_classification  ok
 test job_parity::controls::each_outcome_is_a_run_of_the_model                         ok
 test job_parity::controls::a_deletion_does_not_depend_on_its_neighbours               ok
 test job_parity::controls::broken_workers_are_rejected_for_what_they_do               ok
@@ -2333,6 +2346,23 @@ theorem Bitmagnet.Queue.EnsureJob.without_a_lock_a_change_is_lost               
 theorem Bitmagnet.Queue.EnsureJob.without_a_look_a_change_is_lost                 Quot.sound, propext
 theorem Bitmagnet.Queue.EnsureJob.without_the_lock_until_the_end_a_change_is_lost  Quot.sound, propext
 theorem Bitmagnet.Queue.EnsureJob.without_the_name_a_change_is_lost               Quot.sound, propext
+
+theorem Bitmagnet.Queue.ChangedVerdict.a_changed_plan_can_finish_on_the_same_job             Quot.sound, propext
+theorem Bitmagnet.Queue.ChangedVerdict.a_committed_refusal_moves_only_the_due_time           propext
+theorem Bitmagnet.Queue.ChangedVerdict.a_lost_reply_preserves_either_due_time                no axioms
+theorem Bitmagnet.Queue.ChangedVerdict.a_stable_revisit_finishes                             propext
+theorem Bitmagnet.Queue.ChangedVerdict.an_early_enqueue_outlives_the_refusal                 no axioms
+theorem Bitmagnet.Queue.ChangedVerdict.an_ordinary_failure_still_uses_the_retry_limit        propext
+theorem Bitmagnet.Queue.ChangedVerdict.charging_for_a_change_can_exhaust_a_job               no axioms
+theorem Bitmagnet.Queue.ChangedVerdict.current_commits_or_rolls_back                         Quot.sound, propext
+theorem Bitmagnet.Queue.ChangedVerdict.every_admitted_edit_has_its_classified_rows           Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Queue.ChangedVerdict.expiry_prevents_reclassification                      propext
+theorem Bitmagnet.Queue.ChangedVerdict.losing_the_persist_reply_retries_the_parent           propext
+theorem Bitmagnet.Queue.ChangedVerdict.losing_the_split_reply_keeps_the_child                propext
+theorem Bitmagnet.Queue.ChangedVerdict.no_call_before_due                                    propext
+theorem Bitmagnet.Queue.ChangedVerdict.one_change_stops_the_whole_plan                       Quot.sound, propext
+theorem Bitmagnet.Queue.ChangedVerdict.the_same_queue_row_waits_after_commit                 Quot.sound, propext
+theorem Bitmagnet.Queue.ChangedVerdict.without_comparison_a_stale_save_commits               no axioms
 
 theorem Bitmagnet.Blocking.AfterWait.every_commit_and_no_refusal_counts                      no axioms
 theorem Bitmagnet.Blocking.AfterWait.reading_before_the_wait_can_lose_the_mark               no axioms

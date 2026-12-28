@@ -1759,7 +1759,8 @@ exactly the torrents that it writes or deletes, or the kernel refuses it
   classification): the torrent is neither blocked nor deleted. A new job classifies
   what is there by then (Milestone 16). The job's other torrents are not affected.
 - **No torrent:** it is gone as wanted, and the job settles. Its hash is not blocked by this
-  job, since something else has removed the torrent. Go blocks it.
+  job, since something else has removed the torrent. Go gives back the whole batch if a
+  target disappears before the write.
 - **New seeders or sources** do not count. The classifier does not read them.
 
 The comparison assumes that a transaction ID does not repeat while the job runs.
@@ -1834,7 +1835,7 @@ new job first, two things can go wrong:
 - The older answer adds a second row beside the newer one.
 - The older answer is written last and removes the newer row, so the only row is wrong.
 
-Go does both, and so did the worker before this.
+Earlier Go and Rust workers could do both.
 
 **The rule.** A classification is saved only if the torrent is still the version that was
 classified. That is the rule for deletions (Milestone 15), and the same code compares both.
@@ -1903,8 +1904,11 @@ torrents all the time.
 - A job that fails for good puts nothing back, as before. If one of its torrents changed, the job
   that came with the change classifies it. But if somebody asked for a rematch, that request ends with
   its job, which stays visible as `failed`.
-- Go does not compare. While Go runs the same queue, a torrent can still end with
-  two rows, or with the older one.
+- An older Go processor that skips the comparison can still leave two rows or the older answer.
+  The current Go processor compares every target before saving a batch. If any target is busy,
+  gone or changed, Go rolls back the batch. After a clean rollback the queue keeps the same job
+  with its original priority and retry count and sets `run_after` five seconds ahead. Synchronous
+  calls from Go's CLI and GraphQL return the error to the caller.
 - A change of the torrent's files alone does not count, unless its row is written as well.
   The crawler writes both.
 - A torrent that failed and also changed can be classified twice, by its retry job and by the job
@@ -1919,7 +1923,7 @@ those that changed (Milestone 16), and in sole mode those of a split. All of the
 inserted in the transaction that settles the old job. If that fails, there is no new job, and
 the old one runs again as a whole.
 
-Before, and in Go, the job for the failed torrents was there before anything was saved. If the
+Earlier Go and Rust workers queued the failed torrents before saving the rest. If the
 write or the settle then failed, the old job ran again beside it. A torrent could so end in two
 failed jobs. In sole mode the torrents that the worker refuses were in that job too. Now they are
 split off before anything else happens, so the others don't wait for them and nobody asks TMDB
@@ -1927,8 +1931,9 @@ about them.
 
 What differs from Go:
 
-- If a write fails every time, the job fails with all its torrents, and there is no
-  other job for the ones that TMDB had failed. Go has one more job for those.
+- Go inserts the job for the failed subset in the transaction that saves the other torrents.
+  A rollback leaves neither the edits nor that job. Once the write commits, the new job can run
+  even if settling the parent fails. Rust inserts the job when it settles the parent.
 - New jobs of a split have the priority of the old one. The job for failed torrents
   still has priority 0, as in Go.
 - In sole mode, a torrent with a value that PostgreSQL refuses fails alone (see below). In Go, its
@@ -1986,7 +1991,7 @@ job for each would fail as well.
 ## Milestone 18: a hash is blocked with the deletion
 
 **The defects** ([#34](https://github.com/dashed/bitmagnet/issues/34)). The worker deleted a
-torrent at once, but its hash waited in memory for a flush, for up to five minutes. So does Go's.
+torrent at once, but its hash waited in memory for a flush, for up to five minutes.
 
 - If the worker was killed in between, the hash was lost. The crawler could save the torrent again.
 - The crawler, a process of its own, heard of the hash only after the flush.
@@ -2052,7 +2057,8 @@ wait longer for it. The `op` of a flush that ran out of time, which was `other`,
 - The Rust crawler checks the filter again after writing the torrents. A direct Rust deletion
   also checks for a concurrent save under the lock. Go and other writers can still restore a blocked
   row. See `blocked_while_saving.spock`.
-- Go still keeps hashes in memory. What Go deletes can still be lost.
+- Go's ordinary manager can still lose buffered work on a stop. A classified deletion goes
+  through `WithClassifiedDeletion` and commits the mark and deletion with the saved batch.
 
 **How it is checked.**
 

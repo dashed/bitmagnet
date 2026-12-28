@@ -37,8 +37,7 @@ These are all that there are. Each has a reason, or an end.
 | `internal/blobmigration/consistency/live_checker.go` | 2 | `torrents.files_data` to nothing, the summary | one for each torrent | **none** |
 | `internal/blobmigration/bytesfill/bytesfill.go` | 2 | a number in the summary | one for each chunk | none, nobody reads it for the content |
 | `internal/app/cmd/blobmigrationcmd/command.go` | 7 | the migration's jobs and progress. Drops `torrent_files` if somebody asks for it | none | none |
-| `internal/processor/persist.go` | 5 | `content`, `torrent_contents`, tags, and deletes torrents | one for each job | none, this is the result of one |
-| `internal/processor/processor.go` | 1 | a job for the torrents that failed | its own, before the result is saved | is one. It changes no torrent, so an equal job that already runs is enough |
+| `internal/processor/persist.go` | 5 | saves content, associations and tags and queues any failed subset | one classified batch including any held deletion | one job for the failed subset in the same transaction, unless an equal job already exists |
 | `internal/processor/batch/queue/handler.go` | 1 | the next chunk of a batch | together with the jobs of its pages | the pages, in the same transaction |
 | `internal/blocking/manager.go` | 10 | deletes torrents, writes the filter of blocked ones, and limits its own session | its own | none, there is nothing left to read |
 | `internal/blocking/classified.go` | 8 | transaction limits, deletion of held torrents, the filter lock, object and marks | the caller's classified batch | none for a deleted torrent |
