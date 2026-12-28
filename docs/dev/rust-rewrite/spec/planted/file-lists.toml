@@ -83,7 +83,7 @@ edits = [
   { old = "THEN COALESCE(torrents.{column}, EXCLUDED.{column})", new = "THEN EXCLUDED.{column}" },
 ]
 caught_by = [
-  { program = "save_pg", test = "cases::a_list_that_is_saved_stays", message = """left: [("list 0", "over_threshold", Some(4), None)""" },
+  { program = "save_pg", test = "cases::a_list_that_is_saved_stays", message = """left: [("a list 0", "over_threshold", Some(4), None)""" },
 ]
 
 [[bugs]]
@@ -93,7 +93,7 @@ edits = [
   { old = "THEN COALESCE(torrents.{column}, EXCLUDED.{column})", new = "THEN torrents.{column}" },
 ]
 caught_by = [
-  { program = "save_pg", test = "cases::a_list_that_is_saved_stays", message = """left: [("list 0", "multi", None, Some([""" },
+  { program = "save_pg", test = "cases::a_list_that_is_saved_stays", message = """left: [("a list 0", "multi", None, Some([""" },
 ]
 
 [[bugs]]
@@ -103,5 +103,5 @@ edits = [
   { old = "{column} = CASE WHEN torrents.files_status = 'multi'", new = "{column} = CASE WHEN torrents.files_data IS NOT NULL" },
 ]
 caught_by = [
-  { program = "save_pg", test = "cases::a_list_that_is_saved_stays", message = """("list 1", "over_threshold", Some(4), None)""" },
+  { program = "save_pg", test = "cases::a_list_that_is_saved_stays", message = """left: [("a list 0", "multi", Some(4), Some([97, 32, 108, 105, 115, 116])), ("a list 1", "over_threshold", Some(4), None)""" },
 ]
