@@ -37,6 +37,7 @@ WAIT = "bitmagnet-common", "src/backoff.rs", "backoff::proofs"
 PARSER = "bitmagnet-metainfo", "src/lib.rs", "proofs"
 VERIFIED = "bitmagnet-metainfo", "src/verified.rs", "verified::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
+TRIAGE = "bitmagnet-dht-crawler", "src/info_hash_triage.rs", "info_hash_triage::proofs"
 COURSE = "bitmagnet-dht-crawler", "src/course.rs", "course::proofs"
 NODES_LEFT = "bitmagnet-dht-crawler", "src/node_query.rs", "node_query::proofs"
 CRAWLER_EXIT = "bitmagnet-dht-crawler", "src/pipeline_supervisor.rs", "pipeline_supervisor::exit_proofs"
@@ -604,6 +605,31 @@ CONTROLS = {
         ("a draw can be its limit", "every_draw_is_below_its_limit", "drawn < limit",
          ("(z % u64::from(max)) as u32", "(z % (u64::from(max) + 1)) as u32")),
     ],
+    TRIAGE: [
+        ("a missing row never reaches peers", "each_row_has_the_right_route",
+         "ask peers exactly for missing torrent or file data",
+         ("return Some(Lacks::Torrent);", "return None;")),
+        ("a known limit excludes exactly that many files", "each_row_has_the_right_route",
+         "ask peers exactly for missing torrent or file data",
+         ("keeps_file_list(count, self.save_files_threshold)", "count < self.save_files_threshold")),
+        ("an unknown file count is taken for an unknown file list", "each_row_has_the_right_route",
+         "distinguish unavailable file data",
+         ("return Some(Lacks::NumberOfFiles)", "return Some(Lacks::Files)")),
+        ("one count stands for both", "each_row_has_the_right_route",
+         "only complete counts consult the clock",
+         ("row.dht_seeders.is_none() || row.dht_leechers.is_none()",
+          "row.dht_seeders.is_none() && row.dht_leechers.is_none()")),
+        ("counts from the cutoff are refreshed", "each_row_has_the_right_route",
+         "refresh exactly the absent or stale counts",
+         ("i128::from(updated_at) < oldest", "i128::from(updated_at) <= oldest")),
+        ("the clock runs before there is a row", "each_row_has_the_right_route",
+         "only complete counts consult the clock",
+         ("let Some(row) = row else {", "let instant = now();\n        let now = || instant;\n        let Some(row) = row else {")),
+        ("missing counts are sent back for metadata", "each_row_has_the_right_route",
+         "ask peers exactly for missing torrent or file data",
+         ("Self::Counts | Self::NewCounts => Route::Scraped", "Self::Counts | Self::NewCounts => Route::New")),
+    ],
+
     COURSE: [
         ("a crawler that never began waits for its parts",
          "a_course_begins_in_a_possible_state_and_has_told_nothing", "each(Course::without_parts().ended) == [true; 7]",

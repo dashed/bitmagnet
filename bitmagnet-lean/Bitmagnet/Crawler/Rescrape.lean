@@ -29,6 +29,17 @@ theorem before_cutoff (now t : Int) (ageNs : Nat) :
   simp [ask]
   omega
 
+/-- The elapsed comparison used by the Rust proof, including a future timestamp. -/
+theorem elapsed_microseconds (now t : Int) (ageNs : Nat) :
+    ask now ageNs (some t) true true = true ↔ ((ageNs / 1000 : Nat) : Int) < now - t := by
+  rw [before_cutoff]
+  omega
+
+/-- Truncating the total age agrees with the seconds and subsecond parts of a duration. -/
+theorem duration_parts (seconds nanos : Nat) :
+    (seconds * 1000000000 + nanos) / 1000 = seconds * 1000000 + nanos / 1000 := by
+  omega
+
 theorem zero_only_if_older (now t : Int) :
     ask now 0 (some t) true true = true ↔ t < now := by
   rw [before_cutoff]

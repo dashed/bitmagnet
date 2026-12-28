@@ -496,7 +496,10 @@ impl Stage for Triage {
         for info_hash in allowed {
             if under_other_hash.contains(&info_hash) {
                 held.leave(1, Why::KnownOtherName);
-            } else if let Some(lacks) = self.lacks(rows.get(&info_hash)) {
+            } else if let Some(lacks) = self
+                .config
+                .lacks(rows.get(&info_hash), || self.clock.now_unix_micros())
+            {
                 held.goes_on((lacks.route(), requests[&info_hash]));
             }
         }
@@ -544,9 +547,12 @@ impl Triage {
             }
         }
     }
+}
 
+impl DhtInfoHashTriageConfig {
     /// What the database is missing of a hash that nobody has blocked. `None`: nothing.
-    fn lacks(&self, row: Option<&DhtTorrentTriageRow>) -> Option<Lacks> {
+    /// Consult the clock only when both the files and the counts are present.
+    fn lacks(&self, row: Option<&DhtTorrentTriageRow>, now: impl FnOnce() -> i64) -> Option<Lacks> {
         let Some(row) = row else {
             return Some(Lacks::Torrent);
         };
@@ -556,7 +562,7 @@ impl Triage {
                 return Some(Lacks::NumberOfFiles)
             }
             (FilesStatus::OverThreshold, Some(count))
-                if keeps_file_list(count, self.config.save_files_threshold) =>
+                if keeps_file_list(count, self.save_files_threshold) =>
             {
                 return Some(Lacks::SavedFiles)
             }
@@ -565,8 +571,7 @@ impl Triage {
         if row.dht_seeders.is_none() || row.dht_leechers.is_none() {
             return Some(Lacks::Counts);
         }
-        let oldest = i128::from(self.clock.now_unix_micros())
-            - duration_micros_i128(self.config.rescrape_threshold);
+        let oldest = i128::from(now()) - duration_micros_i128(self.rescrape_threshold);
         let is_old = (row.dht_updated_at_unix_micros)
             .is_none_or(|updated_at| i128::from(updated_at) < oldest);
         is_old.then_some(Lacks::NewCounts)
@@ -587,6 +592,9 @@ fn system_time_unix_micros(time: SystemTime) -> i64 {
         Err(error) => duration_micros_i64(error.duration()).saturating_neg(),
     }
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 #[path = "info_hash_triage_parity.rs"]

@@ -40,6 +40,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [The stages never wait for each other in a circle, and a node on its way back waits for a second at most](#crawler-queues) | L1, L2, L3, L4 | L5 | P1 |
 | DHT crawler | [Whatever budget and stages it is given, the split stays within the budget, each stage has at least one place and none more than its rate limit, and no other such split is faster](#stage-split) | L1, L5 | L5 | P2 |
 | DHT crawler | [If a budget is set, the crawler's three stages have the places that the split gives them, for the proportions 1 : 2 : 4](#stage-places) | L3 | L3 | P2 |
+| DHT crawler | [For one admitted hash, ask peers for missing torrent or file data, scrape missing or stale counts and keep complete current data. Counts at the cutoff are current](#triage-row) | L5 | L5 | P1 |
 | DHT crawler | [A hash rests only after a lookup that did not get its torrent, never for longer than six hours, and changes nothing for another hash, unless that one has to make room](#hash-rests) | L1, L2, L5 | L5 | P2 |
 | DHT crawler | [If failed hashes are set to rest, each end of a lookup is remembered for the hash that it was about, and a hash of a sample goes on only if it doesn't rest](#hash-rests-in-the-crawler) | L1, L2, L3 | L4 | P2 |
 | DHT crawler | [The books of a stage count each hash and each result once, and what each of its places does](#stage-books) | L1, L2, L3, L4, L5 | L5 | P0 |
@@ -406,6 +407,25 @@ If a budget is set, the crawler's three stages have the places that the split gi
 - **Way to L3:** A driver that builds the crawler's configuration from settings, and compares the places of each stage with the proven split.
 - **Done when:** The driver runs in CI, and two stages that get each other's part, a wrong proportion and a budget that is ignored are each refused.
 - **Depends on:** [#225](https://github.com/dashed/bitmagnet/issues/225), [#235](https://github.com/dashed/bitmagnet/issues/235)
+
+### triage-row
+
+For one admitted hash, ask peers for missing torrent or file data, scrape missing or stale counts and keep complete current data. Counts at the cutoff are current.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/info_hash_triage.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Ways around it:** This assumes an eligible hash with the final row chosen for that identity. The comparison uses the supplied clock value. The worker must still call this decision and send each accepted request to its chosen queue.
+- **Now:** L5. A missing row, missing file details, unknown file count or omitted list that now fits requires get-peers. Otherwise a missing count requires a scrape. With both counts present, consult the clock and scrape if the timestamp is absent or older than the limit.
+- **Evidence:** `harness bitmagnet_dht_crawler::info_hash_triage::proofs::each_row_has_the_right_route`
+- **Proven:** The exact missing information determines the next route or ends triage for this row. Only a row with file data and both counts needs the clock. (`harness bitmagnet_dht_crawler::info_hash_triage::proofs::each_row_has_the_right_route`)
+- **Refused:** 7 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
+- **About the controls:** Seven changes skip a missing row, lose a list exactly at the limit, confuse an unknown count with missing file data, accept just one count, refresh on equality, read the clock too early or route missing counts to get-peers.
+- **Bounds:** One optional row, all four file states, optional counts, every u64 file limit, signed i64 timestamps in microseconds and every normalized Duration in seconds and nanoseconds. The unwind bound is three.
+- **Missing:** A decision terminates with one need or none. It cannot guarantee delivery, database accuracy, filter behavior or progress when a dependency stops responding. [#226](https://github.com/dashed/bitmagnet/issues/226) covers the surrounding batch.
+- **Architecture:** Use the same file and age policy for the worker and the proof, with a clock read only for complete counts.
+- **Way to L5:** Kani compares the need, route and clock access with independent predicates on the row. The elapsed time uses microseconds. The Lean theorems elapsed_microseconds and duration_parts justify the conversion from nanoseconds on this grid.
+- **Done when:** Reach all six needs, the current case and both reasons for a stale timestamp. Require all seven changes to fail at their named assertions.
+- **Depends on:** crawler-stages
 
 ### hash-rests
 

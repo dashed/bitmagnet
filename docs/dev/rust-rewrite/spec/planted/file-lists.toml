@@ -68,7 +68,7 @@ caught_by = [
 name = "the triage has a limit of its own"
 file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
 edits = [
-  { old = "keeps_file_list(count, self.config.save_files_threshold)", new = "count < self.config.save_files_threshold" },
+  { old = "keeps_file_list(count, self.save_files_threshold)", new = "count < self.save_files_threshold" },
 ]
 caught_by = [
   { program = "crate", test = "info_hash_triage::tests::first_duplicate_filter_lookup_and_lazy_decision_matrix_are_exact", message = "192.0.2.2:7002 }] right: [DhtInfoHashTriageRequest" },
@@ -83,7 +83,7 @@ edits = [
   { old = "THEN COALESCE(torrents.{column}, EXCLUDED.{column})", new = "THEN EXCLUDED.{column}" },
 ]
 caught_by = [
-  { program = "save_pg", test = "cases::a_list_that_is_saved_stays", message = """left: [("list 0", "over_threshold", Some(4), None)""" },
+  { program = "save_pg", test = "cases::a_list_that_is_saved_stays", message = """left: [("a list 0", "over_threshold", Some(4), None)""" },
 ]
 
 [[bugs]]
@@ -93,7 +93,7 @@ edits = [
   { old = "THEN COALESCE(torrents.{column}, EXCLUDED.{column})", new = "THEN torrents.{column}" },
 ]
 caught_by = [
-  { program = "save_pg", test = "cases::a_list_that_is_saved_stays", message = """left: [("list 0", "multi", None, Some([""" },
+  { program = "save_pg", test = "cases::a_list_that_is_saved_stays", message = """left: [("a list 0", "multi", None, Some([""" },
 ]
 
 [[bugs]]
@@ -103,5 +103,5 @@ edits = [
   { old = "{column} = CASE WHEN torrents.files_status = 'multi'", new = "{column} = CASE WHEN torrents.files_data IS NOT NULL" },
 ]
 caught_by = [
-  { program = "save_pg", test = "cases::a_list_that_is_saved_stays", message = """("list 1", "over_threshold", Some(4), None)""" },
+  { program = "save_pg", test = "cases::a_list_that_is_saved_stays", message = """left: [("a list 0", "multi", Some(4), Some([97, 32, 108, 105, 115, 116])), ("a list 1", "over_threshold", Some(4), None)""" },
 ]
