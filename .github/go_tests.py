@@ -40,8 +40,10 @@ ELSEWHERE = {
     "internal/queue/server": {
         "TestChangedBatchOracle": f"{CRATES}/bitmagnet-live-parity/tests/job_parity/changed_batch.rs",
         "TestChangedJobPoll": f"{CRATES}/bitmagnet-processor/tests/worker_pg/lost_replies/go.rs",
+        "TestCleanupOnlyStartup": f"{CRATES}/bitmagnet-processor/tests/worker_pg/cleanup_restart.rs",
         "TestCleanupOracle": f"{CRATES}/bitmagnet-live-parity/tests/cleanup_parity.rs",
         "TestEnsureJobWorker": f"{CRATES}/bitmagnet-queue/tests/ensure_job/worker.rs",
+        "TestQueueOwnerStartup": f"{CRATES}/bitmagnet-processor/tests/worker_pg/cleanup_restart/owners.rs",
         "TestSpockDrive": f"{SPEC}/drive-go-queue.sh",
         "TestSpockDriveBoth": f"{SPEC}/drive-both-workers.sh",
         "TestSpockDriveCleanup": f"{SPEC}/drive-queue-cleanup.sh",
