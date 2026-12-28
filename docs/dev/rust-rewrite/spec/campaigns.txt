@@ -2006,6 +2006,7 @@ generated rescrape  passed 512 tests, seed 20261224
 
 test bitmagnet_dht_crawler::app_config::tests::budget_histories::the_limits_match_the_rate_at_the_edges                         ok
 test bitmagnet_dht_crawler::app_config::tests::budget_histories::the_command_sets_the_limits_of_the_three_stages                ok
+test bitmagnet_dht_crawler::info_hash_triage::tests::reply_histories::each_batch_matches_all_twenty_bytes_of_a_hash  ok
 test bitmagnet_dht_crawler::info_hash_triage::tests::reply_histories::each_occurrence_has_one_destination_or_reason  ok
 test bitmagnet_dht_crawler::info_hash_triage::tests::reply_histories::repeated_answers_keep_the_first_request_and_last_row  ok
 test bitmagnet_dht_crawler::info_hash_triage::tests::rescrape_histories::the_worker_asks_for_counts_only_when_needed  ok
@@ -2805,6 +2806,9 @@ harness bitmagnet_dht_crawler::course::proofs::whatever_happens_leads_to_a_possi
 harness bitmagnet_dht_crawler::course::proofs::whatever_still_runs_has_been_told_to_end                                    3 covers
 harness bitmagnet_dht_crawler::info_hash_triage::proofs::each_row_has_the_right_route                                       8 covers
 harness bitmagnet_dht_crawler::node_query::proofs::every_remaining_node_has_one_outcome                                     7 covers
+harness bitmagnet_dht_crawler::info_hash_triage::batch::proofs::each_question_keeps_its_first_occurrence                    3 covers
+harness bitmagnet_dht_crawler::info_hash_triage::batch::proofs::the_first_request_survives_the_filter                       6 covers
+harness bitmagnet_dht_crawler::info_hash_triage::batch::proofs::each_key_gets_its_last_row_or_another_question              3 covers
 harness bitmagnet_dht_crawler::pipeline_supervisor::exit_proofs::a_clean_exit_requires_a_complete_drain                     6 covers
 
 harness bitmagnet_metainfo::proofs::metadata_is_read_exactly_if_it_has_the_hash_that_was_asked_for    3 covers, finds_nothing for in_whole, any_sha1 for sha1, any_sha256 for sha256
