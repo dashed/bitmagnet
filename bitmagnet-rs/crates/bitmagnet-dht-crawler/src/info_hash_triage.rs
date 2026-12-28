@@ -1425,13 +1425,22 @@ mod tests {
 
     #[tokio::test]
     async fn duplicate_filter_and_lookup_rows_route_once_last_row_wins_and_stale_is_strict() {
+        only_counts_before_900_need_a_scrape(1_000, Duration::from_micros(100)).await;
+    }
+
+    #[tokio::test]
+    async fn zero_age_still_requires_older_counts() {
+        only_counts_before_900_need_a_scrape(900, Duration::ZERO).await;
+    }
+
+    async fn only_counts_before_900_need_a_scrape(now: i64, age: Duration) {
         let filter = ScriptFilter::new([Step::Ok(vec![id(30), id(30), id(31)])]);
         let lookup = ScriptLookup::new([Step::Ok(vec![
             row(30, FilesStatus::NoInfo, None, None, None, 0),
             row(30, FilesStatus::Single, None, Some(1), Some(2), 900),
             row(31, FilesStatus::Single, None, Some(3), Some(4), 899),
         ])]);
-        let clock = FixedClock::new(1_000);
+        let clock = FixedClock::new(now);
         let (input, receiver) = dht_info_hash_triage_channel(NonZeroUsize::new(2).unwrap());
         let (get_peers, mut get_peers_receiver) = dht_get_peers_channel();
         let (scrape, mut scrape_receiver) = dht_scrape_channel();
@@ -1442,7 +1451,10 @@ mod tests {
             filter,
             lookup.clone(),
             clock.clone(),
-            config(2),
+            DhtInfoHashTriageConfig {
+                rescrape_threshold: age,
+                ..config(2)
+            },
         );
         input.send(request(30, 30)).await.unwrap();
         input.send(request(31, 31)).await.unwrap();

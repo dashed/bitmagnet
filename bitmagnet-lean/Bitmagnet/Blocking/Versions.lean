@@ -1944,8 +1944,8 @@ theorem without_comparing_the_locks_a_change_is_missed :
         [.readsAgain, .compares, .commits 2]) =
     some ⟨[7], [], ⟨some 1, none, [some 2, none]⟩, ⟨some 1, none, [some 1, none]⟩⟩ := by decide
 
-/-- Go's worker adds an association without a lock on the torrent. The foreign key takes `FOR KEY SHARE`, and a save
-lets that in. -/
+/-- The old Go worker added an association without locking the torrent. The foreign key takes `FOR KEY SHARE`,
+which a save permits. -/
 theorem known_limit_go_adds_an_association :
     outcome { contentsUnderLock := false } ([.reads, .begins .save [7]] ++ getsAll 1 ++ getsAll 1 ++
       [.readsAgain, .compares, .inserts 2 (content 7 2), .commits 2]) =

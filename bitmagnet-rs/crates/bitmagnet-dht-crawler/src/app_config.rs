@@ -421,11 +421,12 @@ pub struct DhtCrawlerAppConfig {
     save_pieces: bool,
 
     /// Minimum age before rescraping a known torrent, in Go duration syntax.
+    /// Zero refreshes counts older than now. This writer rejects negative ages that Go accepts.
     #[arg(
         long = "dht-crawler-rescrape-threshold",
         env = "DHT_CRAWLER_RESCRAPE_THRESHOLD",
         default_value = "720h",
-        value_parser = parse_go_duration
+        value_parser = parse_nonnegative_go_duration
     )]
     rescrape_threshold: Duration,
 
@@ -827,20 +828,25 @@ fn parse_go_http_listen_addr(value: &str) -> Result<SocketAddr, String> {
         .map_err(|error| format!("invalid HTTP listener address {value:?}: {error}"))
 }
 
-/// Parse the positive subset of Go's `time.ParseDuration` syntax.
-///
-/// All documented Go units (`ns`, `us`, `µs`, `μs`, `ms`, `s`, `m`, and `h`),
-/// compound values, fractions, and a leading plus sign are recognized. Zero
-/// and negative durations are rejected explicitly because this application has
-/// no useful non-positive timeout or interval semantics.
+/// Timeouts and periodic work require a positive duration.
 fn parse_go_duration(value: &str) -> Result<Duration, String> {
+    let duration = parse_nonnegative_go_duration(value)?;
+    if duration.is_zero() {
+        return Err(format!("duration {value:?} must be positive"));
+    }
+    Ok(duration)
+}
+
+/// Parse Go duration units, compound values, fractions and a leading plus sign.
+/// The minimum age of a scrape also allows an exact zero.
+fn parse_nonnegative_go_duration(value: &str) -> Result<Duration, String> {
     let mut remaining = match value.as_bytes().first() {
         Some(b'-') => return Err(format!("negative duration {value:?} is unsupported")),
         Some(b'+') => &value[1..],
         _ => value,
     };
     if remaining == "0" {
-        return Err(format!("duration {value:?} must be positive"));
+        return Ok(Duration::ZERO);
     }
 
     let mut nanos = 0_u128;
@@ -903,8 +909,9 @@ fn parse_go_duration(value: &str) -> Result<Duration, String> {
     if parsed_parts == 0 || nanos > i64::MAX as u128 {
         return Err(format!("duration {value:?} overflows"));
     }
-    if nanos == 0 {
-        return Err(format!("duration {value:?} must be positive"));
+    // Keep rejecting a nonzero duration whose fractions all round down to zero.
+    if nanos == 0 && value.bytes().any(|byte| matches!(byte, b'1'..=b'9')) {
+        return Err(format!("duration {value:?} rounds down to zero"));
     }
     Ok(Duration::from_nanos(nanos as u64))
 }

@@ -12,14 +12,13 @@ import (
 	"github.com/bitmagnet-io/bitmagnet/internal/classifier"
 	"github.com/bitmagnet-io/bitmagnet/internal/classifier/classification"
 	"github.com/bitmagnet-io/bitmagnet/internal/database/dao"
-	"github.com/bitmagnet-io/bitmagnet/internal/database/query"
 	"github.com/bitmagnet-io/bitmagnet/internal/database/search"
 	"github.com/bitmagnet-io/bitmagnet/internal/model"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
+	"github.com/bitmagnet-io/bitmagnet/internal/queue/handler"
 	"github.com/bitmagnet-io/bitmagnet/internal/search/tantivy/pb"
 	"go.uber.org/zap"
 	"gorm.io/gen/field"
-	"gorm.io/gorm/clause"
 )
 
 // SearchIndexer is the slice of the Tantivy sidecar client the dual-write needs
@@ -60,35 +59,9 @@ func (c processor) Process(ctx context.Context, params MessageParams) error {
 		workflowName = c.defaultWorkflow
 	}
 
-	searchResult, searchErr := c.search.TorrentsWithMissingInfoHashes(
-		ctx,
-		params.InfoHashes,
-		query.Preload(processorTorrentPreloads),
-	)
+	searchResult, searchErr := c.search.TorrentsForProcessing(ctx, params.InfoHashes, processorTorrentPreloads)
 	if searchErr != nil {
 		return searchErr
-	}
-
-	tcResult, tcErr := c.search.TorrentContent(
-		ctx,
-		query.Where(search.TorrentContentInfoHashCriteria(params.InfoHashes...)),
-		search.HydrateTorrentContentContent(),
-	)
-	if tcErr != nil {
-		return tcErr
-	}
-
-	for _, tc := range tcResult.Items {
-		for ti, t := range searchResult.Torrents {
-			if t.InfoHash == tc.InfoHash {
-				searchResult.Torrents[ti].Contents = append(
-					searchResult.Torrents[ti].Contents,
-					tc.TorrentContent,
-				)
-
-				break
-			}
-		}
 	}
 
 	var (
@@ -170,33 +143,32 @@ func (c processor) Process(ctx context.Context, params MessageParams) error {
 
 	wg.Wait()
 
-	if len(failedHashes) > 0 {
-		if len(saves) == 0 {
-			return errors.Join(errs...)
-		}
+	// Only a saved result starts a write. Preserve the existing disposition
+	// of requests that consist entirely of failed or deleted hashes.
+	if len(saves) == 0 {
+		return errors.Join(errs...)
+	}
 
-		republishJob, republishJobErr := NewQueueJob(MessageParams{
+	payload := persistPayload{saves: saves, deleteInfoHashes: infoHashesToDelete}
+	if len(failedHashes) > 0 {
+		child, err := NewQueueJob(MessageParams{
 			InfoHashes:         failedHashes,
 			ClassifyMode:       params.ClassifyMode,
 			ClassifierWorkflow: workflowName,
 			ClassifierFlags:    params.ClassifierFlags,
 		})
-		if republishJobErr != nil {
-			return errors.Join(append(errs, republishJobErr)...)
-		}
-
-		if err := c.dao.QueueJob.WithContext(ctx).Clauses(clause.OnConflict{
-			DoNothing: true,
-		}).Create(&republishJob); err != nil {
+		if err != nil {
 			return errors.Join(append(errs, err)...)
 		}
+		payload.child = &child
 	}
 
-	if len(saves) == 0 {
-		return nil
+	err := c.persist(ctx, payload, searchResult.Versions)
+	if err != nil && !handler.ShouldDefer(err) && len(errs) > 0 {
+		return errors.Join(append(errs, err)...)
 	}
 
-	return c.persist(ctx, persistPayload{saves: saves, deleteInfoHashes: infoHashesToDelete})
+	return err
 }
 
 // A successful classification replaces associations for one torrent. Keep its

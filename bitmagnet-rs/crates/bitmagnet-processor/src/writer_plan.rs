@@ -228,18 +228,18 @@ pub struct PersistWriterPlanReceipt {
 ///
 /// If every torrent failed, this returns [`PersistWriterPlanError::AllFailed`] and
 /// writes nothing: what becomes of the request is up to its caller, as in Go. If only
-/// some did, they go into a job of their own, as `request` asks. Go queues that job
-/// before it writes the others. If the write fails there, both are run again, and a
-/// torrent can fail in two jobs.
+/// some did, they go into a job of their own, as `request` asks. This function
+/// queues the job after the write commits. Go inserts it in the transaction
+/// that saves the other torrents.
 ///
 /// A deletion is work like a classification: it does not wait for another torrent
 /// of the job to succeed. Go differs. It ignores the deletions of a job in which
 /// no torrent is classified, and acknowledges or fails that job without them.
 ///
 /// A torrent is written only if it is still what was classified. If it is not, or
-/// if someone is writing it, a new job classifies it again, as `request` asks. Go
-/// differs in that too: it writes what it worked out, whatever has happened to the
-/// torrent meanwhile.
+/// if someone is writing it, a new job classifies it again, as `request` asks.
+/// Go rolls back the batch if a target is busy, gone or changed. Its queue
+/// leaves the original job waiting after a clean rollback.
 ///
 /// This is for a caller that is not a job itself. The worker queues the new jobs in
 /// the transaction that settles the old one.
