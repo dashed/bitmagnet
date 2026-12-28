@@ -64,11 +64,41 @@ async fn the_program_takes_no_job_without_its_rights_on_the_filter() {
     .await;
 
     let deletes = enqueue_blocking_job(&pool, HASH_A, HASH_B).await;
-    let refuses = async |missing: String| {
-        let ended = tokio::time::timeout(PATIENCE, start(&worker).wait_with_output())
-            .await
-            .unwrap_or_else(|_| panic!("the worker runs without {missing}"))
-            .expect("wait for the worker");
+    // A worker records its start on a second connection before running the handler.
+    // Let reads through, but stop the first write long enough to observe it. A timeout
+    // alone cannot tell an attempted start from a worker that never reached the queue.
+    let mut gate = pool.begin().await.expect("begin start observation");
+    sqlx::query("LOCK TABLE queue_job_starts IN SHARE MODE")
+        .execute(&mut *gate)
+        .await
+        .expect("hold the start ledger");
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await
+        .expect("identify the holder");
+    let writing = async || loop {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM pg_locks l JOIN pg_stat_activity a USING (pid) \
+                 WHERE a.datname = current_database() AND a.usename = $1 \
+                   AND l.relation = 'queue_job_starts'::regclass AND NOT l.granted \
+                   AND l.mode = 'RowExclusiveLock' AND $2 = ANY(pg_blocking_pids(l.pid)))",
+        )
+        .bind(&role)
+        .bind(holder)
+        .fetch_one(&pool)
+        .await
+        .expect("observe the worker's start");
+        if waiting {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let refuses = async |missing: String, on_filter: &str| {
+        let ended = tokio::select! {
+            result = start(&worker).wait_with_output() => result.expect("wait for the worker"),
+            () = writing() => panic!("worker tried to start a job with {on_filter} on the filter"),
+            () = tokio::time::sleep(PATIENCE) => panic!("no startup decision for {missing}"),
+        };
         let said = String::from_utf8_lossy(&ended.stderr);
         assert_eq!(ended.status.code(), Some(1), "{missing}: {said}");
         // regprocedure omits the visible schema and spaces after commas.
@@ -84,7 +114,11 @@ async fn the_program_takes_no_job_without_its_rights_on_the_filter() {
         if let Some(right) = too_little {
             run(format!("GRANT {right} ON LARGE OBJECT {object} TO {role}")).await;
         }
-        refuses(format!("SELECT, UPDATE ON LARGE OBJECT {object}")).await;
+        refuses(
+            format!("SELECT, UPDATE ON LARGE OBJECT {object}"),
+            too_little.unwrap_or("no rights"),
+        )
+        .await;
         run(format!("REVOKE ALL ON LARGE OBJECT {object} FROM {role}")).await;
     }
 
@@ -104,13 +138,20 @@ async fn the_program_takes_no_job_without_its_rights_on_the_filter() {
     for (right, grantee) in grants {
         if right.starts_with("EXECUTE ON FUNCTION ") {
             run(format!("REVOKE {right} FROM {grantee}")).await;
-            refuses(right.clone()).await;
+            refuses(right.clone(), "SELECT and UPDATE").await;
             run(format!("GRANT {right} TO {grantee}")).await;
             checked += 1;
         }
     }
     assert_eq!(checked, 5, "check every start, pause and settlement call");
     let mut running = start(&worker);
+    tokio::time::timeout(PATIENCE, writing())
+        .await
+        .expect("the authorized worker must reach the start ledger");
+    assert_eq!(job_status(&pool, &deletes).await, "pending");
+    gate.rollback()
+        .await
+        .expect("let the worker record its start");
     let is_processed = async |id: &str| {
         let processed = async {
             while job_status(&pool, id).await != "processed" {
