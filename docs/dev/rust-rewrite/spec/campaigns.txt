@@ -2616,6 +2616,7 @@ proof bitmagnet_save_plan.nothing_is_lost            Classical.choice, Quot.soun
 proof bitmagnet_save_plan.selected_rows_keep_their_payloads  Classical.choice, Quot.sound, propext
 proof bitmagnet_save_plan.what_is_saved_is_right     Classical.choice, Quot.sound, propext
 proof bitmagnet_save_tries.a_lost_reply_costs_no_other           Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.a_pending_item_was_in_an_unheard_try  Classical.choice, Quot.sound, propext
 proof bitmagnet_save_tries.each_item_is_there_once               Classical.choice, Quot.sound, propext
 proof bitmagnet_save_tries.it_ends                               Classical.choice, Quot.sound, propext
 proof bitmagnet_save_tries.it_follows_the_rule                   Classical.choice, Quot.sound, propext
