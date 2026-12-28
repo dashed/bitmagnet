@@ -42,6 +42,9 @@ use serde_json::Value;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Row};
 
+#[path = "batch_drive.rs"]
+#[allow(dead_code, reason = "only the executable needs Spock's stdio protocol")]
+mod batch;
 #[path = "worker_pg/beside_go.rs"]
 mod beside_go;
 #[path = "worker_pg/claims_first.rs"]
@@ -51,8 +54,6 @@ mod claims_first;
 mod commit_proxy;
 #[path = "worker_pg/committed_effects.rs"]
 mod committed_effects;
-#[path = "../../bitmagnet-queue/tests/consume/mod.rs"]
-mod consume;
 #[path = "worker_pg/deletes.rs"]
 mod deletes;
 #[path = "worker_pg/lost_replies.rs"]
@@ -65,8 +66,6 @@ mod resting;
 mod rights;
 #[path = "../../bitmagnet-queue/tests/rights/mod.rs"]
 mod rights_of;
-#[path = "drive/roles.rs"]
-mod roles;
 #[path = "worker_pg/stale.rs"]
 mod stale;
 #[path = "worker_pg/start.rs"]
@@ -74,7 +73,8 @@ mod start;
 #[path = "worker_pg/worker_loop.rs"]
 mod worker_loop;
 
-use consume::{consume_one, consume_process_torrent};
+use batch::consume::{consume_one, consume_process_torrent};
+use batch::drive::roles;
 
 const TEST_DATABASE_URL: &str = "BITMAGNET_PROCESSOR_TEST_DATABASE_URL";
 const TEST_DATABASE_NAME: &str = "bitmagnet_processor_writer_load_test";
@@ -99,6 +99,16 @@ async fn connect() -> PgPool {
         "ignored worker gate refuses a database without its exact disposable-name sentinel"
     );
     pool
+}
+
+mod batch_restart {
+    #[tokio::test]
+    #[ignore = "requires BITMAGNET_PROCESSOR_TEST_DATABASE_URL pointing at disposable migrated PostgreSQL"]
+    async fn a_settled_page_survives_a_restart() -> anyhow::Result<()> {
+        // Check the disposable template, and leave it free for CREATE DATABASE.
+        super::connect().await.close().await;
+        super::batch::replay::compare(super::TEST_DATABASE_URL).await
+    }
 }
 
 async fn reset(pool: &PgPool) {

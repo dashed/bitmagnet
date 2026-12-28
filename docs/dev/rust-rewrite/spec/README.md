@@ -679,10 +679,11 @@ spock test docs/dev/rust-rewrite/spec/stale_results.spock
 
 ## A batch that meets an active job
 
-A batch job queues one `process_torrent` job for each page of torrents, and one job for the next
-chunk, all in one transaction, before the batch job settles. `queue_jobs` allows one active row per
-fingerprint, and a page's fingerprint does not say which batch asked for it. So a batch can meet a
-job of an earlier one. What it does then has changed twice:
+A batch job queues one `process_torrent` job for each page of torrents and, if there is another
+chunk, one job for that chunk. Rust commits them together with the settlement of the batch job.
+Go commits them first. `queue_jobs` allows one active row per fingerprint, and a page's fingerprint
+does not say which batch asked for it. So a batch can meet a job of an earlier one. What it does
+then has changed twice:
 
 1. **It failed.** One job left over, such as one that waits for its retry, failed the whole insert,
    and none of the pages were queued. After three tries the batch job failed, and the pages of its
@@ -740,6 +741,24 @@ spock test docs/dev/rust-rewrite/spec/batch_queue.spock
 
 The worker polls once a second, so a run takes about 7 seconds. Groups of seeds can run at the same
 time, each on its own copy: `--test batch_worker --seed-start 10 --seeds 10`.
+
+`worker_pg::batch_restart::a_settled_page_survives_a_restart` runs the same 15 actions twice
+through this driver. After the first chunk commits, one page waits for a retry and the next
+chunk waits to run. One run leaves the process up. The other kills it there and starts another
+for the second request. Both must refuse an early poll, preserve the waiting row across that
+request, recover from one failed insert and read the changed torrents on all four pages. The
+driver moves the due times to let each named job run. The handler only reads version markers.
+
+The commit observer checks which jobs committed with each parent and compares the history with
+a fresh read after the last poll. The `driven` model checks all 16 states including the initial
+one. The idle stop and empty polls change no queue state, so they are checked separately.
+Run it on the migrated disposable `bitmagnet_processor_writer_load_test` in
+`BITMAGNET_PROCESSOR_TEST_DATABASE_URL`, with no other connections to that database.
+
+```sh
+cargo test --manifest-path bitmagnet-rs/Cargo.toml -p bitmagnet-processor --test worker_pg -- \
+  --ignored --exact batch_restart::a_settled_page_survives_a_restart --test-threads=1
+```
 
 ## A job for a change
 
@@ -2348,6 +2367,19 @@ things are checked without the model: every hash gets through if nobody stops th
 stop the crawler waits only for the database and counts every hash. A history that fails is shrunk to a
 short one. `histories_find_each_broken_crawler` breaks the crawler in each way that the driver knows.
 
+A stop can interrupt both writers at once. In `crawler_drain.rs`, two torrents reach the source
+writer before a second pair loses its save reply. A fifth torrent and a due rescrape each fill one
+queue. Ephyra varies the stop trigger, the order and answers of the retries, and how many replies
+arrive before the deadline. Spock checks all six hashes. Starting just before the lost reply,
+[Everystate](crawler_drain/Drain.tla) checks the two writers and the application's `check_exit`
+result. An immediate cutoff leaves one definite drop and two uncertain writes on each side.
+A saved half can lose its pending scrape without becoming an unsaved torrent.
+
+This check uses Everystate 0.4.6. It assumes the stop arrives and the deadline eventually fires
+if a writer stays silent. The database in these histories saves the pair before its reply is lost.
+A refused retry of either half therefore ends as unknown, separately from work interrupted at
+shutdown. An internal stop fails even if the writers drain.
+
 The generated histories also [compare scrape ages with Lean](../../../../bitmagnet-lean/README.md#when-the-crawler-asks-for-new-counts).
 Build that program first.
 
@@ -2356,7 +2388,7 @@ spock test docs/dev/rust-rewrite/spec/crawler_stages.spock     # needs no databa
 (cd bitmagnet-lean && lake build --wfail rescrape)
 cd bitmagnet-rs
 BITMAGNET_LEAN_RESCRAPE=$PWD/../bitmagnet-lean/.lake/build/bin/rescrape \
-  cargo test --release -p bitmagnet-dht-crawler --lib histories -- --include-ignored --nocapture
+  cargo test --release -p bitmagnet-dht-crawler --lib histories -- --include-ignored --show-output
 ```
 
 ### The books of one stage
