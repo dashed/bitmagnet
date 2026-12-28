@@ -28,6 +28,8 @@ MESSAGE = "bitmagnet-dht", "src/inbound.rs", "inbound::message_proofs"
 ANSWER = "bitmagnet-dht", "src/inbound.rs", "inbound::answer_proofs"
 SKIP = "bitmagnet-dht", "src/inbound.rs", "inbound::skip_proofs"
 ANY = "bitmagnet-dht", "src/inbound.rs", "inbound::any_message_proofs"
+RATE = "bitmagnet-dht", "src/rate_limit/rate.rs", "rate_limit::rate::proofs"
+LIMITS = "bitmagnet-dht", "src/rate_limit.rs", "rate_limit::rate::proofs"
 LOOP = "bitmagnet-dht", "src/dht_concurrent_supervisor/step.rs", "dht_concurrent_supervisor::step::proofs"
 RECEIVE = "bitmagnet-dht", "src/failed_receive.rs", "failed_receive::proofs"
 ACQUISITION = "bitmagnet-program", "src/acquisition.rs", "acquisition::proofs"
@@ -523,6 +525,48 @@ CONTROLS = {
         ("a part that is still there hides how the work ended", "a_program_is_clean_exactly_if_nothing_was_lost",
          "nothing hides how the work ended",
          ("            work: self.work,\n", "            work: if is_gone { self.work } else { WorkEnd::Dropped },\n")),
+    ],
+    RATE: [
+        ("a token comes back twice", "nobody_gets_more_than_the_burst_and_one_for_each_interval",
+         "also after it has come back", ("full: bucket.full - self.interval", "full: bucket.full.saturating_sub(2 * self.interval)")),
+        ("a bucket is dropped a second too early", "nobody_gets_more_than_the_burst_and_one_for_each_interval",
+         "the bucket says at least as much", ("self.full <= now", "self.full <= now + 1_000_000_000")),
+        ("a bucket holds twice the burst", "a_bucket_is_full_as_long_after_its_last_token_as_it_takes_to_fill_one",
+         "it is full by then", ("full.saturating_sub(self.time_to_fill())", "full.saturating_sub(2 * self.time_to_fill())")),
+        ("after a pause there is one more than the burst", "an_address_that_asks_has_its_whole_burst_after_a_pause",
+         "and the next after an interval", ("self.interval * self.burst as Nanos", "self.interval * (self.burst as Nanos + 1)")),
+        ("a token costs nothing", "nobody_gets_more_than_the_burst_and_one_for_each_interval",
+         "the bucket says at least as much", ("bucket.full.max(now)) + self.interval;", "bucket.full.max(now));")),
+        ("a bucket that was not asked for long is as good as empty", "nobody_gets_more_than_the_burst_and_one_for_each_interval",
+         "the bucket says at least as much", ("bucket.full.max(now)) + self.interval;", "bucket.full) + self.interval;")),
+        ("one more than the burst is ready", "nobody_gets_more_than_the_burst_and_one_for_each_interval",
+         "no more than the burst and one for each interval", ("full.saturating_sub(self.time_to_fill())", "full.saturating_sub(self.time_to_fill() + self.interval)")),
+        ("nobody has a token now", "a_token_is_ready_as_soon_as_the_burst_allows",
+         "at once if there is one", (".max(now),\n            left", ".max(now + 1),\n            left")),
+        ("the last token of a burst has to wait", "an_address_that_asks_has_its_whole_burst_after_a_pause",
+         "each of them at once", ("self.interval * self.burst as Nanos", "self.interval * (self.burst as Nanos - 1)")),
+        ("a bucket that is nearly full is dropped", "a_bucket_is_as_good_as_none_exactly_if_it_is_full",
+         "a full one says nothing", ("self.full <= now", "self.full <= now + 1")),
+        ("a bucket that is just full is kept", "a_bucket_is_as_good_as_none_exactly_if_it_is_full",
+         "any other does", ("self.full <= now", "self.full < now")),
+        ("the full buckets go only every other time", "a_bucket_is_kept_less_than_the_longest_wait_and_twice_the_time_to_fill",
+         "it is gone by then", ("now - looked_at >= self.time_to_fill()", "now - looked_at >= 2 * self.time_to_fill()")),
+        ("a token that comes back is gone", "a_token_that_comes_back_leaves_no_trace_unless_a_later_one_is_out",
+         "as if it had never been taken", ("full: bucket.full - self.interval", "full: bucket.full")),
+        ("a token comes back although a later one is out", "a_token_that_comes_back_leaves_no_trace_unless_a_later_one_is_out",
+         "the later one keeps its time", ("if bucket == token.left {", "if bucket.full >= token.left.full {")),
+        ("the share of an address is not looked at", "a_query_is_admitted_exactly_if_both_buckets_have_a_token",
+         "if both have one", ("if own.ready > now {", "if false {")),
+        ("the share for all together is not looked at", "a_query_is_admitted_exactly_if_both_buckets_have_a_token",
+         "if both have one", ("} else if total.ready > now {", "} else if false {")),
+        ("nobody is answered", "a_query_is_admitted_exactly_if_both_buckets_have_a_token",
+         "if both have one", ("} else if total.ready > now {", "} else if total.ready >= now {")),
+    ],
+    LIMITS: [
+        ("one more is answered at once", "there_are_never_more_than_1019_buckets_for_those_we_answer",
+         "never more", ("Duration::from_millis(20), 20)", "Duration::from_millis(20), 21)")),
+        ("sixty a second are answered", "there_are_never_more_than_1019_buckets_for_those_we_answer",
+         "never more", ("Duration::from_millis(20), 20)", "Duration::from_millis(16), 20)")),
     ],
     WAIT: [
         ("the first failure waits twice as long", "the_first_failure_waits_the_first_wait",

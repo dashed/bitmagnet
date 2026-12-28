@@ -2865,15 +2865,25 @@ An address gets a few answers or queries at once, and then one for each interval
 | Queries that we send, for each address | 4 | one a second | 20 seconds |
 | Requests for metadata, for each address | 4 | two a second | one second |
 
-Ports don't count: all of an address have one share. The limiter keeps a bucket of tokens for each address, as
-one point in time, when it is full again. Only a full bucket is dropped, since there is nothing to remember. So an
-address gets a new burst only when its bucket is full again, and the limiter only knows addresses that got a token within twice
-the time that it takes to fill a bucket. A query that is refused uses up nothing.
+The address key ignores the port and IPv6 flow information. It keeps IPv6 scope IDs and
+distinguishes IPv4 from mapped IPv6. `DhtInboundRateLimiter::admit` requires both buckets
+to be ready. A refusal spends neither token. In `DhtRuntimeClient`, `admit` and
+`admit_with` reserve before query registration. The lower-level `query_send.rs` handles
+a query after that decision. The separate `DhtRateLimitedMetaInfoRequester` reserves
+before delegating to the peer-wire requester.
 
-A request that waits keeps the place of a worker. So the limiter also has a longest wait. Whoever would wait for
-longer is refused at once (`DhtAddressBusy`, and `ErrBusy` in Go), and nobody was asked. That says nothing about the node, so
-it stays in the table. A peer that is busy gets a second turn after the other peers of the torrent. The two limiters
-of Go count how many wait and how many were refused: `limiter_waiting` and `limiter_refused_total`.
+The monotonic clock is sampled under the lock. The assigned turn must fall within the
+maximum wait in the table and the caller's deadline. Equality is allowed.
+Cancellation wins a tie. Success spends the token even if a later send fails. A full
+bucket can be discarded. At each successful reservation, every
+retained bucket was last used less than the longest wait plus twice the refill time
+for a whole burst ago. With these settings the bounds are 20 seconds for inbound addresses,
+28 seconds for outbound queries, and 5 seconds for metadata requests.
+
+A waiting request holds a worker place. Refusing a late turn leaves the node in the
+table. Both Go and Rust count waiting and refused requests with `limiter_waiting`
+and `limiter_refused_total` for each caller. Giving up an existing wait releases
+its waiting count without adding a refusal.
 
 - **`dht_limits.spock`** has two addresses that ask, a crowd of others, and the queries that wait. The rules hold
   from any moment on: an address gets a burst, and one for each interval since. The `test` blocks run both limiters
@@ -2882,8 +2892,9 @@ of Go count how many wait and how many were refused: `limiter_waiting` and `limi
   for it, and the one that asks it. All others are for the rest, whenever time goes on. In Go,
   `TestBusyAddressTakesNoPlacesFromOthers` runs 400 workers for half an hour on a clock of its own.
 
-Go and Rust give the same answers: Go records what its limiter says to 1,000 random uses and how long each waits,
-and Rust's has to agree with every one (`dht_rate_limit_parity.rs`).
+In `dht_rate_limit_parity.rs` Rust must agree with the recorded Go decisions and
+waiting times, including 1,000 random uses. None of those waits is cancelled. Go
+spends the token on cancellation. Rust returns it when there is no later reservation.
 
 ```sh
 spock test docs/dev/rust-rewrite/spec/dht_limits.spock     # needs no database
@@ -3446,6 +3457,33 @@ Of the messages themselves, this much is proven, with any content in strings of 
   text.
 
 Messages with other keys or in another order are not proven yet.
+
+### Arithmetic of a rate limit
+
+The Kani harnesses for `bitmagnet-dht/src/rate_limit/rate.rs` check a single bucket.
+A token moves its full time forward by one interval from the later of the previous full
+time and the current time. Subtract the time to refill a whole burst, saturating at zero,
+and take the later of this result and the current time. This gives the earliest eligible
+time. All quantities are integer nanoseconds. The three DHT defaults are checked at
+their actual rates, including an entire burst after a pause.
+
+The general steps allow any positive interval up to one second. A stub stands for the
+time to fill a burst, choosing a fixed value from one interval to a minute for a proof.
+The elapsed times and initial full times range up to 2^62 ns (about 146 years). This
+leaves room for intermediate sums in `u64`. A reservation can be returned only while
+it is the latest. An older cancellation leaves a later turn unchanged. The burst bound
+extends by induction while the input times, initial full time and cumulative charge
+stay in range. One step can leave that range. The retention proof assumes a bound on
+the wait. Given the global token budget and the retention window, the harness checks
+the arithmetic at a possible first excess over 1,019 inbound entries. It considers
+counts up to 10,000. Each admission adds at most one entry.
+
+The map, mutex, monotonic clock, conversion to Tokio deadlines and waiting futures are
+outside these proofs. The tests and [paused-clock driver](#how-often-the-dht-programs-answer-and-ask-an-address)
+check observable decisions. The driver cancels only the newest waiting query. Tests also
+exercise giving up an older place, cancellation at the exact turn, and the shared counts.
+A deadline limits the assigned turn. Timer resolution and task scheduling can delay a
+caller after that time. The bound concerns admission, without timing the network.
 
 ### The start and the stop of the crawler
 

@@ -464,20 +464,35 @@ target = 5
 [[guarantee]]
 id = "dht-limits"
 part = "DHT messages"
-promise = "One address gets no more than its share of our answers and of our queries, and all addresses together have a limit for answers too. A query that is refused uses up nothing"
-owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/rate_limit.rs"]
+promise = "Each address and the inbound total have a burst and a refill rate. A refusal takes no token. A cancelled wait returns its reservation only if there is no later one. Only full buckets may be dropped"
+owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/rate_limit.rs", "bitmagnet-rs/crates/bitmagnet-dht/src/rate_limit/rate.rs"]
 spec = ["docs/dev/rust-rewrite/spec/dht_limits.spock"]
 programs = ["bitmagnet-dht-crawler-app"]
-levels = [1, 2, 3]
-evidence = ["model dht_limits::*", "driver dht_limits::*"]
-bounds = "2 addresses, a few tokens each, and a paused clock. A share is for one address."
-state = "Both limiters of the real node follow the model, and Go's limiter gives the same answers in a recorded run. No wait is given up in that run: the token is used up in Go then, and Rust gives it back if nobody has asked for a later one."
-missing = "Anything about any number of addresses."
-change = "None yet. Both limiters are one table of buckets with different numbers."
-technique = "A proof about one bucket, for every rate and every moment. `spock prove` for every number of addresses."
-accept = "Both run in CI, and a table that forgets a busy address and a refusal that costs something are refused."
+levels = [1, 2, 3, 5]
+evidence = ["model dht_limits::*", "driver dht_limits::*", "harness bitmagnet_dht::rate_limit::rate::proofs::*"]
+planted = ["kani_controls.py"]
+bounds = "Kani checks bucket steps for times up to 2^62 ns, positive intervals up to one second and refill times from one interval to a minute. It checks full bursts at the three DHT defaults. The inbound count argument checks a possible first excess up to 10,000 entries. The driver uses two named addresses, a crowd and a paused clock. See [the assumptions](spec/README.md#arithmetic-of-a-rate-limit)."
+state = "Kani checks the arithmetic of taking and returning tokens and dropping full buckets. The burst bound assumes in-range inputs at each step. The address count also assumes the global limit and retention window. The real limiters run against Spock. Separate tests check waiting and refusal counts. Recorded Go parity excludes cancellation. Go spends that token, while Rust returns the latest unused reservation."
+missing = "The map, mutex, monotonic clock, counters, timer and actual sends are outside the bucket proofs."
+change = "The clock and mutex stay with the adapters. Each bucket step takes its time as input."
+technique = "Kani on the Rust arithmetic, with the time to fill held constant in the general steps. Kani and CBMC are trusted."
+accept = "The harnesses and planted controls run in CI. The model and driver catch a forgotten share, unlimited admissions and refusal of every query."
 priority = "P2"
 target = 5
+[guarantee.states]
+"harness bitmagnet_dht::rate_limit::rate::proofs::nobody_gets_more_than_the_burst_and_one_for_each_interval" = "From any moment on, a bucket gives out no more than its burst and one for each interval that has passed, also if it was dropped in between or a token came back"
+"harness bitmagnet_dht::rate_limit::rate::proofs::a_bucket_is_as_good_as_none_exactly_if_it_is_full" = "Dropping a bucket changes what comes after it if and only if it isn't full"
+"harness bitmagnet_dht::rate_limit::rate::proofs::a_query_is_admitted_exactly_if_both_buckets_have_a_token" = "The joint check admits exactly when both tokens are ready and reports a per-address refusal first"
+"harness bitmagnet_dht::rate_limit::rate::proofs::a_token_that_comes_back_leaves_no_trace_unless_a_later_one_is_out" = "Returning the latest token restores the next decision. An earlier return leaves a later reservation unchanged"
+"harness bitmagnet_dht::rate_limit::rate::proofs::a_token_is_ready_as_soon_as_the_burst_allows" = "A token has to wait only if the burst is used up, and only until there is one again"
+"harness bitmagnet_dht::rate_limit::rate::proofs::an_address_that_asks_has_its_whole_burst_after_a_pause" = "Once the bucket of an address that asks is full, the whole burst can be used at once, and the next token after an interval"
+"harness bitmagnet_dht::rate_limit::rate::proofs::all_that_ask_have_their_whole_burst_after_a_pause" = "Once the bucket of all that ask is full, the whole burst can be used at once, and the next token after an interval"
+"harness bitmagnet_dht::rate_limit::rate::proofs::an_address_that_we_ask_has_its_whole_burst_after_a_pause" = "Once the bucket of an address that we ask is full, the whole burst can be used at once, and the next token after an interval"
+"harness bitmagnet_dht::rate_limit::rate::proofs::a_bucket_is_full_as_long_after_its_last_token_as_it_takes_to_fill_one" = "A bucket is full again once the time to fill one has passed since its last token could be used"
+"harness bitmagnet_dht::rate_limit::rate::proofs::a_bucket_is_kept_less_than_the_longest_wait_and_twice_the_time_to_fill" = "When a token is taken, the last one of each other bucket was taken less than the longest wait and twice the time to fill a bucket ago"
+"harness bitmagnet_dht::rate_limit::rate::proofs::there_are_never_more_than_1019_buckets_for_those_we_answer" = "The inbound rates and retention bound allow at most 1,019 address buckets"
+[guarantee.unproven]
+"bitmagnet-rs/crates/bitmagnet-dht/src/rate_limit.rs" = "It finds the bucket of an address, holds the lock, asks the clock and waits. The model, the driver and the tests cover that."
 [guarantee.only_in]
 'DhtInboundRateLimiter::new\(' = ["bitmagnet-dht/src/dht_runtime.rs"]
 'DhtOutboundRateLimiter::new\(' = ["bitmagnet-dht/src/dht_runtime.rs"]
