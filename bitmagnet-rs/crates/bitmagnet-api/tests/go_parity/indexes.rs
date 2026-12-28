@@ -42,11 +42,12 @@ pub(crate) struct Contents {
 }
 
 /// Interrupt just the search RPCs. The path index still reports that it is healthy.
-#[derive(Clone, Copy)]
 pub(super) enum Failure {
     Paths,
     Both,
     PathsThenTimeout,
+    /// Keep a candidates RPC open until the test tries to answer it.
+    HoldPaths(tokio::sync::oneshot::Receiver<PathCandidatesResponse>),
 }
 
 #[derive(Default)]
@@ -176,12 +177,24 @@ impl PathSearchService for Indexes {
         &self,
         asked: Request<PathCandidatesRequest>,
     ) -> Reply<PathCandidatesResponse> {
-        {
+        let held = {
             let mut calls = self.calls();
             calls.paths += 1;
-            if calls.failure.is_some() {
-                return Err(Status::unavailable("no path index"));
+            match calls.failure.take() {
+                None => None,
+                Some(Failure::HoldPaths(reply)) => Some(reply),
+                failure => {
+                    // The file index still needs to know how to answer.
+                    calls.failure = failure;
+                    return Err(Status::unavailable("no path index"));
+                }
             }
+        };
+        if let Some(reply) = held {
+            return reply
+                .await
+                .map(Response::new)
+                .map_err(|_| Status::unavailable("the test dropped the answer"));
         }
         let text = asked.into_inner().query.trim().to_lowercase();
         let contents = self.contents();

@@ -363,3 +363,97 @@ fn the_file_search_recovers_after_a_failed_fallback() -> Result<()> {
         Ok(())
     })
 }
+
+/// These are the requests of the search page. A failed index and a healthy empty
+/// answer can both be followed by a successful search on the same server.
+#[test]
+#[ignore = "needs BITMAGNET_GO_SERVER and BITMAGNET_SEARCH_TEST_DATABASE_URL"]
+fn the_torrent_search_uses_the_index_again_after_falling_back() -> Result<()> {
+    use crate::files::start_with_indexes;
+    use crate::indexes::Failure::{HoldPaths, Paths};
+    use serde_json::json;
+
+    let (sides, indexes) = start_with_indexes("torrent_route")?;
+    sides.runtime.block_on(async {
+        fill(&sides.pool).await?;
+        indexes.contain(contents(&sides.pool).await?);
+        let requests = client_requests()?;
+        let matrix = &requests["search: by relevance, down"];
+        let empty = &requests["search: words with a size that none has"];
+        let servers = sides.servers();
+        let search = async |asked: &Asked, failure| {
+            assert_eq!(asked.json.path, "/api/torrents/search");
+            indexes.answer_with(failure);
+            let answer = servers.send_to_rust(&asked.json).await.expect("an answer");
+            assert_eq!(indexes.searches(), (1, 0), "ask the path index once");
+            assert_eq!(answer.status, 200, "a search may also find nothing");
+            assert_eq!(answer.body["incomplete"], json!([]));
+            assert_eq!(answer.body["hasNextPage"], false);
+            answer.body
+        };
+        let found = |page: &Value| {
+            crate::items(page)
+                .iter()
+                .map(|item| json!([item["infoHash"], item["torrent"]["name"]]))
+                .collect::<Vec<_>>()
+        };
+        let stored: Vec<Value> = sqlx::query_scalar(
+            "SELECT jsonb_build_array(encode(info_hash, 'hex'), name) FROM torrents \
+             WHERE lower(name) LIKE '%matrix%' ORDER BY info_hash DESC",
+        )
+        .fetch_all(&sides.pool)
+        .await?;
+        assert_eq!(stored.len(), 2);
+
+        let first = search(matrix, None).await;
+        assert_eq!(first["backend"], "path_index");
+        assert!(first.get("fallback").is_none());
+        assert_eq!(found(&first), stored);
+        assert_eq!(
+            first["facets"]["contentType"]
+                .as_array()
+                .expect("facet values")
+                .len(),
+            2
+        );
+        assert_eq!(first["total"], json!({"count": 2, "isEstimate": true}));
+
+        let none = search(empty, None).await;
+        assert_eq!(none["backend"], "path_index");
+        assert!(none.get("fallback").is_none());
+        assert!(found(&none).is_empty());
+        assert_eq!(none["total"], json!({"count": 0, "isEstimate": true}));
+
+        let fallback = search(matrix, Some(Paths)).await;
+        assert_eq!(
+            found(&fallback),
+            stored,
+            "a failed index is not an empty page"
+        );
+        assert_eq!(fallback["backend"], "postgresql");
+        assert_eq!(
+            fallback["fallback"], "index_failed",
+            "why PostgreSQL answered"
+        );
+        assert_eq!(fallback["total"], json!({"count": 2, "isEstimate": false}));
+        assert_eq!(first["facets"], fallback["facets"]);
+        assert_eq!(search(matrix, None).await, first, "return to the index");
+
+        // Let the real RPC deadline expire. A late empty answer must have nobody to take it.
+        let (mut late, reply) = tokio::sync::oneshot::channel();
+        let timed = search(matrix, Some(HoldPaths(reply))).await;
+        let mut expected = fallback;
+        expected["fallback"] = json!("index_timed_out");
+        assert_eq!(timed, expected, "PostgreSQL answers after a timeout");
+        tokio::time::timeout(std::time::Duration::from_secs(3), late.closed())
+            .await
+            .context("the timed out path request was not cancelled")?;
+        assert!(late.send(Default::default()).is_err());
+        assert_eq!(
+            search(matrix, None).await,
+            first,
+            "the next search after a timeout"
+        );
+        Ok(())
+    })
+}
