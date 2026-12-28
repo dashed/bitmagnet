@@ -538,7 +538,6 @@ async fn a_batch_makes_no_job_with_more_than_100_torrents() {
     else {
         panic!("{outcome:?}");
     };
-    assert_eq!(report.child_jobs, 3);
     assert_eq!(already_active, 0);
     let payloads = sqlx::query_scalar::<_, String>(
         "SELECT payload::text FROM queue_jobs WHERE queue = 'process_torrent' \
@@ -555,7 +554,9 @@ async fn a_batch_makes_no_job_with_more_than_100_torrents() {
         })
         .collect();
     let sizes: Vec<_> = jobs.iter().map(Vec::len).collect();
+    // One child could hold all 250 torrents or just the first 100. Check the pages first.
     assert_eq!(sizes, [100, 100, 50]);
+    assert_eq!(report.child_jobs, 3);
     assert_eq!(jobs.concat(), hashes);
     assert!(report.done, "{report:?}");
 }
