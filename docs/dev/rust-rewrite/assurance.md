@@ -41,6 +41,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [Whatever budget and stages it is given, the split stays within the budget, each stage has at least one place and none more than its rate limit, and no other such split is faster](#stage-split) | L1, L5 | L5 | P2 |
 | DHT crawler | [If a budget is set, the crawler's three stages have the places that the split gives them, for the proportions 1 : 2 : 4](#stage-places) | L3 | L3 | P2 |
 | DHT crawler | [For one admitted hash, ask peers for missing torrent or file data, scrape missing or stale counts and keep complete current data. Counts at the cutoff are current](#triage-row) | L5 | L5 | P1 |
+| DHT crawler | [Keep the first source for each identity, reject a foreign filter result as a whole and match the last row to each distinct permitted identity](#triage-batch) | L5 | L5 | P1 |
 | DHT crawler | [A hash rests only after a lookup that did not get its torrent, never for longer than six hours, and changes nothing for another hash, unless that one has to make room](#hash-rests) | L1, L2, L5 | L5 | P2 |
 | DHT crawler | [If failed hashes are set to rest, each end of a lookup is remembered for the hash that it was about, and a hash of a sample goes on only if it doesn't rest](#hash-rests-in-the-crawler) | L1, L2, L3 | L4 | P2 |
 | DHT crawler | [The books of a stage count each hash and each result once, and what each of its places does](#stage-books) | L1, L2, L3, L4, L5 | L5 | P0 |
@@ -426,6 +427,26 @@ For one admitted hash, ask peers for missing torrent or file data, scrape missin
 - **Way to L5:** Kani compares the need, route and clock access with independent predicates on the row. The elapsed time uses microseconds. The Lean theorems elapsed_microseconds and duration_parts justify the conversion from nanoseconds on this grid.
 - **Done when:** Reach all six needs, the current case and both reasons for a stale timestamp. Require all seven changes to fail at their named assertions.
 - **Depends on:** crawler-stages
+
+### triage-batch
+
+Keep the first source for each identity, reject a foreign filter result as a whole and match the last row to each distinct permitted identity.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/info_hash_triage/batch.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Ways around it:** The batch creates its own empty directory. Each identity must have one independent cell. The proofs use a four-cell array. The worker uses a hash map keyed by the complete identity.
+- **Now:** L5. Ask once per input identity. If the filter returns only offered identities, send its whole list to lookup, repeats included. Keep the first occurrence of each permitted identity in reply order. Only identities without a matching row need another question.
+- **Evidence:** `harness bitmagnet_dht_crawler::info_hash_triage::batch::proofs::each_question_keeps_its_first_occurrence`, `harness bitmagnet_dht_crawler::info_hash_triage::batch::proofs::the_first_request_survives_the_filter`, `harness bitmagnet_dht_crawler::info_hash_triage::batch::proofs::each_key_gets_its_last_row_or_another_question`
+- **Proven:** One question for each offered key, in first appearance order and with the position of its first request. (`harness bitmagnet_dht_crawler::info_hash_triage::batch::proofs::each_question_keeps_its_first_occurrence`); Reject every foreign occurrence or preserve the full question, distinct reply order and first source. (`harness bitmagnet_dht_crawler::info_hash_triage::batch::proofs::the_first_request_survives_the_filter`); Each permitted key takes its last matching row or enters the alternate query in reply order. (`harness bitmagnet_dht_crawler::info_hash_triage::batch::proofs::each_key_gets_its_last_row_or_another_question`)
+- **Assumed:** The full-key map keeps one position per identity and never creates a position for an unknown reply (`bitmagnet-rs/crates/bitmagnet-dht-crawler/src/info_hash_triage/batch.rs::Directory`, watched by `test bitmagnet_dht_crawler::info_hash_triage::tests::reply_histories::each_batch_matches_all_twenty_bytes_of_a_hash`, `test bitmagnet_dht_crawler::info_hash_triage::tests::reply_histories::each_occurrence_has_one_destination_or_reason`, `generated triage_replies`)
+- **Refused:** 5 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
+- **About the controls:** Five edits replace the original source, accept a partly foreign reply, shorten the lookup question, use the first row or ask again despite a row.
+- **Bounds:** Four representative keys. First vary all three keys in a batch. For three distinct keys and a duplicate from another port, vary three filter entries and check a separate empty answer. For two permitted keys in reverse order and one blocked key, vary zero to three lookup rows. The unwind bound is five.
+- **Missing:** The worker must still pass the right slices, apply the row decision, account for exits and deliver requests. This proves neither arbitrary batch sizes nor that a dependency eventually responds. See [#226](https://github.com/dashed/bitmagnet/issues/226).
+- **Architecture:** Use one index for first occurrence, selection and row matching.
+- **Way to L5:** Kani runs the batch operations. Compare the selected request with the first occurrence and the attached row with a backwards search, checking that the references point to those exact entries.
+- **Done when:** Exercise empty, valid and foreign answers, repeated permitted keys, conflicting rows and missing rows. Each planted edit must fail its own assertion.
+- **Depends on:** triage-row, crawler-stages
 
 ### hash-rests
 
@@ -1471,10 +1492,10 @@ Each search for torrents or files gets one answer in time, an error is never an 
 - **Ways around it:** none known
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/search_route.spock`
-- **Evidence:** `model search_route::*`, `driver search_route::*`, `test go_parity::recorded::the_file_search_recovers_after_a_failed_fallback`
-- **Asks the real server for:** `POST /api/files/search`
+- **Evidence:** `model search_route::*`, `driver search_route::*`, `test go_parity::recorded::the_file_search_recovers_after_a_failed_fallback`, `test go_parity::recorded::the_torrent_search_uses_the_index_again_after_falling_back`
+- **Asks the real server for:** `POST /api/torrents/search`, `POST /api/files/paths/search`, `POST /api/files/search`
 - **Refused:** L2: 13 in the same campaigns; L3: 10 in the same campaigns; 1 bugs planted in the code by [`planted/files.toml`](spec/planted/files.toml), when somebody starts them
-- **Bounds:** One or two searches at once. That the index falls behind is noticed at the next check, and the next page can come from the other backend. Nobody asks the index of files how far behind it is (`known_limit_*`). The JSON file search test covers errors from the two indexes and the next request after recovery. The deadline error comes from a stand-in. This test does not measure elapsed time.
+- **Bounds:** One or two searches at once. That the index falls behind is noticed at the next check, and the next page can come from the other backend. Nobody asks the index of files how far behind it is (`known_limit_*`). The JSON torrent search test checks the rows and facets before and after a path index failure, an empty result and a return to the index. It also holds a path request until the real deadline, checks that the receiver is gone and searches again. When a health check reports a lagging index, the next page must come from PostgreSQL without asking the index. The first page after recovery must ask it again. The JSON file search test covers errors from the two indexes and the next request after recovery. Its deadline error comes from a stand-in. Neither test measures elapsed time.
 - **Missing:** A proof about the real choice between the backends.
 - **Architecture:** The choice becomes a function without I/O, of what the index said and the time that is left.
 - **Way to L5:** Kani on that function, for every answer of the index and every error.

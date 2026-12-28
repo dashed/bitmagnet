@@ -702,6 +702,35 @@ needs = ["crawler-stages"]
 "harness bitmagnet_dht_crawler::info_hash_triage::proofs::each_row_has_the_right_route" = "The exact missing information determines the next route or ends triage for this row. Only a row with file data and both counts needs the clock."
 
 [[guarantee]]
+id = "triage-batch"
+part = "DHT crawler"
+promise = "Keep the first source for each identity, reject a foreign filter result as a whole and match the last row to each distinct permitted identity"
+owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/info_hash_triage/batch.rs"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [5]
+evidence = ["harness bitmagnet_dht_crawler::info_hash_triage::batch::proofs::each_question_keeps_its_first_occurrence", "harness bitmagnet_dht_crawler::info_hash_triage::batch::proofs::the_first_request_survives_the_filter", "harness bitmagnet_dht_crawler::info_hash_triage::batch::proofs::each_key_gets_its_last_row_or_another_question"]
+planted = ["kani_controls.py"]
+state = "Ask once per input identity. If the filter returns only offered identities, send its whole list to lookup, repeats included. Keep the first occurrence of each permitted identity in reply order. Only identities without a matching row need another question."
+controls = "Five edits replace the original source, accept a partly foreign reply, shorten the lookup question, use the first row or ask again despite a row."
+bounds = "Four representative keys. First vary all three keys in a batch. For three distinct keys and a duplicate from another port, vary three filter entries and check a separate empty answer. For two permitted keys in reverse order and one blocked key, vary zero to three lookup rows. The unwind bound is five."
+bypasses = "The batch creates its own empty directory. Each identity must have one independent cell. The proofs use a four-cell array. The worker uses a hash map keyed by the complete identity."
+missing = "The worker must still pass the right slices, apply the row decision, account for exits and deliver requests. This proves neither arbitrary batch sizes nor that a dependency eventually responds. See [#226](https://github.com/dashed/bitmagnet/issues/226)."
+change = "Use one index for first occurrence, selection and row matching."
+technique = "Kani runs the batch operations. Compare the selected request with the first occurrence and the attached row with a backwards search, checking that the references point to those exact entries."
+accept = "Exercise empty, valid and foreign answers, repeated permitted keys, conflicting rows and missing rows. Each planted edit must fail its own assertion."
+priority = "P1"
+target = 5
+needs = ["triage-row", "crawler-stages"]
+[guarantee.states]
+"harness bitmagnet_dht_crawler::info_hash_triage::batch::proofs::each_question_keeps_its_first_occurrence" = "One question for each offered key, in first appearance order and with the position of its first request."
+"harness bitmagnet_dht_crawler::info_hash_triage::batch::proofs::the_first_request_survives_the_filter" = "Reject every foreign occurrence or preserve the full question, distinct reply order and first source."
+"harness bitmagnet_dht_crawler::info_hash_triage::batch::proofs::each_key_gets_its_last_row_or_another_question" = "Each permitted key takes its last matching row or enters the alternate query in reply order."
+[[guarantee.assumes]]
+what = "The full-key map keeps one position per identity and never creates a position for an unknown reply"
+where = "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/info_hash_triage/batch.rs::Directory"
+watched = ["test bitmagnet_dht_crawler::info_hash_triage::tests::reply_histories::each_batch_matches_all_twenty_bytes_of_a_hash", "test bitmagnet_dht_crawler::info_hash_triage::tests::reply_histories::each_occurrence_has_one_destination_or_reason", "generated triage_replies"]
+
+[[guarantee]]
 id = "hash-rests"
 part = "DHT crawler"
 promise = "A hash rests only after a lookup that did not get its torrent, never for longer than six hours, and changes nothing for another hash, unless that one has to make room"
@@ -2176,9 +2205,9 @@ owner = ["bitmagnet-rs/crates/bitmagnet-service/src/route.rs"]
 spec = ["docs/dev/rust-rewrite/spec/search_route.spock"]
 programs = ["bitmagnet-api", "bitmagnet-graphql"]
 levels = [1, 2, 3]
-evidence = ["model search_route::*", "driver search_route::*", "test go_parity::recorded::the_file_search_recovers_after_a_failed_fallback"]
+evidence = ["model search_route::*", "driver search_route::*", "test go_parity::recorded::the_file_search_recovers_after_a_failed_fallback", "test go_parity::recorded::the_torrent_search_uses_the_index_again_after_falling_back"]
 planted = ["planted/files.toml"]
-bounds = "One or two searches at once. That the index falls behind is noticed at the next check, and the next page can come from the other backend. Nobody asks the index of files how far behind it is (`known_limit_*`). The JSON file search test covers errors from the two indexes and the next request after recovery. The deadline error comes from a stand-in. This test does not measure elapsed time."
+bounds = "One or two searches at once. That the index falls behind is noticed at the next check, and the next page can come from the other backend. Nobody asks the index of files how far behind it is (`known_limit_*`). The JSON torrent search test checks the rows and facets before and after a path index failure, an empty result and a return to the index. It also holds a path request until the real deadline, checks that the receiver is gone and searches again. When a health check reports a lagging index, the next page must come from PostgreSQL without asking the index. The first page after recovery must ask it again. The JSON file search test covers errors from the two indexes and the next request after recovery. Its deadline error comes from a stand-in. Neither test measures elapsed time."
 missing = "A proof about the real choice between the backends."
 change = "The choice becomes a function without I/O, of what the index said and the time that is left."
 technique = "Kani on that function, for every answer of the index and every error."
@@ -2186,6 +2215,7 @@ accept = "The routers that the model refuses are refused by the proof as well."
 priority = "P2"
 target = 5
 [guarantee.asks]
+"test go_parity::recorded::the_torrent_search_uses_the_index_again_after_falling_back" = ["POST /api/torrents/search", "POST /api/files/paths/search"]
 "test go_parity::recorded::the_file_search_recovers_after_a_failed_fallback" = ["POST /api/files/search"]
 
 [[guarantee]]
