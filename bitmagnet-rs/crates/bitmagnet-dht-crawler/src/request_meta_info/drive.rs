@@ -410,7 +410,20 @@ impl Crawler {
 
     /// What can't be, in words. The model has none for it, so its state says only that there is something.
     fn wrong(&self) -> Vec<String> {
-        let wrong = [self.phase().err(), self.counted().err()];
+        // A stage here handles one lookup. Its local verdict is final even while a block waits.
+        let aligned = self.counted().and_then(|counted| {
+            if let Some(lookup) = &self.lookup {
+                let actual = lookup.stats.metadata_policy().map(|n| n.get());
+                let expected = ["Saved", "Unwanted"].map(|v| u64::from(counted == Some(v)));
+                if actual != expected {
+                    return Err(format!(
+                        "local metadata decisions {actual:?}, expected {expected:?}"
+                    ));
+                }
+            }
+            Ok(())
+        });
+        let wrong = [self.phase().err(), aligned.err()];
         wrong.into_iter().flatten().collect()
     }
 
@@ -852,6 +865,18 @@ fn the_driver_takes_each_step() {
         step("finds", &[json!(2)], "Asks", nobody.clone());
         step("asks", &[json!("MoreThanFits")], "Asks", nobody.clone());
         step("asks", &[json!("TheMetadata")], "Idle", json!(counted));
+    }
+
+    // Three reasons make one decision, even if the block fails or the crawler stops.
+    let three = [json!(["ShortName", "TooSmall", "NoText"]), json!(false)];
+    step("another_hash", &three, "Idle", nobody.clone());
+    for action in ["blocks", "stops"] {
+        step("finds", &[json!(1)], "Asks", nobody.clone());
+        step("asks", &[json!("TheMetadata")], "Blocks", json!("Unwanted"));
+        let args = (action == "blocks").then(|| json!(false));
+        let end = step(action, args.as_slice(), "Idle", json!("Unwanted"));
+        assert_eq!(end["was_cut_short"], true);
+        assert_eq!(end["is_blocked"], false);
     }
 
     // Spock also offers what can't be.

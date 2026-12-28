@@ -422,11 +422,7 @@ impl Lookups {
         should.tasks_completed = should.dequeued;
 
         check_peers(&stats, &questions)?;
-        same(
-            "local metadata decisions",
-            &stats.metadata_policy().map(|counter| counter.get()),
-            &[should.allowed, should.banned],
-        )?;
+        let decisions = stats.metadata_policy().map(|counter| counter.get());
         let mut stats = stats.snapshot();
         let mut counted: BTreeMap<&str, u64> = BTreeMap::new();
         for (label, count) in std::mem::take(&mut stats.refusals).by_reason() {
@@ -447,6 +443,11 @@ impl Lookups {
         same("blocked", &blocked, &to_block)?;
         same("the reasons", &counted, &labels)?;
         same("the counters", &stats, &should)?;
+        same(
+            "local metadata decisions",
+            &decisions,
+            &[should.allowed, should.banned],
+        )?;
 
         let mut seen = Seen::nothing();
         seen.mark(!saved.is_empty(), "saved");
