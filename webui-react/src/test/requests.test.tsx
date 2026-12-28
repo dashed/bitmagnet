@@ -108,6 +108,42 @@ it("asks for the detail, then its files, using the selection on each new page", 
   }
 });
 
+it.each([
+  ["graphql json=searchTorrents", "graphql", "json", "search: by relevance, down"],
+  ["json", "json", "json", "search: by relevance, down"],
+  ["json", "json", "json", "search: words with a size that none has"],
+  ["graphql", "graphql", "graphql", "search: by relevance, down"],
+] as const)(
+  "on a %s page asks for the %s version and %s %s",
+  async (selection, versionApi, searchApi, search) => {
+    const { sent, tag, stop } = startRecordedServer(["version", search]);
+    try {
+      tag.content = selection;
+      const matrix = search === "search: by relevance, down";
+      await open(
+        matrix ? "/app/?query=matrix" : "/app/?query=ubuntu&min_size=1&max_size=2&max_size_unit=GB",
+      );
+      await waitFor(() => expect(sent).toHaveLength(2));
+      expect(sent.map(({ label }) => label).sort()).toEqual(
+        [versionApi + " version", searchApi + " " + search].sort(),
+      );
+      if (matrix) {
+        const first = await screen.findByRole("link", { name: "matrix_2" });
+        const second = screen.getByRole("link", { name: "Matrix.1.mkv" });
+        expect(first.getAttribute("href")).toBe("/app/torrents/" + "04".repeat(20));
+        expect(second.getAttribute("href")).toBe("/app/torrents/" + "03".repeat(20));
+        expect(first.compareDocumentPosition(second)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+      } else {
+        await screen.findByRole("heading", { name: "No matching torrents" });
+      }
+      expect(sent).toHaveLength(2);
+    } finally {
+      cleanup();
+      stop();
+    }
+  },
+);
+
 describe("what Go is asked", () => {
   beforeEach(() => {
     vi.useFakeTimers({ now: NOW, toFake: ["Date"] });
