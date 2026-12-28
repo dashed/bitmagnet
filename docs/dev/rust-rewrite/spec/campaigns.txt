@@ -1991,6 +1991,10 @@ generated metadata_exchange                                  passed 1000 tests, 
 generated crawler_places                                     passed 1000 tests, seed 20261227
     reached a rounded split; all places used; no split fits; one place each
     reached three different limits; unused places
+generated triage_replies  passed 512 tests, seed 20261227
+    reached all blocked; failed filter; failed lookup; foreign answer; last row kept
+    reached other name found; other name unavailable; reordered peer requests
+    reached reordered scrape requests; scrape before peers
 generated rescrape  passed 512 tests, seed 20261224
     reached age above i64; at the cutoff; at the longest cutoff; before the epoch
     reached below a microsecond; cutoff below i64; future counts; missing leechers
@@ -2000,6 +2004,8 @@ generated rescrape  passed 512 tests, seed 20261224
 
 test bitmagnet_dht_crawler::app_config::tests::budget_histories::the_limits_match_the_rate_at_the_edges                         ok
 test bitmagnet_dht_crawler::app_config::tests::budget_histories::the_command_sets_the_limits_of_the_three_stages                ok
+test bitmagnet_dht_crawler::info_hash_triage::tests::reply_histories::each_occurrence_has_one_destination_or_reason  ok
+test bitmagnet_dht_crawler::info_hash_triage::tests::reply_histories::repeated_answers_keep_the_first_request_and_last_row  ok
 test bitmagnet_dht_crawler::info_hash_triage::tests::rescrape_histories::the_worker_asks_for_counts_only_when_needed  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::a_lost_reply_leaves_two_halves_to_ask_about    ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model  ok
