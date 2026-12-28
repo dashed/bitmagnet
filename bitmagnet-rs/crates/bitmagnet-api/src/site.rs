@@ -4,7 +4,7 @@
 mod tests;
 
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -21,6 +21,10 @@ pub(crate) struct ReactSettings {
     #[arg(long, env = "BITMAGNET_API_REACT_DIR")]
     react_dir: Option<PathBuf>,
 
+    /// Select JSON for every operation. Requires --react-dir and an empty operation list.
+    #[arg(long, env = "BITMAGNET_API_REACT_JSON")]
+    react_json: bool,
+
     /// Comma-separated operations to ask over JSON. The rest stay with Go. Only used with --react-dir.
     #[arg(long, env = "WEBUI_JSON_OPERATIONS", default_value = "")]
     webui_json_operations: OsString,
@@ -29,11 +33,27 @@ pub(crate) struct ReactSettings {
 impl ReactSettings {
     pub(crate) async fn routes(&self, start: &Start) -> Result<Option<Router>> {
         let Some(dir) = self.react_dir.clone() else {
+            ensure!(
+                !self.react_json,
+                "React JSON requires BITMAGNET_API_REACT_DIR"
+            );
             return Ok(None);
         };
         let list = self.webui_json_operations.clone();
+        let json = self.react_json;
+        ensure!(
+            !json || list.is_empty(),
+            "React JSON cannot be combined with WEBUI_JSON_OPERATIONS"
+        );
         let routes = start
-            .blocking(move || load(&dir, &list))
+            .blocking(move || {
+                let page = if json {
+                    ReactPage::Json
+                } else {
+                    ReactPage::WithGo(list.to_str().context("React operations must be UTF-8")?)
+                };
+                load(&dir, page)
+            })
             .await
             .context("could not load the React build")?;
         Ok(Some(routes))
@@ -44,8 +64,7 @@ impl ReactSettings {
 const MAX_FILES: usize = 256;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 
-fn load(root: &Path, list: &OsStr) -> Result<Router> {
-    let list = list.to_str().context("React operations must be UTF-8")?;
+fn load(root: &Path, page: ReactPage<'_>) -> Result<Router> {
     ensure!(root.symlink_metadata()?.is_dir(), "expected a directory");
     for entry in fs::read_dir(root)? {
         let name = entry?.file_name();
@@ -94,5 +113,5 @@ fn load(root: &Path, list: &OsStr) -> Result<Router> {
             && files.keys().any(|name| name.ends_with(".css")),
         "expected the built React scripts and styles"
     );
-    ReactPage::WithGo(list).routes(files)
+    page.routes(files)
 }
