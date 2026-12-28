@@ -656,6 +656,29 @@ needs = ["[#225](https://github.com/dashed/bitmagnet/issues/225)", "[#235](https
 '\bStagePlaces \{' = ["bitmagnet-dht-crawler/src/stage_places.rs"]
 
 [[guarantee]]
+id = "triage-row"
+part = "DHT crawler"
+promise = "For one admitted hash, ask peers for missing torrent or file data, scrape missing or stale counts and keep complete current data. Counts at the cutoff are current"
+owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [5]
+evidence = ["harness bitmagnet_dht_crawler::info_hash_triage::proofs::each_row_has_the_right_route"]
+planted = ["kani_controls.py"]
+state = "A missing row, missing file details, unknown file count or omitted list that now fits requires get-peers. Otherwise a missing count requires a scrape. With both counts present, consult the clock and scrape if the timestamp is absent or older than the limit."
+controls = "Seven changes skip a missing row, lose a list exactly at the limit, confuse an unknown count with missing file data, accept just one count, refresh on equality, read the clock too early or route missing counts to get-peers."
+bounds = "One optional row, all four file states, optional counts, every u64 file limit, signed i64 timestamps in microseconds and every normalized Duration in seconds and nanoseconds. The unwind bound is three."
+bypasses = "This assumes an eligible hash with the final row chosen for that identity. The comparison uses the supplied clock value. The worker must still call this decision and send each accepted request to its chosen queue."
+missing = "A decision terminates with one need or none. It cannot guarantee delivery, database accuracy, filter behavior or progress when a dependency stops responding. [#226](https://github.com/dashed/bitmagnet/issues/226) covers the surrounding batch."
+change = "Use the same file and age policy for the worker and the proof, with a clock read only for complete counts."
+technique = "Kani compares the need, route and clock access with independent predicates on the row. The elapsed time uses microseconds. The Lean theorems elapsed_microseconds and duration_parts justify the conversion from nanoseconds on this grid."
+accept = "Reach all six needs, the current case and both reasons for a stale timestamp. Require all seven changes to fail at their named assertions."
+priority = "P1"
+target = 5
+needs = ["crawler-stages"]
+[guarantee.states]
+"harness bitmagnet_dht_crawler::info_hash_triage::proofs::each_row_has_the_right_route" = "The exact missing information determines the next route or ends triage for this row. Only a row with file data and both counts needs the clock."
+
+[[guarantee]]
 id = "hash-rests"
 part = "DHT crawler"
 promise = "A hash rests only after a lookup that did not get its torrent, never for longer than six hours, and changes nothing for another hash, unless that one has to make room"
