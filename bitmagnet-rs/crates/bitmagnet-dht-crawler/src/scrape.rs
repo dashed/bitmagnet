@@ -6,7 +6,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::{future::ready, net::SocketAddr};
 
-use bitmagnet_dht::queue::{self, QueueInput, WayBack};
+use bitmagnet_dht::queue::{self, WayBack};
 use bitmagnet_dht::{
     DhtDiscoverySender, DhtInfoHashTriageRequest, DhtRuntimeClient, DhtScrapeReceiver,
     GetPeersScrapeResult, KTable, ScrapeBloomFilter,
@@ -18,8 +18,8 @@ use bitmagnet_node_answers::{after_scrape, Becomes, Ends, Found, NoCounts};
 use crate::node_query::{BoxFuture, NodeQuery, NodeQueryCounts, Probes, Question};
 use crate::search::Search;
 use crate::stage::{
-    self, as_usize, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed, Held, Rest,
-    Singles, Stage,
+    self, as_usize, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed, Handoff, Held,
+    NextQueue, Rest, Singles, Stage,
 };
 use crate::{DhtPersistSourceInput, DhtPersistSourceRequest};
 
@@ -370,7 +370,7 @@ impl DhtScrapeWorkerCore {
                 counts: Arc::clone(&self.stats.nodes),
                 probes,
             },
-            persist_source: self.persist_source.clone().sent_by(),
+            persist_source: NextQueue::new(self.persist_source.clone()),
             before_hand_on,
             peer_values_ignored: Arc::clone(&self.stats.peer_values_ignored),
         };
@@ -398,7 +398,7 @@ impl DhtScrapeWorkerCore {
 
 struct ScrapeStage {
     node: NodeQuery<queue::Scrape, GetPeersScrapeResult>,
-    persist_source: QueueInput<queue::PersistSource, DhtPersistSourceRequest, queue::Scrape>,
+    persist_source: NextQueue<queue::PersistSource, DhtPersistSourceRequest, queue::Scrape>,
     before_hand_on: Option<BeforeHandOn>,
     peer_values_ignored: Arc<Counter>,
 }
@@ -453,11 +453,11 @@ impl Stage for ScrapeStage {
         Rest::GoOn(found)
     }
 
-    async fn hand_on(&self, request: Self::Found) -> Handed<Self::At> {
+    async fn hand_on(&self, request: Self::Found, send: Handoff<'_, Self::At>) -> Handed<Self::At> {
         if let Some(before) = &self.before_hand_on {
             before(request.clone()).await;
         }
-        Handed::to(&self.persist_source, request).await
+        send.to(&self.persist_source, request).await
     }
 }
 
@@ -877,6 +877,11 @@ mod tests {
             .await
         });
         yield_until(|| stats.snapshot().recursive_nodes_queued == 1).await;
+        assert_eq!(
+            persist_receiver.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty),
+            "a result went forward while its nodes were still on the way back"
+        );
         tokio::time::advance(RECURSIVE_FANOUT_TIMEOUT).await;
         assert_eq!(run.await.unwrap(), DhtScrapeWorkerExit::InputClosed);
         assert_eq!(discovery_receiver.recv().await, Some(node(1)));
@@ -893,6 +898,11 @@ mod tests {
                 seeders_bloom: ScrapeBloomFilter::EMPTY,
                 peers_bloom: ScrapeBloomFilter::EMPTY,
             })
+        );
+        assert_eq!(
+            persist_receiver.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected),
+            "one answer must go forward exactly once"
         );
     }
 

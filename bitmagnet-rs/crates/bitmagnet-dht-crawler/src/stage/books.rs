@@ -17,7 +17,7 @@ use bitmagnet_dht::queue::QueueLength;
 use bitmagnet_stage_ledger::{Counts, Ending, Entry, Ledger, Next};
 use tokio::time::Instant;
 
-use super::{as_u64, as_usize, Reason, Stage};
+use super::{as_u64, as_usize, Handoff, Reason, Stage};
 
 /// The places of a stage, each for one batch at work, and what they do.
 ///
@@ -360,11 +360,15 @@ impl<S: Stage> Held<S> {
         self.step(Ledger::only_hands_on);
     }
 
+    fn handoff(&mut self) -> Handoff<'_, S::At> {
+        Handoff(PhantomData)
+    }
+
     /// Hands on its results, one after the other.
     pub(super) async fn hand_on(&mut self, stage: &S) {
         self.only_hands_on();
         while let Some(result) = self.waiting.pop_front() {
-            let how = stage.hand_on(result).await.how();
+            let how = stage.hand_on(result, self.handoff()).await.how();
             let was_there = self.step(|ledger, entry| ledger.hand_on(entry, how));
             debug_assert_eq!(was_there, Some(true), "no result was waiting");
         }

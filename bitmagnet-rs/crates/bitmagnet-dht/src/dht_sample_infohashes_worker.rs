@@ -10,6 +10,7 @@ use tokio::task::{JoinError, JoinSet};
 
 use crate::dht_discovered_node_scheduler::DhtDiscoveredNodeSampleInfoHashesWork;
 use crate::dht_runtime::DhtQuestionOutcome;
+use crate::queue::{Maintenance, QueueInput, Triage};
 use crate::{
     DhtAsked, DhtCrawlerTarget, DhtDiscoveredNodeSampleInfoHashesReceiver, DhtDiscoveryOffer,
     DhtDiscoverySender, DhtInfoHashTriageInput, DhtInfoHashTriageRequest, DhtRuntimeClient,
@@ -291,10 +292,12 @@ impl DhtSampleInfoHashesWorker {
     }
 }
 
+type FromMaintenance = QueueInput<Triage, DhtInfoHashTriageRequest, Maintenance>;
+
 struct DhtSampleInfoHashesWorkerCore {
     input: DhtDiscoveredNodeSampleInfoHashesReceiver,
     table: KTable,
-    triage: DhtInfoHashTriageInput,
+    triage: FromMaintenance,
     discovery: DhtDiscoverySender,
     max_inflight: NonZeroUsize,
     tasks: JoinSet<()>,
@@ -316,7 +319,7 @@ impl DhtSampleInfoHashesWorkerCore {
         Self {
             input,
             table,
-            triage,
+            triage: triage.sent_by(),
             discovery,
             max_inflight,
             tasks: JoinSet::new(),
@@ -583,7 +586,7 @@ impl Drop for RecursiveFanoutGuard {
 async fn finish_sample_work<T, Q, QF, G, N, FD, BT, BR>(
     work: DhtDiscoveredNodeSampleInfoHashesWork,
     table: &KTable,
-    triage: &DhtInfoHashTriageInput,
+    triage: &FromMaintenance,
     discovery: &DhtDiscoverySender,
     stats: &DhtSampleInfoHashesWorkerStatsHandle,
     abandoned_triage_hashes: Arc<AtomicUsize>,
@@ -670,6 +673,7 @@ async fn finish_sample_work<T, Q, QF, G, N, FD, BT, BR>(
     };
     for (index, request) in novel.into_iter().enumerate() {
         before_triage_send(index, &request);
+        #[expect(clippy::disallowed_methods, reason = "the first queue, from sampling")]
         if triage.send(request).await.is_err() {
             triage_guard.receiver_closed();
             break;
@@ -1168,6 +1172,7 @@ mod tests {
         let (discovery, _discovery_receiver) = dht_discovery_channel(NonZeroUsize::MIN);
         let stats = DhtSampleInfoHashesWorkerStatsHandle::default();
 
+        let triage = triage.sent_by();
         finish_sample_work(
             DhtDiscoveredNodeSampleInfoHashesWork::Discovered(advertised),
             &table,
@@ -1216,6 +1221,7 @@ mod tests {
         let (discovery, _discovery_receiver) = dht_discovery_channel(NonZeroUsize::MIN);
         let stats = DhtSampleInfoHashesWorkerStatsHandle::default();
 
+        let triage = triage.sent_by();
         finish_sample_work(
             DhtDiscoveredNodeSampleInfoHashesWork::Discovered(busy),
             &table,
@@ -1282,6 +1288,7 @@ mod tests {
             let answer = response(sample.clone(), [], 1_000, 60);
             let asked = Arc::new(AtomicUsize::new(0));
             let asks = Arc::clone(&asked);
+            let triage = triage.sent_by();
             finish_sample_work(
                 DhtDiscoveredNodeSampleInfoHashesWork::Retained(handle.clone()),
                 &table,
@@ -1342,6 +1349,7 @@ mod tests {
         let dedup_order_clone = Arc::clone(&dedup_order);
         let put_table = table.clone();
         let deadline_calls_clone = Arc::clone(&deadline_calls);
+        let triage = triage.sent_by();
         finish_sample_work(
             DhtDiscoveredNodeSampleInfoHashesWork::Retained(handle.clone()),
             &table,
@@ -1437,6 +1445,7 @@ mod tests {
         let deadline_calls = Arc::new(AtomicUsize::new(0));
         let deadline_calls_clone = Arc::clone(&deadline_calls);
 
+        let triage = triage.sent_by();
         finish_sample_work(
             DhtDiscoveredNodeSampleInfoHashesWork::Retained(handle.clone()),
             &table,
@@ -1500,6 +1509,7 @@ mod tests {
         let (discovery, mut discovery_receiver) = dht_discovery_channel(NonZeroUsize::MIN);
         let stats = DhtSampleInfoHashesWorkerStatsHandle::default();
 
+        let triage = triage.sent_by();
         finish_sample_work(
             DhtDiscoveredNodeSampleInfoHashesWork::Retained(handle),
             &table,
@@ -1543,6 +1553,7 @@ mod tests {
         drop(discovery_receiver);
         let stats = DhtSampleInfoHashesWorkerStatsHandle::default();
 
+        let triage = triage.sent_by();
         finish_sample_work(
             DhtDiscoveredNodeSampleInfoHashesWork::Retained(handle),
             &table,
@@ -1587,6 +1598,7 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         let deadline_calls = Arc::new(AtomicUsize::new(0));
         let deadline_calls_clone = Arc::clone(&deadline_calls);
+        let triage = triage.sent_by();
         let future = finish_sample_work(
             DhtDiscoveredNodeSampleInfoHashesWork::Retained(handle),
             &table,
@@ -1643,6 +1655,7 @@ mod tests {
         drop(input);
         let (triage, mut triage_receiver) = dht_info_hash_triage_channel(NonZeroUsize::MIN);
         let (discovery, _discovery_receiver) = dht_discovery_channel(NonZeroUsize::MIN);
+        let root = triage.clone();
         let (mut core, stats) = core(receiver, table, triage, discovery, 1);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let (blocked_tx, blocked_rx) = oneshot::channel();
@@ -1681,7 +1694,22 @@ mod tests {
                 recursive_nodes_dropped: 0,
             }
         );
-        assert!(triage_receiver.recv().await.is_some());
+        assert_eq!(
+            triage_receiver.try_recv().unwrap(),
+            DhtInfoHashTriageRequest {
+                info_hash: id(50),
+                source_node_addr: node(9, 1009).addr,
+            }
+        );
+        assert_eq!(
+            triage_receiver.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        );
+        drop(root);
+        assert_eq!(
+            triage_receiver.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        );
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.triage_queued, 1);
         assert_eq!(snapshot.shutdown_triage_hashes_dropped, 1);

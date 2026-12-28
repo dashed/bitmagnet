@@ -357,7 +357,7 @@ For one answer, a successful offer counts one node and keeps just the rest. A de
 
 The stages never wait for each other in a circle, and a node on its way back waits for a second at most.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/queue.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/queue.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage/books.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** Semguard's rule [`crawler-queues`](../../../bitmagnet-rs/.semguard/rules/crawler-queues.dl); `\bmpsc::channel\(` only in `bitmagnet-dht/src/queue.rs`, `bitmagnet-dht/src/dht_discovery.rs`, `bitmagnet-dht/src/dht_discovered_node_scheduler.rs`, `bitmagnet-dht/src/dht_concurrent_supervisor.rs`, `bitmagnet-filesearch/src/engine/duck.rs`, `bitmagnet-importer/src/main.rs`, `bitmagnet-api/src/import.rs`; `\bHandedOn::Refused\b` only in `bitmagnet-dht-crawler/src/stage.rs`, `bitmagnet-stage-ledger/src/lib.rs`
 - **Ways around it:** none known
@@ -367,7 +367,7 @@ The stages never wait for each other in a circle, and a node on its way back wai
 - **Runs too, and counts for no level:** `generated crawler_histories`, `generated crawler_histories::*`
 - **Refused:** L2: 18 in the same campaigns; L3: 8 in the same campaigns
 - **Bounds:** The proof covers only the declared forward queues. The deadline on ways back, the maintenance scheduler, other waits such as locks and the use of senders by the stages are outside it.
-- **Missing:** Enforce that a stage hands on only after its work, with no sender retained from before the choice of stage. The proof of rising ranks leaves the deadlines and scheduling of returns open.
+- **Missing:** Clippy flags sends outside the sampler and the stage handoff. A sender kept alive without sending can still delay closure. The forward proof leaves return deadlines and scheduling open.
 - **Architecture:** Done: one type for all queues between the stages.
 - **Way to L5:** Lean induction on forward paths, instantiated from QUEUES and Position::rank.
 - **Done when:** A queue that leads backwards does not compile, and no stage has a channel of its own.

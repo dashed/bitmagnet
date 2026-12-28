@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bitmagnet_dht::queue::{self, QueueInput};
+use bitmagnet_dht::queue;
 use bitmagnet_dht::{DhtInfoHashTriageRequest, DhtScrapeInput, Id20};
 use bitmagnet_save_plan::Lookup;
 
@@ -27,7 +27,7 @@ use crate::questions::{DhtLookupError, Questions};
 use crate::routes::{DhtPersistTorrentReceiver, DhtPersistTorrentRequest};
 use crate::stage::{
     self, as_usize, reasons, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed,
-    Held, Rest, Stage,
+    Handoff, Held, NextQueue, Rest, Stage,
 };
 
 /// Maximum raw requests in one production torrent-persistence batch.
@@ -296,7 +296,7 @@ impl DhtPersistTorrentWorker {
         };
         stats.items.begin(NonZeroUsize::MIN, config.batch_limit);
         let stage = SaveTorrentStage {
-            scrape: scrape.sent_by(),
+            scrape: NextQueue::new(scrape),
             other_names,
             lookup,
             lookup_chunk_limit: config.lookup_chunk_limit,
@@ -351,7 +351,7 @@ impl DhtPersistTorrentWorker {
 }
 
 struct SaveTorrentStage {
-    scrape: QueueInput<queue::Scrape, DhtInfoHashTriageRequest, queue::PersistTorrent>,
+    scrape: NextQueue<queue::Scrape, DhtInfoHashTriageRequest, queue::PersistTorrent>,
     other_names: DhtOtherNameBlocker,
     lookup: Arc<dyn DhtTorrentV2Lookup>,
     lookup_chunk_limit: NonZeroUsize,
@@ -395,8 +395,8 @@ impl Stage for SaveTorrentStage {
         rest
     }
 
-    async fn hand_on(&self, found: Self::Found) -> Handed<Self::At> {
-        Handed::to(&self.scrape, found).await
+    async fn hand_on(&self, found: Self::Found, send: Handoff<'_, Self::At>) -> Handed<Self::At> {
+        send.to(&self.scrape, found).await
     }
 }
 
