@@ -116,19 +116,18 @@ fn two_scrapes_keep_their_own_counts() {
 
 fn compare(lean: &Definition, models: &Models, history: &History) -> Result<Seen, Refusal> {
     let (run, events) = observed(history)?;
-    for (index, line) in run.lines.iter().enumerate() {
-        let step: Value = serde_json::from_str(line).expect("a recorded step");
-        if !accepts(lean, false, &step["state"]) {
-            return Err(Refusal::new(
-                "one stage spent more than it took",
-                format!("{index}: {step}"),
-            ));
-        }
+    let mut states = Vec::with_capacity(run.lines.len() + 1);
+    for line in &run.lines {
+        let mut step: Value = serde_json::from_str(line).expect("a recorded step");
+        states.push(step["state"].take());
     }
-
     let mut end = run.crawler.state();
-    if run.crawler.exit.is_none() || !accepts(lean, true, &end) {
-        return Err(Refusal::new("work left at exit", end));
+    states.push(end.clone());
+    if run.crawler.exit.is_none() || !accepts(lean, true, &Value::Array(states)) {
+        return Err(Refusal::new(
+            "inconsistent stage history",
+            run.lines.join("\n"),
+        ));
     }
     let stats = run.crawler.snapshot();
     let accounted = sources(&events, &run.crawler.offered, &stats);
@@ -137,6 +136,7 @@ fn compare(lean: &Definition, models: &Models, history: &History) -> Result<Seen
     let mut seen = Seen::nothing();
     let saved = stats.persist_source.sources_persisted > 0;
     if saved {
+        let earlier = end.clone();
         // With one fewer saved source, the last stage still owes one exit.
         // Booking that exit at GetPeers restores the aggregate, but the
         // earlier stage has already handed that occurrence on.
@@ -145,6 +145,15 @@ fn compare(lean: &Definition, models: &Models, history: &History) -> Result<Seen
         source[1] = json!(source[1].as_u64().unwrap() - 1);
         if accepts(lean, true, &end) {
             return Err(Refusal::new("a missing exit went unnoticed", end));
+        }
+        // Calling that same source a drop instead is consistent in
+        // isolation. A previous read has already counted it as saved.
+        let mut changed = end.clone();
+        let drops = changed["dropped"].as_array_mut().unwrap();
+        let lost = drops.iter_mut().find(|p| p[0] == "SaveSource").unwrap();
+        lost[1] = json!(lost[1].as_u64().unwrap() + 1);
+        if !accepts(lean, true, &changed) || accepts(lean, true, &json!([earlier, changed])) {
+            return Err(Refusal::new("a saved source changed to a drop", changed));
         }
         let exits = end["ended"].as_array_mut().unwrap();
         let peers = exits.iter_mut().find(|p| p[0] == "NoPeers").unwrap();

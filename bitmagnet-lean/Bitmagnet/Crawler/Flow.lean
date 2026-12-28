@@ -66,4 +66,128 @@ theorem counted (drained : Bool) (offered : Nat) (stages : List Stage)
     have empty := total.2 done
     omega
 
+/-!
+## A closed sequence of observations
+
+Count one move when a stage takes an occurrence and one when it hands it
+on or records its exit. An interrupted queued item does both at once.
+The wait for an answer or for room on the way back makes no move.
+-/
+
+def Stage.moves (s : Stage) : Nat := s.taken + s.passed + s.left
+
+/-- Moves still to make or skipped by leaving here. A queued occurrence
+also needs its take. Each further stage would take and dispose of it. -/
+def Stage.unused (s : Stage) (after : Nat) : Nat :=
+  (s.received - s.taken) + s.inside + 2 * after * (s.inside + s.left)
+
+private theorem Stage.budget (s : Stage) (after : Nat) (fits : s.fits false = true) :
+    s.moves + s.unused after + 2 * after * s.passed = (2 * after + 2) * s.received := by
+  simp only [Stage.fits, decide_eq_true_eq] at fits
+  have split : s.inside + s.left + s.passed = s.received := by
+    unfold Stage.inside
+    omega
+  have cost := congrArg (fun n => 2 * after * n) split
+  simp only [Nat.mul_add] at cost
+  simp only [moves, unused, Nat.mul_add, Nat.add_mul]
+  omega
+
+structure Pipeline where
+  triage : Stage
+  peers : Stage
+  metadata : Stage
+  torrent : Stage
+  scrape : Stage
+  source : Stage
+  direct : Nat
+
+namespace Pipeline
+
+def stages (p : Pipeline) := [p.triage, p.peers, p.metadata, p.torrent, p.scrape, p.source]
+
+def valid (p : Pipeline) (drained : Bool) : Bool :=
+  accepts drained p.triage.received p.stages && decide (
+    p.triage.passed = p.peers.received + p.direct ∧
+    p.peers.passed = p.metadata.received ∧ p.metadata.passed = p.torrent.received ∧
+    p.torrent.passed + p.direct = p.scrape.received ∧
+    p.scrape.passed = p.source.received ∧ p.source.passed = 0)
+
+def moves (p : Pipeline) : Nat := (p.stages.map Stage.moves).sum
+
+def unused (p : Pipeline) : Nat :=
+  p.triage.unused 5 + p.peers.unused 4 + p.metadata.unused 3 + p.torrent.unused 2 +
+    p.scrape.unused 1 + p.source.unused 0
+
+/-- A direct scrape skips three stages. Repeated inputs are separate
+occurrences, including those that leave immediately at triage. -/
+theorem budget (p : Pipeline) (ok : p.valid false = true) :
+    p.moves + 6 * p.direct + p.unused = 12 * p.triage.received := by
+  simp only [valid, accepts, Bool.and_eq_true, decide_eq_true_eq] at ok
+  have fits := List.all_eq_true.mp ok.1.1
+  have t := p.triage.budget 5 (fits _ (by simp [stages]))
+  have g := p.peers.budget 4 (fits _ (by simp [stages]))
+  have m := p.metadata.budget 3 (fits _ (by simp [stages]))
+  have w := p.torrent.budget 2 (fits _ (by simp [stages]))
+  have s := p.scrape.budget 1 (fits _ (by simp [stages]))
+  have e := p.source.budget 0 (fits _ (by simp [stages]))
+  simp only [moves, stages, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil, unused]
+  omega
+
+private def extendsStage (a b : Stage) : Bool := decide (
+  a.received ≤ b.received ∧ a.taken ≤ b.taken ∧ a.passed ≤ b.passed ∧
+  a.ended ≤ b.ended ∧ a.dropped ≤ b.dropped ∧ a.unsure ≤ b.unsure)
+
+/-- A current request can go away. Cumulative dispositions cannot.
+Check each route into Scrape separately even when their sum grows. -/
+def follows (a b : Pipeline) : Bool :=
+  decide (a.direct ≤ b.direct) && (a.stages.zipWith extendsStage b.stages).all id
+
+private theorem ordered (a b : Pipeline) (checked : a.follows b = true) : a.moves ≤ b.moves := by
+  simp [follows, stages, extendsStage] at checked
+  simp [moves, stages, Stage.moves, Stage.left]
+  omega
+
+/-- Once intake has closed, assume an occupied pipeline eventually
+takes, hands on or terminates some occurrence. There may be arbitrarily
+many unchanged observations in between. This is a fairness assumption
+on the workers and their environment, including the stop deadline. -/
+theorem drains (p : Nat → Pipeline) (inputs : Nat)
+    (closed : ∀ i, (p i).triage.received = inputs)
+    (validSteps : ∀ i, (p i).valid false = true)
+    (inOrder : ∀ i, (p i).follows (p (i+1)) = true)
+    (fair : ∀ i, 0 < ((p i).stages.map Stage.inside).sum →
+      ∃ j, i < j ∧ (p i).moves < (p j).moves) :
+    ∃ t, ∀ i, t ≤ i → ((p i).stages.map Stage.inside).sum = 0 ∧
+      inputs = ((p i).stages.map Stage.left).sum := by
+  have maximum (bound : Nat) (upper : ∀ i, (p i).moves ≤ bound) :
+      ∃ t, ∀ j, (p j).moves ≤ (p t).moves := by
+    induction bound with
+    | zero => exact ⟨0, fun j => Nat.le_trans (upper j) (Nat.zero_le _)⟩
+    | succ k ih =>
+      by_cases h : ∃ t, (p t).moves = k+1
+      · obtain ⟨t, ht⟩ := h
+        exact ⟨t, fun j => ht.symm ▸ upper j⟩
+      exact ih fun i => Nat.le_of_lt_succ (Nat.lt_of_le_of_ne (upper i) (fun e => h ⟨i, e⟩))
+  obtain ⟨t, maximal⟩ := maximum (12 * inputs) fun i => by
+    have eq := budget (p i) (validSteps i)
+    rw [closed i] at eq
+    omega
+  refine ⟨t, fun i later => ?_⟩
+  have reached : (p t).moves ≤ (p i).moves := by
+    induction later with
+    | refl => exact Nat.le_refl _
+    | step _ ih => exact Nat.le_trans ih (ordered _ _ (inOrder _))
+  have done : ((p i).stages.map Stage.inside).sum = 0 := by
+    apply Nat.eq_zero_of_not_pos
+    intro live
+    obtain ⟨j, _, step⟩ := fair i live
+    exact (Nat.not_lt_of_ge (Nat.le_trans (maximal j) reached)) step
+  have check := validSteps i
+  simp only [valid, Bool.and_eq_true] at check
+  have accounted := (counted _ _ _ check.1).1
+  rw [done, Nat.zero_add, closed i] at accounted
+  exact ⟨done, accounted⟩
+
+end Pipeline
+
 end Bitmagnet.Crawler.Flow

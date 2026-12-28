@@ -2385,6 +2385,8 @@ tool lean        4.36.0
 
 # Each theorem of bitmagnet-lean that is not private, with the axioms that its proof rests on. These
 # three are the usual ones of Lean. Any other fails the job, also with a line here.
+theorem Bitmagnet.Crawler.Flow.Pipeline.budget                                  Quot.sound, propext
+theorem Bitmagnet.Crawler.Flow.Pipeline.drains                                  Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Crawler.Flow.counted                                          Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Crawler.Queues.no_circle                                       Quot.sound, propext
 theorem Bitmagnet.Crawler.Queues.rises                                           Quot.sound, propext
