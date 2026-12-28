@@ -30,6 +30,7 @@ jobs:
           fetch-depth: 2
       - run: .github/limits.py
       - run: .github/go_tests.py
+      - run: python3 .github/publish_test.py
       - run: .github/changed.py controls
       - run: .github/verified.py controls
       - id: changes
