@@ -18,6 +18,7 @@ code does the same on the inputs that it tried. Where nothing compares the two, 
 | Two jobs due together                    | [`Competing.lean`](Bitmagnet/Queue/Competing.lean)                                                           | the first Rust lock beside Go or alone in `job_parity::handoff::competition`                           | [`Conformance/Competing.lean`](Conformance/Competing.lean) on the recorded polls                                              |
 | A torrent is written only as it was read | [`Bitmagnet/Blocking/Versions.lean`](Bitmagnet/Blocking/Versions.lean)                                       | `hold_unchanged` in `versions.rs` of `bitmagnet-blocking`, beside any other transactions               | [`Conformance/Versions.lean`](Conformance/Versions.lean) beside `versions/beside_lean.rs`, step by step                       |
 | When the crawler asks for new counts     | [`Rescrape.lean`](Bitmagnet/Crawler/Rescrape.lean)                                                           | The crawler's command and `info_hash_triage.rs`                                                        | [`Conformance/Rescrape.lean`](Conformance/Rescrape.lean) beside `rescrape_histories.rs`                                       |
+| Paths through forward crawler queues     | [`Queues.lean`](Bitmagnet/Crawler/Queues.lean)                                                               | `QUEUES` and `Position::rank` in `bitmagnet-dht`                                                       | `stage::tests::forward_queue_histories_have_no_circle` in `bitmagnet-dht-crawler`                                             |
 
 ## Running it
 
@@ -78,6 +79,23 @@ theorem has no line or a line has no theorem. It also fails, whatever the list s
 `propext`, `Classical.choice` and `Quot.sound`, so on `sorry` and `native_decide`, and on a definition for which
 the compiler is told to run other code. The list has the names, not the statements: a theorem that got weaker
 under its old name shows only in the diff.
+
+## Paths through forward crawler queues
+
+Each stage has a rank. Following any nonempty path of forward queues raises it, by induction
+on the path. So no such path can end where it began. The test passes Lean each pair of
+endpoints from Rust's compiled `QUEUES`, each endpoint with its position number and rank.
+Lean checks the premise for this entire list and applies the theorem to it.
+
+With Lean on the path, from `bitmagnet-rs`, run
+
+```sh
+cargo test -p bitmagnet-dht-crawler --lib stage::tests::forward_queue_histories_have_no_circle -- --ignored --exact
+```
+
+This assumes that waits between stages follow that list. Nodes on their way back to
+maintenance have a separate deadline. The proof leaves that deadline, scheduling,
+other kinds of waits and channels inside maintenance to other checks.
 
 ## When the crawler asks for new counts
 
