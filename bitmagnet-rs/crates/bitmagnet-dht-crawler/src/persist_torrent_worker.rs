@@ -656,6 +656,7 @@ mod tests {
         /// For how long nothing could be saved, just before the time was up.
         not_saving_for: Option<Duration>,
         scrapes: Vec<Id20>,
+        suppliers: Vec<SocketAddr>,
     }
 
     /// Has a stage work on the requests, in batches of this size and with lookups of up to two
@@ -705,9 +706,11 @@ mod tests {
             stats: stats.snapshot(),
             not_saving_for,
             scrapes: Vec::new(),
+            suppliers: Vec::new(),
         };
         while let Ok(scrape) = scrapes.try_recv() {
             end.scrapes.push(scrape.info_hash);
+            end.suppliers.push(scrape.source_node_addr);
         }
         end
     }
@@ -1563,5 +1566,237 @@ mod tests {
         assert_eq!(config.batch_interval, Duration::from_secs(60));
         assert_eq!(config.lookup_chunk_limit.get(), 1_000);
         assert_eq!(config.plan_config, DhtTorrentPlanConfig::default());
+    }
+
+    mod histories {
+        //! Read the scrape receiver after the real worker has processed a batch.
+        //! Each scripted success reports the saved part with blocked rows removed.
+        //! A request without a projected row travels with the first confirmed part.
+        //! All others wait for confirmation of their own key. The first supplier wins.
+        use super::{
+            assert_each_is_counted_once, run, v1_request, Answer, Breaks, Busy, Database,
+            DhtPersistTorrentWorkerExit, Fails, Gives, Id20, TooMuch, Unheard,
+        };
+
+        use std::ops::ControlFlow;
+
+        use crate::lean_program::{assert_agreed, config};
+        use bitmagnet_campaign::prelude::*;
+        use bitmagnet_campaign::{Refusal, Seen};
+
+        #[derive(Clone, Debug)]
+        struct Scenario {
+            offered: Vec<u8>,
+            projected: u8,
+            barred: u8,
+            replies: Vec<u8>,
+        }
+
+        fn history(g: &mut Source) -> Scenario {
+            Scenario {
+                offered: g.draw(&gens::vec(gens::int(0..=5u8)).len(1..=8)),
+                projected: g.draw(&gens::int(0..=63u8)),
+                barred: g.draw(&gens::int(0..=63u8)),
+                replies: g.draw(&gens::vec(gens::int(0..=5u8)).len(0..=9)),
+            }
+        }
+
+        fn shrink(
+            h: &Scenario,
+            visit: &mut dyn FnMut(Scenario) -> ControlFlow<()>,
+        ) -> ControlFlow<()> {
+            for i in 0..h.replies.len() {
+                let mut v = h.clone();
+                v.replies.remove(i);
+                visit(v)?;
+            }
+            if h.offered.len() > 1 {
+                for i in 0..h.offered.len() {
+                    let mut v = h.clone();
+                    v.offered.remove(i);
+                    visit(v)?;
+                }
+            }
+            for i in 0..6 {
+                let bit = 1 << i;
+                if h.barred & bit != 0 {
+                    visit(Scenario {
+                        barred: h.barred - bit,
+                        ..h.clone()
+                    })?;
+                }
+                if h.projected & bit != 0 {
+                    visit(Scenario {
+                        projected: h.projected - bit,
+                        ..h.clone()
+                    })?;
+                }
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn answer(i: u8) -> Answer<()> {
+            match i {
+                0 => Gives(()),
+                1 => Unheard,
+                2 => Fails("rejected"),
+                3 => TooMuch,
+                4 => Busy,
+                5 => Breaks,
+                _ => unreachable!(),
+            }
+        }
+
+        fn compare(h: Scenario) -> Result<Seen, Refusal> {
+            let mut keys = std::collections::BTreeSet::new();
+            let mut first = Vec::new();
+            let mut blocked = Vec::new();
+            let mut batch = Vec::with_capacity(h.offered.len());
+            let mut expected_first_write = Vec::new();
+            for (slot, &key) in h.offered.iter().enumerate() {
+                let mut input = v1_request(key + 1);
+                let planned = h.projected & (1 << key) != 0;
+                if !planned {
+                    // Different metadata for this name gives it no row.
+                    input.info_hash = Id20::from([key; 20]);
+                }
+                let port = 10_000 + u16::try_from(slot).unwrap();
+                input.source_node_addr.set_port(port);
+                if keys.insert(input.info_hash) {
+                    first.push((input.info_hash, input.source_node_addr, planned));
+                    if planned {
+                        expected_first_write.push(input.info_hash);
+                        if h.barred & (1 << key) != 0 {
+                            blocked.push(input.info_hash);
+                        }
+                    }
+                }
+                batch.push(input);
+            }
+
+            // The desk answers any extra attempt with success.
+            let database =
+                Database::with_blocked(blocked.clone(), [], h.replies.iter().copied().map(answer));
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            let end = runtime.block_on(run(&database, batch, 10, Some(12)));
+            if end.exit != DhtPersistTorrentWorkerExit::InputClosed {
+                return Err(Refusal::new(
+                    "an answer did not finish the batch",
+                    format!("{:?}", end.exit),
+                ));
+            }
+            let written = database.written();
+            if written.first() != Some(&expected_first_write) {
+                return Err(Refusal::new(
+                    "the first write differs from the accepted names",
+                    format!("{h:?}"),
+                ));
+            }
+            let replies: Vec<_> = written
+                .iter()
+                .enumerate()
+                .map(|(i, part)| {
+                    let kind = h.replies.get(i).copied().unwrap_or(0);
+                    (kind == 0).then(|| {
+                        part.iter()
+                            .copied()
+                            .filter(|k| !blocked.contains(k))
+                            .collect::<Vec<Id20>>()
+                    })
+                })
+                .collect();
+            // Independently assign each original request its first qualifying reply,
+            // keeping the order of the input when several have the same reply.
+            let mut elected = Vec::new();
+            for (i, &(name, addr, planned)) in first.iter().enumerate() {
+                if let Some(at) = replies.iter().position(|answer| {
+                    answer
+                        .as_ref()
+                        .is_some_and(|saved| !planned || saved.contains(&name))
+                }) {
+                    elected.push((at, i, name, addr));
+                }
+            }
+            elected.sort_by_key(|r| (r.0, r.1));
+            if end.scrapes.len() != end.suppliers.len() {
+                return Err(Refusal::new("a scrape has no supplier", format!("{h:?}")));
+            }
+            let actual: Vec<_> = end
+                .scrapes
+                .iter()
+                .copied()
+                .zip(end.suppliers.iter().copied())
+                .collect();
+            let expected: Vec<_> = elected
+                .iter()
+                .map(|&(_, _, key, addr)| (key, addr))
+                .collect();
+            if actual != expected {
+                return Err(Refusal::new(
+                    "the queue differs from the first confirmed replies",
+                    format!("{actual:?}, expected {expected:?}"),
+                ));
+            }
+            assert_each_is_counted_once(end.stats);
+            assert_eq!(end.stats.scrape_sent, actual.len() as u64);
+            assert_eq!(
+                end.stats.writer_successes,
+                replies.iter().filter(|p| p.is_some()).count() as u64
+            );
+
+            let mut seen = Seen::nothing();
+            seen.mark(end.stats.planner_primary_dropped > 0, "a repeated primary");
+            seen.mark(end.stats.blocked_dropped > 0, "a blocked write");
+            seen.mark(end.stats.writer_halvings > 0, "a split part");
+            seen.mark(end.stats.writer_outcomes_unknown > 0, "an uncertain write");
+            seen.mark(end.stats.writer_rejections > 0, "a refused write");
+            seen.mark(
+                elected.iter().any(|e| !first[e.1].2),
+                "a request without a row",
+            );
+            seen.mark(
+                elected.iter().any(|e| e.0 > 0 && first[e.1].2),
+                "a later confirmation",
+            );
+            seen.mark(
+                elected.windows(2).any(|s| s[0].0 == s[1].0),
+                "a shared answer",
+            );
+
+            seen.mark(
+                elected.windows(2).any(|s| s[0].0 != s[1].0),
+                "two parts release scrapes",
+            );
+            Ok(seen)
+        }
+
+        #[test]
+        fn assigned_to_the_first_eligible_part() {
+            let generated = bitmagnet_campaign::run(
+                &config("crawler_scrapes", 384),
+                history.with_shrink(shrink),
+                compare,
+            );
+            assert_agreed(
+                &generated,
+                &[
+                    "a repeated primary",
+                    "a blocked write",
+                    "a split part",
+                    "an uncertain write",
+                    "a refused write",
+                    "a request without a row",
+                    "a later confirmation",
+                    "a shared answer",
+                    "two parts release scrapes",
+                ],
+            );
+            assert_eq!((generated.tests, generated.iterations), (384, 384));
+            assert!(!generated.stopped_by_budget && generated.discarded == 0);
+        }
     }
 }

@@ -2008,6 +2008,11 @@ generated shared_bloom_pages  passed 100 tests, seed 20261224
     reached a run over a border changes several parts
     reached a run over the end changes several parts
 
+generated crawler_scrapes  passed 384 tests, seed 20261224
+    reached a blocked write; a later confirmation; a refused write; a repeated primary
+    reached a request without a row; a shared answer; a split part; an uncertain write
+    reached two parts release scrapes
+
 generated crawler_drain  passed 96 tests, seed 20261224
     reached both pairs in doubt; clean signal; internal drain
     reached last source in doubt; one final unknown; saved half awaiting scrape
@@ -2078,6 +2083,7 @@ test bitmagnet_dht_crawler::info_hash_triage::tests::reply_histories::each_batch
 test bitmagnet_dht_crawler::info_hash_triage::tests::reply_histories::each_occurrence_has_one_destination_or_reason  ok
 test bitmagnet_dht_crawler::info_hash_triage::tests::reply_histories::repeated_answers_keep_the_first_request_and_last_row  ok
 test bitmagnet_dht_crawler::info_hash_triage::tests::rescrape_histories::the_worker_asks_for_counts_only_when_needed  ok
+test bitmagnet_dht_crawler::persist_torrent_worker::tests::histories::assigned_to_the_first_eligible_part  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::a_lost_reply_leaves_two_halves_to_ask_about    ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::drain::each_writer_accounts_for_its_batch_and_queue_at_a_stop  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::flow::every_stage_can_account_for_its_inputs  ok
@@ -2908,6 +2914,7 @@ harness bitmagnet_dht_crawler::info_hash_triage::batch::proofs::each_question_ke
 harness bitmagnet_dht_crawler::info_hash_triage::batch::proofs::the_first_request_survives_the_filter                       6 covers
 harness bitmagnet_dht_crawler::info_hash_triage::batch::proofs::each_key_gets_its_last_row_or_another_question              3 covers
 harness bitmagnet_dht_crawler::persist_source::proofs::each_source_has_one_reason_even_at_a_stop                          4 covers
+harness bitmagnet_dht_crawler::persist_torrent::proofs::only_confirmed_members_release_their_scrapes                      5 covers
 harness bitmagnet_dht_crawler::persist_torrent_worker::proofs::each_torrent_has_one_reason_even_at_a_stop                 4 covers
 harness bitmagnet_dht_crawler::pipeline_supervisor::exit_proofs::a_clean_exit_requires_a_complete_drain                     6 covers
 

@@ -40,6 +40,7 @@ PARSER = "bitmagnet-metainfo", "src/lib.rs", "proofs"
 VERIFIED = "bitmagnet-metainfo", "src/verified.rs", "verified::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
 SOURCE_END = "bitmagnet-dht-crawler", "src/persist_source.rs", "persist_source::proofs"
+TORRENT_SCRAPE = "bitmagnet-dht-crawler", "src/persist_torrent.rs", "persist_torrent::proofs"
 TORRENT_END = "bitmagnet-dht-crawler", "src/persist_torrent_worker.rs", "persist_torrent_worker::proofs"
 IN_DOUBT = "bitmagnet-dht-crawler", "src/batch_write.rs", "batch_write::proofs"
 BUDGET = "bitmagnet-dht-crawler", "src/budget.rs", "budget::proofs"
@@ -667,6 +668,18 @@ CONTROLS = {
          ("Answer::LeftOut => Self::WithoutTorrent,",
           "Answer::LeftOut => Self::Rejected,")),
     ],
+    TORRENT_SCRAPE: [
+        ("a planned scrape goes with the wrong key",
+         "only_confirmed_members_release_their_scrapes", "issue exactly the eligible requests",
+         ("confirmed(&it.request.info_hash)", "confirmed(&Id20::ZERO)")),
+        ("a scrape without a row must wait for one",
+         "only_confirmed_members_release_their_scrapes", "issue exactly the eligible requests",
+         ("!it.is_planned || confirmed(&it.request.info_hash)", "confirmed(&it.request.info_hash)")),
+        ("a released scrape waits in the batch for the next answer too",
+         "only_confirmed_members_release_their_scrapes", "retain exactly the requests still waiting",
+         (".extract_if(.., |it| !it.is_planned || confirmed(&it.request.info_hash))",
+          ".iter().filter(|it| !it.is_planned || confirmed(&it.request.info_hash))")),
+    ],
     TORRENT_END: [
         ("a torrent in doubt counts as saved",
          "each_torrent_has_one_reason_even_at_a_stop", "the reason for this item",
@@ -695,6 +708,10 @@ CONTROLS = {
          "a_part_has_one_end_and_keeps_the_last_error", "last error category kept",
          ("Ended::TooSlow(error) => (&mut self.too_slow, Err((Problem::TooSlow, error))),",
           "Ended::TooSlow(_) => (&mut self.too_slow, Err((Problem::TooSlow, SaveError::TooMuch(Box::new(std::fmt::Error))))),")),
+        ("an uncertain part always reports too much at once",
+         "a_part_has_one_end_and_keeps_the_last_error", "last error category kept",
+         ("Ended::Unknown(error) => (&mut self.unknown, Err((Problem::Unknown, error))),",
+          "Ended::Unknown(_) => (&mut self.unknown, Err((Problem::Unknown, SaveError::TooMuch(Box::new(std::fmt::Error))))),")),
         ("even a confirmed part is refused",
          "a_part_has_one_end_and_keeps_the_last_error", "only a confirmed part can yield a scrape",
          ("Ended::Saved => (&mut self.saved, Ok(())),",

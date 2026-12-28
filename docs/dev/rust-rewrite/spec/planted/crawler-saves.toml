@@ -82,7 +82,7 @@ caught_by = [
 name = "all torrents of a batch are scraped once a part of it is saved"
 file = "crates/bitmagnet-dht-crawler/src/persist_torrent.rs"
 edits = [
-  { old = "!it.is_planned || saved.has(&it.request.info_hash)", new = "{ let _ = saved; true }" },
+  { old = "!it.is_planned || confirmed(&it.request.info_hash)", new = "{ let _ = &confirmed; true }" },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::what_follows_from_an_error_depends_on_what_it_says_about_the_batch", message = "failed: three failures without another reason are the fault of the batch" },
