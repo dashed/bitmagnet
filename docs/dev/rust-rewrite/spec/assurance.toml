@@ -116,10 +116,8 @@ program = "bitmagnet-dht-crawler-app"
 "bitmagnet-common/src/seldom.rs" = "How often a warning is printed. Nothing is done because of it."
 "bitmagnet-common/src/settings.rs" = "Other programs read arguments and variables here. The crawler calls `DhtCrawlerWriterAppConfig::parse`."
 "bitmagnet-db/src/bounded/resting.rs" = "The queue worker sets aside a claim transaction. The crawler claims no jobs."
-"bitmagnet-db/src/changed.rs" = "The workers ask for jobs from the rows changed by `Write`. The crawler saves through `pg_save.rs`."
 "bitmagnet-db/src/racer.rs" = "Reads with two statements, see `second-statement`. The crawler has no such read."
 "bitmagnet-db/src/reader.rs" = "The crawler uses ordinary reads here. Only the reader that can try a second statement uses `Snapshot::attempt`."
-"bitmagnet-db/src/write.rs" = "Transactions of the workers, see `lock-order`. The crawler doesn't save through it yet."
 "bitmagnet-fts/src/lib.rs" = "The text search of other programs. The crawler writes no search text."
 "bitmagnet-fts/src/tokenizer.rs" = "The text search of other programs. The crawler writes no search text."
 "bitmagnet-job-plan/src/lib.rs" = "A worker decides the outcome of a claimed job. The crawler only adds jobs."
@@ -1455,9 +1453,18 @@ id = "every-change-asks"
 rules = ["every-change-asks"]
 part = "Queue"
 promise = "Every program that changes a torrent calls `ensure_process_torrent_jobs` in the same transaction"
-owner = ["migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql"]
+owner = [
+  "migrations/00045_ensure_process_torrent_jobs_beside_a_claim.sql",
+  "bitmagnet-rs/crates/bitmagnet-db/src/changed.rs",
+  "bitmagnet-rs/crates/bitmagnet-db/src/write.rs",
+  "bitmagnet-rs/crates/bitmagnet-queue/src/cover.rs",
+  "bitmagnet-rs/crates/bitmagnet-queue/src/producer_pg.rs",
+]
+evidence = ["test ensure_job::cover::*", "harness bitmagnet_queue::cover::proofs::every_group_has_its_part_of_the_changes"]
+planted = ["kani_controls.py", "planted/lock-order.toml"]
+controls = "Kani notices a missing group, jobs of the wrong size and a lost byte. PostgreSQL tests notice an omitted change, an omitted job and a statement that names no torrent. An ordinary change must also leave a retry alone. The test notices if it asks for new tries as a user would."
 programs = ["bitmagnet-api", "bitmagnet-dht-crawler-app", "bitmagnet-importer"]
-state = "Go's crawler and importer do ([#117](https://github.com/dashed/bitmagnet/pull/117)), and so do Rust's crawler ([#89](https://github.com/dashed/bitmagnet/pull/89)) and our own importer. [The list of all writers](torrent-writers.md) says what each changes, and in which transaction. A test counts the places in Go that can write, and the patterns here find those in Rust, so a new one is noticed. For each writer, a test lets the job fail and checks that its changes roll back. The Rust importer also retries the same file and checks that the new job names only the changed torrents. New counts of seeders and leechers ask for no job on purpose: the built-in workflow doesn't look at them, and each scrape would add a job. So a content row shows the counts of its last processing, as with Go. A workflow of one's own could look at them."
+state = "Go's crawler and importer do ([#117](https://github.com/dashed/bitmagnet/pull/117)), and so do Rust's crawler ([#89](https://github.com/dashed/bitmagnet/pull/89)) and our own importer. [The list of all writers](torrent-writers.md) says what each changes, and in which transaction. A test counts the places in Go that can write, and the patterns here find those in Rust, so a new one is noticed. For each writer, a test lets the job fail and checks that its changes roll back. The Rust importer also retries the same file and checks that the new job names only the changed torrents. The Rust importer uses `Write` and `Changed`. The crawler asks for its own jobs. Starting with the collected keys, Kani checks how `AfterCommit` divides up to three hashes among jobs. Each byte stays in order for any nonzero group size. The proof ends before job construction. Tests on PostgreSQL check overlapping changes, an existing retry and rollback. New counts of seeders and leechers ask for no job on purpose: the built-in workflow doesn't look at them, and each scrape would add a job. So a content row shows the counts of its last processing, as with Go. A workflow of one's own could look at them."
 bypasses = "Go's blob migration, its `extfix` and its live check write `files_data` without a job, and all three can change what the classifier sees: the first gives a torrent the list of files that stood only in `torrent_files`, the second fills in missing extensions, and the third takes a list away that has to be written again. The switch to Rust ends all three. A reprocess, from the command line or the web UI, changes no torrent, but inserts its batch job itself."
 missing = "Roles that can't insert into `queue_jobs`: `ensure_process_torrent_jobs` runs with the rights of its caller, so that takes a function around it that runs with those of its owner, as the batch job has one."
 change = "Each writer calls the function in the transaction that makes its change, and none inserts jobs by itself."
@@ -1473,6 +1480,8 @@ needs = ["queue-covers-change"]
 '(?i)\b(INSERT\s+INTO|UPDATE|MERGE\s+INTO|COPY)[\s\\]+(ONLY[\s\\]+)?(public\.)?[\\"]*torrents_torrent_sources\b' = ["bitmagnet-dht-crawler/src/pg_source_batch_writer.rs", "bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs", "bitmagnet-importer/src/rows.rs"]
 # A table whose name is filled in could be any of them.
 '(?i)\b(INSERT\s+INTO|UPDATE|MERGE\s+INTO|COPY)[\s\\]+(ONLY[\s\\]+)?(public\.)?[\\"]*\{' = []
+[guarantee.runs]
+"test ensure_job::cover::*" = "Changed"
 
 [[guarantee]]
 id = "worker-keeps-torrents"
