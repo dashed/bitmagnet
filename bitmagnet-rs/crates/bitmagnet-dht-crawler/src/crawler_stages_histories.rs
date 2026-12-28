@@ -18,6 +18,8 @@ use super::*;
 
 #[path = "crawler_drain.rs"]
 mod drain;
+#[path = "crawler_lifecycle.rs"]
+mod lifecycle;
 
 const ITEMS: usize = 8;
 const FIELDS: &[&str] = &[
@@ -216,12 +218,19 @@ struct Run {
 
 impl Run {
     fn new(has_room_for_two: bool, bug: Option<&str>) -> Self {
+        Self::from_ready(Crawler::start(Self::setup(has_room_for_two, bug)))
+    }
+
+    fn setup(has_room_for_two: bool, bug: Option<&str>) -> Setup {
         let room = if has_room_for_two { 2 } else { 1 };
         let mut setup = Setup::parse(&format!(
             "items={ITEMS} rescrape=5 known=6 blocked=7 queue=1 back=1 inflight={room} batch={room} peers={room}"
         ));
         setup.bug = bug.map(str::to_owned);
-        let crawler = Crawler::start(setup);
+        setup
+    }
+
+    fn from_ready(crawler: Crawler) -> Self {
         let first = json!({ "state": crawler.state() });
         Self {
             crawler,

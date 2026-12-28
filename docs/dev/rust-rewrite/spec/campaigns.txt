@@ -1061,6 +1061,12 @@ chart crawler_drain/bug_current_only     invariant Accounted
 chart crawler_drain/bug_loses_tail       invariant Accounted
 chart crawler_drain/bug_waits            liveness Progress
 
+chart crawler_lifecycle/startup             ok
+chart crawler_lifecycle/bug_closes_first    invariant Ordered
+chart crawler_lifecycle/bug_second_clock    invariant Ordered
+chart crawler_lifecycle/bug_forgets_write   invariant Accounted
+chart crawler_lifecycle/bug_waits           liveness Progress
+
 chart deferred_reply/deferred                            ok
 chart deferred_reply/before_deferral                     invariant NoRetry
 chart deferred_reply/bug_charges_retry                   invariant NoRetry
@@ -1972,6 +1978,11 @@ generated crawler_drain  passed 96 tests, seed 20261224
     reached both pairs in doubt; clean signal; internal drain
     reached last source in doubt; one final unknown; saved half awaiting scrape
 
+generated crawler_lifecycle  passed 96 tests, seed 20261224
+    reached all six stages; clean signal; internal trigger
+    reached interrupted lookup; signal survives another input; stop before ready
+    reached uncertain source; uncertain torrent
+
 # The broken crawlers have to be found: the number of histories before that is always the same.
 generated crawler_histories                                  passed 1000 tests, seed 20261224
     reached a stop from inside; a stop while a node or a peer is asked
@@ -2027,6 +2038,7 @@ test bitmagnet_dht_crawler::info_hash_triage::tests::reply_histories::repeated_a
 test bitmagnet_dht_crawler::info_hash_triage::tests::rescrape_histories::the_worker_asks_for_counts_only_when_needed  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::a_lost_reply_leaves_two_halves_to_ask_about    ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::drain::each_writer_accounts_for_its_batch_and_queue_at_a_stop  ok
+test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::lifecycle::every_stop_from_startup_to_the_last_source_keeps_its_deadline  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::histories_find_each_broken_crawler                ok
 test bitmagnet_dht_crawler::peer_wire_meta_info_requester::histories::every_conversation_ends_as_it_should                             ok
@@ -2807,6 +2819,18 @@ harness bitmagnet_dht::inbound::any_message_proofs::an_id_stays_in_the_message  
 harness bitmagnet_dht::inbound::any_message_proofs::any_text_is_a_number_or_not                       2 covers, any_answer for all_digits
 harness bitmagnet_dht::inbound::any_message_proofs::the_entries_of_a_container_end_in_the_message     4 covers
 harness bitmagnet_dht::inbound::any_message_proofs::the_text_of_any_number_stays_in_the_message       2 covers, any_run for pass_over
+
+harness bitmagnet_dht::rate_limit::rate::proofs::a_bucket_is_as_good_as_none_exactly_if_it_is_full                       2 covers, any_time_to_fill for time_to_fill
+harness bitmagnet_dht::rate_limit::rate::proofs::a_bucket_is_full_as_long_after_its_last_token_as_it_takes_to_fill_one   1 covers, any_time_to_fill for time_to_fill
+harness bitmagnet_dht::rate_limit::rate::proofs::a_bucket_is_kept_less_than_the_longest_wait_and_twice_the_time_to_fill  3 covers, any_time_to_fill for time_to_fill
+harness bitmagnet_dht::rate_limit::rate::proofs::a_query_is_admitted_exactly_if_both_buckets_have_a_token                3 covers
+harness bitmagnet_dht::rate_limit::rate::proofs::a_token_is_ready_as_soon_as_the_burst_allows                            2 covers, any_time_to_fill for time_to_fill
+harness bitmagnet_dht::rate_limit::rate::proofs::a_token_that_comes_back_leaves_no_trace_unless_a_later_one_is_out       2 covers, any_time_to_fill for time_to_fill
+harness bitmagnet_dht::rate_limit::rate::proofs::all_that_ask_have_their_whole_burst_after_a_pause                       2 covers
+harness bitmagnet_dht::rate_limit::rate::proofs::an_address_that_asks_has_its_whole_burst_after_a_pause                  2 covers
+harness bitmagnet_dht::rate_limit::rate::proofs::an_address_that_we_ask_has_its_whole_burst_after_a_pause                2 covers
+harness bitmagnet_dht::rate_limit::rate::proofs::nobody_gets_more_than_the_burst_and_one_for_each_interval               4 covers, any_time_to_fill for time_to_fill
+harness bitmagnet_dht::rate_limit::rate::proofs::there_are_never_more_than_1019_buckets_for_those_we_answer              1 covers
 
 harness bitmagnet_dht::scrape::proofs::an_index_sets_its_own_bit_and_no_other        4 covers
 harness bitmagnet_dht::scrape::proofs::only_strings_of_256_bytes_are_scrape_filters  3 covers
