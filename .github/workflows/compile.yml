@@ -1,84 +1,51 @@
-name: Compile by hand
-
-# Format, Clippy and the tests that need no database, for a branch that isn't ready for its full run:
-#
-#   gh workflow run compile.yml --ref BRANCH
-#   gh workflow run compile.yml --ref BRANCH -f crates="bitmagnet-queue bitmagnet-processor"
-#
-# The branch needs this file, so it has to contain the main line from the day when this came. It is evidence for
-# nothing: verified.py takes no run that somebody has started by hand.
-on:
-  workflow_dispatch:
-    inputs:
-      crates:
-        description: Names of crates, with spaces between them. None means all.
-        default: ""
-
+name: Check the return of a hash after a lost reply
+on: workflow_dispatch
 permissions:
   contents: read
 
-concurrency:
-  group: compile-${{ github.ref }}
-  cancel-in-progress: true
-
-defaults:
-  run:
-    working-directory: bitmagnet-rs
-
-# The names, the toolchain and the actions of both jobs are those of the same jobs in rust.yml, because the key of
-# the cache is made from them. So each finds the main line's dependencies compiled, if GitHub still has them, and
-# saves nothing itself. verified_controls.py compares them.
 jobs:
-  clippy:
-    name: "by hand: clippy and rustfmt"
+  rediscovery:
+    if: github.repository == 'dashed/bitmagnet' && github.ref == 'refs/heads/trial/unknown-rediscovery-1'
     runs-on: ubuntu-latest
-    timeout-minutes: 15 # not measured
+    timeout-minutes: 40 # not measured
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
-      CRATES: ${{ inputs.crates }}
+      BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/bitmagnet
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          fetch-depth: 3
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.99.1
-        with:
-          components: clippy, rustfmt
-      - uses: ./.github/actions/protoc
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: bitmagnet-rs
-          save-if: false
-      - run: cargo fmt --all --check
-      # Each step runs even if one before it is red, so that one run shows everything.
-      - if: ${{ !cancelled() }}
+      - name: Require only this workflow on the reviewed comparison
         run: |
-          read -ra crates <<< "$CRATES"
-          cargo clippy --locked "${crates[@]/#/--package=}" --all-targets --keep-going -- -D warnings
-      # Libraries and programs say why they wait, see clippy.toml.
-      - if: ${{ !cancelled() }}
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          base=0d34ded2f7c1c86a287db0867a5e867669875f74
+          source=3c23fea93017dddc44770f6adac10340cf38fea1
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $source"
+          test "$(git rev-list --parents -n 1 "$source")" = "$source $base"
+          test "$(git rev-parse "$base^{tree}")" = d6aac7e890aa9ff5adc3e0e63e341a14a894cfe4
+          test "$(git rev-parse "$source^{tree}")" = 08579cda653ee36ddfd596e93fe6ba0d493c8f71
+          test "$(git diff --name-only "$source" HEAD)" = .github/workflows/compile.yml
+          test "$(git diff --name-only "$base" "$source")" = bitmagnet-rs/crates/bitmagnet-dht-crawler-app/tests/whole_crawler/replies.rs
+          git diff --check "$base" HEAD
+          git diff --quiet HEAD --
+          echo "Rediscovery $source"
+      - uses: ./.github/actions/whole-crawlers
+      - name: Check both unknown outcomes and an acknowledged retry on the enclosed network
+        working-directory: bitmagnet-rs
+        env:
+          BITMAGNET_GO_PROGRAM: ${{ runner.temp }}/bitmagnet
         run: |
-          read -ra crates <<< "$CRATES"
-          cargo clippy --locked "${crates[@]/#/--package=}" --lib --bins --keep-going -- \
-            -D warnings -D clippy::disallowed_methods
-
-  test:
-    name: "by hand: tests without a database"
-    runs-on: ubuntu-latest
-    timeout-minutes: 35 # not measured
-    env:
-      RUSTUP_TOOLCHAIN: "1.99.1"
-      CRATES: ${{ inputs.crates }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: ./.github/actions/protoc
-      - uses: ./.github/actions/optimised-dependencies
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: bitmagnet-rs
-          save-if: false
-      - run: |
-          read -ra crates <<< "$CRATES"
-          cargo test --locked "${crates[@]/#/--package=}" --no-fail-fast
+          set -euo pipefail
+          receipt="$RUNNER_TEMP/ended"
+          enclosed cargo test --locked --offline -p bitmagnet-dht-crawler-app --test whole_crawler \
+            -- --ignored --exact replies::what_a_missing_commit_reply_means --show-output --test-threads=1 \
+            | tee "$receipt"
+          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$receipt"
+          grep -Fxq 'Case 0 ended 3 saves, metrics [0, 1], status [0, 1, 0, 0], torrents and jobs 0 each.' "$receipt"
+          grep -Fxq 'Case 1 ended 3 saves, metrics [0, 1], status [0, 1, 0, 0], torrents and jobs 1 each.' "$receipt"
+          grep -Fxq 'Case 2 ended 2 saves, metrics [1, 0], status [1, 0, 0, 0], torrents and jobs 1 each.' "$receipt"
+          grep -Fxq 'Case 0 offered again, metadata 1, metrics [1, 0], one torrent and one job.' "$receipt"
+          grep -Fxq 'Case 1 offered again, metadata 0, metrics [0, 0], one torrent and one job.' "$receipt"
+          test "$(grep -c '^Case [0-9]' "$receipt")" = 5
