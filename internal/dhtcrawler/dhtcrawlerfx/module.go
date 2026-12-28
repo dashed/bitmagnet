@@ -30,7 +30,7 @@ func New() fx.Option {
 					return addrs
 				},
 			},
-			dhtcrawler.New,
+			newCrawler,
 			dhtcrawler.NewDiscoveredNodes,
 			dhtcrawlerhealthcheck.New,
 		),
