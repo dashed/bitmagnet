@@ -2773,6 +2773,19 @@ Whoever waits can go on, or somebody else has room who isn't waiting: so they ne
 request ends for the sake of another one, and none takes longer than its time. The `bug_` models break one of these
 rules each.
 
+Kani checks the resize decision itself, `State::take` in `budget.rs`, followed by leaving the wait and releasing the
+share. The caller must report its actual charge and use its own live ID. The proof considers any request size,
+both waiting places and any valid held total. The limits are ordered from small through share and large-growth
+ceiling to total. The total plus one maximum share must fit in `usize`. The test
+`cancelling_one_waiter_leaves_the_other_one_in_place` checks that bound even for 32-bit sizes with the crawler's
+actual budget. It cancels just the small waiter, checks the large place is still occupied and returns exactly the
+byte the next small waiter needs.
+
+The decision preserves the other shares' total. A holder can wait behind a full budget only in its own class and
+only while no other holder has that place. An empty share can wait without taking a place. A place gives no
+right to future bytes. The proof assumes the lock serializes decisions. It does not show that a waiter is scheduled,
+that a caller keeps its share for the right lifetime, or that the estimate covers all allocations.
+
 The `test` blocks run both budgets. The peers and the time are in the drivers. In Rust, a request that waits only
 looks for room again if it was woken up, so a lost wake-up would show.
 

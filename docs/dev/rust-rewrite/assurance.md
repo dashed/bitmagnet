@@ -64,7 +64,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [A torrent with two info hashes is saved once, is not asked for again, and does not come back under one hash after it was blocked under the other](#torrent-two-names) | L1, L2, L3 | L3 | P1 |
 | DHT crawler | [A torrent that somebody deletes and blocks while a crawler saves it doesn't come back, and costs the others of its batch nothing](#deleted-while-saved) | L1, L2, L3 | L4 | P1 |
 | DHT crawler | [Metadata is taken only if it has the hash that was asked for](#crawler-metadata) | L4, L5 | L5 | P1 |
-| DHT crawler | [What all peers together have sent stays within one limit of memory until it is saved, and the requests never all wait for each other](#peer-memory) | L1, L2 | L5 | P1 |
+| DHT crawler | [What all peers together have sent stays within one limit of memory until it is saved, and the requests never all wait for each other](#peer-memory) | L1, L2, L3 | L5 | P1 |
 | DHT crawler | [The ID of a node is never taken for the hash of a torrent, nor the other way round](#identities) | none | L4 | P2 |
 | Queue | [Each job settles once, whoever fails, disconnects or dies, with Go beside it, through the handoff and back. A job past its deadline fails for good](#queue-one-owner) | L1, L2, L3 | L4 | P1 |
 | Queue | [At commit, each payload requested by `ensure_process_torrent_jobs` has a waiting job. A worker that processes it reads after the commit](#queue-covers-change) | L1, L2, L3 | L3 | P0 |
@@ -894,13 +894,13 @@ What all peers together have sent stays within one limit of memory until it is s
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** Semguard's rule [`peer-memory`](../../../bitmagnet-rs/.semguard/rules/peer-memory.dl)
 - **Ways around it:** none known
-- **Now:** L1, L2. A request takes its part of 1 GiB before it reads on, and before it decodes the info. The part belongs to the info and goes back when that is dropped. Drivers run the real budget beside the model in CI, and six broken ones are refused (`dht_memory_budget::*rust_budget*`). **They give no level 3 yet**, because the check of this page asks for a crate that all drivers of a model start, and Go's budget has drivers for the same one. What a decoded info needs is an estimate from its bytes. One test measures infos of many kinds and finds the estimate above what they take.
+- **Now:** L1, L2, L3. A request takes its part of 1 GiB before it reads on, and before it decodes the info. The part belongs to the info and goes back when that is dropped. The Rust drivers run the real budget against the model, with the peers, saving and time controlled by the driver. Six broken versions must be refused. What a decoded info needs is an estimate from its bytes.
 - **Specification:** `docs/dev/rust-rewrite/spec/dht_memory_budget.spock`
-- **Evidence:** `model dht_memory_budget::*`
-- **Refused:** L2: 15 in the same campaigns
+- **Evidence:** `model dht_memory_budget::*`, `driver dht_memory_budget::*rust_budget*`
+- **Refused:** L2: 15 in the same campaigns; L3: 6 in the same campaigns
 - **Bounds:** 4 requests and 5 units of memory in the model, and 700 random histories of the budget. The estimate is only measured for the infos of the test, which have 0.5 to 4 MB, and it may be 256 KiB too low there. Counted is what a request holds, and not the one message that it reads at the moment, of up to 64 KiB. **Not counted either is what the writer copies:** a statement has up to 100 torrents, and the driver of the database copies its values twice.
-- **Missing:** For level 3, only a check that looks at each driver by itself. For level 5, a proof about the arithmetic of the budget, and one that the estimate is never too low.
-- **Architecture:** The decision, `State::take`, and the estimate move into a crate that the proofs can read.
+- **Missing:** For level 5, show that the budget accounts for every live share throughout the request, and that the estimate is never too low.
+- **Architecture:** Connect each resize and release to what the request and its saved info still hold.
 - **Way to L5:** Aeneas or Kani for the budget. For the estimate, a proof by the shape of the info.
 - **Done when:** No two requests get the same room, for every sequence of calls and every limit, and an info whose estimate is too low is refused by the proof.
 - **Depends on:** crawler-metadata, [#38](https://github.com/dashed/bitmagnet/issues/38)

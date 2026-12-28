@@ -40,6 +40,7 @@ PARSER = "bitmagnet-metainfo", "src/lib.rs", "proofs"
 VERIFIED = "bitmagnet-metainfo", "src/verified.rs", "verified::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
 IN_DOUBT = "bitmagnet-dht-crawler", "src/batch_write.rs", "batch_write::proofs"
+BUDGET = "bitmagnet-dht-crawler", "src/budget.rs", "budget::proofs"
 TRIAGE = "bitmagnet-dht-crawler", "src/info_hash_triage.rs", "info_hash_triage::proofs"
 TRIAGE_BATCH = "bitmagnet-dht-crawler", "src/info_hash_triage/batch.rs", "info_hash_triage::batch::proofs"
 COURSE = "bitmagnet-dht-crawler", "src/course.rs", "course::proofs"
@@ -665,6 +666,22 @@ CONTROLS = {
         ("the last item never leaves the uncertain prefix",
          "only_items_still_in_doubt_keep_the_group_unsure", "the group clears exactly when the last uncertain item leaves",
          ("self.maybe_saved.saturating_sub(items)", "self.maybe_saved.saturating_sub(items.saturating_sub(1))")),
+    ],
+    BUDGET: [
+        ("one byte is always kept back", "each_share_uses_only_the_room_left_for_it",
+         "a share gets exactly the room available to it",
+         ("held <= limit", "held < limit")),
+        ("a share pays for its old size too", "each_share_uses_only_the_room_left_for_it",
+         "only the caller's charge changes on a grant",
+         ("self.held - has + size", "self.held + size")),
+        ("a holder can take somebody else's waiting place", "each_share_uses_only_the_room_left_for_it",
+         "a share gets exactly the room available to it",
+         ("if self.waiting[kind].is_some_and(|other| other != id) {", "if false {")),
+        ("one departing waiter clears both places", "each_share_uses_only_the_room_left_for_it",
+         "ending a wait frees only that caller's place",
+         ("for waiting in &mut self.waiting {",
+          "let owns = self.waiting.contains(&Some(id));\n        for waiting in &mut self.waiting {"),
+         ("if *waiting == Some(id) {", "if owns {")),
     ],
     TRIAGE: [
         ("a missing row never reaches peers", "each_row_has_the_right_route",

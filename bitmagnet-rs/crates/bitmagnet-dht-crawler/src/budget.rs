@@ -278,6 +278,9 @@ impl PartialEq for DhtHeldInfo {
 
 impl Eq for DhtHeldInfo {}
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod drive;
 
@@ -381,6 +384,51 @@ mod tests {
         // Each wait counts once, however often it was woken up.
         assert_eq!(budget.stats().waits, 2);
         drop(share);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_one_waiter_leaves_the_other_one_in_place() {
+        let budget = Budget::new(HELD_LIMIT);
+        // The real limits satisfy the arithmetic proof even with 32-bit sizes.
+        let limits = budget.0.limits;
+        let small = limits.small;
+        assert_eq!(limits.all, HELD_LIMIT);
+        assert_eq!(limits.growing, HELD_LIMIT / 2);
+        assert_eq!(limits.share, HELD_LIMIT / 4);
+        assert_eq!(small, HELD_LIMIT / 128);
+        let largest_sum = limits.all.checked_add(limits.share).unwrap();
+        assert!(u32::try_from(largest_sum).is_ok());
+
+        let mut first = taken(&budget, small - 1);
+        let mut next = taken(&budget, small - 1);
+        let mut large = taken(&budget, small);
+        let mut other = taken(&budget, small);
+        let rest: Vec<_> = (4..128).map(|_| taken(&budget, small)).collect();
+        let last = taken(&budget, 2);
+        let busy = Some(Err(BudgetError::NoRoom));
+        assert_eq!(budget.stats().held, HELD_LIMIT);
+
+        let mut large_wait = Box::pin(large.resize(small + 1, later(9)));
+        let mut small_wait = Box::pin(first.resize(small, later(9)));
+        assert_eq!((&mut large_wait).now_or_never(), None);
+        assert_eq!((&mut small_wait).now_or_never(), None);
+        assert_eq!(next.resize(small, later(9)).now_or_never(), busy);
+        drop(small_wait);
+        assert_eq!(budget.stats().held, HELD_LIMIT);
+        assert_eq!(other.resize(small + 1, later(9)).now_or_never(), busy);
+
+        // Only the small place is free. Give back exactly the missing byte.
+        let mut pending = Box::pin(next.resize(small, later(9)));
+        assert_eq!((&mut pending).now_or_never(), None);
+        first.resize(small - 2, later(9)).await.unwrap();
+        assert_eq!(budget.stats().held, HELD_LIMIT - 1);
+        assert_eq!(pending.now_or_never(), Some(Ok(())));
+        assert_eq!(budget.stats().held, HELD_LIMIT);
+        assert_eq!((&mut large_wait).now_or_never(), None);
+        drop(large_wait);
+        assert_eq!(other.resize(small + 1, later(9)).now_or_never(), None);
+        drop((first, next, large, other, rest, last));
+        assert_eq!(budget.stats(), DhtBudgetStats { held: 0, waits: 4 });
     }
 
     #[tokio::test(start_paused = true)]
