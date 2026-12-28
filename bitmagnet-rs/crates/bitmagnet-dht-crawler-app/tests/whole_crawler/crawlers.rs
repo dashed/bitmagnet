@@ -49,12 +49,16 @@ pub(crate) struct Crawler {
 }
 
 impl Crawler {
-    /// How many torrents it has saved, by its own words. Nothing before it can be asked.
-    pub(crate) fn says_it_saved(&self) -> Option<u64> {
-        self.metric(match self.program {
+    fn torrents(&self) -> &'static str {
+        match self.program {
             Program::Go => r#"bitmagnet_dht_crawler_persisted_total{entity="Torrent"}"#,
             Program::Rust => PERSISTED,
-        })
+        }
+    }
+
+    /// How many torrents it has saved, by its own words. Nothing before it can be asked.
+    pub(crate) fn says_it_saved(&self) -> Option<u64> {
+        self.metric(self.torrents())
     }
 
     /// How many batches may be saved or not, because no reply came to their commit. Only ours counts
@@ -77,8 +81,11 @@ impl Crawler {
     }
 
     fn count(metrics: &str, name: &str) -> Option<u64> {
-        let count =
-            (metrics.lines()).find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))?;
+        let mut values = metrics
+            .lines()
+            .filter_map(|line| line.strip_prefix(name)?.strip_prefix(' '));
+        let count = values.next()?;
+        assert!(values.next().is_none(), "repeated {name}");
         Some(count.parse().expect(count))
     }
 
@@ -92,11 +99,46 @@ impl Crawler {
         assert_eq!(self.program, Program::Rust);
         let metrics = self.metrics().expect("the crawler's metrics");
         let writes = [PERSISTED, UNKNOWN].map(|name| Self::count(&metrics, name).expect(name));
-        let found = [
+        (writes, Self::found(&metrics))
+    }
+
+    fn found(metrics: &str) -> [Option<u64>; 2] {
+        [
             r#"bitmagnet_dht_crawler_peers_asked_count{result="found"}"#,
             r#"bitmagnet_dht_crawler_peers_asked_sum{result="found"}"#,
-        ];
-        (writes, found.map(|name| Self::count(&metrics, name)))
+        ]
+        .map(|name| Self::count(metrics, name))
+    }
+
+    /// On the second visit only the sources change. Go creates the torrent label
+    /// on the first save, Rust reports zero and neither has asked a peer.
+    pub(super) fn check_visit(&self, first: bool, zero: bool) {
+        let metrics = self.metrics().expect("the crawler's metrics");
+        let (source, expected) = match self.program {
+            Program::Go => (
+                r#"bitmagnet_dht_crawler_persisted_total{entity="TorrentsTorrentSource"}"#,
+                first.then_some(1),
+            ),
+            Program::Rust => (
+                "bitmagnet_dht_crawler_sources_persisted",
+                Some(u64::from(first)),
+            ),
+        };
+        let sources = Self::count(&metrics, source).expect("source saves");
+        let torrents = Self::count(&metrics, self.torrents());
+        let found = Self::found(&metrics);
+        assert_eq!(sources, 1 + u64::from(!first && zero), "source saves");
+        assert_eq!(torrents, expected, "torrent saves");
+        assert_eq!(found, [first.then_some(1); 2], "found");
+        let results = metrics
+            .lines()
+            .filter(|line| line.starts_with("bitmagnet_dht_crawler_peers_asked_count{"))
+            .count();
+        assert_eq!(results, usize::from(first), "lookup outcomes");
+        println!(
+            "{:?} zero={zero} first={first} torrents={torrents:?} sources={sources} found={found:?} results={results}",
+            self.program
+        );
     }
 
     pub(super) fn status(&self) -> serde_json::Value {
