@@ -64,6 +64,27 @@ async fn everything(database: &Database) -> Vec<Value> {
     rows
 }
 
+/// Only the named torrents, in one job with the corresponding fingerprint.
+fn job(torrents: [u64; 3]) -> Value {
+    let payload = json!({ "InfoHashes": torrents.map(|n| format!("{n:040x}")) });
+    json!({
+        "queue": "process_torrent",
+        "status": "pending",
+        "priority": 20,
+        "payload": payload,
+        "fingerprint": bitmagnet_queue::fingerprint("process_torrent", &payload.to_string()),
+    })
+}
+
+async fn jobs(database: &Database) -> Vec<Value> {
+    database
+        .rows(
+            "SELECT queue, status, priority, payload, fingerprint FROM queue_jobs \
+               ORDER BY payload -> 'InfoHashes'",
+        )
+        .await
+}
+
 #[tokio::test]
 #[ignore = "requires BITMAGNET_IMPORTER_TEST_DATABASE_URL"]
 async fn each_field_gets_to_its_column() {
@@ -168,17 +189,93 @@ async fn each_field_gets_to_its_column() {
         link(3, Value::Null),
     ];
     assert_eq!(rows, links);
-    let rows = database
-        .rows("SELECT queue, status, priority, payload FROM queue_jobs")
-        .await;
-    let hashes: Vec<_> = (1..=3).map(|torrent| format!("{torrent:040x}")).collect();
-    let job = json!({
-        "queue": "process_torrent",
-        "status": "pending",
-        "priority": 20,
-        "payload": { "InfoHashes": hashes },
-    });
-    assert_eq!(rows, [job]);
+    assert_eq!(jobs(&database).await, [job([1, 2, 3])]);
+    database.drop().await;
+}
+
+#[tokio::test]
+#[ignore = "requires BITMAGNET_IMPORTER_TEST_DATABASE_URL"]
+async fn without_a_job_only_the_unchanged_line_is_saved() {
+    const REFUSE_JOBS: &str = "CREATE TRIGGER refuse_jobs BEFORE INSERT ON queue_jobs \
+        FOR EACH ROW EXECUTE FUNCTION public.test_refuse()";
+    let database = Database::copy("jobs").await;
+    let hint = |title| line(1, &json!({ "contentType": "movie", "title": title }));
+    let date = |year| {
+        line(
+            2,
+            &json!({ "publishedAt": format!("{year}-01-02T03:04:05Z") }),
+        )
+    };
+    let unchanged = line(3, &json!({}));
+    let first = hint("before") + &date(2020) + &unchanged;
+    assert_eq!(
+        load(&database, settings(), &first).await,
+        (complete(3), vec![])
+    );
+    let before = everything(&database).await;
+
+    // A new torrent and source, a date alone, no change, and a hint alone.
+    let file = line(4, &json!({ "source": "extra" })) + &date(2021) + &unchanged + &hint("after");
+    database.run(REFUSE_JOBS).await;
+    let public = Settings {
+        show_database_errors: false,
+        ..settings()
+    };
+    let (verdict, said) = load(&database, public, &file).await;
+    assert_eq!(
+        verdict,
+        Verdict {
+            refused: 3,
+            ..complete(1)
+        },
+        "only the unchanged line can be saved"
+    );
+    assert_eq!(
+        said,
+        [1, 2, 4].map(|n| format!("line {n} refused: the database refused the line"))
+    );
+    assert_eq!(
+        everything(&database).await,
+        before,
+        "the job and the changes roll back together"
+    );
+
+    // Try the same file after the queue can accept jobs again.
+    database.run("DROP TRIGGER refuse_jobs ON queue_jobs").await;
+    assert_eq!(
+        load(&database, settings(), &file).await,
+        (complete(4), vec![])
+    );
+    let rows = database.rows(
+        "SELECT get_byte(t.info_hash, 19) AS n, l.source, h.title, \
+         l.published_at AT TIME ZONE 'UTC' AS published FROM torrents t \
+         JOIN torrents_torrent_sources l USING (info_hash) LEFT JOIN torrent_hints h USING (info_hash) \
+         ORDER BY t.info_hash",
+    ).await;
+    assert_eq!(
+        rows,
+        [
+            json!({"n": 1, "source": "test", "title": "after", "published": null}),
+            json!({"n": 2, "source": "test", "title": null, "published": "2021-01-02T03:04:05"}),
+            json!({"n": 3, "source": "test", "title": null, "published": null}),
+            json!({"n": 4, "source": "extra", "title": null, "published": null}),
+        ]
+    );
+    assert_eq!(jobs(&database).await, [job([1, 2, 3]), job([1, 2, 4])]);
+    let after = everything(&database).await;
+    let original = before
+        .iter()
+        .find(|r| r["in_table"] == "queue_jobs")
+        .expect("the original job");
+    assert!(after.contains(original), "the original job stays as it was");
+
+    // Now another try needs no job.
+    database.run(REFUSE_JOBS).await;
+    assert_eq!(
+        load(&database, settings(), &file).await,
+        (complete(4), vec![])
+    );
+    assert_eq!(everything(&database).await, after);
     database.drop().await;
 }
 

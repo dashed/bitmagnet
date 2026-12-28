@@ -11,7 +11,7 @@ A torrent gets its content from a `process_torrent` job. So whoever changes some
 - Go's crawler: `TestATorrentWithoutItsJobIsNotSaved` lets each insert of a job fail.
 - Go's importer: the drivers of [`import_stream.spock`](spec/import_stream.spock) have storage that writes everything but the job.
 - Rust's crawler: the generated runs `crawler_saves` let the statement for any table fail, also the one for the jobs.
-- The Rust importer driver for [`import_saves.spock`](spec/import_saves.spock) reads back the torrents and their jobs after each step. The tests in `import_pg` check that changing a hint or source date also asks for a job.
+- The Rust importer driver for [`import_saves.spock`](spec/import_saves.spock) reads back the torrents and their jobs after each step. The tests in `import_pg` check that changing a hint or source date also asks for a job. One test refuses every job insert, checks all five tables, then retries the same file and checks both job fingerprints.
 
 ## Changes without a job
 

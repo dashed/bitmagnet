@@ -1858,12 +1858,14 @@ others are saved as usual:
   another fingerprint (`ensure_jobs_after_commit` in `bitmagnet-queue`). Now and then such a copy
   waits as well, and the torrents are classified once more than they need to be.
 
-A torrent is put back only if it was written. So this ends when the torrent is left alone,
-and a torrent that is written all the time never holds up the others.
+A conflicting lock alone can put a torrent back, even if its holder later rolls back.
+The Rust worker can still save the others. To finish, a retry needs stable inputs, available
+locks and enough time to run successfully before expiry.
 
-**Every change has a job of its own.** Whoever writes a torrent or its hint queues a job for it in
-the same transaction, and that job is never refused in silence. So a job needs to look for changes
-only once, before it writes. What changes later has a job that runs later, however this one ends.
+**Later changes.** An import that changes a hint asks for a job in the same transaction.
+Both the importer and the crawler do so when adding a torrent. That job can read changes made
+after the worker's comparison. See the [writer inventory](../../../docs/dev/rust-rewrite/torrent-writers.md)
+for changes without a job, including scrapes and file maintenance.
 
 **Locks.** To save a torrent, the worker locks its row `FOR NO KEY UPDATE` and its
 associations `FOR UPDATE`. A crawler that adds a source, or an importer that adds the first
@@ -1915,6 +1917,64 @@ torrents all the time.
   that came with the change.
 - If the worker is stopped between the write and the settle, the whole job runs again. It
   writes the same, or puts back what has changed since.
+
+### Mixing writers and rolling back
+
+A claim protects a job. Another job or a synchronous reprocess can classify the same torrent.
+Only overlap writers that compare the inputs under lock, including the workers and direct
+reprocess calls. A reader that can also start a classification counts as a writer here.
+Keep an older writer that skips the comparison stopped, even as a fallback.
+
+Before changing writers, stop new claims and direct calls on the outgoing version and let
+in-flight writes and settlements finish. If a reply was lost, check the committed associations
+and outstanding jobs. Go can leave the original job waiting. Rust can leave a completed parent
+and a delayed child. A committed write alone does not establish how the job ended.
+
+To roll back, use a previously checked writer that understands the current schema and both
+kinds of waiting work. If none is available, leave classification paused and preserve the queue.
+Check that a due job can run, that the current hint wins after the queue drains and that no
+changed target was lost. This requires stable inputs, available locks, successful commits
+and another poll before expiry. Restarting a writer cannot undo a committed classification.
+
+### Looking for earlier conflicts
+
+The one-row rule applies to a successful single-result classification. The database identifies
+an association by torrent, type, source and content ID. Distinct associations can be intentional.
+Count candidates on a separate read-only copy. This example examines only hashes starting
+with byte 00. A timeout leaves the result unknown.
+
+```sql
+BEGIN READ ONLY;
+SET LOCAL lock_timeout = '1s';
+SET LOCAL statement_timeout = '5s';
+
+SELECT count(*) AS torrents_with_several_rows,
+       count(*) FILTER (WHERE movie AND tv) AS movie_and_tv,
+       count(*) FILTER (WHERE sourced > 1) AS several_sourced_rows,
+       count(*) FILTER (WHERE unsourced_types > 1) AS several_unsourced_types
+FROM (
+    SELECT info_hash,
+           bool_or(content_type = 'movie') AS movie,
+           bool_or(content_type = 'tv_show') AS tv,
+           count(content_source) AS sourced,
+           count(DISTINCT content_type) FILTER (WHERE content_source IS NULL) AS unsourced_types
+    FROM public.torrent_contents
+    WHERE info_hash >= decode('00', 'hex') AND info_hash < decode('01', 'hex')
+    GROUP BY info_hash
+    HAVING count(*) > 1
+) AS candidates;
+ROLLBACK;
+```
+
+The last three counts can overlap. They describe stored rows. The hint, file list and rematch
+mode also matter to `content_ambiguity` in `src/load.rs`. Even a single row can be stale.
+Neither the counts nor the latest timestamp identify a winner.
+
+Any repair needs separate review. Establish which associations are intentional, save the
+original rows and inputs and rehearse a narrow reclassification on a copy. Compare identities,
+sources, content and outstanding jobs before and after, including a retry and rollback.
+Leave uncertain cases alone. A uniqueness constraint on the hash or a bulk deletion would
+discard information.
 
 ## Milestone 17: new jobs come with the settle
 
