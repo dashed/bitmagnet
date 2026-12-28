@@ -1898,6 +1898,7 @@ evidence = [
   "model stale_results::*",
   "driver stale_results::*",
   "test worker_pg::stale::*",
+  "test worker_pg::lost_replies::the_worker_locks_the_torrent_only_after_the_lookup",
   "model same_torrent::*",
   "driver same_torrent::*",
   "chart same_torrent/*",
@@ -1927,6 +1928,7 @@ needs = ["queue-covers-change", "[#48](https://github.com/dashed/bitmagnet/issue
 [guarantee.elsewhere]
 "generated changed_batch" = "The Rust test drives Go's classification handler and checks the committed association, tags and job for the failed subset"
 "generated changed_reply" = "The Rust worker retries the parent or splits off the changed target. Separate reads check the associations, queue rows and start notes through restart"
+"test worker_pg::lost_replies::the_worker_locks_the_torrent_only_after_the_lookup" = "An independent connection checks which rows the Rust worker holds during a slow lookup, before each commit and after settlement"
 "test worker_pg::lost_replies::changed::go::go_finishes_the_delayed_child" = "Go takes over a delayed child after Rust commits a split. The test reads the final rows and checks that both jobs finish"
 [guarantee.only_in]
 '(INSERT INTO|UPDATE|DELETE FROM) (public\.)?torrent_contents\b' = ["bitmagnet-processor/src/persist.rs"]
