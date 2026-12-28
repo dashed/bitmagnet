@@ -156,6 +156,26 @@ struct Desk<K, R> {
     waiting: Arc<Mutex<Vec<Request<K, R>>>>,
 }
 
+impl<A: Send + 'static> Desk<usize, Result<A, ()>> {
+    /// Replace only admission and the node's reply. Let the stage itself
+    /// choose its deadline and send the result without a test callback.
+    fn questions(
+        self,
+        items: BTreeMap<Id20, usize>,
+        panics: bool,
+    ) -> crate::node_query::Question<A> {
+        Box::new(move |_, hash| {
+            let (desk, item) = (self.clone(), items[&hash]);
+            let answer: BoxFuture<_> = Box::pin(async move {
+                let answer = desk.ask(item).await;
+                assert!(!panics, "on purpose");
+                answer.ok()
+            });
+            Box::pin(std::future::ready(Ok(answer)))
+        })
+    }
+}
+
 struct Request<K, R> {
     number: u64,
     about: K,
@@ -711,29 +731,12 @@ impl Crawler {
             }),
             get_peers: Box::new({
                 let over = Arc::clone(&over);
-                let desk: Desk<usize, Result<GetPeersResult, ()>> = Desk::clone(&get_peers_desk);
-                let items = items.clone();
-                let panics = setup.has_bug("get-peers-panics");
+                let question = get_peers_desk
+                    .clone()
+                    .questions(items.clone(), setup.has_bug("get-peers-panics"));
                 move |stop| {
-                    // As `DhtGetPeersWorker::run`, but for whom it asks.
                     noting(&over, STAGES[1], async move {
-                        get_peers
-                            .run_with(
-                                wait_for_stop(stop),
-                                move |_, info_hash| {
-                                    let (desk, item) = (desk.clone(), items[&info_hash]);
-                                    async move {
-                                        let answer = desk.ask(item).await;
-                                        assert!(!panics, "on purpose");
-                                        answer
-                                    }
-                                },
-                                || tokio::time::Instant::now() + Duration::from_secs(1),
-                                |_, _| std::future::ready(()),
-                                |_| std::future::ready(()),
-                                |_| {},
-                            )
-                            .await
+                        get_peers.run_asking(wait_for_stop(stop), question).await
                     })
                 }
             }),
@@ -747,27 +750,12 @@ impl Crawler {
             }),
             scrape: Box::new({
                 let over = Arc::clone(&over);
-                let desk: Desk<usize, Result<GetPeersScrapeResult, ()>> = Desk::clone(&scrape_desk);
-                let panics = setup.has_bug("scrape-panics");
+                let question = scrape_desk
+                    .clone()
+                    .questions(items, setup.has_bug("scrape-panics"));
                 move |stop| {
                     noting(&over, STAGES[4], async move {
-                        scrape
-                            .run_with(
-                                wait_for_stop(stop),
-                                move |_, info_hash| {
-                                    let (desk, item) = (desk.clone(), items[&info_hash]);
-                                    async move {
-                                        let answer = desk.ask(item).await;
-                                        assert!(!panics, "on purpose");
-                                        answer
-                                    }
-                                },
-                                || tokio::time::Instant::now() + Duration::from_secs(1),
-                                |_, _| std::future::ready(()),
-                                |_| std::future::ready(()),
-                                |_| {},
-                            )
-                            .await
+                        scrape.run_asking(wait_for_stop(stop), question).await
                     })
                 }
             }),
