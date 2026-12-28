@@ -44,6 +44,16 @@ caught_by = [
 ]
 
 [[bugs]]
+name = "a lost reply for one half clears doubt about the other"
+file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
+edits = [
+  { old = "self.maybe_saved.max(items)", new = "items" },
+]
+caught_by = [
+  { program = "crate", test = "persist_torrent_worker::tests::a_narrower_lost_reply_keeps_the_rest_in_doubt", message = "only a lost reply for the whole covers the second half" },
+]
+
+[[bugs]]
 name = "once a part of a batch in doubt is saved, the rest of it counts as not saved"
 file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
 edits = [
