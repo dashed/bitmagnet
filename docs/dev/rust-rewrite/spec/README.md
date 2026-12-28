@@ -2348,6 +2348,19 @@ things are checked without the model: every hash gets through if nobody stops th
 stop the crawler waits only for the database and counts every hash. A history that fails is shrunk to a
 short one. `histories_find_each_broken_crawler` breaks the crawler in each way that the driver knows.
 
+A stop can interrupt both writers at once. In `crawler_drain.rs`, two torrents reach the source
+writer before a second pair loses its save reply. A fifth torrent and a due rescrape each fill one
+queue. Ephyra varies the stop trigger, the order and answers of the retries, and how many replies
+arrive before the deadline. Spock checks all six hashes. Starting just before the lost reply,
+[Everystate](crawler_drain/Drain.tla) checks the two writers and the application's `check_exit`
+result. An immediate cutoff leaves one definite drop and two uncertain writes on each side.
+A saved half can lose its pending scrape without becoming an unsaved torrent.
+
+This check uses Everystate 0.4.6. It assumes the stop arrives and the deadline eventually fires
+if a writer stays silent. The database in these histories saves the pair before its reply is lost.
+A refused retry of either half therefore ends as unknown, separately from work interrupted at
+shutdown. An internal stop fails even if the writers drain.
+
 The generated histories also [compare scrape ages with Lean](../../../../bitmagnet-lean/README.md#when-the-crawler-asks-for-new-counts).
 Build that program first.
 
@@ -2356,7 +2369,7 @@ spock test docs/dev/rust-rewrite/spec/crawler_stages.spock     # needs no databa
 (cd bitmagnet-lean && lake build --wfail rescrape)
 cd bitmagnet-rs
 BITMAGNET_LEAN_RESCRAPE=$PWD/../bitmagnet-lean/.lake/build/bin/rescrape \
-  cargo test --release -p bitmagnet-dht-crawler --lib histories -- --include-ignored --nocapture
+  cargo test --release -p bitmagnet-dht-crawler --lib histories -- --include-ignored --show-output
 ```
 
 ### The books of one stage
