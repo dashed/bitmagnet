@@ -362,16 +362,45 @@ caught_by = [
 # In one stage, and in the order of a stop.
 
 [[bugs]]
-name = "get-peers sends a result twice"
+name = "get-peers starts a handoff while still at work"
 file = "crates/bitmagnet-dht-crawler/src/get_peers.rs"
 edits = [
-  { old = "        Handed::to(&self.meta_info, request).await\n", new = """
-        let _ = Handed::to(&self.meta_info, request.clone()).await;
-        Handed::to(&self.meta_info, request).await
+  { old = "        let found = held.found(DhtMetaInfoRequest {\n", new = """
+        let _ = held.handoff();
+        let found = held.found(DhtMetaInfoRequest {
+""" },
+]
+caught_by = [
+  { program = "crawler", refused = 'method `handoff` is private' },
+]
+
+[[bugs]]
+name = "get-peers uses the same handoff twice"
+file = "crates/bitmagnet-dht-crawler/src/get_peers.rs"
+edits = [
+  { old = "        send.to(&self.meta_info, request).await\n", new = """
+        let _ = send.to(&self.meta_info, request.clone()).await;
+        send.to(&self.meta_info, request).await
+""" },
+]
+caught_by = [
+  { program = "crawler", refused = 'use of moved value: `send`' },
+]
+
+[[bugs]]
+name = "get-peers sends a result twice"
+file = "crates/bitmagnet-dht-crawler/src/stage.rs"
+edits = [
+  { old = "async fn to<To, T>(self, next:", new = "async fn to<To, T: Clone>(self, next:" },
+  { old = "        let how = match next.0.send(request).await {\n", new = """
+        let _ = next.0.send(request.clone()).await;
+        let how = match next.0.send(request).await {
 """ },
 ]
 caught_by = [
   { program = "crawler", test = "get_peers_parity::success_preserves_recursive_and_peer_vectors_then_hash_before_metadata", message = "left: [Metadata {" },
+  { program = "crawler", test = "get_peers::tests::one_absolute_discovery_deadline_keeps_prefix_and_times_out_suffix", message = "one answer must go forward exactly once" },
+  { program = "crawler", test = "scrape::tests::one_absolute_discovery_deadline_keeps_prefix_and_times_out_suffix", message = "one answer must go forward exactly once" },
 ]
 
 [[bugs]]
@@ -462,7 +491,7 @@ caught_by = [
 name = "triage sends a hash into the other route"
 file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
 edits = [
-  { old = "            Route::Scraped => Handed::to(&self.scrape, request).await,\n", new = "            Route::Scraped => Handed::to(&self.get_peers, request).await,\n" },
+  { old = "            Route::Scraped => send.to(&self.scrape, request).await,\n", new = "            Route::Scraped => send.to(&self.get_peers, request).await,\n" },
 ]
 caught_by = [
   { program = "crawler", test = "info_hash_triage::tests::first_duplicate_filter_lookup_and_lazy_decision_matrix_are_exact", message = 'source_node_addr: 192.0.2.2:7002 }, DhtInfoHashTriageRequest { info_hash: Id20("0000000000000000000000000000000000000003")' },
@@ -472,11 +501,11 @@ caught_by = [
 name = "triage sends a new hash into both routes"
 file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
 edits = [
-  { old = "            Route::New => Handed::to(&self.get_peers, request).await,\n", new = """
-            Route::New => {
-                let _ = Handed::to(&self.scrape, request).await;
-                Handed::to(&self.get_peers, request).await
-            }
+  { old = "                held.goes_on((lacks.route(), *choice.request));\n", new = """
+                if matches!(lacks.route(), Route::New) {
+                    let _ = held.found((Route::Scraped, *choice.request));
+                }
+                held.goes_on((lacks.route(), *choice.request));
 """ },
 ]
 caught_by = [
@@ -544,11 +573,11 @@ struct TriageCounts {
     was_full: std::sync::atomic::AtomicBool,
 """ },
   { old = """
-            Route::New => Handed::to(&self.get_peers, request).await,
-            Route::Scraped => Handed::to(&self.scrape, request).await,
+            Route::New => send.to(&self.get_peers, request).await,
+            Route::Scraped => send.to(&self.scrape, request).await,
 """, new = """
             Route::New => {
-                let mut send = std::pin::pin!(Handed::to(&self.get_peers, request));
+                let mut send = std::pin::pin!(send.to(&self.get_peers, request));
                 tokio::select! {
                     biased;
                     sent = &mut send => sent,
@@ -560,9 +589,9 @@ struct TriageCounts {
             }
             Route::Scraped if (self.counts.was_full).swap(false, std::sync::atomic::Ordering::Relaxed) => {
                 let (closed, _) = queue::queue::<queue::Scrape, _>(NonZeroUsize::MIN);
-                Handed::to(&closed.sent_by(), request).await
+                send.to(&NextQueue::new(closed), request).await
             }
-            Route::Scraped => Handed::to(&self.scrape, request).await,
+            Route::Scraped => send.to(&self.scrape, request).await,
 """ },
 ]
 caught_by = [
@@ -745,4 +774,15 @@ edits = [
 ]
 caught_by = [
   { program = "crawler", test = "pipeline_supervisor::tests::a_clean_exit_needs_a_result_and_no_uncertain_writes", message = "an uncertain scrape prevents a clean exit" },
+]
+
+# A queue that goes forward can still lead to the wrong stage.
+[[bugs]]
+name = "the sampler is listed as sending straight to get-peers"
+file = "crates/bitmagnet-dht/src/queue.rs"
+edits = [
+  { old = "    Maintenance => Triage,", new = "    Maintenance => GetPeers," },
+]
+caught_by = [
+  { program = "crawler", refused = 'the trait bound `Triage: After<_>` is not satisfied' },
 ]

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bitmagnet_dht::queue::{self, QueueInput};
+use bitmagnet_dht::queue;
 use bitmagnet_dht::{DhtLookupEnd, Id20};
 use bitmagnet_metadata_rules::{begin, then, Next, Reason, Then};
 use prometheus::{HistogramOpts, HistogramVec};
@@ -21,8 +21,8 @@ use crate::lookup_end::{EndsLookup, Lookups};
 use crate::refusals::RefusalCounts;
 use crate::search::Search;
 use crate::stage::{
-    self, as_usize, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed, Held, Rest,
-    Singles, Stage,
+    self, as_usize, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed, Handoff, Held,
+    NextQueue, Rest, Singles, Stage,
 };
 use crate::{
     DhtMetaInfoRefusals, DhtMetaInfoRequest, DhtPersistTorrentInput, DhtPersistTorrentRequest,
@@ -518,7 +518,7 @@ impl DhtRequestMetaInfoWorker {
         F: Future<Output = ()>,
     {
         let stage = MetaInfoStage {
-            persist_torrent: self.persist_torrent.clone().sent_by(),
+            persist_torrent: NextQueue::new(self.persist_torrent.clone()),
             requester: Arc::clone(&self.requester),
             blocker: Arc::clone(&self.blocker),
             search: self.search.clone(),
@@ -544,7 +544,7 @@ impl DhtRequestMetaInfoWorker {
 
 struct MetaInfoStage {
     persist_torrent:
-        QueueInput<queue::PersistTorrent, DhtPersistTorrentRequest, queue::RequestMetaInfo>,
+        NextQueue<queue::PersistTorrent, DhtPersistTorrentRequest, queue::RequestMetaInfo>,
     requester: Arc<dyn DhtMetaInfoRequester>,
     blocker: Arc<dyn DhtInfoHashBlocker>,
     search: Search,
@@ -632,8 +632,8 @@ impl Stage for MetaInfoStage {
         rest
     }
 
-    async fn hand_on(&self, torrent: Self::Found) -> Handed<Self::At> {
-        Handed::to(&self.persist_torrent, torrent).await
+    async fn hand_on(&self, torrent: Self::Found, send: Handoff<'_, Self::At>) -> Handed<Self::At> {
+        send.to(&self.persist_torrent, torrent).await
     }
 }
 

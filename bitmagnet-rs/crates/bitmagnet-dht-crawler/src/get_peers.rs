@@ -6,7 +6,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::{future::ready, net::SocketAddr};
 
-use bitmagnet_dht::queue::{self, QueueInput, WayBack};
+use bitmagnet_dht::queue::{self, WayBack};
 use bitmagnet_dht::{
     DhtDiscoverySender, DhtGetPeersReceiver, DhtInfoHashTriageRequest, DhtLookupEnd,
     DhtRuntimeClient, GetPeersResult, KTable, KTableCommand, KTableHashPeer,
@@ -19,8 +19,8 @@ use crate::lookup_end::{EndsLookup, Lookups};
 use crate::node_query::{BoxFuture, NodeQuery, NodeQueryCounts, Probes, Question};
 use crate::search::Search;
 use crate::stage::{
-    self, as_usize, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed, Held, Rest,
-    Singles, Stage,
+    self, as_usize, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed, Handoff, Held,
+    NextQueue, Rest, Singles, Stage,
 };
 use crate::{DhtMetaInfoRequest, DhtRequestMetaInfoInput};
 
@@ -396,7 +396,7 @@ impl DhtGetPeersWorkerCore {
                 counts: Arc::clone(&self.stats.nodes),
                 probes,
             },
-            meta_info: self.meta_info.clone().sent_by(),
+            meta_info: NextQueue::new(self.meta_info.clone()),
             before_hand_on,
             lookups: self.lookups.clone(),
             answers: Arc::clone(&self.stats.answers),
@@ -425,7 +425,7 @@ impl DhtGetPeersWorkerCore {
 
 struct GetPeersStage {
     node: NodeQuery<queue::GetPeers, GetPeersResult>,
-    meta_info: QueueInput<queue::RequestMetaInfo, DhtMetaInfoRequest, queue::GetPeers>,
+    meta_info: NextQueue<queue::RequestMetaInfo, DhtMetaInfoRequest, queue::GetPeers>,
     before_hand_on: Option<BeforeHandOn>,
     lookups: Lookups,
     answers: Arc<AnswerCounts>,
@@ -496,11 +496,11 @@ impl Stage for GetPeersStage {
         rest
     }
 
-    async fn hand_on(&self, request: Self::Found) -> Handed<Self::At> {
+    async fn hand_on(&self, request: Self::Found, send: Handoff<'_, Self::At>) -> Handed<Self::At> {
         if let Some(before) = &self.before_hand_on {
             before(request.clone()).await;
         }
-        Handed::to(&self.meta_info, request).await
+        send.to(&self.meta_info, request).await
     }
 }
 
@@ -928,6 +928,11 @@ mod tests {
         yield_until(|| stats.snapshot().recursive_nodes_queued == 1).await;
         let places = stats.places();
         assert_eq!(places.handing_on, 1, "it waits for the maintenance");
+        assert_eq!(
+            meta_receiver.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty),
+            "a result went forward while its nodes were still on the way back"
+        );
         tokio::time::advance(RECURSIVE_FANOUT_TIMEOUT).await;
         assert_eq!(run.await.unwrap(), DhtGetPeersWorkerExit::InputClosed);
         assert_eq!(discovery_receiver.recv().await, Some(node(1)));
@@ -937,7 +942,19 @@ mod tests {
             "the deadline accounts for every node still waiting"
         );
         assert_eq!(stats.snapshot().put_hash_commands, 1);
-        assert_eq!(meta_receiver.recv().await.unwrap().peers, vec![ipv4(60)]);
+        assert_eq!(
+            meta_receiver.recv().await,
+            Some(DhtMetaInfoRequest {
+                info_hash: req.info_hash,
+                source_node_addr: req.source_node_addr,
+                peers: vec![ipv4(60)],
+            })
+        );
+        assert_eq!(
+            meta_receiver.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected),
+            "one answer must go forward exactly once"
+        );
     }
 
     #[tokio::test]

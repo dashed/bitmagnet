@@ -5,6 +5,7 @@
 #     cargo clippy --workspace --lib --bins -- -D clippy::disallowed_methods
 # A crate with a file like this of its own has these lines there too, and `assurance.py check` looks.
 disallowed-methods = [
+    { path = "bitmagnet_dht::queue::QueueInput::send", reason = "only sampling and a stage handoff send into a forward queue" },
     { path = "std::thread::park_timeout", reason = "say why this waits, see clippy.toml" },
     { path = "std::thread::sleep", reason = "say why this waits, see clippy.toml" },
     { path = "tokio::time::interval", reason = "say why this waits, see clippy.toml" },
