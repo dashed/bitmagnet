@@ -2443,11 +2443,14 @@ stop the crawler waits only for the database and counts every hash. A history th
 short one. `histories_find_each_broken_crawler` breaks the crawler in each way that the driver knows.
 
 A stop can interrupt both writers at once. In `crawler_drain.rs`, two torrents reach the source
-writer before a second pair loses its save reply. A fifth torrent and a due rescrape each fill one
-queue. Ephyra varies the stop trigger, the order and answers of the retries, and how many replies
-arrive before the deadline. Spock checks all six hashes. Starting just before the lost reply,
-[Everystate](crawler_drain/Drain.tla) checks the two writers and the application's `check_exit`
-result. An immediate cutoff leaves one definite drop and two uncertain writes on each side.
+writer before a second pair loses its save reply. A fifth torrent queues. A due rescrape has
+counts but a node from get-peers fills the way back. Triage can still finish a known hash and a
+blocked hash. Taking a node, running the return timer or stopping maintenance lets the rescrape
+queue its counts. Ephyra varies which happens, the stop trigger, the order and answers of the
+retries, and how many replies arrive before the deadline. Spock checks every step.
+[Everystate](crawler_drain/Drain.tla) checks the routes after each pair, the blocked handoff,
+the two writers and the application's `check_exit` result. An immediate cutoff leaves one
+definite drop and two uncertain writes on each side.
 A saved half can lose its pending scrape without becoming an unsaved torrent.
 
 This check uses Everystate 0.4.6. It assumes the stop arrives and the deadline eventually fires
