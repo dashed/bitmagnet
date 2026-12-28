@@ -32,7 +32,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT messages | [After every change, what the map by address names is there, and a hash has at most 50 peers, the ones that were named last](#dht-table) | L1, L2, L3 | L5 | P1 |
 | DHT messages | [Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout](#dht-transactions) | L1, L2, L3, L5 | L5 | P1 |
 | DHT messages | [Queries and connections of our own go only to addresses that somebody on the public network can have. Whoever asks us gets a reply, wherever the query came from](#dht-addresses) | L1, L2, L3 | L5 | P1 |
-| DHT messages | [One address gets no more than its share of our answers and of our queries, and all addresses together have a limit for answers too. A query that is refused uses up nothing](#dht-limits) | L1, L2, L3 | L5 | P2 |
+| DHT messages | [Each address and the inbound total have a burst and a refill rate. A refusal takes no token. A cancelled wait returns its reservation only if there is no later one. Only full buckets may be dropped](#dht-limits) | L1, L2, L3, L5 | L5 | P2 |
 | DHT messages | [Requests that wait for a busy address leave the places of the workers to the others](#dht-busy-address) | L1, L2 | L3 | P2 |
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3, L4 | L5 | P0 |
 | DHT crawler | [A get-peers or scrape plan offers the returned nodes in order and has one final outcome for the requested hash](#node-answers) | L1, L5 | L5 | P1 |
@@ -255,21 +255,23 @@ Queries and connections of our own go only to addresses that somebody on the pub
 
 ### dht-limits
 
-One address gets no more than its share of our answers and of our queries, and all addresses together have a limit for answers too. A query that is refused uses up nothing.
+Each address and the inbound total have a burst and a refill rate. A refusal takes no token. A cancelled wait returns its reservation only if there is no later one. Only full buckets may be dropped.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/rate_limit.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/rate_limit.rs`, `bitmagnet-rs/crates/bitmagnet-dht/src/rate_limit/rate.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** `DhtInboundRateLimiter::new\(` only in `bitmagnet-dht/src/dht_runtime.rs`; `DhtOutboundRateLimiter::new\(` only in `bitmagnet-dht/src/dht_runtime.rs`
 - **Ways around it:** none known
-- **Now:** L1, L2, L3. Both limiters of the real node follow the model, and Go's limiter gives the same answers in a recorded run. No wait is given up in that run: the token is used up in Go then, and Rust gives it back if nobody has asked for a later one.
+- **Now:** L1, L2, L3, L5. Kani checks the arithmetic of taking and returning tokens and dropping full buckets. The burst bound assumes in-range inputs at each step. The address count also assumes the global limit and retention window. The real limiters run against Spock. Separate tests check waiting and refusal counts. Recorded Go parity excludes cancellation. Go spends that token, while Rust returns the latest unused reservation.
 - **Specification:** `docs/dev/rust-rewrite/spec/dht_limits.spock`
-- **Evidence:** `model dht_limits::*`, `driver dht_limits::*`
-- **Refused:** L2: 4 in the same campaigns; L3: 6 in the same campaigns
-- **Bounds:** 2 addresses, a few tokens each, and a paused clock. A share is for one address.
-- **Missing:** Anything about any number of addresses.
-- **Architecture:** None yet. Both limiters are one table of buckets with different numbers.
-- **Way to L5:** A proof about one bucket, for every rate and every moment. `spock prove` for every number of addresses.
-- **Done when:** Both run in CI, and a table that forgets a busy address and a refusal that costs something are refused.
+- **Evidence:** `model dht_limits::*`, `driver dht_limits::*`, `harness bitmagnet_dht::rate_limit::rate::proofs::*`
+- **Proven:** From any moment on, a bucket gives out no more than its burst and one for each interval that has passed, also if it was dropped in between or a token came back (`harness bitmagnet_dht::rate_limit::rate::proofs::nobody_gets_more_than_the_burst_and_one_for_each_interval`); Dropping a bucket changes what comes after it if and only if it isn't full (`harness bitmagnet_dht::rate_limit::rate::proofs::a_bucket_is_as_good_as_none_exactly_if_it_is_full`); The joint check admits exactly when both tokens are ready and reports a per-address refusal first (`harness bitmagnet_dht::rate_limit::rate::proofs::a_query_is_admitted_exactly_if_both_buckets_have_a_token`); Returning the latest token restores the next decision. An earlier return leaves a later reservation unchanged (`harness bitmagnet_dht::rate_limit::rate::proofs::a_token_that_comes_back_leaves_no_trace_unless_a_later_one_is_out`); A token has to wait only if the burst is used up, and only until there is one again (`harness bitmagnet_dht::rate_limit::rate::proofs::a_token_is_ready_as_soon_as_the_burst_allows`); Once the bucket of an address that asks is full, the whole burst can be used at once, and the next token after an interval (`harness bitmagnet_dht::rate_limit::rate::proofs::an_address_that_asks_has_its_whole_burst_after_a_pause`); Once the bucket of all that ask is full, the whole burst can be used at once, and the next token after an interval (`harness bitmagnet_dht::rate_limit::rate::proofs::all_that_ask_have_their_whole_burst_after_a_pause`); Once the bucket of an address that we ask is full, the whole burst can be used at once, and the next token after an interval (`harness bitmagnet_dht::rate_limit::rate::proofs::an_address_that_we_ask_has_its_whole_burst_after_a_pause`); A bucket is full again once the time to fill one has passed since its last token could be used (`harness bitmagnet_dht::rate_limit::rate::proofs::a_bucket_is_full_as_long_after_its_last_token_as_it_takes_to_fill_one`); When a token is taken, the last one of each other bucket was taken less than the longest wait and twice the time to fill a bucket ago (`harness bitmagnet_dht::rate_limit::rate::proofs::a_bucket_is_kept_less_than_the_longest_wait_and_twice_the_time_to_fill`); The inbound rates and retention bound allow at most 1,019 address buckets (`harness bitmagnet_dht::rate_limit::rate::proofs::there_are_never_more_than_1019_buckets_for_those_we_answer`)
+- **Not proven:** `bitmagnet-rs/crates/bitmagnet-dht/src/rate_limit.rs`: It finds the bucket of an address, holds the lock, asks the clock and waits. The model, the driver and the tests cover that.
+- **Refused:** L2: 4 in the same campaigns; L3: 6 in the same campaigns; 19 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
+- **Bounds:** Kani checks bucket steps for times up to 2^62 ns, positive intervals up to one second and refill times from one interval to a minute. It checks full bursts at the three DHT defaults. The inbound count argument checks a possible first excess up to 10,000 entries. The driver uses two named addresses, a crowd and a paused clock. See [the assumptions](spec/README.md#arithmetic-of-a-rate-limit).
+- **Missing:** The map, mutex, monotonic clock, counters, timer and actual sends are outside the bucket proofs.
+- **Architecture:** The clock and mutex stay with the adapters. Each bucket step takes its time as input.
+- **Way to L5:** Kani on the Rust arithmetic, with the time to fill held constant in the general steps. Kani and CBMC are trusted.
+- **Done when:** The harnesses and planted controls run in CI. The model and driver catch a forgotten share, unlimited admissions and refusal of every query.
 
 ### dht-busy-address
 
