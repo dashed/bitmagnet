@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bitmagnet_dht::queue::{self, QueueInput};
+use bitmagnet_dht::queue;
 use bitmagnet_dht::{DhtLookupEnd, Id20};
 use bitmagnet_metadata_rules::{begin, then, Next, Reason, Then};
 use prometheus::{HistogramOpts, HistogramVec};
@@ -18,11 +18,11 @@ use tokio::time::{timeout_at, Instant};
 
 use crate::budget::DhtHeldInfo;
 use crate::lookup_end::{EndsLookup, Lookups};
-use crate::refusals::RefusalCounts;
+use crate::refusals::MetadataCounts;
 use crate::search::Search;
 use crate::stage::{
-    self, as_usize, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed, Held, Rest,
-    Singles, Stage,
+    self, as_usize, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed, Handoff, Held,
+    NextQueue, Rest, Singles, Stage,
 };
 use crate::{
     DhtMetaInfoRefusals, DhtMetaInfoRequest, DhtPersistTorrentInput, DhtPersistTorrentRequest,
@@ -252,7 +252,7 @@ struct PeerCounts {
     no_memory: Counter,
     /// The attempts that gave the metadata, also if we didn't take it.
     succeeded: Counter,
-    refusals: RefusalCounts,
+    metadata: MetadataCounts,
     /// The attempts that asked nobody, because too many waited for the address, and the peers that
     /// were not asked for that reason.
     busy_attempts: Counter,
@@ -362,6 +362,10 @@ pub struct DhtRequestMetaInfoWorkerStats {
 }
 
 impl DhtRequestMetaInfoWorkerStatsHandle {
+    pub(crate) fn metadata_policy(&self) -> [prometheus::IntCounter; 2] {
+        self.peers.metadata.policy()
+    }
+
     pub(crate) fn peers_asked(&self) -> impl prometheus::core::Collector + 'static {
         self.peers.asked.0.clone()
     }
@@ -386,7 +390,7 @@ impl DhtRequestMetaInfoWorkerStatsHandle {
             request_attempts_failed: peers.failed.get(),
             request_attempts_no_memory: peers.no_memory.get(),
             request_attempts_succeeded: peers.succeeded.get(),
-            refusals: peers.refusals.get(),
+            refusals: peers.metadata.get(),
             request_attempts_busy: peers.busy_attempts.get(),
             peer_occurrences_busy: peers.busy.get(),
             peer_occurrences_skipped: peers.skipped.get(),
@@ -518,7 +522,7 @@ impl DhtRequestMetaInfoWorker {
         F: Future<Output = ()>,
     {
         let stage = MetaInfoStage {
-            persist_torrent: self.persist_torrent.clone().sent_by(),
+            persist_torrent: NextQueue::new(self.persist_torrent.clone()),
             requester: Arc::clone(&self.requester),
             blocker: Arc::clone(&self.blocker),
             search: self.search.clone(),
@@ -544,7 +548,7 @@ impl DhtRequestMetaInfoWorker {
 
 struct MetaInfoStage {
     persist_torrent:
-        QueueInput<queue::PersistTorrent, DhtPersistTorrentRequest, queue::RequestMetaInfo>,
+        NextQueue<queue::PersistTorrent, DhtPersistTorrentRequest, queue::RequestMetaInfo>,
     requester: Arc<dyn DhtMetaInfoRequester>,
     blocker: Arc<dyn DhtInfoHashBlocker>,
     search: Search,
@@ -632,8 +636,8 @@ impl Stage for MetaInfoStage {
         rest
     }
 
-    async fn hand_on(&self, torrent: Self::Found) -> Handed<Self::At> {
-        Handed::to(&self.persist_torrent, torrent).await
+    async fn hand_on(&self, torrent: Self::Found, send: Handoff<'_, Self::At>) -> Handed<Self::At> {
+        send.to(&self.persist_torrent, torrent).await
     }
 }
 
@@ -709,7 +713,9 @@ impl RequestMetaInfoAttemptObserver for Attempts<'_> {
         self.counts.skipped.add(self.left - 1);
         self.left = 0;
         if let Some(refused) = refused {
-            self.counts.refusals.count(refused.reason());
+            self.counts.metadata.refuse(refused.reason());
+        } else {
+            self.counts.metadata.record_accepted();
         }
     }
 
@@ -1853,6 +1859,7 @@ mod tests {
         assert!(output.try_recv().is_err());
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.banned, 2);
+        assert_eq!(stats.metadata_policy().map(|n| n.get()), [0, 2]);
         let counted = snapshot
             .refusals
             .by_reason()
@@ -2143,6 +2150,7 @@ mod tests {
             let _ = shutdown_rx.await;
         }));
         started_rx.await.unwrap();
+        assert_eq!(stats.metadata_policy().map(|n| n.get()), [0, 1]);
         shutdown_tx.send(()).unwrap();
 
         assert_eq!(
@@ -2159,6 +2167,7 @@ mod tests {
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.peer_occurrences_skipped, 1);
         assert_eq!(snapshot.shutdown_block_calls_cancelled, 1);
+        assert_eq!(stats.metadata_policy().map(|n| n.get()), [0, 1]);
         assert_shutdown_conservation(snapshot);
     }
 
@@ -2209,6 +2218,7 @@ mod tests {
             output.try_recv(),
             Err(tokio::sync::mpsc::error::TryRecvError::Empty)
         );
+        assert_eq!(stats.metadata_policy().map(|n| n.get()), [1, 0]);
         assert_shutdown_conservation(stats.snapshot());
     }
 

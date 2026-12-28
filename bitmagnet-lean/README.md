@@ -18,6 +18,7 @@ code does the same on the inputs that it tried. Where nothing compares the two, 
 | Two jobs due together                    | [`Competing.lean`](Bitmagnet/Queue/Competing.lean)                                                           | the first Rust lock beside Go or alone in `job_parity::handoff::competition`                           | [`Conformance/Competing.lean`](Conformance/Competing.lean) on the recorded polls                                              |
 | A torrent is written only as it was read | [`Bitmagnet/Blocking/Versions.lean`](Bitmagnet/Blocking/Versions.lean)                                       | `hold_unchanged` in `versions.rs` of `bitmagnet-blocking`, beside any other transactions               | [`Conformance/Versions.lean`](Conformance/Versions.lean) beside `versions/beside_lean.rs`, step by step                       |
 | When the crawler asks for new counts     | [`Rescrape.lean`](Bitmagnet/Crawler/Rescrape.lean)                                                           | The crawler's command and `info_hash_triage.rs`                                                        | [`Conformance/Rescrape.lean`](Conformance/Rescrape.lean) beside `rescrape_histories.rs`                                       |
+| Counting inputs across crawler stages    | [`Flow.lean`](Bitmagnet/Crawler/Flow.lean)                                                                   | Six stages in `bitmagnet-dht-crawler`                                                                  | [`Conformance/Flow.lean`](Conformance/Flow.lean) on the observations of `crawler_flow.rs`                                     |
 | Paths through forward crawler queues     | [`Queues.lean`](Bitmagnet/Crawler/Queues.lean)                                                               | `QUEUES` and `Position::rank` in `bitmagnet-dht`                                                       | `stage::tests::forward_queue_histories_have_no_circle` in `bitmagnet-dht-crawler`                                             |
 
 ## Running it
@@ -96,6 +97,40 @@ cargo test -p bitmagnet-dht-crawler --lib stage::tests::forward_queue_histories_
 This assumes that waits between stages follow that list. Nodes on their way back to
 maintenance have a separate deadline. The proof leaves that deadline, scheduling,
 other kinds of waits and channels inside maintenance to other checks.
+
+## Counting inputs across crawler stages
+
+An input occurrence either remains in a queue or stage, ends for a recorded reason,
+is dropped, or leaves with an uncertain write outcome. Lean proves this count by
+induction over a list of stages. It assumes that each handoff is counted once on
+both sides, so internal transfers cancel in the sum.
+
+The test checks the same 64 generated histories as Spock, with eight possible inputs.
+Triage starts with accepted offers. Later arrivals are inferred from the previous
+stages' send counters. Scrape has two routes, from Triage directly or after saving
+a torrent. The receivers report what they took, including queued items discarded
+at shutdown. Pending requests at the scripted database, nodes and peers independently
+give a lower bound on what each stage still holds.
+
+Lean checks each settled step. On a fresh read after the supervisor exits, no
+occurrences may remain at any stage, even after an interruption. This permits
+reported drops and uncertain writes. A successful drain needs the crawler's
+separate exit checks. Moving one saved source to an earlier stage's exit count
+keeps the total unchanged and must still fail.
+
+These are occurrence counts under the driver's routing projection. Spock also
+checks individual routes. The tests use a paused clock, scripted replies and
+a bounded drain. The proof leaves hash identity, scheduling and database commits
+to other checks.
+
+From the repository root, run
+
+```sh
+(cd bitmagnet-lean && lake build --wfail crawler-flow)
+export BITMAGNET_LEAN_FLOW="$PWD/bitmagnet-lean/.lake/build/bin/crawler-flow"
+cd bitmagnet-rs
+cargo test --release -p bitmagnet-dht-crawler --lib histories::flow:: -- --ignored --show-output
+```
 
 ## When the crawler asks for new counts
 

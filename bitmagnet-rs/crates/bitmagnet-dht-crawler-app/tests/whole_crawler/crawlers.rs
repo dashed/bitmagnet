@@ -130,6 +130,21 @@ impl Crawler {
         assert_eq!(sources, 1 + u64::from(!first && zero), "source saves");
         assert_eq!(torrents, expected, "torrent saves");
         assert_eq!(found, [first.then_some(1); 2], "found");
+        let decisions = [
+            "bitmagnet_dht_crawler_metadata_policy_accepted_total",
+            "bitmagnet_dht_crawler_metadata_policy_unwanted_total",
+        ]
+        .map(|name| Self::count(&metrics, name));
+        assert_eq!(
+            decisions,
+            [Some(u64::from(first)), Some(0)],
+            "local metadata decisions"
+        );
+        let series = metrics
+            .lines()
+            .filter(|line| line.starts_with("bitmagnet_dht_crawler_metadata_policy_"))
+            .count();
+        assert_eq!(series, 2, "metadata policy series");
         let results = metrics
             .lines()
             .filter(|line| line.starts_with("bitmagnet_dht_crawler_peers_asked_count{"))

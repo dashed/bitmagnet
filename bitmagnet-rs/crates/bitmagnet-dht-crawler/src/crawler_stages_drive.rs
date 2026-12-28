@@ -272,6 +272,15 @@ fn failed(what: &str) -> AnyError {
     what.to_owned().into()
 }
 
+/// Only the generated source check records replies and attempts. Other
+/// scenarios keep their empty filters.
+#[derive(Clone, Copy, Debug)]
+enum SourceEvent {
+    Reply(DhtSourceWrite),
+    Attempt(DhtSourceWrite),
+    Split(DhtSourceWrite),
+}
+
 /// The database: what the stages ask it, and what it has.
 #[derive(Clone)]
 struct Database {
@@ -282,6 +291,7 @@ struct Database {
     lookups: Desk<Vec<usize>, Result<Vec<DhtTorrentTriageRow>, DhtLookupError>>,
     torrent_writes: Writer,
     source_writes: Writer,
+    source_events: Arc<Mutex<Option<Vec<SourceEvent>>>>,
     torrents: Arc<Mutex<BTreeSet<usize>>>,
     sources: Arc<Mutex<BTreeSet<usize>>>,
 }
@@ -415,7 +425,17 @@ impl DhtBatchWriter<DhtTorrentWrite> for Database {
 impl DhtBatchWriter<DhtSourceWrite> for Database {
     async fn write_batch(&self, rows: &[DhtSourceWrite]) -> Result<Vec<Id20>, SaveError> {
         let items = rows.iter().map(|row| self.items[&row.info_hash]);
-        self.source_writes.write(items.collect(), 1).await?;
+        if let Some(events) = self.source_events.lock().unwrap().as_mut() {
+            events.extend(rows.iter().copied().map(SourceEvent::Attempt));
+        }
+        let result = self.source_writes.write(items.collect(), 1).await;
+        // A definite refusal of the pair makes the writer try each alone.
+        if rows.len() == 2 && matches!(result, Err(SaveError::Rejected(_))) {
+            if let Some(events) = self.source_events.lock().unwrap().as_mut() {
+                events.extend(rows.iter().copied().map(SourceEvent::Split));
+            }
+        }
+        result?;
         Ok(vec![])
     }
 
@@ -462,6 +482,7 @@ struct Crawler {
     offered: BTreeSet<usize>,
     taken_back: u64,
     way_back: DhtDiscoveryStatsHandle,
+    first_queue: bitmagnet_dht::queue::QueueLength,
     stats: DhtCrawlerDownstreamStatsHandle,
     over: Arc<Mutex<BTreeSet<&'static str>>>,
     lifecycle: DhtCrawlerPipelineLifecycleHandle,
@@ -524,6 +545,7 @@ impl Crawler {
                 ..Writer::default()
             },
             source_writes: Writer::default(),
+            source_events: Arc::default(),
             torrents: Arc::default(),
             sources: Arc::default(),
         };
@@ -539,6 +561,7 @@ impl Crawler {
         let [inflight, meta_info_inflight] = setup.limits();
         let save_queue = setup.save_queue.unwrap_or(setup.queue);
         let (root, triage_receiver) = dht_info_hash_triage_channel(setup.queue);
+        let first_queue = triage_receiver.length();
         let (get_peers_input, get_peers_receiver) =
             dht_get_peers_channel_with_capacity(setup.queue);
         let (meta_info_input, meta_info_receiver) =
@@ -770,6 +793,7 @@ impl Crawler {
             offered: BTreeSet::new(),
             taken_back: 0,
             way_back: way_back_stats,
+            first_queue,
             stats: DhtCrawlerDownstreamStatsHandle {
                 triage: triage_stats,
                 get_peers: get_peers_stats,
@@ -993,6 +1017,32 @@ impl Crawler {
         )
     }
 
+    fn counts(&self, item: usize) -> [ScrapeBloomFilter; 2] {
+        let mut events = self.database.source_events.lock().unwrap();
+        let Some(events) = events.as_mut() else {
+            return [ScrapeBloomFilter::EMPTY; 2];
+        };
+        // A real zero reply on the direct route. Up to 16, two bits per
+        // unit give a BEP-33 estimate rounding to exactly the chosen value.
+        let i = u32::try_from(item).unwrap();
+        let [seeders, leechers] = if self.setup.rescrape.contains(&item) {
+            [0, 0]
+        } else {
+            [i + 1, i + 9]
+        };
+        events.push(SourceEvent::Reply(DhtSourceWrite {
+            info_hash: hash(item),
+            seeders,
+            leechers,
+        }));
+        [seeders, leechers].map(|count| {
+            assert!(count <= 16);
+            let mut bits = [0; 256];
+            bits[..count as usize].fill(3);
+            ScrapeBloomFilter::from(bits)
+        })
+    }
+
     fn answered(&self, stage: &str, item: usize, peers: bool, nodes: bool) -> bool {
         let node = |port| RoutingNode {
             id: hash(self.setup.items + 1),
@@ -1017,12 +1067,13 @@ impl Crawler {
             "Scrape" if peers => self.scrapes.answer(
                 |i| *i == item,
                 |_| {
+                    let [seeders_bloom, peers_bloom] = self.counts(item);
                     Ok(GetPeersScrapeResult {
                         id,
                         values: Vec::new(),
                         nodes,
-                        peers_bloom: ScrapeBloomFilter::default(),
-                        seeders_bloom: ScrapeBloomFilter::default(),
+                        peers_bloom,
+                        seeders_bloom,
                     })
                 },
             ),
@@ -1349,6 +1400,87 @@ fn a_cut_does_not_count_a_saved_torrent_as_dropped() {
     }
     let unsaved = crawler.snapshot().unsaved();
     assert_eq!((unsaved.torrents, unsaved.torrents_unsure), (0, 0));
+}
+
+/// GetPeers fills the way back. Scrape has its result, but waits to send
+/// another node. Stopping the maintenance should free the result to go on.
+fn stop_with_a_source_waiting(keep_sender: bool) -> (Crawler, Option<DhtInfoHashTriageInput>) {
+    let mut crawler = Crawler::start(Setup::parse(
+        "items=6 rescrape=5 queue=1 back=1 inflight=1 batch=1 peers=1",
+    ));
+    for (stage, item, peers) in [("GetPeers", 0, false), ("Scrape", 5, true)] {
+        crawler.takes("offer", json!([item]));
+        crawler.takes("looked_up", json!([true]));
+        crawler.takes("answered", json!([stage, item, peers, true]));
+    }
+    let state = crawler.state();
+    assert_eq!(state["back"], 1);
+    assert_eq!(by_name(&state["handing_on"], "Scrape"), 1);
+    assert_eq!(crawler.asks("SaveSource"), json!([]));
+
+    let spare = {
+        let ends = crawler.maintenance.lock().unwrap();
+        keep_sender.then(|| ends.as_ref().unwrap().hashes.clone())
+    };
+    crawler.takes("stop", json!(["Signal"]));
+    assert!(!crawler.offer(1));
+    assert_eq!(crawler.first_queue.waiting(), keep_sender.then_some(0));
+    let scrape = crawler.stats.scrape.snapshot();
+    assert_eq!(scrape.recursive_nodes_closed_dropped, 1);
+    assert_eq!(scrape.recursive_nodes_timed_out_dropped, 0);
+    assert_eq!(crawler.asks("SaveSource"), json!([5]));
+    assert!(crawler.exit.is_none());
+    (crawler, spare)
+}
+
+#[test]
+fn closing_the_way_back_gives_up_the_node_but_still_writes_the_source() {
+    let (mut crawler, _) = stop_with_a_source_waiting(false);
+    crawler.takes("wrote", json!(["SaveSource", "Saved"]));
+    let exit = crawler.exit.as_ref().unwrap().as_ref().unwrap();
+    assert_eq!(crawler.snapshot().check_exit(Some(exit)), Ok(()));
+    assert_eq!(crawler.state()["sources"], json!([5]));
+
+    let (mut silent, _) = stop_with_a_source_waiting(false);
+    silent.takes("cut", json!([]));
+    let exit = silent.exit.as_ref().unwrap().as_ref().unwrap();
+    let left = silent.snapshot().check_exit(Some(exit)).unwrap_err();
+    assert_eq!(
+        left,
+        DhtCrawlerUnsaved {
+            scrapes_unsure: 1,
+            ..DhtCrawlerUnsaved::default()
+        }
+    );
+    assert_eq!(silent.state()["sources"], json!([]));
+}
+
+/// An extra producer is outside the supervisor's contract. It can hold
+/// the whole pipeline open even when there is nothing left to save.
+#[test]
+fn a_spare_sender_can_outlast_the_last_write() {
+    for cut in [false, true] {
+        let (mut crawler, spare) = stop_with_a_source_waiting(true);
+        crawler.takes("wrote", json!(["SaveSource", "Saved"]));
+        assert!(crawler.exit.is_none());
+        if cut {
+            crawler.takes("cut", json!([]));
+        } else {
+            drop(spare);
+            crawler.settle();
+        }
+        let exit = crawler.exit.as_ref().unwrap().as_ref().unwrap();
+        let result = crawler.snapshot().check_exit(Some(exit));
+        assert_eq!(
+            result,
+            if cut {
+                Err(DhtCrawlerUnsaved::default())
+            } else {
+                Ok(())
+            }
+        );
+        assert_eq!(crawler.state()["sources"], json!([5]));
+    }
 }
 
 /// The maintenance gives the stages hashes, and they give it nodes. So this loop

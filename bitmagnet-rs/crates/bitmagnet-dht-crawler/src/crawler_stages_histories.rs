@@ -18,6 +18,8 @@ use super::*;
 
 #[path = "crawler_drain.rs"]
 mod drain;
+#[path = "crawler_flow.rs"]
+mod flow;
 #[path = "crawler_lifecycle.rs"]
 mod lifecycle;
 
@@ -219,6 +221,14 @@ struct Run {
 impl Run {
     fn new(has_room_for_two: bool, bug: Option<&str>) -> Self {
         Self::from_ready(Crawler::start(Self::setup(has_room_for_two, bug)))
+    }
+
+    fn play(mut self, history: &History) -> Result<Self, Refusal> {
+        for step in &history.moves {
+            self.make(*step, &history.silent)?;
+        }
+        self.finish()?;
+        Ok(self)
     }
 
     fn setup(has_room_for_two: bool, bug: Option<&str>) -> Setup {
@@ -470,12 +480,7 @@ impl Models {
     }
 
     fn judge(&self, history: &History, bug: Option<&str>) -> Result<Seen, Refusal> {
-        let mut run = Run::new(history.has_room_for_two, bug);
-        for step in &history.moves {
-            run.make(*step, &history.silent)?;
-        }
-        run.finish()?;
-        self.check(run)
+        self.check(Run::new(history.has_room_for_two, bug).play(history)?)
     }
 
     fn check(&self, run: Run) -> Result<Seen, Refusal> {

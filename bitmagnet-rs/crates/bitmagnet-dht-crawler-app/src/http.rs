@@ -250,6 +250,11 @@ pub fn register_writer_metrics(handle: DhtCrawlerPipelineObservabilityHandle) {
     bitmagnet_common::metrics::registry()
         .register(Box::new(handle.peers_asked()))
         .expect("one peer histogram per process");
+    for counter in handle.metadata_policy() {
+        bitmagnet_common::metrics::registry()
+            .register(Box::new(counter))
+            .expect("one pair of metadata policy counters per process");
+    }
     register_writer_metrics_from_source(WriterSnapshotSource::from_handle(handle));
 }
 

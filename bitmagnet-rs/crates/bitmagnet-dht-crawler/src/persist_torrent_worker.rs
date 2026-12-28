@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bitmagnet_dht::queue::{self, QueueInput};
+use bitmagnet_dht::queue;
 use bitmagnet_dht::{DhtInfoHashTriageRequest, DhtScrapeInput, Id20};
 use bitmagnet_save_plan::Lookup;
 
@@ -27,7 +27,7 @@ use crate::questions::{DhtLookupError, Questions};
 use crate::routes::{DhtPersistTorrentReceiver, DhtPersistTorrentRequest};
 use crate::stage::{
     self, as_usize, reasons, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed,
-    Held, Rest, Stage,
+    Handoff, Held, NextQueue, Rest, Stage,
 };
 
 /// Maximum raw requests in one production torrent-persistence batch.
@@ -296,7 +296,7 @@ impl DhtPersistTorrentWorker {
         };
         stats.items.begin(NonZeroUsize::MIN, config.batch_limit);
         let stage = SaveTorrentStage {
-            scrape: scrape.sent_by(),
+            scrape: NextQueue::new(scrape),
             other_names,
             lookup,
             lookup_chunk_limit: config.lookup_chunk_limit,
@@ -351,7 +351,7 @@ impl DhtPersistTorrentWorker {
 }
 
 struct SaveTorrentStage {
-    scrape: QueueInput<queue::Scrape, DhtInfoHashTriageRequest, queue::PersistTorrent>,
+    scrape: NextQueue<queue::Scrape, DhtInfoHashTriageRequest, queue::PersistTorrent>,
     other_names: DhtOtherNameBlocker,
     lookup: Arc<dyn DhtTorrentV2Lookup>,
     lookup_chunk_limit: NonZeroUsize,
@@ -395,8 +395,8 @@ impl Stage for SaveTorrentStage {
         rest
     }
 
-    async fn hand_on(&self, found: Self::Found) -> Handed<Self::At> {
-        Handed::to(&self.scrape, found).await
+    async fn hand_on(&self, found: Self::Found, send: Handoff<'_, Self::At>) -> Handed<Self::At> {
+        send.to(&self.scrape, found).await
     }
 }
 
@@ -936,6 +936,46 @@ mod tests {
 
     fn hashes(requests: &[DhtPersistTorrentRequest]) -> Vec<Id20> {
         requests.iter().map(|request| request.info_hash).collect()
+    }
+
+    /// Retries and halvings submit parts of the original plan. A second lookup
+    /// would now prefer the other name of the hybrid.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_splits_the_plan_without_choosing_names_again() {
+        let (a, first, other) = crate::other_names::tests::hybrid("a hybrid torrent");
+        let full = a.meta_info.info_hash_v2().unwrap();
+        let b = DhtPersistTorrentRequest {
+            info_hash: other,
+            ..a.clone()
+        };
+        let (second, last) = (v1_request(1), v1_request(2));
+        let all = [first, second.info_hash, last.info_hash];
+        let batch = vec![a.clone(), b.clone(), a, b, second, last];
+        let no = || Fails("last torrent");
+        let database = Database::new(
+            [Gives(vec![]), Gives(vec![stored(full, other)])],
+            [no(), Busy, Gives(()), no(), Gives(()), no()],
+        );
+        let end = run(&database, batch, 6, Some(6)).await;
+        assert_eq!(end.exit, DhtPersistTorrentWorkerExit::InputClosed);
+        assert_eq!(database.looked_up(), [[full]]);
+        let parts = [
+            &all[..],
+            &all[..1],
+            &all[..1],
+            &all[1..],
+            &all[1..2],
+            &all[2..],
+        ];
+        assert_eq!(database.written(), parts);
+        assert_eq!(end.stats.planner_v2_dropped, 2);
+        assert_eq!(end.stats.planner_primary_dropped, 1);
+        assert_eq!(end.stats.writer_busy, 1);
+        assert_eq!(end.stats.writer_halvings, 2);
+        assert_eq!(end.stats.writer_rejected_projected, 1);
+        assert_eq!(end.stats.projected_persisted, 2);
+        assert_eq!(end.scrapes, all[..2]);
+        assert_each_is_counted_once(end.stats);
     }
 
     /// The database refuses the third of five torrents.

@@ -11,6 +11,9 @@
 //!   place works, waits for a limit of the crawler or only hands on is in the books
 //!   ([`DhtCrawlerStagePlaces`]), so a stage that is held up does not look like one
 //!   that has too much to do.
+//! - **Forwarding.** Only after the work returns does the loop give the stage
+//!   a [`Handoff`] for each result. The [`NextQueue`] it holds needs that to send.
+//!   The bounded return of nodes to maintenance has its own deadline.
 //! - **A batch** goes to work when it is full, when its first item has waited long
 //!   enough, or when nobody can send any more. It also does if its items hold much
 //!   memory ([`Batches::early`]). While all places are taken, the stage takes
@@ -44,7 +47,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bitmagnet_dht::queue::{At, QueueInput, QueueReceiver};
+use bitmagnet_dht::queue::{After, At, QueueInput, QueueReceiver};
 use bitmagnet_stage_ledger::{Ended as HowItEnded, HandedOn, Next};
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{sleep_until, Instant};
@@ -104,30 +107,48 @@ pub(crate) trait Stage: Sized + Send + Sync + 'static {
         held: &mut Held<Self>,
     ) -> impl Future<Output = Rest<Self::Reason>> + Send;
 
-    /// Puts a result into the next queue ([`Handed::to`]), and waits for room there.
-    fn hand_on(&self, found: Self::Found) -> impl Future<Output = Handed<Self::At>> + Send;
+    /// Puts one result into the next queue and waits for room there.
+    fn hand_on(
+        &self,
+        found: Self::Found,
+        send: Handoff<'_, Self::At>,
+    ) -> impl Future<Output = Handed<Self::At>> + Send;
 }
 
-/// What became of a result that a stage at `From` handed on. Only [`Self::to`] makes one, so a
-/// stage can't put a result anywhere else and say that it is handed on.
+/// The stage keeps this end of a queue, with no way to send from [`Stage::work`].
+pub(crate) struct NextQueue<To, T, From>(QueueInput<To, T, From>);
+
+impl<From: At, To: After<From>, T> NextQueue<To, T, From> {
+    pub(crate) fn new(input: QueueInput<To, T>) -> Self {
+        Self(input.sent_by())
+    }
+}
+
+/// The books lend one turn to send, for one result of this stage.
+pub(crate) struct Handoff<'a, From>(PhantomData<&'a mut From>);
+
+impl<From> Handoff<'_, From> {
+    /// A queue refuses a request only when its receiver is closed.
+    pub(crate) async fn to<To, T>(self, next: &NextQueue<To, T, From>, request: T) -> Handed<From> {
+        #[expect(clippy::disallowed_methods, reason = "one handoff for one result")]
+        let how = match next.0.send(request).await {
+            Ok(()) => HandedOn::Taken,
+            Err(_) => HandedOn::Refused,
+        };
+        Handed {
+            how,
+            from: PhantomData,
+        }
+    }
+}
+
+/// Only [`Handoff::to`] makes one, so a stage must say how its send ended.
 pub(crate) struct Handed<From> {
     how: HandedOn,
     from: PhantomData<fn() -> From>,
 }
 
 impl<From> Handed<From> {
-    /// A queue refuses a request only when its receiver is closed.
-    pub(crate) async fn to<To, T>(next: &QueueInput<To, T, From>, request: T) -> Self {
-        let how = match next.send(request).await {
-            Ok(()) => HandedOn::Taken,
-            Err(_) => HandedOn::Refused,
-        };
-        Self {
-            how,
-            from: PhantomData,
-        }
-    }
-
     pub(crate) const fn how(&self) -> HandedOn {
         self.how
     }
@@ -478,7 +499,7 @@ mod tests {
     }
 
     /// Hands a unit to the next stage for each result.
-    pub(super) struct Scripted(QueueInput<GetPeers, (), Triage>);
+    pub(super) struct Scripted(NextQueue<GetPeers, (), Triage>);
 
     impl Stage for Scripted {
         type At = Triage;
@@ -490,8 +511,8 @@ mod tests {
             work(item, held).await
         }
 
-        async fn hand_on(&self, found: ()) -> Handed<Triage> {
-            Handed::to(&self.0, found).await
+        async fn hand_on(&self, found: (), send: Handoff<'_, Triage>) -> Handed<Triage> {
+            send.to(&self.0, found).await
         }
     }
 
@@ -552,8 +573,8 @@ mod tests {
             rest
         }
 
-        async fn hand_on(&self, found: ()) -> Handed<Triage> {
-            self.0.hand_on(found).await
+        async fn hand_on(&self, found: (), send: Handoff<'_, Triage>) -> Handed<Triage> {
+            self.0.hand_on(found, send).await
         }
     }
 
@@ -572,7 +593,7 @@ mod tests {
             Rest::Leave(Why::NothingToDo)
         }
 
-        async fn hand_on(&self, (): ()) -> Handed<Triage> {
+        async fn hand_on(&self, (): (), _: Handoff<'_, Triage>) -> Handed<Triage> {
             unreachable!("it finds nothing")
         }
     }
@@ -609,7 +630,7 @@ mod tests {
         }
 
         async fn start_with<S, T>(
-            stage: impl FnOnce(QueueInput<GetPeers, (), Triage>) -> S,
+            stage: impl FnOnce(NextQueue<GetPeers, (), Triage>) -> S,
             takes: T,
             (at_once, size): (usize, usize),
             items: &[Item],
@@ -629,7 +650,7 @@ mod tests {
             }
             let run = tokio::spawn({
                 let books = books.clone();
-                let stage = stage(next.sent_by());
+                let stage = stage(NextQueue::new(next));
                 async move {
                     let ends = async {
                         let _ = ends.await;
@@ -869,7 +890,7 @@ mod tests {
             pending().await
         }
 
-        async fn hand_on(&self, found: Self::Found) -> Handed<Triage> {
+        async fn hand_on(&self, found: Self::Found, _: Handoff<'_, Triage>) -> Handed<Triage> {
             match found {}
         }
     }
@@ -1002,7 +1023,7 @@ mod tests {
             within: Duration::from_secs(1),
             early: None,
         };
-        let stage = InBatches(Scripted(room_for(1).0.sent_by()));
+        let stage = InBatches(Scripted(NextQueue::new(room_for(1).0)));
         let books = Books::default();
         books.begin(NonZeroUsize::MIN, NonZeroUsize::new(3).unwrap());
         let mut polls = 0;

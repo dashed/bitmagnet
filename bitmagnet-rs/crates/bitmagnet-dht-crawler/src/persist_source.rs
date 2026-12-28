@@ -11,8 +11,8 @@ use bitmagnet_save_plan::Names;
 use crate::batch_write::{self, Answer, DhtBatchWriter, OfTorrent, Writes};
 use crate::routes::{DhtPersistSourceReceiver, DhtPersistSourceRequest};
 use crate::stage::{
-    self, as_usize, reasons, Batch, Batches, Books, DhtCrawlerStagePlaces, Ended, Handed, Held,
-    Rest, Stage,
+    self, as_usize, reasons, Batch, Batches, Books, DhtCrawlerStagePlaces, Ended, Handed, Handoff,
+    Held, Rest, Stage,
 };
 
 /// Go production's maximum number of raw scrape observations in one batch.
@@ -326,7 +326,7 @@ impl Stage for SaveSourceStage {
             .await
     }
 
-    async fn hand_on(&self, found: Self::Found) -> Handed<Self::At> {
+    async fn hand_on(&self, found: Self::Found, _: Handoff<'_, Self::At>) -> Handed<Self::At> {
         match found {}
     }
 }
