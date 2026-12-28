@@ -17,13 +17,15 @@ use bitmagnet_dht_crawler::{
     DhtPersistSourceWorkerStats, PgDhtSourceBatchWriter, PgSaveLimits,
 };
 use bitmagnet_model::InfoHash;
+use bitmagnet_queue::JobVerdict;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::Row as _;
 use tokio::task::JoinHandle;
 
 use super::commit_proxy::{CommitProxy, Fate};
 use super::crawler::{pool_through, save_directly, server, torrent};
-use super::database::Database;
+use super::database::{hex, Database};
+use super::worker;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 const NAME: &str = "crawler sources";
@@ -176,11 +178,7 @@ async fn a_batch_that_was_not_saved_is_saved_later_or_rejected() {
     let before = seen(&database).await;
 
     // Several tries wait for a lock.
-    let mut lock = database.pool.begin().await.expect("begin");
-    sqlx::query("SELECT FROM torrents_torrent_sources FOR UPDATE")
-        .execute(&mut *lock)
-        .await
-        .expect("lock the sources");
+    let lock = lock_sources(&database).await;
     let limits = PgSaveLimits {
         lock: Duration::from_millis(200),
         ..PgSaveLimits::default()
@@ -211,6 +209,15 @@ async fn a_batch_that_was_not_saved_is_saved_later_or_rejected() {
     );
     assert_eq!(seen(&database).await, once_more);
     database.drop().await;
+}
+
+async fn lock_sources(database: &Database) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut lock = database.pool.begin().await.expect("begin");
+    sqlx::query("SELECT FROM torrents_torrent_sources FOR UPDATE")
+        .execute(&mut *lock)
+        .await
+        .expect("lock the sources");
+    lock
 }
 
 /// Connections of a crawler that only saves sources.
@@ -277,13 +284,7 @@ async fn each_scrape_keeps_the_first_counts_of_each_torrent_without_a_job() {
             ),
             (4, 1, 2, 1),
         );
-        let rows: Vec<(Vec<u8>, i32, i32, i32)> = sqlx::query_as(
-            "SELECT info_hash, seeders, leechers, seen_count FROM torrents_torrent_sources \
-             WHERE source = 'dht' ORDER BY info_hash",
-        )
-        .fetch_all(&database.pool)
-        .await
-        .expect("read both sources");
+        let rows = readings(&database).await;
         assert_eq!(
             rows,
             [
@@ -296,6 +297,115 @@ async fn each_scrape_keeps_the_first_counts_of_each_torrent_without_a_job() {
         assert!(database.jobs().await.is_empty(), "a scrape made a job");
     }
     database.drop().await;
+}
+
+async fn readings(database: &Database) -> Vec<(Vec<u8>, i32, i32, i32)> {
+    sqlx::query_as(
+        "SELECT info_hash, seeders, leechers, seen_count FROM torrents_torrent_sources \
+         WHERE source = 'dht' ORDER BY info_hash",
+    )
+    .fetch_all(&database.pool)
+    .await
+    .expect("read both sources")
+}
+
+/// The worker cannot count a scrape twice. The next scrape is a new observation,
+/// and can retry a statement that failed before COMMIT.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn an_unanswered_scrape_and_the_next_one_leave_the_running_job_alone() {
+    for (fate, committed) in [(Fate::ReplyLost, true), (Fate::RolledBack, false)] {
+        let database = Database::copy("running_scrape").await;
+        let [a, b] = saved(&database).await;
+        let missing = torrent("not saved").info_hash;
+        let before = database.torrents().await;
+        let [old]: [_; 1] = database.jobs().await.try_into().unwrap();
+        assert_eq!(old.queue, "process_torrent");
+        let running = worker::claim(&database, &old.id).await.expect("a claim");
+        assert_eq!(running.read, BTreeMap::from([(hex(a), 1), (hex(b), 1)]));
+        let held = database.jobs().await;
+        let still_running = async || {
+            assert_eq!(database.torrents().await, before);
+            assert_eq!(database.jobs().await, held);
+            assert_eq!(
+                database.locked_jobs().await.as_slice(),
+                std::slice::from_ref(&old.id)
+            );
+        };
+
+        let mut proxy = CommitProxy::before(server(&database).await).await;
+        let mut first = save_observations(
+            pool_through(&proxy, &database, NAME),
+            PgSaveLimits::default(),
+            [(missing, 0, 0), (a, 0x3f, 0xff), (b, 3, 15), (a, 3, 0)],
+        )
+        .await;
+        let commit = tokio::time::timeout(TIMEOUT, proxy.held())
+            .await
+            .expect("a COMMIT");
+        assert_eq!(seen(&database).await, [(1, false); 2]);
+        commit.end(fate).await;
+        let stats = tokio::select! {
+            _ = proxy.held() => panic!("the worker repeated an unanswered source save"),
+            result = &mut first => result.expect("the first scrape"),
+        };
+        database.no_transaction_of(NAME).await;
+        assert_eq!(counted(&stats), Counted::Unknown);
+        assert_eq!(stats.input_duplicates_dropped, 1);
+        assert_eq!(stats.writer_outcomes_unknown, 1);
+        let row = |hash: Id20, seeds, peers, count| (hash.as_bytes().to_vec(), seeds, peers, count);
+        if committed {
+            assert_eq!(
+                readings(&database).await,
+                [row(a, 3, 4, 2), row(b, 1, 2, 2)],
+                "the first scrape of each hash"
+            );
+        } else {
+            assert_eq!(seen(&database).await, [(1, false); 2]);
+        }
+        still_running().await;
+
+        let earlier = seen(&database).await;
+        let lock = lock_sources(&database).await;
+        let later = save_observations(
+            pool(&database),
+            PgSaveLimits {
+                lock: Duration::from_secs(1),
+                ..PgSaveLimits::default()
+            },
+            [(b, 0x3f, 0), (missing, 0, 0), (b, 0, 0), (a, 0, 7)],
+        )
+        .await;
+        // The first wait ends without COMMIT. A new transaction reaches the locked rows.
+        database.is_blocked(NAME).await;
+        database.no_transaction_of(NAME).await;
+        database.is_blocked(NAME).await;
+        assert_eq!(seen(&database).await, earlier);
+        lock.rollback().await.expect("let the retry finish");
+        let stats = later.await.expect("the next scrape");
+        assert!(stats.writer_busy > 0, "{stats:?}");
+        assert_eq!(stats.input_duplicates_dropped, 1);
+        assert_eq!(stats.writer_successes, 1);
+        assert_eq!(counted(&stats), Counted::Saved);
+        let count = if committed { 3 } else { 2 };
+        assert_eq!(
+            readings(&database).await,
+            [row(a, 0, 2, count), row(b, 3, 0, count)],
+            "only the new observation counts again"
+        );
+        still_running().await;
+
+        running.end(JobVerdict::Complete).await;
+        let [done]: [_; 1] = database.jobs().await.try_into().unwrap();
+        assert_eq!(done.id, old.id);
+        assert_eq!(done.queue, old.queue);
+        assert_eq!(done.fingerprint, old.fingerprint);
+        assert_eq!(done.row["payload"], old.row["payload"]);
+        assert_eq!(done.status, "processed", "the older job must finish");
+        assert!(database.locked_jobs().await.is_empty());
+        assert_eq!(database.torrents().await, before);
+        database.drop().await;
+    }
 }
 
 /// A job of the worker that deletes these torrents, up to where it holds all of them.

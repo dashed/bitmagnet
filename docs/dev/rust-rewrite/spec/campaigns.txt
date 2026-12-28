@@ -1788,6 +1788,7 @@ test save_pg::sources::a_batch_counts_as_saved_only_if_postgresql_says_so  ok
 test save_pg::sources::a_batch_that_was_not_saved_is_saved_later_or_rejected  ok
 test save_pg::sources::a_scrape_goes_by_the_order_of_the_info_hashes  ok
 test save_pg::sources::a_scrape_that_waits_for_a_deletion_is_not_in_its_way  ok
+test save_pg::sources::an_unanswered_scrape_and_the_next_one_leave_the_running_job_alone  ok
 test save_pg::sources::each_scrape_keeps_the_first_counts_of_each_torrent_without_a_job  ok
 test save_pg::sources::scrapes_and_deletions_at_once_have_no_deadlock  ok
 test save_pg::rights::the_crawler_needs_all_its_rights_and_no_more        ok
