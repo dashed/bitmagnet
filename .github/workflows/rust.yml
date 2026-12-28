@@ -282,10 +282,12 @@ jobs:
       - name: Build the reference for when counts need updating
         working-directory: bitmagnet-lean
         run: lake build --wfail rescrape
-      - name: Compare generated crawler histories with Spock and decisions to scrape with Lean
+      - name: Install Everystate for the two writers at a stop
+        run: npm install --global --ignore-scripts everystate@0.4.6
+      - name: Compare generated crawler histories with Spock and Everystate and scrape decisions with Lean
         env:
           BITMAGNET_LEAN_RESCRAPE: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/rescrape
-        run: cargo test --release -p bitmagnet-dht-crawler --lib histories -- --include-ignored --nocapture
+        run: cargo test --release -p bitmagnet-dht-crawler --lib histories -- --include-ignored --show-output
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}

@@ -146,7 +146,7 @@ impl Writes {
             writer,
             on_saved,
             left_out: vec![],
-            maybe_saved: 0,
+            in_doubt: InDoubt::default(),
             answer: Answer::Unknown,
         };
         let database = Database(writer);
@@ -182,6 +182,28 @@ impl<T> CanSave for Database<'_, T> {
     }
 }
 
+/// The outstanding items that may already be saved form a prefix. Every try starts at its
+/// front, and the next part starts only after this one has left. Between tries the stage
+/// counts the outstanding group as unsure if any of that prefix remains.
+#[derive(Default)]
+struct InDoubt {
+    maybe_saved: usize,
+}
+
+impl InDoubt {
+    fn tried(&mut self, items: usize, error: Option<&SaveError>) -> bool {
+        if matches!(error, Some(SaveError::Unknown(_))) {
+            self.maybe_saved = self.maybe_saved.max(items);
+        }
+        self.maybe_saved > 0
+    }
+
+    fn left(&mut self, items: usize) -> bool {
+        self.maybe_saved = self.maybe_saved.saturating_sub(items);
+        self.maybe_saved > 0
+    }
+}
+
 /// A batch on its way, with the books of its stage.
 struct Saving<'a, S: Stage, T, G> {
     writes: &'a Writes,
@@ -190,9 +212,7 @@ struct Saving<'a, S: Stage, T, G> {
     on_saved: G,
     /// What the last try has left out.
     left_out: Vec<Id20>,
-    /// How many of the items that have not ended may be saved. They are the first ones, as no part is tried
-    /// before those in front of it have ended.
-    maybe_saved: usize,
+    in_doubt: InDoubt,
     /// What became of the last part that has ended.
     answer: Answer,
 }
@@ -209,11 +229,8 @@ where
 
     async fn save(&mut self, items: &[T]) -> Result<(), SaveError> {
         let tried = self.held.act(self.writer.write_batch(items)).await;
-        if matches!(tried, Err(SaveError::Unknown(_))) {
-            self.maybe_saved = self.maybe_saved.max(items.len());
-        }
-        // If the time is up between two tries, the items are not saved, unless one of them did it.
-        self.held.may_have_acted(self.maybe_saved > 0);
+        let unsure = self.in_doubt.tried(items.len(), tried.as_ref().err());
+        self.held.may_have_acted(unsure);
         self.left_out = tried?;
         Ok(())
     }
@@ -262,7 +279,9 @@ where
     /// So many items have ended. They are the first of those that have not.
     fn leave(&mut self, items: usize, answer: Answer) {
         self.held.leave(items, answer.into());
-        self.maybe_saved = self.maybe_saved.saturating_sub(items);
-        self.held.may_have_acted(self.maybe_saved > 0);
+        self.held.may_have_acted(self.in_doubt.left(items));
     }
 }
+
+#[cfg(kani)]
+mod proofs;

@@ -53,6 +53,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [A stop from outside is a good end for the crawler's maintenance, in whatever order its tasks hear it. A task that had ended by itself, failed or panicked is reported](#maintenance-end) | L1, L2, L3, L5 | L5 | P2 |
 | DHT crawler | [A program hears every signal, closes what it opened in order, ends within its limit whatever its work or a client does, and says that all went well only if that is true. A stop leaves each request the time that it may take](#program-end) | L1, L2, L3, L5 | L5 | P1 |
 | DHT crawler | [A stop takes no longer than its limit, the work has its share of it, and a pod is asked for a grace period that is enough](#stop-times) | L5 | L5 | P1 |
+| DHT crawler | [Between tries a batch is unsure on shutdown exactly while some outstanding item belongs to an attempt whose commit reply was lost](#save-in-doubt) | L5 | L5 | P0 |
 | DHT crawler | [A torrent is saved together with a job that will read it, or not at all, and one that can't be saved costs no other](#crawler-save) | L1, L2, L3 | L5 | P0 |
 | DHT crawler | [The crawler saves the files, summary, pieces and source under the chosen name of each hybrid torrent and leaves jobs that read those versions](#crawler-hybrid-rows) | L3 | L3 | P0 |
 | DHT crawler | [A scrape updates each existing torrent with its own first counts in the batch, once, and adds no classifier job](#crawler-source-counts) | L3 | L3 | P0 |
@@ -669,6 +670,25 @@ A stop takes no longer than its limit, the work has its share of it, and a pod i
 - **Way to L5:** Kani, for every limit.
 - **Done when:** The harnesses run in CI, and a wrong share, a wrong rounding and a stop without an end are each refused.
 
+### save-in-doubt
+
+Between tries a batch is unsure on shutdown exactly while some outstanding item belongs to an attempt whose commit reply was lost.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/batch_write.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Ways around it:** This assumes every try and release starts at the front. Saving must pass the actual widths and answer to InDoubt and forward both decisions to the stage. A writer still in flight is a separate side effect in the stage ledger.
+- **Now:** L5. A lost reply adds the attempted prefix. A smaller retry cannot erase its siblings. Items leave in order, including any left out of a successful part. While a nonempty prefix remains, the stage treats the whole remaining group as unsure on shutdown.
+- **Evidence:** `harness bitmagnet_dht_crawler::batch_write::proofs::only_items_still_in_doubt_keep_the_group_unsure`
+- **Proven:** The prefix has exactly the outstanding positions from unheard tries. The decision returns whether that prefix is nonempty. (`harness bitmagnet_dht_crawler::batch_write::proofs::only_items_still_in_doubt_keep_the_group_unsure`)
+- **Refused:** 4 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
+- **About the controls:** Kani must refuse keeping only the latest width, treating a busy reply as unknown, clearing all doubt on a partial release or keeping the last item in doubt after it leaves.
+- **Bounds:** The initial state and one reply and release from any prior prefix. All usize lengths and positions, success and all five error kinds with a fixed cause. The unwind bound is three.
+- **Missing:** This decision does not establish which writes committed, how the writer classified a database error, which identities it left out or whether a retry can finish.
+- **Architecture:** Keep the pending prefix in InDoubt and tell the stage after each reply and release.
+- **Way to L5:** Kani compares the Rust decisions with membership of an arbitrary position in either unheard prefix after accounting for the items that left. Worker tests check a stop between tries and the actual scrape requests when retries finish.
+- **Done when:** A lost reply for a half must preserve doubt about its sibling only if that sibling was already in doubt. Once the last affected item leaves, a busy retry alone must not make the group unsure.
+- **Depends on:** [#231](https://github.com/dashed/bitmagnet/issues/231), crawler-save, stage-books
+
 ### crawler-save
 
 A torrent is saved together with a job that will read it, or not at all, and one that can't be saved costs no other.
@@ -1064,9 +1084,10 @@ After a batch is requested, a job reads every torrent that it selects, also if e
 - **Now:** L1, L2, L3. The Rust worker adds the jobs in the transaction that settles the batch job, so either all of it is there or nothing. If PostgreSQL refuses a job, that counts as a try. Go adds them in a transaction of their own, which commits before that, and `jobs_commit_first` is about that.
 - **Specification:** `docs/dev/rust-rewrite/spec/batch_queue.spock`
 - **Evidence:** `model batch_queue::*`, `driver batch_queue::*`
+- **Evidence from elsewhere:** `test worker_pg::batch_restart::a_settled_page_survives_a_restart`: The test starts the batch worker, which selects pages through select_process_torrent_batch_page. The commit observer checks the parent and the jobs of each chunk. Each page handler reads the versions of its own torrents.
 - **Runs too, and counts for no level:** `test queue_pg::batch_settles::*`
 - **Refused:** L2: 6 in the same campaigns; L3: 4 in the same campaigns
-- **Bounds:** Two batches of a few pages. 12 histories for each setup. No check would notice if a next chunk that already runs got a second job: one batch worker can't get there, and with two it would cost extra work, at worst the rest of the batch once more, and lose nothing.
+- **Bounds:** Two batches of a few pages. 12 histories for each driver setup. One fixed pair compares the same four pages with and without a restart after the first commit. No check would notice if a next chunk that already runs got a second job: one batch worker can't get there, and with two it would cost extra work, at worst the rest of the batch once more, and lose nothing.
 - **Missing:** A batch job that fails on each of its tries drops its chunk and the later ones. It ends as failed, where the metrics show it.
 - **Architecture:** None. The batch uses the queue's shared function, in Go too.
 - **Way to L3:** It is there. The driver runs the real worker with the rights of its own role.
