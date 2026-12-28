@@ -4,6 +4,9 @@ use std::time::Duration;
 
 use super::DhtInboundRateLimitDenial;
 
+#[cfg(kani)]
+mod proofs;
+
 /// Nanoseconds since the limiter was made. 64 bits are enough for 584 years.
 pub(super) type Nanos = u64;
 
