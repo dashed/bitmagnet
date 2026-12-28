@@ -30,13 +30,13 @@ import (
 
 // NewHandler wires the process_torrent handler the way the app does, from the real processor,
 // classifier, search and TMDB client, over the given database and TMDB.
-func NewHandler(t *testing.T, dsn, tmdbURL string) handler.Func {
+func NewHandler(ctx context.Context, t *testing.T, dsn, tmdbURL string) handler.Func {
 	t.Helper()
 
 	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
 
-	pool, err := pgxpool.New(context.Background(), dsn)
+	pool, err := pgxpool.New(ctx, dsn)
 	require.NoError(t, err)
 	t.Cleanup(func() {
 		pool.Close()

@@ -37,15 +37,15 @@ These are all that there are. Each has a reason, or an end.
 | `internal/blobmigration/consistency/live_checker.go` | 2 | `torrents.files_data` to nothing, the summary | one for each torrent | **none** |
 | `internal/blobmigration/bytesfill/bytesfill.go` | 2 | a number in the summary | one for each chunk | none, nobody reads it for the content |
 | `internal/app/cmd/blobmigrationcmd/command.go` | 7 | the migration's jobs and progress. Drops `torrent_files` if somebody asks for it | none | none |
-| `internal/processor/persist.go` | 5 | `content`, `torrent_contents`, tags, and deletes torrents | one for each job | none, this is the result of one |
-| `internal/processor/processor.go` | 1 | a job for the torrents that failed | its own, before the result is saved | is one. It changes no torrent, so an equal job that already runs is enough |
+| `internal/processor/persist.go` | 5 | saves content, associations and tags and queues any failed subset | one classified batch including any held deletion | one job for the failed subset in the same transaction, unless an equal job already exists |
 | `internal/processor/batch/queue/handler.go` | 1 | the next chunk of a batch | together with the jobs of its pages | the pages, in the same transaction |
 | `internal/blocking/manager.go` | 10 | deletes torrents, writes the filter of blocked ones, and limits its own session | its own | none, there is nothing left to read |
+| `internal/blocking/classified.go` | 8 | transaction limits, deletion of held torrents, the filter lock, object and marks | the caller's classified batch | none for a deleted torrent |
 | `internal/database/dao/torrent_tags.go` | 4 | tags, for the web UI | one for each request | none, the classifier doesn't read them |
 | `internal/queue/ensure_jobs.go` | 1 | the function that asks for the job | the caller's | is one |
 | `internal/queue/manager/enqueue_reprocess_torrents_batch.go` | 1 | a batch job. If somebody asks for it, `purge_jobs.go` empties the queue first | its own, together with the purge | is one. It changes no torrent |
 | `internal/queue/manager/purge_jobs.go` | 4 | deletes jobs, if somebody asks for it, and limits how long that takes | its own, or that of the batch job | takes them away. A torrent whose job was deleted needs `reprocess` |
-| `internal/queue/server/server.go` | 5 | the state of jobs, and deletes old ones | one for each job | none |
+| `internal/queue/server/server.go` | 6 | job state, including `run_after` for a deferred claim, and removal of old jobs | the claim's transaction for a deferral | keeps the same job |
 | `internal/gql/resolvers/mutation.resolvers.go` | 1 | tags, through `torrent_tags.go` | one for each request | none |
 | `internal/app/cmd/reprocesscmd/command.go` | 1 | a batch job | none | is one. It changes no torrent |
 | `internal/database/postgres/silence.go` | 1 | a setting of each new connection | none | none |

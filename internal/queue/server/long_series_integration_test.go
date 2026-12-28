@@ -30,7 +30,8 @@ func TestASeriesOfAThousandEpisodesIsSaved(t *testing.T) {
 	}))
 	t.Cleanup(noTitles.Close)
 
-	handle := processortest.NewHandler(t, dsn, noTitles.URL)
+	ctx := context.Background()
+	handle := processortest.NewHandler(ctx, t, dsn, noTitles.URL)
 
 	id, err := protocol.ParseID(infoHash)
 	require.NoError(t, err)
@@ -51,10 +52,10 @@ func TestASeriesOfAThousandEpisodesIsSaved(t *testing.T) {
 	).Error)
 
 	require.NoError(t, db.Exec("CREATE INDEX before_42 ON torrent_contents (episodes)").Error)
-	require.ErrorContains(t, handle(context.Background(), job), `for index "before_42"`)
+	require.ErrorContains(t, handle(ctx, job), `for index "before_42"`)
 
 	require.NoError(t, db.Exec("DROP INDEX before_42").Error)
-	require.NoError(t, handle(context.Background(), job))
+	require.NoError(t, handle(ctx, job))
 
 	var saved int
 	require.NoError(t, db.Raw(

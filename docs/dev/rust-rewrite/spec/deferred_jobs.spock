@@ -1,0 +1,303 @@
+// A Go process_torrent handler reports changed inputs before writing anything.
+// One poll of serverHandler.handleJob is one step, as in expired_jobs.spock.
+// A changed batch stays together. The chart in deferred_reply keeps the lock,
+// the commit and the caller's answer separate.
+
+type Status =
+    | Vacant
+    | Pending
+    | Retry
+    | Processed
+    | Failed
+
+type Delay =
+    | Ready
+    | Deferred
+    | Backoff
+
+type Problem =
+    | Clear
+    | Prior
+    | Ordinary
+    | Expired
+
+type Answer =
+    | Changed
+    | Current
+    | Broken
+
+type Fate =
+    | Accepted
+    | RolledBack
+    | LostBefore
+    | LostAfter
+
+type Policy =
+    | Defer
+    | AsError
+    | NoPause
+    | SpendsRetry
+    | MakesChild
+    | AlwaysDefers
+
+const POLICY: Policy;
+
+struct State {
+    status: Status,
+    retries: Nat,
+    expired: Bool,
+    pause: Delay,
+    problem: Problem,
+    // Observations of the real handler and changes of the stored ran_at since seed.
+    calls: Nat,
+    ran: Nat,
+    // Same id, fingerprint, queue, payload, priority, retry limit, deadline and creation settings.
+    intact: Bool,
+    child: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            status: Vacant,
+            retries: 0,
+            expired: false,
+            pause: Ready,
+            problem: Clear,
+            calls: 0,
+            ran: 0,
+            intact: true,
+            child: false,
+        }
+    }
+
+    // The usual retry limit is two. A first failure has consumed no retry.
+    action seed(self, status: Status, retries: Nat, expired: Bool) -> State {
+        require self.status == Vacant;
+        require status == Pending && retries == 0 || status == Retry && retries < 2;
+        Self {
+            ..self,
+            status,
+            retries,
+            expired,
+            problem: if status == Retry { Prior } else { Clear },
+        }
+    }
+
+    fn active(self) -> Bool {
+        self.status in {Pending, Retry}
+    }
+
+    action due(self) -> State {
+        require self.active() && self.pause != Ready;
+        Self {
+            ..self,
+            pause: Ready,
+        }
+    }
+
+    action expires(self) -> State {
+        require self.active() && !self.expired;
+        Self {
+            ..self,
+            expired: true,
+        }
+    }
+
+    fn counted(self) -> Nat {
+        self.retries + if self.status == Retry { 1 } else { 0 }
+    }
+
+    fn ordinary(self, succeeds: Bool) -> State {
+        let n = self.counted();
+        let later = !succeeds && n < 2;
+        Self {
+            ..self,
+            status: if succeeds { Processed } else if later { Retry } else { Failed },
+            retries: n,
+            pause: if later { Backoff } else { Ready },
+            problem: if succeeds { self.problem } else { Ordinary },
+            ran: self.ran + 1,
+        }
+    }
+
+    fn changed(self, fate: Fate) -> State {
+        if fate in {RolledBack, LostBefore} {
+            self
+        } else if POLICY == AsError {
+            self.ordinary(false)
+        } else {
+            Self {
+                ..self,
+                pause: if POLICY == NoPause { Ready } else { Deferred },
+                retries: if POLICY == SpendsRetry { self.counted() } else { self.retries },
+                child: POLICY == MakesChild,
+            }
+        }
+    }
+
+    action poll(self, answer: Answer, fate: Fate) -> State {
+        require self.status != Vacant;
+        let due = self.active() && self.pause == Ready;
+        require !due || self.calls < 4;
+        require fate == Accepted || due && !self.expired && answer == Changed;
+        if !due {
+            self
+        } else if self.expired {
+            Self {
+                ..self,
+                status: Failed,
+                ran: self.ran + 1,
+                problem: Expired,
+            }
+        } else {
+            let after = if answer == Changed || POLICY == AlwaysDefers {
+                self.changed(fate)
+            } else {
+                self.ordinary(answer == Current)
+            };
+            Self {
+                ..after,
+                calls: self.calls + 1,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any status in {Pending, Retry},
+            retries in {0, 1},
+            expired in {true, false} {
+                self.seed(status, retries, expired)
+            },
+            self.expires(),
+            self.due(),
+            any answer in {Changed, Current, Broken},
+            fate in {Accepted, RolledBack, LostBefore, LostAfter} {
+                self.poll(answer, fate)
+            },
+        }
+    }
+
+    fn same_job(self) -> Bool {
+        self.intact && !self.child
+    }
+
+    fn only_a_pause(self, next: State) -> Bool {
+        self.active()
+        && self.pause == Ready
+        && !self.expired
+        && (
+            steps_to(self.poll(Changed, Accepted), next)
+            || steps_to(self.poll(Changed, LostAfter), next)
+        )
+        ==> next == Self {
+            ..self,
+            pause: Deferred,
+            calls: self.calls + 1,
+        }
+    }
+
+    fn no_commit(self, next: State) -> Bool {
+        (
+            steps_to(self.poll(Changed, RolledBack), next)
+            || steps_to(self.poll(Changed, LostBefore), next)
+        )
+        ==> next == Self {
+            ..self,
+            calls: self.calls + 1,
+        }
+    }
+
+    fn a_stable_revisit_finishes(self, next: State) -> Bool {
+        self.active()
+        && self.pause == Ready
+        && !self.expired
+        && steps_to(self.poll(Current, Accepted), next)
+        ==> next.status == Processed
+        && next.problem == self.problem
+        && next.ran == self.ran + 1
+        && next.retries == self.counted()
+    }
+
+    fn still_waiting(self, next: State) -> Bool {
+        self.pause != Ready && steps_to(self.poll(Current, Accepted), next) ==> next == self
+    }
+
+    fn past_the_deadline(self, next: State) -> Bool {
+        self.active()
+        && self.pause == Ready
+        && self.expired
+        && steps_to(self.poll(Current, Accepted), next)
+        ==> next == Self {
+            ..self,
+            status: Failed,
+            ran: self.ran + 1,
+            problem: Expired,
+        }
+    }
+
+    fn errors_still_count(self, next: State) -> Bool {
+        self.active()
+        && self.pause == Ready
+        && !self.expired
+        && steps_to(self.poll(Broken, Accepted), next)
+        ==> next.problem == Ordinary
+        && next.retries == self.counted()
+        && if self.status == Retry && self.retries == 1 {
+            next.status == Failed
+        } else {
+            next.status == Retry && next.pause == Backoff
+        }
+    }
+}
+
+model traces {
+    const POLICY = Defer;
+    init = State::init;
+    next = State::next;
+    invariants = [State::same_job];
+    step_properties = [
+        State::only_a_pause,
+        State::no_commit,
+        State::a_stable_revisit_finishes,
+        State::still_waiting,
+        State::past_the_deadline,
+        State::errors_still_count,
+    ];
+    deadlock = false;
+}
+
+// The unmodified server receives the same wrapped handler error.
+model before_deferral {
+    ..traces;
+    const POLICY = AsError;
+    step_properties = [State::only_a_pause];
+    expect = step_property(State::only_a_pause);
+}
+
+model bug_due_at_once {
+    ..before_deferral;
+    const POLICY = NoPause;
+    expect = step_property(State::only_a_pause);
+}
+
+model bug_counts_a_retry {
+    ..before_deferral;
+    const POLICY = SpendsRetry;
+    expect = step_property(State::only_a_pause);
+}
+
+model bug_splits {
+    ..traces;
+    const POLICY = MakesChild;
+    step_properties = [];
+    expect = invariant(State::same_job);
+}
+
+model bug_everything_waits {
+    ..traces;
+    const POLICY = AlwaysDefers;
+    step_properties = [State::a_stable_revisit_finishes];
+    expect = step_property(State::a_stable_revisit_finishes);
+}

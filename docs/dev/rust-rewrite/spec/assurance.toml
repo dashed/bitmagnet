@@ -1722,7 +1722,7 @@ state = "Proven for every row, every answer and every draw. `claim.rs` writes wh
 evidence = ["harness bitmagnet_queue::settlement::proofs::*", "harness bitmagnet_queue::pause::proofs::*"]
 planted = ["kani_controls.py"]
 bounds = "None for the row, the answer and the draw. What PostgreSQL does with the settlement is outside, and so is the clock that says whether the deadline has passed. Whether the last claim was lost is read from the database, see `lost-claims`. That it can store each error text is tested, not proven (`ErrorText`). Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself)."
-missing = "Nothing for level 5. Go decides the same in code of its own, which only the drivers check."
+missing = "Nothing for level 5. Go has its own settlement rules. See `fresh-classification` for the checks when its worker asks to try again with fresh inputs."
 change = "Done: one function without I/O decides, and `claim.rs` writes what it says."
 technique = "Kani, for every value."
 accept = "The harnesses run in CI, and each planted bug is refused."
@@ -1874,20 +1874,53 @@ id = "fresh-classification"
 part = "Classification and deletion"
 promise = "A result is saved only for the version of the torrent that it was made from, and one row is left"
 owner = ["bitmagnet-rs/crates/bitmagnet-unchanged/src/lib.rs", "bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs", "bitmagnet-rs/crates/bitmagnet-processor/src/persist.rs"]
-spec = ["docs/dev/rust-rewrite/spec/stale_results.spock", "docs/dev/rust-rewrite/spec/same_torrent.spock", "bitmagnet-lean/Bitmagnet/Blocking/Versions.lean"]
+spec = [
+  "docs/dev/rust-rewrite/spec/stale_results.spock",
+  "docs/dev/rust-rewrite/spec/same_torrent.spock",
+  "docs/dev/rust-rewrite/spec/same_torrent/SameTorrent.tla",
+  "docs/dev/rust-rewrite/spec/deferred_jobs.spock",
+  "docs/dev/rust-rewrite/spec/deferred_reply/DeferredReply.tla",
+  "docs/dev/rust-rewrite/spec/changed_reply/ChangedReply.tla",
+  "bitmagnet-lean/Bitmagnet/Blocking/Versions.lean",
+  "bitmagnet-lean/Bitmagnet/Queue/ChangedVerdict.lean",
+]
 programs = ["bitmagnet-processor"]
 levels = [1, 2, 3]
-evidence = ["proof bitmagnet_unchanged.*", "model stale_results::*", "driver stale_results::*", "test worker_pg::stale::*", "model same_torrent::*", "driver same_torrent::*", "theorem Bitmagnet.Blocking.Versions.*", "generated versions", "test bitmagnet_blocking::versions::beside_lean::*", "test writer_load_pg::the_version_is_that_of_the_rows_that_were_loaded"]
+evidence = [
+  "proof bitmagnet_unchanged.*",
+  "model stale_results::*",
+  "driver stale_results::*",
+  "test worker_pg::stale::*",
+  "model same_torrent::*",
+  "driver same_torrent::*",
+  "chart same_torrent/*",
+  "model deferred_jobs::*",
+  "trace deferred_jobs/*",
+  "chart deferred_reply/*",
+  "theorem Bitmagnet.Blocking.Versions.*",
+  "theorem Bitmagnet.Queue.ChangedVerdict.*",
+  "generated versions",
+  "generated changed_batch",
+  "generated changed_reply",
+  "test worker_pg::lost_replies::changed::go::go_finishes_the_delayed_child",
+  "test bitmagnet_blocking::versions::beside_lean::*",
+  "test writer_load_pg::the_version_is_that_of_the_rows_that_were_loaded",
+]
+state = "Go's `writeIfCurrent` guards a plan with at least one save. A changed or gone save or deletion target defers the whole plan without edits or a child for the failed subset. A committed deferral moves only the due time on the same job. A lost reply can leave either due time. Rust can save a current result and split off the changed target."
 controls = "In the same campaigns, and bugs planted in the Rust code, one at a time and started by hand: those of [`stale-results`](spec/planted/stale-results.toml) and [`versioned-mutation`](spec/planted/versioned-mutation.toml), in `hold_unchanged` and in the loader that reads the versions"
-bounds = "None for the theorems, but they take it that whoever adds a row to `torrent_contents` has locked the torrent, that the versions come from the same snapshot as the rows that are classified, and that no transaction number comes back between a read and its comparison, for which 2^32 transactions would have to begin. Two workers, two torrents and up to three requests in the model. 30 histories for each setup on PostgreSQL, and 1,500 generated ones of other transactions beside `hold_unchanged`."
-bypasses = "Go's worker, for as long as it runs. It adds a row to `torrent_contents` without a lock on the torrent, so if both workers classify a torrent at the same time, both rows can stay: `known_limit_go_leaves_two_rows` shows it with the real workers, and `known_limit_go_adds_an_association` in Lean. Two Rust workers leave one row."
+bounds = "The version proof assumes each writer of `torrent_contents` locks the torrent, versions and rows come from one snapshot and no transaction number recurs before comparison (2^32 transactions). The models cover up to two workers, two torrents and three requests. PostgreSQL runs 30 histories per Rust pair setup, 100 with Go and Rust on one torrent and 1,500 histories beside `hold_unchanged`. The mixed driver advances due times. The 133 Lean comparisons use 11 Go queue histories (55 snapshots), four fixed and 96 generated Go batches, four Rust inputs with five pairs of commit outcomes each, and two handoffs to Go. The restart tests allow at most one fault, then stable inputs and successful commits. Progress needs another eligible poll before expiry."
+bypasses = "A Go worker from before the comparison can leave an extra row. The historical control is `known_limit_two_rows_for_one_torrent`. Lean's `known_limit_go_adds_an_association` explains why the foreign key alone cannot protect a save. The mixed driver observes the results of both workers at step boundaries and cannot prove that each writer holds its locks. Go excludes hashes missing at the first read from the comparison. A request without a save still skips the write, including a deletion alone."
 missing = "A proof about the SQL itself, and a save without a comparison that does not compile."
 change = "None for this level. The save and the deletion share one comparison, `UnchangedTorrents`."
-technique = "Lean proves the rule of versions for any number of writers, about a definition that is compared with the code."
-accept = "`known_limit_go_leaves_two_rows` is gone from campaigns.txt, together with Go's worker. Then the theorems' assumption about writers of `torrent_contents` is true: only `persist.rs` is left, and CI looks for others."
+technique = "Lean proves the version rule for any number of writers. Its 16 `ChangedVerdict` theorems use the verdicts and transaction boundaries as inputs. The [comparison](../../../bitmagnet-lean/README.md#when-a-classification-changes) checks Go observations and the first Rust settlement. Everystate checks `ChangedReply` through the final empty poll."
+accept = "The mixed driver must refuse each unchecked model. Once Go's worker is retired, CI must find only `persist.rs` writing `torrent_contents`."
 priority = "P1"
 target = 3
 needs = ["queue-covers-change", "[#48](https://github.com/dashed/bitmagnet/issues/48)", "[#85](https://github.com/dashed/bitmagnet/pull/85)"]
+[guarantee.elsewhere]
+"generated changed_batch" = "The Rust test drives Go's classification handler and checks the committed association, tags and job for the failed subset"
+"generated changed_reply" = "The Rust worker retries the parent or splits off the changed target. Separate reads check the associations, queue rows and start notes through restart"
+"test worker_pg::lost_replies::changed::go::go_finishes_the_delayed_child" = "Go takes over a delayed child after Rust commits a split. The test reads the final rows and checks that both jobs finish"
 [guarantee.only_in]
 '(INSERT INTO|UPDATE|DELETE FROM) (public\.)?torrent_contents\b' = ["bitmagnet-processor/src/persist.rs"]
 
@@ -1916,14 +1949,26 @@ rules = ["deletions"]
 part = "Classification and deletion"
 promise = "The hash of a deleted torrent is in the filter once the deletion is reported, whoever else writes it and whatever is killed"
 owner = ["bitmagnet-rs/crates/bitmagnet-blocking/src/deletion.rs", "bitmagnet-rs/crates/bitmagnet-blocking/src/seen.rs", "bitmagnet-rs/crates/bitmagnet-blocking/src/versions.rs", "bitmagnet-rs/crates/bitmagnet-blocking/src/filter.rs", "bitmagnet-rs/crates/bitmagnet-bloom/src/partial.rs"]
-spec = ["docs/dev/rust-rewrite/spec/blocked_hashes.spock", "docs/dev/rust-rewrite/spec/deletion_locks.spock", "docs/dev/rust-rewrite/spec/shared_filter.spock", "docs/dev/rust-rewrite/spec/stable_filter.spock"]
+spec = ["docs/dev/rust-rewrite/spec/blocked_hashes.spock", "docs/dev/rust-rewrite/spec/deletion_locks.spock", "docs/dev/rust-rewrite/spec/shared_filter.spock", "docs/dev/rust-rewrite/spec/stable_filter.spock", "docs/dev/rust-rewrite/spec/classified_filter/SharedFilter.tla", "bitmagnet-lean/Bitmagnet/Blocking/AfterWait.lean"]
 programs = ["bitmagnet-api", "bitmagnet-processor", "bitmagnet-dht-crawler-app", "bitmagnet-graphql"]
 levels = [1, 2, 3]
-state = "Every Rust caller hands over its transaction to delete torrents. Only the filter can give it back to commit. Dropping it rolls the deletion back."
-evidence = ["model blocked_hashes::*", "model deletion_locks::*", "model shared_filter::*", "driver shared_filter::*", "generated blocked_histories", "test filter_pg::*", "test save_pg::blocked::a_deletion_*", "test changes_pg::a_deletion_*"]
-controls = "The planted `delete-jobs` edit makes the filter report success without writing. `api-changes` omits the delete or its mark. `blocked-saves` skips the check for a concurrent save."
+state = "Every Rust caller hands over its transaction to delete torrents. Only the filter can give it back to commit. Dropping it rolls the deletion back. A waiter reads the page after the previous writer commits."
+evidence = [
+    "model blocked_hashes::*",
+    "model deletion_locks::*",
+    "model shared_filter::*",
+    "driver shared_filter::*",
+    "generated blocked_histories",
+    "test filter_pg::*",
+    "test save_pg::blocked::a_deletion_*",
+    "test changes_pg::a_deletion_*",
+    "generated classified_filter",
+    "theorem Bitmagnet.Blocking.AfterWait.every_commit_and_no_refusal_counts",
+    "theorem Bitmagnet.Blocking.AfterWait.reading_before_the_wait_can_lose_the_mark",
+]
+controls = "The planted `delete-jobs` edit makes the filter report success without writing. `api-changes` omits the delete or its mark. `blocked-saves` skips the check for a concurrent save. Spock and Everystate refuse changed observations of the failure, wait, row or mark. The driver also checks an independent final read. Reading too early breaks EveryDeletionMarked and never committing breaks BothFinish in the chart."
 bypasses = "Go has a buffer of its own, and loses what is in it when it is killed."
-bounds = "The filter forgets on purpose, so a hash can leave it again after some thousand others. One or two of our processes beside one of Go, and a few hashes."
+bounds = "The filter forgets on purpose, so a hash can leave it again after some thousand others. One or two of our processes beside one of Go, and a few hashes. The classified test runs both commit orders for four generated inputs after one refusal. The chart has only 13 states. Progress assumes the driver releases each commit. The Lean proof assumes no collisions or ageing to zero and a fresh snapshot after the wait."
 missing = "Go can still lose a buffered hash. Rust types cannot establish that the filter writer put the right bits on disk."
 change = "The private deletion statement returns a `Deleted` holding the transaction and the hashes. A direct request blocks even absent hashes and rechecks for concurrent saves. A checked request blocks only the rows it deletes."
 technique = "The filter owns the transaction until it has applied the block. The two lock steps stay in order. Other writers would need the same guarantee."
@@ -1939,6 +1984,7 @@ needs = ["[#34](https://github.com/dashed/bitmagnet/issues/34)", "[#101](https:/
 "test save_pg::blocked::a_deletion_*" = "delete_and_block"
 [guarantee.elsewhere]
 "test changes_pg::a_deletion_*" = "The API router handles a user's deletion through `delete_seen` and the tests check the committed rows with another connection."
+"generated classified_filter" = "job_parity starts drive-shared-filter.sh with two Go writers. The ordinary manager and WithClassifiedDeletion act on three hashes. Rust reads the committed rows and filter. The caller has already authorized the classified deletion."
 
 [[guarantee]]
 id = "filter-cells"

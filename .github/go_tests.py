@@ -38,6 +38,7 @@ ELSEWHERE = {
         "TestQueueMutationParityCorpus": ".github/workflows/rust.yml",
     },
     "internal/queue/server": {
+        "TestChangedBatchOracle": f"{CRATES}/bitmagnet-live-parity/tests/job_parity/changed_batch.rs",
         "TestChangedJobPoll": f"{CRATES}/bitmagnet-processor/tests/worker_pg/lost_replies/go.rs",
         "TestCleanupOracle": f"{CRATES}/bitmagnet-live-parity/tests/cleanup_parity.rs",
         "TestEnsureJobWorker": f"{CRATES}/bitmagnet-queue/tests/ensure_job/worker.rs",
