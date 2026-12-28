@@ -32,18 +32,26 @@ pub enum NotCovered {
     Failed(#[from] BoundedError),
 }
 
+/// Every changed torrent, in order, at most `limit` to a job.
+fn groups(
+    changed: &[InfoHash],
+    limit: NonZeroUsize,
+) -> impl Iterator<Item = impl Iterator<Item = ProtocolId> + '_> {
+    changed.chunks(limit.get()).map(|group| {
+        group
+            .iter()
+            .map(|torrent| ProtocolId::from_bytes(*torrent.as_bytes()))
+    })
+}
+
 impl AfterCommit {
     /// The torrents are in order, and so the same ones give the same jobs.
     fn jobs(self, changed: BTreeSet<InfoHash>) -> Result<Vec<QueueJob>, NotCovered> {
-        let torrents: Vec<ProtocolId> = changed
-            .into_iter()
-            .map(|torrent| ProtocolId::from_bytes(*torrent.as_bytes()))
-            .collect();
-        torrents
-            .chunks(self.torrents_per_job.get())
+        let torrents: Vec<_> = changed.into_iter().collect();
+        groups(&torrents, self.torrents_per_job)
             .map(|torrents| {
                 let params = ProcessTorrentParams {
-                    info_hashes: torrents.iter().copied().collect(),
+                    info_hashes: torrents.collect(),
                     ..ProcessTorrentParams::default()
                 };
                 process_torrent_job(&params, self.options)
@@ -71,3 +79,6 @@ impl Cover for AfterCommit {
         Ok(())
     }
 }
+
+#[cfg(kani)]
+mod proofs;

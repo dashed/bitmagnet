@@ -49,6 +49,7 @@ ERRORS = "bitmagnet-queue", "src/cleanup.rs", "cleanup::proofs"
 SWEEP = "bitmagnet-queue", "src/cleanup/sweep.rs", "cleanup::sweep::proofs"
 SETTLEMENT = "bitmagnet-queue", "src/settlement.rs", "settlement::proofs"
 PAUSE = "bitmagnet-queue", "src/pause.rs", "pause::proofs"
+GROUPS = "bitmagnet-queue", "src/cover.rs", "cover::proofs"
 ADMISSION = "bitmagnet-queue", "src/admission.rs", "admission::proofs"
 TIMES = "bitmagnet-program", "src/stop.rs", "stop::proofs"
 REQUESTS = "bitmagnet-program", "src/lib.rs", "stop::proofs"
@@ -863,6 +864,17 @@ CONTROLS = {
         ("a batch may take the whole grace",
          "a_batch_is_over_before_the_grace_is_if_that_is_two_seconds_or_more", "limit <= grace - limit",
          ("(stop_grace / 2)", "(stop_grace)")),
+    ],
+    GROUPS: [
+        ("only the first group gets a job", "every_group_has_its_part_of_the_changes", "at == count",
+         ("changed.chunks(limit.get()).map", "changed.chunks(limit.get()).take(1).map")),
+        ("each changed torrent gets its own job", "every_group_has_its_part_of_the_changes",
+         "at - start == limit.get().min(count - start)",
+         ("changed.chunks(limit.get())", "changed.chunks(limit.get().min(1))")),
+        ("the last byte of a changed torrent is lost", "every_group_has_its_part_of_the_changes",
+         "torrent.as_bytes()[byte] == bytes[at][byte]",
+         ("ProtocolId::from_bytes(*torrent.as_bytes())",
+          "{ let mut id = *torrent.as_bytes(); id[19] = 0; ProtocolId::from_bytes(id) }")),
     ],
     ADMISSION: [
         ("the last worker leaves an unreadable job to nobody", "a_bad_payload_is_final_only_for_the_sole_worker",
