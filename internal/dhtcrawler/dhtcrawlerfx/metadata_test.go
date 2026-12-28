@@ -1,7 +1,6 @@
 package dhtcrawlerfx
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -37,7 +36,7 @@ bitmagnet_dht_crawler_metadata_policy_unwanted_total %d
 	refused := metainfo.Info{Name: "\xff", Length: 1}
 	original := rules.Check(refused)
 	var reasons interface{ Unwrap() []error }
-	require.True(t, errors.As(original, &reasons))
+	require.ErrorAs(t, original, &reasons)
 	require.Len(t, reasons.Unwrap(), 3)
 	require.EqualError(t, checker.Check(refused), original.Error())
 	expect(1, 1)
