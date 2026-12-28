@@ -95,7 +95,7 @@ caught_by = [
 name = "a turn after exactly 20 seconds is refused"
 file = "crates/bitmagnet-dht/src/rate_limit.rs"
 edits = [
-  { old = "token.ready - now > self.longest_wait;", new = "token.ready - now >= self.longest_wait;" },
+  { old = "(token.ready - now) > self.longest_wait;", new = "(token.ready - now) >= self.longest_wait;" },
 ]
 caught_by = [
   { program = "dht", test = "rate_limit::tests::who_would_wait_longer_than_anybody_may_is_refused_at_once", message = "wait 23 left: (Err(DhtAddressBusy), 0) right: (Ok(()), 20)" },
@@ -118,7 +118,7 @@ caught_by = [
 name = "a caller's own deadline replaces the longest wait"
 file = "crates/bitmagnet-dht/src/rate_limit.rs"
 edits = [
-  { old = "let too_long = token.ready", new = "let too_long = deadline.is_none() && token.ready" },
+  { old = "let too_long = Duration::from_nanos(token.ready", new = "let too_long = deadline.is_none() && Duration::from_nanos(token.ready" },
 ]
 caught_by = [
   { program = "dht", test = "rate_limit::tests::a_later_deadline_does_not_make_the_longest_wait_longer", message = "left: Ok(()) right: Err(WouldExceedDeadline)" },
