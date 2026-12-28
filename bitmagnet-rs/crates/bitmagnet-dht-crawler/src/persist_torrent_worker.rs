@@ -938,6 +938,46 @@ mod tests {
         requests.iter().map(|request| request.info_hash).collect()
     }
 
+    /// Retries and halvings submit parts of the original plan. A second lookup
+    /// would now prefer the other name of the hybrid.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_splits_the_plan_without_choosing_names_again() {
+        let (a, first, other) = crate::other_names::tests::hybrid("a hybrid torrent");
+        let full = a.meta_info.info_hash_v2().unwrap();
+        let b = DhtPersistTorrentRequest {
+            info_hash: other,
+            ..a.clone()
+        };
+        let (second, last) = (v1_request(1), v1_request(2));
+        let all = [first, second.info_hash, last.info_hash];
+        let batch = vec![a.clone(), b.clone(), a, b, second, last];
+        let no = || Fails("last torrent");
+        let database = Database::new(
+            [Gives(vec![]), Gives(vec![stored(full, other)])],
+            [no(), Busy, Gives(()), no(), Gives(()), no()],
+        );
+        let end = run(&database, batch, 6, Some(6)).await;
+        assert_eq!(end.exit, DhtPersistTorrentWorkerExit::InputClosed);
+        assert_eq!(database.looked_up(), [[full]]);
+        let parts = [
+            &all[..],
+            &all[..1],
+            &all[..1],
+            &all[1..],
+            &all[1..2],
+            &all[2..],
+        ];
+        assert_eq!(database.written(), parts);
+        assert_eq!(end.stats.planner_v2_dropped, 2);
+        assert_eq!(end.stats.planner_primary_dropped, 1);
+        assert_eq!(end.stats.writer_busy, 1);
+        assert_eq!(end.stats.writer_halvings, 2);
+        assert_eq!(end.stats.writer_rejected_projected, 1);
+        assert_eq!(end.stats.projected_persisted, 2);
+        assert_eq!(end.scrapes, all[..2]);
+        assert_each_is_counted_once(end.stats);
+    }
+
     /// The database refuses the third of five torrents.
     #[tokio::test(start_paused = true)]
     async fn a_refused_torrent_costs_no_other() {
