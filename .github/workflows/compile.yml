@@ -1,84 +1,56 @@
-name: Compile by hand
-
-# Format, Clippy and the tests that need no database, for a branch that isn't ready for its full run:
-#
-#   gh workflow run compile.yml --ref BRANCH
-#   gh workflow run compile.yml --ref BRANCH -f crates="bitmagnet-queue bitmagnet-processor"
-#
-# The branch needs this file, so it has to contain the main line from the day when this came. It is evidence for
-# nothing: verified.py takes no run that somebody has started by hand.
-on:
-  workflow_dispatch:
-    inputs:
-      crates:
-        description: Names of crates, with spaces between them. None means all.
-        default: ""
-
+name: Check the two visits with both crawlers
+on: workflow_dispatch
 permissions:
   contents: read
 
-concurrency:
-  group: compile-${{ github.ref }}
-  cancel-in-progress: true
-
-defaults:
-  run:
-    working-directory: bitmagnet-rs
-
-# The names, the toolchain and the actions of both jobs are those of the same jobs in rust.yml, because the key of
-# the cache is made from them. So each finds the main line's dependencies compiled, if GitHub still has them, and
-# saves nothing itself. verified_controls.py compares them.
 jobs:
-  clippy:
-    name: "by hand: clippy and rustfmt"
+  visits:
+    if: github.repository == 'dashed/bitmagnet' && github.ref == 'refs/heads/trial/crawler-counts-1'
     runs-on: ubuntu-latest
-    timeout-minutes: 15 # not measured
+    timeout-minutes: 40 # not measured
     env:
       RUSTUP_TOOLCHAIN: "1.99.1"
-      CRATES: ${{ inputs.crates }}
+      BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/bitmagnet
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          fetch-depth: 3
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.99.1
-        with:
-          components: clippy, rustfmt
-      - uses: ./.github/actions/protoc
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: bitmagnet-rs
-          save-if: false
-      - run: cargo fmt --all --check
-      # Each step runs even if one before it is red, so that one run shows everything.
-      - if: ${{ !cancelled() }}
+      - name: Require only this workflow on the reviewed comparison
         run: |
-          read -ra crates <<< "$CRATES"
-          cargo clippy --locked "${crates[@]/#/--package=}" --all-targets --keep-going -- -D warnings
-      # Libraries and programs say why they wait, see clippy.toml.
-      - if: ${{ !cancelled() }}
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          base=7126d77afbd3a4445c01fa967166a2be9fd983ca
+          source=b033d7f9e84e20928e6ddf32d875f8d71921cfe9
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $source"
+          test "$(git rev-list --parents -n 1 "$source")" = "$source $base"
+          test "$(git rev-parse "$base^{tree}")" = dc0054154810d882528cfabb1a73517a7565cdef
+          test "$(git rev-parse "$source^{tree}")" = 719b2cd76fe3c4aefe9c337884ed4a975541eb7c
+          test "$(git diff --name-only "$source" HEAD)" = .github/workflows/compile.yml
+          git diff --name-only "$base" "$source" | diff -u <(printf '%s\n' bitmagnet-rs/crates/bitmagnet-dht-crawler-app/tests/whole_crawler/{crawlers,visits}.rs) -
+          git diff --check "$base" HEAD
+          git diff --quiet HEAD --
+          echo "Two visits $source"
+      - uses: ./.github/actions/whole-crawlers
+      - name: Compare the torrent, source and lookup counts across both visits
+        working-directory: bitmagnet-rs
+        env:
+          BITMAGNET_GO_PROGRAM: ${{ runner.temp }}/bitmagnet
         run: |
-          read -ra crates <<< "$CRATES"
-          cargo clippy --locked "${crates[@]/#/--package=}" --lib --bins --keep-going -- \
-            -D warnings -D clippy::disallowed_methods
-
-  test:
-    name: "by hand: tests without a database"
-    runs-on: ubuntu-latest
-    timeout-minutes: 35 # not measured
-    env:
-      RUSTUP_TOOLCHAIN: "1.99.1"
-      CRATES: ${{ inputs.crates }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: ./.github/actions/protoc
-      - uses: ./.github/actions/optimised-dependencies
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: bitmagnet-rs
-          save-if: false
-      - run: |
-          read -ra crates <<< "$CRATES"
-          cargo test --locked "${crates[@]/#/--package=}" --no-fail-fast
+          set -euo pipefail
+          receipt="$RUNNER_TEMP/ended"
+          enclosed cargo test --locked --offline -p bitmagnet-dht-crawler-app --test whole_crawler \
+            -- --ignored --exact visits::when_counts_change_between_visits --show-output --test-threads=1 \
+            | tee "$receipt"
+          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored' "$receipt"
+          test "$(grep -Fxc 'Go zero=false first=false torrents=None sources=1 found=[None, None] results=0' "$receipt")" = 1
+          test "$(grep -Fxc 'Go zero=false first=true torrents=Some(1) sources=1 found=[Some(1), Some(1)] results=1' "$receipt")" = 1
+          test "$(grep -Fxc 'Go zero=true first=false torrents=None sources=2 found=[None, None] results=0' "$receipt")" = 1
+          test "$(grep -Fxc 'Go zero=true first=true torrents=Some(1) sources=1 found=[Some(1), Some(1)] results=1' "$receipt")" = 1
+          test "$(grep -Fxc 'Rust zero=false first=false torrents=Some(0) sources=1 found=[None, None] results=0' "$receipt")" = 1
+          test "$(grep -Fxc 'Rust zero=false first=true torrents=Some(1) sources=1 found=[Some(1), Some(1)] results=1' "$receipt")" = 1
+          test "$(grep -Fxc 'Rust zero=true first=false torrents=Some(0) sources=2 found=[None, None] results=0' "$receipt")" = 1
+          test "$(grep -Fxc 'Rust zero=true first=true torrents=Some(1) sources=1 found=[Some(1), Some(1)] results=1' "$receipt")" = 1
+          test "$(grep -Ec '^(Go|Rust) zero=.* first=' "$receipt")" = 8
+          test "$(grep -Fc 'with one job' "$receipt")" = 4
+          test "$(grep -Fc 'with the same job' "$receipt")" = 4
