@@ -873,7 +873,7 @@ fn the_driver_takes_each_step() {
     for action in ["blocks", "stops"] {
         step("finds", &[json!(1)], "Asks", nobody.clone());
         step("asks", &[json!("TheMetadata")], "Blocks", json!("Unwanted"));
-        let args = (action == "blocks").then(|| json!(false));
+        let args = (action == "blocks").then_some(Value::Bool(false));
         let end = step(action, args.as_slice(), "Idle", json!("Unwanted"));
         assert_eq!(end["was_cut_short"], true);
         assert_eq!(end["is_blocked"], false);
