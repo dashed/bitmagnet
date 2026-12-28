@@ -17,11 +17,10 @@ private def counts {α : Type} [FromJson α] (state : Json) (key : String)
 /-- One settled observation from the crawler driver, including the independent
 desks of the database, nodes and peers. A saved torrent is still on its way
 to Scrape. The other way there comes straight from Triage. -/
-def answer (line : String) : Except String Bool := do
-  let (drained, state) : Bool × Json ← fromJson? (← Json.parse line)
+private def observe (state : Json) : Except String (Option Pipeline) := do
   let offered : List Nat ← fromJson? (← state.getObjVal? "offered")
   let sent ← counts (α := Nat) state "sent"
-  let [inputs, peers, metadata, torrents, scrapes, sources] := sent | throw "expected six stages"
+  let [inputs, _, metadata, torrents, scrapes, sources] := sent | throw "expected six stages"
   let [fresh, direct, known, blocked] ← counts (α := Nat) state "routed"
     ["New", "Scraped", "Known", "Blocked"] | throw "expected four routes"
   let [seen, filtered, miss, node, noneFound, info, late, unwanted, refused, lost, skipped,
@@ -29,8 +28,7 @@ def answer (line : String) : Except String Bool := do
     ["IsKnown", "IsBlocked", "NotLookedUp", "NoNode", "NoPeers", "NoInfo", "OutOfTime",
      "IsBanned", "TorrentRefused", "TorrentUnheard", "NotScraped",
      "SourceSaved", "SourceRefused", "SourceUnheard"] | throw "expected all exits"
-  unless inputs == offered.length && fresh == peers && direct ≤ scrapes &&
-      known == seen && blocked == filtered do return false
+  unless inputs == offered.length && known == seen && blocked == filtered do return none
   let passed := [fresh + direct, metadata, torrents, scrapes - direct, sources, 0]
   let ended := [seen + filtered + miss, node + noneFound, info + late + unwanted,
     refused + lost, skipped, saved + rejected + unheard]
@@ -38,11 +36,31 @@ def answer (line : String) : Except String Bool := do
   let dropped ← counts (α := Nat) state "dropped"
   let unsure ← counts (α := Nat) state "unsure"
   let asks ← counts (α := List Nat) state "asks"
-  let [0, 0, 0, _, 0, _] := unsure | return false
+  let [0, 0, 0, _, 0, _] := unsure | return none
   let mut books := []
   for r in sent, t in taken, p in passed, e in ended, d in dropped, u in unsure, a in asks do
     books := (⟨r, t, p, e, d, u, a.length⟩ : Stage) :: books
-  return accepts drained offered.length books
+  let [source, scrape, torrent, info, peers, triage] := books | throw "expected six ledgers"
+  return some ⟨triage, peers, info, torrent, scrape, source, direct⟩
+
+/-- A single observation or a nonempty history. The final read may
+repeat the last step. After a stop no more inputs may arrive. -/
+def answer (line : String) : Except String Bool := do
+  let (drained, input) : Bool × Json ← fromJson? (← Json.parse line)
+  let history := match input with
+    | .arr xs => xs
+    | _ => #[input]
+  let mut previous : Option (Pipeline × Bool) := none
+  for state in history do
+    let some p ← observe state | return false
+    unless p.valid false do return false
+    let stopped : Bool ← fromJson? (← state.getObjVal? "stopped")
+    if let some (q, closed) := previous then
+      unless q.follows p do return false
+      if closed && (!stopped || p.triage.received != q.triage.received) then return false
+    previous := some (p, stopped)
+  let some (last, _) := previous | throw "empty history"
+  return !drained || last.valid true
 
 end Conformance.Flow
 
