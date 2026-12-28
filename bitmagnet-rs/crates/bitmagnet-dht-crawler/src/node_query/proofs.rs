@@ -71,3 +71,97 @@ fn every_remaining_node_has_one_outcome() {
     kani::cover!(prefix > 0 && cancelled > 0, "a later offer is cancelled");
     kani::cover!(late == usize::MAX, "even a full-width suffix is charged");
 }
+
+/// A single question with at most one peer. The translated plan checks arbitrary lists.
+/// Here the stage must give the books the right reason, or keep its result intact.
+#[kani::proof]
+#[kani::unwind(3)]
+fn how_a_node_question_ends_in_the_stage() {
+    use crate::lookup_end::EndsLookup;
+    use crate::stage::{Reason, Rest};
+    use crate::{get_peers, scrape};
+    use bitmagnet_dht::DhtLookupEnd;
+    use bitmagnet_node_answers::{after_get_peers, after_scrape, Answer, Asked, Question};
+    use get_peers::Why as Peers;
+    use scrape::Why as Counts;
+
+    #[derive(kani::Arbitrary, Clone, Copy)]
+    enum Event {
+        Busy,
+        Silent,
+        Stopped,
+        Empty,
+        WithPeer,
+    }
+    use Event::*;
+
+    fn reply<T>(event: Event, knows: T) -> Asked<Answer<(), (), T>> {
+        match event {
+            Busy => Asked::NotSent,
+            Silent => Asked::NoAnswer,
+            Stopped => Asked::Stopped,
+            Empty | WithPeer => Asked::Answer(Answer {
+                id: (),
+                nodes: vec![],
+                knows,
+            }),
+        }
+    }
+
+    let event = kani::any();
+    let (hash, node, peer, counts): (u8, u8, u8, u8) = kani::any();
+    let question = Question { hash, node };
+    let values = if matches!(event, WithPeer) {
+        vec![peer]
+    } else {
+        vec![]
+    };
+    let peers = after_get_peers(question, reply(event, values));
+    let scrape = after_scrape(question, reply(event, counts));
+    let p: Result<_, Rest<Peers>> = super::for_stage(peers.becomes);
+    let s: Result<_, Rest<Counts>> = super::for_stage(scrape.becomes);
+
+    assert!(
+        match (&p, event) {
+            (Err(Rest::Leave(Peers::NotSent)), Busy)
+            | (Err(Rest::Leave(Peers::NoAnswer)), Silent)
+            | (Err(Rest::GivenUp), Stopped)
+            | (Err(Rest::Leave(Peers::NoPeers)), Empty) => true,
+            (Ok(found), WithPeer) =>
+                found.hash == hash && found.node == node && found.knows.as_slice() == [peer],
+            _ => false,
+        },
+        "get-peers keeps its result or the right reason"
+    );
+    assert!(
+        match (&s, event) {
+            (Err(Rest::Leave(Counts::NotSent)), Busy)
+            | (Err(Rest::Leave(Counts::NoAnswer)), Silent)
+            | (Err(Rest::GivenUp), Stopped) => true,
+            (Ok(found), Empty | WithPeer) =>
+                found.hash == hash && found.node == node && found.knows == counts,
+            _ => false,
+        },
+        "scrape keeps its counts or the right reason"
+    );
+    assert!(
+        Peers::NotSent.index() != Peers::NoAnswer.index()
+            && Peers::NoPeers.index() != Peers::NotSent.index()
+            && Peers::NoPeers.index() != Peers::NoAnswer.index()
+            && Counts::NotSent.index() != Counts::NoAnswer.index(),
+        "each stage has separate slots for its reasons"
+    );
+    assert!(
+        Peers::GOES_ON.is_none()
+            && Peers::NotSent.lookup_end().is_none()
+            && Peers::NoAnswer.lookup_end() == Some(DhtLookupEnd::NoAnswer)
+            && Peers::NoPeers.lookup_end() == Some(DhtLookupEnd::Failed),
+        "only an empty answer or silence ends the lookup here"
+    );
+
+    kani::cover!(matches!(event, Busy));
+    kani::cover!(matches!(event, Silent));
+    kani::cover!(matches!(event, Stopped));
+    kani::cover!(matches!(event, Empty) && s.is_ok());
+    kani::cover!(p.is_ok() && s.is_ok() && peer != node && hash != peer && node != hash);
+}

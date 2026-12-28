@@ -586,6 +586,31 @@ where = "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/node_query.rs::send_back"
 watched = ["planted/node-answers.toml: the recursive nodes still waiting at the deadline disappear from the counts"]
 
 [[guarantee]]
+id = "node-question-end"
+part = "DHT crawler"
+promise = "The stage decision keeps a successful result, gives up a stopped question and distinguishes a busy address from an unanswered request and an empty get-peers answer"
+owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/node_query.rs"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [5]
+evidence = ["harness bitmagnet_dht_crawler::node_query::proofs::how_a_node_question_ends_in_the_stage"]
+planted = ["kani_controls.py"]
+state = "A scrape with counts may go on even without peers. Only silence and an empty answer end a get-peers lookup here."
+controls = "Four changes discard all results, confuse an empty answer with silence, end a lookup at a busy address or charge an unsent scrape as unanswered."
+bounds = "One question, arbitrary byte values for the hash, source, peer and counts, zero or one peer and no returned nodes. Kani uses an unwind bound of three."
+bypasses = "The workers must use this decision and give its outcome to the books. Unit tests run the workers to input closure and read the counts."
+missing = "This proof stops at the decision. It does not cover the task loop, actual delivery, table updates, interruption during a handoff or multiple questions."
+change = "Use one conversion from the plan to a result or a stage outcome for both workers."
+technique = "Kani runs both Rust planners and the conversion with each worker's reasons. It checks the resulting values, distinct reason slots and the get-peers lookup disposition."
+accept = "All five cases must be reached, including a result with distinct hash, source and peer. Each planted change must fail its stated assertion."
+priority = "P1"
+target = 5
+needs = ["node-answers", "stage-books", "crawler-stages"]
+[guarantee.states]
+"harness bitmagnet_dht_crawler::node_query::proofs::how_a_node_question_ends_in_the_stage" = "One question yields the original result, a distinct reason for leaving or a stop. A busy address leaves the lookup open."
+[guarantee.only_in]
+'\bfor_stage\(' = ["bitmagnet-dht-crawler/src/get_peers.rs", "bitmagnet-dht-crawler/src/scrape.rs"]
+
+[[guarantee]]
 id = "returned-nodes"
 part = "DHT crawler"
 promise = "For one answer, a successful offer counts one node and keeps just the rest. A deadline, closure or interruption accounts for all nodes still waiting, including the one being offered"

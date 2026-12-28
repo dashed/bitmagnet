@@ -13,10 +13,10 @@ use bitmagnet_dht::{
 };
 #[cfg(test)]
 use bitmagnet_dht::{Id20, RoutingNode};
-use bitmagnet_node_answers::{after_get_peers, Becomes, Ends, Found, NoPeer};
+use bitmagnet_node_answers::{after_get_peers, Ends, Found, NoPeer};
 
 use crate::lookup_end::{EndsLookup, Lookups};
-use crate::node_query::{BoxFuture, NodeQuery, NodeQueryCounts, Probes, Question};
+use crate::node_query::{for_stage, BoxFuture, NodeQuery, NodeQueryCounts, Probes, Question};
 use crate::search::Search;
 use crate::stage::{
     self, as_usize, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed, Handoff, Held,
@@ -65,6 +65,16 @@ reasons! {
         /// Too many waited already for their turn to ask the same address.
         NotSent,
         NoPeers,
+    }
+}
+
+impl From<NoPeer> for Why {
+    fn from(reason: NoPeer) -> Self {
+        match reason {
+            NoPeer::NoAnswer => Self::NoAnswer,
+            NoPeer::NotSent => Self::NotSent,
+            NoPeer::NoPeers => Self::NoPeers,
+        }
     }
 }
 
@@ -466,16 +476,15 @@ impl GetPeersStage {
             hash,
             node,
             knows: values,
-        } = match becomes {
-            Becomes::GoesOn(found) => found,
-            Becomes::Leaves(NoPeer::NoPeers) => {
-                self.answers.without_peers.one();
-                self.node.send_back(nodes, held).await;
-                return Rest::Leave(Why::NoPeers);
+        } = match for_stage(becomes) {
+            Ok(found) => found,
+            Err(rest) => {
+                if matches!(rest, Rest::Leave(Why::NoPeers)) {
+                    self.answers.without_peers.one();
+                    self.node.send_back(nodes, held).await;
+                }
+                return rest;
             }
-            Becomes::Leaves(NoPeer::NoAnswer) => return Rest::Leave(Why::NoAnswer),
-            Becomes::Leaves(NoPeer::NotSent) => return Rest::Leave(Why::NotSent),
-            Becomes::IsGivenUp => return Rest::GivenUp,
         };
         self.answers.with_peers.one();
         self.answers.peer_values.add(values.len());
@@ -694,6 +703,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_end_of_the_search_gives_up_the_question() {
+        let (input, core, stats, _, _, _, _) = core(1, 1);
+        input.send(request(7)).await.unwrap();
+        drop(input);
+        let (search, stop) = Search::new();
+        stop.end();
+        let ask: Question<GetPeersResult> =
+            Box::new(|_, _| Box::pin(async { panic!("the search has ended") }));
+        let exit = core
+            .searching(search)
+            .run(pending(), ask, Probes::default(), None)
+            .await;
+        assert_eq!(exit, DhtGetPeersWorkerExit::InputClosed);
+        let counted = stats.items.counts();
+        assert_eq!(
+            (counted.gave_up, counted.worked),
+            (1, 0),
+            "a search stop leaves no reason for the node"
+        );
+        assert_eq!(stats.snapshot().queries_stopped, 1);
+    }
+
+    #[tokio::test]
     async fn error_drops_source_address_and_completes_without_downstream_work() {
         let (input, mut core, stats, table, _, mut meta_receiver, mut discovery_receiver) =
             core(1, 1);
@@ -748,6 +780,12 @@ mod tests {
         );
         assert!(meta_receiver.try_recv().is_err());
         assert!(discovery_receiver.try_recv().is_err());
+        let counted = stats.items.counts();
+        assert_eq!(
+            (counted.left(Why::NoAnswer), counted.left(Why::NotSent)),
+            (1, 0),
+            "the question went unanswered"
+        );
     }
 
     #[tokio::test]
@@ -780,6 +818,12 @@ mod tests {
         );
 
         assert!(table.drop_addr(node(9).addr), "the table would find it");
+        let counted = stats.items.counts();
+        assert_eq!(
+            (counted.left(Why::NoAnswer), counted.left(Why::NotSent)),
+            (0, 1),
+            "the question never went out"
+        );
     }
 
     #[tokio::test]
@@ -912,6 +956,7 @@ mod tests {
                 ..DhtGetPeersWorkerStats::default()
             }
         );
+        assert_eq!(stats.items.counts().went_on, 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1304,6 +1349,11 @@ mod tests {
         assert_eq!(snapshot.responses_with_peers, 2);
         assert_eq!(snapshot.put_hash_commands, 2);
         assert_eq!(snapshot.meta_info_closed_dropped, 2);
+        assert_eq!(
+            stats.items.counts().went_on,
+            2,
+            "both results reached the handoff"
+        );
     }
 
     #[tokio::test]
@@ -1402,6 +1452,7 @@ mod tests {
         assert_eq!(snapshot.recursive_nodes_queued, 0);
         assert_eq!(snapshot.recursive_nodes_timed_out_dropped, 2);
         assert_eq!(snapshot.responses_without_peers, 1);
+        assert_eq!(stats.items.counts().left(Why::NoPeers), 1);
     }
 
     #[tokio::test]

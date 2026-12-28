@@ -13,9 +13,9 @@ use bitmagnet_dht::{
 };
 #[cfg(test)]
 use bitmagnet_dht::{Id20, KTableCommand, RoutingNode};
-use bitmagnet_node_answers::{after_scrape, Becomes, Ends, Found, NoCounts};
+use bitmagnet_node_answers::{after_scrape, Ends, Found, NoCounts};
 
-use crate::node_query::{BoxFuture, NodeQuery, NodeQueryCounts, Probes, Question};
+use crate::node_query::{for_stage, BoxFuture, NodeQuery, NodeQueryCounts, Probes, Question};
 use crate::search::Search;
 use crate::stage::{
     self, as_usize, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed, Handoff, Held,
@@ -63,6 +63,15 @@ reasons! {
         NoAnswer,
         /// Too many waited already for their turn to ask the same address.
         NotSent,
+    }
+}
+
+impl From<NoCounts> for Why {
+    fn from(reason: NoCounts) -> Self {
+        match reason {
+            NoCounts::NoAnswer => Self::NoAnswer,
+            NoCounts::NotSent => Self::NotSent,
+        }
     }
 }
 
@@ -446,11 +455,9 @@ impl Stage for ScrapeStage {
             hash,
             node,
             knows: counts,
-        } = match becomes {
-            Becomes::GoesOn(found) => found,
-            Becomes::Leaves(NoCounts::NoAnswer) => return Rest::Leave(Why::NoAnswer),
-            Becomes::Leaves(NoCounts::NotSent) => return Rest::Leave(Why::NotSent),
-            Becomes::IsGivenUp => return Rest::GivenUp,
+        } = match for_stage(becomes) {
+            Ok(found) => found,
+            Err(rest) => return rest,
         };
         self.peer_values_ignored.add(counts.ignored);
         let found = held.found(DhtPersistSourceRequest {
@@ -668,6 +675,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_end_of_the_search_gives_up_the_question() {
+        let (input, core, stats, _, _, _, _) = core(1, 1);
+        input.send(request(7)).await.unwrap();
+        drop(input);
+        let (search, stop) = Search::new();
+        stop.end();
+        let ask: Question<GetPeersScrapeResult> =
+            Box::new(|_, _| Box::pin(async { panic!("the search has ended") }));
+        let exit = core
+            .searching(search)
+            .run(pending(), ask, Probes::default(), None)
+            .await;
+        assert_eq!(exit, DhtScrapeWorkerExit::InputClosed);
+        let counted = stats.items.counts();
+        assert_eq!(
+            (counted.gave_up, counted.worked),
+            (1, 0),
+            "a search stop leaves no reason for the node"
+        );
+        assert_eq!(stats.snapshot().queries_stopped, 1);
+    }
+
+    #[tokio::test]
     async fn error_drops_source_address_and_completes_without_downstream_work() {
         let (input, mut core, stats, table, _, mut persist_receiver, mut discovery_receiver) =
             core(1, 1);
@@ -722,6 +752,12 @@ mod tests {
         );
         assert!(persist_receiver.try_recv().is_err());
         assert!(discovery_receiver.try_recv().is_err());
+        let counted = stats.items.counts();
+        assert_eq!(
+            (counted.left(Why::NoAnswer), counted.left(Why::NotSent)),
+            (1, 0),
+            "the question went unanswered"
+        );
     }
 
     #[tokio::test]
@@ -755,6 +791,12 @@ mod tests {
         );
 
         assert!(table.drop_addr(node(9).addr), "the table would find it");
+        let counted = stats.items.counts();
+        assert_eq!(
+            (counted.left(Why::NoAnswer), counted.left(Why::NotSent)),
+            (0, 1),
+            "the question never went out"
+        );
     }
 
     #[tokio::test]
@@ -864,6 +906,7 @@ mod tests {
                 ..DhtScrapeWorkerStats::default()
             }
         );
+        assert_eq!(stats.items.counts().went_on, 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1213,6 +1256,11 @@ mod tests {
                 persist_source_closed_dropped: 2,
                 ..DhtScrapeWorkerStats::default()
             }
+        );
+        assert_eq!(
+            stats.items.counts().went_on,
+            2,
+            "both results reached the handoff"
         );
     }
 
