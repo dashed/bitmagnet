@@ -102,6 +102,7 @@ edits = [
 caught_by = [
   { program = "go_parity", test = "files::both_find_the_same_files", property = "file_search_parity", message = "index of files.fallback:" },
   { program = "go_parity", test = "recorded::the_file_search_recovers_after_a_failed_fallback", message = 'left: Null right: "index_failed"' },
+  { program = "go_parity", test = "recorded::the_torrent_search_uses_the_index_again_after_falling_back", message = 'left: Null right: "index_failed"' },
 ]
 
 [[bugs]]

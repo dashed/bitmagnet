@@ -1471,10 +1471,10 @@ Each search for torrents or files gets one answer in time, an error is never an 
 - **Ways around it:** none known
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/search_route.spock`
-- **Evidence:** `model search_route::*`, `driver search_route::*`, `test go_parity::recorded::the_file_search_recovers_after_a_failed_fallback`
-- **Asks the real server for:** `POST /api/files/search`
+- **Evidence:** `model search_route::*`, `driver search_route::*`, `test go_parity::recorded::the_file_search_recovers_after_a_failed_fallback`, `test go_parity::recorded::the_torrent_search_uses_the_index_again_after_falling_back`
+- **Asks the real server for:** `POST /api/torrents/search`, `POST /api/files/paths/search`, `POST /api/files/search`
 - **Refused:** L2: 13 in the same campaigns; L3: 10 in the same campaigns; 1 bugs planted in the code by [`planted/files.toml`](spec/planted/files.toml), when somebody starts them
-- **Bounds:** One or two searches at once. That the index falls behind is noticed at the next check, and the next page can come from the other backend. Nobody asks the index of files how far behind it is (`known_limit_*`). The JSON file search test covers errors from the two indexes and the next request after recovery. The deadline error comes from a stand-in. This test does not measure elapsed time.
+- **Bounds:** One or two searches at once. That the index falls behind is noticed at the next check, and the next page can come from the other backend. Nobody asks the index of files how far behind it is (`known_limit_*`). The JSON torrent search test checks the rows and facets before and after a path index failure, an empty result and a return to the index. It also holds a path request until the real deadline, checks that the receiver is gone and searches again. When a health check reports a lagging index, the next page must come from PostgreSQL without asking the index. The first page after recovery must ask it again. The JSON file search test covers errors from the two indexes and the next request after recovery. Its deadline error comes from a stand-in. Neither test measures elapsed time.
 - **Missing:** A proof about the real choice between the backends.
 - **Architecture:** The choice becomes a function without I/O, of what the index said and the time that is left.
 - **Way to L5:** Kani on that function, for every answer of the index and every error.

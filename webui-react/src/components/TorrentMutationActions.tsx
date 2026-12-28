@@ -1,5 +1,5 @@
 import type { ChangeEvent, KeyboardEvent } from "react";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { type ContentLookup, type SeenTorrent, useChange, useQuestion } from "../api";
@@ -444,12 +444,37 @@ function ReprocessActions({ infoHashes }: { infoHashes: readonly string[] }) {
   );
 }
 
+// Rearranging the rows preserves a selection. A new creation time means a different torrent.
+function deletionTarget(torrents: readonly SeenTorrent[]) {
+  return torrents
+    .map(({ infoHash, createdAt }) => JSON.stringify([infoHash, createdAt]))
+    .sort()
+    .join("\n");
+}
+
 function DeleteActions({
   onDeleteSuccess,
   torrents,
 }: Pick<TorrentMutationActionsProps, "onDeleteSuccess" | "torrents">) {
   const [dialogOpen, setDialogOpen] = useState(false);
-  const [acknowledged, setAcknowledged] = useState(false);
+  const target = useMemo(
+    () => (dialogOpen ? deletionTarget(torrents) : null),
+    [dialogOpen, torrents],
+  );
+  const [agreed, setAgreed] = useState<string | null>(null);
+  const acknowledged = agreed !== null && agreed === target;
+  // Even a later return to these rows requires a fresh confirmation.
+  if (agreed !== null && !acknowledged) setAgreed(null);
+
+  const checkbox = useRef<HTMLInputElement>(null);
+  // An answer may belong to a selection the page no longer shows.
+  const visibleTarget = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    visibleTarget.current = target;
+    return () => {
+      visibleTarget.current = null;
+    };
+  }, [target]);
   const notify = useToast();
   const { t } = useTranslation();
 
@@ -462,13 +487,15 @@ function DeleteActions({
     },
     onDone: ({ torrents: deleted }) => {
       setDialogOpen(false);
-      setAcknowledged(false);
+      if (visibleTarget.current !== deletionTarget(deleted)) {
+        notify({ message: t("actions.delete.previous") });
+        return;
+      }
       notify({ message: t("actions.delete.success", { count: deleted.length }) });
       onDeleteSuccess?.();
     },
     onUnclear: (outcome) => {
       setDialogOpen(false);
-      setAcknowledged(false);
       notify({ message: t(`changes.${outcome}`), tone: "error" });
     },
   });
@@ -479,7 +506,6 @@ function DeleteActions({
     }
 
     setDialogOpen(false);
-    setAcknowledged(false);
   }
 
   function openDialog() {
@@ -501,6 +527,9 @@ function DeleteActions({
   }
 
   const dialogRef = useDialogFocus(dialogOpen, closeDialog);
+  useEffect(() => {
+    if (target !== null && !acknowledged && !deletion.isPending) checkbox.current?.focus();
+  }, [target, acknowledged, deletion.isPending]);
 
   return (
     <details className={styles["actionPanel"]}>
@@ -546,9 +575,10 @@ function DeleteActions({
             <p className={styles["warningText"]}>{t("actions.delete.warning")}</p>
             <label className={styles["checkboxRow"]}>
               <input
+                ref={checkbox}
                 checked={acknowledged}
                 disabled={deletion.isPending}
-                onChange={(event) => setAcknowledged(event.target.checked)}
+                onChange={(event) => setAgreed(event.target.checked ? target : null)}
                 type="checkbox"
               />
               <span>{t("actions.delete.acknowledge")}</span>
