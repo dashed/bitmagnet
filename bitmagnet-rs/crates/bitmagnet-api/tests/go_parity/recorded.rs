@@ -372,6 +372,7 @@ fn the_torrent_search_uses_the_index_again_after_falling_back() -> Result<()> {
     use crate::files::start_with_indexes;
     use crate::indexes::Failure::{HoldPaths, Paths};
     use serde_json::json;
+    use std::time::Duration;
 
     let (sides, indexes) = start_with_indexes("torrent_route")?;
     sides.runtime.block_on(async {
@@ -381,16 +382,17 @@ fn the_torrent_search_uses_the_index_again_after_falling_back() -> Result<()> {
         let matrix = &requests["search: by relevance, down"];
         let empty = &requests["search: words with a size that none has"];
         let servers = sides.servers();
-        let search = async |asked: &Asked, failure| {
+        let ask = async |asked: &Asked, failure, paths| {
             assert_eq!(asked.json.path, "/api/torrents/search");
             indexes.answer_with(failure);
             let answer = servers.send_to_rust(&asked.json).await.expect("an answer");
-            assert_eq!(indexes.searches(), (1, 0), "ask the path index once");
+            assert_eq!(indexes.searches(), (paths, 0), "calls to the two indexes");
             assert_eq!(answer.status, 200, "a search may also find nothing");
             assert_eq!(answer.body["incomplete"], json!([]));
             assert_eq!(answer.body["hasNextPage"], false);
             answer.body
         };
+        let search = async |asked: &Asked, failure| ask(asked, failure, 1).await;
         let found = |page: &Value| {
             crate::items(page)
                 .iter()
@@ -445,7 +447,7 @@ fn the_torrent_search_uses_the_index_again_after_falling_back() -> Result<()> {
         let mut expected = fallback;
         expected["fallback"] = json!("index_timed_out");
         assert_eq!(timed, expected, "PostgreSQL answers after a timeout");
-        tokio::time::timeout(std::time::Duration::from_secs(3), late.closed())
+        tokio::time::timeout(Duration::from_secs(3), late.closed())
             .await
             .context("the timed out path request was not cancelled")?;
         assert!(late.send(Default::default()).is_err());
@@ -454,6 +456,35 @@ fn the_torrent_search_uses_the_index_again_after_falling_back() -> Result<()> {
             first,
             "the next search after a timeout"
         );
+
+        // Only the path index can answer this question. Wait for Rust to use the new verdict
+        // before asking for torrents, which PostgreSQL can also find.
+        let paths = &requests["found paths: nothing"].json;
+        assert_eq!(paths.path, "/api/files/paths/search");
+        let wait_for = async |behind| {
+            let changed = async {
+                loop {
+                    indexes.report_behind(behind).await;
+                    let reply = servers.send_to_rust(paths).await?;
+                    match reply.status {
+                        200 => assert_eq!(reply.body["items"], json!([])),
+                        503 => assert_eq!(reply.body["error"]["code"], "unavailable"),
+                        status => anyhow::bail!("unexpected path search status {status}"),
+                    }
+                    if (reply.status == 503) == behind {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(8), changed)
+                .await
+                .with_context(|| format!("the path index was not seen as behind={behind}"))?
+        };
+        wait_for(true).await?;
+        expected["fallback"] = json!("index_behind");
+        assert_eq!(ask(matrix, None, 0).await, expected, "the index is behind");
+        wait_for(false).await?;
+        assert_eq!(search(matrix, None).await, first, "the index caught up");
         Ok(())
     })
 }
