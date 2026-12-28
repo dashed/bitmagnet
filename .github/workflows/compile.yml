@@ -1,84 +1,223 @@
-name: Compile by hand
-
-# Format, Clippy and the tests that need no database, for a branch that isn't ready for its full run:
-#
-#   gh workflow run compile.yml --ref BRANCH
-#   gh workflow run compile.yml --ref BRANCH -f crates="bitmagnet-queue bitmagnet-processor"
-#
-# The branch needs this file, so it has to contain the main line from the day when this came. It is evidence for
-# nothing: verified.py takes no run that somebody has started by hand.
-on:
-  workflow_dispatch:
-    inputs:
-      crates:
-        description: Names of crates, with spaces between them. None means all.
-        default: ""
-
+name: Compare translated promises with Lean and SLean
+on: workflow_dispatch
 permissions:
   contents: read
 
-concurrency:
-  group: compile-${{ github.ref }}
-  cancel-in-progress: true
-
-defaults:
-  run:
-    working-directory: bitmagnet-rs
-
-# The names, the toolchain and the actions of both jobs are those of the same jobs in rust.yml, because the key of
-# the cache is made from them. So each finds the main line's dependencies compiled, if GitHub still has them, and
-# saves nothing itself. verified_controls.py compares them.
 jobs:
-  clippy:
-    name: "by hand: clippy and rustfmt"
+  proofs:
+    if: github.repository == 'dashed/bitmagnet' && github.ref == 'refs/heads/trial/translated-pair-2'
     runs-on: ubuntu-latest
-    timeout-minutes: 15 # not measured
+    timeout-minutes: 60 # not measured
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [upstream, slean]
     env:
-      RUSTUP_TOOLCHAIN: "1.99.1"
-      CRATES: ${{ inputs.crates }}
+      BUILD: ${{ matrix.compiler }}
+      SPEC: docs/dev/rust-rewrite/spec
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          fetch-depth: 2
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.99.1
-        with:
-          components: clippy, rustfmt
-      - uses: ./.github/actions/protoc
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: bitmagnet-rs
-          save-if: false
-      - run: cargo fmt --all --check
-      # Each step runs even if one before it is red, so that one run shows everything.
-      - if: ${{ !cancelled() }}
+      - name: Check the source of the translated proofs
         run: |
-          read -ra crates <<< "$CRATES"
-          cargo clippy --locked "${crates[@]/#/--package=}" --all-targets --keep-going -- -D warnings
-      # Libraries and programs say why they wait, see clippy.toml.
-      - if: ${{ !cancelled() }}
+          set -euo pipefail
+          source=f7aa12b4832d43106d671023057e1c43be998f3c
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $source"
+          test "$(git rev-parse "$source^{tree}")" = 15e0fc2ec5b8b27be4cf31a85ae558d0588864fb
+          test "$(git diff --name-only --no-renames "$source" HEAD)" = .github/workflows/compile.yml
+          git diff --check "$source" HEAD
+          git diff --quiet HEAD --
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_JOB" = proofs
+          test "$(cat bitmagnet-proofs/lean-toolchain)" = leanprover/lean4:v4.36.0
+          test ! -e bitmagnet-proofs/.lake
+          echo "Selected $BUILD $source"
+      - name: Require every promised theorem and its controls
+        shell: bash
         run: |
-          read -ra crates <<< "$CRATES"
-          cargo clippy --locked "${crates[@]/#/--package=}" --lib --bins --keep-going -- \
-            -D warnings -D clippy::disallowed_methods
+          cat > "$RUNNER_TEMP/compare_types.py" <<'PY'
+          import os, sys, json, hashlib, subprocess, tempfile
+          from pathlib import Path
+          assert __debug__
+          sys.path.insert(0, str(Path("docs/dev/rust-rewrite/spec").resolve()))
+          import proof_controls as pc
+          import campaigns as c
 
-  test:
-    name: "by hand: tests without a database"
-    runs-on: ubuntu-latest
-    timeout-minutes: 35 # not measured
-    env:
-      RUSTUP_TOOLCHAIN: "1.99.1"
-      CRATES: ${{ inputs.crates }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@1.99.1
-      - uses: ./.github/actions/protoc
-      - uses: ./.github/actions/optimised-dependencies
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: bitmagnet-rs
-          save-if: false
-      - run: |
-          read -ra crates <<< "$CRATES"
-          cargo test --locked "${crates[@]/#/--package=}" --no-fail-fast
+          assert c.ROOT == Path.cwd()
+          spec = {name.removeprefix("proof "): a for name, a in c.expected("proof").items()}
+          groups = pc.planted()
+          names = {folder: sorted(pc.promises(folder).values()) for folder in groups}
+          assert len(names) == 15 and len(spec) == sum(map(len, names.values())) == 170
+          assert set(spec) == {n for these in names.values() for n in these}
+          assert sorted(k for k, v in groups.items() if not v) == ["LockOrder"]
+          assert sum(map(len, groups.values())) == 233
+          assert all(x in set(pc.USUAL) for a in spec.values() if a != "no axioms" for x in a.split(", "))
+          assert len(names["NodeAnswers"]) == 7 and len(groups["NodeAnswers"]) == 5
+          assert len(names["SaveTries"]) == 14 and len(groups["SaveTries"]) == 13
+          assert "bitmagnet_save_tries.a_pending_item_was_in_an_unheard_try" in spec
+          assert all(t.replace("_","").isalnum() for name in spec for t in name.split("."))
+          print("15 crates, 170 named promises and 233 controls in 14 of the crates.")
+          inventory = []
+          for folder in sorted(names):
+              header = [f"import {folder}.Promises", "set_option pp.all true",
+                        "set_option pp.deepTerms true", "set_option pp.maxSteps 200000"]
+              body = "\n".join(header + ["#check @" + n for n in names[folder]]) + "\n"
+              inventory.append((folder, body, len(header) + 1))
+          pairs = json.dumps([inventory, sorted(spec.items())], separators=(",", ":"), ensure_ascii=True)
+          signature = hashlib.sha256(pairs.encode()).hexdigest()
+          print("Proof comparison input", signature)
+          assert signature == "2650501320e040bb23973d0c3b3e118b66d7f1c74519b1f6febcc64966233cc0"
+          if "--plan" in sys.argv:
+              sys.exit(0)
+
+          os.environ.pop("CI", None)
+          seen = set()
+          with tempfile.TemporaryDirectory() as work:
+              for folder, body, start in inventory:
+                  source = Path(work) / ("Check" + folder + ".lean")
+                  source.write_text(body)
+                  cmd = [c.LAKE, "env", "lean", "--json", "-j1", str(source)]
+                  result = subprocess.run(cmd, cwd=c.PROOFS, capture_output=True, text=True, timeout=300)
+                  if result.returncode:
+                      print(result.stdout[-2000:], result.stderr[-1000:])
+                      result.check_returncode()
+                  reports = [json.loads(row) for row in result.stdout.splitlines()]
+                  assert not any(row["severity"] == "error" for row in reports)
+                  for number, name in enumerate(names[folder], start):
+                      entry, = [r for r in reports if r["pos"]["line"] == number]
+                      statement = entry["data"].strip()
+                      assert name not in seen and name in statement and ":" in statement
+                      assert "⋯" not in statement and "..." not in statement
+                      seen.add(name)
+                      line = json.dumps([folder, name, statement], ensure_ascii=True, separators=(",", ":"))
+                      digest = hashlib.sha256(line.encode()).hexdigest()
+                      print("Promise type", name, len(line), digest, flush=True)
+                      data = [line[i:i + 2500] for i in range(0, len(line), 2500)]
+                      for index, chunk in enumerate(data):
+                          print("Type part", name, index, len(data), chunk, flush=True)
+          assert seen == set(spec)
+          print("All 170 printed promise types were recorded.")
+          PY
+          python3 -BI "$RUNNER_TEMP/compare_types.py" --plan
+      - name: Verify the pinned Linux distribution
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --retry 3 --fail --silent --show-error --location --proto '=https' --proto-redir '=https' -o upstream.tar.zst \
+            https://github.com/leanprover/lean4/releases/download/v4.36.0/lean-4.36.0-linux.tar.zst
+          echo '2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb  upstream.tar.zst' | sha256sum --check
+          mkdir upstream
+          tar --zstd -xf upstream.tar.zst -C upstream --strip-components=1
+          test -x upstream/bin/lake
+          if test "$BUILD" = slean; then
+            curl --retry 3 --fail --silent --show-error --location --proto '=https' --proto-redir '=https' -o slean.tar.zst \
+              https://github.com/vjeux/slean/releases/download/v4.36.0-slean.1.12.0/slean-4.36.0-slean.1.12.0-linux.tar.zst
+            echo '60698f99702d2ebba7ce2a8226c4ba6bf0ea8030e72ef0187cee84e572a36c39  slean.tar.zst' | sha256sum --check
+            mkdir "$BUILD"
+            tar --zstd -xf "$BUILD.tar.zst" -C "$BUILD" --strip-components=1
+            test -x "$BUILD/bin/lean"
+            test -x "$BUILD/bin/lake"
+            jq -e '.lean_version == "4.36.0" and .tag == "v4.36.0-slean.1.12.0" and .commit == "dceaee02a1adaad4e54ad6cd3e8da09b180dd3a4" and .clean and .arch == "x86_64"' slean/slean-release.json
+          fi
+          echo "$RUNNER_TEMP/$BUILD/bin" >> "$GITHUB_PATH"
+          echo "LAKE=$RUNNER_TEMP/$BUILD/bin/lake" >> "$GITHUB_ENV"
+      - name: Check both the compiler and what Lake invokes
+        run: |
+          set -euo pipefail
+          cd bitmagnet-proofs
+          test "$LAKE" = "$(command -v lake)"
+          test "$(command -v lean)" = "$RUNNER_TEMP/$BUILD/bin/lean"
+          test "$(lean --print-prefix)" = "$RUNNER_TEMP/$BUILD"
+          test "$(lean --short-version)" = "4.36.0"
+          lake --version
+          test ! -e .lake
+          echo "Verified compiler $BUILD $(sha256sum "$(command -v lean)" | cut -d' ' -f1)"
+      - name: Install Charon and Aeneas
+        run: bitmagnet-proofs/tools.sh translator
+      - name: Translate again, and compare with what is committed
+        run: bitmagnet-proofs/translate.sh --check
+      - name: Load the pinned libraries with official Lean
+        run: |
+          set -euo pipefail
+          (
+            export PATH="$RUNNER_TEMP/upstream/bin:$PATH" LAKE="$RUNNER_TEMP/upstream/bin/lake"
+            test "$(lean --print-prefix)" = "$RUNNER_TEMP/upstream"
+            test "$(lean --githash)" = 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9
+            test "$(command -v lake)" = "$LAKE"
+            bitmagnet-proofs/tools.sh libraries
+            echo "Upstream accepted the pinned library"
+          )
+      - name: Test if SLean accepts the same files
+        if: matrix.compiler == 'slean'
+        run: |
+          set -euo pipefail
+          cd bitmagnet-proofs
+          unset CI
+          test "$(lean --githash)" = 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9
+          test "$(lake env lean --print-prefix)" = "$RUNNER_TEMP/slean"
+          test "$(command -v lake)" = "$RUNNER_TEMP/slean/bin/lake"
+          input=.lake/packages/aeneas/backends/lean
+          test -f "$input/AeneasMeta/Utils.lean"
+          sha256sum "$input/AeneasMeta/Utils.lean" > "$RUNNER_TEMP/utility"
+          cat "$RUNNER_TEMP/utility"
+          find "$input/.lake/build" -name 'Utils.trace' -path '*/AeneasMeta/Utils.trace' -exec sha256sum {} \;
+          status=0
+          lake build --no-build --verbose Aeneas > "$RUNNER_TEMP/test-cache" 2>&1 || status=$?
+          if test "$status" = 0; then
+            grep -F 'All targets up-to-date' "$RUNNER_TEMP/test-cache"
+            echo "SLean accepted this prepared library"
+          else
+            tail -10 "$RUNNER_TEMP/test-cache" | cut -c1-180
+            test "$status" = 3
+            grep -Fq 'target is out-of-date and needs to be rebuilt' "$RUNNER_TEMP/test-cache"
+            grep -Fq 'Building Aeneas' "$RUNNER_TEMP/test-cache"
+            echo "SLean needs a rebuild of this prepared library"
+          fi
+          test -z "$(git status --porcelain --untracked-files=no)"
+          git -C "$input" diff --exit-code HEAD --
+          test ! -e "$RUNNER_TEMP/upstream-artifacts"
+          mv "$input/.lake/build" "$RUNNER_TEMP/upstream-artifacts"
+          test ! -e "$input/.lake/build"
+      - name: Build Aeneas from the pinned source with SLean and repeat the library check
+        if: matrix.compiler == 'slean'
+        run: |
+          set -euo pipefail
+          cd bitmagnet-proofs
+          unset CI
+          test "$(command -v lake)" = "$RUNNER_TEMP/slean/bin/lake"
+          test "$(lake env lean --print-prefix)" = "$RUNNER_TEMP/slean"
+          input=.lake/packages/aeneas/backends/lean
+          sha256sum --check "$RUNNER_TEMP/utility"
+          test ! -e "$input/.lake/build"
+          timeout -k 30s 26m lake build Aeneas
+          test -f "$input/.lake/build/lib/lean/AeneasMeta/Utils.olean"
+          find "$input/.lake/build" -name 'Utils.trace' -path '*/AeneasMeta/Utils.trace' -exec sha256sum {} \;
+          lake build --no-build Aeneas
+          sha256sum --check "$RUNNER_TEMP/utility"
+          git -C "$input" diff --exit-code HEAD --
+          git diff --exit-code HEAD --
+          echo "SLean built and accepted Aeneas"
+      - name: Check which compiler builds the project
+        run: |
+          set -euo pipefail
+          cd bitmagnet-proofs
+          unset CI
+          test "$(lake env lean --print-prefix)" = "$RUNNER_TEMP/$BUILD"
+          test "$(lake env lean --short-version)" = "4.36.0"
+          lake build --no-build Aeneas
+      - name: Build the proofs, and check which there are and what they rest on
+        run: docs/dev/rust-rewrite/spec/campaigns.py proofs
+      - name: Record the type of each promise in its own crate
+        run: python3 -BI "$RUNNER_TEMP/compare_types.py"
+      - name: Retranslate every planted proof fault and check each named refusal
+        shell: bash
+        run: |
+          "$SPEC/proof_controls.py"
+
+      - name: Confirm the restored Rust files and proof sources
+        run: |
+          set -euo pipefail
+          git diff --quiet HEAD --
+          echo "Verified translated promises and all proof controls on $BUILD"
