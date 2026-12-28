@@ -80,7 +80,7 @@ impl MetadataCounts {
     }
 
     /// The requester decoded a torrent and the local rules accepted it.
-    pub(crate) fn accept(&self) {
+    pub(crate) fn record_accepted(&self) {
         self.accepted.inc();
     }
 
@@ -166,7 +166,7 @@ mod tests {
         let counts = MetadataCounts::default();
         let policy = || counts.policy().map(|n| n.get());
         assert_eq!(policy(), [0, 0]);
-        counts.accept();
+        counts.record_accepted();
         assert_eq!(policy(), [1, 0]);
         counts.refuse(Reason::Unwanted(Unwanted {
             name: true,

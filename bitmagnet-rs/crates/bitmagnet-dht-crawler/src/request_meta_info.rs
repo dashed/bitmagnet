@@ -715,7 +715,7 @@ impl RequestMetaInfoAttemptObserver for Attempts<'_> {
         if let Some(refused) = refused {
             self.counts.metadata.refuse(refused.reason());
         } else {
-            self.counts.metadata.accept();
+            self.counts.metadata.record_accepted();
         }
     }
 
