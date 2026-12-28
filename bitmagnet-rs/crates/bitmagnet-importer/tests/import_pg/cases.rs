@@ -48,20 +48,54 @@ fn line(torrent: u64, fields: &Value) -> String {
     format!("{line}\n")
 }
 
-/// Everything that an import can write.
+/// One snapshot of everything an import can write. This fixture has no other writer or
+/// savepoints. Compare the inserting transactions for equality only, never for order.
 async fn everything(database: &Database) -> Vec<Value> {
-    let mut rows = Vec::new();
-    for table in [
+    let tables = [
         "torrent_sources",
         "torrents",
         "torrent_hints",
         "torrents_torrent_sources",
         "queue_jobs",
-    ] {
-        let sql = format!("SELECT '{table}' AS in_table, * FROM {table} ORDER BY 2, 3");
-        rows.extend(database.rows(&sql).await);
+    ];
+    let union = tables
+        .map(|table| {
+            format!(
+                "SELECT '{table}' COLLATE \"C\" AS in_table, xmin::text AS writer, \
+                 to_jsonb(t) AS contents FROM {table} AS t"
+            )
+        })
+        .join(" UNION ALL ");
+    database
+        .rows(&format!("{union} ORDER BY in_table, contents"))
+        .await
+}
+
+/// Each successful group in this case adds one job. All its new row versions must
+/// belong to that same transaction, including updates whose values might look the same.
+fn one_commit(before: &[Value], after: &[Value], tables: &[&str]) {
+    let changes: Vec<_> = after.iter().filter(|row| !before.contains(row)).collect();
+    let written: Vec<_> = changes
+        .iter()
+        .map(|row| row["in_table"].as_str().expect("table"))
+        .collect();
+    assert_eq!(written, tables, "the expected row versions");
+    let job = changes
+        .iter()
+        .find(|row| row["in_table"] == "queue_jobs")
+        .expect("the new job");
+    let writer = job["writer"].as_str().expect("the job's transaction");
+    assert!(
+        before.iter().all(|row| row["writer"] != writer),
+        "the retry has a new transaction"
+    );
+    for row in changes {
+        assert_eq!(
+            row["writer"], writer,
+            "commit the change and its job together in {}",
+            row["in_table"]
+        );
     }
-    rows
 }
 
 /// Only the named torrents, in one job with the corresponding fingerprint.
@@ -268,6 +302,36 @@ async fn without_a_job_only_the_unchanged_line_is_saved() {
         .find(|r| r["in_table"] == "queue_jobs")
         .expect("the original job");
     assert!(after.contains(original), "the original job stays as it was");
+    // One new source, torrent, link and job. The date and hint replace existing rows.
+    assert_eq!(after.len(), before.len() + 4);
+
+    one_commit(
+        &[],
+        &before,
+        &[
+            "queue_jobs",
+            "torrent_hints",
+            "torrent_sources",
+            "torrents",
+            "torrents",
+            "torrents",
+            "torrents_torrent_sources",
+            "torrents_torrent_sources",
+            "torrents_torrent_sources",
+        ],
+    );
+    one_commit(
+        &before,
+        &after,
+        &[
+            "queue_jobs",
+            "torrent_hints",
+            "torrent_sources",
+            "torrents",
+            "torrents_torrent_sources",
+            "torrents_torrent_sources",
+        ],
+    );
 
     // Now another try needs no job.
     database.run(REFUSE_JOBS).await;
