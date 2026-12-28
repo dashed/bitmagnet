@@ -1075,4 +1075,40 @@ mod tests {
         let places = stage.books.places();
         assert_eq!((places.in_queue, places.queue_limit), (2, 10));
     }
+
+    /// Lean checks every edge that Rust compiled, including the second way out of triage.
+    /// The stage number and its rank travel together. A proof about paths in this list says
+    /// nothing about who can retain a sender, or how soon a return to maintenance ends.
+    #[test]
+    #[ignore = "needs Lean as in test-long"]
+    fn forward_queue_histories_have_no_circle() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        use bitmagnet_dht::queue::{Position, QUEUES};
+
+        let stage = |p: Position| (p as usize, p.rank());
+        let edges: Vec<_> = QUEUES.iter().map(|&(a, b)| (stage(a), stage(b))).collect();
+        assert!(!edges.is_empty());
+
+        let mut lean = Command::new("lean")
+            .args(["--stdin", "-DautoImplicit=false", "-DwarningAsError=true"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start Lean");
+        writeln!(
+            lean.stdin.take().unwrap(),
+            "{}
+    open Bitmagnet.Crawler.Queues
+    def compiled : List ((Nat × Nat) × (Nat × Nat)) := {edges:?}
+    #eval IO.println (checkedLength compiled (no_circle compiled Prod.snd (by decide)))",
+            include_str!("../../../../bitmagnet-lean/Bitmagnet/Crawler/Queues.lean")
+        )
+        .unwrap();
+        let answer = lean.wait_with_output().unwrap();
+        let checked = String::from_utf8(answer.stdout).unwrap();
+        assert!(answer.status.success(), "{checked}");
+        assert_eq!(checked.trim(), QUEUES.len().to_string());
+    }
 }

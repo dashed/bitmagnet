@@ -2964,23 +2964,23 @@ parity.
 The forty-fifth slice, implemented by
 `accec9e0c0f89a3e5b64e8a60bb3f29393c13b52`, adds the isolated stable
 info-hash deduper and its strict consumer for the existing ignore-hashes
-oracle. The crate publicly re-exports exactly one new type,
-`DhtInfoHashDeduper`. Its public operations are `new`, `Default`, `Clone`, and
-`test_and_add(&self, info_hash: Id20) -> bool`; the observation result is
-`must_use`. There is no public geometry, false-positive-rate, seed, membership-
-only test, reset, cell, serialization, stats, or lifecycle configuration.
+oracle. Today `DhtInfoHashDeduper` is internal. The sample worker inspects hashes in
+the order supplied to `choose` until 20 pass or the sample ends. Only inspected
+hashes reach `DhtTriedInfoHashes::goes_on`. Passing this check does not imply
+delivery to triage, a match in PostgreSQL or passage through the separate
+persisted block filter.
 
-Every `new` or `default` value owns one fresh, zeroed, process-local filter.
+Every new deduper owns one fresh, zeroed, process-local filter.
 Clones share that same logical filter through one `Arc<Mutex<_>>`; they do not
 copy its cells or start an independent random stream. Separately constructed
 values do not share state. The capability is `Send + Sync`, performs only
 synchronous in-memory work, starts no task, and performs no I/O.
 
 The geometry is fixed at 10,000,000 cells, two bits per cell, five membership
-indexes, forty-nine decrement cells per observation, and maximum cell value
+indexes, forty-nine decrement cells per addition, and maximum cell value
 three. Four packed cells occupy each byte, so the cell payload is exactly
 2,500,000 bytes. The filter also owns a five-element `usize` index buffer, one
-random generator, the mutex and `Arc`, and ordinary allocation metadata. The
+random generator, the retry set, the mutex and `Arc`, and allocation metadata. The
 packed payload size is therefore not the filter's total heap, resident-memory,
 serialized, allocator, or process footprint.
 
@@ -2997,26 +2997,26 @@ computes each index as `(low32 + high32 * i) % 10_000_000` for `i` from zero
 through four. Both halves are widened before multiplication and addition; the
 calculation neither uses FNV-1a nor permits intermediate 32-bit wraparound.
 
-`test_and_add` first caches all five indexes and reports `true` only when every
-corresponding cell was nonzero immediately before stable eviction. It then
-chooses one start cell, saturating-decrements that cell and the next forty-eight
-adjacent cells with modulo wrap, and finally sets all five cached membership
-cells to three. The stable-eviction/add transition runs for both `true` and
-`false` results. Repeated membership indexes are harmless, and a transition is
-not claimed to change the packed bytes when all effective writes reproduce
-their prior values.
+The usual `test_and_add` checks whether all five cells were nonzero,
+saturating-decrements 49 consecutive cells with wraparound and fills all five
+membership cells with three. It refreshes even a suppressed repeat. With rests
+enabled, this filter still sees every inspected hash. Groups subject to rest
+use a second filter to decide admission outside an active rest. Its
+`test_or_add` leaves a hit alone unless a retry is pending.
 
-The returned Boolean is probabilistic observation state, not exact set
-membership. A false positive can classify a hash never previously observed as
-already present; stable eviction can make a previously observed hash return
-false. Every call adds its hash again after the pre-decrement membership test.
-No exact false-positive or false-negative rate, retention age, eviction order,
-or long-run membership sequence follows from the fixed geometry alone.
+Either filter can take an unseen hash for a known one. Other additions can
+make a prior hash appear new. Elapsed time alone never ages either filter,
+and the end of a timed rest does not guarantee another lookup. A lookup
+ending with `NoRoom` requests one more turn on the deciding filter. The next
+test there consumes the retry even on a miss. Requests coalesce by hash.
+At 10,000 pending hashes the next request clears the set before inserting its
+hash. A new process starts with empty filters and no retries. These rules
+give no exact rate or retention age.
 
-One blocking mutex owns the packed cells, index buffer, and decrement-start
-source. The lock covers the complete hash/index, membership, decrement, and
-max-set transition, so calls through all clones are serialized into one atomic
-logical order. Mutex poisoning is deliberately fatal through `lock().expect`.
+Each deduper's mutex owns its cells, index buffer, decrement source and retry
+set. The lock covers membership, retry use, decrement and refill. Clones of
+one deduper share that order. The two filters and the timed rest table have
+separate locks. Mutex poisoning is deliberately fatal through `lock().expect`.
 A panic can interrupt a partially applied stable-filter transition; recovering
 the poisoned state would incorrectly expose it as valid. This is a Rust fail-
 fast delta from Go's mutex, not a claim about mutex fairness, throughput,
@@ -3089,7 +3089,7 @@ the non-vendored Go module cache during Rust tests. This preserves hermetic
 Rust test execution without weakening the fixture's pinned Go-source
 evidence; it does not make BoomFilters a Rust dependency.
 
-The runtime row calls the actual public Rust deduper. On one fresh filter it
+The runtime row calls the actual Rust deduper. On one fresh filter it
 replays A as false then true and B as false then true. It then synchronizes
 eight cloned callers observing C and requires the order-independent aggregate
 of exactly one false and seven true, followed by a sequential true. Independent
@@ -3098,7 +3098,7 @@ so the deterministic runtime prefix does not rely on an accidental cross-ID
 false positive. Neither the Go nor Rust gate claims which contending caller
 returns the single false.
 
-Nine focused DHT tests cover the two strict-consumer rows plus `Default`,
+The original nine DHT tests covered the two strict-consumer rows,
 `Send + Sync`, pairwise runtime-vector separation, adjacent duplicates,
 scripted stable eviction, clone sharing, fresh-instance separation, and
 eight-thread atomicity. The shared Bloom crate's eleven tests cover validated
@@ -3110,15 +3110,8 @@ The checkpoint passed both focused suites, the full DHT package and doctests,
 package checks, rustdoc with warnings denied, formatting, strict all-target and
 all-feature Clippy with warnings denied, and diff whitespace checks.
 
-`DhtInfoHashDeduper` still adds no serialization or deserialization, public
-configuration, public constants, public seed, reset, membership-only test,
-stats, metrics, task, timer, async operation, persistence, restart recovery,
-database state, KTable state, response parsing, triage message, queue,
-callback, retry, worker, producer change, supervisor child, runtime or
-application wiring, external traffic, deployment, production readiness, or
-rollout. The shared Bloom crate's raw codec does not alter that public deduper
-surface or make this slice a production path. The deduper remains a
-standalone, publicly constructible prerequisite.
+The process-local filter has no persistence or timer. The separate retry set
+can admit a repeated hash even if the membership cells are all nonzero.
 
 No exact random decrement offsets, Go `math/rand` seed or sequence, exact-set
 semantics, measured or guaranteed false-positive or false-negative rate,
@@ -3200,7 +3193,8 @@ identity, not a Go interface-pointer or ABI claim.
 
 An eligible task reads the work item's then-current address, snapshots the
 rotating target at client-call time, increments `queries_started`, and performs
-exactly one `sample_infohashes` request. On a typed client error it increments
+one `sample_infohashes` call. If no request went out, the worker increments
+`queries_not_sent` and leaves the table alone. On no answer it increments
 `queries_failed`, attempts one atomic `DropNode` command for the advertised
 work ID, increments `drop_commands`, and completes. It does not inspect the
 scripted response fields from an error row, use a response ID as advertised
@@ -3208,10 +3202,10 @@ identity, preserve the client error inside the KTable command, or reproduce
 Go's wrapped drop-reason string.
 
 On success the worker increments `queries_succeeded` and ignores the response
-ID. An absent sample list is treated as empty. Every returned sample is passed
-to the shared stable deduper synchronously and in response order before the
-first triage wait. An already-present result increments
-`sample_hashes_suppressed`; every novel result increments
+ID. An absent sample list is treated as empty. In the shuffled order supplied by
+the client, the worker checks hashes until 20 pass or the sample ends. The
+untouched suffix counts toward `sample_hashes_left_out`. Each suppression
+increments `sample_hashes_suppressed`. Each hash that passes increments
 `sample_hashes_novel` and snapshots the work item's then-current address into
 one `DhtInfoHashTriageRequest`. A discovered snapshot always yields its fixed
 address; later retained-handle updates can give different novel hashes
@@ -3266,10 +3260,11 @@ ready reservation, so Rust may skip Go's eager `discoveredNodes.In()` operand
 evaluation. Fanout is never detached from its accepted task, and a typed
 terminal return never precedes that task's observed join.
 
-`DhtSampleInfoHashesWorkerStats` exposes exactly twenty-one saturating
+`DhtSampleInfoHashesWorkerStats` exposes twenty-three saturating
 monotonic counters: `dequeued`, `candidate_skipped`, `queries_started`,
-`tasks_completed`, `queries_succeeded`, `queries_failed`,
+`tasks_completed`, `queries_succeeded`, `queries_failed`, `queries_not_sent`,
 `sample_hashes_returned`, `sample_hashes_suppressed`, `sample_hashes_novel`,
+`sample_hashes_left_out`,
 `triage_queued`, `triage_closed_dropped`, `put_commands`, `drop_commands`,
 `recursive_nodes`, `recursive_nodes_queued`,
 `recursive_nodes_closed_dropped`, `recursive_nodes_timed_out_dropped`,
@@ -3282,8 +3277,9 @@ transactional.
 After normal EOF, the exact conservation equations are
 `dequeued == candidate_skipped.saturating_add(queries_started) ==
 tasks_completed`, `queries_started == queries_succeeded.saturating_add(
-queries_failed)`, `sample_hashes_returned ==
-sample_hashes_suppressed.saturating_add(sample_hashes_novel)`,
+queries_failed).saturating_add(queries_not_sent)`, `sample_hashes_returned ==
+sample_hashes_suppressed.saturating_add(sample_hashes_novel)
+.saturating_add(sample_hashes_left_out)`,
 `sample_hashes_novel == triage_queued.saturating_add(
 triage_closed_dropped)`, and `recursive_nodes ==
 recursive_nodes_queued.saturating_add(recursive_nodes_closed_dropped)
@@ -3291,8 +3287,8 @@ recursive_nodes_queued.saturating_add(recursive_nodes_closed_dropped)
 `shutdown_tasks_cancelled`, `shutdown_triage_hashes_dropped`, and
 `shutdown_recursive_nodes_dropped` extend their respective task, triage, and
 recursive equations. Items in `shutdown_queued_dropped` were never dequeued.
-Cancellation during a query can leave `queries_started` without a succeeded
-or failed outcome, so the normal query equation is not promised on shutdown.
+Cancellation during a query can leave `queries_started` without a terminal
+outcome, so the normal query equation is not promised on shutdown.
 
 The final five-row oracle fixture is
 `testdata/parity/dht/dht_crawler_sample_infohashes_worker.jsonl`, with SHA-256

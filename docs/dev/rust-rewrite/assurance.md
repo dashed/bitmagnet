@@ -361,15 +361,15 @@ The stages never wait for each other in a circle, and a node on its way back wai
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** Semguard's rule [`crawler-queues`](../../../bitmagnet-rs/.semguard/rules/crawler-queues.dl); `\bmpsc::channel\(` only in `bitmagnet-dht/src/queue.rs`, `bitmagnet-dht/src/dht_discovery.rs`, `bitmagnet-dht/src/dht_discovered_node_scheduler.rs`, `bitmagnet-dht/src/dht_concurrent_supervisor.rs`, `bitmagnet-filesearch/src/engine/duck.rs`, `bitmagnet-importer/src/main.rs`, `bitmagnet-api/src/import.rs`; `\bHandedOn::Refused\b` only in `bitmagnet-dht-crawler/src/stage.rs`, `bitmagnet-stage-ledger/src/lib.rs`
 - **Ways around it:** none known
-- **Now:** L1, L2, L3, L4. One list has all queues between the stages, and one all ways back. The model and the driver have both, with queues for one or two hashes.
-- **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`
-- **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`
+- **Now:** L1, L2, L3, L4. Lean proves that every nonempty path in a list of forward queues leads higher. A test instantiates it on every edge of the compiled list. The model and the driver exercise forwarding and timed returns with room for one or two hashes.
+- **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`, `bitmagnet-lean/Bitmagnet/Crawler/Queues.lean`
+- **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `theorem Bitmagnet.Crawler.Queues.*`, `test bitmagnet_dht_crawler::stage::tests::forward_queue_histories_have_no_circle`
 - **Runs too, and counts for no level:** `generated crawler_histories`, `generated crawler_histories::*`
 - **Refused:** L2: 18 in the same campaigns; L3: 8 in the same campaigns
-- **Bounds:** Queues only. A stage can still wait for something else in its work, such as a lock, and the maintenance has a circle of its own that the scheduler keeps from locking up.
-- **Missing:** For level 5, that a list whose ranks rise has no circle: a few lines of Lean. Then a rule that keeps a stage from sending in the middle of its work.
+- **Bounds:** The proof covers only the declared forward queues. The deadline on ways back, the maintenance scheduler, other waits such as locks and the use of senders by the stages are outside it.
+- **Missing:** Enforce that a stage hands on only after its work, with no sender retained from before the choice of stage. The proof of rising ranks leaves the deadlines and scheduling of returns open.
 - **Architecture:** Done: one type for all queues between the stages.
-- **Way to L5:** Lean, on the list and the ranks.
+- **Way to L5:** Lean induction on forward paths, instantiated from QUEUES and Position::rank.
 - **Done when:** A queue that leads backwards does not compile, and no stage has a channel of its own.
 - **Depends on:** crawler-stages, [#239](https://github.com/dashed/bitmagnet/issues/239)
 
@@ -483,8 +483,8 @@ If failed hashes are set to rest, each end of a lookup is remembered for the has
 - **Specification:** `docs/dev/rust-rewrite/spec/hash_rest.spock`
 - **Evidence:** `model hash_rest::*`, `driver hash_rest::*`
 - **Refused:** L2: 19 in the same campaigns; L3: 9 in the same campaigns
-- **About the controls:** The driver runs the real code with nine mistakes planted, and Spock notices each. The list [`hash-rest`](spec/planted/hash-rest.toml) has 10 more in the code around the crate, each with the test that has to notice it. They have not run yet.
-- **Bounds:** 100 histories with a few hashes, with a clock that the driver sets.
+- **About the controls:** The driver runs the real code with nine mistakes planted, and Spock notices each. The list [`hash-rest`](spec/planted/hash-rest.toml) has 13 more in the surrounding code, each with a test that must notice it.
+- **Bounds:** The driver runs 100 histories with a few hashes and forgets them on a clock. Separate unit tests exercise the stable filters with fixed decrement starts, one sample slot and no active rest.
 - **Missing:** That the stages tell each end is only tested, and so is which end an error counts as. The filter for hashes that went on a short time ago may take a new hash for a known one.
 - **Architecture:** The work of a stage ends with a result or a reason, see `crawler-stages`. Then the reason says how the lookup has ended, and no stage can forget it.
 - **Way to L4:** Types, as in `crawler-stages`.
@@ -543,14 +543,14 @@ A stop ends the crawler in time, from outside or inside, also with a silent data
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** `OwnedPermit|mpsc::Permit` only in `bitmagnet-dht/src/dht_discovered_node_scheduler.rs`, `bitmagnet-dht/src/dht_discovery.rs`
 - **Ways around it:** A stage takes any future for its stop, also one that never ends.
-- **Now:** L1, L2, L3. The clock starts in one place for all three triggers. It is the clock of the program, which also hears the second signal. A stage on the module ends in one place, and the books refuse a hash or a batch after that, whatever its loop does.
-- **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`, `docs/dev/rust-rewrite/spec/stage_ledger.spock`
-- **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `inductive stage_ledger::*`, `driver stage_ledger::*`
+- **Now:** L1, L2, L3. The supervisor starts one clock whether the first trigger comes from outside, the runtime, maintenance or a downstream child. It is the clock of the program, which also hears the second signal. A stage on the module ends in one place, and the books refuse a hash or a batch after that, whatever its loop does.
+- **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`, `docs/dev/rust-rewrite/spec/stage_ledger.spock`, `docs/dev/rust-rewrite/spec/crawler_drain/Drain.tla`, `docs/dev/rust-rewrite/spec/crawler_lifecycle/Lifecycle.tla`
+- **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `inductive stage_ledger::*`, `driver stage_ledger::*`, `chart crawler_drain/*`, `chart crawler_lifecycle/*`, `generated crawler_drain`, `generated crawler_lifecycle`
 - **Runs too, and counts for no level:** `generated crawler_histories`, `generated crawler_histories::*`
-- **Refused:** L2: 23 in the same campaigns; L3: 11 in the same campaigns
-- **Bounds:** One stop for each run, with a paused clock. That nothing starts once a stage is closed holds for every size. That a closed stage ends is checked for two batches.
-- **Missing:** For level 4, a value for the stop that only the supervisor's clock makes. For level 5, the proof about what a stage does next.
-- **Architecture:** All stages use the module, so none can miss the stop. What is left is that value, and that the ledger decides what the loop of a stage does next, `Ledger::next`.
+- **Refused:** L2: 30 in the same campaigns; L3: 11 in the same campaigns
+- **Bounds:** One stop for each run, with a paused clock. In 96 serial histories a stop can arrive before readiness or at any step among four hashes. Another 96 histories stop both writers with two items per batch and one in each queue. The drivers deliver a deadline if replies stop. Both use external, runtime and maintenance triggers and read `check_exit` with in-memory answers. That nothing starts once a stage is closed holds for every size. That a closed stage ends is checked for two batches.
+- **Missing:** For level 4, a value for the stop that only the supervisor's clock makes. The proof of `Ledger::next` in `stage-loop` assumes the loop follows its decisions. How each stage hears this clock and reports its last items is checked on bounded runs.
+- **Architecture:** All stages ask `Ledger::next` through the same module. Restrict the stop value that module accepts.
 - **Way to L5:** Types, as in crawler-stages. Aeneas and Lean for `Ledger::next`. Kani for how the time of a stop is shared out, see [#205](https://github.com/dashed/bitmagnet/pull/205). That a task ends when it is dropped, and that the clock is heard, is up to Tokio and stays at level 3.
 - **Done when:** A stage can't be started without the stop and its clock. A theorem for every history: once a stage is closed nothing starts, and its loop ends when nobody can send any more and each batch at work has ended or was dropped. A proof for every limit that the parts of a stop add up to it.
 - **Depends on:** crawler-stages, crawler-order

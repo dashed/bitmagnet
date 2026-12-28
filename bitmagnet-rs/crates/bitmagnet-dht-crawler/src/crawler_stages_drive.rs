@@ -494,8 +494,18 @@ fn noting<T: Send + 'static>(
 }
 
 impl Crawler {
-    #[allow(clippy::too_many_lines)]
     fn start(setup: Setup) -> Self {
+        let crawler = Self::starting(setup, Box::pin(async { true }));
+        assert_eq!(
+            crawler.lifecycle.snapshot(),
+            DhtCrawlerPipelineLifecycle::Ready
+        );
+        crawler
+    }
+
+    /// The maintenance decides when its children have all started.
+    #[allow(clippy::too_many_lines)]
+    fn starting(setup: Setup, started: BoxFuture<bool>) -> Self {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .start_paused(true)
@@ -656,7 +666,7 @@ impl Crawler {
                         }
                         DhtCrawlerMaintenanceSupervisorExit::ShutdownBeforeStart
                     }),
-                    started: Box::pin(async { true }),
+                    started,
                     stopping: Box::pin(std::future::pending()),
                 }
             }),
@@ -782,10 +792,6 @@ impl Crawler {
             runtime,
         };
         crawler.settle();
-        assert_eq!(
-            crawler.lifecycle.snapshot(),
-            DhtCrawlerPipelineLifecycle::Ready
-        );
         crawler
     }
 

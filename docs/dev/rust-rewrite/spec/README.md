@@ -2380,6 +2380,19 @@ if a writer stays silent. The database in these histories saves the pair before 
 A refused retry of either half therefore ends as unknown, separately from work interrupted at
 shutdown. An internal stop fails even if the writers drain.
 
+In `crawler_lifecycle.rs` the supervisor starts with confirmation from maintenance still pending.
+Ephyra picks a stop before readiness or at any step of a serial run. The four sample hashes are
+blocked, known, due for a scrape and new. Each is offered at most once, with room for one item per stage.
+Spock checks the stages from readiness on. [Everystate](crawler_lifecycle/Lifecycle.tla) also
+checks the initial wait, the first trigger, the closing stages, the fate of each occurrence and the
+result of `check_exit`. No offer succeeds after a stop.
+
+If a database request is pending at the stop, the test sends another input and checks that the
+original deadline still works. A late save can succeed even when the next search cannot run.
+The model assumes a stop, that later input when needed and an eventual deadline if the answer
+never comes. The test drives real channels and stages with a paused clock, scripted maintenance,
+network and database replies. The hashes enter at the triage queue, after sampling.
+
 The generated histories also [compare scrape ages with Lean](../../../../bitmagnet-lean/README.md#when-the-crawler-asks-for-new-counts).
 Build that program first.
 
@@ -2932,14 +2945,21 @@ and the time at which a node is asked again. These hold after every step:
 - The memory has a fixed size. If it is full, the hash whose rest is over first makes room.
 - As many hashes of a sample go on as may. One that rests takes no place of another.
 
-A hash that keeps turning up is looked up again and again, until it is found. Each `bug_` model breaks one of
-these.
+In the `progress` model a hash that keeps turning up is looked up again and again until it is found.
+That model makes the filter forget after a fixed time. The real filter ages only on additions.
+Its cells can stay nonzero, even after a timed rest ends. Each `bug_` model breaks one of the model's rules.
 
 The `test` blocks run the real `DhtTriedInfoHashes`, and the code that goes through a sample, with a clock that
 the driver sets (`bitmagnet-dht/src/dht_tried_info_hashes_drive.rs`). The filter in it forgets after a time and
 not at random, and the memory has two places. How long a hash rests, and what is remembered of it, is also
 [proven](../../../../bitmagnet-proofs/README.md) for the real code. What calls it in the stages of the crawler
 has tests alone.
+
+`dht_tried_info_hashes_stable.rs` also drives `choose` with the real process-local filters and fixed
+decrement starts. It checks which hash passed, the untouched suffix, one packed cell and retry membership.
+A repeated hit refreshes the ordinary filter. In the second filter a hit without a retry leaves the cell
+alone. A retry is consumed even if the filter has already forgotten the hash. These checks cover one
+sample slot and no active rest. The later persistent filter of blocked hashes is separate.
 
 One thing differs from the model on purpose: the Rust crawler asks a node again soon if any of its hashes goes
 on, also one that failed before. In the model that is the flaw `SoonForTheSame`, and the driven model has it.

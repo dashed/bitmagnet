@@ -1,9 +1,9 @@
 //! Fixed, process-local stable Bloom deduplication for sampled DHT info hashes.
 //!
 //! This is a probabilistic observation filter, not a set. False positives and
-//! false negatives are possible, every observation runs the stable-eviction/add
-//! transition, and no state is persisted across process restarts. The fixed
-//! cell geometry and hash/index derivation match the Go crawler's pinned
+//! false negatives are possible. Ordinary observations refresh a hit. For hashes that
+//! can rest, a second filter lets hits age. A restart loses both filters and retries.
+//! The fixed cell geometry and hash/index derivation match the Go crawler's pinned
 //! BoomFilters dependency; exact random decrement offsets and retention age
 //! deliberately do not.
 
@@ -26,8 +26,7 @@ const CELL_COUNT: usize = 10_000_000;
 const BITS_PER_CELL: usize = 2;
 const HASH_FUNCTIONS: usize = 5;
 const DECREMENT_CELLS: usize = 49;
-/// How many info hashes [`DhtInfoHashDeduper::take_again`] remembers. If there are more, all of them have to
-/// wait until the filter forgets them.
+/// When the retry set fills, the next request clears it before inserting its hash.
 const MAX_AGAIN: usize = 10_000;
 #[cfg(test)]
 const MAX_CELL_VALUE: u8 = 3;
@@ -123,9 +122,9 @@ impl DhtInfoHashDeduper {
 
     /// Test whether all membership cells were nonzero, then add the info hash.
     ///
-    /// `true` means the hash appeared present immediately before this call;
-    /// `false` means at least one membership cell was zero. Neither result is
-    /// exact set membership. The stable-eviction mutation runs for both results.
+    /// A hit suppresses this observation unless a retry is waiting. The next
+    /// observation consumes that retry even if the filter has forgotten the hash.
+    /// Both hits and misses refresh the cells.
     pub(crate) fn test_and_add(&self, info_hash: Id20) -> bool {
         let mut state = self
             .inner
@@ -136,8 +135,8 @@ impl DhtInfoHashDeduper {
         is_known && !again
     }
 
-    /// Whether the filter has the info hash, which is only added if it hasn't. So each one is
-    /// forgotten at some point, however often it turns up.
+    /// A hit without a retry leaves the filter untouched. Other additions can age it
+    /// out, but time alone never does. A miss or retry adds the hash.
     pub(crate) fn test_or_add(&self, info_hash: Id20) -> bool {
         let mut state = self
             .inner
@@ -151,8 +150,8 @@ impl DhtInfoHashDeduper {
         false
     }
 
-    /// The next call says that this info hash is new. That is for one whose lookup ended for
-    /// a reason that has nothing to do with it.
+    /// Allow one retry after a lookup ran out of room. Requests for the same
+    /// hash coalesce. A restart or the next clear can discard an unused retry.
     pub(crate) fn take_again(&self, info_hash: Id20) {
         let mut state = self
             .inner
@@ -202,6 +201,24 @@ impl DhtInfoHashDeduper {
             }
             _ => Duration::ZERO,
         }
+    }
+
+    /// Start every decrement at the same membership cell of the observed hash.
+    #[cfg(test)]
+    pub(super) fn aging(hash: Id20, steps: usize) -> Self {
+        Self::with_decrement_starts(std::iter::repeat_n(hash_indices(hash)[0], steps * 2))
+    }
+
+    /// Read the packed cell and retry directly, without another observation.
+    #[cfg(test)]
+    pub(super) fn cell_and_retry(&self, hash: Id20) -> (u8, bool) {
+        let state = self.inner.lock().unwrap();
+        let Filter::Stable { cells, .. } = &state.filter else {
+            panic!("expected the stable filter");
+        };
+        let index = hash_indices(hash)[0];
+        let value = (cells.packed_cells()[index / 4] >> (2 * (index % 4))) & 3;
+        (value, state.again.contains(&hash))
     }
 
     #[cfg(test)]
@@ -425,12 +442,24 @@ mod tests {
     #[test]
     fn it_remembers_a_limited_number_of_those_that_come_again() {
         let deduper = DhtInfoHashDeduper::new();
-        for number in 0..=MAX_AGAIN as u64 {
-            let mut info_hash = [0; 20];
-            info_hash[..8].copy_from_slice(&number.to_be_bytes());
-            deduper.take_again(Id20::from_slice(&info_hash).unwrap());
+        let hash = |number: usize| {
+            let mut bytes = [0; 20];
+            bytes[..8].copy_from_slice(&(number as u64).to_be_bytes());
+            Id20::from_slice(&bytes).unwrap()
+        };
+        let first = hash(0);
+        let last = hash(MAX_AGAIN);
+        assert!(!deduper.test_and_add(first));
+        assert!(!deduper.test_and_add(last));
+        for n in 0..MAX_AGAIN {
+            deduper.take_again(hash(n));
         }
+        assert_eq!(deduper.inner.lock().unwrap().again.len(), MAX_AGAIN);
+        deduper.take_again(last);
         assert_eq!(deduper.inner.lock().unwrap().again.len(), 1);
+        assert!(deduper.test_and_add(first));
+        assert!(!deduper.test_and_add(last));
+        assert!(deduper.test_and_add(last));
     }
 
     #[test]
