@@ -39,6 +39,7 @@ VERIFIED = "bitmagnet-metainfo", "src/verified.rs", "verified::proofs"
 BACKOFF = "bitmagnet-queue", "src/backoff.rs", "backoff::proofs"
 IN_DOUBT = "bitmagnet-dht-crawler", "src/batch_write.rs", "batch_write::proofs"
 TRIAGE = "bitmagnet-dht-crawler", "src/info_hash_triage.rs", "info_hash_triage::proofs"
+TRIAGE_BATCH = "bitmagnet-dht-crawler", "src/info_hash_triage/batch.rs", "info_hash_triage::batch::proofs"
 COURSE = "bitmagnet-dht-crawler", "src/course.rs", "course::proofs"
 NODES_LEFT = "bitmagnet-dht-crawler", "src/node_query.rs", "node_query::proofs"
 CRAWLER_EXIT = "bitmagnet-dht-crawler", "src/pipeline_supervisor.rs", "pipeline_supervisor::exit_proofs"
@@ -643,6 +644,25 @@ CONTROLS = {
         ("missing counts are sent back for metadata", "each_row_has_the_right_route",
          "ask peers exactly for missing torrent or file data",
          ("Self::Counts | Self::NewCounts => Route::Scraped", "Self::Counts | Self::NewCounts => Route::New")),
+    ],
+
+    TRIAGE_BATCH: [
+        ("a duplicate replaces its source", "each_question_keeps_its_first_occurrence",
+         "keep the first source for each identity",
+         ("keys.push(request.info_hash);\n        }",
+          "keys.push(request.info_hash);\n        } else { slot.as_mut().unwrap().first = first; }")),
+        ("a foreign reply is partly usable", "the_first_request_survives_the_filter",
+         "a foreign occurrence rejects the whole answer",
+         ("NonZeroUsize::new(foreign)", "NonZeroUsize::new(foreign).filter(|_| false)")),
+        ("lookup loses repeated keys", "the_first_request_survives_the_filter",
+         "lookup keeps all occurrences",
+         ("            question,\n", "            question: &question[..ordered.len()],\n")),
+        ("the first row is kept", "each_key_gets_its_last_row_or_another_question",
+         "the last matching row wins",
+         ("ordered[at].row = Some(row);", "ordered[at].row.get_or_insert(row);")),
+        ("a row leaves another open question", "each_key_gets_its_last_row_or_another_question",
+         "no extra alternate question",
+         ("if choice.row.is_none() {", "if true {")),
     ],
 
     COURSE: [

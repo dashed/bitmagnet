@@ -254,6 +254,67 @@ async fn check(reply: Reply, reversed: bool, extra: u8, echoes: u8) -> Result<Se
 }
 
 #[tokio::test]
+async fn each_batch_matches_all_twenty_bytes_of_a_hash() {
+    // Reply twice with the same pair. One key leaves the batch between replies.
+    let first = request(1, 1);
+    for byte in 0..20 {
+        let mut bytes = *first.info_hash.as_bytes();
+        bytes[byte] ^= 0x80;
+        let other = DhtInfoHashTriageRequest {
+            info_hash: Id20::from(bytes),
+            ..request(1, 2)
+        };
+        let reply = vec![other.info_hash, first.info_hash];
+        let filter = ScriptFilter::new([Step::Ok(reply.clone()), Step::Ok(reply.clone())]);
+        let saved = row(1, FilesStatus::Single, None, None, None, 1_000);
+        let lookup = ScriptLookup::new([Step::Ok(vec![saved])]);
+        let (input, receiver) = dht_info_hash_triage_channel(NonZeroUsize::new(4).unwrap());
+        let (peers, mut peer_requests) = dht_get_peers_channel();
+        let (scrape, mut scrape_requests) = dht_scrape_channel();
+        let (worker, stats) = DhtInfoHashTriageWorker::with_config(
+            receiver,
+            peers,
+            scrape,
+            filter.clone(),
+            lookup.clone(),
+            FixedClock::new(1_000),
+            config(3),
+        );
+        for item in [first, other, request(1, 3), first] {
+            input.send(item).await.unwrap();
+        }
+        drop(input);
+
+        assert_eq!(
+            worker.run(pending()).await,
+            DhtInfoHashTriageWorkerExit::InputClosed
+        );
+        assert_eq!(
+            filter.calls(),
+            [
+                vec![first.info_hash, other.info_hash],
+                vec![first.info_hash]
+            ],
+            "byte {byte} must distinguish the two keys"
+        );
+        assert_eq!(lookup.calls(), [reply]);
+        assert_eq!(
+            *lookup.other_hash_calls.lock().unwrap(),
+            [vec![other.info_hash]]
+        );
+        assert_eq!(drain_get_peers(&mut peer_requests), [other]);
+        assert_eq!(drain_scrape(&mut scrape_requests), [first]);
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.dequeued, 4);
+        assert_eq!(snapshot.batches, 2);
+        assert_eq!(snapshot.input_duplicates_dropped, 1);
+        assert_eq!(snapshot.unknown_filtered_hashes_dropped, 1);
+        assert_eq!(snapshot.filter_contract_dropped, 1);
+        assert_dequeued_is_conserved(snapshot);
+    }
+}
+
+#[tokio::test]
 async fn each_occurrence_has_one_destination_or_reason() {
     for reply in REPLIES {
         for reversed in [false, true] {
