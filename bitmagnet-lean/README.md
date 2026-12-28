@@ -88,6 +88,15 @@ on the path. So no such path can end where it began. The test passes Lean each p
 endpoints from Rust's compiled `QUEUES`, each endpoint with its position number and rank.
 Lean checks the premise for this entire list and applies the theorem to it.
 
+The same test runs the get-peers and scrape workers with a paused clock, four nodes
+in an answer and one slot on the way back. After the first node, it makes room once at
+750 ms. It checks the ordered pair returned, two deadline drops, one result sent forward
+and both closed queues. Only then does the worker's stage identify a tested return.
+
+Lean checks that every edge in `WAYS_BACK` has such a test. In any subset of the declared
+edges, a cycle needs a tested return. Its source is reachable from the start by forward
+steps alone, possibly none. The proof places no bound on the number of steps.
+
 With Lean on the path, from `bitmagnet-rs`, run
 
 ```sh
