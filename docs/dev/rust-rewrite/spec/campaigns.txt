@@ -2021,6 +2021,10 @@ generated crawler_lifecycle  passed 96 tests, seed 20261224
     reached interrupted lookup; signal survives another input; stop before ready
     reached uncertain source; uncertain torrent
 
+generated crawler_sightings  passed 32 tests, seed 20261224
+    reached both nodes returned; both sources saved; one source in doubt
+    reached the return expired; the stop released the return
+
 # The broken crawlers have to be found: the number of histories before that is always the same.
 generated crawler_histories                                  passed 1000 tests, seed 20261224
     reached a stop from inside; a stop while a node or a peer is asked
@@ -2077,6 +2081,7 @@ test bitmagnet_dht_crawler::info_hash_triage::tests::rescrape_histories::the_wor
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::a_lost_reply_leaves_two_halves_to_ask_about    ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::drain::each_writer_accounts_for_its_batch_and_queue_at_a_stop  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::flow::every_stage_can_account_for_its_inputs  ok
+test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::flow::occurrences::two_sightings_keep_the_first_supplier  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::flow::two_scrapes_keep_their_own_counts  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::lifecycle::every_stop_from_startup_to_the_last_source_keeps_its_deadline  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model  ok

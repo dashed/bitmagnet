@@ -4,6 +4,9 @@
 use super::*;
 use crate::lean_program::{assert_agreed, config as campaign, Definition};
 
+#[path = "crawler_occurrences.rs"]
+mod occurrences;
+
 fn accepts(lean: &Definition, drained: bool, state: &Value) -> bool {
     lean.ask(&json!([drained, state]))
         .as_bool()

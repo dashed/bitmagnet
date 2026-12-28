@@ -91,6 +91,8 @@ struct Setup {
     /// For the stage that asks peers. The model has one limit for all stages.
     meta_info_inflight: Option<NonZeroUsize>,
     batch: NonZeroUsize,
+    /// A pair of repeat observations can make just one input for the other stages.
+    triage_batch: Option<NonZeroUsize>,
     peers: usize,
     bug: Option<String>,
 }
@@ -108,6 +110,7 @@ impl Setup {
             inflight: NonZeroUsize::MIN,
             meta_info_inflight: None,
             batch: NonZeroUsize::MIN,
+            triage_batch: None,
             peers: 0,
             bug: None,
         };
@@ -156,7 +159,11 @@ struct Desk<K, R> {
     waiting: Arc<Mutex<Vec<Request<K, R>>>>,
 }
 
-impl<A: Send + 'static> Desk<usize, Result<A, ()>> {
+impl<A: Send + 'static> Desk<(usize, SocketAddr), Result<A, ()>> {
+    fn items(&self) -> Vec<usize> {
+        self.asked().into_iter().map(|(item, _)| item).collect()
+    }
+
     /// Replace only admission and the node's reply. Let the stage itself
     /// choose its deadline and send the result without a test callback.
     fn questions(
@@ -164,10 +171,10 @@ impl<A: Send + 'static> Desk<usize, Result<A, ()>> {
         items: BTreeMap<Id20, usize>,
         panics: bool,
     ) -> crate::node_query::Question<A> {
-        Box::new(move |_, hash| {
+        Box::new(move |node, hash| {
             let (desk, item) = (self.clone(), items[&hash]);
             let answer: BoxFuture<_> = Box::pin(async move {
-                let answer = desk.ask(item).await;
+                let answer = desk.ask((item, node)).await;
                 assert!(!panics, "on purpose");
                 answer.ok()
             });
@@ -495,8 +502,8 @@ struct Crawler {
     setup: Setup,
     /// Dropped last, so that nothing runs without it.
     database: Database,
-    get_peers: Desk<usize, Result<GetPeersResult, ()>>,
-    scrapes: Desk<usize, Result<GetPeersScrapeResult, ()>>,
+    get_peers: Desk<(usize, SocketAddr), Result<GetPeersResult, ()>>,
+    scrapes: Desk<(usize, SocketAddr), Result<GetPeersScrapeResult, ()>>,
     peers: Peers,
     maintenance: Arc<Mutex<Option<Maintenance>>>,
     offered: BTreeSet<usize>,
@@ -608,7 +615,7 @@ impl Crawler {
             shared.clone(),
             Arc::new(SystemDhtInfoHashTriageClock),
             DhtInfoHashTriageConfig {
-                batch_limit: setup.batch,
+                batch_limit: setup.triage_batch.unwrap_or(setup.batch),
                 batch_interval: BATCH_INTERVAL,
                 ..DhtInfoHashTriageConfig::default()
             },
@@ -872,8 +879,8 @@ impl Crawler {
             "looked_up" => self.looked_up(yes(0)),
             "answered" => self.answered(word(0), item(1), yes(2), yes(3)),
             "no_answer" => match word(0) {
-                "GetPeers" => self.get_peers.answer(|i| *i == item(1), |_| Err(())),
-                "Scrape" => self.scrapes.answer(|i| *i == item(1), |_| Err(())),
+                "GetPeers" => self.get_peers.answer(|(i, _)| *i == item(1), |_| Err(())),
+                "Scrape" => self.scrapes.answer(|(i, _)| *i == item(1), |_| Err(())),
                 _ => false,
             },
             "got_torrent" => self.peers.requests.answer(
@@ -956,7 +963,11 @@ impl Crawler {
     }
 
     fn offer(&mut self, item: usize) -> bool {
-        if self.offered.contains(&item) || self.setup.has_bug("refuses-everything") {
+        !self.offered.contains(&item) && self.admit(item, address(1_000 + item))
+    }
+
+    fn admit(&mut self, item: usize, source_node_addr: SocketAddr) -> bool {
+        if self.setup.has_bug("refuses-everything") {
             return false;
         }
         let ends = self.maintenance.lock().unwrap();
@@ -965,7 +976,7 @@ impl Crawler {
         };
         let request = DhtInfoHashTriageRequest {
             info_hash: hash(item),
-            source_node_addr: address(1_000 + item),
+            source_node_addr,
         };
         let took = self.runtime.block_on(async {
             let mut send = std::pin::pin!(ends.hashes.send(request));
@@ -1041,7 +1052,7 @@ impl Crawler {
         let id = hash(self.setup.items + 2);
         match stage {
             "GetPeers" => self.get_peers.answer(
-                |i| *i == item,
+                |(i, _)| *i == item,
                 |_| {
                     Ok(GetPeersResult {
                         id,
@@ -1054,7 +1065,7 @@ impl Crawler {
                 },
             ),
             "Scrape" if peers => self.scrapes.answer(
-                |i| *i == item,
+                |(i, _)| *i == item,
                 |_| {
                     let [seeders_bloom, peers_bloom] = self.counts(item);
                     Ok(GetPeersScrapeResult {
@@ -1136,10 +1147,10 @@ impl Crawler {
         json!({
             "asks": by_stage([
                 sorted(self.database.lookups.asked().concat()),
-                sorted(self.get_peers.asked()),
+                sorted(self.get_peers.items()),
                 sorted(requests.iter().map(|(item, _)| *item).collect()),
                 sorted(self.database.torrent_writes.desk.asked().concat()),
-                sorted(self.scrapes.asked()),
+                sorted(self.scrapes.items()),
                 sorted(self.database.source_writes.desk.asked().concat()),
             ]),
             "failed_peers": requests
@@ -1508,13 +1519,13 @@ impl Crawler {
             if next < self.setup.items {
                 self.looked_up(true);
             }
-            for item in self.get_peers.asked() {
+            for item in self.get_peers.items() {
                 self.answered("GetPeers", item, true, false);
             }
             for (item, _) in self.peers.requests.asked() {
                 assert!(self.step("got_torrent", &[json!(item), json!(false)]));
             }
-            for item in self.scrapes.asked() {
+            for item in self.scrapes.items() {
                 self.answered("Scrape", item, true, false);
             }
             self.settle();
