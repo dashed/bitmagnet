@@ -1043,9 +1043,10 @@ After a batch is requested, a job reads every torrent that it selects, also if e
 - **Now:** L1, L2, L3. The Rust worker adds the jobs in the transaction that settles the batch job, so either all of it is there or nothing. If PostgreSQL refuses a job, that counts as a try. Go adds them in a transaction of their own, which commits before that, and `jobs_commit_first` is about that.
 - **Specification:** `docs/dev/rust-rewrite/spec/batch_queue.spock`
 - **Evidence:** `model batch_queue::*`, `driver batch_queue::*`
+- **Evidence from elsewhere:** `test worker_pg::batch_restart::a_settled_page_survives_a_restart`: The test starts the batch worker, which selects pages through select_process_torrent_batch_page. The commit observer checks the parent and the jobs of each chunk. Each page handler reads the versions of its own torrents.
 - **Runs too, and counts for no level:** `test queue_pg::batch_settles::*`
 - **Refused:** L2: 6 in the same campaigns; L3: 4 in the same campaigns
-- **Bounds:** Two batches of a few pages. 12 histories for each setup. No check would notice if a next chunk that already runs got a second job: one batch worker can't get there, and with two it would cost extra work, at worst the rest of the batch once more, and lose nothing.
+- **Bounds:** Two batches of a few pages. 12 histories for each driver setup. One fixed pair compares the same four pages with and without a restart after the first commit. No check would notice if a next chunk that already runs got a second job: one batch worker can't get there, and with two it would cost extra work, at worst the rest of the batch once more, and lose nothing.
 - **Missing:** A batch job that fails on each of its tries drops its chunk and the later ones. It ends as failed, where the metrics show it.
 - **Architecture:** None. The batch uses the queue's shared function, in Go too.
 - **Way to L3:** It is there. The driver runs the real worker with the rights of its own role.

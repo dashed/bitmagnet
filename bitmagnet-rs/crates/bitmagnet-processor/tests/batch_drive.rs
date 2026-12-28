@@ -21,8 +21,14 @@
 //! model's state; it counts only the kills and the failures it caused.
 
 #[path = "../../bitmagnet-queue/tests/consume/mod.rs"]
-mod consume;
-mod drive;
+pub(crate) mod consume;
+#[path = "drive/mod.rs"]
+pub(crate) mod drive;
+
+#[cfg(test)]
+#[path = "batch_drive/replay.rs"]
+#[allow(dead_code, reason = "only worker_pg runs the comparison")]
+pub(crate) mod replay;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
