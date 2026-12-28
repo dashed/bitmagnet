@@ -77,6 +77,8 @@ fn twice(
                 "{program:?} zero={zero} never saved {counts:?} for {progress}: {saved:?}"
             );
         }
+        let first = progress == a;
+        crawler.check_visit(first, zero);
         crawler.running.terminate();
         crawler.running.ends_with(0);
         let committed = runtime.block_on(database.everything(&names));
