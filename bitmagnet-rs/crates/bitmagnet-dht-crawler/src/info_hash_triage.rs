@@ -1,5 +1,4 @@
-use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -21,6 +20,8 @@ use crate::stage::{
     Held, Rest, Stage,
 };
 use crate::DhtLookupError;
+
+mod batch;
 
 /// Go production's maximum number of requests in one triage batch.
 pub(crate) const DHT_INFO_HASH_TRIAGE_BATCH_LIMIT: usize = 1_000;
@@ -438,14 +439,7 @@ impl Stage for Triage {
     async fn work(&self, batch: Self::Input, held: &mut Held<Self>) -> Rest<Why> {
         let counts = &*self.counts;
         counts.batches.one();
-        let mut requests = HashMap::with_capacity(batch.len());
-        let mut hashes = Vec::with_capacity(batch.len());
-        for request in batch.iter() {
-            if let Entry::Vacant(entry) = requests.entry(request.info_hash) {
-                entry.insert(*request);
-                hashes.push(request.info_hash);
-            }
-        }
+        let (hashes, offered) = batch::group(&batch);
         held.leave(batch.len() - hashes.len(), Why::Double);
 
         counts.filter_calls.one();
@@ -460,20 +454,18 @@ impl Stage for Triage {
             }
         };
         counts.filter_hashes_returned.add(filtered.len());
-        let foreign_hashes = (filtered.iter())
-            .filter(|info_hash| !requests.contains_key(info_hash))
-            .count();
-        if foreign_hashes > 0 {
-            counts.unknown_filtered_hashes_dropped.add(foreign_hashes);
-            tracing::warn!(
-                foreign_hashes,
-                "DHT info-hash filter returned hashes outside the input batch; dropping batch"
-            );
-            return Rest::Leave(Why::FilterLied);
-        }
-        let mut seen = HashSet::with_capacity(filtered.len());
-        let mut allowed = filtered.clone();
-        allowed.retain(|info_hash| seen.insert(*info_hash));
+        let allowed = match offered.allow(&filtered) {
+            Ok(allowed) => allowed,
+            Err(count) => {
+                let foreign_hashes = count.get();
+                counts.unknown_filtered_hashes_dropped.add(foreign_hashes);
+                tracing::warn!(
+                    foreign_hashes,
+                    "DHT info-hash filter returned hashes outside the input batch; dropping batch"
+                );
+                return Rest::Leave(Why::FilterLied);
+            }
+        };
         // A stop during the lookup does not change what these are.
         held.leave(hashes.len() - allowed.len(), Why::Blocked);
         if allowed.is_empty() {
@@ -481,7 +473,9 @@ impl Stage for Triage {
         }
 
         counts.lookup_calls.one();
-        let rows = self.questions.ask(pause, || self.lookup.lookup(&filtered));
+        let rows = self
+            .questions
+            .ask(pause, || self.lookup.lookup(allowed.question()));
         let rows = match rows.await {
             Ok(rows) => rows,
             Err(error) => {
@@ -490,17 +484,16 @@ impl Stage for Triage {
                 return Rest::Leave(Why::LookupFailed);
             }
         };
-        // Of several rows for one hash, the last one counts.
-        let rows: HashMap<_, _> = rows.into_iter().map(|row| (row.info_hash, row)).collect();
-        let under_other_hash = self.saved_under_other_hash(&allowed, &rows).await;
-        for info_hash in allowed {
-            if under_other_hash.contains(&info_hash) {
+        let (choices, missing) = allowed.match_rows(&rows);
+        let under_other_hash = self.saved_under_other_hash(missing).await;
+        for choice in choices {
+            if under_other_hash.contains(&choice.request.info_hash) {
                 held.leave(1, Why::KnownOtherName);
             } else if let Some(lacks) = self
                 .config
-                .lacks(rows.get(&info_hash), || self.clock.now_unix_micros())
+                .lacks(choice.row, || self.clock.now_unix_micros())
             {
-                held.goes_on((lacks.route(), requests[&info_hash]));
+                held.goes_on((lacks.route(), *choice.request));
             }
         }
         // The others wait for nobody. So a stop while these are handed on does not drop them.
@@ -525,15 +518,7 @@ impl Stage for Triage {
 
 impl Triage {
     /// Which of the hashes without a row are the other one of a torrent that the database has.
-    async fn saved_under_other_hash(
-        &self,
-        info_hashes: &[Id20],
-        rows: &HashMap<Id20, DhtTorrentTriageRow>,
-    ) -> HashSet<Id20> {
-        let without_row = info_hashes
-            .iter()
-            .filter(|info_hash| !rows.contains_key(info_hash));
-        let unknown: Vec<_> = without_row.copied().collect();
+    async fn saved_under_other_hash(&self, unknown: Vec<Id20>) -> HashSet<Id20> {
         if unknown.is_empty() {
             return HashSet::new();
         }
