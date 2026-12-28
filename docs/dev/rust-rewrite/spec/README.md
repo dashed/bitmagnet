@@ -2889,14 +2889,21 @@ and the time at which a node is asked again. These hold after every step:
 - The memory has a fixed size. If it is full, the hash whose rest is over first makes room.
 - As many hashes of a sample go on as may. One that rests takes no place of another.
 
-A hash that keeps turning up is looked up again and again, until it is found. Each `bug_` model breaks one of
-these.
+In the `progress` model a hash that keeps turning up is looked up again and again until it is found.
+That model makes the filter forget after a fixed time. The real filter ages only on additions.
+Its cells can stay nonzero, even after a timed rest ends. Each `bug_` model breaks one of the model's rules.
 
 The `test` blocks run the real `DhtTriedInfoHashes`, and the code that goes through a sample, with a clock that
 the driver sets (`bitmagnet-dht/src/dht_tried_info_hashes_drive.rs`). The filter in it forgets after a time and
 not at random, and the memory has two places. How long a hash rests, and what is remembered of it, is also
 [proven](../../../../bitmagnet-proofs/README.md) for the real code. What calls it in the stages of the crawler
 has tests alone.
+
+`dht_tried_info_hashes_stable.rs` also drives `choose` with the real process-local filters and fixed
+decrement starts. It checks which hash passed, the untouched suffix, one packed cell and retry membership.
+A repeated hit refreshes the ordinary filter. In the second filter a hit without a retry leaves the cell
+alone. A retry is consumed even if the filter has already forgotten the hash. These checks cover one
+sample slot and no active rest. The later persistent filter of blocked hashes is separate.
 
 One thing differs from the model on purpose: the Rust crawler asks a node again soon if any of its hashes goes
 on, also one that failed before. In the model that is the flaw `SoonForTheSame`, and the driven model has it.
