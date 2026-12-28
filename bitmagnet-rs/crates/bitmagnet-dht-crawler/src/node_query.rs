@@ -191,14 +191,11 @@ impl<From: GivesNodesBack, A> NodeQuery<From, A> {
                     () = async { before(index, node).await } => {}
                 }
             }
-            match self.way_back.offer(node, deadline).await {
-                WentBack::Queued => {
-                    left.count -= 1;
-                    self.counts.nodes_queued.one();
-                }
-                WentBack::TooLate => return left.are(&self.counts.nodes_timed_out),
-                WentBack::Closed => return left.are(&self.counts.nodes_closed_dropped),
-            }
+            let offer = self.way_back.offer(node, deadline).await;
+            let Some(suffix) = left.offered(offer) else {
+                return;
+            };
+            left = suffix;
         }
     }
 }
@@ -210,8 +207,20 @@ struct NodesLeft<'a> {
 }
 
 impl NodesLeft<'_> {
-    fn are(mut self, reason: &Counter) {
+    /// An accepted node leaves at most a shorter suffix. A refusal includes the
+    /// attempted node and leaves nothing for the task's drop handler.
+    fn offered(mut self, result: WentBack) -> Option<Self> {
+        let reason = match result {
+            WentBack::Queued => {
+                self.count -= 1;
+                self.counts.nodes_queued.one();
+                return (self.count != 0).then_some(self);
+            }
+            WentBack::TooLate => &self.counts.nodes_timed_out,
+            WentBack::Closed => &self.counts.nodes_closed_dropped,
+        };
         reason.add(std::mem::take(&mut self.count));
+        None
     }
 }
 
@@ -220,3 +229,6 @@ impl Drop for NodesLeft<'_> {
         self.counts.nodes_task_dropped.add(self.count);
     }
 }
+
+#[cfg(kani)]
+mod proofs;

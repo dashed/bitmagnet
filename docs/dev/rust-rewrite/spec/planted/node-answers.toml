@@ -154,7 +154,7 @@ caught_by = [
 name = "the recursive nodes still waiting at the deadline disappear from the counts"
 file = "crates/bitmagnet-dht-crawler/src/node_query.rs"
 edits = [
-  { old = "WentBack::TooLate => return left.are(&self.counts.nodes_timed_out),", new = "WentBack::TooLate => { left.count = 0; return; }" },
+  { old = "WentBack::TooLate => &self.counts.nodes_timed_out,", new = "WentBack::TooLate => { self.count = 0; return None; }" },
 ]
 caught_by = [
   { program = "crawler", test = "get_peers::tests::one_absolute_discovery_deadline_keeps_prefix_and_times_out_suffix", message = "the deadline accounts for every node still waiting left: 0 right: 2" },
