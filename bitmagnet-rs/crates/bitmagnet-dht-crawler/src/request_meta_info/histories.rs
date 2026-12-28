@@ -422,6 +422,11 @@ impl Lookups {
         should.tasks_completed = should.dequeued;
 
         check_peers(&stats, &questions)?;
+        same(
+            "local metadata decisions",
+            &stats.metadata_policy().map(|counter| counter.get()),
+            &[should.allowed, should.banned],
+        )?;
         let mut stats = stats.snapshot();
         let mut counted: BTreeMap<&str, u64> = BTreeMap::new();
         for (label, count) in std::mem::take(&mut stats.refusals).by_reason() {

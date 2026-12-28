@@ -1,6 +1,8 @@
-//! How often metadata with the right hash was not taken, and why.
+//! Decisions on metadata with the right hash, and the reasons for refusing it.
 
 use bitmagnet_metadata_rules::{Odd, Reason, Unreadable, Unwanted};
+
+use prometheus::IntCounter;
 
 use crate::stage::Counter;
 
@@ -48,12 +50,46 @@ fn labels(reason: Reason) -> impl Iterator<Item = &'static str> {
     labels.into_iter().flatten()
 }
 
-#[derive(Default)]
-pub(crate) struct RefusalCounts([Counter; LABELS.len()]);
+pub(crate) struct MetadataCounts {
+    per_rule: [Counter; LABELS.len()],
+    accepted: IntCounter,
+    unwanted: IntCounter,
+}
 
-impl RefusalCounts {
-    pub(crate) fn count(&self, reason: Reason) {
-        for (label, counter) in LABELS.iter().zip(&self.0) {
+impl Default for MetadataCounts {
+    fn default() -> Self {
+        Self {
+            per_rule: Default::default(),
+            accepted: IntCounter::new(
+                "bitmagnet_dht_crawler_metadata_policy_accepted_total",
+                "Decoded torrents accepted by the local metadata rules.",
+            )
+            .expect("fixed counter name"),
+            unwanted: IntCounter::new(
+                "bitmagnet_dht_crawler_metadata_policy_unwanted_total",
+                "Decoded torrents rejected by one or more local metadata rules.",
+            )
+            .expect("fixed counter name"),
+        }
+    }
+}
+
+impl MetadataCounts {
+    pub(crate) fn policy(&self) -> [IntCounter; 2] {
+        [self.accepted.clone(), self.unwanted.clone()]
+    }
+
+    /// The requester decoded a torrent and the local rules accepted it.
+    pub(crate) fn accept(&self) {
+        self.accepted.inc();
+    }
+
+    pub(crate) fn refuse(&self, reason: Reason) {
+        // A decoded torrent has one decision, even if several rules apply.
+        if matches!(reason, Reason::Unwanted(_)) {
+            self.unwanted.inc();
+        }
+        for (label, counter) in LABELS.iter().zip(&self.per_rule) {
             if labels(reason).any(|of_reason| of_reason == *label) {
                 counter.one();
             }
@@ -61,7 +97,7 @@ impl RefusalCounts {
     }
 
     pub(crate) fn get(&self) -> DhtMetaInfoRefusals {
-        DhtMetaInfoRefusals(self.0.each_ref().map(Counter::get))
+        DhtMetaInfoRefusals(self.per_rule.each_ref().map(Counter::get))
     }
 }
 
@@ -117,8 +153,8 @@ mod tests {
     #[test]
     fn each_reason_has_a_counter_of_its_own() {
         for (place, reason) in reasons().into_iter().enumerate() {
-            let counts = RefusalCounts::default();
-            counts.count(reason);
+            let counts = MetadataCounts::default();
+            counts.refuse(reason);
             let mut expected = [0; LABELS.len()];
             expected[place] = 1;
             assert_eq!(counts.get(), DhtMetaInfoRefusals(expected), "{reason:?}");
@@ -127,14 +163,20 @@ mod tests {
 
     #[test]
     fn metadata_that_breaks_all_rules_counts_for_each_and_a_peer_for_none() {
-        let counts = RefusalCounts::default();
-        counts.count(Reason::Unwanted(Unwanted {
+        let counts = MetadataCounts::default();
+        let policy = || counts.policy().map(|n| n.get());
+        assert_eq!(policy(), [0, 0]);
+        counts.accept();
+        assert_eq!(policy(), [1, 0]);
+        counts.refuse(Reason::Unwanted(Unwanted {
             name: true,
             small: true,
             text: true,
         }));
-        counts.count(Reason::Peer);
-        counts.count(Reason::NoRoom);
+        assert_eq!(policy(), [1, 1]);
+        counts.refuse(Reason::Peer);
+        counts.refuse(Reason::NoRoom);
+        assert_eq!(policy(), [1, 1]);
         let counted = counts.get().by_reason().filter(|(_, count)| *count > 0);
         let expected = [("short_name", 1), ("small", 1), ("no_text", 1)];
         assert_eq!(counted.collect::<Vec<_>>(), expected);
@@ -142,8 +184,8 @@ mod tests {
 
     #[test]
     fn too_large_is_the_one_of_that_name() {
-        let counts = RefusalCounts::default();
-        counts.count(Reason::Unreadable(Unreadable::TooLarge));
+        let counts = MetadataCounts::default();
+        counts.refuse(Reason::Unreadable(Unreadable::TooLarge));
         assert_eq!(counts.get().too_large(), 1);
     }
 }

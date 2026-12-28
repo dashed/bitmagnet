@@ -722,8 +722,8 @@ fn a_driven_torrent_has_the_defects_of_its_name() {
             let metadata = torrent.metadata();
             let checked = bitmagnet_metainfo::CheckedInfo::new(torrent.hash(), &metadata).unwrap();
             let refused = checked.admit().unwrap_err();
-            let counts = RefusalCounts::default();
-            counts.count(refused.reason());
+            let counts = MetadataCounts::default();
+            counts.refuse(refused.reason());
             let counted = counts.get().by_reason().filter(|(_, count)| *count > 0);
             let label = match name {
                 "ShortName" => "short_name",
