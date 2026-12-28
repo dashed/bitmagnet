@@ -60,12 +60,12 @@ fn each_row_has_the_right_route() {
         "ask peers exactly for missing torrent or file data"
     );
     assert!(
-        (route == Some(Route::Scraped)) == (has_files && !(counted && fresh)),
-        "refresh exactly the absent or stale counts"
-    );
-    assert!(
         read == (has_files && counted),
         "only complete counts consult the clock"
+    );
+    assert!(
+        (route == Some(Route::Scraped)) == (has_files && !(counted && fresh)),
+        "refresh exactly the absent or stale counts"
     );
     assert!(
         (need == Some(Lacks::Torrent)) == !found,
