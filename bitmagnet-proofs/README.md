@@ -613,6 +613,12 @@ size below 2<sup>64</sup> and any tries.
 | 6. After at most 3 × (2 _n_ − 1) tries that count, a batch of _n_ items has ended.                        | `it_ends`                                                        |
 | 7. An item that no try has saved, or may have, is given up in the end.                                    | `what_no_try_saves_is_given_up`                                  |
 | 8. No call panics, and each try is made and answered once.                                                | `nothing_panics`, `the_log_has_every_try`                        |
+| 9. Some pending item had a lost reply exactly when the caller’s pending width is nonzero.                 | `a_pending_item_was_in_an_unheard_try`                           |
+
+The width in 9 is a count at the front of the unfinished items. A lost reply can extend it. Ending a
+part removes its items from the count. The proof compares this arithmetic in Lean with the log and
+ended items of the translated decisions, for distinct inputs. The arithmetic in the crawler is checked
+separately by Kani. This says nothing about whether an unanswered attempt committed.
 
 **Bounds and assumptions:**
 
