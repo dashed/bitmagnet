@@ -1,5 +1,6 @@
 module
 public import SaveTries.Proof.Histories
+public import SaveTries.Proof.Pending
 /-!
 # What the code promises about a batch that is saved
 
@@ -65,6 +66,17 @@ theorem each_item_is_there_once (hm : many.val = items.length) (h : write items 
       rw [hp] at keeps
       rw [he, left.1, left.2.1]
       simpa [List.flatMap] using keeps
+
+/-- A nonzero pending prefix means exactly that some unfinished item was in a try with a lost reply.
+The width is the caller's arithmetic in Lean. The log and the ended items come from the translated decisions. -/
+theorem a_pending_item_was_in_an_unheard_try (hm : many.val = items.length) (once : items.Nodup)
+    (h : write items many twice tries = ok w) :
+    0 < Bitmagnet.SaveTries.Pending.width twice (Batch.new items) 0 tries ↔
+      ∃ x ∈ items, x ∉ w.ended.map Prod.fst ∧ ∃ e ∈ w.log, x ∈ e.1 ∧ e.2.answer = .unknown := by
+  have s := known hm h
+  have told := Bitmagnet.SaveTries.Pending.logged (ts := tries) (twice := twice) once s.told
+  rw [← s.ended, List.map_map] at told
+  exact told
 
 /-- **What is said of an item agrees with the answers to all tries that had it.** No two items are the same.
 

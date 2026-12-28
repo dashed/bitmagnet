@@ -359,15 +359,15 @@ The stages never wait for each other in a circle, and a node on its way back wai
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** Semguard's rule [`crawler-queues`](../../../bitmagnet-rs/.semguard/rules/crawler-queues.dl); `\bmpsc::channel\(` only in `bitmagnet-dht/src/queue.rs`, `bitmagnet-dht/src/dht_discovery.rs`, `bitmagnet-dht/src/dht_discovered_node_scheduler.rs`, `bitmagnet-dht/src/dht_concurrent_supervisor.rs`, `bitmagnet-filesearch/src/engine/duck.rs`, `bitmagnet-importer/src/main.rs`, `bitmagnet-api/src/import.rs`; `\bHandedOn::Refused\b` only in `bitmagnet-dht-crawler/src/stage.rs`, `bitmagnet-stage-ledger/src/lib.rs`
 - **Ways around it:** none known
-- **Now:** L1, L2, L3, L4. One list has all queues between the stages, and one all ways back. The model and the driver have both, with queues for one or two hashes.
-- **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`
-- **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`
+- **Now:** L1, L2, L3, L4. Lean proves that every nonempty path in a list of forward queues leads higher. A test instantiates it on every edge of the compiled list. The model and the driver exercise forwarding and timed returns with room for one or two hashes.
+- **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`, `bitmagnet-lean/Bitmagnet/Crawler/Queues.lean`
+- **Evidence:** `model crawler_stages::*`, `driver crawler_stages::*`, `theorem Bitmagnet.Crawler.Queues.*`, `test bitmagnet_dht_crawler::stage::tests::forward_queue_histories_have_no_circle`
 - **Runs too, and counts for no level:** `generated crawler_histories`, `generated crawler_histories::*`
 - **Refused:** L2: 18 in the same campaigns; L3: 8 in the same campaigns
-- **Bounds:** Queues only. A stage can still wait for something else in its work, such as a lock, and the maintenance has a circle of its own that the scheduler keeps from locking up.
-- **Missing:** For level 5, that a list whose ranks rise has no circle: a few lines of Lean. Then a rule that keeps a stage from sending in the middle of its work.
+- **Bounds:** The proof covers only the declared forward queues. The deadline on ways back, the maintenance scheduler, other waits such as locks and the use of senders by the stages are outside it.
+- **Missing:** Enforce that a stage hands on only after its work, with no sender retained from before the choice of stage. The proof of rising ranks leaves the deadlines and scheduling of returns open.
 - **Architecture:** Done: one type for all queues between the stages.
-- **Way to L5:** Lean, on the list and the ranks.
+- **Way to L5:** Lean induction on forward paths, instantiated from QUEUES and Position::rank.
 - **Done when:** A queue that leads backwards does not compile, and no stage has a channel of its own.
 - **Depends on:** crawler-stages, [#239](https://github.com/dashed/bitmagnet/issues/239)
 
