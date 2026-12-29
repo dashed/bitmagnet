@@ -5,7 +5,7 @@ use std::pin::pin;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context as _, Result};
 use bitmagnet_model::{serialize_files, BlobFile};
 use futures::future::try_join_all;
 use reqwest::Client;
@@ -190,7 +190,14 @@ fn many_large_lists_at_once_do_not_fill_the_memory() {
 
 /// They come from `torrent_files`.
 async fn long_paths(sides: &Sides) -> Result<()> {
-    for (number, rows, expected) in [(1, 300, Some(300)), (2, 400, None)] {
+    // Filling the table can take as long as the server keeps an idle connection.
+    // Give each list a fresh connection, including the first after the readiness check.
+    let server = sides.servers().rust_server();
+    let http = Client::builder()
+        .timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(0)
+        .build()?;
+    for (number, rows, status_wanted, expected) in [(1, 300, 200, Some(300)), (2, 400, 400, None)] {
         let hash = [number; 20];
         save(sides, hash, None).await?;
         let files = sqlx::query(
@@ -200,16 +207,25 @@ async fn long_paths(sides: &Sides) -> Result<()> {
         let files = files.bind(hash.to_vec()).bind(rows);
         files.execute(&sides.pool).await?;
         let request = first_file(hash);
-        let asked = sides.servers().ask_rust("/api/torrents/files", &request);
-        let (status, answer) = asked.await?;
+        let (status, answer) = ask(&http, server, &request)
+            .await
+            .with_context(|| format!("{rows} rows, server log:\n{}", server.last_words()))?;
         let listed = answer["files"]["listed"].as_u64();
-        let text = answer.to_string();
-        let start: String = text.chars().take(200).collect();
-        ensure!(listed == expected, "{rows} rows: {status} {start}");
+        let error = &answer["error"];
         ensure!(
-            listed.is_some() || text.contains("too many files"),
-            "{start}"
+            status == status_wanted && listed == expected,
+            "{rows} rows: {status}, listed {listed:?}, error {error}"
         );
+        if expected.is_none() {
+            ensure!(
+                answer.get("files").is_none()
+                    && error["code"] == "invalid_request"
+                    && error["message"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("too many files")),
+                "{rows} rows: {status} {error}"
+            );
+        }
     }
     Ok(())
 }
