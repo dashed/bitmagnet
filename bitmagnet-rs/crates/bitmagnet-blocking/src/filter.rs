@@ -15,6 +15,7 @@
 //! [`delete_and_block`](crate::delete_and_block) looks for the torrents once more when it has the lock.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use bitmagnet_bloom::{
     Addition, PartLayout, PartialStableBloomFilter, RandomDecrementStartSource,
@@ -26,7 +27,7 @@ use bitmagnet_model::InfoHash;
 use sqlx::postgres::types::Oid;
 use sqlx::postgres::{PgArguments, PgRow};
 use sqlx::query::Query;
-use sqlx::{PgConnection, PgTransaction, Postgres, Row};
+use sqlx::{PgConnection, Postgres, Row};
 use thiserror::Error;
 
 const KEY: &str = "blocked_torrents";
@@ -41,8 +42,7 @@ const SMALL_PART_BYTES: usize = 128;
 /// is stuck. That is shorter than what a whole transaction may take: there is one lock for
 /// all, and everybody who blocks a torrent waits for it. Whoever has set a limit for the
 /// session keeps it, unless the transaction has lifted it before.
-pub(crate) const LIMITS_SQL: &str =
-    "SELECT pg_catalog.set_config(l.name, l.value, true) FROM (VALUES \
+const LIMITS_SQL: &str = "SELECT pg_catalog.set_config(l.name, l.value, true) FROM (VALUES \
      ('lock_timeout', '5s'), ('statement_timeout', '10s'), \
      ('idle_in_transaction_session_timeout', '10s')) AS l(name, value) \
      WHERE pg_catalog.current_setting(l.name) = '0'";
@@ -102,7 +102,7 @@ impl BlockStep {
     }
 }
 
-/// Why nothing was deleted, and no hash blocked.
+/// Why a block was refused or its commit could not be confirmed.
 #[derive(Debug, Error)]
 pub enum BlockError {
     #[error("failed to begin the transaction that blocks torrents")]
@@ -127,9 +127,13 @@ pub enum BlockError {
     },
     #[error("the filter of blocked torrents is damaged")]
     Damaged(#[source] StableBloomCodecError),
-    /// It is not known whether the server committed.
+    /// PostgreSQL refused a direct deletion. The classifier also uses this
+    /// error when it cannot tell whether its write committed.
     #[error("failed to commit blocked torrents")]
     Commit(#[source] sqlx::Error),
+    /// The deletion and the change to the filter may both be durable.
+    #[error("unknown whether PostgreSQL committed the deletion and block")]
+    UnknownCommit(#[source] BoundedError),
     /// The whole transaction has a limit too. Nothing was written.
     #[error("the transaction that blocks torrents took too long")]
     TimedOut(#[source] sqlx::Error),
@@ -145,7 +149,9 @@ impl BlockError {
     #[must_use]
     pub const fn step(&self) -> BlockStep {
         match self {
-            Self::Begin(_) | Self::Commit(_) | Self::TimedOut(_) => BlockStep::Transaction,
+            Self::Begin(_) | Self::Commit(_) | Self::UnknownCommit(_) | Self::TimedOut(_) => {
+                BlockStep::Transaction
+            }
             Self::Hold(_) | Self::Delete(_) | Self::SavedAgain => BlockStep::DeleteTorrents,
             Self::Filter { .. } | Self::Damaged(_) => BlockStep::BloomFilter,
             Self::Locked { step, .. } => *step,
@@ -267,7 +273,7 @@ impl<'a> Question<'a> {
 }
 
 /// What was committed before this statement, including during a wait for the filter.
-pub(crate) async fn has_torrent(
+async fn has_torrent(
     connection: &mut PgConnection,
     names: Vec<&[u8]>,
 ) -> Result<bool, sqlx::Error> {
@@ -322,13 +328,26 @@ impl<T> Deleted<T> {
     }
 }
 
-impl<'a> Deleted<(PgTransaction<'a>, &BTreeSet<InfoHash>)> {
-    pub(crate) async fn block(self) -> Result<PgTransaction<'a>, BlockError> {
-        let (mut transaction, requested) = self.0;
-        if !requested.is_empty() {
-            block(OpenTransaction::from(&mut transaction), requested).await?;
-        }
-        Ok(transaction)
+impl Deleted<Write<Deletions, Arc<BTreeSet<InfoHash>>>> {
+    /// A concurrent save could have committed after the delete began. Only a
+    /// fresh read while holding the filter lock can release the write for commit.
+    pub(crate) async fn block_and_check(self) -> Result<Write<Filter>, BlockError> {
+        self.0
+            .step(Filter, async |mut transaction, requested| {
+                if requested.is_empty() {
+                    return Ok(());
+                }
+                block(&mut transaction, &requested).await?;
+                let names = requested.iter().map(InfoHash::as_slice).collect();
+                let is_there = has_torrent(&mut transaction, names)
+                    .await
+                    .map_err(BlockError::delete)?;
+                if is_there {
+                    return Err(BlockError::SavedAgain);
+                }
+                Ok(())
+            })
+            .await
     }
 }
 
@@ -356,7 +375,7 @@ impl<T> Deleted<Write<Deletions, (BTreeSet<InfoHash>, T)>> {
                             .await
                             .map_err(BlockError::delete)?;
                     }
-                    block(transaction, &deleted).await?;
+                    block(&mut transaction, &deleted).await?;
                 }
                 Ok::<_, BlockError>(answer)
             });
@@ -368,17 +387,19 @@ impl<T> Deleted<Write<Deletions, (BTreeSet<InfoHash>, T)>> {
 ///
 /// The transaction must be `READ COMMITTED`.
 async fn block(
-    mut transaction: OpenTransaction<'_>,
+    connection: &mut OpenTransaction<'_>,
     info_hashes: &BTreeSet<InfoHash>,
 ) -> Result<(), BlockError> {
-    let connection: &mut PgConnection = &mut transaction;
     let locked = lock_for_update(connection).await?;
     write_locked(locked, info_hashes).await
 }
 
 struct Locked<'a>(&'a mut PgConnection);
 
-async fn lock_for_update(connection: &mut PgConnection) -> Result<Locked<'_>, BlockError> {
+async fn lock_for_update<'a>(
+    transaction: &'a mut OpenTransaction<'_>,
+) -> Result<Locked<'a>, BlockError> {
+    let connection: &mut PgConnection = transaction;
     sqlx::query(LIMITS_SQL)
         .execute(&mut *connection)
         .await

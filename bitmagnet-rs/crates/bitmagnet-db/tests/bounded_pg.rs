@@ -812,3 +812,84 @@ async fn a_part_can_have_parts_of_its_own() {
     assert_eq!(table.numbers().await, [10, 11, 12, 20, 22]);
     table.drop().await;
 }
+
+/// A deletion may already have short limits, or have been given longer to wait.
+/// Both last beyond this transaction. Only the defaults go away at commit.
+#[tokio::test]
+#[ignore = "requires a live PostgreSQL (set BITMAGNET_POSTGRES_DSN)"]
+async fn a_write_keeps_the_limits_of_its_session() {
+    const LIMITS: &str = "SELECT pg_backend_pid(), \
+        (SELECT setting::int FROM pg_settings WHERE name='statement_timeout'), \
+        (SELECT setting::int FROM pg_settings WHERE name='idle_in_transaction_session_timeout'), \
+        (SELECT setting::int FROM pg_settings WHERE name='lock_timeout'), \
+        current_setting('transaction_isolation')";
+    let table = Table::new("write_session_limits").await;
+    let mut present = Vec::new();
+    for (number, statement, idle) in [
+        (1, 0, 0),
+        (2, 0, 1_500),
+        (3, 1_600, 0),
+        (4, 1_600, 1_500),
+        (5, 15_000, 20_000),
+        (6, 15_000, 1_500),
+    ] {
+        sqlx::query(
+            "SELECT set_config('statement_timeout', $1::int::text, false), \
+             set_config('idle_in_transaction_session_timeout', $2::int::text, false), \
+             set_config('lock_timeout', '500ms', false), \
+             set_config('default_transaction_isolation', 'serializable', false)",
+        )
+        .bind(statement)
+        .bind(idle)
+        .execute(&table.pool)
+        .await
+        .expect("set the session limits");
+        let before: (i32, i32, i32, i32, String) = sqlx::query_as(LIMITS)
+            .fetch_one(&table.pool)
+            .await
+            .expect("session");
+        assert_eq!(
+            before,
+            (before.0, statement, idle, 500, "serializable".into())
+        );
+
+        let limit = Duration::from_secs(3);
+        let write = Write::with_session_limits(&table.pool, Instant::now() + SOON, limit)
+            .await
+            .expect("begin");
+        let commit = write
+            .step(Films, async |mut transaction, ()| {
+                let active: (i32, i32, i32, i32, String) =
+                    sqlx::query_as(LIMITS).fetch_one(&mut *transaction).await?;
+                table.insert(&mut transaction, number).await?;
+                Ok::<_, BoundedError>(active)
+            })
+            .await
+            .expect("write")
+            .commit()
+            .await;
+        let Commit::Done(inside) = commit else {
+            panic!("commit {commit:?}")
+        };
+        let expected = |v| if v == 0 { 3_000 } else { v };
+        assert_eq!(
+            inside,
+            (
+                before.0,
+                expected(statement),
+                expected(idle),
+                500,
+                "read committed".into()
+            ),
+            "settings inside write {number}"
+        );
+        let after: (i32, i32, i32, i32, String) = sqlx::query_as(LIMITS)
+            .fetch_one(&table.pool)
+            .await
+            .expect("session after commit");
+        assert_eq!(after, before);
+        present.push(number);
+        assert_eq!(table.numbers().await, present);
+    }
+    table.drop().await;
+}

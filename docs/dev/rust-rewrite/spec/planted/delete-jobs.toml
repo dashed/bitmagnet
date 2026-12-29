@@ -66,13 +66,13 @@ file = "crates/bitmagnet-blocking/src/filter.rs"
 edits = [
   { old = """
 ) -> Result<(), BlockError> {
-    let connection: &mut PgConnection = &mut transaction;
+    let locked = lock_for_update(connection).await?;
 """, new = """
 ) -> Result<(), BlockError> {
     if !info_hashes.is_empty() {
         return Ok(());
     }
-    let connection: &mut PgConnection = &mut transaction;
+    let locked = lock_for_update(connection).await?;
 """ },
 ]
 caught_by = [

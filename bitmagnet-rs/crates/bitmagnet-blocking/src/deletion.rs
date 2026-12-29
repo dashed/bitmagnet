@@ -1,15 +1,18 @@
 //! The one statement that deletes torrents, and who may ask for it.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
+use bitmagnet_db::{BoundedError, Commit, Write};
 use bitmagnet_model::InfoHash;
-use sqlx::{PgPool, PgTransaction};
+use sqlx::PgPool;
+use tokio::time::{Duration, Instant};
 
-use crate::filter::{has_torrent, BlockError, LIMITS_SQL};
+use crate::filter::BlockError;
 
-/// Here each statement sees what was committed before it. The one that reads the
-/// filter must see what others wrote while we waited for its lock.
-const BEGIN_SQL: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
+/// The entire request, including the wait for each connection and any fresh attempt.
+const LIMIT: Duration = Duration::from_secs(300);
+const STATEMENT: Duration = Duration::from_secs(10);
 
 /// How often a deletion may begin. It begins anew if somebody has saved one of its torrents meanwhile, and
 /// then it finds that one. So it takes a new one each time to get further than the second.
@@ -49,42 +52,28 @@ impl Doomed<'_> {
 /// `DELETE` doesn't see a torrent that somebody has written and not committed. So once nobody can save
 /// one of them any more, this looks whether there is one, and starts anew if there is.
 pub async fn delete_and_block(pool: &PgPool, doomed: Doomed<'_>) -> Result<(), BlockError> {
-    let info_hashes = doomed.info_hashes();
+    let until = Instant::now() + LIMIT;
+    let info_hashes = Arc::new(doomed.info_hashes());
     for _ in 0..ROUNDS {
-        let transaction = pool
-            .begin_with(BEGIN_SQL)
+        let write = Write::with_session_limits(pool, until, STATEMENT)
             .await
-            .map_err(BlockError::Begin)?;
-        if delete_and_block_what_is_there(transaction, &info_hashes).await? {
-            return Ok(());
-        }
+            .map_err(|error| match error {
+                BoundedError::Database(source) => BlockError::Begin(source),
+                timeout => timeout.into(),
+            })?;
+        let deleted = statement::delete_in_order(write, Arc::clone(&info_hashes)).await?;
+        let blocked = match deleted.block_and_check().await {
+            Err(BlockError::SavedAgain) => continue,
+            result => result?,
+        };
+        return match blocked.commit().await {
+            Commit::Done(()) => Ok(()),
+            Commit::RolledBack(BoundedError::Database(source)) => Err(BlockError::Commit(source)),
+            Commit::RolledBack(timeout) => Err(timeout.into()),
+            Commit::Unknown(error) => Err(BlockError::UnknownCommit(error)),
+        };
     }
     Err(BlockError::SavedAgain)
-}
-
-/// `false` if one of the torrents was saved meanwhile. Then nothing is deleted or blocked.
-async fn delete_and_block_what_is_there(
-    mut transaction: PgTransaction<'_>,
-    info_hashes: &BTreeSet<InfoHash>,
-) -> Result<bool, BlockError> {
-    sqlx::query(LIMITS_SQL)
-        .execute(&mut *transaction)
-        .await
-        .map_err(BlockError::Begin)?;
-    let deleted = statement::delete_in_order(transaction, info_hashes).await?;
-    let mut transaction = deleted.block().await?;
-    if !info_hashes.is_empty() {
-        // Whoever saves one of them from now on waits for the filter, and then sees that it is blocked.
-        let is_there = has_torrent(&mut transaction, bytes(info_hashes))
-            .await
-            .map_err(BlockError::delete)?;
-        if is_there {
-            transaction.rollback().await.map_err(BlockError::Begin)?;
-            return Ok(false);
-        }
-    }
-    transaction.commit().await.map_err(BlockError::Commit)?;
-    Ok(true)
 }
 
 fn bytes<'a>(info_hashes: impl IntoIterator<Item = &'a InfoHash>) -> Vec<&'a [u8]> {
@@ -94,27 +83,34 @@ fn bytes<'a>(info_hashes: impl IntoIterator<Item = &'a InfoHash>) -> Vec<&'a [u8
 /// Only these two operations can run the statement. Neither returns a transaction that can commit.
 pub(crate) mod statement {
     use std::collections::BTreeSet;
+    use std::sync::Arc;
 
     use bitmagnet_db::place::{After, Deletions, Place};
     use bitmagnet_db::{BoundedError, Write};
     use bitmagnet_model::InfoHash;
-    use sqlx::{PgConnection, PgTransaction};
+    use sqlx::PgConnection;
 
     use super::bytes;
     use crate::filter::{BlockError, Deleted};
 
     const DELETE_SQL: &str = "DELETE FROM public.torrents WHERE info_hash = ANY($1::bytea[])";
 
-    pub(super) async fn delete_in_order<'a, 'h>(
-        mut transaction: PgTransaction<'a>,
-        info_hashes: &'h BTreeSet<InfoHash>,
-    ) -> Result<Deleted<(PgTransaction<'a>, &'h BTreeSet<InfoHash>)>, BlockError> {
-        // One after the other, since one statement for all would lock them in an order
-        // that PostgreSQL chooses. Two of us would then be able to wait for each other.
-        for info_hash in info_hashes {
-            delete(&mut transaction, std::slice::from_ref(info_hash)).await?;
-        }
-        Ok(Deleted::new((transaction, info_hashes)))
+    pub(super) async fn delete_in_order(
+        write: Write,
+        info_hashes: Arc<BTreeSet<InfoHash>>,
+    ) -> Result<Deleted<Write<Deletions, Arc<BTreeSet<InfoHash>>>>, BlockError> {
+        let deleted = write.step(Deletions, async |mut transaction, ()| {
+            sqlx::query(LOCK_LIMIT_SQL)
+                .execute(&mut *transaction)
+                .await
+                .map_err(BlockError::Begin)?;
+            // A single statement could take the locks in any order.
+            for info_hash in info_hashes.iter() {
+                delete(&mut transaction, std::slice::from_ref(info_hash)).await?;
+            }
+            Ok::<_, BlockError>(info_hashes)
+        });
+        Ok(Deleted::new(deleted.await?))
     }
 
     /// Whoever has set a limit for the session keeps it.

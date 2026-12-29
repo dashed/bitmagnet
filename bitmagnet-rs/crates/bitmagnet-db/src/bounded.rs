@@ -150,21 +150,43 @@ impl BoundedTransaction {
     /// [`BoundedError::TimedOut`] at the limit, or [`BoundedError::NoConnection`] if there was none until
     /// then, and otherwise what PostgreSQL reports.
     pub async fn begin(pool: &PgPool, until: Instant) -> Result<Self, BoundedError> {
-        Self::begin_as("BEGIN ISOLATION LEVEL READ COMMITTED", pool, until).await
+        Self::open(Self::READ_COMMITTED, pool, until, None).await
     }
 
-    /// As [`Self::begin`], with the statement that begins it.
+    const READ_COMMITTED: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
+
+    pub(crate) async fn with_session_limits(
+        pool: &PgPool,
+        until: Instant,
+        fallback: Duration,
+    ) -> Result<Self, BoundedError> {
+        Self::open(Self::READ_COMMITTED, pool, until, Some(fallback)).await
+    }
+
+    /// Begins a read with the given statement.
     pub(crate) async fn begin_as(
         begin: &str,
         pool: &PgPool,
         until: Instant,
+    ) -> Result<Self, BoundedError> {
+        Self::open(begin, pool, until, None).await
+    }
+
+    async fn open(
+        begin: &str,
+        pool: &PgPool,
+        until: Instant,
+        fallback: Option<Duration>,
     ) -> Result<Self, BoundedError> {
         let mut connection = Connection::from(pool, until).await?;
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(BoundedError::TimedOut);
         }
-        let settings = settings(left, connection.server_version_num());
+        let settings = match fallback {
+            Some(limit) => session_limits(left.min(limit), connection.server_version_num()),
+            None => settings(left, connection.server_version_num()),
+        };
         let begin = sqlx::AssertSqlSafe(format!("{begin}; {settings}"));
         run(&mut connection, until, begin).await?;
         Ok(Self {
@@ -584,10 +606,25 @@ fn settings(left: Duration, server_version: Option<u32>) -> String {
     let limit = millis(left);
     // The second one is for a client that PostgreSQL never hears of again. Without it the transaction
     // would stay open, with its locks.
-    let mut sql = format!(
+    let sql = format!(
         "SET LOCAL statement_timeout = {limit}; \
          SET LOCAL idle_in_transaction_session_timeout = {limit}"
     );
+    check_client(sql, server_version)
+}
+
+/// Keep explicit timeouts, including shorter ones. Supply both limits in the same trip as BEGIN.
+fn session_limits(limit: Duration, server_version: Option<u32>) -> String {
+    let millis = millis(limit);
+    let sql = format!(
+        "SELECT pg_catalog.set_config(name, '{millis}', true) FROM \
+         (VALUES ('statement_timeout'), ('idle_in_transaction_session_timeout')) AS limits(name) \
+         WHERE pg_catalog.current_setting(name) = '0'"
+    );
+    check_client(sql, server_version)
+}
+
+fn check_client(mut sql: String, server_version: Option<u32>) -> String {
     if server_version.is_some_and(|version| version >= CHECKS_THE_CONNECTION) {
         sql.push_str(&format!(
             "; SET LOCAL client_connection_check_interval = {CONNECTION_CHECK_MILLIS}"

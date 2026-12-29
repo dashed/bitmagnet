@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 
 use bitmagnet_model::InfoHash;
 use sqlx::PgPool;
-use tokio::time::Instant;
+use tokio::time::{Duration, Instant};
 
 use crate::bounded::{BoundedError, BoundedTransaction, CommitError, OpenTransaction};
 use crate::changed::Changed;
@@ -302,6 +302,22 @@ impl Write {
     pub async fn begin(pool: &PgPool, until: Instant) -> Result<Self, BoundedError> {
         Write::beside(Nothing, pool, until).await
     }
+
+    /// Begins a write with the session's statement and idle transaction limits.
+    /// A missing limit gets the shorter of the fallback and the time left.
+    /// The client deadline still covers the entire transaction.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::begin`].
+    pub async fn with_session_limits(
+        pool: &PgPool,
+        until: Instant,
+        fallback: Duration,
+    ) -> Result<Self, BoundedError> {
+        let transaction = BoundedTransaction::with_session_limits(pool, until, fallback).await?;
+        Ok(Self::opened(transaction))
+    }
 }
 
 impl<At: Place> Write<At> {
@@ -315,11 +331,15 @@ impl<At: Place> Write<At> {
     ///
     /// As [`Write::begin`].
     pub async fn beside(_: At, pool: &PgPool, until: Instant) -> Result<Self, BoundedError> {
-        Ok(Self {
-            transaction: BoundedTransaction::begin(pool, until).await?,
+        Ok(Self::opened(BoundedTransaction::begin(pool, until).await?))
+    }
+
+    fn opened(transaction: BoundedTransaction) -> Self {
+        Self {
+            transaction,
             at: PhantomData,
             debt: Free,
-        })
+        }
     }
 }
 

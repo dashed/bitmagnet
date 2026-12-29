@@ -1958,12 +1958,13 @@ evidence = [
   "test bounded_pg::a_commit_without_an_answer_is_unknown",
   "test bounded_pg::a_commit_that_is_answered_with_unknown_is_unknown",
   "test bounded_pg::without_a_commit_nothing_is_written",
+  "test save_pg::blocked::a_deletion_distinguishes_a_refusal_from_a_lost_reply",
 ]
 planted = ["planted/transactions.toml"]
-state = "The worker and crawler drivers lose replies to real commits. Independent PostgreSQL sessions in `bounded_pg` check a confirmed write, a deferred constraint refusal, and both possible database states when no answer arrives. An expired deadline before sending gives a known rollback. The tests must catch reporting either confirmed outcome as unknown, as well as turning silence into either outcome."
-bypasses = "Everybody who begins a transaction with sqlx: the files under `only_in`. One of them is no program's: `observer.rs` is a tool for tests, and writes only to a test database that is thrown away."
+state = "The worker and crawler drivers lose replies to real commits. Direct deletions also use `Write`. They check for a concurrent save under the filter lock and retry only before commit. One five-minute deadline covers all four attempts. A deferred constraint refusal leaves both the torrents and their filter alone. A lost commit reply can leave either result. The test reads the torrents, filter and existing jobs independently. Independent PostgreSQL sessions in `bounded_pg` check a confirmed write, a deferred constraint refusal, and both possible database states when no answer arrives. An expired deadline before sending gives a known rollback. The tests must catch reporting either confirmed outcome as unknown, as well as turning silence into either outcome."
+bypasses = "The two GraphQL mutation modules still begin transactions directly. The observer writes only to a disposable database during tests."
 bounds = "Up to three faults in a history of the worker, and in one of the crawler. The crawler's writer for sources has cases on PostgreSQL, but no model."
-missing = "Several writers can still begin transactions outside this owner. The database, the driver and the network are outside the model."
+missing = "The GraphQL writers still use their own transactions. The database, the driver and the network are outside the model."
 change = "Each write goes through `Write`, whose commit has three answers and a time limit."
 technique = "The list of files that begin a transaction gets shorter with each change, and CI keeps it from growing."
 accept = "Only `bitmagnet-db` begins a transaction that writes."
@@ -1972,6 +1973,7 @@ target = 4
 needs = ["[#52](https://github.com/dashed/bitmagnet/issues/52)"]
 [guarantee.elsewhere]
 "driver crawler_save::*" = "The real crawler loses replies on its commits here, and they go through this owner"
+"test save_pg::blocked::a_deletion_distinguishes_a_refusal_from_a_lost_reply" = "The direct deletion goes through Write, which commits through this owner"
 [guarantee.runs]
 "test bounded_pg::a_commit_gives_out_what_it_has_written" = "BoundedTransaction"
 "test bounded_pg::a_commit_that_fails_gives_out_the_error" = "BoundedTransaction"
@@ -1980,7 +1982,6 @@ needs = ["[#52](https://github.com/dashed/bitmagnet/issues/52)"]
 "test bounded_pg::without_a_commit_nothing_is_written" = "BoundedTransaction"
 [guarantee.only_in]
 '\b(pool(\(\))?|connection)\s*\.begin(_with)?\(' = [
-  "bitmagnet-blocking/src/deletion.rs",
   "bitmagnet-commit-trace/src/observer.rs",
   "bitmagnet-graphql/src/schema/queue_mutations.rs",
   "bitmagnet-graphql/src/schema/torrent_tag_mutations.rs",
@@ -2490,7 +2491,7 @@ levels = [1, 2, 3]
 evidence = ["model silent_connections::*", "driver silent_connections::*", "test connections_pg::*"]
 planted = ["planted/silent-connections.toml"]
 bounds = "Up to three connections and three callers, and ten connections in a test. A connection counts as silent after two seconds."
-bypasses = "Whoever takes a connection from sqlx's pool itself: sqlx asks it without a limit when it comes back, and its place can be lost for good. `bitmagnet-rs/checks/pool_calls.txt` lists them, among them `delete_and_block` of `bitmagnet-blocking`."
+bypasses = "Whoever takes a connection from sqlx's pool itself: sqlx asks it without a limit when it comes back, and its place can be lost for good. `bitmagnet-rs/checks/pool_calls.txt` lists those callers."
 missing = "All waits for PostgreSQL that don't go through this crate."
 change = "A type `Pool` that alone gives out connections, so that a program can't take one from sqlx."
 technique = "The compiler: sqlx takes no `Pool` in place of its own."
