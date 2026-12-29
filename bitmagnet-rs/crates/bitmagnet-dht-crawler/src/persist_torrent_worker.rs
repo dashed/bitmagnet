@@ -1335,6 +1335,76 @@ mod tests {
         assert!(database.written().len() < tries);
     }
 
+    /// Two saved torrents await their scrape while a lost reply about the
+    /// other half is still being resolved. The receiver waits for the worker to exit.
+    #[tokio::test(start_paused = true)]
+    async fn the_scrapes_of_a_saved_half_wait_for_the_whole_batch() {
+        let requests = [4, 1, 3, 2].map(v1_request);
+        let [a, b, c, d] = requests.each_ref().map(|request| request.info_hash);
+        let calls = [
+            vec![a, b, c, d],
+            vec![a, b],
+            vec![c, d],
+            vec![c, d],
+            vec![c],
+            vec![d],
+        ];
+        // Refusing a single torrent after the lost reply cannot undo a commit.
+        for (last, room, sent, refused, waiting, active) in [
+            (Never, Some(2), 0, 0, 2, 1),
+            (Fails("fourth"), Some(1), 1, 0, 1, 0),
+            (Fails("fourth"), None, 0, 2, 0, 0),
+            (Fails("fourth"), Some(2), 2, 0, 0, 0),
+        ] {
+            let database = Database::new(
+                [],
+                [TooMuch, Gives(()), Unheard, TooMuch, Fails("third"), last],
+            );
+            let end = run(&database, requests.to_vec(), 4, room).await;
+            assert_eq!(database.written(), calls);
+            let accepted = &requests[..as_usize(sent)];
+            assert_eq!(end.scrapes, hashes(accepted), "only the accepted prefix");
+            assert_eq!(
+                end.suppliers,
+                accepted
+                    .iter()
+                    .map(|r| r.source_node_addr)
+                    .collect::<Vec<_>>(),
+                "each scrape keeps its supplier"
+            );
+            let exit = if waiting == 0 {
+                DhtPersistTorrentWorkerExit::InputClosed
+            } else {
+                DhtPersistTorrentWorkerExit::Shutdown {
+                    queued_dropped: 0,
+                    preplan_dropped: 0,
+                    write_abandoned: as_usize(active),
+                    scrape_abandoned: as_usize(waiting),
+                }
+            };
+            assert_eq!(end.exit, exit);
+            assert_eq!(
+                end.stats,
+                DhtPersistTorrentWorkerStats {
+                    dequeued: 4,
+                    writer_calls: 1,
+                    writer_halvings: 2,
+                    writer_successes: 1,
+                    projected_persisted: 2,
+                    writer_outcomes_unknown: 2 - active,
+                    writer_outcome_unknown_projected: 2 - active,
+                    shutdown_writer_calls_abandoned: active,
+                    shutdown_write_abandoned: active,
+                    scrape_sent: sent,
+                    scrape_send_failures: refused,
+                    shutdown_scrape_abandoned: waiting,
+                    ..DhtPersistTorrentWorkerStats::default()
+                }
+            );
+            assert_each_is_counted_once(end.stats);
+        }
+    }
+
     /// The stage that scrapes has room for one, and takes none.
     #[tokio::test(start_paused = true)]
     async fn a_saved_torrent_that_waits_for_its_scrape_is_not_counted_as_dropped() {
