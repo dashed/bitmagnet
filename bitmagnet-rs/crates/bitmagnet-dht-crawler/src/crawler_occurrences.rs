@@ -162,7 +162,7 @@ fn episode(
         .unwrap()
         .take()
         .unwrap();
-    sources(&events, &run.crawler.offered, &run.crawler.snapshot())?;
+    sources(&events, &run.crawler)?;
     Ok(run)
 }
 
