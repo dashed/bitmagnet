@@ -32,7 +32,7 @@ use tokio::task::JoinHandle;
 
 use super::commit_proxy::{Begin, CommitProxy, Fate, Held, Rules};
 use super::crawler::{hashes, pool_through, server, torrent, Crawler, Stop};
-use super::database::{hex, Database};
+use super::database::{hex, in_copy, Database};
 
 const DRIVE: &str = "SPOCK_DRIVE_BLOCKED";
 const REPLIES: &str = "SPOCK_DRIVE_REPLIES";
@@ -1018,6 +1018,94 @@ fn with_one_file(info_hash: Id20) -> DhtTorrentWrite {
         summary: None,
         pieces: None,
     }
+}
+
+/// Zero means the row stays. Otherwise the number says before which
+/// transaction it is blocked. A new omission can follow an earlier one
+/// only if the previous transaction had something to leave out.
+#[tokio::test]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn the_writer_names_exactly_the_torrents_left_out() -> Result<()> {
+    in_copy("omissions", omission_rounds).await
+}
+
+async fn omission_rounds(database: &Database) -> Result<()> {
+    let mut keys = ["first", "second", "third"].map(hash_of);
+    keys.sort_unstable();
+    keys.rotate_right(1);
+    let mut checked = 0;
+    for code in 0..64 {
+        // Three positions, each staying or leaving in round 1, 2 or 3.
+        let rounds = [code % 4, code / 4 % 4, code / 16];
+        let last = rounds.into_iter().max().unwrap();
+        if !(1..=last).all(|n| rounds.contains(&n)) {
+            continue;
+        }
+        database.empty().await;
+        database.forget_the_filter(false).await;
+        let batch = keys.map(with_one_file);
+        let mut save = Program::start(database, "writer", Rules::default(), |pool| async move {
+            PgDhtTorrentBatchWriter::new(pool).write_batch(&batch).await
+        })
+        .await?;
+        let mut omitted = Vec::new();
+        for round in 1..=last {
+            assert!(save.is_before(BEGINS));
+            let mut names = Vec::new();
+            for (key, when) in keys.into_iter().zip(rounds) {
+                if when == round {
+                    names.push(model_hash(key));
+                    omitted.push(key);
+                }
+            }
+            delete_and_block(&database.crawler_pool, Doomed::AskedFor(&names)).await?;
+            save.goes_on().await?;
+            assert!(database.torrents().await.is_empty());
+            assert!(database.jobs().await.is_empty());
+        }
+
+        let kept: Vec<_> = keys
+            .into_iter()
+            .filter(|id| !omitted.contains(id))
+            .map(hex)
+            .collect();
+        if !kept.is_empty() {
+            assert!(save.is_before(BEGINS), "the other rows need a save");
+            save.goes_on().await?;
+            assert!(matches!(save.at, At::Commit(_)));
+            save.goes_on().await?;
+        }
+        let Some(Ok(answer)) = save.end() else {
+            panic!(
+                "expected the omitted keys for {rounds:?}, got {:?}",
+                save.end()
+            );
+        };
+        let mut answer = answer.clone();
+        save.kill(database).await;
+        answer.sort_unstable();
+        omitted.sort_unstable();
+        assert_eq!(answer, omitted, "exact omitted keys for {rounds:?}");
+
+        let rows = database.torrents().await;
+        assert_eq!(rows.len(), kept.len());
+        for key in &kept {
+            assert_eq!(rows[key].version, 1);
+            assert_eq!(rows[key].parts, [0, 0, 1, 0]);
+        }
+        let jobs = database.jobs().await;
+        if kept.is_empty() {
+            assert!(jobs.is_empty());
+        } else {
+            assert_eq!(jobs.len(), 1);
+            assert!(jobs[0].is_active());
+            assert_eq!(jobs[0].queue, "process_torrent");
+            assert_eq!(jobs[0].row["payload"], json!({ "InfoHashes": kept }));
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 26);
+    Ok(())
 }
 
 /// Somebody else saves it, and nothing beside its row.
