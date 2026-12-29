@@ -2449,6 +2449,9 @@ theorem Bitmagnet.Crawler.Single.View.accounted                                 
 theorem Bitmagnet.Crawler.Single.View.eventually_done                           Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Crawler.Single.View.history_accounts                          Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Crawler.Single.View.irreversible                              Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Crawler.SingleHit.first_eligible                               propext
+theorem Bitmagnet.Crawler.SingleHit.one_turn                                     Quot.sound, propext
+theorem Bitmagnet.Crawler.SingleHit.retained                                     propext
 theorem Bitmagnet.Queue.addPage_appends                                          Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Queue.addPage_moves_the_cursor_forward                         Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Queue.addPage_refusal_changes_nothing                          Classical.choice, Quot.sound, propext
