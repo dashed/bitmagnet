@@ -2729,6 +2729,7 @@ proof bitmagnet_save_tries.the_retry_stack_marks_each_position   Classical.choic
 proof bitmagnet_save_tries.what_it_says_agrees_with_the_answers  Classical.choice, Quot.sound, propext
 proof bitmagnet_save_tries.what_it_says_is_true                  Classical.choice, Quot.sound, propext
 proof bitmagnet_save_tries.what_no_try_saves_is_given_up         Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.while_checking_availability           Classical.choice, Quot.sound, propext
 proof bitmagnet_save_tries.who_is_not_saved_was_tried_alone      Classical.choice, Quot.sound, propext
 
 proof bitmagnet_stage_ledger.each_item_has_one_reason          Classical.choice, Quot.sound, propext

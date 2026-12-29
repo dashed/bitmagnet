@@ -583,8 +583,8 @@ mod tests {
         blocked: Vec<Id20>,
         lookups: Answers<Vec<DhtExistingV2Row>>,
         writes: Answers<()>,
-        /// Whether it can save something else, `true` once there are no more.
-        can_save: Mutex<VecDeque<bool>>,
+        /// Whether it can save something else. `None` never answers. An empty script answers yes.
+        can_save: Mutex<VecDeque<Option<bool>>>,
         looked_up: Mutex<Vec<Vec<[u8; 32]>>>,
         written: Mutex<Vec<Vec<Id20>>>,
     }
@@ -613,7 +613,10 @@ mod tests {
         }
 
         fn that_can_save(self: Arc<Self>, can: impl IntoIterator<Item = bool>) -> Arc<Self> {
-            self.can_save.lock().unwrap().extend(can);
+            self.can_save
+                .lock()
+                .unwrap()
+                .extend(can.into_iter().map(Some));
             self
         }
 
@@ -663,7 +666,10 @@ mod tests {
 
         async fn can_save(&self) -> bool {
             let can = self.can_save.lock().unwrap().pop_front();
-            can.unwrap_or(true)
+            match can.unwrap_or(Some(true)) {
+                Some(answer) => answer,
+                None => pending().await,
+            }
         }
     }
 
@@ -1295,6 +1301,84 @@ mod tests {
             let waits = end.not_saving_for.expect("a batch waits");
             assert!((HOUR - Duration::from_secs(3)..=HOUR).contains(&waits));
         }
+    }
+
+    /// Waiting for an availability check is different from waiting for a write.
+    /// Only the latter can still save the part. An earlier lost reply matters at either stop.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_while_asking_if_the_database_can_save_keeps_only_prior_doubt() {
+        let requests = [4, 1, 3, 5, 2].map(v1_request);
+        let all = hashes(&requests);
+        let first = &all[..2];
+        let last = &all[2..];
+        let planned = DhtPersistTorrentWorkerStats {
+            dequeued: 5,
+            writer_calls: 1,
+            writer_halvings: 1,
+            ..DhtPersistTorrentWorkerStats::default()
+        };
+        for (whole, answer, checking, unsure) in [
+            (false, Breaks, true, 0),
+            (true, Breaks, true, 3),
+            (false, Unheard, true, 3),
+            (false, Never, false, 3),
+        ] {
+            let writes = whole
+                .then_some(Unheard)
+                .into_iter()
+                .chain([TooMuch, Gives(()), answer]);
+            let database = Database::new([], writes).that_can_save(whole.then_some(true));
+            if checking {
+                database.can_save.lock().unwrap().push_back(None);
+            }
+            let end = run(&database, requests.to_vec(), 5, Some(5)).await;
+            let mut tried = vec![all.clone(), first.to_vec(), last.to_vec()];
+            if whole {
+                tried.insert(0, all.clone());
+            }
+            assert_eq!(database.written(), tried);
+            assert!(database.can_save.lock().unwrap().is_empty());
+            assert_eq!(end.not_saving_for, None);
+            assert!(end.scrapes.is_empty());
+            assert_eq!(
+                end.exit,
+                DhtPersistTorrentWorkerExit::Shutdown {
+                    queued_dropped: 0,
+                    preplan_dropped: 3 - unsure,
+                    write_abandoned: unsure,
+                    scrape_abandoned: 2,
+                }
+            );
+            assert_eq!(
+                end.stats,
+                DhtPersistTorrentWorkerStats {
+                    writer_successes: 1,
+                    projected_persisted: 2,
+                    shutdown_preplan_dropped: (3 - unsure) as u64,
+                    shutdown_write_abandoned: unsure as u64,
+                    shutdown_writer_calls_abandoned: u64::from(unsure > 0),
+                    shutdown_scrape_abandoned: 2,
+                    ..planned
+                }
+            );
+        }
+
+        let database =
+            Database::new([], [TooMuch, Gives(()), Breaks, Gives(())]).that_can_save([true]);
+        let end = run(&database, requests.to_vec(), 5, Some(5)).await;
+        assert_eq!(database.written(), [all.as_slice(), first, last, last]);
+        assert!(database.can_save.lock().unwrap().is_empty());
+        assert_eq!(end.exit, DhtPersistTorrentWorkerExit::InputClosed);
+        assert_eq!(end.scrapes, all);
+        assert_eq!(
+            end.stats,
+            DhtPersistTorrentWorkerStats {
+                writer_successes: 2,
+                projected_persisted: 5,
+                scrape_sent: 5,
+                ..planned
+            }
+        );
     }
 
     /// Losing a reply for the first half must not erase a lost reply for the whole.
