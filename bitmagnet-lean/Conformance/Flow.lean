@@ -54,11 +54,14 @@ private def observe (state : Json) (single : Bool) : Except String (Option (View
     let sources : List Nat ← fromJson? (← state.getObjVal? "sources")
     pure [torrents, sources]
   else pure []
-  return some (⟨p, offered, asks, causes, rows⟩, reasons)
+  let view : View := ⟨p, offered, asks, causes, rows⟩
+  if single && !view.records lost saved unheard then return none
+  return some (view, reasons)
 
 /-- A single observation or a nonempty history. The final read may
 repeat the last step. After a stop no more inputs may arrive. For a single item,
-the script puts its original offer before the drain flag. -/
+the script puts its original offer before the drain flag. These scripts
+include a reading after every command, in particular before the cutoff. -/
 def answer (line : String) : Except String Bool := do
   let (key, drained, input) : Option Nat × Bool × Json ←
     match (← (← Json.parse line).getArr?).toList with
@@ -68,7 +71,7 @@ def answer (line : String) : Except String Bool := do
   let history := match input with
     | .arr xs => xs
     | _ => #[input]
-  let mut previous : Option (Pipeline × List Nat × Bool) := none
+  let mut previous : Option (Pipeline × List Nat × Bool × Bool) := none
   let mut views := []
   for state in history do
     let some (v, exits) ← observe state key.isSome | return false
@@ -76,10 +79,16 @@ def answer (line : String) : Except String Bool := do
     let p := v.p
     unless p.valid false do return false
     let stopped : Bool ← fromJson? (← state.getObjVal? "stopped")
-    if let some (q, before, closed) := previous then
+    let cut ← if key.isSome then do
+      (← state.getObjVal? "cut_off").getBool?
+    else pure false
+    if let some (q, before, closed, wasCut) := previous then
       unless q.followsWithSaves p && exitsGrow before exits do return false
       if closed && (!stopped || p.triage.received != q.triage.received) then return false
-    previous := some (p, exits, stopped)
+      if wasCut && !cut then return false
+      if cut && !wasCut && (!closed || !View.interrupted q p) then return false
+    else if cut then return false
+    previous := some (p, exits, stopped, cut)
   let some (last, _) := previous | throw "empty history"
   if let some item := key then
     let initial :: later := views.reverse | throw "no initial reading"

@@ -113,6 +113,42 @@ theorem accounted (v : View) (key : Nat) (drained : Bool)
     simpa [item] using here
   exact ⟨by rw [seen, same], by omega⟩
 
+/-- A cutoff interrupts the pending lookup or write. In these settled
+single-item scripts no answer intervenes between the stop and cutoff. -/
+def interrupted (a b : Pipeline) : Bool := decide (
+  (0 < a.triage.asked ∧ 0 < b.triage.dropped) ∨
+  (0 < a.torrent.asked ∧ 0 < b.torrent.unsure) ∨
+  (0 < a.source.asked ∧ 0 < b.source.unsure))
+
+/-- The matching positive counts suffice. The original question ends
+here, once, and no other stage accounts for it. -/
+theorem at_cut (a b : View) (key : Nat) (start : a.offered = [key])
+    (first : a.valid false = true) (next : a.follows b = true) (last : b.valid false = true)
+    (cut : interrupted a.p b.p = true) :
+    a.asks.flatten = [key] ∧ b.done ∧
+    a.p.triage.asked = b.p.triage.dropped ∧
+    a.p.torrent.asked = b.p.torrent.unsure ∧ a.p.source.asked = b.p.source.unsure := by
+  simp only [follows, Bool.and_eq_true, decide_eq_true_eq] at next
+  have label : b.offered = [key] := next.1.2.1.symm.trans start
+  have pending : a.asks.flatten.length = (a.p.stages.map Stage.asked).sum := by
+    simp only [valid, Bool.and_eq_true, decide_eq_true_eq] at first
+    rw [List.length_flatten, first.1.2.2.1]
+  obtain ⟨_, _, _, totals, sum, _⟩ := balance b key false label last
+  rw [totals] at sum
+  simp only [Pipeline.stages, List.map_cons, List.map_nil, List.sum_cons, List.sum_nil,
+    Stage.left] at pending sum
+  simp only [interrupted, decide_eq_true_eq] at cut
+  have active := (accounted a key false start first).1.2.resolve_right (by
+    intro done
+    rw [done.1, List.length_nil] at pending
+    omega)
+  have done := (accounted b key false label last).1.2.resolve_left (by
+    intro active
+    rw [active.1, List.length_singleton] at sum
+    omega)
+  rw [active.1, List.length_singleton] at pending
+  exact ⟨active.1, done, by omega⟩
+
 private def walk (drained : Bool) : View → List View → Bool
   | v, [] => v.valid drained
   | v, w :: tail => v.valid false && v.follows w && walk drained w tail
@@ -230,6 +266,33 @@ theorem eventually_done (v : Nat → View) (key : Nat) (start : (v 0).offered = 
   exact ⟨atTime, t, fun _ later =>
     let same := irreversible v key start validSteps chain later over
     ⟨same.2.1, same.2.2.2⟩⟩
+
+/-- The two tables in this script start empty. The writer inserts an item on
+both Saved and Unheard. It can only be asked about the one offered item. -/
+def records (v : View) (torrentUnheard sourceSaved sourceUnheard : Nat) : Bool :=
+  decide (v.rows.map List.length = [v.p.saved + torrentUnheard, sourceSaved + sourceUnheard])
+
+/-- The counts and the identity check together fix both tables exactly.
+This is the scripted writer's contract, including what its lost replies mean. -/
+theorem observed_rows (v : View) (key : Nat) (drained : Bool) (start : v.offered = [key])
+    (validView : v.valid drained = true) (lost saved unheard : Nat)
+    (checked : v.records lost saved unheard = true) :
+    v.p.saved + lost ≤ 1 ∧ saved + unheard ≤ 1 ∧
+    v.rows = [List.replicate (v.p.saved + lost) key, List.replicate (saved + unheard) key] := by
+  have owns := (accounted v key drained start validView).1.1
+  have table (xs : List Nat) (present : xs ∈ v.rows) :
+      xs.length ≤ 1 ∧ xs = List.replicate xs.length key := by
+    rcases owns.2 xs (List.mem_append_right _ present) with rfl | rfl <;> exact ⟨by simp, rfl⟩
+  simp only [records, decide_eq_true_eq] at checked
+  match eq : v.rows with
+  | [ts, ss] =>
+    rw [eq] at checked
+    have t := table ts (by simp [eq])
+    have s := table ss (by simp [eq])
+    simp only [List.map_cons, List.map_nil, List.cons.injEq, and_true] at checked
+    rw [← checked.1, ← checked.2]
+    exact ⟨t.1, s.1, by rw [← t.2, ← s.2]⟩
+  | [] | [_] | _ :: _ :: _ :: _ => simp [eq] at checked
 
 end View
 end Bitmagnet.Crawler.Single
