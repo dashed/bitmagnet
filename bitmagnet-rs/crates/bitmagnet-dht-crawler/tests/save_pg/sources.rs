@@ -601,3 +601,75 @@ async fn scrapes_and_deletions_at_once_have_no_deadlock() {
     assert_eq!(deadlocks, 0);
     database.drop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn a_scrape_clears_only_the_old_zero_publication_date() {
+    use std::future::pending;
+
+    use bitmagnet_importer::{import, Settings};
+    use futures::stream;
+    use serde_json::json;
+
+    super::database::in_copy("source_dates", async |db| {
+        let hashes = [1, 2, 3].map(|n| Id20::from_slice(&[n; 20]).expect("a hash"));
+        let dates = [
+            "0001-01-01T00:00:00Z",
+            "0001-01-01T00:00:00.000001Z",
+            "2025-05-04T03:02:01.123456Z",
+        ];
+        let lines = hashes.into_iter().zip(dates).map(|(hash, date)| {
+            let item = json!({
+                "infoHash": hex(hash), "name": "from file", "size": 1,
+                "source": "dht", "publishedAt": date
+            });
+            Ok(format!("{item}\n").into_bytes())
+        });
+        let result = import(
+            stream::iter(lines),
+            pending(),
+            pending(),
+            Settings::new("upload".to_owned()),
+            &db.pool,
+            |line| panic!("the import refused {line}"),
+        )
+        .await;
+        assert_eq!(result.saved, 3);
+        // Current imports store Go's zero time as NULL. Recreate a pre-0.8 row.
+        let old = sqlx::query(
+            "UPDATE torrents_torrent_sources SET published_at = TIMESTAMPTZ '0001-01-01 00:00:00+00' \
+             WHERE source = 'dht' AND info_hash = $1 AND published_at IS NULL",
+        )
+        .bind(hashes[0].as_bytes().as_slice())
+        .execute(&db.pool)
+        .await
+        .expect("seed the old date");
+        assert_eq!(old.rows_affected(), 1);
+        let jobs = db.jobs().await;
+        assert_eq!(jobs.len(), 1);
+
+        let stats = save(pool(db), PgSaveLimits::default(), &hashes)
+            .await
+            .await
+            .expect("the scrape");
+        assert_eq!(stats.sources_persisted, 3);
+        let dates: Vec<(Vec<u8>, Option<i64>, i32)> = sqlx::query_as(
+            "SELECT info_hash, (extract(epoch FROM published_at) * 1000000)::bigint, seen_count \
+             FROM torrents_torrent_sources WHERE source = 'dht' ORDER BY info_hash",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .expect("committed publication dates");
+        assert_eq!(
+            dates,
+            [
+                (vec![1; 20], None, 2),
+                (vec![2; 20], Some(-62_135_596_799_999_999), 2),
+                (vec![3; 20], Some(1_746_327_721_123_456), 2),
+            ],
+            "a scrape only clears the old zero time"
+        );
+        assert_eq!(db.jobs().await, jobs);
+    })
+    .await;
+}

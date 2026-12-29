@@ -46,3 +46,31 @@ edits = [
 caught_by = [
   { program = "save_pg", test = "sources::a_scrape_that_waits_for_a_deletion_is_not_in_its_way", message = "sources_without_torrent: 0" },
 ]
+
+[[bugs]]
+name = "a scrape clears the date an import supplied"
+file = "crates/bitmagnet-dht-crawler/src/pg_source_batch_writer.rs"
+edits = [
+  { old = '''
+published_at = NULLIF(torrents_torrent_sources.published_at, TIMESTAMPTZ '0001-01-01 00:00:00+00'), \
+''', new = '''
+published_at = EXCLUDED.published_at, \
+''' },
+]
+caught_by = [
+  { program = "save_pg", test = "sources::a_scrape_clears_only_the_old_zero_publication_date", message = "a scrape only clears the old zero time" },
+]
+
+[[bugs]]
+name = "a scrape keeps the old zero time"
+file = "crates/bitmagnet-dht-crawler/src/pg_source_batch_writer.rs"
+edits = [
+  { old = '''
+published_at = NULLIF(torrents_torrent_sources.published_at, TIMESTAMPTZ '0001-01-01 00:00:00+00'), \
+''', new = '''
+published_at = torrents_torrent_sources.published_at, \
+''' },
+]
+caught_by = [
+  { program = "save_pg", test = "sources::a_scrape_clears_only_the_old_zero_publication_date", message = "a scrape only clears the old zero time" },
+]
