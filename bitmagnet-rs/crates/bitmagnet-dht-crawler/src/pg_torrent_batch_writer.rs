@@ -1,17 +1,15 @@
-//! Atomic PostgreSQL persistence for one planned DHT torrent batch.
+//! The rows, filter names and classifier jobs of one planned DHT torrent batch.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
-use async_trait::async_trait;
-use bitmagnet_db::{PgPool, SaveError};
+use bitmagnet_db::SaveError;
 use bitmagnet_dht::Id20;
 use bitmagnet_model::InfoHash;
 use bitmagnet_queue::{JobError, QueueJob};
 use sqlx::{Postgres, QueryBuilder};
 
-use crate::batch_write::DhtBatchWriter;
 use crate::persist_torrent::{classifier_jobs, DHT_TORRENT_SOURCE};
-use crate::pg_save::{inserts, Insert, PgSaveLimits, PgSaver, Tried};
+use crate::pg_insert::{inserts, Insert};
 use crate::{
     DhtTorrentFileSummaryWrite, DhtTorrentFileWrite, DhtTorrentPiecesWrite, DhtTorrentWrite,
 };
@@ -108,72 +106,11 @@ pub(crate) enum PgDhtTorrentBatchWriterError {
     },
 }
 
-/// Saves each batch in one transaction of PostgreSQL, and makes sure that a job reads its torrents.
-///
-/// - The rows and the jobs are made from the torrents of this batch, and from nothing else.
-/// - What PostgreSQL would refuse in the batch itself is an error before the transaction begins.
-/// - Each call is one try, with the limits of [`PgSaveLimits`]. Saving a batch again changes nothing.
-/// - A torrent that somebody has blocked under any of its names is left out. That is asked in the transaction
-///   itself, once it has written the torrents, so none that is deleted meanwhile comes back. If one is
-///   blocked, the others are written once more without it.
-/// - The torrents are written in the order of their info hashes. So two writers with the same torrents
-///   wait for each other and don't deadlock.
-/// - The rows get the time of PostgreSQL, where Go sends its own. Only the time at which a job may run
-///   comes from here.
-///
-/// Go: `runPersistTorrents` and `persistBatch` in `internal/dhtcrawler/persist.go`.
-#[derive(Clone, Debug)]
-#[must_use = "the adapter must be installed as a DHT torrent batch writer"]
-pub struct PgDhtTorrentBatchWriter {
-    saver: PgSaver,
-}
-
-impl PgDhtTorrentBatchWriter {
-    /// Wrap an already configured, application-owned pool.
-    pub fn new(pool: PgPool) -> Self {
-        Self {
-            saver: PgSaver::new(pool),
-        }
-    }
-
-    pub fn with_limits(self, limits: PgSaveLimits) -> Self {
-        Self {
-            saver: self.saver.with_limits(limits),
-        }
-    }
-}
-
-#[async_trait]
-impl DhtBatchWriter<DhtTorrentWrite> for PgDhtTorrentBatchWriter {
-    async fn write_batch(&self, torrents: &[DhtTorrentWrite]) -> Result<Vec<Id20>, SaveError> {
-        let mut left: Vec<_> = torrents.iter().collect();
-        let mut left_out = Vec::new();
-        loop {
-            let prepared = Prepared::of(left.iter().copied())
-                .map_err(|error| SaveError::Rejected(error.into()))?;
-            let names = left.iter().flat_map(|torrent| torrent.names());
-            let names = names.map(|name| InfoHash::new(*name.as_bytes())).collect();
-            let saves = self.saver.save(prepared.inserts(), names, &prepared.jobs);
-            let Tried::Blocked(blocked) = saves.await? else {
-                return Ok(left_out);
-            };
-            let is_blocked = |name: Id20| blocked.contains(&InfoHash::new(*name.as_bytes()));
-            let without = left.extract_if(.., |torrent| torrent.names().any(is_blocked));
-            left_out.extend(without.map(|torrent| torrent.info_hash));
-            if left.is_empty() {
-                return Ok(left_out);
-            }
-        }
-    }
-
-    async fn can_save(&self) -> bool {
-        self.saver.can_save().await
-    }
-}
-
 /// All that is saved of a batch. The rows are as PostgreSQL takes them, each with its torrent. They and the
 /// jobs come from the same torrents, so none is written that no job reads.
-struct Prepared<'a> {
+pub(crate) struct Prepared<'a> {
+    /// Keep input order for jobs, the filter and any further attempt.
+    ordered: Vec<&'a DhtTorrentWrite>,
     /// In the order of their info hashes. Each has a source as well.
     torrents: Vec<PreparedTorrent<'a>>,
     files: Vec<PreparedFile<'a>>,
@@ -183,6 +120,10 @@ struct Prepared<'a> {
 }
 
 impl<'a> Prepared<'a> {
+    pub(crate) fn for_save(torrents: Vec<&'a DhtTorrentWrite>) -> Result<Self, SaveError> {
+        Self::of(torrents).map_err(|error| SaveError::Rejected(error.into()))
+    }
+
     fn of(
         torrents: impl IntoIterator<Item = &'a DhtTorrentWrite>,
     ) -> Result<Self, PgDhtTorrentBatchWriterError> {
@@ -195,10 +136,33 @@ impl<'a> Prepared<'a> {
                 .map(|(_, torrent, row)| PreparedPieces { torrent, row })
                 .collect(),
             jobs: classifier_jobs(&torrents)?,
+            ordered: torrents,
         })
     }
 
-    fn inserts(&self) -> impl Iterator<Item = Insert> + use<'_, 'a> {
+    /// After a rollback keep the order of the survivors, but none of the old rows or jobs.
+    pub(crate) fn unblocked(
+        self,
+        blocked: &BTreeSet<InfoHash>,
+        left_out: &mut Vec<Id20>,
+    ) -> Vec<&'a DhtTorrentWrite> {
+        let mut left = self.ordered;
+        let is_blocked = |name: Id20| blocked.contains(&InfoHash::new(*name.as_bytes()));
+        let without = left.extract_if(.., |torrent| torrent.names().any(is_blocked));
+        left_out.extend(without.map(|torrent| torrent.info_hash));
+        left
+    }
+
+    pub(crate) fn names(&self) -> Vec<InfoHash> {
+        let names = self.ordered.iter().flat_map(|torrent| torrent.names());
+        names.map(|name| InfoHash::new(*name.as_bytes())).collect()
+    }
+
+    pub(crate) fn jobs(&self) -> &[QueueJob] {
+        &self.jobs
+    }
+
+    pub(crate) fn inserts(&self) -> impl Iterator<Item = Insert> + use<'_, 'a> {
         let (many, few) = (
             PG_DHT_TORRENT_WRITE_CHUNK_LIMIT,
             PG_DHT_TORRENT_SMALL_WRITE_CHUNK_LIMIT,
@@ -651,7 +615,9 @@ mod tests {
     use sqlx::{Arguments, Execute, Type, TypeInfo};
 
     use super::*;
+    use crate::batch_write::DhtBatchWriter;
     use crate::pg_save::PgSaveError;
+    use crate::PgDhtTorrentBatchWriter;
 
     fn id(value: usize) -> Id20 {
         let mut bytes = [0_u8; 20];
@@ -1208,14 +1174,13 @@ mod tests {
         }
     }
 
-    /// The info hashes that the jobs read, and those of the torrents that are written, both sorted.
-    fn read_and_written(prepared: &Prepared<'_>) -> (Vec<String>, Vec<String>) {
+    /// Each job in its own order, and the torrents in the order in which they are written.
+    fn read_and_written(prepared: &Prepared<'_>) -> (Vec<Vec<String>>, Vec<String>) {
         let hashes = |job: &QueueJob| -> Vec<String> {
             let payload: Value = serde_json::from_str(&job.payload).unwrap();
             serde_json::from_value(payload["InfoHashes"].clone()).unwrap()
         };
-        let mut read: Vec<_> = prepared.jobs.iter().flat_map(hashes).collect();
-        read.sort();
+        let read = prepared.jobs().iter().map(hashes).collect();
         let written = prepared.torrents.iter();
         (
             read,
@@ -1243,7 +1208,30 @@ mod tests {
                 let mut seen = Seen::nothing();
                 for part in [&torrents[..], first, second] {
                     let prepared = Prepared::of(part).unwrap();
-                    let (read, written) = read_and_written(&prepared);
+                    // Each generated torrent has only its primary name.
+                    let names = part.iter().map(|t| InfoHash::new(*t.info_hash.as_bytes()));
+                    if !prepared.names().into_iter().eq(names) {
+                        return Err(Refusal::new(
+                            "the filter lost the original names",
+                            format!("part of {} torrents", part.len()),
+                        ));
+                    }
+                    let (groups, written) = read_and_written(&prepared);
+                    let expected: Vec<_> = part
+                        .chunks(100)
+                        .map(|group| {
+                            group
+                                .iter()
+                                .map(|t| t.info_hash.to_string())
+                                .collect::<Vec<_>>()
+                        })
+                        .collect();
+                    if groups != expected {
+                        let shown = format!("jobs {groups:?}, expected {expected:?}");
+                        return Err(Refusal::new("the jobs lost the original groups", shown));
+                    }
+                    let mut read: Vec<_> = groups.into_iter().flatten().collect();
+                    read.sort();
                     if read != written || written.len() != part.len() {
                         let shown = format!("read {read:?}, written {written:?}");
                         return Err(Refusal::new("the jobs read other torrents", shown));

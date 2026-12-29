@@ -34,6 +34,7 @@ mod peer_wire_meta_info_requester;
 mod persist_source;
 mod persist_torrent;
 mod persist_torrent_worker;
+mod pg_insert;
 mod pg_save;
 mod pg_source_batch_writer;
 mod pg_torrent_batch_writer;
@@ -105,9 +106,7 @@ pub use persist_torrent_worker::{
     DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig, DhtPersistTorrentWorkerExit,
     DhtPersistTorrentWorkerStats, DhtPersistTorrentWorkerStatsHandle, DhtTorrentBatchWriter,
 };
-pub use pg_save::PgSaveLimits;
-pub use pg_source_batch_writer::PgDhtSourceBatchWriter;
-pub use pg_torrent_batch_writer::PgDhtTorrentBatchWriter;
+pub use pg_save::{PgDhtSourceBatchWriter, PgDhtTorrentBatchWriter, PgSaveLimits};
 pub use pg_torrent_triage_lookup::PgDhtTorrentTriageLookup;
 pub use pg_torrent_v2_lookup::PgDhtTorrentV2Lookup;
 pub use pipeline_supervisor::{

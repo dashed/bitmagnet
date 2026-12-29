@@ -4,15 +4,21 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use bitmagnet_blocking::{blocked_until_the_end, BlockError};
 use bitmagnet_db::{BoundedError, BoundedTransaction, CanSave, CommitError, Means, SaveError};
+use bitmagnet_dht::Id20;
 use bitmagnet_model::InfoHash;
-use bitmagnet_queue::{ensure_jobs_statement, QueueJob, QueuePgError};
+use bitmagnet_queue::{ensure_jobs_statement, QueuePgError};
 use sqlx::postgres::PgRow;
-use sqlx::{PgPool, Postgres, QueryBuilder};
+use sqlx::PgPool;
 use tokio::time::{timeout_at, Instant};
 
-use crate::chunks::chunks;
+use crate::batch_write::DhtBatchWriter;
+use crate::pg_insert::Insert;
+use crate::pg_source_batch_writer::Scrape;
+use crate::pg_torrent_batch_writer::Prepared;
+use crate::{DhtSourceWrite, DhtTorrentWrite};
 
 /// How long one try to save a batch may take. Each limit means something else when it is reached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +41,114 @@ impl Default for PgSaveLimits {
             lock: Duration::from_secs(30),
             answer: Duration::from_secs(30),
         }
+    }
+}
+
+/// Saves each batch in one transaction of PostgreSQL, and makes sure that a job reads its torrents.
+///
+/// - The rows and the jobs are made from the torrents of this batch, and from nothing else.
+/// - What PostgreSQL would refuse in the batch itself is an error before the transaction begins.
+/// - Each call is one try, with the limits of [`PgSaveLimits`]. Saving a batch again changes nothing.
+/// - A torrent that somebody has blocked under any of its names is left out. That is asked in the transaction
+///   itself, once it has written the torrents, so none that is deleted meanwhile comes back. If one is
+///   blocked, the others are written once more without it.
+/// - The torrents are written in the order of their info hashes. So two writers with the same torrents
+///   wait for each other and don't deadlock.
+/// - The rows get the time of PostgreSQL, where Go sends its own. Only the time at which a job may run
+///   comes from here.
+///
+/// Go: `runPersistTorrents` and `persistBatch` in `internal/dhtcrawler/persist.go`.
+#[derive(Clone, Debug)]
+#[must_use = "the adapter must be installed as a DHT torrent batch writer"]
+pub struct PgDhtTorrentBatchWriter {
+    saver: PgSaver,
+}
+
+impl PgDhtTorrentBatchWriter {
+    /// Wrap an already configured, application-owned pool.
+    pub fn new(pool: PgPool) -> Self {
+        Self {
+            saver: PgSaver::new(pool),
+        }
+    }
+
+    pub fn with_limits(self, limits: PgSaveLimits) -> Self {
+        Self {
+            saver: self.saver.with_limits(limits),
+        }
+    }
+}
+
+#[async_trait]
+impl DhtBatchWriter<DhtTorrentWrite> for PgDhtTorrentBatchWriter {
+    async fn write_batch(&self, torrents: &[DhtTorrentWrite]) -> Result<Vec<Id20>, SaveError> {
+        let mut left: Vec<_> = torrents.iter().collect();
+        let mut left_out = Vec::new();
+        loop {
+            let prepared = Prepared::for_save(left)?;
+            let Tried::Blocked(blocked) = self.saver.save(&prepared).await? else {
+                return Ok(left_out);
+            };
+            left = prepared.unblocked(&blocked, &mut left_out);
+            if left.is_empty() {
+                return Ok(left_out);
+            }
+        }
+    }
+
+    async fn can_save(&self) -> bool {
+        self.saver.can_save().await
+    }
+}
+
+/// Saves each batch in one transaction of PostgreSQL.
+///
+/// - What PostgreSQL would refuse in the batch itself is an error before the transaction begins.
+/// - A torrent that is not in the database is left out, also one that is deleted meanwhile. The answer
+///   names it, and the others are saved.
+/// - All torrents are locked before the first row is written. So a save that waits for a deletion has
+///   nothing yet that the deletion could wait for, and what is saved belongs to a torrent.
+/// - Each call is one try, with the limits of [`PgSaveLimits`]. A batch that is saved twice counts each of
+///   its torrents as seen twice.
+/// - The torrents are locked and the rows are written in the order of the info hashes. So two writers with
+///   the same torrents wait for each other and don't deadlock.
+/// - They get the time of PostgreSQL, where Go sends its own.
+///
+/// Go: `runPersistSources` in `internal/dhtcrawler/persist.go`.
+#[derive(Clone, Debug)]
+#[must_use = "the adapter must be installed as a DHT source batch writer"]
+pub struct PgDhtSourceBatchWriter {
+    saver: PgSaver,
+}
+
+impl PgDhtSourceBatchWriter {
+    /// Wrap an already configured, application-owned pool.
+    pub fn new(pool: PgPool) -> Self {
+        Self {
+            saver: PgSaver::new(pool),
+        }
+    }
+
+    pub fn with_limits(self, limits: PgSaveLimits) -> Self {
+        Self {
+            saver: self.saver.with_limits(limits),
+        }
+    }
+}
+
+#[async_trait]
+impl DhtBatchWriter<DhtSourceWrite> for PgDhtSourceBatchWriter {
+    async fn write_batch(&self, sources: &[DhtSourceWrite]) -> Result<Vec<Id20>, SaveError> {
+        if sources.is_empty() {
+            return Ok(vec![]);
+        }
+        let scrape = Scrape::of(sources)?;
+        let saved = self.saver.save_at_once(&scrape).await?;
+        Ok(scrape.missing(&saved))
+    }
+
+    async fn can_save(&self) -> bool {
+        self.saver.can_save().await
     }
 }
 
@@ -84,31 +198,10 @@ impl From<PgSaveError> for SaveError {
     }
 }
 
-/// Inserts some rows of a batch.
-pub(crate) struct Insert {
-    pub(crate) table: &'static str,
-    pub(crate) rows: Range<usize>,
-    pub(crate) query: QueryBuilder<Postgres>,
-}
-
-/// Inserts `rows`, at most so many with one statement.
-pub(crate) fn inserts<'a, R>(
-    table: &'static str,
-    rows: &'a [R],
-    at_most: usize,
-    query: fn(&[R]) -> QueryBuilder<Postgres>,
-) -> impl Iterator<Item = Insert> + use<'a, R> {
-    chunks(rows, at_most).map(move |(rows, chunk)| Insert {
-        table,
-        rows,
-        query: query(chunk),
-    })
-}
-
 /// What has become of a batch that PostgreSQL has not refused.
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Tried {
+enum Tried {
     Saved,
     /// Nothing is saved, as somebody has blocked these.
     Blocked(BTreeSet<InfoHash>),
@@ -116,43 +209,25 @@ pub(crate) enum Tried {
 
 /// Saves batches, each try in a transaction of its own.
 #[derive(Clone, Debug)]
-pub(crate) struct PgSaver {
+struct PgSaver {
     pool: PgPool,
     limits: PgSaveLimits,
 }
 
 impl PgSaver {
-    pub(crate) fn new(pool: PgPool) -> Self {
+    fn new(pool: PgPool) -> Self {
         Self {
             pool,
             limits: PgSaveLimits::default(),
         }
     }
 
-    pub(crate) fn with_limits(self, limits: PgSaveLimits) -> Self {
+    fn with_limits(self, limits: PgSaveLimits) -> Self {
         Self { limits, ..self }
     }
 
-    /// Saves all of it, or nothing. Once it is saved, a job reads the torrents of each of `jobs`.
-    ///
-    /// It is only saved if none of `names` is blocked at that time. They are all the info hashes that the
-    /// torrents have.
-    pub(crate) async fn save(
-        &self,
-        inserts: impl Iterator<Item = Insert> + Send,
-        names: Vec<InfoHash>,
-        jobs: &[QueueJob],
-    ) -> Result<Tried, SaveError> {
-        Ok(self.attempt(inserts, names, jobs).await?)
-    }
-
-    /// Saves with one statement, and gives out the rows that it returns once they are saved.
-    pub(crate) async fn save_at_once(&self, insert: Insert) -> Result<Vec<PgRow>, SaveError> {
-        Ok(self.attempt_at_once(insert).await?)
-    }
-
     /// Whether PostgreSQL can save anything at the moment.
-    pub(crate) async fn can_save(&self) -> bool {
+    async fn can_save(&self) -> bool {
         self.pool.can_save().await
     }
 
@@ -183,12 +258,11 @@ impl PgSaver {
         committed.map_err(|source| PgSaveError::Commit { within, source })
     }
 
-    async fn attempt(
-        &self,
-        inserts: impl Iterator<Item = Insert> + Send,
-        names: Vec<InfoHash>,
-        jobs: &[QueueJob],
-    ) -> Result<Tried, PgSaveError> {
+    /// Saves the batch with its jobs, or nothing if any of its names is blocked.
+    async fn save(&self, batch: &Prepared<'_>) -> Result<Tried, PgSaveError> {
+        let inserts = batch.inserts();
+        let names = batch.names();
+        let jobs = batch.jobs();
         // PostgreSQL has a limit for each statement, and none for all of them.
         let (mut transaction, work_until) = self.begin().await?;
         let work = self.limits.work;
@@ -233,12 +307,13 @@ impl PgSaver {
         Ok(Tried::Saved)
     }
 
-    async fn attempt_at_once(&self, insert: Insert) -> Result<Vec<PgRow>, PgSaveError> {
+    /// One scrape takes one statement and asks for no job.
+    async fn save_at_once(&self, scrape: &Scrape) -> Result<Vec<PgRow>, PgSaveError> {
         let Insert {
             table,
             rows,
             mut query,
-        } = insert;
+        } = scrape.insert();
         let (transaction, _) = self.begin().await?;
         let transaction = transaction
             .fetch_all(query.build().persistent(false))
