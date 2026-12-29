@@ -2449,9 +2449,11 @@ theorem Bitmagnet.Crawler.Rescrape.elapsed_microseconds                         
 theorem Bitmagnet.Crawler.Rescrape.missing                                       no axioms
 theorem Bitmagnet.Crawler.Rescrape.zero_only_if_older                            Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Crawler.Single.View.accounted                                 Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Crawler.Single.View.at_cut                                    Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Crawler.Single.View.eventually_done                           Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Crawler.Single.View.history_accounts                          Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Crawler.Single.View.irreversible                              Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Crawler.Single.View.observed_rows                             Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Crawler.SingleHit.first_eligible                               propext
 theorem Bitmagnet.Crawler.SingleHit.one_turn                                     Quot.sound, propext
 theorem Bitmagnet.Crawler.SingleHit.retained                                     propext

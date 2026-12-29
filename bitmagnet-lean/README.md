@@ -151,19 +151,26 @@ reported drops and uncertain writes. A successful drain needs the crawler's
 separate exit checks. Moving one saved source to an earlier stage's exit count
 keeps the total unchanged and must still fail.
 
-The counts alone leave identity open. In 18 fixed scripts the driver also
+The counts alone leave identity open. In 21 fixed scripts the driver also
 sends the original offer to [the single-item check](Bitmagnet/Crawler/Single.lean).
 After the empty initial reading, every occupied stage in these scripts has
 a visible question. Lean proves that an accepted history has one question
 for that item or one counted reason, drop or uncertain write. A drain needs
 the second outcome. Its slot cannot change. The same progress assumption
-as above gives eventual completion. Each visible row in the two simulated
-tables must carry the offered label.
+as above gives eventual completion. The simulated torrent and source tables
+start empty. A saved or unheard answer adds the offered label to its table.
+A refusal or interruption adds nothing. Together with the identity check,
+the two counts determine the contents of both tables at each reading.
+A lost reply from PostgreSQL could also mean that the transaction rolled back.
 
-The scripts exercise all fourteen named exits. Spock checks the route and
-replies. The worker tests use a paused clock, scripted replies and a bounded
-drain. The single-item proof assumes faithful observations. It does not cover
-hidden work, concurrent offers, row completeness or database commits.
+The scripts exercise all fourteen named exits. Three more cases stop with
+a question still pending. On the first cutoff reading a lookup must count
+as dropped and a write as uncertain at the stage that asked. This relies
+on seeing every step between commands and the cutoff flag supplied by
+the driver. Spock checks the route and replies. The worker tests use a
+paused clock, scripted replies and a bounded drain. The single-item proof
+assumes faithful observations. It does not cover hidden work, concurrent
+offers or database commits.
 
 From the repository root, run
 

@@ -570,6 +570,29 @@ fn check_changes(lean: &Definition, item: usize, states: &[Value]) {
     }
 }
 
+/// In this fixture an unheard answer writes the row too. Delay a
+/// visible row by one step, or invent one after a refusal. Leave
+/// the label, counts and all other observations alone.
+fn check_table(lean: &Definition, states: &[Value], item: usize, table: &str, present: bool) {
+    let mut changed = states.to_vec();
+    let row = json!([item]);
+    if present {
+        let first = changed
+            .iter_mut()
+            .find(|state| state[table] == row)
+            .unwrap();
+        assert_eq!(first["stopped"], false);
+        first[table] = json!([]);
+    } else {
+        for state in changed.iter_mut().rev().take(2) {
+            assert_eq!(state[table], json!([]));
+            state[table] = row.clone();
+        }
+    }
+    assert!(accepts(lean, true, &json!(changed)));
+    assert!(!one(lean, item, true, &changed), "wrong row in {table}");
+}
+
 /// A lost reply stands for three attempts in the scripted database.
 /// The settled steps show only one request. Check each call at the writer.
 fn check_one_offer(lean: &Definition, models: &Models) {
@@ -599,6 +622,7 @@ fn check_one_offer(lean: &Definition, models: &Models) {
             assert_eq!(by_name(&end["ended"], reason), 1);
             let states = readings(&run, &end);
             assert!(one(lean, item, true, &states));
+            check_table(lean, &states, item, "torrents", answer != Badly);
             if item == 1 && answer == Well {
                 check_changes(lean, item, &states);
             }
@@ -706,9 +730,58 @@ fn check_other_exits(lean: &Definition, models: &Models) {
         assert_eq!(end["offered"], json!([item]));
         let events = events.lock().unwrap().take().unwrap();
         sources(&events, &run.crawler).unwrap();
-        assert!(one(lean, item, true, &readings(&run, &end)));
+        let states = readings(&run, &end);
+        assert!(one(lean, item, true, &states));
+        if matches!(reason, "SourceSaved" | "SourceUnheard" | "SourceRefused") {
+            check_table(lean, &states, item, "sources", reason != "SourceRefused");
+        }
         models.check(run).unwrap();
         assert_eq!(ended, 1, "the only offer should end as {reason}");
+    }
+}
+
+/// Stop with the only question unanswered. The cutoff drops a lookup
+/// but leaves a write uncertain, even on a second reading of the books.
+fn check_cut(lean: &Definition, models: &Models) {
+    for (item, desk, before) in [
+        (0, "Triage", &[][..]),
+        (0, "SaveTorrent", &["Triage", "GetPeers", "MetaInfo"]),
+        (5, "SaveSource", &["Triage", "Scrape"]),
+    ] {
+        let mut run = Run::new(false, None);
+        assert!(run.take("offer", &json!([item])).unwrap());
+        for &stage in before {
+            run.answer(Question { stage, item }, How::Well).unwrap();
+        }
+        assert_eq!(run.crawler.asks(desk), json!([item]));
+        assert!(run.take("stop", &json!([TRIGGERS[0]])).unwrap());
+        assert_eq!(run.crawler.asks(desk), json!([item]));
+        assert!(run.take("cut", &json!([])).unwrap());
+        assert!(run.crawler.exit.is_some());
+        run.finish().unwrap();
+        let mut states = readings(&run, &run.crawler.state());
+        models.check(run).unwrap();
+        assert!(one(lean, item, true, &states));
+
+        // Change both final readings so no cumulative count decreases.
+        for state in states.iter_mut().rev().take(2) {
+            assert_eq!(state["cut_off"], true);
+            let mut replace = |field: &str, name: &str, was, now| {
+                let pairs = state[field].as_array_mut().unwrap();
+                let pair = pairs.iter_mut().find(|p| p[0] == name).unwrap();
+                assert_eq!(pair[1], was);
+                pair[1] = json!(now);
+            };
+            if desk == "Triage" {
+                replace("dropped", desk, 1, 0);
+                replace("ended", "NotLookedUp", 0, 1);
+            } else {
+                replace("unsure", desk, 1, 0);
+                replace("dropped", desk, 0, 1);
+            }
+        }
+        assert!(accepts(lean, true, &json!(states)));
+        assert!(!one(lean, item, true, &states), "wrong cutoff at {desk}");
     }
 }
 
@@ -751,4 +824,5 @@ fn one_offer_keeps_its_label() {
     check_one_offer(&lean, &models);
     check_get_peers(&lean, &models);
     check_other_exits(&lean, &models);
+    check_cut(&lean, &models);
 }
