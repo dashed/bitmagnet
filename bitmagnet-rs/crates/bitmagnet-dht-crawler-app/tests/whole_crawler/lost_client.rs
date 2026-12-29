@@ -80,7 +80,15 @@ struct Client {
     since: Instant,
 }
 
-async fn lose(enclosed: &Enclosed, options: PgConnectOptions, row: i32, case: &Case) -> Client {
+/// A session with its settings in place, before it takes its lock.
+struct Ready {
+    row: i32,
+    amid: Amid,
+    door: Option<Door>,
+    connection: PgConnection,
+}
+
+async fn connect(options: PgConnectOptions, row: i32, case: &Case) -> Ready {
     let (amid, settings, lost, _) = case;
     let mut options = options.options(settings.iter().copied());
     let server = options.get_host().parse().expect("an address");
@@ -93,7 +101,24 @@ async fn lose(enclosed: &Enclosed, options: PgConnectOptions, row: i32, case: &C
         options = options.host(&door.address.ip().to_string());
         options = options.port(door.address.port());
     }
-    let mut connection = (PgConnection::connect_with(&options).await).expect("connect");
+    let connection = PgConnection::connect_with(&options)
+        .await
+        .unwrap_or_else(|error| panic!("connect row {row} ({amid:?}, {lost:?}): {error}"));
+    Ready {
+        row,
+        amid: *amid,
+        door,
+        connection,
+    }
+}
+
+async fn lose(enclosed: &Enclosed, ready: Ready) -> Client {
+    let Ready {
+        row,
+        amid,
+        door,
+        mut connection,
+    } = ready;
     let lock = format!("BEGIN; SELECT id FROM lost WHERE id = {row} FOR UPDATE");
     (connection.execute(sqlx::raw_sql(AssertSqlSafe(lock))).await).expect("lock the row");
     let port: i32 = sqlx::query_scalar("SELECT inet_client_port()")
@@ -101,7 +126,6 @@ async fn lose(enclosed: &Enclosed, options: PgConnectOptions, row: i32, case: &C
         .await
         .expect("the client's port");
     let port = u16::try_from(port).expect("a port");
-    let amid = *amid;
     // It keeps its connection until the test ends.
     tokio::spawn(async move {
         if amid == Amid::Answer {
@@ -140,12 +164,22 @@ fn postgres_lets_go_of_a_lost_client() {
         let mut watcher = (PgConnection::connect_with(&database.options()).await).expect("connect");
         let rows = "CREATE TABLE lost AS SELECT generate_series(1, 100) AS id";
         (watcher.execute(rows).await).expect("a row for each client");
-        let mut clients = Vec::new();
+        // Open every session before simulating a loss on any of them.
+        let mut ready = Vec::new();
         for (row, case) in (1..).zip(&CASES) {
-            clients.push(lose(&enclosed, database.options(), row, case).await);
+            ready.push(connect(database.options(), row, case).await);
+        }
+        // Simulate the proxy losses before cutting any client ports.
+        ready.sort_by_key(|session| session.door.is_none());
+        let mut clients = Vec::new();
+        for session in ready {
+            clients.push(lose(&enclosed, session).await);
         }
         let mut free: Vec<Option<Duration>> = vec![None; clients.len()];
         let all = clients.last().expect("a client").since + WATCHED;
+        // Report in CASES order, independent of the order of losses.
+        clients.sort_by_key(|client| client.row);
+        assert_eq!(clients.len(), CASES.len());
         while Instant::now() < all {
             // Its own locks end with the statement.
             let rows: Vec<i32> = sqlx::query_scalar("SELECT id FROM lost FOR UPDATE SKIP LOCKED")
