@@ -474,6 +474,57 @@ fn compare(lean: &Definition, models: &Models, history: &History) -> Result<Seen
     Ok(seen)
 }
 
+/// A reply confirms the first half, but neither result can be handed on
+/// until the other half gets an answer. One more input changes neither count.
+fn check_a_confirmed_half(lean: &Definition, models: &Models) {
+    let mut run = Run::new(true, None);
+    assert!(run.offer_the_next().unwrap());
+    assert!(run.offer_the_next().unwrap());
+    let mut answer = |stage, item, how| run.answer(Question { stage, item }, how).unwrap();
+    answer("Triage", 0, How::Well);
+    for item in [0, 1] {
+        answer("GetPeers", item, How::Well);
+        answer("MetaInfo", item, How::Well);
+    }
+    answer("SaveTorrent", 0, How::Otherwise);
+    answer("SaveTorrent", 0, How::Well);
+    let earlier = run.crawler.state();
+    assert!(run.offer_the_next().unwrap());
+    let mut later = run.crawler.state();
+    assert_eq!(earlier["saved"], 1);
+    assert_eq!(later["saved"], 1);
+    assert_eq!(by_name(&later["taken"], "SaveTorrent"), 2);
+    assert_eq!(run.crawler.torrents_asked_about(), 1);
+    assert_eq!(by_name(&later["sent"], "Scrape"), 0);
+
+    run.finish().unwrap();
+    let mut end = run.crawler.state();
+    let passed = run.crawler.snapshot().persist_torrent.scrape_sent;
+    assert!(passed >= 2);
+    models.check(run).unwrap();
+    assert!(accepts(lean, false, &json!([earlier, later])));
+    assert!(accepts(lean, true, &end));
+
+    later["saved"] = json!(2);
+    assert!(
+        !accepts(lean, false, &later),
+        "a pending write counted as saved"
+    );
+    end["saved"] = json!(passed - 1);
+    assert!(
+        !accepts(lean, true, &end),
+        "a handoff without a confirmed save"
+    );
+
+    // Zero could fit this observation alone, but contradicts the preceding one.
+    later["saved"] = json!(0);
+    assert!(accepts(lean, false, &later));
+    assert!(
+        !accepts(lean, false, &json!([earlier, later])),
+        "a confirmed save disappeared"
+    );
+}
+
 #[test]
 #[ignore = "needs BITMAGNET_LEAN_FLOW and Spock"]
 fn every_stage_can_account_for_its_inputs() {
@@ -502,4 +553,5 @@ fn every_stage_can_account_for_its_inputs() {
     );
     assert_eq!((report.tests, report.iterations), (64, 64));
     assert!(!report.stopped_by_budget && report.discarded == 0);
+    check_a_confirmed_half(&lean, &models);
 }

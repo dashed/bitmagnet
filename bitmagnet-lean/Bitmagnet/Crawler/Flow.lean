@@ -162,6 +162,7 @@ structure Pipeline where
   scrape : Stage
   source : Stage
   direct : Nat
+  saved : Nat
 
 namespace Pipeline
 
@@ -203,6 +204,23 @@ private def extendsStage (a b : Stage) : Bool := decide (
 Check each route into Scrape separately even when their sum grows. -/
 def follows (a b : Pipeline) : Bool :=
   decide (a.direct ≤ b.direct) && (a.stages.zipWith extendsStage b.stages).all id
+
+/-- The progress argument only needs the stage counters. The driver
+also reports the cumulative number of confirmed saves. -/
+def followsWithSaves (a b : Pipeline) : Bool :=
+  a.follows b && decide (a.saved ≤ b.saved)
+
+/-- A confirmed save stays counted through any finite sequence of
+observations, even if its pending handoff is later dropped. -/
+theorem saved_mono (p : Nat → Pipeline) {i j : Nat} (later : i ≤ j)
+    (inOrder : ∀ k, i ≤ k → k < j → (p k).followsWithSaves (p (k+1)) = true) :
+    (p i).saved ≤ (p j).saved := by
+  induction later with
+  | refl => exact Nat.le_refl _
+  | @step k bound ih =>
+    have step := inOrder k bound (Nat.lt_succ_self _)
+    simp only [followsWithSaves, Bool.and_eq_true, decide_eq_true_eq] at step
+    exact Nat.le_trans (ih fun n h hn => inOrder n h (Nat.lt_succ_of_lt hn)) step.2
 
 private theorem ordered (a b : Pipeline) (checked : a.follows b = true) : a.moves ≤ b.moves := by
   simp [follows, stages, extendsStage] at checked
