@@ -36,7 +36,8 @@ func New(p Params) (Result, error) {
 		Flags: []cli.Flag{
 			&cli.UintFlag{
 				Name:  "batchSize",
-				Value: 100,
+				Usage: fmt.Sprintf("Torrents per classifier job (up to %d)", batch.MaxPageSize),
+				Value: batch.MaxPageSize,
 			},
 			&cli.UintFlag{
 				Name:  "chunkSize",
