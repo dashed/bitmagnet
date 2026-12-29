@@ -5,6 +5,9 @@
 use super::*;
 use bitmagnet_dht::DhtTriedInfoHashes;
 
+#[path = "../tests/save_pg/occurrences.rs"]
+mod writes;
+
 type Plan = (usize, bool, usize, usize, usize);
 
 fn offer(
@@ -64,8 +67,10 @@ fn offer(
 fn episode(
     (fresh, flip, release, stop, replies): Plan,
     memory: Option<&DhtTriedInfoHashes>,
+    pg: Option<Writes>,
 ) -> Result<Run, Refusal> {
     let mut setup = Run::setup(false, None);
+    setup.pg = pg;
     if memory.is_none() {
         setup.triage_batch = NonZeroUsize::new(2);
     }
@@ -167,8 +172,8 @@ fn episode(
 }
 
 fn compare_pair(lean: &Definition, models: &Models, plan: Plan) -> Result<Seen, Refusal> {
-    let sampled = episode(plan, Some(&DhtTriedInfoHashes::new(None)))?;
-    let both = episode(plan, None)?;
+    let sampled = episode(plan, Some(&DhtTriedInfoHashes::new(None)), None)?;
+    let both = episode(plan, None, None)?;
     if sampled.lines.len() != both.lines.len() {
         return Err(Refusal::new(
             "an extra occurrence changed the number of steps",

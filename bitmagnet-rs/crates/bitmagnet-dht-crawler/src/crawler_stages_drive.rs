@@ -6,7 +6,8 @@
 //! with the order of its stop. What is not: whoever they ask. A node, a peer or
 //! the database answers when a step says so, and the maintenance is an object
 //! that gives up its two ends of the pipeline when it is stopped. The clock is
-//! tokio's, paused, and only a step moves it.
+//! tokio's, paused, and only a step moves it. The separate PostgreSQL test
+//! releases the actual write on a scripted success, before returning it.
 //!
 //! After each step the stages run until all of them wait. The reply then has
 //! who is being asked about what, taken from those who are asked, and the
@@ -63,6 +64,13 @@ use crate::{
 #[path = "crawler_stages_histories.rs"]
 mod histories;
 
+// Keep the database fixture out of the generated in-memory histories.
+#[test]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+fn a_saved_sighting_outlives_the_stages() {
+    Crawler::check_saved_sightings();
+}
+
 type AnyError = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 /// How long a batch waits for more. The way back gives up after one second.
@@ -81,6 +89,7 @@ const STAGES: [&str; 6] = [
 /// The model's constants, and what is wrong on purpose.
 #[derive(Clone, Debug)]
 struct Setup {
+    pg: Option<Writes>,
     items: usize,
     rescrape: BTreeSet<usize>,
     known: BTreeSet<usize>,
@@ -102,6 +111,7 @@ struct Setup {
 impl Setup {
     fn parse(words: &str) -> Self {
         let mut setup = Self {
+            pg: None,
             items: 0,
             rescrape: BTreeSet::new(),
             known: BTreeSet::new(),
@@ -329,6 +339,7 @@ fn record(events: &SourceEvents, event: SourceEvent) {
 /// The database: what the stages ask it, and what it has.
 #[derive(Clone)]
 struct Database {
+    pg: Option<Writes>,
     items: BTreeMap<Id20, usize>,
     blocked: BTreeSet<usize>,
     /// How many of these triage asked the filter about.
@@ -453,11 +464,31 @@ impl DhtTorrentV2Lookup for Database {
     }
 }
 
+// This fixture runs on a paused runtime. PostgreSQL has its own clock.
+// Only a positive reply releases the batch for the real save. A cut
+// before that reply cancels the request before it reaches PostgreSQL.
+type Writes = (tokio::runtime::Handle, bitmagnet_db::PgPool);
+
+fn wait_for_pg<T: Send>(
+    runtime: &tokio::runtime::Handle,
+    operation: impl std::future::Future<Output = T> + Send,
+) -> T {
+    std::thread::scope(|s| {
+        s.spawn(|| runtime.block_on(operation))
+            .join()
+            .expect("save on the database runtime")
+    })
+}
+
 #[async_trait::async_trait]
 impl DhtBatchWriter<DhtTorrentWrite> for Database {
     async fn write_batch(&self, torrents: &[DhtTorrentWrite]) -> Result<Vec<Id20>, SaveError> {
         let items = torrents.iter().map(|row| self.items[&row.info_hash]);
         self.torrent_writes.write(items.collect(), 3).await?;
+        if let Some((runtime, pool)) = &self.pg {
+            let writer = crate::PgDhtTorrentBatchWriter::new(pool.clone());
+            return wait_for_pg(runtime, writer.write_batch(torrents));
+        }
         Ok(vec![])
     }
 
@@ -481,6 +512,10 @@ impl DhtBatchWriter<DhtSourceWrite> for Database {
             }
         }
         result?;
+        if let Some((runtime, pool)) = &self.pg {
+            let writer = crate::PgDhtSourceBatchWriter::new(pool.clone());
+            return wait_for_pg(runtime, writer.write_batch(rows));
+        }
         Ok(vec![])
     }
 
@@ -581,6 +616,7 @@ impl Crawler {
 
         let items: BTreeMap<_, _> = (0..setup.items).map(|item| (hash(item), item)).collect();
         let database = Database {
+            pg: setup.pg.clone(),
             items: items.clone(),
             blocked: setup.blocked.clone(),
             turned_away: Arc::default(),
