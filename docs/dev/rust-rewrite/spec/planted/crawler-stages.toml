@@ -330,6 +330,16 @@ caught_by = [
 ]
 
 [[bugs]]
+name = "a question that panics counts as a voluntary stop"
+file = "crates/bitmagnet-dht-crawler/src/stage/books.rs"
+edits = [
+  { old = "            Ending::Panicked\n", new = "            Ending::GaveUp\n" },
+]
+caught_by = [
+  { program = "crawler", test = "pipeline_supervisor::crawler_stages_drive::question_end::one_active_question_has_one_ending", message = "the running question ended Panicked left: (0, 1, 0) right: (0, 0, 1)" },
+]
+
+[[bugs]]
 name = "a dropped side effect counts as given up"
 file = "crates/bitmagnet-stage-ledger/src/lib.rs"
 edits = [
