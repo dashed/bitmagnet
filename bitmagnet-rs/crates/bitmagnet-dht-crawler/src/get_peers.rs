@@ -395,8 +395,9 @@ impl DhtGetPeersWorkerCore {
         &mut self,
         time_is_up: impl Future<Output = ()>,
         question: Question<GetPeersResult>,
+        before: BeforeHandOn,
     ) -> DhtGetPeersWorkerExit {
-        self.run(time_is_up, question, Probes::default(), None)
+        self.run(time_is_up, question, Probes::default(), Some(before))
             .await
     }
 
