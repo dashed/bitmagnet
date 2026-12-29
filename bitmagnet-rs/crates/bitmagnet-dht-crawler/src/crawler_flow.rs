@@ -430,6 +430,15 @@ fn compare(lean: &Definition, models: &Models, history: &History) -> Result<Seen
         if !accepts(lean, true, &changed) || accepts(lean, true, &json!([earlier, changed])) {
             return Err(Refusal::new("a saved source changed to a drop", changed));
         }
+        // An unanswered write also leaves at SaveSource. The stage totals
+        // alone cannot tell that the reason for an earlier exit changed.
+        let mut changed = end.clone();
+        let exits = changed["ended"].as_array_mut().unwrap();
+        let lost = exits.iter_mut().find(|p| p[0] == "SourceUnheard").unwrap();
+        lost[1] = json!(lost[1].as_u64().unwrap() + 1);
+        if !accepts(lean, true, &changed) || accepts(lean, true, &json!([earlier, changed])) {
+            return Err(Refusal::new("a saved source became unanswered", changed));
+        }
         let exits = end["ended"].as_array_mut().unwrap();
         let peers = exits.iter_mut().find(|p| p[0] == "NoPeers").unwrap();
         peers[1] = json!(peers[1].as_u64().unwrap() + 1);

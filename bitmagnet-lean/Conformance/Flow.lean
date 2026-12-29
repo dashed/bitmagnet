@@ -17,17 +17,18 @@ private def counts {α : Type} [FromJson α] (state : Json) (key : String)
 /-- One settled observation from the crawler driver, including the independent
 desks of the database, nodes and peers. A saved torrent is still on its way
 to Scrape. The other way there comes straight from Triage. -/
-private def observe (state : Json) : Except String (Option Pipeline) := do
+private def observe (state : Json) : Except String (Option (Pipeline × List Nat)) := do
   let offered : List Nat ← fromJson? (← state.getObjVal? "offered")
   let sent ← counts (α := Nat) state "sent"
   let [inputs, _, metadata, torrents, scrapes, sources] := sent | throw "expected six stages"
   let [fresh, direct, known, blocked] ← counts (α := Nat) state "routed"
     ["New", "Scraped", "Known", "Blocked"] | throw "expected four routes"
-  let [seen, filtered, miss, node, noneFound, info, late, unwanted, refused, lost, skipped,
-       saved, rejected, unheard] ← counts (α := Nat) state "ended"
+  let reasons ← counts (α := Nat) state "ended"
     ["IsKnown", "IsBlocked", "NotLookedUp", "NoNode", "NoPeers", "NoInfo", "OutOfTime",
      "IsBanned", "TorrentRefused", "TorrentUnheard", "NotScraped",
-     "SourceSaved", "SourceRefused", "SourceUnheard"] | throw "expected all exits"
+     "SourceSaved", "SourceRefused", "SourceUnheard"]
+  let [seen, filtered, miss, node, noneFound, info, late, unwanted, refused, lost, skipped,
+       saved, rejected, unheard] := reasons | throw "expected all exits"
   unless inputs == offered.length && known == seen && blocked == filtered do return none
   let passed := [fresh + direct, metadata, torrents, scrapes - direct, sources, 0]
   let ended := [seen + filtered + miss, node + noneFound, info + late + unwanted,
@@ -44,7 +45,7 @@ private def observe (state : Json) : Except String (Option Pipeline) := do
   -- Each saved row in the scripted histories produces one result for Scrape.
   let savedTorrents : Nat ← fromJson? (← state.getObjVal? "saved")
   unless torrent.resultsFit savedTorrents do return none
-  return some ⟨triage, peers, info, torrent, scrape, source, direct, savedTorrents⟩
+  return some (⟨triage, peers, info, torrent, scrape, source, direct, savedTorrents⟩, reasons)
 
 /-- A single observation or a nonempty history. The final read may
 repeat the last step. After a stop no more inputs may arrive. -/
@@ -53,15 +54,15 @@ def answer (line : String) : Except String Bool := do
   let history := match input with
     | .arr xs => xs
     | _ => #[input]
-  let mut previous : Option (Pipeline × Bool) := none
+  let mut previous : Option (Pipeline × List Nat × Bool) := none
   for state in history do
-    let some p ← observe state | return false
+    let some (p, exits) ← observe state | return false
     unless p.valid false do return false
     let stopped : Bool ← fromJson? (← state.getObjVal? "stopped")
-    if let some (q, closed) := previous then
-      unless q.followsWithSaves p do return false
+    if let some (q, before, closed) := previous then
+      unless q.followsWithSaves p && exitsGrow before exits do return false
       if closed && (!stopped || p.triage.received != q.triage.received) then return false
-    previous := some (p, stopped)
+    previous := some (p, exits, stopped)
   let some (last, _) := previous | throw "empty history"
   return !drained || last.valid true
 

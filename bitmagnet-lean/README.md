@@ -131,7 +131,10 @@ Lean checks the settled steps in order. A take, handoff or exit cannot disappear
 The confirmed torrent count cannot decrease, even if a handoff to Scrape is dropped.
 The two routes into Scrape are checked separately. For example, replacing
 a previously saved source with a drop balances the last observation alone.
-It must fail when compared with the earlier one.
+It must fail when compared with the earlier one. The reader also compares all
+fourteen exit counts in order. Reducing the saved source count and adding
+one unanswered write leaves the same total at that stage. The reader
+rejects this change.
 
 Each accepted occurrence costs at most twelve moves, one take and one handoff
 or exit per stage. A direct scrape skips six moves. An early exit skips the
