@@ -86,9 +86,12 @@ at that page boundary, and captures the continuation timestamp after finalizatio
 Zero `BatchSize` or `ChunkSize` is
 rejected fail-closed because every supported producer injects those defaults
 before persistence. A `BatchSize` above 100, which is also the default, counts as
-100: the batch makes more jobs, and no torrent is left out. **Go differs here** and makes
-jobs of any size. A job has ten minutes for all of its torrents, so with 100 there are
-six seconds for each. Migration-backed tests pin chunk overshoot, job order,
+100. Both handlers limit the page before selecting torrents. A parent already
+in the queue can still ask for a larger page. Go's `batch.NewPlanner` and the
+Rust batch handler use the smaller limit for the query, the end of a page and
+the continuation. For example, 101 matching torrents with a requested page
+size of 101 and the default chunk size give two jobs of 100 and 1. This does
+not change classifier jobs that have already been published. Migration-backed tests pin chunk overshoot, job order,
 timestamps, a parent that runs again, a leftover job from an earlier batch, and
 the empty-result no-op. An
 activated production consumer remains deliberately absent, so this milestone

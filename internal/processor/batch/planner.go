@@ -66,7 +66,13 @@ type Planner struct {
 	finalized bool
 }
 
+// MaxPageSize is the largest classifier page this batch planner emits.
+const MaxPageSize = 100
+
 func NewPlanner(message MessageParams) *Planner {
+	// Limit the query, the checked page and any continuation together.
+	// The parent may have been queued with a larger request.
+	message.BatchSize = min(message.BatchSize, MaxPageSize)
 	return &Planner{message: message, max: message.InfoHashGreaterThan}
 }
 
@@ -102,7 +108,7 @@ func (p *Planner) AddPage(infoHashes []protocol.ID) (*JobSpec, error) {
 		// completed successfully and there is no child job to materialize.
 		return nil, nil //nolint:nilnil
 	}
-	if p.message.BatchSize > 0 && len(infoHashes) > int(p.message.BatchSize) {
+	if len(infoHashes) > int(p.message.BatchSize) {
 		return nil, errInvalidPlannerPage
 	}
 	previous := p.max

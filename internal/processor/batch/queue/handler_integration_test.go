@@ -231,3 +231,37 @@ func TestReprocessPageJobs(t *testing.T) {
 		})
 	}
 }
+
+// The command, the saved parent and the batch handler are all real.
+// Read the committed page jobs independently in key order.
+func TestReprocessPageLimit(t *testing.T) {
+	b := newBatches(t, "bitmagnet_batch_pages", 101)
+	command, err := reprocesscmd.New(reprocesscmd.Params{Dao: b.dao, Logger: zap.NewNop().Sugar()})
+	require.NoError(t, err)
+	app := cli.NewApp()
+	app.Commands = []*cli.Command{command.Command}
+	app.Writer, app.ErrWriter = io.Discard, io.Discard
+	ctx := context.Background()
+	require.NoError(t, app.RunContext(ctx, []string{"bitmagnet", "reprocess", "--batchSize", "101", "--apisDisabled"}))
+	parent := b.pending(t, batch.MessageName)
+	var request batch.MessageParams
+	require.NoError(t, json.Unmarshal([]byte(parent.Payload), &request))
+	require.Equal(t, uint(101), request.BatchSize, "the stored request still asks for 101")
+	require.NoError(t, handler.Exec(ctx, b.handler, parent))
+	var jobs []model.QueueJob
+	require.NoError(t, b.db.Raw(`SELECT priority, payload, run_after FROM queue_jobs
+		WHERE queue = 'process_torrent' AND status = 'pending'
+		ORDER BY payload->'InfoHashes'->>0`).Scan(&jobs).Error)
+	require.EqualValues(t, 3, b.count(t, "TRUE"))
+	require.Len(t, jobs, 2)
+	for i, hashes := range [][]string{b.hashes[:100], b.hashes[100:]} {
+		want, err := json.Marshal(map[string]any{
+			"InfoHashes":      hashes,
+			"ClassifierFlags": map[string]bool{"apis_enabled": false},
+		})
+		require.NoError(t, err)
+		require.Equal(t, 4, jobs[i].Priority)
+		require.JSONEq(t, string(want), jobs[i].Payload)
+	}
+	require.False(t, jobs[1].RunAfter.Before(jobs[0].RunAfter))
+}

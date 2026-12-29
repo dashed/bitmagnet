@@ -2,6 +2,7 @@ package batch
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -153,4 +154,61 @@ func TestPlannerRejectsPagesOutsideTheOrderedKeysetContract(t *testing.T) {
 			require.ErrorIs(t, err, errInvalidPlannerPage)
 		})
 	}
+}
+
+// A parent may already be queued with the requested size. Limit the
+// selection itself so the next page starts at the last hash we kept.
+func TestPlannerBoundsEachClassifierJob(t *testing.T) {
+	for _, requested := range []uint{1, 99, 100, 101, ^uint(0)} {
+		t.Run(fmt.Sprint(requested), func(t *testing.T) {
+			limit := requested
+			if limit > 100 {
+				limit = 100
+			}
+			msg := MessageParams{BatchSize: requested, ChunkSize: 1}
+			planner := NewPlanner(msg)
+			require.Equal(t, limit, planner.Selection().Limit)
+			ids := make([]protocol.ID, limit+1)
+			for i := range ids {
+				ids[i] = plannerID(byte(i + 1))
+			}
+			_, err := planner.AddPage(ids)
+			require.ErrorIs(t, err, errInvalidPlannerPage)
+			require.Equal(t, msg.InfoHashGreaterThan, planner.MaxInfoHash())
+
+			page, err := planner.AddPage(ids[:limit])
+			require.NoError(t, err)
+			require.Equal(t, ids[:limit], page.ProcessTorrent.InfoHashes)
+			require.False(t, planner.ShouldQuery())
+			plan, err := planner.Finalize()
+			require.NoError(t, err)
+			require.Len(t, plan.Jobs, 2)
+			continuation := plan.Jobs[1].Continuation
+			require.NotNil(t, continuation)
+			require.Equal(t, limit, continuation.BatchSize)
+			require.Equal(t, ids[limit-1], continuation.InfoHashGreaterThan)
+			next := NewPlanner(*continuation)
+			require.Equal(t, ids[limit-1], next.Selection().AfterExclusive)
+			final, err := next.AddPage(ids[limit:])
+			require.NoError(t, err)
+			require.Equal(t, ids[limit:], final.ProcessTorrent.InfoHashes)
+		})
+	}
+}
+
+// The constructor supplies a page size for an omitted request. A raw
+// zero limit cannot return a nonempty page.
+func TestPlannerDistinguishesTheDefaultFromAZeroLimit(t *testing.T) {
+	job, err := NewQueueJob(MessageParams{})
+	require.NoError(t, err)
+	var params MessageParams
+	require.NoError(t, json.Unmarshal([]byte(job.Payload), &params))
+	require.Equal(t, uint(100), NewPlanner(params).Selection().Limit)
+	require.Equal(t, uint(10000), params.ChunkSize)
+
+	zero := NewPlanner(MessageParams{})
+	require.Zero(t, zero.Selection().Limit)
+	_, err = zero.AddPage([]protocol.ID{plannerID(1)})
+	require.ErrorIs(t, err, errInvalidPlannerPage)
+	require.Zero(t, zero.MaxInfoHash())
 }
