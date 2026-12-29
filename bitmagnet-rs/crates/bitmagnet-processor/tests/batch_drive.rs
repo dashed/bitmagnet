@@ -143,6 +143,8 @@ struct Worker {
     /// Holds the barrier's lock.
     barrier: PgConnection,
     worker: Option<Child>,
+    #[cfg(test)]
+    stop_at_update: Option<std::process::ChildStdout>,
     running: BTreeMap<PageJob, Running>,
     /// For each batch, the version of the torrents when it was requested.
     requested: BTreeMap<String, u64>,
@@ -207,6 +209,8 @@ impl Worker {
             pool,
             barrier,
             worker: None,
+            #[cfg(test)]
+            stop_at_update: None,
             running: BTreeMap::new(),
             requested: BTreeMap::new(),
             read: BTreeMap::new(),
@@ -451,6 +455,10 @@ impl Worker {
     /// Lets the worker go on from the barrier until it has settled.
     async fn settle(&mut self) -> Result<()> {
         let (id, ran_at) = self.claimed_batch_job().await?;
+        #[cfg(test)]
+        if let Some(output) = self.stop_at_update.take() {
+            replay::signal(self, &id, output).await?;
+        }
         self.unlock().await?;
         self.wait_until("the worker did not settle", async |drive| {
             Ok(drive.runs_of(&id).await? != ran_at)
@@ -494,6 +502,11 @@ impl Worker {
         worker.kill()?;
         worker.wait()?;
         self.unlock().await?;
+        self.wait_for_disconnect().await?;
+        lock(&mut self.barrier).await
+    }
+
+    async fn wait_for_disconnect(&self) -> Result<()> {
         self.wait_until("the dead worker's connections stay", async |drive| {
             let left: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM pg_stat_activity \
@@ -504,8 +517,7 @@ impl Worker {
             .await?;
             Ok(left == 0)
         })
-        .await?;
-        lock(&mut self.barrier).await
+        .await
     }
 
     /// A worker claims this job and reads its torrents.
@@ -863,18 +875,24 @@ async fn lock(connection: &mut PgConnection) -> Result<()> {
 }
 
 fn spawn_worker(url: &str) -> Result<Child> {
+    worker_command(url)?
+        .spawn()
+        .context("start the batch worker")
+}
+
+fn worker_command(url: &str) -> Result<Command> {
     let mut dsn = reqwest::Url::parse(url)?;
     dsn.query_pairs_mut()
         .append_pair("application_name", WORKER_NAME);
-    Command::new(env!("CARGO_BIN_EXE_bitmagnet-process-torrent-batch"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_bitmagnet-process-torrent-batch"));
+    command
         .args(["--postgres-dsn", dsn.as_str()])
         .args(["--check-interval-seconds", "1"])
         .stdin(Stdio::null())
         // Spock talks to the driver on stdout.
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .context("start the batch worker")
+        .stderr(Stdio::inherit());
+    Ok(command)
 }
 
 /// The mistakes that the tests in the spec must catch, made in the functions
