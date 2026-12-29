@@ -50,6 +50,87 @@ async fn commit(database: &Database, crawler: &mut Crawler, batch: &[DhtPersistT
     assert_eq!(saved(database, batch).await, batch.len());
 }
 
+/// The two classifier jobs cover the committed inputs in their original order,
+/// even after a try that lost its connection before the commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn the_hundred_and_first_torrent_gets_its_own_job() {
+    in_copy("last_job", async |db| {
+        let batch: Vec<_> = (0..101)
+            .map(|n| {
+                let name = format!("worker-v1-{n}.bin");
+                let mut raw = format!(
+                    "d6:lengthi4096e4:name{}:{name}12:piece lengthi16384e6:pieces20:",
+                    name.len()
+                )
+                .into_bytes();
+                raw.extend_from_slice(&[0x22; 20]);
+                raw.push(b'e');
+                request(&raw)
+            })
+            .collect();
+        let names = hashes(&batch);
+        let mut crawler = Crawler::start(db, "last_job", batch.len()).await;
+        let empty = async || {
+            assert!(db.torrents().await.is_empty());
+            assert!(db.jobs().await.is_empty());
+        };
+        assert_eq!(crawler.save(db, &batch).await, Stop::Commits);
+        empty().await;
+        assert_eq!(crawler.end(db, Fate::RolledBack).await, Stop::Rests);
+        assert_eq!(crawler.counted(), Counted::default());
+        empty().await;
+        assert_eq!(crawler.again(db).await, Stop::Commits);
+        empty().await;
+        assert_eq!(crawler.end(db, Fate::Acknowledged).await, Stop::Ended);
+        let counted = crawler.counted();
+        crawler.kill(db).await;
+
+        assert_eq!(
+            counted,
+            Counted {
+                saved: 101,
+                ..Counted::default()
+            }
+        );
+        let rows = db.torrents().await;
+        assert_eq!(rows.len(), 101, "all the torrents are present");
+        for name in &names {
+            assert_eq!(rows[name].version, 1);
+            // A single file needs no list or summary. It has a source and pieces.
+            assert_eq!(rows[name].parts, [0, 0, 1, 1]);
+        }
+        let jobs = db.jobs().await;
+        assert_eq!(jobs.len(), 2, "one full job and one more");
+        let [first, last] = [&names[..100], &names[100..]].map(|group| {
+            let key = worker::job(group).fingerprint;
+            let job = jobs
+                .iter()
+                .find(|job| job.fingerprint == key)
+                .expect("a job for this group");
+            assert_eq!(job.queue, "process_torrent");
+            assert_eq!(job.status, "pending");
+            assert_eq!(
+                job.row["payload"],
+                serde_json::json!({"InfoHashes": group}),
+                "the original classifier group"
+            );
+            &job.id
+        });
+        let ordered: bool = sqlx::query_scalar(
+            "SELECT a.run_after < b.run_after FROM queue_jobs a, queue_jobs b \
+             WHERE a.id = $1 AND b.id = $2",
+        )
+        .bind(first)
+        .bind(last)
+        .fetch_one(&db.pool)
+        .await
+        .expect("read both jobs");
+        assert!(ordered, "the singleton is due after the hundred");
+    })
+    .await;
+}
+
 /// 250 torrents get three jobs. One of them waits already, and no worker may
 /// take it before the torrents are saved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
