@@ -12,11 +12,11 @@ use futures::stream;
 use serde_json::{json, Value};
 use sqlx::postgres::{PgPoolOptions, PgSslMode};
 use sqlx::PgPool;
-use tokio::time::{sleep, timeout};
+use tokio::time::sleep;
 
 use super::commit_proxy::{CommitProxy, Fate};
 use super::crawler::{hashes, server, torrent, Crawler, Stop};
-use super::database::{Database, Job};
+use super::database::{in_copy, Database, Job};
 use super::worker;
 use trace::{Observation, Trace};
 
@@ -318,27 +318,6 @@ async fn save(db: &Database, first: First) -> Trace {
     assert!(jobs.iter().all(|job| job.status == "processed"));
     trace.saw("Finish", state);
     trace
-}
-
-async fn in_copy<T>(name: &str, run: impl AsyncFnOnce(&Database) -> T) -> T {
-    use std::panic::{resume_unwind, AssertUnwindSafe};
-
-    use futures::FutureExt as _;
-
-    let db = Database::copy(name).await;
-    // Drop an interrupted save and its held requests before closing the pools.
-    let saved = AssertUnwindSafe(async {
-        timeout(Duration::from_secs(60), run(&db))
-            .await
-            .expect("both writers and both claims finish")
-    })
-    .catch_unwind()
-    .await;
-    let dropped = AssertUnwindSafe(db.drop()).catch_unwind().await;
-    // Preserve the original failure even if releasing the copy also failed.
-    let result = saved.unwrap_or_else(|panic| resume_unwind(panic));
-    dropped.unwrap_or_else(|panic| resume_unwind(panic));
-    result
 }
 
 async fn check(name: &str, first: First) {
