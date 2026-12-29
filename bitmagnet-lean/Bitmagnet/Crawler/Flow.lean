@@ -154,6 +154,26 @@ private theorem Stage.budget (s : Stage) (after : Nat) (fits : s.fits false = tr
   simp only [moves, unused, Nat.mul_add, Nat.add_mul]
   omega
 
+/-- The reader checks the names and order of the exit reasons before
+forming the per-stage sums. Keep each count as well as the sum. -/
+def exitsGrow (before after : List Nat) : Bool :=
+  before.isEqv after (fun a b => decide (a ≤ b))
+
+/-- Once an exit is counted, its reason cannot lose a count over any
+finite sequence of accepted observations. -/
+theorem exit_mono (p : Nat → List Nat) {i j : Nat} (later : i ≤ j)
+    (inOrder : ∀ k, i ≤ k → k < j → exitsGrow (p k) (p (k+1)) = true)
+    (reason : Nat) (early : reason < (p i).length) :
+    ∃ late : reason < (p j).length, (p i)[reason] ≤ (p j)[reason] := by
+  induction later with
+  | refl => exact ⟨early, Nat.le_refl _⟩
+  | @step k bound ih =>
+    obtain ⟨prev, le⟩ := ih fun n h hn => inOrder n h (Nat.lt_succ_of_lt hn)
+    have step := inOrder k bound (Nat.lt_succ_self _)
+    unfold exitsGrow at step
+    obtain ⟨same, grows⟩ := (List.isEqv_eq_true_iff_getElem _).mp step
+    exact ⟨same ▸ prev, Nat.le_trans le (of_decide_eq_true (grows reason prev))⟩
+
 structure Pipeline where
   triage : Stage
   peers : Stage
