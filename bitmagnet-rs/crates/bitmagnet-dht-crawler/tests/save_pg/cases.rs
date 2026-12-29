@@ -490,6 +490,138 @@ async fn a_stop_does_not_wait_for_a_try() {
     database.drop().await;
 }
 
+/// An availability check cannot write the batch. An earlier attempt may already have done so.
+/// Stop at the check, or release it and verify an ordinary retry of the same two torrents.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn a_check_after_a_failed_write_keeps_only_prior_doubt() {
+    for unheard in [false, true] {
+        for stop in [true, false] {
+            in_copy("availability", async |db| {
+                check_after_failure(db, unheard, stop).await
+            })
+            .await;
+        }
+    }
+}
+
+async fn check_after_failure(db: &Database, unheard: bool, stop: bool) {
+    db.install_faults().await;
+    let batch = ["a", "b"].map(|name| {
+        let info = format!(
+            "d6:lengthi4096e4:name15:worker-v1-{name}.bin12:piece lengthi16384e6:pieces20:01234567890123456789e"
+        );
+        request(info.as_bytes())
+    });
+    let names = hashes(&batch);
+    let read = async |version: u64| {
+        let rows = db.torrents().await;
+        let jobs = db.jobs().await;
+        if version == 0 {
+            assert!(rows.is_empty() && jobs.is_empty(), "nothing committed");
+            return None;
+        }
+        assert_eq!(rows.len(), 2);
+        for name in &names {
+            assert_eq!(rows[name].version, version, "each committed attempt");
+            assert_eq!(rows[name].parts, [0, 0, 1, 1]);
+        }
+        let [job]: [Job; 1] = jobs.try_into().expect("one waiting job");
+        assert_eq!(job.queue, "process_torrent");
+        assert_eq!(job.status, "pending");
+        assert_eq!(job.fingerprint, worker::job(&names).fingerprint);
+        assert_eq!(job.row["payload"], serde_json::json!({"InfoHashes": names}));
+        Some(job)
+    };
+    let mut crawler = Crawler::start(db, "probe", batch.len()).await;
+    crawler.take_before_first_write(db, &batch).await;
+    if unheard {
+        assert_eq!(crawler.again(db).await, Stop::Commits);
+        assert_eq!(crawler.end(db, Fate::ReplyLost).await, Stop::Rests);
+    }
+    let version = u64::from(unheard);
+    let prior = read(version).await;
+    let name = crawler.name.clone();
+    // Fail the first insert, before its trigger reads test_stuck. The check reads it next.
+    db.set_fault(&name, "torrents", "40003").await;
+    let mut gate = db.pool.begin().await.expect("hold the check");
+    sqlx::query("LOCK TABLE test_stuck IN ACCESS EXCLUSIVE MODE NOWAIT")
+        .execute(&mut *gate)
+        .await
+        .expect("hold test_stuck");
+    let owner: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await
+        .expect("lock owner");
+    let waiting = async {
+        loop {
+            let found: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM pg_stat_activity \
+                 WHERE datname = current_database() AND application_name = $1 \
+                 AND position('pg_logical_emit_message(' IN query) > 0 \
+                 AND $2 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(&name)
+            .bind(owner)
+            .fetch_one(&db.pool)
+            .await
+            .expect("observe the check");
+            if found {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    let stopped = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            () = waiting => (),
+            next = crawler.again(db) => panic!("expected an availability check, got {next:?}"),
+        }
+        assert_eq!(crawler.counted(), Counted::default());
+        assert_eq!(read(version).await, prior);
+        db.clear_fault(&name).await;
+        if stop {
+            Some(crawler.stop().await.0)
+        } else {
+            None
+        }
+    })
+    .await;
+    gate.rollback().await.expect("release the check");
+    if let Some(exit) = stopped.expect("reach the check before its deadline") {
+        db.no_transaction_of(&name).await;
+        assert_eq!(crawler.counted(), Counted::default());
+        assert_eq!(read(version).await, prior);
+        let unsure = if unheard { 2 } else { 0 };
+        assert_eq!(
+            exit,
+            DhtPersistTorrentWorkerExit::Shutdown {
+                queued_dropped: 0,
+                preplan_dropped: 2 - unsure,
+                write_abandoned: unsure,
+                scrape_abandoned: 0,
+            }
+        );
+    } else {
+        assert_eq!(crawler.go_on(db).await, Stop::Rests);
+        assert_eq!(crawler.again(db).await, Stop::Commits);
+        assert_eq!(read(version).await, prior);
+        assert_eq!(crawler.end(db, Fate::Acknowledged).await, Stop::Ended);
+        assert_eq!(
+            crawler.counted(),
+            Counted {
+                saved: 2,
+                ..Counted::default()
+            }
+        );
+        crawler.kill(db).await;
+        let current = read(version + 1).await;
+        if unheard {
+            assert_eq!(current, prior, "the waiting job covers both writes");
+        }
+    }
+}
+
 /// One torrent of five takes longer than a try may. PostgreSQL's own limit ends it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]

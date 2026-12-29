@@ -1811,6 +1811,7 @@ test save_pg::blocked::the_writer_names_exactly_the_torrents_left_out  ok
 test save_pg::blocked::what_is_blocked_after_a_commit_without_a_reply_is_gone  ok
 test save_pg::blocked::what_is_blocked_while_its_batch_waits_is_left_out  ok
 test save_pg::cases::a_batch_in_doubt_is_halved  ok
+test save_pg::cases::a_check_after_a_failed_write_keeps_only_prior_doubt  ok
 test save_pg::cases::a_commit_without_a_reply_costs_nothing  ok
 test save_pg::cases::a_job_that_read_the_first_save_does_not_cover_its_retry  ok
 test save_pg::cases::a_job_that_runs_gets_a_copy  ok
