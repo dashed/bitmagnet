@@ -6,8 +6,8 @@
 //! with the order of its stop. What is not: whoever they ask. A node, a peer or
 //! the database answers when a step says so, and the maintenance is an object
 //! that gives up its two ends of the pipeline when it is stopped. The clock is
-//! tokio's, paused, and only a step moves it. The separate PostgreSQL test
-//! releases the actual write on a scripted success, before returning it.
+//! tokio's, paused, and only a step moves it. The PostgreSQL tests release
+//! each actual write through the same gate. Its reply can still be lost.
 //!
 //! After each step the stages run until all of them wait. The reply then has
 //! who is being asked about what, taken from those who are asked, and the
@@ -69,6 +69,12 @@ mod histories;
 #[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
 fn a_saved_sighting_outlives_the_stages() {
     Crawler::check_saved_sightings();
+}
+
+#[test]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+fn only_an_answered_commit_releases_the_scrape() {
+    Crawler::check_replies();
 }
 
 type AnyError = Box<dyn std::error::Error + Send + Sync + 'static>;
