@@ -99,8 +99,9 @@ fn one_commit(before: &[Value], after: &[Value], tables: &[&str]) {
 }
 
 /// Only the named torrents, in one job with the corresponding fingerprint.
-fn job(torrents: [u64; 3]) -> Value {
-    let payload = json!({ "InfoHashes": torrents.map(|n| format!("{n:040x}")) });
+fn job<const N: usize>(torrents: [u64; N]) -> Value {
+    let hashes = torrents.map(|n| format!("{n:040x}"));
+    let payload = json!({ "InfoHashes": hashes.as_slice() });
     json!({
         "queue": "process_torrent",
         "status": "pending",
@@ -340,6 +341,127 @@ async fn without_a_job_only_the_unchanged_line_is_saved() {
         (complete(4), vec![])
     );
     assert_eq!(everything(&database).await, after);
+    database.drop().await;
+}
+
+/// A source date alone can change the input to classification. A worker holding
+/// a retry might have read the earlier date already.
+#[tokio::test]
+#[ignore = "requires BITMAGNET_IMPORTER_TEST_DATABASE_URL"]
+async fn a_changed_date_needs_a_job_that_waits() {
+    let database = Database::copy("date").await;
+    let date = |year| format!("{year}-01-02T03:04:05");
+    let file = |year| line(1, &json!({ "publishedAt": date(year) + "Z" }));
+    let save = async |year| {
+        assert_eq!(
+            load(&database, settings(), &file(year)).await,
+            (complete(1), vec![]),
+            "save the date in {year}"
+        );
+        let rows = database
+            .rows(
+                "SELECT encode(info_hash, 'hex') AS hash, source, published_at AT TIME ZONE 'UTC' AS date \
+                 FROM torrents_torrent_sources",
+            )
+            .await;
+        assert_eq!(
+            rows,
+            [json!({
+                "hash": format!("{:040x}", 1),
+                "source": "test",
+                "date": date(year)
+            })]
+        );
+    };
+    save(2020).await;
+    assert_eq!(jobs(&database).await, [job([1])]);
+
+    // Refuse only a job actually added, not an insert that finds a waiting job.
+    database
+        .run(
+            "CREATE TRIGGER refuse_jobs AFTER INSERT ON queue_jobs \
+             FOR EACH ROW EXECUTE FUNCTION public.test_refuse()",
+        )
+        .await;
+    let keep_waiting_job = async |year| {
+        let before = everything(&database).await;
+        save(year).await;
+        let after = everything(&database).await;
+        assert_eq!(after.len(), before.len());
+        for row in before
+            .iter()
+            .filter(|row| row["in_table"] != "torrents_torrent_sources")
+        {
+            assert!(after.contains(row), "keep the waiting job and its tries");
+        }
+    };
+    keep_waiting_job(2021).await;
+    database
+        .run(
+            "UPDATE queue_jobs SET status = 'retry', retries = 2, max_retries = 2, \
+             priority = 10, run_after = now() + interval '6 hours'",
+        )
+        .await;
+    keep_waiting_job(2022).await;
+
+    let hold = async || {
+        let mut held = database.pool.begin().await.expect("begin");
+        sqlx::query("SELECT FROM queue_jobs WHERE status = 'retry' FOR UPDATE")
+            .fetch_one(&mut *held)
+            .await
+            .expect("hold the retry");
+        held
+    };
+    let before = everything(&database).await;
+    let held = hold().await;
+    save(2022).await;
+    assert_eq!(
+        everything(&database).await,
+        before,
+        "the same date needs no job"
+    );
+    let public = Settings {
+        show_database_errors: false,
+        ..settings()
+    };
+    let (answer, said) = load(&database, public, &file(2023)).await;
+    assert_eq!(
+        answer,
+        Verdict {
+            refused: 1,
+            ..complete(0)
+        },
+        "a held retry cannot cover a new date"
+    );
+    assert_eq!(said, ["line 1 refused: the database refused the line"]);
+    assert_eq!(
+        everything(&database).await,
+        before,
+        "roll back the date too"
+    );
+    held.rollback()
+        .await
+        .expect("release before dropping the trigger");
+
+    database.run("DROP TRIGGER refuse_jobs ON queue_jobs").await;
+    let held = hold().await;
+    save(2023).await;
+    let after = everything(&database).await;
+    assert_eq!(after.len(), before.len() + 1);
+    one_commit(&before, &after, &["queue_jobs", "torrents_torrent_sources"]);
+    let old = before
+        .iter()
+        .find(|row| row["in_table"] == "queue_jobs")
+        .expect("the retry");
+    assert!(after.contains(old), "leave the original retry alone");
+    let mut copy = job([1]);
+    let second = format!("{}#2", copy["payload"]);
+    copy["fingerprint"] = json!(bitmagnet_queue::fingerprint("process_torrent", &second));
+    assert!(
+        jobs(&database).await.contains(&copy),
+        "a waiting copy for this torrent"
+    );
+    held.rollback().await.expect("let go of the retry");
     database.drop().await;
 }
 
