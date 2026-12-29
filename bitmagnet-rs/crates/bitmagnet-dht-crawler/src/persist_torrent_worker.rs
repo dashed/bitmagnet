@@ -1469,6 +1469,43 @@ mod tests {
         );
     }
 
+    /// Both orders have the same totals. Only the successful batch owes
+    /// a scrape for its request without a row.
+    #[tokio::test(start_paused = true)]
+    async fn each_batch_releases_only_its_own_scrapes() {
+        let mut requests = [1, 2, 3, 4].map(v1_request);
+        requests[0].info_hash = Id20::ZERO;
+        requests[3].info_hash = Id20::from([3; 20]);
+        for (answers, pair) in [
+            ([Gives(()), Fails("no")], [0, 1]),
+            ([Fails("no"), Gives(())], [2, 3]),
+        ] {
+            let database = Database::new([], answers);
+            let end = run(&database, requests.to_vec(), 2, Some(4)).await;
+            assert_eq!(end.exit, DhtPersistTorrentWorkerExit::InputClosed);
+            assert_eq!(
+                database.written(),
+                [vec![requests[1].info_hash], vec![requests[2].info_hash]]
+            );
+            assert_eq!(end.scrapes, pair.map(|i| requests[i].info_hash));
+            assert_eq!(end.suppliers, pair.map(|i| requests[i].source_node_addr));
+            assert_eq!(
+                end.stats,
+                DhtPersistTorrentWorkerStats {
+                    dequeued: 4,
+                    planner_projection_failed: 2,
+                    projected_persisted: 1,
+                    writer_rejected_projected: 1,
+                    writer_calls: 2,
+                    writer_successes: 1,
+                    writer_rejections: 1,
+                    scrape_sent: 2,
+                    ..DhtPersistTorrentWorkerStats::default()
+                }
+            );
+        }
+    }
+
     /// As in Go: such a torrent may be in the database, and then its scrape is of use.
     #[tokio::test(start_paused = true)]
     async fn a_batch_without_a_usable_torrent_is_written_and_scraped() {
