@@ -1,5 +1,6 @@
 module
 public import SaveTries.Proof.Histories
+public import SaveTries.Proof.Parts
 public import SaveTries.Proof.Pending
 public import SaveTries.Proof.Receipts
 /-!
@@ -27,6 +28,21 @@ private theorem known (hm : many.val = items.length) (h : write items many twice
 theorem nothing_panics (items : List α) (many : U64) (hm : many.val = items.length) (twice : Bool)
     (tries : List Try) : ∃ w, write items many twice tries = ok w :=
   let ⟨w, e, _⟩ := comes_back (write_spec items many hm twice tries); ⟨w, e⟩
+
+/-- Count a split as replacing one part by two, a completion as consuming one,
+and a retry as keeping the same part. The count includes parts still waiting,
+even when the reply stream ends before the first write. -/
+theorem the_parts_balance (hm : many.val = items.length) (h : write items many twice tries = ok w) :
+    Parts.waiting w = (Batch.run twice items tries).parts.map (·.items) ∧
+    ∃ (t : Trying) (ns : List Next), Trying.new many twice = ok t ∧
+      Parts.choices { current := items, trying := some t } tries = some ns ∧
+      ns.length = w.log.length ∧
+      1 + ns.countP Parts.halves = (Parts.waiting w).length + ns.countP Parts.finishes := by
+  refine ⟨Parts.ordered (known hm h), ?_⟩
+  unfold write at h
+  obtain ⟨t, ht, h⟩ := bind_ok h
+  obtain ⟨ns, hs, bal, len⟩ := Parts.balance h
+  exact ⟨t, ns, ht, hs, by simpa using len, by simpa [Parts.waiting] using bal⟩
 
 /-- **The code does what the rule says.** The rule is in `Spec.lean`, with every item and every try by itself. -/
 theorem it_follows_the_rule (hm : many.val = items.length) (h : write items many twice tries = ok w) :
@@ -87,6 +103,58 @@ theorem only_confirmed_items {items : List Nat} (replies : List Receipts.Reply)
     ∀ i, i ∈ Receipts.eligible out ↔ Receipts.hasReply twice (Receipts.init items) replies i :=
   Receipts.match_progress twice items replies bitmagnet_save_tries.End.means w.ended w.current w.open
     (it_follows_the_rule hm h).1 (each_item_is_there_once hm h).1
+
+private theorem waiting_items (hm : many.val = items.length) (h : write items many twice tries = ok w) :
+    w.current ++ w.open.flatten = (Batch.run twice items tries).parts.flatMap (·.items) := by
+  have s := known hm h
+  have eq := (each_item_is_there_once hm h).1
+  have kept := Batch.keeps_each_item (α := α) twice items tries
+  simp only at kept
+  rw [← s.ended, List.map_map] at kept
+  rw [List.append_assoc] at eq
+  exact List.append_cancel_left (eq.trans kept.symm)
+
+/-- Each position still waiting in the current part or a deferred sibling
+lies below the pending width exactly when a try containing its item lost
+its reply. The width counts items still held, and the log is the caller's.
+This does not establish whether an unanswered attempt committed. -/
+theorem the_pending_prefix_is_exact (hm : many.val = items.length) (once : items.Nodup)
+    (h : write items many twice tries = ok w) :
+    let k := Bitmagnet.SaveTries.Pending.width twice (Batch.new items) 0 tries
+    let pending := w.current ++ w.open.flatten
+    k ≤ pending.length ∧ ∀ i x, pending[i]? = some x →
+      (i < k ↔ ∃ e ∈ w.log, x ∈ e.1 ∧ e.2.answer = .unknown) := by
+  have s := known hm h
+  rw [waiting_items hm h]
+  exact Bitmagnet.SaveTries.Pending.positions (ts := tries) (twice := twice) once s.told
+
+/-- Reading the live Rust cells gives the length and flag of each waiting
+part, even an empty one. Expand these to one flag per waiting item. For any input the true flags form exactly the pending
+prefix. With distinct inputs the caller's log also identifies the tries
+that put each of these items in doubt. -/
+theorem the_retry_stack_marks_each_position (hm : many.val = items.length)
+    (h : write items many twice tries = ok w) :
+    let remaining := w.current ++ w.open.flatten
+    let flags := Stack.marks (Stack.live w.trying)
+    let k := Bitmagnet.SaveTries.Pending.width twice (Batch.new items) 0 tries
+    Stack.live w.trying = (Batch.run twice items tries).parts.map (fun p => (p.items.length, p.maybeSaved)) ∧
+    (Stack.live w.trying).map Prod.fst = (Parts.waiting w).map List.length ∧
+    flags.length = remaining.length ∧
+    (∀ i : Nat, flags[i]? = some true ↔ i < k) ∧
+    (items.Nodup → ∀ (i : Nat) (x : α), remaining[i]? = some x →
+      (flags[i]? = some true ↔ ∃ e ∈ w.log, x ∈ e.1 ∧ e.2.answer = .unknown)) := by
+  have s := known hm h
+  obtain ⟨sizes, bits⟩ := Stack.represents s
+  have fit (i : Nat) := Bitmagnet.SaveTries.Pending.agrees twice items tries i
+  refine ⟨Stack.cells s, by rw [Parts.ordered s, List.map_map]; exact sizes, ?_, ?_, ?_⟩
+  · rw [bits, waiting_items hm h]
+    exact Bitmagnet.SaveTries.Pending.length_flags _
+  · intro i
+    rw [bits]
+    exact fit i
+  · intro once i x atItem
+    rw [bits]
+    exact (fit i).trans ((the_pending_prefix_is_exact hm once h).2 i x atItem)
 
 /-- A nonzero pending prefix means exactly that some unfinished item was in a try with a lost reply.
 The width is the caller's arithmetic in Lean. The log and the ended items come from the translated decisions. -/

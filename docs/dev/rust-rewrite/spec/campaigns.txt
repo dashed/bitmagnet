@@ -2721,6 +2721,9 @@ proof bitmagnet_save_tries.nothing_panics                        Classical.choic
 proof bitmagnet_save_tries.one_refused_item_costs_no_other       Classical.choice, Quot.sound, propext
 proof bitmagnet_save_tries.only_confirmed_items                  Classical.choice, Quot.sound, propext
 proof bitmagnet_save_tries.the_log_has_every_try                 Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.the_parts_balance                     Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.the_pending_prefix_is_exact           Classical.choice, Quot.sound, propext
+proof bitmagnet_save_tries.the_retry_stack_marks_each_position   Classical.choice, Quot.sound, propext
 proof bitmagnet_save_tries.what_it_says_agrees_with_the_answers  Classical.choice, Quot.sound, propext
 proof bitmagnet_save_tries.what_it_says_is_true                  Classical.choice, Quot.sound, propext
 proof bitmagnet_save_tries.what_no_try_saves_is_given_up         Classical.choice, Quot.sound, propext
