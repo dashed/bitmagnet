@@ -258,8 +258,12 @@ impl Scrapes {
     /// Those that the batch has no row for go with the first part of it that is saved. As in Go: they may
     /// be in the database all the same.
     pub(crate) fn of(&mut self, saved: &Saved) -> Vec<DhtInfoHashTriageRequest> {
+        self.release(|key| saved.has(key))
+    }
+
+    fn release(&mut self, confirmed: impl Fn(&Id20) -> bool) -> Vec<DhtInfoHashTriageRequest> {
         self.0
-            .extract_if(.., |it| !it.is_planned || saved.has(&it.request.info_hash))
+            .extract_if(.., |it| !it.is_planned || confirmed(&it.request.info_hash))
             .map(|it| it.request)
             .collect()
     }
@@ -513,6 +517,9 @@ fn file_summary(size: u64, files: &[BlobFile]) -> DhtTorrentFileSummaryWrite {
         compressed_bytes: None,
     }
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 #[path = "persist_torrent_cost.rs"]
