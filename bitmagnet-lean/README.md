@@ -150,10 +150,19 @@ reported drops and uncertain writes. A successful drain needs the crawler's
 separate exit checks. Moving one saved source to an earlier stage's exit count
 keeps the total unchanged and must still fail.
 
-These are occurrence counts under the driver's routing projection. Spock also
-checks individual routes. The tests use a paused clock, scripted replies and
-a bounded drain. The proof leaves hash identity, scheduling and database commits
-to other checks.
+The counts alone leave identity open. In 18 fixed scripts the driver also
+sends the original offer to [the single-item check](Bitmagnet/Crawler/Single.lean).
+After the empty initial reading, every occupied stage in these scripts has
+a visible question. Lean proves that an accepted history has one question
+for that item or one counted reason, drop or uncertain write. A drain needs
+the second outcome. Its slot cannot change. The same progress assumption
+as above gives eventual completion. Each visible row in the two simulated
+tables must carry the offered label.
+
+The scripts exercise all fourteen named exits. Spock checks the route and
+replies. The worker tests use a paused clock, scripted replies and a bounded
+drain. The single-item proof assumes faithful observations. It does not cover
+hidden work, concurrent offers, row completeness or database commits.
 
 From the repository root, run
 

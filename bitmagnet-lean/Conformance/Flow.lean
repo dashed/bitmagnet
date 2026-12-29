@@ -1,8 +1,9 @@
-import Bitmagnet.Crawler.Flow
+import Bitmagnet.Crawler.Single
 import Lean.Data.Json
 
 open Lean (Json FromJson fromJson?)
 open Bitmagnet.Crawler.Flow
+open Bitmagnet.Crawler.Single (View)
 
 namespace Conformance.Flow
 
@@ -17,7 +18,7 @@ private def counts {α : Type} [FromJson α] (state : Json) (key : String)
 /-- One settled observation from the crawler driver, including the independent
 desks of the database, nodes and peers. A saved torrent is still on its way
 to Scrape. The other way there comes straight from Triage. -/
-private def observe (state : Json) : Except String (Option (Pipeline × List Nat)) := do
+private def observe (state : Json) (single : Bool) : Except String (Option (View × List Nat)) := do
   let offered : List Nat ← fromJson? (← state.getObjVal? "offered")
   let sent ← counts (α := Nat) state "sent"
   let [inputs, _, metadata, torrents, scrapes, sources] := sent | throw "expected six stages"
@@ -31,8 +32,9 @@ private def observe (state : Json) : Except String (Option (Pipeline × List Nat
        saved, rejected, unheard] := reasons | throw "expected all exits"
   unless inputs == offered.length && known == seen && blocked == filtered do return none
   let passed := [fresh + direct, metadata, torrents, scrapes - direct, sources, 0]
-  let ended := [seen + filtered + miss, node + noneFound, info + late + unwanted,
-    refused + lost, skipped, saved + rejected + unheard]
+  let groups := [[seen, filtered, miss], [node, noneFound], [info, late, unwanted],
+    [refused, lost], [skipped], [saved, rejected, unheard]]
+  let ended := groups.map List.sum
   let taken ← counts (α := Nat) state "taken"
   let dropped ← counts (α := Nat) state "dropped"
   let unsure ← counts (α := Nat) state "unsure"
@@ -45,18 +47,33 @@ private def observe (state : Json) : Except String (Option (Pipeline × List Nat
   -- Each saved row in the scripted histories produces one result for Scrape.
   let savedTorrents : Nat ← fromJson? (← state.getObjVal? "saved")
   unless torrent.resultsFit savedTorrents do return none
-  return some (⟨triage, peers, info, torrent, scrape, source, direct, savedTorrents⟩, reasons)
+  let p : Pipeline := ⟨triage, peers, info, torrent, scrape, source, direct, savedTorrents⟩
+  let causes := groups.zipWith (fun group s => group ++ [s.dropped, s.unsure]) p.stages
+  let rows ← if single then do
+    let torrents : List Nat ← fromJson? (← state.getObjVal? "torrents")
+    let sources : List Nat ← fromJson? (← state.getObjVal? "sources")
+    pure [torrents, sources]
+  else pure []
+  return some (⟨p, offered, asks, causes, rows⟩, reasons)
 
 /-- A single observation or a nonempty history. The final read may
-repeat the last step. After a stop no more inputs may arrive. -/
+repeat the last step. After a stop no more inputs may arrive. For a single item,
+the script puts its original offer before the drain flag. -/
 def answer (line : String) : Except String Bool := do
-  let (drained, input) : Bool × Json ← fromJson? (← Json.parse line)
+  let (key, drained, input) : Option Nat × Bool × Json ←
+    match (← (← Json.parse line).getArr?).toList with
+      | [drain, states] => pure (none, ← drain.getBool?, states)
+      | [item, drain, states] => pure (some (← item.getNat?), ← drain.getBool?, states)
+      | _ => throw "expected a drain flag and observations, optionally preceded by an item"
   let history := match input with
     | .arr xs => xs
     | _ => #[input]
   let mut previous : Option (Pipeline × List Nat × Bool) := none
+  let mut views := []
   for state in history do
-    let some (p, exits) ← observe state | return false
+    let some (v, exits) ← observe state key.isSome | return false
+    if key.isSome then views := v :: views
+    let p := v.p
     unless p.valid false do return false
     let stopped : Bool ← fromJson? (← state.getObjVal? "stopped")
     if let some (q, before, closed) := previous then
@@ -64,6 +81,9 @@ def answer (line : String) : Except String Bool := do
       if closed && (!stopped || p.triage.received != q.triage.received) then return false
     previous := some (p, exits, stopped)
   let some (last, _) := previous | throw "empty history"
+  if let some item := key then
+    let initial :: later := views.reverse | throw "no initial reading"
+    return initial.offered.isEmpty && initial.valid false && View.history item drained later
   return !drained || last.valid true
 
 end Conformance.Flow

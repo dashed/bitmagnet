@@ -539,6 +539,37 @@ fn check_a_confirmed_half(lean: &Definition, models: &Models) {
     );
 }
 
+/// The expected label comes from the command, independently of the observations.
+fn one(lean: &Definition, item: usize, drained: bool, states: &[Value]) -> bool {
+    lean.ask(&json!([item, drained, states]))
+        .as_bool()
+        .expect("an accounting verdict for one offer")
+}
+
+/// Each step in this script moves the item to the next desk. Change just
+/// one visible label at a time without touching any of the counts.
+fn check_changes(lean: &Definition, item: usize, states: &[Value]) {
+    let other = 4;
+    assert!(!one(lean, other, true, states));
+    let waiting = &states[..2];
+    assert!(one(lean, item, false, waiting));
+    assert!(!one(lean, item, true, waiting));
+    for (i, stage) in STAGES.into_iter().enumerate() {
+        let mut changed = states.to_vec();
+        let pending = &mut changed[i + 1]["asks"][i];
+        assert_eq!(*pending, json!([stage, [item]]));
+        pending[1] = json!([other]);
+        assert!(!one(lean, item, true, &changed), "{stage} changed item");
+    }
+    for table in ["torrents", "sources"] {
+        let mut changed = states.to_vec();
+        let rows = &mut changed.last_mut().unwrap()[table];
+        assert_eq!(*rows, json!([item]));
+        *rows = json!([other]);
+        assert!(!one(lean, item, true, &changed), "{table} changed item");
+    }
+}
+
 /// A lost reply stands for three attempts in the scripted database.
 /// The settled steps show only one request. Check each call at the writer.
 fn check_one_offer(lean: &Definition, models: &Models) {
@@ -566,7 +597,11 @@ fn check_one_offer(lean: &Definition, models: &Models) {
             run.finish().unwrap();
             let end = run.crawler.state();
             assert_eq!(by_name(&end["ended"], reason), 1);
-            assert!(accepts(lean, true, &Value::Array(readings(&run, &end))));
+            let states = readings(&run, &end);
+            assert!(one(lean, item, true, &states));
+            if item == 1 && answer == Well {
+                check_changes(lean, item, &states);
+            }
             models.check(run).unwrap();
             let calls = attempts.lock().unwrap().take().unwrap();
             assert_eq!(
@@ -604,7 +639,7 @@ fn check_get_peers(lean: &Definition, models: &Models) {
         assert_eq!(end["offered"], json!([0]));
         assert_eq!(by_name(&end["ended"], reason), 1);
         sources(&events, &run.crawler).unwrap();
-        assert!(accepts(lean, true, &Value::Array(readings(&run, &end))));
+        assert!(one(lean, 0, true, &readings(&run, &end)));
         let books = run.crawler.stats.get_peers.endings();
         let meta = run.crawler.stats.request_meta_info.snapshot();
         models.check(run).unwrap();
@@ -671,7 +706,7 @@ fn check_other_exits(lean: &Definition, models: &Models) {
         assert_eq!(end["offered"], json!([item]));
         let events = events.lock().unwrap().take().unwrap();
         sources(&events, &run.crawler).unwrap();
-        assert!(accepts(lean, true, &Value::Array(readings(&run, &end))));
+        assert!(one(lean, item, true, &readings(&run, &end)));
         models.check(run).unwrap();
         assert_eq!(ended, 1, "the only offer should end as {reason}");
     }
@@ -706,6 +741,13 @@ fn every_stage_can_account_for_its_inputs() {
     assert_eq!((report.tests, report.iterations), (64, 64));
     assert!(!report.stopped_by_budget && report.discarded == 0);
     check_a_confirmed_half(&lean, &models);
+}
+
+#[test]
+#[ignore = "needs BITMAGNET_LEAN_FLOW and Spock"]
+fn one_offer_keeps_its_label() {
+    let lean = Definition::start("BITMAGNET_LEAN_FLOW");
+    let models = Models::open();
     check_one_offer(&lean, &models);
     check_get_peers(&lean, &models);
     check_other_exits(&lean, &models);
