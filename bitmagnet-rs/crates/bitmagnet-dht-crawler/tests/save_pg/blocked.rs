@@ -494,6 +494,80 @@ async fn what_is_blocked_after_a_commit_without_a_reply_is_gone() -> Result<()> 
     Ok(())
 }
 
+/// A refusal is certain. When the connection breaks, the same answer must cover both outcomes.
+#[tokio::test]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn a_deletion_distinguishes_a_refusal_from_a_lost_reply() -> Result<()> {
+    in_copy("deletion_replies", deletion_replies).await
+}
+
+async fn deletion_replies(database: &Database) -> Result<()> {
+    let keys = ["first", "missing", "last"].map(hash_of);
+    let [first, missing, last] = keys;
+    let batch = [first, last].map(with_one_file);
+    let writer = PgDhtTorrentBatchWriter::new(database.crawler_pool.clone());
+    assert!(writer.write_batch(&batch).await?.is_empty());
+    let mut rows = database.torrents().await;
+    assert_eq!(rows.len(), 2);
+    assert!(rows.contains_key(&hex(first)) && rows.contains_key(&hex(last)));
+    let jobs = database.jobs().await;
+    assert_eq!(jobs.len(), 1);
+    assert!(jobs[0].is_active());
+    assert_eq!(jobs[0].queue, "process_torrent");
+
+    // The proxy can cut the connection. For an explicit refusal, ask PostgreSQL itself.
+    database.refuse_commits().await;
+    sqlx::raw_sql(
+        "CREATE CONSTRAINT TRIGGER refuse_deletion AFTER DELETE ON public.torrents \
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.test_refuse()",
+    )
+    .execute(&database.pool)
+    .await?;
+    let request = [first, missing].map(model_hash);
+    let answer = delete_and_block(&database.crawler_pool, Doomed::AskedFor(&request)).await;
+    assert!(
+        matches!(answer, Err(BlockError::Commit(source))
+            if source.as_database_error().and_then(|error| error.code()).as_deref() == Some("23514")),
+        "PostgreSQL refused the commit"
+    );
+    assert_eq!(database.torrents().await, rows);
+    assert_eq!(database.jobs().await, jobs);
+    assert!(blocked(database, &keys).await?.is_empty());
+    sqlx::raw_sql("DROP TRIGGER refuse_deletion ON public.torrents")
+        .execute(&database.pool)
+        .await?;
+
+    let two = &keys[..2];
+    let all = keys.as_slice();
+    for (fate, asked, marked) in [
+        (Fate::RolledBack, two, &[][..]),
+        (Fate::ReplyLost, two, two),
+        (Fate::Acknowledged, all, all),
+    ] {
+        let mut call = deletion(database, "deleting", asked, Rules::default()).await?;
+        assert!(call.is_before(BEGINS));
+        call.goes_on().await?;
+        assert!(matches!(call.at, At::Commit(_)));
+        call.goes_on_with(fate).await?;
+        if fate == Fate::Acknowledged {
+            assert!(matches!(call.end(), Some(Ok(()))));
+        } else {
+            assert!(matches!(
+                call.end(),
+                Some(Err(BlockError::UnknownCommit(_)))
+            ));
+        }
+        call.kill(database).await;
+        for key in marked {
+            rows.remove(&hex(*key));
+        }
+        assert_eq!(database.torrents().await, rows);
+        assert_eq!(database.jobs().await, jobs);
+        assert_eq!(blocked(database, &keys).await?, marked);
+    }
+    Ok(())
+}
+
 /// Each time, another of its torrents is saved after it has deleted those that were there. Whatever their
 /// order is, a later deletion finds them all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

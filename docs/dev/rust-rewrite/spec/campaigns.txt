@@ -1804,6 +1804,7 @@ test save_pg::blocked::a_second_mark_waits_for_current_rows_and_filter  ok
 test save_pg::two_names::a_second_mark_preserves_a_row_saved_after_the_lookup  ok
 test save_pg::blocked::a_deletion_finds_what_was_not_committed_when_it_came  ok
 test save_pg::blocked::a_deletion_that_gives_up_has_done_nothing  ok
+test save_pg::blocked::a_deletion_distinguishes_a_refusal_from_a_lost_reply  ok
 test save_pg::blocked::a_save_waits_for_a_deletion_that_has_the_filter  ok
 test save_pg::blocked::drive  ok
 test save_pg::blocked::the_first_attempt_sees_a_block_that_arrived_before_it_began  ok
@@ -1904,6 +1905,7 @@ test bounded_pg::too_much_work_is_told_from_a_lock_and_from_silence             
 test bounded_pg::nothing_is_saved_only_if_something_could_be                          ok
 test bounded_pg::work_is_there_as_a_whole_or_not_at_all                               ok
 test bounded_pg::a_write_says_what_became_of_it                                       ok
+test bounded_pg::a_write_keeps_the_limits_of_its_session                              ok
 test bounded_pg::a_part_of_a_step_can_be_taken_back                                   ok
 test bounded_pg::a_part_can_have_parts_of_its_own                                     ok
 

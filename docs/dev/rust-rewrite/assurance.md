@@ -881,7 +881,7 @@ A torrent that somebody deletes and blocks while a crawler saves it doesn't come
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/blocked_while_saving.spock`
 - **Evidence:** `model blocked_while_saving::*`, `driver blocked_while_saving::*`
-- **Refused:** L2: 16 in the same campaigns; L3: 4 in the same campaigns; 5 bugs planted in the code by [`planted/blocked-saves.toml`](spec/planted/blocked-saves.toml), when somebody starts them
+- **Refused:** L2: 16 in the same campaigns; L3: 4 in the same campaigns; 4 bugs planted in the code by [`planted/blocked-saves.toml`](spec/planted/blocked-saves.toml), when somebody starts them
 - **Bounds:** One contested hash, two crawlers, two direct deletions and two faults in the model and driver. Each real save also has a different, uncontested torrent. The filter forgets on purpose, so a hash can leave it again after some thousand others.
 - **Missing:** For level 4: whoever writes torrents with SQL of their own doesn't have to ask.
 - **Architecture:** A value that only the question to the filter gives out, and that the save needs to commit.
@@ -1278,16 +1278,16 @@ A commit whose reply is lost counts as unknown, never as done or as rolled back.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/bounded.rs`
 - **Programs:** `bitmagnet-processor`, `bitmagnet-dht-crawler-app`
-- **Choke points:** Semguard's rule [`save-outcome`](../../../bitmagnet-rs/.semguard/rules/save-outcome.dl); `\b(pool(\(\))?|connection)\s*\.begin(_with)?\(` only in `bitmagnet-blocking/src/deletion.rs`, `bitmagnet-commit-trace/src/observer.rs`, `bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-graphql/src/schema/torrent_tag_mutations.rs`
-- **Ways around it:** Everybody who begins a transaction with sqlx: the files under `only_in`. One of them is no program's: `observer.rs` is a tool for tests, and writes only to a test database that is thrown away.
-- **Now:** L1, L2, L3. The worker and crawler drivers lose replies to real commits. Independent PostgreSQL sessions in `bounded_pg` check a confirmed write, a deferred constraint refusal, and both possible database states when no answer arrives. An expired deadline before sending gives a known rollback. The tests must catch reporting either confirmed outcome as unknown, as well as turning silence into either outcome.
+- **Choke points:** Semguard's rule [`save-outcome`](../../../bitmagnet-rs/.semguard/rules/save-outcome.dl); `\b(pool(\(\))?|connection)\s*\.begin(_with)?\(` only in `bitmagnet-commit-trace/src/observer.rs`, `bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-graphql/src/schema/torrent_tag_mutations.rs`
+- **Ways around it:** The two GraphQL mutation modules still begin transactions directly. The observer writes only to a disposable database during tests.
+- **Now:** L1, L2, L3. The worker and crawler drivers lose replies to real commits. Direct deletions also use `Write`. They check for a concurrent save under the filter lock and retry only before commit. One five-minute deadline covers all four attempts. A deferred constraint refusal leaves both the torrents and their filter alone. A lost commit reply can leave either result. The test reads the torrents, filter and existing jobs independently. Independent PostgreSQL sessions in `bounded_pg` check a confirmed write, a deferred constraint refusal, and both possible database states when no answer arrives. An expired deadline before sending gives a known rollback. The tests must catch reporting either confirmed outcome as unknown, as well as turning silence into either outcome.
 - **Specification:** `docs/dev/rust-rewrite/spec/lost_replies.spock`
 - **Evidence:** `model lost_replies::*`, `driver lost_replies::*`, `test bounded_pg::a_commit_gives_out_what_it_has_written`, `test bounded_pg::a_commit_that_fails_gives_out_the_error`, `test bounded_pg::a_commit_without_an_answer_is_unknown`, `test bounded_pg::a_commit_that_is_answered_with_unknown_is_unknown`, `test bounded_pg::without_a_commit_nothing_is_written`
-- **Evidence from elsewhere:** `driver crawler_save::*`: The real crawler loses replies on its commits here, and they go through this owner
+- **Evidence from elsewhere:** `driver crawler_save::*`: The real crawler loses replies on its commits here, and they go through this owner; `test save_pg::blocked::a_deletion_distinguishes_a_refusal_from_a_lost_reply`: The direct deletion goes through Write, which commits through this owner
 - **Runs too, and counts for no level:** `test worker_pg::lost_replies::*`
 - **Refused:** L2: 3 in the same campaigns; L3: 6 in the same campaigns; 4 bugs planted in the code by [`planted/transactions.toml`](spec/planted/transactions.toml), when somebody starts them
 - **Bounds:** Up to three faults in a history of the worker, and in one of the crawler. The crawler's writer for sources has cases on PostgreSQL, but no model.
-- **Missing:** Several writers can still begin transactions outside this owner. The database, the driver and the network are outside the model.
+- **Missing:** The GraphQL writers still use their own transactions. The database, the driver and the network are outside the model.
 - **Architecture:** Each write goes through `Write`, whose commit has three answers and a time limit.
 - **Way to L4:** The list of files that begin a transaction gets shorter with each change, and CI keeps it from growing.
 - **Done when:** Only `bitmagnet-db` begins a transaction that writes.
@@ -1674,7 +1674,7 @@ A connection on which PostgreSQL no longer answers soon loses its place in the p
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/connection.rs`
 - **Programs:** `bitmagnet-api`, `bitmagnet-dht-crawler-app`, `bitmagnet-processor`, `bitmagnet-queue`, `bitmagnet-search-serve`, `bitmagnet-torznab`
 - **Choke points:** `\breturn_to_pool\(` only in `bitmagnet-db/src/connection.rs`
-- **Ways around it:** Whoever takes a connection from sqlx's pool itself: sqlx asks it without a limit when it comes back, and its place can be lost for good. `bitmagnet-rs/checks/pool_calls.txt` lists them, among them `delete_and_block` of `bitmagnet-blocking`.
+- **Ways around it:** Whoever takes a connection from sqlx's pool itself: sqlx asks it without a limit when it comes back, and its place can be lost for good. `bitmagnet-rs/checks/pool_calls.txt` lists those callers.
 - **Now:** L1, L2, L3.
 - **Specification:** `docs/dev/rust-rewrite/spec/silent_connections.spock`
 - **Evidence:** `model silent_connections::*`, `driver silent_connections::*`

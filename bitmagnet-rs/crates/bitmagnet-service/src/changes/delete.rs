@@ -40,6 +40,7 @@ impl From<NotDeleted> for Stopped {
                 | BlockError::Commit(source)
                 | BlockError::Locked { source, .. }
                 | BlockError::Filter { source, .. } => source.into(),
+                BlockError::UnknownCommit(error) => Self::For(ChangeError::Unknown(error)),
                 BlockError::TimedOut(_) | BlockError::SavedAgain => {
                     Self::For(ChangeError::TimedOut)
                 }

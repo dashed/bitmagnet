@@ -90,9 +90,9 @@ caught_by = [
 
 [[bugs]]
 name = "the deletion does not look again"
-file = "crates/bitmagnet-blocking/src/deletion.rs"
+file = "crates/bitmagnet-blocking/src/filter.rs"
 edits = [
-  { old = "        if is_there {\n", new = "        if is_there && info_hashes.is_empty() {\n" },
+  { old = "                if is_there {\n", new = "                if is_there && requested.is_empty() {\n" },
 ]
 caught_by = [
   { program = "save_pg", test = "blocked::a_deletion_finds_what_was_not_committed_when_it_came", message = "left: 1 right: 2" },
@@ -101,10 +101,24 @@ caught_by = [
 ]
 
 [[bugs]]
-name = "the deletion looks again after its commit"
-file = "crates/bitmagnet-blocking/src/deletion.rs"
+name = "a failed second look commits before the next attempt"
+file = "crates/bitmagnet-db/src/bounded.rs"
 edits = [
-  { old = "            transaction.rollback().await.map_err(BlockError::Begin)?;\n", new = "            transaction.commit().await.map_err(BlockError::Begin)?;\n" },
+  { old = """
+                roll_back(self.connection, self.until).await;
+                Err(error)
+            }
+        }
+    }
+}
+""", new = """
+                let _ = run(&mut self.connection, self.until, "COMMIT").await;
+                Err(error)
+            }
+        }
+    }
+}
+""" },
 ]
 caught_by = [
   { program = "save_pg", test = "blocked::a_deletion_that_gives_up_has_done_nothing", message = "left: 1 right: 2" },
@@ -119,4 +133,14 @@ edits = [
 ]
 caught_by = [
   { program = "save_pg", test = "blocked::a_deletion_that_gives_up_has_done_nothing", message = "assertion failed: matches!(given_up.end(), Some(Err(BlockError::SavedAgain)))" },
+]
+
+[[bugs]]
+name = "a deletion loses the explicit refusal of its commit"
+file = "crates/bitmagnet-blocking/src/deletion.rs"
+edits = [
+  { old = "Commit::RolledBack(BoundedError::Database(source)) => Err(BlockError::Commit(source)),", new = "Commit::RolledBack(BoundedError::Database(source)) => Err(BlockError::UnknownCommit(source.into()))," },
+]
+caught_by = [
+  { program = "save_pg", test = "blocked::a_deletion_distinguishes_a_refusal_from_a_lost_reply", message = "PostgreSQL refused the commit" },
 ]

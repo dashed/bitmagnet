@@ -310,7 +310,7 @@ caught_by = [
 name = "PostgreSQL gets no time limit"
 file = "crates/bitmagnet-db/src/bounded.rs"
 edits = [
-  { old = "let settings = settings(left, connection.server_version_num());", new = 'let settings = "";' },
+  { old = "None => settings(left, connection.server_version_num()),", new = "None => String::new()," },
 ]
 caught_by = [
   { program = "limit", test = "after_the_answer_no_search_still_runs", message = "still run" },
