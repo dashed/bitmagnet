@@ -121,6 +121,12 @@ a torrent. The receivers report what they took, including queued items discarded
 at shutdown. Pending requests at the scripted database, nodes and peers independently
 give a lower bound on what each stage still holds.
 
+Each confirmed torrent in these histories produces one result for Scrape.
+Lean checks whether that count can cover every handoff and still leave room
+for pending writes. A result may also have been dropped or still be waiting
+to be handed on. Once the pipeline is empty, the only results that did not
+go on are among the drops.
+
 Lean checks the settled steps in order. A take, handoff or exit cannot disappear.
 The two routes into Scrape are checked separately. For example, replacing
 a previously saved source with a drop balances the last observation alone.

@@ -41,6 +41,9 @@ private def observe (state : Json) : Except String (Option Pipeline) := do
   for r in sent, t in taken, p in passed, e in ended, d in dropped, u in unsure, a in asks do
     books := (⟨r, t, p, e, d, u, a.length⟩ : Stage) :: books
   let [source, scrape, torrent, info, peers, triage] := books | throw "expected six ledgers"
+  -- Each saved row in the scripted histories produces one result for Scrape.
+  let savedTorrents : Nat ← fromJson? (← state.getObjVal? "saved")
+  unless torrent.resultsFit savedTorrents do return none
   return some ⟨triage, peers, info, torrent, scrape, source, direct⟩
 
 /-- A single observation or a nonempty history. The final read may

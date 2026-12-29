@@ -26,6 +26,34 @@ def Stage.fits (drained : Bool) (s : Stage) : Bool :=
   decide (s.taken ≤ s.received ∧ s.passed + s.left + s.asked ≤ s.taken ∧
     (drained = true → s.received = s.passed + s.left))
 
+/-- For a stage producing one result per successful item, a handoff needs
+a result and an outstanding request still needs an item of its own. -/
+def Stage.resultsFit (s : Stage) (results : Nat) : Bool :=
+  decide (s.passed ≤ results ∧ results + s.ended + s.unsure + s.asked ≤ s.taken)
+
+/-- Each result has been handed on, was dropped, or still waits for room.
+Some drops may have happened before a result was produced. -/
+theorem Stage.results_fit_iff (s : Stage) (results : Nat) (drained : Bool)
+    (ok : s.fits drained = true) :
+    s.resultsFit results = true ↔ ∃ lost waiting : Nat,
+      results = s.passed + lost + waiting ∧ lost ≤ s.dropped ∧
+      s.passed + s.left + s.asked + waiting ≤ s.taken ∧
+      (drained = true → waiting = 0) := by
+  simp only [Stage.fits, decide_eq_true_eq] at ok
+  simp only [Stage.resultsFit, decide_eq_true_eq]
+  simp only [Stage.left] at ok ⊢
+  constructor
+  · intro bounds
+    let lost := min s.dropped (results - s.passed)
+    refine ⟨lost, results - (s.passed + lost), ?_⟩
+    dsimp [lost]
+    refine ⟨by omega, by omega, by omega, ?_⟩
+    intro done
+    have := ok.2.2 done
+    omega
+  · rintro ⟨lost, waiting, eq, drops, room, _⟩
+    omega
+
 /-- Each handoff counts once at each end. Only a new input adds to the total. -/
 def accepts (drained : Bool) (offered : Nat) (stages : List Stage) : Bool :=
   stages.all (Stage.fits drained) &&
