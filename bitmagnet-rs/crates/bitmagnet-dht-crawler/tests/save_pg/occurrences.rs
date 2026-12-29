@@ -19,6 +19,24 @@ mod database;
 #[path = "worker.rs"]
 mod worker;
 
+#[allow(dead_code, reason = "only hold commits")]
+#[path = "../../../bitmagnet-processor/tests/worker_pg/commit_proxy.rs"]
+mod commit_proxy;
+#[allow(
+    dead_code,
+    reason = "use the ordinary crawler connection through the proxy"
+)]
+#[path = "crawler.rs"]
+mod crawler;
+#[allow(
+    dead_code,
+    reason = "the other proxy is used only by the standalone writer"
+)]
+#[path = "../../../bitmagnet-db/tests/support/mod.rs"]
+mod proxy;
+#[path = "replies.rs"]
+mod replies;
+
 use database::{hex, Job};
 
 type SourceRow = (String, String, i64, String, Option<i32>, Option<i32>, i32);
@@ -39,6 +57,17 @@ async fn seed(db: &database::Database) {
         .is_empty());
 }
 
+async fn source_rows(db: &database::Database) -> Vec<SourceRow> {
+    sqlx::query_as(
+        "SELECT encode(t.info_hash, 'hex'), t.name, t.size, s.source::text, \
+                       s.seeders, s.leechers, s.seen_count FROM torrents t \
+                       JOIN torrents_torrent_sources s USING (info_hash)",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .expect("read the rows")
+}
+
 // Read every row over another connection, including the two different
 // outcomes of a refresh with zero peers and no refresh at all.
 async fn effects(
@@ -48,14 +77,7 @@ async fn effects(
     later: bool,
 ) -> Result<Vec<Job>, Refusal> {
     let data = db.torrents().await;
-    let rows: Vec<SourceRow> = sqlx::query_as(
-        "SELECT encode(t.info_hash, 'hex'), t.name, t.size, s.source::text, \
-                       s.seeders, s.leechers, s.seen_count FROM torrents t \
-                       JOIN torrents_torrent_sources s USING (info_hash)",
-    )
-    .fetch_all(&db.pool)
-    .await
-    .expect("read the rows");
+    let rows = source_rows(db).await;
     let jobs = db.jobs().await;
     let keys: Vec<_> = fresh.into_iter().chain([5]).collect();
     if data.len() != keys.len() || jobs.len() != keys.len() || rows.len() != keys.len() {
@@ -118,6 +140,7 @@ async fn settle(
     db: &database::Database,
     pending: &Job,
     item: usize,
+    version: u64,
 ) -> Result<Job, Refusal> {
     let id = hex(hash(item));
     let expected = worker::job(std::slice::from_ref(&id));
@@ -137,11 +160,11 @@ async fn settle(
     let locked = db.locked_jobs().await;
     let check = running.id == pending.id
         && locked == [pending.id.clone()]
-        && running.read == BTreeMap::from([(id, 1)]);
+        && running.read == BTreeMap::from([(id, version)]);
     running.end(JobVerdict::Complete).await;
     if !check || !db.locked_jobs().await.is_empty() {
         return Err(Refusal::new(
-            "the job read the one version and released its row",
+            "the job read the committed version and released its row",
             format!("{locked:?}"),
         ));
     }
@@ -209,7 +232,7 @@ fn one(
     rt.block_on(owner.empty());
     rt.block_on(seed(owner));
     let seeded = rt.block_on(effects(db, None, 0, false))?;
-    let known = rt.block_on(settle(owner, db, &seeded[0], 5))?;
+    let known = rt.block_on(settle(owner, db, &seeded[0], 5, 1))?;
     let pg = (rt.handle().clone(), owner.crawler_pool.clone());
     let play = |db| {
         episode(
@@ -246,7 +269,7 @@ fn one(
             format!("{current:?}"),
         ));
     };
-    let next = rt.block_on(settle(owner, db, pending, fresh))?;
+    let next = rt.block_on(settle(owner, db, pending, fresh, 1))?;
     let both = [known, next];
     let preserved = |rows: &[Job]| both.iter().all(|job| rows.contains(job));
     if !preserved(&rt.block_on(effects(db, Some(fresh), replies, false))?) {
