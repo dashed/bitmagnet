@@ -618,6 +618,7 @@ size below 2<sup>64</sup> and any tries.
 | 11. One initial part plus the number of splits equals the number of finished and waiting parts.           | `the_parts_balance`                                              |
 | 12. With distinct inputs, a waiting item is in the prefix exactly if a try with it came back unknown.     | `the_pending_prefix_is_exact`                                    |
 | 13. The live retry stack gives one flag per waiting item, true exactly within the pending prefix.         | `the_retry_stack_marks_each_position`                            |
+| 14. While waiting for an availability answer, the retry flags already include the last reply.             | `while_checking_availability`                                    |
 
 The width in 9 is a count at the front of the unfinished items. A lost reply can extend it. Ending a
 part removes its items from the count. The proof compares this arithmetic in Lean with the log and
@@ -648,6 +649,12 @@ entry in use comes next. It checks each part's length and flag even for an empty
 flag once per item gives the same prefix even when values repeat. For instance, if two equal items
 split and the first has an unknown outcome, the first can be in doubt while the second is clear.
 The caller model supplies the width, the items and the log.
+
+Promise 14 stops one step earlier. The writer has replied, and the worker is asking whether the
+database can save something else. All parts stay in place. Each waiting position keeps its previous
+flag or gains one if it belonged to the current part and the outcome was unknown. Equal items can
+have different flags. With distinct inputs the log also identifies the tries that put an item in
+doubt. This proof assumes the worker records the reply before starting the availability check.
 
 **Bounds and assumptions:**
 

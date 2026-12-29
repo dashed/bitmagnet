@@ -156,6 +156,105 @@ theorem the_retry_stack_marks_each_position (hm : many.val = items.length)
     rw [bits]
     exact (fit i).trans ((the_pending_prefix_is_exact hm once h).2 i x atItem)
 
+private theorem on_reply {β γ : Type} {m : Result β} {f : β → Result γ} {x : β} {y : γ}
+    (first : m = ok x) (second : f x = ok y) : (m >>= f) = ok y := by
+  rw [first]
+  exact (bind_tc_ok x f).trans second
+
+private theorem append_turn {v u : Writing α} {now : Try}
+    (steps : v.turns tries = ok w) (step : w.turn now = ok u) :
+    v.turns (tries ++ [now]) = ok u := by
+  induction tries generalizing v with
+  | nil =>
+    cases ok_inj (show (ok v : Result _) = ok w from steps)
+    rw [List.nil_append, Writing.turns]
+    exact on_reply step rfl
+  | cons first later ih =>
+    rw [Writing.turns] at steps
+    obtain ⟨mid, ran, rest⟩ := bind_ok steps
+    rw [List.cons_append, Writing.turns]
+    exact on_reply ran (ih rest)
+
+open Bitmagnet.SaveTries in
+private theorem append_width (twice : Bool) (ts : List Try) (last : Try) (b : Batch α) (k : Nat) :
+    Pending.width twice b k (ts ++ [last]) =
+      Pending.advance twice (ts.foldl (Batch.step twice) b) (Pending.width twice b k ts) last := by
+  induction ts generalizing b k with
+  | nil => rfl
+  | cons t ts ih => exact ih _ _
+
+open Bitmagnet.SaveTries in
+private theorem held_width {b : Batch α} (now : Try) {xs : List α} {more : List (List α)}
+    (prior : xs :: more = b.parts.map (·.items))
+    (still : xs :: more = (Batch.step twice b now).parts.map (·.items)) (k : Nat) :
+    Pending.advance twice b k now = Pending.widen k xs.length now := by
+  cases b with
+  | mk ended parts =>
+    cases parts with
+    | nil => contradiction
+    | cons p ps =>
+      change xs :: more = p.items :: ps.map (·.items) at prior
+      obtain ⟨eq, rest⟩ := List.cons.inj prior
+      rw [eq]
+      simp only [Pending.advance]
+      cases h : (Pending.tried p now).next twice now with
+      | again _ | halve => rfl
+      | ends _ =>
+        unfold Pending.tried at h
+        have len := congrArg List.length still
+        simp [Batch.step, h, rest] at len
+
+/-- A write has answered. The database has yet to say whether it can save something else.
+The translated decision already knows which outstanding items went without a reply, including
+the ones in this attempt. A check in progress cannot settle a part. -/
+theorem while_checking_availability (hm : many.val = items.length)
+    (h : write items many twice tries = ok w) {t : Trying} (active : w.trying = some t)
+    {answer : Bitmagnet.SaveTries.Answer} {a : Asking} (asks : t.answered (code answer) = ok (.Ask a)) :
+    let remaining := w.current ++ w.open.flatten
+    let flags := Stack.marks (Stack.live (some a.trying))
+    (Stack.live (some a.trying)).map Prod.fst = (w.current :: w.open).map List.length ∧
+    flags.length = remaining.length ∧
+    (∀ i : Nat, flags[i]? = some true ↔ (Stack.marks (Stack.live w.trying))[i]? = some true ∨
+      i < w.current.length ∧ answer = .unknown) ∧
+    (items.Nodup → ∀ (i : Nat) (x : α), remaining[i]? = some x →
+      (flags[i]? = some true ↔ (x ∈ w.current ∧ answer = .unknown) ∨
+        ∃ e ∈ w.log, x ∈ e.1 ∧ e.2.answer = .unknown)) := by
+  -- The negative availability answer leaves the stack in the state already stored in the question.
+  let now : Try := ⟨answer, false⟩
+  let same := { w with trying := some a.trying, log := (w.current, now) :: w.log }
+  have check : t.after now = ok (.Again a.trying true) := by
+    unfold Trying.after
+    exact on_reply asks rfl
+  have step : w.turn now = ok same := by
+    simp only [Writing.turn, active]
+    exact on_reply check rfl
+  have ran : write items many twice (tries ++ [now]) = ok same := by
+    unfold write at h ⊢
+    obtain ⟨initial, started, steps⟩ := bind_ok h
+    exact on_reply started (append_turn steps step)
+  have prior := (the_parts_balance hm h).1
+  simp only [Parts.waiting, active, Batch.run] at prior
+  have still := (the_parts_balance hm ran).1
+  simp only [Parts.waiting, same, Batch.run, List.foldl_append, List.foldl_cons, List.foldl_nil] at still
+  obtain ⟨_, sizes, length, positions, members⟩ := the_retry_stack_marks_each_position hm ran
+  obtain ⟨_, _, _, earlier, _⟩ := the_retry_stack_marks_each_position hm h
+  refine ⟨sizes, length, ?_, ?_⟩
+  · intro i
+    rw [positions i, earlier i, append_width, held_width now prior still]
+    by_cases lost : answer = .unknown
+    · simp [Bitmagnet.SaveTries.Pending.widen, now, lost]
+    · simp [Bitmagnet.SaveTries.Pending.widen, now, lost]
+  intro once i x atItem
+  exact (members once i x atItem).trans (by
+    constructor
+    · rintro ⟨e, inLog, contains, lost⟩
+      rcases List.mem_cons.mp inLog with rfl | earlier
+      · exact .inl ⟨contains, lost⟩
+      · exact .inr ⟨e, earlier, contains, lost⟩
+    · rintro (⟨contains, lost⟩ | ⟨e, earlier, contains, lost⟩)
+      · exact ⟨(w.current, now), List.mem_cons_self, contains, lost⟩
+      · exact ⟨e, List.mem_cons_of_mem _ earlier, contains, lost⟩)
+
 /-- A nonzero pending prefix means exactly that some unfinished item was in a try with a lost reply.
 The width is the caller's arithmetic in Lean. The log and the ended items come from the translated decisions. -/
 theorem a_pending_item_was_in_an_unheard_try (hm : many.val = items.length) (once : items.Nodup)
