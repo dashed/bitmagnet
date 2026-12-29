@@ -77,6 +77,28 @@ impl Job {
     }
 }
 
+/// Release the copy even if a writer or reader fails.
+pub(super) async fn in_copy<T>(name: &str, run: impl AsyncFnOnce(&Database) -> T) -> T {
+    use std::panic::{resume_unwind, AssertUnwindSafe};
+
+    use futures::FutureExt as _;
+
+    let db = Database::copy(name).await;
+    // Drop an interrupted save and its held requests before closing the pools.
+    let saved = AssertUnwindSafe(async {
+        tokio::time::timeout(Duration::from_secs(60), run(&db))
+            .await
+            .expect("the writers and their readers finish")
+    })
+    .catch_unwind()
+    .await;
+    let dropped = AssertUnwindSafe(db.drop()).catch_unwind().await;
+    // Preserve the original failure even if releasing the copy also failed.
+    let result = saved.unwrap_or_else(|panic| resume_unwind(panic));
+    dropped.unwrap_or_else(|panic| resume_unwind(panic));
+    result
+}
+
 impl Database {
     /// An empty copy of the database that the variable names. It must be migrated,
     /// and nothing may be connected to it.

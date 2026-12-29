@@ -16,7 +16,7 @@ use super::commit_proxy::Fate;
 use super::crawler::{
     hashes, request, save_directly, save_directly_with, torrent, Counted, Crawler, Stop, FILES,
 };
-use super::database::{Database, STAGES};
+use super::database::{in_copy, Database, Job, STAGES};
 use super::worker;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -711,4 +711,118 @@ async fn waiting_for_version(
         active.len()
     );
     active.first().map(|job| job.id.clone())
+}
+
+/// The first commit leaves a job. Its reader may start before the crawler
+/// tries again. If we kill the crawler, the test supplies the same batch anew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn a_job_that_read_the_first_save_does_not_cover_its_retry() {
+    in_copy("between", async |db| {
+        for running in [false, true] {
+            for second in [Fate::RolledBack, Fate::ReplyLost] {
+                for restart in [false, true] {
+                    db.empty().await;
+                    read_between(db, running, second, restart).await;
+                }
+            }
+        }
+    })
+    .await;
+}
+
+async fn read_between(db: &Database, running: bool, second: Fate, restart: bool) {
+    let batch = torrents("retained", 1);
+    let names = hashes(&batch);
+    let key = &names[0];
+    let version = async |n| {
+        let rows = db.torrents().await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[key].version, rows[key].parts),
+            (n, PARTS),
+            "the supplied torrent has the witnessed version"
+        );
+    };
+    let mut writer = Crawler::start(db, "first", 1).await;
+    assert_eq!(writer.save(db, &batch).await, Stop::Commits);
+    assert_eq!(writer.end(db, Fate::ReplyLost).await, Stop::Rests);
+    version(1).await;
+    let [first]: [Job; 1] = db.jobs().await.try_into().expect("one new job");
+    assert_eq!(first.fingerprint, worker::job(&names).fingerprint);
+    let old = if running {
+        let reader = worker::claim(db, &first.id).await.expect("first reader");
+        assert_eq!(reader.read, worker::Read::from([(key.clone(), 1)]));
+        Some(reader)
+    } else {
+        None
+    };
+
+    // Either the reader or the second write holds the original job.
+    let [before]: [Job; 1] = db.jobs().await.try_into().expect("only the first job");
+    assert_eq!(writer.again(db).await, Stop::Commits);
+    assert_eq!(
+        db.locked_jobs().await.as_slice(),
+        std::slice::from_ref(&first.id)
+    );
+    assert_eq!(writer.end(db, second).await, Stop::Rests);
+    assert_eq!(writer.counted().ended(), 0);
+    let committed = second == Fate::ReplyLost;
+    let now = 1 + u64::from(committed);
+    version(now).await;
+    let middle = db.jobs().await;
+    assert_eq!(middle.len(), 1 + usize::from(running && committed));
+    assert!(middle.contains(&before));
+
+    if restart {
+        writer.kill(db).await;
+        writer = Crawler::start(db, "next", 1).await;
+        assert_eq!(writer.save(db, &batch).await, Stop::Commits);
+    } else {
+        assert_eq!(writer.again(db).await, Stop::Commits);
+    }
+    let locked = db.locked_jobs().await;
+    assert!(
+        middle.iter().all(|job| locked.contains(&job.id)),
+        "a waiting job can start too soon"
+    );
+    commit(db, &mut writer, &batch).await;
+    writer.kill(db).await;
+    version(now + 1).await;
+
+    let jobs = db.jobs().await;
+    assert_eq!(jobs.len(), 1 + usize::from(running));
+    assert!(
+        middle.iter().all(|job| jobs.contains(job)),
+        "a waiting job was replaced"
+    );
+    for job in &jobs {
+        assert_eq!(job.queue, "process_torrent");
+        assert_eq!(job.status, "pending");
+        assert_eq!(job.row["payload"], serde_json::json!({"InfoHashes":names}));
+    }
+    let waiting = jobs
+        .iter()
+        .find(|job| !running || job.id != first.id)
+        .expect("a waiting job");
+    if let Some(reader) = old {
+        reader.end(JobVerdict::Complete).await;
+    }
+    let reader = worker::claim(db, &waiting.id).await.expect("last reader");
+    assert_eq!(
+        reader.read,
+        worker::Read::from([(key.clone(), now + 1)]),
+        "the last reader saw the last write"
+    );
+    reader.end(JobVerdict::Complete).await;
+    let done = db.jobs().await;
+    assert_eq!(done.len(), jobs.len());
+    for job in &jobs {
+        assert!(
+            done.iter()
+                .any(|j| j.id == job.id && j.status == "processed"),
+            "every job ended processed"
+        );
+    }
+    assert!(db.locked_jobs().await.is_empty());
 }
