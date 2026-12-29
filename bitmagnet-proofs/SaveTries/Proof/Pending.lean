@@ -118,6 +118,54 @@ theorem unsure (twice : Bool) (items : List α) (ts : List Try) :
   · rintro ⟨i, seen⟩
     exact Nat.lt_of_le_of_lt (Nat.zero_le i) ((agrees twice items ts i).mp seen)
 
+theorem length_flags (ps : List (Part α)) :
+    (flags ps).length = (ps.flatMap (·.items)).length := by
+  induction ps with
+  | nil => rfl
+  | cons p ps ih =>
+    simp only [flags, List.flatMap_cons, List.length_append, List.length_replicate] at *
+    rw [ih]
+
+/-- At each pending position the flag belongs to that very item's history. -/
+private theorem at_position {ps : List (Part α)} {log : Log α}
+    (seen : ∀ p ∈ ps, ∀ x ∈ p.items, SoFar log x p)
+    {i : Nat} {x : α} (atItem : (ps.flatMap (·.items))[i]? = some x) :
+    (flags ps)[i]? = some true ↔ ∃ e ∈ log, x ∈ e.1 ∧ e.2.answer = .unknown := by
+  induction ps generalizing i with
+  | nil => simp at atItem
+  | cons p ps ih =>
+    rw [List.flatMap_cons] at atItem
+    rw [flags, List.flatMap_cons]
+    by_cases h : i < p.items.length
+    · rw [List.getElem?_append_left h] at atItem
+      rw [List.getElem?_append_left (by simpa using h), List.getElem?_replicate_of_lt h]
+      have belongs : x ∈ p.items := List.mem_iff_getElem?.2 ⟨i, atItem⟩
+      rw [Option.some.injEq]
+      exact (seen p List.mem_cons_self x belongs).doubt
+    · rw [List.getElem?_append_right (Nat.le_of_not_gt h)] at atItem
+      rw [List.getElem?_append_right (by simpa using Nat.le_of_not_gt h), List.length_replicate]
+      exact ih (fun q hq => seen q (List.mem_cons_of_mem _ hq)) atItem
+
+/-- The caller's width describes the exact positions of pending items
+that appeared in an unanswered attempt. -/
+theorem positions {twice : Bool} {items : List α} {ts : List Try} {log : Log α}
+    (once : items.Nodup) (records : (Batch.run twice items ts).all.Nodup → Tells twice (Batch.run twice items ts) log) :
+    let k := width twice (Batch.new items) 0 ts
+    let pending := (Batch.run twice items ts).parts.flatMap (·.items)
+    k ≤ pending.length ∧ ∀ i x, pending[i]? = some x →
+      (i < k ↔ ∃ e ∈ log, x ∈ e.1 ∧ e.2.answer = .unknown) := by
+  have kept : (Batch.run twice items ts).all = items := Batch.keeps_each_item (α := α) twice items ts
+  have seen := records (by rw [kept]; exact once)
+  have fit := agrees twice items ts
+  constructor
+  · rw [← length_flags]
+    apply Nat.le_of_not_gt
+    intro tooFew
+    have := (fit _).mpr tooFew
+    simp at this
+  · intro i x atItem
+    exact (fit i).symm.trans (at_position seen.parts atItem)
+
 /-- For distinct inputs, identify the positions by name in the caller's log. -/
 theorem logged {twice : Bool} {items : List α} {ts : List Try} {log : Log α}
     (once : items.Nodup) (records : (Batch.run twice items ts).all.Nodup → Tells twice (Batch.run twice items ts) log) :
@@ -127,23 +175,22 @@ theorem logged {twice : Bool} {items : List α} {ts : List Try} {log : Log α}
   let b := Batch.run twice items ts
   have kept : b.all = items := Batch.keeps_each_item (α := α) twice items ts
   have nodup : b.all.Nodup := by rw [kept]; exact once
-  have tells := records nodup
   have disjoint := (List.nodup_append.1 nodup).2.2
-  rw [unsure, ← List.mem_iff_getElem?]
+  have exactAt := positions (ts := ts) (twice := twice) once records
+  let pending := b.parts.flatMap (·.items)
   constructor
-  · intro touched
-    obtain ⟨p, hp, yes⟩ := List.mem_flatMap.1 touched
-    obtain ⟨someItems, found⟩ := List.mem_replicate.1 yes
-    obtain ⟨x, hx⟩ := List.length_pos_iff_exists_mem.1 (Nat.pos_of_ne_zero someItems)
-    have here : x ∈ b.parts.flatMap (·.items) := List.mem_flatMap.2 ⟨p, hp, hx⟩
+  · intro nonempty
+    have length : 0 < pending.length := Nat.lt_of_lt_of_le nonempty exactAt.1
+    let x := pending[0]'length
+    have pos : pending[0]? = some x := List.getElem?_eq_getElem length
+    have here : x ∈ pending := List.mem_iff_getElem?.2 ⟨0, pos⟩
     have inAll : x ∈ b.all := List.mem_append.2 (.inr here)
     exact ⟨x, kept ▸ inAll, fun done => disjoint x done x here rfl,
-      (tells.parts p hp x hx).doubt.mp found.symm⟩
+      (exactAt.2 0 x pos).mp nonempty⟩
   · rintro ⟨x, hx, remains, heard⟩
     have inAll : x ∈ b.all := by rw [kept]; exact hx
-    obtain ⟨p, hp, atPart⟩ := List.mem_flatMap.1 ((List.mem_append.1 inAll).resolve_left remains)
-    have someItems := List.length_pos_iff_exists_mem.2 ⟨x, atPart⟩
-    exact List.mem_flatMap.2 ⟨p, hp, List.mem_replicate.2
-      ⟨Nat.ne_of_gt someItems, ((tells.parts p hp x atPart).doubt.mpr heard).symm⟩⟩
+    have here : x ∈ pending := (List.mem_append.1 inAll).resolve_left remains
+    obtain ⟨i, pos⟩ := List.mem_iff_getElem?.1 here
+    exact Nat.lt_of_le_of_lt (Nat.zero_le i) ((exactAt.2 i x pos).mpr heard)
 
 end Bitmagnet.SaveTries.Pending

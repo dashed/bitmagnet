@@ -665,3 +665,13 @@ edits = [
 caught_by = [
   { program = "save_pg", test = "canonical::both_orders_keep_the_rows_and_jobs_of_each_canonical_name", message = "each scrape keeps the node of the selected request" },
 ]
+
+[[bugs]]
+name = "a lost reply for one half puts both halves in doubt"
+file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
+edits = [
+  { old = "self.in_doubt.tried(items.len(),", new = "self.in_doubt.tried(self.held.items()," },
+]
+caught_by = [
+  { program = "crate", test = "persist_torrent_worker::tests::a_narrower_lost_reply_keeps_the_rest_in_doubt", message = "only a lost reply for the whole covers the second half" },
+]

@@ -615,6 +615,9 @@ size below 2<sup>64</sup> and any tries.
 | 8. No call panics, and each try is made and answered once.                                                | `nothing_panics`, `the_log_has_every_try`                        |
 | 9. Some pending item had a lost reply exactly when the caller’s pending width is nonzero.                 | `a_pending_item_was_in_an_unheard_try`                           |
 | 10. A position is eligible exactly when its own part succeeded and the reply did not omit it.             | `only_confirmed_items`                                           |
+| 11. One initial part plus the number of splits equals the number of finished and waiting parts.           | `the_parts_balance`                                              |
+| 12. With distinct inputs, a waiting item is in the prefix exactly if a try with it came back unknown.     | `the_pending_prefix_is_exact`                                    |
+| 13. The live retry stack gives one flag per waiting item, true exactly within the pending prefix.         | `the_retry_stack_marks_each_position`                            |
 
 The width in 9 is a count at the front of the unfinished items. A lost reply can extend it. Ending a
 part removes its items from the count. The proof compares this arithmetic in Lean with the log and
@@ -629,6 +632,22 @@ parts. This holds for both choices about retrying a part after a lost reply.
 
 This proof takes the list of omitted positions from each successful reply as given. It does not
 check how the writer builds that list, whether a transaction committed, or which scrapes run.
+
+Promise 11 counts decisions returned by the translated code. A retry leaves the count unchanged.
+A split replaces one part with two. A final answer removes one part. The parts still waiting agree
+in order with the specification, including after a split and before the next write. A single write
+can have several parts waiting behind it. The number of parts counts neither items nor calls.
+
+Promise 12 identifies each position in the prefix from promise 9 by its item. Suppose a batch of five
+distinct items splits into two and three. If only the first two have an unknown outcome, only those
+two are in doubt. If an earlier attempt with all five also returned unknown, all five remain in doubt
+until a part ends. An unknown outcome leaves open whether the transaction committed.
+
+Promise 13 reads the current part and the used array entries in the translated Rust state. The last
+entry in use comes next. It checks each part's length and flag even for an empty batch. Repeating each
+flag once per item gives the same prefix even when values repeat. For instance, if two equal items
+split and the first has an unknown outcome, the first can be in doubt while the second is clear.
+The caller model supplies the width, the items and the log.
 
 **Bounds and assumptions:**
 
