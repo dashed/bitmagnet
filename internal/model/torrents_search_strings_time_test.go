@@ -4,7 +4,6 @@ package model
 
 import (
 	"fmt"
-	"math"
 	"runtime"
 	"syscall"
 	"testing"
@@ -26,43 +25,55 @@ func processorTime(t *testing.T) time.Duration {
 	return time.Duration(usage.Utime.Nano() + usage.Stime.Nano())
 }
 
-// Four times as many files take about four times as long, and not sixteen times. No other test may run
-// at the same time, since they would count too.
+// Time both sizes close together and alternate which runs first. Comparing the fastest samples
+// from separate runs can pair two very different periods of load. No other test may run at the
+// same time, since the process CPU clock includes every thread.
 //
 //nolint:paralleltest
 func TestFileSearchStringsOfManyFiles(t *testing.T) {
-	const few = 5_000
+	const (
+		few   = 5_000
+		limit = 8
+		pairs = 5
+	)
 
-	fastest := func(files int) time.Duration {
-		torrent := Torrent{Files: make([]TorrentFile, files)}
-		for i := range torrent.Files {
-			torrent.Files[i].Path = fmt.Sprintf("some folder/%06d.some-name.jpg", i)
-		}
-
-		least := time.Duration(math.MaxInt64)
-
-		for range 5 {
-			// Finish any collection triggered by building the input or the previous sample.
-			// The process CPU clock includes the collector's work on every thread.
-			runtime.GC()
-
-			start := processorTime(t)
-			strs := torrent.fileSearchStrings()
-			least = min(least, processorTime(t)-start)
-
-			require.Len(t, strs, files)
-			require.Equal(t, []string{"some folder/000000.some-name.jpg", "/000001", "/000002"}, strs[:3])
-
-			// One is enough if it takes this long.
-			if least > time.Second {
-				break
-			}
-		}
-
-		return least
+	files := make([]TorrentFile, 4*few)
+	for i := range files {
+		files[i].Path = fmt.Sprintf("some folder/%06d.some-name.jpg", i)
 	}
 
-	one, four := fastest(few), fastest(4*few)
-	t.Logf("%d files: %v, %d files: %v", few, one, 4*few, four)
-	assert.Less(t, four, 8*one)
+	measure := func(size int) time.Duration {
+		torrent := Torrent{Files: files[:size:size]}
+
+		// Finish any collection triggered by building the input or the previous sample.
+		runtime.GC()
+
+		start := processorTime(t)
+		strs := torrent.fileSearchStrings()
+		elapsed := processorTime(t) - start
+
+		require.Len(t, strs, size)
+		require.Equal(t, []string{"some folder/000000.some-name.jpg", "/000001", "/000002"}, strs[:3])
+
+		return elapsed
+	}
+
+	// Each pair gets one vote. One unusually fast or slow sample can only change its own vote.
+	misses := 0
+	for i := range pairs {
+		var one, four time.Duration
+		if i%2 == 0 {
+			one, four = measure(few), measure(4*few)
+		} else {
+			four, one = measure(4*few), measure(few)
+		}
+
+		t.Logf("%d files: %v, %d files: %v", few, one, 4*few, four)
+
+		if four >= limit*one {
+			misses++
+		}
+	}
+
+	assert.Less(t, misses, pairs/2+1, "four times as many files must take less than eight times the CPU time in most pairs")
 }
