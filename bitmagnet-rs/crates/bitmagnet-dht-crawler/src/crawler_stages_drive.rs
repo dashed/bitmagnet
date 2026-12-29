@@ -1573,6 +1573,97 @@ fn a_stop_saves_a_torrent_that_a_peer_gave() {
     }
 }
 
+/// A terminal unknown stays in the worker's counts. Only a save interrupted by
+/// the stop belongs in the drain report.
+/// In particular the source pair has one outcome, even though it has two items.
+#[test]
+fn only_unfinished_parts_count_against_the_drain() {
+    for ended in [2, 1, 0] {
+        for source_ended in [true, false] {
+            let mut crawler = Crawler::start(Setup::parse("items=4 inflight=2 batch=2 peers=2"));
+            for pair in [[0, 1], [2, 3]] {
+                for item in pair {
+                    crawler.takes("offer", json!([item]));
+                }
+                crawler.takes("looked_up", json!([true]));
+                for item in pair {
+                    crawler.takes("answered", json!(["GetPeers", item, true, false]));
+                    crawler.takes("got_torrent", json!([item, false]));
+                }
+                assert_eq!(crawler.asks("SaveTorrent"), json!(pair));
+                if pair == [0, 1] {
+                    crawler.takes("wrote", json!(["SaveTorrent", "Saved"]));
+                    for item in pair {
+                        crawler.takes("answered", json!(["Scrape", item, true, false]));
+                    }
+                }
+            }
+
+            // The first pair's sources and the second pair of torrents are at the writers.
+            assert_eq!(crawler.asks("SaveSource"), json!([0, 1]));
+            crawler.takes("halves", json!([]));
+            crawler.takes("stop", json!(["Signal"]));
+            for item in 2..2 + ended {
+                assert_eq!(crawler.asks("SaveTorrent"), json!([item]));
+                crawler.takes("wrote", json!(["SaveTorrent", "Unheard"]));
+            }
+            if source_ended {
+                crawler.takes("wrote", json!(["SaveSource", "Unheard"]));
+            }
+
+            let rest = if ended < 2 { vec![2 + ended] } else { vec![] };
+            let pair = if source_ended { vec![] } else { vec![0, 1] };
+            assert_eq!(crawler.asks("SaveTorrent"), json!(rest), "pending torrent");
+            assert_eq!(crawler.asks("SaveSource"), json!(pair), "pending sources");
+            let left = DhtCrawlerUnsaved {
+                torrents_unsure: 2 - ended,
+                scrapes_unsure: if source_ended { 0 } else { 2 },
+                ..DhtCrawlerUnsaved::default()
+            };
+            let drained = ended == 2 && source_ended;
+            if !drained {
+                assert!(crawler.exit.is_none(), "it still owes a save");
+                crawler.takes("cut", json!([]));
+            }
+            let exit = crawler.exit.as_ref().unwrap().as_ref().unwrap();
+            assert_eq!(exit.is_clean_external_shutdown(), drained);
+            let last = crawler.snapshot();
+            let t = &last.persist_torrent;
+            let s = &last.persist_source;
+            assert_eq!(
+                (t.writer_calls, t.writer_halvings, t.writer_successes),
+                (2, 1, 1)
+            );
+            assert_eq!(t.projected_persisted, 2);
+            assert_eq!(t.writer_outcomes_unknown, ended);
+            assert_eq!(t.writer_outcome_unknown_projected, ended);
+            assert_eq!(t.shutdown_writer_calls_abandoned, u64::from(ended < 2));
+            assert_eq!(t.shutdown_write_abandoned, left.torrents_unsure);
+            assert_eq!((t.writer_rejections, t.writer_too_slow), (0, 0));
+            assert_eq!(
+                (s.writer_calls, s.writer_halvings, s.writer_successes),
+                (1, 0, 0)
+            );
+            assert_eq!(s.sources_persisted, 0);
+            assert_eq!(s.writer_outcomes_unknown, u64::from(source_ended));
+            assert_eq!(
+                s.writer_outcome_unknown_sources,
+                if source_ended { 2 } else { 0 }
+            );
+            assert_eq!(s.shutdown_writer_calls_abandoned, u64::from(!source_ended));
+            assert_eq!(s.shutdown_write_abandoned, left.scrapes_unsure);
+            assert_eq!((s.writer_rejections, s.writer_too_slow), (0, 0));
+
+            let expected = if drained { Ok(()) } else { Err(left) };
+            assert_eq!(
+                last.check_exit(Some(exit)),
+                expected,
+                "{ended} halves, source ended {source_ended}"
+            );
+        }
+    }
+}
+
 /// Two torrents are saved, and then the time is up. One of them is in the queue of
 /// the scrapes. The other waits for room there, as nothing gets through to the
 /// database any more. Both stay counted as saved, and only their scrapes are dropped.

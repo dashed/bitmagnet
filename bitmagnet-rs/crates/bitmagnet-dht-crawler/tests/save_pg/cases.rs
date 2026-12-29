@@ -183,6 +183,117 @@ async fn a_batch_in_doubt_is_halved() {
     database.drop().await;
 }
 
+/// A whole batch committed without a reply, then split. Once the first
+/// part is confirmed, stopping during the second leaves its outcome open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn a_split_keeps_the_jobs_of_each_committed_part() {
+    in_copy("split", async |db| {
+        let batch = torrents("split", 3);
+        let names = hashes(&batch);
+        let groups = [&names[..], &names[..1], &names[1..]];
+        // Read over connections apart from the writer, including while its COMMIT waits.
+        let observe = async |versions: [u64; 3], count: usize, earlier: &[Job]| {
+            let rows = db.torrents().await;
+            let expected = names
+                .iter()
+                .zip(versions)
+                .filter(|(_, n)| *n != 0)
+                .map(|(key, version)| {
+                    (
+                        key.clone(),
+                        super::database::Torrent {
+                            version,
+                            parts: PARTS,
+                        },
+                    )
+                })
+                .collect();
+            assert_eq!(rows, expected, "only committed parts advance");
+            let sources: Vec<String> = sqlx::query_scalar(
+                "SELECT encode(info_hash, 'hex') FROM torrents_torrent_sources \
+                 WHERE source = 'dht' AND seen_count = 1 AND seeders IS NULL AND leechers IS NULL \
+                 ORDER BY info_hash",
+            )
+            .fetch_all(&db.pool)
+            .await
+            .expect("read the original sources");
+            assert_eq!(
+                sources,
+                rows.keys().cloned().collect::<Vec<_>>(),
+                "one sighting per torrent"
+            );
+            let jobs = db.jobs().await;
+            assert_eq!(jobs.len(), count, "one job for each committed group");
+            assert!(
+                earlier.iter().all(|job| jobs.contains(job)),
+                "a waiting job changed"
+            );
+            for group in &groups[..count] {
+                let key = worker::job(group).fingerprint;
+                let job = jobs
+                    .iter()
+                    .find(|job| job.fingerprint == key)
+                    .expect("the exact group");
+                assert_eq!(job.queue, "process_torrent");
+                assert_eq!(job.status, "pending");
+                assert_eq!(job.row["payload"], serde_json::json!({"InfoHashes":group}));
+            }
+            jobs
+        };
+
+        for last in [Fate::Acknowledged, Fate::RolledBack, Fate::ReplyLost] {
+            db.empty().await;
+            let mut writer = Crawler::start(db, "split", batch.len()).await;
+            assert_eq!(writer.save(db, &batch).await, Stop::Commits);
+            let mut jobs = observe([0; 3], 0, &[]).await;
+            for (fate, versions, count) in [
+                (Fate::RolledBack, [0; 3], 0),
+                (Fate::ReplyLost, [1; 3], 1),
+                (Fate::RolledBack, [1; 3], 1),
+                (Fate::Acknowledged, [2, 1, 1], 2),
+            ] {
+                assert_eq!(writer.end(db, fate).await, Stop::Rests);
+                jobs = observe(versions, count, &jobs).await;
+                assert_eq!(writer.again(db).await, Stop::Commits);
+                observe(versions, count, &jobs).await;
+            }
+            let first = Counted {
+                saved: 1,
+                halved: 1,
+                ..Counted::default()
+            };
+            assert_eq!(writer.counted(), first);
+            if last == Fate::Acknowledged {
+                assert_eq!(writer.end(db, last).await, Stop::Ended);
+                assert_eq!(writer.counted(), Counted { saved: 3, ..first });
+                writer.kill(db).await;
+            } else {
+                let held = writer.held();
+                assert_eq!(
+                    writer.stop().await.0,
+                    DhtPersistTorrentWorkerExit::Shutdown {
+                        queued_dropped: 0,
+                        preplan_dropped: 0,
+                        write_abandoned: 2,
+                        scrape_abandoned: 1,
+                    }
+                );
+                observe([2, 1, 1], 2, &jobs).await;
+                held.end(last).await;
+                db.no_transaction_of(&writer.name).await;
+                assert_eq!(writer.counted(), first);
+            }
+            if last == Fate::RolledBack {
+                observe([2, 1, 1], 2, &jobs).await;
+            } else {
+                observe([2; 3], 3, &jobs).await;
+            }
+        }
+    })
+    .await;
+}
+
 /// Without a time limit, each of these would hold up the crawler for as long as it lasts. None of them says
 /// anything about the batch, so it stays whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
