@@ -66,6 +66,40 @@ theorem counted (drained : Bool) (offered : Nat) (stages : List Stage)
     have empty := total.2 done
     omega
 
+/-- Restore inputs already counted as duplicates at this stage. -/
+def Stage.withDuplicates (s : Stage) (extra : Nat) : Stage :=
+  {s with received := s.received + extra, taken := s.taken + extra, ended := s.ended + extra}
+
+/-- A check on distinct inputs also accounts for any extra occurrences that
+Triage took and counted as duplicates before sending anything on. -/
+theorem accepts_with_duplicates (drained : Bool) (n extra : Nat) (s : Stage) (pre post : List Stage) :
+    accepts drained (n + extra) (pre ++ s.withDuplicates extra :: post) = true ↔
+      accepts drained n (pre ++ s :: post) = true := by
+  have same : (s.withDuplicates extra).fits drained = true ↔ s.fits drained = true := by
+    unfold Stage.fits
+    constructor <;> intro h <;> apply decide_eq_true <;>
+      have hs := of_decide_eq_true h
+    all_goals
+      simp only [Stage.left, Stage.withDuplicates] at hs ⊢
+      rcases hs with ⟨a, b, done⟩
+      refine ⟨by omega, by omega, ?_⟩
+      intro over
+      specialize done over
+      omega
+  simp only [accepts, Bool.and_eq_true, List.all_append, List.all_cons, same, beq_iff_eq,
+    List.map_append, List.map_cons, List.sum_append, List.sum_cons]
+  simp only [Stage.withDuplicates]
+  constructor <;> rintro ⟨fits, total⟩ <;> exact ⟨fits, by omega⟩
+
+/-- Restore those occurrences to the number offered and the exits.
+The caller still has to observe that each duplicate ended here. -/
+theorem counted_with_duplicates (drained : Bool) (n extra : Nat) (s : Stage) (pre post : List Stage)
+    (normalized : accepts drained n (pre ++ s :: post) = true) :
+    let actual := pre ++ s.withDuplicates extra :: post
+    n + extra = (actual.map Stage.inside).sum + (actual.map Stage.left).sum ∧
+    (drained = true → n + extra = (actual.map Stage.left).sum) :=
+  counted _ _ _ ((accepts_with_duplicates drained n extra s pre post).2 normalized)
+
 /-!
 ## A closed sequence of observations
 
