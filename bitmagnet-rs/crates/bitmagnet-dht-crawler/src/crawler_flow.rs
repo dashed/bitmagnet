@@ -384,15 +384,20 @@ fn two_scrapes_keep_their_own_counts() {
     assert_eq!(error.reason(), "source counts do not follow the scrape");
 }
 
-fn compare(lean: &Definition, models: &Models, history: &History) -> Result<Seen, Refusal> {
-    let (run, events) = observed(history)?;
+fn readings(run: &Run, end: &Value) -> Vec<Value> {
     let mut states = Vec::with_capacity(run.lines.len() + 1);
     for line in &run.lines {
         let mut step: Value = serde_json::from_str(line).expect("a recorded step");
         states.push(step["state"].take());
     }
-    let mut end = run.crawler.state();
     states.push(end.clone());
+    states
+}
+
+fn compare(lean: &Definition, models: &Models, history: &History) -> Result<Seen, Refusal> {
+    let (run, events) = observed(history)?;
+    let mut end = run.crawler.state();
+    let states = readings(&run, &end);
     // One writer answer per step. A pair exercises the association
     // between different suppliers in the same fanout.
     let pair = states
@@ -534,6 +539,179 @@ fn check_a_confirmed_half(lean: &Definition, models: &Models) {
     );
 }
 
+/// The expected label comes from the command, independently of the observations.
+fn one(lean: &Definition, item: usize, drained: bool, states: &[Value]) -> bool {
+    lean.ask(&json!([item, drained, states]))
+        .as_bool()
+        .expect("an accounting verdict for one offer")
+}
+
+/// Each step in this script moves the item to the next desk. Change just
+/// one visible label at a time without touching any of the counts.
+fn check_changes(lean: &Definition, item: usize, states: &[Value]) {
+    let other = 4;
+    assert!(!one(lean, other, true, states));
+    let waiting = &states[..2];
+    assert!(one(lean, item, false, waiting));
+    assert!(!one(lean, item, true, waiting));
+    for (i, stage) in STAGES.into_iter().enumerate() {
+        let mut changed = states.to_vec();
+        let pending = &mut changed[i + 1]["asks"][i];
+        assert_eq!(*pending, json!([stage, [item]]));
+        pending[1] = json!([other]);
+        assert!(!one(lean, item, true, &changed), "{stage} changed item");
+    }
+    for table in ["torrents", "sources"] {
+        let mut changed = states.to_vec();
+        let rows = &mut changed.last_mut().unwrap()[table];
+        assert_eq!(*rows, json!([item]));
+        *rows = json!([other]);
+        assert!(!one(lean, item, true, &changed), "{table} changed item");
+    }
+}
+
+/// A lost reply stands for three attempts in the scripted database.
+/// The settled steps show only one request. Check each call at the writer.
+fn check_one_offer(lean: &Definition, models: &Models) {
+    use How::{Badly, Otherwise, Well};
+
+    for item in [1, 3] {
+        for (answer, tries, reason) in [
+            (Well, 1, "SourceSaved"),
+            (Badly, 1, "TorrentRefused"),
+            (Otherwise, 3, "TorrentUnheard"),
+        ] {
+            let mut run = Run::new(false, None);
+            let attempts = Arc::clone(&run.crawler.database.torrent_attempts);
+            *attempts.lock().unwrap() = Some(Vec::new());
+            assert!(run.take("offer", &json!([item])).unwrap());
+            for stage in STAGES {
+                assert_eq!(run.crawler.asks(stage), json!([item]));
+                let how = if stage == "SaveTorrent" { answer } else { Well };
+                run.answer(Question { stage, item }, how).unwrap();
+                if how != Well {
+                    break;
+                }
+            }
+            assert!(run.take("stop", &json!([TRIGGERS[0]])).unwrap());
+            run.finish().unwrap();
+            let end = run.crawler.state();
+            assert_eq!(by_name(&end["ended"], reason), 1);
+            let states = readings(&run, &end);
+            assert!(one(lean, item, true, &states));
+            if item == 1 && answer == Well {
+                check_changes(lean, item, &states);
+            }
+            models.check(run).unwrap();
+            let calls = attempts.lock().unwrap().take().unwrap();
+            assert_eq!(
+                calls,
+                vec![vec![hash(item)]; tries],
+                "each SaveTorrent attempt must carry the offered hash"
+            );
+        }
+    }
+}
+
+/// A silent node, an empty reply and a reply with a peer must leave different records.
+/// With a peer the hash gets past GetPeers and ends at MetaInfo instead.
+fn check_get_peers(lean: &Definition, models: &Models) {
+    use How::{Badly, Otherwise, Well};
+    use Move::{Answer, Offer, Stop};
+
+    for (how, reason, expected) in [
+        (Well, "NoInfo", (0, 0, 0)),
+        (Badly, "NoNode", (1, 0, 0)),
+        (Otherwise, "NoPeers", (0, 0, 1)),
+    ] {
+        let mut moves = vec![Offer, Answer(0, Well), Answer(0, how)];
+        if how == Well {
+            moves.push(Answer(0, Badly));
+        }
+        moves.push(Stop(0));
+        let (run, events) = observed(&History {
+            has_room_for_two: false,
+            silent: BTreeSet::new(),
+            moves,
+        })
+        .unwrap();
+        let end = run.crawler.state();
+        assert_eq!(end["offered"], json!([0]));
+        assert_eq!(by_name(&end["ended"], reason), 1);
+        sources(&events, &run.crawler).unwrap();
+        assert!(one(lean, 0, true, &readings(&run, &end)));
+        let books = run.crawler.stats.get_peers.endings();
+        let meta = run.crawler.stats.request_meta_info.snapshot();
+        models.check(run).unwrap();
+        assert_eq!(books, expected, "get-peers recorded a different exit");
+        assert_eq!(
+            (meta.all_peers_failed, meta.refused),
+            (u64::from(how == Well), 0),
+            "a failed peer did not offer metadata"
+        );
+    }
+}
+
+/// One hash at a time, including the direct route from Triage to Scrape.
+/// Only the unanswered metadata request runs to its deadline.
+fn check_other_exits(lean: &Definition, models: &Models) {
+    use How::{Badly, Otherwise, Well};
+
+    let lookup = ("Triage", Some(Well));
+    let peers = ("GetPeers", Some(Well));
+    let scrape = ("Scrape", Some(Well));
+    for (item, reason, steps) in [
+        (7, "IsBlocked", &[][..]),
+        (6, "IsKnown", &[lookup]),
+        (0, "NotLookedUp", &[("Triage", Some(Badly))]),
+        (
+            0,
+            "IsBanned",
+            &[lookup, peers, ("MetaInfo", Some(Otherwise))],
+        ),
+        (0, "OutOfTime", &[lookup, peers, ("MetaInfo", None)]),
+        (5, "NotScraped", &[lookup, ("Scrape", Some(Badly))]),
+        (
+            5,
+            "SourceSaved",
+            &[lookup, scrape, ("SaveSource", Some(Well))],
+        ),
+        (
+            5,
+            "SourceRefused",
+            &[lookup, scrape, ("SaveSource", Some(Badly))],
+        ),
+        (
+            5,
+            "SourceUnheard",
+            &[lookup, scrape, ("SaveSource", Some(Otherwise))],
+        ),
+    ] {
+        let mut run = Run::new(false, None);
+        let events = Arc::clone(&run.crawler.database.source_events);
+        *events.lock().unwrap() = Some(Vec::new());
+        assert!(run.take("offer", &json!([item])).unwrap());
+        for &(stage, answer) in steps {
+            assert_eq!(run.crawler.asks(stage), json!([item]));
+            if let Some(how) = answer {
+                run.answer(Question { stage, item }, how).unwrap();
+            } else {
+                assert!(run.take("five_minutes_pass", &json!([])).unwrap());
+            }
+        }
+        let ended = by_name(&run.crawler.state()["ended"], reason);
+        assert!(run.take("stop", &json!([TRIGGERS[0]])).unwrap());
+        run.finish().unwrap();
+        let end = run.crawler.state();
+        assert_eq!(end["offered"], json!([item]));
+        let events = events.lock().unwrap().take().unwrap();
+        sources(&events, &run.crawler).unwrap();
+        assert!(one(lean, item, true, &readings(&run, &end)));
+        models.check(run).unwrap();
+        assert_eq!(ended, 1, "the only offer should end as {reason}");
+    }
+}
+
 #[test]
 #[ignore = "needs BITMAGNET_LEAN_FLOW and Spock"]
 fn every_stage_can_account_for_its_inputs() {
@@ -563,4 +741,14 @@ fn every_stage_can_account_for_its_inputs() {
     assert_eq!((report.tests, report.iterations), (64, 64));
     assert!(!report.stopped_by_budget && report.discarded == 0);
     check_a_confirmed_half(&lean, &models);
+}
+
+#[test]
+#[ignore = "needs BITMAGNET_LEAN_FLOW and Spock"]
+fn one_offer_keeps_its_label() {
+    let lean = Definition::start("BITMAGNET_LEAN_FLOW");
+    let models = Models::open();
+    check_one_offer(&lean, &models);
+    check_get_peers(&lean, &models);
+    check_other_exits(&lean, &models);
 }

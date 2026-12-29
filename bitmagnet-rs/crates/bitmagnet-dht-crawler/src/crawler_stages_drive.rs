@@ -354,7 +354,8 @@ enum LookupStep {
     ToPlan(SocketAddr, Box<Admitted>),
 }
 
-type SourceEvents = Arc<Mutex<Option<Vec<SourceEvent>>>>;
+type Recorded<T> = Arc<Mutex<Option<Vec<T>>>>;
+type SourceEvents = Recorded<SourceEvent>;
 
 fn record(events: &SourceEvents, event: SourceEvent) {
     if let Some(events) = events.lock().unwrap().as_mut() {
@@ -380,6 +381,7 @@ struct Database {
     torrent_writes: Writer,
     source_writes: Writer,
     source_events: SourceEvents,
+    torrent_attempts: Recorded<Vec<Id20>>,
     torrents: Arc<Mutex<BTreeSet<usize>>>,
     sources: Arc<Mutex<BTreeSet<usize>>>,
 }
@@ -516,6 +518,10 @@ fn wait_for_pg<T: Send>(
 #[async_trait::async_trait]
 impl DhtBatchWriter<DhtTorrentWrite> for Database {
     async fn write_batch(&self, torrents: &[DhtTorrentWrite]) -> Result<Vec<Id20>, SaveError> {
+        // The desk answers once for a part, even if the worker tries it again.
+        if let Some(attempts) = self.torrent_attempts.lock().unwrap().as_mut() {
+            attempts.push(torrents.iter().map(|row| row.info_hash).collect());
+        }
         let items = torrents.iter().map(|row| self.items[&row.info_hash]);
         self.torrent_writes.write(items.collect(), 3).await?;
         if let Some((runtime, pool)) = &self.pg {
@@ -667,6 +673,7 @@ impl Crawler {
             },
             source_writes: Writer::default(),
             source_events: Arc::default(),
+            torrent_attempts: Arc::default(),
             torrents: Arc::default(),
             sources: Arc::default(),
         };

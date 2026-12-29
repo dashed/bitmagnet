@@ -164,6 +164,17 @@ impl DhtGetPeersWorkerStatsHandle {
         self.items.places()
     }
 
+    /// The exits in the stage's own books, independent of the query and answer counters.
+    #[cfg(test)]
+    pub(super) fn endings(&self) -> (u64, u64, u64) {
+        let c = self.items.counts();
+        (
+            c.left(Why::NoAnswer),
+            c.left(Why::NotSent),
+            c.left(Why::NoPeers),
+        )
+    }
+
     /// The counts of requests and results are of one moment, so their sums are right
     /// then. The others are read one by one, and theirs are right once the worker has
     /// ended.
