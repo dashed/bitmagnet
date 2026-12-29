@@ -44,7 +44,7 @@ private def observe (state : Json) : Except String (Option Pipeline) := do
   -- Each saved row in the scripted histories produces one result for Scrape.
   let savedTorrents : Nat ← fromJson? (← state.getObjVal? "saved")
   unless torrent.resultsFit savedTorrents do return none
-  return some ⟨triage, peers, info, torrent, scrape, source, direct⟩
+  return some ⟨triage, peers, info, torrent, scrape, source, direct, savedTorrents⟩
 
 /-- A single observation or a nonempty history. The final read may
 repeat the last step. After a stop no more inputs may arrive. -/
@@ -59,7 +59,7 @@ def answer (line : String) : Except String Bool := do
     unless p.valid false do return false
     let stopped : Bool ← fromJson? (← state.getObjVal? "stopped")
     if let some (q, closed) := previous then
-      unless q.follows p do return false
+      unless q.followsWithSaves p do return false
       if closed && (!stopped || p.triage.received != q.triage.received) then return false
     previous := some (p, stopped)
   let some (last, _) := previous | throw "empty history"

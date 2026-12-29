@@ -128,6 +128,7 @@ to be handed on. Once the pipeline is empty, the only results that did not
 go on are among the drops.
 
 Lean checks the settled steps in order. A take, handoff or exit cannot disappear.
+The confirmed torrent count cannot decrease, even if a handoff to Scrape is dropped.
 The two routes into Scrape are checked separately. For example, replacing
 a previously saved source with a drop balances the last observation alone.
 It must fail when compared with the earlier one.

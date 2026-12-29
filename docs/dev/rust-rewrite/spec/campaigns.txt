@@ -2425,6 +2425,7 @@ tool lean        4.36.0
 theorem Bitmagnet.Crawler.Flow.accepts_with_duplicates                          Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Crawler.Flow.Pipeline.budget                                  Quot.sound, propext
 theorem Bitmagnet.Crawler.Flow.Pipeline.drains                                  Classical.choice, Quot.sound, propext
+theorem Bitmagnet.Crawler.Flow.Pipeline.saved_mono                              propext
 theorem Bitmagnet.Crawler.Flow.Stage.results_fit_iff                            Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Crawler.Flow.counted                                          Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Crawler.Flow.counted_with_duplicates                          Classical.choice, Quot.sound, propext
