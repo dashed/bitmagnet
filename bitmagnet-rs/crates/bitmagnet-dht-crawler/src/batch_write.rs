@@ -98,9 +98,9 @@ impl Answer {
     }
 }
 
-/// The parts of batches. There is one for each batch, and one more for each time that something was halved.
-/// Every part is in one of the others, unless its writer has not answered. Those that never will are in the
-/// stage's books, as `acts_dropped`. What became of the items is in the books too.
+/// Each batch starts with one part. Each split adds one. Outcomes count parts
+/// that have ended. At shutdown a batch can still have several unfinished
+/// parts, but it adds at most one to the stage's `acts_dropped`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WriteCounts {
     /// The batches.

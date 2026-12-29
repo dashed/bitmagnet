@@ -138,7 +138,7 @@ pub struct DhtPersistSourceWorkerStats {
     pub batches: u64,
     /// Later occurrences of a hash discarded within the same raw batch.
     pub input_duplicates_dropped: u64,
-    /// Batches that the writer was asked to save.
+    /// Batches submitted to the writer. Splits and retries stay in the same batch.
     pub writer_calls: u64,
     /// Batches that were halved, and halves. Each time adds one part. Every part ends as one of the next
     /// four, unless the time is up.
@@ -165,11 +165,13 @@ pub struct DhtPersistSourceWorkerStats {
     pub writer_outcome_unknown_sources: u64,
     /// Still-queued raw occurrences drained after shutdown won.
     pub shutdown_queued_dropped: u64,
-    /// Dequeued, and dropped while no writer was at work on them. They are not saved.
+    /// Dequeued occurrences dropped before submission or between attempts.
     pub shutdown_batch_dropped: u64,
-    /// Unique submitted records whose writer future was cancelled by shutdown.
+    /// All sources left in a batch stopped during a write, including those
+    /// in other parts waiting after a split.
     pub shutdown_write_abandoned: u64,
-    /// Writer calls cancelled by shutdown with an unknowable backend outcome.
+    /// Batches stopped during a write. Cancelling one writer future adds one
+    /// here, however many parts remain.
     pub shutdown_writer_calls_abandoned: u64,
 }
 
@@ -220,13 +222,13 @@ pub enum DhtPersistSourceWorkerExit {
     ///
     /// That says nothing about the outcomes. The counters do.
     InputClosed,
-    /// Caller shutdown stopped intake, collection, or an in-flight writer call.
+    /// Shutdown stopped intake, collection or work on a batch.
     Shutdown {
         /// Raw occurrences drained from the route without being dequeued.
         queued_dropped: usize,
-        /// Dequeued raw occurrences dropped before writer submission.
+        /// Dequeued occurrences dropped before submission or between attempts.
         batch_dropped: usize,
-        /// Unique submitted records left with an unknowable backend outcome.
+        /// All remaining sources in a batch stopped during a write.
         write_abandoned: usize,
     },
 }
@@ -236,11 +238,10 @@ pub enum DhtPersistSourceWorkerExit {
 /// Raw input batches use the first occurrence of each info hash and retain that
 /// order. What follows from an error is the business of [`crate::batch_write`],
 /// and makes no difference to the next batch. EOF flushes a final partial batch.
-/// Shutdown is biased ahead of intake, the batch deadline, and writer
-/// completion; it closes and drains the input, drops a buffered raw batch, and
-/// cancels a pending writer. Cancelled writer records are reported as abandoned
-/// because Rust cannot infer whether a remote database committed work before
-/// cancellation was observed.
+/// Shutdown takes priority over intake, the batch deadline and writer
+/// completion. It closes and drains the input and stops work on the batch.
+/// If it cancels a write, the worker cannot tell whether that write committed.
+/// A lost commit reply ends its part as unknown before the next part starts.
 ///
 /// Unlike Go's generic batching channel, this worker starts no detached task,
 /// has no separate output buffer, and measures the interval from each batch's
@@ -375,6 +376,7 @@ mod tests {
         Rejected(&'static str),
         OutcomeUnknown(&'static str),
         Busy,
+        Wait(Arc<Notify>),
     }
 
     struct ScriptWriter {
@@ -399,13 +401,13 @@ mod tests {
     impl DhtBatchWriter<DhtSourceWrite> for ScriptWriter {
         async fn write_batch(&self, sources: &[DhtSourceWrite]) -> Result<Vec<Id20>, SaveError> {
             self.calls.lock().unwrap().push(sources.to_vec());
-            match self
+            let step = self
                 .steps
                 .lock()
                 .unwrap()
                 .pop_front()
-                .expect("scripted writer step")
-            {
+                .expect("scripted writer step");
+            match step {
                 Step::Ok => Ok(vec![]),
                 Step::LeftOut(torrent) => Ok(vec![torrent]),
                 Step::Rejected(message) => {
@@ -413,6 +415,10 @@ mod tests {
                 }
                 Step::OutcomeUnknown(message) => Err(SaveError::Unknown(message.into())),
                 Step::Busy => Err(SaveError::Busy("busy".into())),
+                Step::Wait(started) => {
+                    started.notify_one();
+                    pending().await
+                }
             }
         }
 
@@ -919,6 +925,42 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_saved_half_can_still_leave_out_a_source() {
+        let writer = ScriptWriter::new([Step::Rejected("split"), Step::Ok, Step::LeftOut(id(2))]);
+        let (input, receiver) = dht_persist_source_channel();
+        let (worker, stats) =
+            DhtPersistSourceWorker::with_config(receiver, writer.clone(), config(3));
+        send_all(&input, [3, 1, 2].map(request)).await;
+        drop(input);
+
+        assert_eq!(
+            worker.run(pending()).await,
+            DhtPersistSourceWorkerExit::InputClosed
+        );
+        let calls: Vec<Vec<_>> = writer
+            .calls()
+            .iter()
+            .map(|part| part.iter().map(|source| source.info_hash).collect())
+            .collect();
+        let keys = [3, 1, 2].map(id);
+        assert_eq!(calls, [&keys[..], &keys[..1], &keys[1..]]);
+        assert_eq!(
+            stats.snapshot(),
+            DhtPersistSourceWorkerStats {
+                dequeued: 3,
+                batches: 1,
+                writer_calls: 1,
+                writer_halvings: 1,
+                writer_successes: 2,
+                writer_sources_submitted: 3,
+                sources_persisted: 2,
+                sources_without_torrent: 1,
+                ..DhtPersistSourceWorkerStats::default()
+            }
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_source_without_a_torrent_is_counted_apart() {
         let writer = ScriptWriter::new([Step::LeftOut(id(2))]);
         let (input, receiver) = dht_persist_source_channel();
@@ -990,6 +1032,121 @@ mod tests {
             }
         );
         assert_conserved(snapshot);
+    }
+
+    /// Three sources get no commit reply. The rest can split and try again.
+    /// A stop while the database is busy costs different work than a stop in a write.
+    #[tokio::test(start_paused = true)]
+    async fn an_unknown_part_leaves_its_siblings_to_their_own_answers() {
+        #[derive(Clone, Copy, Debug)]
+        enum Last {
+            Saved,
+            Refused,
+            Between,
+            Writing,
+        }
+
+        let requests = [7, 1, 6, 2, 5, 4, 3].map(request);
+        let rows = requests.each_ref().map(|r| DhtSourceWrite {
+            info_hash: r.info_hash,
+            seeders: r.seeders_bloom.approximated_size(),
+            leechers: r.peers_bloom.approximated_size(),
+        });
+        for missing in [None, Some(id(2)), Some(id(5))] {
+            for last in [Last::Saved, Last::Refused, Last::Between, Last::Writing] {
+                let started = Arc::new(Notify::new());
+                let mut steps = vec![
+                    Step::Rejected("split"),
+                    Step::OutcomeUnknown("first three"),
+                    Step::Rejected("split the other four"),
+                    missing.map_or(Step::Ok, Step::LeftOut),
+                    Step::Busy,
+                ];
+                let mut calls = vec![&rows[..], &rows[..3], &rows[3..], &rows[3..5], &rows[5..]];
+                if !matches!(last, Last::Between) {
+                    calls.push(&rows[5..]);
+                }
+                let omitted = u64::from(missing.is_some());
+                let mut expected = DhtPersistSourceWorkerStats {
+                    dequeued: 7,
+                    batches: 1,
+                    writer_calls: 1,
+                    writer_halvings: 2,
+                    writer_successes: 1,
+                    writer_outcomes_unknown: 1,
+                    writer_busy: 1,
+                    writer_sources_submitted: 7,
+                    sources_persisted: 2 - omitted,
+                    sources_without_torrent: omitted,
+                    writer_outcome_unknown_sources: 3,
+                    ..DhtPersistSourceWorkerStats::default()
+                };
+                match last {
+                    Last::Saved => {
+                        steps.push(Step::Ok);
+                        expected.writer_successes += 1;
+                        expected.sources_persisted += 2;
+                    }
+                    Last::Refused => {
+                        steps.extend([
+                            Step::Rejected("last pair"),
+                            Step::Rejected("one"),
+                            Step::Ok,
+                        ]);
+                        calls.extend([&rows[5..6], &rows[6..]]);
+                        expected.writer_halvings += 1;
+                        expected.writer_successes += 1;
+                        expected.writer_rejections = 1;
+                        expected.writer_rejected_sources = 1;
+                        expected.sources_persisted += 1;
+                    }
+                    Last::Between => expected.shutdown_batch_dropped = 2,
+                    Last::Writing => {
+                        steps.push(Step::Wait(Arc::clone(&started)));
+                        expected.shutdown_write_abandoned = 2;
+                        expected.shutdown_writer_calls_abandoned = 1;
+                    }
+                }
+                let writer = ScriptWriter::new(steps);
+                let (input, receiver) = dht_persist_source_channel();
+                let (worker, stats) =
+                    DhtPersistSourceWorker::with_config(receiver, writer.clone(), config(7));
+                send_all(&input, requests.iter().cloned()).await;
+                drop(input);
+
+                let stop = async {
+                    match last {
+                        Last::Between => {
+                            yield_until(|| stats.snapshot().not_saving_for.is_some()).await
+                        }
+                        Last::Writing => started.notified().await,
+                        _ => pending().await,
+                    }
+                };
+                let exit = tokio::time::timeout(Duration::from_secs(30), worker.run(stop))
+                    .await
+                    .expect("the last pair neither finished nor stopped");
+                assert_eq!(
+                    writer.calls(),
+                    calls,
+                    "parts at {last:?}, missing {missing:?}"
+                );
+                let wanted = match last {
+                    Last::Saved | Last::Refused => DhtPersistSourceWorkerExit::InputClosed,
+                    _ => DhtPersistSourceWorkerExit::Shutdown {
+                        queued_dropped: 0,
+                        batch_dropped: as_usize(expected.shutdown_batch_dropped),
+                        write_abandoned: as_usize(expected.shutdown_write_abandoned),
+                    },
+                };
+                assert_eq!(exit, wanted, "exit at {last:?}, missing {missing:?}");
+                assert_eq!(
+                    stats.snapshot(),
+                    expected,
+                    "counts at {last:?}, missing {missing:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -1181,6 +1338,86 @@ mod tests {
             }
         );
         assert_conserved(snapshot);
+    }
+
+    /// Three sources need another try. Four have yet to be visited after the split.
+    /// A stop accounts for all seven, even when only three are at the writer.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_at_the_first_part_accounts_for_the_waiting_sibling() {
+        #[derive(Clone, Copy, Debug)]
+        enum Stop {
+            Waiting,
+            Writing,
+            Never,
+        }
+
+        let requests = [7, 1, 6, 2, 5, 4, 3].map(request);
+        let rows = requests.each_ref().map(|r| DhtSourceWrite {
+            info_hash: r.info_hash,
+            seeders: r.seeders_bloom.approximated_size(),
+            leechers: r.peers_bloom.approximated_size(),
+        });
+        let (first, second) = rows.split_at(3);
+        for at in [Stop::Waiting, Stop::Writing, Stop::Never] {
+            let started = Arc::new(Notify::new());
+            let mut steps = vec![Step::Rejected("split"), Step::Busy];
+            let mut calls = vec![&rows[..], first];
+            let mut expected = DhtPersistSourceWorkerStats {
+                dequeued: 7,
+                batches: 1,
+                writer_calls: 1,
+                writer_halvings: 1,
+                writer_busy: 1,
+                writer_sources_submitted: 7,
+                ..DhtPersistSourceWorkerStats::default()
+            };
+            match at {
+                Stop::Waiting => expected.shutdown_batch_dropped = 7,
+                Stop::Writing => {
+                    steps.push(Step::Wait(Arc::clone(&started)));
+                    calls.push(first);
+                    expected.shutdown_write_abandoned = 7;
+                    expected.shutdown_writer_calls_abandoned = 1;
+                }
+                Stop::Never => {
+                    steps.extend([Step::Ok, Step::Ok]);
+                    calls.extend([first, second]);
+                    expected.writer_successes = 2;
+                    expected.sources_persisted = 7;
+                }
+            }
+
+            let writer = ScriptWriter::new(steps);
+            let (input, receiver) = dht_persist_source_channel();
+            let (worker, stats) =
+                DhtPersistSourceWorker::with_config(receiver, writer.clone(), config(7));
+            send_all(&input, requests.iter().cloned()).await;
+            drop(input);
+
+            let stop = async {
+                match at {
+                    Stop::Waiting => {
+                        yield_until(|| stats.snapshot().not_saving_for.is_some()).await
+                    }
+                    Stop::Writing => started.notified().await,
+                    Stop::Never => pending().await,
+                }
+            };
+            let exit = tokio::time::timeout(Duration::from_secs(30), worker.run(stop))
+                .await
+                .expect("the split neither finished nor stopped");
+            assert_eq!(writer.calls(), calls, "parts at {at:?}");
+            let wanted = match at {
+                Stop::Never => DhtPersistSourceWorkerExit::InputClosed,
+                _ => DhtPersistSourceWorkerExit::Shutdown {
+                    queued_dropped: 0,
+                    batch_dropped: as_usize(expected.shutdown_batch_dropped),
+                    write_abandoned: as_usize(expected.shutdown_write_abandoned),
+                },
+            };
+            assert_eq!(exit, wanted, "exit at {at:?}");
+            assert_eq!(stats.snapshot(), expected, "counts at {at:?}");
+        }
     }
 
     #[tokio::test]
