@@ -717,7 +717,7 @@ Keep the exact prefix still in doubt between tries. For each completed part, cou
 
 A torrent is saved together with a job that will read it, or not at all, and one that can't be saved costs no other.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_save.rs`, `bitmagnet-rs/crates/bitmagnet-db/src/save_in_parts.rs`, `bitmagnet-rs/crates/bitmagnet-db/src/save_error.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/batch_write.rs`, `bitmagnet-rs/crates/bitmagnet-save-tries/src/lib.rs`, `bitmagnet-rs/crates/bitmagnet-save-tries/src/maybe_saved.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_save.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_insert.rs`, `bitmagnet-rs/crates/bitmagnet-db/src/save_in_parts.rs`, `bitmagnet-rs/crates/bitmagnet-db/src/save_error.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/batch_write.rs`, `bitmagnet-rs/crates/bitmagnet-save-tries/src/lib.rs`, `bitmagnet-rs/crates/bitmagnet-save-tries/src/maybe_saved.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** Semguard's rule [`save-outcome`](../../../bitmagnet-rs/.semguard/rules/save-outcome.dl); `INSERT INTO (public\.)?torrents\b` only in `bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs`, `bitmagnet-importer/src/rows.rs`; `\bSaved \{ torrents\b` only in `bitmagnet-dht-crawler/src/batch_write.rs`
 - **Ways around it:** none known
@@ -754,7 +754,7 @@ The crawler saves the files, summary, pieces and source under the chosen name of
 
 A scrape updates each existing torrent with its own first counts in the batch, once, and adds no classifier job.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/persist_source.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_source_batch_writer.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/persist_source.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_source_batch_writer.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pg_save.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Ways around it:** none known
 - **Now:** L3. An unanswered source commit stays unknown. The worker does not repeat that observation. A later scrape can retry a statement that failed before commit.

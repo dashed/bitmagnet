@@ -1,14 +1,13 @@
-//! PostgreSQL adapter for atomic DHT source-batch persistence.
+//! The source rows of one scrape, and which of their torrents were missing.
 
 use std::collections::{HashMap, HashSet};
 
-use async_trait::async_trait;
-use bitmagnet_db::{PgPool, SaveError};
+use bitmagnet_db::SaveError;
 use bitmagnet_dht::Id20;
+use sqlx::postgres::PgRow;
 use sqlx::{Postgres, QueryBuilder, Row as _};
 
-use crate::batch_write::DhtBatchWriter;
-use crate::pg_save::{Insert, PgSaveLimits, PgSaver};
+use crate::pg_insert::Insert;
 use crate::DhtSourceWrite;
 
 const TABLE: &str = "torrents_torrent_sources";
@@ -54,64 +53,30 @@ pub(crate) enum PgDhtSourceBatchWriterError {
     },
 }
 
-/// Saves each batch in one transaction of PostgreSQL.
-///
-/// - What PostgreSQL would refuse in the batch itself is an error before the transaction begins.
-/// - A torrent that is not in the database is left out, also one that is deleted meanwhile. The answer
-///   names it, and the others are saved.
-/// - All torrents are locked before the first row is written. So a save that waits for a deletion has
-///   nothing yet that the deletion could wait for, and what is saved belongs to a torrent.
-/// - Each call is one try, with the limits of [`PgSaveLimits`]. A batch that is saved twice counts each of
-///   its torrents as seen twice.
-/// - The torrents are locked and the rows are written in the order of the info hashes. So two writers with
-///   the same torrents wait for each other and don't deadlock.
-/// - They get the time of PostgreSQL, where Go sends its own.
-///
-/// Go: `runPersistSources` in `internal/dhtcrawler/persist.go`.
-#[derive(Clone, Debug)]
-#[must_use = "the adapter must be installed as a DHT source batch writer"]
-pub struct PgDhtSourceBatchWriter {
-    saver: PgSaver,
-}
+/// Only a scrape uses the one-statement save without a classifier job.
+pub(crate) struct Scrape(Vec<PreparedSource>);
 
-impl PgDhtSourceBatchWriter {
-    /// Wrap an already configured, application-owned pool.
-    pub fn new(pool: PgPool) -> Self {
-        Self {
-            saver: PgSaver::new(pool),
-        }
+impl Scrape {
+    pub(crate) fn of(sources: &[DhtSourceWrite]) -> Result<Self, SaveError> {
+        prepare_sources(sources)
+            .map(Self)
+            .map_err(|error| SaveError::Rejected(error.into()))
     }
 
-    pub fn with_limits(self, limits: PgSaveLimits) -> Self {
-        Self {
-            saver: self.saver.with_limits(limits),
-        }
-    }
-}
-
-#[async_trait]
-impl DhtBatchWriter<DhtSourceWrite> for PgDhtSourceBatchWriter {
-    async fn write_batch(&self, sources: &[DhtSourceWrite]) -> Result<Vec<Id20>, SaveError> {
-        if sources.is_empty() {
-            return Ok(vec![]);
-        }
-        let prepared =
-            prepare_sources(sources).map_err(|error| SaveError::Rejected(error.into()))?;
-        let insert = Insert {
-            table: TABLE,
-            rows: 0..prepared.len(),
-            query: build_upsert_query(&prepared),
-        };
-        let saved = self.saver.save_at_once(insert).await?;
+    pub(crate) fn missing(&self, saved: &[PgRow]) -> Vec<Id20> {
         let saved: HashSet<&[u8]> = saved.iter().map(|row| row.get("info_hash")).collect();
-        let torrents = prepared.iter().map(|source| source.info_hash);
-        Ok(torrents
+        let torrents = self.0.iter().map(|source| source.info_hash);
+        torrents
             .filter(|torrent| !saved.contains(torrent.as_bytes().as_slice()))
-            .collect())
+            .collect()
     }
 
-    async fn can_save(&self) -> bool {
-        self.saver.can_save().await
+    pub(crate) fn insert(&self) -> Insert {
+        Insert {
+            table: TABLE,
+            rows: 0..self.0.len(),
+            query: build_upsert_query(&self.0),
+        }
     }
 }
 
@@ -183,8 +148,9 @@ mod tests {
     use sqlx::{Arguments, Execute, Type, TypeInfo};
 
     use super::*;
+    use crate::batch_write::DhtBatchWriter;
     use crate::pg_save::PgSaveError;
-    use crate::DhtSourceBatchWriter;
+    use crate::{DhtSourceBatchWriter, PgDhtSourceBatchWriter};
 
     fn id(value: usize) -> Id20 {
         let mut bytes = [0_u8; 20];
