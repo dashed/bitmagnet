@@ -443,6 +443,16 @@ caught_by = [
 ]
 
 [[bugs]]
+name = "an interrupted scrape looks like an empty input"
+file = "crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs"
+edits = [
+  { old = "let abnormal = !matches!(&result, Ok(DhtScrapeWorkerExit::InputClosed));", new = "let abnormal = result.is_err();" },
+]
+caught_by = [
+  { program = "crawler", test = "pipeline_supervisor::child_exits::every_stage_keeps_its_own_exit", message = "wrong join for Scrape Shutdown(0) left: Ended { part: Stage(Scrape), badly: false } right: Ended { part: Stage(Scrape), badly: true }" },
+]
+
+[[bugs]]
 name = "nobody starts the clock of a stop"
 file = "crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs"
 edits = [

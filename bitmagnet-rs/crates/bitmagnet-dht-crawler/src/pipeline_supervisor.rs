@@ -1398,6 +1398,9 @@ where
     exit
 }
 
+#[cfg(test)]
+mod child_exits;
+
 #[cfg(kani)]
 mod exit_proofs;
 
