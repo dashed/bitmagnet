@@ -13,6 +13,7 @@ use std::net::SocketAddr;
 
 use bitmagnet_commit_trace::observer::{self, Observer};
 use bitmagnet_commit_trace::process_torrent;
+use bitmagnet_queue::QueuePgError;
 use serde_json::json;
 use sqlx::postgres::PgSslMode;
 use sqlx::{Connection as _, PgConnection};
@@ -25,7 +26,7 @@ use super::*;
 #[path = "lost_replies/changed.rs"]
 mod changed;
 
-type Polled = Result<AdmittedConsumeOutcome, String>;
+type Polled = Result<AdmittedConsumeOutcome, QueuePgError>;
 
 /// A rename while the handler runs and one lost commit reply before a restart.
 #[test]
@@ -97,9 +98,7 @@ impl Driven {
     /// Starts a poll, and goes on as [`Self::go_on`].
     async fn poll(&mut self) -> Option<Polled> {
         let worker = Arc::clone(&self.worker);
-        self.polling = Some(tokio::spawn(async move {
-            worker.run_once().await.map_err(|error| error.to_string())
-        }));
+        self.polling = Some(tokio::spawn(async move { worker.run_once().await }));
         self.go_on().await
     }
 
@@ -135,7 +134,8 @@ impl Driven {
     }
 
     /// Runs every job to its end, retries included, without a failure.
-    pub(super) async fn run_all(&mut self, pool: &PgPool) {
+    pub(super) async fn run_all(&mut self, pool: &PgPool) -> Vec<Polled> {
+        let mut reports = Vec::new();
         for _ in 0..20 {
             sqlx::raw_sql(
                 "UPDATE queue_jobs SET run_after = now() - interval '1 second' \
@@ -149,8 +149,9 @@ impl Driven {
                 polled = self.end_commit(Fate::Acknowledged).await;
             }
             if let Some(Ok(AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty))) = polled {
-                return;
+                return reports;
             }
+            reports.push(polled.expect("a poll"));
         }
         panic!("the queue does not settle");
     }
@@ -170,25 +171,30 @@ impl Driven {
 struct Left {
     /// Each job's torrents, status and retries.
     jobs: Vec<String>,
+    active: Vec<(String, String)>,
     /// The processor's own rows, tags included.
     image: Vec<String>,
     deletions: Vec<String>,
     blocked: bool,
 }
 
-async fn left() -> Left {
+async fn left(parent: &str) -> Left {
     let pool = connect().await;
-    let jobs = sqlx::query(
-        "SELECT payload::text AS payload, status::text AS status, retries FROM queue_jobs",
-    )
-    .fetch_all(&pool)
-    .await
-    .expect("read the jobs");
-    let mut jobs: Vec<String> = jobs
+    let rows = stale::queued_besides(&pool, &[]).await;
+    let original = rows
         .iter()
-        .map(|row| {
-            let payload: Value = serde_json::from_str(row.get("payload")).expect("a payload");
-            let mut names = payload["InfoHashes"].to_string();
+        .find(|job| job.id == parent)
+        .expect("the parent");
+    assert_eq!(original.torrents(), [HASH_FOUND, HASH_A, HASH_MISSING]);
+    let active = rows
+        .iter()
+        .filter(|job| matches!(job.status.as_str(), "pending" | "retry"))
+        .map(|job| (job.id.clone(), job.status.clone()))
+        .collect();
+    let mut jobs: Vec<String> = rows
+        .iter()
+        .map(|job| {
+            let mut names = job.payload["InfoHashes"].to_string();
             for (hash, name) in [
                 (HASH_FOUND, "found"),
                 (HASH_A, "banned"),
@@ -196,8 +202,7 @@ async fn left() -> Left {
             ] {
                 names = names.replace(&format!("\"{hash}\""), name);
             }
-            let status: String = row.get("status");
-            format!("{names} {status} {}", row.get::<i32, _>("retries"))
+            format!("{names} {} {}", job.status, job.retries)
         })
         .collect();
     jobs.sort();
@@ -207,6 +212,7 @@ async fn left() -> Left {
         .expect("read the deletions");
     let left = Left {
         jobs,
+        active,
         image: live_image(&pool).await,
         deletions,
         blocked: !blocked_now(&[HASH_A]).await.is_empty(),
@@ -228,7 +234,7 @@ fn purpose(commit: &observer::Commit) -> Commit {
 
 /// Queues one job, of a torrent with new content, one to delete, and one that is
 /// not there. The torrent with new content had another classification, which goes.
-pub(super) async fn seed_job(pool: &PgPool) {
+pub(super) async fn seed_job(pool: &PgPool) -> String {
     seed_tmdb_fixture(pool).await;
     seed_torrent(pool, HASH_A, BANNED_NAME, 1_000).await;
     for sql in [
@@ -251,20 +257,25 @@ pub(super) async fn seed_job(pool: &PgPool) {
         &QueueStore::new(pool.clone()),
         &flags_on_params(&[HASH_FOUND, HASH_A, HASH_MISSING]),
     )
-    .await;
+    .await
 }
 
 /// Runs [`seed_job`]'s job, and ends each `commit` with `fate`. Then drops that
-/// worker and lets a second one finish. Returns what the first one said, and what
-/// each left. If the commit is rolled back, `bloom_filters` has had a row without
+/// worker and lets a second one finish. Checks both polls and returns what each
+/// left. If the commit is rolled back, `bloom_filters` has had a row without
 /// a filter.
 ///
 /// The observer's triggers say independently of the proxy which of the first
 /// worker's transactions committed, and whether anything was rolled back.
-async fn run_job(worker: &PgConnectOptions, commit: Commit, fate: Fate) -> (Polled, Left, Left) {
+async fn run_job(worker: &PgConnectOptions, commit: Commit, fate: Fate) -> (Left, Left) {
+    use AdmittedConsumeOutcome::{Settled, Split};
+    use Commit::{Persist, Settle};
+    use ConsumeOutcome::RetryScheduled;
+    use Fate::{Acknowledged, ReplyLost, RolledBack};
+
     let url = std::env::var(TEST_DATABASE_URL).expect("checked by connect");
     let pool = connect().await;
-    seed_job(&pool).await;
+    let parent = seed_job(&pool).await;
     if fate == Fate::RolledBack {
         sqlx::raw_sql(
             "INSERT INTO bloom_filters (key, created_at, updated_at) \
@@ -290,7 +301,7 @@ async fn run_job(worker: &PgConnectOptions, commit: Commit, fate: Fate) -> (Poll
     }
     let ended = std::mem::take(&mut first.ended);
     assert!(ended.contains(&(commit, fate)), "{commit:?} in {ended:?}");
-    let by_first = left().await;
+    let by_first = left(&parent).await;
     first.kill().await;
     let look = observer.look().await.expect("what the first one committed");
     let committed: Vec<Commit> = look.commits.iter().map(purpose).collect();
@@ -303,13 +314,51 @@ async fn run_job(worker: &PgConnectOptions, commit: Commit, fate: Fate) -> (Poll
         "{ended:?}: {look:?}"
     );
 
+    let commits: Vec<_> = ended.iter().map(|(kind, _)| *kind).collect();
+    assert_eq!(commits, [Persist, Settle]);
     let mut second =
         Driven::start(worker.clone().application_name("second"), found_answers()).await;
-    second.run_all(&pool).await;
+    let resumed = second.run_all(&pool).await;
     second.kill().await;
     observer.finish().await.expect("a whole history");
     pool.close().await;
-    (said.expect("the first poll"), by_first, left().await)
+    let end = left(&parent).await;
+
+    // A cut on either side of COMMIT looks like a lost connection to the worker.
+    // If it happened at Persist the worker still heard its retry settlement.
+    let said = said.expect("the first poll");
+    match (commit, fate, &said) {
+        (Settle, Acknowledged, Ok(Split { job, children: 1 }))
+        | (Persist, RolledBack | ReplyLost, Ok(Settled(RetryScheduled { job, .. }))) => {
+            assert_eq!(job.id, parent, "first poll: {ended:?}");
+            assert_eq!(
+                job.original_status.as_str(),
+                "pending",
+                "first poll: {ended:?}"
+            );
+        }
+        (Settle, RolledBack | ReplyLost, Err(QueuePgError::Database(sqlx::Error::Io(_)))) => {}
+        _ => panic!("unexpected first poll after {ended:?}: {said:?}"),
+    }
+
+    // Only a committed split leaves the missing torrent in a separate active job.
+    let [(id, status)] = by_first.active.as_slice() else {
+        panic!("expected one active job after {ended:?}: {by_first:?}");
+    };
+    let split = commit == Settle && fate != RolledBack;
+    assert_eq!(id != &parent, split, "active job after {ended:?}");
+    let next = match (split, resumed.first()) {
+        (true, Some(Ok(Settled(RetryScheduled { job, .. }))))
+        | (false, Some(Ok(Split { job, children: 1 }))) => job,
+        _ => panic!("unexpected first poll on restart after {ended:?}: {resumed:?}"),
+    };
+    assert_eq!(&next.id, id, "restart job after {ended:?}");
+    assert_eq!(
+        next.original_status.as_str(),
+        status,
+        "restart status after {ended:?}"
+    );
+    (by_first, end)
 }
 
 /// Each commit of a job, rolled back and unheard. The worker can't tell the two
@@ -328,11 +377,7 @@ async fn each_commit_can_fail_or_go_unheard() {
         .expect("make the worker's role");
     let worker = PgConnectOptions::from_str(&worker).expect("the worker's URL");
 
-    let (said, by_first, whole) = run_job(&worker, Settle, Acknowledged).await;
-    assert!(
-        matches!(said, Ok(AdmittedConsumeOutcome::Split { children: 1, .. })),
-        "{said:?}"
-    );
+    let (by_first, whole) = run_job(&worker, Settle, Acknowledged).await;
     assert_eq!(
         by_first.jobs,
         ["[found,banned,missing] processed 0", "[missing] pending 0"]
@@ -361,8 +406,7 @@ async fn each_commit_can_fail_or_go_unheard() {
         (Settle, ReplyLost, "processed", true, true),
     ] {
         let case = format!("{commit:?} {fate:?}");
-        let (said, by_first, end) = run_job(&worker, commit, fate).await;
-        assert_eq!(said.is_err(), commit == Settle, "{case}: {said:?}");
+        let (by_first, end) = run_job(&worker, commit, fate).await;
         let mut jobs = vec![format!("[found,banned,missing] {job} 0")];
         if retry_job {
             jobs.push("[missing] pending 0".to_owned());
