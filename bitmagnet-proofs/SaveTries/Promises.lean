@@ -1,6 +1,7 @@
 module
 public import SaveTries.Proof.Histories
 public import SaveTries.Proof.Pending
+public import SaveTries.Proof.Receipts
 /-!
 # What the code promises about a batch that is saved
 
@@ -66,6 +67,26 @@ theorem each_item_is_there_once (hm : many.val = items.length) (h : write items 
       rw [hp] at keeps
       rw [he, left.1, left.2.1]
       simpa [List.flatMap] using keeps
+
+open Bitmagnet.SaveTries in
+/-- For any prefix of replies, projecting finished positions back to part
+outcomes recovers what the translated decision and its caller report.
+Unfinished positions remain in order. A position is eligible exactly
+when a successful reply for its own part does not omit it. Eligible
+positions occur in input order, at most once for distinct positions.
+This assumes truthful omission lists and the caller in `Writing.lean`.
+It does not show which rows actually committed. -/
+theorem only_confirmed_items {items : List Nat} (replies : List Receipts.Reply)
+    {w : Writing Nat} (hm : many.val = items.length)
+    (h : write items many twice (replies.map Receipts.Reply.attempt) = ok w) :
+    let out := Receipts.read twice items replies
+    out.charges.map Receipts.forget = w.ended.map (fun x => (x.1, x.2.means)) ∧
+    Receipts.waiting out = w.current ++ w.open.flatten ∧
+    List.Sublist (Receipts.eligible out) items ∧
+    (items.Nodup → (Receipts.eligible out).Nodup) ∧
+    ∀ i, i ∈ Receipts.eligible out ↔ Receipts.hasReply twice (Receipts.init items) replies i :=
+  Receipts.match_progress twice items replies bitmagnet_save_tries.End.means w.ended w.current w.open
+    (it_follows_the_rule hm h).1 (each_item_is_there_once hm h).1
 
 /-- A nonzero pending prefix means exactly that some unfinished item was in a try with a lost reply.
 The width is the caller's arithmetic in Lean. The log and the ended items come from the translated decisions. -/

@@ -614,11 +614,21 @@ size below 2<sup>64</sup> and any tries.
 | 7. An item that no try has saved, or may have, is given up in the end.                                    | `what_no_try_saves_is_given_up`                                  |
 | 8. No call panics, and each try is made and answered once.                                                | `nothing_panics`, `the_log_has_every_try`                        |
 | 9. Some pending item had a lost reply exactly when the caller’s pending width is nonzero.                 | `a_pending_item_was_in_an_unheard_try`                           |
+| 10. A position is eligible exactly when its own part succeeded and the reply did not omit it.             | `only_confirmed_items`                                           |
 
 The width in 9 is a count at the front of the unfinished items. A lost reply can extend it. Ending a
 part removes its items from the count. The proof compares this arithmetic in Lean with the log and
 ended items of the translated decisions, for distinct inputs. The arithmetic in the crawler is checked
 separately by Kani. This says nothing about whether an unanswered attempt committed.
+
+Promise 10 labels items by their positions in the input, so equal values can have distinct positions.
+After any number of replies, the positions eligible for further work occur in input order, at most
+once per distinct position. Erasing the distinction between confirmed and omitted items recovers
+the part outcomes in `Writing.lean`. The remaining positions agree with the current and deferred
+parts. This holds for both choices about retrying a part after a lost reply.
+
+This proof takes the list of omitted positions from each successful reply as given. It does not
+check how the writer builds that list, whether a transaction committed, or which scrapes run.
 
 **Bounds and assumptions:**
 
