@@ -179,7 +179,7 @@ pub struct DhtPersistTorrentWorkerStats {
     pub lookup_failures: u64,
     /// How often a lookup before or after a save had no answer. Filter failures in the writer count as busy.
     pub asked_again: u64,
-    /// Batches that the writer was asked to save.
+    /// Batches submitted to the writer. Splits and retries stay in the same batch.
     pub writer_calls: u64,
     /// Batches that were halved, and halves. Each time adds one part. Every part ends as one of the next
     /// four, unless the time is up.
@@ -194,14 +194,15 @@ pub struct DhtPersistTorrentWorkerStats {
     pub writer_busy: u64,
     /// How long a batch has been waiting for a database that can save nothing, or gives no answer.
     pub not_saving_for: Option<Duration>,
-    /// Calls that were dropped, because the time was up. Like those with an unknown outcome,
-    /// they may have saved their batch or not.
+    /// Batches stopped during a write or while an earlier attempt may have saved
+    /// a remaining torrent. Each counts once, even between attempts.
     pub shutdown_writer_calls_abandoned: u64,
     pub projected_persisted: u64,
     pub writer_rejected_projected: u64,
     pub writer_too_slow_projected: u64,
     pub writer_outcome_unknown_projected: u64,
-    /// The torrents of the calls that were dropped.
+    /// All remaining torrents in the batches counted by `shutdown_writer_calls_abandoned`,
+    /// including parts waiting after a split.
     pub shutdown_write_abandoned: u64,
     pub scrape_sent: u64,
     /// The stage that scrapes had ended.
@@ -210,7 +211,8 @@ pub struct DhtPersistTorrentWorkerStats {
     pub shutdown_scrape_abandoned: u64,
     /// Never dequeued.
     pub shutdown_queued_dropped: u64,
-    /// Dequeued, and dropped while no writer was at work on them. They are not saved.
+    /// Dequeued requests dropped before submission or between attempts when
+    /// no earlier write could have saved any remaining torrent in the batch.
     pub shutdown_preplan_dropped: u64,
 }
 
@@ -846,6 +848,63 @@ mod tests {
         (requests, row)
     }
 
+    /// Both parts succeed, even when a part leaves out all its rows.
+    /// Each omitted row counts once and only the others go on to Scrape.
+    #[tokio::test(start_paused = true)]
+    async fn a_saved_half_can_still_leave_out_a_torrent() {
+        // Original positions omitted and retained, respectively.
+        const CASES: [(&[usize], &[usize]); 8] = [
+            (&[], &[0, 1, 2]),
+            (&[0], &[1, 2]),
+            (&[1], &[0, 2]),
+            (&[2], &[0, 1]),
+            (&[0, 1], &[2]),
+            (&[0, 2], &[1]),
+            (&[1, 2], &[0]),
+            (&[0, 1, 2], &[]),
+        ];
+        for order in [[3, 1, 2], [3, 2, 1]] {
+            let requests = order.map(v1_request);
+            let keys = requests.each_ref().map(|request| request.info_hash);
+            let ids = |positions: &[usize]| positions.iter().map(|&i| keys[i]).collect::<Vec<_>>();
+            for (omitted, kept) in CASES {
+                let database = Database::with_blocked(
+                    ids(omitted),
+                    [],
+                    [Fails("split"), Gives(()), Gives(())],
+                );
+                let end = run(&database, requests.to_vec(), 3, Some(3)).await;
+                assert_eq!(end.exit, DhtPersistTorrentWorkerExit::InputClosed);
+                assert_eq!(database.written(), [&keys[..], &keys[..1], &keys[1..]]);
+                assert_eq!(
+                    end.stats,
+                    DhtPersistTorrentWorkerStats {
+                        dequeued: 3,
+                        writer_calls: 1,
+                        writer_halvings: 1,
+                        writer_successes: 2,
+                        projected_persisted: kept.len() as u64,
+                        blocked_dropped: omitted.len() as u64,
+                        scrape_sent: kept.len() as u64,
+                        ..DhtPersistTorrentWorkerStats::default()
+                    },
+                    "counts for {order:?} omitting {omitted:?}"
+                );
+                assert_eq!(
+                    end.scrapes,
+                    ids(kept),
+                    "scrapes for {order:?} omitting {omitted:?}"
+                );
+                let suppliers: Vec<_> =
+                    kept.iter().map(|&i| requests[i].source_node_addr).collect();
+                assert_eq!(
+                    end.suppliers, suppliers,
+                    "suppliers for {order:?} omitting {omitted:?}"
+                );
+            }
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_blocked_torrent_is_not_saved_and_not_scraped() {
         let (one, other) = (v1_request(1), v2_request(2));
@@ -1420,6 +1479,122 @@ mod tests {
                 }
             );
             assert_each_is_counted_once(end.stats);
+        }
+    }
+
+    /// Three successful pairs are interleaved with a rejection, a timeout and
+    /// a refusal after a lost reply. Each pair can omit either or both names.
+    #[tokio::test(start_paused = true)]
+    async fn only_members_of_their_own_confirmed_parts_reach_the_scrape_queue() {
+        let requests = [9, 2, 7, 1, 6, 3, 8, 4, 5].map(v1_request);
+        let attempts = || {
+            [
+                (0..9, Fails("batch")),
+                (0..4, Fails("left")),
+                (0..2, Gives(())),
+                (2..4, Fails("left remainder")),
+                (2..3, Fails("third")),
+                (3..4, TooMuch),
+                (4..9, Unheard),
+                (4..9, Fails("retry")),
+                (4..6, Gives(())),
+                (6..9, Fails("right remainder")),
+                (6..7, Fails("seventh")),
+                (7..9, Gives(())),
+            ]
+        };
+        let calls = attempts().map(|(part, _)| hashes(&requests[part]));
+        let confirmed = [0, 1, 4, 5, 7, 8];
+        // A pending write stops handoff. Only the earlier successful
+        // replies can have left names out by the time the stage stops.
+        for cut in 0..=calls.len() {
+            let called = if cut == 0 { calls.len() } else { cut };
+            let done = called - usize::from(cut > 0);
+            let pairs = [3, 9, 12].into_iter().filter(|&n| n <= done).count();
+            let rejected = usize::from(done >= 5);
+            let slow = usize::from(done >= 6);
+            let unknown = usize::from(done >= 11);
+            let active = 9 - 2 * pairs - rejected - slow - unknown;
+            let answered = &confirmed[..2 * pairs];
+            for mask in 0..(1 << answered.len()) {
+                let omitted: Vec<_> = answered
+                    .iter()
+                    .enumerate()
+                    .filter(|(bit, _)| mask & (1 << bit) != 0)
+                    .map(|(_, &i)| requests[i].info_hash)
+                    .collect();
+                let mut replies = attempts().map(|(_, reply)| reply);
+                if cut > 0 {
+                    replies[cut - 1] = Never;
+                }
+                let writes = replies.into_iter().take(called);
+                let database = Database::with_blocked(omitted.clone(), [], writes);
+                let end = run(&database, requests.to_vec(), 9, Some(9)).await;
+                assert_eq!(
+                    database.written(),
+                    calls[..called],
+                    "part order at {mask}/{cut}"
+                );
+
+                let saved: Vec<_> = answered
+                    .iter()
+                    .map(|&i| &requests[i])
+                    .filter(|r| !omitted.contains(&r.info_hash))
+                    .collect();
+                let sent = if cut == 0 { saved.len() } else { 0 };
+                let waiting = saved.len() - sent;
+                let exit = if cut == 0 {
+                    DhtPersistTorrentWorkerExit::InputClosed
+                } else {
+                    DhtPersistTorrentWorkerExit::Shutdown {
+                        queued_dropped: 0,
+                        preplan_dropped: 0,
+                        write_abandoned: active,
+                        scrape_abandoned: waiting,
+                    }
+                };
+                assert_eq!(end.exit, exit);
+                assert_eq!(
+                    end.scrapes,
+                    saved[..sent]
+                        .iter()
+                        .map(|r| r.info_hash)
+                        .collect::<Vec<_>>(),
+                    "confirmed members at {mask}/{cut}"
+                );
+                assert_eq!(
+                    end.suppliers,
+                    saved[..sent]
+                        .iter()
+                        .map(|r| r.source_node_addr)
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    end.stats,
+                    DhtPersistTorrentWorkerStats {
+                        dequeued: 9,
+                        blocked_dropped: (2 * pairs - saved.len()) as u64,
+                        writer_calls: 1,
+                        writer_halvings: [1, 2, 4, 8, 10].into_iter().filter(|&n| n <= done).count()
+                            as u64,
+                        writer_successes: pairs as u64,
+                        writer_rejections: rejected as u64,
+                        writer_too_slow: slow as u64,
+                        writer_outcomes_unknown: unknown as u64,
+                        projected_persisted: saved.len() as u64,
+                        writer_rejected_projected: rejected as u64,
+                        writer_too_slow_projected: slow as u64,
+                        writer_outcome_unknown_projected: unknown as u64,
+                        shutdown_writer_calls_abandoned: u64::from(cut > 0),
+                        shutdown_write_abandoned: active as u64,
+                        scrape_sent: sent as u64,
+                        shutdown_scrape_abandoned: waiting as u64,
+                        ..DhtPersistTorrentWorkerStats::default()
+                    },
+                    "split accounting at {mask}/{cut}"
+                );
+                assert_each_is_counted_once(end.stats);
+            }
         }
     }
 

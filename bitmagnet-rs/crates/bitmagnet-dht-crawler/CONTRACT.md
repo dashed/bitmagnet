@@ -382,10 +382,12 @@ known by then:
 | filling up, or looking up v2 hashes                                | `shutdown_preplan_dropped`                                                                 |
 | checking the other hashes after the writer answered                 | the answers already count, including `blocked_dropped` for torrents that were left out    |
 | being written, or waiting for the next try, and some may be saved   | `shutdown_write_abandoned`: they may be saved or not                                       |
-| waiting for the next try                                            | `shutdown_preplan_dropped`                                                                 |
+| waiting to retry with no uncertainty for the remaining items        | `shutdown_preplan_dropped`                                                                 |
 | saved, waiting for room at the scrapes                              | `projected_persisted`. Only the scrapes that are left count as `shutdown_scrape_abandoned` |
 
-Every request that was dequeued ends in one of these counters:
+Once the stage has ended on EOF or a requested stop, each dequeued
+request contributes once. These balances assume the counters stay
+in range.
 
 ```text
 dequeued
@@ -399,19 +401,36 @@ dequeued
   + writer_outcome_unknown_projected
   + shutdown_preplan_dropped
   + shutdown_write_abandoned
+```
 
+`projected_persisted` counts confirmed torrents. Their rows may have
+been there already. Scrapes still waiting to go out count separately.
+
+For both torrent and source saves, `writer_calls` counts submitted
+batches. Each batch starts as one part. A split replaces one part
+with two. A retry leaves the number of parts unchanged.
+
+```text
 writer_calls + writer_halvings
   = writer_successes
   + writer_rejections
   + writer_too_slow
   + writer_outcomes_unknown
-  + shutdown_writer_calls_abandoned
+  + unfinished parts
 ```
 
-`writer_calls` counts batches, and not tries. Each halving makes one part more.
+`unfinished parts` counts the current part, even while waiting to
+retry, and all parts waiting behind it. It is zero at normal completion.
+There is no separate counter for it.
 
-These hold once the stage has ended. `projected_persisted` counts torrents in
-batches that were confirmed, and not rows that PostgreSQL has changed.
+At shutdown the batch adds one to `shutdown_writer_calls_abandoned`
+if a write is in flight or an earlier try may have saved any remaining
+item. Then all remaining items count as `shutdown_write_abandoned`.
+
+For example, stopping during the first write after a split can leave
+two unfinished parts and one abandoned call. Stopping between tries
+when no remaining item could have been saved leaves unfinished work
+and no abandoned call.
 
 ### PostgreSQL torrent full-v2 lookup
 
@@ -589,17 +608,15 @@ and `peers_bloom.approximated_size()` directly to `leechers`. It discards the
 source address and raw filters at this boundary. What becomes of one batch makes
 no difference to the batches after it.
 
-Biased shutdown closes and drains the input. Still-queued raw occurrences were
-never dequeued and become `shutdown_queued_dropped`; a locally collected raw
-batch becomes `shutdown_batch_dropped`. Shutdown during a pending writer future
-cancels that future and classifies its unique projected records as
-`shutdown_write_abandoned`, with one
-`shutdown_writer_calls_abandoned`. This cancellation class is distinct from a
-writer that completed with an explicitly unknown outcome because dropping a
-future cannot establish what a remote backend did.
+Biased shutdown closes and drains the input. Queued occurrences count
+as `shutdown_queued_dropped`. The raw batch still filling counts as
+`shutdown_batch_dropped`. This also includes submitted sources dropped
+between tries. If shutdown cancels a write, the worker has no answer
+for that try. All remaining sources in the batch count as
+`shutdown_write_abandoned`. Parts that have ended keep their outcomes.
 
 `SaveError::Rejected` proves that no writer-eligible effect from the
-batch committed. `Unknown` preserves atomic no-proper-subset
+refused part committed. `Unknown` preserves atomic no-proper-subset
 semantics but means none or all eligible effects may have committed, for
 example when a remote `COMMIT` succeeds before its acknowledgement is lost.
 `Ok` confirms the transaction, and names the torrents whose sources were left out
@@ -607,10 +624,11 @@ because the database doesn't have them. They count as `sources_without_torrent`,
 the others as `sources_persisted`. Go counts all of them as persisted. What the stage
 does after an error is said at the torrents above.
 
-At a terminal snapshot, the exact conservation equations are below. Every
-displayed sum uses saturating `u64` addition, matching the counters; equivalently,
-the same equations hold over unbounded event counts before each value is
-clamped to `u64::MAX`.
+The same part balance and counter limits apply here. In these sums,
+`submitted drops` means just the share of `shutdown_batch_dropped` that
+had already reached the writer. It has no separate counter. For example,
+a source waiting after `Busy` has been submitted, while a source in a
+batch still filling has not.
 
 ```text
 dequeued
@@ -630,13 +648,7 @@ writer_sources_submitted
   + writer_too_slow_sources
   + writer_outcome_unknown_sources
   + shutdown_write_abandoned
-
-writer_calls + writer_halvings
-  = writer_successes
-  + writer_rejections
-  + writer_too_slow
-  + writer_outcomes_unknown
-  + shutdown_writer_calls_abandoned
+  + submitted drops
 
 batches = writer_calls
 ```
