@@ -1807,6 +1807,7 @@ test save_pg::blocked::a_deletion_that_gives_up_has_done_nothing  ok
 test save_pg::blocked::a_save_waits_for_a_deletion_that_has_the_filter  ok
 test save_pg::blocked::drive  ok
 test save_pg::blocked::the_first_attempt_sees_a_block_that_arrived_before_it_began  ok
+test save_pg::blocked::the_writer_names_exactly_the_torrents_left_out  ok
 test save_pg::blocked::what_is_blocked_after_a_commit_without_a_reply_is_gone  ok
 test save_pg::blocked::what_is_blocked_while_its_batch_waits_is_left_out  ok
 test save_pg::cases::a_batch_in_doubt_is_halved  ok
