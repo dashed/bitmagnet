@@ -171,14 +171,102 @@ fn schedule(page: PageZero) -> Vec<(&'static str, Value)> {
     steps
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Stop {
+    None,
+    KillAfterCommit,
+    TermBeforeCommit,
+}
+
+/// The first program alone gets a pipe. The regular driver still owns the
+/// child, including cleanup if any expectation fails.
+fn arm(worker: &mut Worker) -> Result<()> {
+    ensure!(worker.worker.is_none());
+    let mut child = worker_command(&worker.worker_url)?
+        .env("RUST_LOG", "off,bitmagnet_program::stop=info")
+        .env("NO_COLOR", "1")
+        .stdout(Stdio::piped())
+        .spawn()?;
+    worker.stop_at_update = child.stdout.take();
+    worker.worker = Some(child);
+    ensure!(worker.stop_at_update.is_some());
+    Ok(())
+}
+
+/// The trigger holds the processed update open. From another connection
+/// the first request must still be the only job, with no children visible.
+async fn still_pending(worker: &Worker, id: &str) -> Result<()> {
+    let alone: bool = sqlx::query_scalar(
+        "SELECT count(*) = 1 AND count(*) FILTER(WHERE id = $1 AND queue = $2 \
+         AND status = 'pending' AND retries = 0) = 1 FROM queue_jobs",
+    )
+    .bind(id)
+    .bind(PROCESS_TORRENT_BATCH)
+    .fetch_one(&worker.pool)
+    .await?;
+    ensure!(
+        alone,
+        "before release only the pending parent should be visible"
+    );
+    ensure!(worker.at_barrier().await?, "lost the settlement barrier");
+    Ok(())
+}
+
+/// A successful signal send alone would allow the process to hear it only
+/// after settlement. Wait for the program's first stop reason before release.
+pub(super) async fn signal(
+    worker: &mut Worker,
+    id: &str,
+    output: std::process::ChildStdout,
+) -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    still_pending(worker, id).await?;
+    let child = worker.worker.as_mut().context("the first worker")?;
+    ensure!(child.try_wait()?.is_none());
+    let status = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()?;
+    ensure!(status.success(), "send SIGTERM to the batch worker");
+    let mut lines = BufReader::new(tokio::process::ChildStdout::from_std(output)?).lines();
+    let line = tokio::time::timeout(TIMEOUT, lines.next_line())
+        .await??
+        .context("worker exited without acknowledging SIGTERM")?;
+    ensure!(
+        line.contains("stopping") && line.contains("reason=SIGTERM"),
+        "expected the batch worker to acknowledge SIGTERM"
+    );
+    ensure!(child.try_wait()?.is_none(), "worker left before release");
+    still_pending(worker, id).await
+}
+
+async fn wait_for_exit(worker: &mut Worker) -> Result<()> {
+    ensure!(worker.stop_at_update.is_none(), "the stop was never sent");
+    let child = worker.worker.as_mut().context("the first worker")?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            ensure!(status.success(), "batch shutdown failed: {status}");
+            break;
+        }
+        ensure!(Instant::now() < deadline, "the batch worker did not stop");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    worker.worker.take();
+    worker.wait_for_disconnect().await
+}
+
 async fn play(
     worker: &mut Worker,
     observer: &mut Observer,
-    stop: bool,
+    stop: Stop,
     page: PageZero,
 ) -> Result<Recording> {
     let mut lines = vec![json!({"state": worker.state().await?}).to_string()];
     let mut retry = None;
+    if stop == Stop::TermBeforeCommit {
+        arm(worker)?;
+    }
     for (action, args) in schedule(page) {
         if action == "fail" {
             // Count writes rolled back by this insert alone.
@@ -201,16 +289,23 @@ async fn play(
             if page == PageZero::Waiting {
                 retry = Some(waiting(worker).await?);
             }
-            ensure!(worker
-                .worker
-                .as_mut()
-                .context("a live process")?
-                .try_wait()?
-                .is_none());
-            if stop {
-                worker.kill().await?;
+            if stop == Stop::TermBeforeCommit {
+                wait_for_exit(worker).await?;
+            } else {
+                ensure!(worker
+                    .worker
+                    .as_mut()
+                    .context("a live process")?
+                    .try_wait()?
+                    .is_none());
+                if stop == Stop::KillAfterCommit {
+                    worker.kill().await?;
+                }
             }
-            ensure!(worker.worker.is_none() == stop, "the requested stop");
+            ensure!(
+                worker.worker.is_none() == (stop != Stop::None),
+                "the requested stop"
+            );
             // No clock change. The retry is still too early, and the next
             // chunk waits for the driver. This is not a Spock in-flight kill.
             empty_poll(worker).await?;
@@ -257,7 +352,7 @@ async fn recorded(
     worker: &mut Worker,
     url: &str,
     name: &str,
-    stop: bool,
+    stop: Stop,
     page: PageZero,
 ) -> Result<Recording> {
     worker.reset().await?;
@@ -273,19 +368,24 @@ async fn recorded(
 async fn pair(worker: &mut Worker, url: &str, name: &str) -> Result<()> {
     let mut checker = MODEL.open().map_err(anyhow::Error::msg)?;
     for page in [PageZero::Waiting, PageZero::Running] {
-        let uninterrupted = recorded(worker, url, name, false, page).await?;
-        let restarted = recorded(worker, url, name, true, page).await?;
-        for observed in [&uninterrupted, &restarted] {
+        let uninterrupted = recorded(worker, url, name, Stop::None, page).await?;
+        let restarted = recorded(worker, url, name, Stop::KillAfterCommit, page).await?;
+        let stopped = if page == PageZero::Waiting {
+            Some(recorded(worker, url, name, Stop::TermBeforeCommit, page).await?)
+        } else {
+            None
+        };
+        for observed in [&uninterrupted, &restarted].into_iter().chain(&stopped) {
             let verdict = checker.read(observed);
             ensure!(
                 matches!(verdict, Verdict::Conforms(_)),
                 "{page:?}: {verdict}"
             );
+            ensure!(
+                observed == &uninterrupted,
+                "a restart changed the observations with page zero {page:?}"
+            );
         }
-        ensure!(
-            restarted == uninterrupted,
-            "a restart changed the observations with page zero {page:?}"
-        );
     }
     Ok(())
 }

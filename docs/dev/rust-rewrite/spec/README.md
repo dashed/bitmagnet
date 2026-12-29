@@ -742,16 +742,25 @@ spock test docs/dev/rust-rewrite/spec/batch_queue.spock
 The worker polls once a second, so a run takes about 7 seconds. Groups of seeds can run at the same
 time, each on its own copy: `--test batch_worker --seed-start 10 --seeds 10`.
 
-`worker_pg::batch_restart::a_settled_page_survives_a_restart` runs the same 15 actions twice
-through this driver. After the first chunk commits, one page waits for a retry and the next
-chunk waits to run. One run leaves the process up. The other kills it there and starts another
-for the second request. Both must refuse an early poll, preserve the waiting row across that
-request, recover from one failed insert and read the changed torrents on all four pages. The
-driver moves the due times to let each named job run. The handler only reads version markers.
+`worker_pg::batch_restart::a_settled_page_survives_a_restart` runs two requests for the same
+four pages. When the second request arrives, page zero either waits or has a reader holding
+the old version. Each case runs uninterrupted and with the process killed after the first
+chunk commits. A new process handles the second request after a stop.
 
-The commit observer checks which jobs committed with each parent and compares the history with
-a fresh read after the last poll. The `driven` model checks all 16 states including the initial
-one. The idle stop and empty polls change no queue state, so they are checked separately.
+With page zero waiting, a fifth run sends SIGTERM while PostgreSQL holds the first parent's
+update. The driver waits for the program to acknowledge the signal. Before sending it and
+again before releasing the update, another connection must still see only the pending
+parent. The program must exit successfully and the commit observer must see both page jobs,
+the continuation and the parent settlement in one transaction.
+
+All runs must refuse an early poll, preserve a retry across the second request, recover from
+one failed insert and read the changed torrents on all four pages. The driver selects the
+next due job. The page handler only reads version markers. The observer compares the commits
+with a fresh read after the last poll.
+
+The `driven` model checks 15 actions with page zero waiting and 17 with its first reader
+already running. The signal, process exits and empty polls are checked separately. Neither
+stop is the model's in-flight kill, which rolls back the chunk.
 Run it on the migrated disposable `bitmagnet_processor_writer_load_test` in
 `BITMAGNET_PROCESSOR_TEST_DATABASE_URL`, with no other connections to that database.
 
