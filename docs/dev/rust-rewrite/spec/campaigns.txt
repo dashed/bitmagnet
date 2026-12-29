@@ -2093,6 +2093,7 @@ test bitmagnet_dht_crawler::info_hash_triage::tests::rescrape_histories::the_wor
 test bitmagnet_dht_crawler::persist_torrent_worker::tests::histories::assigned_to_the_first_eligible_part  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::a_lost_reply_leaves_two_halves_to_ask_about    ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::drain::each_writer_accounts_for_its_batch_and_queue_at_a_stop  ok
+test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::flow::an_unconfirmed_write_still_needs_the_right_supplier  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::flow::every_stage_can_account_for_its_inputs  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::flow::occurrences::two_sightings_keep_the_first_supplier  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::flow::two_scrapes_keep_their_own_counts  ok
