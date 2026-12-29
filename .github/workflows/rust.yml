@@ -1870,7 +1870,7 @@ jobs:
         run: |
           cargo test --no-run -p bitmagnet-queue --test batch_selection_pg --test queue_pg --test ensure_job
           cargo test --no-run -p bitmagnet-db
-          cargo test --no-run -p bitmagnet-dht-crawler --test pipeline_pg --test save_pg
+          cargo test --no-run -p bitmagnet-dht-crawler --lib --test pipeline_pg --test save_pg
           cargo test --no-run -p bitmagnet-importer --test import_pg
           cargo test --no-run -p bitmagnet-blocking --test filter_pg
           cargo test --no-run -p bitmagnet-processor --test persist_pg --test writer_load_pg --test worker_pg --test batch_cleanup_pg
@@ -1952,6 +1952,7 @@ jobs:
         run: |
           BITMAGNET_CRAWLER_ROWS_GO="$RUNNER_TEMP/crawlerrows" \
             cargo test -p bitmagnet-dht-crawler --test save_pg -- --ignored --test-threads=1
+          cargo test -p bitmagnet-dht-crawler --lib pipeline_supervisor::crawler_stages_drive::a_saved_sighting_outlives_the_stages -- --exact --ignored --test-threads=1
       - name: Import files
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         # The driver is one of its tests, and does nothing here.

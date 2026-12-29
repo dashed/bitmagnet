@@ -11,6 +11,9 @@
 //! and an executable. Live PostgreSQL, image, restore/rollback, and deployment
 //! admission remain deferred.
 
+#[cfg(test)]
+extern crate self as bitmagnet_dht_crawler;
+
 mod app_config;
 mod batch_write;
 mod blocked_torrents;
