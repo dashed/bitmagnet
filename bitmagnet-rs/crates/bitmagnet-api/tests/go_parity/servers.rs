@@ -106,6 +106,10 @@ impl Drop for Server {
 }
 
 impl Servers {
+    pub(crate) const fn rust_server(&self) -> &Server {
+        &self.rust
+    }
+
     pub(crate) fn addresses(&self) -> (SocketAddr, SocketAddr) {
         (self.go.address(), self.rust.address())
     }
