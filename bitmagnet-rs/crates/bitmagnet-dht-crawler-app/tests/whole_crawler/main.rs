@@ -119,7 +119,12 @@ fn in_the_namespace(port: u16) -> Places {
 
 #[test]
 fn a_node_tells_what_it_knows() {
-    runtime().block_on(async {
+    // Let the sender record the completed send before this client can read the reply.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
         let (world, _) = small::world();
         let network = Network::start(world, on_loopback(16_881)).await.unwrap();
         let first = network.first_node();

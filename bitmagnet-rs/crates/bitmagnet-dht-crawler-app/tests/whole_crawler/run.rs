@@ -102,7 +102,8 @@ pub(crate) struct Outcome {
     pub(crate) said: String,
 }
 
-/// The reader groups both names of a hybrid under one key. Count its rows, not just its keys.
+/// Both names of a hybrid share a key. Count every torrent row and each
+/// reference to this torrent in a job, including jobs shared by several torrents.
 fn rows_and_jobs(all: &Everything, number: usize) -> (usize, usize) {
     all.get(&name(number)).map_or((0, 0), |saved| {
         (
@@ -132,8 +133,8 @@ impl Outcome {
         let before = rows_and_jobs(&self.saved, torrent);
         let after = rows_and_jobs(&self.at_exit, torrent);
         format!(
-            "names sent={sent} lookups={asked} connections={connected} transfers={gave} \
-             (rows, jobs) before stop {before:?} after exit {after:?}"
+            "in-time names sent={sent} lookups={asked} connections={connected} transfers={gave} \
+             (rows, job references) before stop {before:?} after exit {after:?}"
         )
     }
 }
@@ -493,7 +494,7 @@ pub(crate) fn compare(Case { world, .. }: &Case, outcomes: &[Outcome; 2]) -> Res
             {
                 let trace = outcome.trace(number);
                 wrong.push(format!(
-                    "{program:?} needs one row and one job for {} after exit\n    {trace}",
+                    "{program:?} needs one row and one job reference for {} after exit\n    {trace}",
                     name(number)
                 ));
             }
@@ -581,6 +582,7 @@ pub(crate) fn name(torrent: usize) -> String {
 pub(crate) fn hex(hash: &[u8]) -> String {
     hash.iter().map(|byte| format!("{byte:02x}")).collect()
 }
+
 /// The two observations are independent. In particular a late save cannot cover an earlier miss.
 #[test]
 fn a_required_torrent_and_one_job_must_also_be_there_after_exit() {
@@ -642,7 +644,7 @@ fn a_required_torrent_and_one_job_must_also_be_there_after_exit() {
         };
         assert!(
             reason.starts_with(&format!(
-                "Go needs one row and one job for {} after exit",
+                "Go needs one row and one job reference for {} after exit",
                 name(number)
             )),
             "{reason}"
