@@ -1967,8 +1967,11 @@ fn a_stop_ends_when_the_time_is_up_and_counts_what_it_drops() {
     );
 }
 
-/// Whatever the others work on is counted, and so is the rest of the stage. Only
-/// the hash that the stage panicked about is in no counter.
+#[path = "crawler_question_end.rs"]
+mod question_end;
+
+/// The public drop totals exclude the hash that caused the panic. The stage's
+/// own ledger records that one separately as failed.
 #[test]
 fn a_stage_that_panics_ends_the_crawler() {
     let mut crawler = Crawler::start(Setup::parse(
