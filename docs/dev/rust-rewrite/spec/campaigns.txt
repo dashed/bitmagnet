@@ -1825,6 +1825,7 @@ test save_pg::cases::a_torrent_that_takes_too_long_costs_no_other  ok
 test save_pg::cases::a_torrent_that_the_writer_refuses_costs_no_other  ok
 test save_pg::cases::crawlers_with_the_same_torrents_do_not_deadlock  ok
 test save_pg::cases::deadlocks_cost_no_torrent  ok
+test save_pg::cases::the_hundred_and_first_torrent_gets_its_own_job  ok
 test save_pg::cases::three_commits_without_a_reply_are_unknown  ok
 test save_pg::cases::three_unheard_attempts_leave_both_effects_or_neither  ok
 test save_pg::canonical::both_orders_keep_the_rows_and_jobs_of_each_canonical_name  ok

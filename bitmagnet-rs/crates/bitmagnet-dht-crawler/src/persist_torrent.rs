@@ -1037,6 +1037,90 @@ mod tests {
         assert!(plan.torrents.is_empty());
     }
 
+    /// Two orders of the same finds give the same counts, but a different last job.
+    #[test]
+    fn the_first_metadata_for_a_name_decides_the_last_classifier_job() {
+        let planner = DhtTorrentPlanner::default();
+        let source = SocketAddr::from((Ipv4Addr::LOCALHOST, 6881));
+        let prefix: Vec<_> = (0..100)
+            .map(|n| request_from_raw(raw_single(format!("worker-v1-{n}.bin").as_bytes()), source))
+            .collect();
+        let [a, b, mut wrong_a, mut wrong_b] = [2_u16, 3, 4, 5].map(|count| {
+            let mut request = request_with_files(u64::from(count), true);
+            request.source_node_addr.set_port(8000 + count);
+            request
+        });
+        wrong_a.info_hash = a.info_hash;
+        wrong_b.info_hash = b.info_hash;
+
+        let mut keys = [&a, &b].map(|r| r.meta_info.info_hash_v2().unwrap());
+        keys.sort_unstable();
+        let first: Vec<_> = prefix.iter().map(|r| r.info_hash.to_string()).collect();
+        for (tail, kept, failed, input_index) in [
+            ([&a, &wrong_a, &wrong_b, &b], &a, &wrong_b, 102),
+            ([&wrong_a, &b, &wrong_b, &a], &b, &wrong_a, 100),
+        ] {
+            let mut requests = prefix.clone();
+            requests.extend(tail.into_iter().cloned());
+            assert_eq!(
+                planner.v2_lookup_keys(&requests),
+                keys,
+                "ask only for matching metadata"
+            );
+            let plan = planner.plan(&requests, &BTreeMap::new());
+            assert_eq!(
+                plan.counts,
+                DhtTorrentPlanCounts {
+                    input: 104,
+                    primary_dropped: 2,
+                    projected: 101,
+                    projection_failed: 1,
+                    v2_dropped: 0,
+                },
+                "a later request cannot replace the first"
+            );
+            assert_eq!(
+                plan.projection_failures,
+                [DhtTorrentProjectionFailure {
+                    input_index,
+                    info_hash: failed.info_hash,
+                }],
+                "the failure names the original input"
+            );
+            assert_eq!(plan.torrents.len(), 101);
+            let last = &plan.torrents[100];
+            assert_eq!(last.info_hash, kept.info_hash);
+            assert_eq!(last.size, kept.meta_info.size());
+            assert_eq!(
+                last.info_hash_v2,
+                kept.meta_info.info_hash_v2(),
+                "the metadata belongs to the planned name"
+            );
+            assert_eq!(plan.scrapes.0.len(), 102);
+            for request in [kept, failed] {
+                let scrape = plan
+                    .scrapes
+                    .0
+                    .iter()
+                    .find(|s| s.request.info_hash == request.info_hash)
+                    .unwrap();
+                assert_eq!(
+                    scrape.request.source_node_addr, request.source_node_addr,
+                    "the first supplier keeps the scrape"
+                );
+                assert_eq!(scrape.is_planned, request.info_hash == kept.info_hash);
+            }
+            let jobs = jobs_of(&plan.torrents);
+            assert_eq!(jobs.len(), 2, "the last classifier job is required");
+            assert_eq!(hashes_of(&jobs[0]), first);
+            assert_eq!(
+                hashes_of(&jobs[1]),
+                [kept.info_hash.to_string()],
+                "only the planned name is in the last job"
+            );
+        }
+    }
+
     #[test]
     fn fixture_row_six_classifier_groups_and_jobs_are_exact() {
         let rows = fixture_rows();
