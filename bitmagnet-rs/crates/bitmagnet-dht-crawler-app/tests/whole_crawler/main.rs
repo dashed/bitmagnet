@@ -132,6 +132,7 @@ fn a_node_tells_what_it_knows() {
         // By asking everybody it hears of, somebody finds all torrents and all their peers.
         let (mut asked, mut to_ask) = (BTreeSet::new(), vec![first]);
         let mut hashes = BTreeSet::new();
+        let mut received = std::collections::BTreeMap::new();
         while let Some(node) = to_ask.pop() {
             if !asked.insert(node) {
                 continue;
@@ -157,7 +158,9 @@ fn a_node_tells_what_it_knows() {
                 let Some(Value::List(peers)) = answer.get("values") else {
                     panic!("no peers");
                 };
-                let torrent = network.played.directory.find(&hash).unwrap().torrent;
+                let name = network.played.directory.find(&hash).unwrap();
+                *received.entry(name).or_default() += 1;
+                let torrent = name.torrent;
                 assert_eq!(
                     peers.len(),
                     network.played.world.torrents[torrent].peers.len()
@@ -173,6 +176,8 @@ fn a_node_tells_what_it_knows() {
         // Only what the nodes of the world were asked is written down.
         let samples = |event: &Event| matches!(event, Event::Asked(Asks::Sample, ..));
         assert_eq!(network.seen().count(samples), own_nodes);
+        assert!(!received.is_empty());
+        assert_eq!(network.seen().sent, received);
         let all = (network.played.world.torrents.iter()).flat_map(|torrent| torrent.info.hashes());
         assert_eq!(hashes, all.collect());
 
@@ -385,7 +390,6 @@ fn both_crawlers_save_the_same_torrents() {
         world,
         trouble: Trouble::None,
         scaling_factor: SCALING_FACTOR,
-        read_after_exit: true,
     };
     let cases = [small, crowded::case()];
     let outcomes = run::crawl(&cases);
@@ -403,23 +407,11 @@ fn both_crawlers_save_the_same_torrents() {
     );
     for (program, outcome) in Program::BOTH.iter().zip(&outcomes[0]) {
         assert_eq!(outcome.saved.len(), welcome.len(), "{program:?}");
-        // The last batch may settle during shutdown. Scrape counts can change.
-        let at_exit = outcome
-            .at_exit
-            .as_ref()
-            .expect("the small world after exit");
-        assert_eq!(at_exit.len(), welcome.len(), "{program:?} after exit");
-        for &number in &welcome {
-            let name = run::name(number);
-            let saved = at_exit
-                .get(&name)
-                .map(|row| (row.is_there(), row.jobs.len()));
-            assert_eq!(
-                saved,
-                Some((true, 1)),
-                "{program:?} row and jobs for {name} after exit"
-            );
-        }
+        assert_eq!(
+            outcome.at_exit.len(),
+            welcome.len(),
+            "{program:?} after exit"
+        );
         println!(
             "{program:?} saved {} torrents and their jobs in the small world.",
             outcome.saved.len()

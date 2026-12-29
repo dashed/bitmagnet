@@ -48,8 +48,6 @@ pub(crate) struct Case {
     pub(crate) trouble: Trouble,
     /// How much the crawlers do at once. See [`SCALING_FACTOR`].
     pub(crate) scaling_factor: u8,
-    /// Whether to read the copy once more after the crawler has stopped.
-    pub(crate) read_after_exit: bool,
 }
 
 /// What both take without a setting.
@@ -98,10 +96,46 @@ pub(crate) struct Outcome {
     /// How many commits had the trouble of the case.
     pub(crate) troubled: usize,
     pub(crate) saved: Everything,
-    pub(crate) at_exit: Option<Everything>,
+    pub(crate) at_exit: Everything,
     pub(crate) seen: Seen,
     /// Its log.
     pub(crate) said: String,
+}
+
+/// The reader groups both names of a hybrid under one key. Count its rows, not just its keys.
+fn rows_and_jobs(all: &Everything, number: usize) -> (usize, usize) {
+    all.get(&name(number)).map_or((0, 0), |saved| {
+        (
+            saved.rows.get("torrents").map_or(0, Vec::len),
+            saved.jobs.len(),
+        )
+    })
+}
+
+impl Outcome {
+    /// Counts for just this torrent. The two names of a hybrid lead to one row.
+    pub(crate) fn trace(&self, torrent: usize) -> String {
+        let sent: usize = self
+            .seen
+            .sent
+            .iter()
+            .filter(|(hash, _)| hash.torrent == torrent)
+            .map(|(_, times)| times)
+            .sum();
+        let asked = self.seen.asked_about(torrent, Asks::GetPeers);
+        let connected = self
+            .seen
+            .count(|event| matches!(*event, Event::Connects(t, _) if t == torrent));
+        let gave = self
+            .seen
+            .count(|event| matches!(*event, Event::Gave(t, _) if t == torrent));
+        let before = rows_and_jobs(&self.saved, torrent);
+        let after = rows_and_jobs(&self.at_exit, torrent);
+        format!(
+            "names sent={sent} lookups={asked} connections={connected} transfers={gave} \
+             (rows, jobs) before stop {before:?} after exit {after:?}"
+        )
+    }
 }
 
 /// The first warnings and errors in what a crawler said.
@@ -211,7 +245,6 @@ fn late(seen: &Seen, world: &World) -> Option<String> {
 }
 
 struct Run<'a> {
-    read_after_exit: bool,
     troubled: Arc<AtomicUsize>,
     names: BTreeMap<String, String>,
     // On failure the program must be gone before its database.
@@ -257,7 +290,6 @@ pub(crate) fn crawl(cases: &[Case]) -> Vec<[Outcome; 2]> {
         world,
         trouble,
         scaling_factor,
-        read_after_exit,
     } in cases
     {
         for program in Program::BOTH {
@@ -275,7 +307,6 @@ pub(crate) fn crawl(cases: &[Case]) -> Vec<[Outcome; 2]> {
             });
             let first_node = network.first_node();
             let run = Run {
-                read_after_exit: *read_after_exit,
                 troubled,
                 names: names(world),
                 crawler: program.start(
@@ -295,7 +326,7 @@ pub(crate) fn crawl(cases: &[Case]) -> Vec<[Outcome; 2]> {
 
     let began = Instant::now();
     let (mut saved, mut quiet_since) = (Vec::new(), Instant::now());
-    loop {
+    let reason = loop {
         let next = Instant::now() + BETWEEN_LOOKS;
         for (_, run) in &mut runs {
             (run.crawler.running).runs_until("it is time to look", || Instant::now() >= next);
@@ -313,11 +344,20 @@ pub(crate) fn crawl(cases: &[Case]) -> Vec<[Outcome; 2]> {
         let is_saving = idle.any(|idle| idle < SAVES_WITHIN);
         let is_over = began.elapsed() > PATIENCE && !is_saving;
         // What is missing then, the comparison says.
-        if is_done || is_over || began.elapsed() > LIMIT {
-            break;
+        if is_done {
+            break "complete and quiet";
         }
-    }
-    println!("All is quiet after {} seconds.", began.elapsed().as_secs());
+        if is_over {
+            break "out of patience and idle";
+        }
+        if began.elapsed() > LIMIT {
+            break "time limit";
+        }
+    };
+    println!(
+        "Stopped looking after {} seconds ({reason}).",
+        began.elapsed().as_secs()
+    );
     enclosed.nobody_tried_to_leave();
 
     let programs = Program::BOTH.iter().cycle();
@@ -329,9 +369,8 @@ pub(crate) fn crawl(cases: &[Case]) -> Vec<[Outcome; 2]> {
             }
             run.crawler.running.terminate();
             let said = run.crawler.running.ends_with(0);
-            let at_exit = run
-                .read_after_exit
-                .then(|| runtime.block_on(run.database.everything(&run.names)));
+            // The final read helps explain a miss. It cannot replace the earlier observation.
+            let at_exit = runtime.block_on(run.database.everything(&run.names));
             drop(run.database);
             Outcome {
                 troubled: run.troubled.load(Ordering::Relaxed),
@@ -434,7 +473,10 @@ pub(crate) fn compare(Case { world, .. }: &Case, outcomes: &[Outcome; 2]) -> Res
         let before = wrong.len();
         for (number, what) in missing(world, &outcome.saved) {
             let story = story(&outcome.seen, world, number);
-            wrong.push(format!("{program:?} has not saved {what}{story}"));
+            let trace = outcome.trace(number);
+            wrong.push(format!(
+                "{program:?} has not saved {what}{story}\n    {trace}"
+            ));
         }
         for what in &outcome.seen.strange {
             wrong.push(format!("{program:?} has sent {what}"));
@@ -445,6 +487,16 @@ pub(crate) fn compare(Case { world, .. }: &Case, outcomes: &[Outcome; 2]) -> Res
             }
         }
         for number in 0..world.torrents.len() {
+            // The final batch may settle during shutdown. Scrape counts can change.
+            if wanted(world, number) == Wanted::Saved
+                && rows_and_jobs(&outcome.at_exit, number) != (1, 1)
+            {
+                let trace = outcome.trace(number);
+                wrong.push(format!(
+                    "{program:?} needs one row and one job for {} after exit\n    {trace}",
+                    name(number)
+                ));
+            }
             if let Some(what) = misdeed(world, outcome, number) {
                 let story = story(&outcome.seen, world, number);
                 wrong.push(format!("{program:?} has {what}{story}"));
@@ -528,4 +580,78 @@ pub(crate) fn name(torrent: usize) -> String {
 
 pub(crate) fn hex(hash: &[u8]) -> String {
     hash.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+/// The two observations are independent. In particular a late save cannot cover an earlier miss.
+#[test]
+fn a_required_torrent_and_one_job_must_also_be_there_after_exit() {
+    use serde_json::json;
+
+    let (world, welcome) = super::small::world();
+    let number = *welcome.first().unwrap();
+    let mut rows = Everything::new();
+    for &i in &welcome {
+        let torrent = &world.torrents[i];
+        let saved = rows.entry(name(i)).or_default();
+        saved.rows.insert("torrents", vec![json!({})]);
+        saved.rows.insert(
+            "torrents_torrent_sources",
+            vec![json!({
+                "seeders": torrent.seeders, "leechers": torrent.leechers
+            })],
+        );
+        saved.jobs.push(json!({}));
+    }
+    let case = Case {
+        world,
+        trouble: Trouble::None,
+        scaling_factor: SCALING_FACTOR,
+    };
+    let observed = |saved, at_exit| Outcome {
+        troubled: 0,
+        saved,
+        at_exit,
+        seen: Seen::default(),
+        said: String::new(),
+    };
+    let check = |before, after| {
+        compare(
+            &case,
+            &[
+                observed(before, after),
+                observed(rows.clone(), rows.clone()),
+            ],
+        )
+    };
+    check(rows.clone(), rows.clone()).unwrap();
+    let mut late = rows.clone();
+    late.remove(&name(number));
+    let reason =
+        check(late, rows.clone()).expect_err("an earlier miss cannot be made good at exit");
+    assert!(
+        reason.starts_with(&format!("Go has not saved {}", name(number))),
+        "{reason}"
+    );
+
+    for (torrents, jobs) in [(0, 0), (0, 1), (2, 1), (1, 0), (1, 2)] {
+        let mut after = rows.clone();
+        let item = after.get_mut(&name(number)).unwrap();
+        item.rows.insert("torrents", vec![json!({}); torrents]);
+        item.jobs = vec![json!({}); jobs];
+        let Err(reason) = check(rows.clone(), after) else {
+            panic!("accepted {torrents} rows and {jobs} jobs after exit");
+        };
+        assert!(
+            reason.starts_with(&format!(
+                "Go needs one row and one job for {} after exit",
+                name(number)
+            )),
+            "{reason}"
+        );
+        assert!(
+            reason.contains(&format!(
+                "before stop (1, 1) after exit ({torrents}, {jobs})"
+            )),
+            "{reason}"
+        );
+    }
 }

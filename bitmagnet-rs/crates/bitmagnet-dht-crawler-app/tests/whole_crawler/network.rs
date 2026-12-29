@@ -4,7 +4,7 @@
 //! address. No socket is bound to all addresses, and nothing is sent to somebody who has not asked
 //! first.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -82,11 +82,22 @@ pub(crate) struct Seen {
     pub(crate) events: Vec<(Duration, Event)>,
     /// What no crawler may send. A run in which something is here has failed.
     pub(crate) strange: Vec<String>,
+    /// Each name in a sample successfully sent by an in-time node, including repeats.
+    /// This does not say that the crawler received the reply.
+    pub(crate) sent: BTreeMap<HashOf, usize>,
     /// Who has asked the nodes.
     pub(crate) askers: BTreeSet<SocketAddr>,
 }
 
 impl Seen {
+    fn sample_sent(&mut self, names: &[HashOf], bytes: usize, sent: io::Result<usize>) {
+        if matches!(sent, Ok(n) if n == bytes) {
+            for name in names {
+                *self.sent.entry(*name).or_default() += 1;
+            }
+        }
+    }
+
     pub(crate) fn count(&self, is_so: impl Fn(&Event) -> bool) -> usize {
         self.events.iter().filter(|(_, event)| is_so(event)).count()
     }
@@ -97,6 +108,32 @@ impl Seen {
                 if *what == asks && hash.torrent == torrent)
         })
     }
+}
+
+#[test]
+fn only_successful_samples_count_for_the_names_they_carry() {
+    let a = HashOf::first(3);
+    let b = HashOf {
+        is_second: true,
+        ..a
+    };
+    let other = HashOf::first(2);
+    let mut seen = Seen::default();
+    seen.sample_sent(&[a, b], 80, Err(io::ErrorKind::Interrupted.into()));
+    seen.sample_sent(&[a, b], 80, Ok(60));
+    seen.sample_sent(&[other], 60, Ok(60));
+    assert_eq!(
+        seen.sent,
+        BTreeMap::from([(other, 1)]),
+        "only a complete send counts"
+    );
+    seen.sample_sent(&[a, b], 80, Ok(80));
+    seen.sample_sent(&[a], 60, Ok(60));
+    assert_eq!(
+        seen.sent,
+        BTreeMap::from([(a, 2), (b, 1), (other, 1)]),
+        "each name and repeat counts"
+    );
 }
 
 /// Where the nodes and the peers are.
@@ -247,7 +284,7 @@ async fn node(played: Arc<Played>, number: usize, socket: Arc<UdpSocket>) {
             continue;
         };
         let datagram = &datagram[..length];
-        let Some(reply) = played.hear(number, questions, datagram, from) else {
+        let Some((reply, sample)) = played.hear(number, questions, datagram, from) else {
             continue;
         };
         questions += 1;
@@ -255,6 +292,7 @@ async fn node(played: Arc<Played>, number: usize, socket: Arc<UdpSocket>) {
         if is.leaves_at.is_some_and(|at| at <= played.began.elapsed()) {
             continue;
         }
+        let note = (is.speaks == Speaks::InTime && !sample.is_empty()).then(|| played.clone());
         let transaction = reply.get("t").cloned().expect("a reply has it");
         let reply = match is.speaks {
             Speaks::InTime | Speaks::Late => reply.encode(),
@@ -276,8 +314,16 @@ async fn node(played: Arc<Played>, number: usize, socket: Arc<UdpSocket>) {
             if is_late {
                 sleep(LATE).await;
             }
-            for text in [Some(reply), question].into_iter().flatten() {
-                // If the crawler has ended, nobody misses it.
+            // If the crawler has ended, nobody misses the answer.
+            let sent = socket.send_to(&reply, from).await;
+            if let Some(played) = note {
+                played
+                    .seen
+                    .lock()
+                    .unwrap()
+                    .sample_sent(&sample, reply.len(), sent);
+            }
+            if let Some(text) = question {
                 let _ = socket.send_to(&text, from).await;
             }
         });
@@ -319,7 +365,13 @@ impl Played {
     }
 
     /// The question in a datagram, and what a good node says to it.
-    fn hear(&self, node: usize, nth: usize, datagram: &[u8], from: SocketAddr) -> Option<Value> {
+    fn hear(
+        &self,
+        node: usize,
+        nth: usize,
+        datagram: &[u8],
+        from: SocketAddr,
+    ) -> Option<(Value, Vec<HashOf>)> {
         self.seen.lock().unwrap().askers.insert(from);
         match self.read(node, datagram) {
             Ok(None) => {
@@ -334,13 +386,12 @@ impl Played {
                     transaction,
                 } = question;
                 self.note(Event::Asked(asks, node, about));
-                let reply = self.answer(node, nth, asks, about, &target);
+                let (reply, sample) = self.answer(node, nth, asks, about, &target);
                 let y = Value::bytes("r");
-                Some(Value::dictionary([
-                    ("r", reply),
-                    ("t", transaction),
-                    ("y", y),
-                ]))
+                Some((
+                    Value::dictionary([("r", reply), ("t", transaction), ("y", y)]),
+                    sample,
+                ))
             }
             Err(what) => {
                 let text = String::from_utf8_lossy(datagram);
@@ -402,7 +453,8 @@ impl Played {
         asks: Asks,
         about: Option<HashOf>,
         target: &Hash,
-    ) -> Value {
+    ) -> (Value, Vec<HashOf>) {
+        let mut sample = Vec::new();
         let is = &self.world.nodes[node];
         let mut answer = vec![("id", Value::bytes(is.id))];
         let all = self.world.nodes.len();
@@ -428,10 +480,10 @@ impl Played {
                 .collect();
             // Each time the next ones, so that a crawler hears of all.
             let turn = self.samples[node].fetch_add(1, Ordering::Relaxed);
-            let names = (0..NAMES.min(there.len())).flat_map(|n| {
-                self.directory
-                    .hash(*there[(turn * NAMES + n) % there.len()])
-            });
+            sample.extend(
+                (0..NAMES.min(there.len())).map(|n| *there[(turn * NAMES + n) % there.len()]),
+            );
+            let names = sample.iter().flat_map(|&name| self.directory.hash(name));
             let names = names.chain(a_rumour(node, turn));
             answer.push(("samples", Value::Bytes(names.collect())));
             let count = i64::try_from(there.len()).expect("a count");
@@ -453,7 +505,10 @@ impl Played {
             }
         }
         let answer = answer.into_iter();
-        Value::Dictionary(answer.map(|(key, value)| (key.into(), value)).collect())
+        (
+            Value::Dictionary(answer.map(|(key, value)| (key.into(), value)).collect()),
+            sample,
+        )
     }
 }
 
