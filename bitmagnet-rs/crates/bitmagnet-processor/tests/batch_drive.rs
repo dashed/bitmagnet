@@ -813,8 +813,11 @@ fn payload_of(page: u64) -> Value {
 
 /// Which job this is, by its payload and its fingerprint.
 fn page_job(job: &Job) -> Result<PageJob> {
-    let page = page_of(&job.payload)
-        .with_context(|| format!("not a page of the request: {}", job.payload))?;
+    identify_page(&job.payload, &job.fingerprint)
+}
+
+fn identify_page(payload: &str, observed: &str) -> Result<PageJob> {
+    let page = page_of(payload).with_context(|| format!("not a page of the request: {payload}"))?;
     let first = process_torrent_job(
         &serde_json::from_value(payload_of(page))?,
         QueueJobOptions::default(),
@@ -822,7 +825,7 @@ fn page_job(job: &Job) -> Result<PageJob> {
     // Each batch and each kill adds one at most.
     let number = (0..8)
         .find(|number| {
-            job.fingerprint
+            observed
                 == match number {
                     0 => first.fingerprint.clone(),
                     more => {
@@ -830,7 +833,7 @@ fn page_job(job: &Job) -> Result<PageJob> {
                     }
                 }
         })
-        .with_context(|| format!("page {page} has the fingerprint {}", job.fingerprint))?;
+        .with_context(|| format!("page {page} has the fingerprint {observed}"))?;
     Ok((page, number))
 }
 

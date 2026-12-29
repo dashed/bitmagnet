@@ -22,6 +22,14 @@ const MODEL: Reader = Reader {
     ],
 };
 
+/// Page zero when the second request arrives. A reader that saw the old
+/// version must be followed by a new job. A waiting job can read it once.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PageZero {
+    Waiting,
+    Running,
+}
+
 /// A label for comparison across runs. Keep the actual IDs for the commit reader.
 fn label(job: &Value) -> Result<String> {
     let payload = job["payload"].to_string();
@@ -31,13 +39,16 @@ fn label(job: &Value) -> Result<String> {
         return Ok(format!("{batch}{chunk}"));
     }
     ensure!(job["queue"] == PROCESS_TORRENT && job["priority"] == 4);
-    let page = page_of(&payload).context("a page of this batch")?;
-    Ok(format!("p{page}"))
+    let fingerprint = job["fingerprint"].as_str().context("a page fingerprint")?;
+    Ok(match identify_page(&payload, fingerprint)? {
+        (page, 0) => format!("p{page}"),
+        (page, copy) => format!("p{page}.{copy}"),
+    })
 }
 
 /// Which parents committed with which children. Times set by the driver to
 /// select the next job are separate transactions by a different connection.
-fn check_chunks(history: &History, count: usize) -> Result<()> {
+fn check_chunks(history: &History, count: usize, page: PageZero) -> Result<()> {
     let mut chunks = Vec::new();
     for commit in &history.commits {
         if commit.author != WORKER_NAME {
@@ -67,7 +78,10 @@ fn check_chunks(history: &History, count: usize) -> Result<()> {
         chunks
             == [
                 json!(["a0", "processed", 0, ["a1", "p0", "p1"]]),
-                json!(["b0", "processed", 0, ["b1"]]),
+                match page {
+                    PageZero::Waiting => json!(["b0", "processed", 0, ["b1"]]),
+                    PageZero::Running => json!(["b0", "processed", 0, ["b1", "p0.1"]]),
+                },
                 json!(["a1", "retry", 0, []]),
                 json!(["a1", "processed", 1, ["p2", "p3"]]),
                 json!(["b1", "processed", 0, []]),
@@ -77,8 +91,8 @@ fn check_chunks(history: &History, count: usize) -> Result<()> {
     Ok(())
 }
 
-fn check_end(history: &History) -> Result<()> {
-    check_chunks(history, 5)?;
+fn check_end(history: &History, page: PageZero) -> Result<()> {
+    check_chunks(history, 5, page)?;
     let mut settled = Vec::new();
     for row in history.end.rows("queue_jobs") {
         let job: Value = serde_json::from_str(row)?;
@@ -86,8 +100,15 @@ fn check_end(history: &History) -> Result<()> {
         settled.push(format!("{}-{}", label(&job)?, job["retries"]));
     }
     settled.sort();
+    let mut expected = vec![
+        "a0-0", "a1-1", "b0-0", "b1-0", "p0-0", "p1-1", "p2-0", "p3-1",
+    ];
+    if page == PageZero::Running {
+        expected.push("p0.1-0");
+        expected.sort_unstable();
+    }
     ensure!(
-        settled == ["a0-0", "a1-1", "b0-0", "b1-0", "p0-0", "p1-1", "p2-0", "p3-1"],
+        settled == expected,
         "the parents and pages that finished: {settled:?}"
     );
     ensure!(history.end.rows("queue_job_starts").next().is_none());
@@ -124,16 +145,19 @@ async fn empty_poll(worker: &Worker) -> Result<()> {
     Ok(())
 }
 
-async fn play(worker: &mut Worker, observer: &mut Observer, stop: bool) -> Result<Recording> {
-    let mut lines = vec![json!({"state": worker.state().await?}).to_string()];
-    let mut retry = None;
-    for (action, args) in [
-        ("start", json!(["a"])),
-        ("run", json!([["a", 0]])),
-        ("start", json!(["b"])),
-        ("run", json!([["b", 0]])),
-        ("begin", json!([[0, 0]])),
-        ("finish", json!([[0, 0]])),
+fn schedule(page: PageZero) -> Vec<(&'static str, Value)> {
+    let mut steps = vec![("start", json!(["a"])), ("run", json!([["a", 0]]))];
+    if page == PageZero::Running {
+        steps.push(("begin", json!([[0, 0]])));
+    }
+    steps.extend([("start", json!(["b"])), ("run", json!([["b", 0]]))]);
+    if page == PageZero::Running {
+        steps.push(("finish", json!([[0, 0]])));
+    }
+    let copy = u64::from(page == PageZero::Running);
+    steps.extend([
+        ("begin", json!([[0, copy]])),
+        ("finish", json!([[0, copy]])),
         ("begin", json!([[1, 0]])),
         ("finish", json!([[1, 0]])),
         ("fail", json!([["a", 1]])),
@@ -143,7 +167,19 @@ async fn play(worker: &mut Worker, observer: &mut Observer, stop: bool) -> Resul
         ("finish", json!([[2, 0]])),
         ("begin", json!([[3, 0]])),
         ("finish", json!([[3, 0]])),
-    ] {
+    ]);
+    steps
+}
+
+async fn play(
+    worker: &mut Worker,
+    observer: &mut Observer,
+    stop: bool,
+    page: PageZero,
+) -> Result<Recording> {
+    let mut lines = vec![json!({"state": worker.state().await?}).to_string()];
+    let mut retry = None;
+    for (action, args) in schedule(page) {
         if action == "fail" {
             // Count writes rolled back by this insert alone.
             observer.look().await?;
@@ -161,8 +197,10 @@ async fn play(worker: &mut Worker, observer: &mut Observer, stop: bool) -> Resul
         lines.push(json!({"action":action,"args":args,"state":worker.state().await?}).to_string());
         if action == "run" && args == json!([["a", 0]]) {
             let held = observer.history().await?;
-            check_chunks(&held, 1)?;
-            retry = Some(waiting(worker).await?);
+            check_chunks(&held, 1, page)?;
+            if page == PageZero::Waiting {
+                retry = Some(waiting(worker).await?);
+            }
             ensure!(worker
                 .worker
                 .as_mut()
@@ -181,6 +219,22 @@ async fn play(worker: &mut Worker, observer: &mut Observer, stop: bool) -> Resul
                 "the early poll changed the queue"
             );
         }
+        if page == PageZero::Running && args == json!([[0, 0]]) {
+            if action == "begin" {
+                // Choosing page zero deliberately delays the other jobs.
+                // Compare page one's retry across the request from here.
+                retry = Some(waiting(worker).await?);
+            } else if action == "finish" {
+                ensure!(
+                    worker.read.get(&0) == Some(&1),
+                    "the first read must be the old version"
+                );
+                ensure!(
+                    worker.active_page_jobs().await?.contains_key(&(0, 1)),
+                    "the old read needs a new page job"
+                );
+            }
+        }
         if action == "run" && args == json!([["b", 0]]) {
             ensure!(
                 retry.take() == Some(waiting(worker).await?),
@@ -193,33 +247,46 @@ async fn play(worker: &mut Worker, observer: &mut Observer, stop: bool) -> Resul
         worker.read == BTreeMap::from([(0, 2), (1, 2), (2, 2), (3, 2)]),
         "every page must read the second version"
     );
-    let recording = Recording {
+    Ok(Recording {
         lines,
         end: Some(worker.state().await?),
-    };
-    let verdict = MODEL.read(&recording);
-    ensure!(matches!(verdict, Verdict::Conforms(_)), "{verdict}");
-    Ok(recording)
+    })
 }
 
-async fn recorded(worker: &mut Worker, url: &str, name: &str, stop: bool) -> Result<Recording> {
+async fn recorded(
+    worker: &mut Worker,
+    url: &str,
+    name: &str,
+    stop: bool,
+    page: PageZero,
+) -> Result<Recording> {
     worker.reset().await?;
     let mut observer = Observer::start(url, name, &["queue_jobs", "queue_job_starts"]).await?;
-    let run = play(worker, &mut observer, stop).await;
+    let run = play(worker, &mut observer, stop, page).await;
     worker.kill().await?;
     let history = observer.finish().await?;
     let observed = run?;
-    check_end(&history)?;
+    check_end(&history, page)?;
     Ok(observed)
 }
 
 async fn pair(worker: &mut Worker, url: &str, name: &str) -> Result<()> {
-    let uninterrupted = recorded(worker, url, name, false).await?;
-    let restarted = recorded(worker, url, name, true).await?;
-    ensure!(
-        restarted == uninterrupted,
-        "a restart changed the observations"
-    );
+    let mut checker = MODEL.open().map_err(anyhow::Error::msg)?;
+    for page in [PageZero::Waiting, PageZero::Running] {
+        let uninterrupted = recorded(worker, url, name, false, page).await?;
+        let restarted = recorded(worker, url, name, true, page).await?;
+        for observed in [&uninterrupted, &restarted] {
+            let verdict = checker.read(observed);
+            ensure!(
+                matches!(verdict, Verdict::Conforms(_)),
+                "{page:?}: {verdict}"
+            );
+        }
+        ensure!(
+            restarted == uninterrupted,
+            "a restart changed the observations with page zero {page:?}"
+        );
+    }
     Ok(())
 }
 
