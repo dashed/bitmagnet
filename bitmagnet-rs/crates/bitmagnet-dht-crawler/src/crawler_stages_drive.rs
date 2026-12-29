@@ -316,6 +316,7 @@ fn failed(what: &str) -> AnyError {
 #[derive(Clone, Debug)]
 enum SourceEvent {
     First(DhtInfoHashTriageRequest),
+    Lookup(Id20, LookupStep),
     Direct(Id20),
     Saved(Id20),
     Started(DhtInfoHashTriageRequest),
@@ -328,11 +329,36 @@ enum SourceEvent {
     Settled(bool, (u64, u64, u64)),
 }
 
+/// Observations from both sides of the lookup. Keep only the admitted
+/// value at the last boundary, so observing never holds a budget share.
+#[derive(Clone, Debug)]
+enum LookupStep {
+    Fresh,
+    Node(SocketAddr),
+    NoAnswer,
+    List(Vec<SocketAddr>),
+    ToMetadata(SocketAddr, Vec<SocketAddr>),
+    Peer(SocketAddr),
+    Failed,
+    Expired,
+    Stopped,
+    Unwanted,
+    Blocked,
+    Accepted(Box<Admitted>),
+    ToPlan(SocketAddr, Box<Admitted>),
+}
+
 type SourceEvents = Arc<Mutex<Option<Vec<SourceEvent>>>>;
 
 fn record(events: &SourceEvents, event: SourceEvent) {
     if let Some(events) = events.lock().unwrap().as_mut() {
         events.push(event);
+    }
+}
+
+fn lookup(events: &SourceEvents, key: Id20, step: impl FnOnce() -> LookupStep) {
+    if let Some(events) = events.lock().unwrap().as_mut() {
+        events.push(SourceEvent::Lookup(key, step()));
     }
 }
 
@@ -442,7 +468,8 @@ impl DhtTorrentTriageLookup for Database {
 
 #[async_trait::async_trait]
 impl DhtInfoHashBlocker for Database {
-    async fn block(&self, _: Id20) -> Result<(), AnyError> {
+    async fn block(&self, key: Id20) -> Result<(), AnyError> {
+        lookup(&self.source_events, key, || LookupStep::Blocked);
         Ok(())
     }
 }
@@ -527,6 +554,7 @@ impl DhtBatchWriter<DhtSourceWrite> for Database {
 /// The peers.
 #[derive(Clone)]
 struct Peers {
+    events: SourceEvents,
     items: BTreeMap<Id20, usize>,
     /// The hash, and which of its peers is asked.
     requests: Desk<(usize, usize), Result<Admitted, DhtMetaInfoFailure>>,
@@ -539,8 +567,14 @@ impl DhtMetaInfoRequester for Peers {
         info_hash: Id20,
         peer: SocketAddr,
     ) -> Result<DhtHeldInfo, DhtMetaInfoFailure> {
+        lookup(&self.events, info_hash, || LookupStep::Peer(peer));
         let index = usize::from(peer.port()) - 1;
         let answer = self.requests.ask((self.items[&info_hash], index)).await;
+        lookup(&self.events, info_hash, || match &answer {
+            Ok(info) => LookupStep::Accepted(Box::new(info.clone())),
+            Err(e) if matches!(e.reason(), Reason::Unwanted(_)) => LookupStep::Unwanted,
+            Err(_) => LookupStep::Failed,
+        });
         answer.map(DhtHeldInfo::from)
     }
 }
@@ -631,6 +665,7 @@ impl Crawler {
             sources: Arc::default(),
         };
         let peers = Peers {
+            events: Arc::clone(&database.source_events),
             items: items.clone(),
             requests: Desk::default(),
         };
@@ -707,6 +742,15 @@ impl Crawler {
                 ..DhtPersistTorrentWorkerConfig::default()
             },
         );
+        let received = Arc::clone(&database.source_events);
+        let persist_torrent = persist_torrent.before_plan(Box::new(move |request| {
+            lookup(&received, request.info_hash, || {
+                LookupStep::ToPlan(
+                    request.source_node_addr,
+                    Box::new(Admitted::clone(&request.meta_info)),
+                )
+            });
+        }));
         let scrape_stats = DhtScrapeWorkerStatsHandle::default();
         let mut scrape = DhtScrapeWorkerCore::new(
             scrape_receiver,
@@ -795,9 +839,28 @@ impl Crawler {
                 let question = get_peers_desk
                     .clone()
                     .questions(items.clone(), setup.has_bug("get-peers-panics"));
+                let asks = Arc::clone(&database.source_events);
+                let sends = Arc::clone(&asks);
                 move |stop| {
                     noting(&over, STAGES[1], async move {
-                        get_peers.run_asking(wait_for_stop(stop), question).await
+                        get_peers
+                            .run_asking(
+                                wait_for_stop(stop),
+                                Box::new(move |node, key| {
+                                    lookup(&asks, key, || LookupStep::Node(node));
+                                    question(node, key)
+                                }),
+                                Box::new(move |request| {
+                                    lookup(&sends, request.info_hash, || {
+                                        LookupStep::ToMetadata(
+                                            request.source_node_addr,
+                                            request.peers,
+                                        )
+                                    });
+                                    Box::pin(std::future::ready(()))
+                                }),
+                            )
+                            .await
                     })
                 }
             }),
@@ -967,7 +1030,15 @@ impl Crawler {
             "looked_up" => self.looked_up(yes(0)),
             "answered" => self.answered(word(0), item(1), yes(2), yes(3)),
             "no_answer" => match word(0) {
-                "GetPeers" => self.get_peers.answer(|(i, _)| *i == item(1), |_| Err(())),
+                "GetPeers" => self.get_peers.answer(
+                    |(i, _)| *i == item(1),
+                    |(i, _)| {
+                        lookup(&self.database.source_events, hash(*i), || {
+                            LookupStep::NoAnswer
+                        });
+                        Err(())
+                    },
+                ),
                 "Scrape" => self.scrapes.answer(
                     |(i, _)| *i == item(1),
                     |(i, _)| {
@@ -1008,6 +1079,7 @@ impl Crawler {
                 if self.peers.requests.asked().is_empty() {
                     return false;
                 }
+                self.interrupt_peers(LookupStep::Expired);
                 let minutes = tokio::time::advance(TIME_FOR_ONE_HASH);
                 self.runtime.block_on(minutes);
                 true
@@ -1040,10 +1112,19 @@ impl Crawler {
         }
     }
 
+    /// The paused runtime cannot start another request between reading
+    /// the peer desk and ending the search or advancing its deadline.
+    fn interrupt_peers(&self, reason: LookupStep) {
+        for (i, _) in self.peers.requests.asked() {
+            lookup(&self.database.source_events, hash(i), || reason.clone());
+        }
+    }
+
     fn stop(&mut self, trigger: &str) -> bool {
         if self.trigger.is_some() {
             return false;
         }
+        self.interrupt_peers(LookupStep::Stopped);
         self.trigger = Some(match trigger {
             "Signal" => DhtCrawlerPipelineTrigger::ExternalShutdown,
             "Network" => DhtCrawlerPipelineTrigger::Runtime,
@@ -1089,11 +1170,14 @@ impl Crawler {
         let row = |item: &usize| {
             let rescrape = self.setup.rescrape.contains(item);
             let known = self.setup.known.contains(item) || self.setup.has_bug("knows-everything");
-            if rescrape && !known {
-                record(
-                    &self.database.source_events,
-                    SourceEvent::Direct(hash(*item)),
-                );
+            if !known {
+                let key = hash(*item);
+                let events = &self.database.source_events;
+                if rescrape {
+                    record(events, SourceEvent::Direct(key));
+                } else {
+                    lookup(events, key, || LookupStep::Fresh);
+                }
             }
             (rescrape || known).then(|| DhtTorrentTriageRow {
                 info_hash: hash(*item),
@@ -1156,14 +1240,23 @@ impl Crawler {
             "GetPeers" => self.get_peers.answer(
                 |(i, _)| *i == item,
                 |_| {
-                    Ok(GetPeersResult {
-                        id,
-                        values: (0..self.setup.peers)
-                            .filter(|_| peers)
-                            .map(|peer| address(peer + 1))
-                            .collect(),
-                        nodes,
-                    })
+                    let mut values: Vec<_> = (0..self.setup.peers)
+                        .filter(|_| peers)
+                        .map(|peer| address(peer + 1))
+                        .collect();
+                    // Spock sees the peer index in the port. Distinct
+                    // addresses also expose a list taken from another hash.
+                    if let Some(events) = self.database.source_events.lock().unwrap().as_mut() {
+                        for (i, peer) in values.iter_mut().enumerate() {
+                            let host = u8::try_from(1 + item * self.setup.peers + i).unwrap();
+                            peer.set_ip(Ipv4Addr::new(198, 51, 100, host).into());
+                        }
+                        events.push(SourceEvent::Lookup(
+                            hash(item),
+                            LookupStep::List(values.clone()),
+                        ));
+                    }
+                    Ok(GetPeersResult { id, values, nodes })
                 },
             ),
             "Scrape" if peers => self.scrapes.answer(

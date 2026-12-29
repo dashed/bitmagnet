@@ -313,6 +313,8 @@ impl DhtPersistTorrentWorker {
         };
         stats.items.begin(NonZeroUsize::MIN, config.batch_limit);
         let stage = SaveTorrentStage {
+            #[cfg(test)]
+            before_plan: None,
             scrape: NextQueue::new(scrape),
             other_names,
             lookup,
@@ -334,6 +336,13 @@ impl DhtPersistTorrentWorker {
             },
             stats,
         )
+    }
+
+    /// See the actual requests the batch took from its queue.
+    #[cfg(test)]
+    pub(super) fn before_plan(mut self, see: BeforePlan) -> Self {
+        self.stage.before_plan = Some(see);
+        self
     }
 
     /// Torrents hold parts of `budget` until they are saved. While it fills up, they don't wait for a full
@@ -367,7 +376,12 @@ impl DhtPersistTorrentWorker {
     }
 }
 
+#[cfg(test)]
+type BeforePlan = Box<dyn Fn(&DhtPersistTorrentRequest) + Send + Sync>;
+
 struct SaveTorrentStage {
+    #[cfg(test)]
+    before_plan: Option<BeforePlan>,
     scrape: NextQueue<queue::Scrape, DhtInfoHashTriageRequest, queue::PersistTorrent>,
     other_names: DhtOtherNameBlocker,
     lookup: Arc<dyn DhtTorrentV2Lookup>,
@@ -389,6 +403,10 @@ impl Stage for SaveTorrentStage {
 
     async fn work(&self, batch: Self::Input, held: &mut Held<Self>) -> Rest<Why> {
         let batch: Vec<_> = batch.into_iter().collect();
+        #[cfg(test)]
+        if let Some(see) = &self.before_plan {
+            batch.iter().for_each(see);
+        }
         let existing = self.existing_v2(&batch).await;
         let plan = self.planner.plan(&batch, &existing);
         self.note(&plan);
