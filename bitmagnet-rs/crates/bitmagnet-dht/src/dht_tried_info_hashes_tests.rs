@@ -132,6 +132,64 @@ async fn one_without_room_has_another_turn_at_once() {
     }
 }
 
+/// A timed rest and a stable filter hit are separate reasons to skip a hash.
+#[tokio::test(start_paused = true)]
+async fn a_stable_hit_can_outlast_the_rest() {
+    let hash = id(BY_HASH);
+    let sender = node(1);
+    let mut reasons = include_str!("../tests/fixtures/single_hit.txt").lines();
+    let mut sample = |state: &DhtTriedInfoHashes, admitted, [goes_on, rests, ignored]: [u64; 3]| {
+        let before = state.counts();
+        assert_eq!(state.goes_on(hash, sender), admitted);
+        let counts = state.counts();
+        let changes = counts
+            .sampled
+            .iter()
+            .zip(before.sampled)
+            .filter(|((_, new), (_, old))| new != old)
+            .map(|(([_, name], _), _)| *name);
+        assert_eq!(changes.collect::<Vec<_>>(), [reasons.next().unwrap()]);
+        let by_hash = counts
+            .sampled
+            .into_iter()
+            .filter(|([group, _], _)| *group == "by_hash");
+        assert_eq!(
+            by_hash.collect::<Vec<_>>(),
+            [
+                (["by_hash", "goes_on"], goes_on),
+                (["by_hash", "rests"], rests),
+                (["by_hash", "ignored"], ignored),
+            ]
+        );
+        let filter = &state.resting.as_ref().unwrap().lately;
+        assert_eq!(filter.cell_and_retry(hash), (3, false));
+    };
+
+    let tried = small(DhtWhichHashesRest::All);
+    sample(&tried, true, [1, 0, 0]);
+    sample(&tried, false, [1, 0, 1]);
+    tried.ended(hash, sender, DhtLookupEnd::NoRoom);
+    let filter = &tried.resting.as_ref().unwrap().lately;
+    assert_eq!(filter.cell_and_retry(hash), (3, true));
+    sample(&tried, true, [2, 0, 1]);
+    sample(&tried, false, [2, 0, 2]);
+    tried.ended(hash, sender, DhtLookupEnd::Failed);
+
+    let second = Duration::from_secs(1);
+    advance(HOUR - second).await;
+    sample(&tried, false, [2, 1, 2]);
+    advance(second).await;
+    sample(&tried, false, [2, 1, 3]);
+    // With no other additions the stable filter still has it a day later.
+    advance(HOUR * 23).await;
+    sample(&tried, false, [2, 1, 4]);
+
+    let fresh = small(DhtWhichHashesRest::All);
+    sample(&fresh, true, [1, 0, 0]);
+    sample(&fresh, false, [1, 0, 1]);
+    assert_eq!(reasons.next(), None);
+}
+
 #[tokio::test(start_paused = true)]
 async fn it_counts_by_how_a_hash_rests() {
     let tried = small(DhtWhichHashesRest::Half);

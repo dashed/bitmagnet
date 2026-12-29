@@ -1589,6 +1589,65 @@ mod tests {
         }
     }
 
+    /// The end of a lookup belongs to its hash. Reporting another one
+    /// can leave the same totals while changing the next decision.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_and_a_rest_belong_to_the_hash_that_failed() {
+        use bitmagnet_dht::DhtWhichHashesRest;
+
+        let tried = DhtTriedInfoHashes::new(Some(DhtWhichHashesRest::All));
+        let sample = || tried.goes_on(id(1), addr(1).ip());
+        let (input, worker, stats, _output, _) = worker(
+            1,
+            requester(|hash, peer| {
+                assert_eq!(hash, id(1));
+                let error = if peer == addr(2) {
+                    DhtPeerWireMetaInfoRequesterError::Budget(BudgetError::NoRoom).into()
+                } else {
+                    assert_eq!(peer, addr(3));
+                    peer_failed("failed")
+                };
+                Box::pin(ready(Err(error)))
+            }),
+            successful_blocker(),
+        );
+        let run = tokio::spawn(
+            worker
+                .telling(Lookups::heard_by(tried.clone()))
+                .run(pending()),
+        );
+        for (turn, peer) in [(1, 2), (2, 3)] {
+            assert!(sample(), "the hash needs a turn before peer {peer}");
+            assert!(!sample(), "only one turn");
+            input.send(request(1, vec![addr(peer)])).await.unwrap();
+            yield_until(|| stats.snapshot().tasks_completed == turn).await;
+        }
+        drop(input);
+        assert_eq!(
+            run.await.unwrap(),
+            DhtRequestMetaInfoWorkerExit::InputClosed
+        );
+        let counts = stats.snapshot();
+        assert_normal_conservation(counts);
+        assert_eq!(counts.request_attempts_no_memory, 1);
+        assert_eq!(counts.all_peers_failed, 2);
+
+        // These skips give the same answer for different reasons.
+        for (seconds, ignored) in [(3599, 2), (1, 3)] {
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            assert!(!sample());
+            let sampled = tried.counts().sampled.into_iter();
+            assert_eq!(
+                sampled.filter(|(_, n)| *n > 0).collect::<Vec<_>>(),
+                [
+                    (["by_hash", "goes_on"], 2),
+                    (["by_hash", "rests"], 1),
+                    (["by_hash", "ignored"], ignored),
+                ]
+            );
+        }
+    }
+
     /// The ports say how a peer answers. What a lookup ends with comes from all of its peers, until one had the
     /// metadata.
     #[tokio::test]
