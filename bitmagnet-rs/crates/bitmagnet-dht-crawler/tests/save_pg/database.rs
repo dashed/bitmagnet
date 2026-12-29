@@ -263,7 +263,7 @@ impl Database {
              DECLARE error text; \
              BEGIN \
                SELECT code INTO error FROM public.test_faults \
-               WHERE stage = TG_TABLE_NAME AND current_setting('application_name') LIKE program; \
+               WHERE stage = COALESCE(TG_ARGV[0], TG_TABLE_NAME::text) AND current_setting('application_name') LIKE program; \
                IF NOT FOUND THEN \
                  SELECT '53100' INTO error FROM public.test_stuck \
                  WHERE current_setting('application_name') LIKE program \
@@ -311,7 +311,7 @@ impl Database {
         .expect("refuse commits");
     }
 
-    /// From now on the program's inserts into the table fail with this code of PostgreSQL.
+    /// Fail at this table or at the stage named by a trigger argument.
     pub(super) async fn set_fault(&self, program: &str, stage: &str, code: &str) {
         sqlx::query("INSERT INTO test_faults VALUES ($1, $2, $3)")
             .bind(program)

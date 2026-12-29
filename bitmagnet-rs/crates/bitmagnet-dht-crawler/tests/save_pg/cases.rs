@@ -416,7 +416,7 @@ async fn a_torrent_that_the_writer_refuses_costs_no_other() {
     database.drop().await;
 }
 
-/// PostgreSQL has answered, so there is nothing unknown about it.
+/// A deferred constraint violation is a definite refusal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
 async fn a_refused_commit_is_a_refusal() {
@@ -429,6 +429,124 @@ async fn a_refused_commit_is_a_refusal() {
     assert_eq!(saved(&database, &batch).await, 0);
     assert!(database.jobs().await.is_empty());
     database.drop().await;
+}
+
+/// Keep each writer reply and the SQLSTATE which produced it, before the worker retries.
+struct Tries {
+    writer: PgDhtTorrentBatchWriter,
+    replies: std::sync::Mutex<Vec<(&'static str, Option<String>)>>,
+}
+
+#[async_trait]
+impl DhtBatchWriter<DhtTorrentWrite> for Tries {
+    async fn write_batch(&self, torrents: &[DhtTorrentWrite]) -> Result<Vec<Id20>, SaveError> {
+        let reply = self.writer.write_batch(torrents).await;
+        let answer = match &reply {
+            Ok(left) if left.is_empty() => "saved",
+            Err(SaveError::Rejected(_)) => "rejected",
+            Err(SaveError::Failed(_)) => "failed",
+            Err(SaveError::Unknown(_)) => "unknown",
+            other => panic!("unexpected reply {other:?}"),
+        };
+        let code = reply.as_ref().err().and_then(|error| {
+            std::iter::successors(std::error::Error::source(error), |e| e.source())
+                .find_map(|e| e.downcast_ref::<bitmagnet_db::BoundedError>())
+                .and_then(|e| match e {
+                    bitmagnet_db::BoundedError::Database(e) => e.as_database_error()?.code(),
+                    _ => None,
+                })
+                .map(|code| code.into_owned())
+        });
+        self.replies.lock().unwrap().push((answer, code));
+        reply
+    }
+
+    async fn can_save(&self) -> bool {
+        self.writer.can_save().await
+    }
+}
+
+/// 40003 on an INSERT leaves the transaction uncommitted. On COMMIT the writer
+/// cannot tell what was saved, even though this test's trigger always rolls back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn an_unknown_statement_differs_from_an_unknown_commit() {
+    in_copy("sqlstate", async |db| {
+        db.install_faults().await;
+        sqlx::raw_sql(
+            "CREATE CONSTRAINT TRIGGER test_commit_fault \
+             AFTER INSERT ON public.torrents_torrent_sources \
+             DEFERRABLE INITIALLY DEFERRED \
+             FOR EACH ROW EXECUTE FUNCTION public.test_fault('commit')",
+        )
+        .execute(&db.pool)
+        .await
+        .expect("defer the same fault until commit");
+        let batch = torrents("uncertain", 1);
+        for (stage, code, answer, tries, [saved, rejected, unknown]) in [
+            (
+                "torrents_torrent_sources",
+                Some("40003"),
+                "failed",
+                3,
+                [0, 1, 0],
+            ),
+            ("commit", Some("23514"), "rejected", 1, [0, 1, 0]),
+            ("commit", Some("40003"), "unknown", 3, [0, 0, 1]),
+            ("recovery", None, "saved", 1, [1, 0, 0]),
+        ] {
+            if let Some(code) = code {
+                db.set_fault("%", stage, code).await;
+            }
+            let writer = Arc::new(Tries {
+                writer: PgDhtTorrentBatchWriter::new(db.crawler_pool.clone()),
+                replies: Default::default(),
+            });
+            let stats = save_directly_with(db, &batch, writer.clone()).await;
+            db.clear_fault("%").await;
+            let calls = (
+                stats.writer_calls,
+                stats.writer_successes,
+                stats.writer_rejections,
+                stats.writer_outcomes_unknown,
+            );
+            assert_eq!(
+                calls,
+                (1, saved, rejected, unknown),
+                "terminal batches for {stage} {code:?}"
+            );
+            let items = (
+                stats.projected_persisted,
+                stats.writer_rejected_projected,
+                stats.writer_outcome_unknown_projected,
+                stats.scrape_sent,
+            );
+            assert_eq!(
+                items,
+                (saved, rejected, unknown, saved),
+                "terminal items for {stage} {code:?}"
+            );
+            assert_eq!(
+                *writer.replies.lock().unwrap(),
+                vec![(answer, code.map(str::to_owned)); tries],
+                "tries for {stage}"
+            );
+            let rows = db.torrents().await;
+            let jobs = db.jobs().await;
+            if saved == 0 {
+                assert!(rows.is_empty() && jobs.is_empty());
+            } else {
+                let names = hashes(&batch);
+                assert_eq!(rows.len(), 1);
+                let row = &rows[&names[0]];
+                assert_eq!((row.version, row.parts), (1, PARTS));
+                let [job]: [Job; 1] = jobs.try_into().expect("one new job");
+                assert_eq!(job.status, "pending");
+                assert_eq!(job.fingerprint, worker::job(&names).fingerprint);
+            }
+        }
+    })
+    .await;
 }
 
 /// Each takes a while for one row, so in the order of the batches each would have

@@ -1818,6 +1818,7 @@ test save_pg::cases::a_job_that_waits_is_enough  ok
 test save_pg::cases::a_list_that_is_saved_stays  ok
 test save_pg::cases::a_lock_and_silence_end_a_try_and_not_the_batch  ok
 test save_pg::cases::a_refused_commit_is_a_refusal  ok
+test save_pg::cases::an_unknown_statement_differs_from_an_unknown_commit  ok
 test save_pg::cases::a_stop_does_not_wait_for_a_try  ok
 test save_pg::cases::a_torrent_that_takes_too_long_costs_no_other  ok
 test save_pg::cases::a_torrent_that_the_writer_refuses_costs_no_other  ok
