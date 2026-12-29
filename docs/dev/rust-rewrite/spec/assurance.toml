@@ -1173,7 +1173,7 @@ needs = ["[#230](https://github.com/dashed/bitmagnet/issues/230)", "[#231](https
 [guarantee.only_in]
 'INSERT INTO (public\.)?torrents\b' = ["bitmagnet-dht-crawler/src/pg_torrent_batch_writer.rs", "bitmagnet-importer/src/rows.rs"]
 # A scrape needs a `Saved`. Semguard sees to it that only a lost commit is an unknown outcome.
-'\bSaved \{ torrents\b' = ["bitmagnet-dht-crawler/src/batch_write.rs"]
+'\bSaved\s*(?:::\s*from_reply|\{\s*torrents)\b' = ["bitmagnet-dht-crawler/src/batch_write.rs"]
 
 [[guarantee]]
 id = "crawler-hybrid-rows"

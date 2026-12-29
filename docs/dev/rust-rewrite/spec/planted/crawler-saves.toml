@@ -71,7 +71,7 @@ edits = [
         self.leave(items.len(), answer);
 """, new = """
         self.leave(items.len(), answer);
-        (self.on_saved)(self.held, &Saved { torrents: items.iter().map(T::torrent).collect(), left_out: Vec::new() });
+        (self.on_saved)(self.held, &Saved::from_reply(&items, Vec::new()));
 """ },
 ]
 caught_by = [
@@ -175,7 +175,7 @@ caught_by = [
 name = "a saved torrent that waits for its scrape counts as dropped"
 file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
 edits = [
-  { old = "            self.leave(torrents.len(), answer);\n", new = "" },
+  { old = "            self.leave(saved.confirmed(), answer);\n", new = "" },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::a_saved_torrent_that_waits_for_its_scrape_is_not_counted_as_dropped", message = "left: Shutdown { queued_dropped: 0, preplan_dropped: 3, write_abandoned: 0, scrape_abandoned: 3 }" },

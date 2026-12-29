@@ -51,11 +51,34 @@ pub(crate) trait OfTorrent: Send + Sync {
 /// What the writer has said about a part that is saved: the torrents that it has confirmed, and those that
 /// it has left out.
 pub(crate) struct Saved {
+    submitted: usize,
     torrents: BTreeSet<Id20>,
     left_out: Vec<Id20>,
 }
 
 impl Saved {
+    /// A reply names omissions, in no particular order. Derive both
+    /// counts and membership from the same part, keeping that reply intact.
+    fn from_reply(items: &[impl OfTorrent], left_out: Vec<Id20>) -> Self {
+        let mut torrents: BTreeSet<_> = items.iter().map(OfTorrent::torrent).collect();
+        for torrent in &left_out {
+            torrents.remove(torrent);
+        }
+        Self {
+            submitted: items.len(),
+            torrents,
+            left_out,
+        }
+    }
+
+    fn confirmed(&self) -> usize {
+        self.torrents.len()
+    }
+
+    fn omitted(&self) -> usize {
+        self.submitted - self.confirmed()
+    }
+
     pub(crate) fn has(&self, torrent: &Id20) -> bool {
         self.torrents.contains(torrent)
     }
@@ -273,14 +296,10 @@ where
         let answer = Answer::of(&outcome);
         self.answer = answer;
         let Err((_, error)) = outcome else {
-            let mut torrents: BTreeSet<_> = items.iter().map(T::torrent).collect();
-            let left_out = std::mem::take(&mut self.left_out);
-            for torrent in &left_out {
-                torrents.remove(torrent);
-            }
-            self.leave(items.len() - torrents.len(), Answer::LeftOut);
-            self.leave(torrents.len(), answer);
-            return (self.on_saved)(self.held, &Saved { torrents, left_out });
+            let saved = Saved::from_reply(&items, std::mem::take(&mut self.left_out));
+            self.leave(saved.omitted(), Answer::LeftOut);
+            self.leave(saved.confirmed(), answer);
+            return (self.on_saved)(self.held, &saved);
         };
         self.leave(items.len(), answer);
         if let [item] = &items[..] {
@@ -306,3 +325,43 @@ where
 
 #[cfg(kani)]
 pub(crate) mod proofs;
+
+#[cfg(test)]
+mod tests {
+    use super::{Id20, Saved};
+    use crate::persist_source::DhtSourceWrite;
+
+    #[test]
+    fn the_saved_part_counts_the_keys_it_confirms() {
+        let items = [7, 1, 6, 2, 5].map(|n| {
+            let mut key = [0; 20];
+            key[19] = n;
+            DhtSourceWrite {
+                info_hash: Id20::from(key),
+                seeders: 0,
+                leechers: 0,
+            }
+        });
+        // The reply can name the last omission first. Its order must not
+        // change what each position contributed to the two counts.
+        for mask in 0_u8..(1 << items.len()) {
+            let mut omitted = Vec::new();
+            for (i, item) in items.iter().enumerate().rev() {
+                if mask & (1 << i) != 0 {
+                    omitted.push(item.info_hash);
+                }
+            }
+            let saved = Saved::from_reply(&items, omitted.clone());
+            assert_eq!(saved.left_out(), omitted, "original reply for mask {mask}");
+            assert_eq!(saved.omitted(), omitted.len(), "width for mask {mask}");
+            assert_eq!(saved.confirmed(), items.len() - omitted.len());
+            for (i, item) in items.iter().enumerate() {
+                assert_eq!(
+                    saved.has(&item.info_hash),
+                    mask & (1 << i) == 0,
+                    "saved position {i} for mask {mask}"
+                );
+            }
+        }
+    }
+}
