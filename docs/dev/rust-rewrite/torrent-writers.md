@@ -13,6 +13,14 @@ A torrent gets its content from a `process_torrent` job. So whoever changes some
 - Rust's crawler: the generated runs `crawler_saves` let the statement for any table fail, also the one for the jobs.
 - The Rust importer driver for [`import_saves.spock`](spec/import_saves.spock) reads back the torrents and their jobs after each step. The tests in `import_pg` check that changing a hint or source date also asks for a job. One test refuses every job insert, checks all five tables, then retries the same file and checks both job fingerprints.
 
+### Extension backfill
+
+Go's `blob-migration backfill-ext` repairs the extensions in stored file lists. The classifier reads them when it constructs file names and paths. Each chunk asks for jobs for the repaired torrents in groups of up to 100. It keeps `updated_at` unchanged because the search indexes derive extensions from paths. A dry run and an unchanged repeat ask for nothing.
+
+`TestBackfillExtensionsAsksForEveryChangedBlob` refuses the second job and checks that the first job and the repairs roll back. After a successful retry it checks both groups and their transaction. `TestBackfillExtensionsRejectsAStaleRead` replaces a file list after the scan. The transaction leaves the replacement intact and aborts the whole chunk.
+
+If a chunk fails, earlier commits stand. Rerunning the command checks the current blobs. Torrents repaired by an older version may still need `reprocess`. The command uses the queue function introduced by migration 38.
+
 ## Changes without a job
 
 These are all that there are. Each has a reason, or an end.
@@ -22,7 +30,6 @@ These are all that there are. Each has a reason, or an end.
 | The scrape, in both crawlers | Seeders and leechers | Content shows the counts from its last processing. The built-in workflow ignores them. A custom workflow can use stale counts until the next processing | On purpose. Each scrape would otherwise add a job |
 | The scrape, in both crawlers | Clears only the old Go zero time from `torrents_torrent_sources.published_at` | Both zero and a missing date use the source's creation time. Other dates survive the scrape | As long as sources from before 0.8 remain |
 | Go's blob migration | `files_data` and `file_extensions`, from `torrent_files` | A torrent whose list was only in `torrent_files` keeps the content that it got without its files | Go's app is gone. `reprocess` does it by hand |
-| Go's `extfix` | the extensions inside `files_data` | A torrent keeps the content that it got without them | Go's app is gone. `reprocess` does it by hand |
 | Go's live check of the blob migration | takes `files_data` away if it doesn't fit to `torrent_files`, for the migration to write it again. Only with the repair switched on | A job right then would see a torrent without files, so it would be wrong. The migration that follows doesn't ask for one either, see above | Go's app is gone |
 
 ## Go
@@ -34,7 +41,7 @@ These are all that there are. Each has a reason, or an end.
 | `internal/dhtcrawler/persist.go` | 7 | `torrents`, `torrent_files`, `torrent_file_summary`, sources, pieces. One place is the scrape | one for each batch. The scrape has its own | in the same transaction. If a job can't be made, nothing is saved. None for the scrape |
 | `internal/importer/importer.go` | 4 | sources, `torrents` (new ones only), `torrent_hints`, `torrents_torrent_sources` | one for each group | in the same transaction |
 | `internal/blobmigration/queue/handler.go` | 7 | `torrents.files_data`, `file_extensions`, the summary, its own progress and its next job | one for each chunk | **none** |
-| `internal/blobmigration/extfix/extfix.go` | 4 | `torrents.files_data`, the summary | one for each chunk | **none** |
+| `internal/blobmigration/extfix/extfix.go` | 4 | `torrents.files_data`, the summary | one for each chunk | in the same transaction, for each repaired torrent |
 | `internal/blobmigration/consistency/live_checker.go` | 2 | `torrents.files_data` to nothing, the summary | one for each torrent | **none** |
 | `internal/blobmigration/bytesfill/bytesfill.go` | 2 | a number in the summary | one for each chunk | none, nobody reads it for the content |
 | `internal/app/cmd/blobmigrationcmd/command.go` | 7 | the migration's jobs and progress. Drops `torrent_files` if somebody asks for it | none | none |

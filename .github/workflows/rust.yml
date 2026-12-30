@@ -1862,6 +1862,9 @@ jobs:
         run: |
           docs/dev/rust-rewrite/spec/campaigns_test.py
           docs/dev/rust-rewrite/spec/campaigns.py start "$RUNNER_TEMP/campaigns" >> "$GITHUB_ENV"
+      - name: Check that the Go extension backfill requests classification
+        working-directory: ${{ github.workspace }}
+        run: .github/go_tests.py go test -tags integration -count=1 -run '^TestBackfillExtensions' ./internal/blobmigration/extfix
       # All of it now, because steps below run side by side: Cargo would wait for the other's lock, and
       # that would count against the time limits of the tests. Each package on its own, as below, because
       # Cargo joins the features of those that it builds together.
