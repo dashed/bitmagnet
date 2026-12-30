@@ -4,16 +4,22 @@
 //! replays the same cases through Rust GraphQL with a distinct least-privilege
 //! writer and proves purge-plus-enqueue rollback on a forced insert failure.
 
+mod support;
+
 use std::fs;
 use std::path::PathBuf;
 
 use async_graphql::{EmptySubscription, Request, Variables};
 use bitmagnet_db::PgPool;
-use bitmagnet_graphql::{admit_pg, Mutation, Query, QueueMutationsRuntimeData};
+use bitmagnet_graphql::{
+    admit_pg, EnqueueReprocessTorrentsBatchRequest, Mutation, PgQueueMutationsRuntime, Query,
+    QueueMutationsError, QueueMutationsRuntime as _, QueueMutationsRuntimeData,
+};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use support::{CommitFault, CommitProxy};
 
 const WRITER_ROLE: &str = "bitmagnet_graphql_queue_writer_ci";
 const EXPECTED_GOOSE_VERSION: i64 = bitmagnet_db::NEWEST_MIGRATION;
@@ -166,7 +172,59 @@ async fn real_pg_queue_mutations_match_go_with_isolated_writer() {
     prove_enqueue_purge_rollback(&admin_pool, &writer_pool).await;
 
     writer_pool.close().await;
+    prove_enqueue_lost_commit_outcomes(&admin_pool, &writer_dsn).await;
     admin_pool.close().await;
+}
+
+async fn prove_enqueue_lost_commit_outcomes(admin_pool: &PgPool, writer_dsn: &str) {
+    let options: PgConnectOptions = writer_dsn.parse().expect("queue writer DSN");
+    let (proxy, proxied) = CommitProxy::start(options).await;
+    let fixed = parse_time("2026-08-27T20:15:16Z");
+
+    for (fault, expect_committed) in [
+        (CommitFault::DropBeforeCommit, false),
+        (CommitFault::DropAfterCommit, true),
+    ] {
+        seed_baseline(admin_pool).await;
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(proxied.clone())
+            .await
+            .expect("connect queue writer through commit proxy");
+        let runtime = PgQueueMutationsRuntime::fixed(pool.clone(), fixed, fixed);
+        proxy.set_fault(fault);
+        let outcome = runtime
+            .enqueue_reprocess_torrents_batch(EnqueueReprocessTorrentsBatchRequest {
+                purge: true,
+                batch_size: 100,
+                chunk_size: 10_000,
+                content_types: Vec::new(),
+                orphans: false,
+                classify_mode: 0,
+                classifier_workflow: String::new(),
+                classifier_flags: None,
+            })
+            .await;
+        assert!(
+            matches!(outcome, Err(QueueMutationsError::Unknown(_))),
+            "fault {fault:?} must report Unknown, got {outcome:?}"
+        );
+        proxy.set_fault(CommitFault::Pass);
+        pool.close().await;
+
+        let rows = read_rows(admin_pool).await;
+        if expect_committed {
+            assert_eq!(rows.len(), 1, "committed batch replaces baseline rows");
+            assert_eq!(rows[0].queue, "process_torrent_batch");
+            assert_eq!(rows[0].status, "pending");
+        } else {
+            assert_eq!(
+                rows,
+                sorted_rows(baseline_rows()),
+                "drop before COMMIT must leave baseline rows intact"
+            );
+        }
+    }
 }
 
 async fn execute_case(
