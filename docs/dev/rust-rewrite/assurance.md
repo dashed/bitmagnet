@@ -31,7 +31,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT messages | [The routing tree is exactly the set of IDs that were admitted and not dropped, each with its own value, and its counts are true](#dht-routing-tree) | L1, L5 | L5 | P0 |
 | DHT messages | [After every change, what the map by address names is there, and a hash has at most 50 peers, the ones that were named last](#dht-table) | L1, L2, L3 | L5 | P1 |
 | DHT messages | [Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout](#dht-transactions) | L1, L2, L3, L5 | L5 | P1 |
-| DHT messages | [Queries and connections of our own go only to addresses that somebody on the public network can have. Whoever asks us gets a reply, wherever the query came from](#dht-addresses) | L1, L2, L3 | L5 | P1 |
+| DHT messages | [Queries and connections of our own go only to addresses that somebody on the public network can have. Whoever asks us gets a reply, wherever the query came from](#dht-addresses) | L1, L2, L3, L4, L5 | L5 | P1 |
 | DHT messages | [Each address and the inbound total have a burst and a refill rate. A refusal takes no token. A cancelled wait returns its reservation only if there is no later one. Only full buckets may be dropped](#dht-limits) | L1, L2, L3, L5 | L5 | P2 |
 | DHT messages | [Requests that wait for a busy address leave the places of the workers to the others](#dht-busy-address) | L1, L2 | L3 | P2 |
 | DHT crawler | [Each hash gets through the stages, or leaves for a reason that is counted](#crawler-stages) | L1, L2, L3, L4, L5 | L5 | P0 |
@@ -247,15 +247,17 @@ Queries and connections of our own go only to addresses that somebody on the pub
 - **Programs:** `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`
 - **Choke points:** Semguard's rule [`dht-addresses`](../../../bitmagnet-rs/.semguard/rules/dht-addresses.dl); `QueryWayOut::new\(` only in `bitmagnet-dht/src/dht_runtime.rs`; `Door::(new|default)\(` only in `bitmagnet-dht/src/outbound.rs`, `bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs`
 - **Ways around it:** none known
-- **Now:** L1, L2, L3. There are two ways out, both in one file: the sender for a query comes with the address that has passed, and only such an address can be connected to. Both programs count the refused ones. A Semguard rule finds whoever goes around them. Unit tests go through both edges of each range that isn't public, and compare the list with a recording of Go's. The tests and the driver caught five planted bugs, and the compiler refused the sixth.
+- **Now:** L1, L2, L3, L4, L5. There are two ways out, both in one file: the sender for a query comes with the address that has passed, and only such an address can be connected to. Both programs count the refused ones. A Semguard rule finds whoever goes around them. Kani proves `Reach::pass` against an independent octet-range specification over every IPv4, IPv6, and port value. Unit tests also check the edges of each range and compare `NOT_PUBLIC` with Go's recorded ranges.
 - **Specification:** `docs/dev/rust-rewrite/spec/dht_addresses.spock`
-- **Evidence:** `model dht_addresses::*`, `driver dht_addresses::*`
-- **Refused:** L2: 7 in the same campaigns; L3: 5 in the same campaigns; 1 bugs planted in the code by [`planted/dht-addresses.toml`](spec/planted/dht-addresses.toml), when somebody starts them
-- **Bounds:** 2 nodes and 5 kinds of addresses. In the driver, 12 queries and connections of our own and 4 queries of others in a run, one after another.
-- **Missing:** A proof about the list of ranges, for every address. The rule doesn't see the sockets of the standard library.
-- **Architecture:** Done: `Door`, `Passed` and `QueryWayOut`.
-- **Way to L5:** Kani for `Reach::pass`: every address and port gets the answer of a definition that is written another way.
-- **Done when:** The harness runs in CI, and a range that ends one address too early is refused.
+- **Evidence:** `model dht_addresses::*`, `driver dht_addresses::*`, `harness bitmagnet_dht::outbound::proofs::*`
+- **Proven:** `Reach::Public` accepts every IPv4 address and port if and only if the port is nonzero and outside every non-public range; `Reach::Anybody` accepts every IPv4 address (`harness bitmagnet_dht::outbound::proofs::every_ipv4_address_and_port_passes_if_and_only_if_public`); `Reach::Public` accepts IPv6 addresses if and only if they are IPv4-mapped public addresses with nonzero port; native IPv6 is refused by both `Reach::Public` and `Reach::Anybody` (`harness bitmagnet_dht::outbound::proofs::every_ipv6_address_and_port_passes_only_if_ipv4_mapped_and_allowed`)
+- **Refused:** L2: 7 in the same campaigns; L3: 5 in the same campaigns; 3 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI; 1 bugs planted in the code by [`planted/dht-addresses.toml`](spec/planted/dht-addresses.toml), when somebody starts them
+- **About the controls:** Kani planted-bug controls in `kani_controls.py` refuse a prefix range ending one bit early, accepting port 0, and passing non-mapped IPv6 addresses through `to_ipv4`. `planted/dht-addresses.toml` covers the door, driver, and Semguard boundary.
+- **Bounds:** Kani proves `Reach::pass` without bounds over every IPv4 address (`2^32`), every IPv6 address (`2^128`), and every `u16` port (`2^16`). The Spock model has 2 nodes and 5 kinds of addresses; the driver runs 12 outbound queries/connections and 4 inbound replies per run. Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
+- **Missing:** Nothing for level 5. The Semguard rule does not inspect standard-library sockets outside Tokio.
+- **Architecture:** Done: `Door`, `Passed` and `QueryWayOut`, plus Kani proofs for `Reach::pass`.
+- **Way to L5:** Kani for `Reach::pass`: every address and port gets the answer of an independent octet-range definition.
+- **Done when:** The harnesses run in CI, and a range that ends one address too early is refused.
 
 ### dht-limits
 

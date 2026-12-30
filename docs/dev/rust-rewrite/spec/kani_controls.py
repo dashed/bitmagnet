@@ -32,6 +32,7 @@ RATE = "bitmagnet-dht", "src/rate_limit/rate.rs", "rate_limit::rate::proofs"
 LIMITS = "bitmagnet-dht", "src/rate_limit.rs", "rate_limit::rate::proofs"
 LOOP = "bitmagnet-dht", "src/dht_concurrent_supervisor/step.rs", "dht_concurrent_supervisor::step::proofs"
 RECEIVE = "bitmagnet-dht", "src/failed_receive.rs", "failed_receive::proofs"
+OUTBOUND = "bitmagnet-dht", "src/outbound.rs", "outbound::proofs"
 ACQUISITION = "bitmagnet-program", "src/acquisition.rs", "acquisition::proofs"
 ORDER = "bitmagnet-program", "src/order.rs", "order::proofs"
 ENDS = "bitmagnet-dht", "src/dht_crawler_maintenance_supervisor/ends.rs", "dht_crawler_maintenance_supervisor::ends::proofs"
@@ -452,6 +453,21 @@ CONTROLS = {
          "wait == expected", ("if in_a_row >= GONE_AFTER {", "if in_a_row == GONE_AFTER {")),
         ("the socket gets one more try", "the_socket_is_gone_one_and_a_half_seconds_after_the_first_failure",
          "waited == ", ("GONE_AFTER: u32 = 5;", "GONE_AFTER: u32 = 6;")),
+    ],
+    OUTBOUND: [
+        ("a non-public range ends one prefix bit too early",
+         "every_ipv4_address_and_port_passes_if_and_only_if_public",
+         "Reach::Public accepts exactly public IPv4 addresses with nonzero port",
+         ("(Ipv4Addr::new(100, 64, 0, 0), 10),", "(Ipv4Addr::new(100, 64, 0, 0), 11),")),
+        ("port 0 counts as public",
+         "every_ipv4_address_and_port_passes_if_and_only_if_public",
+         "Reach::Public accepts exactly public IPv4 addresses with nonzero port",
+         ("addr.port() != 0", "true")),
+        ("a non-mapped IPv6 address passes through to_ipv4",
+         "every_ipv6_address_and_port_passes_only_if_ipv4_mapped_and_allowed",
+         "Reach::Anybody accepts only IPv4-mapped IPv6 addresses",
+         ("SocketAddr::V6(v6) => v6.ip().to_ipv4_mapped(),",
+          "SocketAddr::V6(v6) => v6.ip().to_ipv4(),")),
     ],
     PARSER: [
         ("the hash that was asked for is not compared", "metadata_is_read_exactly_if_it_has_the_hash_that_was_asked_for",

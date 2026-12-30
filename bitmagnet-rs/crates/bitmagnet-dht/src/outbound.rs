@@ -158,6 +158,102 @@ fn is_public(addr: SocketAddrV4) -> bool {
             .any(|(first, bits)| (ip ^ first.to_bits()) >> (32 - bits) == 0)
 }
 
+#[cfg(kani)]
+mod proofs {
+    use std::net::{Ipv6Addr, SocketAddrV6};
+
+    use super::*;
+
+    /// Independent octet-range specification of every non-public IPv4 block in `NOT_PUBLIC`.
+    fn is_non_public_octets([a, b, c, _]: [u8; 4]) -> bool {
+        a == 0
+            || a == 10
+            || (a == 100 && (64..=127).contains(&b))
+            || a == 127
+            || (a == 169 && b == 254)
+            || (a == 172 && (16..=31).contains(&b))
+            || (a == 192 && b == 0 && c == 0)
+            || (a == 192 && b == 168)
+            || (a == 198 && (18..=19).contains(&b))
+            || a >= 224
+    }
+
+    #[kani::proof]
+    fn every_ipv4_address_and_port_passes_if_and_only_if_public() {
+        let octets: [u8; 4] = kani::any();
+        let port: u16 = kani::any();
+        let v4 = SocketAddrV4::new(Ipv4Addr::from(octets), port);
+        let addr = SocketAddr::V4(v4);
+
+        let expected_public = if port != 0 && !is_non_public_octets(octets) {
+            Ok(v4)
+        } else {
+            Err(NotPublic(addr))
+        };
+        let public = Reach::Public.pass(addr);
+        assert!(
+            public == expected_public,
+            "Reach::Public accepts exactly public IPv4 addresses with nonzero port"
+        );
+
+        let anybody = Reach::Anybody.pass(addr);
+        assert!(
+            anybody == Ok(v4),
+            "Reach::Anybody accepts every IPv4 address"
+        );
+
+        kani::cover!(public.is_ok(), "public IPv4 passes");
+        kani::cover!(port == 0 && public.is_err(), "port 0 is refused");
+        kani::cover!(
+            port != 0 && octets[0] == 100 && octets[1] == 127 && public.is_err(),
+            "top of CGNAT range is refused"
+        );
+        kani::cover!(
+            port != 0 && octets[0] == 100 && octets[1] == 128 && public.is_ok(),
+            "just above CGNAT range passes"
+        );
+    }
+
+    #[kani::proof]
+    fn every_ipv6_address_and_port_passes_only_if_ipv4_mapped_and_allowed() {
+        let octets: [u8; 16] = kani::any();
+        let port: u16 = kani::any();
+        let flowinfo: u32 = kani::any();
+        let scope_id: u32 = kani::any();
+        let v6 = SocketAddrV6::new(Ipv6Addr::from(octets), port, flowinfo, scope_id);
+        let addr = SocketAddr::V6(v6);
+
+        let mapped = octets[0..10] == [0; 10] && octets[10] == 0xff && octets[11] == 0xff;
+        let v4_octets = [octets[12], octets[13], octets[14], octets[15]];
+        let v4 = SocketAddrV4::new(Ipv4Addr::from(v4_octets), port);
+
+        let expected_anybody = if mapped { Ok(v4) } else { Err(NotPublic(addr)) };
+        let expected_public = if mapped && port != 0 && !is_non_public_octets(v4_octets) {
+            Ok(v4)
+        } else {
+            Err(NotPublic(addr))
+        };
+
+        let public = Reach::Public.pass(addr);
+        let anybody = Reach::Anybody.pass(addr);
+        assert!(
+            public == expected_public,
+            "Reach::Public accepts only public IPv4-mapped IPv6 addresses with nonzero port"
+        );
+        assert!(
+            anybody == expected_anybody,
+            "Reach::Anybody accepts only IPv4-mapped IPv6 addresses"
+        );
+
+        kani::cover!(mapped && public.is_ok(), "public IPv4-mapped IPv6 passes");
+        kani::cover!(
+            mapped && port != 0 && public.is_err(),
+            "private IPv4-mapped IPv6 is refused"
+        );
+        kani::cover!(!mapped && anybody.is_err(), "native IPv6 is refused");
+    }
+}
+
 #[cfg(test)]
 #[path = "outbound_drive.rs"]
 mod drive;
