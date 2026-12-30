@@ -268,6 +268,13 @@ impl Conversation {
 
     /// Lets the conversation take place. Says what came out, or what is wrong with that.
     fn play(&self) -> Result<&'static str, Refusal> {
+        self.play_with(Peer::start)
+    }
+
+    fn play_with<F: std::future::Future<Output = Peer>>(
+        &self,
+        start: impl FnOnce(Vec<Vec<u8>>, PeerEnd) -> F,
+    ) -> Result<&'static str, Refusal> {
         let outcome = self.outcome();
         let mut bytes = self.bytes();
         let (silent, end) = match self.end {
@@ -297,8 +304,8 @@ impl Conversation {
             _ => patience,
         };
         let (found, heard) = runtime.block_on(async {
-            let peer = Peer::start(parts, end).await;
-            let request = request(peer.address, self.hash(), request_timeout);
+            let mut peer = start(parts, end).await;
+            let request = request(&mut peer, self.hash(), request_timeout);
             let found = match self.end {
                 End::IsGivenUp(_) => tokio::time::timeout(Duration::from_millis(10), request)
                     .await
@@ -319,7 +326,7 @@ impl Conversation {
             return Err(Refusal::new(format!("{found}, and not {outcome}"), ""));
         }
         // It asks for each piece once, in their order, and only after a good offer.
-        let requests = heard.requests();
+        let requests = heard.requests(!silent);
         let has_offer = !matches!(
             outcome,
             "Protocol" | "Extensions" | "Torrent" | "ItsSize" | "ItsNumber"
@@ -377,4 +384,37 @@ fn every_conversation_ends_as_it_should() {
         },
     );
     assert_seen(&report, WANTED.map(|wanted| (wanted, 1)));
+}
+
+// The peer offers 640 pieces, then sends a short second piece. With a small
+// receive buffer some requests can still be queued when the requester returns.
+#[test]
+fn the_peer_hears_all_requests_even_when_the_answer_ends_the_exchange() {
+    let conversation = Conversation {
+        size: PIECE_SIZE + 2,
+        hello: "AsAsked",
+        offered: 10_485_759,
+        number: 1,
+        says: [0, 1]
+            .into_iter()
+            .map(|number| Says::Piece {
+                number,
+                off: 0,
+                size: None,
+                is_true: true,
+            })
+            .collect(),
+        cuts: BTreeSet::from([843]),
+        end: End::Closes,
+    };
+    assert_eq!(conversation.outcome(), "ItsLength");
+    let result = conversation.play_with(|parts, end| async move {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        socket
+            .bind((std::net::Ipv4Addr::LOCALHOST, 0).into())
+            .unwrap();
+        Peer::listen(socket.listen(1).unwrap(), parts, end)
+    });
+    assert_eq!(result, Ok("ItsLength"));
 }

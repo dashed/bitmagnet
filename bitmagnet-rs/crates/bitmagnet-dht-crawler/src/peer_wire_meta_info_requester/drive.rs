@@ -21,6 +21,7 @@ use sha1::{Digest as _, Sha1};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::{
@@ -69,7 +70,7 @@ pub(crate) struct Heard(Vec<u8>);
 
 impl Heard {
     /// The numbers of the pieces that it was asked for, and under which number each time.
-    pub(super) fn requests(&self) -> Vec<(u8, usize)> {
+    pub(super) fn requests(&self, complete: bool) -> Vec<(u8, usize)> {
         let begin = HANDSHAKE_SIZE + EXTENSION_HANDSHAKE_REQUEST.len();
         let mut rest = self.0.get(begin..).unwrap_or_default();
         let mut requests = Vec::new();
@@ -85,6 +86,7 @@ impl Heard {
             requests.push((body[1], piece.parse().unwrap()));
             rest = after;
         }
+        assert!(!complete || rest.is_empty(), "a partial request length");
         requests
     }
 }
@@ -102,12 +104,19 @@ pub(crate) struct Peer {
     pub(crate) address: SocketAddr,
     /// Ends with the connection.
     pub(crate) talk: JoinHandle<Heard>,
+    /// Only for a complete script. A timeout or cancellation still drops its connection.
+    drained: Option<oneshot::Receiver<std::io::Result<()>>>,
 }
 
 impl Peer {
     pub(crate) async fn start(parts: Vec<Vec<u8>>, end: PeerEnd) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        Self::listen(listener, parts, end)
+    }
+
+    pub(super) fn listen(listener: TcpListener, parts: Vec<Vec<u8>>, end: PeerEnd) -> Self {
         let address = listener.local_addr().unwrap();
+        let (finished, drained) = oneshot::channel();
         let talk = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             stream.set_nodelay(true).unwrap();
@@ -127,17 +136,18 @@ impl Peer {
             };
             let hears = async {
                 let mut heard = Vec::new();
-                // It leaves with a reset. What came before that is here all the same.
-                let mut some = [0; 4096];
-                while let Ok(count @ 1..) = from.read(&mut some).await {
-                    heard.extend(&some[..count]);
-                }
+                let result = from.read_to_end(&mut heard).await.map(|_| ());
+                let _ = finished.send(result);
                 Heard(heard)
             };
             // The first one keeps its half of the connection until the other side has left.
             tokio::join!(says, hears).1
         });
-        Self { address, talk }
+        Self {
+            address,
+            talk,
+            drained: (end == PeerEnd::Closes).then_some(drained),
+        }
     }
 }
 
@@ -148,7 +158,7 @@ impl DhtPeerWireMetaInfoRequester {
         info_hash: Id20,
         address: SocketAddr,
     ) -> Result<DhtHeldInfo, DhtMetaInfoFailure> {
-        self.ask_anybody(info_hash, address)
+        self.ask_anybody(info_hash, address, None)
             .await
             .map_err(DhtMetaInfoFailure::from)
     }
@@ -157,17 +167,39 @@ impl DhtPeerWireMetaInfoRequester {
         &self,
         info_hash: Id20,
         address: SocketAddr,
+        drained: Option<oneshot::Receiver<std::io::Result<()>>>,
     ) -> Result<DhtHeldInfo, Error> {
         let SocketAddr::V4(peer) = address else {
             panic!("{address} is not an IPv4 address");
         };
+        let mut socket = None;
         let connection = async {
             let passed = Door::new(Reach::Anybody).pass(address).unwrap();
             let opened = passed.connect().await;
-            opened.map_err(|source| Error::Connect { peer, source })
+            let stream = opened.map_err(|source| Error::Connect { peer, source })?;
+            Ok(socket.insert(stream))
         };
-        self.request_ipv4_with_connector(info_hash, peer, connection)
+        let result = self
+            .request_ipv4_with_connector(info_hash, peer, connection)
+            .await;
+        // A successful write can still be queued locally. When we need to see every
+        // request, let the peer finish reading before a zero-linger close can reset it.
+        // Its writer may still be busy, so wait only for the reader.
+        if let (Some(mut socket), Some(drained)) = (socket, drained) {
+            tokio::time::timeout(self.config.request_timeout, async {
+                socket
+                    .shutdown()
+                    .await
+                    .expect("finish writing the requests");
+                drained
+                    .await
+                    .expect("the peer read the requests")
+                    .expect("the peer reached EOF");
+            })
             .await
+            .expect("the peer drained the requests in time");
+        }
+        result
     }
 
     /// As `request`, with a peer at the other end of this stream.
@@ -191,7 +223,7 @@ impl DhtPeerWireMetaInfoRequester {
 
 /// What the real requester makes of the peer at this address, in the words of the model.
 pub(super) async fn request(
-    address: SocketAddr,
+    peer: &mut Peer,
     hash: [u8; 20],
     request_timeout: Duration,
 ) -> &'static str {
@@ -204,7 +236,9 @@ pub(super) async fn request(
         },
     );
     let hash_to_ask = Id20::from_slice(&hash).unwrap();
-    let result = requester.ask_anybody(hash_to_ask, address).await;
+    let result = requester
+        .ask_anybody(hash_to_ask, peer.address, peer.drained.take())
+        .await;
     let outcome = match result {
         Ok(info) if info.info_hash_v1() == Some(hash) => "Got",
         Ok(_) => "it has got the metadata of another torrent",
@@ -357,11 +391,11 @@ impl Crawler {
         let hash = self.hash();
         let parts = self.parts.clone();
         let (outcome, heard) = self.runtime.block_on(async {
-            let peer = Peer::start(parts, PeerEnd::Closes).await;
-            let outcome = request(peer.address, hash, Duration::from_secs(60)).await;
+            let mut peer = Peer::start(parts, PeerEnd::Closes).await;
+            let outcome = request(&mut peer, hash, Duration::from_secs(60)).await;
             (outcome, peer.talk.await.unwrap())
         });
-        let requests = heard.requests();
+        let requests = heard.requests(true);
         self.asked = requests.len();
         self.end = match outcome {
             "Waits" => Value::Null,
