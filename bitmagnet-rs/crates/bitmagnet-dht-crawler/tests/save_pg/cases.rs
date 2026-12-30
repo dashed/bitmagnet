@@ -264,6 +264,64 @@ async fn a_batch_in_doubt_is_halved() {
     database.drop().await;
 }
 
+/// Read each committed version and the waiting job for each group on
+/// connections apart from the writer, including while its COMMIT waits.
+pub(super) async fn committed(
+    db: &Database,
+    names: &[String],
+    versions: [u64; 3],
+    groups: &[&[String]],
+    earlier: &[Job],
+) -> Vec<Job> {
+    assert_eq!(names.len(), versions.len());
+    let rows = db.torrents().await;
+    let expected = names
+        .iter()
+        .zip(versions)
+        .filter(|(_, n)| *n != 0)
+        .map(|(key, version)| {
+            (
+                key.clone(),
+                super::database::Torrent {
+                    version,
+                    parts: PARTS,
+                },
+            )
+        })
+        .collect();
+    assert_eq!(rows, expected, "only committed parts advance");
+    let sources: Vec<String> = sqlx::query_scalar(
+        "SELECT encode(info_hash, 'hex') FROM torrents_torrent_sources \
+         WHERE source = 'dht' AND seen_count = 1 AND seeders IS NULL AND leechers IS NULL \
+         ORDER BY info_hash",
+    )
+    .fetch_all(&db.pool)
+    .await
+    .expect("read the original sources");
+    assert_eq!(
+        sources,
+        rows.keys().cloned().collect::<Vec<_>>(),
+        "one sighting per torrent"
+    );
+    let jobs = db.jobs().await;
+    assert_eq!(jobs.len(), groups.len(), "one job for each committed group");
+    assert!(
+        earlier.iter().all(|job| jobs.contains(job)),
+        "a waiting job changed"
+    );
+    for group in groups {
+        let key = worker::job(group).fingerprint;
+        let job = jobs
+            .iter()
+            .find(|job| job.fingerprint == key)
+            .expect("the exact group");
+        assert_eq!(job.queue, "process_torrent");
+        assert_eq!(job.status, "pending");
+        assert_eq!(job.row["payload"], serde_json::json!({"InfoHashes":group}));
+    }
+    jobs
+}
+
 /// A whole batch committed without a reply, then split. Once the first
 /// part is confirmed, stopping during the second leaves its outcome open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -273,54 +331,8 @@ async fn a_split_keeps_the_jobs_of_each_committed_part() {
         let batch = torrents("split", 3);
         let names = hashes(&batch);
         let groups = [&names[..], &names[..1], &names[1..]];
-        // Read over connections apart from the writer, including while its COMMIT waits.
-        let observe = async |versions: [u64; 3], count: usize, earlier: &[Job]| {
-            let rows = db.torrents().await;
-            let expected = names
-                .iter()
-                .zip(versions)
-                .filter(|(_, n)| *n != 0)
-                .map(|(key, version)| {
-                    (
-                        key.clone(),
-                        super::database::Torrent {
-                            version,
-                            parts: PARTS,
-                        },
-                    )
-                })
-                .collect();
-            assert_eq!(rows, expected, "only committed parts advance");
-            let sources: Vec<String> = sqlx::query_scalar(
-                "SELECT encode(info_hash, 'hex') FROM torrents_torrent_sources \
-                 WHERE source = 'dht' AND seen_count = 1 AND seeders IS NULL AND leechers IS NULL \
-                 ORDER BY info_hash",
-            )
-            .fetch_all(&db.pool)
-            .await
-            .expect("read the original sources");
-            assert_eq!(
-                sources,
-                rows.keys().cloned().collect::<Vec<_>>(),
-                "one sighting per torrent"
-            );
-            let jobs = db.jobs().await;
-            assert_eq!(jobs.len(), count, "one job for each committed group");
-            assert!(
-                earlier.iter().all(|job| jobs.contains(job)),
-                "a waiting job changed"
-            );
-            for group in &groups[..count] {
-                let key = worker::job(group).fingerprint;
-                let job = jobs
-                    .iter()
-                    .find(|job| job.fingerprint == key)
-                    .expect("the exact group");
-                assert_eq!(job.queue, "process_torrent");
-                assert_eq!(job.status, "pending");
-                assert_eq!(job.row["payload"], serde_json::json!({"InfoHashes":group}));
-            }
-            jobs
+        let observe = async |versions, count: usize, earlier: &[Job]| {
+            committed(db, &names, versions, &groups[..count], earlier).await
         };
 
         for last in [Fate::Acknowledged, Fate::RolledBack, Fate::ReplyLost] {

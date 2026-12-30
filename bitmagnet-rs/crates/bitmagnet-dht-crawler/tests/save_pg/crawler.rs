@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bitmagnet_db::PgPool;
-use bitmagnet_dht::{dht_scrape_channel, DhtScrapeReceiver, Id20};
+use bitmagnet_dht::{dht_scrape_channel, DhtInfoHashTriageRequest, DhtScrapeReceiver, Id20};
 use bitmagnet_dht_crawler::{
     dht_persist_torrent_channel, DhtPersistTorrentInput, DhtPersistTorrentRequest,
     DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig, DhtPersistTorrentWorkerExit,
@@ -115,7 +115,7 @@ pub(super) struct Crawler {
     /// The torrents of the batch that it has.
     batch: usize,
     scrapes: DhtScrapeReceiver,
-    scraped: usize,
+    scraped: Vec<DhtInfoHashTriageRequest>,
     /// When it got its batch.
     before: Counted,
     stats: DhtPersistTorrentWorkerStatsHandle,
@@ -197,7 +197,7 @@ impl Crawler {
             batch_limit,
             batch: 0,
             scrapes,
-            scraped: 0,
+            scraped: Vec::new(),
             before: Counted::default(),
             stats,
             time_is_up: Some(time_is_up),
@@ -255,6 +255,7 @@ impl Crawler {
     async fn give(&mut self, torrents: &[DhtPersistTorrentRequest]) {
         assert!(self.held.is_none(), "it has a batch already");
         assert!((1..=self.batch_limit).contains(&torrents.len()));
+        self.scraped.clear();
         (self.batch, self.before) = (torrents.len(), Counted::of(&self.stats.snapshot()));
         // It saves once it has `batch_limit` requests, and drops repeated ones.
         for request in torrents.iter().cycle().take(self.batch_limit) {
@@ -373,18 +374,23 @@ impl Crawler {
         Counted::of(&self.stats.snapshot()).since(self.before)
     }
 
+    /// All scrape requests received for this batch so far, in order.
+    pub(super) fn scraped(&mut self) -> &[DhtInfoHashTriageRequest] {
+        while let Ok(request) = self.scrapes.try_recv() {
+            self.scraped.push(request);
+        }
+        &self.scraped
+    }
+
     /// Whether each torrent of its batch has ended, and those that are saved have gone on to be scraped.
     fn has_ended(&mut self) -> bool {
-        while self.scrapes.try_recv().is_ok() {
-            self.scraped += 1;
-        }
+        let scraped = self.scraped().len();
         let counted = self.counted();
-        assert!(self.scraped <= counted.saved, "{counted:?}");
-        if counted.ended() < self.batch || self.scraped < counted.saved {
+        assert!(scraped <= counted.saved, "{counted:?}");
+        if counted.ended() < self.batch || scraped < counted.saved {
             return false;
         }
         assert_eq!(counted.ended(), self.batch, "{counted:?}");
-        self.scraped = 0;
         true
     }
 
