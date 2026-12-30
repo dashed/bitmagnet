@@ -144,3 +144,13 @@ edits = [
 caught_by = [
   { program = "save_pg", test = "blocked::a_deletion_distinguishes_a_refusal_from_a_lost_reply", message = "PostgreSQL refused the commit" },
 ]
+
+[[bugs]]
+name = "a write calls an unanswered commit a rollback"
+file = "crates/bitmagnet-db/src/write.rs"
+edits = [
+  { old = "Err(CommitError::Unknown(error)) => Commit::Unknown(error),", new = "Err(CommitError::Unknown(error)) => Commit::RolledBack(error)," },
+]
+caught_by = [
+  { program = "save_pg", test = "blocked::a_deletion_distinguishes_a_refusal_from_a_lost_reply", message = "Some(Err(BlockError::UnknownCommit(_)))" },
+]
