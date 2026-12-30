@@ -1,4 +1,5 @@
 mod handoff_histories;
+mod partial;
 mod reply_histories;
 mod rescrape_histories;
 
