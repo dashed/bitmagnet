@@ -25,6 +25,7 @@ pub(super) type Read = BTreeMap<String, u64>;
 pub(super) struct Running {
     pub(super) id: String,
     pub(super) read: Read,
+    pub(super) payload: String,
     end: oneshot::Sender<JobVerdict>,
     claim: JoinHandle<Result<AdmittedConsumeOutcome, QueuePgError>>,
 }
@@ -63,7 +64,7 @@ pub(super) async fn claim(database: &Database, id: &str) -> Option<Running> {
             &[],
             |job| async move {
                 let torrents = read_torrents(&pool, &job.payload).await;
-                let _ = read.send((job.id, torrents));
+                let _ = read.send((job.id, torrents, job.payload));
                 ended.await.expect("the test ends the job")
             },
         )
@@ -71,9 +72,9 @@ pub(super) async fn claim(database: &Database, id: &str) -> Option<Running> {
     });
     tokio::select! {
         biased;
-        Ok((claimed, read)) = reads => {
+        Ok((claimed, read, payload)) = reads => {
             assert_eq!(claimed, id, "the worker took another job");
-            Some(Running { id: claimed, read, end, claim })
+            Some(Running { id: claimed, read, payload, end, claim })
         }
         outcome = &mut claim => match outcome.expect("the worker").expect("the claim") {
             AdmittedConsumeOutcome::Settled(ConsumeOutcome::Empty) => None,

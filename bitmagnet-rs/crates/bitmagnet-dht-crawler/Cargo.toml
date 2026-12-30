@@ -32,8 +32,11 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-# The same torrents go through both writers in tests/save_pg/imports.rs.
+# The same torrents go through both writers in tests/save_pg/imports.rs, and
+# tests/save_pg/canonical.rs loads claimed crawler jobs through the classifier's
+# snapshot loader.
 bitmagnet-importer = { path = "../bitmagnet-importer" }
+bitmagnet-processor = { path = "../bitmagnet-processor" }
 bitmagnet-campaign = { path = "../bitmagnet-campaign" }
 anyhow.workspace = true
 bitmagnet-commit-trace = { path = "../bitmagnet-commit-trace" }

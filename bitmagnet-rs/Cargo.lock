@@ -1059,6 +1059,7 @@ dependencies = [
  "bitmagnet-metainfo",
  "bitmagnet-model",
  "bitmagnet-node-answers",
+ "bitmagnet-processor",
  "bitmagnet-queue",
  "bitmagnet-save-plan",
  "bitmagnet-stage-ledger",

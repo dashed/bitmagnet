@@ -16,7 +16,7 @@ variable {limit full : Nat} {s : Stage} {c : Call} {calls : List Call}
 def May (limit full : Nat) (s : Stage) : Call → Prop
   | .start => s.Starts limit full
   | .close => s.isClosed = false ∧ (s.isTimeUp = true ∨ s.hasPanicked = true)
-  | .take => s.nobodySends = false ∧ (s.isClosed = true ∨ s.GoesOn ∧ s.items.count .filling < full)
+  | .take => s.nobodySends = false ∧ (s.isClosed = true ∨ s.GoesOn ∧ s.batches.length < limit ∧ s.items.count .filling < full)
   | .nobodySends => s.nobodySends = false
   | .isDue => s.GoesOn ∧ s.isDue = false ∧ 0 < s.items.count .filling
   | .taskEnded _ => s.batches.length < s.tasks
@@ -136,7 +136,7 @@ theorem kept_loop (h : Kept limit full calls s) (m : May limit full s c) :
       · simp only [turns, items, List.countP_cons, Call.isOfLoop, Call.batch, Call.isTake] at h11 ⊢
         simp at h11 ⊢; omega
     | false =>
-      have m2 : s.items.count .filling < full := by simpa [hc] using m2.elim (by simp [hc]) (·.2)
+      have m2 : s.items.count .filling < full := by simpa [hc] using m2.elim (by simp [hc]) (·.2.2)
       have e : (s.step limit full Call.take.step).2 = { s with items := s.items ++ [.filling] } := by
         simp [Call.step, step, hc]
       rw [e] at hs ⊢

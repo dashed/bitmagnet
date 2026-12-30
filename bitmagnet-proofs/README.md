@@ -783,6 +783,16 @@ for any positive limit and size of a batch:
 | 7. At the end no batch is at work, all places are free, and each item and each result is in one counter.                     | `nothing_is_left_at_the_end`         |
 | 7. It says truly whether it is done, its time was up or a task has panicked.                                                 | `it_says_how_it_ended`               |
 | 8. No batch has more items than it may have.                                                                                 | `no_batch_is_too_large`              |
+| 8. At every prefix, the books account for every take. Items filling a batch and items at work fit in the available capacity. | `unfinished_items_fit`               |
+
+For the second bound in 8, take any prefix with fewer than `U64.max` calls. Add the items
+filling a batch to those at work. Together they occupy at most the number of places times
+the batch size, even if this product would not fit in a machine word. Add all six exit
+counts, including items taken from the queue after close, and the sum equals the number
+of takes. The wait mask matters. A partial batch can grow only while a place is free.
+
+This bound excludes items waiting in the input queue, results, and bytes of storage. It
+counts visits to one stage. Equal totals alone cannot identify the items that move between stages.
 
 So a stage only stands still if a batch never ends, or if somebody who can send neither sends nor goes. No theorem
 says how long a batch takes.

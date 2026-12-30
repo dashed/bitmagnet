@@ -151,6 +151,7 @@ edits = [
 ]
 caught_by = [
   { program = "jobs", test = "cover::the_jobs_have_each_changed_torrent_once", message = 'bbbb"]), 7, true)]' },
+  { program = "imports", test = "cases::without_a_job_only_the_unchanged_line_is_saved", message = "only the unchanged line can be saved left: Verdict { saved: 2, refused: 2, unknown: 0, goes_on_from: None }" },
 ]
 
 [[bugs]]

@@ -191,8 +191,8 @@ theorem may (h : Same limit full o s) (hl : 0 < limit) (hf : 0 < full) {n : Next
     have f := at_wait hs hl (e.trans hw)
     rw [f.item] at hi
     have hi : s.nobodySends = false ∧ (s.isClosed = true ∨ s.batches.length < limit) := by simpa using hi
-    refine ⟨hi.1, f.open_.imp id fun g => ⟨g.1, ready (g.2 (hi.2.resolve_left ?_))⟩⟩
-    simp [g.1.1]
+    refine ⟨hi.1, f.open_.imp id fun g => ⟨g.1, hi.2.resolve_left ?_, ready (g.2 (hi.2.resolve_left ?_))⟩⟩
+    all_goals simp [g.1.1]
   | nobodySends =>
     obtain ⟨w, hw, hi⟩ := a
     have f := at_wait hs hl (e.trans hw)

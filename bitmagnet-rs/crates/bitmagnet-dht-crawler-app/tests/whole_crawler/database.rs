@@ -43,6 +43,38 @@ pub(crate) struct Saved {
 }
 
 impl Saved {
+    /// One reference per entry. A job that names a hybrid's other hash does
+    /// not refer to this row, even though both hashes have the same name.
+    pub(super) fn job_keys_match(&self) -> bool {
+        if self.jobs.is_empty() {
+            return true;
+        }
+        let Some([row]) = self.rows.get("torrents").map(Vec::as_slice) else {
+            return false;
+        };
+        let Some(key) = row["info_hash"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("\\x"))
+        else {
+            return false;
+        };
+        self.jobs.iter().all(|job| {
+            matches!(
+                job["payload"]["InfoHashes"].as_array().map(Vec::as_slice),
+                Some([one]) if one.as_str() == Some(key)
+            )
+        })
+    }
+
+    /// Only the comparison between programs may ignore which key each used.
+    pub(super) fn by_name(&self, names: &BTreeMap<String, String>) -> Self {
+        let mut copy = self.clone();
+        for row in copy.rows.values_mut().flatten().chain(&mut copy.jobs) {
+            rename(row, names);
+        }
+        copy
+    }
+
     pub(crate) fn is_there(&self) -> bool {
         self.rows.contains_key("torrents")
     }
@@ -265,7 +297,7 @@ impl<'a> Database<'a> {
                 .await)
                 .expect(table);
             for found in found {
-                let mut row = comparable(found.get("row"), names);
+                let mut row = without_times(found.get("row"));
                 if let Some(files) = row.get_mut("files_data") {
                     *files = files.as_str().map_or(Value::Null, unpack);
                 }
@@ -274,7 +306,7 @@ impl<'a> Database<'a> {
                     assert_eq!(size.as_i64(), packed.map(i64::from), "the size of {row}");
                     *size = Value::from("as it is");
                 }
-                let torrent = row["info_hash"].as_str().expect("a hash").to_owned();
+                let torrent = group(&row["info_hash"], names);
                 let saved = all.entry(torrent).or_default();
                 saved.rows.entry(table).or_default().push(row);
             }
@@ -284,16 +316,7 @@ impl<'a> Database<'a> {
             .await
             .expect("the jobs");
         for job in jobs {
-            let mut job = comparable(job.get("row"), names);
-            let row = job.as_object_mut().expect("a row");
-            // They depend on which torrents share the job.
-            row.remove("id");
-            row.remove("fingerprint");
-            let hashes = row["payload"]["InfoHashes"].take();
-            for hash in hashes.as_array().expect("hashes") {
-                let hash = hash.as_str().expect("a hash").to_owned();
-                all.entry(hash).or_default().jobs.push(job.clone());
-            }
+            add_job(&mut all, names, job.get("row"));
         }
         for saved in all.values_mut() {
             for rows in saved.rows.values_mut() {
@@ -317,8 +340,28 @@ impl Drop for Database<'_> {
     }
 }
 
-/// Times only for being there, and hashes by the names of their torrents.
-fn comparable(row: Value, names: &BTreeMap<String, String>) -> Value {
+/// Use the logical name as an index, keeping the physical keys in the observations.
+fn group(key: &Value, names: &BTreeMap<String, String>) -> String {
+    let mut group = key.clone();
+    rename(&mut group, names);
+    group.as_str().expect("a hash").to_owned()
+}
+
+pub(super) fn add_job(all: &mut Everything, names: &BTreeMap<String, String>, job: Value) {
+    let mut job = without_times(job);
+    let row = job.as_object_mut().expect("a row");
+    // They depend on which torrents share the job.
+    row.remove("id");
+    row.remove("fingerprint");
+    let hashes = row["payload"]["InfoHashes"].take();
+    for hash in hashes.as_array().expect("hashes") {
+        job["payload"]["InfoHashes"] = json!([hash]);
+        let saved = all.entry(group(hash, names)).or_default();
+        saved.jobs.push(job.clone());
+    }
+}
+
+fn without_times(row: Value) -> Value {
     let Value::Object(mut row) = row else {
         panic!("a row is an object");
     };
@@ -327,9 +370,7 @@ fn comparable(row: Value, names: &BTreeMap<String, String>) -> Value {
             *value = json!(if value.is_null() { "never" } else { "once" });
         }
     }
-    let mut row = Value::Object(row);
-    rename(&mut row, names);
-    row
+    Value::Object(row)
 }
 
 fn rename(value: &mut Value, names: &BTreeMap<String, String>) {
