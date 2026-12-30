@@ -114,6 +114,126 @@ fn of_code(code: &str) -> Means {
     }
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn expected_of_code(code: &[u8]) -> Answer {
+        match code {
+            b"53200" | b"53400" | b"57014" => Answer::TooMuch,
+            b"55P03" => Answer::Busy,
+            b"40002" => Answer::Rejected,
+            b"40003" => Answer::Failed,
+            _ if code.len() >= 2 => match [code[0], code[1]] {
+                [b'2', b'2'] | [b'2', b'3'] | [b'5', b'4'] => Answer::Rejected,
+                [b'2', b'5']
+                | [b'2', b'8']
+                | [b'3', b'D']
+                | [b'4', b'0']
+                | [b'4', b'2']
+                | [b'5', b'3']
+                | [b'5', b'7'] => Answer::Busy,
+                _ => Answer::Failed,
+            },
+            _ => Answer::Failed,
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn every_sqlstate_code_is_classified_by_the_table_and_never_unknown() {
+        let bytes: [u8; 5] = kani::any();
+        let len = kani::any_where(|&len: &usize| len <= 5);
+        for &byte in &bytes[..len] {
+            kani::assume(byte.is_ascii());
+        }
+        let code = std::str::from_utf8(&bytes[..len]).unwrap();
+        let answer = of_code(code)(Box::new(std::fmt::Error)).answer();
+        let expected = expected_of_code(&bytes[..len]);
+
+        assert!(
+            answer != Answer::Unknown,
+            "a SQLSTATE code never means unknown"
+        );
+        assert!(answer == expected, "code matches specification");
+        kani::cover!(answer == Answer::TooMuch, "too much");
+        kani::cover!(
+            answer == Answer::Busy && &bytes[..len] == b"55P03",
+            "lock unavailable"
+        );
+        kani::cover!(
+            answer == Answer::Busy && &bytes[..len] == b"40P01",
+            "deadlock"
+        );
+        kani::cover!(
+            answer == Answer::Rejected && &bytes[..len] == b"40002",
+            "deferred constraint"
+        );
+        kani::cover!(
+            answer == Answer::Rejected && &bytes[..len] == b"23505",
+            "unique violation"
+        );
+        kani::cover!(
+            answer == Answer::Failed && &bytes[..len] == b"40003",
+            "statement completion unknown"
+        );
+        kani::cover!(answer == Answer::Failed && len == 0, "empty code");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn only_an_unanswered_commit_is_unknown() {
+        let kind: u8 = kani::any_where(|&kind| kind < 5);
+        let bounded = || match kind {
+            0 => BoundedError::NoConnection,
+            1 => BoundedError::TooLong,
+            2 => BoundedError::TimedOut,
+            3 => BoundedError::Database(sqlx::Error::RowNotFound),
+            _ => BoundedError::Database(sqlx::Error::PoolTimedOut),
+        };
+        let expected_statement = match kind {
+            0 => Answer::Busy,
+            1 => Answer::TooMuch,
+            _ => Answer::Failed,
+        };
+
+        let error = bounded();
+        let statement = SaveError::of_statement(&error)(Box::new(std::fmt::Error)).answer();
+        std::mem::forget(error);
+        assert!(
+            statement != Answer::Unknown,
+            "statement failure is never unknown"
+        );
+        assert!(
+            statement == expected_statement,
+            "statement matches specification"
+        );
+
+        let rolled_back_error = CommitError::RolledBack(bounded());
+        let rolled_back =
+            SaveError::of_commit(&rolled_back_error)(Box::new(std::fmt::Error)).answer();
+        std::mem::forget(rolled_back_error);
+        assert!(
+            rolled_back != Answer::Unknown,
+            "rolled-back commit is never unknown"
+        );
+        assert!(
+            rolled_back == expected_statement,
+            "rolled-back commit matches statement"
+        );
+
+        let unknown_error = CommitError::Unknown(bounded());
+        let unknown = SaveError::of_commit(&unknown_error)(Box::new(std::fmt::Error)).answer();
+        std::mem::forget(unknown_error);
+        assert!(unknown == Answer::Unknown, "unanswered commit is unknown");
+
+        kani::cover!(statement == Answer::Busy, "no connection");
+        kani::cover!(statement == Answer::TooMuch, "statement too long");
+        kani::cover!(statement == Answer::Failed, "other statement failure");
+        kani::cover!(unknown == Answer::Unknown, "unanswered commit");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
