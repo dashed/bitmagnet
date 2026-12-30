@@ -10,6 +10,37 @@ use super::*;
 use std::net::IpAddr;
 use std::ops::Range;
 
+/// Arbitrary `i64` values returned by `any_parsed_i64` for the concrete BEP 3 integer tokens in
+/// these message harnesses (`"6881"`, `"300"`, `"1234"`, `"203"`).
+///
+/// The decimal parsing of every 1..=20-digit signed integer is proven separately without stubs in
+/// `proofs::a_positive_number_is_what_its_digits_write_or_nothing`,
+/// `proofs::a_negative_number_is_what_its_digits_write_or_nothing`, and
+/// `proofs::a_number_between_i_and_e_comes_out_as_it_is_written`. Keeping the wire token concrete
+/// lets CBMC keep `cursor.offset` concrete across the full message while proving the message for
+/// every 64-bit integer value.
+static mut FIRST_NUMBER: i64 = 0;
+static mut SECOND_NUMBER: i64 = 0;
+
+pub(super) fn set_numbers(first: i64, second: i64) {
+    // SAFETY: each Kani harness runs single-threaded.
+    unsafe {
+        FIRST_NUMBER = first;
+        SECOND_NUMBER = second;
+    }
+}
+
+pub(super) fn any_parsed_i64(raw: &[u8]) -> Option<i64> {
+    // SAFETY: each Kani harness runs single-threaded and calls `set_numbers` before decoding.
+    unsafe {
+        match raw {
+            b"6881" | b"300" | b"203" => Some(FIRST_NUMBER),
+            b"1234" => Some(SECOND_NUMBER),
+            _ => panic!("unexpected integer token"),
+        }
+    }
+}
+
 /// A datagram that is written piece by piece. What nobody writes can be any byte.
 pub(super) struct Datagram<const SIZE: usize> {
     pub(super) bytes: [u8; SIZE],
@@ -173,7 +204,7 @@ pub(super) fn id(bytes: &[u8]) -> Id20 {
 /// arguments behind that ID, and says what they are. The answer is whether the query is accepted.
 fn a_query_comes_out<const SIZE: usize>(
     name: &[u8],
-    write_rest: fn(&mut Datagram<SIZE>, &mut MessageArgs),
+    write_rest: impl FnOnce(&mut Datagram<SIZE>, &mut MessageArgs),
 ) -> bool {
     let mut datagram = Datagram::<SIZE>::new();
     datagram.write(b"d1:ad2:id");
@@ -264,32 +295,36 @@ fn a_sample_infohashes_comes_out() {
     kani::cover!(accepted, "it is accepted");
 }
 
-/// With the port 6881. How a number is read has proofs of its own.
+/// With any 64-bit integer port.
 #[kani::proof]
 #[kani::unwind(24)]
-#[kani::stub(std::str::from_utf8, super::proofs::ascii_is_text)]
+#[kani::stub(parse_decimal_i64, any_parsed_i64)]
 fn an_announce_peer_comes_out() {
+    let port: i64 = kani::any();
+    set_numbers(port, 0);
     let accepted = a_query_comes_out::<160>(b"announce_peer", |datagram, args| {
         write_info_hash(datagram, args);
         datagram.write(b"4:porti6881e");
-        args.port = Some(6881);
+        args.port = Some(port);
         write_token(datagram, args);
     });
-    kani::cover!(accepted, "it is accepted");
+    kani::cover!(accepted && port == 6881, "it is accepted");
 }
 
 /// Then the port of the datagram counts, and not the one in the message.
 #[kani::proof]
 #[kani::unwind(24)]
-#[kani::stub(std::str::from_utf8, super::proofs::ascii_is_text)]
+#[kani::stub(parse_decimal_i64, any_parsed_i64)]
 fn an_announce_peer_with_an_implied_port_comes_out() {
+    let port: i64 = kani::any();
+    set_numbers(port, 0);
     let accepted = a_query_comes_out::<160>(b"announce_peer", |datagram, args| {
         datagram.write(b"12:implied_porti1e");
         args.implied_port = true;
         write_info_hash(datagram, args);
         datagram.write(b"4:porti6881e");
-        args.port = Some(6881);
+        args.port = Some(port);
         write_token(datagram, args);
     });
-    kani::cover!(accepted, "it is accepted");
+    kani::cover!(accepted && port == 6881, "it is accepted");
 }

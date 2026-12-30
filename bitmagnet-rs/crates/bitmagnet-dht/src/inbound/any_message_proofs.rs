@@ -1,5 +1,5 @@
-//! What strings, numbers and lists are made of never makes the decoder panic, and it reads nothing beyond the
-//! message for them. This holds for messages of every length.
+//! Every function in the inbound decoder never panics and never reads beyond the message, for every
+//! packet up to `MAX_INBOUND_DATAGRAM_BYTES`.
 //!
 //! Each function has a proof of its own, in which those that it calls have stand-ins. A stand-in may do
 //! anything that the proof of the real function allows, and it checks that it may be called there: at a
@@ -11,10 +11,10 @@
 //! There are two loops. Each step of `pass_over` goes on by one byte, and each step of `each_entry` by at
 //! least one, so both end inside the message. The steps are proven for every message, the loops for short
 //! ones.
-//!
-//! The standard library is taken on trust for its loops over the digits of a number.
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+use crate::CompactNode;
 
 use super::*;
 
@@ -448,4 +448,537 @@ fn a_yes_or_no_stays_in_the_message() {
 fn an_id_stays_in_the_message() {
     let depth = any_level();
     reads_on(any_cursor(), |cursor| cursor.parse_id("an ID", depth));
+}
+
+/// For every 64-bit magnitude so far and every byte, appending a digit agrees with exact 128-bit
+/// arithmetic and never panics.
+#[kani::proof]
+fn a_signed_number_grows_by_a_digit_or_is_none() {
+    let (value, digit): (u64, u8) = (kani::any(), kani::any());
+
+    let more = append_u64_digit(value, &digit);
+
+    let expected = digit.is_ascii_digit().then(|| {
+        let next = u128::from(value) * 10 + u128::from(digit - b'0');
+        u64::try_from(next).ok()
+    });
+    assert!(
+        more == expected.flatten(),
+        "ten times as much and the digit"
+    );
+    kani::cover!(more.is_some(), "a digit more");
+    kani::cover!(more == Some(i64::MIN.unsigned_abs()), "reaches |i64::MIN|");
+    kani::cover!(
+        more.is_none() && digit == b'9',
+        "a magnitude that is too large"
+    );
+}
+
+// ---- Lists, dictionaries, skipped values and whole messages of any form ----
+
+fn any_compact_addr(_: &[u8]) -> Result<CompactAddr, crate::CompactCodecError> {
+    if kani::any() {
+        Ok(CompactAddr {
+            ip: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            port: kani::any(),
+        })
+    } else {
+        Err(crate::CompactCodecError::InvalidAddressLength(0))
+    }
+}
+
+fn any_byte_string(_: impl Into<Vec<u8>>) -> ByteString {
+    ByteString::default()
+}
+
+fn any_raw_bytes<'a>(cursor: &mut Cursor<'a>) -> Result<&'a [u8], InboundError>
+where
+    'a: 'a,
+{
+    go_on(cursor).map(|start| part_since(cursor, start))
+}
+
+fn any_skip<'a>(cursor: &mut Cursor<'a>, depth: usize) -> Result<(), InboundError>
+where
+    'a: 'a,
+{
+    go_on_below(cursor, depth).map(drop)
+}
+
+fn any_skip_raw_container<'a>(
+    cursor: &mut Cursor<'a>,
+    _: u8,
+    depth: usize,
+) -> Result<(), InboundError>
+where
+    'a: 'a,
+{
+    go_on_below(cursor, depth).map(drop)
+}
+
+fn any_compare(_: &[u8], _: &[u8]) -> Ordering {
+    match kani::any::<u8>() & 3 {
+        0 => Ordering::Less,
+        1 => Ordering::Equal,
+        _ => Ordering::Greater,
+    }
+}
+
+fn any_scalar_integer<'a>(
+    cursor: &mut Cursor<'a>,
+    _: &'static str,
+    depth: usize,
+) -> Result<(usize, i64), InboundError>
+where
+    'a: 'a,
+{
+    go_on_below(cursor, depth).map(|start| (start, kani::any()))
+}
+
+fn any_id<'a>(cursor: &mut Cursor<'a>, _: &'static str, depth: usize) -> Result<Id20, InboundError>
+where
+    'a: 'a,
+{
+    go_on_below(cursor, depth).map(|_| Id20::from(kani::any::<[u8; 20]>()))
+}
+
+fn any_bool<'a>(
+    cursor: &mut Cursor<'a>,
+    _: &'static str,
+    depth: usize,
+) -> Result<bool, InboundError>
+where
+    'a: 'a,
+{
+    go_on_below(cursor, depth).map(|_| kani::any())
+}
+
+fn any_byte_list<'a>(
+    cursor: &mut Cursor<'a>,
+    _: &'static str,
+    depth: usize,
+) -> Result<Vec<ByteString>, InboundError>
+where
+    'a: 'a,
+{
+    go_on_below(cursor, depth).map(|_| Vec::new())
+}
+
+fn any_addresses<'a>(
+    cursor: &mut Cursor<'a>,
+    depth: usize,
+) -> Result<Vec<CompactAddr>, InboundError>
+where
+    'a: 'a,
+{
+    go_on_below(cursor, depth).map(|_| Vec::new())
+}
+
+fn any_nodes(_: &[u8], _: bool) -> Result<Vec<CompactNode>, crate::CompactCodecError> {
+    if kani::any() {
+        Ok(Vec::new())
+    } else {
+        Err(crate::CompactCodecError::InvalidIdLength(0))
+    }
+}
+
+fn any_samples(_: &[u8]) -> Result<Vec<Id20>, crate::CompactCodecError> {
+    if kani::any() {
+        Ok(Vec::new())
+    } else {
+        Err(crate::CompactCodecError::InvalidIdLength(0))
+    }
+}
+
+fn any_bloom(_: &[u8]) -> Result<ScrapeBloomFilter, crate::ScrapeBloomError> {
+    if kani::any() {
+        Ok(ScrapeBloomFilter::EMPTY)
+    } else {
+        Err(crate::ScrapeBloomError::InvalidLength(0))
+    }
+}
+
+fn any_args<'a>(cursor: &mut Cursor<'a>, depth: usize) -> Result<MessageArgs, InboundError>
+where
+    'a: 'a,
+{
+    go_on_below(cursor, depth).map(|_| MessageArgs {
+        id: Id20::ZERO,
+        info_hash: None,
+        target: None,
+        token: ByteString::default(),
+        port: None,
+        implied_port: false,
+        want: None,
+        no_seed: 0,
+        scrape: 0,
+    })
+}
+
+fn any_return<'a>(cursor: &mut Cursor<'a>, depth: usize) -> Result<MessageReturn, InboundError>
+where
+    'a: 'a,
+{
+    go_on_below(cursor, depth).map(|_| MessageReturn {
+        id: Id20::ZERO,
+        nodes: None,
+        nodes6: None,
+        token: None,
+        values: None,
+        interval: None,
+        num: None,
+        samples: None,
+        seeders_bloom: None,
+        peers_bloom: None,
+    })
+}
+
+fn any_error<'a>(cursor: &mut Cursor<'a>, depth: usize) -> Result<KrpcError, InboundError>
+where
+    'a: 'a,
+{
+    go_on_below(cursor, depth).map(|_| KrpcError {
+        code: kani::any(),
+        message: ByteString::default(),
+    })
+}
+
+impl<'a> Cursor<'a> {
+    /// One arbitrary entry of a stateless list.
+    fn any_entry(
+        &mut self,
+        mut read: impl FnMut(&mut Self) -> Result<(), InboundError>,
+    ) -> Result<(), InboundError> {
+        let start = self.offset;
+        assert!(start <= self.input.len(), "it begins in the message");
+        if kani::any() {
+            self.offset = kani::any_where(|&place| start <= place && place < self.input.len());
+            self.values = kani::any_where(|&values| values <= MAX_INBOUND_VALUES);
+            kani::assume(self.input[self.offset] != b'e');
+            read(self)?;
+        }
+        go_on(self).map(drop)
+    }
+
+    /// Two arbitrary fields of a dictionary, each with an arbitrary key slice inside the message.
+    fn any_fields(
+        &mut self,
+        _: &'static str,
+        _: &'static str,
+        depth: usize,
+        mut read: impl FnMut(&mut Self, &'a [u8]) -> Result<(), InboundError>,
+    ) -> Result<(), InboundError> {
+        let start = self.offset;
+        assert!(start <= self.input.len(), "it begins in the message");
+        assert!(depth <= TOO_DEEP, "no deeper than it may");
+        assert!(LEVEL.load(Relaxed) <= depth, "at or below the caller level");
+        if depth > MAX_INBOUND_NESTING_DEPTH {
+            return Err(kani::any());
+        }
+        let caller = LEVEL.swap(depth + 1, Relaxed);
+        for _ in 0..2 {
+            if kani::any() {
+                self.offset = kani::any_where(|&place| start <= place && place < self.input.len());
+                self.values = kani::any_where(|&values| values <= MAX_INBOUND_VALUES);
+                let bytes: &'static [u8; 13] = Box::leak(Box::new(kani::any()));
+                let key = &bytes[..kani::any_where(|&len: &usize| len <= bytes.len())];
+                read(self, key)?;
+            }
+        }
+        LEVEL.store(caller, Relaxed);
+        go_on_below(self, depth).map(drop)
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(3)]
+#[kani::stub(Cursor::each_entry, Cursor::any_entries)]
+#[kani::stub(Cursor::parse_scalar_bytes, any_scalar_bytes)]
+fn a_dictionary_of_fields_stays_in_the_message() {
+    let depth = any_level_of_a_container();
+    let read = reads_on(any_cursor(), |cursor| {
+        cursor.each_field("dict", "key", depth, |cursor, _| {
+            go_on_below(cursor, depth + 1).map(drop)
+        })
+    });
+    kani::cover!(
+        read && depth == MAX_INBOUND_NESTING_DEPTH,
+        "on the deepest level"
+    );
+}
+
+#[kani::proof]
+#[kani::unwind(3)]
+#[kani::stub(Cursor::each_entry, Cursor::any_entry)]
+#[kani::stub(Cursor::parse_scalar_bytes, any_scalar_bytes)]
+#[kani::stub(ByteString::new, any_byte_string)]
+fn a_list_of_strings_stays_in_the_message() {
+    let depth = any_level_of_a_container();
+    reads_on(any_cursor(), |cursor| {
+        cursor
+            .parse_byte_list("a.want", depth)
+            .map(std::mem::forget)
+    });
+}
+
+#[kani::proof]
+#[kani::unwind(3)]
+#[kani::stub(Cursor::each_entry, Cursor::any_entries)]
+#[kani::stub(Cursor::parse_bytes, any_bytes)]
+#[kani::stub(CompactAddr::decode, any_compact_addr)]
+fn a_list_of_addresses_stays_in_the_message() {
+    let depth = any_level_of_a_container();
+    reads_on(any_cursor(), |cursor| cursor.parse_addresses(depth));
+}
+
+#[kani::proof]
+#[kani::unwind(3)]
+#[kani::stub(Cursor::parse_bytes, any_bytes)]
+#[kani::stub(Cursor::parse_integer, any_integer)]
+#[kani::stub(Cursor::each_entry, Cursor::any_entries)]
+#[kani::stub(Cursor::skip_generic, any_skip)]
+#[kani::stub(ByteString::new, any_byte_string)]
+fn an_error_of_any_form_stays_in_the_message() {
+    let depth = any_level_of_a_container();
+    reads_on(any_cursor(), |cursor| cursor.parse_error(depth));
+}
+
+#[kani::proof]
+#[kani::unwind(3)]
+#[kani::stub(Cursor::parse_bytes, any_bytes)]
+#[kani::stub(Cursor::parse_integer_raw, any_raw_integer)]
+#[kani::stub(valid_generic_integer, any_answer)]
+#[kani::stub(Cursor::skip_generic_list, any_skip)]
+#[kani::stub(Cursor::skip_generic_dictionary, any_skip)]
+fn any_skipped_value_stays_in_the_message() {
+    let depth = any_level();
+    reads_on(any_cursor(), |cursor| cursor.skip_generic(depth));
+}
+
+#[kani::proof]
+#[kani::unwind(3)]
+#[kani::stub(Cursor::each_entry, Cursor::any_entries)]
+#[kani::stub(Cursor::skip_generic, any_skip)]
+fn any_skipped_list_stays_in_the_message() {
+    let depth = any_level_of_a_container();
+    reads_on(any_cursor(), |cursor| cursor.skip_generic_list(depth));
+}
+
+#[kani::proof]
+#[kani::unwind(3)]
+#[kani::stub(Cursor::each_entry, Cursor::any_entries)]
+#[kani::stub(Cursor::parse_bytes, any_bytes)]
+#[kani::stub(compare_keys, any_compare)]
+#[kani::stub(Cursor::skip_generic, any_skip)]
+fn any_skipped_dictionary_stays_in_the_message() {
+    let depth = any_level_of_a_container();
+    reads_on(any_cursor(), |cursor| cursor.skip_generic_dictionary(depth));
+}
+
+#[kani::proof]
+#[kani::unwind(3)]
+#[kani::stub(Cursor::parse_raw_bytes, any_raw_bytes)]
+#[kani::stub(Cursor::pass_over, any_run)]
+#[kani::stub(Cursor::skip_raw_container, any_skip_raw_container)]
+fn any_skipped_raw_value_stays_in_the_message() {
+    let depth = any_level();
+    reads_on(any_cursor(), |cursor| cursor.skip_raw(depth));
+}
+
+#[kani::proof]
+#[kani::unwind(3)]
+#[kani::stub(Cursor::each_entry, Cursor::any_entries)]
+#[kani::stub(Cursor::skip_raw, any_skip)]
+fn any_skipped_raw_container_stays_in_the_message() {
+    let depth = any_level_of_a_container();
+    let token = kani::any_where(|&token: &u8| matches!(token, b'l' | b'd'));
+    reads_on(any_cursor(), |cursor| {
+        cursor.skip_raw_container(token, depth)
+    });
+}
+
+fn any_argument<'a>(
+    cursor: &mut Cursor<'a>,
+    _: &[u8],
+    depth: usize,
+    _: &mut MessageArgs,
+) -> Result<(), InboundError>
+where
+    'a: 'a,
+{
+    go_on_below(cursor, depth).map(drop)
+}
+
+fn any_return_field<'a>(
+    cursor: &mut Cursor<'a>,
+    _: &[u8],
+    depth: usize,
+    _: &mut MessageReturn,
+) -> Result<(), InboundError>
+where
+    'a: 'a,
+{
+    go_on_below(cursor, depth).map(drop)
+}
+
+#[kani::proof]
+#[kani::unwind(21)]
+#[kani::stub(Cursor::parse_id, any_id)]
+#[kani::stub(Cursor::parse_scalar_bytes, any_scalar_bytes)]
+#[kani::stub(Cursor::parse_scalar_integer, any_scalar_integer)]
+#[kani::stub(Cursor::parse_bool, any_bool)]
+#[kani::stub(Cursor::parse_byte_list, any_byte_list)]
+#[kani::stub(Cursor::parse_bytes, any_bytes)]
+#[kani::stub(Cursor::skip_generic, any_skip)]
+#[kani::stub(ByteString::new, any_byte_string)]
+fn an_argument_of_any_form_stays_in_the_message() {
+    let depth = any_level();
+    let bytes: [u8; 13] = kani::any();
+    let key = &bytes[..kani::any_where(|&len: &usize| len <= bytes.len())];
+    let mut args = MessageArgs {
+        id: Id20::ZERO,
+        info_hash: None,
+        target: None,
+        token: ByteString::default(),
+        port: None,
+        implied_port: false,
+        want: None,
+        no_seed: 0,
+        scrape: 0,
+    };
+    reads_on(any_cursor(), |cursor| {
+        cursor.parse_argument(key, depth, &mut args)
+    });
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+#[kani::stub(Cursor::each_field, Cursor::any_fields)]
+#[kani::stub(Cursor::parse_argument, any_argument)]
+fn arguments_of_any_form_stay_in_the_message() {
+    let depth = any_level();
+    reads_on(any_cursor(), |cursor| cursor.parse_args(depth));
+}
+
+#[kani::proof]
+#[kani::unwind(10)]
+#[kani::stub(Cursor::parse_id, any_id)]
+#[kani::stub(Cursor::parse_scalar_bytes, any_scalar_bytes)]
+#[kani::stub(decode_nodes, any_nodes)]
+#[kani::stub(Cursor::parse_addresses, any_addresses)]
+#[kani::stub(Cursor::parse_scalar_integer, any_scalar_integer)]
+#[kani::stub(decode_samples, any_samples)]
+#[kani::stub(Cursor::parse_bytes, any_bytes)]
+#[kani::stub(ScrapeBloomFilter::from_slice, any_bloom)]
+#[kani::stub(Cursor::skip_raw, any_skip)]
+#[kani::stub(Cursor::skip_generic, any_skip)]
+#[kani::stub(ByteString::new, any_byte_string)]
+fn a_return_field_of_any_form_stays_in_the_message() {
+    let depth = any_level();
+    let bytes: [u8; 9] = kani::any();
+    let key = &bytes[..kani::any_where(|&len: &usize| len <= bytes.len())];
+    let mut response = MessageReturn {
+        id: Id20::ZERO,
+        nodes: None,
+        nodes6: None,
+        token: None,
+        values: None,
+        interval: None,
+        num: None,
+        samples: None,
+        seeders_bloom: None,
+        peers_bloom: None,
+    };
+    reads_on(any_cursor(), |cursor| {
+        cursor.parse_return_field(key, depth, &mut response)
+    });
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+#[kani::stub(Cursor::each_field, Cursor::any_fields)]
+#[kani::stub(Cursor::parse_return_field, any_return_field)]
+fn a_return_of_any_form_stays_in_the_message() {
+    let depth = any_level();
+    reads_on(any_cursor(), |cursor| cursor.parse_return(depth));
+}
+
+fn any_message_field<'a>(
+    cursor: &mut Cursor<'a>,
+    _: &[u8],
+    _: &mut KrpcMessage,
+) -> Result<(), InboundError>
+where
+    'a: 'a,
+{
+    go_on_below(cursor, 2).map(drop)
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+#[kani::stub(Cursor::parse_scalar_bytes, any_scalar_bytes)]
+#[kani::stub(Cursor::parse_args, any_args)]
+#[kani::stub(Cursor::parse_return, any_return)]
+#[kani::stub(Cursor::parse_error, any_error)]
+#[kani::stub(Cursor::parse_bytes, any_bytes)]
+#[kani::stub(CompactAddr::decode, any_compact_addr)]
+#[kani::stub(Cursor::parse_bool, any_bool)]
+#[kani::stub(Cursor::skip_generic, any_skip)]
+#[kani::stub(ByteString::new, any_byte_string)]
+fn a_message_field_of_any_form_stays_in_the_message() {
+    LEVEL.store(2, Relaxed);
+    let bytes: [u8; 3] = kani::any();
+    let key = &bytes[..kani::any_where(|&len: &usize| len <= bytes.len())];
+    let mut message = KrpcMessage {
+        transaction_id: ByteString::default(),
+        message_type: ByteString::default(),
+        query: ByteString::default(),
+        args: None,
+        response: None,
+        error: None,
+        observed_addr: None,
+        read_only: false,
+        client_id: ByteString::default(),
+    };
+    reads_on(any_cursor(), |cursor| {
+        cursor.parse_message_field(key, &mut message)
+    });
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+#[kani::stub(Cursor::each_field, Cursor::any_fields)]
+#[kani::stub(Cursor::parse_message_field, any_message_field)]
+fn a_message_of_any_form_stays_in_the_message() {
+    LEVEL.store(1, Relaxed);
+    let input: &[u8] = kani::arbitrary::any_slice_ref_unbounded();
+    kani::assume(input.len() <= MAX_INBOUND_DATAGRAM_BYTES + 1);
+    let decoded = KrpcMessage::decode_inbound(input);
+    if input.len() > MAX_INBOUND_DATAGRAM_BYTES {
+        assert!(
+            matches!(
+                decoded,
+                Err(InboundError::Limit {
+                    kind: InboundLimitKind::DatagramBytes,
+                    ..
+                })
+            ),
+            "an oversized datagram is refused"
+        );
+    }
+    kani::cover!(decoded.is_ok(), "a decoded message");
+    kani::cover!(
+        matches!(
+            decoded,
+            Err(InboundError::Syntax {
+                kind: InboundSyntaxKind::TrailingData,
+                ..
+            })
+        ),
+        "trailing bytes"
+    );
+    kani::cover!(
+        input.len() == MAX_INBOUND_DATAGRAM_BYTES + 1,
+        "one byte over the limit"
+    );
 }

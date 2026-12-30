@@ -788,7 +788,28 @@ fn append_digit(value: usize, digit: &u8) -> Option<usize> {
 }
 
 fn parse_decimal_i64(raw: &[u8]) -> Option<i64> {
-    std::str::from_utf8(raw).ok()?.parse().ok()
+    let (negative, digits) = match raw {
+        [b'-', digits @ ..] => (true, digits),
+        digits => (false, digits),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let magnitude = digits.iter().try_fold(0_u64, append_u64_digit)?;
+    if negative {
+        if magnitude == i64::MIN.unsigned_abs() {
+            Some(i64::MIN)
+        } else {
+            i64::try_from(magnitude).ok().map(|value| -value)
+        }
+    } else {
+        i64::try_from(magnitude).ok()
+    }
+}
+
+fn append_u64_digit(value: u64, digit: &u8) -> Option<u64> {
+    let digit = (*digit).checked_sub(b'0').filter(|&digit| digit <= 9)?;
+    u64::checked_mul(value, 10)?.checked_add(u64::from(digit))
 }
 
 fn all_digits(raw: &[u8]) -> bool {
@@ -885,5 +906,22 @@ mod tests {
             .unwrap();
         assert_eq!(error.code, 201);
         assert_eq!(error.message.as_bytes(), b"oops");
+    }
+
+    #[test]
+    fn decimal_i64_edges_match_signed_64_bit_bounds() {
+        assert_eq!(parse_decimal_i64(b"0"), Some(0));
+        assert_eq!(parse_decimal_i64(b"-0"), Some(0));
+        assert_eq!(parse_decimal_i64(b"6881"), Some(6881));
+        assert_eq!(parse_decimal_i64(b"-1"), Some(-1));
+        assert_eq!(parse_decimal_i64(b"9223372036854775807"), Some(i64::MAX));
+        assert_eq!(parse_decimal_i64(b"9223372036854775808"), None);
+        assert_eq!(parse_decimal_i64(b"-9223372036854775808"), Some(i64::MIN));
+        assert_eq!(parse_decimal_i64(b"-9223372036854775809"), None);
+        assert_eq!(parse_decimal_i64(b"18446744073709551616"), None);
+        assert_eq!(parse_decimal_i64(b""), None);
+        assert_eq!(parse_decimal_i64(b"-"), None);
+        assert_eq!(parse_decimal_i64(b"+1"), None);
+        assert_eq!(parse_decimal_i64(b"12a"), None);
     }
 }
