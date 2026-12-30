@@ -913,6 +913,7 @@ watched = ["planted/crawler-stages.toml: the loop hears again that its time is u
 "proof bitmagnet_stage_ledger.nothing_is_left_at_the_end" = "At the end no batch is at work, all places are free, and each hash and each result is in one counter"
 "proof bitmagnet_stage_ledger.it_says_how_it_ended" = "It says truly whether it is done, its time was up or a task has panicked"
 "proof bitmagnet_stage_ledger.no_batch_is_too_large" = "No batch has more hashes than it may have"
+"proof bitmagnet_stage_ledger.unfinished_items_fit" = "At every prefix each take contributes once to the total of held items and exits. Items filling a batch or at work fit in the places at the configured batch size"
 "proof bitmagnet_stage_ledger.starts_while_there_is_room" = "A batch goes to work exactly if it is ready, there is room, and nothing has told the stage to end"
 "proof bitmagnet_stage_ledger.next_is_true" = "`next` says so before"
 "proof bitmagnet_stage_ledger.nothing_starts_after_the_end" = "After its end the stage takes nothing and starts nothing"
