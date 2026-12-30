@@ -732,6 +732,9 @@ about books that are those of such a stage (`Shows`):
 | ---------------------------------------------------------------- | ------------------------------------------------------------------------ |
 | 1. No item and no result is lost or counted twice.               | `no_item_is_lost`, `no_result_is_lost`                                   |
 | 1. What was worked on went on, or left for one reason.           | `each_item_has_one_reason`, `each_reason_is_true`                        |
+| 1. A panic or drop counts the rest if no effect is in doubt.     | `an_interrupted_remainder`                                               |
+| 1. A pending action counts as abandoned except on panic.         | `an_outstanding_action`                                                  |
+| 1. Each stage keeps its counts of how items ended.               | `items_between_readings`                                                 |
 | 2. Each place does one thing at a time, so the limit holds.      | `each_place_does_one_thing`, `no_work_is_lost`                           |
 | 2. A batch starts if it is ready and there is room.              | `starts_while_there_is_room`, `next_is_true`                             |
 | 2. A batch can say how many of its items are not done yet.       | `items_is_what_is_left`                                                  |
@@ -747,6 +750,15 @@ driver of `stage_ledger.spock` goes through `new`, with the limits 1 and 2. `cra
 - `every_history` covers at most `u64::MAX` calls after `new`. The loop theorems below need fewer than `u64::MAX`
   calls. To leave room for a path to the end after `n` calls, `there_is_a_way_to_the_end` assumes
   `6 * n + 2 <= u64::MAX`.
+- `an_outstanding_action` applies when the entry still marks a side effect as possible. A panic
+  counts the remaining items as failed and leaves the abandoned action count unchanged. Every
+  other ending counts them as unsure and adds one abandoned action even when no items remain.
+  All endings drop the waiting results and preserve earlier reasons. The marker may outlast the
+  call. These counts do not say whether a write committed.
+- `items_between_readings` reads each stage after a prefix of calls and again after more calls, at most
+  `u64::MAX` calls in all per stage. Earlier unfinished items plus new arrivals equal later unfinished
+  items plus new ends. A take refused after close counts as both an arrival and an end. The equation
+  holds for each stage and for the sum over the readings. The same hash can visit several stages.
 - An entry goes back to the ledger that made it, and is not copied. Rust sees to the second: an `Entry` can't be
   cloned or made elsewhere, and `end` takes it. In the crawler nobody outside `stage/books.rs` can
   reach either of them, and there `Held` keeps the two together.
