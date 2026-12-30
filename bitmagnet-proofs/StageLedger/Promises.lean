@@ -1,6 +1,7 @@
 module
 public import StageLedger.Proof.Way
 public import StageLedger.Proof.Interval
+public import StageLedger.Proof.Capacity
 /-!
 # The books of a crawler stage show what became of each item
 
@@ -423,6 +424,26 @@ theorem no_batch_is_too_large (hl : 0 < limit.val) (hz : 0 < size.val) (new : Le
   · rcases h1.stands.at b with ⟨e1, _⟩ | ⟨e', a, e1, _, this⟩
     · rw [e1] at he; cases he
     · rw [e1] at he; cases he; rw [this.items]; exact h2.batch b
+
+/-- **All unfinished items fit.** At every prefix, each item taken is still filling, at work or in one exit
+counter. The two unfinished counts together fit the stage's places, even while the next batch fills.
+The product is in natural numbers, so it need not fit in a machine word. -/
+theorem unfinished_items_fit (hl : 0 < limit.val) (hz : 0 < size.val)
+    (new : Ledger.with_limit limit size = ok t) (h : Goes { ledger := t } calls o)
+    (room : calls.length < U64.max) :
+    let c := o.ledger.counts
+    items calls = c.filling.val + c.at_work.val + c.worked.val + c.gave_up.val + c.dropped.val +
+      c.unsure.val + c.failed.val + c.queue_dropped.val ∧
+    c.filling.val + c.at_work.val ≤ limit.val * size.val := by
+  obtain ⟨s, same, path, _⟩ := goes_path hl hz (same_new new) h (by simp [Stage.size]; omega)
+  have shown := same.stands.shows
+  have bound := held_in_places path
+  have taken : s.numbers.taken + s.numbers.queueDropped = items calls := (kept path).all
+  have each := shown.each
+  have hf : s.numbers.filling = s.items.count .filling := rfl
+  have hw : s.numbers.atWork = s.items.countP Item.isAtWork := rfl
+  have sum := (numbers_sum s).1
+  exact ⟨by omega, by omega⟩
 
 end Loop
 

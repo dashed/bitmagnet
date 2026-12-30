@@ -497,10 +497,23 @@ pub(crate) fn compare(Case { world, .. }: &Case, outcomes: &[Outcome; 2]) -> Res
                 wrong.push(format!("{program:?} has {what}{story}"));
             }
         }
+        for (when, snapshot) in [
+            ("before stop", &outcome.saved),
+            ("after exit", &outcome.at_exit),
+        ] {
+            for (torrent, saved) in snapshot {
+                if !saved.job_keys_match() {
+                    wrong.push(format!(
+                        "{program:?} job key does not match {torrent} {when}"
+                    ));
+                }
+            }
+        }
         if wrong.len() > before {
             wrong.push(format!("{program:?} said{}", complaints(&outcome.said)));
         }
     }
+    let names = names(world);
     let [go, rust] = outcomes;
     for number in 0..world.torrents.len() {
         let name = name(number);
@@ -509,7 +522,10 @@ pub(crate) fn compare(Case { world, .. }: &Case, outcomes: &[Outcome; 2]) -> Res
             continue;
         };
         let by_luck = world.fate_of_counts(number) == Fate::Either;
-        let (go, rust) = (comparable(go, by_luck), comparable(rust, by_luck));
+        let (go, rust) = (
+            comparable(go.by_name(&names), by_luck),
+            comparable(rust.by_name(&names), by_luck),
+        );
         if go != rust {
             wrong.push(format!("{name}\nGo:   {go:?}\nRust: {rust:?}"));
         }
@@ -565,8 +581,7 @@ fn misdeed(world: &World, Outcome { saved, seen, .. }: &Outcome, number: usize) 
 
 /// Without the counts, if it depends on luck whether a crawler gets them. Then the source is written
 /// once more, and that is counted too.
-fn comparable(saved: &Saved, by_luck: bool) -> Saved {
-    let mut saved = saved.clone();
+fn comparable(mut saved: Saved, by_luck: bool) -> Saved {
     if by_luck {
         let rows = saved.rows.get_mut("torrents_torrent_sources");
         for row in rows.into_iter().flatten() {
@@ -602,20 +617,30 @@ fn a_required_torrent_and_one_job_must_also_be_there_after_exit() {
 
     let (world, welcome) = super::small::world();
     let number = *welcome.first().unwrap();
-    let job = json!({"priority": 0, "payload": {"InfoHashes": null}});
+    let names = names(&world);
+    let mut keys = Vec::new();
     let mut rows = Everything::new();
     for &i in &welcome {
         let torrent = &world.torrents[i];
         let saved = rows.entry(name(i)).or_default();
-        saved.rows.insert("torrents", vec![json!({})]);
+        let key = hex(&torrent.info.hashes()[0]);
+        saved
+            .rows
+            .insert("torrents", vec![json!({"info_hash": format!("\\x{key}")})]);
+        keys.push(key);
         saved.rows.insert(
             "torrents_torrent_sources",
             vec![json!({
                 "seeders": torrent.seeders, "leechers": torrent.leechers
             })],
         );
-        saved.jobs.push(job.clone());
     }
+    super::database::add_job(
+        &mut rows,
+        &names,
+        json!({"priority": 0, "payload": {"InfoHashes": keys}}),
+    );
+    let job = rows[&name(number)].jobs[0].clone();
     let case = Case {
         world,
         trouble: Trouble::None,
@@ -638,6 +663,56 @@ fn a_required_torrent_and_one_job_must_also_be_there_after_exit() {
         )
     };
     check(rows.clone(), rows.clone()).unwrap();
+    let hybrid = welcome
+        .iter()
+        .copied()
+        .find(|i| case.world.torrents[*i].info.hashes().len() == 2)
+        .unwrap();
+    let other = hex(&case.world.torrents[hybrid].info.hashes()[1]);
+    let mut changed = rows.clone();
+    changed.get_mut(&name(hybrid)).unwrap().jobs.clear();
+    super::database::add_job(
+        &mut changed,
+        &names,
+        json!({"priority": 0, "payload": {"InfoHashes": [other]}}),
+    );
+    // The other key works too, when both the job and the row use it.
+    let mut alternate = changed.clone();
+    alternate
+        .get_mut(&name(hybrid))
+        .unwrap()
+        .rows
+        .get_mut("torrents")
+        .unwrap()[0]["info_hash"] = json!(format!("\\x{other}"));
+    check(alternate.clone(), alternate.clone()).unwrap();
+    // Nor can a row and its job both switch keys at shutdown.
+    let moved = check(rows.clone(), alternate).expect_err("the job must not be replaced");
+    assert!(
+        moved.contains(&format!(
+            "Go has a different job for {} after exit",
+            name(hybrid)
+        )),
+        "{moved}"
+    );
+    for (before, after) in [(true, false), (false, true), (true, true)] {
+        let at = |wrong| if wrong { changed.clone() } else { rows.clone() };
+        let reason = check(at(before), at(after)).expect_err("the job must name the saved key");
+        for (when, wrong) in [("before stop", before), ("after exit", after)] {
+            let mismatch = format!("Go job key does not match {} {when}", name(hybrid));
+            assert_eq!(
+                reason.lines().filter(|line| *line == mismatch).count(),
+                usize::from(wrong),
+                "{mismatch} in {reason}"
+            );
+        }
+        let replaced = format!("Go has a different job for {} after exit", name(hybrid));
+        assert_eq!(
+            reason.contains(&replaced),
+            before != after,
+            "{replaced} in {reason}"
+        );
+    }
+
     let mut late = rows.clone();
     late.remove(&name(number));
     let reason =

@@ -5,7 +5,9 @@ use std::future::Future;
 use std::marker::PhantomData;
 
 use bitmagnet_model::InfoHash;
-use sqlx::PgPool;
+use sqlx::postgres::PgArguments;
+use sqlx::query::Query;
+use sqlx::{PgPool, Postgres};
 use tokio::time::{Duration, Instant};
 
 use crate::bounded::{BoundedError, BoundedTransaction, CommitError, OpenTransaction};
@@ -370,6 +372,27 @@ impl<At: Place, T, D: Debt> Write<At, T, D> {
         work: impl AsyncFnOnce(OpenTransaction<'_>, T) -> Result<U, E>,
     ) -> Result<Write<Next, U, D>, E> {
         self.go_on(work).await
+    }
+
+    /// Runs one statement that gives back `info_hash` for each row it changes.
+    /// The caller builds it inside the step's time limit. Only the write sees the answer,
+    /// so the caller cannot put aside a change before it counts towards the jobs.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::step`] and [`Changed::by`].
+    pub async fn change_statement<'q, Next: After<At> + ReadByJobs>(
+        self,
+        next: Next,
+        statement: impl FnOnce() -> Query<'q, Postgres, PgArguments>,
+    ) -> Result<Write<Next, T, Owes>, BoundedError> {
+        self.change(next, async move |mut tx, value| {
+            let changed = Changed::by(statement(), &mut tx)
+                .await
+                .map_err(BoundedError::in_step)?;
+            Ok((changed, value))
+        })
+        .await
     }
 
     /// As [`Self::step`], for `work` that changes what a job reads of a torrent. It returns what it has

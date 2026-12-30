@@ -1,3 +1,5 @@
 % Only the queue may implement Cover and discharge the jobs a write owes.
 door("bitmagnet_db::write::Cover", "crates/bitmagnet-queue/src/cover.rs").
+% Only Write takes the changed keys from a statement into its debt.
+door("bitmagnet_db::changed::Changed", "crates/bitmagnet-db/src/write.rs").
 names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)
