@@ -2057,7 +2057,7 @@ generated crawler_flow  passed 64 tests, seed 20261224
     reached a metadata deadline; a refused write; a saved source; a second peer
     reached a stopped peer request; a stopped scrape; a write still in doubt
     reached an unanswered scrape; an unwanted torrent; both ways to scrape
-    reached two torrents saved together
+    reached silence and an empty get-peers reply; two torrents saved together
 
 generated crawler_lifecycle  passed 96 tests, seed 20261224
     reached all six stages; clean signal; internal trigger
