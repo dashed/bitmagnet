@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, ensure, Context as _, Result};
 use bitmagnet_blocking::{blocked_until_the_end, delete_and_block, BlockError, Doomed};
 use bitmagnet_db::{OpenTransaction, PgPool, Reader, SaveError};
-use bitmagnet_dht::Id20;
+use bitmagnet_dht::{DhtInfoHashTriageRequest, Id20};
 use bitmagnet_dht_crawler::{
     DhtBatchWriter as _, DhtOtherNameMarker as _, DhtTorrentWrite, PgBlockedTorrents,
     PgDhtTorrentBatchWriter,
@@ -30,6 +30,7 @@ use sqlx::postgres::{PgPoolOptions, PgQueryResult};
 use sqlx::Row as _;
 use tokio::task::JoinHandle;
 
+use super::cases::committed;
 use super::commit_proxy::{Begin, CommitProxy, Fate, Held, Rules};
 use super::crawler::{hashes, pool_through, server, torrent, Crawler, Stop};
 use super::database::{hex, in_copy, Database};
@@ -464,11 +465,26 @@ async fn a_save_waits_for_a_deletion_that_has_the_filter() -> Result<()> {
 #[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
 async fn what_is_blocked_after_a_commit_without_a_reply_is_gone() -> Result<()> {
     let database = with_long_waits("blocked_unheard").await?;
-    let batch: Vec<_> = (0..3).map(|n| torrent(&format!("unheard {n}"))).collect();
+    let batch = [0, 1, 2].map(|n| {
+        let mut item = torrent(&format!("unheard {n}"));
+        item.source_node_addr.set_port(6_881 + n);
+        item
+    });
+    let names = hashes(&batch);
+    let remaining = [0, 2];
+    let retry = remaining.map(|i| names[i].clone());
+    let expected = remaining.map(|i| DhtInfoHashTriageRequest {
+        info_hash: batch[i].info_hash,
+        source_node_addr: batch[i].source_node_addr,
+    });
     let mut crawler = Crawler::start(&database, "one", batch.len()).await;
     assert_eq!(crawler.save(&database, &batch).await, Stop::Commits);
+    committed(&database, &names, [0; 3], &[], &[]).await;
+    assert!(crawler.scraped().is_empty());
+
     assert_eq!(crawler.end(&database, Fate::ReplyLost).await, Stop::Rests);
-    assert_eq!(database.torrents().await.len(), batch.len());
+    let original = committed(&database, &names, [1; 3], &[&names], &[]).await;
+    assert!(crawler.scraped().is_empty());
 
     let gone = batch[1].info_hash;
     delete_and_block(
@@ -476,8 +492,14 @@ async fn what_is_blocked_after_a_commit_without_a_reply_is_gone() -> Result<()> 
         Doomed::AskedFor(&[model_hash(gone)]),
     )
     .await?;
-    assert_eq!(crawler.again(&database).await, Stop::Rests);
-    assert_eq!(crawler.again(&database).await, Stop::Commits);
+    assert_eq!(blocked(&database, &[gone]).await?, [gone]);
+    // The try that finds the block rolls back. The next one has
+    // written only the two survivors and is waiting to commit.
+    for stop in [Stop::Rests, Stop::Commits] {
+        assert_eq!(crawler.again(&database).await, stop);
+        committed(&database, &names, [1, 0, 1], &[&names], &original).await;
+        assert!(crawler.scraped().is_empty());
+    }
     assert_eq!(
         crawler.end(&database, Fate::Acknowledged).await,
         Stop::Ended
@@ -485,12 +507,15 @@ async fn what_is_blocked_after_a_commit_without_a_reply_is_gone() -> Result<()> 
     let counted = crawler.counted();
     let counted = (counted.saved, counted.left_out, counted.unknown);
     assert_eq!(counted, (2, 1, 0));
-    let saved = database.torrents().await;
-    assert_eq!(saved.len(), 2);
-    assert!(!saved.contains_key(&hex(gone)));
+    committed(&database, &names, [2, 0, 2], &[&names, &retry], &original).await;
+    let scraped = crawler.scraped().to_vec();
 
     crawler.kill(&database).await;
     database.drop().await;
+    assert_eq!(
+        scraped, expected,
+        "the two confirmed hashes and their suppliers"
+    );
     Ok(())
 }
 
