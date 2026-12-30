@@ -257,3 +257,93 @@ async fn run_work<C: DoubleEndedIterator>(
     let clients_are_the_work = matches!(clients, Clients::AreTheWork { .. });
     (leaving.over(is_gone, http, clients_are_the_work), judge)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use bitmagnet_common::signals::Signal;
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::stop::Times;
+    use crate::StopLimit;
+
+    struct ChannelEars(mpsc::UnboundedReceiver<Signal>);
+
+    impl Ears for ChannelEars {
+        async fn next(&mut self) -> Signal {
+            match self.0.recv().await {
+                Some(signal) => signal,
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    fn silent_outside(signals: mpsc::UnboundedReceiver<Signal>) -> Outside<ChannelEars> {
+        Outside {
+            name: "test-api",
+            signals: ChannelEars(signals),
+            http: None,
+            metrics: None,
+            measures: Measures::default(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn signal_before_startup_deadline_stops_cleanly() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let stop = Stop::new(Times::new(
+            Duration::from_secs(30),
+            StopLimit::for_requests_within(Duration::from_secs(30)),
+        ));
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let mut entered = Some(entered_tx);
+        let frame = tokio::spawn(async move {
+            run(stop, silent_outside(rx), async move |_start| {
+                if let Some(tx) = entered.take() {
+                    let _ = tx.send(());
+                }
+                std::future::pending::<anyhow::Result<Work<()>>>().await
+            })
+            .await
+        });
+        entered_rx.await.expect("start entered");
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tx.send(Signal::Terminate).expect("send SIGTERM");
+        let report = frame.await.expect("frame joined");
+        assert!(
+            report.is_clean(),
+            "signal before deadline must be clean: {report:?}"
+        );
+        assert_eq!(report.reason, Reason::Signal(Signal::Terminate));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_deadline_without_signal_stops_uncleanly() {
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let stop = Stop::new(Times::new(
+            Duration::from_secs(30),
+            StopLimit::for_requests_within(Duration::from_secs(30)),
+        ));
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let mut entered = Some(entered_tx);
+        let frame = tokio::spawn(async move {
+            run(stop, silent_outside(rx), async move |_start| {
+                if let Some(tx) = entered.take() {
+                    let _ = tx.send(());
+                }
+                std::future::pending::<anyhow::Result<Work<()>>>().await
+            })
+            .await
+        });
+        entered_rx.await.expect("start entered");
+        tokio::time::advance(Duration::from_secs(31)).await;
+        let report = frame.await.expect("frame joined");
+        assert!(
+            !report.is_clean(),
+            "startup deadline without signal must not be clean: {report:?}"
+        );
+        assert_eq!(report.reason, Reason::StartTookTooLong);
+    }
+}

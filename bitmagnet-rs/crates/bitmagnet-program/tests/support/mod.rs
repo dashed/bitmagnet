@@ -69,16 +69,26 @@ impl Running {
 
     /// Waits for its end, and returns what it said. The comparison is in here, so that a wrong code
     /// shows that. Nobody has a code who was killed.
-    pub(crate) fn ends_with(mut self, code: impl Into<Option<i32>>) -> String {
+    #[allow(dead_code)] // Some process tests only call `ends_with_note` through `silent_database`.
+    pub(crate) fn ends_with(self, code: impl Into<Option<i32>>) -> String {
+        self.ends_with_note(code, "")
+    }
+
+    #[allow(dead_code)] // Only tests with extra timing diagnostics pass a note.
+    pub(crate) fn ends_with_note(mut self, code: impl Into<Option<i32>>, note: &str) -> String {
         let began = Instant::now();
         let status = loop {
             if let Some(status) = self.child.try_wait().unwrap() {
                 break status;
             }
-            assert!(began.elapsed() < PATIENCE, "it does not end");
+            assert!(began.elapsed() < PATIENCE, "it does not end ({note})");
             std::thread::sleep(Duration::from_millis(50));
         };
-        assert_eq!(status.code(), code.into(), "{status}");
+        if note.is_empty() {
+            assert_eq!(status.code(), code.into(), "{status}");
+        } else {
+            assert_eq!(status.code(), code.into(), "{status} ({note})");
+        }
         self.said()
     }
 
