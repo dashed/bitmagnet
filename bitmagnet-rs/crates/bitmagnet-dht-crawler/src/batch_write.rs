@@ -247,11 +247,21 @@ struct InDoubt {
 }
 
 impl InDoubt {
-    fn tried(&mut self, items: usize, error: Option<&SaveError>) -> bool {
-        if matches!(error, Some(SaveError::Unknown(_))) {
+    /// Restore the stage's uncertainty before a failed try can lead to a wait.
+    /// Only a success replaces the omissions for the part that ends.
+    fn tried(
+        &mut self,
+        items: usize,
+        tried: Result<Vec<Id20>, SaveError>,
+        left_out: &mut Vec<Id20>,
+        mark: impl FnOnce(bool),
+    ) -> Result<(), SaveError> {
+        if matches!(&tried, Err(SaveError::Unknown(_))) {
             self.maybe_saved = self.maybe_saved.max(items);
         }
-        self.maybe_saved > 0
+        mark(self.maybe_saved > 0);
+        *left_out = tried?;
+        Ok(())
     }
 
     fn left(&mut self, items: usize) -> bool {
@@ -285,10 +295,10 @@ where
 
     async fn save(&mut self, items: &[T]) -> Result<(), SaveError> {
         let tried = self.held.act(self.writer.write_batch(items)).await;
-        let unsure = self.in_doubt.tried(items.len(), tried.as_ref().err());
-        self.held.may_have_acted(unsure);
-        self.left_out = tried?;
-        Ok(())
+        self.in_doubt
+            .tried(items.len(), tried, &mut self.left_out, |unsure| {
+                self.held.may_have_acted(unsure);
+            })
     }
 
     fn ended(&mut self, items: Vec<T>, end: Ended) {

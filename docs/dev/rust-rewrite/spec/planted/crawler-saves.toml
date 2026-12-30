@@ -650,7 +650,7 @@ caught_by = [
 name = "a lost reply for one half puts both halves in doubt"
 file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
 edits = [
-  { old = "self.in_doubt.tried(items.len(),", new = "self.in_doubt.tried(self.held.items()," },
+  { old = ".tried(items.len(),", new = ".tried(self.held.items()," },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::a_narrower_lost_reply_keeps_the_rest_in_doubt", message = "only a lost reply for the whole covers the second half" },
@@ -660,7 +660,7 @@ caught_by = [
 name = "a check after a failed write counts the part as possibly saved"
 file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
 edits = [
-  { old = "self.held.may_have_acted(unsure);", new = "self.held.may_have_acted(unsure || matches!(&tried, Err(SaveError::Failed(_))));" },
+  { old = "mark(self.maybe_saved > 0);", new = "mark(self.maybe_saved > 0 || matches!(&tried, Err(SaveError::Failed(_))));" },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::a_stop_while_asking_if_the_database_can_save_keeps_only_prior_doubt", message = "left: Shutdown { queued_dropped: 0, preplan_dropped: 0, write_abandoned: 3, scrape_abandoned: 2 }" },
@@ -670,7 +670,7 @@ caught_by = [
 name = "a failed write clears an earlier lost reply during the check"
 file = "crates/bitmagnet-dht-crawler/src/batch_write.rs"
 edits = [
-  { old = "self.held.may_have_acted(unsure);", new = "self.held.may_have_acted(unsure && !matches!(&tried, Err(SaveError::Failed(_))));" },
+  { old = "mark(self.maybe_saved > 0);", new = "mark(self.maybe_saved > 0 && !matches!(&tried, Err(SaveError::Failed(_))));" },
 ]
 caught_by = [
   { program = "crate", test = "persist_torrent_worker::tests::a_stop_while_asking_if_the_database_can_save_keeps_only_prior_doubt", message = "left: Shutdown { queued_dropped: 0, preplan_dropped: 3, write_abandoned: 0, scrape_abandoned: 2 }" },
