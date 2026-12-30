@@ -365,6 +365,38 @@ fn two_scrapes_keep_their_own_counts() {
     .unwrap();
     let check = |events: &[SourceEvent]| sources(events, &run.crawler);
     check(&events).unwrap();
+
+    // Each positive reply here adds one batch to the desk's set of distinct sources.
+    let end = run.crawler.state();
+    let rows = end["sources"].as_array().unwrap().len() as u64;
+    let batches = readings(&run, &end)
+        .windows(2)
+        .filter(|s| s[0]["sources"] != s[1]["sources"])
+        .count() as u64;
+    assert!(batches > 0 && batches < rows, "need a paired write");
+    let stats = run.crawler.snapshot();
+    let exit = run.crawler.exit.as_ref().and_then(|e| e.as_ref().ok());
+    assert_eq!(stats.check_exit(exit), Ok(()));
+
+    // Every successful scrape in this run produced one result for a distinct source.
+    let scrape = run.crawler.stats.scrape.item_counts();
+    assert_eq!(scrape.went_on, rows, "scrapes with a result");
+    assert_eq!(scrape.found, rows, "scrape results");
+    assert_eq!(scrape.handed_on, rows, "delivered scrape results");
+    assert_eq!(stats.scrape.persist_source_queued, rows);
+    assert_eq!(
+        (scrape.waiting, scrape.refused, scrape.results_dropped),
+        (0, 0, 0)
+    );
+
+    assert_eq!(stats.persist_source.dequeued, rows, "source intake");
+    assert_eq!(stats.persist_source.sources_persisted, rows);
+    assert_eq!(stats.persist_source.batches, batches);
+    assert_eq!(
+        stats.places.persist_source.works_ended, batches,
+        "completed source batches"
+    );
+
     let mut wrong = events.clone();
     let peer = wrong
         .iter_mut()
