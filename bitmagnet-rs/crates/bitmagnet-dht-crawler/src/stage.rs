@@ -849,6 +849,161 @@ mod tests {
         assert!(input.send(Finds(0)).await.is_err(), "nobody waits for it");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn last_task_histories_keep_the_return_and_wait_for_the_join() {
+        use bitmagnet_stage_ledger::{Counts, Wait};
+
+        let idle = Counts {
+            free: 2,
+            ..Counts::default()
+        };
+        let filling = Counts {
+            taken: 1,
+            filling: 1,
+            ..idle
+        };
+        let active = Counts {
+            free: 1,
+            working: 1,
+            taken: 1,
+            at_work: 1,
+            ..Counts::default()
+        };
+        let back = Counts {
+            taken: 1,
+            works_ended: 1,
+            ..idle
+        };
+        let mut done = Counts { worked: 1, ..back };
+        done.left[Why::NothingToDo.index()] = 1;
+        let dropped = Counts { dropped: 1, ..back };
+
+        // One partial batch starts when the last sender goes away. On this
+        // thread the first wait for its task comes before the task can run.
+        for (cut_after, expected, last) in [
+            (Some(1), Ended::TimeIsUp, done),
+            (Some(0), Ended::TimeIsUp, dropped),
+            (None, Ended::Done, done),
+        ] {
+            let (input, mut queue) = room_for(1);
+            input.send(Finds(0)).await.unwrap();
+            drop(input);
+            let stage = InBatches(Scripted(NextQueue::new(room_for(1).0)));
+            let batches = Batches {
+                within: Duration::from_secs(60),
+                early: None,
+            };
+            let two = NonZeroUsize::new(2).unwrap();
+            let books = Books::default();
+            books.begin(two, two);
+
+            // The loop polls its deadline before joining. The task wakes
+            // the loop even if the deadline itself never does.
+            let task = Next::Wait(Wait::Task);
+            let mut waits = Vec::new();
+            let deadline = poll_fn(|_| {
+                let step = (books.next(), *books.counts());
+                if waits.last() != Some(&step) {
+                    waits.push(step);
+                }
+                if step.0 == task && cut_after == Some(step.1.works_ended) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            });
+            let ended = tokio::time::timeout(
+                Duration::from_secs(5),
+                run(stage, &mut queue, batches, &books, deadline),
+            )
+            .await
+            .expect("the stage never joined its last task");
+            assert_eq!(ended, expected, "cutoff before the last join");
+            let mut path = vec![
+                (Next::Wait(Wait::Item), idle),
+                (Next::Wait(Wait::ItemOrDue), filling),
+                (task, active),
+            ];
+            if last == done {
+                path.push((task, done));
+            }
+            assert_eq!(waits, path);
+            assert_eq!(*books.counts(), last);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn last_join_histories_distinguish_a_panic_from_cancellation() {
+        use bitmagnet_stage_ledger::{Counts, Wait};
+
+        let active = Counts {
+            taken: 1,
+            free: 1,
+            working: 1,
+            at_work: 1,
+            ..Counts::default()
+        };
+        let back = Counts {
+            taken: 1,
+            free: 2,
+            works_ended: 1,
+            ..Counts::default()
+        };
+        let failed = Counts { failed: 1, ..back };
+
+        // One partial batch, and no other work. Cut before the task can
+        // run, never, or after it panics but before the loop joins it.
+        for (cut, at_cut) in [
+            (Some(0), Some(active)),
+            (None, None),
+            (Some(1), Some(failed)),
+        ] {
+            let (input, mut queue) = room_for(1);
+            input.send(Panics).await.unwrap();
+            drop(input);
+            let two = NonZeroUsize::new(2).unwrap();
+            let books = Books::default();
+            books.begin(two, two);
+            let (heard, when) = oneshot::channel();
+            let mut runner = tokio::spawn({
+                let books = books.clone();
+                async move {
+                    let mut heard = Some(heard);
+                    let deadline = poll_fn(|_| {
+                        let counts = *books.counts();
+                        if books.next() == Next::Wait(Wait::Task) && cut == Some(counts.works_ended)
+                        {
+                            heard.take().unwrap().send(counts).unwrap();
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    });
+                    let stage = InBatches(Scripted(NextQueue::new(room_for(1).0)));
+                    let batches = Batches {
+                        within: Duration::from_secs(60),
+                        early: None,
+                    };
+                    run(stage, &mut queue, batches, &books, deadline).await
+                }
+            });
+            let Ok(result) = tokio::time::timeout(Duration::from_secs(5), &mut runner).await else {
+                runner.abort();
+                panic!("the stage never joined its last task");
+            };
+            assert_eq!(when.await.ok(), at_cut, "the deadline preceded the join");
+            if cut == Some(0) {
+                assert_eq!(result.unwrap(), Ended::TimeIsUp);
+                assert_eq!(*books.counts(), Counts { dropped: 1, ..back });
+            } else {
+                let panic = result.expect_err("a cutoff hid a failed task").into_panic();
+                assert_eq!(panic.downcast_ref(), Some(&"on purpose"));
+                assert_eq!(*books.counts(), failed);
+                assert_eq!(books.next(), Next::End(HowItEnded::Panicked));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn it_waits_for_all_tasks_after_the_time_is_up() {
         let mut stage = Running::start(2, &[FindsAndNeverEnds(1), FindsAndNeverEnds(0)]).await;
