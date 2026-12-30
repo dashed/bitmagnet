@@ -201,6 +201,29 @@ caught_by = [
 ]
 
 [[bugs]]
+name = "a returned batch hides a cutoff before the last join"
+file = "crates/bitmagnet-dht-crawler/src/stage.rs"
+edits = [
+  { old = "Next::End(HowItEnded::TimeIsUp) => return Ended::TimeIsUp,", new = """
+Next::End(HowItEnded::TimeIsUp) if books.counts().worked == books.counts().taken => return Ended::Done,
+            Next::End(HowItEnded::TimeIsUp) => return Ended::TimeIsUp,
+""" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::last_task_histories_keep_the_return_and_wait_for_the_join", message = "cutoff before the last join" },
+]
+
+[[bugs]]
+name = "a cutoff hides a task that had already panicked"
+file = "crates/bitmagnet-dht-crawler/src/stage.rs"
+edits = [
+  { old = "let panic = ended.err().filter(JoinError::is_panic);", new = "let panic = ended.err().filter(JoinError::is_panic).filter(|_| has_time);" },
+]
+caught_by = [
+  { program = "crawler", test = "stage::tests::last_join_histories_distinguish_a_panic_from_cancellation", message = "a cutoff hid a failed task: TimeIsUp" },
+]
+
+[[bugs]]
 name = "the loop hears again that its time is up"
 file = "crates/bitmagnet-dht-crawler/src/stage.rs"
 edits = [
