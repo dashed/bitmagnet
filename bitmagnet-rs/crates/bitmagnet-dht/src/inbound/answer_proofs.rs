@@ -19,7 +19,7 @@ fn node(bytes: &[u8]) -> CompactNode {
 /// An answer of BEP 5, whatever `t` and the ID of who answers are. `write_rest` writes what is behind
 /// that ID, and says what it is. The answer is whether the message is accepted.
 fn an_answer_comes_out<const SIZE: usize>(
-    write_rest: fn(&mut Datagram<SIZE>, &mut MessageReturn),
+    write_rest: impl FnOnce(&mut Datagram<SIZE>, &mut MessageReturn),
 ) -> bool {
     let mut datagram = Datagram::<SIZE>::new();
     datagram.write(b"d1:rd2:id");
@@ -134,29 +134,33 @@ fn an_answer_with_peers_comes_out() {
     kani::cover!(accepted, "it is accepted");
 }
 
-/// BEP 51, with these two numbers.
+/// BEP 51, with any 64-bit interval and count.
 #[kani::proof]
 #[kani::unwind(24)]
-#[kani::stub(std::str::from_utf8, super::proofs::ascii_is_text)]
+#[kani::stub(parse_decimal_i64, super::message_proofs::any_parsed_i64)]
 fn an_answer_with_samples_comes_out() {
+    let (interval, num): (i64, i64) = (kani::any(), kani::any());
+    super::message_proofs::set_numbers(interval, num);
     let accepted = an_answer_comes_out::<160>(|datagram, response| {
         datagram.write(b"8:intervali300e");
         datagram.write(b"3:numi1234e");
         datagram.write(b"7:samples");
-        response.interval = Some(300);
-        response.num = Some(1234);
+        response.interval = Some(interval);
+        response.num = Some(num);
         let place = datagram.write_any(40);
         let samples = &datagram.bytes[place];
         response.samples = Some(vec![id(&samples[..20]), id(&samples[20..])]);
     });
-    kani::cover!(accepted, "it is accepted");
+    kani::cover!(accepted && interval == 300 && num == 1234, "it is accepted");
 }
 
-/// BEP 5: a list of a code and a text. With this code, and a text of 8 bytes.
+/// BEP 5: a list of a code and a text. With any 64-bit error code, and a text of 8 bytes.
 #[kani::proof]
 #[kani::unwind(24)]
-#[kani::stub(std::str::from_utf8, super::proofs::ascii_is_text)]
+#[kani::stub(parse_decimal_i64, super::message_proofs::any_parsed_i64)]
 fn an_error_comes_out() {
+    let code: i64 = kani::any();
+    super::message_proofs::set_numbers(code, 0);
     let mut datagram = Datagram::<64>::new();
     datagram.write(b"d1:eli203e");
     let text = datagram.write_any(8);
@@ -173,7 +177,7 @@ fn an_error_comes_out() {
         args: None,
         response: None,
         error: Some(KrpcError {
-            code: 203,
+            code,
             message: ByteString::new(&datagram.bytes[text]),
         }),
         observed_addr: None,
@@ -181,7 +185,7 @@ fn an_error_comes_out() {
         client_id: ByteString::default(),
     };
     assert_eq!(read, Ok(expected));
-    kani::cover!(read.is_ok(), "it is accepted");
+    kani::cover!(read.is_ok() && code == 203, "it is accepted");
 }
 
 /// BEP 33: `BFsd` is about those who have the whole torrent, and `BFpe` about the others.
