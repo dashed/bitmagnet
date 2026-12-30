@@ -219,6 +219,82 @@ async fn a_blocked_torrent_moves_the_job_boundary_on_retry() {
     .await;
 }
 
+/// The crawler asks in input order. An import asks once per changed key in
+/// each commit, even if two sources have returned that key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn both_writers_ask_for_the_torrents_of_each_commit() {
+    use std::future::pending;
+
+    use bitmagnet_importer::{import, Settings, Verdict};
+    use serde_json::{json, Value};
+
+    in_copy("both_groups", async |db| {
+        let batch = single_file_batch(101);
+        let names = hashes(&batch);
+        assert_eq!(after_a_rollback(db, &batch).await.len(), 2);
+
+        let line = |key: &str, source: &str| {
+            let item = json!({"infoHash": key, "name": "from file", "size": 1, "source": source});
+            format!("{item}\n")
+        };
+        let mut file = line(&names[0], "other");
+        for key in &names {
+            file.push_str(&line(key, "file"));
+        }
+        let verdict = import(
+            futures::stream::iter([Ok(file.into_bytes())]),
+            pending(),
+            pending(),
+            Settings::new("upload".to_owned()),
+            &db.pool,
+            |line| panic!("unexpected import report: {line}"),
+        )
+        .await;
+        assert_eq!(
+            verdict,
+            Verdict {
+                saved: 102,
+                refused: 0,
+                unknown: 0,
+                goes_on_from: None,
+            }
+        );
+
+        let jobs: Vec<Value> = sqlx::query_scalar(
+            "SELECT jsonb_build_array(j.queue, j.status, j.priority, j.payload, \
+               (SELECT jsonb_agg(encode(l.info_hash, 'hex') ORDER BY l.info_hash) \
+                FROM torrents_torrent_sources l WHERE l.xmin = j.xmin)) FROM queue_jobs j",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .expect("jobs with the links written by the same transaction");
+        let ordered = |keys: &[String]| {
+            let mut keys = keys.to_vec();
+            keys.sort_unstable();
+            keys
+        };
+        let all = ordered(&names);
+        let first = ordered(&names[..99]);
+        let last = ordered(&names[99..]);
+        let mut links = first.clone();
+        links.push(names[0].clone());
+        links.sort_unstable();
+        assert_eq!(jobs.len(), 4);
+        for (priority, keys, written) in [
+            (0, &names[..100], &all),
+            (0, &names[100..], &all),
+            (20, &first[..], &links),
+            (20, &last[..], &last),
+        ] {
+            let job =
+                json!(["process_torrent", "pending", priority, {"InfoHashes": keys}, written]);
+            assert!(jobs.contains(&job), "wrong job at priority {priority}");
+        }
+    })
+    .await;
+}
+
 /// Block the fourth input, then the second on the next try. Check which
 /// torrents went on to be scraped even when the totals would be the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

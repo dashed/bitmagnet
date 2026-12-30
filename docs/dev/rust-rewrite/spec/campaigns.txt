@@ -1843,6 +1843,7 @@ test save_pg::cases::an_unknown_statement_differs_from_an_unknown_commit  ok
 test save_pg::cases::a_stop_does_not_wait_for_a_try  ok
 test save_pg::cases::a_torrent_that_takes_too_long_costs_no_other  ok
 test save_pg::cases::a_torrent_that_the_writer_refuses_costs_no_other  ok
+test save_pg::cases::both_writers_ask_for_the_torrents_of_each_commit  ok
 test save_pg::cases::crawlers_with_the_same_torrents_do_not_deadlock  ok
 test save_pg::cases::deadlocks_cost_no_torrent  ok
 test save_pg::cases::the_hundred_and_first_torrent_gets_its_own_job  ok
