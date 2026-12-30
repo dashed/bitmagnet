@@ -1,21 +1,17 @@
 //! Tries once to save a batch in one PostgreSQL transaction, and says what became of it.
 
-use std::collections::BTreeSet;
 use std::ops::Range;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bitmagnet_blocking::{blocked_until_the_end, BlockError};
-use bitmagnet_db::{BoundedError, BoundedTransaction, CanSave, CommitError, Means, SaveError};
+use bitmagnet_blocking::BlockError;
+use bitmagnet_db::{BoundedError, CommitError, Means, SaveError};
 use bitmagnet_dht::Id20;
-use bitmagnet_model::InfoHash;
-use bitmagnet_queue::{ensure_jobs_statement, QueuePgError};
-use sqlx::postgres::PgRow;
+use bitmagnet_queue::QueuePgError;
 use sqlx::PgPool;
-use tokio::time::{timeout_at, Instant};
 
+use self::transaction::{Attempt, PgSaver};
 use crate::batch_write::DhtBatchWriter;
-use crate::pg_insert::Insert;
 use crate::pg_source_batch_writer::Scrape;
 use crate::pg_torrent_batch_writer::Prepared;
 use crate::{DhtSourceWrite, DhtTorrentWrite};
@@ -48,7 +44,7 @@ impl Default for PgSaveLimits {
 ///
 /// - The rows and the jobs are made from the torrents of this batch, and from nothing else.
 /// - What PostgreSQL would refuse in the batch itself is an error before the transaction begins.
-/// - Each call is one try, with the limits of [`PgSaveLimits`]. Saving a batch again changes nothing.
+/// - Each transaction has its own [`PgSaveLimits`]. A retry can refresh the rows and request jobs again.
 /// - A torrent that somebody has blocked under any of its names is left out. That is asked in the transaction
 ///   itself, once it has written the torrents, so none that is deleted meanwhile comes back. If one is
 ///   blocked, the others are written once more without it.
@@ -86,8 +82,13 @@ impl DhtBatchWriter<DhtTorrentWrite> for PgDhtTorrentBatchWriter {
         let mut left_out = Vec::new();
         loop {
             let prepared = Prepared::for_save(left)?;
-            let Tried::Blocked(blocked) = self.saver.save(&prepared).await? else {
-                return Ok(left_out);
+            let blocked = match self.saver.write(&prepared).await? {
+                Attempt::Blocked(blocked) => blocked,
+                Attempt::NeedsJobs(pending) => {
+                    let ready = pending.enqueue().await?;
+                    ready.commit().await?;
+                    return Ok(left_out);
+                }
             };
             left = prepared.unblocked(&blocked, &mut left_out);
             if left.is_empty() {
@@ -143,7 +144,7 @@ impl DhtBatchWriter<DhtSourceWrite> for PgDhtSourceBatchWriter {
             return Ok(vec![]);
         }
         let scrape = Scrape::of(sources)?;
-        let saved = self.saver.save_at_once(&scrape).await?;
+        let saved = self.saver.scrape(&scrape).await?.commit().await?;
         Ok(scrape.missing(&saved))
     }
 
@@ -198,132 +199,199 @@ impl From<PgSaveError> for SaveError {
     }
 }
 
-/// What has become of a batch that PostgreSQL has not refused.
-#[must_use]
-#[derive(Debug, PartialEq, Eq)]
-enum Tried {
-    Saved,
-    /// Nothing is saved, as somebody has blocked these.
-    Blocked(BTreeSet<InfoHash>),
-}
+// Only this module owns an open transaction. A torrent batch needs its own jobs before the
+// caller can commit it. The caller cannot supply a different list, even after a rollback.
+mod transaction {
+    use std::collections::BTreeSet;
+    use std::time::Duration;
 
-/// Saves batches, each try in a transaction of its own.
-#[derive(Clone, Debug)]
-struct PgSaver {
-    pool: PgPool,
-    limits: PgSaveLimits,
-}
+    use bitmagnet_blocking::{blocked_until_the_end, BlockError};
+    use bitmagnet_db::{BoundedError, BoundedTransaction, CanSave};
+    use bitmagnet_model::InfoHash;
+    use bitmagnet_queue::{ensure_jobs_statement, QueueJob};
+    use sqlx::postgres::PgRow;
+    use sqlx::PgPool;
+    use tokio::time::{timeout_at, Instant};
 
-impl PgSaver {
-    fn new(pool: PgPool) -> Self {
-        Self {
-            pool,
-            limits: PgSaveLimits::default(),
+    use super::{PgSaveError, PgSaveLimits};
+    use crate::pg_insert::Insert;
+    use crate::pg_source_batch_writer::Scrape;
+    use crate::pg_torrent_batch_writer::Prepared;
+
+    #[must_use]
+    pub(super) enum Attempt<'a> {
+        /// The transaction has rolled back. Prepare the survivors again.
+        Blocked(BTreeSet<InfoHash>),
+        NeedsJobs(NeedsJobs<'a>),
+    }
+
+    #[must_use]
+    pub(super) struct NeedsJobs<'a> {
+        transaction: BoundedTransaction,
+        jobs: &'a [QueueJob],
+        work_until: Instant,
+        limits: PgSaveLimits,
+    }
+
+    #[must_use]
+    pub(super) struct Ready<T> {
+        transaction: BoundedTransaction<T>,
+        within: Duration,
+    }
+
+    /// Saves batches, each try in a transaction of its own.
+    #[derive(Clone, Debug)]
+    pub(super) struct PgSaver {
+        pool: PgPool,
+        limits: PgSaveLimits,
+    }
+
+    impl PgSaver {
+        pub(super) fn new(pool: PgPool) -> Self {
+            Self {
+                pool,
+                limits: PgSaveLimits::default(),
+            }
         }
-    }
 
-    fn with_limits(self, limits: PgSaveLimits) -> Self {
-        Self { limits, ..self }
-    }
+        pub(super) fn with_limits(self, limits: PgSaveLimits) -> Self {
+            Self { limits, ..self }
+        }
 
-    /// Whether PostgreSQL can save anything at the moment.
-    async fn can_save(&self) -> bool {
-        self.pool.can_save().await
-    }
+        /// Whether PostgreSQL can save anything at the moment.
+        pub(super) async fn can_save(&self) -> bool {
+            self.pool.can_save().await
+        }
 
-    /// The transaction, and until when its statements may take.
-    ///
-    /// Until the `COMMIT`, an error says that nothing is saved, whether PostgreSQL hears of it or not.
-    async fn begin(&self) -> Result<(BoundedTransaction, Instant), PgSaveError> {
-        let PgSaveLimits { work, lock, answer } = self.limits;
-        // One `answer` is for the connection, and one for the last statement.
-        let begun_until = Instant::now() + answer;
-        let until = begun_until + work + answer;
-        let begun = async {
-            BoundedTransaction::begin(&self.pool, until)
-                .await?
-                .with_limits(work, lock)
-                .await
-        };
-        let begun = timeout_at(begun_until, begun).await;
-        let transaction = begun
-            .unwrap_or(Err(BoundedError::TimedOut))
-            .map_err(PgSaveError::Begin)?;
-        Ok((transaction, (Instant::now() + work).min(until - answer)))
-    }
-
-    async fn commit<T>(&self, transaction: BoundedTransaction<T>) -> Result<T, PgSaveError> {
-        let within = self.limits.answer;
-        let committed = transaction.within(within).commit().await;
-        committed.map_err(|source| PgSaveError::Commit { within, source })
-    }
-
-    /// Saves the batch with its jobs, or nothing if any of its names is blocked.
-    async fn save(&self, batch: &Prepared<'_>) -> Result<Tried, PgSaveError> {
-        let inserts = batch.inserts();
-        let names = batch.names();
-        let jobs = batch.jobs();
-        // PostgreSQL has a limit for each statement, and none for all of them.
-        let (mut transaction, work_until) = self.begin().await?;
-        let work = self.limits.work;
-        let in_time = || match Instant::now() < work_until {
-            true => Ok(()),
-            false => Err(PgSaveError::TooLong(work)),
-        };
-        for mut insert in inserts {
-            in_time()?;
-            let query = insert.query.build().persistent(false);
-            transaction =
-                transaction
-                    .execute(query)
+        /// The transaction, and until when its statements may take.
+        ///
+        /// Until the `COMMIT`, an error says that nothing is saved, whether PostgreSQL hears of it or not.
+        async fn begin(&self) -> Result<(BoundedTransaction, Instant), PgSaveError> {
+            let PgSaveLimits { work, lock, answer } = self.limits;
+            // One `answer` is for the connection, and one for the last statement.
+            let begun_until = Instant::now() + answer;
+            let until = begun_until + work + answer;
+            let begun = async {
+                BoundedTransaction::begin(&self.pool, until)
+                    .await?
+                    .with_limits(work, lock)
                     .await
-                    .map_err(|source| PgSaveError::Insert {
-                        table: insert.table,
-                        rows: insert.rows,
-                        source,
-                    })?;
+            };
+            let begun = timeout_at(begun_until, begun).await;
+            let transaction = begun
+                .unwrap_or(Err(BoundedError::TimedOut))
+                .map_err(PgSaveError::Begin)?;
+            Ok((transaction, (Instant::now() + work).min(until - answer)))
         }
-        in_time()?;
-        // Only now, once this has the torrents, and before it touches the jobs. That is the order of the
-        // locks in `lock_order.spock`, and `blocked_while_saving.spock` says why the question can't come
-        // earlier.
-        let answered = transaction
-            .work::<_, BlockError>(move |transaction| {
-                Box::pin(async move { blocked_until_the_end(transaction, &names).await })
-            })
-            .await?;
-        let none = |blocked: BTreeSet<_>| match blocked.is_empty() {
-            true => Ok(()),
-            false => Err(blocked),
-        };
-        transaction = match answered.check(none).await {
-            Ok(transaction) => transaction,
-            Err(blocked) => return Ok(Tried::Blocked(blocked)),
-        };
-        in_time()?;
-        let jobs = ensure_jobs_statement(jobs).map_err(PgSaveError::InvalidJob)?;
-        transaction = transaction.execute(jobs).await.map_err(PgSaveError::Jobs)?;
-        self.commit(transaction).await?;
-        Ok(Tried::Saved)
-    }
 
-    /// One scrape takes one statement and asks for no job.
-    async fn save_at_once(&self, scrape: &Scrape) -> Result<Vec<PgRow>, PgSaveError> {
-        let Insert {
-            table,
-            rows,
-            mut query,
-        } = scrape.insert();
-        let (transaction, _) = self.begin().await?;
-        let transaction = transaction
-            .fetch_all(query.build().persistent(false))
-            .await
-            .map_err(|source| PgSaveError::Insert {
+        /// Write every row, then check all the names while holding the locks.
+        pub(super) async fn write<'a>(
+            &self,
+            batch: &'a Prepared<'_>,
+        ) -> Result<Attempt<'a>, PgSaveError> {
+            let inserts = batch.inserts();
+            let names = batch.names();
+            let jobs = batch.jobs();
+            // PostgreSQL has a limit for each statement, and none for all of them.
+            let (mut transaction, work_until) = self.begin().await?;
+            let work = self.limits.work;
+            for mut insert in inserts {
+                in_time(work_until, work)?;
+                let query = insert.query.build().persistent(false);
+                transaction =
+                    transaction
+                        .execute(query)
+                        .await
+                        .map_err(|source| PgSaveError::Insert {
+                            table: insert.table,
+                            rows: insert.rows,
+                            source,
+                        })?;
+            }
+            in_time(work_until, work)?;
+            // Ask after writing the torrents and before touching jobs. See the lock order in
+            // `lock_order.spock` and the deletion race in `blocked_while_saving.spock`.
+            let answered = transaction
+                .work::<_, BlockError>(move |transaction| {
+                    Box::pin(async move { blocked_until_the_end(transaction, &names).await })
+                })
+                .await?;
+            let none = |blocked: BTreeSet<_>| match blocked.is_empty() {
+                true => Ok(()),
+                false => Err(blocked),
+            };
+            let transaction = match answered.check(none).await {
+                Ok(transaction) => transaction,
+                Err(blocked) => return Ok(Attempt::Blocked(blocked)),
+            };
+            Ok(Attempt::NeedsJobs(NeedsJobs {
+                transaction,
+                jobs,
+                work_until,
+                limits: self.limits,
+            }))
+        }
+
+        /// One scrape takes one statement and asks for no job.
+        pub(super) async fn scrape(
+            &self,
+            scrape: &Scrape,
+        ) -> Result<Ready<Vec<PgRow>>, PgSaveError> {
+            let Insert {
                 table,
                 rows,
-                source,
-            })?;
-        self.commit(transaction).await
+                mut query,
+            } = scrape.insert();
+            let (transaction, _) = self.begin().await?;
+            let transaction = transaction
+                .fetch_all(query.build().persistent(false))
+                .await
+                .map_err(|source| PgSaveError::Insert {
+                    table,
+                    rows,
+                    source,
+                })?;
+            Ok(Ready {
+                transaction,
+                within: self.limits.answer,
+            })
+        }
+    }
+
+    fn in_time(work_until: Instant, work: Duration) -> Result<(), PgSaveError> {
+        match Instant::now() < work_until {
+            true => Ok(()),
+            false => Err(PgSaveError::TooLong(work)),
+        }
+    }
+
+    impl NeedsJobs<'_> {
+        pub(super) async fn enqueue(self) -> Result<Ready<()>, PgSaveError> {
+            let Self {
+                transaction,
+                jobs,
+                work_until,
+                limits,
+            } = self;
+            in_time(work_until, limits.work)?;
+            let jobs = ensure_jobs_statement(jobs).map_err(PgSaveError::InvalidJob)?;
+            let transaction = transaction.execute(jobs).await.map_err(PgSaveError::Jobs)?;
+            Ok(Ready {
+                transaction,
+                within: limits.answer,
+            })
+        }
+    }
+
+    impl<T> Ready<T> {
+        pub(super) async fn commit(self) -> Result<T, PgSaveError> {
+            let Self {
+                transaction,
+                within,
+            } = self;
+            let committed = transaction.within(within).commit().await;
+            committed.map_err(|source| PgSaveError::Commit { within, source })
+        }
     }
 }
 

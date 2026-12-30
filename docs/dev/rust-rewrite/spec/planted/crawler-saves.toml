@@ -346,15 +346,7 @@ caught_by = [
 name = "the answer to the COMMIT is thrown away"
 file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
 edits = [
-  { old = """
-.map_err(PgSaveError::Jobs)?;
-        self.commit(transaction).await?;
-        Ok(Tried::Saved)
-""", new = """
-.map_err(PgSaveError::Jobs)?;
-        let _ = self.commit(transaction).await;
-        Ok(Tried::Saved)
-""" },
+  { old = "ready.commit().await?;", new = "let _ = ready.commit().await;" },
 ]
 caught_by = [
   { program = "save_pg", test = "cases::a_commit_without_a_reply_costs_nothing", message = "left: Ended right: Rests" },
@@ -364,15 +356,7 @@ caught_by = [
 name = "a batch is rolled back and counts as saved"
 file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
 edits = [
-  { old = """
-.map_err(PgSaveError::Jobs)?;
-        self.commit(transaction).await?;
-        Ok(Tried::Saved)
-""", new = """
-.map_err(PgSaveError::Jobs)?;
-        drop(transaction);
-        Ok(Tried::Saved)
-""" },
+  { old = "ready.commit().await?;", new = "drop(ready);" },
 ]
 caught_by = [
   { program = "save_pg", test = "cases::a_job_that_waits_is_enough", message = "left: Ended right: Commits" },
@@ -498,18 +482,19 @@ name = "a job that is there already counts as the fault of the batch"
 file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
 edits = [
   { old = """
-        let jobs = ensure_jobs_statement(jobs).map_err(PgSaveError::InvalidJob)?;
-        transaction = transaction.execute(jobs).await.map_err(PgSaveError::Jobs)?;
+            let jobs = ensure_jobs_statement(jobs).map_err(PgSaveError::InvalidJob)?;
+            let transaction = transaction.execute(jobs).await.map_err(PgSaveError::Jobs)?;
 """, new = '''
-        for job in jobs {
-            let insert = sqlx::query(
-                "INSERT INTO queue_jobs (fingerprint, queue, status, payload, retries, max_retries, \
-                   run_after, archival_duration, created_at, priority) \
-                 VALUES ($1, $2, 'pending', $3::jsonb, 0, 2, now(), '168:00:00', now(), 0)",
-            );
-            let insert = insert.bind(&job.fingerprint).bind(&job.queue).bind(&job.payload);
-            transaction = transaction.execute(insert).await.map_err(PgSaveError::Jobs)?;
-        }
+            let mut transaction = transaction;
+            for job in jobs {
+                let insert = sqlx::query(
+                    "INSERT INTO queue_jobs (fingerprint, queue, status, payload, retries, max_retries, \
+                       run_after, archival_duration, created_at, priority) \
+                     VALUES ($1, $2, 'pending', $3::jsonb, 0, 2, now(), '168:00:00', now(), 0)",
+                );
+                let insert = insert.bind(&job.fingerprint).bind(&job.queue).bind(&job.payload);
+                transaction = transaction.execute(insert).await.map_err(PgSaveError::Jobs)?;
+            }
 ''' },
 ]
 caught_by = [
@@ -522,19 +507,20 @@ name = "a job that may have read the torrents before is enough"
 file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
 edits = [
   { old = """
-        let jobs = ensure_jobs_statement(jobs).map_err(PgSaveError::InvalidJob)?;
-        transaction = transaction.execute(jobs).await.map_err(PgSaveError::Jobs)?;
+            let jobs = ensure_jobs_statement(jobs).map_err(PgSaveError::InvalidJob)?;
+            let transaction = transaction.execute(jobs).await.map_err(PgSaveError::Jobs)?;
 """, new = '''
-        for job in jobs {
-            let insert = sqlx::query(
-                "INSERT INTO queue_jobs (fingerprint, queue, status, payload, retries, max_retries, \
-                   run_after, archival_duration, created_at, priority) \
-                 VALUES ($1, $2, 'pending', $3::jsonb, 0, 2, now(), '168:00:00', now(), 0) \
-                 ON CONFLICT (fingerprint) WHERE status IN ('pending', 'retry') DO NOTHING",
-            );
-            let insert = insert.bind(&job.fingerprint).bind(&job.queue).bind(&job.payload);
-            transaction = transaction.execute(insert).await.map_err(PgSaveError::Jobs)?;
-        }
+            let mut transaction = transaction;
+            for job in jobs {
+                let insert = sqlx::query(
+                    "INSERT INTO queue_jobs (fingerprint, queue, status, payload, retries, max_retries, \
+                       run_after, archival_duration, created_at, priority) \
+                     VALUES ($1, $2, 'pending', $3::jsonb, 0, 2, now(), '168:00:00', now(), 0) \
+                     ON CONFLICT (fingerprint) WHERE status IN ('pending', 'retry') DO NOTHING",
+                );
+                let insert = insert.bind(&job.fingerprint).bind(&job.queue).bind(&job.payload);
+                transaction = transaction.execute(insert).await.map_err(PgSaveError::Jobs)?;
+            }
 ''' },
 ]
 caught_by = [
@@ -567,17 +553,11 @@ name = "the jobs get a transaction of their own after the batch"
 file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
 edits = [
   { old = """
-        let jobs = ensure_jobs_statement(jobs).map_err(PgSaveError::InvalidJob)?;
-        transaction = transaction.execute(jobs).await.map_err(PgSaveError::Jobs)?;
-        self.commit(transaction).await?;
-        Ok(Tried::Saved)
+            Ok(Attempt::NeedsJobs(NeedsJobs {
 """, new = """
-        self.commit(transaction).await?;
-        let jobs = ensure_jobs_statement(jobs).map_err(PgSaveError::InvalidJob)?;
-        let second = BoundedTransaction::begin(&self.pool, Instant::now() + work).await.map_err(PgSaveError::Begin)?;
-        let second = second.execute(jobs).await.map_err(PgSaveError::Jobs)?;
-        self.commit(second).await?;
-        Ok(Tried::Saved)
+            Ready { transaction, within: self.limits.answer }.commit().await?;
+            let transaction = BoundedTransaction::begin(&self.pool, Instant::now() + work).await.map_err(PgSaveError::Begin)?;
+            Ok(Attempt::NeedsJobs(NeedsJobs {
 """ },
 ]
 caught_by = [
