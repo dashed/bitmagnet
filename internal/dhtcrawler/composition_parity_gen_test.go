@@ -29,7 +29,7 @@ var updateDHTCrawlerCompositionParity = flag.Bool(
 	"rewrite the Rust DHT crawler composition source fixture",
 )
 
-const crawlerCompositionFixtureSHA256 = "673d5453173de11151445339bade7fec87d1d666a9cc2340cc239c64d586dc93"
+const crawlerCompositionFixtureSHA256 = "90381f27d43d505bba6d931acb9b7024182c665f8601ae812ee624d2ac950223"
 
 const crawlerCompositionFixtureID = "production_construction_and_lifecycle_source_contract"
 
@@ -478,9 +478,9 @@ func crawlerCompositionPrerequisiteDigests(t *testing.T) map[string]string {
 		"testdata/parity/dht/dht_crawler_info_hash_triage.jsonl":  "367bd16dbbcc5c2021446bc1246dad5b997e2ae587e1cab28652422a68d10995",
 		"testdata/parity/dht/dht_crawler_get_peers.jsonl":         "463425e58f80c5e6c5e93a2afb99d61f010565f22b8b0f86766b440ffe589464",
 		"testdata/parity/dht/dht_crawler_scrape.jsonl":            "6f0cb31dc46acb3b47d50c0d751e1a29bf9bc4d07435c9547a021c7f10d99029",
-		"testdata/parity/dht/dht_crawler_request_meta_info.jsonl": "7874782c5d717109f45df756843dc9b330c18fa3bf88a74d5cf78f6f853de793",
-		"testdata/parity/dht/dht_crawler_persist_sources.jsonl":   "ca4b89cfa7737c5875b3ed41f6eb9c694be1e31ad859e8330255e9158362d9db",
-		"testdata/parity/dht/dht_crawler_persist_torrents.jsonl":  "c1c3725cf9c0633a6a20edc3496eaacfdd5b65a5e4a565b9253dabc8c9bf7100",
+		"testdata/parity/dht/dht_crawler_request_meta_info.jsonl": "5e866327b5ae7d2b6f76e4437ad9a68f255a5def45ca61b5a12a6bc614987bc5",
+		"testdata/parity/dht/dht_crawler_persist_sources.jsonl":   "e71b2463af310a0d22b9a89039e8ddc0bb1942cc32abc4e5c8a1b37f92775d1d",
+		"testdata/parity/dht/dht_crawler_persist_torrents.jsonl":  "0e2dc423782a6b3a84989be8a671e294f2d4f9dc269d8a29143d89f3c0bed8f6",
 		"testdata/parity/dht/metainfo_requester.jsonl":            "75bf2bd14f4fa76b83919bbe24fbdb41246efa2ccde7d55cec863f68bd4d0720",
 		"testdata/parity/dht/keyed_limiter.jsonl":                 "c6f143b898bbf64e6152879f888c088b7fe9f657af2241562f19fe3c3598cf61",
 		"testdata/parity/dht/dht_info_hash_block_filter.jsonl":    "a03a3f1edff65fd6089b18029cff4236e439be5c7459b101b2b214bd1a95f2e7",

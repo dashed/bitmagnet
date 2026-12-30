@@ -20,6 +20,8 @@ NULL, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP \
 FROM unnest(";
 // `FOR KEY SHARE` locks each torrent against a deletion, and waits for one that has begun. `ORDER BY` has
 // PostgreSQL look for all of them before it writes the first row, and then write in this order.
+// A scrape supplies counts, never a publication date. Keep the date an import supplied,
+// except for Go's zero time on DHT sources from before 0.8.
 const UPSERT_SUFFIX: &str = "\
 ) AS incoming(info_hash, seeders, leechers) \
 WHERE EXISTS (SELECT FROM torrents WHERE torrents.info_hash = incoming.info_hash FOR KEY SHARE) \
@@ -27,7 +29,7 @@ ORDER BY incoming.info_hash \
 ON CONFLICT (info_hash, source) DO UPDATE SET \
 seeders = EXCLUDED.seeders, \
 leechers = EXCLUDED.leechers, \
-published_at = EXCLUDED.published_at, \
+published_at = NULLIF(torrents_torrent_sources.published_at, TIMESTAMPTZ '0001-01-01 00:00:00+00'), \
 updated_at = EXCLUDED.updated_at, \
 seen_count = torrents_torrent_sources.seen_count + 1 \
 RETURNING info_hash";
@@ -224,7 +226,7 @@ mod tests {
         assert_eq!(<Vec<i32> as Type<Postgres>>::type_info().name(), "INT4[]");
         assert_eq!(
             sql,
-            "INSERT INTO torrents_torrent_sources (source, info_hash, seeders, leechers, published_at, seen_count, created_at, updated_at) SELECT 'dht', incoming.info_hash, incoming.seeders, incoming.leechers, NULL, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM unnest($1::bytea[], $2::integer[], $3::integer[]) AS incoming(info_hash, seeders, leechers) WHERE EXISTS (SELECT FROM torrents WHERE torrents.info_hash = incoming.info_hash FOR KEY SHARE) ORDER BY incoming.info_hash ON CONFLICT (info_hash, source) DO UPDATE SET seeders = EXCLUDED.seeders, leechers = EXCLUDED.leechers, published_at = EXCLUDED.published_at, updated_at = EXCLUDED.updated_at, seen_count = torrents_torrent_sources.seen_count + 1 RETURNING info_hash"
+            "INSERT INTO torrents_torrent_sources (source, info_hash, seeders, leechers, published_at, seen_count, created_at, updated_at) SELECT 'dht', incoming.info_hash, incoming.seeders, incoming.leechers, NULL, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM unnest($1::bytea[], $2::integer[], $3::integer[]) AS incoming(info_hash, seeders, leechers) WHERE EXISTS (SELECT FROM torrents WHERE torrents.info_hash = incoming.info_hash FOR KEY SHARE) ORDER BY incoming.info_hash ON CONFLICT (info_hash, source) DO UPDATE SET seeders = EXCLUDED.seeders, leechers = EXCLUDED.leechers, published_at = NULLIF(torrents_torrent_sources.published_at, TIMESTAMPTZ '0001-01-01 00:00:00+00'), updated_at = EXCLUDED.updated_at, seen_count = torrents_torrent_sources.seen_count + 1 RETURNING info_hash"
         );
         let updates = sql.split_once("DO UPDATE SET").unwrap().1;
         assert!(!updates.contains("created_at ="));

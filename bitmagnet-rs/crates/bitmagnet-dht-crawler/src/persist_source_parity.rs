@@ -28,7 +28,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_persist_sources.jsonl"
 ));
-const FIXTURE_SHA256: &str = "ca4b89cfa7737c5875b3ed41f6eb9c694be1e31ad859e8330255e9158362d9db";
+const FIXTURE_SHA256: &str = "e71b2463af310a0d22b9a89039e8ddc0bb1942cc32abc4e5c8a1b37f92775d1d";
 
 const FIXTURE_IDS: [&str; 4] = [
     "production_source_factory_batcher_lifecycle_model_sql_and_schema_contract",
@@ -143,7 +143,7 @@ const NORMALIZED_AST: [(&str, &str); 16] = [
     ),
     (
         "persist.persistScrapedTorrentSources",
-        "e3b5338f2bd11789760caa263f1880535165ce58649bce0ef364941c04454097",
+        "a5a3fc365ce6230c91734cf7f1586b4ab36676a5ef6fb52925797eec6f511aef",
     ),
     (
         "persist.runPersistSources",
@@ -194,7 +194,7 @@ const GO_SOURCES: [(&str, &[u8], &str); 16] = [
     (
         "internal/dhtcrawler/persist.go",
         include_bytes!("../../../../internal/dhtcrawler/persist.go"),
-        "a606d54c325589221fdd3c3ce913e916206fca6bcc15c0869aa935a3dd211a64",
+        "0e4bace8b49d8a865804ccc7b00836173b5b78abda33140c15d3287af159035a",
     ),
     (
         "internal/dhtcrawler/scrape.go",
@@ -654,7 +654,7 @@ fn assert_source_contract(source: &Source) {
             first_exec_error_stops_chunks: true,
             earlier_chunks_can_remain_committed: true,
             retry_or_requeue: false,
-            one_row_sql: "INSERT INTO torrents_torrent_sources (source, info_hash, seeders, leechers, published_at, seen_count, created_at, updated_at) SELECT v.source, decode(v.info_hash, 'hex'), v.seeders, v.leechers, v.published_at, v.seen_count, v.created_at, v.updated_at FROM (VALUES (?,?,?::integer,?::integer,?::timestamptz,?::integer,?::timestamptz,?::timestamptz)) AS v(source, info_hash, seeders, leechers, published_at, seen_count, created_at, updated_at) WHERE EXISTS (SELECT 1 FROM torrents t WHERE t.info_hash = decode(v.info_hash, 'hex')) ON CONFLICT (info_hash, source) DO UPDATE SET seeders = excluded.seeders, leechers = excluded.leechers, published_at = excluded.published_at, updated_at = excluded.updated_at, seen_count = torrents_torrent_sources.seen_count + 1".to_owned(),
+            one_row_sql: "INSERT INTO torrents_torrent_sources (source, info_hash, seeders, leechers, published_at, seen_count, created_at, updated_at) SELECT v.source, decode(v.info_hash, 'hex'), v.seeders, v.leechers, v.published_at, v.seen_count, v.created_at, v.updated_at FROM (VALUES (?,?,?::integer,?::integer,?::timestamptz,?::integer,?::timestamptz,?::timestamptz)) AS v(source, info_hash, seeders, leechers, published_at, seen_count, created_at, updated_at) WHERE EXISTS (SELECT 1 FROM torrents t WHERE t.info_hash = decode(v.info_hash, 'hex')) ON CONFLICT (info_hash, source) DO UPDATE SET seeders = excluded.seeders, leechers = excluded.leechers, published_at = NULLIF(torrents_torrent_sources.published_at, TIMESTAMPTZ '0001-01-01 00:00:00+00'), updated_at = excluded.updated_at, seen_count = torrents_torrent_sources.seen_count + 1".to_owned(),
         }
     );
     assert_eq!(

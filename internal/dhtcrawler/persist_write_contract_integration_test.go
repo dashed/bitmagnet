@@ -170,4 +170,29 @@ func TestPersistScrapedTorrentSourcesSeenCount(t *testing.T) {
 		Where("info_hash = ?", missingHash[:]).
 		Count(&missingCount).Error)
 	assert.Zero(t, missingCount)
+
+	// Scrapes refresh counts. Keep imported dates, clearing only pre-0.8 zero times.
+	dates := []time.Time{
+		time.Date(2025, 5, 4, 3, 2, 1, 123456000, time.UTC),
+		{},
+		time.Time{}.Add(time.Microsecond),
+	}
+	seen := got.SeenCount
+	for _, date := range dates {
+		var stored time.Time
+		require.NoError(t, db.Raw(`UPDATE torrents_torrent_sources SET published_at = ?
+			WHERE info_hash = ? AND source = 'dht' RETURNING published_at`, date, infoHash[:]).Row().Scan(&stored))
+		require.True(t, date.Equal(stored))
+
+		require.NoError(t, persistScrapedTorrentSources(context.Background(), q, []*model.TorrentsTorrentSource{source}))
+
+		var refreshed model.TorrentsTorrentSource
+		require.NoError(t, db.Where("info_hash = ? AND source = ?", infoHash[:], "dht").First(&refreshed).Error)
+		seen++
+		assert.Equal(t, seen, refreshed.SeenCount)
+		assert.Equal(t, !date.IsZero(), refreshed.PublishedAt.Valid, "date %s", date)
+		if !date.IsZero() {
+			assert.True(t, date.Equal(refreshed.PublishedAt.Time), "date %s", date)
+		}
+	}
 }

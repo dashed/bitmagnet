@@ -33,7 +33,7 @@ var updateDHTCrawlerPersistSourcesParity = flag.Bool(
 	"rewrite the DHT crawler persist-sources parity fixture",
 )
 
-const crawlerPersistSourcesFixtureSHA256 = "ca4b89cfa7737c5875b3ed41f6eb9c694be1e31ad859e8330255e9158362d9db"
+const crawlerPersistSourcesFixtureSHA256 = "e71b2463af310a0d22b9a89039e8ddc0bb1942cc32abc4e5c8a1b37f92775d1d"
 
 var crawlerPersistSourcesFixtureIDs = [...]string{
 	"production_source_factory_batcher_lifecycle_model_sql_and_schema_contract",
@@ -56,7 +56,7 @@ var crawlerPersistSourcesExpectedNormalizedASTSHA256 = map[string]string{
 	"model.NewNullUint":                    "bba8e9dedb19e3e33c3dfed0ad327aa9e11892eaa6a08f3495b31062dfcff33f",
 	"model.TorrentsTorrentSource":          "f71036cb64dfaa18994e0caa7fe63e394a93e3f29cf00312ce7f7d2e2cf358e5",
 	"persist.createTorrentSourceModel":     "288ba786fbb6da0578c1164de0bba17bc5376e387996e3b02c54bdb2774f79f7",
-	"persist.persistScrapedTorrentSources": "e3b5338f2bd11789760caa263f1880535165ce58649bce0ef364941c04454097",
+	"persist.persistScrapedTorrentSources": "a5a3fc365ce6230c91734cf7f1586b4ab36676a5ef6fb52925797eec6f511aef",
 	"persist.runPersistSources":            "07ad92a09673d00523cc463c4c6b3cf6f31881c3ed279e0d77e3ce2c0659dc6a",
 	"protocol.ID.String":                   "c8e7761bfacaedb901406cffb17a1816adbc162e174f19a5678e20817f339126",
 }
@@ -593,7 +593,7 @@ func crawlerPersistSourcesOneRowSQL() string {
 		") AS v(source, info_hash, seeders, leechers, published_at, seen_count, created_at, updated_at) " +
 		"WHERE EXISTS (SELECT 1 FROM torrents t WHERE t.info_hash = decode(v.info_hash, 'hex')) " +
 		"ON CONFLICT (info_hash, source) DO UPDATE SET " +
-		"seeders = excluded.seeders, leechers = excluded.leechers, published_at = excluded.published_at, " +
+		"seeders = excluded.seeders, leechers = excluded.leechers, published_at = NULLIF(torrents_torrent_sources.published_at, TIMESTAMPTZ '0001-01-01 00:00:00+00'), " +
 		"updated_at = excluded.updated_at, seen_count = torrents_torrent_sources.seen_count + 1"
 }
 

@@ -596,9 +596,9 @@ func persistScrapedTorrentSources(
 		_, _ = b.WriteString("ON CONFLICT (info_hash, source) DO UPDATE SET " +
 			"seeders = excluded.seeders, " +
 			"leechers = excluded.leechers, " +
-			// sets to null, fixes torrents indexed before 0.8.0 with published_at
-			// 0001-01-01 00:00:00+00:
-			"published_at = excluded.published_at, " +
+			// A scrape supplies counts. Keep an imported date, clearing only Go's zero
+			// time on DHT sources from before 0.8.
+			"published_at = NULLIF(torrents_torrent_sources.published_at, TIMESTAMPTZ '0001-01-01 00:00:00+00'), " +
 			"updated_at = excluded.updated_at, " +
 			"seen_count = torrents_torrent_sources.seen_count + 1")
 

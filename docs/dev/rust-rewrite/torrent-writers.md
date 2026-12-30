@@ -19,7 +19,8 @@ These are all that there are. Each has a reason, or an end.
 
 | Who | What it changes | What follows | Until when |
 | --- | --- | --- | --- |
-| The scrape, in both crawlers | seeders, leechers, `published_at` in `torrents_torrent_sources` | A content row shows the counts of its last processing. The built-in workflow doesn't look at them. A workflow of one's own can, and then decides with old counts until the torrent is processed again | On purpose: each scrape would add a job |
+| The scrape, in both crawlers | Seeders and leechers | Content shows the counts from its last processing. The built-in workflow ignores them. A custom workflow can use stale counts until the next processing | On purpose. Each scrape would otherwise add a job |
+| The scrape, in both crawlers | Clears only the old Go zero time from `torrents_torrent_sources.published_at` | Both zero and a missing date use the source's creation time. Other dates survive the scrape | As long as sources from before 0.8 remain |
 | Go's blob migration | `files_data` and `file_extensions`, from `torrent_files` | A torrent whose list was only in `torrent_files` keeps the content that it got without its files | Go's app is gone. `reprocess` does it by hand |
 | Go's `extfix` | the extensions inside `files_data` | A torrent keeps the content that it got without them | Go's app is gone. `reprocess` does it by hand |
 | Go's live check of the blob migration | takes `files_data` away if it doesn't fit to `torrent_files`, for the migration to write it again. Only with the repair switched on | A job right then would see a torrent without files, so it would be wrong. The migration that follows doesn't ask for one either, see above | Go's app is gone |

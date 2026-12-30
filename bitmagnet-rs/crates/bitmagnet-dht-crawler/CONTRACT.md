@@ -82,14 +82,14 @@ The owned scrape-worker checkpoint is
 checkpoint is `6f45f7b6eeb29b0c3d41c327246d9a27df0f5ac5`.
 The frozen Go request-metainfo oracle checkpoint is
 `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`, and its fixture SHA-256 is
-`89e490e0939cd6750be735590cd47a2eb796ba031677e3f873845a942f8a3edf`.
+`03ce2ab0da2b0f9ba1173b8ba52481a903265ca6862f957b40490cf67a9e4ec5`.
 The executable Go peer-wire requester oracle checkpoint is
 `7fa9c4ad6da0aa2188b185a0f02c2501b73facee`, and
 `testdata/parity/dht/metainfo_requester.jsonl` has SHA-256
 `759df1c66a6501a09f8e3bda9879ecbe7c2a88cfa9d7e2d077bc263d640a51ff`.
 The frozen Go source-persistence oracle checkpoint is
 `445385c62be25e221dfb8b8f3efe9a25abd0b364`, and its fixture SHA-256 is
-`ca4b89cfa7737c5875b3ed41f6eb9c694be1e31ad859e8330255e9158362d9db`.
+`01acacdc5ccc425bda88e87643328101499af3873f3a52c7eef2f46a92697bd9`.
 Its recorded contract checkpoint is
 `ad4b62c4d699fb6cd601f69fe289d00c2574f2da`. The owned source-persistence
 worker checkpoint is `600e8e7e4eeff4c8427130c8bd1f1566834ad883`, and its strict
@@ -660,7 +660,7 @@ state.
 
 The strict consumer pins
 `testdata/parity/dht/dht_crawler_persist_sources.jsonl` at SHA-256
-`ca4b89cfa7737c5875b3ed41f6eb9c694be1e31ad859e8330255e9158362d9db`,
+`e71b2463af310a0d22b9a89039e8ddc0bb1942cc32abc4e5c8a1b37f92775d1d`,
 requires exactly four LF-terminated rows in order, and recursively denies
 unknown fields across all twenty fixture schema shapes. Its execution
 partition is one `SOURCE_ONLY` row, two `RUNTIME_EXACT` rows, and one
@@ -693,9 +693,12 @@ leechers. `published_at` is literal `NULL`, initial `seen_count` is literal
 one, and both timestamps are PostgreSQL's `CURRENT_TIMESTAMP`, where Go sends its
 own time. Go writes 100 rows with each statement.
 
-Conflict target `(info_hash, source)` updates `seeders`, `leechers`,
-`published_at`, and `updated_at`, increments the existing `seen_count` by one, and
-leaves `created_at` and `import_id` unchanged.
+On conflict with `(info_hash, source)`, both crawlers update `seeders`,
+`leechers` and `updated_at`, add one to `seen_count` and keep `created_at` and
+`import_id`. A scrape supplies no publication date. Both keep the stored date,
+clearing only Go's zero time (`0001-01-01 00:00:00+00`) left by versions before
+0.8. Both zero and a missing date use the source's creation time in processing.
+A scrape requests no job.
 
 **A torrent that isn't in the database costs only its own source.** The statement
 locks each torrent (`FOR KEY SHARE`), and returns those whose sources it has
@@ -1795,7 +1798,7 @@ the oracle checkpoint.
 Go oracle checkpoint `445385c62be25e221dfb8b8f3efe9a25abd0b364`
 generated `testdata/parity/dht/dht_crawler_persist_sources.jsonl` with
 SHA-256
-`ca4b89cfa7737c5875b3ed41f6eb9c694be1e31ad859e8330255e9158362d9db`.
+`01acacdc5ccc425bda88e87643328101499af3873f3a52c7eef2f46a92697bd9`.
 It contains exactly four ordered, recursively strict-ready rows:
 
 1. `production_source_factory_batcher_lifecycle_model_sql_and_schema_contract`
@@ -1853,9 +1856,11 @@ inserted, updated, or committed.
 The repository source contract chunks prepared models at exactly 100 with eight
 arguments per row and one `time.Now()` value per invocation. It has no explicit
 transaction. Its `WHERE EXISTS` silently skips hashes without a parent torrent.
-Conflict target `(info_hash, source)` replaces `seeders`, `leechers`,
-`published_at`, and `updated_at`, preserves `created_at` and `import_id`, and
-increments existing `seen_count` by exactly one. The first failed `Exec` stops
+At that checkpoint the conflict update replaced `published_at` with NULL.
+The current Go fixture pins the new assignment that clears only the old zero
+time. Its runtime rows are unchanged. Both versions replace `seeders`,
+`leechers` and `updated_at`, preserve `created_at` and `import_id`, and add
+one to `seen_count`. The first failed `Exec` stops
 later chunks without retry or requeue; earlier chunks can already have
 committed. The pinned schema keeps primary key `(source, info_hash)`, nullable
 integer seeders and leechers, nullable import and publication fields, nonnull
@@ -1894,7 +1899,7 @@ documented above. They do not retroactively execute Go `runPersistSources`.
 Go oracle checkpoint `2f1f7c7292b749b8ef8af3aae6bf1214d2d26651`
 generated `testdata/parity/dht/dht_crawler_request_meta_info.jsonl` with
 SHA-256
-`89e490e0939cd6750be735590cd47a2eb796ba031677e3f873845a942f8a3edf`.
+`03ce2ab0da2b0f9ba1173b8ba52481a903265ca6862f957b40490cf67a9e4ec5`.
 It contains exactly eight ordered rows:
 
 1. `production_source_factory_and_lifecycle_contract` (`SOURCE_ONLY`) pins the
