@@ -759,18 +759,18 @@ A stage has one loop. It asks `turn` for `next` and the deadline guard together.
 books between turns. `Office.Goes` in `Loop.lean` describes these histories. The theorems hold for every such history,
 for any positive limit and size of a batch:
 
-| Promise                                                                                                                      | Theorem                            |
-| ---------------------------------------------------------------------------------------------------------------------------- | ---------------------------------- |
-| 4. `next` always has an answer, and the books agree to the call that belongs to it.                                          | `nothing_panics`                   |
-| 5. Until the stage ends, the loop can go on at once, or it waits for something that is still to come.                        | `it_is_never_stuck`                |
-| 5. While it waits, it hears of all that can happen. It takes items exactly while a place is free, or after its end.          | `it_waits_for_all_that_can_happen` |
-| 5. On each wait the deadline is enabled until first heard. No history admits a second notification.                         | `it_hears_its_deadline_at_most_once` |
-| 5. There is a way to the end from everywhere, without a new item.                                                            | `there_is_a_way_to_the_end`        |
-| 6. For `n` items it needs at most `4 n + 3` turns, whatever the tasks do.                                                    | `it_ends`                          |
-| 6. After the loop hears of a timeout or panic, no batch starts. It allows at most one turn per task and queued item, plus 3. | `it_stops_soon`                    |
-| 7. At the end no batch is at work, all places are free, and each item and each result is in one counter.                     | `nothing_is_left_at_the_end`       |
-| 7. It says truly whether it is done, its time was up or a task has panicked.                                                 | `it_says_how_it_ended`             |
-| 8. No batch has more items than it may have.                                                                                 | `no_batch_is_too_large`            |
+| Promise                                                                                                                      | Theorem                              |
+| ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
+| 4. `next` always has an answer, and the books agree to the call that belongs to it.                                          | `nothing_panics`                     |
+| 5. Until the stage ends, the loop can go on at once, or it waits for something that is still to come.                        | `it_is_never_stuck`                  |
+| 5. While it waits, it hears of all that can happen. It takes items exactly while a place is free, or after its end.          | `it_waits_for_all_that_can_happen`   |
+| 5. On each wait the deadline is enabled until first heard. No history admits a second notification.                          | `it_hears_its_deadline_at_most_once` |
+| 5. There is a way to the end from everywhere, without a new item.                                                            | `there_is_a_way_to_the_end`          |
+| 6. For `n` items it needs at most `4 n + 3` turns, whatever the tasks do.                                                    | `it_ends`                            |
+| 6. After the loop hears of a timeout or panic, no batch starts. It allows at most one turn per task and queued item, plus 3. | `it_stops_soon`                      |
+| 7. At the end no batch is at work, all places are free, and each item and each result is in one counter.                     | `nothing_is_left_at_the_end`         |
+| 7. It says truly whether it is done, its time was up or a task has panicked.                                                 | `it_says_how_it_ended`               |
+| 8. No batch has more items than it may have.                                                                                 | `no_batch_is_too_large`              |
 
 So a stage only stands still if a batch never ends, or if somebody who can send neither sends nor goes. No theorem
 says how long a batch takes.
