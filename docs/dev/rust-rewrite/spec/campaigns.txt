@@ -237,6 +237,12 @@ model crawler_save::driven_with_several_jobs                             ok in o
 model crawler_save::driven_without_faults                                ok in only 1 states
 model crawler_save::whole_crawler                                        ok in only 1 states
 
+model source_commits::source_commits                                      ok in only 35 states
+model source_commits::four_scrapes                                        ok in only 35 states
+model source_commits::bug_guesses_success                                 invariant State::reported
+model source_commits::bug_lost_acknowledgement                            invariant State::reported
+model source_commits::bug_repeated_sighting                               invariant State::counted_once
+
 model import_saves::import_saves                                          ok
 model import_saves::one_importer_with_several_groups                      ok
 model import_saves::one_importer_with_a_large_group                       ok
@@ -1092,6 +1098,14 @@ chart same_torrent/bug_never_finishes                    liveness BothFinish
 chart competing_jobs/both                                     ok
 chart competing_jobs/bug_still_bounded                        liveness BothFinish
 chart competing_jobs/bug_unguarded                            invariant Safe
+
+chart source_commits/four_scrapes                             ok in only 91 states
+chart source_commits/bug_changes_jobs                         invariant Effects
+chart source_commits/bug_denies_timeout                       invariant Reports
+chart source_commits/bug_guesses_success                      invariant Reports
+chart source_commits/bug_never_returns                        liveness Finishes
+chart source_commits/bug_refuses_all                          invariant Reports
+chart source_commits/bug_repeated_sighting                    invariant Effects
 
 chart mixed_writes/both                                       ok in only 11 states
 chart mixed_writes/bug_no_work                                invariant EachChangeHasWork

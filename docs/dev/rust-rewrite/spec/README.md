@@ -28,6 +28,7 @@ fail, which shows that the rule can catch it. A `known_limit_` model reproduces 
 | `ensure_job.spock` | If a transaction changes a torrent and asks for a job, does a job read the change, also if one for the same torrents waits, runs or ends just then? | Yes, with 2 torrents, 2 transactions at a time and 3 in all. See [below](#a-job-for-a-change) |
 | `metadata_admission.spock` | A peer has sent metadata with the right hash. Is the torrent saved, left for another time, or is its hash blocked for good? | It is saved exactly if it keeps the rules, and blocked only if we don't want it. Each peer gets a turn, and one that was busy gets another. See [below](#which-metadata-is-saved) |
 | `crawler_save.spock` | Are the torrents that the crawler takes saved with a job that reads them, whatever happens to the save, and does one that can't be saved cost no other? | Yes, with 2 crawlers and 2 torrents. See [below](#what-the-crawler-saves) |
+| `source_commits.spock` | Can a missing reply make the crawler count a sighting twice? | No, in four successive scrapes of two saved torrents and one absent torrent. See [below](#what-the-crawler-saves) |
 | `torrent_two_names.spock` | A torrent of versions 1 and 2 at once has two info hashes. Is it asked for again once we have it, and does it come back under one of them after somebody has deleted it under the other? | No, neither, since the crawler looks for both hashes. See [below](#a-torrent-with-two-info-hashes) |
 | `blocked_while_saving.spock` | Can a torrent come back that somebody deletes and blocks while a crawler saves it? | Not with the Rust crawler and the Rust deletion. **After a deletion by Go it can.** See [below](#deleted-while-it-is-saved) |
 | `lost_replies.spock` | If a commit of a job fails, or its reply is lost, does each torrent end up written, deleted or named by a job? | Yes, with 3 torrents and up to 3 faults. See [below](#a-commit-whose-reply-is-lost) |
@@ -898,6 +899,25 @@ commit can fail, its reply can get lost, and a crawler can be killed. The rules:
 - No torrent is lost because of another one in its batch.
 - No torrent is given up while PostgreSQL can save nothing.
 - Nothing is saved as long as the question about it has no answer.
+
+Recording peer counts increments a sighting count. Repeating an unanswered scrape could count the
+same sighting twice. In `source_commits.spock` a new scrape can follow an unanswered one. A connection
+can break before the commit reaches PostgreSQL or after the commit takes effect. In both cases the
+worker reports the whole batch as unknown. The same holds if the worker gives up waiting while the
+proxy still has the commit. An acknowledgement accounts for two saved sources and one missing torrent.
+
+`save_pg::sources::a_batch_counts_as_saved_only_if_postgresql_says_so` takes these four paths in one
+order. It compares the worker's counts with the model and reads both rows independently while the
+proxy holds the commit, after each attempt and once more at the end. There is no competing writer.
+
+[SourceCommit.tla](source_commits/SourceCommit.tla) checks one more observation per scrape. When
+the proxy releases a commit, the test waits for PostgreSQL and checks whether the sightings changed.
+On expiry the worker has given up and the proxy still holds the commit. This distinguishes the order
+of events even when the worker reports the same counts. There are four rounds. At each round the
+model allows all four outcomes and requires progress under weak fairness. The test checks that
+Everystate refuses a missing increment after a lost reply and an early release on expiry.
+The two checkers support partial readings. The test requires all the fields for each step and checks
+that the two traces agree on their shared observations.
 
 `as_before` is what Go and Rust did, and loses a batch to an active job. The `bug_` models show why a job
 can't be skipped if one is active, or added after the commit: a job that runs may have read the torrents
