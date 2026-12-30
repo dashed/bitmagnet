@@ -2969,6 +2969,9 @@ harness bitmagnet_dht::inbound::any_message_proofs::arguments_of_any_form_stay_i
 harness bitmagnet_dht::inbound::any_message_proofs::the_entries_of_a_container_end_in_the_message       4 covers
 harness bitmagnet_dht::inbound::any_message_proofs::the_text_of_any_number_stays_in_the_message         2 covers, any_run for pass_over
 
+harness bitmagnet_dht::outbound::proofs::every_ipv4_address_and_port_passes_if_and_only_if_public             4 covers
+harness bitmagnet_dht::outbound::proofs::every_ipv6_address_and_port_passes_only_if_ipv4_mapped_and_allowed   3 covers
+
 harness bitmagnet_dht::rate_limit::rate::proofs::a_bucket_is_as_good_as_none_exactly_if_it_is_full                       2 covers, any_time_to_fill for time_to_fill
 harness bitmagnet_dht::rate_limit::rate::proofs::a_bucket_is_full_as_long_after_its_last_token_as_it_takes_to_fill_one   1 covers, any_time_to_fill for time_to_fill
 harness bitmagnet_dht::rate_limit::rate::proofs::a_bucket_is_kept_less_than_the_longest_wait_and_twice_the_time_to_fill  3 covers, any_time_to_fill for time_to_fill
