@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"net/netip"
 	"testing"
 
+	"github.com/bitmagnet-io/bitmagnet/internal/concurrency"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol"
 	"github.com/bitmagnet-io/bitmagnet/internal/protocol/untrusted"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -64,6 +66,35 @@ func TestHashWithoutRoomIsTakenAgain(t *testing.T) {
 		assert.Equal(t, !test.again, c.ignoreHashes.testAndAdd(hash), test.err)
 		assert.True(t, c.ignoreHashes.testAndAdd(hash), "only once")
 		assert.Empty(t, table.got)
+	}
+}
+
+// A get_peers query that was never sent because the node was busy says nothing about the torrent,
+// so its hash is taken again on the next sample without dropping the node.
+func TestBusyGetPeersHashIsTakenAgain(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		err   error
+		again bool
+		drops bool
+	}{
+		{concurrency.ErrBusy, true, false},
+		{errNoAnswer, false, true},
+	} {
+		c, table := replyCrawler(replies{err: test.err})
+		hash := protocol.ID{8}
+		req := nodeHasPeersForHash{
+			infoHash: hash,
+			node:     netip.MustParseAddrPort("198.51.100.8:6881"),
+		}
+		assert.False(t, c.ignoreHashes.testAndAdd(hash))
+		_, err := c.requestPeersForHash(context.Background(), req)
+		require.ErrorIs(t, err, test.err)
+
+		assert.Equal(t, !test.again, c.ignoreHashes.testAndAdd(hash), test.err)
+		assert.True(t, c.ignoreHashes.testAndAdd(hash), "only once")
+		assert.Equal(t, test.drops, len(table.got) == 1, test.err)
 	}
 }
 
