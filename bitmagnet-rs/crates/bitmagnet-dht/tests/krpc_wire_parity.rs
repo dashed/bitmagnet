@@ -144,3 +144,33 @@ fn syntax_compatibility_boundary_is_explicitly_gated() {
         }
     }
 }
+
+#[test]
+fn every_explicit_port_round_trips() {
+    let case = fixtures()
+        .into_iter()
+        .find(|f| f.id == "announce_peer")
+        .expect("Go announcement");
+    let expected: WireExpected = serde_json::from_value(case.expected).unwrap();
+    let mut message = expected.go_decoded;
+
+    // Keep every byte of the Go example except the value of its explicit port.
+    let wire = hex::decode(expected.wire_hex).unwrap();
+    let field = b"4:porti48879e";
+    let at = wire
+        .windows(field.len())
+        .position(|w| w == field)
+        .expect("port in Go example");
+    let mut bytes = Vec::with_capacity(wire.len());
+    bytes.extend_from_slice(&wire[..at]);
+    for port in 1..=u16::MAX {
+        bytes.truncate(at);
+        bytes.extend_from_slice(format!("4:porti{port}e").as_bytes());
+        bytes.extend_from_slice(&wire[at + field.len()..]);
+        message.args.as_mut().unwrap().port = Some(i64::from(port));
+
+        assert_eq!(message.encode().unwrap(), bytes, "encode port {port}");
+        let got = KrpcMessage::decode_inbound(&bytes).unwrap();
+        assert_eq!(got, message, "decode port {port}");
+    }
+}
