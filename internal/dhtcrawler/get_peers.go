@@ -50,6 +50,10 @@ func (c *crawler) requestPeersForHash(
 ) (infoHashWithPeers, error) {
 	res, err := c.client.GetPeers(ctx, req.node, req.infoHash)
 	if err != nil {
+		if errors.Is(err, concurrency.ErrBusy) && c.ignoreHashes != nil {
+			c.ignoreHashes.takeAgain(req.infoHash)
+		}
+
 		c.dropUnanswered(err, ktable.DropAddr{
 			Addr:   req.node.Addr(),
 			Reason: fmt.Errorf("failed to get peers: %w", err),

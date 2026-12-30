@@ -36,7 +36,7 @@ const FIXTURE_BYTES: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../testdata/parity/dht/dht_crawler_request_meta_info.jsonl"
 ));
-const FIXTURE_SHA256: &str = "5e866327b5ae7d2b6f76e4437ad9a68f255a5def45ca61b5a12a6bc614987bc5";
+const FIXTURE_SHA256: &str = "f7efdcfd95230079dc5ca01d731c9a98324aa9cfb8a9f6ba6933dc0a231a32d3";
 
 const HYBRID_TORRENT: &[u8] = include_bytes!(
     "../../../../internal/protocol/metainfo/testdata/bittorrent-v2-hybrid-test.torrent"
@@ -305,7 +305,7 @@ const PREREQUISITE_FIXTURES: [(&str, &[u8], &str); 4] = [
     (
         "testdata/parity/dht/dht_crawler_get_peers.jsonl",
         include_bytes!("../../../../testdata/parity/dht/dht_crawler_get_peers.jsonl"),
-        "463425e58f80c5e6c5e93a2afb99d61f010565f22b8b0f86766b440ffe589464",
+        "b45962149afb823c9ba8c89080b204cccef9c4b3dad552e1eba5206f719db51e",
     ),
     (
         "testdata/parity/dht/dht_crawler_info_hash_triage.jsonl",

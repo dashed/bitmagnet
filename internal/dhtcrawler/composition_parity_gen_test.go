@@ -29,7 +29,7 @@ var updateDHTCrawlerCompositionParity = flag.Bool(
 	"rewrite the Rust DHT crawler composition source fixture",
 )
 
-const crawlerCompositionFixtureSHA256 = "90381f27d43d505bba6d931acb9b7024182c665f8601ae812ee624d2ac950223"
+const crawlerCompositionFixtureSHA256 = "f115746f64d75a0ff7c43e14bf44843a4cb8f874774b9c6b414b29340b44527f"
 
 const crawlerCompositionFixtureID = "production_construction_and_lifecycle_source_contract"
 
@@ -476,11 +476,11 @@ func crawlerCompositionPrerequisiteDigests(t *testing.T) map[string]string {
 	t.Helper()
 	want := map[string]string{
 		"testdata/parity/dht/dht_crawler_info_hash_triage.jsonl":  "367bd16dbbcc5c2021446bc1246dad5b997e2ae587e1cab28652422a68d10995",
-		"testdata/parity/dht/dht_crawler_get_peers.jsonl":         "463425e58f80c5e6c5e93a2afb99d61f010565f22b8b0f86766b440ffe589464",
-		"testdata/parity/dht/dht_crawler_scrape.jsonl":            "6f0cb31dc46acb3b47d50c0d751e1a29bf9bc4d07435c9547a021c7f10d99029",
-		"testdata/parity/dht/dht_crawler_request_meta_info.jsonl": "5e866327b5ae7d2b6f76e4437ad9a68f255a5def45ca61b5a12a6bc614987bc5",
-		"testdata/parity/dht/dht_crawler_persist_sources.jsonl":   "e71b2463af310a0d22b9a89039e8ddc0bb1942cc32abc4e5c8a1b37f92775d1d",
-		"testdata/parity/dht/dht_crawler_persist_torrents.jsonl":  "0e2dc423782a6b3a84989be8a671e294f2d4f9dc269d8a29143d89f3c0bed8f6",
+		"testdata/parity/dht/dht_crawler_get_peers.jsonl":         "b45962149afb823c9ba8c89080b204cccef9c4b3dad552e1eba5206f719db51e",
+		"testdata/parity/dht/dht_crawler_scrape.jsonl":            "ea6a35df3c02493c1c2a84ae2be2ee66e2e108ae2d3fd332924c57248beb5baa",
+		"testdata/parity/dht/dht_crawler_request_meta_info.jsonl": "f7efdcfd95230079dc5ca01d731c9a98324aa9cfb8a9f6ba6933dc0a231a32d3",
+		"testdata/parity/dht/dht_crawler_persist_sources.jsonl":   "9af1e0de17a8bba67ee76cd14e3ca102270e34d3761b3cf7fab84ae592004d98",
+		"testdata/parity/dht/dht_crawler_persist_torrents.jsonl":  "a9ca64ef4159e898275a2b849f63df2032d8cfaca354298c6392d9042a102611",
 		"testdata/parity/dht/metainfo_requester.jsonl":            "75bf2bd14f4fa76b83919bbe24fbdb41246efa2ccde7d55cec863f68bd4d0720",
 		"testdata/parity/dht/keyed_limiter.jsonl":                 "c6f143b898bbf64e6152879f888c088b7fe9f657af2241562f19fe3c3598cf61",
 		"testdata/parity/dht/dht_info_hash_block_filter.jsonl":    "a03a3f1edff65fd6089b18029cff4236e439be5c7459b101b2b214bd1a95f2e7",

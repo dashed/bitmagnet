@@ -852,19 +852,22 @@ mod tests {
             values,
             nodes: vec![],
         };
-        for (reply, expected) in [
-            (Some(Ok(answer(vec![]))), Some("failed")),
+        for (reply, expected, taken_again) in [
+            (Some(Ok(answer(vec![]))), Some("failed"), false),
             // The next stage says how this one ends.
-            (Some(Ok(answer(vec![ipv4(30)]))), None),
-            (Some(Err("query failed")), Some("no_answer")),
-            // It wasn't asked.
-            (None, None),
+            (Some(Ok(answer(vec![ipv4(30)]))), None, false),
+            (Some(Err("query failed")), Some("no_answer"), false),
+            // It wasn't asked, so a later sample can try the hash again without counting a failure.
+            (None, None, true),
         ] {
             let case = format!("{reply:?}");
             let (input, mut core, _, _, _, _meta_receiver, _discovery_receiver) = core(1, 1);
             let tried = DhtTriedInfoHashes::new(Some(DhtWhichHashesRest::Count));
+            let req = request(7);
+            assert!(tried.goes_on(req.info_hash, req.source_node_addr.ip()));
+            assert!(!tried.goes_on(req.info_hash, req.source_node_addr.ip()));
             core.lookups = Lookups::heard_by(tried.clone());
-            input.send(request(7)).await.unwrap();
+            input.send(req).await.unwrap();
             drop(input);
             if let Some(reply) = reply {
                 core.run_with(
@@ -886,6 +889,15 @@ mod tests {
             let ends: Vec<_> = ends.filter(|(_, count)| *count > 0).collect();
             let expected = expected.map(|end| (["as_before", "0", end], 1));
             assert_eq!(ends, Vec::from_iter(expected), "{case}");
+            assert_eq!(
+                tried.goes_on(req.info_hash, req.source_node_addr.ip()),
+                taken_again,
+                "{case}"
+            );
+            assert!(
+                !tried.goes_on(req.info_hash, req.source_node_addr.ip()),
+                "only once"
+            );
         }
     }
 

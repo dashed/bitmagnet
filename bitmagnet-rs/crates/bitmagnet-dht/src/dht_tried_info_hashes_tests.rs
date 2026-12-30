@@ -132,6 +132,22 @@ async fn one_without_room_has_another_turn_at_once() {
     }
 }
 
+#[tokio::test]
+async fn one_that_was_not_asked_has_another_turn_without_counting_a_failure() {
+    for which in [None, Some(DhtWhichHashesRest::Half)] {
+        let tried = which.map_or_else(|| DhtTriedInfoHashes::new(None), small);
+        let before = tried.counts();
+        for last in [AS_BEFORE, BY_HASH, BY_ADDRESS] {
+            assert!(tried.goes_on(id(last), node(1)));
+            assert!(!tried.goes_on(id(last), node(1)));
+            tried.not_asked(id(last), node(1));
+            assert!(tried.goes_on(id(last), node(1)));
+            assert!(!tried.goes_on(id(last), node(1)));
+        }
+        assert_eq!(tried.counts().lookups, before.lookups);
+    }
+}
+
 /// A timed rest and a stable filter hit are separate reasons to skip a hash.
 #[tokio::test(start_paused = true)]
 async fn a_stable_hit_can_outlast_the_rest() {

@@ -40,8 +40,12 @@ impl Lookups {
             // The crawler stops, so that says nothing of the hash either.
             Rest::GivenUp => None,
         };
-        if let (Some(tried), Some(end)) = (&self.0, end) {
-            tried.ended(info_hash, sender, end);
+        if let Some(tried) = &self.0 {
+            if let Some(end) = end {
+                tried.ended(info_hash, sender, end);
+            } else if matches!(rest, Rest::Leave(_)) {
+                tried.not_asked(info_hash, sender);
+            }
         }
     }
 }

@@ -133,6 +133,18 @@ impl DhtTriedInfoHashes {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Nobody was asked for this hash, so the bloom filter forgets it without counting a failure.
+    pub fn not_asked(&self, info_hash: Id20, sender: IpAddr) {
+        let Some(resting) = &self.resting else {
+            self.lately.take_again(info_hash);
+            return;
+        };
+        match resting.key(info_hash, sender).group {
+            Group::AsBefore => self.lately.take_again(info_hash),
+            Group::ByHash | Group::ByAddress => resting.lately.take_again(info_hash),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn which_for_test(&self) -> Option<DhtWhichHashesRest> {
         self.resting.as_ref().map(|resting| resting.which)
