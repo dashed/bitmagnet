@@ -164,6 +164,11 @@ impl DhtGetPeersWorkerStatsHandle {
         self.items.places()
     }
 
+    #[cfg(test)]
+    pub(super) fn item_counts(&self) -> bitmagnet_stage_ledger::Counts {
+        *self.items.counts()
+    }
+
     /// The exits in the stage's own books, independent of the query and answer counters.
     #[cfg(test)]
     pub(super) fn endings(&self) -> (u64, u64, u64) {

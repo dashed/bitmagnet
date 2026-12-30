@@ -170,7 +170,6 @@ fn case(g: &mut Source) -> Case {
             Trouble::LosesReply,
         ])),
         scaling_factor: SCALING_FACTOR,
-        read_after_exit: false,
     }
 }
 
@@ -335,12 +334,22 @@ fn judge(cases: &[Case]) -> Result<Seen, Refusal> {
     let outcomes = run::crawl(cases);
     let mut wrong = Vec::new();
     let mut met_by = Program::BOTH.map(|program| (program, BTreeSet::new()));
-    for (case, outcomes) in cases.iter().zip(&outcomes) {
-        for ((_, kinds), outcome) in met_by.iter_mut().zip(outcomes) {
+    for (index, (case, outcomes)) in cases.iter().zip(&outcomes).enumerate() {
+        let position = index + 1;
+        for ((program, kinds), outcome) in met_by.iter_mut().zip(outcomes) {
+            for number in 0..case.world.torrents.len() {
+                if run::wanted(&case.world, number) == run::Wanted::Saved {
+                    let trace = outcome.trace(number);
+                    println!("world {position} {program:?} torrent {number} {trace}");
+                }
+            }
             kinds.extend(met(case, outcome));
         }
         if let Err(why) = run::compare(case, outcomes) {
-            wrong.push(Refusal::from_message(why).with(format!("in {case:?}")));
+            wrong.push(
+                Refusal::from_message(why)
+                    .with(format!("world {position} of {}: {case:?}", cases.len())),
+            );
         }
     }
     Refusal::of(wrong)?;

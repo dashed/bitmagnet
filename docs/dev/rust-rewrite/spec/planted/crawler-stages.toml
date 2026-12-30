@@ -330,6 +330,16 @@ caught_by = [
 ]
 
 [[bugs]]
+name = "a question that panics counts as a voluntary stop"
+file = "crates/bitmagnet-dht-crawler/src/stage/books.rs"
+edits = [
+  { old = "            Ending::Panicked\n", new = "            Ending::GaveUp\n" },
+]
+caught_by = [
+  { program = "crawler", test = "pipeline_supervisor::crawler_stages_drive::question_end::one_active_question_has_one_ending", message = "the running question ended Panicked left: (0, 1, 0) right: (0, 0, 1)" },
+]
+
+[[bugs]]
 name = "a dropped side effect counts as given up"
 file = "crates/bitmagnet-stage-ledger/src/lib.rs"
 edits = [
@@ -440,6 +450,16 @@ edits = [
 ]
 caught_by = [
   { program = "crawler", test = "pipeline_supervisor::tests::concurrent_start_and_external_staged_drain_are_exact", message = "assertion failed: exit.is_clean_external_shutdown()" },
+]
+
+[[bugs]]
+name = "an interrupted scrape looks like an empty input"
+file = "crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs"
+edits = [
+  { old = "let abnormal = !matches!(&result, Ok(DhtScrapeWorkerExit::InputClosed));", new = "let abnormal = result.is_err();" },
+]
+caught_by = [
+  { program = "crawler", test = "pipeline_supervisor::child_exits::every_stage_keeps_its_own_exit", message = "wrong join for Scrape Shutdown(0) left: Ended { part: Stage(Scrape), badly: false } right: Ended { part: Stage(Scrape), badly: true }" },
 ]
 
 [[bugs]]
