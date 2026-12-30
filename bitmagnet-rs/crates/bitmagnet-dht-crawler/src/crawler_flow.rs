@@ -268,6 +268,26 @@ fn sources(events: &[SourceEvent], crawler: &Crawler) -> Result<(), Refusal> {
             format!("{replies} replies, {submitted} submitted, {dropped} dropped"),
         ));
     }
+    // The test desk admits every question. lookup_ends already checked
+    // queries_failed against the silent nodes. An empty list is a reply.
+    let peers = stats.get_peers;
+    let empty = events
+        .iter()
+        .filter(|e| matches!(e, SourceEvent::Lookup(_, LookupStep::List(ps)) if ps.is_empty()))
+        .count() as u64;
+    let expected = (peers.queries_failed, 0, empty);
+    let exits = crawler.stats.get_peers.endings();
+    let reported = (
+        peers.queries_failed,
+        peers.queries_not_sent,
+        peers.responses_without_peers,
+    );
+    if exits != expected || reported != expected {
+        return Err(Refusal::new(
+            "get-peers ended for the wrong reason",
+            format!("{exits:?} in the ledger, {reported:?} reported, expected {expected:?}"),
+        ));
+    }
     Ok(())
 }
 
@@ -469,6 +489,10 @@ fn compare(lean: &Definition, models: &Models, history: &History) -> Result<Seen
         "a second peer",
     );
     seen.mark(pair, "two torrents saved together");
+    seen.mark(
+        stats.get_peers.queries_failed > 0 && stats.get_peers.responses_without_peers > 0,
+        "silence and an empty get-peers reply",
+    );
     seen.mark(stats.scrape.queries_failed > 0, "an unanswered scrape");
     seen.mark(stats.scrape.queries_stopped > 0, "a stopped scrape");
     seen.mark(
@@ -804,6 +828,7 @@ fn every_stage_can_account_for_its_inputs() {
             "a metadata deadline",
             "a second peer",
             "two torrents saved together",
+            "silence and an empty get-peers reply",
             "an unanswered scrape",
             "a stopped scrape",
             "both ways to scrape",
