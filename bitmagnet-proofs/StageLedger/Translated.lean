@@ -1025,20 +1025,27 @@ def Ledger.close (self : Ledger) : Result Ledger := do
         is_closed := true
     }
 
+/-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Ledger}::turn]:
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 558:4-560:5
+    Visibility: public -/
+def Ledger.turn (self : Ledger) : Result (Next × Bool) := do
+  let n ← Ledger.next self
+  ok (n, ¬ self.is_time_up)
+
 /-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Entry}::items]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 560:4-562:5
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 565:4-567:5
     Visibility: public -/
 def Entry.impl.items (self : Entry) : Result Std.U64 := do
   ok self.items
 
 /-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Entry}::act]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 566:4-568:5
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 571:4-573:5
     Visibility: public -/
 def Entry.act (self : Entry) : Result Entry := do
   ok { self with acts := true }
 
 /-- [bitmagnet_stage_ledger::{bitmagnet_stage_ledger::Entry}::has_acted]:
-    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 571:4-573:5
+    Source: 'crates/bitmagnet-stage-ledger/src/lib.rs', lines 576:4-578:5
     Visibility: public -/
 def Entry.has_acted (self : Entry) : Result Entry := do
   ok { self with acts := false }

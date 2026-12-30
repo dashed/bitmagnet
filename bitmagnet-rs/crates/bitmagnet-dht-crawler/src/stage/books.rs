@@ -211,6 +211,11 @@ impl<R> Books<R> {
         look(&self.open())
     }
 
+    /// The loop takes one look at the books before it acts.
+    pub(super) fn turn(&self) -> (Next, bool) {
+        self.open().ledger.turn()
+    }
+
     /// What the loop of the stage does next.
     pub(super) fn next(&self) -> Next {
         self.open().ledger.next()

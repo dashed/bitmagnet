@@ -247,6 +247,19 @@ theorem kept (h : Path limit full {} calls s) : Kept limit full calls s := by
   | loop _ m ih => exact kept_loop ih m
   | task _ hc ih => exact kept_task ih hc
 
+theorem time_once (h : Path limit full {} calls s) :
+    calls.Pairwise (fun later earlier => later = Call.timeIsUp → earlier ≠ Call.timeIsUp) := by
+  induction h with
+  | new => exact .nil
+  | task _ hc ih => exact .cons (fun _ _ he => ((not_told hc).2.1 he.symm).elim) ih
+  | @loop xs t x hr m ih =>
+    refine .cons (fun b hb hx hs => ?_) ih
+    subst x
+    subst b
+    have off : t.isTimeUp = false := m
+    have on := (kept hr).time.2 hb
+    simp [off] at on
+
 /-! ## Once the stage has to end -/
 
 theorem few_more {first : Stage} (hs : first.Sound limit) (told : first.isTimeUp = true ∨ first.hasPanicked = true)

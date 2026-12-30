@@ -71,6 +71,17 @@ caught_by = [
 # After the end of the stage.
 
 [[bugs]]
+name = "the books keep listening for a deadline already heard"
+file = "crates/bitmagnet-stage-ledger/src/lib.rs"
+edits = [
+  { old = "(self.next(), !self.is_time_up)", new = "(self.next(), true)" },
+]
+caught_by = [
+  { proof = "turn_eq", loses = ["it_hears_its_deadline_at_most_once"] },
+  { program = "ledger", driver = "real_ledger", ends = "diverges", at = "time_is_up" },
+]
+
+[[bugs]]
 name = "a stage that is closed takes items"
 file = "crates/bitmagnet-stage-ledger/src/lib.rs"
 edits = [

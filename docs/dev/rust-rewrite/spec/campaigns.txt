@@ -2752,6 +2752,7 @@ proof bitmagnet_stage_ledger.each_reason_is_true               Classical.choice,
 proof bitmagnet_stage_ledger.every_history                     Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.every_place_is_free               Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.it_ends                           Classical.choice, Quot.sound, propext
+proof bitmagnet_stage_ledger.it_hears_its_deadline_at_most_once Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.it_is_never_stuck                 Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.it_says_how_it_ended              Classical.choice, Quot.sound, propext
 proof bitmagnet_stage_ledger.it_stops_soon                     Classical.choice, Quot.sound, propext

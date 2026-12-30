@@ -755,15 +755,16 @@ driver of `stage_ledger.spock` goes through `new`, with the limits 1 and 2. `cra
 
 ### The loop of a stage
 
-A stage has one loop. It asks `next`, does the one thing that the answer says, and asks again. Beside it, the task of
-each batch calls the books whenever it likes. `Office.Goes` in `Loop.lean` has every order in which that can happen, and
-the theorems are about every history of that kind, for any limit and any size of a batch but 0:
+A stage has one loop. It asks `turn` for `next` and the deadline guard together. The task of each batch can call the
+books between turns. `Office.Goes` in `Loop.lean` describes these histories. The theorems hold for every such history,
+for any positive limit and size of a batch:
 
 | Promise                                                                                                                      | Theorem                            |
 | ---------------------------------------------------------------------------------------------------------------------------- | ---------------------------------- |
 | 4. `next` always has an answer, and the books agree to the call that belongs to it.                                          | `nothing_panics`                   |
 | 5. Until the stage ends, the loop can go on at once, or it waits for something that is still to come.                        | `it_is_never_stuck`                |
 | 5. While it waits, it hears of all that can happen. It takes items exactly while a place is free, or after its end.          | `it_waits_for_all_that_can_happen` |
+| 5. On each wait the deadline is enabled until first heard. No history admits a second notification.                         | `it_hears_its_deadline_at_most_once` |
 | 5. There is a way to the end from everywhere, without a new item.                                                            | `there_is_a_way_to_the_end`        |
 | 6. For `n` items it needs at most `4 n + 3` turns, whatever the tasks do.                                                    | `it_ends`                          |
 | 6. After the loop hears of a timeout or panic, no batch starts. It allows at most one turn per task and queued item, plus 3. | `it_stops_soon`                    |
@@ -781,7 +782,7 @@ says how long a batch takes.
 - It hears that a task has ended only after the batch of that task has gone back to `end`. If a task panics or is
   aborted, that happens when its future is dropped, and Tokio has to drop it before `join_next` answers. No proof shows
   that. A test on several threads checks it, with futures that take a while to go away.
-- It hears only once that its time is up.
+- It polls its deadline only on a wait with the guard set and reports it when ready.
 
 What watches over each of the three stands under `stage-loop` in [the matrix](../docs/dev/rust-rewrite/assurance.md#stage-loop).
 

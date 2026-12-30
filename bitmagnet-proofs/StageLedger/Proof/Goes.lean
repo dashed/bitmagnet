@@ -168,9 +168,14 @@ theorem call_same (h : Same limit full o s) (c : Call) (room : s.size < U64.max)
   obtain ⟨⟨x1, x2⟩, e, ⟨a1, a2⟩, a3⟩ := comes_back h1
   exact ⟨x2, by rw [e, ← a1], a2, a3⟩
 
+theorem turn_eq {t : Ledger} {n : Next} (hn : t.next = ok n) :
+    t.turn = ok (n, !t.is_time_up) := by
+  cases h : t.is_time_up <;> simp [Ledger.turn, hn, h]
+
 /-- What the loop may call is what fits the stage. -/
 theorem may (h : Same limit full o s) (hl : 0 < limit) (hf : 0 < full) {n : Next} {c : Call}
     (e : o.ledger.next = ok n) (a : o.Allows n c) : May limit full s c := by
+  have turn := turn_eq e
   rw [next_eq h.stands.shows] at e
   have e : nextOf limit full s = n := by simpa using e
   have hs := h.stands.shows.sound
@@ -212,8 +217,8 @@ theorem may (h : Same limit full o s) (hl : 0 < limit) (hf : 0 < full) {n : Next
     exact ht
   | timeIsUp =>
     obtain ⟨w, _, ht⟩ := a
-    rw [h.stands.shows.told.isTimeUp] at ht
-    exact ht
+    rw [turn, h.stands.shows.told.isTimeUp] at ht
+    simpa [May] using ht
 
 /-- Each history of the code is one of the specification. -/
 theorem goes_path (hl : 0 < limit) (hf : 0 < full) {o₀ : Office} {s₀ : Stage} (h0 : Same limit full o₀ s₀)

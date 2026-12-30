@@ -196,6 +196,20 @@ theorem it_is_never_stuck (hl : 0 < limit.val) (hz : 0 < size.val) (new : Ledger
     · refine .inl ⟨by rw [f.item]; simpa using hi, fun hm => ?_⟩
       have := h2.nobody.2 hm; simp [hi.1] at this
 
+/-- Every turn returns the next step and a guard. On a wait the deadline is enabled until first heard,
+including while joining tasks. No history admits a second notification. -/
+theorem it_hears_its_deadline_at_most_once (hl : 0 < limit.val) (hz : 0 < size.val)
+    (new : Ledger.with_limit limit size = ok t) (h : Goes { ledger := t } calls o)
+    (room : calls.length < U64.max) :
+    (∃ n enabled, o.ledger.next = ok n ∧ o.ledger.turn = ok (n, enabled) ∧
+      (enabled = true ↔ Call.timeIsUp ∉ calls)) ∧
+    calls.Pairwise (fun later earlier => later = Call.timeIsUp → earlier ≠ Call.timeIsUp) := by
+  obtain ⟨s, hs, path, _⟩ := goes_path hl hz (same_new new) h (by simp [Stage.size]; omega)
+  have hn := next_eq hs.stands.shows
+  refine ⟨⟨_, _, hn, turn_eq hn, ?_⟩, time_once path⟩
+  rw [hs.stands.shows.told.isTimeUp, ← (kept path).time]
+  simp
+
 /-- **It waits for all that can happen**, so it hears of it. It takes items from the queue whenever a place is free,
 and never while all are taken. After `close` it takes them too, to count them. -/
 theorem it_waits_for_all_that_can_happen (hl : 0 < limit.val) (hz : 0 < size.val)
