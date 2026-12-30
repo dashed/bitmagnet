@@ -1783,6 +1783,53 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_scrape_without_a_row_goes_with_the_first_confirmed_part() {
+        let mut requests = [1, 2, 3].map(v1_request);
+        requests[2].info_hash = Id20::ZERO;
+        let [first, second, _] = requests.each_ref().map(|r| r.info_hash);
+
+        // The last request goes before the second even if the first
+        // confirmation left out its only row.
+        for omitted in [true, false] {
+            let database = Database::with_blocked(
+                if omitted { vec![first] } else { vec![] },
+                [],
+                [Fails("split"), Gives(()), Gives(())],
+            );
+            let end = run(&database, requests.to_vec(), 3, Some(3)).await;
+            assert_eq!(end.exit, DhtPersistTorrentWorkerExit::InputClosed);
+            assert_eq!(
+                database.written(),
+                [vec![first, second], vec![first], vec![second]]
+            );
+            let order: &[usize] = if omitted { &[2, 1] } else { &[0, 2, 1] };
+            let expected: Vec<_> = order.iter().map(|&i| requests[i].info_hash).collect();
+            let suppliers: Vec<_> = order
+                .iter()
+                .map(|&i| requests[i].source_node_addr)
+                .collect();
+            assert_eq!(
+                end.scrapes, expected,
+                "scrape order with first omitted = {omitted}"
+            );
+            assert_eq!(end.suppliers, suppliers);
+            assert_eq!(end.stats.writer_successes, 2);
+            assert_eq!(end.stats.planner_projection_failed, 1);
+            assert_eq!(end.stats.blocked_dropped, u64::from(omitted));
+            assert_each_is_counted_once(end.stats);
+        }
+
+        // An empty write, like any other, still needs a confirmation.
+        let database = Database::new([], [Fails("no")]);
+        let end = run(&database, vec![requests[2].clone()], 1, Some(1)).await;
+        assert_eq!(database.written(), [[]]);
+        assert_eq!(end.exit, DhtPersistTorrentWorkerExit::InputClosed);
+        assert_eq!(end.stats.writer_rejections, 1);
+        assert!(end.scrapes.is_empty());
+        assert_each_is_counted_once(end.stats);
+    }
+
     /// As in Go: such a torrent may be in the database, and then its scrape is of use.
     #[tokio::test(start_paused = true)]
     async fn a_batch_without_a_usable_torrent_is_written_and_scraped() {
