@@ -204,7 +204,7 @@ caught_by = [
 name = "the loop hears again that its time is up"
 file = "crates/bitmagnet-dht-crawler/src/stage.rs"
 edits = [
-  { old = "                        has_time = false;\n", new = "" },
+  { old = "&mut time_is_up, if has_time =>", new = "&mut time_is_up, if has_time || wait.is_for_a_task() =>" },
 ]
 caught_by = [
   { program = "crawler", test = "stage::tests::it_waits_for_all_tasks_after_the_time_is_up", message = "`async fn` resumed after completion" },

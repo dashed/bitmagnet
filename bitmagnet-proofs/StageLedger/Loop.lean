@@ -4,7 +4,7 @@ public import StageLedger.Translated
 /-!
 # What can happen to a stage whose loop does what `next` says
 
-The loop of a stage asks `next`, does the one thing that it says, and asks again. Beside it, the task of each
+The loop asks `turn` for `next` and the deadline guard, does what it says, and asks again. Beside it, the task of each
 batch calls the books when it likes. `Office.Goes` has every order in which that can happen, and all of it is
 about the translated code: each answer is one that `next` gives, and each call is made.
 
@@ -13,7 +13,7 @@ about the translated code: each answer is one that `next` gives, and each call i
 - It makes the call that belongs to the answer, and no other. While it waits, it makes the call for what has
   happened.
 - It hears that a task has ended only after the task has given its batch back to `end`.
-- It hears only once that its time is up.
+- It polls its deadline only on a wait with the guard set and reports it when ready.
 -/
 
 @[expose] public section
@@ -50,8 +50,8 @@ def Allows (o : Office) (n : Next) : Call → Prop
   | .isDue => ∃ w, n = .Wait w ∧ w.is_until_due = ok true
   /- A task ends. More tasks than batches are there exactly if the batch of one has ended. -/
   | .taskEnded _ => ∃ w, n = .Wait w ∧ w.is_for_a_task = ok true ∧ o.entries.length < o.ledger.tasks.val
-  /- Whatever it waits for, it hears that its time is up. -/
-  | .timeIsUp => ∃ w, n = .Wait w ∧ o.ledger.is_time_up = false
+  /- A wait allows the deadline when the books say to listen for it. -/
+  | .timeIsUp => ∃ w, n = .Wait w ∧ o.ledger.turn = ok (n, true)
   | _ => False
 
 /-- The calls `calls`, the last one first, can lead from `first` to `o`. -/

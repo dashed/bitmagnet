@@ -290,13 +290,12 @@ where
     books.takes_from(queue.length());
     let stage = Arc::new(stage);
     let mut time_is_up = pin!(time_is_up);
-    // It comes once, and the tasks are still waited for after it.
-    let mut has_time = true;
     let mut intake = Intake::new(queue, takes.batches(), books);
     let mut tasks = JoinSet::new();
     let mut first_panic = None;
     loop {
-        match books.next() {
+        let (next, has_time) = books.turn();
+        match next {
             Next::Start => {
                 let (batch, held) = intake.start();
                 tasks.spawn(see_through(Arc::clone(&stage), T::input(batch), held));
@@ -310,10 +309,7 @@ where
             Next::Wait(wait) => {
                 tokio::select! {
                     biased;
-                    () = &mut time_is_up, if has_time => {
-                        has_time = false;
-                        books.time_is_up();
-                    }
+                    () = &mut time_is_up, if has_time => books.time_is_up(),
                     ended = tasks.join_next(), if wait.is_for_a_task() => {
                         let ended = ended.expect("the stage waits for a task when none is left");
                         let panic = ended.err().filter(JoinError::is_panic);
