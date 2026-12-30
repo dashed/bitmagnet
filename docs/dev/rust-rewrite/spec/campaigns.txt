@@ -1836,6 +1836,7 @@ test save_pg::cases::a_job_that_waits_is_enough  ok
 test save_pg::cases::a_list_that_is_saved_stays  ok
 test save_pg::cases::a_lock_and_silence_end_a_try_and_not_the_batch  ok
 test save_pg::cases::a_refused_commit_is_a_refusal  ok
+test save_pg::cases::a_save_omitting_torrents_in_two_rounds_scrapes_only_the_survivors  ok
 test save_pg::cases::a_split_keeps_the_jobs_of_each_committed_part  ok
 test save_pg::cases::an_ordinary_save_keeps_the_existing_retry  ok
 test save_pg::cases::an_unknown_statement_differs_from_an_unknown_commit  ok
