@@ -224,8 +224,64 @@ async fn run(db: &Database, first: usize) {
                 .map(|key| (key.clone(), version))
                 .collect::<worker::Read>()
         );
+        // Read the exact claimed payload through the classifier's snapshot loader.
+        // Another name for a hybrid may select no row, or even a different stored row.
+        let params: bitmagnet_queue::ProcessTorrentParams =
+            serde_json::from_str(&next.payload).expect("the claimed payload");
+        let loaded = bitmagnet_processor::load_writer_torrents(&read.pool, &params)
+            .await
+            .expect("load the job as the classifier does");
+        let mut keys: Vec<_> = loaded
+            .into_iter()
+            .map(|row| {
+                assert_eq!(row.loaded.classifier_input.id, row.loaded.info_hash);
+                assert_ne!(
+                    row.loaded.classifier_input.name, "old",
+                    "the classifier must load the updated canonical row"
+                );
+                row.loaded.info_hash
+            })
+            .collect();
+        keys.sort_unstable();
+        let mut expected = group.to_vec();
+        expected.sort_unstable();
+        assert_eq!(
+            keys, expected,
+            "the classifier must load each saved key once"
+        );
         next.end(JobVerdict::Complete).await;
     }
+    // Negative checks: a sibling hash does not select the saved canonical row.
+    let unsaved_sibling = bitmagnet_queue::ProcessTorrentParams {
+        info_hashes: [
+            bitmagnet_queue::ProtocolId::from_hex(&fresh[0].key(1 - first)).expect("sibling key"),
+        ]
+        .into_iter()
+        .collect(),
+        ..bitmagnet_queue::ProcessTorrentParams::default()
+    };
+    let missing = bitmagnet_processor::load_writer_torrents(&read.pool, &unsaved_sibling)
+        .await
+        .expect("load unsaved sibling key");
+    assert!(
+        missing.is_empty(),
+        "an unsaved hybrid sibling key must not match the saved row"
+    );
+    let wrong_stored = bitmagnet_queue::ProcessTorrentParams {
+        info_hashes: [bitmagnet_queue::ProtocolId::from_hex(&other).expect("other key")]
+            .into_iter()
+            .collect(),
+        ..bitmagnet_queue::ProcessTorrentParams::default()
+    };
+    let untouched = bitmagnet_processor::load_writer_torrents(&read.pool, &wrong_stored)
+        .await
+        .expect("load untouched stored sibling key");
+    assert_eq!(untouched.len(), 1);
+    assert_eq!(untouched[0].loaded.info_hash, other);
+    assert_eq!(
+        untouched[0].loaded.classifier_input.name, "old",
+        "the untouched sibling key selects the old row, not the updated canonical row"
+    );
     let done = read.jobs().await;
     assert_eq!(done.len(), 3);
     assert!(done.iter().all(|job| job.status == "processed"));
