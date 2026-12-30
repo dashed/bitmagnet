@@ -226,7 +226,8 @@ impl Stage {
             acts_dropped,
         } = self.ledger.counts();
         assert!(left[FIRST + 1..LAST].iter().all(|&items| items == 0));
-        let says = match self.ledger.next() {
+        let (next, has_time) = self.ledger.turn();
+        let says = match next {
             Next::Start => "Start".to_owned(),
             Next::Close => "Close".to_owned(),
             Next::Wait(wait) => what_it_hears(wait),
@@ -242,7 +243,7 @@ impl Stage {
             "tasks": self.ledger.tasks,
             "nobody_sends": self.ledger.nobody_sends,
             "is_due": self.ledger.is_due,
-            "is_time_up": self.ledger.is_time_up,
+            "is_time_up": !has_time,
             "has_panicked": self.ledger.has_panicked,
             "says": says,
             "free": free,

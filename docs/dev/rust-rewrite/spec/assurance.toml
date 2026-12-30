@@ -873,7 +873,7 @@ owner = ["bitmagnet-rs/crates/bitmagnet-stage-ledger/src/lib.rs", "bitmagnet-rs/
 spec = ["docs/dev/rust-rewrite/spec/stage_ledger.spock", "docs/dev/rust-rewrite/spec/crawler_stages.spock", "bitmagnet-proofs/StageLedger/Spec.lean"]
 programs = ["bitmagnet-dht-crawler-app"]
 levels = [1, 2, 3, 5]
-state = "`Ledger::next` decides what the loop does. CI checks theorems about its translation, for every limit, every size of a batch and every history of a loop that does what `next` says, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). They rest on Charon and Aeneas for the translation, which nothing proves."
+state = "`Ledger::turn` returns the next step and whether to poll the deadline on a wait. CI checks theorems about its translation, for every limit, every size of a batch and every history of a loop that does what `next` says, see [`bitmagnet-proofs`](../../../bitmagnet-proofs/README.md). They rest on Charon and Aeneas for the translation, which nothing proves."
 evidence = ["model stage_ledger::*", "inductive stage_ledger::*", "driver stage_ledger::*", "driver crawler_stages::*", "proof bitmagnet_stage_ledger.*"]
 planted = ["planted/stage-ledger.toml"]
 controls = "CI plants bugs in the ledger, translates it again, and Lean refuses the proofs. The drivers have to notice the same bugs, see `stage-books`. The bugs in the loop itself, which `assumes` names, are for the tests of `stage.rs`."
@@ -894,14 +894,15 @@ what = "The loop hears that a task has ended only after the batch of that task h
 where = "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs::see_through"
 watched = ["planted/crawler-stages.toml: the loop hears of the end of a task that is still going away"]
 [[guarantee.assumes]]
-what = "The loop hears only once that its time is up"
+what = "The loop polls its deadline only on a wait with the guard set and reports it when ready"
 where = "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs::run"
 watched = ["planted/crawler-stages.toml: the loop hears again that its time is up"]
 [guarantee.unproven]
-"bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs" = "It asks `next`, does what that says, and waits with tokio. What the proofs take for granted about it is under `assumes`. The driver of `crawler_stages.spock` runs it."
+"bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs" = "It asks `turn`, acts on the answer and waits with Tokio. What the proofs take for granted about it is under `assumes`. The driver of `crawler_stages.spock` runs it."
 [guarantee.states]
 "proof bitmagnet_stage_ledger.nothing_panics" = "`next` always has an answer, and the books agree to the call that belongs to it"
 "proof bitmagnet_stage_ledger.it_is_never_stuck" = "Until the end, the loop can go on at once, or it waits for something that is still to come"
+"proof bitmagnet_stage_ledger.it_hears_its_deadline_at_most_once" = "The deadline is enabled until first heard, and no allowed history contains two notifications"
 "proof bitmagnet_stage_ledger.it_waits_for_all_that_can_happen" = "While it waits, it hears of each task that is left, and of the queue exactly while a place is free or after its end"
 "proof bitmagnet_stage_ledger.there_is_a_way_to_the_end" = "There is a way to the end from everywhere, without a new hash"
 "proof bitmagnet_stage_ledger.it_ends" = "For the hashes that it took, it needs a bounded number of turns, whatever the tasks do"

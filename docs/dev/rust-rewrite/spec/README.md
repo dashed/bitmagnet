@@ -2532,15 +2532,16 @@ these hold for any number of hashes, results and batches and for every limit:
 - What a dropped side effect was about, such as a write, is never counted as done or as undone.
 
 The loop decides nothing by itself. It tells the ledger what has happened: a hash came, nobody sends any
-more, a batch has waited long enough, a task has ended, the time is up. Then it asks `Ledger::next`, which
-says to wait for one of several things, to have a batch go to work, to close the stage, or to end. This is
-proven for every size too:
+more, a batch has waited long enough, a task has ended, the time is up. It asks `Ledger::turn` for the
+next step and whether to poll the deadline on a wait. The step says to wait, to start a batch, to close
+the stage or to end. The following holds for every size:
 
 - A batch that is ready goes to work whenever a place is free and nobody has ended the stage. A batch is
   ready if it is full, has waited long enough, or nobody sends any more.
 - The loop takes hashes while a place is free. While none is, whoever sends has to wait. Once the stage is
   closed, it empties the queue.
 - It never waits for something that can't happen, and it hears of every task that ends.
+- The books enable the deadline until the loop first reports it, even if a task has panicked.
 - It ends as soon as nothing is left, and never before.
 
 **What the proof leaves out**, and `spock check` shows only for two batches with up to three hashes:

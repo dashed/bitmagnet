@@ -553,6 +553,11 @@ impl Ledger {
         self.counts.dropped += self.counts.filling;
         self.counts.filling = 0;
     }
+
+    /// The next step, and whether to listen for the deadline if that step is to wait.
+    pub const fn turn(&self) -> (Next, bool) {
+        (self.next(), !self.is_time_up)
+    }
 }
 
 impl Entry {
