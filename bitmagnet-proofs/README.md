@@ -619,6 +619,7 @@ size below 2<sup>64</sup> and any tries.
 | 12. With distinct inputs, a waiting item is in the prefix exactly if a try with it came back unknown.     | `the_pending_prefix_is_exact`                                    |
 | 13. The live retry stack gives one flag per waiting item, true exactly within the pending prefix.         | `the_retry_stack_marks_each_position`                            |
 | 14. While waiting for an availability answer, the retry flags already include the last reply.             | `while_checking_availability`                                    |
+| 15. With distinct keys, a key is confirmed exactly when its own part succeeds without omitting it.        | `the_keys_each_reply_confirms`                                   |
 
 The width in 9 is a count at the front of the unfinished items. A lost reply can extend it. Ending a
 part removes its items from the count. The proof compares this arithmetic in Lean with the log and
@@ -631,8 +632,13 @@ once per distinct position. Erasing the distinction between confirmed and omitte
 the part outcomes in `Writing.lean`. The remaining positions agree with the current and deferred
 parts. This holds for both choices about retrying a part after a lost reply.
 
-This proof takes the list of omitted positions from each successful reply as given. It does not
-check how the writer builds that list, whether a transaction committed, or which scrapes run.
+Promise 10 takes the omitted positions as given. Promise 15 derives them from the keys on
+each reply. When the batch keys are distinct, remove the keys named by a successful reply
+one at a time from its part. The remaining keys are eligible, observed in input order.
+Subtract their count from the number of keys submitted in that part to count the omitted
+positions. Repeated names and keys outside that part cost no extra positions. This assumes
+faithful keys, set operations and replies. The proofs do not establish which rows committed
+or which scrapes run.
 
 Promise 11 counts decisions returned by the translated code. A retry leaves the count unchanged.
 A split replaces one part with two. A final answer removes one part. The parts still waiting agree
