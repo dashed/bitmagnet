@@ -578,11 +578,12 @@ promise = "Each hash gets through the stages, or leaves for a reason that is cou
 owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-rs/crates/bitmagnet-stage-ledger/src/lib.rs"]
 spec = ["docs/dev/rust-rewrite/spec/crawler_stages.spock", "docs/dev/rust-rewrite/spec/stage_ledger.spock", "bitmagnet-lean/Bitmagnet/Crawler/Flow.lean"]
 programs = ["bitmagnet-dht-crawler-app"]
-levels = [1, 2, 3, 4]
-state = "All six stages use one ledger. Spock proves the single-stage `any_size` invariants by induction. For valid counts across the six stages, Lean proves that accepted inputs equal the occurrences still queued or held plus recorded exits, including drops and writes in doubt. The total number of takes, handoffs and exits is at most twelve times the input count. Once intake closes, the model drains if cumulative counts never decrease and work makes progress whenever any remains. For a stage with valid counts, Lean characterizes when a result count fits its handoffs, drops and remaining capacity. Across observations the reader accepts, the confirmed save count and each of the fourteen exit counts never decrease."
+levels = [1, 2, 3, 4, 5]
+state = "All six stages use one ledger (`bitmagnet-stage-ledger`), whose translated Rust code is proven in Lean (`stage-books` and `stage-loop`) for every limit and every history of calls: no call panics or overflows, every hash and result has exactly one fate, each exit reason matches its count, and the loop drains in a bounded number of turns. Spock proves the single-stage `any_size` invariants by induction. For valid counts across the six stages, Lean proves that accepted inputs equal the occurrences still queued or held plus recorded exits, including drops and writes in doubt. The total number of takes, handoffs and exits is at most twelve times the input count. Once intake closes, the model drains if cumulative counts never decrease and work makes progress whenever any remains. For a stage with valid counts, Lean characterizes when a result count fits its handoffs, drops and remaining capacity. Across observations the reader accepts, the confirmed save count and each of the fourteen exit counts never decrease."
 evidence = [
     "model crawler_stages::*", "driver crawler_stages::*", "generated crawler_histories", "generated crawler_histories::*",
     "model stage_ledger::*", "inductive stage_ledger::*", "driver stage_ledger::*",
+    "proof bitmagnet_stage_ledger.*",
     "theorem Bitmagnet.Crawler.Flow.counted",
     "theorem Bitmagnet.Crawler.Flow.accepts_with_duplicates",
     "theorem Bitmagnet.Crawler.Flow.counted_with_duplicates",
@@ -592,15 +593,31 @@ evidence = [
     "theorem Bitmagnet.Crawler.Flow.Pipeline.saved_mono",
     "theorem Bitmagnet.Crawler.Flow.exit_mono",
 ]
+planted = ["planted/stage-ledger.toml"]
+controls = "CI plants bugs in `bitmagnet-stage-ledger`, translates it again, and Lean refuses the proofs; `stage.rs` assumptions are watched by `driver crawler_stages::real_crawler`, `rule crawler-stages`, and `planted/crawler-stages.toml`."
 by_construction = "The work of a stage has to give back what becomes of the hashes that are left: a reason of its own, a result that waits in the books, or that the stop has ended it. So work that ends without a reason does not compile. Work that is dropped or panics counts itself, since what a stage works on is a value that goes back into the books when it is dropped. A batch that ends twice does not compile."
-bounds = "The Spock driver runs 60 histories in each of five setups and 20 with lookup timeouts. The generated suite runs 1,000 histories with up to eight hashes. Lean checks the counts at settled steps in 64 histories and the normalized counts in 32 pairs with repeated offers. Rust checks the duplicate exits separately. In these histories each confirmed torrent produces one result for Scrape. The reader checks the confirmed save count at each observation. It compares that count and all fourteen exit counts across consecutive observations in the 64 histories. These comparisons assume the same ordered list of reasons in every reading."
-missing = "The proof of `Ledger::next` assumes the asynchronous loop follows its decisions. Balanced counts cannot show which hash left, whether every stage gave the right reason or whether a write in doubt committed. See `stage-books`, `stage-loop`, triage in [#226](https://github.com/dashed/bitmagnet/issues/226) and the two node workers in [#227](https://github.com/dashed/bitmagnet/issues/227)."
-change = "The books say what the loop does next, so that a proof can be about it."
-technique = "The proofs cover the ledger and its decisions about the next step. The driver checks the asynchronous loop against the model. For each stage, move its decisions into a crate without Tokio."
+bounds = "The Aeneas/Lean proofs on `bitmagnet-stage-ledger` hold for fewer than `2^64` calls (and `6 * n + 2 <= u64::MAX` for a path to the end). The Spock driver runs 60 histories in each of five setups and 20 with lookup timeouts. The generated suite runs 1,000 histories with up to eight hashes. Lean checks the counts at settled steps in 64 histories and the normalized counts in 32 pairs with repeated offers. Rust checks the duplicate exits separately. In these histories each confirmed torrent produces one result for Scrape. The reader checks the confirmed save count at each observation. It compares that count and all fourteen exit counts across consecutive observations in the 64 histories. These comparisons assume the same ordered list of reasons in every reading."
+missing = "Nothing for level 5 on `bitmagnet-stage-ledger`. Outside the proof: the asynchronous Tokio loop in `stage.rs` (listed under `unproven` and `assumes` and checked by the driver). Balanced counts cannot show which hash left, whether every stage gave the right reason or whether a write in doubt committed; see `stage-books`, `stage-loop`, triage in [#226](https://github.com/dashed/bitmagnet/issues/226) and the two node workers in [#227](https://github.com/dashed/bitmagnet/issues/227)."
+change = "Done: the books say what the loop does next, so that a proof can be about it."
+technique = "Aeneas/Lean proofs cover the translated ledger and its decisions about the next step. The driver checks the asynchronous loop against the model. For each stage, move its decisions into pure code proven in Kani or Lean."
 accept = "Each stage uses the module, no stage has a queue or a set of tasks of its own, and a hash that is dropped without a reason does not compile or is counted."
 priority = "P0"
 target = 5
 needs = ["[#226](https://github.com/dashed/bitmagnet/issues/226)", "[#227](https://github.com/dashed/bitmagnet/issues/227)", "stage-books", "stage-loop", "[#38](https://github.com/dashed/bitmagnet/issues/38)"]
+[guarantee.states]
+"proof bitmagnet_stage_ledger.every_history" = "No ledger call panics or overflows, each answers like the specification, and every counter matches the true fate counts after any history"
+"proof bitmagnet_stage_ledger.no_item_is_lost" = "Every hash taken by a stage has exactly one fate"
+"proof bitmagnet_stage_ledger.no_result_is_lost" = "Every result produced by a stage has exactly one fate"
+"proof bitmagnet_stage_ledger.each_item_has_one_reason" = "Every worked hash either advances downstream or leaves for exactly one reason"
+"proof bitmagnet_stage_ledger.each_reason_is_true" = "Each exit reason counter equals the exact number of hashes that left for that reason"
+"proof bitmagnet_stage_ledger.an_interrupted_remainder" = "Interrupted items without doubt distinguish panics from drops while preserving earlier reasons"
+"proof bitmagnet_stage_ledger.an_outstanding_action" = "When a side effect is possible, a panic counts the remainder as failed while other endings count it as unsure and record the abandoned action"
+"proof bitmagnet_stage_ledger.items_between_readings" = "Between readings, unfinished items plus arrivals equal new exits plus items still unfinished"
+"proof bitmagnet_stage_ledger.it_ends" = "For taken hashes, the stage loop finishes in a bounded number of turns regardless of task outcomes"
+"proof bitmagnet_stage_ledger.nothing_is_left_at_the_end" = "At stage exit no batch is at work, all places are free, and every hash and result is counted once"
+"proof bitmagnet_stage_ledger.unfinished_items_fit" = "Each taken item contributes once to held items plus exits, and held items fit within configured stage capacity"
+[guarantee.unproven]
+"bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs" = "Asks `Ledger::turn`, executes the chosen Tokio select/join step, and reports completions. Covered at level 3 by `driver crawler_stages::*`, `generated crawler_histories*`, and `planted/crawler-stages.toml`, with explicit assumptions below."
 [guarantee.only_in]
 # The proof that a result waits.
 '\bFound\(\(\)\)' = ["bitmagnet-dht-crawler/src/stage/books.rs"]
@@ -611,6 +628,18 @@ needs = ["[#226](https://github.com/dashed/bitmagnet/issues/226)", "[#227](https
 what = "The driver infers arrivals from successful sends, including both routes into Scrape. Receivers report takes separately, including queued items discarded at shutdown. Pending requests give a lower bound on items still held"
 where = "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/crawler_stages_drive.rs::state"
 watched = ["generated crawler_flow", "generated crawler_sightings"]
+[[guarantee.assumes]]
+what = "The loop makes the one call that belongs to the answer of `next`, and while it waits, the one for what has happened"
+where = "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs::run"
+watched = ["driver crawler_stages::real_crawler", "rule crawler-stages", "planted/crawler-stages.toml: a stage ends as soon as its queue is empty", "planted/crawler-stages.toml: the loop takes items although no place is free"]
+[[guarantee.assumes]]
+what = "The loop hears that a task has ended only after the batch of that task has gone back into the books"
+where = "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs::see_through"
+watched = ["planted/crawler-stages.toml: the loop hears of the end of a task that is still going away"]
+[[guarantee.assumes]]
+what = "The loop polls its deadline only on a wait with the guard set and reports it when ready"
+where = "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs::run"
+watched = ["planted/crawler-stages.toml: the loop hears again that its time is up"]
 
 [[guarantee]]
 id = "node-answers"
@@ -1592,6 +1621,7 @@ owner = [
   "bitmagnet-rs/crates/bitmagnet-queue/src/cover.rs",
   "bitmagnet-rs/crates/bitmagnet-queue/src/producer_pg.rs",
 ]
+levels = [3]
 evidence = ["test ensure_job::cover::*", "harness bitmagnet_queue::cover::proofs::every_group_has_its_part_of_the_changes"]
 planted = ["kani_controls.py", "planted/lock-order.toml"]
 controls = "Kani notices a missing group, jobs of the wrong size and a lost byte. PostgreSQL tests notice an omitted change, an omitted job and a statement that names no torrent. An ordinary change must also leave a retry alone. The test notices if it asks for new tries as a user would."
