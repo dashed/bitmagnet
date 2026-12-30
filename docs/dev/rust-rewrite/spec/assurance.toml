@@ -1952,7 +1952,8 @@ promise = "A commit whose reply is lost counts as unknown, never as done or as r
 owner = ["bitmagnet-rs/crates/bitmagnet-db/src/bounded.rs"]
 spec = ["docs/dev/rust-rewrite/spec/lost_replies.spock", "docs/dev/rust-rewrite/spec/source_commits.spock", "docs/dev/rust-rewrite/spec/source_commits/SourceCommit.tla"]
 programs = ["bitmagnet-processor", "bitmagnet-dht-crawler-app"]
-levels = [1, 2, 3]
+levels = [1, 2, 3, 4]
+by_construction = "Every production write transaction opens and commits through `bitmagnet-db`'s `BoundedTransaction` (directly or via `Write`), whose `commit()` returns `CommitError::Unknown` whenever PostgreSQL's reply is lost and never converts silence into success or rollback. CI's `only_in` pattern forbids `.begin(` outside `bitmagnet-db` except the test-only `bitmagnet-commit-trace` observer."
 evidence = [
   "model lost_replies::*",
   "model source_commits::*",
@@ -1969,13 +1970,12 @@ evidence = [
   "test save_pg::blocked::a_deletion_distinguishes_a_refusal_from_a_lost_reply",
 ]
 planted = ["planted/transactions.toml"]
-state = "The worker and crawler drivers lose replies to real commits. Direct deletions also use `Write`. They check for a concurrent save under the filter lock and retry only before commit. One five-minute deadline covers all four attempts. A deferred constraint refusal leaves both the torrents and their filter alone. A lost commit reply can leave either result. The test reads the torrents, filter and existing jobs independently. Independent PostgreSQL sessions in `bounded_pg` check a confirmed write, a deferred constraint refusal, and both possible database states when no answer arrives. An expired deadline before sending gives a known rollback. The tests must catch reporting either confirmed outcome as unknown, as well as turning silence into either outcome."
-bypasses = "The two GraphQL mutation modules still begin transactions directly. The observer writes only to a disposable database during tests."
+state = "The worker, crawler, importer, service, and GraphQL mutation writers all commit through `BoundedTransaction` (`bitmagnet-db`). Direct deletions also use `Write`. Independent PostgreSQL sessions in `bounded_pg` check a confirmed write, a deferred constraint refusal, and both possible database states when no answer arrives. GraphQL queue and tag mutation PostgreSQL tests also drop the connection both before and after `COMMIT` through a proxy, confirming `Unknown` in both cases and reading both durable outcomes independently. The tests must catch reporting either confirmed outcome as unknown, as well as turning silence into either outcome."
 bounds = "Up to three faults in a history of the worker or the torrent writer. The source model allows four successive scrapes of two saved torrents and one absent torrent. The PostgreSQL test takes one order of the four outcomes with no competing writer."
-missing = "The GraphQL writers still use their own transactions. The database, the driver and the network are outside the model."
-change = "Each write goes through `Write`, whose commit has three answers and a time limit."
-technique = "The list of files that begin a transaction gets shorter with each change, and CI keeps it from growing."
-accept = "Only `bitmagnet-db` begins a transaction that writes."
+missing = "The database, the driver and the network are outside the model. `bitmagnet-commit-trace/src/observer.rs` opens direct transactions only against disposable test databases."
+change = "Each write goes through `BoundedTransaction` or `Write`, whose commit has three answers and a time limit."
+technique = "CI's `only_in` pattern forbids `.begin(` in production code outside `bitmagnet-db`, and Semguard guards `SaveError::Unknown`."
+accept = "Only `bitmagnet-db` begins a transaction that writes in production."
 priority = "P0"
 target = 4
 needs = ["[#52](https://github.com/dashed/bitmagnet/issues/52)"]
@@ -1992,8 +1992,6 @@ needs = ["[#52](https://github.com/dashed/bitmagnet/issues/52)"]
 [guarantee.only_in]
 '\b(pool(\(\))?|connection)\s*\.begin(_with)?\(' = [
   "bitmagnet-commit-trace/src/observer.rs",
-  "bitmagnet-graphql/src/schema/queue_mutations.rs",
-  "bitmagnet-graphql/src/schema/torrent_tag_mutations.rs",
 ]
 
 [[guarantee]]

@@ -3,14 +3,19 @@
 use std::collections::HashSet;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_graphql::{Error, Result};
 use async_trait::async_trait;
-use bitmagnet_db::PgPool;
+use bitmagnet_db::place::Torrents;
+use bitmagnet_db::{BoundedError, Commit, PgPool, Write};
 use bitmagnet_model::InfoHash;
 use thiserror::Error;
+use tokio::time::Instant;
 
 use super::scalars::Hash20;
+
+const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Maximum hashes accepted by one mutation.
 pub const MAX_TAG_MUTATION_INFO_HASHES: usize = 10_000;
@@ -57,6 +62,29 @@ pub enum TorrentTagMutationsError {
     /// The PostgreSQL mutation failed.
     #[error("torrent tag mutation PostgreSQL write failed: {0}")]
     Database(#[from] sqlx::Error),
+    /// The bounded transaction failed or expired before PostgreSQL committed.
+    #[error("torrent tag mutation transaction rolled back: {0}")]
+    Bounded(#[source] BoundedError),
+    /// The reply to `COMMIT` was lost. Everything changed, or nothing did.
+    #[error("torrent tag mutation commit outcome is unknown: {0}")]
+    Unknown(#[source] BoundedError),
+}
+
+impl From<BoundedError> for TorrentTagMutationsError {
+    fn from(error: BoundedError) -> Self {
+        match error {
+            BoundedError::Database(error) => Self::Database(error),
+            other => Self::Bounded(other),
+        }
+    }
+}
+
+fn finish_commit(result: Commit<()>) -> std::result::Result<(), TorrentTagMutationsError> {
+    match result {
+        Commit::Done(()) => Ok(()),
+        Commit::RolledBack(error) => Err(error.into()),
+        Commit::Unknown(error) => Err(TorrentTagMutationsError::Unknown(error)),
+    }
 }
 
 /// Runtime seam for the three torrent-tag mutations.
@@ -129,8 +157,14 @@ impl TorrentTagMutationsRuntime for PgTorrentTagMutationsRuntime {
         if request.info_hashes.is_empty() || request.tag_names.is_empty() {
             return Ok(());
         }
-        insert_tags(&self.pool, &request.info_hashes, &request.tag_names).await?;
-        Ok(())
+        let write = Write::begin(&self.pool, Instant::now() + WRITE_TIMEOUT)
+            .await?
+            .without_a_job(Torrents, async |mut transaction, ()| {
+                insert_tags(&mut *transaction, &request.info_hashes, &request.tag_names).await?;
+                Ok::<_, TorrentTagMutationsError>(())
+            })
+            .await?;
+        finish_commit(write.commit().await)
     }
 
     async fn set_tags(
@@ -142,22 +176,27 @@ impl TorrentTagMutationsRuntime for PgTorrentTagMutationsRuntime {
         }
 
         let hashes = hash_bytes(&request.info_hashes);
-        let mut transaction = self.pool.begin().await?;
-        sqlx::query(
-            "DELETE FROM torrent_tags \
-             WHERE info_hash = ANY($1::bytea[]) \
-               AND (cardinality($2::text[]) = 0 OR NOT (name = ANY($2::text[])))",
-        )
-        .bind(&hashes)
-        .bind(&request.tag_names)
-        .execute(&mut *transaction)
-        .await?;
+        let write = Write::begin(&self.pool, Instant::now() + WRITE_TIMEOUT)
+            .await?
+            .without_a_job(Torrents, async |mut transaction, ()| {
+                sqlx::query(
+                    "DELETE FROM torrent_tags \
+                     WHERE info_hash = ANY($1::bytea[]) \
+                       AND (cardinality($2::text[]) = 0 OR NOT (name = ANY($2::text[])))",
+                )
+                .bind(&hashes)
+                .bind(&request.tag_names)
+                .execute(&mut *transaction)
+                .await?;
 
-        if !request.tag_names.is_empty() {
-            insert_tags(&mut *transaction, &request.info_hashes, &request.tag_names).await?;
-        }
-        transaction.commit().await?;
-        Ok(())
+                if !request.tag_names.is_empty() {
+                    insert_tags(&mut *transaction, &request.info_hashes, &request.tag_names)
+                        .await?;
+                }
+                Ok::<_, TorrentTagMutationsError>(())
+            })
+            .await?;
+        finish_commit(write.commit().await)
     }
 
     async fn delete_tags(
@@ -165,32 +204,41 @@ impl TorrentTagMutationsRuntime for PgTorrentTagMutationsRuntime {
         request: DeleteTagsRequest,
     ) -> std::result::Result<(), TorrentTagMutationsError> {
         let hashes = hash_bytes(&request.info_hashes);
-        match (hashes.is_empty(), request.tag_names.is_empty()) {
-            (true, true) => return Ok(()),
-            (false, true) => {
-                sqlx::query("DELETE FROM torrent_tags WHERE info_hash = ANY($1::bytea[])")
-                    .bind(hashes)
-                    .execute(&self.pool)
-                    .await?;
-            }
-            (true, false) => {
-                sqlx::query("DELETE FROM torrent_tags WHERE name = ANY($1::text[])")
-                    .bind(request.tag_names)
-                    .execute(&self.pool)
-                    .await?;
-            }
-            (false, false) => {
-                sqlx::query(
-                    "DELETE FROM torrent_tags \
-                     WHERE info_hash = ANY($1::bytea[]) AND name = ANY($2::text[])",
-                )
-                .bind(hashes)
-                .bind(request.tag_names)
-                .execute(&self.pool)
-                .await?;
-            }
+        if hashes.is_empty() && request.tag_names.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let write = Write::begin(&self.pool, Instant::now() + WRITE_TIMEOUT)
+            .await?
+            .without_a_job(Torrents, async |mut transaction, ()| {
+                match (hashes.is_empty(), request.tag_names.is_empty()) {
+                    (true, true) => {}
+                    (false, true) => {
+                        sqlx::query("DELETE FROM torrent_tags WHERE info_hash = ANY($1::bytea[])")
+                            .bind(hashes)
+                            .execute(&mut *transaction)
+                            .await?;
+                    }
+                    (true, false) => {
+                        sqlx::query("DELETE FROM torrent_tags WHERE name = ANY($1::text[])")
+                            .bind(request.tag_names)
+                            .execute(&mut *transaction)
+                            .await?;
+                    }
+                    (false, false) => {
+                        sqlx::query(
+                            "DELETE FROM torrent_tags \
+                             WHERE info_hash = ANY($1::bytea[]) AND name = ANY($2::text[])",
+                        )
+                        .bind(hashes)
+                        .bind(request.tag_names)
+                        .execute(&mut *transaction)
+                        .await?;
+                    }
+                }
+                Ok::<_, TorrentTagMutationsError>(())
+            })
+            .await?;
+        finish_commit(write.commit().await)
     }
 }
 
