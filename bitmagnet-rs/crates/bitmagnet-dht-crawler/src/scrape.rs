@@ -145,6 +145,11 @@ impl DhtScrapeWorkerStatsHandle {
         self.items.places()
     }
 
+    #[cfg(test)]
+    pub(super) fn item_counts(&self) -> bitmagnet_stage_ledger::Counts {
+        *self.items.counts()
+    }
+
     /// The stage's own reasons, independent of the node query counters.
     #[cfg(test)]
     pub(super) fn endings(&self) -> (u64, u64, u64) {
