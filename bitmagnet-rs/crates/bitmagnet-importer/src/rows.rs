@@ -10,9 +10,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 
-use bitmagnet_db::{Changed, OpenTransaction};
+use bitmagnet_db::debt::Owes;
+use bitmagnet_db::place::{Hints, SourceNames, Sources, Torrents};
+use bitmagnet_db::{BoundedError, OpenTransaction, Write};
 use bitmagnet_queue::{AfterCommit, QueueJobOptions};
 use chrono::{DateTime, Utc};
+use sqlx::postgres::PgArguments;
+use sqlx::query::Query;
+use sqlx::Postgres;
 
 use crate::{Hint, Item};
 
@@ -47,8 +52,27 @@ impl<'a> Rows<'a> {
         rows
     }
 
+    /// Each statement that changes a torrent leaves the write owing jobs for the keys it returned.
+    pub(crate) async fn save(
+        &self,
+        write: Write,
+        import: &str,
+    ) -> Result<Write<Sources, (), Owes>, BoundedError> {
+        write
+            .step(SourceNames, async |tx, ()| {
+                self.name_sources(tx).await.map_err(BoundedError::in_step)
+            })
+            .await?
+            .change_statement(Torrents, || self.hold_torrents())
+            .await?
+            .change_statement(Hints, || self.save_hints())
+            .await?
+            .change_statement(Sources, || self.save_links(import))
+            .await
+    }
+
     /// Makes sure that each source has a row.
-    pub(crate) async fn name_sources(&self, mut tx: OpenTransaction<'_>) -> sqlx::Result<()> {
+    async fn name_sources(&self, mut tx: OpenTransaction<'_>) -> sqlx::Result<()> {
         let names: BTreeSet<&str> = self.links.keys().map(|(source, _)| *source).collect();
         sqlx::query(
             "INSERT INTO torrent_sources (key, name, created_at, updated_at) \
@@ -67,9 +91,9 @@ impl<'a> Rows<'a> {
     ///
     /// The update never happens, but PostgreSQL locks the row for it. Looking first and inserting then
     /// could end in a deadlock.
-    pub(crate) async fn hold_torrents(&self, mut tx: OpenTransaction<'_>) -> sqlx::Result<Changed> {
+    fn hold_torrents(&self) -> Query<'_, Postgres, PgArguments> {
         let torrents = || self.torrents.values();
-        let query = sqlx::query(
+        sqlx::query(
             "INSERT INTO torrents \
                (info_hash, name, size, private, files_status, created_at, updated_at) \
              SELECT info_hash, name, size, private, 'no_info', now(), now() \
@@ -84,22 +108,21 @@ impl<'a> Rows<'a> {
         ))
         .bind(Vec::from_iter(torrents().map(|item| item.name.as_str())))
         .bind(Vec::from_iter(torrents().map(|item| item.size)))
-        .bind(Vec::from_iter(torrents().map(|item| item.private)));
-        Changed::by(query, &mut tx).await
+        .bind(Vec::from_iter(torrents().map(|item| item.private)))
     }
 
     /// Saves the hints that are new or differ, and gives out their torrents.
     ///
     /// A line has no languages. They are written as an empty list, as Go's importer does, so that its
     /// hints don't count as different.
-    pub(crate) async fn save_hints(&self, mut tx: OpenTransaction<'_>) -> sqlx::Result<Changed> {
+    fn save_hints(&self) -> Query<'_, Postgres, PgArguments> {
         let hints = || self.hints.values();
         macro_rules! texts {
             ($hint:ident => $text:expr) => {
                 Vec::<Option<&str>>::from_iter(hints().map(|$hint| $text))
             };
         }
-        let query = sqlx::query(
+        sqlx::query(
             "INSERT INTO torrent_hints AS old \
                (info_hash, content_type, content_source, content_id, title, release_year, \
                 languages, episodes, video_resolution, video_source, video_codec, video_3d, \
@@ -154,19 +177,14 @@ impl<'a> Rows<'a> {
         .bind(texts!(hint => hint.video_codec.map(|value| value.as_str())))
         .bind(texts!(hint => hint.video_3d.map(|value| value.as_str())))
         .bind(texts!(hint => hint.video_modifier.map(|value| value.as_str())))
-        .bind(texts!(hint => hint.release_group.as_deref()));
-        Changed::by(query, &mut tx).await
+        .bind(texts!(hint => hint.release_group.as_deref()))
     }
 
     /// Saves what the sources say of the torrents, if it is new or its date differs, and gives out their
     /// torrents. `import` is the import that has written a row last.
-    pub(crate) async fn save_links(
-        &self,
-        mut tx: OpenTransaction<'_>,
-        import: &str,
-    ) -> sqlx::Result<Changed> {
+    fn save_links<'q>(&'q self, import: &'q str) -> Query<'q, Postgres, PgArguments> {
         let links = || self.links.keys();
-        let query = sqlx::query(
+        sqlx::query(
             "INSERT INTO torrents_torrent_sources AS old \
                (source, info_hash, import_id, published_at, created_at, updated_at) \
              SELECT source, info_hash, $1, published_at, now(), now() \
@@ -183,8 +201,7 @@ impl<'a> Rows<'a> {
         .bind(import)
         .bind(Vec::from_iter(links().map(|(source, _)| *source)))
         .bind(Vec::from_iter(links().map(|(_, hash)| hash.as_slice())))
-        .bind(Vec::from_iter(self.links.values().copied()));
-        Changed::by(query, &mut tx).await
+        .bind(Vec::from_iter(self.links.values().copied()))
     }
 }
 

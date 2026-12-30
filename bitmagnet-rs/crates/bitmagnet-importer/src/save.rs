@@ -2,8 +2,7 @@
 
 use std::time::Duration;
 
-use bitmagnet_db::place::{Hints, SourceNames, Sources, Torrents};
-use bitmagnet_db::{BoundedError, Commit, CommitError, Ended, SaveError, SaveInParts, Write};
+use bitmagnet_db::{Commit, CommitError, Ended, SaveError, SaveInParts, Write};
 use bitmagnet_queue::NotCovered;
 use sqlx::PgPool;
 use tokio::time::Instant;
@@ -64,23 +63,9 @@ impl<F: FnMut(&[Numbered], &Ended) + Send> SaveInParts for Group<'_, F> {
         let until = Instant::now() + self.limit;
         let write = Write::begin(self.pool, until)
             .await
-            .map_err(|error| SaveError::Busy(error.into()))?
-            .step(SourceNames, async |tx, ()| {
-                rows.name_sources(tx).await.map_err(refused)
-            })
-            .await?
-            .change(Torrents, async |tx, ()| {
-                Ok::<_, SaveError>((rows.hold_torrents(tx).await.map_err(refused)?, ()))
-            })
-            .await?
-            .change(Hints, async |tx, ()| {
-                Ok::<_, SaveError>((rows.save_hints(tx).await.map_err(refused)?, ()))
-            })
-            .await?
-            .change(Sources, async |tx, ()| {
-                let changed = rows.save_links(tx, self.import).await;
-                Ok::<_, SaveError>((changed.map_err(refused)?, ()))
-            })
+            .map_err(|error| SaveError::Busy(error.into()))?;
+        let write = rows
+            .save(write, self.import)
             .await?
             .cover(one_job())
             .await
@@ -101,9 +86,4 @@ impl<F: FnMut(&[Numbered], &Ended) + Send> SaveInParts for Group<'_, F> {
     fn ended(&mut self, items: Vec<Numbered>, end: Ended) {
         (self.heard)(&items, &end);
     }
-}
-
-/// What it means that a statement has failed.
-fn refused(error: sqlx::Error) -> SaveError {
-    BoundedError::in_step(error).into()
 }
