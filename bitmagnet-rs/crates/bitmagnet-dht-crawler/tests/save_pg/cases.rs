@@ -50,57 +50,85 @@ async fn commit(database: &Database, crawler: &mut Crawler, batch: &[DhtPersistT
     assert_eq!(saved(database, batch).await, batch.len());
 }
 
+fn single_file_batch() -> Vec<DhtPersistTorrentRequest> {
+    (0..101)
+        .map(|n| {
+            let name = format!("worker-v1-{n}.bin");
+            let mut raw = format!(
+                "d6:lengthi4096e4:name{}:{name}12:piece lengthi16384e6:pieces20:",
+                name.len()
+            )
+            .into_bytes();
+            raw.extend_from_slice(&[0x22; 20]);
+            raw.push(b'e');
+            request(&raw)
+        })
+        .collect()
+}
+
+async fn due_before(db: &Database, first: &str, second: &str) -> bool {
+    sqlx::query_scalar(
+        "SELECT a.run_after < b.run_after FROM queue_jobs a, queue_jobs b \
+         WHERE a.id = $1 AND b.id = $2",
+    )
+    .bind(first)
+    .bind(second)
+    .fetch_one(&db.pool)
+    .await
+    .expect("read both jobs")
+}
+
+async fn after_a_rollback(db: &Database, batch: &[DhtPersistTorrentRequest]) -> Vec<Job> {
+    let prior = db.jobs().await;
+    let held: Vec<_> = prior.iter().map(|job| job.id.clone()).collect();
+    let mut crawler = Crawler::start(db, "last_job", batch.len()).await;
+    let unchanged = async |expected: &[String]| {
+        assert!(db.torrents().await.is_empty());
+        assert_eq!(db.jobs().await, prior);
+        assert_eq!(
+            db.locked_jobs().await,
+            expected,
+            "the save holds the waiting job until the transaction ends"
+        );
+    };
+    assert_eq!(crawler.save(db, batch).await, Stop::Commits);
+    unchanged(&held).await;
+    assert_eq!(crawler.end(db, Fate::RolledBack).await, Stop::Rests);
+    assert_eq!(crawler.counted(), Counted::default());
+    unchanged(&[]).await;
+    assert_eq!(crawler.again(db).await, Stop::Commits);
+    unchanged(&held).await;
+    assert_eq!(crawler.end(db, Fate::Acknowledged).await, Stop::Ended);
+    let counted = crawler.counted();
+    crawler.kill(db).await;
+
+    assert_eq!(
+        counted,
+        Counted {
+            saved: 101,
+            ..Counted::default()
+        }
+    );
+    let rows = db.torrents().await;
+    assert_eq!(rows.len(), 101, "all the torrents are present");
+    for name in hashes(batch) {
+        assert_eq!(rows[&name].version, 1);
+        // A single file needs no list or summary. It has a source and pieces.
+        assert_eq!(rows[&name].parts, [0, 0, 1, 1]);
+    }
+    db.jobs().await
+}
+
 /// The two classifier jobs cover the committed inputs in their original order,
 /// even after a try that lost its connection before the commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
 async fn the_hundred_and_first_torrent_gets_its_own_job() {
     in_copy("last_job", async |db| {
-        let batch: Vec<_> = (0..101)
-            .map(|n| {
-                let name = format!("worker-v1-{n}.bin");
-                let mut raw = format!(
-                    "d6:lengthi4096e4:name{}:{name}12:piece lengthi16384e6:pieces20:",
-                    name.len()
-                )
-                .into_bytes();
-                raw.extend_from_slice(&[0x22; 20]);
-                raw.push(b'e');
-                request(&raw)
-            })
-            .collect();
+        let batch = single_file_batch();
         let names = hashes(&batch);
-        let mut crawler = Crawler::start(db, "last_job", batch.len()).await;
-        let empty = async || {
-            assert!(db.torrents().await.is_empty());
-            assert!(db.jobs().await.is_empty());
-        };
-        assert_eq!(crawler.save(db, &batch).await, Stop::Commits);
-        empty().await;
-        assert_eq!(crawler.end(db, Fate::RolledBack).await, Stop::Rests);
-        assert_eq!(crawler.counted(), Counted::default());
-        empty().await;
-        assert_eq!(crawler.again(db).await, Stop::Commits);
-        empty().await;
-        assert_eq!(crawler.end(db, Fate::Acknowledged).await, Stop::Ended);
-        let counted = crawler.counted();
-        crawler.kill(db).await;
-
-        assert_eq!(
-            counted,
-            Counted {
-                saved: 101,
-                ..Counted::default()
-            }
-        );
-        let rows = db.torrents().await;
-        assert_eq!(rows.len(), 101, "all the torrents are present");
-        for name in &names {
-            assert_eq!(rows[name].version, 1);
-            // A single file needs no list or summary. It has a source and pieces.
-            assert_eq!(rows[name].parts, [0, 0, 1, 1]);
-        }
-        let jobs = db.jobs().await;
+        assert!(db.jobs().await.is_empty());
+        let jobs = after_a_rollback(db, &batch).await;
         assert_eq!(jobs.len(), 2, "one full job and one more");
         let [first, last] = [&names[..100], &names[100..]].map(|group| {
             let key = worker::job(group).fingerprint;
@@ -117,16 +145,76 @@ async fn the_hundred_and_first_torrent_gets_its_own_job() {
             );
             &job.id
         });
-        let ordered: bool = sqlx::query_scalar(
-            "SELECT a.run_after < b.run_after FROM queue_jobs a, queue_jobs b \
-             WHERE a.id = $1 AND b.id = $2",
-        )
-        .bind(first)
-        .bind(last)
-        .fetch_one(&db.pool)
-        .await
-        .expect("read both jobs");
+        let ordered = due_before(db, first, last).await;
         assert!(ordered, "the singleton is due after the hundred");
+    })
+    .await;
+}
+
+/// The rollback removes the first input. The first job must then include
+/// the torrent that used to start the second job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn a_blocked_torrent_moves_the_job_boundary_on_retry() {
+    use bitmagnet_blocking::{delete_and_block, Doomed};
+    use bitmagnet_model::InfoHash;
+
+    in_copy("regroup", async |db| {
+        let batch: Vec<_> = (0..102)
+            .map(|n| {
+                let info = format!(
+                    "d6:lengthi4096e4:name10:{n:06}.bin12:piece lengthi16384e6:pieces20:01234567890123456789e"
+                );
+                request(info.as_bytes())
+            })
+            .collect();
+        let names = hashes(&batch);
+        let mut crawler = Crawler::start(db, "regroup", batch.len()).await;
+        crawler.take_before_first_write(db, &batch).await;
+        let first = InfoHash::new(*batch[0].info_hash.as_bytes());
+        delete_and_block(&db.crawler_pool, Doomed::AskedFor(&[first]))
+            .await
+            .expect("block the first torrent");
+
+        for stop in [Stop::Rests, Stop::Commits] {
+            assert_eq!(crawler.again(db).await, stop);
+            assert_eq!(crawler.counted(), Counted::default());
+            assert!(db.torrents().await.is_empty());
+            assert!(db.jobs().await.is_empty());
+        }
+        assert_eq!(crawler.end(db, Fate::Acknowledged).await, Stop::Ended);
+        let counted = crawler.counted();
+        crawler.kill(db).await;
+        assert_eq!(
+            counted,
+            Counted {
+                saved: 101,
+                left_out: 1,
+                ..Counted::default()
+            }
+        );
+        let rows = db.torrents().await;
+        assert_eq!(rows.len(), 101);
+        assert!(!rows.contains_key(&names[0]));
+        for name in &names[1..] {
+            assert_eq!(rows[name].version, 1);
+            assert_eq!(rows[name].parts, [0, 0, 1, 1]);
+        }
+        let jobs = db.jobs().await;
+        assert_eq!(jobs.len(), 2);
+        let [hundred, last] = [&names[1..101], &names[101..]].map(|group| {
+            let key = worker::job(group).fingerprint;
+            let job = jobs
+                .iter()
+                .find(|job| job.fingerprint == key)
+                .expect("a job for this group of survivors");
+            assert_eq!(job.queue, "process_torrent");
+            assert_eq!(job.status, "pending");
+            assert_eq!(job.row["payload"], serde_json::json!({"InfoHashes": group}));
+            &job.id
+        });
+        let ordered = due_before(db, hundred, last).await;
+        assert!(ordered, "the last torrent is due after the hundred");
     })
     .await;
 }
@@ -149,6 +237,50 @@ async fn a_job_that_waits_is_enough() {
 
     crawler.kill(&database).await;
     database.drop().await;
+}
+
+/// Only a user can give an existing retry another try or bring it forward.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn an_ordinary_save_keeps_the_existing_retry() {
+    in_copy("keep_retry", async |db| {
+        let batch = single_file_batch();
+        let names = hashes(&batch);
+        let (first, last) = names.split_at(100);
+        assert!(worker::request(db, last).await);
+        let id: String = sqlx::query_scalar(
+            "UPDATE queue_jobs SET status = 'retry', retries = max_retries, \
+             run_after = now() + interval '6 hours', priority = 10 RETURNING id",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .expect("the last torrent already has a retry");
+        let retry = async || {
+            sqlx::query_scalar::<_, String>(
+                "SELECT to_jsonb(queue_jobs)::text || xmin::text FROM queue_jobs WHERE id = $1",
+            )
+            .bind(&id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("the existing retry")
+        };
+        let before = retry().await;
+        assert_eq!(db.jobs().await.len(), 1);
+        assert_eq!(
+            db.jobs().await[0].row["payload"],
+            serde_json::json!({"InfoHashes": last})
+        );
+        let jobs = after_a_rollback(db, &batch).await;
+        assert_eq!(jobs.len(), 2, "the first hundred need their own job");
+        let new = jobs.iter().find(|job| job.id != id).expect("a new job");
+        assert_eq!(new.fingerprint, worker::job(first).fingerprint);
+        assert_eq!(new.queue, "process_torrent");
+        assert_eq!(new.status, "pending");
+        assert_eq!(new.row["payload"], serde_json::json!({"InfoHashes": first}));
+        assert_eq!(retry().await, before, "an ordinary save keeps the retry");
+        assert!(db.locked_jobs().await.is_empty());
+    })
+    .await;
 }
 
 /// It may have read the torrents before they changed, so there is one more.

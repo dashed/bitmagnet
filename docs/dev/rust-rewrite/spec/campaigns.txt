@@ -1813,6 +1813,7 @@ test save_pg::blocked::the_writer_names_exactly_the_torrents_left_out  ok
 test save_pg::blocked::what_is_blocked_after_a_commit_without_a_reply_is_gone  ok
 test save_pg::blocked::what_is_blocked_while_its_batch_waits_is_left_out  ok
 test save_pg::cases::a_batch_in_doubt_is_halved  ok
+test save_pg::cases::a_blocked_torrent_moves_the_job_boundary_on_retry  ok
 test save_pg::cases::a_check_after_a_failed_write_keeps_only_prior_doubt  ok
 test save_pg::cases::a_commit_without_a_reply_costs_nothing  ok
 test save_pg::cases::a_job_that_read_the_first_save_does_not_cover_its_retry  ok
@@ -1822,6 +1823,7 @@ test save_pg::cases::a_list_that_is_saved_stays  ok
 test save_pg::cases::a_lock_and_silence_end_a_try_and_not_the_batch  ok
 test save_pg::cases::a_refused_commit_is_a_refusal  ok
 test save_pg::cases::a_split_keeps_the_jobs_of_each_committed_part  ok
+test save_pg::cases::an_ordinary_save_keeps_the_existing_retry  ok
 test save_pg::cases::an_unknown_statement_differs_from_an_unknown_commit  ok
 test save_pg::cases::a_stop_does_not_wait_for_a_try  ok
 test save_pg::cases::a_torrent_that_takes_too_long_costs_no_other  ok
