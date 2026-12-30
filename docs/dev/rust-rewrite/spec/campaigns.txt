@@ -2134,6 +2134,7 @@ test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::flow::every_stage_can_account_for_its_inputs  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::flow::occurrences::two_sightings_keep_the_first_supplier  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::flow::one_offer_keeps_its_label  ok
+test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::flow::the_source_reply_belongs_to_the_offered_hash  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::flow::two_scrapes_keep_their_own_counts  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::lifecycle::every_stop_from_startup_to_the_last_source_keeps_its_deadline  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model  ok
