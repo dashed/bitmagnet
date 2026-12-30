@@ -69,6 +69,7 @@ impl Running {
 
     /// Waits for its end, and returns what it said. The comparison is in here, so that a wrong code
     /// shows that. Nobody has a code who was killed.
+    #[allow(dead_code)] // Some process tests only call `ends_with_note` through `silent_database`.
     pub(crate) fn ends_with(self, code: impl Into<Option<i32>>) -> String {
         self.ends_with_note(code, "")
     }
