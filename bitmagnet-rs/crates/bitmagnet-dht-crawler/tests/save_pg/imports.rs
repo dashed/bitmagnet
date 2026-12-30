@@ -338,6 +338,59 @@ async fn the_import_saves_first_beside_a_claim() {
     check("import_first", First::Import).await;
 }
 
+/// A worker has read the import's copy before the crawler writes. Only
+/// a third job can read the pair as both writers have left it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn a_job_that_read_the_import_cannot_cover_the_crawler() {
+    in_copy("read_import", async |db| {
+        let pair = Pair::new();
+        let seed = seed_pair(db, &pair).await;
+        let first = pair.claim(db, &seed.id, 1, "old").await;
+        let mut crawler = Crawler::start(db, "after_import", 2).await;
+        crawler.take_before_first_write(db, &pair.batch).await;
+
+        pair.upload(&db.pool, "new").await;
+        let imported = pair.observe(db, 1, "new").await;
+        let [old, copy]: [Job; 2] = imported.jobs.try_into().expect("the import adds a copy");
+        assert_eq!(old.id, first.id);
+        assert_eq!(imported.locked, std::slice::from_ref(&first.id));
+        assert_eq!(copy.status, "pending");
+        assert_eq!(copy.row["priority"], 20);
+        let second = pair.claim(db, &copy.id, 1, "new").await;
+
+        assert_eq!(crawler.again(db).await, Stop::Commits);
+        let before = pair.observe(db, 1, "new").await;
+        assert_eq!(before.jobs.len(), 2, "the crawler has not committed");
+        assert_eq!(before.jobs[0], old);
+        assert_eq!(before.jobs[1].id, copy.id);
+        assert_eq!(before.locked, [first.id.clone(), second.id.clone()]);
+        commit(db, &mut crawler).await;
+        crawler.kill(db).await;
+
+        let after = pair.observe(db, 2, "new").await;
+        assert_eq!(after.jobs.len(), 3, "neither reader saw the crawler's save");
+        assert_eq!(after.jobs[..2], before.jobs);
+        assert_eq!(after.locked, before.locked);
+        let next = &after.jobs[2];
+        assert_eq!(next.status, "pending");
+        assert_eq!(next.row["priority"], 0);
+
+        first.end(JobVerdict::Complete).await;
+        second.end(JobVerdict::Complete).await;
+        let third = pair.claim(db, &next.id, 2, "new").await;
+        third.end(JobVerdict::Complete).await;
+
+        let done = pair.observe(db, 2, "new").await;
+        assert_eq!(done.jobs.len(), 3);
+        for (job, prior) in done.jobs.iter().zip(after.jobs) {
+            assert_eq!(job.id, prior.id);
+            assert_eq!(job.status, "processed");
+        }
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
 async fn a_waiting_job_covers_both_writers_through_a_restart() {
