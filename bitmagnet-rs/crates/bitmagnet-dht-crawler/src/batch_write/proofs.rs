@@ -4,7 +4,12 @@
 use crate::persist_source::Why as Source;
 use crate::persist_torrent_worker::Why as Torrent;
 
-use super::{Answer, Ended, InDoubt, Problem, SaveError, WriteCounts};
+use super::{Answer, Ended, Id20, InDoubt, Problem, SaveError, WriteCounts};
+
+/// A nonempty allocation identifies the error returned to the retry policy.
+#[derive(Debug, thiserror::Error)]
+#[error("try {0}")]
+struct Cause(u8);
 
 #[kani::proof]
 #[kani::unwind(3)]
@@ -13,23 +18,60 @@ fn only_items_still_in_doubt_keep_the_group_unsure() {
     let (old, tried, left, at): (usize, usize, usize, usize) = kani::any();
     let mut group = InDoubt { maybe_saved: old };
     let reply = kani::any_where(|&n: &u8| n <= 5);
-    let error = match reply {
-        0 => None,
-        1 => Some(SaveError::Busy(Box::new(std::fmt::Error))),
-        2 => Some(SaveError::Rejected(Box::new(std::fmt::Error))),
-        3 => Some(SaveError::TooMuch(Box::new(std::fmt::Error))),
-        4 => Some(SaveError::Failed(Box::new(std::fmt::Error))),
-        _ => Some(SaveError::Unknown(Box::new(std::fmt::Error))),
+    let cause = Box::new(Cause(1));
+    let address = std::ptr::from_ref(&*cause);
+    let omitted = kani::any::<bool>();
+    let result = match reply {
+        0 if omitted => Ok(vec![Id20::from([1; 20]), Id20::from([2; 20])]),
+        0 => Ok(Vec::new()),
+        1 => Err(SaveError::Busy(cause)),
+        2 => Err(SaveError::Rejected(cause)),
+        3 => Err(SaveError::TooMuch(cause)),
+        4 => Err(SaveError::Failed(cause)),
+        _ => Err(SaveError::Unknown(cause)),
     };
+    let kind = result.as_ref().err().map(std::mem::discriminant);
+    // A failure leaves even a previous list intact. Check the allocation and
+    // an arbitrary byte of each possible key, including their order.
+    let mut left_out = vec![Id20::ZERO];
+    let expected = result.as_ref().unwrap_or(&left_out);
+    let list = (expected.as_ptr(), expected.len());
+    let mut mark = None;
+    let returned = group.tried(tried, result, &mut left_out, |may| mark = Some(may));
+    assert!(
+        returned.as_ref().err().map(std::mem::discriminant) == kind,
+        "keep the writer's answer"
+    );
+    if let Err(error) = returned {
+        assert!(
+            std::ptr::addr_eq(address, &*error.into_source()),
+            "keep the writer's cause"
+        );
+    }
+    assert!(
+        (left_out.as_ptr(), left_out.len()) == list,
+        "only a confirmation moves its omissions"
+    );
+    let i = kani::any_where(|&i: &usize| i < 20);
+    if reply != 0 {
+        assert!(
+            left_out[0].as_bytes()[i] == 0,
+            "previous omissions untouched"
+        );
+    } else if omitted {
+        assert!(
+            left_out[0].as_bytes()[i] == 1 && left_out[1].as_bytes()[i] == 2,
+            "original omission order"
+        );
+    }
     let lost = reply == 5;
     let covered = at < old || (lost && at < tried);
-    let unsure = group.tried(tried, error.as_ref());
     assert!(
         (at < group.maybe_saved) == covered,
         "an unheard try adds exactly its own items"
     );
     assert!(
-        unsure == (old > 0 || (lost && tried > 0)),
+        mark == Some(old > 0 || (lost && tried > 0)),
         "only a nonempty unheard prefix makes the group unsure"
     );
 
@@ -47,7 +89,22 @@ fn only_items_still_in_doubt_keep_the_group_unsure() {
     kani::cover!(lost && old > tried && tried > 0 && left == tried && still);
     kani::cover!(reply == 1 && old > 0 && left == 0 && still);
     kani::cover!(reply == 0 && old > 0 && old == left && !still);
-    kani::cover!(lost && tried == 0 && old == 0 && !unsure);
+    kani::cover!(lost && tried == 0 && old == 0 && mark == Some(false));
+    kani::cover!(
+        reply == 0 && omitted && tried >= 2 && old == 0,
+        "new omissions"
+    );
+    kani::cover!(reply == 0 && !omitted && tried > 0, "no omissions");
+    kani::cover!(
+        reply == 4 && old > 0 && tried > 0,
+        "still unsure while checking"
+    );
+    kani::cover!(
+        reply == 4 && old == 0 && tried > 0,
+        "a check without prior doubt"
+    );
+    kani::cover!(reply == 2 && tried > 0, "refusal");
+    kani::cover!(reply == 3 && tried > 0, "too much");
 }
 
 /// The reason for stopping is independent of the last error. In particular
