@@ -2139,6 +2139,7 @@ test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::every_history_of_the_crawler_is_one_of_the_model  ok
 test bitmagnet_dht_crawler::pipeline_supervisor::crawler_stages_drive::histories::histories_find_each_broken_crawler                ok
 test bitmagnet_dht_crawler::peer_wire_meta_info_requester::histories::every_conversation_ends_as_it_should                             ok
+test bitmagnet_dht_crawler::peer_wire_meta_info_requester::histories::the_peer_hears_all_requests_even_when_the_answer_ends_the_exchange  ok
 test bitmagnet_dht_crawler::stage::tests::forward_queue_histories_have_no_circle  ok
 test bitmagnet_dht_crawler::stage::tests::last_task_histories_keep_the_return_and_wait_for_the_join  ok
 test bitmagnet_dht_crawler::stage::tests::last_join_histories_distinguish_a_panic_from_cancellation  ok
