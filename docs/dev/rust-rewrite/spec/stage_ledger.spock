@@ -874,6 +874,11 @@ impl State {
         }
     }
 
+    // The batch that fills up shares the same places as the batches at work.
+    fn unfinished_items_fit(self) -> Bool {
+        self.filling + self.at_work <= LIMIT * SIZE && (self.filling > 0 ==> self.free > 0)
+    }
+
     // The stage ends, every hash is in a counter, and every place is free.
     fn it_ends() -> Temporal {
         leads_to(
@@ -999,6 +1004,7 @@ model obedient_loop {
         State::no_hash_is_lost,
         State::sums_are_right,
         State::no_batch_is_too_large,
+        State::unfinished_items_fit,
         State::it_waits_for_what_can_happen,
         State::the_end_is_the_end,
     ];

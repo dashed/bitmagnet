@@ -115,7 +115,7 @@ edits = [
   { old = "self.counts.dropped += self.counts.filling;", new = "" },
 ]
 caught_by = [
-  { proof = "close_spec", loses = ["every_history", "items_between_readings", "nothing_starts_after_the_end"] },
+  { proof = "close_spec", loses = ["every_history", "items_between_readings", "nothing_starts_after_the_end", "unfinished_items_fit"] },
   { program = "ledger", driver = "real_ledger", ends = "diverges", at = "close" },
 ]
 
@@ -402,7 +402,7 @@ edits = [
   { old = "return Next::Wait(Wait::Task);", new = "return Next::Wait(Wait::ItemOrTask);" },
 ]
 caught_by = [
-  { proof = "next_eq", loses = ["it_waits_for_all_that_can_happen", "no_batch_is_too_large"] },
+  { proof = "next_eq", loses = ["it_waits_for_all_that_can_happen", "no_batch_is_too_large", "unfinished_items_fit"] },
   { program = "ledger", driver = "real_ledger_one_at_a_time", ends = "diverges", at = "start" },
 ]
 
@@ -413,6 +413,6 @@ edits = [
   { old = "self.counts.filling >= self.size", new = "self.counts.filling > self.size" },
 ]
 caught_by = [
-  { proof = "next_spec", loses = ["no_batch_is_too_large"] },
+  { proof = "next_spec", loses = ["no_batch_is_too_large", "unfinished_items_fit"] },
   { program = "ledger", driver = "real_ledger", ends = "diverges", at = "take" },
 ]
