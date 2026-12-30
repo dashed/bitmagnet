@@ -121,20 +121,33 @@ enum Ending {
     Silence,
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
-async fn a_batch_counts_as_saved_only_if_postgresql_says_so() {
-    let database = Database::copy("sources").await;
-    let hashes = torrents(&database).await;
-    let mut before = seen(&database).await;
-    for (ending, expected, is_saved) in [
-        (Ending::Fate(Fate::Acknowledged), Counted::Saved, true),
-        (Ending::Fate(Fate::ReplyLost), Counted::Unknown, true),
-        (Ending::Fate(Fate::RolledBack), Counted::Unknown, false),
-        (Ending::Silence, Counted::Unknown, false),
+mod trace;
+
+/// Both existing sources must agree. The third torrent is absent.
+async fn sightings(database: &Database, held: bool) -> serde_json::Value {
+    let [one, two]: [_; 2] = seen(database).await.try_into().expect("only two sources");
+    assert_eq!(one, two);
+    serde_json::json!({ "held": held, "sightings": one.0, "peers": one.1 })
+}
+
+async fn source_commits(database: &Database) -> trace::Observations {
+    use bitmagnet_commit_trace::reader::Recording;
+    use serde_json::json;
+
+    let hashes = torrents(database).await;
+    let jobs = database.jobs().await;
+    let rows = database.torrents().await;
+    let initial = json!({ "state": sightings(database, false).await });
+    let mut lines = vec![initial.to_string()];
+    let mut commits = vec![initial];
+    for (ending, action) in [
+        (Ending::Fate(Fate::Acknowledged), "acknowledged"),
+        (Ending::Fate(Fate::ReplyLost), "lost"),
+        (Ending::Fate(Fate::RolledBack), "disconnected"),
+        (Ending::Silence, "expired"),
     ] {
-        let mut proxy = CommitProxy::before(server(&database).await).await;
-        let pool = pool_through(&proxy, &database, NAME);
+        let mut proxy = CommitProxy::before(server(database).await).await;
+        let pool = pool_through(&proxy, database, NAME);
         let mut limits = PgSaveLimits::default();
         if let Ending::Silence = ending {
             (limits.work, limits.answer) = (Duration::from_secs(1), Duration::from_secs(1));
@@ -143,31 +156,99 @@ async fn a_batch_counts_as_saved_only_if_postgresql_says_so() {
         let held = tokio::time::timeout(TIMEOUT, proxy.held())
             .await
             .expect("a COMMIT");
-        let stats = match ending {
+        let mut held_rows = sightings(database, true).await;
+        lines.push(json!({ "action": "hold", "args": [], "state": held_rows }).to_string());
+        held_rows["sameJobs"] = json!(database.jobs().await == jobs);
+        commits.push(json!({ "action": "Hold", "state": held_rows }));
+        let join = async {
+            tokio::select! {
+                biased;
+                _ = proxy.held() => panic!("the worker repeated a source save"),
+                result = crawler => result.expect("the crawler"),
+            }
+        };
+        let at_release = async |still_held| {
+            let mut rows = sightings(database, still_held).await;
+            rows["outcome"] = json!(action);
+            rows["sameJobs"] = json!(database.jobs().await == jobs);
+            rows
+        };
+        let (stats, release) = match ending {
             Ending::Fate(fate) => {
                 held.end(fate).await;
-                crawler.await
+                let rows = at_release(false).await;
+                (join.await, rows)
             }
             Ending::Silence => {
-                let stats = crawler.await;
+                // The caller gives up while the proxy still holds the command.
+                let stats = join.await;
+                let rows = at_release(true).await;
                 drop(held);
-                stats
+                (stats, rows)
             }
-        }
-        .expect("the crawler");
+        };
+        commits.push(json!({ "action": "Release", "state": release }));
         database.no_transaction_of(NAME).await;
-
-        assert_eq!(counted(&stats), expected, "{ending:?}");
-        let after = seen(&database).await;
-        if is_saved {
-            let once_more: Vec<_> = before.iter().map(|(count, _)| (count + 1, true)).collect();
-            assert_eq!(after, once_more, "{ending:?}");
-        } else {
-            assert_eq!(after, before, "{ending:?}");
-        }
-        before = after;
+        let same_jobs = database.jobs().await == jobs;
+        assert!(same_jobs);
+        assert_eq!(database.torrents().await, rows);
+        assert_eq!((stats.dequeued, stats.writer_sources_submitted), (3, 3));
+        assert_eq!(stats.writer_rejected_sources, 0);
+        assert_eq!(stats.writer_too_slow_sources, 0);
+        assert_eq!((stats.writer_calls, stats.writer_halvings), (1, 0));
+        assert_eq!(
+            stats.writer_successes,
+            u64::from(stats.sources_persisted > 0)
+        );
+        assert_eq!(
+            stats.writer_outcomes_unknown,
+            u64::from(stats.writer_outcome_unknown_sources > 0)
+        );
+        let mut state = sightings(database, false).await;
+        state["saved"] = json!(stats.sources_persisted);
+        state["missing"] = json!(stats.sources_without_torrent);
+        state["unknown"] = json!(stats.writer_outcome_unknown_sources);
+        lines.push(json!({ "action": action, "args": [], "state": state }).to_string());
+        state["sameJobs"] = json!(same_jobs);
+        state["rejected"] = json!(stats.writer_rejected_sources);
+        state["slow"] = json!(stats.writer_too_slow_sources);
+        state["written"] = json!(stats.writer_successes);
+        state["uncertain"] = json!(stats.writer_outcomes_unknown);
+        commits.push(json!({ "action": "Report", "state": state }));
     }
-    database.drop().await;
+    trace::Observations {
+        scrapes: Recording {
+            lines,
+            end: Some(sightings(database, false).await),
+        },
+        commits,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn a_batch_counts_as_saved_only_if_postgresql_says_so() {
+    use bitmagnet_commit_trace::reader::{Campaign, Expected, Reader};
+
+    let mut model = Reader {
+        spec: "docs/dev/rust-rewrite/spec/source_commits.spock",
+        model: "source_commits",
+        fields: &["held", "sightings", "peers"],
+    }
+    .open()
+    .expect("source_commits.spock");
+    let recording = super::database::in_copy("sources", source_commits).await;
+    recording.check_readings();
+    let verdict = model.read(&recording.scrapes);
+    let mut campaign = Campaign::default();
+    campaign.add("source commits", &verdict);
+    campaign.finish(&Expected {
+        seen: &["hold", "acknowledged", "lost", "disconnected", "expired"],
+        inferred: &[],
+        not_taken: &[],
+        unobserved: &["rounds", "commits", "heard"],
+    });
+    trace::check(recording.commits);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1946,11 +1946,14 @@ rules = ["save-outcome"]
 part = "Classification and deletion"
 promise = "A commit whose reply is lost counts as unknown, never as done or as rolled back"
 owner = ["bitmagnet-rs/crates/bitmagnet-db/src/bounded.rs"]
-spec = ["docs/dev/rust-rewrite/spec/lost_replies.spock"]
+spec = ["docs/dev/rust-rewrite/spec/lost_replies.spock", "docs/dev/rust-rewrite/spec/source_commits.spock", "docs/dev/rust-rewrite/spec/source_commits/SourceCommit.tla"]
 programs = ["bitmagnet-processor", "bitmagnet-dht-crawler-app"]
 levels = [1, 2, 3]
 evidence = [
   "model lost_replies::*",
+  "model source_commits::*",
+  "chart source_commits/*",
+  "test save_pg::sources::a_batch_counts_as_saved_only_if_postgresql_says_so",
   "driver lost_replies::*",
   "test worker_pg::lost_replies::*",
   "driver crawler_save::*",
@@ -1964,7 +1967,7 @@ evidence = [
 planted = ["planted/transactions.toml"]
 state = "The worker and crawler drivers lose replies to real commits. Direct deletions also use `Write`. They check for a concurrent save under the filter lock and retry only before commit. One five-minute deadline covers all four attempts. A deferred constraint refusal leaves both the torrents and their filter alone. A lost commit reply can leave either result. The test reads the torrents, filter and existing jobs independently. Independent PostgreSQL sessions in `bounded_pg` check a confirmed write, a deferred constraint refusal, and both possible database states when no answer arrives. An expired deadline before sending gives a known rollback. The tests must catch reporting either confirmed outcome as unknown, as well as turning silence into either outcome."
 bypasses = "The two GraphQL mutation modules still begin transactions directly. The observer writes only to a disposable database during tests."
-bounds = "Up to three faults in a history of the worker, and in one of the crawler. The crawler's writer for sources has cases on PostgreSQL, but no model."
+bounds = "Up to three faults in a history of the worker or the torrent writer. The source model allows four successive scrapes of two saved torrents and one absent torrent. The PostgreSQL test takes one order of the four outcomes with no competing writer."
 missing = "The GraphQL writers still use their own transactions. The database, the driver and the network are outside the model."
 change = "Each write goes through `Write`, whose commit has three answers and a time limit."
 technique = "The list of files that begin a transaction gets shorter with each change, and CI keeps it from growing."
@@ -1973,6 +1976,7 @@ priority = "P0"
 target = 4
 needs = ["[#52](https://github.com/dashed/bitmagnet/issues/52)"]
 [guarantee.elsewhere]
+"test save_pg::sources::a_batch_counts_as_saved_only_if_postgresql_says_so" = "The source writer commits through this owner. Spock checks the sightings and the reported counts for both ways to lose a reply, expiry and success. Everystate also checks the rows after the proxy acts. On expiry the worker has given up while the proxy still holds the commit."
 "driver crawler_save::*" = "The real crawler loses replies on its commits here, and they go through this owner"
 "test save_pg::blocked::a_deletion_distinguishes_a_refusal_from_a_lost_reply" = "The direct deletion goes through Write, which commits through this owner"
 [guarantee.runs]

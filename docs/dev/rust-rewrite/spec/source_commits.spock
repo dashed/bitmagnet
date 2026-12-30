@@ -1,0 +1,130 @@
+// A fresh scrape for two saved torrents and one that is absent. Each observation
+// counts once. Unlike saving the torrent, recording it twice is not harmless.
+// save_pg::sources holds the COMMIT and reads both rows on a separate connection.
+// A disconnect before commit and one after it both leave the worker without
+// a reply. On expiry the proxy still holds the commit.
+
+const LOSES_ACK: Bool;
+const GUESSES: Bool;
+const COUNTS_AGAIN: Bool;
+
+struct State {
+    held: Bool,
+    sightings: Nat,
+    peers: Bool,
+    saved: Nat,
+    missing: Nat,
+    unknown: Nat,
+    rounds: Nat,
+    commits: Nat,
+    heard: Bool,
+}
+
+impl State {
+    action init() -> State {
+        Self {
+            held: false, sightings: 1, peers: false,
+            saved: 0, missing: 0, unknown: 0,
+            rounds: 0, commits: 0, heard: false,
+        }
+    }
+
+    action hold(self) -> State {
+        require !self.held && self.rounds < 4;
+        Self { ..self, held: true, saved: 0, missing: 0, unknown: 0, heard: false }
+    }
+
+    fn ended(self, committed: Bool, heard: Bool) -> State {
+        let sure = if heard { !LOSES_ACK } else { GUESSES };
+        let extra = if !heard && COUNTS_AGAIN { 1 } else { 0 };
+        let change = if committed { 1 } else { 0 };
+        Self {
+            held: false,
+            sightings: self.sightings + change + extra,
+            peers: self.peers || committed,
+            saved: if sure { 2 } else { 0 },
+            missing: if sure { 1 } else { 0 },
+            unknown: if sure { 0 } else { 3 },
+            rounds: self.rounds + 1,
+            commits: self.commits + change,
+            heard: heard,
+        }
+    }
+
+    action acknowledged(self) -> State {
+        require self.held;
+        self.ended(true, true)
+    }
+
+    action lost(self) -> State {
+        require self.held;
+        self.ended(true, false)
+    }
+
+    action disconnected(self) -> State {
+        require self.held;
+        self.ended(false, false)
+    }
+
+    action expired(self) -> State {
+        require self.held;
+        self.ended(false, false)
+    }
+
+    action next(self) -> State {
+        any { self.hold(), self.acknowledged(), self.lost(), self.disconnected(), self.expired() }
+    }
+
+    fn counted_once(self) -> Bool {
+        self.sightings == 1 + self.commits && self.peers == (self.commits > 0)
+    }
+
+    fn reported(self) -> Bool {
+        if self.held || self.rounds == 0 {
+            self.saved + self.missing + self.unknown == 0
+        } else if self.heard {
+            self.saved == 2 && self.missing == 1 && self.unknown == 0
+        } else {
+            self.saved + self.missing == 0 && self.unknown == 3
+        }
+    }
+
+    fn finishes() -> Temporal {
+        always(eventually(fn(s: State) { s.rounds == 4 }))
+    }
+}
+
+model source_commits {
+    const LOSES_ACK = false;
+    const GUESSES = false;
+    const COUNTS_AGAIN = false;
+    init = State::init;
+    next = State::next;
+    invariants = [State::counted_once, State::reported];
+    deadlock = false;
+}
+
+// The clock, proxy, worker and reader must each be able to run.
+model four_scrapes {
+    ..source_commits;
+    properties = [State::finishes];
+    fairness = [weakly_fair(fn(s: State) { s.next() })];
+}
+
+model bug_guesses_success {
+    ..source_commits;
+    const GUESSES = true;
+    expect = invariant(State::reported);
+}
+
+model bug_lost_acknowledgement {
+    ..source_commits;
+    const LOSES_ACK = true;
+    expect = invariant(State::reported);
+}
+
+model bug_repeated_sighting {
+    ..source_commits;
+    const COUNTS_AGAIN = true;
+    expect = invariant(State::counted_once);
+}
