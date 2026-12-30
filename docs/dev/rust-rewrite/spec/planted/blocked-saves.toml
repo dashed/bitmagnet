@@ -14,12 +14,12 @@ name = "the save asks before its tries, as it did"
 file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
 edits = [
   { old = """
-        let (mut transaction, work_until) = self.begin().await?;
+            let (mut transaction, work_until) = self.begin().await?;
 """, new = """
-        let soon = Instant::now() + self.limits.answer;
-        let asks = bitmagnet_db::Reader::until(&self.pool, soon);
-        let asked = bitmagnet_blocking::blocked(asks, &names).await?;
-        let (mut transaction, work_until) = self.begin().await?;
+            let soon = Instant::now() + self.limits.answer;
+            let asks = bitmagnet_db::Reader::until(&self.pool, soon);
+            let asked = bitmagnet_blocking::blocked(asks, &names).await?;
+            let (mut transaction, work_until) = self.begin().await?;
 """ },
   { old = "Box::pin(async move { blocked_until_the_end(transaction, &names).await })", new = "drop(transaction); Box::pin(async move { Ok(asked) })" },
 ]
@@ -34,29 +34,29 @@ name = "the save asks before it writes the torrents"
 file = "crates/bitmagnet-dht-crawler/src/pg_save.rs"
 edits = [
   { old = """
-        for mut insert in inserts {
+            for mut insert in inserts {
 """, new = """
-        let answered = transaction
-            .work::<_, BlockError>(move |transaction| {
-                Box::pin(async move { blocked_until_the_end(transaction, &names).await })
-            })
-            .await?;
-        let mut blocked = BTreeSet::new();
-        transaction = match answered.check(|asked| { blocked = asked; Ok::<_, BlockError>(()) }).await {
-            Ok(transaction) => transaction,
-            Err(error) => return Err(error.into()),
-        };
-        for mut insert in inserts {
+            let answered = transaction
+                .work::<_, BlockError>(move |transaction| {
+                    Box::pin(async move { blocked_until_the_end(transaction, &names).await })
+                })
+                .await?;
+            let mut blocked = BTreeSet::new();
+            transaction = match answered.check(|asked| { blocked = asked; Ok::<_, BlockError>(()) }).await {
+                Ok(transaction) => transaction,
+                Err(error) => return Err(error.into()),
+            };
+            for mut insert in inserts {
 """ },
   { old = """
-        let answered = transaction
-            .work::<_, BlockError>(move |transaction| {
-                Box::pin(async move { blocked_until_the_end(transaction, &names).await })
-            })
-            .await?;
-        let none =""", new = """
-        let answered = transaction.check(|()| Ok::<_, BlockError>(blocked)).await?;
-        let none =""" },
+            let answered = transaction
+                .work::<_, BlockError>(move |transaction| {
+                    Box::pin(async move { blocked_until_the_end(transaction, &names).await })
+                })
+                .await?;
+            let none =""", new = """
+            let answered = transaction.check(|()| Ok::<_, BlockError>(blocked)).await?;
+            let none =""" },
 ]
 caught_by = [
   { program = "blocked_while_saving", driver = "real_deletions_after_a_save", ends = "refused_enabled", at = "writes" },
