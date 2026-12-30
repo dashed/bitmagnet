@@ -776,8 +776,8 @@ Whoever changes a torrent needs a job that reads it afterwards. The queue takes 
 with the same fingerprint, and an insert that skips the conflict is not enough: the job that is there
 may be running, and have read the torrent before the change. `ensure_process_torrent_jobs` of
 migration 38 is for all of them. In Rust `ensure_jobs_after_commit` in `bitmagnet-queue` calls it, and
-in Go `EnsureJobsAfterCommit` in `internal/queue`, which the crawler and the importer use. It runs in
-the transaction that makes the change:
+in Go the crawler, importer and extension backfill call `EnsureJobsAfterCommit` in `internal/queue`.
+It runs in the transaction that makes the change:
 
 1. Insert the job. If the queue takes it, that is all.
 2. Otherwise look at the job and its copies. If one waits, lock its row until the commit. No worker

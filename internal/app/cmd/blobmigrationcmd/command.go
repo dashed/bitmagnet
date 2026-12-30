@@ -592,8 +592,8 @@ func (p Params) verifyCmd() *cli.Command {
 func (p Params) backfillExtCmd() *cli.Command {
 	return &cli.Command{
 		Name: "backfill-ext",
-		Usage: "G1: re-canonicalize the extension (`e`) stored in every files_data blob " +
-			"(derive from path); rewrites only files_data, torrent_files-independent",
+		Usage: "G1: derive stored file extensions from paths, update summary sizes " +
+			"and request classification for each repaired torrent",
 		Flags: []cli.Flag{
 			&cli.BoolFlag{
 				Name:  "dry-run",

@@ -1,5 +1,6 @@
 module
 public import StageLedger.Proof.Way
+public import StageLedger.Proof.Interval
 /-!
 # The books of a crawler stage show what became of each item
 
@@ -31,6 +32,50 @@ theorem every_history (limit size : U64) (cs : List Call) (h : cs.length ≤ U64
   rintro x ⟨h1, h2⟩
   exact ⟨h1, h2.shows.counts, h2⟩
 
+section Readings
+
+open bitmagnet_stage_ledger.Interval
+
+private theorem reading (w : Window) :
+    Interval.measure w ⦃ r => r = expected w ∧ Checked r.1 r.2 ⦄ := by
+  have fits := w.fits
+  unfold Interval.measure
+  apply spec_bind (every_history _ _ w.prefixCalls (by omega))
+  rintro ⟨_, o⟩ ⟨_, _, h⟩
+  have length := sizeGrowth w.limit.val w.width.val {} (w.prefixCalls.map Call.step)
+  rw [List.length_map, show ({} : Stage).size = 0 from rfl, Nat.zero_add] at length
+  apply spec_bind (calls_spec w.more h (by omega))
+  rintro ⟨_, o'⟩ ⟨_, h'⟩
+  apply (spec_ok _).2
+  rw [h.shows.counts, h'.shows.counts]
+  exact ⟨rfl, checked _ _ _ _⟩
+
+/-- Two readings per stage, in the given order, agree with the item-by-item specification.
+Each stage keeps its earlier ends, reason by reason. Across these readings, earlier unfinished
+work plus arrivals equals later unfinished work plus new ends. Items count once for each stage they visit. -/
+theorem items_between_readings (ws : List Window) :
+    readAll ws ⦃ rows =>
+      rows = ws.map expected ∧ (∀ r ∈ rows, Checked r.1 r.2) ∧
+      earlier rows + arrived rows = later rows + finished rows ⦄ := by
+  induction ws with
+  | nil => simp [readAll, spec_ok, earlier, arrived, later, finished]
+  | cons w ws ih =>
+    rw [readAll]
+    apply spec_bind (reading w)
+    rintro r ⟨row, paid⟩
+    apply spec_bind ih
+    rintro rows ⟨matched, kept, total⟩
+    refine (spec_ok _).2 ⟨by rw [List.map_cons, row, matched], ?_, ?_⟩
+    · intro p present
+      rcases List.mem_cons.mp present with eq | inside
+      · subst p; exact paid
+      · exact kept p inside
+    · have h := paid.equal
+      simp only [earlier, arrived, later, finished, List.map_cons, List.sum_cons] at total ⊢
+      omega
+
+end Readings
+
 /-! ## What that means for books that are those of a stage -/
 
 section Books
@@ -55,6 +100,52 @@ theorem each_item_has_one_reason (h : Shows limit full t s) : t.counts.worked.va
 theorem each_reason_is_true (h : Shows limit full t s) (r : Nat) (hr : r < 8) :
     (t.counts.left.val[r]!).val = s.items.count (.left r) := by
   rw [h.reason]; simp [numbers, reasons, hr]
+
+/-- 1. When a batch has items left and no effect in doubt, the change in the failed and dropped
+counts identifies how it was interrupted. The reasons already charged stay put. -/
+theorem an_interrupted_remainder {e : Entry} {b : Nat} {a : Batch}
+    (h : Shows limit full t s) (he : Of e s b a) (hb : s.batch b = some a)
+    (room : s.size < U64.max) (quiet : e.acts = false) (pos : 0 < e.items.val) (how : Ending) :
+    t.end e how ⦃ x =>
+      let before := t.counts.shown
+      let after := x.counts.shown
+      ((after.failed = before.failed + e.items.val ∧ after.dropped = before.dropped) ↔ how = .Panicked) ∧
+      ((after.dropped = before.dropped + e.items.val ∧ after.failed = before.failed) ↔ how = .Dropped) ∧
+      (how = .Panicked ∨ how = .Dropped →
+        after.atWork + e.items.val = before.atWork ∧ after.worked = before.worked ∧ after.left = before.left) ⦄ := by
+  apply spec_mono (end_spec h he hb how room)
+  intro x hx
+  have ha := he.acts.symm.trans quiet
+  have enough : s.items.count (.atWork b) ≤ s.numbers.atWork := count_le_atWork s.items b
+  rw [he.items] at pos
+  simp only [hx.counts, h.counts, he.items, step, hb, numbers_finish h.sound hb]
+  cases how <;> simp [Ending.meant, ha, fate, Item.isWorked, Nat.sub_add_cancel enough, Nat.ne_of_gt pos]
+
+/-- 1. Ending a batch with a possible side effect clears its remaining work and waiting results.
+Only a panic charges the failures. Every other ending counts one abandoned action and marks just
+the remaining items unsure, even when none remain. Reasons already counted do not change. -/
+theorem an_outstanding_action {e : Entry} {b : Nat} {a : Batch}
+    (h : Shows limit full t s) (he : Of e s b a) (hb : s.batch b = some a)
+    (room : s.size < U64.max) (active : e.acts = true) (how : Ending) :
+    t.end e how ⦃ x =>
+      let before := t.counts.shown
+      let after := x.counts.shown
+      after.atWork + e.items.val = before.atWork ∧ after.worked = before.worked ∧
+      after.left = before.left ∧ after.gaveUp = before.gaveUp ∧ after.dropped = before.dropped ∧
+      after.waiting + e.waiting.val = before.waiting ∧
+      after.resultsDropped = before.resultsDropped + e.waiting.val ∧
+      ((after.actsDropped = before.actsDropped ∧ after.failed = before.failed + e.items.val ∧
+        after.unsure = before.unsure) ↔ how = .Panicked) ∧
+      ((after.actsDropped = before.actsDropped + 1 ∧ after.unsure = before.unsure + e.items.val ∧
+        after.failed = before.failed) ↔ how ≠ .Panicked) ⦄ := by
+  apply spec_mono (end_spec h he hb how room)
+  intro x hx
+  have ha := he.acts.symm.trans active
+  have enough : s.items.count (.atWork b) ≤ s.numbers.atWork := count_le_atWork s.items b
+  have results : s.results.count (.waiting b) ≤ s.numbers.waiting := count_le_waiting s.results b
+  simp only [hx.counts, h.counts, he.items, he.waiting, step, hb, numbers_finish h.sound hb]
+  cases how <;> simp [Ending.meant, ha, fate, Item.isWorked, Nat.sub_add_cancel enough,
+    Nat.sub_add_cancel results, show s.numbers.actsDropped = s.actsDropped from rfl]
 
 /-- 1. No result is lost, and none is counted twice. -/
 theorem no_result_is_lost (h : Shows limit full t s) : t.counts.found.val = t.counts.waiting.val

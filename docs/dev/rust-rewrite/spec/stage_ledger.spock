@@ -483,8 +483,8 @@ impl State {
         }
     }
 
-    // The batch ends. The results that still wait are dropped, and so is a side effect that still
-    // runs, whatever `how` says.
+    // Every ending drops the waiting results. If a side effect is still possible,
+    // every ending except a panic counts one abandoned action.
     action end(self, b: Batch, how: Ending) -> State {
         require b in self.batches;
         let items = self.items[b];
