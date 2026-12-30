@@ -50,8 +50,8 @@ async fn commit(database: &Database, crawler: &mut Crawler, batch: &[DhtPersistT
     assert_eq!(saved(database, batch).await, batch.len());
 }
 
-fn single_file_batch() -> Vec<DhtPersistTorrentRequest> {
-    (0..101)
+fn single_file_batch(size: usize) -> Vec<DhtPersistTorrentRequest> {
+    (0..size)
         .map(|n| {
             let name = format!("worker-v1-{n}.bin");
             let mut raw = format!(
@@ -125,7 +125,7 @@ async fn after_a_rollback(db: &Database, batch: &[DhtPersistTorrentRequest]) -> 
 #[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
 async fn the_hundred_and_first_torrent_gets_its_own_job() {
     in_copy("last_job", async |db| {
-        let batch = single_file_batch();
+        let batch = single_file_batch(101);
         let names = hashes(&batch);
         assert!(db.jobs().await.is_empty());
         let jobs = after_a_rollback(db, &batch).await;
@@ -219,6 +219,81 @@ async fn a_blocked_torrent_moves_the_job_boundary_on_retry() {
     .await;
 }
 
+/// Block the fourth input, then the second on the next try. Check which
+/// torrents went on to be scraped even when the totals would be the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
+async fn a_save_omitting_torrents_in_two_rounds_scrapes_only_the_survivors() {
+    use bitmagnet_blocking::{delete_and_block, Doomed};
+    use bitmagnet_dht::DhtInfoHashTriageRequest;
+    use bitmagnet_model::InfoHash;
+
+    in_copy("omissions", async |db| {
+        let mut batch = single_file_batch(5);
+        for (request, port) in batch.iter_mut().zip(6_881..) {
+            request.source_node_addr.set_port(port);
+        }
+        let names = hashes(&batch);
+        let distinct: std::collections::BTreeSet<_> = names.iter().collect();
+        assert_eq!(distinct.len(), 5);
+        let survivors = [0_usize, 2, 4];
+        let kept = survivors.map(|i| names[i].clone());
+        let expected = survivors.map(|i| DhtInfoHashTriageRequest {
+            info_hash: batch[i].info_hash,
+            source_node_addr: batch[i].source_node_addr,
+        });
+
+        let mut crawler = Crawler::start(db, "omissions", batch.len()).await;
+        crawler.take_before_first_write(db, &batch).await;
+        for block in [Some(3_usize), Some(1), None] {
+            let stop = if let Some(i) = block {
+                let key = InfoHash::new(*batch[i].info_hash.as_bytes());
+                delete_and_block(&db.crawler_pool, Doomed::AskedFor(&[key]))
+                    .await
+                    .expect("block one input");
+                Stop::Rests
+            } else {
+                Stop::Commits
+            };
+            assert_eq!(crawler.again(db).await, stop);
+            assert_eq!(crawler.counted(), Counted::default());
+            assert!(crawler.scraped().is_empty());
+            assert!(db.torrents().await.is_empty());
+            assert!(db.jobs().await.is_empty());
+        }
+        assert_eq!(crawler.end(db, Fate::Acknowledged).await, Stop::Ended);
+        let counted = crawler.counted();
+        let scraped = crawler.scraped().to_vec();
+        crawler.kill(db).await;
+        assert_eq!(
+            counted,
+            Counted {
+                saved: 3,
+                left_out: 2,
+                ..Counted::default()
+            }
+        );
+        let rows = db.torrents().await;
+        assert_eq!(rows.len(), 3);
+        for name in &kept {
+            assert_eq!(rows[name].version, 1);
+            assert_eq!(rows[name].parts, [0, 0, 1, 1]);
+        }
+        let jobs = db.jobs().await;
+        assert_eq!(jobs.len(), 1);
+        let job = &jobs[0];
+        assert_eq!(job.queue, "process_torrent");
+        assert_eq!(job.status, "pending");
+        assert_eq!(job.fingerprint, worker::job(&kept).fingerprint);
+        assert_eq!(job.row["payload"], serde_json::json!({"InfoHashes": kept}));
+        assert_eq!(
+            scraped, expected,
+            "only the three survivors and their suppliers"
+        );
+    })
+    .await;
+}
+
 /// 250 torrents get three jobs. One of them waits already, and no worker may
 /// take it before the torrents are saved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -244,7 +319,7 @@ async fn a_job_that_waits_is_enough() {
 #[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
 async fn an_ordinary_save_keeps_the_existing_retry() {
     in_copy("keep_retry", async |db| {
-        let batch = single_file_batch();
+        let batch = single_file_batch(101);
         let names = hashes(&batch);
         let (first, last) = names.split_at(100);
         assert!(worker::request(db, last).await);
