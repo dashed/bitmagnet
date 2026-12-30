@@ -35,7 +35,6 @@ pub(crate) fn case() -> Case {
         world,
         trouble: Trouble::None,
         scaling_factor: 1,
-        read_after_exit: false,
     }
 }
 
