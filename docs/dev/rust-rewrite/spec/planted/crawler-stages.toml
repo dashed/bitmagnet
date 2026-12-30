@@ -573,6 +573,16 @@ caught_by = [
 ]
 
 [[bugs]]
+name = "a panic after some hashes have left counts the rest as dropped"
+file = "crates/bitmagnet-dht-crawler/src/stage/books.rs"
+edits = [
+  { old = "if std::thread::panicking() {", new = "if std::thread::panicking() && self.books.counts().worked == 0 {" },
+]
+caught_by = [
+  { program = "crawler", test = "info_hash_triage::tests::partial::a_failed_task_accounts_only_for_the_remaining_hash", message = "remaining hash after Panic (dropped 1, failed 0)" },
+]
+
+[[bugs]]
 name = "what the next stage refuses counts as handed on"
 file = "crates/bitmagnet-dht-crawler/src/stage.rs"
 edits = [
