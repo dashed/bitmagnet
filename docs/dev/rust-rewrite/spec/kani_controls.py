@@ -59,6 +59,7 @@ GROUPS = "bitmagnet-queue", "src/cover.rs", "cover::proofs"
 ADMISSION = "bitmagnet-queue", "src/admission.rs", "admission::proofs"
 TIMES = "bitmagnet-program", "src/stop.rs", "stop::proofs"
 REQUESTS = "bitmagnet-program", "src/lib.rs", "stop::proofs"
+PART_REPLY = "bitmagnet-db", "src/save_in_parts.rs", "save_in_parts::proofs"
 
 # The bug, the harness that refuses it, what the failed check says, and the edits that plant it.
 CONTROLS = {
@@ -1044,6 +1045,35 @@ CONTROLS = {
          ("FIRST << pauses", "FIRST")),
         ("a pause is a day too early", "each_pause_is_twice_the_last_up_to_a_day", "next == expected",
          ("const DOUBLINGS: u32 = 8;", "const DOUBLINGS: u32 = 7;")),
+    ],
+    PART_REPLY: [
+        ("a lost reply looks like a known failure",
+         "only_a_confirmed_reply_ends_as_saved", "the policy sees the writer's answer",
+         (".map_or(Answer::Saved, SaveError::answer)",
+          ".map_or(Answer::Saved, |e| match e.answer() { Answer::Unknown => Answer::Failed, a => a })")),
+        ("a later refusal settles an earlier unanswered write",
+         "only_a_confirmed_reply_ends_as_saved", "report the decision for this whole part",
+         ("(Err(error), End::Saved | End::Unknown) => Ended::Unknown(error),",
+          "(Err(e @ SaveError::Rejected(_)), End::Unknown) => Ended::Refused(e),\n"
+          "        (Err(error), End::Saved | End::Unknown) => Ended::Unknown(error),")),
+        ("a part without confirmation counts as saved",
+         "only_a_confirmed_reply_ends_as_saved", "only a confirmation succeeds",
+         ("(Err(error), End::Saved | End::Unknown) => Ended::Unknown(error),",
+          "(Err(_), End::Saved | End::Unknown) => Ended::Saved,")),
+        ("a successful part counts as refused",
+         "only_a_confirmed_reply_ends_as_saved", "only a confirmation succeeds",
+         ("(Ok(()), _) => Ended::Saved,",
+          "(Ok(()), _) => Ended::Refused(SaveError::Failed(Box::new(std::fmt::Error))),")),
+        ("the last failure is replaced by a refusal",
+         "only_a_confirmed_reply_ends_as_saved", "keep the last error category",
+         ("(Err(error), End::Rejected) => Ended::Refused(error),",
+          "(Err(error), End::Rejected) => Ended::Refused(SaveError::Rejected(error.into_source())),")),
+        ("a refusal loses its cause",
+         "only_a_confirmed_reply_ends_as_saved", "keep the last cause",
+         ("(Err(error), End::Rejected) => Ended::Refused(error),",
+          "(Err(SaveError::Rejected(_)), End::Rejected) => "
+          "Ended::Refused(SaveError::Rejected(Box::new(std::fmt::Error))),\n"
+          "        (Err(error), End::Rejected) => Ended::Refused(error),")),
     ],
 }
 

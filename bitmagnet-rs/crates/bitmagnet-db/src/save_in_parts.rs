@@ -157,11 +157,7 @@ impl SavesInParts {
             if let Err(error) = &tried {
                 tracing::warn!(items = current.len(), %error, "a batch, or a part of one");
             }
-            let answer = tried
-                .as_ref()
-                .err()
-                .map_or(Answer::Saved, SaveError::answer);
-            let next = match trying.answered(answer) {
+            let next = match trying.answered(answer(&tried)) {
                 Step::Ask(asking) => asking.answered(database.can_save().await),
                 Step::Go(next) => next,
             };
@@ -204,6 +200,14 @@ impl SavesInParts {
     }
 }
 
+/// The answer to the retry policy. Keep the error for whoever hears the end.
+fn answer(tried: &Result<(), SaveError>) -> Answer {
+    tried
+        .as_ref()
+        .err()
+        .map_or(Answer::Saved, SaveError::answer)
+}
+
 /// The end of a part, with the last error that it has had.
 fn ended(end: End, tried: Result<(), SaveError>) -> Ended {
     match (tried, end) {
@@ -215,10 +219,14 @@ fn ended(end: End, tried: Result<(), SaveError>) -> Ended {
     }
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
 
     use tokio::task::yield_now;
     use tokio::time::{sleep, timeout};
@@ -226,11 +234,17 @@ mod tests {
     use super::*;
     use crate::save_error::Means;
 
+    // Different tries can say exactly the same thing.
+    #[derive(Debug, thiserror::Error)]
+    #[error("trouble")]
+    struct Trouble(Arc<()>);
+
     /// A database with its troubles, and whoever saves numbers in it.
     #[derive(Default)]
     struct Numbers<const TWICE: bool = true> {
         /// What the next tries say, whatever they are about.
         says: VecDeque<Means>,
+        last: Option<(Arc<()>, usize)>,
         refused: BTreeSet<u32>,
         /// Too slow, unless they are left out.
         slow: BTreeSet<u32>,
@@ -250,8 +264,11 @@ mod tests {
                 "{items:?} is tried, and so many have ended: {settled:?}"
             );
             self.tried.push(items.to_vec());
+            self.last = None;
             if let Some(says) = self.says.pop_front() {
-                return Err(says("trouble".into()));
+                let cause = Box::new(Trouble(Arc::new(())));
+                self.last = Some((Arc::clone(&cause.0), std::ptr::from_ref(&*cause).addr()));
+                return Err(says(cause));
             }
             if let Some(item) = items.iter().find(|item| self.refused.contains(item)) {
                 return Err(SaveError::Rejected(format!("no {item}").into()));
@@ -263,6 +280,18 @@ mod tests {
         }
 
         fn ended(&mut self, items: Vec<u32>, end: Ended) {
+            if let Some((token, address)) = self.last.take() {
+                let (Ended::Refused(error) | Ended::TooSlow(error) | Ended::Unknown(error)) = &end
+                else {
+                    panic!("an error ended as saved");
+                };
+                let cause = std::error::Error::source(error)
+                    .unwrap()
+                    .downcast_ref::<Trouble>()
+                    .expect("keep the writer's cause");
+                assert!(Arc::ptr_eq(&token, &cause.0), "keep the last try's cause");
+                assert!(std::ptr::from_ref(cause).addr() == address, "keep its box");
+            }
             let end = match end {
                 Ended::Saved => "saved".to_owned(),
                 Ended::Refused(error) => error.to_string(),
@@ -294,6 +323,34 @@ mod tests {
         let database = Stuck(AtomicU32::new(stuck));
         saves.save(numbers, (0..items).collect(), &database).await;
         saves.in_the_way()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_part_ends_with_the_last_error_itself() {
+        use SaveError::{Failed, Rejected, TooMuch, Unknown};
+
+        async fn check(says: &[Means], stuck: u32, tries: usize, end: &str) {
+            let mut numbers = Numbers::<true> {
+                says: says.iter().copied().collect(),
+                ..Numbers::default()
+            };
+            let seen = save(&mut numbers, 1, stuck).await;
+            assert_eq!(seen.busy, u64::from(stuck));
+            assert_eq!(numbers.tried, vec![vec![0]; tries]);
+            assert_eq!(numbers.ended, [(vec![0], end.to_owned())]);
+        }
+
+        check(&[Rejected], 0, 1, "refused: trouble").await;
+        check(&[Failed, Failed, Failed], 0, 3, "not saved: trouble").await;
+        check(
+            &[TooMuch, TooMuch],
+            1,
+            2,
+            "gave up, too much at once: trouble",
+        )
+        .await;
+        check(&[Unknown, Rejected], 0, 2, "saved or not, refused: trouble").await;
+        check(&[Failed], 1, 2, "saved").await;
     }
 
     /// Whichever of up to six items are refused or too slow, also if the first try may have saved them.
