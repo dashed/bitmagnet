@@ -60,6 +60,7 @@ ADMISSION = "bitmagnet-queue", "src/admission.rs", "admission::proofs"
 TIMES = "bitmagnet-program", "src/stop.rs", "stop::proofs"
 REQUESTS = "bitmagnet-program", "src/lib.rs", "stop::proofs"
 PART_REPLY = "bitmagnet-db", "src/save_in_parts.rs", "save_in_parts::proofs"
+SAVE_ERROR = "bitmagnet-db", "src/save_error.rs", "save_error::proofs"
 
 # The bug, the harness that refuses it, what the failed check says, and the edits that plant it.
 CONTROLS = {
@@ -1104,6 +1105,28 @@ CONTROLS = {
           "(Err(SaveError::Rejected(_)), End::Rejected) => "
           "Ended::Refused(SaveError::Rejected(Box::new(std::fmt::Error))),\n"
           "        (Err(error), End::Rejected) => Ended::Refused(error),")),
+    ],
+    SAVE_ERROR: [
+        ("a statement timeout counts as failed instead of too much",
+         "every_sqlstate_code_is_classified_by_the_table_and_never_unknown", "code matches specification",
+         ("\"53200\" | \"53400\" | \"57014\" => SaveError::TooMuch,",
+          "\"53200\" | \"53400\" => SaveError::TooMuch,")),
+        ("deadlocks count as failed instead of busy",
+         "every_sqlstate_code_is_classified_by_the_table_and_never_unknown", "code matches specification",
+         ("Some(\"25\" | \"28\" | \"3D\" | \"40\" | \"42\" | \"53\" | \"57\") => SaveError::Busy,",
+          "Some(\"25\" | \"28\" | \"3D\" | \"42\" | \"53\" | \"57\") => SaveError::Busy,")),
+        ("a statement completion unknown code counts as commit unknown",
+         "every_sqlstate_code_is_classified_by_the_table_and_never_unknown", "a SQLSTATE code never means unknown",
+         ("\"40003\" => SaveError::Failed,",
+          "\"40003\" => SaveError::Unknown,")),
+        ("a COMMIT without a reply counts as failed",
+         "only_an_unanswered_commit_is_unknown", "unanswered commit is unknown",
+         ("CommitError::Unknown(_) => Self::Unknown,",
+          "CommitError::Unknown(_) => Self::Failed,")),
+        ("a timed-out statement counts as unknown",
+         "only_an_unanswered_commit_is_unknown", "statement failure is never unknown",
+         ("BoundedError::Database(_) | BoundedError::TimedOut => Self::Failed,",
+          "BoundedError::Database(_) => Self::Failed,\n            BoundedError::TimedOut => Self::Unknown,")),
     ],
 }
 

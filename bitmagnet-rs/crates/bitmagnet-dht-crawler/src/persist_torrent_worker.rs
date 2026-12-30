@@ -1422,6 +1422,61 @@ mod tests {
         }
     }
 
+    /// Losing a reply while the database cannot save still leaves the whole batch
+    /// in doubt. Only the two later answers can release their own unblocked rows.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_after_an_unavailable_probe_releases_only_confirmed_torrents() {
+        let requests = [4, 1, 3, 5, 2].map(v1_request);
+        let keys = requests.each_ref().map(|request| request.info_hash);
+        let database = Database::with_blocked(
+            vec![keys[1], keys[3]],
+            [],
+            [
+                Unheard,
+                TooMuch,
+                Gives(()),
+                Fails("split the last three"),
+                Fails("refuse the third"),
+                Unheard,
+                Gives(()),
+            ],
+        )
+        .that_can_save([false, true]);
+        let end = run(&database, requests.to_vec(), 5, Some(5)).await;
+        assert_eq!(end.exit, DhtPersistTorrentWorkerExit::InputClosed);
+        assert_eq!(
+            database.written(),
+            [
+                &keys[..],
+                &keys[..],
+                &keys[..2],
+                &keys[2..],
+                &keys[2..3],
+                &keys[3..],
+                &keys[3..],
+            ]
+        );
+        assert_eq!(end.scrapes, [keys[0], keys[4]]);
+        assert_eq!(end.suppliers, [0, 4].map(|i| requests[i].source_node_addr));
+        assert_eq!(
+            end.stats,
+            DhtPersistTorrentWorkerStats {
+                dequeued: 5,
+                writer_calls: 1,
+                writer_busy: 1,
+                writer_halvings: 2,
+                writer_successes: 2,
+                writer_outcomes_unknown: 1,
+                writer_outcome_unknown_projected: 1,
+                blocked_dropped: 2,
+                projected_persisted: 2,
+                scrape_sent: 2,
+                ..DhtPersistTorrentWorkerStats::default()
+            }
+        );
+        assert_each_is_counted_once(end.stats);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_later_answer_confirms_only_its_own_torrents() {
         let requests = [1, 2, 3, 4].map(v1_request);
