@@ -488,15 +488,9 @@ pub(crate) fn compare(Case { world, .. }: &Case, outcomes: &[Outcome; 2]) -> Res
             }
         }
         for number in 0..world.torrents.len() {
-            // The final batch may settle during shutdown. Scrape counts can change.
-            if wanted(world, number) == Wanted::Saved
-                && rows_and_jobs(&outcome.at_exit, number) != (1, 1)
-            {
+            if let Some(what) = after_stop(world, outcome, number) {
                 let trace = outcome.trace(number);
-                wrong.push(format!(
-                    "{program:?} needs one row and one job reference for {} after exit\n    {trace}",
-                    name(number)
-                ));
+                wrong.push(format!("{program:?} {what}\n    {trace}"));
             }
             if let Some(what) = misdeed(world, outcome, number) {
                 let story = story(&outcome.seen, world, number);
@@ -525,6 +519,24 @@ pub(crate) fn compare(Case { world, .. }: &Case, outcomes: &[Outcome; 2]) -> Res
     } else {
         Err(wrong.join("\n"))
     }
+}
+
+/// A final scrape may change counts. There is no processor here to change a job.
+/// Compare what each torrent keeps of its job, without its ID or its other torrents.
+fn after_stop(world: &World, outcome: &Outcome, number: usize) -> Option<String> {
+    if wanted(world, number) != Wanted::Saved {
+        return None;
+    }
+    let torrent = name(number);
+    if rows_and_jobs(&outcome.at_exit, number) != (1, 1) {
+        return Some(format!(
+            "needs one row and one job reference for {torrent} after exit"
+        ));
+    }
+    // A missing earlier save is already an error, even if the last batch settled.
+    let before = outcome.saved.get(&torrent)?;
+    let after = outcome.at_exit.get(&torrent)?;
+    (before.jobs != after.jobs).then(|| format!("has a different job for {torrent} after exit"))
 }
 
 /// What no crawler may do with a torrent, if this one did it.
@@ -590,6 +602,7 @@ fn a_required_torrent_and_one_job_must_also_be_there_after_exit() {
 
     let (world, welcome) = super::small::world();
     let number = *welcome.first().unwrap();
+    let job = json!({"priority": 0, "payload": {"InfoHashes": null}});
     let mut rows = Everything::new();
     for &i in &welcome {
         let torrent = &world.torrents[i];
@@ -601,7 +614,7 @@ fn a_required_torrent_and_one_job_must_also_be_there_after_exit() {
                 "seeders": torrent.seeders, "leechers": torrent.leechers
             })],
         );
-        saved.jobs.push(json!({}));
+        saved.jobs.push(job.clone());
     }
     let case = Case {
         world,
@@ -655,5 +668,31 @@ fn a_required_torrent_and_one_job_must_also_be_there_after_exit() {
             )),
             "{reason}"
         );
+    }
+
+    let mut scraped = rows.clone();
+    let item = scraped.get_mut(&name(number)).unwrap();
+    let sources = item.rows.get_mut("torrents_torrent_sources").unwrap();
+    sources[0]["seeders"] = json!(17);
+    check(rows.clone(), scraped).unwrap();
+
+    let mut priority = job.clone();
+    priority["priority"] = json!(20);
+    let mut rematch = job;
+    rematch["payload"]["ClassifyMode"] = json!(1);
+    for changed in [priority, rematch] {
+        for (index, program) in Program::BOTH.into_iter().enumerate() {
+            let mut pair = Program::BOTH.map(|_| observed(rows.clone(), rows.clone()));
+            let saved = pair[index].at_exit.get_mut(&name(number)).unwrap();
+            saved.jobs[0] = changed.clone();
+            let reason = compare(&case, &pair).expect_err("the same job must remain");
+            assert!(
+                reason.starts_with(&format!(
+                    "{program:?} has a different job for {} after exit",
+                    name(number)
+                )),
+                "{reason}"
+            );
+        }
     }
 }
