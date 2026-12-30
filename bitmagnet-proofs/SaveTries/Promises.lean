@@ -2,7 +2,7 @@ module
 public import SaveTries.Proof.Histories
 public import SaveTries.Proof.Parts
 public import SaveTries.Proof.Pending
-public import SaveTries.Proof.Receipts
+public import SaveTries.Proof.Keys
 /-!
 # What the code promises about a batch that is saved
 
@@ -103,6 +103,33 @@ theorem only_confirmed_items {items : List Nat} (replies : List Receipts.Reply)
     ∀ i, i ∈ Receipts.eligible out ↔ Receipts.hasReply twice (Receipts.init items) replies i :=
   Receipts.match_progress twice items replies bitmagnet_save_tries.End.means w.ended w.current w.open
     (it_follows_the_rule hm h).1 (each_item_is_there_once hm h).1
+
+open Bitmagnet.SaveTries in
+/-- The same retry history with real keys on the writer's replies.
+For distinct submitted keys the ordered confirmations contain each key
+at most once and exactly when it remains after the removals for its
+own successful part. The difference in counts gives the number of
+omitted positions. No assumption on the omission order, multiplicity
+or membership. Assumes faithful keys, set operations and writer replies. -/
+theorem the_keys_each_reply_confirms {α : Type} [DecidableEq α] (key : Nat → α)
+    {items : List Nat} (rs : List (Keys.Reply α)) {w : Writing Nat}
+    (hm : many.val = items.length) (distinct : (items.map key).Nodup)
+    (h : write items many twice (rs.map Keys.Reply.attempt) = ok w) :
+    let out := Receipts.read twice items (rs.map (Keys.positions key items))
+    let released := (Receipts.eligible out).map key
+    out.charges.map Receipts.forget = w.ended.map (fun x => (x.1, x.2.means)) ∧
+    Receipts.waiting out = w.current ++ w.open.flatten ∧
+    Keys.accounted twice key items ∧
+    released.Sublist (items.map key) ∧ released.Nodup ∧
+    ∀ k, k ∈ released ↔ Keys.released twice key items rs k := by
+  obtain ⟨ended, waiting, ordered, _, eligible⟩ :=
+    only_confirmed_items (rs.map (Keys.positions key items)) hm (twice := twice) (w := w)
+      (by rw [List.map_map]; exact h)
+  have order := ordered.map key
+  refine ⟨ended, waiting, Keys.balance twice key items distinct, order,
+    List.Nodup.sublist order distinct, fun k => ?_⟩
+  rw [List.mem_map, ← Keys.same_keys]
+  simp only [eligible]
 
 private theorem waiting_items (hm : many.val = items.length) (h : write items many twice tries = ok w) :
     w.current ++ w.open.flatten = (Batch.run twice items tries).parts.flatMap (·.items) := by
