@@ -2,10 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_graphql::{Error, MaybeUndefined, Result};
 use async_trait::async_trait;
-use bitmagnet_db::PgPool;
+use bitmagnet_db::place::Jobs;
+use bitmagnet_db::{BoundedError, Commit, PgPool, Write};
 use bitmagnet_queue::{
     insert_jobs_strict_with_executor, process_torrent_batch_job, GoTime, JobError,
     PreparedQueueJob, ProcessTorrentBatchParams, QueueJobOptions, QueuePgError,
@@ -14,6 +16,9 @@ use bitmagnet_queue::{
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use thiserror::Error;
+use tokio::time::Instant;
+
+const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
 use super::enums::{ContentType, QueueJobStatus};
 use super::inputs::{QueueEnqueueReprocessTorrentsBatchInput, QueuePurgeJobsInput};
@@ -58,6 +63,29 @@ pub enum QueueMutationsError {
     /// A direct PostgreSQL purge or transaction operation failed.
     #[error("queue mutation PostgreSQL write failed: {0}")]
     Database(#[from] sqlx::Error),
+    /// The bounded transaction failed or expired before PostgreSQL committed.
+    #[error("queue mutation transaction rolled back: {0}")]
+    Bounded(#[source] BoundedError),
+    /// The reply to `COMMIT` was lost. Everything changed, or nothing did.
+    #[error("queue mutation commit outcome is unknown: {0}")]
+    Unknown(#[source] BoundedError),
+}
+
+impl From<BoundedError> for QueueMutationsError {
+    fn from(error: BoundedError) -> Self {
+        match error {
+            BoundedError::Database(error) => Self::Database(error),
+            other => Self::Bounded(other),
+        }
+    }
+}
+
+fn finish_commit(result: Commit<()>) -> std::result::Result<(), QueueMutationsError> {
+    match result {
+        Commit::Done(()) => Ok(()),
+        Commit::RolledBack(error) => Err(error.into()),
+        Commit::Unknown(error) => Err(QueueMutationsError::Unknown(error)),
+    }
 }
 
 /// Runtime seam for the two queue mutations.
@@ -149,8 +177,14 @@ impl QueueMutationsRuntime for PgQueueMutationsRuntime {
         &self,
         request: PurgeJobsRequest,
     ) -> std::result::Result<(), QueueMutationsError> {
-        purge_jobs(&self.pool, &request).await?;
-        Ok(())
+        let write = Write::begin(&self.pool, Instant::now() + WRITE_TIMEOUT)
+            .await?
+            .step(Jobs, async |mut transaction, ()| {
+                purge_jobs(&mut *transaction, &request).await?;
+                Ok::<_, QueueMutationsError>(())
+            })
+            .await?;
+        finish_commit(write.commit().await)
     }
 
     async fn enqueue_reprocess_torrents_batch(
@@ -171,37 +205,48 @@ impl QueueMutationsRuntime for PgQueueMutationsRuntime {
         };
         let job = process_torrent_batch_job(&params, QueueJobOptions::default())?;
         let prepared = PreparedQueueJob::materialize_at(job, run_after)?;
+        let purge = request.purge;
 
-        let mut transaction = self.pool.begin().await?;
-        if request.purge {
-            sqlx::query("TRUNCATE TABLE queue_jobs")
-                .execute(&mut *transaction)
+        let write = Write::begin(&self.pool, Instant::now() + WRITE_TIMEOUT)
+            .await?
+            .step(Jobs, async |mut transaction, ()| {
+                if purge {
+                    sqlx::query("TRUNCATE TABLE queue_jobs")
+                        .execute(&mut *transaction)
+                        .await?;
+                }
+                insert_jobs_strict_with_executor(
+                    &mut *transaction,
+                    std::slice::from_ref(&prepared),
+                )
                 .await?;
-        }
-        insert_jobs_strict_with_executor(&mut *transaction, std::slice::from_ref(&prepared))
+                Ok::<_, QueueMutationsError>(())
+            })
             .await?;
-        transaction.commit().await?;
-        Ok(())
+        finish_commit(write.commit().await)
     }
 }
 
-async fn purge_jobs(pool: &PgPool, request: &PurgeJobsRequest) -> Result<(), sqlx::Error> {
+async fn purge_jobs<'e, E>(executor: E, request: &PurgeJobsRequest) -> Result<(), sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
     match (request.queues.is_empty(), request.statuses.is_empty()) {
         (true, true) => {
             sqlx::query("TRUNCATE TABLE queue_jobs")
-                .execute(pool)
+                .execute(executor)
                 .await?;
         }
         (false, true) => {
             sqlx::query("DELETE FROM queue_jobs WHERE queue = ANY($1::text[])")
                 .bind(&request.queues)
-                .execute(pool)
+                .execute(executor)
                 .await?;
         }
         (true, false) => {
             sqlx::query("DELETE FROM queue_jobs WHERE status::text = ANY($1::text[])")
                 .bind(&request.statuses)
-                .execute(pool)
+                .execute(executor)
                 .await?;
         }
         (false, false) => {
@@ -211,7 +256,7 @@ async fn purge_jobs(pool: &PgPool, request: &PurgeJobsRequest) -> Result<(), sql
             )
             .bind(&request.queues)
             .bind(&request.statuses)
-            .execute(pool)
+            .execute(executor)
             .await?;
         }
     }

@@ -84,7 +84,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Queue | [A job whose process has died pauses before it runs again, so the others get their turn. No try is counted for it](#lost-claims) | L1, L2, L3 | L3 | P0 |
 | Queue | [The sole live process_torrent worker can claim jobs of every priority. Beside Go the organic claim respects the configured bound. Only a live classifier can take work that needs TMDB or search](#claimed-priorities) | L1, L2, L3, L5 | L5 | P0 |
 | Queue | [A claimed job runs unless it is late, can't be counted, or its last claim was lost. What its handler says decides how it ends, and each new try leaves one less](#job-settlement) | L5 | L5 | P0 |
-| Classification and deletion | [A commit whose reply is lost counts as unknown, never as done or as rolled back](#commit-outcome) | L1, L2, L3 | L4 | P0 |
+| Classification and deletion | [A commit whose reply is lost counts as unknown, never as done or as rolled back](#commit-outcome) | L1, L2, L3, L4 | L4 | P0 |
 | Classification and deletion | [Transactions that are written with `Write` never wait for each other in a circle](#lock-order) | L1, L2, L3 | L5 | P1 |
 | Classification and deletion | [A torrent that the classifier deletes goes away, and no other, nor one that changed since it was read](#deletions) | L1, L2, L3, L4 | L4 | P1 |
 | Classification and deletion | [Only unchanged torrents with the required locks are accepted. Each retry considers fewer hashes and each distinct hash gets one answer.](#version-decision) | L5 | L5 | P1 |
@@ -1278,19 +1278,19 @@ A commit whose reply is lost counts as unknown, never as done or as rolled back.
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-db/src/bounded.rs`
 - **Programs:** `bitmagnet-processor`, `bitmagnet-dht-crawler-app`
-- **Choke points:** Semguard's rule [`save-outcome`](../../../bitmagnet-rs/.semguard/rules/save-outcome.dl); `\b(pool(\(\))?|connection)\s*\.begin(_with)?\(` only in `bitmagnet-commit-trace/src/observer.rs`, `bitmagnet-graphql/src/schema/queue_mutations.rs`, `bitmagnet-graphql/src/schema/torrent_tag_mutations.rs`
-- **Ways around it:** The two GraphQL mutation modules still begin transactions directly. The observer writes only to a disposable database during tests.
-- **Now:** L1, L2, L3. The worker and crawler drivers lose replies to real commits. Direct deletions also use `Write`. They check for a concurrent save under the filter lock and retry only before commit. One five-minute deadline covers all four attempts. A deferred constraint refusal leaves both the torrents and their filter alone. A lost commit reply can leave either result. The test reads the torrents, filter and existing jobs independently. Independent PostgreSQL sessions in `bounded_pg` check a confirmed write, a deferred constraint refusal, and both possible database states when no answer arrives. An expired deadline before sending gives a known rollback. The tests must catch reporting either confirmed outcome as unknown, as well as turning silence into either outcome.
+- **Choke points:** Semguard's rule [`save-outcome`](../../../bitmagnet-rs/.semguard/rules/save-outcome.dl); `\b(pool(\(\))?|connection)\s*\.begin(_with)?\(` only in `bitmagnet-commit-trace/src/observer.rs`
+- **Ways around it:** none known
+- **Now:** L1, L2, L3, L4. The worker, crawler, importer, service, and GraphQL mutation writers all commit through `BoundedTransaction` (`bitmagnet-db`). Direct deletions also use `Write`. Independent PostgreSQL sessions in `bounded_pg` check a confirmed write, a deferred constraint refusal, and both possible database states when no answer arrives. GraphQL queue and tag mutation PostgreSQL tests also drop the connection both before and after `COMMIT` through a proxy, confirming `Unknown` in both cases and reading both durable outcomes independently. The tests must catch reporting either confirmed outcome as unknown, as well as turning silence into either outcome.
 - **Specification:** `docs/dev/rust-rewrite/spec/lost_replies.spock`, `docs/dev/rust-rewrite/spec/source_commits.spock`, `docs/dev/rust-rewrite/spec/source_commits/SourceCommit.tla`
 - **Evidence:** `model lost_replies::*`, `model source_commits::*`, `chart source_commits/*`, `driver lost_replies::*`, `test bounded_pg::a_commit_gives_out_what_it_has_written`, `test bounded_pg::a_commit_that_fails_gives_out_the_error`, `test bounded_pg::a_commit_without_an_answer_is_unknown`, `test bounded_pg::a_commit_that_is_answered_with_unknown_is_unknown`, `test bounded_pg::without_a_commit_nothing_is_written`
 - **Evidence from elsewhere:** `test save_pg::sources::a_batch_counts_as_saved_only_if_postgresql_says_so`: The source writer commits through this owner. Spock checks the sightings and the reported counts for both ways to lose a reply, expiry and success. Everystate also checks the rows after the proxy acts. On expiry the worker has given up while the proxy still holds the commit.; `driver crawler_save::*`: The real crawler loses replies on its commits here, and they go through this owner; `test save_pg::blocked::a_deletion_distinguishes_a_refusal_from_a_lost_reply`: The direct deletion goes through Write, which commits through this owner
 - **Runs too, and counts for no level:** `test worker_pg::lost_replies::*`
 - **Refused:** L2: 3 in the same campaigns; L3: 6 in the same campaigns; 4 bugs planted in the code by [`planted/transactions.toml`](spec/planted/transactions.toml), when somebody starts them
 - **Bounds:** Up to three faults in a history of the worker or the torrent writer. The source model allows four successive scrapes of two saved torrents and one absent torrent. The PostgreSQL test takes one order of the four outcomes with no competing writer.
-- **Missing:** The GraphQL writers still use their own transactions. The database, the driver and the network are outside the model.
-- **Architecture:** Each write goes through `Write`, whose commit has three answers and a time limit.
-- **Way to L4:** The list of files that begin a transaction gets shorter with each change, and CI keeps it from growing.
-- **Done when:** Only `bitmagnet-db` begins a transaction that writes.
+- **Missing:** The database, the driver and the network are outside the model. `bitmagnet-commit-trace/src/observer.rs` opens direct transactions only against disposable test databases.
+- **Architecture:** Each write goes through `BoundedTransaction` or `Write`, whose commit has three answers and a time limit.
+- **Way to L4:** CI's `only_in` pattern forbids `.begin(` in production code outside `bitmagnet-db`, and Semguard guards `SaveError::Unknown`.
+- **Done when:** Only `bitmagnet-db` begins a transaction that writes in production.
 - **Depends on:** [#52](https://github.com/dashed/bitmagnet/issues/52)
 
 ### lock-order

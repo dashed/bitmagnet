@@ -4,15 +4,21 @@
 //! cases through the Rust GraphQL surface using a separate least-privilege
 //! writer role and compares the resulting table state.
 
+mod support;
+
 use std::fs;
 use std::path::PathBuf;
 
 use async_graphql::{EmptySubscription, Request, Variables};
 use bitmagnet_db::PgPool;
-use bitmagnet_graphql::{admit_pg, Mutation, Query, TorrentTagMutationsRuntimeData};
+use bitmagnet_graphql::{
+    admit_pg, Mutation, PgTorrentTagMutationsRuntime, Query, SetTagsRequest,
+    TorrentTagMutationsError, TorrentTagMutationsRuntime as _, TorrentTagMutationsRuntimeData,
+};
 use bitmagnet_model::InfoHash;
 use serde::Deserialize;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use support::{CommitFault, CommitProxy};
 
 const WRITER_ROLE: &str = "bitmagnet_graphql_tag_writer_ci";
 const EXPECTED_GOOSE_VERSION: i64 = bitmagnet_db::NEWEST_MIGRATION;
@@ -125,7 +131,67 @@ async fn real_pg_torrent_tag_mutations_match_go_with_isolated_writer() {
 
     drop(schema);
     writer_pool.close().await;
+    prove_set_tags_lost_commit_outcomes(&admin_pool, &writer_dsn).await;
     admin_pool.close().await;
+}
+
+async fn prove_set_tags_lost_commit_outcomes(admin_pool: &PgPool, writer_dsn: &str) {
+    let options: PgConnectOptions = writer_dsn.parse().expect("tag writer DSN");
+    let (proxy, proxied) = CommitProxy::start(options).await;
+    let first: InfoHash = "0123456789abcdef0123456789abcdef01234567"
+        .parse()
+        .expect("first hash");
+
+    for (fault, expect_committed) in [
+        (CommitFault::DropBeforeCommit, false),
+        (CommitFault::DropAfterCommit, true),
+    ] {
+        seed_baseline(admin_pool).await;
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(proxied.clone())
+            .await
+            .expect("connect tag writer through commit proxy");
+        let runtime = PgTorrentTagMutationsRuntime::new(pool.clone());
+        proxy.set_fault(fault);
+        let outcome = runtime
+            .set_tags(SetTagsRequest {
+                info_hashes: vec![first],
+                tag_names: vec!["trusted".to_owned()],
+            })
+            .await;
+        assert!(
+            matches!(outcome, Err(TorrentTagMutationsError::Unknown(_))),
+            "fault {fault:?} must report Unknown, got {outcome:?}"
+        );
+        proxy.set_fault(CommitFault::Pass);
+        pool.close().await;
+
+        let rows = read_rows(admin_pool).await;
+        if expect_committed {
+            let expected = vec![
+                TagRow {
+                    info_hash: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                    name: "trusted".to_owned(),
+                },
+                TagRow {
+                    info_hash: "1111111111111111111111111111111111111111".to_owned(),
+                    name: "beta".to_owned(),
+                },
+                TagRow {
+                    info_hash: "1111111111111111111111111111111111111111".to_owned(),
+                    name: "gamma".to_owned(),
+                },
+            ];
+            assert_eq!(rows, expected, "committed set_tags replaces tags");
+        } else {
+            assert_eq!(
+                rows,
+                baseline_rows(),
+                "drop before COMMIT must leave baseline tags intact"
+            );
+        }
+    }
 }
 
 async fn postgres_identity(pool: &PgPool) -> (String, String) {
