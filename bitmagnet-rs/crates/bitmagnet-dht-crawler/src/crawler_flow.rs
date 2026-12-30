@@ -352,6 +352,79 @@ fn an_unconfirmed_write_still_needs_the_right_supplier() {
     }
 }
 
+/// The scripted database writes the same row for a save and an unheard answer.
+/// Swap those answers between a new torrent and a rescrape. The final rows and
+/// totals agree, so check both kinds of credit after each single-row reply.
+#[test]
+fn the_source_reply_belongs_to_the_offered_hash() {
+    use How::{Badly, Otherwise, Well};
+    use SourceEvent::Attempt;
+
+    let saved = (Well, 0);
+    let refused = (Badly, 1);
+    let unheard = (Otherwise, 2);
+    let items = [1, 5, 3];
+    for replies in [[unheard, saved, refused], [saved, unheard, refused]] {
+        let mut run = Run::new(false, None);
+        let events = Arc::clone(&run.crawler.database.source_events);
+        *events.lock().unwrap() = Some(Vec::new());
+        let mut rows = BTreeSet::new();
+        let mut expected = [0; 3];
+        for (item, (answer, slot)) in items.into_iter().zip(replies) {
+            assert!(run.take("offer", &json!([item])).unwrap());
+            let route = if item == 5 {
+                &["Triage", "Scrape", "SaveSource"][..]
+            } else {
+                &STAGES[..]
+            };
+            for &stage in route {
+                assert_eq!(run.crawler.asks(stage), json!([item]));
+                let how = if stage == "SaveSource" { answer } else { Well };
+                run.answer(Question { stage, item }, how).unwrap();
+            }
+            if answer != Badly {
+                rows.insert(item);
+            }
+            assert_eq!(run.crawler.state()["sources"], json!(rows));
+            expected[slot] += 1;
+            let source = run.crawler.snapshot().persist_source;
+            assert_eq!(
+                [
+                    source.sources_persisted,
+                    source.writer_rejected_sources,
+                    source.writer_outcome_unknown_sources,
+                ],
+                expected,
+                "source item reason for hash {item}"
+            );
+            assert_eq!(
+                [
+                    source.writer_successes,
+                    source.writer_rejections,
+                    source.writer_outcomes_unknown,
+                ],
+                expected,
+                "source writer answer for hash {item}"
+            );
+        }
+
+        assert!(run.take("stop", &json!([TRIGGERS[0]])).unwrap());
+        run.finish().unwrap();
+        let exit = run.crawler.exit.as_ref().unwrap().as_ref().unwrap();
+        assert!(exit.is_clean_external_shutdown());
+        let events = events.lock().unwrap().take().unwrap();
+        let attempts: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Attempt(row) => Some(row.info_hash),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(attempts, items.map(hash));
+        sources(&events, &run.crawler).unwrap();
+    }
+}
+
 /// The reduced case needs the first two offers before the batch timer.
 #[test]
 fn two_scrapes_keep_their_own_counts() {

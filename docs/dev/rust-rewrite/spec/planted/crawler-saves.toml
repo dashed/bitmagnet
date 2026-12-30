@@ -150,6 +150,17 @@ caught_by = [
 ]
 
 [[bugs]]
+name = "a source writer refusal and an unheard answer trade places"
+file = "crates/bitmagnet-dht-crawler/src/persist_source.rs"
+edits = [
+  { old = "writer_rejections: writes.rejected,", new = "writer_rejections: writes.unknown," },
+  { old = "writer_outcomes_unknown: writes.unknown,", new = "writer_outcomes_unknown: writes.rejected," },
+]
+caught_by = [
+  { program = "crate", test = "pipeline_supervisor::crawler_stages_drive::histories::flow::the_source_reply_belongs_to_the_offered_hash", message = "source writer answer for hash 1 left: [0, 1, 0] right: [0, 0, 1]" },
+]
+
+[[bugs]]
 name = "sources that may be saved are saved again"
 file = "crates/bitmagnet-dht-crawler/src/persist_source.rs"
 edits = [
