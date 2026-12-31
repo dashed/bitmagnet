@@ -234,6 +234,50 @@ impl AbstainReason {
     }
 }
 
+/// Pure classification of why [`Stopped::by_plan_error`] refused, deferred, or retried a job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlanStop {
+    Transient,
+    NotNow(AbstainReason),
+    RefusedPayload(AbstainReason),
+    RefusedTorrents(AbstainReason),
+    RefusedUnnamed(AbstainReason),
+}
+
+/// Pure decision rule for [`Stopped::by_plan_error`]: maps plan-error categories and the
+/// queue consumer role to how the worker stops the job.
+const fn plan_stop(
+    is_transient: bool,
+    is_resolver: bool,
+    is_cancelled_or_pool: bool,
+    is_torrents_refused: bool,
+    reason: AbstainReason,
+    consumer: Consumer,
+) -> PlanStop {
+    if is_transient {
+        return PlanStop::Transient;
+    }
+    if is_resolver {
+        return PlanStop::NotNow(reason);
+    }
+    if is_cancelled_or_pool && matches!(consumer, Consumer::Sole) {
+        return PlanStop::Transient;
+    }
+    if matches!(reason, AbstainReason::Payload) && matches!(consumer, Consumer::Sole) {
+        return PlanStop::RefusedPayload(reason);
+    }
+    if is_torrents_refused {
+        return PlanStop::RefusedTorrents(reason);
+    }
+    PlanStop::RefusedUnnamed(reason)
+}
+
+/// Pure decision rule for how [`Stopped::by_commit`] maps an unknown commit outcome to a
+/// [`bitmagnet_job_plan::Stop`].
+const fn commit_stop() -> Stop {
+    Stop::Unknown
+}
+
 /// Why nothing is written for a job.
 struct Stopped {
     stop: Stop,
@@ -259,7 +303,7 @@ impl Stopped {
     /// The commit failed, and nobody knows whether everything is written.
     fn by_commit(error: &dyn std::fmt::Display) -> Self {
         Self {
-            stop: Stop::Unknown,
+            stop: commit_stop(),
             ..Self::for_now(error)
         }
     }
@@ -316,29 +360,50 @@ impl Stopped {
     /// for the database's and the resolver's, is a limit or invariant that the loader
     /// or composer would meet again on the same rows.
     fn by_plan_error(error: &WriterPlanError, consumer: Consumer) -> Self {
-        if is_transient_plan_error(error) {
-            return Self::for_now(error);
-        }
-        let reason = AbstainReason::of(error);
-        let stopped = match error {
-            WriterPlanError::Materialize(MaterializeError::ResolverFailed(failure)) => {
-                Self::not_now(reason, format!("content resolver: {failure}"))
-            }
+        let is_transient = is_transient_plan_error(error);
+        let is_resolver = matches!(
+            error,
+            WriterPlanError::Materialize(MaterializeError::ResolverFailed(_))
+        );
+        let is_cancelled_or_pool = matches!(
+            error,
             WriterPlanError::CompositionCancelled
-            | WriterPlanError::Materialize(MaterializeError::ClassifyPool(_))
-                if consumer == Consumer::Sole =>
-            {
+                | WriterPlanError::Materialize(MaterializeError::ClassifyPool(_))
+        );
+        let is_torrents_refused = matches!(error, WriterPlanError::TorrentsRefused(_));
+        let reason = AbstainReason::of(error);
+        let stopped = match plan_stop(
+            is_transient,
+            is_resolver,
+            is_cancelled_or_pool,
+            is_torrents_refused,
+            reason,
+            consumer,
+        ) {
+            PlanStop::Transient => {
+                if is_transient {
+                    return Self::for_now(error);
+                }
                 Self::for_now(error)
             }
-            _ if reason == AbstainReason::Payload && consumer == Consumer::Sole => {
-                Self::by_payload(error, consumer)
+            PlanStop::NotNow(reason) => match error {
+                WriterPlanError::Materialize(MaterializeError::ResolverFailed(failure)) => {
+                    Self::not_now(reason, format!("content resolver: {failure}"))
+                }
+                _ => Self::not_now(reason, error.to_string()),
+            },
+            PlanStop::RefusedPayload(_) => Self::by_payload(error, consumer),
+            PlanStop::RefusedTorrents(reason) => match error {
+                WriterPlanError::TorrentsRefused(refused) => {
+                    let torrents = refused.iter().map(|(torrent, _)| *torrent.as_bytes());
+                    let refusal = Refusal::Torrents(torrents.collect());
+                    Self::by_limit(refusal, reason, &refusal_lines(refused), consumer)
+                }
+                _ => Self::by_limit(Refusal::Unnamed, reason, error, consumer),
+            },
+            PlanStop::RefusedUnnamed(reason) => {
+                Self::by_limit(Refusal::Unnamed, reason, error, consumer)
             }
-            WriterPlanError::TorrentsRefused(refused) => {
-                let torrents = refused.iter().map(|(torrent, _)| *torrent.as_bytes());
-                let refusal = Refusal::Torrents(torrents.collect());
-                Self::by_limit(refusal, reason, &refusal_lines(refused), consumer)
-            }
-            _ => Self::by_limit(Refusal::Unnamed, reason, error, consumer),
         };
         Self {
             detail: error.abstain_detail(),
@@ -2633,5 +2698,161 @@ mod tests {
                 .is_err_and(|text| text.starts_with("stale: idle, progress overdue by ")),
             "{stale:?}"
         );
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::{commit_stop, plan_stop, AbstainReason, PlanStop};
+    use bitmagnet_job_plan::{Consumer, Stop};
+
+    fn any_consumer() -> Consumer {
+        if kani::any() {
+            Consumer::Sole
+        } else {
+            Consumer::Shared
+        }
+    }
+
+    fn any_reason() -> AbstainReason {
+        match kani::any::<u8>() {
+            0 => AbstainReason::Payload,
+            1 => AbstainReason::Hint,
+            2 => AbstainReason::Ambiguous,
+            3 => AbstainReason::Resolver,
+            4 => AbstainReason::Conflict,
+            5 => AbstainReason::Unsupported,
+            _ => AbstainReason::Filter,
+        }
+    }
+
+    #[kani::proof]
+    fn plan_stop_never_refuses_transient_or_sole_cancellation() {
+        let is_transient: bool = kani::any();
+        let is_resolver: bool = kani::any();
+        let is_cancelled_or_pool: bool = kani::any();
+        let is_torrents_refused: bool = kani::any();
+        let reason = any_reason();
+        let consumer = any_consumer();
+
+        let decision = plan_stop(
+            is_transient,
+            is_resolver,
+            is_cancelled_or_pool,
+            is_torrents_refused,
+            reason,
+            consumer,
+        );
+
+        if is_transient {
+            assert!(
+                matches!(decision, PlanStop::Transient),
+                "transient plan errors must always retry, never refuse or abstain"
+            );
+        } else if is_resolver {
+            assert!(
+                matches!(decision, PlanStop::NotNow(_)),
+                "resolver failures must abstain as NotNow"
+            );
+        } else if is_cancelled_or_pool && matches!(consumer, Consumer::Sole) {
+            assert!(
+                matches!(decision, PlanStop::Transient),
+                "sole worker cancellation or classify pool failure must retry, never refuse"
+            );
+        } else if matches!(reason, AbstainReason::Payload) && matches!(consumer, Consumer::Sole) {
+            assert!(
+                matches!(decision, PlanStop::RefusedPayload(AbstainReason::Payload)),
+                "sole worker payload refusal must map to RefusedPayload"
+            );
+        } else if is_torrents_refused {
+            assert!(
+                matches!(decision, PlanStop::RefusedTorrents(_)),
+                "per-torrent refusals must preserve RefusedTorrents instead of collapsing"
+            );
+        } else {
+            assert!(
+                matches!(decision, PlanStop::RefusedUnnamed(_)),
+                "non-transient whole-job limits must map to RefusedUnnamed"
+            );
+        }
+
+        kani::cover!(matches!(decision, PlanStop::Transient));
+        kani::cover!(matches!(decision, PlanStop::NotNow(_)));
+        kani::cover!(matches!(decision, PlanStop::RefusedPayload(_)));
+        kani::cover!(matches!(decision, PlanStop::RefusedTorrents(_)));
+        kani::cover!(matches!(decision, PlanStop::RefusedUnnamed(_)));
+    }
+
+    #[kani::proof]
+    fn abstain_reason_lasts_only_for_sole_resolver() {
+        let reason = any_reason();
+        let consumer = any_consumer();
+        let lasts = reason.lasts(consumer);
+
+        assert!(
+            lasts == (reason == AbstainReason::Resolver && consumer == Consumer::Sole),
+            "only a sole worker's resolver failure may permanently exclude a job"
+        );
+
+        kani::cover!(lasts);
+        kani::cover!(!lasts && consumer == Consumer::Sole);
+        kani::cover!(!lasts && consumer == Consumer::Shared);
+    }
+
+    #[kani::proof]
+    fn unknown_commit_and_worker_stops_never_lose_torrents() {
+        let consumer = any_consumer();
+        let is_transient: bool = kani::any();
+        let is_resolver: bool = kani::any();
+        let is_cancelled_or_pool: bool = kani::any();
+        let is_torrents_refused: bool = kani::any();
+        let reason = any_reason();
+
+        // Unknown commit must always produce Stop::Unknown so bitmagnet-job-plan retries every torrent.
+        let commit = commit_stop();
+        assert!(
+            matches!(commit, Stop::Unknown),
+            "an unknown commit outcome must always retry the job"
+        );
+
+        let decision = plan_stop(
+            is_transient,
+            is_resolver,
+            is_cancelled_or_pool,
+            is_torrents_refused,
+            reason,
+            consumer,
+        );
+
+        // No transient error or sole cancellation may ever refuse a job, and a shared worker
+        // never permanently excludes any abstained job.
+        if is_transient
+            || (!is_resolver && is_cancelled_or_pool && matches!(consumer, Consumer::Sole))
+        {
+            assert!(
+                matches!(decision, PlanStop::Transient),
+                "transient errors and sole cancellations must never refuse a job"
+            );
+        }
+        if matches!(consumer, Consumer::Shared) {
+            assert!(
+                !reason.lasts(consumer),
+                "a shared worker must never permanently exclude an abstained job"
+            );
+        }
+        if matches!(decision, PlanStop::RefusedPayload(_)) {
+            assert!(
+                matches!(consumer, Consumer::Sole) && reason == AbstainReason::Payload,
+                "RefusedPayload is only produced for a sole worker payload refusal"
+            );
+        }
+
+        kani::cover!(matches!(decision, PlanStop::Transient));
+        kani::cover!(matches!(decision, PlanStop::NotNow(_)));
+        kani::cover!(matches!(decision, PlanStop::RefusedPayload(_)));
+        kani::cover!(matches!(
+            decision,
+            PlanStop::RefusedTorrents(_) | PlanStop::RefusedUnnamed(_)
+        ));
     }
 }

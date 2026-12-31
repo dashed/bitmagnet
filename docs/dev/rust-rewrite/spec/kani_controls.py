@@ -58,6 +58,7 @@ CRAWLER_EXIT = "bitmagnet-dht-crawler", "src/pipeline_supervisor.rs", "pipeline_
 ERRORS = "bitmagnet-queue", "src/cleanup.rs", "cleanup::proofs"
 SWEEP = "bitmagnet-queue", "src/cleanup/sweep.rs", "cleanup::sweep::proofs"
 SETTLEMENT = "bitmagnet-queue", "src/settlement.rs", "settlement::proofs"
+WORKER_STOP = "bitmagnet-processor", "src/worker.rs", "worker::proofs"
 PAUSE = "bitmagnet-queue", "src/pause.rs", "pause::proofs"
 GROUPS = "bitmagnet-queue", "src/cover.rs", "cover::proofs"
 ADMISSION = "bitmagnet-queue", "src/admission.rs", "admission::proofs"
@@ -1234,6 +1235,33 @@ CONTROLS = {
          "too_many_requests_reply_is_total_and_exact",
          "error code is 201",
          ("code: TOO_MANY_REQUESTS,", "code: SERVER_ERROR,")),
+    ],
+    WORKER_STOP: [
+        ("transient plan errors are refused instead of retried",
+         "plan_stop_never_refuses_transient_or_sole_cancellation",
+         "transient plan errors must always retry, never refuse or abstain",
+         ("    if is_transient {\n        return PlanStop::Transient;\n    }",
+          "    if is_transient {\n        return PlanStop::RefusedUnnamed(reason);\n    }")),
+        ("sole worker cancellation refuses the job instead of retrying",
+         "plan_stop_never_refuses_transient_or_sole_cancellation",
+         "sole worker cancellation or classify pool failure must retry, never refuse",
+         ("    if is_cancelled_or_pool && matches!(consumer, Consumer::Sole) {\n        return PlanStop::Transient;\n    }",
+          "    if is_cancelled_or_pool && matches!(consumer, Consumer::Sole) {\n        return PlanStop::RefusedUnnamed(reason);\n    }")),
+        ("per-torrent refusal collapses to RefusedUnnamed",
+         "plan_stop_never_refuses_transient_or_sole_cancellation",
+         "per-torrent refusals must preserve RefusedTorrents instead of collapsing",
+         ("    if is_torrents_refused {\n        return PlanStop::RefusedTorrents(reason);\n    }",
+          "    if is_torrents_refused {\n        return PlanStop::RefusedUnnamed(reason);\n    }")),
+        ("filter lock abstention permanently excludes the job",
+         "abstain_reason_lasts_only_for_sole_resolver",
+         "only a sole worker's resolver failure may permanently exclude a job",
+         ("            | Self::Filter => false,",
+          "            => false,\n            Self::Filter => matches!(consumer, Consumer::Sole),")),
+        ("unknown commit maps to Refused(Payload) instead of Unknown",
+         "unknown_commit_and_worker_stops_never_lose_torrents",
+         "an unknown commit outcome must always retry the job",
+         ("const fn commit_stop() -> Stop {\n    Stop::Unknown\n}",
+          "const fn commit_stop() -> Stop {\n    Stop::Refused(Refusal::Payload)\n}")),
     ],
 }
 
