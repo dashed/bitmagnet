@@ -488,18 +488,25 @@ promise = "After every change, what the map by address names is there, and a has
 owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/ktable_core.rs"]
 spec = ["docs/dev/rust-rewrite/spec/dht_table.spock"]
 programs = ["bitmagnet-dht-crawler-app"]
-levels = [1, 2, 3]
-evidence = ["model dht_table::*", "driver dht_table::*"]
-planted = ["planted/dht-table.toml"]
-bounds = "4 IDs for nodes, 4 for hashes, 3 addresses and 2 ports, but not all in one model. None of the IDs is all zeros. The limit is 1 or 2 peers. In the driver, other IDs fill one bucket of each real tree up to the last place."
-state = "Spock drives the real `KTableCore` through all of its changes. Recorded answers of Go beside that. Each tree keeps what belongs to its IDs, so there is no map beside it that could miss a node or a hash. All 10 planted bugs were caught."
-missing = "A proof for every size. The lock around the core, and what others do meanwhile, are only tested."
-change = "None. All three are private to one type already."
-technique = "Spock drives the real `KTableCore`. The model takes the theorems about the tree as its rules. Then `spock prove` for every size."
+levels = [1, 2, 3, 4, 5]
+evidence = ["model dht_table::*", "driver dht_table::*", "harness bitmagnet_dht::ktable_core::proofs::*"]
+planted = ["planted/dht-table.toml", "kani_controls.py"]
+by_construction = "`KTableCore` keeps the node tree, hash tree, and reverse-address map private to one type, and `.semguard/rules/dht-table.dl` confines `KTableCore` to `KTable` (`ktable.rs`) so no caller can access or mutate the tables outside the mutex."
+controls = "Ten planted bugs in `KTableCore` (`planted/dht-table.toml`) are caught by `driver dht_table::*`; five Kani controls (`KTABLE` in `kani_controls.py`) verify the peer-deduplication, ordering, bound, normalization, and reverse-address proofs."
+bounds = "Bounded Kani proofs cover `last_of_each` up to 4 input peers (and 3+3 batched peers) for all host/port combinations and limits up to 4, plus all IPv4/IPv6 `SocketAddr`s for `ReverseAddress`, `normalize_socket_addr`, and `is_same_host`. Spock drives the real `KTableCore` through 200 seeds with 4 node IDs, 4 hash IDs, 3 addresses, 2 ports, and bucket capacity filled to the last place."
+state = "Kani proves the pure peer-retention, batching-equivalence, normalization, and reverse-address equivalence rules in `ktable_core.rs`, Semguard (`dht-table.dl`) confines `KTableCore` to `KTable`, and Spock drives the full `KTableCore` (catching all 10 planted bugs) on top of the Lean-proven `RoutingTree` (`dht-routing-tree`)."
+missing = "Nothing for level 4 (`dht-table.dl` + private fields) or level 5 on `ktable_core`'s pure peer-retention and address-identity rules. The `HashMap`/`RoutingTree` glue inside `KTableCore` and the mutex in `KTable` stay covered at level 3 by `driver dht_table::*` and `planted/dht-table.toml`."
+change = "Done: added zero-stub Kani harnesses for `last_of_each`, batching equivalence, `ReverseAddress`, `normalize_socket_addr`, and `is_same_host` with 5 Kani controls."
+technique = "Kani proofs over `ktable_core.rs` pure rules + Semguard (`dht-table.dl`) + Spock driving the real `KTableCore` on top of the Lean-proven `RoutingTree`."
 accept = "The driver runs in CI, a table that refuses everything is refused, and so are planted bugs in both tables and the map by address."
 priority = "P1"
 target = 5
 needs = ["[#219](https://github.com/dashed/bitmagnet/issues/219)", "dht-routing-tree"]
+[guarantee.states]
+"harness bitmagnet_dht::ktable_core::proofs::last_of_each_keeps_bounded_distinct_latest_peers_in_order" = "`last_of_each` keeps at most `limit` distinct hosts, retains each kept host's latest port in chronological order of last occurrence, and drops no host while below `limit`"
+"harness bitmagnet_dht::ktable_core::proofs::last_of_each_batching_matches_combined_history" = "Deduplicating incoming peers before chaining onto existing peers produces the exact same peer list and order as deduplicating the combined history"
+"harness bitmagnet_dht::ktable_core::proofs::reverse_address_and_normalization_ignore_port_and_flowinfo" = "`normalize_socket_addr` is idempotent and clears IPv6 flowinfo while preserving IP, port, and scope; `ReverseAddress` ignores port and flowinfo while keeping IPv4, IPv4-mapped IPv6, and distinct IPv6 scopes distinct"
+"harness bitmagnet_dht::ktable_core::proofs::is_same_host_matches_reverse_address_equivalence" = "`is_same_host` is an equivalence relation identical to `ReverseAddress` equality"
 
 [[guarantee]]
 id = "dht-transactions"

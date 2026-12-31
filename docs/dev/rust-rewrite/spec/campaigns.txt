@@ -2987,6 +2987,11 @@ harness bitmagnet_dht::inbound::any_message_proofs::arguments_of_any_form_stay_i
 harness bitmagnet_dht::inbound::any_message_proofs::the_entries_of_a_container_end_in_the_message       4 covers
 harness bitmagnet_dht::inbound::any_message_proofs::the_text_of_any_number_stays_in_the_message         2 covers, any_run for pass_over
 
+harness bitmagnet_dht::ktable_core::proofs::is_same_host_matches_reverse_address_equivalence            2 covers
+harness bitmagnet_dht::ktable_core::proofs::last_of_each_batching_matches_combined_history               2 covers
+harness bitmagnet_dht::ktable_core::proofs::last_of_each_keeps_bounded_distinct_latest_peers_in_order    2 covers
+harness bitmagnet_dht::ktable_core::proofs::reverse_address_and_normalization_ignore_port_and_flowinfo   2 covers
+
 harness bitmagnet_dht::outbound::proofs::every_ipv4_address_and_port_passes_if_and_only_if_public             4 covers
 harness bitmagnet_dht::outbound::proofs::every_ipv6_address_and_port_passes_only_if_ipv4_mapped_and_allowed   3 covers
 
