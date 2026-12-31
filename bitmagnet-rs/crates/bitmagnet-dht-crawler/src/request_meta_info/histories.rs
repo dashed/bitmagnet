@@ -301,6 +301,7 @@ impl Lookups {
             DhtPeerWireMetaInfoRequesterConfig {
                 connect_timeout: Duration::from_secs(60),
                 request_timeout: Duration::from_secs(60),
+                ..DhtPeerWireMetaInfoRequesterConfig::default()
             },
         );
         let refuses = self.hashes.iter().filter(|looked| !looked.can_block);

@@ -282,6 +282,7 @@ pub struct DhtCrawlerDownstreamStatsHandle {
     pub(crate) budget: Budget,
     pub(crate) peers_not_asked: NotAsked,
     pub(crate) info_checks: crate::peer_wire_meta_info_requester::InfoChecks,
+    pub(crate) second_tries: Option<crate::peer_wire_meta_info_requester::SecondTries>,
 }
 
 impl DhtCrawlerDownstreamStatsHandle {
@@ -421,6 +422,7 @@ impl DhtCrawlerDownstreamComposition {
             config.metainfo_requester,
         );
         let info_checks = wire.checks.clone();
+        let second_tries = wire.second_tries.clone();
         let requester = DhtRateLimitedMetaInfoRequester::new(wire);
         let peers_not_asked = requester.not_asked();
         let requester: Arc<dyn DhtMetaInfoRequester> = Arc::new(requester);
@@ -496,6 +498,7 @@ impl DhtCrawlerDownstreamComposition {
                 budget,
                 peers_not_asked,
                 info_checks,
+                second_tries,
             },
         }
     }
@@ -849,6 +852,7 @@ mod tests {
             },
             metainfo_requester: DhtPeerWireMetaInfoRequesterConfig {
                 request_timeout: Duration::from_millis(1_500),
+                encrypted_second_try: true,
                 ..DhtPeerWireMetaInfoRequesterConfig::default()
             },
         };

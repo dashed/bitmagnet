@@ -959,6 +959,7 @@ impl Crawler {
                 persist_source: source_stats,
                 budget: Budget::new(HELD_LIMIT),
                 info_checks: Default::default(),
+                second_tries: None,
                 peers_not_asked: NotAsked::new(&DhtOutboundRateLimiter::new(), &Door::default()),
             },
             over,

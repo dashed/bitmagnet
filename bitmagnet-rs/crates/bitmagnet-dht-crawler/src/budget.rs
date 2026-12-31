@@ -146,7 +146,7 @@ impl Share {
         loop {
             // From here on this hears of everything that is given back.
             let freed = budget.freed.notified();
-            if self.take(size)? {
+            if self.take(size, true)? {
                 return Ok(());
             }
             if !has_waited {
@@ -159,13 +159,21 @@ impl Share {
         }
     }
 
+    /// Makes the share this large if there is room now. Otherwise it returns
+    /// [`BudgetError::NoRoom`] immediately without waiting or taking a waiter slot.
+    pub(crate) fn try_resize(&mut self, size: usize) -> Result<(), BudgetError> {
+        let took = self.take(size, false)?;
+        debug_assert!(took, "non-waiting take either grants or returns an error");
+        Ok(())
+    }
+
     /// Makes the share this large if there is room. If there is none, it says so by `false` if this share can
     /// wait for it.
-    fn take(&mut self, size: usize) -> Result<bool, BudgetError> {
-        let took = self
-            .budget
-            .lock()
-            .take(&self.budget.limits, self.id, self.held, size)?;
+    fn take(&mut self, size: usize, may_wait: bool) -> Result<bool, BudgetError> {
+        let took =
+            self.budget
+                .lock()
+                .take(&self.budget.limits, self.id, self.held, size, may_wait)?;
         if took {
             let gives_back = size < self.held;
             self.held = size;
@@ -185,6 +193,7 @@ impl State {
         id: u64,
         has: usize,
         size: usize,
+        may_wait: bool,
     ) -> Result<bool, BudgetError> {
         if size > limits.share {
             return Err(BudgetError::NeverFits);
@@ -199,6 +208,9 @@ impl State {
             self.forget(id);
             self.held = held;
             return Ok(true);
+        }
+        if !may_wait {
+            return Err(BudgetError::NoRoom);
         }
         if has > 0 {
             if self.waiting[kind].is_some_and(|other| other != id) {
@@ -233,7 +245,7 @@ impl Drop for StopWaiting<'_> {
 impl Drop for Share {
     fn drop(&mut self) {
         // Nothing is always there.
-        let _ = self.take(0);
+        let _ = self.take(0, false);
     }
 }
 
@@ -460,6 +472,44 @@ mod tests {
         assert_eq!(
             second_large.resize(17, later(9)).now_or_never(),
             Some(Ok(()))
+        );
+    }
+
+    #[test]
+    fn try_resize_does_not_wait() {
+        let budget = Budget::new(1280);
+        let mut first = budget.share();
+        let mut second = budget.share();
+        let mut rest: Vec<_> = (0..127).map(|_| budget.share()).collect();
+
+        assert_eq!(first.try_resize(10), Ok(()));
+        for share in &mut rest {
+            assert_eq!(share.try_resize(10), Ok(()));
+        }
+
+        assert_eq!(second.try_resize(1), Err(BudgetError::NoRoom));
+        assert_eq!(second.try_resize(1281), Err(BudgetError::NeverFits));
+        assert_eq!(second.try_resize(0), Ok(()));
+
+        // One that has something doesn't take the place of the one that may wait.
+        assert_eq!(first.try_resize(11), Err(BudgetError::NoRoom));
+        assert_eq!(budget.0.lock().waiting, [None, None]);
+        assert_eq!(
+            budget.stats(),
+            DhtBudgetStats {
+                held: 1280,
+                waits: 0
+            }
+        );
+
+        assert_eq!(first.try_resize(9), Ok(()));
+        assert_eq!(second.try_resize(1), Ok(()));
+        assert_eq!(
+            budget.stats(),
+            DhtBudgetStats {
+                held: 1280,
+                waits: 0
+            }
         );
     }
 }

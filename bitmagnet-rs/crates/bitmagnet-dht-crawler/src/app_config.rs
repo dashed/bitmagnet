@@ -42,6 +42,7 @@ const DEFAULT_RESCRAPE_THRESHOLD: Duration = Duration::from_secs(30 * 24 * 60 * 
 #[cfg(test)]
 const DEFAULT_METAINFO_REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 const DEFAULT_METAINFO_KEY_MUTEX_SIZE: usize = 1_000;
+const DEFAULT_METAINFO_ENCRYPTED_SECOND_TRY: bool = false;
 
 /// Largest application scaling factor whose `100 * S` discovery route fits
 /// Tokio's bounded-channel limit.
@@ -456,6 +457,17 @@ pub struct DhtCrawlerAppConfig {
         default_value_t = DEFAULT_METAINFO_KEY_MUTEX_SIZE
     )]
     metainfo_key_mutex_size: usize,
+
+    /// Ask a peer again over an MSE/PE encrypted connection if it closes the first one before
+    /// sending anything. Use true or false in any case, or 1 or 0.
+    #[arg(
+        long = "metainfo-requester-encrypted-second-try",
+        env = "METAINFO_REQUESTER_ENCRYPTED_SECOND_TRY",
+        default_value_t = DEFAULT_METAINFO_ENCRYPTED_SECOND_TRY,
+        action = clap::ArgAction::Set,
+        value_parser = bitmagnet_common::go::parse_go_bool
+    )]
+    metainfo_encrypted_second_try: bool,
 }
 
 impl DhtCrawlerAppConfig {
@@ -551,6 +563,7 @@ impl DhtCrawlerAppConfig {
             },
             metainfo_requester: DhtPeerWireMetaInfoRequesterConfig {
                 request_timeout: self.metainfo_request_timeout,
+                encrypted_second_try: self.metainfo_encrypted_second_try,
                 ..DhtPeerWireMetaInfoRequesterConfig::default()
             },
         };
@@ -672,6 +685,11 @@ impl DhtCrawlerAppConfig {
 
     pub const fn metainfo_key_mutex_size(&self) -> usize {
         self.metainfo_key_mutex_size
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn metainfo_encrypted_second_try(&self) -> bool {
+        self.metainfo_encrypted_second_try
     }
 }
 

@@ -19,9 +19,10 @@ use super::{
     DhtCrawlerDownstreamLaneConfig, DhtCrawlerObserveOnlyAppConfig,
     DhtCrawlerObserveOnlyAppProjection, DhtCrawlerObserveOnlyConfig, DhtInfoHashTriageConfig,
     DhtPeerWireMetaInfoRequesterConfig, DhtPersistTorrentWorkerConfig, DhtTorrentPlanConfig,
-    DEFAULT_BOOTSTRAP_NODES, DEFAULT_METAINFO_KEY_MUTEX_SIZE, DEFAULT_METAINFO_REQUEST_TIMEOUT,
-    DEFAULT_RESCRAPE_THRESHOLD, DEFAULT_SAVE_FILES_THRESHOLD, DEFAULT_SAVE_PIECES,
-    DEFAULT_SCALING_FACTOR, DHT_CRAWLER_MAX_SCALING_FACTOR, EFFECTIVE_BOOTSTRAP_RESEED_INTERVAL,
+    DEFAULT_BOOTSTRAP_NODES, DEFAULT_METAINFO_ENCRYPTED_SECOND_TRY,
+    DEFAULT_METAINFO_KEY_MUTEX_SIZE, DEFAULT_METAINFO_REQUEST_TIMEOUT, DEFAULT_RESCRAPE_THRESHOLD,
+    DEFAULT_SAVE_FILES_THRESHOLD, DEFAULT_SAVE_PIECES, DEFAULT_SCALING_FACTOR,
+    DHT_CRAWLER_MAX_SCALING_FACTOR, EFFECTIVE_BOOTSTRAP_RESEED_INTERVAL,
 };
 
 const HTTP_LISTEN_ENV: &str = "HTTP_SERVER_LOCAL_ADDRESS";
@@ -74,6 +75,8 @@ fn supported_args() -> Vec<&'static str> {
         "6s",
         "--metainfo-requester-key-mutex-size",
         "1000",
+        "--metainfo-requester-encrypted-second-try",
+        "false",
     ]
 }
 
@@ -329,6 +332,10 @@ fn clap_defaults_match_the_effective_supported_contract() {
         DEFAULT_METAINFO_KEY_MUTEX_SIZE
     );
     assert_eq!(
+        config.metainfo_encrypted_second_try(),
+        DEFAULT_METAINFO_ENCRYPTED_SECOND_TRY
+    );
+    assert_eq!(
         projection.clone().into_parts(),
         (
             DhtRuntimeConfig::default(),
@@ -375,6 +382,10 @@ fn explicit_supported_cli_is_typed_validated_and_converts_without_side_effects()
     assert_eq!(
         config.metainfo_key_mutex_size(),
         DEFAULT_METAINFO_KEY_MUTEX_SIZE
+    );
+    assert_eq!(
+        config.metainfo_encrypted_second_try(),
+        DEFAULT_METAINFO_ENCRYPTED_SECOND_TRY
     );
 
     let runtime = DhtRuntimeConfig::try_from(&config).expect("runtime config");
@@ -464,6 +475,10 @@ fn every_cli_field_has_an_explicit_go_compatible_environment_name() {
                 "BITMAGNET_DHT_CRAWLER_EXPECTED_GOOSE_VERSION".to_owned()
             ),
             (
+                "metainfo_encrypted_second_try".to_owned(),
+                "METAINFO_REQUESTER_ENCRYPTED_SECOND_TRY".to_owned()
+            ),
+            (
                 "metainfo_key_mutex_size".to_owned(),
                 "METAINFO_REQUESTER_KEY_MUTEX_SIZE".to_owned()
             ),
@@ -518,6 +533,7 @@ fn supported_downstream_nondefaults_project_to_every_consuming_policy() {
             ("--dht-crawler-save-pieces", save_pieces),
             ("--dht-crawler-rescrape-threshold", "48h"),
             ("--metainfo-requester-request-timeout", "1500ms"),
+            ("--metainfo-requester-encrypted-second-try", save_pieces),
         ] {
             let value_index = args
                 .iter()
@@ -577,6 +593,7 @@ fn supported_downstream_nondefaults_project_to_every_consuming_policy() {
             downstream.metainfo_requester,
             DhtPeerWireMetaInfoRequesterConfig {
                 request_timeout: Duration::from_millis(1_500),
+                encrypted_second_try: save_pieces,
                 ..DhtPeerWireMetaInfoRequesterConfig::default()
             }
         );

@@ -255,6 +255,11 @@ pub fn register_writer_metrics(handle: DhtCrawlerPipelineObservabilityHandle) {
             .register(Box::new(counter))
             .expect("one pair of info hash counters per process");
     }
+    if let Some(counter) = handle.second_tries() {
+        bitmagnet_common::metrics::registry()
+            .register(Box::new(counter))
+            .expect("one second tries counter per process");
+    }
     for counter in handle.metadata_policy() {
         bitmagnet_common::metrics::registry()
             .register(Box::new(counter))

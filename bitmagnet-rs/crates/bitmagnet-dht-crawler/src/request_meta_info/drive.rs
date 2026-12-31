@@ -520,6 +520,7 @@ impl Crawler {
                 DhtPeerWireMetaInfoRequesterConfig {
                     connect_timeout: TIME_FOR_ONE_HASH * 2,
                     request_timeout: TIME_FOR_ONE_HASH * 2,
+                    ..DhtPeerWireMetaInfoRequesterConfig::default()
                 },
             ),
             waiting: Arc::clone(&self.waiting),

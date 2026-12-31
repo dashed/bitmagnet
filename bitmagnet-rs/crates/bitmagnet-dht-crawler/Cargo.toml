@@ -26,6 +26,7 @@ bendy.workspace = true
 clap.workspace = true
 getrandom.workspace = true
 prometheus.workspace = true
+sha1.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -44,7 +45,6 @@ futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
-sha1.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
