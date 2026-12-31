@@ -1,0 +1,414 @@
+// Whom we ask for the peers of a torrent, and when we stop.
+//
+// Code: GetPeersStage (bitmagnet-dht-crawler/src/get_peers.rs) and the choice of the nodes (closer_nodes.rs).
+//
+// A node gave us the hash, so we ask it first. It need not have peers any more. Then it names nodes, and we go on
+// with some of those: only with nodes that are closer to the hash than the first one, the closest first, one after
+// the other. The first that names peers ends the lookup.
+//
+// All that a node says can be false. So how many we ask doesn't depend on it.
+//
+// How long a node has for its answer is a time limit of the code, and here the node just is no help.
+
+// Where a node is. We never ask an address twice.
+type Address;
+
+// How far a node says it is from the hash. The first node is at FIRST.
+const FARTHEST: Nat;
+const FIRST: Nat;
+
+type Distance = 1..=FARTHEST;
+
+// Whom a node names, and how far those are.
+type Names = Map<Distance, Address>;
+
+// How many the first node names at most.
+const NAMED: Nat;
+// The setting: how many nodes we ask after the first.
+const MORE: Nat;
+// Each of these is wrong.
+const GIVES_UP_AFTER_THE_FIRST: Bool;
+const ONE_THAT_IS_NO_HELP_ENDS_IT: Bool;
+const ASKS_FARTHER_NODES: Bool;
+const ASKS_THE_FARTHEST_FIRST: Bool;
+const ASKS_TWICE: Bool;
+const ASKS_EVERYBODY: Bool;
+const GOES_ON_WITH_PEERS: Bool;
+const GOES_ON_AFTER_A_STOP: Bool;
+
+type Status =
+    | Asks { address: Address }
+    // The one that has named peers.
+    | Found { at: Address }
+    | Nobody
+    // Too many waited for the first address, so nobody was asked.
+    | NotAsked
+    | Stopped
+
+struct State {
+    status: Status,
+    // Whom we have asked, and how often in all.
+    asked: Set<Address>,
+    questions: Nat,
+    // What the first node has named.
+    names: Names,
+    #answered: Bool,
+    #has_peers: Bool,
+    #told_to_stop: Bool,
+}
+
+impl State {
+    action init() -> State {
+        any first: Address {
+            State {
+                status: Asks { address: first },
+                asked: {first},
+                questions: 1,
+                names: {},
+                #answered: false,
+                #has_peers: false,
+                #told_to_stop: false,
+            }
+        }
+    }
+
+    fn asks(self) -> Bool {
+        match self.status {
+            Asks { address } => true,
+            _ => false,
+        }
+    }
+
+    fn ends(self, status: Status) -> State {
+        Self {
+            ..self,
+            status,
+        }
+    }
+
+    // How far those are that we have not asked yet.
+    fn left(self) -> Set<Distance> {
+        {d for d in self.names.keys() if !(self.names[d] in self.asked)}
+    }
+
+    fn closer(self) -> Set<Distance> {
+        {d for d in self.left() if d < FIRST}
+    }
+
+    // It asks the next node, or it ends.
+    fn go_on(self) -> State {
+        let nodes = if ASKS_FARTHER_NODES { self.left() } else { self.closer() };
+        let may = !GIVES_UP_AFTER_THE_FIRST && (ASKS_EVERYBODY || self.questions <= MORE);
+        match self.status {
+            Asks { address } => {
+                if may && ASKS_TWICE && self.questions > 1 {
+                    self.ask(address)
+                } else if may && nodes != {} {
+                    self.ask(
+                        self.names[if ASKS_THE_FARTHEST_FIRST { nodes.max() } else { nodes.min() }]
+                    )
+                } else {
+                    self.ends(Nobody)
+                }
+            },
+            _ => self,
+        }
+    }
+
+    fn ask(self, address: Address) -> State {
+        Self {
+            ..self,
+            status: Asks { address },
+            asked: self.asked | {address},
+            questions: self.questions + 1,
+        }
+    }
+
+    // ---- What happens to the question that is open
+
+    action first_is_not_asked(self) -> State {
+        require self.asks() && self.questions == 1;
+        self.ends(NotAsked)
+    }
+
+    action first_is_silent(self) -> State {
+        require self.asks() && self.questions == 1;
+        self.ends(Nobody)
+    }
+
+    action first_names_nodes(self, names: Names) -> State {
+        require self.asks() && self.questions == 1 && names.len() <= NAMED;
+        let answered = Self {
+            ..self,
+            names,
+            #answered: true,
+        };
+        answered.go_on()
+    }
+
+    // It has no turn in time, it is silent, or it has no peers either.
+    action next_is_no_help(self) -> State {
+        require self.asks() && self.questions > 1;
+        if ONE_THAT_IS_NO_HELP_ENDS_IT { self.ends(Nobody) } else { self.go_on() }
+    }
+
+    action has_peers(self) -> State {
+        match self.status {
+            Asks { address } => {
+                let found = Self {
+                    ..self,
+                    #has_peers: true,
+                };
+                if GOES_ON_WITH_PEERS { found.go_on() } else { found.ends(Found { at: address }) }
+            },
+            _ => {
+                require false;
+                self
+            },
+        }
+    }
+
+    action stop(self) -> State {
+        require self.asks();
+        let told = Self {
+            ..self,
+            #told_to_stop: true,
+        };
+        if GOES_ON_AFTER_A_STOP { told.go_on() } else { told.ends(Stopped) }
+    }
+
+    action any_step(self) -> State {
+        any {
+            self.first_is_not_asked(),
+            self.first_is_silent(),
+            any names: Names {
+                self.first_names_nodes(names)
+            },
+            self.next_is_no_help(),
+            self.has_peers(),
+            self.stop(),
+        }
+    }
+
+    // ---- Rules
+
+    // However many are named.
+    fn it_asks_a_few(self) -> Bool {
+        self.questions <= 1 + MORE
+    }
+
+    fn it_asks_nobody_twice(self) -> Bool {
+        self.questions == self.asked.len()
+    }
+
+    // The next one is closer than the first, and nobody who is closer still is left out.
+    fn it_asks_the_closest(self, next: State) -> Bool {
+        all address in next.asked - self.asked {
+            exists d in next.names.keys() {
+                d < FIRST
+                && next.names[d] == address
+                && (
+                    all e in next.names.keys() {
+                        e < d ==> next.names[e] in next.asked
+                    }
+                )
+            }
+        }
+    }
+
+    // It gives up only if it has asked as many as it may, or if nobody is left.
+    fn it_does_not_give_up(self) -> Bool {
+        self.status == Nobody
+        && self.#answered
+        ==> self.questions == 1 + MORE || self.closer() == {}
+    }
+
+    fn peers_end_it(self) -> Bool {
+        self.#has_peers
+        ==> match self.status {
+            Found { at } => true,
+            _ => false,
+        }
+    }
+
+    fn a_stop_ends_it(self) -> Bool {
+        self.#told_to_stop ==> self.status == Stopped
+    }
+
+    // It does find peers at another node than the first.
+    fn only_the_first_has_peers(self) -> Bool {
+        match self.status {
+            Found { at } => self.questions == 1,
+            _ => true,
+        }
+    }
+}
+
+model lookup {
+    type Address = {a, b, c};
+    const FARTHEST = 5;
+    const FIRST = 4;
+    const NAMED = 5;
+    const MORE = 2;
+    const GIVES_UP_AFTER_THE_FIRST = false;
+    const ONE_THAT_IS_NO_HELP_ENDS_IT = false;
+    const ASKS_FARTHER_NODES = false;
+    const ASKS_THE_FARTHEST_FIRST = false;
+    const ASKS_TWICE = false;
+    const ASKS_EVERYBODY = false;
+    const GOES_ON_WITH_PEERS = false;
+    const GOES_ON_AFTER_A_STOP = false;
+    init = State::init;
+    next = State::any_step;
+    invariants = [
+        State::it_asks_a_few,
+        State::it_asks_nobody_twice,
+        State::it_does_not_give_up,
+        State::peers_end_it,
+        State::a_stop_ends_it,
+    ];
+    step_properties = [State::it_asks_the_closest];
+    deadlock = false;
+}
+
+model one_more {
+    ..lookup;
+    const MORE = 1;
+}
+
+// As it was, and as it is while the setting is 0.
+model nobody_more {
+    ..lookup;
+    const MORE = 0;
+}
+
+model bug_gives_up_after_the_first {
+    ..lookup;
+    const GIVES_UP_AFTER_THE_FIRST = true;
+    expect = invariant(State::it_does_not_give_up);
+}
+
+model bug_one_that_is_no_help_ends_it {
+    ..lookup;
+    const ONE_THAT_IS_NO_HELP_ENDS_IT = true;
+    expect = invariant(State::it_does_not_give_up);
+}
+
+model bug_asks_farther_nodes {
+    ..lookup;
+    const ASKS_FARTHER_NODES = true;
+    expect = step_property(State::it_asks_the_closest);
+}
+
+model bug_asks_the_farthest_first {
+    ..lookup;
+    const ASKS_THE_FARTHEST_FIRST = true;
+    expect = step_property(State::it_asks_the_closest);
+}
+
+model bug_asks_twice {
+    ..lookup;
+    const ASKS_TWICE = true;
+    expect = invariant(State::it_asks_nobody_twice);
+}
+
+model bug_asks_everybody {
+    ..one_more;
+    const ASKS_EVERYBODY = true;
+    expect = invariant(State::it_asks_a_few);
+}
+
+model bug_goes_on_with_peers {
+    ..lookup;
+    const GOES_ON_WITH_PEERS = true;
+    expect = invariant(State::peers_end_it);
+}
+
+model bug_goes_on_after_a_stop {
+    ..lookup;
+    const GOES_ON_AFTER_A_STOP = true;
+    expect = invariant(State::a_stop_ends_it);
+}
+
+// The good model finds peers at a closer node, and one that gives up after the first node does not.
+model closer_nodes_have_peers {
+    ..lookup;
+    invariants = [State::only_the_first_has_peers];
+    step_properties = [];
+    expect = invariant(State::only_the_first_has_peers);
+}
+
+model bug_never_asks_a_closer_node {
+    ..closer_nodes_have_peers;
+    const GIVES_UP_AFTER_THE_FIRST = true;
+    expect = ok;
+}
+
+// ---- The real lookup
+
+// With fewer names, so that the driver comes to all other steps too.
+model driven {
+    ..lookup;
+    const FARTHEST = 4;
+    const FIRST = 3;
+    const NAMED = 3;
+}
+
+model driven_one_more {
+    ..driven;
+    const MORE = 1;
+}
+
+model driven_nobody_more {
+    ..driven;
+    const MORE = 0;
+}
+
+test rust_crawler {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-closer-nodes-rust.sh";
+    args = ["more=2"];
+    seeds = 1000;
+    steps = 6;
+    disabled_every = 5;
+}
+
+test rust_crawler_asks_one_more {
+    ..rust_crawler;
+    model = driven_one_more;
+    args = ["more=1"];
+}
+
+// Nobody is asked after the first, so one step never comes.
+test rust_crawler_asks_nobody_more {
+    ..rust_crawler;
+    model = driven_nobody_more;
+    args = ["more=0"];
+    coverage = partial;
+}
+
+test bug_rust_crawler_gives_up_after_the_first {
+    ..rust_crawler;
+    args = ["more=0"];
+    expect = diverges;
+}
+
+test bug_rust_crawler_asks_too_many {
+    ..rust_crawler_asks_one_more;
+    args = ["more=2"];
+    expect = diverges;
+}
+
+test bug_rust_crawler_asks_in_another_order {
+    ..rust_crawler;
+    args = ["more=2", "distances-from-the-first"];
+    expect = diverges;
+}
+
+test bug_rust_crawler_never_asks {
+    ..rust_crawler;
+    args = ["more=2", "never-asks"];
+    expect = refused_enabled;
+}

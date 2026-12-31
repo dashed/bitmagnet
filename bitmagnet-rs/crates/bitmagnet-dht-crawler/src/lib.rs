@@ -19,6 +19,7 @@ mod batch_write;
 mod blocked_torrents;
 mod budget;
 mod chunks;
+mod closer_nodes;
 #[cfg(test)]
 mod counted_memory;
 mod course;

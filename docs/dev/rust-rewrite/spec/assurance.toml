@@ -73,6 +73,7 @@ program = "bitmagnet-dht-crawler-app"
 "bitmagnet-dht-crawler/src/app_config.rs" = "Which settings the crawler takes, and what they come to: [#225](https://github.com/dashed/bitmagnet/issues/225)."
 "bitmagnet-dht-crawler/src/batch_write.rs" = "How each batch result affects item counts and the hashes passed to the next stage. See [#231](https://github.com/dashed/bitmagnet/issues/231)."
 "bitmagnet-dht-crawler/src/blocked_torrents.rs" = "Which hashes are taken out because they are blocked: [#226](https://github.com/dashed/bitmagnet/issues/226)."
+"bitmagnet-dht-crawler/src/closer_nodes.rs" = "Which closer nodes a get-peers lookup asks, in order and without duplicates. Covered by `dht_closer_nodes.spock` and its driver: [#227](https://github.com/dashed/bitmagnet/issues/227)."
 "bitmagnet-dht-crawler/src/downstream_composition.rs" = "Which sizes of queues and stages are refused: [#225](https://github.com/dashed/bitmagnet/issues/225)."
 "bitmagnet-dht-crawler/src/get_peers.rs" = "How the get-peers stage hands the chosen peers to the next stage and accounts for a stop. See [#227](https://github.com/dashed/bitmagnet/issues/227)."
 "bitmagnet-dht-crawler/src/lookup_end.rs" = "Which result of a stage ends a lookup, and what the next lookup learns from it: [#216](https://github.com/dashed/bitmagnet/issues/216)."
@@ -567,7 +568,7 @@ target = 5
 "harness bitmagnet_dht::outbound::proofs::every_ipv6_address_and_port_passes_only_if_ipv4_mapped_and_allowed" = "`Reach::Public` accepts IPv6 addresses if and only if they are IPv4-mapped public addresses with nonzero port; native IPv6 is refused by both `Reach::Public` and `Reach::Anybody`"
 [guarantee.only_in]
 'QueryWayOut::new\(' = ["bitmagnet-dht/src/dht_runtime.rs"]
-'Door::(new|default)\(' = ["bitmagnet-dht/src/outbound.rs", "bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs"]
+'Door::(new|default)\(' = ["bitmagnet-dht/src/outbound.rs", "bitmagnet-dht-crawler/src/closer_nodes.rs", "bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs"]
 
 # ---- Crawler ----
 

@@ -251,7 +251,7 @@ Queries and connections of our own go only to addresses that somebody on the pub
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/outbound.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`, `bitmagnet-dht-observe`
-- **Choke points:** Semguard's rule [`dht-addresses`](../../../bitmagnet-rs/.semguard/rules/dht-addresses.dl); `QueryWayOut::new\(` only in `bitmagnet-dht/src/dht_runtime.rs`; `Door::(new|default)\(` only in `bitmagnet-dht/src/outbound.rs`, `bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs`
+- **Choke points:** Semguard's rule [`dht-addresses`](../../../bitmagnet-rs/.semguard/rules/dht-addresses.dl); `QueryWayOut::new\(` only in `bitmagnet-dht/src/dht_runtime.rs`; `Door::(new|default)\(` only in `bitmagnet-dht/src/outbound.rs`, `bitmagnet-dht-crawler/src/closer_nodes.rs`, `bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs`
 - **Ways around it:** none known
 - **Now:** L1, L2, L3, L4, L5. There are two ways out, both in one file: the sender for a query comes with the address that has passed, and only such an address can be connected to. Both programs count the refused ones. A Semguard rule finds whoever goes around them. Kani proves `Reach::pass` against an independent octet-range specification over every IPv4, IPv6, and port value. Unit tests also check the edges of each range and compare `NOT_PUBLIC` with Go's recorded ranges.
 - **Specification:** `docs/dev/rust-rewrite/spec/dht_addresses.spock`
@@ -2022,6 +2022,7 @@ Still open:
 - `bitmagnet-dht-crawler/src/app_config.rs`: Which settings the crawler takes, and what they come to: [#225](https://github.com/dashed/bitmagnet/issues/225).
 - `bitmagnet-dht-crawler/src/batch_write.rs`: How each batch result affects item counts and the hashes passed to the next stage. See [#231](https://github.com/dashed/bitmagnet/issues/231).
 - `bitmagnet-dht-crawler/src/blocked_torrents.rs`: Which hashes are taken out because they are blocked: [#226](https://github.com/dashed/bitmagnet/issues/226).
+- `bitmagnet-dht-crawler/src/closer_nodes.rs`: Which closer nodes a get-peers lookup asks, in order and without duplicates. Covered by `dht_closer_nodes.spock` and its driver: [#227](https://github.com/dashed/bitmagnet/issues/227).
 - `bitmagnet-dht-crawler/src/downstream_composition.rs`: Which sizes of queues and stages are refused: [#225](https://github.com/dashed/bitmagnet/issues/225).
 - `bitmagnet-dht-crawler/src/get_peers.rs`: How the get-peers stage hands the chosen peers to the next stage and accounts for a stop. See [#227](https://github.com/dashed/bitmagnet/issues/227).
 - `bitmagnet-dht-crawler/src/lookup_end.rs`: Which result of a stage ends a lookup, and what the next lookup learns from it: [#216](https://github.com/dashed/bitmagnet/issues/216).

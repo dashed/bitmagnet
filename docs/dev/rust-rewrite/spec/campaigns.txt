@@ -468,6 +468,23 @@ model crawler_stages::busy                                       ok in only 1 st
 model crawler_stages::busy_with_room_for_two                     ok in only 1 states
 model crawler_stages::busy_in_doubt                              ok in only 1 states
 
+model dht_closer_nodes::lookup                           ok
+model dht_closer_nodes::one_more                         ok
+model dht_closer_nodes::nobody_more                      ok
+model dht_closer_nodes::bug_gives_up_after_the_first     invariant State::it_does_not_give_up
+model dht_closer_nodes::bug_one_that_is_no_help_ends_it  invariant State::it_does_not_give_up
+model dht_closer_nodes::bug_asks_farther_nodes           step_property State::it_asks_the_closest
+model dht_closer_nodes::bug_asks_the_farthest_first      step_property State::it_asks_the_closest
+model dht_closer_nodes::bug_asks_twice                   invariant State::it_asks_nobody_twice
+model dht_closer_nodes::bug_asks_everybody               invariant State::it_asks_a_few
+model dht_closer_nodes::bug_goes_on_with_peers           invariant State::peers_end_it
+model dht_closer_nodes::bug_goes_on_after_a_stop         invariant State::a_stop_ends_it
+model dht_closer_nodes::closer_nodes_have_peers          invariant State::only_the_first_has_peers
+model dht_closer_nodes::bug_never_asks_a_closer_node     ok
+model dht_closer_nodes::driven                           ok
+model dht_closer_nodes::driven_one_more                  ok
+model dht_closer_nodes::driven_nobody_more               ok
+
 model metadata_exchange::two_pieces                            ok
 model metadata_exchange::one_piece                             ok
 model metadata_exchange::three_pieces                          ok
@@ -1360,6 +1377,15 @@ driver crawler_stages::before_the_real_crawler_asked_on_after_a_stop    works  d
 driver crawler_stages::bug_the_real_maintenance_waits_for_the_way_back  works  diverges at State::stop in asks
 driver crawler_stages::before_the_real_crawler_was_dropped              works  diverges at State::cut in over
 driver crawler_stages::before_the_real_crawler_waited_for_a_signal      works  diverges at State::stop in clock_runs
+
+driver dht_closer_nodes::rust_crawler                               works  ok in 1000 runs, 6 of 6 actions
+driver dht_closer_nodes::rust_crawler_asks_one_more                 works  ok in 1000 runs, 6 of 6 actions
+driver dht_closer_nodes::rust_crawler_asks_nobody_more              works  ok in 1000 runs, 5 of 6 actions
+    never State::next_is_no_help: nobody is asked after the first when more is 0
+driver dht_closer_nodes::bug_rust_crawler_gives_up_after_the_first  works  diverges at State::first_names_nodes in status
+driver dht_closer_nodes::bug_rust_crawler_asks_too_many             works  diverges at State::next_is_no_help in status
+driver dht_closer_nodes::bug_rust_crawler_asks_in_another_order     works  diverges at State::first_names_nodes in status
+driver dht_closer_nodes::bug_rust_crawler_never_asks                works  refused_enabled at State::first_names_nodes
 
 driver metadata_exchange::metadata_exchange                                       works  ok in 150 runs, 4 of 5 actions
     never State::rejects: 150 runs of random steps do not get there, and those with a peer that has the metadata do

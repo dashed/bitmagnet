@@ -22,6 +22,7 @@ use bitmagnet_dht::{
 };
 
 use crate::budget::{Budget, HELD_LIMIT};
+use crate::closer_nodes::DhtGetPeersMoreNodes;
 use crate::get_peers::DhtGetPeersWorkerConfig;
 use crate::rate_limited_meta_info_requester::DhtRateLimitedMetaInfoRequester;
 use crate::request_meta_info::DhtRequestMetaInfoWorkerConfig;
@@ -59,6 +60,7 @@ pub struct DhtCrawlerDownstreamLaneConfig<Places = NonZeroUsize> {
 pub struct DhtCrawlerDownstreamConfig {
     pub root_triage_capacity: NonZeroUsize,
     pub get_peers_lane: DhtCrawlerDownstreamLaneConfig<DhtStagePlaces<GetPeersStage>>,
+    pub(crate) get_peers_more_nodes: DhtGetPeersMoreNodes,
     pub scrape_lane: DhtCrawlerDownstreamLaneConfig,
     pub request_meta_info_lane:
         DhtCrawlerDownstreamLaneConfig<DhtStagePlaces<RequestMetaInfoStage>>,
@@ -77,6 +79,7 @@ impl Default for DhtCrawlerDownstreamConfig {
                     DhtGetPeersWorkerConfig::default().max_inflight,
                 ),
             },
+            get_peers_more_nodes: DhtGetPeersWorkerConfig::default().more_nodes,
             scrape_lane: DhtCrawlerDownstreamLaneConfig {
                 route_capacity: NonZeroUsize::new(DHT_SCRAPE_ROUTE_CAPACITY).unwrap(),
                 worker_max_inflight: DhtScrapeWorkerConfig::default().max_inflight,
@@ -440,6 +443,7 @@ impl DhtCrawlerDownstreamComposition {
             discovery,
             DhtGetPeersWorkerConfig {
                 max_inflight: config.get_peers_lane.worker_max_inflight.get(),
+                more_nodes: config.get_peers_more_nodes,
             },
         );
         let (request_meta_info, request_meta_info_stats) = DhtRequestMetaInfoWorker::with_config(
@@ -822,6 +826,7 @@ mod tests {
                 route_capacity: NonZeroUsize::new(3).unwrap(),
                 worker_max_inflight: DhtStagePlaces::new(NonZeroUsize::new(5).unwrap()),
             },
+            get_peers_more_nodes: DhtGetPeersMoreNodes::new(4),
             scrape_lane: DhtCrawlerDownstreamLaneConfig {
                 route_capacity: NonZeroUsize::new(7).unwrap(),
                 worker_max_inflight: NonZeroUsize::new(11).unwrap(),
@@ -865,8 +870,11 @@ mod tests {
 
         assert_eq!(composition.workers.triage.config_for_test(), config.triage);
         assert_eq!(
-            composition.workers.get_peers.config_for_test().max_inflight,
-            config.get_peers_lane.worker_max_inflight.get()
+            composition.workers.get_peers.config_for_test(),
+            DhtGetPeersWorkerConfig {
+                max_inflight: config.get_peers_lane.worker_max_inflight.get(),
+                more_nodes: config.get_peers_more_nodes,
+            }
         );
         assert_eq!(
             composition.workers.scrape.config_for_test().max_inflight,
@@ -1047,7 +1055,10 @@ mod tests {
                     runtime.table().clone(),
                     meta_info,
                     discovery,
-                    DhtGetPeersWorkerConfig { max_inflight: five },
+                    DhtGetPeersWorkerConfig {
+                        max_inflight: five,
+                        ..Default::default()
+                    },
                 );
                 places = Box::new(move || stats.places());
                 for request in requests {

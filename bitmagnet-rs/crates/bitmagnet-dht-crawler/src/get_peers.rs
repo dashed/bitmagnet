@@ -15,8 +15,9 @@ use bitmagnet_dht::{
 };
 #[cfg(test)]
 use bitmagnet_dht::{InfoHash, RoutingNode};
-use bitmagnet_node_answers::{after_get_peers, Ends, Found, NoPeer};
+use bitmagnet_node_answers::{after_get_peers, Asked, Ends, Found, NoPeer};
 
+use crate::closer_nodes::DhtGetPeersMoreNodes;
 use crate::lookup_end::{EndsLookup, LookupStage, Lookups, Reported};
 use crate::node_query::{for_stage, BoxFuture, NodeQuery, NodeQueryCounts, Probes, Question};
 use crate::search::Search;
@@ -28,16 +29,18 @@ use crate::{DhtMetaInfoRequest, DhtRequestMetaInfoInput};
 
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(200).unwrap();
 
-/// Concurrency bound for accepted `get_peers` work.
+/// Concurrency bound for accepted `get_peers` work, and how far one lookup goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DhtGetPeersWorkerConfig {
     pub max_inflight: NonZeroUsize,
+    pub more_nodes: DhtGetPeersMoreNodes,
 }
 
 impl Default for DhtGetPeersWorkerConfig {
     fn default() -> Self {
         Self {
             max_inflight: DEFAULT_MAX_INFLIGHT,
+            more_nodes: DhtGetPeersMoreNodes::default(),
         }
     }
 }
@@ -114,6 +117,11 @@ pub struct DhtGetPeersWorkerStatsHandle {
 /// Once the crawler has stopped, `queries_stopped` adds to `tasks_completed` in
 /// the first equation and to `queries_succeeded + queries_failed`.
 ///
+/// A lookup that asks closer nodes counts those questions apart: `closer_queries_started =
+/// closer_queries_succeeded + closer_queries_failed + closer_queries_not_sent +
+/// closer_queries_stopped`. Their answers count as responses and as `put_node_commands` too, so
+/// there `queries_succeeded + closer_queries_succeeded` takes the place of `queries_succeeded`.
+///
 /// On shutdown, `dequeued = tasks_completed + shutdown_tasks_cancelled`.
 /// Adding `shutdown_recursive_nodes_dropped` to the recursive-node equation
 /// accounts for fanout abandoned by graceful task cancellation. In addition,
@@ -135,6 +143,14 @@ pub struct DhtGetPeersWorkerStats {
     /// Requests that were given up because the crawler stopped: their node was not
     /// asked, or not heard out.
     pub queries_stopped: u64,
+    /// Questions to nodes that are closer to the hash, after the one that named it had no peers.
+    pub closer_queries_started: u64,
+    pub closer_queries_succeeded: u64,
+    /// The node did not answer in time. It stays in the table.
+    pub closer_queries_failed: u64,
+    /// It was not the question's turn in time, or too many waited already.
+    pub closer_queries_not_sent: u64,
+    pub closer_queries_stopped: u64,
     /// Attempted `PutNode` commands, including rejected or no-op commands.
     pub put_node_commands: u64,
     /// Attempted `DropAddr` commands, including absent-address commands.
@@ -201,6 +217,11 @@ impl DhtGetPeersWorkerStatsHandle {
             queries_failed: nodes.failed.get(),
             queries_not_sent: nodes.not_sent.get(),
             queries_stopped: nodes.stopped.get(),
+            closer_queries_started: nodes.closer.started.get(),
+            closer_queries_succeeded: nodes.closer.succeeded.get(),
+            closer_queries_failed: nodes.closer.failed.get(),
+            closer_queries_not_sent: nodes.closer.not_sent.get(),
+            closer_queries_stopped: nodes.closer.stopped.get(),
             put_node_commands: nodes.put_node_commands.get(),
             drop_addr_commands: nodes.drop_addr_commands.get(),
             recursive_nodes: nodes.nodes.get(),
@@ -242,6 +263,7 @@ impl DhtGetPeersWorker {
     pub(crate) fn config_for_test(&self) -> DhtGetPeersWorkerConfig {
         DhtGetPeersWorkerConfig {
             max_inflight: self.core.stats.items.at_once(),
+            more_nodes: self.core.more_nodes,
         }
     }
 
@@ -265,7 +287,8 @@ impl DhtGetPeersWorker {
                     discovery,
                     config.max_inflight,
                     stats.clone(),
-                ),
+                )
+                .asking_more(config.more_nodes),
             },
             stats,
         )
@@ -332,6 +355,7 @@ pub(super) struct DhtGetPeersWorkerCore {
     meta_info: DhtRequestMetaInfoInput,
     discovery: DhtDiscoverySender,
     search: Search,
+    more_nodes: DhtGetPeersMoreNodes,
     #[cfg(test)]
     lookups: Option<Lookups>,
     stats: DhtGetPeersWorkerStatsHandle,
@@ -356,10 +380,16 @@ impl DhtGetPeersWorkerCore {
             meta_info,
             discovery,
             search: Search::without_end(),
+            more_nodes: DhtGetPeersMoreNodes::default(),
             #[cfg(test)]
             lookups: None,
             stats,
         }
+    }
+
+    pub(super) const fn asking_more(mut self, nodes: DhtGetPeersMoreNodes) -> Self {
+        self.more_nodes = nodes;
+        self
     }
 
     #[cfg(test)]
@@ -452,6 +482,7 @@ impl DhtGetPeersWorkerCore {
                     counts: Arc::clone(&self.stats.nodes),
                     probes,
                 },
+                more_nodes: self.more_nodes,
                 meta_info: NextQueue::new(self.meta_info.clone()),
                 before_hand_on,
                 answers: Arc::clone(&self.stats.answers),
@@ -482,6 +513,7 @@ impl DhtGetPeersWorkerCore {
 
 struct GetPeersStage {
     node: NodeQuery<queue::GetPeers, GetPeersResult>,
+    more_nodes: DhtGetPeersMoreNodes,
     meta_info: NextQueue<queue::RequestMetaInfo, DhtMetaInfoRequest, queue::GetPeers>,
     before_hand_on: Option<BeforeHandOn>,
     answers: Arc<AnswerCounts>,
@@ -511,30 +543,77 @@ impl GetPeersStage {
             .node
             .ask(&request, held, |r| (r.id, r.nodes, r.values))
             .await;
+        let closer = match &reply.asked {
+            Asked::Answer(answer) if answer.knows.is_empty() => self.more_nodes.of(
+                reply.question.hash,
+                reply.question.node,
+                answer.id.id(),
+                &answer.nodes,
+            ),
+            _ => Vec::new(),
+        };
         let Ends { nodes, becomes } = after_get_peers(reply.question, reply.asked);
-        let Found {
+        let mut named = self.node.collect(nodes);
+        let found = match for_stage(becomes) {
+            Ok(found) => {
+                self.answers.with_peers.one();
+                self.answers.peer_values.add(found.knows.len());
+                Some(found)
+            }
+            Err(Rest::Leave(Why::NoPeers)) => {
+                self.answers.without_peers.one();
+                let mut found = None;
+                let mut is_stopped = false;
+                for addr in closer {
+                    let reply = self
+                        .node
+                        .ask_closer(addr, request.info_hash, held, |r| (r.id, r.nodes, r.values))
+                        .await;
+                    let Ends { nodes, becomes } = after_get_peers(reply.question, reply.asked);
+                    named.add(nodes);
+                    match for_stage::<_, _, _, _, Why>(becomes) {
+                        Ok(peers) => {
+                            self.answers.with_peers.one();
+                            self.answers.peer_values.add(peers.knows.len());
+                            found = Some(peers);
+                            break;
+                        }
+                        Err(Rest::Leave(Why::NoPeers)) => {
+                            self.answers.without_peers.one();
+                        }
+                        Err(Rest::Leave(Why::NoAnswer | Why::NotSent)) => {}
+                        Err(Rest::GivenUp) => {
+                            is_stopped = true;
+                            break;
+                        }
+                        Err(Rest::GoOn(_)) => unreachable!("for_stage returns Ok for GoOn"),
+                    }
+                }
+                if is_stopped {
+                    self.node.send_collected(named, held).await;
+                    return Rest::GivenUp;
+                }
+                found
+            }
+            Err(rest) => return rest,
+        };
+        let Some(Found {
             hash,
             node,
             knows: values,
-        } = match for_stage(becomes) {
-            Ok(found) => found,
-            Err(rest) => {
-                if matches!(rest, Rest::Leave(Why::NoPeers)) {
-                    self.answers.without_peers.one();
-                    self.node.send_back(nodes, held).await;
-                }
-                return rest;
-            }
+        }) = found
+        else {
+            self.node.send_collected(named, held).await;
+            return Rest::Leave(Why::NoPeers);
         };
-        self.answers.with_peers.one();
-        self.answers.peer_values.add(values.len());
         let peers = values.iter().map(|&addr| KTableHashPeer { addr }).collect();
         let found = held.found(DhtMetaInfoRequest {
             info_hash: hash,
+            // The one that had the peers, since it is asked for the counts later.
             source_node_addr: node,
             peers: values,
         });
-        self.node.send_back(nodes, held).await;
+        self.node.send_collected(named, held).await;
         self.node
             .tell_table(KTableCommand::PutHash { id: hash, peers });
         self.answers.put_hash_commands.one();
@@ -566,6 +645,10 @@ impl LookupStage for GetPeersStage {
 
 #[cfg(test)]
 pub(crate) use tests::checked_return;
+
+#[cfg(test)]
+#[path = "closer_nodes_drive.rs"]
+mod closer_nodes_drive;
 
 #[cfg(test)]
 mod tests {
