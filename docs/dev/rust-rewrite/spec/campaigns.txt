@@ -3072,6 +3072,9 @@ harness bitmagnet_search::best::proofs::in_doubt_window_isolates_exact_tie_windo
 harness bitmagnet_search::best::proofs::turn_orders_descending_and_ascending_and_is_its_own_inverse    4 covers
 harness bitmagnet_search::best::proofs::two_segment_compaction_matches_global_cutoff                   2 covers
 
+harness bitmagnet_service::route::proofs::every_fallback_outcome_keeps_its_reason_and_never_hides_errors  3 covers
+harness bitmagnet_service::route::proofs::every_path_index_outcome_routes_without_hiding_errors           5 covers
+
 # In webui-react-client.yml.
 [drive-webui]
 

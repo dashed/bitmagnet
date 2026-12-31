@@ -77,6 +77,7 @@ HELPERS = {
     "go-jobs": 'CGO_ENABLED=0 go test -tags integration -c -o "$OUT" ./internal/processor/processortest',
     "go-limits": 'CGO_ENABLED=0 go test -c -o "$OUT" ./internal/dhtcrawler',
     "go-importer": 'CGO_ENABLED=0 go test -c -o "$OUT" ./internal/importer',
+    "go-liveoracle": 'CGO_ENABLED=0 go test -c -o "$OUT" ./internal/classifier',
     "lean-batch-planner": LAKE.format("batch-planner"),
     "lean-ensure-job": LAKE.format("ensure-job"),
     "lean-versions": LAKE.format("versions"),

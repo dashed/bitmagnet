@@ -144,13 +144,13 @@ fn video_content() {
     );
 }
 
-fn text_property<T>(name: &str, op: &'static str, rust: impl Fn(&str) -> T)
+fn text_property<T>(cfg: &Config, op: &'static str, rust: impl Fn(&str) -> T)
 where
     T: Default + PartialEq + std::fmt::Debug + serde::de::DeserializeOwned + Serialize,
 {
     let empty = T::default();
     let input = gens::one_of(vec![release_name(), free_text(), names::search_query()]);
-    let report = run(&config(name), input, |pieces: Pieces| {
+    let report = run(cfg, input, |pieces: Pieces| {
         let text = pieces.concat();
         let expected: T = go(&Request {
             op,
@@ -169,14 +169,18 @@ where
 #[test]
 #[ignore = "needs BITMAGNET_LIVE_ORACLE"]
 fn search_tokens() {
-    text_property("search_tokens", "tokens", bitmagnet_fts::tokenize_flat);
+    text_property(
+        &config("search_tokens"),
+        "tokens",
+        bitmagnet_fts::tokenize_flat,
+    );
 }
 
 #[test]
 #[ignore = "needs BITMAGNET_LIVE_ORACLE"]
 fn search_query() {
     text_property(
-        "search_query",
+        &config("search_query"),
         "tsquery",
         bitmagnet_fts::app_query_to_tsquery,
     );
@@ -186,7 +190,7 @@ fn search_query() {
 #[ignore = "needs BITMAGNET_LIVE_ORACLE"]
 fn title_normalization() {
     text_property(
-        "title_normalization",
+        &config("title_normalization"),
         "normalize",
         bitmagnet_textmatch::levenshtein_normalize_string,
     );
@@ -195,7 +199,7 @@ fn title_normalization() {
 #[test]
 #[ignore = "needs BITMAGNET_LIVE_ORACLE"]
 fn file_extension() {
-    text_property("file_extension", "extension", |path| {
+    text_property(&config("file_extension"), "extension", |path| {
         bitmagnet_model::file_extension_from_path(path).unwrap_or_default()
     });
 }
