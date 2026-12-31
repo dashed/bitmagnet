@@ -94,7 +94,7 @@ impl Racer {
     #[must_use]
     pub fn new(pool: PgPool, second_after: Duration, report: fn(Second)) -> Self {
         let connections = pool.options().get_max_connections() as usize;
-        let kept = usize::from(connections > 1);
+        let (reads, kept) = split_connections(connections);
         if kept == 0 {
             warn!("a pool of one connection has none for a second statement, so no read has one");
         }
@@ -102,7 +102,7 @@ impl Racer {
             pool,
             second_after,
             report,
-            reads: Arc::new(Semaphore::new(connections - kept)),
+            reads: Arc::new(Semaphore::new(reads)),
             second: Semaphore::new(kept),
         }
     }
@@ -195,9 +195,10 @@ impl Racer {
                 Err(error) => {
                     let (_kept, answer) = second.await;
                     // The caller hears of the first error, and nobody of this one.
-                    let answer = answer.inspect_err(warn_of).map_err(|_| error)?;
-                    report.1 = Second::Won;
-                    answer
+                    let (outcome, second_end) =
+                        resolve_after_first_error(error, answer.inspect_err(warn_of));
+                    report.1 = second_end;
+                    outcome?
                 }
             },
             (kept, answer) = &mut second => match answer {
@@ -292,5 +293,121 @@ struct Report(fn(Second), Second);
 impl Drop for Report {
     fn drop(&mut self) {
         (self.0)(self.1);
+    }
+}
+
+/// Splits a pool's connections into places for primary reads and places kept for second statements.
+fn split_connections(connections: usize) -> (usize, usize) {
+    let kept = usize::from(connections > 1);
+    (connections - kept, kept)
+}
+
+/// Resolves the race after the first statement fails: if the second succeeds it wins; if both fail,
+/// the first error is returned and the second counts as having no answer.
+fn resolve_after_first_error<T, E>(first_error: E, second: Result<T, E>) -> (Result<T, E>, Second) {
+    match second {
+        Ok(answer) => (Ok(answer), Second::Won),
+        Err(_) => (Err(first_error), Second::NoAnswer),
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn connection_split_keeps_one_for_second_statements_whenever_possible() {
+        let connections: usize = kani::any();
+        let (reads, second) = split_connections(connections);
+
+        assert!(
+            reads.checked_add(second) == Some(connections),
+            "every connection is assigned to either primary reads or second statements"
+        );
+        if connections > 1 {
+            assert!(
+                second == 1 && reads == connections - 1 && reads >= 1,
+                "a multi-connection pool keeps one for second statements and the rest for reads"
+            );
+        } else {
+            assert!(
+                second == 0 && reads == connections,
+                "a single-connection or empty pool keeps no connection for second statements"
+            );
+        }
+
+        kani::cover!(connections == 0, "empty pool");
+        kani::cover!(connections == 1, "single connection pool");
+        kani::cover!(connections == 2, "two connection pool");
+        kani::cover!(connections == usize::MAX, "maximum connections");
+    }
+
+    #[kani::proof]
+    fn first_error_returns_second_answer_or_keeps_first_error() {
+        let first_error: u8 = kani::any();
+        let second_ok: bool = kani::any();
+        let second_value: u8 = kani::any();
+        let second_error: u8 = kani::any();
+        let second = if second_ok {
+            Ok(second_value)
+        } else {
+            Err(second_error)
+        };
+
+        let (outcome, reported) = resolve_after_first_error(first_error, second);
+
+        if second_ok {
+            assert!(
+                outcome == Ok(second_value) && reported == Second::Won,
+                "a successful second statement wins after a first error"
+            );
+        } else {
+            assert!(
+                outcome == Err(first_error) && reported == Second::NoAnswer,
+                "when both fail the first error is returned and reported as no answer"
+            );
+        }
+
+        kani::cover!(second_ok, "second wins after first fails");
+        kani::cover!(
+            !second_ok && first_error != second_error,
+            "both fail keeping first error"
+        );
+    }
+
+    #[kani::proof]
+    fn each_second_outcome_increments_only_its_own_counter() {
+        let kind: u8 = kani::any_where(|&kind| kind < 4);
+        let end = match kind {
+            0 => Second::Won,
+            1 => Second::Lost,
+            2 => Second::NotStarted,
+            _ => Second::NoAnswer,
+        };
+        let counts = SecondEnds::new();
+        counts.count(end);
+        let each = counts.each();
+
+        assert!(
+            each[0].0 == ["won"] && each[0].1 == u64::from(end == Second::Won),
+            "won counter matches"
+        );
+        assert!(
+            each[1].0 == ["lost"] && each[1].1 == u64::from(end == Second::Lost),
+            "lost counter matches"
+        );
+        assert!(
+            each[2].0 == ["not_started"] && each[2].1 == u64::from(end == Second::NotStarted),
+            "not_started counter matches"
+        );
+        assert!(
+            each[3].0 == ["no_answer"] && each[3].1 == u64::from(end == Second::NoAnswer),
+            "no_answer counter matches"
+        );
+
+        kani::cover!(end == Second::Won, "won");
+        kani::cover!(end == Second::Lost, "lost");
+        kani::cover!(end == Second::NotStarted, "not_started");
+        kani::cover!(end == Second::NoAnswer, "no_answer");
     }
 }
