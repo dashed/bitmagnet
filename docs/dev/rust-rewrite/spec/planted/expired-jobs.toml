@@ -55,7 +55,13 @@ caught_by = [
 name = "a job with a deadline counts as expired before it"
 file = "crates/bitmagnet-queue/src/claim.rs"
 edits = [
-  { old = "deadline IS NOT NULL AND deadline < clock_timestamp() AS deadline_exceeded", new = "deadline IS NOT NULL AS deadline_exceeded" },
+  { old = """
+             deadline IS NOT NULL AND deadline < clock_timestamp() AS deadline_exceeded \\
+             FROM queue_jobs \\
+""", new = """
+             deadline IS NOT NULL AS deadline_exceeded \\
+             FROM queue_jobs \\
+""" },
 ]
 caught_by = [
   { program = "queue_pg", test = "an_expired_job_fails_for_good_whichever_way_it_is_claimed", message = 'right: ["processed after 2 retries", "empty", "empty"]' },
@@ -63,20 +69,33 @@ caught_by = [
 
 [[bugs]]
 name = "the claim of a worker beside Go does not see the deadline"
-file = "crates/bitmagnet-queue/src/process_torrent_pg.rs"
+file = "crates/bitmagnet-queue/src/claim.rs"
 edits = [
   { old = """
-       deadline IS NOT NULL AND deadline < clock_timestamp() AS deadline_exceeded \\
-FROM queue_jobs \\
-WHERE queue = 'process_torrent' AND status IN ('pending','retry') \\
-  AND run_after <= clock_timestamp() \\
-  AND priority <= $2 \\
+pub const ORGANIC_PROCESS_TORRENT_CLAIM_SQL: &str = claim_select_sql!(concat!(
+    "queue = 'process_torrent' AND status IN ('pending','retry') \\
+     AND run_after <= clock_timestamp() \\
+     AND priority <= $2 \\
+     AND ",
+    organic_payload_predicate!(),
+    " AND id <> ALL($1::text[])"
+));
 """, new = """
-       false AS deadline_exceeded \\
-FROM queue_jobs \\
-WHERE queue = 'process_torrent' AND status IN ('pending','retry') \\
-  AND run_after <= clock_timestamp() \\
-  AND priority <= $2 \\
+pub const ORGANIC_PROCESS_TORRENT_CLAIM_SQL: &str = concat!(
+    "SELECT id, fingerprint, queue, status::text AS status, payload::text AS payload, \\
+     retries::bigint AS retries, max_retries::bigint AS max_retries, priority, \\
+     false AS deadline_exceeded \\
+     FROM queue_jobs \\
+     WHERE queue = 'process_torrent' AND status IN ('pending','retry') \\
+     AND run_after <= clock_timestamp() \\
+     AND priority <= $2 \\
+     AND ",
+    organic_payload_predicate!(),
+    " AND id <> ALL($1::text[]) \\
+     ORDER BY (status = 'retry'), priority, run_after \\
+     FOR UPDATE SKIP LOCKED \\
+     LIMIT 1"
+);
 """ },
 ]
 caught_by = [

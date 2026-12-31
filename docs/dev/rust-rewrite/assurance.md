@@ -67,7 +67,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [Metadata is taken only if it has the hash that was asked for](#crawler-metadata) | L4, L5 | L5 | P1 |
 | DHT crawler | [What all peers together have sent stays within one limit of memory until it is saved, and the requests never all wait for each other](#peer-memory) | L1, L2, L3, L5 | L5 | P1 |
 | DHT crawler | [The ID of a node is never taken for the hash of a torrent, nor the other way round](#identities) | none | L4 | P2 |
-| Queue | [Each job settles once, whoever fails, disconnects or dies, with Go beside it, through the handoff and back. A job past its deadline fails for good](#queue-one-owner) | L1, L2, L3 | L4 | P1 |
+| Queue | [Each job settles once, whoever fails, disconnects or dies, with Go beside it, through the handoff and back. A job past its deadline fails for good](#queue-one-owner) | L1, L2, L3, L4 | L4 | P1 |
 | Queue | [At commit, each payload requested by `ensure_process_torrent_jobs` has a waiting job. A worker that processes it reads after the commit](#queue-covers-change) | L1, L2, L3 | L3 | P0 |
 | Queue | [Every program that changes a torrent calls `ensure_process_torrent_jobs` in the same transaction](#every-change-asks) | L3 | L4 | P0 |
 | Queue | [Splitting, a retry, a crash or a lost reply never loses a torrent of a job](#worker-keeps-torrents) | L1, L2, L3 | L5 | P1 |
@@ -968,17 +968,17 @@ Each job settles once, whoever fails, disconnects or dies, with Go beside it, th
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-queue/src/claim.rs`
 - **Programs:** `bitmagnet-processor`
-- **Choke points:** `(?s)queue_jobs\b.*SKIP LOCKED|SKIP LOCKED.*queue_jobs\b` only in `bitmagnet-queue/src/claim.rs`, `bitmagnet-queue/src/process_torrent_pg.rs`, `bitmagnet-queue/src/purge.rs`; `UPDATE (public\.)?queue_jobs` only in `bitmagnet-queue/src/claim.rs`
+- **Choke points:** Semguard's rule [`queue-one-owner`](../../../bitmagnet-rs/.semguard/rules/queue-one-owner.dl); `(?s)queue_jobs\b.*SKIP LOCKED|SKIP LOCKED.*queue_jobs\b` only in `bitmagnet-queue/src/claim.rs`, `bitmagnet-queue/src/purge.rs`; `UPDATE (public\.)?queue_jobs` only in `bitmagnet-queue/src/claim.rs`
 - **Ways around it:** none known
-- **Now:** L1, L2, L3.
+- **Now:** L1, L2, L3, L4.
 - **Specification:** `docs/dev/rust-rewrite/spec/both_workers.spock`, `docs/dev/rust-rewrite/spec/queue_ownership.spock`, `docs/dev/rust-rewrite/spec/queue_standby.spock`, `docs/dev/rust-rewrite/spec/expired_jobs.spock`
 - **Evidence:** `model both_workers::*`, `model queue_ownership::*`, `model queue_standby::*`, `model expired_jobs::*`, `driver both_workers::*`, `driver expired_jobs::*`
 - **Evidence from elsewhere:** `driver queue_standby::*`: Here Go's own server stands by, to which the handoff gives the queue back. It runs no Rust
 - **Refused:** L2: 15 in the same campaigns; L3: 9 in the same campaigns
 - **Bounds:** Up to three jobs in the model, 100 histories with both real programs, and 50 with deadlines.
-- **Missing:** Nothing for level 3. Types keep a job from being settled twice, but nothing says so here yet. A job whose process dies is not counted as tried.
-- **Architecture:** All claims go through one function. `process_torrent_pg.rs` still brings four statements of its own.
-- **Way to L4:** One statement with the admission as its parameter. `Held` is used up by the settle.
+- **Missing:** A job whose process dies is not counted as tried.
+- **Architecture:** Done: all five claim statements share `claim_select_sql!` in `claim.rs`, and `Held`/`Claimed` refuse a second settle at compile time.
+- **Way to L4:** One claim macro in `claim.rs`, `ClaimSql` gated to `claim.rs`, and linear `Held`/`Claimed` consumed by settlement.
 - **Done when:** `SKIP LOCKED` on jobs is left in one file, and a second settle does not compile.
 - **Depends on:** [#53](https://github.com/dashed/bitmagnet/issues/53)
 
