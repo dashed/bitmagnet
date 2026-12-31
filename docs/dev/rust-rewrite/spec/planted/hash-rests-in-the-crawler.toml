@@ -1,0 +1,66 @@
+# Compile-time controls for hash-rests-in-the-crawler: in a production build (without cfg(test)),
+# a lookup stage cannot run without `Lookups` bound via `.telling(...)`, cannot bypass `Reported<S>`,
+# and cannot add a new leave reason without classifying its `DhtLookupEnd` in `EndsLookup::lookup_end`.
+
+[programs.crawler]
+cargo = "-p bitmagnet-dht-crawler-app --lib"
+
+[[bugs]]
+name = "get_peers runs without binding Lookups via telling"
+file = "crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs"
+edits = [
+  { old = "        let get_peers = get_peers.searching(search.clone()).telling(lookups.clone());\n", new = "        let get_peers = get_peers.searching(search.clone());\n" },
+]
+caught_by = [
+  { program = "crawler", refused = "no method named `run` found for struct `DhtGetPeersWorker`" },
+]
+
+[[bugs]]
+name = "request_meta_info runs without binding Lookups via telling"
+file = "crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs"
+edits = [
+  { old = "        let request_meta_info = request_meta_info.searching(search.clone()).telling(lookups);\n", new = "        let request_meta_info = request_meta_info.searching(search.clone());\n" },
+]
+caught_by = [
+  { program = "crawler", refused = "no method named `run` found for struct `DhtRequestMetaInfoWorker`" },
+]
+
+[[bugs]]
+name = "a lookup stage adds a reason without classifying its lookup end"
+file = "crates/bitmagnet-dht-crawler/src/get_peers.rs"
+edits = [
+  { old = "        NoPeers,\n    }\n}", new = "        NoPeers,\n        Unclassified,\n    }\n}" },
+]
+caught_by = [
+  { program = "crawler", refused = "non-exhaustive patterns: `get_peers::Why::Unclassified` not covered" },
+]
+
+[[bugs]]
+name = "a lookup stage runs directly on stage::run without Reported"
+file = "crates/bitmagnet-dht-crawler/src/request_meta_info.rs"
+edits = [
+  { old = """
+        let stage = Reported::new(
+            MetaInfoStage {
+                persist_torrent: NextQueue::new(self.worker.persist_torrent.clone()),
+                requester: Arc::clone(&self.worker.requester),
+                blocker: Arc::clone(&self.worker.blocker),
+                search: self.worker.search.clone(),
+                peers: Arc::clone(&self.worker.stats.peers),
+            },
+            self.lookups,
+        );
+""", new = """
+        let _ = self.lookups;
+        let stage = MetaInfoStage {
+            persist_torrent: NextQueue::new(self.worker.persist_torrent.clone()),
+            requester: Arc::clone(&self.worker.requester),
+            blocker: Arc::clone(&self.worker.blocker),
+            search: self.worker.search.clone(),
+            peers: Arc::clone(&self.worker.stats.peers),
+        };
+""" },
+]
+caught_by = [
+  { program = "crawler", refused = "the trait bound `MetaInfoStage: stage::Stage` is not satisfied" },
+]

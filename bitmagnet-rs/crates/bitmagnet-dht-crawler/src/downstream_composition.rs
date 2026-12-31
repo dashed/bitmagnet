@@ -257,8 +257,8 @@ impl DhtCrawlerDownstreamRoutes {
 #[must_use = "the workers must be run or deliberately dropped by an application owner"]
 pub struct DhtCrawlerDownstreamWorkers {
     pub triage: DhtInfoHashTriageWorker,
-    pub get_peers: DhtGetPeersWorker,
-    pub request_meta_info: DhtRequestMetaInfoWorker,
+    pub(crate) get_peers: DhtGetPeersWorker,
+    pub(crate) request_meta_info: DhtRequestMetaInfoWorker,
     pub scrape: DhtScrapeWorker,
     pub persist_torrent: DhtPersistTorrentWorker,
     pub persist_source: DhtPersistSourceWorker,

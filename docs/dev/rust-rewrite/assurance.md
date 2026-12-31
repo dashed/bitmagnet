@@ -44,7 +44,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [For one admitted hash, ask peers for missing torrent or file data, scrape missing or stale counts and keep complete current data. Counts at the cutoff are current](#triage-row) | L5 | L5 | P1 |
 | DHT crawler | [Keep the first source for each identity, reject a foreign filter result as a whole and match the last row to each distinct permitted identity](#triage-batch) | L5 | L5 | P1 |
 | DHT crawler | [A hash rests only after a lookup that did not get its torrent, never for longer than six hours, and changes nothing for another hash, unless that one has to make room](#hash-rests) | L1, L2, L5 | L5 | P2 |
-| DHT crawler | [If failed hashes are set to rest, each end of a lookup is remembered for the hash that it was about, and a hash of a sample goes on only if it doesn't rest](#hash-rests-in-the-crawler) | L1, L2, L3 | L4 | P2 |
+| DHT crawler | [If failed hashes are set to rest, each end of a lookup is remembered for the hash that it was about, and a hash of a sample goes on only if it doesn't rest](#hash-rests-in-the-crawler) | L1, L2, L3, L4 | L4 | P2 |
 | DHT crawler | [The books of a stage count each hash and each result once, and what each of its places does](#stage-books) | L1, L2, L3, L4, L5 | L5 | P0 |
 | DHT crawler | [The loop of a stage ends once nobody can send any more or its time is up, if every batch at work ends or is dropped. It hears of all that can happen meanwhile, and at the end it holds nothing](#stage-loop) | L1, L2, L3, L5 | L5 | P0 |
 | DHT crawler | [A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off](#crawler-stop) | L1, L2, L3 | L5 | P1 |
@@ -509,15 +509,15 @@ If failed hashes are set to rest, each end of a lookup is remembered for the has
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** Semguard's rule [`resting-hashes`](../../../bitmagnet-rs/.semguard/rules/resting-hashes.dl)
 - **Ways around it:** none known
-- **Now:** L1, L2, L3. A driver takes the real memory, and what chooses the hashes of a sample, through histories from the model. Semguard finds whoever looks into the memory without this module, or makes a second one. It is off by default, and then nothing is remembered but what the crawler already did.
+- **Now:** L1, L2, L3, L4. A driver takes the real memory, and what chooses the hashes of a sample, through histories from the model. Semguard finds whoever looks into the memory without this module, or makes a second one, and the lookup stages cannot run without `Lookups` or complete a hash without reporting its `EndsLookup` classification through `Reported<S>`. It is off by default, and then nothing is remembered but what the crawler already did.
 - **Specification:** `docs/dev/rust-rewrite/spec/hash_rest.spock`
 - **Evidence:** `model hash_rest::*`, `driver hash_rest::*`
 - **Refused:** L2: 19 in the same campaigns; L3: 9 in the same campaigns
-- **About the controls:** The driver runs the real code with nine mistakes planted, and Spock notices each. The list [`hash-rest`](spec/planted/hash-rest.toml) has 13 more in the surrounding code, each with a test that must notice it.
+- **About the controls:** The driver runs the real code with nine mistakes planted, and Spock notices each. The list [`hash-rest`](spec/planted/hash-rest.toml) has 13 more in the surrounding code, each with a test that must notice it. Compile-time refusal controls for unbound `Lookups`, bypassed `Reported<S>`, and unclassified stage reasons are in `planted/hash-rests-in-the-crawler.toml`.
 - **Bounds:** The driver runs 100 histories with a few hashes and forgets them on a clock. Separate unit tests exercise the stable filters with fixed decrement starts, one sample slot and no active rest.
-- **Missing:** That the stages tell each end is only tested, and so is which end an error counts as. The filter for hashes that went on a short time ago may take a new hash for a known one.
-- **Architecture:** The work of a stage ends with a result or a reason, see `crawler-stages`. Then the reason says how the lookup has ended, and no stage can forget it.
-- **Way to L4:** Types, as in `crawler-stages`.
+- **Missing:** Nothing for level 4. Which `DhtLookupEnd` each error variant maps to remains a policy choice covered by tests. The filter for hashes that went on a short time ago may take a new hash for a known one.
+- **Architecture:** Done: lookup stages implement `LookupStage` with an exhaustive `EndsLookup` reason mapping, run through `Reported<S>`, and require `.telling(lookups)` before `.run(...)` in production.
+- **Way to L4:** Types (`LookupStage`, `Reported<S>`, `EndsLookup`, `.telling(lookups)` typestate) + Semguard (`resting-hashes.dl`), as in `crawler-stages`.
 - **Done when:** A stage whose work on a hash ends without saying how doesn't compile.
 - **Depends on:** hash-rests, crawler-stages
 
