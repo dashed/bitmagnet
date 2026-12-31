@@ -68,14 +68,21 @@ const UNDEFINED_TABLE: &str = "42P01";
 /// Rows can be pruned while a caller reads them in pages. So it must ask after the last
 /// page: whatever was pruned before a page was read is in this answer.
 pub async fn deletions_after(pool: &PgPool, since_epoch: i64) -> Result<DeletionsAfter> {
-    let pruned: Result<Option<String>, _> = sqlx::query_scalar(PRUNED_SQL)
-        .bind(since_epoch)
-        .fetch_optional(pool)
+    use sqlx::Row as _;
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let rows = crate::Reader::until(pool, until)
+        .fetch_all(sqlx::query(PRUNED_SQL).bind(since_epoch))
         .await;
-    match pruned {
-        Ok(None) => Ok(DeletionsAfter::AllThere),
-        Ok(Some(up_to)) => Ok(DeletionsAfter::Pruned { up_to }),
-        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some(UNDEFINED_TABLE) => {
+    match rows {
+        Ok(rows) => match rows.into_iter().next() {
+            None => Ok(DeletionsAfter::AllThere),
+            Some(row) => Ok(DeletionsAfter::Pruned {
+                up_to: row.try_get(0)?,
+            }),
+        },
+        Err(crate::BoundedError::Database(sqlx::Error::Database(error)))
+            if error.code().as_deref() == Some(UNDEFINED_TABLE) =>
+        {
             Ok(DeletionsAfter::Unknown)
         }
         Err(error) => Err(error.into()),

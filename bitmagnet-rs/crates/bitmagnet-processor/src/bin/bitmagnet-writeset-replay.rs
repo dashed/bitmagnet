@@ -320,35 +320,43 @@ fn validate_args(args: &Args) -> Result<()> {
 
 /// Layer 2 of the read-only guarantee: refuse a role that could write.
 async fn preflight(pool: &PgPool, allow_write_capable_role: bool) -> Result<()> {
-    let read_only: String = sqlx::query_scalar("SHOW default_transaction_read_only")
-        .fetch_one(pool)
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let read_only_row = bitmagnet_db::Reader::until(pool, until)
+        .fetch_one(sqlx::query("SHOW default_transaction_read_only"))
         .await
         .context("reading default_transaction_read_only")?;
+    let read_only: String = read_only_row.try_get(0)?;
     anyhow::ensure!(
         read_only == "on",
         "session is not read-only (default_transaction_read_only = {read_only})"
     );
 
-    let identity = sqlx::query("SELECT current_user AS role, current_database() AS db")
-        .fetch_one(pool)
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let identity = bitmagnet_db::Reader::until(pool, until)
+        .fetch_one(sqlx::query(
+            "SELECT current_user AS role, current_database() AS db",
+        ))
         .await
         .context("reading session identity")?;
     let role: String = identity.try_get("role")?;
     let database: String = identity.try_get("db")?;
 
     let tables = TOUCHED_TABLES.map(str::to_owned).to_vec();
-    let rows = sqlx::query(
-        "SELECT t AS table_name, \
-                has_table_privilege(current_user, t, 'SELECT') AS may_select, \
-                has_table_privilege(current_user, t, 'INSERT') \
-                  OR has_table_privilege(current_user, t, 'UPDATE') \
-                  OR has_table_privilege(current_user, t, 'DELETE') AS may_write \
-         FROM unnest($1::text[]) AS t",
-    )
-    .bind(&tables)
-    .fetch_all(pool)
-    .await
-    .context("checking table privileges")?;
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let rows = bitmagnet_db::Reader::until(pool, until)
+        .fetch_all(
+            sqlx::query(
+                "SELECT t AS table_name, \
+                        has_table_privilege(current_user, t, 'SELECT') AS may_select, \
+                        has_table_privilege(current_user, t, 'INSERT') \
+                          OR has_table_privilege(current_user, t, 'UPDATE') \
+                          OR has_table_privilege(current_user, t, 'DELETE') AS may_write \
+                 FROM unnest($1::text[]) AS t",
+            )
+            .bind(&tables),
+        )
+        .await
+        .context("checking table privileges")?;
 
     let mut missing_select = Vec::new();
     let mut writable = Vec::new();
@@ -470,14 +478,17 @@ async fn fetch_jobs(
            AND ($4::text IS NULL OR (ran_at, id) < ($4::timestamptz, $5)) \
          ORDER BY ran_at DESC, id DESC LIMIT $6"
     };
-    let rows = sqlx::query(sql)
-        .bind(PROCESS_TORRENT)
-        .bind(args.since.as_deref())
-        .bind(args.until.as_deref())
-        .bind(cursor.map(|c| c.ran_at.as_str()))
-        .bind(cursor.map_or("", |c| c.id.as_str()))
-        .bind(i64::from(limit))
-        .fetch_all(pool)
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+    let rows = bitmagnet_db::Reader::until(pool, until)
+        .fetch_all(
+            sqlx::query(sql)
+                .bind(PROCESS_TORRENT)
+                .bind(args.since.as_deref())
+                .bind(args.until.as_deref())
+                .bind(cursor.map(|c| c.ran_at.as_str()))
+                .bind(cursor.map_or("", |c| c.id.as_str()))
+                .bind(i64::from(limit)),
+        )
         .await
         .context("reading archived process_torrent jobs")?;
 
@@ -745,24 +756,27 @@ async fn admit_hashes(
         .iter()
         .filter_map(|hash| hex::decode(hash).ok())
         .collect::<Vec<_>>();
-    let rows = sqlx::query(
-        "SELECT encode(h.ih, 'hex') AS info_hash, \
-                (t.info_hash IS NULL) AS missing_torrent, \
-                COALESCE(t.updated_at > $2::timestamptz, false) AS recrawled, \
-                EXISTS (SELECT 1 FROM torrent_hints th WHERE th.info_hash = h.ih) AS explicit_hint, \
-                EXISTS (SELECT 1 FROM torrent_contents tc \
-                        WHERE tc.info_hash = h.ih AND tc.content_source IS NOT NULL) \
-                  AS source_backed, \
-                EXISTS (SELECT 1 FROM torrent_contents tc WHERE tc.info_hash = h.ih) \
-                  AS has_torrent_content \
-         FROM unnest($1::bytea[]) AS h(ih) \
-         LEFT JOIN torrents t ON t.info_hash = h.ih",
-    )
-    .bind(&decoded)
-    .bind(&job.ran_at)
-    .fetch_all(&ctx.pool)
-    .await
-    .context("evaluating per-hash shadow admission")?;
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+    let rows = bitmagnet_db::Reader::until(&ctx.pool, until)
+        .fetch_all(
+            sqlx::query(
+                "SELECT encode(h.ih, 'hex') AS info_hash, \
+                        (t.info_hash IS NULL) AS missing_torrent, \
+                        COALESCE(t.updated_at > $2::timestamptz, false) AS recrawled, \
+                        EXISTS (SELECT 1 FROM torrent_hints th WHERE th.info_hash = h.ih) AS explicit_hint, \
+                        EXISTS (SELECT 1 FROM torrent_contents tc \
+                                WHERE tc.info_hash = h.ih AND tc.content_source IS NOT NULL) \
+                          AS source_backed, \
+                        EXISTS (SELECT 1 FROM torrent_contents tc WHERE tc.info_hash = h.ih) \
+                          AS has_torrent_content \
+                 FROM unnest($1::bytea[]) AS h(ih) \
+                 LEFT JOIN torrents t ON t.info_hash = h.ih",
+            )
+            .bind(&decoded)
+            .bind(&job.ran_at),
+        )
+        .await
+        .context("evaluating per-hash shadow admission")?;
 
     let mut admissions = Admissions {
         eligible: BTreeMap::new(),

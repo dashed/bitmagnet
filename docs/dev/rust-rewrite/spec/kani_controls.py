@@ -35,6 +35,7 @@ RECEIVE = "bitmagnet-dht", "src/failed_receive.rs", "failed_receive::proofs"
 RESPONDER = "bitmagnet-dht", "src/dht_responder.rs", "dht_responder::proofs"
 DISPATCH = "bitmagnet-dht", "src/dht_dispatch.rs", "dht_dispatch::proofs"
 REPLY = "bitmagnet-dht", "src/reply.rs", "reply::proofs"
+KTABLE = "bitmagnet-dht", "src/ktable_core.rs", "ktable_core::proofs"
 OUTBOUND = "bitmagnet-dht", "src/outbound.rs", "outbound::proofs"
 QUEUE = "bitmagnet-dht", "src/queue.rs", "queue::proofs"
 ACQUISITION = "bitmagnet-program", "src/acquisition.rs", "acquisition::proofs"
@@ -1313,6 +1314,30 @@ CONTROLS = {
          "too_many_requests_reply_is_total_and_exact",
          "error code is 201",
          ("code: TOO_MANY_REQUESTS,", "code: SERVER_ERROR,")),
+    ],
+    KTABLE: [
+        ("last_of_each reads from the start instead of the end",
+         "last_of_each_keeps_bounded_distinct_latest_peers_in_order",
+         "each kept host must retain its latest port",
+         ("for item in items.rev() {", "for item in items {")),
+        ("last_of_each returns peers in reversed order",
+         "last_of_each_keeps_bounded_distinct_latest_peers_in_order",
+         "kept peers must remain in chronological order of last occurrence",
+         ("    kept.reverse();\n", "")),
+        ("last_of_each allows one peer above the limit",
+         "last_of_each_keeps_bounded_distinct_latest_peers_in_order",
+         "kept peers must never exceed limit",
+         ("if len == limit {", "if len > limit {")),
+        ("normalize_socket_addr keeps IPv6 flowinfo",
+         "reverse_address_and_normalization_ignore_port_and_flowinfo",
+         "normalization must clear IPv6 flowinfo",
+         ("        SocketAddr::V6(addr) => SocketAddr::V6(SocketAddrV6::new(\n            *addr.ip(),\n            addr.port(),\n            0,\n            addr.scope_id(),\n        )),",
+          "        SocketAddr::V6(addr) => SocketAddr::V6(SocketAddrV6::new(\n            *addr.ip(),\n            addr.port(),\n            addr.flowinfo(),\n            addr.scope_id(),\n        )),")),
+        ("ReverseAddress ignores IPv6 scope_id",
+         "reverse_address_and_normalization_ignore_port_and_flowinfo",
+         "distinct IPv6 scope_ids must remain distinct",
+         ("            SocketAddr::V6(addr) => Self::V6 {\n                ip: *addr.ip(),\n                scope_id: addr.scope_id(),\n            },",
+          "            SocketAddr::V6(addr) => Self::V6 {\n                ip: *addr.ip(),\n                scope_id: 0,\n            },")),
     ],
 }
 

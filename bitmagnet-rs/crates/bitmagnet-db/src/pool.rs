@@ -1,10 +1,17 @@
 //! Connection-pool construction and health check.
 
+use std::time::Duration;
+
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
+use tokio::time::Instant;
 
 use crate::config::DbConfig;
 use crate::error::Result;
+use crate::Reader;
+
+/// Bound for a single liveness ping (`SELECT 1`).
+const PING_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Opens a pooled connection to PostgreSQL using `cfg`.
 ///
@@ -22,6 +29,8 @@ pub async fn connect(cfg: &DbConfig) -> Result<PgPool> {
 
 /// Runs a trivial `SELECT 1` to confirm the pool can reach the database.
 pub async fn ping(pool: &PgPool) -> Result<()> {
-    sqlx::query("SELECT 1").execute(pool).await?;
+    let _ = Reader::until(pool, Instant::now() + PING_TIMEOUT)
+        .fetch_one(sqlx::query("SELECT 1"))
+        .await?;
     Ok(())
 }

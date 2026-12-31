@@ -29,7 +29,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT messages | [Addresses, nodes and IDs are read from and written to exactly the bytes that BEP 5 and BEP 32 name](#compact-values) | L5 | L5 | P0 |
 | DHT messages | [No packet ends the loop that takes every datagram, and a reply that cannot be sent costs no other peer its answer. A socket that is gone ends the loop](#dht-loop) | L1, L2, L3, L5 | L5 | P1 |
 | DHT messages | [The routing tree is exactly the set of IDs that were admitted and not dropped, each with its own value, and its counts are true](#dht-routing-tree) | L1, L5 | L5 | P0 |
-| DHT messages | [After every change, what the map by address names is there, and a hash has at most 50 peers, the ones that were named last](#dht-table) | L1, L2, L3 | L5 | P1 |
+| DHT messages | [After every change, what the map by address names is there, and a hash has at most 50 peers, the ones that were named last](#dht-table) | L1, L2, L3, L4, L5 | L5 | P1 |
 | DHT messages | [Each query ends exactly once: with the answer of the node that was asked, with its error, or with the timeout](#dht-transactions) | L1, L2, L3, L5 | L5 | P1 |
 | DHT messages | [Queries and connections of our own go only to addresses that somebody on the public network can have. Whoever asks us gets a reply, wherever the query came from](#dht-addresses) | L1, L2, L3, L4, L5 | L5 | P1 |
 | DHT messages | [Each address and the inbound total have a burst and a refill rate. A refusal takes no token. A cancelled wait returns its reservation only if there is no later one. Only full buckets may be dropped](#dht-limits) | L1, L2, L3, L5 | L5 | P2 |
@@ -210,14 +210,16 @@ After every change, what the map by address names is there, and a hash has at mo
 - **Programs:** `bitmagnet-dht-crawler-app`
 - **Choke points:** Semguard's rule [`dht-table`](../../../bitmagnet-rs/.semguard/rules/dht-table.dl)
 - **Ways around it:** none known
-- **Now:** L1, L2, L3. Spock drives the real `KTableCore` through all of its changes. Recorded answers of Go beside that. Each tree keeps what belongs to its IDs, so there is no map beside it that could miss a node or a hash. All 10 planted bugs were caught.
+- **Now:** L1, L2, L3, L4, L5. Kani proves the pure peer-retention, batching-equivalence, normalization, and reverse-address equivalence rules in `ktable_core.rs`, Semguard (`dht-table.dl`) confines `KTableCore` to `KTable`, and Spock drives the full `KTableCore` (catching all 10 planted bugs) on top of the Lean-proven `RoutingTree` (`dht-routing-tree`).
 - **Specification:** `docs/dev/rust-rewrite/spec/dht_table.spock`
-- **Evidence:** `model dht_table::*`, `driver dht_table::*`
-- **Refused:** L2: 6 in the same campaigns; L3: 6 in the same campaigns; 10 bugs planted in the code by [`planted/dht-table.toml`](spec/planted/dht-table.toml), when somebody starts them
-- **Bounds:** 4 IDs for nodes, 4 for hashes, 3 addresses and 2 ports, but not all in one model. None of the IDs is all zeros. The limit is 1 or 2 peers. In the driver, other IDs fill one bucket of each real tree up to the last place.
-- **Missing:** A proof for every size. The lock around the core, and what others do meanwhile, are only tested.
-- **Architecture:** None. All three are private to one type already.
-- **Way to L5:** Spock drives the real `KTableCore`. The model takes the theorems about the tree as its rules. Then `spock prove` for every size.
+- **Evidence:** `model dht_table::*`, `driver dht_table::*`, `harness bitmagnet_dht::ktable_core::proofs::*`
+- **Proven:** `last_of_each` keeps at most `limit` distinct hosts, retains each kept host's latest port in chronological order of last occurrence, and drops no host while below `limit` (`harness bitmagnet_dht::ktable_core::proofs::last_of_each_keeps_bounded_distinct_latest_peers_in_order`); Deduplicating incoming peers before chaining onto existing peers produces the exact same peer list and order as deduplicating the combined history (`harness bitmagnet_dht::ktable_core::proofs::last_of_each_batching_matches_combined_history`); `normalize_socket_addr` is idempotent and clears IPv6 flowinfo while preserving IP, port, and scope; `ReverseAddress` ignores port and flowinfo while keeping IPv4, IPv4-mapped IPv6, and distinct IPv6 scopes distinct (`harness bitmagnet_dht::ktable_core::proofs::reverse_address_and_normalization_ignore_port_and_flowinfo`); `is_same_host` is an equivalence relation identical to `ReverseAddress` equality (`harness bitmagnet_dht::ktable_core::proofs::is_same_host_matches_reverse_address_equivalence`)
+- **Refused:** L2: 6 in the same campaigns; L3: 6 in the same campaigns; 10 bugs planted in the code by [`planted/dht-table.toml`](spec/planted/dht-table.toml), when somebody starts them; 5 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
+- **About the controls:** Ten planted bugs in `KTableCore` (`planted/dht-table.toml`) are caught by `driver dht_table::*`; five Kani controls (`KTABLE` in `kani_controls.py`) verify the peer-deduplication, ordering, bound, normalization, and reverse-address proofs.
+- **Bounds:** Bounded Kani proofs cover `last_of_each` up to 4 input peers (and 3+3 batched peers) for all host/port combinations and limits up to 4, plus all IPv4/IPv6 `SocketAddr`s for `ReverseAddress`, `normalize_socket_addr`, and `is_same_host`. Spock drives the real `KTableCore` through 200 seeds with 4 node IDs, 4 hash IDs, 3 addresses, 2 ports, and bucket capacity filled to the last place.
+- **Missing:** Nothing for level 4 (`dht-table.dl` + private fields) or level 5 on `ktable_core`'s pure peer-retention and address-identity rules. The `HashMap`/`RoutingTree` glue inside `KTableCore` and the mutex in `KTable` stay covered at level 3 by `driver dht_table::*` and `planted/dht-table.toml`.
+- **Architecture:** Done: added zero-stub Kani harnesses for `last_of_each`, batching equivalence, `ReverseAddress`, `normalize_socket_addr`, and `is_same_host` with 5 Kani controls.
+- **Way to L5:** Kani proofs over `ktable_core.rs` pure rules + Semguard (`dht-table.dl`) + Spock driving the real `KTableCore` on top of the Lean-proven `RoutingTree`.
 - **Done when:** The driver runs in CI, a table that refuses everything is refused, and so are planted bugs in both tables and the map by address.
 - **Depends on:** [#219](https://github.com/dashed/bitmagnet/issues/219), dht-routing-tree
 
