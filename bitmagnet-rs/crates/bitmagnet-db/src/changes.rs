@@ -94,13 +94,16 @@ pub async fn read_changed_torrent_keys(
         Some(key) => (key.changed_at.as_str(), key.info_hash.as_slice()),
         None => ("-infinity", &[][..]),
     };
-    let rows = sqlx::query(sql)
-        .bind(since_epoch)
-        .bind(until_epoch)
-        .bind(after_time)
-        .bind(after_hash)
-        .bind(limit.max(1))
-        .fetch_all(pool)
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+    let rows = crate::Reader::until(pool, until)
+        .fetch_all(
+            sqlx::query(sql)
+                .bind(since_epoch)
+                .bind(until_epoch)
+                .bind(after_time)
+                .bind(after_hash)
+                .bind(limit.max(1)),
+        )
         .await?;
 
     rows.iter()

@@ -179,8 +179,9 @@ pub async fn run(pool: &PgPool, spec: &PairSpec) -> Result<ShapeResult> {
             Bind::I64(n) => query.bind(*n),
         };
     }
-    let rows = query
-        .fetch_all(pool)
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+    let rows = bitmagnet_db::Reader::until(pool, until)
+        .fetch_all(query)
         .await
         .with_context(|| format!("pg mirror query failed: {}", q.sql))?;
 
