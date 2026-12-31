@@ -10,19 +10,20 @@ use tokio::task::{JoinError, JoinSet};
 
 use crate::dht_runtime::DhtQuestionOutcome;
 use crate::node_lanes::{HeldNode, NodeToAsk};
-use crate::queue::{Maintenance, QueueInput, Triage};
+use crate::queue::{Maintenance, QueueInput, Triage, WentBack};
 use crate::{
-    DhtAsked, DhtCrawlerTarget, DhtDiscoveredNodeRouteReceiver, DhtDiscoveryOffer,
+    BeforeHandoverReserve, DhtAsked, DhtCrawlerTarget, DhtDiscoveredNodeRouteReceiver,
     DhtDiscoverySender, DhtInfoHashTriageInput, DhtInfoHashTriageRequest, DhtRuntimeClient,
     DhtTriedInfoHashes, DhtWhichHashesRest, InfoHash, KTable, KTableCommand, KTableNodeOption,
-    NodeId, RoutingNode, SampleInfoHashesResult,
+    NodeHandover, NodeHandoverObserver, NodeId, RoutingNode, SampleInfoHashesResult,
+    NODE_HANDOVER_TIMEOUT,
 };
 
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(100).unwrap();
 const ACTIVE_DISCOVERY_INTERVAL_SECONDS: i64 = 60;
 const LONG_INTERVAL_THRESHOLD_SECONDS: i64 = 300;
 const NANOS_PER_SECOND: i64 = 1_000_000_000;
-const RECURSIVE_FANOUT_TIMEOUT: Duration = Duration::from_secs(1);
+const RECURSIVE_FANOUT_TIMEOUT: Duration = NODE_HANDOVER_TIMEOUT;
 /// How many new hashes we take from one reply. The same node is asked for the peers of each of them, and
 /// it can be asked for a sample again after a minute if there were new ones.
 const MOST_NEW_HASHES: usize = 20;
@@ -81,6 +82,7 @@ struct DhtSampleInfoHashesWorkerStatsInner {
     drop_commands: AtomicU64,
     recursive_nodes: AtomicU64,
     recursive_nodes_queued: AtomicU64,
+    recursive_nodes_full_dropped: AtomicU64,
     recursive_nodes_closed_dropped: AtomicU64,
     recursive_nodes_timed_out_dropped: AtomicU64,
     shutdown_queued_dropped: AtomicU64,
@@ -130,6 +132,7 @@ pub struct DhtSampleInfoHashesWorkerStats {
     pub drop_commands: u64,
     pub recursive_nodes: u64,
     pub recursive_nodes_queued: u64,
+    pub recursive_nodes_full_dropped: u64,
     pub recursive_nodes_closed_dropped: u64,
     pub recursive_nodes_timed_out_dropped: u64,
     pub shutdown_queued_dropped: u64,
@@ -163,6 +166,9 @@ impl DhtSampleInfoHashesWorkerStatsHandle {
             drop_commands: inner.drop_commands.load(Ordering::Relaxed),
             recursive_nodes: inner.recursive_nodes.load(Ordering::Relaxed),
             recursive_nodes_queued: inner.recursive_nodes_queued.load(Ordering::Relaxed),
+            recursive_nodes_full_dropped: inner
+                .recursive_nodes_full_dropped
+                .load(Ordering::Relaxed),
             recursive_nodes_closed_dropped: inner
                 .recursive_nodes_closed_dropped
                 .load(Ordering::Relaxed),
@@ -254,6 +260,10 @@ impl DhtSampleInfoHashesWorker {
         self.tried.clone()
     }
 
+    pub(crate) fn node_handover(&self) -> NodeHandover {
+        self.core.handover.clone()
+    }
+
     #[cfg(test)]
     pub(crate) fn config_for_test(&self) -> DhtSampleInfoHashesWorkerConfig {
         DhtSampleInfoHashesWorkerConfig {
@@ -298,7 +308,7 @@ pub(crate) struct DhtSampleInfoHashesWorkerCore {
     input: DhtDiscoveredNodeRouteReceiver,
     table: KTable,
     triage: FromMaintenance,
-    discovery: DhtDiscoverySender,
+    handover: NodeHandover,
     max_inflight: NonZeroUsize,
     tasks: JoinSet<()>,
     stats: DhtSampleInfoHashesWorkerStatsHandle,
@@ -316,11 +326,29 @@ impl DhtSampleInfoHashesWorkerCore {
         max_inflight: NonZeroUsize,
         stats: DhtSampleInfoHashesWorkerStatsHandle,
     ) -> Self {
+        Self::with_handover(
+            input,
+            table,
+            triage,
+            NodeHandover::new(discovery),
+            max_inflight,
+            stats,
+        )
+    }
+
+    fn with_handover(
+        input: DhtDiscoveredNodeRouteReceiver,
+        table: KTable,
+        triage: DhtInfoHashTriageInput,
+        handover: NodeHandover,
+        max_inflight: NonZeroUsize,
+        stats: DhtSampleInfoHashesWorkerStatsHandle,
+    ) -> Self {
         Self {
             input,
             table,
             triage: triage.sent_by(),
-            discovery,
+            handover,
             max_inflight,
             tasks: JoinSet::new(),
             stats,
@@ -388,7 +416,7 @@ impl DhtSampleInfoHashesWorkerCore {
                     increment_saturating(&self.stats.inner.dequeued);
                     let table = self.table.clone();
                     let triage = self.triage.clone();
-                    let discovery = self.discovery.clone();
+                    let handover = self.handover.clone();
                     let stats = self.stats.clone();
                     let target_snapshot = target_snapshot.clone();
                     let query = query.clone();
@@ -405,7 +433,7 @@ impl DhtSampleInfoHashesWorkerCore {
                             work,
                             &table,
                             &triage,
-                            &discovery,
+                            &handover,
                             &stats,
                             abandoned_triage_hashes,
                             abandoned_recursive_nodes,
@@ -450,6 +478,7 @@ impl DhtSampleInfoHashesWorkerCore {
             }
         }
         add_saturating(&self.stats.inner.shutdown_tasks_cancelled, tasks_cancelled);
+        self.handover.stop_and_drain().await;
         let triage_hashes_dropped = self.abandoned_triage_hashes.load(Ordering::Relaxed);
         let recursive_nodes_dropped = self.abandoned_recursive_nodes.load(Ordering::Relaxed);
         if let Some(payload) = first_panic {
@@ -478,6 +507,7 @@ impl Drop for DhtSampleInfoHashesWorkerCore {
     fn drop(&mut self) {
         self.input.close();
         self.tasks.abort_all();
+        self.handover.stop();
     }
 }
 
@@ -522,46 +552,38 @@ impl Drop for TriageGuard {
     }
 }
 
-struct RecursiveFanoutGuard {
-    remaining: usize,
+struct SampleHandoverObserver {
     stats: DhtSampleInfoHashesWorkerStatsHandle,
     abandoned: Arc<AtomicUsize>,
-    shutdown_in_progress: Arc<AtomicBool>,
 }
 
-impl RecursiveFanoutGuard {
-    fn queued_one(&mut self) {
-        self.remaining = self.remaining.saturating_sub(1);
-        increment_saturating(&self.stats.inner.recursive_nodes_queued);
+impl NodeHandoverObserver for SampleHandoverObserver {
+    fn on_offered(&self, count: usize) {
+        add_saturating(&self.stats.inner.recursive_nodes, count);
     }
 
-    fn receiver_closed(&mut self) {
-        add_saturating(
-            &self.stats.inner.recursive_nodes_closed_dropped,
-            self.remaining,
-        );
-        self.remaining = 0;
-    }
-
-    fn timed_out(&mut self) {
-        add_saturating(
-            &self.stats.inner.recursive_nodes_timed_out_dropped,
-            self.remaining,
-        );
-        self.remaining = 0;
-    }
-}
-
-impl Drop for RecursiveFanoutGuard {
-    fn drop(&mut self) {
-        if self.remaining == 0 || !self.shutdown_in_progress.load(Ordering::SeqCst) {
-            return;
+    fn on_went_back(&self, outcome: WentBack, remaining: usize) {
+        match outcome {
+            WentBack::Queued => increment_saturating(&self.stats.inner.recursive_nodes_queued),
+            WentBack::TooLate => {
+                add_saturating(
+                    &self.stats.inner.recursive_nodes_timed_out_dropped,
+                    remaining,
+                );
+            }
+            WentBack::Closed => {
+                add_saturating(&self.stats.inner.recursive_nodes_closed_dropped, remaining);
+            }
         }
-        add_saturating(
-            &self.stats.inner.shutdown_recursive_nodes_dropped,
-            self.remaining,
-        );
-        add_saturating_usize(&self.abandoned, self.remaining);
+    }
+
+    fn on_dropped_full(&self, count: usize) {
+        add_saturating(&self.stats.inner.recursive_nodes_full_dropped, count);
+    }
+
+    fn on_dropped_stopped(&self, count: usize) {
+        add_saturating(&self.stats.inner.shutdown_recursive_nodes_dropped, count);
+        add_saturating_usize(&self.abandoned, count);
     }
 }
 
@@ -571,7 +593,7 @@ async fn finish_sample_work<T, Q, QF, G, N, FD, BT, BR>(
     work: HeldNode,
     table: &KTable,
     triage: &FromMaintenance,
-    discovery: &DhtDiscoverySender,
+    handover: &NodeHandover,
     stats: &DhtSampleInfoHashesWorkerStatsHandle,
     abandoned_triage_hashes: Arc<AtomicUsize>,
     abandoned_recursive_nodes: Arc<AtomicUsize>,
@@ -591,7 +613,7 @@ async fn finish_sample_work<T, Q, QF, G, N, FD, BT, BR>(
     N: Fn() -> Instant,
     FD: Fn() -> tokio::time::Instant,
     BT: Fn(usize, &DhtInfoHashTriageRequest),
-    BR: Fn(usize, &RoutingNode),
+    BR: Fn(usize, &RoutingNode) + Send + Sync + 'static,
 {
     if work.is_gone() || !work.is_sample_candidate() {
         increment_saturating(&stats.inner.candidate_skipped);
@@ -680,49 +702,17 @@ async fn finish_sample_work<T, Q, QF, G, N, FD, BT, BR>(
     }]);
     increment_saturating(&stats.inner.put_commands);
 
-    add_saturating(&stats.inner.recursive_nodes, nodes.len());
-    if nodes.is_empty() {
-        increment_saturating(&stats.inner.tasks_completed);
-        return;
-    }
-    let mut fanout = RecursiveFanoutGuard {
-        remaining: nodes.len(),
-        stats: stats.clone(),
-        abandoned: abandoned_recursive_nodes,
-        shutdown_in_progress,
-    };
-    let deadline = fanout_deadline();
-    for (index, node) in nodes.into_iter().enumerate() {
-        let reserve = async {
+    if !nodes.is_empty() {
+        let deadline = fanout_deadline();
+        let observer: Arc<dyn NodeHandoverObserver> = Arc::new(SampleHandoverObserver {
+            stats: stats.clone(),
+            abandoned: abandoned_recursive_nodes,
+        });
+        let before: BeforeHandoverReserve = Arc::new(move |index, node| {
             before_recursive_reserve(index, &node);
-            discovery.reserve().await
-        };
-        #[expect(clippy::disallowed_methods, reason = "a time limit")]
-        let time_is_up = tokio::time::sleep_until(deadline);
-        let permit = tokio::select! {
-            biased;
-            () = time_is_up => {
-                fanout.timed_out();
-                break;
-            }
-            permit = reserve => match permit {
-                Ok(permit) => permit,
-                Err(_) => {
-                    fanout.receiver_closed();
-                    break;
-                }
-            }
-        };
-        match permit.deliver(node) {
-            DhtDiscoveryOffer::Queued => fanout.queued_one(),
-            DhtDiscoveryOffer::ReceiverClosed => {
-                fanout.receiver_closed();
-                break;
-            }
-            DhtDiscoveryOffer::FullDropped => {
-                unreachable!("a reserved discovery permit cannot be capacity-dropped")
-            }
-        }
+            Box::pin(std::future::ready(()))
+        });
+        handover.offer_observed(nodes, Some(observer), Some(deadline), Some(before));
     }
     increment_saturating(&stats.inner.tasks_completed);
 }
@@ -1160,12 +1150,13 @@ mod tests {
         let (discovery, _discovery_receiver) = dht_discovery_channel(NonZeroUsize::MIN);
         let stats = DhtSampleInfoHashesWorkerStatsHandle::default();
 
+        let handover = NodeHandover::new(discovery);
         let triage = triage.sent_by();
         finish_sample_work(
             HeldNode::of(advertised),
             &table,
             &triage,
-            &discovery,
+            &handover,
             &stats,
             Arc::new(AtomicUsize::new(0)),
             Arc::new(AtomicUsize::new(0)),
@@ -1209,12 +1200,13 @@ mod tests {
         let (discovery, _discovery_receiver) = dht_discovery_channel(NonZeroUsize::MIN);
         let stats = DhtSampleInfoHashesWorkerStatsHandle::default();
 
+        let handover = NodeHandover::new(discovery);
         let triage = triage.sent_by();
         finish_sample_work(
             HeldNode::of(busy),
             &table,
             &triage,
-            &discovery,
+            &handover,
             &stats,
             Arc::new(AtomicUsize::new(0)),
             Arc::new(AtomicUsize::new(0)),
@@ -1276,12 +1268,13 @@ mod tests {
             let answer = response(sample.clone(), [], 1_000, 60);
             let asked = Arc::new(AtomicUsize::new(0));
             let asks = Arc::clone(&asked);
+            let handover = NodeHandover::new(discovery);
             let triage = triage.sent_by();
             finish_sample_work(
                 HeldNode::of(handle.clone()),
                 &table,
                 &triage,
-                &discovery,
+                &handover,
                 &stats,
                 Arc::new(AtomicUsize::new(0)),
                 Arc::new(AtomicUsize::new(0)),
@@ -1337,12 +1330,13 @@ mod tests {
         let dedup_order_clone = Arc::clone(&dedup_order);
         let put_table = table.clone();
         let deadline_calls_clone = Arc::clone(&deadline_calls);
+        let handover = NodeHandover::new(discovery);
         let triage = triage.sent_by();
         finish_sample_work(
             HeldNode::of(handle.clone()),
             &table,
             &triage,
-            &discovery,
+            &handover,
             &stats,
             Arc::new(AtomicUsize::new(0)),
             Arc::new(AtomicUsize::new(0)),
@@ -1436,12 +1430,13 @@ mod tests {
         let deadline_calls = Arc::new(AtomicUsize::new(0));
         let deadline_calls_clone = Arc::clone(&deadline_calls);
 
+        let handover = NodeHandover::new(discovery);
         let triage = triage.sent_by();
         finish_sample_work(
             HeldNode::of(handle.clone()),
             &table,
             &triage,
-            &discovery,
+            &handover,
             &stats,
             Arc::new(AtomicUsize::new(0)),
             Arc::new(AtomicUsize::new(0)),
@@ -1500,12 +1495,13 @@ mod tests {
         let (discovery, mut discovery_receiver) = dht_discovery_channel(NonZeroUsize::MIN);
         let stats = DhtSampleInfoHashesWorkerStatsHandle::default();
 
+        let handover = NodeHandover::new(discovery);
         let triage = triage.sent_by();
         finish_sample_work(
             HeldNode::of(handle),
             &table,
             &triage,
-            &discovery,
+            &handover,
             &stats,
             Arc::new(AtomicUsize::new(0)),
             Arc::new(AtomicUsize::new(0)),
@@ -1528,6 +1524,12 @@ mod tests {
         .await;
 
         assert_eq!(discovery_receiver.recv().await, Some(node(22, 2022)));
+        for _ in 0..100 {
+            if stats.snapshot().recursive_nodes_queued == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.triage_closed_dropped, 2);
         assert_eq!(snapshot.put_commands, 1);
@@ -1544,12 +1546,13 @@ mod tests {
         drop(discovery_receiver);
         let stats = DhtSampleInfoHashesWorkerStatsHandle::default();
 
+        let handover = NodeHandover::new(discovery);
         let triage = triage.sent_by();
         finish_sample_work(
             HeldNode::of(handle),
             &table,
             &triage,
-            &discovery,
+            &handover,
             &stats,
             Arc::new(AtomicUsize::new(0)),
             Arc::new(AtomicUsize::new(0)),
@@ -1571,6 +1574,12 @@ mod tests {
         )
         .await;
 
+        for _ in 0..100 {
+            if stats.snapshot().recursive_nodes_closed_dropped == 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.recursive_nodes, 2);
         assert_eq!(snapshot.recursive_nodes_closed_dropped, 2);
@@ -1589,12 +1598,15 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         let deadline_calls = Arc::new(AtomicUsize::new(0));
         let deadline_calls_clone = Arc::clone(&deadline_calls);
+        let handover = NodeHandover::new(discovery);
         let triage = triage.sent_by();
-        let future = finish_sample_work(
+        // Worker completes immediately without blocking on full discovery; the
+        // bounded handover task enforces the shared 1-second deadline.
+        finish_sample_work(
             HeldNode::of(handle),
             &table,
             &triage,
-            &discovery,
+            &handover,
             &stats,
             Arc::new(AtomicUsize::new(0)),
             Arc::new(AtomicUsize::new(0)),
@@ -1621,11 +1633,22 @@ mod tests {
             },
             |_, _| {},
             |_, _| {},
-        );
-        tokio::pin!(future);
-        poll_once_pending(future.as_mut()).await;
+        )
+        .await;
+        assert_eq!(stats.snapshot().tasks_completed, 1);
+        for _ in 0..100 {
+            if stats.snapshot().recursive_nodes_queued == 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
         tokio::time::advance(Duration::from_secs(1)).await;
-        future.await;
+        for _ in 0..100 {
+            if stats.snapshot().recursive_nodes_timed_out_dropped == 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
 
         assert_eq!(discovery_receiver.try_recv(), Ok(node(40, 4040)));
         assert_eq!(discovery_receiver.try_recv(), Ok(node(41, 4041)));
@@ -1767,7 +1790,6 @@ mod tests {
         let handle = retained(&table, 10, 1010);
         let (input, receiver) = DhtDiscoveredNodeRouteInput::test_channel(1);
         input.send(handle).await.unwrap();
-        drop(input);
         let (triage, _triage_receiver) = dht_info_hash_triage_channel(NonZeroUsize::MIN);
         let (discovery, mut discovery_receiver) = dht_discovery_channel(NonZeroUsize::MIN);
         let (mut core, stats) = core(receiver, table, triage, discovery, 1);
@@ -1806,17 +1828,19 @@ mod tests {
         blocked_rx.await.unwrap();
         shutdown_tx.send(()).unwrap();
         let exit = run.await.unwrap();
+        drop(input);
         assert_eq!(
             exit,
             DhtSampleInfoHashesWorkerExit::Shutdown {
                 queued_dropped: 0,
-                tasks_cancelled: 1,
+                tasks_cancelled: 0,
                 triage_hashes_dropped: 0,
                 recursive_nodes_dropped: 1,
             }
         );
         assert_eq!(discovery_receiver.recv().await, Some(node(60, 6060)));
         let snapshot = stats.snapshot();
+        assert_eq!(snapshot.tasks_completed, 1);
         assert_eq!(snapshot.put_commands, 1);
         assert_eq!(snapshot.recursive_nodes_queued, 1);
         assert_eq!(snapshot.shutdown_recursive_nodes_dropped, 1);

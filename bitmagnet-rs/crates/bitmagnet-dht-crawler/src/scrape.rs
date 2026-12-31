@@ -10,7 +10,7 @@ use std::{future::ready, net::SocketAddr};
 use bitmagnet_dht::queue::{self, WayBack};
 use bitmagnet_dht::{
     DhtDiscoverySender, DhtInfoHashTriageRequest, DhtRuntimeClient, DhtScrapeReceiver,
-    GetPeersScrapeResult, KTable, ScrapeBloomFilter,
+    GetPeersScrapeResult, KTable, NodeHandover, ScrapeBloomFilter,
 };
 #[cfg(test)]
 use bitmagnet_dht::{InfoHash, KTableCommand, RoutingNode};
@@ -128,6 +128,8 @@ pub struct DhtScrapeWorkerStats {
     /// Ordered response nodes returned by successful queries.
     pub recursive_nodes: u64,
     pub recursive_nodes_queued: u64,
+    /// Batches dropped immediately because the bounded node handover was at capacity.
+    pub recursive_nodes_full_dropped: u64,
     /// Whole remaining response-node suffixes discarded after closure.
     pub recursive_nodes_closed_dropped: u64,
     /// Whole remaining response-node suffixes discarded at the shared deadline.
@@ -182,6 +184,7 @@ impl DhtScrapeWorkerStatsHandle {
             drop_addr_commands: nodes.drop_addr_commands.get(),
             recursive_nodes: nodes.nodes.get(),
             recursive_nodes_queued: nodes.nodes_queued.get(),
+            recursive_nodes_full_dropped: nodes.nodes_full_dropped.get(),
             recursive_nodes_closed_dropped: nodes.nodes_closed_dropped.get(),
             recursive_nodes_timed_out_dropped: nodes.nodes_timed_out.get(),
             persist_source_queued: items.handed_on,
@@ -270,6 +273,12 @@ impl DhtScrapeWorker {
         self
     }
 
+    /// Share the crawler's bounded non-blocking node handover.
+    pub(crate) fn with_handover(mut self, handover: NodeHandover) -> Self {
+        self.core.handover = handover;
+        self
+    }
+
     /// Run until route EOF or caller shutdown.
     ///
     /// Shutdown is biased ahead of ready task joins and receives. Cancelling an
@@ -298,7 +307,7 @@ pub(super) struct DhtScrapeWorkerCore {
     input: DhtScrapeReceiver,
     table: KTable,
     persist_source: DhtPersistSourceInput,
-    discovery: DhtDiscoverySender,
+    handover: NodeHandover,
     search: Search,
     stats: DhtScrapeWorkerStatsHandle,
 }
@@ -320,7 +329,7 @@ impl DhtScrapeWorkerCore {
             input,
             table,
             persist_source,
-            discovery,
+            handover: NodeHandover::new(discovery),
             search: Search::without_end(),
             stats,
         }
@@ -362,7 +371,7 @@ impl DhtScrapeWorkerCore {
         });
         let probes = Probes {
             way_back_deadline: Some(Box::new(fanout_deadline)),
-            before_way_back: Some(Box::new(move |index, node| {
+            before_way_back: Some(Arc::new(move |index, node| {
                 Box::pin(before_recursive_reserve(index, node))
             })),
             told_table: Some(Box::new(observe_command)),
@@ -401,7 +410,7 @@ impl DhtScrapeWorkerCore {
                 question,
                 search: self.search.clone(),
                 table: self.table.clone(),
-                way_back: WayBack::new(self.discovery.clone()),
+                way_back: WayBack::with_handover(self.handover.clone()),
                 counts: Arc::clone(&self.stats.nodes),
                 probes,
             },
@@ -417,6 +426,9 @@ impl DhtScrapeWorkerCore {
             time_is_up,
         )
         .await;
+        if matches!(ended, Ended::TimeIsUp) {
+            self.handover.stop_and_drain().await;
+        }
         let counts = self.stats.items.counts();
         let nodes = &self.stats.nodes;
         match ended {
@@ -482,7 +494,7 @@ impl Stage for ScrapeStage {
             seeders_bloom: counts.seeders_bloom,
             peers_bloom: counts.peers_bloom,
         });
-        self.node.send_back(nodes, held).await;
+        self.node.send_back(nodes);
         Rest::GoOn(found)
     }
 
@@ -909,7 +921,7 @@ mod tests {
         );
         assert_eq!(
             *events.lock().unwrap(),
-            vec!["table", "reserve:0", "reserve:1", "reserve:2", "persist"]
+            vec!["table", "persist", "reserve:0", "reserve:1", "reserve:2"]
         );
         assert_eq!(
             *commands.lock().unwrap(),
@@ -967,21 +979,13 @@ mod tests {
             .await
         });
         yield_until(|| stats.snapshot().recursive_nodes_queued == 1).await;
+        // Worker does not hold its place or delay PersistSource while handover waits on discovery.
         assert_eq!(
-            persist_receiver.try_recv(),
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty),
-            "a result went forward while its nodes were still on the way back"
+            stats.places().handing_on,
+            0,
+            "handover must not hold the worker place"
         );
-        assert_eq!(
-            returning::after_two(discovery_receiver, [node(1), node(2)], run).await,
-            DhtScrapeWorkerExit::InputClosed
-        );
-        assert_eq!(stats.snapshot().recursive_nodes_queued, 2);
-        assert_eq!(
-            stats.snapshot().recursive_nodes_timed_out_dropped,
-            2,
-            "the deadline accounts for every node still waiting"
-        );
+        assert_eq!(run.await.unwrap(), DhtScrapeWorkerExit::InputClosed);
         assert_eq!(
             persist_receiver.recv().await,
             Some(DhtPersistSourceRequest {
@@ -995,6 +999,16 @@ mod tests {
             persist_receiver.try_recv(),
             Err(tokio::sync::mpsc::error::TryRecvError::Disconnected),
             "one answer must go forward exactly once"
+        );
+        returning::after_two(discovery_receiver, [node(1), node(2)], || {
+            stats.snapshot().recursive_nodes_timed_out_dropped == 2
+        })
+        .await;
+        assert_eq!(stats.snapshot().recursive_nodes_queued, 2);
+        assert_eq!(
+            stats.snapshot().recursive_nodes_timed_out_dropped,
+            2,
+            "the deadline accounts for every node still waiting"
         );
         <<ScrapeStage as Stage>::At as queue::At>::POSITION
     }
@@ -1094,7 +1108,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_after_recursive_prefix_conserves_suffix_and_future_source() {
-        let (input, mut core, stats, _, _, _, mut discovery_receiver) = core(1, 1);
+        let (input, mut core, stats, _, _, _persist_receiver, mut discovery_receiver) = core(1, 1);
         input.send(request(1)).await.unwrap();
         let (barrier_tx, barrier_rx) = oneshot::channel();
         let barrier_tx = Arc::new(Mutex::new(Some(barrier_tx)));
@@ -1131,9 +1145,9 @@ mod tests {
             run.await.unwrap(),
             DhtScrapeWorkerExit::Shutdown {
                 queued_dropped: 0,
-                tasks_cancelled: 1,
+                tasks_cancelled: 0,
                 recursive_nodes_dropped: 2,
-                persist_source_requests_dropped: 1,
+                persist_source_requests_dropped: 0,
             }
         );
         assert_eq!(discovery_receiver.recv().await, Some(node(1)));
@@ -1142,13 +1156,15 @@ mod tests {
             DhtScrapeWorkerStats {
                 dequeued: 1,
                 queries_started: 1,
+                tasks_completed: 1,
                 queries_succeeded: 1,
                 put_node_commands: 1,
                 recursive_nodes: 3,
                 recursive_nodes_queued: 1,
-                shutdown_tasks_cancelled: 1,
+                persist_source_queued: 1,
+                shutdown_tasks_cancelled: 0,
                 shutdown_recursive_nodes_dropped: 2,
-                shutdown_persist_source_dropped: 1,
+                shutdown_persist_source_dropped: 0,
                 ..DhtScrapeWorkerStats::default()
             }
         );

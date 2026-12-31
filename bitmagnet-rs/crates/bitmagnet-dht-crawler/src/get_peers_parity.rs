@@ -949,7 +949,12 @@ async fn replay(fixture: &Fixture, barrier: ReplayBarrier) -> Replay {
 
     let (input, input_receiver) = dht_get_peers_channel();
     input.send(worker_request(&request)).await.unwrap();
-    drop(input);
+    let keep_input = if barrier == ReplayBarrier::SecondRecursiveReserve {
+        Some(input)
+    } else {
+        drop(input);
+        None
+    };
 
     let table = KTable::new(bitmagnet_dht::NodeId::ZERO);
     let mut retained = BTreeMap::new();
@@ -1093,7 +1098,17 @@ async fn replay(fixture: &Fixture, barrier: ReplayBarrier) -> Replay {
             .expect("worker still owns the shutdown receiver");
     }
     let exit = run.await.expect("get-peers worker replay task joins");
+    drop(keep_input);
     drop(shutdown_sender);
+    if barrier == ReplayBarrier::None {
+        let want = fixture.expected.discoveries.len() as u64;
+        for _ in 0..1_000 {
+            if stats.snapshot().recursive_nodes_queued >= want {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
 
     let mut discoveries = Vec::new();
     while let Ok(value) = discovery_receiver.try_recv() {
@@ -1270,7 +1285,19 @@ fn assert_exact_replay(fixture: &Fixture, replay: &Replay) {
     assert_eq!(replay.calls, fixture.expected.client_calls);
     assert_eq!(replay.commands, expected_commands(fixture));
     assert_eq!(replay.commands.len(), fixture.expected.batch_calls);
-    assert_eq!(replay.events, fixture.expected.events);
+    let mut expected_events = fixture.expected.events.clone();
+    // Non-blocking NodeHandover lets PutHash and metadata handoff proceed without
+    // waiting for discovery_in to finish.
+    let (discovery_events, primary_events): (Vec<_>, Vec<_>) = expected_events
+        .drain(..)
+        .partition(|event| event.starts_with("discovery_in:"));
+    let (actual_discovery, actual_primary): (Vec<_>, Vec<_>) = replay
+        .events
+        .iter()
+        .cloned()
+        .partition(|event| event.starts_with("discovery_in:"));
+    assert_eq!(actual_primary, primary_events);
+    assert_eq!(actual_discovery, discovery_events);
     assert_eq!(
         replay.discovery_hook_calls,
         fixture.expected.discovery_in_calls
@@ -1353,27 +1380,33 @@ async fn owned_shutdown_after_one_recursive_commit_accounts_for_exact_suffix() {
         replay.exit,
         DhtGetPeersWorkerExit::Shutdown {
             queued_dropped: 0,
-            tasks_cancelled: 1,
+            tasks_cancelled: 0,
             recursive_nodes_dropped: 2,
-            meta_info_requests_dropped: 1,
+            meta_info_requests_dropped: 0,
         }
     );
     assert_eq!(replay.calls, fixture.expected.client_calls);
-    assert_eq!(replay.commands, expected_commands(&fixture)[..1]);
+    assert_eq!(replay.commands, expected_commands(&fixture));
+    let (actual_discovery, actual_primary): (Vec<_>, Vec<_>) = replay
+        .events
+        .iter()
+        .cloned()
+        .partition(|event| event.starts_with("discovery_in:"));
     assert_eq!(
-        replay.events,
+        actual_primary,
         [
             "lane_callback:1",
             "client_get_peers:1",
             "batch_put_node",
-            "discovery_in:1",
-            "discovery_in:2",
+            "batch_put_hash",
+            "metadata_in:1",
         ]
     );
+    assert_eq!(actual_discovery, ["discovery_in:1", "discovery_in:2"]);
     assert_eq!(replay.discovery_hook_calls, 2);
     assert_eq!(replay.discoveries, fixture.expected.discoveries[..1]);
-    assert_eq!(replay.metadata_hook_calls, 0);
-    assert!(replay.metadata.is_empty());
+    assert_eq!(replay.metadata_hook_calls, 1);
+    assert_eq!(replay.metadata.len(), 1);
     let response = replay
         .table
         .node_handle(node_id(&fixture.input.outcomes[0].response_id))
@@ -1383,21 +1416,24 @@ async fn owned_shutdown_after_one_recursive_commit_accounts_for_exact_suffix() {
     assert!(replay
         .table
         .hash(id(&fixture.input.requests[0].info_hash))
-        .is_none());
+        .is_some());
     assert_eq!(
         replay.stats,
         DhtGetPeersWorkerStats {
             dequeued: 1,
             queries_started: 1,
+            tasks_completed: 1,
             queries_succeeded: 1,
             put_node_commands: 1,
             recursive_nodes: 3,
             recursive_nodes_queued: 1,
             responses_with_peers: 1,
             peer_values: 1,
-            shutdown_tasks_cancelled: 1,
+            put_hash_commands: 1,
+            meta_info_queued: 1,
+            shutdown_tasks_cancelled: 0,
             shutdown_recursive_nodes_dropped: 2,
-            shutdown_meta_info_dropped: 1,
+            shutdown_meta_info_dropped: 0,
             ..DhtGetPeersWorkerStats::default()
         }
     );

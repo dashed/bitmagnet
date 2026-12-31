@@ -84,13 +84,13 @@ caught_by = [
 ]
 
 [[bugs]]
-name = "to wait for the maintenance counts as work"
-file = "crates/bitmagnet-dht-crawler/src/node_query.rs"
+name = "a handover drops excess nodes silently"
+file = "crates/bitmagnet-dht/src/node_handover.rs"
 edits = [
-  { old = "        held.only_hands_on();\n", new = "" },
+  { old = "            add_saturating(&self.inner.stats.inner.dropped_full, count);\n", new = "" },
 ]
 caught_by = [
-  { program = "crawler", test = "get_peers::tests::one_absolute_discovery_deadline_keeps_prefix_and_times_out_suffix", message = "it waits for the maintenance left: 0 right: 1" },
+  { program = "dht", test = "node_handover::tests::bounded_concurrency_drops_excess_and_times_out_waiting_batches", message = "left: 0 right: 3" },
 ]
 
 [[bugs]]

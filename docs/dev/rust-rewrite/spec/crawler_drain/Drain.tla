@@ -52,21 +52,21 @@ Pair ==
            due == IF offered' >= 6 THEN 1 ELSE 0
            known == IF offered' = 8 THEN 1 ELSE 0
        IN /\ routes' = <<fresh,due,known,IF Fault = "Skip" THEN 0 ELSE known>>
-          /\ forward' = <<fresh,fresh,2 + due,2>>
+          /\ forward' = <<fresh,fresh,2 + due,2 + due>>
           /\ nodes' = 1 + due /\ held' = due
     /\ returned' = 1 /\ saved' = 2 /\ sourceAsk' = 2
     /\ torrentAsk' = IF offered' = 2 THEN 0 ELSE 2
     /\ UNCHANGED <<trigger,split,unheard,sources,cut,report,timeRuns,over,exit,expired,closed>>
 
-\* Get-peers filled the way back. Scrape 5 holds its result until it
-\* returns a node, reaches its deadline or sees the receiver close.
+\* Get-peers filled the way back. Scrape 5 handed its result on at once while
+\* its bounded handover waits for room, reaches its deadline or sees close.
 Resume(how) ==
     /\ held = 1 /\ (how = "room" \/ Fault # "Stuck")
-    /\ held' = 0 /\ forward' = <<5,5,3,3>>
+    /\ held' = 0
     /\ returned' = IF how = "room" THEN 2 ELSE 1
     /\ expired' = IF how = "expiry" THEN 1 ELSE 0
     /\ closed' = IF how = "close" THEN 1 ELSE 0
-    /\ UNCHANGED <<offered,routes,nodes>>
+    /\ UNCHANGED <<offered,routes,forward,nodes>>
 
 Release(room) ==
     /\ split /\ Resume(IF room THEN "room" ELSE "expiry")
@@ -121,7 +121,7 @@ Spec ==
 Accounted ==
     /\ offered = routes[1] + routes[2] + routes[3] + routes[4]
     /\ routes[1] = forward[1] /\ forward[1] = forward[2]
-    /\ forward[3] = forward[4] + held
+    /\ forward[3] = forward[4]
     /\ nodes = returned + expired + closed + held
     /\ End => /\ Settled + torrentsLost + torrentsUnsure = forward[2]
               /\ sources + scrapesLost + scrapesUnsure = forward[4]

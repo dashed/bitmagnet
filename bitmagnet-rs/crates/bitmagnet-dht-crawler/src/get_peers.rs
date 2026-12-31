@@ -11,7 +11,7 @@ use std::{future::ready, net::SocketAddr};
 use bitmagnet_dht::queue::{self, WayBack};
 use bitmagnet_dht::{
     DhtDiscoverySender, DhtGetPeersReceiver, DhtInfoHashTriageRequest, DhtLookupEnd,
-    DhtRuntimeClient, GetPeersResult, KTable, KTableCommand, KTableHashPeer,
+    DhtRuntimeClient, GetPeersResult, KTable, KTableCommand, KTableHashPeer, NodeHandover,
 };
 #[cfg(test)]
 use bitmagnet_dht::{InfoHash, RoutingNode};
@@ -158,6 +158,8 @@ pub struct DhtGetPeersWorkerStats {
     /// Ordered response nodes returned by successful queries.
     pub recursive_nodes: u64,
     pub recursive_nodes_queued: u64,
+    /// Batches dropped immediately because the bounded node handover was at capacity.
+    pub recursive_nodes_full_dropped: u64,
     /// Whole remaining response-node suffixes discarded after closure.
     pub recursive_nodes_closed_dropped: u64,
     /// Whole remaining response-node suffixes discarded at the shared deadline.
@@ -226,6 +228,7 @@ impl DhtGetPeersWorkerStatsHandle {
             drop_addr_commands: nodes.drop_addr_commands.get(),
             recursive_nodes: nodes.nodes.get(),
             recursive_nodes_queued: nodes.nodes_queued.get(),
+            recursive_nodes_full_dropped: nodes.nodes_full_dropped.get(),
             recursive_nodes_closed_dropped: nodes.nodes_closed_dropped.get(),
             recursive_nodes_timed_out_dropped: nodes.nodes_timed_out.get(),
             responses_without_peers: answers.without_peers.get(),
@@ -300,6 +303,12 @@ impl DhtGetPeersWorker {
         self
     }
 
+    /// Share the crawler's bounded non-blocking node handover.
+    pub(crate) fn with_handover(mut self, handover: NodeHandover) -> Self {
+        self.core.handover = handover;
+        self
+    }
+
     /// `lookups` hears how each lookup ends that ends here.
     ///
     /// In production a `DhtGetPeersWorker` must be paired with [`Lookups`] before it can run.
@@ -353,7 +362,7 @@ pub(super) struct DhtGetPeersWorkerCore {
     input: DhtGetPeersReceiver,
     table: KTable,
     meta_info: DhtRequestMetaInfoInput,
-    discovery: DhtDiscoverySender,
+    handover: NodeHandover,
     search: Search,
     more_nodes: DhtGetPeersMoreNodes,
     #[cfg(test)]
@@ -378,7 +387,7 @@ impl DhtGetPeersWorkerCore {
             input,
             table,
             meta_info,
-            discovery,
+            handover: NodeHandover::new(discovery),
             search: Search::without_end(),
             more_nodes: DhtGetPeersMoreNodes::default(),
             #[cfg(test)]
@@ -428,7 +437,7 @@ impl DhtGetPeersWorkerCore {
         });
         let probes = Probes {
             way_back_deadline: Some(Box::new(fanout_deadline)),
-            before_way_back: Some(Box::new(move |index, node| {
+            before_way_back: Some(Arc::new(move |index, node| {
                 Box::pin(before_recursive_reserve(index, node))
             })),
             told_table: Some(Box::new(observe_command)),
@@ -478,7 +487,7 @@ impl DhtGetPeersWorkerCore {
                     question,
                     search: self.search.clone(),
                     table: self.table.clone(),
-                    way_back: WayBack::new(self.discovery.clone()),
+                    way_back: WayBack::with_handover(self.handover.clone()),
                     counts: Arc::clone(&self.stats.nodes),
                     probes,
                 },
@@ -497,6 +506,9 @@ impl DhtGetPeersWorkerCore {
             time_is_up,
         )
         .await;
+        if matches!(ended, Ended::TimeIsUp) {
+            self.handover.stop_and_drain().await;
+        }
         let counts = self.stats.items.counts();
         let nodes = &self.stats.nodes;
         match ended {
@@ -590,7 +602,7 @@ impl GetPeersStage {
                     }
                 }
                 if is_stopped {
-                    self.node.send_collected(named, held).await;
+                    self.node.send_collected(named);
                     return Rest::GivenUp;
                 }
                 found
@@ -603,7 +615,7 @@ impl GetPeersStage {
             knows: values,
         }) = found
         else {
-            self.node.send_collected(named, held).await;
+            self.node.send_collected(named);
             return Rest::Leave(Why::NoPeers);
         };
         let peers = values.iter().map(|&addr| KTableHashPeer { addr }).collect();
@@ -613,7 +625,7 @@ impl GetPeersStage {
             source_node_addr: node,
             peers: values,
         });
-        self.node.send_collected(named, held).await;
+        self.node.send_collected(named);
         self.node
             .tell_table(KTableCommand::PutHash { id: hash, peers });
         self.answers.put_hash_commands.one();
@@ -1148,24 +1160,13 @@ mod tests {
             .await
         });
         yield_until(|| stats.snapshot().recursive_nodes_queued == 1).await;
+        // Worker does not hold its place or delay MetaInfo while handover waits on discovery.
         let places = stats.places();
-        assert_eq!(places.handing_on, 1, "it waits for the maintenance");
         assert_eq!(
-            meta_receiver.try_recv(),
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty),
-            "a result went forward while its nodes were still on the way back"
+            places.handing_on, 0,
+            "handover must not hold the worker place"
         );
-        assert_eq!(
-            returning::after_two(discovery_receiver, [node(1), node(2)], run).await,
-            DhtGetPeersWorkerExit::InputClosed
-        );
-        assert_eq!(stats.snapshot().recursive_nodes_queued, 2);
-        assert_eq!(
-            stats.snapshot().recursive_nodes_timed_out_dropped,
-            2,
-            "the deadline accounts for every node still waiting"
-        );
-        assert_eq!(stats.snapshot().put_hash_commands, 1);
+        assert_eq!(run.await.unwrap(), DhtGetPeersWorkerExit::InputClosed);
         assert_eq!(
             meta_receiver.recv().await,
             Some(DhtMetaInfoRequest {
@@ -1179,6 +1180,17 @@ mod tests {
             Err(tokio::sync::mpsc::error::TryRecvError::Disconnected),
             "one answer must go forward exactly once"
         );
+        returning::after_two(discovery_receiver, [node(1), node(2)], || {
+            stats.snapshot().recursive_nodes_timed_out_dropped == 2
+        })
+        .await;
+        assert_eq!(stats.snapshot().recursive_nodes_queued, 2);
+        assert_eq!(
+            stats.snapshot().recursive_nodes_timed_out_dropped,
+            2,
+            "the deadline accounts for every node still waiting"
+        );
+        assert_eq!(stats.snapshot().put_hash_commands, 1);
         <<GetPeersStage as LookupStage>::At as queue::At>::POSITION
     }
 
@@ -1278,7 +1290,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_after_recursive_prefix_conserves_suffix_and_future_meta() {
-        let (input, mut core, stats, _, _, _, mut discovery_receiver) = core(1, 1);
+        let (input, mut core, stats, _, _, _meta_receiver, mut discovery_receiver) = core(1, 1);
         input.send(request(1)).await.unwrap();
         let (barrier_tx, barrier_rx) = oneshot::channel();
         let barrier_tx = Arc::new(Mutex::new(Some(barrier_tx)));
@@ -1316,18 +1328,20 @@ mod tests {
             run.await.unwrap(),
             DhtGetPeersWorkerExit::Shutdown {
                 queued_dropped: 0,
-                tasks_cancelled: 1,
+                tasks_cancelled: 0,
                 recursive_nodes_dropped: 2,
-                meta_info_requests_dropped: 1,
+                meta_info_requests_dropped: 0,
             }
         );
         assert_eq!(discovery_receiver.recv().await, Some(node(1)));
         let snapshot = stats.snapshot();
+        assert_eq!(snapshot.tasks_completed, 1);
         assert_eq!(snapshot.responses_with_peers, 1);
         assert_eq!(snapshot.peer_values, 1);
-        assert_eq!(snapshot.put_hash_commands, 0);
+        assert_eq!(snapshot.put_hash_commands, 1);
+        assert_eq!(snapshot.meta_info_queued, 1);
         assert_eq!(snapshot.shutdown_recursive_nodes_dropped, 2);
-        assert_eq!(snapshot.shutdown_meta_info_dropped, 1);
+        assert_eq!(snapshot.shutdown_meta_info_dropped, 0);
     }
 
     #[tokio::test]

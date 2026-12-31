@@ -114,12 +114,20 @@ fn episode(
         )?;
     }
     let wait = run.crawler.state();
+    let scrape = run.crawler.snapshot().scrape;
     if wait["back"] != 1
-        || by_name(&wait["handing_on"], "Scrape") != 1
+        || by_name(&wait["handing_on"], "Scrape") != 0
+        || scrape.recursive_nodes != 1
+        || scrape.recursive_nodes_queued
+            + scrape.recursive_nodes_full_dropped
+            + scrape.recursive_nodes_closed_dropped
+            + scrape.recursive_nodes_timed_out_dropped
+            + scrape.shutdown_recursive_nodes_dropped
+            != 0
         || run.crawler.asks("SaveSource") != json!([fresh])
     {
         return Err(Refusal::new(
-            "the scraper does not hold its second reply",
+            "the handover does not hold the scraper's returned node",
             wait,
         ));
     }
@@ -206,7 +214,7 @@ fn compare_pair(lean: &Definition, models: &Models, plan: Plan) -> Result<Seen, 
     let mut seen = Seen::nothing();
     let s = sampled.crawler.snapshot();
     seen.mark(
-        s.scrape.recursive_nodes_closed_dropped == 1,
+        s.scrape.recursive_nodes_closed_dropped + s.scrape.shutdown_recursive_nodes_dropped == 1,
         "the stop released the return",
     );
     seen.mark(

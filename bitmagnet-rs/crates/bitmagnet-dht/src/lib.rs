@@ -30,6 +30,7 @@ mod inbound;
 mod krpc;
 mod ktable;
 mod ktable_core;
+mod node_handover;
 mod node_lanes;
 mod node_table;
 mod not_asked;
@@ -157,6 +158,10 @@ pub use ktable::{
 pub use ktable_core::{
     KTableCore, KTableHash, KTableHashLookup, KTableHashPeer, KTableReverseInfo,
     HASH_TABLE_CAPACITY,
+};
+pub use node_handover::{
+    BeforeHandoverReserve, NodeHandover, NodeHandoverObserver, NodeHandoverStats,
+    NodeHandoverStatsHandle, NODE_HANDOVER_TIMEOUT,
 };
 pub use node_lanes::{DhtDiscoveredNodeRouteInput, DhtDiscoveredNodeRouteReceiver};
 pub use node_table::{NodeTable, RoutingNode, NODE_TABLE_CAPACITY, NODE_TABLE_CLOSEST_LIMIT};

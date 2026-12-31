@@ -26,7 +26,7 @@ use crate::{
     DhtSampleInfoHashesProducerExit, DhtSampleInfoHashesProducerStatsHandle,
     DhtSampleInfoHashesWorker, DhtSampleInfoHashesWorkerConfig, DhtSampleInfoHashesWorkerExit,
     DhtSampleInfoHashesWorkerStatsHandle, DhtStagePlaces, DhtTriedInfoHashes, DhtWhichHashesRest,
-    KTable, SampleInfoHashesStage,
+    KTable, NodeHandover, NodeHandoverStatsHandle, SampleInfoHashesStage,
 };
 
 mod ends;
@@ -280,6 +280,9 @@ pub struct DhtCrawlerMaintenanceStatsHandle {
     /// Sample-worker counters aggregated across scheduler-origin discovered
     /// snapshots and direct retained handles from the periodic producer.
     pub sample_infohashes_worker: DhtSampleInfoHashesWorkerStatsHandle,
+    /// Shared bounded handover counters for discovered nodes returned by
+    /// `sample_infohashes`, `get_peers`, and `scrape`.
+    pub node_handover: NodeHandoverStatsHandle,
     /// How many hashes went on and how their lookups ended, if hashes can rest.
     pub tried_info_hashes: DhtTriedInfoHashes,
     /// Counters local to the periodic oldest-node find producer.
@@ -485,6 +488,13 @@ impl DhtCrawlerMaintenanceSupervisor {
         self.sample_infohashes_worker.tried_info_hashes()
     }
 
+    /// Shared bounded non-blocking handover for discovered nodes returned by
+    /// `sample_infohashes`, `get_peers`, and `scrape`.
+    #[must_use]
+    pub fn node_handover(&self) -> NodeHandover {
+        self.sample_infohashes_worker.node_handover()
+    }
+
     /// Construct and wire the exact-default partial maintenance composition.
     ///
     /// The client, table, and triage input are cloned; the discovery receiver
@@ -671,6 +681,7 @@ impl DhtCrawlerMaintenanceSupervisor {
             ping: ping_stats,
             find_node: find_node_stats,
             sample_infohashes_worker: sample_infohashes_worker_stats,
+            node_handover: sample_infohashes_worker.node_handover().stats_handle(),
             tried_info_hashes: sample_infohashes_worker.tried_info_hashes(),
             oldest_find: oldest_find_stats,
             oldest_ping: oldest_ping_stats,

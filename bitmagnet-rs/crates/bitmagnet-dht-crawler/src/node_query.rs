@@ -14,20 +14,23 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bitmagnet_dht::queue::{GivesNodesBack, WayBack, WentBack};
+#[cfg(test)]
+use bitmagnet_dht::NODE_HANDOVER_TIMEOUT;
 use bitmagnet_dht::{
-    DhtAddressBusy, DhtAsked, DhtInfoHashTriageRequest, InfoHash, KTable, KTableCommand,
-    KTableNodeOption, NodeId, RoutingNode,
+    BeforeHandoverReserve, DhtAddressBusy, DhtAsked, DhtInfoHashTriageRequest, InfoHash, KTable,
+    KTableCommand, KTableNodeOption, NodeHandoverObserver, NodeId, RoutingNode,
 };
 use bitmagnet_node_answers::{
     learns, Answer, Asked, Becomes, Found, Learns, Question as AnswerQuestion,
 };
-use tokio::time::{sleep_until, timeout, Instant};
+use tokio::time::{timeout, Instant};
 
 use crate::search::Search;
 use crate::stage::{Counter, Held, Rest, Stage};
 
 /// How long the nodes of one answer wait for room.
-pub(crate) const WAY_BACK_TIMEOUT: Duration = Duration::from_secs(1);
+#[cfg(test)]
+pub(crate) const WAY_BACK_TIMEOUT: Duration = NODE_HANDOVER_TIMEOUT;
 
 /// How long a lookup waits for one of the closer nodes, with its turn at the address.
 pub(crate) const CLOSER_NODE_TIMEOUT: Duration = Duration::from_secs(1);
@@ -77,6 +80,7 @@ pub(crate) struct NodeQueryCounts {
     pub(crate) drop_addr_commands: Counter,
     pub(crate) nodes: Counter,
     pub(crate) nodes_queued: Counter,
+    pub(crate) nodes_full_dropped: Counter,
     pub(crate) nodes_closed_dropped: Counter,
     pub(crate) nodes_timed_out: Counter,
     pub(crate) nodes_task_dropped: Counter,
@@ -113,12 +117,11 @@ pub(crate) fn for_stage<H, A, T, W, R: From<W>>(
 #[derive(Default)]
 pub(crate) struct Probes {
     pub(crate) way_back_deadline: Option<Box<dyn Fn() -> Instant + Send + Sync>>,
-    pub(crate) before_way_back: Option<BeforeWayBack>,
+    pub(crate) before_way_back: Option<BeforeHandoverReserve>,
     pub(crate) told_table: Option<ToldTable>,
 }
 
 type ToldTable = Box<dyn Fn(&KTableCommand) + Send + Sync>;
-type BeforeWayBack = Box<dyn Fn(usize, RoutingNode) -> BoxFuture<()> + Send + Sync>;
 
 /// `From` is the stage that asks.
 pub(crate) struct NodeQuery<From, A> {
@@ -285,47 +288,60 @@ impl<From: GivesNodesBack, A> NodeQuery<From, A> {
         collected
     }
 
-    /// Sends the nodes of an answer back to the maintenance. That is the last thing that a
-    /// request waits for, before its result goes to the next stage. Its work is through.
-    pub(crate) async fn send_back<S: Stage<At = From>>(
-        &self,
-        nodes: Vec<RoutingNode>,
-        held: &mut Held<S>,
-    ) {
-        self.send_collected(self.collect(nodes), held).await;
+    /// Hands the nodes of an answer back to maintenance through the bounded
+    /// non-blocking handover without holding the stage's worker place.
+    pub(crate) fn send_back(&self, nodes: Vec<RoutingNode>) {
+        self.send_collected(self.collect(nodes));
     }
 
-    /// Sends all collected nodes back to the maintenance under one shared deadline.
-    pub(crate) async fn send_collected<S: Stage<At = From>>(
-        &self,
-        collected: CollectedNodes<'_>,
-        held: &mut Held<S>,
-    ) {
-        let CollectedNodes { nodes, mut left } = collected;
+    /// Hands all collected nodes back to maintenance under one shared deadline
+    /// without blocking the caller or delaying forwarding its primary result.
+    pub(crate) fn send_collected(&self, collected: CollectedNodes<'_>) {
+        let CollectedNodes { nodes, left } = collected;
+        let count = left.into_remaining();
         if nodes.is_empty() {
+            debug_assert_eq!(count, 0);
             return;
         }
-        held.only_hands_on();
-        let deadline = match &self.probes.way_back_deadline {
-            Some(deadline) => deadline(),
-            None => Instant::now() + WAY_BACK_TIMEOUT,
+        let deadline = self
+            .probes
+            .way_back_deadline
+            .as_ref()
+            .map(|deadline| deadline());
+        let observer: Arc<dyn NodeHandoverObserver> = Arc::new(QueryHandoverObserver {
+            counts: Arc::clone(&self.counts),
+        });
+        let before = self.probes.before_way_back.clone();
+        self.way_back
+            .offer_nodes(nodes, Some(observer), deadline, before);
+    }
+}
+
+struct QueryHandoverObserver {
+    counts: Arc<NodeQueryCounts>,
+}
+
+impl NodeHandoverObserver for QueryHandoverObserver {
+    fn on_went_back(&self, outcome: WentBack, remaining: usize) {
+        let count = match outcome {
+            WentBack::Queued => remaining.saturating_add(1),
+            WentBack::TooLate | WentBack::Closed => remaining,
         };
-        for (index, node) in nodes.into_iter().enumerate() {
-            if let Some(before) = &self.probes.before_way_back {
-                #[expect(clippy::disallowed_methods, reason = "a time limit")]
-                let time_is_up = sleep_until(deadline);
-                tokio::select! {
-                    biased;
-                    () = time_is_up => {}
-                    () = async { before(index, node).await } => {}
-                }
-            }
-            let offer = self.way_back.offer(node, deadline).await;
-            let Some(suffix) = left.offered(offer) else {
-                return;
-            };
-            left = suffix;
+        let left = NodesLeft {
+            count,
+            counts: &self.counts,
+        };
+        if let Some(rest) = left.offered(outcome) {
+            let _ = rest.into_remaining();
         }
+    }
+
+    fn on_dropped_full(&self, count: usize) {
+        self.counts.nodes_full_dropped.add(count);
+    }
+
+    fn on_dropped_stopped(&self, count: usize) {
+        self.counts.nodes_task_dropped.add(count);
     }
 }
 
@@ -353,6 +369,10 @@ impl NodesLeft<'_> {
     fn add(&mut self, count: usize) {
         self.counts.nodes.add(count);
         self.count += count;
+    }
+
+    fn into_remaining(mut self) -> usize {
+        std::mem::take(&mut self.count)
     }
 
     /// An accepted node leaves at most a shorter suffix. A refusal includes the
@@ -384,7 +404,6 @@ pub(crate) mod returning {
     use bitmagnet_dht::DhtDiscoveryReceiver;
     use std::future::ready;
     use tokio::sync::mpsc::error::TryRecvError;
-    use tokio::task::JoinHandle;
 
     pub(crate) fn answering<A: Clone + Send + Sync + 'static>(answer: A) -> Question<A> {
         Box::new(move |_, _| {
@@ -395,25 +414,31 @@ pub(crate) mod returning {
 
     /// The one slot is full. Making room once uses up most of the second
     /// allowed for the whole answer. Leave a tick for the paused timer to wake.
-    pub(crate) async fn after_two<T>(
+    pub(crate) async fn after_two(
         mut nodes: DhtDiscoveryReceiver,
         [first, second]: [RoutingNode; 2],
-        task: JoinHandle<T>,
-    ) -> T {
+        mut timed_out: impl FnMut() -> bool,
+    ) {
         let start = Instant::now();
         tokio::time::advance(Duration::from_millis(750)).await;
         assert_eq!(nodes.try_recv(), Ok(first));
-        let result = tokio::time::timeout_at(start + Duration::from_millis(1010), task)
-            .await
-            .expect("room for one node must not restart the deadline")
-            .unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(260)).await;
+        for _ in 0..1_000 {
+            if timed_out() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
         assert!(
             start.elapsed() >= Duration::from_secs(1),
             "the answer still has time to send its nodes"
         );
         assert_eq!(nodes.try_recv(), Ok(second));
-        assert_eq!(nodes.try_recv(), Err(TryRecvError::Disconnected));
-        result
+        assert!(matches!(
+            nodes.try_recv(),
+            Err(TryRecvError::Empty | TryRecvError::Disconnected)
+        ));
     }
 }
 

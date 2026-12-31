@@ -40,6 +40,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [The stage decision keeps a successful result, gives up a stopped question and distinguishes a busy address from an unanswered request and an empty get-peers answer](#node-question-end) | L5 | L5 | P1 |
 | DHT crawler | [For one answer, a successful offer counts one node and keeps just the rest. A deadline, closure or interruption accounts for all nodes still waiting, including the one being offered](#returned-nodes) | L5 | L5 | P1 |
 | DHT crawler | [The stages never wait for each other in a circle, and a node on its way back waits for a second at most](#crawler-queues) | L1, L2, L3, L4, L5 | L5 | P1 |
+| DHT crawler | [Discovered nodes from `get_peers`, `scrape`, and `sample_infohashes` replies never block worker slots, stay within a bounded concurrency limit, account for every offered node once, and drain on shutdown](#node-handover) | L1, L2, L3 | L3 | P1 |
 | DHT crawler | [Whatever budget and stages it is given, the split stays within the budget, each stage has at least one place and none more than its rate limit, and no other such split is faster](#stage-split) | L1, L5 | L5 | P2 |
 | DHT crawler | [If a budget is set, the crawler's three stages have the places that the split gives them, for the proportions 1 : 2 : 4](#stage-places) | L3 | L3 | P2 |
 | DHT crawler | [For one admitted hash, ask peers for missing torrent or file data, scrape missing or stale counts and keep complete current data. Counts at the cutoff are current](#triage-row) | L5 | L5 | P1 |
@@ -432,6 +433,25 @@ The stages never wait for each other in a circle, and a node on its way back wai
 - **Way to L5:** Lean induction on paths plus Kani over `queue.rs`'s `all_forward`, `QUEUES`/`WAYS_BACK` graph checks, and way-back delivery classification.
 - **Done when:** A queue that leads backwards does not compile, and no stage has a channel of its own.
 - **Depends on:** crawler-stages, [#239](https://github.com/dashed/bitmagnet/issues/239)
+
+### node-handover
+
+Discovered nodes from `get_peers`, `scrape`, and `sample_infohashes` replies never block worker slots, stay within a bounded concurrency limit, account for every offered node once, and drain on shutdown.
+
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/node_handover.rs`
+- **Programs:** `bitmagnet-dht-crawler-app`
+- **Ways around it:** none known
+- **Now:** L1, L2, L3. Spock and Everystate check bounded concurrency, exact conservation, non-blocking worker handover, permit parity, and shutdown drain against five fault models. Lean proves unbounded conservation, bounded concurrency, monotonicity, and stop/close drain across arbitrary bounds and operation lists. Spock drives the real Rust `NodeHandover` (plus three injected-fault controls), and Ephyra generates randomized concurrent histories cross-checked against both Everystate and Lean `Conformance.NodeHandover`.
+- **Specification:** `docs/dev/rust-rewrite/spec/node_handover.spock`, `docs/dev/rust-rewrite/spec/node_handover/NodeHandover.tla`, `bitmagnet-lean/Bitmagnet/Crawler/NodeHandover.lean`
+- **Evidence:** `model node_handover::*`, `chart node_handover/*`, `driver node_handover::*`, `generated node_handover_histories`, `theorem Bitmagnet.Crawler.NodeHandover.*`
+- **Refused:** L2: 10 in the same campaigns; L3: 3 in the same campaigns
+- **About the controls:** Five Spock fault models, five Everystate fault configs, three `spock test` broken drivers, negative controls in `node_handover_histories` (Everystate and Lean both reject silent drops and exceeded concurrency), and a planted bug in `planted/crawler-stages.toml`.
+- **Bounds:** Spock and Everystate check finite bounds (`MaxHandovers = 2`, `QueueCap = 1`, `MaxBatch = 2..3`). Lean proofs hold for arbitrary `Nat` bounds and arbitrary operation sequences. Real-code drivers and Ephyra histories run on a single-threaded Tokio runtime with paused time.
+- **Missing:** Aeneas/Kani proof directly on the Rust implementation (`node_handover.rs` uses Tokio semaphore/watch/spawn). Multi-threaded runtime scheduling is not exhaustively explored.
+- **Architecture:** Done: `NodeHandover` in `bitmagnet-dht` owns bounded non-blocking node fanout across `sample_infohashes`, `get_peers`, and `scrape`, exposing `bitmagnet_dht_crawler_nodes_dropped_total`.
+- **Way to L3:** Four-layer verification: Spock (`check` + `test` drivers), TLA+ / Everystate (`conform` + statechart), Lean 4 unbounded theorems + `Conformance.NodeHandover`, and Ephyra randomized history generation.
+- **Done when:** All models, charts, drivers, Lean theorems, and randomized Ephyra histories pass, and every fault model and planted bug fails for its intended reason.
+- **Depends on:** crawler-queues, crawler-stages
 
 ### stage-split
 

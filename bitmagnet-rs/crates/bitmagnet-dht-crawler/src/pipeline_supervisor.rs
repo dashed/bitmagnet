@@ -41,7 +41,7 @@ use bitmagnet_dht::{
     DhtOldestNodeFindProducerStats, DhtOldestNodePingProducerStats, DhtRuntime, DhtRuntimeClient,
     DhtRuntimeExit, DhtRuntimeHealthHandle, DhtRuntimeHealthSnapshot, DhtRuntimeHealthStatus,
     DhtRuntimeStartError, DhtSampleInfoHashesProducerStats, DhtSampleInfoHashesWorkerStats,
-    DhtTriedInfoHashesCounts, KTable, NotAsked, NotAskedSnapshot,
+    DhtTriedInfoHashesCounts, KTable, NodeHandoverStats, NotAsked, NotAskedSnapshot,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
@@ -286,6 +286,7 @@ pub struct DhtCrawlerPipelineMaintenanceObservabilitySnapshot {
     pub ping: DhtDiscoveredNodePingStats,
     pub find_node: DhtDiscoveredNodeFindStats,
     pub sample_infohashes_worker: DhtSampleInfoHashesWorkerStats,
+    pub node_handover: NodeHandoverStats,
     pub tried_info_hashes: DhtTriedInfoHashesCounts,
     pub oldest_find: DhtOldestNodeFindProducerStats,
     pub oldest_ping: DhtOldestNodePingProducerStats,
@@ -484,6 +485,7 @@ impl DhtCrawlerPipelineObservabilityHandle {
                 ping: self.maintenance.ping.snapshot(),
                 find_node: self.maintenance.find_node.snapshot(),
                 sample_infohashes_worker: self.maintenance.sample_infohashes_worker.snapshot(),
+                node_handover: self.maintenance.node_handover.snapshot(),
                 tried_info_hashes: self.maintenance.tried_info_hashes.counts(),
                 oldest_find: self.maintenance.oldest_find.snapshot(),
                 oldest_ping: self.maintenance.oldest_ping.snapshot(),
@@ -903,9 +905,11 @@ impl PipelineFactories {
         } = supervisor;
         let (search, search_end) = Search::new();
         let lookups = Lookups::heard_by(maintenance.tried_info_hashes());
+        let handover = maintenance.node_handover();
+        let get_peers = get_peers.with_handover(handover.clone());
         let get_peers = get_peers.searching(search.clone()).telling(lookups.clone());
         let request_meta_info = request_meta_info.searching(search.clone()).telling(lookups);
-        let scrape = scrape.searching(search);
+        let scrape = scrape.searching(search).with_handover(handover);
         (
             Self {
                 runtime: Box::new(move |stop| {
@@ -3118,6 +3122,7 @@ mod tests {
                     ping: DhtDiscoveredNodePingStats::default(),
                     find_node: DhtDiscoveredNodeFindStats::default(),
                     sample_infohashes_worker: DhtSampleInfoHashesWorkerStats::default(),
+                    node_handover: NodeHandoverStats::default(),
                     tried_info_hashes: DhtTriedInfoHashesCounts::default(),
                     oldest_find: DhtOldestNodeFindProducerStats::default(),
                     oldest_ping: DhtOldestNodePingProducerStats::default(),
