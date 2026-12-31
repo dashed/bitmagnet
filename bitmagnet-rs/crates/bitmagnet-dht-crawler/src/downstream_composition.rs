@@ -257,8 +257,8 @@ impl DhtCrawlerDownstreamRoutes {
 #[must_use = "the workers must be run or deliberately dropped by an application owner"]
 pub struct DhtCrawlerDownstreamWorkers {
     pub triage: DhtInfoHashTriageWorker,
-    pub get_peers: DhtGetPeersWorker,
-    pub request_meta_info: DhtRequestMetaInfoWorker,
+    pub(crate) get_peers: DhtGetPeersWorker,
+    pub(crate) request_meta_info: DhtRequestMetaInfoWorker,
     pub scrape: DhtScrapeWorker,
     pub persist_torrent: DhtPersistTorrentWorker,
     pub persist_source: DhtPersistSourceWorker,
@@ -1036,7 +1036,7 @@ mod tests {
                     input.send(request).await.unwrap();
                 }
                 tokio::spawn(async move {
-                    let _ = worker.run(pending()).await;
+                    let _ = worker.run(crate::stage::test_stage_stop(pending())).await;
                 })
             } else {
                 let (input, receiver) = dht_get_peers_channel_with_capacity(five);
@@ -1054,7 +1054,7 @@ mod tests {
                     input.send(request).await.unwrap();
                 }
                 tokio::spawn(async move {
-                    let _ = worker.run(pending()).await;
+                    let _ = worker.run(crate::stage::test_stage_stop(pending())).await;
                 })
             };
             let mut heard = [0; 1_500];
@@ -1145,12 +1145,12 @@ mod tests {
 
         let exits = timeout(Duration::from_secs(5), async {
             tokio::join!(
-                triage.run(pending()),
-                get_peers.run(pending()),
-                request_meta_info.run(pending()),
-                scrape.run(pending()),
-                persist_torrent.run(pending()),
-                persist_source.run(pending()),
+                triage.run(crate::stage::test_stage_stop(pending())),
+                get_peers.run(crate::stage::test_stage_stop(pending())),
+                request_meta_info.run(crate::stage::test_stage_stop(pending())),
+                scrape.run(crate::stage::test_stage_stop(pending())),
+                persist_torrent.run(crate::stage::test_stage_stop(pending())),
+                persist_source.run(crate::stage::test_stage_stop(pending())),
             )
         })
         .await

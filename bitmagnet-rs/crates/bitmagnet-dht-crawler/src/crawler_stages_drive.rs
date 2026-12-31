@@ -845,7 +845,7 @@ impl Crawler {
             }),
             triage: Box::new({
                 let over = Arc::clone(&over);
-                move |stop| noting(&over, STAGES[0], triage.run(wait_for_stop(stop)))
+                move |stop| noting(&over, STAGES[0], triage.run(stop))
             }),
             get_peers: Box::new({
                 let over = Arc::clone(&over);
@@ -858,7 +858,7 @@ impl Crawler {
                     noting(&over, STAGES[1], async move {
                         get_peers
                             .run_asking(
-                                wait_for_stop(stop),
+                                stop,
                                 Box::new(move |node, key| {
                                     lookup(&asks, key, || LookupStep::Node(node));
                                     question(node, key)
@@ -879,11 +879,11 @@ impl Crawler {
             }),
             request_meta_info: Box::new({
                 let over = Arc::clone(&over);
-                move |stop| noting(&over, STAGES[2], request_meta_info.run(wait_for_stop(stop)))
+                move |stop| noting(&over, STAGES[2], request_meta_info.run(stop))
             }),
             persist_torrent: Box::new({
                 let over = Arc::clone(&over);
-                move |stop| noting(&over, STAGES[3], persist_torrent.run(wait_for_stop(stop)))
+                move |stop| noting(&over, STAGES[3], persist_torrent.run(stop))
             }),
             scrape: Box::new({
                 let over = Arc::clone(&over);
@@ -903,7 +903,7 @@ impl Crawler {
                     noting(&over, STAGES[4], async move {
                         scrape
                             .run_asking(
-                                wait_for_stop(stop),
+                                stop,
                                 Box::new(move |source_node_addr, info_hash| {
                                     record(
                                         &starts,
@@ -926,7 +926,7 @@ impl Crawler {
             }),
             persist_source: Box::new({
                 let over = Arc::clone(&over);
-                move |stop| noting(&over, STAGES[5], persist_source.run(wait_for_stop(stop)))
+                move |stop| noting(&over, STAGES[5], persist_source.run(stop))
             }),
         };
 

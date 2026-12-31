@@ -1,0 +1,37 @@
+# Compile-time controls for crawler-stop: a stage cannot be started with an arbitrary
+# future (such as `pending()`), and a `StageStop` cannot be forged directly. Production
+# construction via `SupervisorStop` and prohibition of `test_stage_stop` are checked by
+# `.semguard/rules/crawler-stop.dl` (whose own self-test plants bypasses for both doors).
+
+[programs.crawler]
+cargo = "-p bitmagnet-dht-crawler --lib"
+
+[[bugs]]
+name = "stage::run accepts an arbitrary future instead of StageStop"
+file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
+edits = [
+  { old = "        let ended = stage::run(triage, &mut input, batches, &items, shutdown).await;\n", new = "        let ended = stage::run(triage, &mut input, batches, &items, std::future::pending()).await;\n" },
+]
+caught_by = [
+  { program = "crawler", refused = "mismatched types" },
+]
+
+[[bugs]]
+name = "a stage worker accepts an arbitrary future instead of StageStop"
+file = "crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs"
+edits = [
+  { old = "                triage: Box::new(move |stop| Box::pin(triage.run(stop))),\n", new = "                triage: Box::new(move |_stop| Box::pin(triage.run(std::future::pending()))),\n" },
+]
+caught_by = [
+  { program = "crawler", refused = "mismatched types" },
+]
+
+[[bugs]]
+name = "StageStop is forged directly outside stage.rs"
+file = "crates/bitmagnet-dht-crawler/src/info_hash_triage.rs"
+edits = [
+  { old = "        let ended = stage::run(triage, &mut input, batches, &items, shutdown).await;\n", new = "        let _ = shutdown;\n        let ended = stage::run(triage, &mut input, batches, &items, StageStop(todo!())).await;\n" },
+]
+caught_by = [
+  { program = "crawler", refused = "cannot initialize a tuple struct which contains private fields" },
+]

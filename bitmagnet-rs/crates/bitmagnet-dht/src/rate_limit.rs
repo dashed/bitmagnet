@@ -16,6 +16,8 @@ use std::time::Duration;
 
 use tokio::time::{sleep_until, Instant};
 
+#[cfg(test)]
+mod drive;
 mod rate;
 
 use rate::{both, Bucket, Nanos, Rate, Token};

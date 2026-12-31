@@ -1,0 +1,206 @@
+// Layer algebra of Parquet generations: base + delta/segment layers with tombstones,
+// and folding any contiguous slice of layers without changing what a reader sees.
+//
+// Code: bitmagnet-rs/crates/bitmagnet-parquet/src/small_fold.rs and src/lib.rs.
+//
+// A base layer holds `info_hash -> version` with no tombstones. Each newer delta or
+// segment layer carries a tombstone set (every torrent changed or deleted in that layer)
+// and a fact map (new files for changed torrents; absent for deleted torrents).
+//
+// Applying a layer hides every torrent in its tombstones from older layers and puts its
+// fact rows in place. Folding two adjacent layers composes them into one layer that
+// produces the exact same reader view as leaving them unfolded.
+
+type Torrent;
+type Version;
+
+type Bug =
+    | NoBug
+    | FoldDropsTombstones
+    | OlderLayerWins
+    | DeleteDoesNotHideOlder;
+
+const MAX_LAYERS: Nat;
+const BUG: Bug;
+
+struct Layer {
+    is_base: Bool,
+    tombstones: Set<Torrent>,
+    fact: Map<Torrent, Version>,
+}
+
+fn empty_layer(is_base: Bool) -> Layer {
+    Layer {
+        is_base,
+        tombstones: {},
+        fact: {},
+    }
+}
+
+fn empty_view() -> Map<Torrent, Version> {
+    {}
+}
+
+fn overlay(base: Map<Torrent, Version>, top: Map<Torrent, Version>) -> Map<Torrent, Version> {
+    {t -> if t in top.keys() { top[t] } else { base[t] } for t in base.keys() | top.keys()}
+}
+
+fn apply_layer(view: Map<Torrent, Version>, layer: Layer) -> Map<Torrent, Version> {
+    let hidden = if BUG == DeleteDoesNotHideOlder {
+        layer.fact.keys()
+    } else {
+        layer.tombstones
+    };
+    let kept = {t -> view[t] for t in view.keys() - hidden};
+    if BUG == OlderLayerWins {
+        let added = {t -> layer.fact[t] for t in layer.fact.keys() - view.keys()};
+        overlay(kept, added)
+    } else {
+        overlay(kept, layer.fact)
+    }
+}
+
+fn eval_layers(layers: Seq<Layer>) -> Map<Torrent, Version> {
+    layers.fold(empty_view(), fn(view, layer) { apply_layer(view, layer) })
+}
+
+fn compose_layers(older: Layer, newer: Layer) -> Layer {
+    let fact = apply_layer(older.fact, newer);
+    let tombstones = if older.is_base {
+        {}
+    } else if BUG == FoldDropsTombstones {
+        fact.keys()
+    } else {
+        older.tombstones | newer.tombstones
+    };
+    Layer {
+        is_base: older.is_base,
+        tombstones,
+        fact,
+    }
+}
+
+struct State {
+    layers: Seq<Layer>,
+    // Reference view maintained directly from each mutation (never folded).
+    expected: Map<Torrent, Version>,
+    folded: Bool,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            layers: [empty_layer(true)],
+            expected: {},
+            folded: false,
+        }
+    }
+
+    // Add a delta layer that updates or re-crawls one torrent to version `v`.
+    action upsert(self, t: Torrent, v: Version) -> State {
+        require self.layers.len() < MAX_LAYERS;
+        let delta = Layer {
+            is_base: false,
+            tombstones: {t},
+            fact: {t -> v},
+        };
+        let next_expected = overlay(self.expected, {t -> v});
+        Self {
+            layers: self.layers.push(delta),
+            expected: next_expected,
+            folded: false,
+        }
+    }
+
+    // Add a delta layer that deletes one torrent (tombstone present, no fact row).
+    action delete(self, t: Torrent) -> State {
+        require self.layers.len() < MAX_LAYERS;
+        let delta = Layer {
+            is_base: false,
+            tombstones: {t},
+            fact: {},
+        };
+        let next_expected = {k -> self.expected[k] for k in self.expected.keys() - {t}};
+        Self {
+            layers: self.layers.push(delta),
+            expected: next_expected,
+            folded: false,
+        }
+    }
+
+    // Fold two adjacent layers into one (either segment+segment or base+segment).
+    action fold_at(self, idx: Nat) -> State {
+        require idx + 1 < self.layers.len();
+        let merged = compose_layers(self.layers[idx], self.layers[idx + 1]);
+        let before = self.layers.slice(0, idx);
+        let after = self.layers.slice(idx + 2, self.layers.len());
+        Self {
+            layers: after.fold(before.push(merged), fn(acc, item) { acc.push(item) }),
+            expected: self.expected,
+            folded: true,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any t: Torrent, v: Version {
+                self.upsert(t, v)
+            },
+            any t: Torrent {
+                self.delete(t)
+            },
+            any idx in 0..MAX_LAYERS {
+                self.fold_at(idx)
+            },
+        }
+    }
+
+    // ---- Invariants
+
+    fn unfolded_matches_expected(self) -> Bool {
+        eval_layers(self.layers) == self.expected
+    }
+
+    fn base_has_no_tombstones(self) -> Bool {
+        self.layers.len() > 0 && self.layers[0].is_base && self.layers[0].tombstones == {}
+    }
+
+    fn every_fact_in_delta_has_tombstone(self) -> Bool {
+        all i in 1..self.layers.len() {
+            !self.layers[i].is_base && self.layers[i].fact.keys() <= self.layers[i].tombstones
+        }
+    }
+}
+
+model parquet_layers {
+    type Torrent = {t1, t2};
+    type Version = {v1, v2};
+    const MAX_LAYERS = 4;
+    const BUG = NoBug;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::unfolded_matches_expected,
+        State::base_has_no_tombstones,
+        State::every_fact_in_delta_has_tombstone,
+    ];
+    deadlock = false;
+}
+
+model bug_fold_drops_tombstones {
+    ..parquet_layers;
+    const BUG = FoldDropsTombstones;
+    expect = invariant(State::unfolded_matches_expected);
+}
+
+model bug_older_layer_wins {
+    ..parquet_layers;
+    const BUG = OlderLayerWins;
+    expect = invariant(State::unfolded_matches_expected);
+}
+
+model bug_delete_does_not_hide_older {
+    ..parquet_layers;
+    const BUG = DeleteDoesNotHideOlder;
+    expect = invariant(State::unfolded_matches_expected);
+}

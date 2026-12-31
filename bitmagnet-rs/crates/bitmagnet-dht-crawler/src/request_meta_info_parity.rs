@@ -1204,7 +1204,7 @@ async fn zero_peers_replays_as_owned_rust_hardening_without_zero_parsed_info() {
     input.send(request).await.unwrap();
     drop(input);
     assert_eq!(
-        worker.run(pending()).await,
+        worker.run(crate::stage::test_stage_stop(pending())).await,
         DhtRequestMetaInfoWorkerExit::InputClosed
     );
     assert!(output.try_recv().is_err());
@@ -1261,7 +1261,7 @@ async fn ordered_duplicate_hybrid_success_replays_through_actual_worker() {
     input.send(request.clone()).await.unwrap();
     drop(input);
     assert_eq!(
-        worker.run(pending()).await,
+        worker.run(crate::stage::test_stage_stop(pending())).await,
         DhtRequestMetaInfoWorkerExit::InputClosed
     );
 
@@ -1423,7 +1423,7 @@ async fn all_failures_replay_ordered_display_cause_identity_and_worker_drop() {
     input.send(request).await.unwrap();
     drop(input);
     assert_eq!(
-        worker.run(pending()).await,
+        worker.run(crate::stage::test_stage_stop(pending())).await,
         DhtRequestMetaInfoWorkerExit::InputClosed
     );
     assert!(output.try_recv().is_err());
@@ -1481,7 +1481,7 @@ async fn exact_default_triple_ban_blocks_original_hash_false_and_ignores_error()
     input.send(request.clone()).await.unwrap();
     drop(input);
     assert_eq!(
-        worker.run(pending()).await,
+        worker.run(crate::stage::test_stage_stop(pending())).await,
         DhtRequestMetaInfoWorkerExit::InputClosed
     );
     assert!(output.try_recv().is_err());
@@ -1563,9 +1563,9 @@ async fn replay_pending_request_shutdown(row: Fixture) {
     input.send(request.clone()).await.unwrap();
     drop(input);
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let run = tokio::spawn(worker.run(async move {
+    let run = tokio::spawn(worker.run(crate::stage::test_stage_stop(async move {
         shutdown_rx.await.unwrap();
-    }));
+    })));
     tokio::time::timeout(Duration::from_secs(5), started.notified())
         .await
         .expect("requester did not reach the pending shutdown barrier");
@@ -1644,9 +1644,9 @@ async fn row7_conceptually_replays_owned_blocked_persist_cancellation() {
     input.send(request.clone()).await.unwrap();
     drop(input);
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let run = tokio::spawn(worker.run(async move {
+    let run = tokio::spawn(worker.run(crate::stage::test_stage_stop(async move {
         shutdown_rx.await.unwrap();
-    }));
+    })));
 
     // This test-only notification marks the answer of the peer; it is
     // not a production hook. On the current-thread runtime, this task cannot
@@ -1711,7 +1711,7 @@ async fn go_only_lane_error_is_partitioned_from_rust_typed_input_eof() {
         DhtRequestMetaInfoWorker::new(receiver, persist, panic_requester(), panic_blocker());
     drop(input);
     assert_eq!(
-        worker.run(pending()).await,
+        worker.run(crate::stage::test_stage_stop(pending())).await,
         DhtRequestMetaInfoWorkerExit::InputClosed
     );
     assert!(output.try_recv().is_err());

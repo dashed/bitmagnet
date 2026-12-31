@@ -1,0 +1,24 @@
+# Planted bugs in DhtOutboundRateLimiter caught by the Spock driver of dht_busy_address.spock.
+
+[programs.busy]
+spec = "dht_busy_address"
+
+[[bugs]]
+name = "the outbound limiter ignores its longest wait"
+file = "crates/bitmagnet-dht/src/rate_limit.rs"
+edits = [
+  { old = "        let too_long = Duration::from_nanos(token.ready - now) > self.longest_wait;\n", new = "        let too_long = false;\n" },
+]
+caught_by = [
+  { program = "busy", driver = "real_dht_busy_address", ends = "diverges", at = "request_for_a_busy_address" },
+]
+
+[[bugs]]
+name = "the outbound limiter refuses before the longest wait is exceeded"
+file = "crates/bitmagnet-dht/src/rate_limit.rs"
+edits = [
+  { old = "        let too_long = Duration::from_nanos(token.ready - now) > self.longest_wait;\n", new = "        let too_long = Duration::from_nanos(token.ready - now) >= self.longest_wait;\n" },
+]
+caught_by = [
+  { program = "busy", driver = "real_dht_busy_address", ends = "diverges", at = "request_for_a_busy_address" },
+]

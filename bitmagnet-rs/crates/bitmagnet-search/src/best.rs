@@ -116,15 +116,32 @@ pub(crate) fn page<Id: Ord>(
 /// Those that can be on the page, once their IDs are compared, and how many come before all of them.
 fn in_doubt(mut found: Vec<Found>, page: &Range<usize>) -> (Vec<Found>, usize) {
     found.sort_unstable_by_key(|it| Reverse(it.rank));
-    let last = found.len().min(page.end).checked_sub(1);
-    let (Some(first), Some(last)) = (found.get(page.start), last.and_then(|at| found.get(at)))
-    else {
-        return (Vec::new(), page.start);
-    };
-    let (first, last) = (first.rank, last.rank);
-    let before = found.partition_point(|it| it.rank > first);
-    found.truncate(found.partition_point(|it| it.rank >= last));
+    let (before, end) = in_doubt_window(&found, page, |it| it.rank);
+    if before == end {
+        return (Vec::new(), before);
+    }
+    found.truncate(end);
     (found.split_off(before), before)
+}
+
+/// For a slice sorted by `Reverse(rank_of(item))`, returns `(before, end)` such
+/// that `items[before..end]` are exactly the candidates that can appear on `page`
+/// once IDs break ties, and `before` is the number of strictly better items ahead
+/// of all of them.
+fn in_doubt_window<T>(
+    items: &[T],
+    page: &Range<usize>,
+    rank_of: impl Fn(&T) -> Rank,
+) -> (usize, usize) {
+    let last = items.len().min(page.end).checked_sub(1);
+    let (Some(first), Some(last)) = (items.get(page.start), last.and_then(|at| items.get(at)))
+    else {
+        return (page.start, page.start);
+    };
+    let (first, last) = (rank_of(first), rank_of(last));
+    let before = items.partition_point(|it| rank_of(it) > first);
+    let end = items.partition_point(|it| rank_of(it) >= last);
+    (before, end)
 }
 
 /// What is compared first, then the time and the size. The more, the better.
@@ -164,17 +181,63 @@ struct Best {
     limit: usize,
 }
 
+/// The `nth` largest rank in `items` (`nth < items.len()`).
+fn nth_largest_rank<T>(items: &mut [T], nth: usize, rank_of: &impl Fn(&T) -> Rank) -> Rank {
+    if items.len() <= 8 {
+        let mut chosen = rank_of(&items[0]);
+        for item in items.iter() {
+            let candidate = rank_of(item);
+            let mut greater = 0usize;
+            let mut greater_or_eq = 0usize;
+            for other in items.iter() {
+                let r = rank_of(other);
+                if r > candidate {
+                    greater += 1;
+                }
+                if r >= candidate {
+                    greater_or_eq += 1;
+                }
+            }
+            if greater <= nth && nth < greater_or_eq {
+                chosen = candidate;
+                break;
+            }
+        }
+        return chosen;
+    }
+    let (_, last, _) = items.select_nth_unstable_by_key(nth, |it| Reverse(rank_of(it)));
+    rank_of(last)
+}
+
+/// Compacts `items` in-place to keep the top `limit` elements together with every
+/// element tied with the `limit`-th rank (so IDs can break ties later).
+/// Returns `(kept_len, cutoff)` where `cutoff` is `Some(last)` iff `limit > 0`
+/// and `items.len() > limit`.
+fn compact_best<T>(
+    items: &mut [T],
+    limit: usize,
+    rank_of: impl Fn(&T) -> Rank,
+) -> (usize, Option<Rank>) {
+    let Some(last) = limit.checked_sub(1).filter(|last| items.len() > last + 1) else {
+        return (items.len(), None);
+    };
+    let cutoff = nth_largest_rank(items, last, &rank_of);
+    let mut kept = 0;
+    for idx in 0..items.len() {
+        if rank_of(&items[idx]) >= cutoff {
+            items.swap(kept, idx);
+            kept += 1;
+        }
+    }
+    (kept, Some(cutoff))
+}
+
 impl Best {
     /// Leaves only what this looks for. Says how good the last of it is, if any was left out.
     fn keep(&self, found: &mut Vec<Found>) -> Option<Rank> {
-        let last = self
-            .limit
-            .checked_sub(1)
-            .filter(|last| found.len() > last + 1)?;
-        let (_, last, _) = found.select_nth_unstable_by_key(last, |it| Reverse(it.rank));
-        let last = last.rank;
-        found.retain(|it| it.rank >= last);
-        Some(last)
+        let (kept, cutoff) = compact_best(found, self.limit, |it| it.rank);
+        found.truncate(kept);
+        cutoff
     }
 }
 
@@ -287,6 +350,257 @@ impl SegmentCollector for BestOfSegment {
     fn harvest(mut self) -> Vec<Found> {
         self.best.keep(&mut self.found);
         self.found
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Any 4 elements of a totally ordered `Rank = [u64; 3]` have at most 4
+    /// distinct values per coordinate, so they are order-isomorphic to 4
+    /// elements in `{0..4}^3` across all three lexicographic fields.
+    fn any_rank() -> Rank {
+        let a: u8 = kani::any();
+        let b: u8 = kani::any();
+        let c: u8 = kani::any();
+        kani::assume(a < 4 && b < 4 && c < 4);
+        [u64::from(a), u64::from(b), u64::from(c)]
+    }
+
+    fn rank_eq(a: Rank, b: Rank) -> bool {
+        a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+    }
+
+    /// Order-statistic characterization: `cutoff` is the `limit`-th largest rank
+    /// among `ranks` iff it appears in `ranks`, strictly fewer than `limit` items
+    /// beat it, and at least `limit` items meet or beat it.
+    fn is_kth_largest(ranks: &[Rank], limit: usize, cutoff: Rank) -> bool {
+        let mut present = false;
+        let mut strictly_greater = 0usize;
+        let mut greater_or_equal = 0usize;
+        for &r in ranks {
+            if rank_eq(r, cutoff) {
+                present = true;
+            }
+            if r > cutoff {
+                strictly_greater += 1;
+            }
+            if r >= cutoff {
+                greater_or_equal += 1;
+            }
+        }
+        present && strictly_greater < limit && greater_or_equal >= limit
+    }
+
+    #[kani::proof]
+    fn turn_orders_descending_and_ascending_and_is_its_own_inverse() {
+        let a: u64 = kani::any();
+        let b: u64 = kani::any();
+        let desc: bool = kani::any();
+        let order = if desc { Order::Desc } else { Order::Asc };
+
+        let ta = turn(a, order);
+        let tb = turn(b, order);
+        assert_eq!(turn(ta, order), a, "turn must be an involution");
+        if desc {
+            assert_eq!(
+                ta >= tb,
+                a >= b,
+                "descending order keeps larger values first"
+            );
+        } else {
+            assert_eq!(
+                ta >= tb,
+                a <= b,
+                "ascending order puts smaller values first"
+            );
+        }
+
+        kani::cover!(desc && a > b);
+        kani::cover!(!desc && a < b);
+        kani::cover!(a == b && a == 0);
+        kani::cover!(!desc && a == u64::MAX);
+    }
+
+    /// `compact_best` retains every document at or above the `limit`-th rank,
+    /// including every tie at the boundary so IDs can decide later.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn compact_best_retains_top_limit_and_every_tie_at_cutoff() {
+        let limit: usize = kani::any();
+        kani::assume(limit <= 4);
+
+        let ranks = [any_rank(), any_rank(), any_rank(), any_rank()];
+        let mut items = [(ranks[0], 0u8), (ranks[1], 1), (ranks[2], 2), (ranks[3], 3)];
+
+        let (kept, cutoff) = compact_best(&mut items, limit, |it| it.0);
+
+        if limit == 0 || limit >= 4 {
+            assert!(cutoff.is_none(), "no cutoff when nothing is dropped");
+            assert_eq!(kept, 4, "nothing is dropped when within limit");
+        } else {
+            let kth = cutoff.expect("cutoff must be returned when limit < len");
+            assert!(
+                is_kth_largest(&ranks, limit, kth),
+                "cutoff must be the exact limit-th largest rank"
+            );
+            assert!(kept <= 4, "kept count cannot exceed input length");
+
+            let mut seen = [false; 4];
+            for &(rank, id) in &items[..kept] {
+                let idx = usize::from(id);
+                assert!(idx < 4, "kept item must come from input");
+                assert!(!seen[idx], "kept items must not duplicate input");
+                seen[idx] = true;
+                assert!(rank_eq(rank, ranks[idx]), "rank must be unchanged");
+                assert!(rank >= kth, "every kept item must meet or beat cutoff");
+            }
+
+            for i in 0..4 {
+                assert_eq!(
+                    seen[i],
+                    ranks[i] >= kth,
+                    "every document at or above the cutoff must be kept before IDs are compared"
+                );
+            }
+        }
+
+        kani::cover!(cutoff.is_none() && limit == 4);
+        kani::cover!(cutoff.is_some() && kept == limit);
+        kani::cover!(cutoff.is_some() && kept > limit);
+    }
+
+    /// Two-stage compaction across segments (per-segment `compact_best` followed
+    /// by merging the survivors and running `compact_best` again) retains the
+    /// exact same global qualifying set as compacting all documents at once.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn two_segment_compaction_matches_global_cutoff() {
+        let limit: usize = kani::any();
+        kani::assume(limit >= 1 && limit <= 4);
+
+        let ranks = [any_rank(), any_rank(), any_rank(), any_rank()];
+        let mut seg1 = [(ranks[0], 0u8), (ranks[1], 1)];
+        let mut seg2 = [(ranks[2], 2u8), (ranks[3], 3)];
+
+        let (k1, _) = compact_best(&mut seg1, limit, |it| it.0);
+        let (k2, _) = compact_best(&mut seg2, limit, |it| it.0);
+
+        let mut merged = [(Rank::default(), 0u8); 4];
+        let mut mlen = 0;
+        for &it in &seg1[..k1] {
+            merged[mlen] = it;
+            mlen += 1;
+        }
+        for &it in &seg2[..k2] {
+            merged[mlen] = it;
+            mlen += 1;
+        }
+        let (kept, _) = match mlen {
+            1 => compact_best(&mut merged[..1], limit, |it| it.0),
+            2 => compact_best(&mut merged[..2], limit, |it| it.0),
+            3 => compact_best(&mut merged[..3], limit, |it| it.0),
+            4 => compact_best(&mut merged[..4], limit, |it| it.0),
+            _ => unreachable!("two 2-element segments yield 1..=4 survivors"),
+        };
+
+        let mut seen = [false; 4];
+        let mut min_kept: Option<Rank> = None;
+        for &(rank, id) in &merged[..kept] {
+            let idx = usize::from(id);
+            assert!(idx < 4, "merged item must come from one of the segments");
+            assert!(!seen[idx], "merged items must be unique");
+            seen[idx] = true;
+            assert!(
+                rank_eq(rank, ranks[idx]),
+                "rank must be preserved across merge"
+            );
+            min_kept = Some(match min_kept {
+                None => rank,
+                Some(prev) => prev.min(rank),
+            });
+        }
+        let kth = min_kept.expect("non-empty segments yield at least one merged item");
+        assert!(
+            is_kth_largest(&ranks, limit, kth),
+            "merged cutoff must equal the global limit-th largest rank"
+        );
+        for i in 0..4 {
+            assert_eq!(
+                seen[i],
+                ranks[i] >= kth,
+                "every segment's qualifying documents must survive merge"
+            );
+        }
+
+        kani::cover!(limit == 1 && kept == 1 && seen[2]);
+        kani::cover!(limit == 2 && kept > 2);
+    }
+
+    /// `in_doubt_window` isolates the exact equivalence window of candidates
+    /// that can appear on `page` once IDs break ties, together with the exact
+    /// count `before` of strictly better documents ahead of that window.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn in_doubt_window_isolates_exact_tie_window_for_page() {
+        let page_start: usize = kani::any();
+        let page_len: usize = kani::any();
+        kani::assume(page_start <= 4);
+        kani::assume(page_len >= 1 && page_len <= 4);
+        let page = page_start..(page_start + page_len);
+
+        let r0 = any_rank();
+        let r1 = any_rank();
+        let r2 = any_rank();
+        let r3 = any_rank();
+        kani::assume(r0 >= r1 && r1 >= r2 && r2 >= r3);
+        let ranks = [r0, r1, r2, r3];
+
+        let (before, end) = in_doubt_window(&ranks, &page, |&r| r);
+
+        if page.start >= 4 {
+            assert_eq!(before, page.start, "empty page reports page.start before");
+            assert_eq!(end, page.start, "empty page has empty tie window");
+        } else {
+            let first = ranks[page.start];
+            let last = ranks[page.end.min(4) - 1];
+
+            let mut expected_before = 0usize;
+            let mut expected_end = 0usize;
+            for &r in &ranks {
+                if r > first {
+                    expected_before += 1;
+                }
+                if r >= last {
+                    expected_end += 1;
+                }
+            }
+
+            assert_eq!(
+                before, expected_before,
+                "before must count strictly better documents"
+            );
+            assert_eq!(
+                end, expected_end,
+                "end must include every document tied with page end"
+            );
+            assert!(before <= page.start, "before must not exceed page.start");
+            assert!(
+                end >= page.end.min(4),
+                "window must cover the entire requested page"
+            );
+            for &r in &ranks[before..end] {
+                assert!(
+                    r <= first && r >= last,
+                    "every in-doubt document lies in [last, first]"
+                );
+            }
+        }
+
+        kani::cover!(page_start == 1 && page_len == 2 && before == 0);
+        kani::cover!(page_start == 1 && page_len == 1 && before == 1 && end - before == 2);
+        kani::cover!(page_start == 4 && before == end);
     }
 }
 

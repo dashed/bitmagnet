@@ -1031,7 +1031,7 @@ async fn replay_runtime_row(row: &Fixture) {
     );
 
     assert_eq!(
-        worker.run(pending()).await,
+        worker.run(crate::stage::test_stage_stop(pending())).await,
         DhtPersistSourceWorkerExit::InputClosed,
         "fixture {}",
         row.id

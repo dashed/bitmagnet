@@ -201,9 +201,11 @@ impl Crawler {
             before: Counted::default(),
             stats,
             time_is_up: Some(time_is_up),
-            task: tokio::spawn(worker.run(async {
-                stop.await.expect("somebody stops it, or kills it");
-            })),
+            task: tokio::spawn(
+                worker.run(bitmagnet_dht_crawler::test_stage_stop(async move {
+                    stop.await.expect("somebody stops it, or kills it");
+                })),
+            ),
         }
     }
 
@@ -443,9 +445,14 @@ pub(super) async fn save_directly_with(
         input.send(request.clone()).await.expect("a request");
     }
     drop(input);
-    tokio::time::timeout(TIMEOUT, worker.run(std::future::pending()))
-        .await
-        .expect("the crawler ends once nobody sends it anything");
+    tokio::time::timeout(
+        TIMEOUT,
+        worker.run(bitmagnet_dht_crawler::test_stage_stop(
+            std::future::pending(),
+        )),
+    )
+    .await
+    .expect("the crawler ends once nobody sends it anything");
     stats.snapshot()
 }
 

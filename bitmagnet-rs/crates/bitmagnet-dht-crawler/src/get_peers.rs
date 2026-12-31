@@ -1,6 +1,8 @@
 //! Owned execution of the crawler's DHT `get_peers` stage.
 
+#[cfg(test)]
 use std::future::Future;
+use std::net::IpAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 #[cfg(test)]
@@ -15,12 +17,12 @@ use bitmagnet_dht::{
 use bitmagnet_dht::{Id20, RoutingNode};
 use bitmagnet_node_answers::{after_get_peers, Ends, Found, NoPeer};
 
-use crate::lookup_end::{EndsLookup, Lookups};
+use crate::lookup_end::{EndsLookup, LookupStage, Lookups, Reported};
 use crate::node_query::{for_stage, BoxFuture, NodeQuery, NodeQueryCounts, Probes, Question};
 use crate::search::Search;
 use crate::stage::{
     self, as_usize, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed, Handoff, Held,
-    NextQueue, Rest, Singles, Stage,
+    NextQueue, Rest, Singles, StageStop,
 };
 use crate::{DhtMetaInfoRequest, DhtRequestMetaInfoInput};
 
@@ -28,7 +30,7 @@ const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(200).unwrap();
 
 /// Concurrency bound for accepted `get_peers` work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DhtGetPeersWorkerConfig {
+pub(crate) struct DhtGetPeersWorkerConfig {
     pub max_inflight: NonZeroUsize,
 }
 
@@ -230,7 +232,7 @@ impl DhtGetPeersWorkerStatsHandle {
 /// one-second budget per successful response; expiry is biased over an
 /// equal-ready capacity reservation and classifies the whole remaining suffix.
 #[must_use = "the worker must be run to consume get-peers work"]
-pub struct DhtGetPeersWorker {
+pub(crate) struct DhtGetPeersWorker {
     client: DhtRuntimeClient,
     core: DhtGetPeersWorkerCore,
 }
@@ -243,26 +245,8 @@ impl DhtGetPeersWorker {
         }
     }
 
-    /// Construct the production-compatible two-hundred-task worker.
-    pub fn new(
-        input: DhtGetPeersReceiver,
-        client: DhtRuntimeClient,
-        table: KTable,
-        meta_info: DhtRequestMetaInfoInput,
-        discovery: DhtDiscoverySender,
-    ) -> (Self, DhtGetPeersWorkerStatsHandle) {
-        Self::with_config(
-            input,
-            client,
-            table,
-            meta_info,
-            discovery,
-            DhtGetPeersWorkerConfig::default(),
-        )
-    }
-
     /// Construct a worker with an explicit concurrency bound.
-    pub fn with_config(
+    pub(crate) fn with_config(
         input: DhtGetPeersReceiver,
         client: DhtRuntimeClient,
         table: KTable,
@@ -294,22 +278,38 @@ impl DhtGetPeersWorker {
     }
 
     /// `lookups` hears how each lookup ends that ends here.
-    pub(crate) fn telling(mut self, lookups: Lookups) -> Self {
-        self.core.lookups = lookups;
-        self
+    ///
+    /// In production a `DhtGetPeersWorker` must be paired with [`Lookups`] before it can run.
+    pub(crate) fn telling(self, lookups: Lookups) -> DhtGetPeersWorkerWithLookups {
+        DhtGetPeersWorkerWithLookups {
+            worker: self,
+            lookups,
+        }
     }
 
+    /// Run until route EOF or caller shutdown (unit tests without a shared [`Lookups`] table).
+    #[cfg(test)]
+    pub(crate) async fn run(self, shutdown: StageStop) -> DhtGetPeersWorkerExit {
+        self.telling(Lookups::ignored()).run(shutdown).await
+    }
+}
+
+/// A [`DhtGetPeersWorker`] bound to the crawler's shared [`Lookups`] table.
+#[must_use = "the worker must be run to consume get-peers work"]
+pub(crate) struct DhtGetPeersWorkerWithLookups {
+    worker: DhtGetPeersWorker,
+    lookups: Lookups,
+}
+
+impl DhtGetPeersWorkerWithLookups {
     /// Run until route EOF or caller shutdown.
     ///
     /// Shutdown is biased ahead of ready task joins and receives. Cancelling an
     /// already-started runtime query stops awaiting it, but cannot retract a
     /// UDP datagram that may already have been sent. Downstream receiver
     /// closure is counted by the child and does not stop later input work.
-    pub async fn run<F>(mut self, shutdown: F) -> DhtGetPeersWorkerExit
-    where
-        F: Future<Output = ()>,
-    {
-        let client = self.client.clone();
+    pub(crate) async fn run(mut self, shutdown: StageStop) -> DhtGetPeersWorkerExit {
+        let client = self.worker.client.clone();
         let question: Question<GetPeersResult> = Box::new(move |node, info_hash| {
             let client = client.clone();
             Box::pin(async move {
@@ -319,8 +319,9 @@ impl DhtGetPeersWorker {
                 Ok(answer)
             })
         });
-        self.core
-            .run(shutdown, question, Probes::default(), None)
+        self.worker
+            .core
+            .run(shutdown, self.lookups, question, Probes::default(), None)
             .await
     }
 }
@@ -331,7 +332,8 @@ pub(super) struct DhtGetPeersWorkerCore {
     meta_info: DhtRequestMetaInfoInput,
     discovery: DhtDiscoverySender,
     search: Search,
-    lookups: Lookups,
+    #[cfg(test)]
+    lookups: Option<Lookups>,
     stats: DhtGetPeersWorkerStatsHandle,
 }
 
@@ -354,7 +356,8 @@ impl DhtGetPeersWorkerCore {
             meta_info,
             discovery,
             search: Search::without_end(),
-            lookups: Lookups::default(),
+            #[cfg(test)]
+            lookups: None,
             stats,
         }
     }
@@ -377,7 +380,7 @@ impl DhtGetPeersWorkerCore {
         observe_command: OC,
     ) -> DhtGetPeersWorkerExit
     where
-        F: Future<Output = ()>,
+        F: Future<Output = ()> + Send + 'static,
         Q: Fn(SocketAddr, Id20) -> QF + Clone + Send + Sync + 'static,
         QF: Future<Output = Result<GetPeersResult, E>> + Send + 'static,
         E: Send + 'static,
@@ -402,42 +405,59 @@ impl DhtGetPeersWorkerCore {
         };
         let before_hand_on: BeforeHandOn =
             Box::new(move |request| Box::pin(before_meta_info_send(request)));
-        self.run(shutdown, question, probes, Some(before_hand_on))
-            .await
+        let lookups = self.lookups.clone().unwrap_or_else(Lookups::ignored);
+        self.run(
+            stage::test_stage_stop(shutdown),
+            lookups,
+            question,
+            probes,
+            Some(before_hand_on),
+        )
+        .await
     }
 
     #[cfg(test)]
     pub(super) async fn run_asking(
         &mut self,
-        time_is_up: impl Future<Output = ()>,
+        time_is_up: StageStop,
         question: Question<GetPeersResult>,
         before: BeforeHandOn,
     ) -> DhtGetPeersWorkerExit {
-        self.run(time_is_up, question, Probes::default(), Some(before))
-            .await
+        let lookups = self.lookups.clone().unwrap_or_else(Lookups::ignored);
+        self.run(
+            time_is_up,
+            lookups,
+            question,
+            Probes::default(),
+            Some(before),
+        )
+        .await
     }
 
     async fn run(
         &mut self,
-        time_is_up: impl Future<Output = ()>,
+        time_is_up: StageStop,
+        lookups: Lookups,
         question: Question<GetPeersResult>,
         probes: Probes,
         before_hand_on: Option<BeforeHandOn>,
     ) -> DhtGetPeersWorkerExit {
-        let stage = GetPeersStage {
-            node: NodeQuery {
-                question,
-                search: self.search.clone(),
-                table: self.table.clone(),
-                way_back: WayBack::new(self.discovery.clone()),
-                counts: Arc::clone(&self.stats.nodes),
-                probes,
+        let stage = Reported::new(
+            GetPeersStage {
+                node: NodeQuery {
+                    question,
+                    search: self.search.clone(),
+                    table: self.table.clone(),
+                    way_back: WayBack::new(self.discovery.clone()),
+                    counts: Arc::clone(&self.stats.nodes),
+                    probes,
+                },
+                meta_info: NextQueue::new(self.meta_info.clone()),
+                before_hand_on,
+                answers: Arc::clone(&self.stats.answers),
             },
-            meta_info: NextQueue::new(self.meta_info.clone()),
-            before_hand_on,
-            lookups: self.lookups.clone(),
-            answers: Arc::clone(&self.stats.answers),
-        };
+            lookups,
+        );
         let ended = stage::run(
             stage,
             &mut self.input,
@@ -464,7 +484,6 @@ struct GetPeersStage {
     node: NodeQuery<queue::GetPeers, GetPeersResult>,
     meta_info: NextQueue<queue::RequestMetaInfo, DhtMetaInfoRequest, queue::GetPeers>,
     before_hand_on: Option<BeforeHandOn>,
-    lookups: Lookups,
     answers: Arc<AnswerCounts>,
 }
 
@@ -483,7 +502,11 @@ impl EndsLookup for Why {
 }
 
 impl GetPeersStage {
-    async fn look_up(&self, request: DhtInfoHashTriageRequest, held: &mut Held<Self>) -> Rest<Why> {
+    async fn look_up_hash(
+        &self,
+        request: DhtInfoHashTriageRequest,
+        held: &mut Held<Reported<Self>>,
+    ) -> Rest<Why> {
         let reply = self
             .node
             .ask(&request, held, |r| (r.id, r.nodes, r.values))
@@ -519,17 +542,18 @@ impl GetPeersStage {
     }
 }
 
-impl Stage for GetPeersStage {
+impl LookupStage for GetPeersStage {
     type At = queue::GetPeers;
     type Input = DhtInfoHashTriageRequest;
     type Found = DhtMetaInfoRequest;
     type Reason = Why;
 
-    async fn work(&self, request: Self::Input, held: &mut Held<Self>) -> Rest<Why> {
-        let (info_hash, sender) = (request.info_hash, request.source_node_addr.ip());
-        let rest = self.look_up(request, held).await;
-        self.lookups.ended(info_hash, sender, &rest);
-        rest
+    fn hash_and_sender(request: &Self::Input) -> (bitmagnet_dht::Id20, IpAddr) {
+        (request.info_hash, request.source_node_addr.ip())
+    }
+
+    async fn look_up(&self, request: Self::Input, held: &mut Held<Reported<Self>>) -> Rest<Why> {
+        self.look_up_hash(request, held).await
     }
 
     async fn hand_on(&self, request: Self::Found, send: Handoff<'_, Self::At>) -> Handed<Self::At> {
@@ -730,7 +754,13 @@ mod tests {
             Box::new(|_, _| Box::pin(async { panic!("the search has ended") }));
         let exit = core
             .searching(search)
-            .run(pending(), ask, Probes::default(), None)
+            .run(
+                crate::stage::test_stage_stop(pending()),
+                Lookups::ignored(),
+                ask,
+                Probes::default(),
+                None,
+            )
             .await;
         assert_eq!(exit, DhtGetPeersWorkerExit::InputClosed);
         let counted = stats.items.counts();
@@ -820,7 +850,15 @@ mod tests {
         drop(input);
 
         let busy: Question<GetPeersResult> = Box::new(|_, _| Box::pin(ready(Err(DhtAddressBusy))));
-        let exit = core.run(pending(), busy, Probes::default(), None).await;
+        let exit = core
+            .run(
+                crate::stage::test_stage_stop(pending()),
+                Lookups::ignored(),
+                busy,
+                Probes::default(),
+                None,
+            )
+            .await;
         assert_eq!(exit, DhtGetPeersWorkerExit::InputClosed);
         assert!(table.node_handle(id(9)).is_some());
         assert_eq!(
@@ -866,7 +904,7 @@ mod tests {
             let req = request(7);
             assert!(tried.goes_on(req.info_hash, req.source_node_addr.ip()));
             assert!(!tried.goes_on(req.info_hash, req.source_node_addr.ip()));
-            core.lookups = Lookups::heard_by(tried.clone());
+            core.lookups = Some(Lookups::heard_by(tried.clone()));
             input.send(req).await.unwrap();
             drop(input);
             if let Some(reply) = reply {
@@ -882,7 +920,14 @@ mod tests {
             } else {
                 let busy: Question<GetPeersResult> =
                     Box::new(|_, _| Box::pin(ready(Err(DhtAddressBusy))));
-                core.run(pending(), busy, Probes::default(), None).await;
+                core.run(
+                    crate::stage::test_stage_stop(pending()),
+                    Lookups::heard_by(tried.clone()),
+                    busy,
+                    Probes::default(),
+                    None,
+                )
+                .await;
             }
 
             let ends = tried.counts().lookups.into_iter();
@@ -1003,10 +1048,16 @@ mod tests {
         });
         input.send(req).await.unwrap();
         drop(input);
-        let run =
-            tokio::spawn(
-                async move { core.run(pending(), question, Probes::default(), None).await },
-            );
+        let run = tokio::spawn(async move {
+            core.run(
+                crate::stage::test_stage_stop(pending()),
+                Lookups::ignored(),
+                question,
+                Probes::default(),
+                None,
+            )
+            .await
+        });
         yield_until(|| stats.snapshot().recursive_nodes_queued == 1).await;
         let places = stats.places();
         assert_eq!(places.handing_on, 1, "it waits for the maintenance");
@@ -1039,7 +1090,7 @@ mod tests {
             Err(tokio::sync::mpsc::error::TryRecvError::Disconnected),
             "one answer must go forward exactly once"
         );
-        <<GetPeersStage as Stage>::At as queue::At>::POSITION
+        <<GetPeersStage as LookupStage>::At as queue::At>::POSITION
     }
 
     #[tokio::test]

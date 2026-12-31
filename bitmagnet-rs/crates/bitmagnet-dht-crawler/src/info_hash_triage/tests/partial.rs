@@ -76,9 +76,9 @@ async fn check(end: End) {
     }
     drop(input);
     let (stop, stopped) = oneshot::channel();
-    let task = tokio::spawn(worker.run(async move {
+    let task = tokio::spawn(worker.run(crate::stage::test_stage_stop(async move {
         let _ = stopped.await;
-    }));
+    })));
 
     assert_eq!(
         question.await.unwrap(),
