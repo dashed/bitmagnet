@@ -37,6 +37,33 @@ pub enum Source {
     },
 }
 
+enum RouteStep<T> {
+    Answer(Answer<T>),
+    Fallback(Option<Reason>),
+}
+
+/// Pure routing decision after asking (or skipping) the path index.
+fn after_path_index<T>(path: Option<Result<PathAnswer<T>>>) -> Result<RouteStep<T>> {
+    match path {
+        None => Ok(RouteStep::Fallback(None)),
+        Some(Ok(PathAnswer::Served { result, missing })) => Ok(RouteStep::Answer(Answer {
+            result,
+            source: Source::PathIndex { missing },
+        })),
+        Some(Ok(PathAnswer::Unsuited)) => Ok(RouteStep::Fallback(None)),
+        Some(Ok(PathAnswer::Declined(reason))) => Ok(RouteStep::Fallback(Some(reason))),
+        Some(Err(error)) => Err(error),
+    }
+}
+
+/// Pure completion after the fallback backend answers.
+fn finish_other<T>(fallback: Option<Reason>, other: Result<T>) -> Result<Answer<T>> {
+    Ok(Answer {
+        result: other?,
+        source: Source::Other { fallback },
+    })
+}
+
 /// The path index answers if it can. Otherwise `other` does in the time that is left, and learns why.
 ///
 /// An error of the path index ends the search: it found something, and there was no turn or no time to
@@ -50,25 +77,146 @@ where
     O: Future<Output = Result<T>> + Send,
 {
     let answer = async {
-        let mut fallback = None;
-        if let Some(path_index) = path_index {
-            fallback = match path_index.await? {
-                PathAnswer::Served { result, missing } => {
-                    let source = Source::PathIndex { missing };
-                    return Ok(Answer { result, source });
-                }
-                PathAnswer::Unsuited => None,
-                PathAnswer::Declined(reason) => Some(reason),
-            };
-        }
-        Ok(Answer {
-            result: other(fallback).await?,
-            source: Source::Other { fallback },
-        })
+        let path = match path_index {
+            Some(path_index) => Some(path_index.await),
+            None => None,
+        };
+        let fallback = match after_path_index(path)? {
+            RouteStep::Answer(answer) => return Ok(answer),
+            RouteStep::Fallback(fallback) => fallback,
+        };
+        finish_other(fallback, other(fallback).await)
     };
     timeout_at(until, answer)
         .await
         .unwrap_or(Err(Error::TimedOut))
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn any_reason() -> Reason {
+        match kani::any_where(|&kind: &u8| kind < 6) {
+            0 => Reason::IndexUnavailable,
+            1 => Reason::IndexBehind,
+            2 => Reason::IndexFailed,
+            3 => Reason::IndexTimedOut,
+            4 => Reason::CandidatesUnreadable,
+            _ => Reason::IndexUnavailable,
+        }
+    }
+
+    fn any_error() -> Error {
+        match kani::any_where(|&kind: &u8| kind < 4) {
+            0 => Error::NotConfigured("index"),
+            1 => Error::Busy,
+            2 => Error::TimedOut,
+            _ => Error::Damaged,
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn every_path_index_outcome_routes_without_hiding_errors() {
+        let case: u8 = kani::any_where(|&case| case < 5);
+        let value: u8 = kani::any();
+        let reason = any_reason();
+
+        let path = match case {
+            0 => None,
+            1 => {
+                let mut missing = BTreeSet::new();
+                missing.insert(Missing::Time);
+                Some(Ok(PathAnswer::Served {
+                    result: value,
+                    missing,
+                }))
+            }
+            2 => Some(Ok(PathAnswer::Unsuited)),
+            3 => Some(Ok(PathAnswer::Declined(reason))),
+            _ => Some(Err(any_error())),
+        };
+
+        let step = after_path_index(path);
+
+        match case {
+            0 => assert!(
+                matches!(step, Ok(RouteStep::Fallback(None))),
+                "no path index falls back without a reason"
+            ),
+            1 => {
+                let Ok(RouteStep::Answer(answer)) = step else {
+                    panic!("a served path answer must not fall back or fail");
+                };
+                assert!(answer.result == value, "served result is preserved");
+                let Source::PathIndex { missing } = answer.source else {
+                    panic!("served answer must report PathIndex source");
+                };
+                assert!(
+                    missing.contains(&Missing::Time),
+                    "served missing flags are preserved"
+                );
+            }
+            2 => assert!(
+                matches!(step, Ok(RouteStep::Fallback(None))),
+                "unsuited query falls back without a reason"
+            ),
+            3 => assert!(
+                matches!(step, Ok(RouteStep::Fallback(Some(got))) if got == reason),
+                "declined query preserves its fallback reason"
+            ),
+            _ => assert!(
+                step.is_err(),
+                "a path index error ends the search without falling back"
+            ),
+        }
+
+        kani::cover!(case == 0, "no path index");
+        kani::cover!(case == 1, "served with missing flag");
+        kani::cover!(case == 2, "unsuited");
+        kani::cover!(case == 3 && reason == Reason::IndexFailed, "declined");
+        kani::cover!(case == 4, "path index error");
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn every_fallback_outcome_keeps_its_reason_and_never_hides_errors() {
+        let fallback = if kani::any() {
+            Some(any_reason())
+        } else {
+            None
+        };
+        let succeeds: bool = kani::any();
+        let value: u8 = kani::any();
+        let other = if succeeds {
+            Ok(value)
+        } else {
+            Err(any_error())
+        };
+
+        let outcome = finish_other(fallback, other);
+
+        if succeeds {
+            let Ok(answer) = outcome else {
+                panic!("a fallback answer must succeed");
+            };
+            assert!(answer.result == value, "fallback result is preserved");
+            assert!(
+                answer.source == Source::Other { fallback },
+                "fallback reason is preserved"
+            );
+        } else {
+            assert!(outcome.is_err(), "a fallback error is never an empty page");
+        }
+
+        kani::cover!(
+            succeeds && fallback.is_none(),
+            "other without fallback reason"
+        );
+        kani::cover!(succeeds && fallback.is_some(), "other with fallback reason");
+        kani::cover!(!succeeds, "fallback error");
+    }
 }
 
 #[cfg(test)]

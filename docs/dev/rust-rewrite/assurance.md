@@ -48,7 +48,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [The books of a stage count each hash and each result once, and what each of its places does](#stage-books) | L1, L2, L3, L4, L5 | L5 | P0 |
 | DHT crawler | [The loop of a stage ends once nobody can send any more or its time is up, if every batch at work ends or is dropped. It hears of all that can happen meanwhile, and at the end it holds nothing](#stage-loop) | L1, L2, L3, L5 | L5 | P0 |
 | DHT crawler | [A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off](#crawler-stop) | L1, L2, L3 | L5 | P1 |
-| DHT crawler | [One reply gives no more than 200 peers, and a sample no more than 20 new hashes, both chosen at random. A query waits for its turn no longer than 20 seconds, and a node that was not asked stays in the table. The peers of one hash have five minutes together. A node is only asked for hashes if it is due, and chance decides which 60 of them are next](#crawler-limits) | L3 | L4 | P1 |
+| DHT crawler | [One reply gives no more than 200 peers, and a sample no more than 20 new hashes, both chosen at random. A query waits for its turn no longer than 20 seconds, and a node that was not asked stays in the table. The peers of one hash have five minutes together. A node is only asked for hashes if it is due, and chance decides which 60 of them are next](#crawler-limits) | L3, L4 | L4 | P1 |
 | DHT crawler | [The crawler reports success to the frame exactly when it returned a clean external stop and its shutdown summary records no dropped items or abandoned writes](#crawler-exit) | L5 | L5 | P0 |
 | DHT crawler | [The crawler is ready only while all its parts run. What ends it first starts the one clock of its stop, nothing is closed while a part may need it, and whatever still runs has been told to end. It says that the end was clean only if somebody asked for it and everything ended well](#crawler-order) | L1, L2, L3, L5 | L5 | P0 |
 | DHT crawler | [A stop from outside is a good end for the crawler's maintenance, in whatever order its tasks hear it. A task that had ended by itself, failed or panicked is reported](#maintenance-end) | L1, L2, L3, L5 | L5 | P2 |
@@ -92,12 +92,12 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Classification and deletion | [What a user is told of a deletion, a tag, a reprocess or a purge is true, a refused request changed nothing, and only an import brings a deleted torrent back](#user-changes) | L1, L2, L3 | L4 | P1 |
 | Classification and deletion | [The hash of a deleted torrent is in the filter once the deletion is reported, whoever else writes it and whatever is killed](#blocked-stays-blocked) | L1, L2, L3 | L4 | P1 |
 | Classification and deletion | [A write to a cell of the filter changes no other cell, a cell never goes below zero, and right after an entry is added it is found](#filter-cells) | L5 | L5 | P0 |
-| Classification and deletion | [The parsers and the classifier answer as Go's do](#parsers) | none | L3 | P2 |
+| Classification and deletion | [The parsers and the classifier answer as Go's do](#parsers) | L3 | L3 | P2 |
 | Search and storage | [A search index has every change up to its watermark, also after a power cut or once old deletions are pruned, and catches up with a backlog of any size](#index-follows) | L1, L2, L3 | L5 | P2 |
 | Search and storage | [A follower whose rounds fail always pauses, and never longer than five minutes, whatever its interval and however often it fails](#follower-wait) | L5 | L5 | P2 |
 | Search and storage | [What the manifest names is complete and on disk, whenever the power fails](#parquet-publish) | L1, L2, L3, L4 | L4 | P1 |
 | Search and storage | [Folding layers of the file search never changes an answer, and a deleted torrent never comes back](#parquet-layers) | none | L3 | P1 |
-| Search and storage | [Each search for torrents or files gets one answer in time, an error is never an empty page, and a path index that recovered is asked again](#search-answers) | L1, L2, L3 | L5 | P2 |
+| Search and storage | [Each search for torrents or files gets one answer in time, an error is never an empty page, and a path index that recovered is asked again](#search-answers) | L1, L2, L3, L5 | L5 | P2 |
 | Search and storage | [Each API request for a torrent, its files or tag suggestions reads one database snapshot, and a failure is never an empty answer](#torrent-reads) | L3 | L3 | P2 |
 | Search and storage | [The list of the queue jobs has each job that was asked for once, in the order that was asked for, and counts those of every queue](#queue-job-list) | L3 | L3 | P2 |
 | Search and storage | [How many jobs and torrents the API says there were in a minute, an hour or a day is what the database has](#counts-over-time) | L3 | L3 | P2 |
@@ -595,17 +595,17 @@ One reply gives no more than 200 peers, and a sample no more than 20 new hashes,
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/dht_client.rs`, `bitmagnet-rs/crates/bitmagnet-dht/src/rate_limit.rs`, `bitmagnet-rs/crates/bitmagnet-dht/src/dht_sample_infohashes_worker.rs`, `bitmagnet-rs/crates/bitmagnet-dht/src/ktable.rs`, `bitmagnet-rs/crates/bitmagnet-dht-crawler/src/request_meta_info.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Choke points:** `Ok\(GetPeersResult \{` only in `bitmagnet-dht/src/dht_client.rs`
+- **Choke points:** Semguard's rule [`crawler-limits`](../../../bitmagnet-rs/.semguard/rules/crawler-limits.dl); `Ok\(GetPeersResult \{` only in `bitmagnet-dht/src/dht_client.rs`; `\bDhtOutboundTurn\s*\{` only in `bitmagnet-dht/src/rate_limit.rs`; `\bDhtClient::new\(` only in `bitmagnet-dht/src/dht_runtime.rs`
 - **Ways around it:** none known
-- **Now:** L3. The limits are Go's. Each belongs to what it limits: the client cuts the reply, a limiter can't be built without its longest wait, and the time of a hash starts where its first peer is asked. A refused turn is an answer of its own, and the workers of the crawler don't accept one that lacks it.
+- **Now:** L3, L4. The limits are Go's. Each belongs to what it limits: the client cuts the reply, a limiter can't be built without its longest wait, and the time of a hash starts where its first peer is asked. A refused turn is an answer of its own, and the workers of the crawler don't accept one that lacks it. Outbound DHT queries are structurally gated behind a one-shot turn from `DhtOutboundRateLimiter`.
 - **Specification:** `docs/dev/rust-rewrite/spec/crawler_stages.spock`
 - **Evidence:** `generated nodes_that_are_due`, `driver crawler_stages::real_crawler*`
 - **Runs too, and counts for no level:** `generated peers_of_a_reply`, `generated turns_to_ask`
 - **Refused:** 2 bugs planted in the code by [`planted/crawler-limits.toml`](spec/planted/crawler-limits.toml), when somebody starts them; 2 bugs planted in the code by [`planted/nodes-that-are-due.toml`](spec/planted/nodes-that-are-due.toml), when somebody starts them
 - **Bounds:** 1,000 replies of up to 8,000 peers and 1,000 rows of up to 60 queries to one address within a minute, and 1,000 tables of up to 75 nodes, each compared with Go. The five minutes run on Go's real clock, so they are only in the drivers and in tests of their own.
-- **Missing:** For level 2, a model of the line for an address. For level 4, a query that can't be sent without a turn: inside of `bitmagnet-dht` the client can still be called directly.
-- **Architecture:** The client gives its queries out only through `admit`, so that no other code can send one.
-- **Way to L4:** None beyond this.
+- **Missing:** For level 2, a model of the line for an address. Level 4 is reached: no worker or module in `bitmagnet-dht` can send a query without a turn from `DhtRuntimeClient::admit`.
+- **Architecture:** Done: `DhtClient` is sealed behind `DhtAdmittedQuery` and `DhtOutboundTurn`, so queries can only be sent through `DhtRuntimeClient::admit` / `admit_with`.
+- **Way to L4:** Linear turn witness (`DhtOutboundTurn`), private `admitted` module boundary, and Semguard rule `crawler-limits`.
 - **Done when:** No worker of the crawler can ask a node without `DhtRuntimeClient::admit`.
 
 ### crawler-exit
@@ -1456,18 +1456,17 @@ A write to a cell of the filter changes no other cell, a cell never goes below z
 
 The parsers and the classifier answer as Go's do.
 
-- **Owner:** `bitmagnet-rs/crates/bitmagnet-classifier/src/lib.rs`
+- **Owner:** `bitmagnet-rs/crates/bitmagnet-classifier/src/lib.rs`, `bitmagnet-rs/crates/bitmagnet-release/src/title.rs`, `bitmagnet-rs/crates/bitmagnet-model/src/enums.rs`, `bitmagnet-rs/crates/bitmagnet-fts/src/tokenizer.rs`, `bitmagnet-rs/crates/bitmagnet-fts/src/lib.rs`, `bitmagnet-rs/crates/bitmagnet-textmatch/src/lib.rs`, `bitmagnet-rs/crates/bitmagnet-textmatch/src/levenshtein.rs`
 - **Programs:** `bitmagnet-processor`
 - **Ways around it:** none known
-- **Now:** none. Both give the same answer to every generated input, and CI compares them. **That gives no level 3 yet**, because nothing shows that the comparison notices a parser that is wrong.
-- **Evidence:** none that gives a level
-- **Runs too, and counts for no level:** `generated classification`, `generated video_content`, `generated file_extension`, `generated title_*`, `generated best_title_match`, `generated search_query`, `generated search_tokens`
-- **Refused:** nothing yet
-- **About the controls:** Three bugs that the comparison once found in the Rust code, see [#23](https://github.com/dashed/bitmagnet/pull/23). They are fixed, so nothing shows it today.
+- **Now:** L3. Both give the same answer to every generated input, and CI compares them. Planted bugs in the classifier and each parser are caught by the Go-parity properties.
+- **Evidence:** `generated classification`, `generated video_content`, `generated file_extension`, `generated title_normalization`, `generated title_distance`, `generated best_title_match`, `generated search_query`, `generated search_tokens`
+- **Refused:** 8 bugs planted in the code by [`planted/parsers.toml`](spec/planted/parsers.toml), when somebody starts them
+- **About the controls:** Eight planted bugs in `planted/parsers.toml` (covering classification, video content parsing, file extension extraction, tokenization, tsquery translation, title normalization, Levenshtein distance, and best-match threshold) are each refused by the Go-parity tests, alongside three historical bugs fixed in [#23](https://github.com/dashed/bitmagnet/pull/23).
 - **Bounds:** 20,000 generated inputs for each. A fault that both have is not found.
-- **Missing:** A list of bugs planted in the parsers and the classifier that the comparison has to notice. Here Go is the specification.
+- **Missing:** Nothing for level 3. Here Go is the specification; a fault shared by both Go and Rust is outside parity testing.
 - **Architecture:** None.
-- **Way to L3:** A list in `planted/` for this comparison.
+- **Way to L3:** A list in `planted/parsers.toml` verified against the Go live oracle.
 - **Done when:** The comparison notices each bug of that list.
 - **Depends on:** [#57](https://github.com/dashed/bitmagnet/issues/57)
 
@@ -1554,16 +1553,18 @@ Each search for torrents or files gets one answer in time, an error is never an 
 - **Programs:** `bitmagnet-api`, `bitmagnet-graphql`
 - **Choke points:** Semguard's rule [`search-answers`](../../../bitmagnet-rs/.semguard/rules/search-answers.dl)
 - **Ways around it:** none known
-- **Now:** L1, L2, L3.
+- **Now:** L1, L2, L3, L5. Kani proves the pure routing decisions (`after_path_index` and `finish_other`) over every path-index outcome (`None`, `Served`, `Unsuited`, `Declined(reason)`, `Err`) and every fallback outcome (`Ok` and `Err`): served answers keep their result and `Missing` flags without falling back, path-index and fallback errors never become empty pages, and declined reasons propagate into `Source::Other { fallback }`. The Spock driver and HTTP parity tests check real deadlines, lagging health checks, and recovery.
 - **Specification:** `docs/dev/rust-rewrite/spec/search_route.spock`
-- **Evidence:** `model search_route::*`, `driver search_route::*`, `test go_parity::recorded::the_file_search_recovers_after_a_failed_fallback`, `test go_parity::recorded::the_torrent_search_uses_the_index_again_after_falling_back`
+- **Evidence:** `model search_route::*`, `driver search_route::*`, `harness bitmagnet_service::route::proofs::*`, `test go_parity::recorded::the_file_search_recovers_after_a_failed_fallback`, `test go_parity::recorded::the_torrent_search_uses_the_index_again_after_falling_back`
 - **Asks the real server for:** `POST /api/torrents/search`, `POST /api/files/paths/search`, `POST /api/files/search`
-- **Refused:** L2: 13 in the same campaigns; L3: 10 in the same campaigns; 1 bugs planted in the code by [`planted/files.toml`](spec/planted/files.toml), when somebody starts them
-- **Bounds:** One or two searches at once. That the index falls behind is noticed at the next check, and the next page can come from the other backend. Nobody asks the index of files how far behind it is (`known_limit_*`). The JSON torrent search test checks the rows and facets before and after a path index failure, an empty result and a return to the index. It also holds a path request until the real deadline, checks that the receiver is gone and searches again. When a health check reports a lagging index, the next page must come from PostgreSQL without asking the index. The first page after recovery must ask it again. The JSON file search test covers errors from the two indexes and the next request after recovery. Its deadline error comes from a stand-in. Neither test measures elapsed time.
-- **Missing:** A proof about the real choice between the backends.
-- **Architecture:** The choice becomes a function without I/O, of what the index said and the time that is left.
-- **Way to L5:** Kani on that function, for every answer of the index and every error.
-- **Done when:** The routers that the model refuses are refused by the proof as well.
+- **Proven:** Served path-index answers keep their result and `Missing` flags without falling back; path-index errors fail closed without falling back; `None`, `Unsuited`, and `Declined(reason)` fall back with the exact `Option<Reason>` (`harness bitmagnet_service::route::proofs::every_path_index_outcome_routes_without_hiding_errors`); Fallback answers preserve both result and `Option<Reason>`, and fallback errors never become empty pages (`harness bitmagnet_service::route::proofs::every_fallback_outcome_keeps_its_reason_and_never_hides_errors`)
+- **Refused:** L2: 13 in the same campaigns; L3: 10 in the same campaigns; 4 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI; 1 bugs planted in the code by [`planted/files.toml`](spec/planted/files.toml), when somebody starts them
+- **About the controls:** Kani planted-bug controls in `kani_controls.py` refuse falling back after a path-index error, dropping a declined reason, dropping `Missing` flags on a served answer, and clearing `fallback` on `Source::Other`. `planted/files.toml` covers the live HTTP fallback parity.
+- **Bounds:** Kani proves `after_path_index` and `finish_other` over all `PathAnswer` variants, all `Reason` variants, and error variants (`NotConfigured`, `Busy`, `TimedOut`, `Damaged`), checking `Missing::Time` preservation on `Served`. The Spock model and driver cover one or two searches at once; the HTTP parity tests cover real deadlines, lagging health checks, and recovery. Nobody asks the index of files how far behind it is (`known_limit_*`). Kani and CBMC are trusted, see [the proofs](spec/README.md#proofs-about-the-rust-code-itself).
+- **Missing:** Nothing for level 5 on `route.rs`'s pure routing decisions. Outside the proofs: Tokio `timeout_at` enforcement (covered by unit tests, Spock driver, and HTTP parity tests at level 3).
+- **Architecture:** Done: `after_path_index` and `finish_other` decide the routing step without I/O.
+- **Way to L5:** Kani on `after_path_index` and `finish_other`, for every answer of the index and every error; Spock driver and HTTP tests for deadlines and health recovery.
+- **Done when:** The routers that the model refuses are refused by the proof and planted controls as well.
 
 ### torrent-reads
 
