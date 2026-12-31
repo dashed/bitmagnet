@@ -62,6 +62,7 @@ TIMES = "bitmagnet-program", "src/stop.rs", "stop::proofs"
 REQUESTS = "bitmagnet-program", "src/lib.rs", "stop::proofs"
 PART_REPLY = "bitmagnet-db", "src/save_in_parts.rs", "save_in_parts::proofs"
 SAVE_ERROR = "bitmagnet-db", "src/save_error.rs", "save_error::proofs"
+ROUTE = "bitmagnet-service", "src/route.rs", "route::proofs"
 
 # The bug, the harness that refuses it, what the failed check says, and the edits that plant it.
 CONTROLS = {
@@ -1143,6 +1144,28 @@ CONTROLS = {
          "only_an_unanswered_commit_is_unknown", "statement failure is never unknown",
          ("BoundedError::Database(_) | BoundedError::TimedOut => Self::Failed,",
           "BoundedError::Database(_) => Self::Failed,\n            BoundedError::TimedOut => Self::Unknown,")),
+    ],
+    ROUTE: [
+        ("a path index error falls back instead of ending the search",
+         "every_path_index_outcome_routes_without_hiding_errors",
+         "a path index error ends the search without falling back",
+         ("Some(Err(error)) => Err(error),",
+          "Some(Err(_)) => Ok(RouteStep::Fallback(Some(Reason::IndexFailed))),")),
+        ("a declined path index loses its fallback reason",
+         "every_path_index_outcome_routes_without_hiding_errors",
+         "declined query preserves its fallback reason",
+         ("Some(Ok(PathAnswer::Declined(reason))) => Ok(RouteStep::Fallback(Some(reason))),",
+          "Some(Ok(PathAnswer::Declined(_))) => Ok(RouteStep::Fallback(None)),")),
+        ("a served path answer drops its missing flags",
+         "every_path_index_outcome_routes_without_hiding_errors",
+         "served missing flags are preserved",
+         ("source: Source::PathIndex { missing },",
+          "source: Source::PathIndex { missing: { drop(missing); BTreeSet::new() } },")),
+        ("nobody hears that the index of paths had no answer",
+         "every_fallback_outcome_keeps_its_reason_and_never_hides_errors",
+         "fallback reason is preserved",
+         ("source: Source::Other { fallback },",
+          "source: Source::Other { fallback: None },")),
     ],
 }
 

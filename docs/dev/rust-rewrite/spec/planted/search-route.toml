@@ -167,7 +167,7 @@ caught_by = [
 name = "the fallback is not said"
 file = "crates/bitmagnet-service/src/route.rs"
 edits = [
-  { old = "PathAnswer::Declined(reason) => Some(reason),", new = "PathAnswer::Declined(_) => None," },
+  { old = "Some(Ok(PathAnswer::Declined(reason))) => Ok(RouteStep::Fallback(Some(reason))),", new = "Some(Ok(PathAnswer::Declined(_))) => Ok(RouteStep::Fallback(None))," },
 ]
 caught_by = [
   { program = "service", test = "torrents::tests::postgresql_stands_in_and_says_so", message = "left: Other { fallback: None } right: Other { fallback: Some(IndexFailed) }" },
@@ -332,7 +332,7 @@ name = "a failing database is an empty page"
 file = "crates/bitmagnet-service/src/route.rs"
 edits = [
   { old = "    O: Future<Output = Result<T>> + Send,\n", new = "    O: Future<Output = Result<T>> + Send,\n    T: Default,\n" },
-  { old = "result: other(fallback).await?,", new = "result: other(fallback).await.unwrap_or_default()," },
+  { old = "finish_other(fallback, other(fallback).await)", new = "finish_other(fallback, Ok(other(fallback).await.unwrap_or_default()))" },
 ]
 caught_by = [
   { program = "route", driver = "one_search_at_a_time", ends = "diverges", at = "database_fails" },
@@ -342,8 +342,9 @@ caught_by = [
 name = "the first failure switches the index off"
 file = "crates/bitmagnet-service/src/route.rs"
 edits = [
-  { old = "PathAnswer::Declined(reason) => Some(reason),", new = "PathAnswer::Declined(reason) => { OFF.store(true, std::sync::atomic::Ordering::SeqCst); Some(reason) }" },
-  { old = "        if let Some(path_index) = path_index {", new = "        static OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);\n        if let Some(path_index) = path_index.filter(|_| !OFF.load(std::sync::atomic::Ordering::SeqCst)) {" },
+  { old = "Some(Ok(PathAnswer::Declined(reason))) => Ok(RouteStep::Fallback(Some(reason))),", new = "Some(Ok(PathAnswer::Declined(reason))) => { OFF.store(true, std::sync::atomic::Ordering::SeqCst); Ok(RouteStep::Fallback(Some(reason))) }" },
+  { old = "fn after_path_index<T>(", new = "static OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);\nfn after_path_index<T>(" },
+  { old = "let path = match path_index {", new = "let path = match path_index.filter(|_| !OFF.load(std::sync::atomic::Ordering::SeqCst)) {" },
 ]
 caught_by = [
   { program = "route", driver = "one_search_at_a_time", ends = "diverges", at = "start" },
