@@ -134,6 +134,21 @@ pub enum DhtOutboundRateLimiterConfigError {
     },
 }
 
+/// One granted turn from [`DhtOutboundRateLimiter`], bound to the admitted remote address.
+///
+/// Only [`DhtOutboundRateLimiter`] can construct this witness, and it does not implement `Clone`
+/// or `Copy`, so each granted turn authorizes at most one outbound query to that address.
+#[must_use = "the outbound rate limiter has counted a turn for this address"]
+pub(crate) struct DhtOutboundTurn {
+    addr: SocketAddr,
+}
+
+impl DhtOutboundTurn {
+    pub(crate) const fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+}
+
 impl DhtOutboundRateLimiter {
     /// The limits of a DHT node, with nothing used.
     #[must_use]
@@ -183,7 +198,16 @@ impl DhtOutboundRateLimiter {
     /// Waits for a turn to ask `addr`. A refusal is immediate and uses nothing. Dropping a
     /// pending wait gives its place back only if it is still the latest for this address.
     pub async fn wait(&self, addr: SocketAddr) -> Result<(), DhtAddressBusy> {
-        let turn = self.wait_with(addr, None, pending()).await;
+        let _turn = self.wait_turn(addr).await?;
+        Ok(())
+    }
+
+    /// Waits for a turn to ask `addr` and returns a one-shot witness that the limiter granted it.
+    pub(crate) async fn wait_turn(
+        &self,
+        addr: SocketAddr,
+    ) -> Result<DhtOutboundTurn, DhtAddressBusy> {
+        let turn = self.wait_turn_with(addr, None, pending()).await;
         turn.map_err(|error| match error {
             DhtRateLimitWaitError::WouldExceedDeadline => DhtAddressBusy,
             DhtRateLimitWaitError::Cancelled => unreachable!("nobody cancels this wait"),
@@ -213,6 +237,20 @@ impl DhtOutboundRateLimiter {
     where
         F: Future<Output = ()>,
     {
+        let _turn = self.wait_turn_with(addr, deadline, cancellation).await?;
+        Ok(())
+    }
+
+    /// Waits as [`Self::wait_with`] does and returns a one-shot witness bound to `addr`.
+    pub(crate) async fn wait_turn_with<F>(
+        &self,
+        addr: SocketAddr,
+        deadline: Option<Instant>,
+        cancellation: F,
+    ) -> Result<DhtOutboundTurn, DhtRateLimitWaitError>
+    where
+        F: Future<Output = ()>,
+    {
         tokio::pin!(cancellation);
         tokio::select! {
             biased;
@@ -229,7 +267,7 @@ impl DhtOutboundRateLimiter {
             () = &mut cancellation => Err(DhtRateLimitWaitError::Cancelled),
             () = its_turn => {
                 place.used();
-                Ok(())
+                Ok(DhtOutboundTurn { addr })
             }
         }
     }
