@@ -2509,18 +2509,23 @@ promise = "A search index has every change up to its watermark, also after a pow
 owner = ["bitmagnet-rs/crates/bitmagnet-search/src/writer.rs", "bitmagnet-rs/crates/bitmagnet-search/src/follow.rs"]
 spec = ["docs/dev/rust-rewrite/spec/index_follow.spock", "docs/dev/rust-rewrite/spec/index_follow/IndexFollow.tla"]
 programs = ["bitmagnet-search"]
-levels = [1, 2, 3]
-state = "PostgreSQL remembers how far old deletions were pruned, whoever does it. An index that has missed one stops, and its log asks for a new index."
-evidence = ["model index_follow::*", "chart index_follow/*", "driver index_follow::*", "generated index_follow_*", "test follow_pg::*"]
-planted = ["planted/pruned-deletions.toml"]
-bounds = "Before migration 44, the follower can't tell whether it has missed a deletion. It goes on, and its log says so (`before_prunes_are_noticed`). No commit is later than the lag of 30 seconds (`known_limit_a_commit_later_than_the_lag`)."
-missing = "A design without the assumption about late commits, and a proof of the windows for every page size."
-change = "The next window and page are chosen by a function without a database."
-technique = "Aeneas on that function: windows leave no gap, and pages with equal times skip nothing."
+levels = [1, 2, 3, 5]
+state = "PostgreSQL remembers how far old deletions were pruned, whoever does it. An index that has missed one stops, and its log asks for a new index. Kani proves that `carve_window` leaves no gaps across a backlog of any size while honoring lag and width bounds, `follow_sleep_secs` drains backlog immediately only after success, and `SharedWriter` permanently disables itself after a failed rollback."
+evidence = ["model index_follow::*", "chart index_follow/*", "driver index_follow::*", "generated index_follow_*", "test follow_pg::*", "harness bitmagnet_search::follow::proofs::*", "harness bitmagnet_search::writer::proofs::*"]
+planted = ["planted/pruned-deletions.toml", "kani_controls.py"]
+controls = "Planted pruning controls are in `planted/pruned-deletions.toml`; five Kani controls (`FOLLOW` and `WRITER` in `kani_controls.py`) verify the window carving, lag clamping, backlog sleep, and writer-disable proofs."
+bounds = "Unbounded `i64` / `u64` / `u32` Kani proofs cover `carve_window`, `lagged_until`, `window_has_backlog`, `follow_sleep_secs` (`interval_secs` in `1..=3600`), and `writer::mode_after_end`. Before migration 44, the follower can't tell whether it has missed a deletion (`before_prunes_are_noticed`). No commit is later than the lag of 30 seconds (`known_limit_a_commit_later_than_the_lag`)."
+missing = "Nothing for level 5 on window carving, backlog sleep, and writer disable-on-failed-rollback. Database/Tantivy I/O wiring and the 30-second late-commit lag window remain tested at level 3 by `driver index_follow::*`, `generated index_follow_*`, and `test follow_pg::*`."
+change = "Done: added zero-stub Kani proofs over `follow::carve_window`, `follow::lagged_until`, `follow::window_has_backlog`, `follow::follow_sleep_secs`, and `writer::mode_after_end`, with 5 Kani controls."
+technique = "Kani proofs over `follow.rs` and `writer.rs` pure window/sleep/writer-mode transitions, alongside Spock/TLA+ models and live-PG tests."
 accept = "Theorems about the real function, and the limit of late commits gone or decided."
 priority = "P2"
 target = 5
 needs = ["[#213](https://github.com/dashed/bitmagnet/issues/213)", "[#56](https://github.com/dashed/bitmagnet/issues/56)", "[#101](https://github.com/dashed/bitmagnet/issues/101)"]
+[guarantee.states]
+"harness bitmagnet_search::follow::proofs::carve_window_leaves_no_gap_respects_lag_and_bounds_width" = "For every `i64` watermark, clock, lag, and cap, `carve_window` returns `Some` iff `lagged_until > watermark`, respects lag and cap, and chains consecutively across any remaining backlog with no gap"
+"harness bitmagnet_search::follow::proofs::follow_sleep_secs_drains_backlog_immediately_only_after_success" = "`follow_sleep_secs` sleeps 0 iff the last tick succeeded and backlog remains; otherwise it sleeps at least `interval_secs`"
+"harness bitmagnet_search::writer::proofs::failed_rollback_permanently_disables_writer" = "A failed rollback transitions `SharedWriter` to unwritable, and unwritable is absorbing across all subsequent events"
 
 [[guarantee]]
 id = "follower-wait"

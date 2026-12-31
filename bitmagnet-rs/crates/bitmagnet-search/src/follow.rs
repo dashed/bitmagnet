@@ -751,3 +751,97 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn carve_window_leaves_no_gap_respects_lag_and_bounds_width() {
+        let watermark: i64 = kani::any();
+        let now_epoch: i64 = kani::any();
+        let carve_lag_secs: i64 = kani::any();
+        let max_window_secs: i64 = kani::any();
+
+        let lagged = lagged_until(now_epoch, carve_lag_secs);
+        assert!(lagged >= 0, "lagged_until must never be negative");
+        assert!(
+            lagged <= now_epoch.max(0),
+            "lagged_until must never exceed clamped now_epoch"
+        );
+
+        let window = carve_window(watermark, now_epoch, carve_lag_secs, max_window_secs);
+        assert!(
+            window.is_some() == (lagged > watermark),
+            "carve_window returns Some iff lagged_until exceeds watermark"
+        );
+
+        if let Some(w) = window {
+            assert!(
+                w.since == watermark,
+                "window must begin exactly at watermark"
+            );
+            assert!(
+                w.until > w.since,
+                "window must advance strictly past watermark"
+            );
+            assert!(w.until <= lagged, "window must never cross lagged_until");
+            let cap = max_window_secs.max(1);
+            assert!(
+                w.until.saturating_sub(w.since) <= cap,
+                "window width must not exceed max_window_secs"
+            );
+
+            let has_backlog = window_has_backlog(w, now_epoch, carve_lag_secs);
+            assert!(
+                has_backlog == (w.until < lagged),
+                "backlog exists iff window ends strictly before lagged_until"
+            );
+            if has_backlog {
+                let next = carve_window(w.until, now_epoch, carve_lag_secs, max_window_secs)
+                    .expect("remaining backlog must carve a consecutive next window");
+                assert!(
+                    next.since == w.until,
+                    "consecutive windows must leave no gap"
+                );
+                assert!(
+                    next.until > w.until,
+                    "consecutive backlog window must strictly advance"
+                );
+            }
+        }
+
+        kani::cover!(window.is_none());
+        kani::cover!(window.is_some_and(|w| !window_has_backlog(w, now_epoch, carve_lag_secs)));
+        kani::cover!(window.is_some_and(|w| window_has_backlog(w, now_epoch, carve_lag_secs)));
+    }
+
+    #[kani::proof]
+    fn follow_sleep_secs_drains_backlog_immediately_only_after_success() {
+        let interval_secs: u64 = kani::any();
+        let consecutive_failures: u32 = kani::any();
+        let backlog_remaining: bool = kani::any();
+        kani::assume(interval_secs >= 1 && interval_secs <= 3_600);
+
+        let sleep = follow_sleep_secs(interval_secs, consecutive_failures, backlog_remaining);
+        assert!(
+            (sleep == 0) == (consecutive_failures == 0 && backlog_remaining),
+            "zero sleep is permitted iff the last tick succeeded and backlog remains"
+        );
+        if consecutive_failures == 0 && !backlog_remaining {
+            assert!(
+                sleep == interval_secs,
+                "after a caught-up success, sleep must equal interval_secs"
+            );
+        } else if consecutive_failures > 0 {
+            assert!(
+                sleep == next_round_secs(interval_secs, consecutive_failures) && sleep >= 1,
+                "after a failure, sleep must use positive backoff"
+            );
+        }
+
+        kani::cover!(sleep == 0);
+        kani::cover!(consecutive_failures == 0 && !backlog_remaining);
+        kani::cover!(consecutive_failures > 0 && backlog_remaining);
+    }
+}

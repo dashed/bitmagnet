@@ -3111,6 +3111,10 @@ harness bitmagnet_search::best::proofs::in_doubt_window_isolates_exact_tie_windo
 harness bitmagnet_search::best::proofs::turn_orders_descending_and_ascending_and_is_its_own_inverse    4 covers
 harness bitmagnet_search::best::proofs::two_segment_compaction_matches_global_cutoff                   2 covers
 
+harness bitmagnet_search::follow::proofs::carve_window_leaves_no_gap_respects_lag_and_bounds_width          3 covers
+harness bitmagnet_search::follow::proofs::follow_sleep_secs_drains_backlog_immediately_only_after_success    3 covers
+harness bitmagnet_search::writer::proofs::failed_rollback_permanently_disables_writer                        3 covers
+
 harness bitmagnet_service::route::proofs::every_fallback_outcome_keeps_its_reason_and_never_hides_errors  3 covers
 harness bitmagnet_service::route::proofs::every_path_index_outcome_routes_without_hiding_errors           5 covers
 

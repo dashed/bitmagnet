@@ -56,6 +56,21 @@ enum State {
     Unwritable(TantivyError),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RollbackOutcome {
+    Recovered,
+    Failed,
+}
+
+/// Whether the writer stays writable after ending a failed or uncommitted transaction.
+/// Once disabled, the writer never becomes writable again until restart.
+const fn mode_after_end(was_writable: bool, rollback: RollbackOutcome) -> bool {
+    match (was_writable, rollback) {
+        (true, RollbackOutcome::Recovered) => true,
+        (true, RollbackOutcome::Failed) | (false, _) => false,
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct SharedWriter {
     state: Arc<Mutex<State>>,
@@ -148,6 +163,7 @@ impl Transaction<'_> {
             return cause;
         };
         let Err(rollback_error) = writer.rollback() else {
+            debug_assert!(mode_after_end(true, RollbackOutcome::Recovered));
             clean_up(writer);
             return cause;
         };
@@ -157,7 +173,10 @@ impl Transaction<'_> {
         ));
         error!(error = %fatal, "the index takes no more changes");
         *self.state = State::Unwritable(fatal.clone());
-        self.is_writable.store(false, Ordering::Release);
+        self.is_writable.store(
+            mode_after_end(true, RollbackOutcome::Failed),
+            Ordering::Release,
+        );
         fatal
     }
 }
@@ -538,5 +557,55 @@ mod tests {
         let refused = writer.commit(add).await.expect_err("no more changes");
         assert_eq!(refused.to_string(), fatal.to_string());
         assert_eq!(documents(&index), 0);
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn failed_rollback_permanently_disables_writer() {
+        let was_writable: bool = kani::any();
+        let rollback = if kani::any() {
+            RollbackOutcome::Recovered
+        } else {
+            RollbackOutcome::Failed
+        };
+        let next = mode_after_end(was_writable, rollback);
+
+        if !was_writable {
+            assert!(
+                !next,
+                "once unwritable, the writer must never become writable again"
+            );
+        }
+        if matches!(rollback, RollbackOutcome::Failed) {
+            assert!(
+                !next,
+                "a failed rollback must permanently disable the writer"
+            );
+        }
+        if was_writable && matches!(rollback, RollbackOutcome::Recovered) {
+            assert!(next, "a clean rollback must keep the writer writable");
+        }
+
+        // Two-step absorption: any follow-up rollback after a failure stays unwritable.
+        let second_rollback = if kani::any() {
+            RollbackOutcome::Recovered
+        } else {
+            RollbackOutcome::Failed
+        };
+        let after_second = mode_after_end(next, second_rollback);
+        if !next {
+            assert!(
+                !after_second,
+                "unwritable state must be absorbing across subsequent events"
+            );
+        }
+
+        kani::cover!(was_writable && next);
+        kani::cover!(was_writable && !next);
+        kani::cover!(!was_writable && !next);
     }
 }
