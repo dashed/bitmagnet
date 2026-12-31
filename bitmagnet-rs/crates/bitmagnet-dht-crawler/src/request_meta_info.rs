@@ -3,7 +3,7 @@
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -17,12 +17,12 @@ use prometheus::{HistogramOpts, HistogramVec};
 use tokio::time::{timeout_at, Instant};
 
 use crate::budget::DhtHeldInfo;
-use crate::lookup_end::{EndsLookup, Lookups};
+use crate::lookup_end::{EndsLookup, LookupStage, Lookups, Reported};
 use crate::refusals::MetadataCounts;
 use crate::search::Search;
 use crate::stage::{
     self, as_usize, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed, Handoff, Held,
-    NextQueue, Rest, Singles, Stage, StageStop,
+    NextQueue, Rest, Singles, StageStop,
 };
 use crate::{
     DhtMetaInfoRefusals, DhtMetaInfoRequest, DhtPersistTorrentInput, DhtPersistTorrentRequest,
@@ -47,7 +47,7 @@ pub(crate) type RequestMetaInfoCollaboratorError = Box<dyn Error + Send + Sync +
 
 /// Why a request gave no torrent that may be saved. The reason decides what becomes of the hash.
 #[derive(Debug)]
-pub struct DhtMetaInfoFailure {
+pub(crate) struct DhtMetaInfoFailure {
     reason: Reason,
     error: RequestMetaInfoCollaboratorError,
     asked: bool,
@@ -107,7 +107,7 @@ pub(crate) type DhtMetaInfoAnswer<'a> =
 
 /// Peer-wire metainfo requester used by the owned worker.
 #[async_trait]
-pub trait DhtMetaInfoRequester: Send + Sync {
+pub(crate) trait DhtMetaInfoRequester: Send + Sync {
     /// Waits until this peer may be asked, and gives the request that goes out then. Whoever
     /// has a limit waits for it here, so that the worker can tell this from the answer. If it
     /// would not be this peer's turn before `until`, the request fails at once.
@@ -140,14 +140,14 @@ pub trait DhtMetaInfoRequester: Send + Sync {
 
 /// Blocks a hash whose torrent we have seen and don't want.
 #[async_trait]
-pub trait DhtInfoHashBlocker: Send + Sync {
+pub(crate) trait DhtInfoHashBlocker: Send + Sync {
     /// The hash is blocked for good when this succeeds.
     async fn block(&self, info_hash: Id20) -> Result<(), RequestMetaInfoCollaboratorError>;
 }
 
 /// Concurrency bound for accepted metainfo-request work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DhtRequestMetaInfoWorkerConfig {
+pub(crate) struct DhtRequestMetaInfoWorkerConfig {
     pub max_inflight: NonZeroUsize,
 }
 
@@ -432,13 +432,12 @@ impl DhtRequestMetaInfoWorkerStatsHandle {
 /// ignored. Metainfo that may be saved is handed off with the original request identity.
 /// Output closure affects only that task.
 #[must_use = "the worker must be run to consume metainfo-request work"]
-pub struct DhtRequestMetaInfoWorker {
+pub(crate) struct DhtRequestMetaInfoWorker {
     input: DhtRequestMetaInfoReceiver,
     persist_torrent: DhtPersistTorrentInput,
     requester: Arc<dyn DhtMetaInfoRequester>,
     blocker: Arc<dyn DhtInfoHashBlocker>,
     search: Search,
-    lookups: Lookups,
     stats: DhtRequestMetaInfoWorkerStatsHandle,
 }
 
@@ -462,7 +461,8 @@ impl DhtRequestMetaInfoWorker {
         self.requester.is_rate_limited_for_test()
     }
 
-    pub fn new(
+    #[cfg(test)]
+    pub(crate) fn new(
         input: DhtRequestMetaInfoReceiver,
         persist_torrent: DhtPersistTorrentInput,
         requester: Arc<dyn DhtMetaInfoRequester>,
@@ -477,7 +477,7 @@ impl DhtRequestMetaInfoWorker {
         )
     }
 
-    pub fn with_config(
+    pub(crate) fn with_config(
         input: DhtRequestMetaInfoReceiver,
         persist_torrent: DhtPersistTorrentInput,
         requester: Arc<dyn DhtMetaInfoRequester>,
@@ -493,7 +493,6 @@ impl DhtRequestMetaInfoWorker {
                 requester,
                 blocker,
                 search: Search::without_end(),
-                lookups: Lookups::default(),
                 stats: stats.clone(),
             },
             stats,
@@ -507,8 +506,34 @@ impl DhtRequestMetaInfoWorker {
     }
 
     /// `lookups` hears how each lookup ends that ends here.
-    pub(crate) fn telling(mut self, lookups: Lookups) -> Self {
-        self.lookups = lookups;
+    ///
+    /// In production a `DhtRequestMetaInfoWorker` must be paired with [`Lookups`] before it can run.
+    pub(crate) fn telling(self, lookups: Lookups) -> DhtRequestMetaInfoWorkerWithLookups {
+        DhtRequestMetaInfoWorkerWithLookups {
+            worker: self,
+            lookups,
+        }
+    }
+
+    /// Run until route EOF or caller shutdown (unit tests without a shared [`Lookups`] table).
+    #[cfg(test)]
+    pub(crate) async fn run(self, shutdown: StageStop) -> DhtRequestMetaInfoWorkerExit {
+        self.telling(Lookups::ignored()).run(shutdown).await
+    }
+}
+
+/// A [`DhtRequestMetaInfoWorker`] bound to the crawler's shared [`Lookups`] table.
+#[must_use = "the worker must be run to consume metainfo-request work"]
+pub(crate) struct DhtRequestMetaInfoWorkerWithLookups {
+    worker: DhtRequestMetaInfoWorker,
+    lookups: Lookups,
+}
+
+impl DhtRequestMetaInfoWorkerWithLookups {
+    /// Asks peers only as long as `search` lasts.
+    #[cfg(test)]
+    pub(crate) fn searching(mut self, search: Search) -> Self {
+        self.worker = self.worker.searching(search);
         self
     }
 
@@ -517,18 +542,20 @@ impl DhtRequestMetaInfoWorker {
     /// The input is not polled at capacity. EOF joins all accepted tasks.
     /// Shutdown closes and drains input, aborts and joins every task, then
     /// resumes the first child panic if one was observed.
-    pub async fn run(mut self, shutdown: StageStop) -> DhtRequestMetaInfoWorkerExit {
-        let stage = MetaInfoStage {
-            persist_torrent: NextQueue::new(self.persist_torrent.clone()),
-            requester: Arc::clone(&self.requester),
-            blocker: Arc::clone(&self.blocker),
-            search: self.search.clone(),
-            lookups: self.lookups.clone(),
-            peers: Arc::clone(&self.stats.peers),
-        };
-        let books = &self.stats.items;
-        let ended = stage::run(stage, &mut self.input, Singles, books, shutdown).await;
-        let (items, peers) = (books.counts(), &self.stats.peers);
+    pub(crate) async fn run(mut self, shutdown: StageStop) -> DhtRequestMetaInfoWorkerExit {
+        let stage = Reported::new(
+            MetaInfoStage {
+                persist_torrent: NextQueue::new(self.worker.persist_torrent.clone()),
+                requester: Arc::clone(&self.worker.requester),
+                blocker: Arc::clone(&self.worker.blocker),
+                search: self.worker.search.clone(),
+                peers: Arc::clone(&self.worker.stats.peers),
+            },
+            self.lookups,
+        );
+        let books = &self.worker.stats.items;
+        let ended = stage::run(stage, &mut self.worker.input, Singles, books, shutdown).await;
+        let (items, peers) = (books.counts(), &self.worker.stats.peers);
         match ended {
             Ended::Done => DhtRequestMetaInfoWorkerExit::InputClosed,
             Ended::TimeIsUp => DhtRequestMetaInfoWorkerExit::Shutdown {
@@ -549,7 +576,6 @@ struct MetaInfoStage {
     requester: Arc<dyn DhtMetaInfoRequester>,
     blocker: Arc<dyn DhtInfoHashBlocker>,
     search: Search,
-    lookups: Lookups,
     peers: Arc<PeerCounts>,
 }
 
@@ -569,7 +595,11 @@ impl EndsLookup for Why {
 }
 
 impl MetaInfoStage {
-    async fn look_up(&self, request: DhtMetaInfoRequest, held: &mut Held<Self>) -> Rest<Why> {
+    async fn look_up_hash(
+        &self,
+        request: DhtMetaInfoRequest,
+        held: &mut Held<Reported<Self>>,
+    ) -> Rest<Why> {
         self.peers.peers.add(request.peers.len());
         if request.peers.is_empty() {
             Questions::default().record(&self.peers.asked, false);
@@ -620,17 +650,18 @@ impl MetaInfoStage {
     }
 }
 
-impl Stage for MetaInfoStage {
+impl LookupStage for MetaInfoStage {
     type At = queue::RequestMetaInfo;
     type Input = DhtMetaInfoRequest;
     type Found = DhtPersistTorrentRequest;
     type Reason = Why;
 
-    async fn work(&self, request: Self::Input, held: &mut Held<Self>) -> Rest<Why> {
-        let (info_hash, sender) = (request.info_hash, request.source_node_addr.ip());
-        let rest = self.look_up(request, held).await;
-        self.lookups.ended(info_hash, sender, &rest);
-        rest
+    fn hash_and_sender(request: &Self::Input) -> (Id20, IpAddr) {
+        (request.info_hash, request.source_node_addr.ip())
+    }
+
+    async fn look_up(&self, request: Self::Input, held: &mut Held<Reported<Self>>) -> Rest<Why> {
+        self.look_up_hash(request, held).await
     }
 
     async fn hand_on(&self, torrent: Self::Found, send: Handoff<'_, Self::At>) -> Handed<Self::At> {
@@ -669,7 +700,7 @@ struct Attempts<'a> {
     questions: Questions,
     is_running: bool,
     counts: &'a PeerCounts,
-    held: &'a mut Held<MetaInfoStage>,
+    held: &'a mut Held<Reported<MetaInfoStage>>,
 }
 
 impl RequestMetaInfoAttemptObserver for Attempts<'_> {
