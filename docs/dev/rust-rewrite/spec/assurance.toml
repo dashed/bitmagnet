@@ -1801,16 +1801,23 @@ promise = "Splitting, a retry, a crash or a lost reply never loses a torrent of 
 owner = ["bitmagnet-rs/crates/bitmagnet-processor/src/worker.rs"]
 spec = ["docs/dev/rust-rewrite/spec/sole_settlement.spock", "docs/dev/rust-rewrite/spec/lost_replies.spock"]
 programs = ["bitmagnet-processor"]
-levels = [1, 2, 3]
-evidence = ["model sole_settlement::*", "model lost_replies::*", "driver lost_replies::*", "trace sole_settlement/*", "test worker_pg::committed_effects::*"]
-bounds = "Three torrents, two crashes or three faults."
-missing = "A rule for any number of faults. What becomes of each torrent is decided and proven apart, see `job-plan`. That the worker tells the plan what the database has done is only tried."
-change = "Done: the worker asks `bitmagnet-job-plan`, and has no other way to call a job done."
-technique = "`spock prove` for every size."
-accept = "The model keeps its rules at every size, and the drivers and recorded runs keep to the model."
+levels = [1, 2, 3, 5]
+evidence = ["model sole_settlement::*", "model lost_replies::*", "driver lost_replies::*", "trace sole_settlement/*", "test worker_pg::committed_effects::*", "harness bitmagnet_processor::worker::proofs::*"]
+planted = ["kani_controls.py"]
+controls = "Five Kani controls in `kani_controls.py` (`WORKER_STOP`) mutate `plan_stop`, `AbstainReason::lasts`, and `commit_stop` in `worker.rs`; all five are refuted for the predicted assertion."
+bounds = "Spock models check up to three torrents and two crashes or three faults. Kani proves `plan_stop` and `AbstainReason::lasts` over all combinations of error flags, reasons, and consumers, and proves `commit_stop` and `plan_stop` composed with `Job::stopped` for 1-2 torrents."
+state = "Kani proves the worker's stop/abstention classification (`plan_stop`, `AbstainReason::lasts`, `commit_stop`) preserves unknown commits, retries transient/cancelled sole jobs, never permanently excludes non-resolver reasons, and accounts for every torrent via `Job::stopped` (whose unbounded plan rules are proven in Lean under `job-plan`)."
+missing = "Async PostgreSQL reads/writes and connection failures in `worker.rs` remain verified by `driver lost_replies::*`, `trace sole_settlement/*`, and `worker_pg::committed_effects::*`."
+change = "Done: the worker asks `bitmagnet-job-plan`, and Kani proves its stop/abstention classification and unknown-commit handling."
+technique = "Zero-stub Kani proofs and controls on `worker.rs` stop/abstention classification composed with `bitmagnet-job-plan`."
+accept = "The worker's stop/abstention mapping and unknown-commit handling are proven, and drivers and recorded runs keep to the model."
 priority = "P1"
 target = 5
 needs = ["[#34](https://github.com/dashed/bitmagnet/issues/34)", "[#52](https://github.com/dashed/bitmagnet/issues/52)"]
+[guarantee.states]
+"harness bitmagnet_processor::worker::proofs::plan_stop_never_refuses_transient_or_sole_cancellation" = "Transient plan errors and sole-worker cancellations always retry, resolver failures abstain as NotNow, and per-torrent refusals keep their torrent list."
+"harness bitmagnet_processor::worker::proofs::abstain_reason_lasts_only_for_sole_resolver" = "Only a sole worker's resolver failure permanently excludes a job; no transient, payload, filter, or limit reason ever does."
+"harness bitmagnet_processor::worker::proofs::unknown_commit_and_worker_stops_never_lose_torrents" = "An unknown commit always retries every torrent in the parent job, and no stopped job ever marks a torrent saved, deleted, or gone."
 
 [[guarantee]]
 id = "job-plan"

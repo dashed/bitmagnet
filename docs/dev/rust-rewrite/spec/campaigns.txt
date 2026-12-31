@@ -3118,6 +3118,10 @@ harness bitmagnet_search::writer::proofs::failed_rollback_permanently_disables_w
 harness bitmagnet_service::route::proofs::every_fallback_outcome_keeps_its_reason_and_never_hides_errors  3 covers
 harness bitmagnet_service::route::proofs::every_path_index_outcome_routes_without_hiding_errors           5 covers
 
+harness bitmagnet_processor::worker::proofs::abstain_reason_lasts_only_for_sole_resolver                 3 covers
+harness bitmagnet_processor::worker::proofs::plan_stop_never_refuses_transient_or_sole_cancellation      5 covers
+harness bitmagnet_processor::worker::proofs::unknown_commit_and_worker_stops_never_lose_torrents         4 covers
+
 # In webui-react-client.yml.
 [drive-webui]
 
