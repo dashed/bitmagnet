@@ -452,6 +452,10 @@ fn every_cli_field_has_an_explicit_go_compatible_environment_name() {
                 "DHT_SERVER_QUERY_TIMEOUT".to_owned()
             ),
             (
+                "get_peers_more_nodes".to_owned(),
+                "DHT_CRAWLER_GET_PEERS_MORE_NODES".to_owned()
+            ),
+            (
                 "get_peers_places".to_owned(),
                 "DHT_CRAWLER_GET_PEERS_PLACES".to_owned()
             ),
@@ -582,6 +586,26 @@ fn supported_downstream_nondefaults_project_to_every_consuming_policy() {
             "the trait and method projections must be identical"
         );
     }
+}
+
+#[test]
+fn the_number_of_closer_nodes_reaches_the_lookup_and_is_seven_at_most() {
+    let flag = "--dht-crawler-get-peers-more-nodes";
+    for (args, nodes) in [
+        (vec![], 0),
+        (vec![flag, "0"], 0),
+        (vec![flag, "3"], 3),
+        (vec![flag, "7"], 7),
+        (vec![flag, "8"], 7),
+        (vec![flag, "18446744073709551615"], 7),
+    ] {
+        let args = [supported_args(), args].concat();
+        let config = parse_without_environment(&args);
+        let downstream = config.downstream_config().expect("it is supported");
+        assert_eq!(downstream.get_peers_more_nodes.get(), nodes, "{args:?}");
+    }
+    let negative = [supported_args(), vec![flag, "-1"]].concat();
+    assert!(try_parse_without_environment(&negative).is_err());
 }
 
 #[test]

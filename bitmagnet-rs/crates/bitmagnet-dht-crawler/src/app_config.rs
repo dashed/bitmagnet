@@ -9,6 +9,7 @@ use bitmagnet_dht::{
 };
 use clap::{Parser, ValueEnum};
 
+use crate::closer_nodes::DhtGetPeersMoreNodes;
 use crate::stage_places::StagePlaces;
 use crate::{
     DhtCrawlerDownstreamConfig, DhtCrawlerDownstreamConfigError, DhtCrawlerDownstreamLaneConfig,
@@ -341,6 +342,15 @@ pub struct DhtCrawlerAppConfig {
     )]
     scaling_factor: usize,
 
+    /// How many other nodes are asked at most for the peers of a hash, if the node that
+    /// named it has none. More than 7 is 7.
+    #[arg(
+        long = "dht-crawler-get-peers-more-nodes",
+        env = "DHT_CRAWLER_GET_PEERS_MORE_NODES",
+        default_value_t = 0
+    )]
+    get_peers_more_nodes: usize,
+
     /// How many pieces of work three stages of the crawler have in hand at once, all
     /// together: asking nodes for hashes, looking up peers, and fetching metadata. It is
     /// divided between them. Without it, each stage gets what the scaling factor says, or
@@ -518,6 +528,7 @@ impl DhtCrawlerAppConfig {
                 route_capacity: ten_scaling,
                 worker_max_inflight: places.get_peers,
             },
+            get_peers_more_nodes: DhtGetPeersMoreNodes::new(self.get_peers_more_nodes),
             scrape_lane: DhtCrawlerDownstreamLaneConfig {
                 route_capacity: ten_scaling,
                 worker_max_inflight: twenty_scaling,

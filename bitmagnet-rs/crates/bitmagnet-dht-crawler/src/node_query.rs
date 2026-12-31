@@ -1,4 +1,5 @@
-//! Asking the DHT node that named a hash, which get-peers and scrape both do.
+//! Asking the DHT node that named a hash, which get-peers and scrape both do. Get-peers can go on
+//! with nodes that are closer to the hash.
 //!
 //! The routing table is told whether the node answered, unless the node was not asked. An answer also names other
 //! nodes. They go back to the crawler's maintenance, which finds more hashes there.
@@ -20,13 +21,16 @@ use bitmagnet_dht::{
 use bitmagnet_node_answers::{
     learns, Answer, Asked, Becomes, Found, Learns, Question as AnswerQuestion,
 };
-use tokio::time::{sleep_until, Instant};
+use tokio::time::{sleep_until, timeout, Instant};
 
 use crate::search::Search;
 use crate::stage::{Counter, Held, Rest, Stage};
 
 /// How long the nodes of one answer wait for room.
 pub(crate) const WAY_BACK_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long a lookup waits for one of the closer nodes, with its turn at the address.
+pub(crate) const CLOSER_NODE_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(crate) type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
@@ -35,6 +39,22 @@ pub(crate) type Question<A> = Box<dyn Fn(SocketAddr, InfoHash) -> Turn<A> + Send
 
 /// Waits until the crawler may ask this address again, and gives the future that asks.
 pub(crate) type Turn<A> = BoxFuture<Result<BoxFuture<Option<A>>, DhtAddressBusy>>;
+
+/// What became of the questions to closer nodes.
+///
+/// ```text
+/// started = succeeded + failed + not_sent + stopped, and those that wait or whose task was dropped
+/// ```
+#[derive(Default)]
+pub(crate) struct CloserQueryCounts {
+    pub(crate) started: Counter,
+    pub(crate) succeeded: Counter,
+    pub(crate) failed: Counter,
+    /// Not asked, because too many waited already or its turn did not come in time.
+    pub(crate) not_sent: Counter,
+    /// Not asked, or not heard out, because the crawler stopped.
+    pub(crate) stopped: Counter,
+}
 
 /// What became of the questions, and of the nodes that the answers named.
 ///
@@ -51,6 +71,8 @@ pub(crate) struct NodeQueryCounts {
     pub(crate) not_sent: Counter,
     /// Not asked, or not heard out, because the crawler stopped.
     pub(crate) stopped: Counter,
+    /// Questions to nodes that are closer to the hash.
+    pub(crate) closer: CloserQueryCounts,
     pub(crate) put_node_commands: Counter,
     pub(crate) drop_addr_commands: Counter,
     pub(crate) nodes: Counter,
@@ -63,6 +85,12 @@ pub(crate) struct NodeQueryCounts {
 /// The name of a responding node is distinct from the hash it was asked about.
 #[derive(Clone, Copy)]
 pub(crate) struct Respondent(NodeId);
+
+impl Respondent {
+    pub(crate) const fn id(self) -> NodeId {
+        self.0
+    }
+}
 
 /// The stage gets the same outcome that determined the table command.
 pub(crate) struct Reply<T> {
@@ -167,11 +195,94 @@ impl<From: GivesNodesBack, A> NodeQuery<From, A> {
         Reply { question, asked }
     }
 
+    /// Asks a node that another one has named. It has [`CLOSER_NODE_TIMEOUT`], and its turn is a
+    /// part of that. If it is silent for so short a time, that says little about it, so it stays
+    /// in the table.
+    pub(crate) async fn ask_closer<S: Stage<At = From>, T>(
+        &self,
+        addr: SocketAddr,
+        info_hash: InfoHash,
+        held: &mut Held<S>,
+        split: impl FnOnce(A) -> (NodeId, Vec<RoutingNode>, T),
+    ) -> Reply<T> {
+        self.counts.closer.started.one();
+        let its_turn = (self.question)(addr, info_hash);
+        let answer = async {
+            let mut is_sent = false;
+            let outcome = timeout(CLOSER_NODE_TIMEOUT, async {
+                let query = held.wait_its_turn(its_turn).await.ok()?;
+                is_sent = true;
+                query.await
+            })
+            .await;
+            match outcome {
+                Ok(Some(answer)) => DhtAsked::Answer(answer),
+                Ok(None) | Err(_) if is_sent => DhtAsked::NoAnswer(()),
+                Ok(None) | Err(_) => DhtAsked::NotSent,
+            }
+        };
+        let asked = match self.search.ask(answer).await {
+            Some(DhtAsked::Answer(answer)) => {
+                self.counts.closer.succeeded.one();
+                let (id, nodes, knows) = split(answer);
+                Asked::Answer(Answer {
+                    id: Respondent(id),
+                    nodes,
+                    knows,
+                })
+            }
+            Some(DhtAsked::NoAnswer(())) => {
+                self.counts.closer.failed.one();
+                Asked::NoAnswer
+            }
+            Some(DhtAsked::NotSent) => {
+                self.counts.closer.not_sent.one();
+                Asked::NotSent
+            }
+            None => {
+                self.counts.closer.stopped.one();
+                Asked::Stopped
+            }
+        };
+        if let Learns::Answers {
+            id: Respondent(id),
+            node,
+        } = learns(addr, &asked)
+        {
+            self.tell_table(KTableCommand::PutNode {
+                node: RoutingNode { id, addr: node },
+                options: vec![KTableNodeOption::Responded],
+            });
+            self.counts.put_node_commands.one();
+        }
+        Reply {
+            question: AnswerQuestion {
+                hash: info_hash,
+                node: addr,
+            },
+            asked,
+        }
+    }
+
     pub(crate) fn tell_table(&self, command: KTableCommand) {
         self.table.batch_command(std::slice::from_ref(&command));
         if let Some(told_table) = &self.probes.told_table {
             told_table(&command);
         }
+    }
+
+    /// Holds the nodes that an answer has named under a single [`NodesLeft`] guard. Nodes of
+    /// later closer-node answers can join them before [`Self::send_collected`].
+    pub(crate) fn collect(&self, nodes: Vec<RoutingNode>) -> CollectedNodes<'_> {
+        let mut collected = CollectedNodes {
+            nodes: Vec::new(),
+            left: NodesLeft {
+                count: 0,
+                counts: &self.counts,
+            },
+        };
+        collected.add(nodes);
+        collected
     }
 
     /// Sends the nodes of an answer back to the maintenance. That is the last thing that a
@@ -181,15 +292,20 @@ impl<From: GivesNodesBack, A> NodeQuery<From, A> {
         nodes: Vec<RoutingNode>,
         held: &mut Held<S>,
     ) {
-        self.counts.nodes.add(nodes.len());
+        self.send_collected(self.collect(nodes), held).await;
+    }
+
+    /// Sends all collected nodes back to the maintenance under one shared deadline.
+    pub(crate) async fn send_collected<S: Stage<At = From>>(
+        &self,
+        collected: CollectedNodes<'_>,
+        held: &mut Held<S>,
+    ) {
+        let CollectedNodes { nodes, mut left } = collected;
         if nodes.is_empty() {
             return;
         }
         held.only_hands_on();
-        let mut left = NodesLeft {
-            count: nodes.len(),
-            counts: &self.counts,
-        };
         let deadline = match &self.probes.way_back_deadline {
             Some(deadline) => deadline(),
             None => Instant::now() + WAY_BACK_TIMEOUT,
@@ -213,6 +329,20 @@ impl<From: GivesNodesBack, A> NodeQuery<From, A> {
     }
 }
 
+/// Nodes collected across answers of one lookup, accounted by one [`NodesLeft`] guard so that
+/// cancellation at any point charges every unqueued node once.
+pub(crate) struct CollectedNodes<'a> {
+    nodes: Vec<RoutingNode>,
+    left: NodesLeft<'a>,
+}
+
+impl CollectedNodes<'_> {
+    pub(crate) fn add(&mut self, nodes: Vec<RoutingNode>) {
+        self.left.add(nodes.len());
+        self.nodes.extend(nodes);
+    }
+}
+
 /// Nodes that have not found room yet. They are counted when this is dropped.
 struct NodesLeft<'a> {
     count: usize,
@@ -220,6 +350,11 @@ struct NodesLeft<'a> {
 }
 
 impl NodesLeft<'_> {
+    fn add(&mut self, count: usize) {
+        self.counts.nodes.add(count);
+        self.count += count;
+    }
+
     /// An accepted node leaves at most a shorter suffix. A refusal includes the
     /// attempted node and leaves nothing for the task's drop handler.
     fn offered(mut self, result: WentBack) -> Option<Self> {
