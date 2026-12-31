@@ -54,6 +54,34 @@ describe("parseTimeFrame", () => {
     }
   });
 
+  it("should handle month-end dates without rollover for this month and last month", () => {
+    jasmine.clock().install();
+    try {
+      jasmine.clock().mockDate(new Date(2026, 11, 31, 12, 0, 0));
+      const lastMonthDec = parseTimeFrame("last month");
+      expect(lastMonthDec.startDate.getFullYear()).toBe(2026);
+      expect(lastMonthDec.startDate.getMonth()).toBe(10);
+      expect(lastMonthDec.startDate.getDate()).toBe(1);
+      expect(lastMonthDec.endDate.getFullYear()).toBe(2026);
+      expect(lastMonthDec.endDate.getMonth()).toBe(10);
+      expect(lastMonthDec.endDate.getDate()).toBe(30);
+
+      jasmine.clock().mockDate(new Date(2026, 2, 31, 12, 0, 0));
+      const thisMonthMar = parseTimeFrame("this month");
+      expect(thisMonthMar.startDate.getMonth()).toBe(2);
+      expect(thisMonthMar.startDate.getDate()).toBe(1);
+      expect(thisMonthMar.endDate.getMonth()).toBe(2);
+      expect(thisMonthMar.endDate.getDate()).toBe(31);
+      const lastMonthMar = parseTimeFrame("last month");
+      expect(lastMonthMar.startDate.getMonth()).toBe(1);
+      expect(lastMonthMar.startDate.getDate()).toBe(1);
+      expect(lastMonthMar.endDate.getMonth()).toBe(1);
+      expect(lastMonthMar.endDate.getDate()).toBe(28);
+    } finally {
+      jasmine.clock().uninstall();
+    }
+  });
+
   it("should parse date ranges", () => {
     const result = parseTimeFrame("2023-01-01 to 2023-01-31");
     expect(result.isValid).toBeTrue();
