@@ -985,7 +985,7 @@ mod tests {
             };
             input.send(request).await.unwrap();
             drop(input);
-            worker.run(pending()).await;
+            worker.run(crate::stage::test_stage_stop(pending())).await;
 
             let stats = stats.snapshot();
             assert_eq!(stats.request_attempts_started, asked as u64, "{expected}");

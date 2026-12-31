@@ -286,7 +286,7 @@ async fn each_batch_matches_all_twenty_bytes_of_a_hash() {
         drop(input);
 
         assert_eq!(
-            worker.run(pending()).await,
+            worker.run(crate::stage::test_stage_stop(pending())).await,
             DhtInfoHashTriageWorkerExit::InputClosed
         );
         assert_eq!(

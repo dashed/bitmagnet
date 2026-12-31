@@ -5,7 +5,6 @@
 //! under their other hash too. The queue, the batches and the stop are the business of
 //! [`crate::stage`], and what the writer answers that of [`crate::batch_write`].
 
-use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,7 +26,7 @@ use crate::questions::{DhtLookupError, Questions};
 use crate::routes::{DhtPersistTorrentReceiver, DhtPersistTorrentRequest};
 use crate::stage::{
     self, as_usize, reasons, Batch, Batches, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed,
-    Handoff, Held, NextQueue, Rest, Stage,
+    Handoff, Held, NextQueue, Rest, Stage, StageStop,
 };
 
 /// Maximum raw requests in one production torrent-persistence batch.
@@ -355,10 +354,7 @@ impl DhtPersistTorrentWorker {
     }
 
     /// Saves torrents until nobody can send any more, or until `time_is_up`.
-    pub async fn run<F>(mut self, time_is_up: F) -> DhtPersistTorrentWorkerExit
-    where
-        F: Future<Output = ()>,
-    {
+    pub async fn run(mut self, time_is_up: StageStop) -> DhtPersistTorrentWorkerExit {
         let batches = Batches {
             within: self.config.batch_interval,
             early: self.early,
@@ -719,9 +715,9 @@ mod tests {
             config,
         );
         let (time, is_up) = oneshot::channel::<()>();
-        let worker = tokio::spawn(worker.run(async {
+        let worker = tokio::spawn(worker.run(crate::stage::test_stage_stop(async move {
             let _ = is_up.await;
-        }));
+        })));
         // This only waits until nothing else has anything to do.
         tokio::time::sleep(HOUR).await;
         let not_saving_for = stats.snapshot().not_saving_for;
@@ -798,7 +794,7 @@ mod tests {
                 ..DhtPersistTorrentWorkerConfig::default()
             },
         );
-        worker.run(pending()).await;
+        worker.run(crate::stage::test_stage_stop(pending())).await;
         assert_eq!(stats.snapshot().writer_rejections, 3);
         // The first batch has two torrents. It is refused, and then each of its halves. All of it stays until
         // the last answer.
@@ -1534,11 +1530,11 @@ mod tests {
                 ..DhtPersistTorrentWorkerConfig::default()
             },
         );
-        let exit = worker.run(async {
+        let exit = worker.run(crate::stage::test_stage_stop(async move {
             while stats.snapshot().writer_busy == 0 {
                 tokio::task::yield_now().await;
             }
-        });
+        }));
         assert_eq!(
             exit.await,
             DhtPersistTorrentWorkerExit::Shutdown {
