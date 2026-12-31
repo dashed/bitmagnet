@@ -19,7 +19,7 @@ from verified import WORKFLOWS, git, judge, judge_head, judge_line, names, neede
 
 COMMIT, OTHER = "a" * 40, "b" * 40
 CHECKS, RUST = WORKFLOWS + "checks.yml", WORKFLOWS + "rust.yml"
-PUBLISH = "publish digest-authoritative GraphQL API image"
+PUBLISH = "publish digest-authoritative images"
 
 
 class World:
