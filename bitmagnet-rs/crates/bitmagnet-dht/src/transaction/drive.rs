@@ -18,7 +18,7 @@ use tokio::runtime::Runtime;
 use tokio::time::Instant;
 
 use super::*;
-use crate::Id20;
+use crate::NodeId;
 
 const TICK: Duration = Duration::from_secs(1);
 const IDS: [(&str, [u8; 2]); 2] = [("one", [0, 0]), ("two", [0, 1])];
@@ -98,7 +98,7 @@ fn name_of(id: TransactionId) -> &'static str {
 
 fn arguments() -> MessageArgs {
     MessageArgs {
-        id: Id20::from_slice(&[b'l'; 20]).unwrap(),
+        id: NodeId::from_slice(&[b'l'; 20]).unwrap(),
         info_hash: None,
         target: None,
         token: ByteString::default(),
@@ -127,7 +127,7 @@ fn message(id: TransactionId, what: &str, number: usize) -> KrpcMessage {
         "Reply" => KrpcMessage {
             message_type: ByteString::new(b"r"),
             response: Some(MessageReturn {
-                id: Id20::from_slice(&[b'n'; 20]).unwrap(),
+                id: NodeId::from_slice(&[b'n'; 20]).unwrap(),
                 nodes: None,
                 nodes6: None,
                 token: Some(ByteString::new(number.to_string())),

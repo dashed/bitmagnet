@@ -7,7 +7,7 @@ use std::sync::Arc;
 use bitmagnet_dht::queue::{
     queue, PersistSource, PersistTorrent, QueueInput, QueueReceiver, RequestMetaInfo,
 };
-use bitmagnet_dht::{Id20, ScrapeBloomFilter};
+use bitmagnet_dht::{InfoHash, ScrapeBloomFilter};
 
 use crate::budget::DhtHeldInfo;
 
@@ -23,7 +23,7 @@ pub(crate) const DHT_PERSIST_SOURCE_ROUTE_CAPACITY: usize = 1_000;
 /// A hash, the DHT node that named it, and the peers to ask one after the other.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DhtMetaInfoRequest {
-    pub info_hash: Id20,
+    pub info_hash: InfoHash,
     pub source_node_addr: SocketAddr,
     pub peers: Vec<SocketAddr>,
 }
@@ -31,7 +31,7 @@ pub(crate) struct DhtMetaInfoRequest {
 /// A hash, the DHT node that named it, and metadata that belongs to the hash.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DhtPersistTorrentRequest {
-    pub info_hash: Id20,
+    pub info_hash: InfoHash,
     pub source_node_addr: SocketAddr,
     pub meta_info: Arc<DhtHeldInfo>,
 }
@@ -40,7 +40,7 @@ pub struct DhtPersistTorrentRequest {
 /// number of leechers later.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DhtPersistSourceRequest {
-    pub info_hash: Id20,
+    pub info_hash: InfoHash,
     pub source_node_addr: SocketAddr,
     pub seeders_bloom: ScrapeBloomFilter,
     pub peers_bloom: ScrapeBloomFilter,

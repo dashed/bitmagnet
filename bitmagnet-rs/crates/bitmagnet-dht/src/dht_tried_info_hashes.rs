@@ -18,7 +18,7 @@ use bitmagnet_hash_rest::{ended, group_of, known, Entry, Group, Key, Known};
 use tokio::time::Instant;
 
 use crate::dht_info_hash_deduper::DhtInfoHashDeduper;
-use crate::Id20;
+use crate::InfoHash;
 
 /// How a lookup ends, and which hashes rest.
 pub use bitmagnet_hash_rest::{End as DhtLookupEnd, Which as DhtWhichHashesRest};
@@ -81,7 +81,7 @@ impl DhtTriedInfoHashes {
     /// Whether a hash named by the node at `sender` passes this stage.
     /// The later persistent block filter and lookup still decide how triage routes it.
     #[must_use]
-    pub fn goes_on(&self, info_hash: Id20, sender: IpAddr) -> bool {
+    pub fn goes_on(&self, info_hash: InfoHash, sender: IpAddr) -> bool {
         // Also for a hash that rests: this filter forgets faster, the more is added to it, and
         // the others should be treated as if there were no rests.
         let is_known = self.lately.test_and_add(info_hash);
@@ -108,7 +108,7 @@ impl DhtTriedInfoHashes {
 
     /// A lookup of this hash has ended, which the node at `sender` had named. It isn't for a
     /// lookup that ends only because the crawler stops, or for a hash that nobody was asked for.
-    pub fn ended(&self, info_hash: Id20, sender: IpAddr, end: DhtLookupEnd) {
+    pub fn ended(&self, info_hash: InfoHash, sender: IpAddr, end: DhtLookupEnd) {
         let Some(resting) = &self.resting else {
             if end == DhtLookupEnd::NoRoom {
                 self.lately.take_again(info_hash);
@@ -134,7 +134,7 @@ impl DhtTriedInfoHashes {
     }
 
     /// Nobody was asked for this hash, so the bloom filter forgets it without counting a failure.
-    pub fn not_asked(&self, info_hash: Id20, sender: IpAddr) {
+    pub fn not_asked(&self, info_hash: InfoHash, sender: IpAddr) {
         let Some(resting) = &self.resting else {
             self.lately.take_again(info_hash);
             return;
@@ -162,7 +162,7 @@ impl DhtTriedInfoHashes {
 }
 
 impl Resting {
-    fn key(&self, info_hash: Id20, sender: IpAddr) -> Key {
+    fn key(&self, info_hash: InfoHash, sender: IpAddr) -> Key {
         let hash = info_hash.as_bytes();
         let group = group_of(self.which, hash);
         let mark = match group {

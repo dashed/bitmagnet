@@ -4,7 +4,7 @@
 use crate::persist_source::Why as Source;
 use crate::persist_torrent_worker::Why as Torrent;
 
-use super::{Answer, Ended, Id20, InDoubt, Problem, SaveError, WriteCounts};
+use super::{Answer, Ended, InDoubt, InfoHash, Problem, SaveError, WriteCounts};
 
 /// A nonempty allocation identifies the error returned to the retry policy.
 #[derive(Debug, thiserror::Error)]
@@ -22,7 +22,7 @@ fn only_items_still_in_doubt_keep_the_group_unsure() {
     let address = std::ptr::from_ref(&*cause);
     let omitted = kani::any::<bool>();
     let result = match reply {
-        0 if omitted => Ok(vec![Id20::from([1; 20]), Id20::from([2; 20])]),
+        0 if omitted => Ok(vec![InfoHash::from([1; 20]), InfoHash::from([2; 20])]),
         0 => Ok(Vec::new()),
         1 => Err(SaveError::Busy(cause)),
         2 => Err(SaveError::Rejected(cause)),
@@ -33,7 +33,7 @@ fn only_items_still_in_doubt_keep_the_group_unsure() {
     let kind = result.as_ref().err().map(std::mem::discriminant);
     // A failure leaves even a previous list intact. Check the allocation and
     // an arbitrary byte of each possible key, including their order.
-    let mut left_out = vec![Id20::ZERO];
+    let mut left_out = vec![InfoHash::ZERO];
     let expected = result.as_ref().unwrap_or(&left_out);
     let list = (expected.as_ptr(), expected.len());
     let mut mark = None;

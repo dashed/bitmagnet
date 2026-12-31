@@ -6,7 +6,7 @@ use bendy::value::Value;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::compact::{
-    encode_nodes, encode_samples, CompactAddr, CompactCodecError, CompactNode, Id20,
+    encode_nodes, encode_samples, CompactAddr, CompactCodecError, CompactNode, InfoHash, NodeId,
 };
 use crate::scrape::ScrapeBloomFilter;
 
@@ -63,11 +63,11 @@ impl<'de> Deserialize<'de> for ByteString {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageArgs {
-    pub id: Id20,
+    pub id: NodeId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub info_hash: Option<Id20>,
+    pub info_hash: Option<InfoHash>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<Id20>,
+    pub target: Option<NodeId>,
     /// Go's non-pointer string cannot distinguish omission from empty.
     #[serde(default, skip_serializing_if = "ByteString::is_empty")]
     pub token: ByteString,
@@ -89,7 +89,7 @@ pub struct MessageArgs {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageReturn {
-    pub id: Id20,
+    pub id: NodeId,
     /// Go's slice `omitempty` distinguishes nil from non-nil empty when encoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nodes: Option<Vec<CompactNode>>,
@@ -108,7 +108,7 @@ pub struct MessageReturn {
     pub num: Option<i64>,
     /// Pointer in Go: `Some(empty)` advertises BEP-51 support.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub samples: Option<Vec<Id20>>,
+    pub samples: Option<Vec<InfoHash>>,
     /// BEP-33 seeder filter (`BFsd` on the wire); pointer presence is retained.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seeders_bloom: Option<ScrapeBloomFilter>,
@@ -194,10 +194,10 @@ impl KrpcMessage {
 fn encode_args(args: &MessageArgs) -> OwnedValue {
     let mut dict = OwnedDict::new();
     insert_bytes(&mut dict, b"id", args.id.as_bytes());
-    if let Some(value) = args.info_hash.filter(|value| *value != Id20::ZERO) {
+    if let Some(value) = args.info_hash.filter(|value| *value != InfoHash::ZERO) {
         insert_bytes(&mut dict, b"info_hash", value.as_bytes());
     }
-    if let Some(value) = args.target.filter(|value| *value != Id20::ZERO) {
+    if let Some(value) = args.target.filter(|value| *value != NodeId::ZERO) {
         insert_bytes(&mut dict, b"target", value.as_bytes());
     }
     if !args.token.is_empty() {

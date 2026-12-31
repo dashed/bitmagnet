@@ -155,7 +155,7 @@ retry, backpressure, concurrency, or shutdown policy.
 The sixth bounded source-only slice ports only the production Go routing
 btree's pure 160-bit behavior:
 
-- `RoutingTree` accepts only the crate's exact-width `Id20`, stores an
+- `RoutingTree` accepts only the crate's exact-width `NodeId`, stores an
   empty/leaf/branch trie over `id XOR origin`, and keeps Go's separate
   leading-zero bucket counts. The origin is rejected, a duplicate is detected
   before capacity, and `k = 0` rejects every non-origin insertion;
@@ -184,7 +184,7 @@ The seventh bounded source-only slice adds only the deterministic current-state
 node keyspace that directly consumes `RoutingTree`:
 
 - `NodeTable` is fixed to Go's node capacity `80`, splitting enabled, and
-  closest limit `8`. `RoutingNode` carries only an exact `Id20` and owned
+  closest limit `8`. `RoutingNode` carries only an exact `NodeId` and owned
   `SocketAddr`; IPv4-mapped IPv6 and native IPv6 numeric scopes remain distinct,
   IPv6 flowinfo is always zero, port zero is retained, and two IDs may share an
   endpoint independently;
@@ -1235,7 +1235,7 @@ The thirtieth slice adds only the shared crawler node-ID target and its owned
 rotation prerequisite for future find-node and sample-infohashes workers:
 
 - `DhtCrawlerTarget` is a public, cloneable, `Send + Sync` read handle over one
-  `Arc<RwLock<Id20>>`. Its explicit `new` constructor accepts any complete ID,
+  `Arc<RwLock<NodeId>>`. Its explicit `new` constructor accepts any complete ID,
   including zero, while `current` returns one stable whole-value snapshot.
   Module-owned replacement is private. Read and write poison is recovered
   because the protected invariant is exactly one copyable ID; no lock guard is
@@ -2831,7 +2831,7 @@ crate now publicly re-exports `DhtInfoHashTriageRequest`,
 supervisor, runtime, or application production path constructs the route in
 this slice; only its focused tests do.
 
-`DhtInfoHashTriageRequest` is one owned pair of `info_hash: Id20` and
+`DhtInfoHashTriageRequest` is one owned pair of `info_hash: InfoHash` and
 `source_node_addr: SocketAddr`; it is `Clone + Copy + Debug + PartialEq + Eq`
 and `Send + Sync`. IPv4 and IPv6 addresses, including the IPv6 flow-info and
 scope-ID fields represented by `SocketAddr`, round-trip without projection.
@@ -2990,7 +2990,7 @@ outputs for 10,000,000 cells, two bits per cell, and target false-positive rate
 from floating-point formulas at construction. The target remains source
 configuration evidence, not a measured or guaranteed runtime rate.
 
-Rust hashes all twenty `Id20` bytes with 64-bit FNV-1, multiplying by
+Rust hashes all twenty `InfoHash` bytes with 64-bit FNV-1, multiplying by
 `0x00000100000001b3` before XORing each byte from offset basis
 `0xcbf29ce484222325`. It splits the final sum into `low32` and `high32` and
 computes each index as `(low32 + high32 * i) % 10_000_000` for `i` from zero

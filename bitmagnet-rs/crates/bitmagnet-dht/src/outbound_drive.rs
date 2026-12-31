@@ -21,7 +21,7 @@ use super::*;
 use crate::{
     dht_discovery_channel, ByteString, DhtClientError, DhtCrawlerTarget,
     DhtDiscoveredNodeFindWorker, DhtDiscoveredNodeRouteReceiver, DhtRuntime, DhtRuntimeConfig,
-    DhtRuntimeControlledQueryError, Id20, KrpcMessage, MessageArgs, QuerySendError, RoutingNode,
+    DhtRuntimeControlledQueryError, KrpcMessage, MessageArgs, NodeId, QuerySendError, RoutingNode,
     TokioIpv4UdpError, TokioIpv4UdpWeakSendError,
 };
 
@@ -92,8 +92,8 @@ struct Driver {
     replies: usize,
 }
 
-fn node_id(number: usize) -> Id20 {
-    Id20::from([u8::try_from(number + 1).unwrap(); 20])
+fn node_id(number: usize) -> NodeId {
+    NodeId::from([u8::try_from(number + 1).unwrap(); 20])
 }
 
 /// Whether the address got as far as the socket, and the system refused it there.
@@ -179,12 +179,13 @@ impl Driver {
     fn query(&self, to: SocketAddr) -> Option<NotPublic> {
         let client = self.dht.client();
         let id = node_id(9);
+        let hash = crate::InfoHash::from(*id.as_bytes());
         let error = self.tokio.block_on(async {
             match self.requests % 5 {
                 0 => client.ping(to).await.unwrap_err(),
                 1 => client.find_node(to, id).await.unwrap_err(),
-                2 => client.get_peers(to, id).await.unwrap_err(),
-                3 => client.get_peers_scrape(to, id).await.unwrap_err(),
+                2 => client.get_peers(to, hash).await.unwrap_err(),
+                3 => client.get_peers_scrape(to, hash).await.unwrap_err(),
                 _ => client.sample_infohashes(to, id).await.unwrap_err(),
             }
         });

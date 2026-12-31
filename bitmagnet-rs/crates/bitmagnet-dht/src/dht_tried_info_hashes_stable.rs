@@ -17,7 +17,7 @@ enum Step {
     Restart,
 }
 
-const TARGET: Id20 = Id20::ZERO;
+const TARGET: InfoHash = InfoHash::ZERO;
 
 fn start(by_hash: bool, length: usize) -> DhtTriedInfoHashes {
     let mut tried = DhtTriedInfoHashes::with_size(by_hash.then_some(DhtWhichHashesRest::All), 1, 2);
@@ -43,7 +43,7 @@ fn replay(by_hash: bool, steps: &[Step]) -> Result<Seen, Refusal> {
             // it must remain untouched. Use a sample limit of one here.
             let other = step == Step::Other;
             let hash = if other {
-                Id20::from_slice(&[u8::try_from(index + 1).unwrap(); 20]).unwrap()
+                InfoHash::from_slice(&[u8::try_from(index + 1).unwrap(); 20]).unwrap()
             } else {
                 TARGET
             };

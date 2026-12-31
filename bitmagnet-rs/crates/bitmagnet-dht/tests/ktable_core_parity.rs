@@ -6,8 +6,8 @@ use std::net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::Path;
 
 use bitmagnet_dht::{
-    Id20, KTableCore, KTableHash, KTableHashLookup, KTableHashPeer, KTableReverseInfo, RoutingNode,
-    RoutingPutResult, HASH_TABLE_CAPACITY,
+    InfoHash, KTableCore, KTableHash, KTableHashLookup, KTableHashPeer, KTableReverseInfo, NodeId,
+    RoutingNode, RoutingPutResult, HASH_TABLE_CAPACITY,
 };
 use serde::Deserialize;
 
@@ -22,7 +22,7 @@ struct Fixture {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Input {
-    origin: Id20,
+    origin: NodeId,
     address_universe: Vec<FixtureAddr>,
     operations: Vec<Operation>,
 }
@@ -30,7 +30,7 @@ struct Input {
 #[derive(Deserialize)]
 struct Operation {
     kind: String,
-    id: Option<Id20>,
+    id: Option<NodeId>,
     addr: Option<FixtureAddr>,
     #[serde(default)]
     peers: Vec<FixtureAddr>,
@@ -77,13 +77,13 @@ struct ExpectedLookup {
 
 #[derive(Clone, Copy, Deserialize)]
 struct FixtureNode {
-    id: Id20,
+    id: NodeId,
     addr: FixtureAddr,
 }
 
 #[derive(Clone, Deserialize)]
 struct FixtureHash {
-    id: Id20,
+    id: InfoHash,
     peers: Vec<FixtureAddr>,
 }
 
@@ -91,8 +91,8 @@ struct FixtureHash {
 #[serde(rename_all = "camelCase")]
 struct FixtureReverse {
     addr: FixtureAddr,
-    peer_id: Option<Id20>,
-    hashes: Vec<Id20>,
+    peer_id: Option<NodeId>,
+    hashes: Vec<InfoHash>,
 }
 
 fn fixtures() -> Vec<Fixture> {
@@ -194,7 +194,10 @@ fn real_go_shared_node_hash_and_reverse_trace_matches_rust() {
                         .copied()
                         .map(hash_peer)
                         .collect::<Vec<_>>();
-                    let actual = core.put_hash(operation.id.expect("hash ID"), &peers);
+                    let actual = core.put_hash(
+                        InfoHash::from(*operation.id.expect("hash ID").as_bytes()),
+                        &peers,
+                    );
                     assert_eq!(
                         Some(put_label(actual)),
                         expected.put_result.as_deref(),
@@ -236,7 +239,9 @@ fn real_go_shared_node_hash_and_reverse_trace_matches_rust() {
                 }
                 "lookup" => {
                     let expected = expected.lookup.as_ref().expect("lookup result");
-                    match core.get_hash_or_closest_nodes(operation.id.expect("lookup ID")) {
+                    match core.get_hash_or_closest_nodes(InfoHash::from(
+                        *operation.id.expect("lookup ID").as_bytes(),
+                    )) {
                         KTableHashLookup::Found(actual) => {
                             assert!(expected.found, "{context}");
                             assert_eq!(
@@ -345,12 +350,14 @@ fn real_go_shared_node_hash_and_reverse_trace_matches_rust() {
 #[test]
 fn public_boundaries_are_fixed_and_filter_retains_ports_flowinfo_order_and_duplicates() {
     assert_eq!(HASH_TABLE_CAPACITY, 80);
-    let mut core = KTableCore::new(Id20::ZERO);
+    let mut core = KTableCore::new(NodeId::ZERO);
     let known = SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 1, 7, 9));
     assert_eq!(
         core.put_hash(
-            Id20::from_hex("0000000000000000000000000000000000000001").unwrap(),
-            &[KTableHashPeer { addr: known }]
+            "0000000000000000000000000000000000000001"
+                .parse::<InfoHash>()
+                .unwrap(),
+            &[KTableHashPeer { addr: known }],
         ),
         RoutingPutResult::Accepted
     );

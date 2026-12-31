@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use bitmagnet_blocking::{input_versions, UnchangedTorrents};
 use bitmagnet_db::PgPool;
-use bitmagnet_dht::{Id20, ScrapeBloomFilter, SCRAPE_BLOOM_BYTES};
+use bitmagnet_dht::{ScrapeBloomFilter, SCRAPE_BLOOM_BYTES};
 use bitmagnet_dht_crawler::{
     dht_persist_source_channel, DhtPersistSourceRequest, DhtPersistSourceWorker,
     DhtPersistSourceWorkerStats, PgDhtSourceBatchWriter, PgSaveLimits,
@@ -34,7 +34,7 @@ const NAME: &str = "crawler sources";
 async fn save(
     pool: PgPool,
     limits: PgSaveLimits,
-    hashes: &[Id20],
+    hashes: &[InfoHash],
 ) -> JoinHandle<DhtPersistSourceWorkerStats> {
     save_observations(
         pool,
@@ -48,7 +48,7 @@ async fn save(
 async fn save_observations(
     pool: PgPool,
     limits: PgSaveLimits,
-    observations: impl IntoIterator<Item = (Id20, u8, u8)>,
+    observations: impl IntoIterator<Item = (InfoHash, u8, u8)>,
 ) -> JoinHandle<DhtPersistSourceWorkerStats> {
     let bloom = |first| {
         let mut bytes = [0; SCRAPE_BLOOM_BYTES];
@@ -81,7 +81,7 @@ async fn save_observations(
 }
 
 /// Two torrents that are saved, and one that is not.
-async fn torrents(database: &Database) -> [Id20; 3] {
+async fn torrents(database: &Database) -> [InfoHash; 3] {
     let batch = ["one", "two", "nobody has it"].map(torrent);
     let stats = save_directly(database, &batch[..2]).await;
     assert_eq!(stats.projected_persisted, 2, "{stats:?}");
@@ -315,7 +315,7 @@ fn pool(database: &Database) -> PgPool {
 }
 
 /// Saves torrents with one source each, and returns them in the order of their info hashes.
-async fn saved<const N: usize>(database: &Database) -> [Id20; N] {
+async fn saved<const N: usize>(database: &Database) -> [InfoHash; N] {
     let batch: [_; N] = std::array::from_fn(|index| torrent(&format!("number {index}")));
     let stats = save_directly(database, &batch).await;
     assert_eq!(stats.projected_persisted, N as u64, "{stats:?}");
@@ -439,7 +439,8 @@ async fn an_unanswered_scrape_and_the_next_one_leave_the_running_job_alone() {
         assert_eq!(counted(&stats), Counted::Unknown);
         assert_eq!(stats.input_duplicates_dropped, 1);
         assert_eq!(stats.writer_outcomes_unknown, 1);
-        let row = |hash: Id20, seeds, peers, count| (hash.as_bytes().to_vec(), seeds, peers, count);
+        let row =
+            |hash: InfoHash, seeds, peers, count| (hash.as_bytes().to_vec(), seeds, peers, count);
         if committed {
             assert_eq!(
                 readings(&database).await,
@@ -495,7 +496,7 @@ async fn an_unanswered_scrape_and_the_next_one_leave_the_running_job_alone() {
 }
 
 /// A job of the worker that deletes these torrents, up to where it holds all of them.
-async fn begin_to_delete(pool: &PgPool, hashes: &[Id20]) -> UnchangedTorrents {
+async fn begin_to_delete(pool: &PgPool, hashes: &[InfoHash]) -> UnchangedTorrents {
     let hashes: Vec<_> = hashes
         .iter()
         .map(|id| InfoHash::new(*id.as_bytes()))
@@ -510,7 +511,7 @@ async fn begin_to_delete(pool: &PgPool, hashes: &[Id20]) -> UnchangedTorrents {
 }
 
 /// The torrents whose rows in this table nobody has locked, in the order of their info hashes.
-async fn free(database: &Database, table: &str) -> Vec<Id20> {
+async fn free(database: &Database, table: &str) -> Vec<InfoHash> {
     let mut transaction = database.pool.begin().await.expect("begin");
     let sql = format!("SELECT info_hash FROM {table} ORDER BY info_hash FOR UPDATE SKIP LOCKED");
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -519,7 +520,7 @@ async fn free(database: &Database, table: &str) -> Vec<Id20> {
         .expect("read the free rows");
     transaction.rollback().await.expect("roll back");
     rows.iter()
-        .map(|row| Id20::from_slice(row.get("info_hash")).expect("an info hash"))
+        .map(|row| InfoHash::from_slice(row.get("info_hash")).expect("an info hash"))
         .collect()
 }
 
@@ -566,7 +567,7 @@ async fn a_scrape_that_waits_for_a_deletion_is_not_in_its_way() {
 #[ignore = "requires BITMAGNET_DHT_CRAWLER_TEST_DATABASE_URL"]
 async fn a_scrape_goes_by_the_order_of_the_info_hashes() {
     let database = Database::copy("scrape_order").await;
-    let all: [Id20; 5] = saved(&database).await;
+    let all: [InfoHash; 5] = saved(&database).await;
     let [first, second, _, fourth, fifth] = all;
     for (table, are_free) in [
         // It has locked the torrents before the one that it waits for, and written nothing.
@@ -601,7 +602,7 @@ async fn a_scrape_goes_by_the_order_of_the_info_hashes() {
 }
 
 /// Some torrents, another choice each time.
-fn some(all: &[Id20], at_most: usize, state: &mut u64) -> Vec<Id20> {
+fn some(all: &[InfoHash], at_most: usize, state: &mut u64) -> Vec<InfoHash> {
     let mut left = all.to_vec();
     (0..at_most)
         .map(|_| {
@@ -619,7 +620,7 @@ fn some(all: &[Id20], at_most: usize, state: &mut u64) -> Vec<Id20> {
 async fn scrapes_and_deletions_at_once_have_no_deadlock() {
     const TORRENTS: usize = 30;
     let database = Database::copy("scrapes_and_deletions").await;
-    let all: [Id20; TORRENTS] = saved(&database).await;
+    let all: [InfoHash; TORRENTS] = saved(&database).await;
     let until = Instant::now() + Duration::from_secs(5);
 
     let scrapes = (1..=3).map(|number| {
@@ -698,7 +699,7 @@ async fn a_scrape_clears_only_the_old_zero_publication_date() {
     use serde_json::json;
 
     super::database::in_copy("source_dates", async |db| {
-        let hashes = [1, 2, 3].map(|n| Id20::from_slice(&[n; 20]).expect("a hash"));
+        let hashes = [1, 2, 3].map(|n| InfoHash::from_slice(&[n; 20]).expect("a hash"));
         let dates = [
             "0001-01-01T00:00:00Z",
             "0001-01-01T00:00:00.000001Z",

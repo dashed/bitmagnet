@@ -4,11 +4,11 @@
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 
-use super::{DhtInfoHashTriageRequest as Request, DhtTorrentTriageRow as Row, Id20};
+use super::{DhtInfoHashTriageRequest as Request, DhtTorrentTriageRow as Row, InfoHash};
 
 // Keep the directory interface inside the batch and its proofs.
 mod directory {
-    use super::{HashMap, Id20};
+    use super::{HashMap, InfoHash};
 
     pub(crate) struct Place {
         pub(super) first: usize,
@@ -17,16 +17,16 @@ mod directory {
 
     /// A slot per distinct identity. No query about a reply creates one.
     pub(crate) trait Directory {
-        fn slot(&mut self, key: Id20) -> &mut Option<Place>;
-        fn find(&mut self, key: &Id20) -> Option<&mut Place>;
+        fn slot(&mut self, key: InfoHash) -> &mut Option<Place>;
+        fn find(&mut self, key: &InfoHash) -> Option<&mut Place>;
     }
 
-    impl Directory for HashMap<Id20, Option<Place>> {
-        fn slot(&mut self, key: Id20) -> &mut Option<Place> {
+    impl Directory for HashMap<InfoHash, Option<Place>> {
+        fn slot(&mut self, key: InfoHash) -> &mut Option<Place> {
             self.entry(key).or_default()
         }
 
-        fn find(&mut self, key: &Id20) -> Option<&mut Place> {
+        fn find(&mut self, key: &InfoHash) -> Option<&mut Place> {
             self.get_mut(key)?.as_mut()
         }
     }
@@ -39,7 +39,7 @@ pub(super) struct Offered<'a, D> {
 }
 
 pub(super) struct Allowed<'a, D> {
-    question: &'a [Id20],
+    question: &'a [InfoHash],
     ordered: Vec<Selection<'a>>,
     places: D,
 }
@@ -50,11 +50,11 @@ pub(super) struct Selection<'a> {
 }
 
 /// A new batch always starts with an empty map keyed by the full identity.
-pub(super) fn group(input: &[Request]) -> (Vec<Id20>, Offered<'_, impl Directory>) {
+pub(super) fn group(input: &[Request]) -> (Vec<InfoHash>, Offered<'_, impl Directory>) {
     group_in(input, HashMap::with_capacity(input.len()))
 }
 
-fn group_in<D: Directory>(input: &[Request], mut places: D) -> (Vec<Id20>, Offered<'_, D>) {
+fn group_in<D: Directory>(input: &[Request], mut places: D) -> (Vec<InfoHash>, Offered<'_, D>) {
     let mut keys = Vec::with_capacity(input.len());
     for (first, request) in input.iter().enumerate() {
         let slot = places.slot(request.info_hash);
@@ -71,7 +71,10 @@ fn group_in<D: Directory>(input: &[Request], mut places: D) -> (Vec<Id20>, Offer
 
 impl<'a, D: Directory> Offered<'a, D> {
     /// Count all foreign occurrences. Even one invalidates the entire answer.
-    pub(super) fn allow(mut self, question: &'a [Id20]) -> Result<Allowed<'a, D>, NonZeroUsize> {
+    pub(super) fn allow(
+        mut self,
+        question: &'a [InfoHash],
+    ) -> Result<Allowed<'a, D>, NonZeroUsize> {
         let mut ordered = Vec::with_capacity(self.input.len().min(question.len()));
         let mut foreign = 0;
         for key in question {
@@ -108,12 +111,12 @@ impl<'a, D: Directory> Allowed<'a, D> {
     }
 
     /// The database gets the exact reply, repeats included.
-    pub(super) fn question(&self) -> &[Id20] {
+    pub(super) fn question(&self) -> &[InfoHash] {
         self.question
     }
 
     /// The final matching row wins. Ask about another name only for a missing row.
-    pub(super) fn match_rows<'b>(mut self, rows: &'b [Row]) -> (Vec<Selection<'b>>, Vec<Id20>)
+    pub(super) fn match_rows<'b>(mut self, rows: &'b [Row]) -> (Vec<Selection<'b>>, Vec<InfoHash>)
     where
         'a: 'b,
     {

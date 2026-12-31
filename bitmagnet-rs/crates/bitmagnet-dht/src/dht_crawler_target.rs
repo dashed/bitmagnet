@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use thiserror::Error;
 
-use crate::Id20;
+use crate::NodeId;
 
 const TARGET_BYTES: usize = 20;
 const ROTATION_DELAY: Duration = Duration::from_secs(10);
@@ -15,16 +15,16 @@ const ROTATION_DELAY: Duration = Duration::from_secs(10);
 /// rotate the value, start a task, or own a timer. Reads and module-owned
 /// replacements synchronize the entire 20-byte ID, so callers never observe a
 /// torn value. A poisoned lock is recovered because the protected invariant is
-/// only one copyable [`Id20`] value.
+/// only one copyable [`NodeId`] value.
 #[derive(Clone)]
 pub struct DhtCrawlerTarget {
-    inner: Arc<RwLock<Id20>>,
+    inner: Arc<RwLock<NodeId>>,
 }
 
 impl DhtCrawlerTarget {
     /// Construct a shared target with an explicit initial node ID.
     #[must_use]
-    pub fn new(initial: Id20) -> Self {
+    pub fn new(initial: NodeId) -> Self {
         Self {
             inner: Arc::new(RwLock::new(initial)),
         }
@@ -32,12 +32,12 @@ impl DhtCrawlerTarget {
 
     /// Read one stable snapshot of the current target.
     #[must_use]
-    pub fn current(&self) -> Id20 {
+    pub fn current(&self) -> NodeId {
         *self.inner.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Replace the target observed by every clone.
-    fn set(&self, next: Id20) {
+    fn set(&self, next: NodeId) {
         *self.inner.write().unwrap_or_else(PoisonError::into_inner) = next;
     }
 }
@@ -136,13 +136,13 @@ impl DhtCrawlerTargetRotator {
     }
 }
 
-fn generate_target<Fill, E>(fill: &mut Fill) -> Result<Id20, E>
+fn generate_target<Fill, E>(fill: &mut Fill) -> Result<NodeId, E>
 where
     Fill: FnMut(&mut [u8; TARGET_BYTES]) -> Result<(), E>,
 {
     let mut bytes = [0; TARGET_BYTES];
     fill(&mut bytes)?;
-    Ok(Id20::from_slice(&bytes).expect("a 20-byte node ID always has valid length"))
+    Ok(NodeId::from(bytes))
 }
 
 fn fill_random(bytes: &mut [u8; TARGET_BYTES]) -> Result<(), getrandom::Error> {
@@ -164,10 +164,10 @@ mod tests {
 
     use super::*;
 
-    fn id(value: u8) -> Id20 {
+    fn id(value: u8) -> NodeId {
         let mut bytes = [0; 20];
         bytes[19] = value;
-        Id20::from_slice(&bytes).unwrap()
+        NodeId::from_slice(&bytes).unwrap()
     }
 
     #[test]
@@ -184,8 +184,8 @@ mod tests {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<DhtCrawlerTarget>();
 
-        let first = Id20::from_slice(&[0x00; 20]).unwrap();
-        let second = Id20::from_slice(&[0xff; 20]).unwrap();
+        let first = NodeId::from_slice(&[0x00; 20]).unwrap();
+        let second = NodeId::from_slice(&[0xff; 20]).unwrap();
         let target = DhtCrawlerTarget::new(first);
         let start = Arc::new(Barrier::new(5));
         let mut readers = Vec::new();
@@ -226,9 +226,9 @@ mod tests {
 
     #[test]
     fn zero_is_an_accepted_explicit_target() {
-        let target = DhtCrawlerTarget::new(Id20::ZERO);
+        let target = DhtCrawlerTarget::new(NodeId::ZERO);
 
-        assert_eq!(target.current(), Id20::ZERO);
+        assert_eq!(target.current(), NodeId::ZERO);
     }
 
     #[test]
@@ -261,14 +261,14 @@ mod tests {
             })
             .unwrap();
 
-        assert_eq!(target.current(), Id20::from_slice(&raw).unwrap());
+        assert_eq!(target.current(), NodeId::from_slice(&raw).unwrap());
     }
 
     #[test]
     fn injected_zero_initial_id_is_accepted_by_the_pair_constructor() {
         let (target, _rotator) = fixed_pair([0; TARGET_BYTES]);
 
-        assert_eq!(target.current(), Id20::ZERO);
+        assert_eq!(target.current(), NodeId::ZERO);
     }
 
     #[tokio::test(start_paused = true)]
@@ -301,12 +301,15 @@ mod tests {
 
         tokio::time::advance(Duration::from_millis(9_999)).await;
         assert!(poll_once(run.as_mut()).is_pending());
-        assert_eq!(target.current(), Id20::from_slice(&initial).unwrap());
+        assert_eq!(target.current(), NodeId::from_slice(&initial).unwrap());
         assert_eq!(fill_calls.load(Ordering::SeqCst), 0);
 
         tokio::time::advance(Duration::from_millis(1)).await;
         assert!(poll_once(run.as_mut()).is_pending());
-        assert_eq!(observer.current(), Id20::from_slice(&replacement).unwrap());
+        assert_eq!(
+            observer.current(),
+            NodeId::from_slice(&replacement).unwrap()
+        );
         assert_eq!(fill_calls.load(Ordering::SeqCst), 1);
 
         shutdown_tx.send(()).unwrap();
@@ -349,7 +352,7 @@ mod tests {
         assert!(poll_once(run.as_mut()).is_pending());
         assert_eq!(generated.load(Ordering::SeqCst), 1);
         assert_eq!(delays.load(Ordering::SeqCst), 2);
-        assert_eq!(target.current(), Id20::from_slice(&second).unwrap());
+        assert_eq!(target.current(), NodeId::from_slice(&second).unwrap());
 
         tokio::time::advance(Duration::from_millis(9_999)).await;
         assert!(poll_once(run.as_mut()).is_pending());
@@ -357,7 +360,7 @@ mod tests {
         tokio::time::advance(Duration::from_millis(1)).await;
         assert!(poll_once(run.as_mut()).is_pending());
         assert_eq!(generated.load(Ordering::SeqCst), 2);
-        assert_eq!(target.current(), Id20::from_slice(&third).unwrap());
+        assert_eq!(target.current(), NodeId::from_slice(&third).unwrap());
     }
 
     #[tokio::test]
@@ -387,7 +390,7 @@ mod tests {
         assert_eq!(delays.load(Ordering::SeqCst), 1);
         assert_eq!(
             target.current(),
-            Id20::from_slice(&[0x11; TARGET_BYTES]).unwrap()
+            NodeId::from_slice(&[0x11; TARGET_BYTES]).unwrap()
         );
     }
 
@@ -412,7 +415,7 @@ mod tests {
         assert_eq!(generated.load(Ordering::SeqCst), 0);
         assert_eq!(
             target.current(),
-            Id20::from_slice(&[0x11; TARGET_BYTES]).unwrap()
+            NodeId::from_slice(&[0x11; TARGET_BYTES]).unwrap()
         );
     }
 
@@ -448,7 +451,7 @@ mod tests {
 
         assert!(result.is_ok());
         assert_eq!(generated.load(Ordering::SeqCst), 1);
-        assert_eq!(target.current(), Id20::from_slice(&replacement).unwrap());
+        assert_eq!(target.current(), NodeId::from_slice(&replacement).unwrap());
     }
 
     #[tokio::test]
@@ -470,7 +473,7 @@ mod tests {
             .await;
 
         assert_eq!(result, Err(EntropyFailed));
-        assert_eq!(target.current(), Id20::from_slice(&initial).unwrap());
+        assert_eq!(target.current(), NodeId::from_slice(&initial).unwrap());
     }
 
     #[tokio::test]
@@ -501,7 +504,7 @@ mod tests {
 
         assert_eq!(result, Err(EntropyFailed));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert_eq!(target.current(), Id20::from_slice(&replacement).unwrap());
+        assert_eq!(target.current(), NodeId::from_slice(&replacement).unwrap());
     }
 
     #[test]
@@ -549,7 +552,7 @@ mod tests {
         assert_eq!(generated.load(Ordering::SeqCst), 0);
         assert_eq!(
             target.current(),
-            Id20::from_slice(&[0x11; TARGET_BYTES]).unwrap()
+            NodeId::from_slice(&[0x11; TARGET_BYTES]).unwrap()
         );
     }
 

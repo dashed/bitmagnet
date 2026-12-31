@@ -4,7 +4,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bitmagnet_dht::{queue, Id20};
+use bitmagnet_dht::{queue, InfoHash};
 use bitmagnet_save_plan::Names;
 
 use crate::batch_write::{self, Answer, DhtBatchWriter, OfTorrent, Problem, Writes};
@@ -29,7 +29,7 @@ pub(crate) const DHT_PERSIST_SOURCE_BATCH_INTERVAL: Duration = Duration::from_se
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DhtSourceWrite {
     /// The observed torrent's 20-byte info hash.
-    pub info_hash: Id20,
+    pub info_hash: InfoHash,
     /// Rounded BEP-33 seeder-filter cardinality.
     pub seeders: u32,
     /// Rounded BEP-33 peer-filter cardinality, persisted as leechers.
@@ -40,7 +40,7 @@ impl OfTorrent for DhtSourceWrite {
     /// Each time counts as one more time that the torrent was seen.
     const TWICE_IS_THE_SAME: bool = false;
 
-    fn torrent(&self) -> Id20 {
+    fn torrent(&self) -> InfoHash {
         self.info_hash
     }
 }
@@ -368,7 +368,7 @@ mod tests {
 
     enum Step {
         Ok,
-        LeftOut(Id20),
+        LeftOut(InfoHash),
         Rejected(&'static str),
         OutcomeUnknown(&'static str),
         Busy,
@@ -395,7 +395,10 @@ mod tests {
 
     #[async_trait]
     impl DhtBatchWriter<DhtSourceWrite> for ScriptWriter {
-        async fn write_batch(&self, sources: &[DhtSourceWrite]) -> Result<Vec<Id20>, SaveError> {
+        async fn write_batch(
+            &self,
+            sources: &[DhtSourceWrite],
+        ) -> Result<Vec<InfoHash>, SaveError> {
             self.calls.lock().unwrap().push(sources.to_vec());
             let step = self
                 .steps
@@ -439,7 +442,10 @@ mod tests {
 
     #[async_trait]
     impl DhtBatchWriter<DhtSourceWrite> for BlockingWriter {
-        async fn write_batch(&self, sources: &[DhtSourceWrite]) -> Result<Vec<Id20>, SaveError> {
+        async fn write_batch(
+            &self,
+            sources: &[DhtSourceWrite],
+        ) -> Result<Vec<InfoHash>, SaveError> {
             self.calls.lock().unwrap().push(sources.to_vec());
             let _drop_flag = DropFlag(Arc::clone(&self.dropped));
             self.entered.notify_one();
@@ -458,7 +464,10 @@ mod tests {
 
     #[async_trait]
     impl DhtBatchWriter<DhtSourceWrite> for SignalingWriter {
-        async fn write_batch(&self, _sources: &[DhtSourceWrite]) -> Result<Vec<Id20>, SaveError> {
+        async fn write_batch(
+            &self,
+            _sources: &[DhtSourceWrite],
+        ) -> Result<Vec<InfoHash>, SaveError> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             if let Some(signal) = self.signal.lock().unwrap().take() {
                 let _ = signal.send(());
@@ -488,10 +497,10 @@ mod tests {
         }
     }
 
-    fn id(value: usize) -> Id20 {
+    fn id(value: usize) -> InfoHash {
         let mut bytes = [0_u8; 20];
         bytes[12..].copy_from_slice(&(value as u64).to_be_bytes());
-        Id20::from_slice(&bytes).unwrap()
+        InfoHash::from_slice(&bytes).unwrap()
     }
 
     fn ipv4(value: u8) -> SocketAddr {

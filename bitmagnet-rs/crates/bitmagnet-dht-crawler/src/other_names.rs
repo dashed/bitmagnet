@@ -10,15 +10,15 @@ use std::error::Error;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bitmagnet_dht::Id20;
+use bitmagnet_dht::InfoHash;
 
 use crate::persist_torrent::{is_its_metadata, names};
 use crate::questions::Questions;
 use crate::{DhtOtherNameMarker, DhtPersistTorrentRequest, DhtTorrentTriageLookup};
 
-fn names_of(torrent: &DhtPersistTorrentRequest) -> impl Iterator<Item = Id20> {
+fn names_of(torrent: &DhtPersistTorrentRequest) -> impl Iterator<Item = InfoHash> {
     let info = &torrent.meta_info;
-    let v1 = info.info_hash_v1().map(Id20::from);
+    let v1 = info.info_hash_v1().map(InfoHash::from);
     names(torrent.info_hash, v1, info.info_hash_v2())
 }
 
@@ -46,7 +46,7 @@ impl DhtOtherNameBlocker {
     /// only remove work. The final decision belongs to the filter writer.
     pub(crate) async fn block(
         &self,
-        left_out: &[Id20],
+        left_out: &[InfoHash],
         batch: &[DhtPersistTorrentRequest],
         questions: &Questions,
         pause: Duration,
@@ -81,7 +81,7 @@ impl DhtOtherNameBlocker {
 
     async fn block_unless_saved(
         &self,
-        pairs: &[[Id20; 2]],
+        pairs: &[[InfoHash; 2]],
         questions: &Questions,
         pause: Duration,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -123,8 +123,8 @@ pub(crate) mod tests {
 
     #[derive(Default)]
     struct Database {
-        blocked: Mutex<Vec<(Id20, Id20)>>,
-        saved: Vec<Id20>,
+        blocked: Mutex<Vec<(InfoHash, InfoHash)>>,
+        saved: Vec<InfoHash>,
         fails: bool,
     }
 
@@ -132,8 +132,8 @@ pub(crate) mod tests {
     impl DhtOtherNameMarker for Database {
         async fn mark_if_absent(
             &self,
-            requested: Id20,
-            other: Id20,
+            requested: InfoHash,
+            other: InfoHash,
         ) -> Result<bool, RequestMetaInfoCollaboratorError> {
             self.blocked.lock().unwrap().push((requested, other));
             Ok(true)
@@ -144,7 +144,7 @@ pub(crate) mod tests {
     impl DhtTorrentTriageLookup for Database {
         async fn lookup(
             &self,
-            info_hashes: &[Id20],
+            info_hashes: &[InfoHash],
         ) -> Result<Vec<DhtTorrentTriageRow>, DhtLookupError> {
             if self.fails {
                 return Err(DhtLookupError::unusable("no answer that helps"));
@@ -164,14 +164,14 @@ pub(crate) mod tests {
 
         async fn saved_under_other_hash(
             &self,
-            _: &[Id20],
-        ) -> Result<HashSet<Id20>, DhtLookupError> {
+            _: &[InfoHash],
+        ) -> Result<HashSet<InfoHash>, DhtLookupError> {
             unreachable!("that is what the triage asks")
         }
     }
 
     /// A torrent of both versions, and its two hashes.
-    pub(crate) fn hybrid(name: &str) -> (DhtPersistTorrentRequest, Id20, Id20) {
+    pub(crate) fn hybrid(name: &str) -> (DhtPersistTorrentRequest, InfoHash, InfoHash) {
         let length = name.len();
         let mut raw = format!("d9:file treed{length}:{name}d0:d6:lengthi1024e11:pieces root32:");
         raw.push_str(&"r".repeat(32));
@@ -181,7 +181,7 @@ pub(crate) mod tests {
         raw.push('e');
         let v1: [u8; 20] = Sha1::digest(&raw).into();
         let v2 = Sha256::digest(&raw);
-        let v2 = Id20::from_slice(&v2[..20]).unwrap();
+        let v2 = InfoHash::from_slice(&v2[..20]).unwrap();
         let torrent = DhtPersistTorrentRequest {
             info_hash: v1.into(),
             source_node_addr: SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 6_881)),

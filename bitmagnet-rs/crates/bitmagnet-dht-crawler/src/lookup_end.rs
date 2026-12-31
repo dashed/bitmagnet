@@ -13,7 +13,7 @@ use std::future::Future;
 use std::net::IpAddr;
 
 use bitmagnet_dht::queue::At;
-use bitmagnet_dht::{DhtLookupEnd, DhtTriedInfoHashes, Id20};
+use bitmagnet_dht::{DhtLookupEnd, DhtTriedInfoHashes, InfoHash};
 
 use crate::stage::{Handed, Handoff, Held, Reason, Rest, Stage};
 
@@ -47,7 +47,7 @@ impl Lookups {
     }
 
     /// The stage is through with this hash, which the node at `sender` has named.
-    pub(crate) fn ended<R: EndsLookup>(&self, info_hash: Id20, sender: IpAddr, rest: &Rest<R>) {
+    pub(crate) fn ended<R: EndsLookup>(&self, info_hash: InfoHash, sender: IpAddr, rest: &Rest<R>) {
         let end = match rest {
             Rest::Leave(reason) => reason.lookup_end(),
             Rest::GoOn(_) => R::GOES_ON,
@@ -75,7 +75,7 @@ pub(crate) trait LookupStage: Sized + Send + Sync + 'static {
     type Found: Send + 'static;
     type Reason: EndsLookup;
 
-    fn hash_and_sender(input: &Self::Input) -> (Id20, IpAddr);
+    fn hash_and_sender(input: &Self::Input) -> (InfoHash, IpAddr);
 
     fn look_up(
         &self,

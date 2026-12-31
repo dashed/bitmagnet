@@ -10,7 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bitmagnet_dht::{
     dht_get_peers_channel, dht_info_hash_triage_channel, dht_scrape_channel, DhtGetPeersReceiver,
-    DhtInfoHashTriageRequest, DhtScrapeReceiver, Id20, DHT_GET_PEERS_ROUTE_CAPACITY,
+    DhtInfoHashTriageRequest, DhtScrapeReceiver, InfoHash, DHT_GET_PEERS_ROUTE_CAPACITY,
     DHT_SCRAPE_ROUTE_CAPACITY,
 };
 use bitmagnet_model::FilesStatus;
@@ -313,26 +313,26 @@ enum Step<T> {
 }
 
 struct ScriptFilter {
-    steps: Mutex<VecDeque<Step<Vec<Id20>>>>,
-    calls: Mutex<Vec<Vec<Id20>>>,
+    steps: Mutex<VecDeque<Step<Vec<InfoHash>>>>,
+    calls: Mutex<Vec<Vec<InfoHash>>>,
 }
 
 impl ScriptFilter {
-    fn new(steps: impl IntoIterator<Item = Step<Vec<Id20>>>) -> Arc<Self> {
+    fn new(steps: impl IntoIterator<Item = Step<Vec<InfoHash>>>) -> Arc<Self> {
         Arc::new(Self {
             steps: Mutex::new(steps.into_iter().collect()),
             calls: Mutex::new(Vec::new()),
         })
     }
 
-    fn calls(&self) -> Vec<Vec<Id20>> {
+    fn calls(&self) -> Vec<Vec<InfoHash>> {
         self.calls.lock().unwrap().clone()
     }
 }
 
 #[async_trait]
 impl DhtInfoHashBlockFilter for ScriptFilter {
-    async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, DhtLookupError> {
+    async fn filter(&self, info_hashes: &[InfoHash]) -> Result<Vec<InfoHash>, DhtLookupError> {
         self.calls.lock().unwrap().push(info_hashes.to_vec());
         match self
             .steps
@@ -350,7 +350,7 @@ impl DhtInfoHashBlockFilter for ScriptFilter {
 
 struct ScriptLookup {
     steps: Mutex<VecDeque<Step<Vec<DhtTorrentTriageRow>>>>,
-    calls: Mutex<Vec<Vec<Id20>>>,
+    calls: Mutex<Vec<Vec<InfoHash>>>,
 }
 
 impl ScriptLookup {
@@ -361,7 +361,7 @@ impl ScriptLookup {
         })
     }
 
-    fn calls(&self) -> Vec<Vec<Id20>> {
+    fn calls(&self) -> Vec<Vec<InfoHash>> {
         self.calls.lock().unwrap().clone()
     }
 }
@@ -370,7 +370,7 @@ impl ScriptLookup {
 impl DhtTorrentTriageLookup for ScriptLookup {
     async fn lookup(
         &self,
-        info_hashes: &[Id20],
+        info_hashes: &[InfoHash],
     ) -> Result<Vec<DhtTorrentTriageRow>, DhtLookupError> {
         self.calls.lock().unwrap().push(info_hashes.to_vec());
         match self
@@ -386,7 +386,10 @@ impl DhtTorrentTriageLookup for ScriptLookup {
         }
     }
 
-    async fn saved_under_other_hash(&self, _: &[Id20]) -> Result<HashSet<Id20>, DhtLookupError> {
+    async fn saved_under_other_hash(
+        &self,
+        _: &[InfoHash],
+    ) -> Result<HashSet<InfoHash>, DhtLookupError> {
         Ok(HashSet::new())
     }
 }
@@ -414,8 +417,8 @@ impl DhtInfoHashTriageClock for FixedClock {
 
 struct Replay {
     exit: DhtInfoHashTriageWorkerExit,
-    filter_calls: Vec<Vec<Id20>>,
-    lookup_calls: Vec<Vec<Id20>>,
+    filter_calls: Vec<Vec<InfoHash>>,
+    lookup_calls: Vec<Vec<InfoHash>>,
     get_peers_actions: Vec<Action>,
     scrape_actions: Vec<Action>,
     actions: Vec<Action>,
@@ -450,8 +453,10 @@ fn sha256(bytes: &[u8]) -> String {
     value
 }
 
-fn id(value: &str) -> Id20 {
-    Id20::from_hex(value).unwrap_or_else(|error| panic!("invalid fixture ID {value}: {error}"))
+fn id(value: &str) -> InfoHash {
+    value
+        .parse::<InfoHash>()
+        .unwrap_or_else(|error| panic!("invalid fixture ID {value}: {error}"))
 }
 
 fn request(value: &Request) -> DhtInfoHashTriageRequest {
@@ -795,7 +800,7 @@ async fn enqueue_fixture_batches(
 fn action_from_request(kind: &str, request: DhtInfoHashTriageRequest) -> Action {
     Action {
         action: kind.to_owned(),
-        info_hash: request.info_hash.to_hex(),
+        info_hash: request.info_hash.to_string(),
         node: request.source_node_addr.to_string(),
     }
 }
@@ -856,7 +861,7 @@ async fn replay(fixture: &Fixture) -> Replay {
     }
 }
 
-fn expected_id_calls(expected: &[Vec<String>]) -> Vec<Vec<Id20>> {
+fn expected_id_calls(expected: &[Vec<String>]) -> Vec<Vec<InfoHash>> {
     expected
         .iter()
         .map(|call| call.iter().map(|value| id(value)).collect())
@@ -1252,7 +1257,7 @@ async fn replay_blocked_route(fixture: &Fixture, expected_route: Route) -> Repla
     };
     for index in 0..prefix_len {
         let value = DhtInfoHashTriageRequest {
-            info_hash: Id20::from_slice(&[index as u8; 20]).unwrap(),
+            info_hash: InfoHash::from_slice(&[index as u8; 20]).unwrap(),
             source_node_addr: format!("198.51.100.1:{}", 10_000 + index).parse().unwrap(),
         };
         match expected_route {

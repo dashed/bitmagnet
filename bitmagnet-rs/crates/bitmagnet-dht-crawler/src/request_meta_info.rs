@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bitmagnet_dht::queue;
-use bitmagnet_dht::{DhtLookupEnd, Id20};
+use bitmagnet_dht::{DhtLookupEnd, InfoHash};
 use bitmagnet_metadata_rules::{begin, then, Next, Reason, Then};
 use prometheus::{HistogramOpts, HistogramVec};
 use tokio::time::{timeout_at, Instant};
@@ -113,7 +113,7 @@ pub(crate) trait DhtMetaInfoRequester: Send + Sync {
     /// would not be this peer's turn before `until`, the request fails at once.
     async fn its_turn<'a>(
         &'a self,
-        info_hash: Id20,
+        info_hash: InfoHash,
         peer: SocketAddr,
         _until: Instant,
     ) -> DhtMetaInfoAnswer<'a> {
@@ -123,7 +123,7 @@ pub(crate) trait DhtMetaInfoRequester: Send + Sync {
     /// Request and verify the info dictionary supplied by one peer.
     async fn request(
         &self,
-        info_hash: Id20,
+        info_hash: InfoHash,
         peer: SocketAddr,
     ) -> Result<DhtHeldInfo, DhtMetaInfoFailure>;
 
@@ -142,7 +142,7 @@ pub(crate) trait DhtMetaInfoRequester: Send + Sync {
 #[async_trait]
 pub(crate) trait DhtInfoHashBlocker: Send + Sync {
     /// The hash is blocked for good when this succeeds.
-    async fn block(&self, info_hash: Id20) -> Result<(), RequestMetaInfoCollaboratorError>;
+    async fn block(&self, info_hash: InfoHash) -> Result<(), RequestMetaInfoCollaboratorError>;
 }
 
 /// Concurrency bound for accepted metainfo-request work.
@@ -656,7 +656,7 @@ impl LookupStage for MetaInfoStage {
     type Found = DhtPersistTorrentRequest;
     type Reason = Why;
 
-    fn hash_and_sender(request: &Self::Input) -> (Id20, IpAddr) {
+    fn hash_and_sender(request: &Self::Input) -> (InfoHash, IpAddr) {
         (request.info_hash, request.source_node_addr.ip())
     }
 
@@ -776,7 +776,7 @@ impl Drop for Attempts<'_> {
 /// Without a torrent to save, the rules say why. A hash is blocked for [`Why::Banned`] and for nothing else.
 pub(super) async fn request_first_meta_info(
     requester: &dyn DhtMetaInfoRequester,
-    info_hash: Id20,
+    info_hash: InfoHash,
     peers: &[SocketAddr],
     observer: &mut dyn RequestMetaInfoAttemptObserver,
 ) -> Result<DhtHeldInfo, Why> {
@@ -871,14 +871,14 @@ mod tests {
 
     #[derive(Clone)]
     struct TestRequester {
-        request: Arc<dyn Fn(Id20, SocketAddr) -> RequestFuture + Send + Sync>,
+        request: Arc<dyn Fn(InfoHash, SocketAddr) -> RequestFuture + Send + Sync>,
     }
 
     #[async_trait]
     impl DhtMetaInfoRequester for TestRequester {
         async fn request(
             &self,
-            info_hash: Id20,
+            info_hash: InfoHash,
             peer: SocketAddr,
         ) -> Result<DhtHeldInfo, DhtMetaInfoFailure> {
             Ok((self.request)(info_hash, peer).await?.into())
@@ -886,12 +886,12 @@ mod tests {
     }
 
     struct TestBlocker {
-        block: Arc<dyn Fn(Id20) -> BlockFuture + Send + Sync>,
+        block: Arc<dyn Fn(InfoHash) -> BlockFuture + Send + Sync>,
     }
 
     #[async_trait]
     impl DhtInfoHashBlocker for TestBlocker {
-        async fn block(&self, info_hash: Id20) -> Result<(), RequestMetaInfoCollaboratorError> {
+        async fn block(&self, info_hash: InfoHash) -> Result<(), RequestMetaInfoCollaboratorError> {
             (self.block)(info_hash).await
         }
     }
@@ -924,10 +924,10 @@ mod tests {
         CheckedInfo::new(hash, raw)?.admit()
     }
 
-    fn id(value: u16) -> Id20 {
+    fn id(value: u16) -> InfoHash {
         let mut bytes = [0_u8; 20];
         bytes[18..].copy_from_slice(&value.to_be_bytes());
-        Id20::from_slice(&bytes).unwrap()
+        InfoHash::from_slice(&bytes).unwrap()
     }
 
     fn addr(value: u16) -> SocketAddr {
@@ -964,7 +964,7 @@ mod tests {
 
     fn requester<F>(request: F) -> Arc<dyn DhtMetaInfoRequester>
     where
-        F: Fn(Id20, SocketAddr) -> RequestFuture + Send + Sync + 'static,
+        F: Fn(InfoHash, SocketAddr) -> RequestFuture + Send + Sync + 'static,
     {
         Arc::new(TestRequester {
             request: Arc::new(request),
@@ -973,7 +973,7 @@ mod tests {
 
     fn blocker<F>(block: F) -> Arc<dyn DhtInfoHashBlocker>
     where
-        F: Fn(Id20) -> BlockFuture + Send + Sync + 'static,
+        F: Fn(InfoHash) -> BlockFuture + Send + Sync + 'static,
     {
         Arc::new(TestBlocker {
             block: Arc::new(block),
@@ -2478,7 +2478,7 @@ mod tests {
                 query: ByteString::default(),
                 args: None,
                 response: Some(MessageReturn {
-                    id: id(1),
+                    id: bitmagnet_dht::NodeId::from(*id(1).as_bytes()),
                     nodes: None,
                     nodes6: None,
                     token: None,
@@ -2505,7 +2505,11 @@ mod tests {
             port: peer.port(),
         });
         let registry = TransactionRegistry::default();
-        let client = DhtClient::new(id(2), &registry, Duration::from_secs(4));
+        let client = DhtClient::new(
+            bitmagnet_dht::NodeId::from(*id(2).as_bytes()),
+            &registry,
+            Duration::from_secs(4),
+        );
         let mut node = NodeWithPeers {
             registry,
             peers: peers.collect(),

@@ -12,8 +12,8 @@ use crate::{
     DhtClientError, DhtConcurrentSupervisor, DhtConcurrentSupervisorExit, DhtDiscoveryReceiver,
     DhtDiscoveryStatsHandle, DhtDispatcher, DhtInboundRateLimiter, DhtInboundStats,
     DhtOutboundRateLimiter, DhtRateLimitWaitError, DhtResponder, DhtRuntimeHealthHandle,
-    FindNodeResult, GetPeersResult, GetPeersScrapeResult, Id20, KTable, NotAsked, NotPublic,
-    PingResult, Reach, ReceiveDispatchError, SampleInfoHashesResult, TokioIpv4UdpError,
+    FindNodeResult, GetPeersResult, GetPeersScrapeResult, InfoHash, KTable, NodeId, NotAsked,
+    NotPublic, PingResult, Reach, ReceiveDispatchError, SampleInfoHashesResult, TokioIpv4UdpError,
     TokioIpv4UdpTransport, TokioIpv4UdpWeakSendError, TransactionRegistry,
 };
 
@@ -206,7 +206,7 @@ pub struct DhtRuntimeClient {
 
 impl DhtRuntimeClient {
     fn new(
-        local_id: Id20,
+        local_id: NodeId,
         registry: &TransactionRegistry<CryptoTransactionIdIssuer>,
         query_timeout: Duration,
         way_out: QueryWayOut,
@@ -297,7 +297,7 @@ impl DhtRuntimeClient {
     }
 
     /// Admit, send, and await one typed `find_node` query.
-    pub async fn find_node(&self, remote: SocketAddr, target: Id20) -> DhtAsked<FindNodeResult> {
+    pub async fn find_node(&self, remote: SocketAddr, target: NodeId) -> DhtAsked<FindNodeResult> {
         self.ask(remote, |query| query.find_node(target)).await
     }
 
@@ -305,7 +305,7 @@ impl DhtRuntimeClient {
     pub async fn find_node_with_admission<F>(
         &self,
         remote: SocketAddr,
-        target: Id20,
+        target: NodeId,
         admission_deadline: Option<tokio::time::Instant>,
         admission_cancellation: F,
     ) -> Result<FindNodeResult, DhtRuntimeControlledQueryError>
@@ -317,7 +317,11 @@ impl DhtRuntimeClient {
     }
 
     /// Admit, send, and await one typed `get_peers` query.
-    pub async fn get_peers(&self, remote: SocketAddr, info_hash: Id20) -> DhtAsked<GetPeersResult> {
+    pub async fn get_peers(
+        &self,
+        remote: SocketAddr,
+        info_hash: InfoHash,
+    ) -> DhtAsked<GetPeersResult> {
         self.ask(remote, |query| query.get_peers(info_hash)).await
     }
 
@@ -325,7 +329,7 @@ impl DhtRuntimeClient {
     pub async fn get_peers_with_admission<F>(
         &self,
         remote: SocketAddr,
-        info_hash: Id20,
+        info_hash: InfoHash,
         admission_deadline: Option<tokio::time::Instant>,
         admission_cancellation: F,
     ) -> Result<GetPeersResult, DhtRuntimeControlledQueryError>
@@ -340,7 +344,7 @@ impl DhtRuntimeClient {
     pub async fn get_peers_scrape(
         &self,
         remote: SocketAddr,
-        info_hash: Id20,
+        info_hash: InfoHash,
     ) -> DhtAsked<GetPeersScrapeResult> {
         self.ask(remote, |query| query.get_peers_scrape(info_hash))
             .await
@@ -350,7 +354,7 @@ impl DhtRuntimeClient {
     pub async fn get_peers_scrape_with_admission<F>(
         &self,
         remote: SocketAddr,
-        info_hash: Id20,
+        info_hash: InfoHash,
         admission_deadline: Option<tokio::time::Instant>,
         admission_cancellation: F,
     ) -> Result<GetPeersScrapeResult, DhtRuntimeControlledQueryError>
@@ -365,7 +369,7 @@ impl DhtRuntimeClient {
     pub async fn sample_infohashes(
         &self,
         remote: SocketAddr,
-        target: Id20,
+        target: NodeId,
     ) -> DhtAsked<SampleInfoHashesResult> {
         self.ask(remote, |query| query.sample_infohashes(target))
             .await
@@ -375,7 +379,7 @@ impl DhtRuntimeClient {
     pub async fn sample_infohashes_with_admission<F>(
         &self,
         remote: SocketAddr,
-        target: Id20,
+        target: NodeId,
         admission_deadline: Option<tokio::time::Instant>,
         admission_cancellation: F,
     ) -> Result<SampleInfoHashesResult, DhtRuntimeControlledQueryError>
@@ -400,8 +404,8 @@ mod admitted {
     use crate::rate_limit::DhtOutboundTurn;
     use crate::{
         CryptoTransactionIdIssuer, DhtClient, DhtRuntimeHealthHandle, Door, FindNodeResult,
-        GetPeersResult, GetPeersScrapeResult, Id20, NotPublic, PingResult, SampleInfoHashesResult,
-        TokioIpv4UdpWeakSender, TransactionRegistry,
+        GetPeersResult, GetPeersScrapeResult, InfoHash, NodeId, NotPublic, PingResult,
+        SampleInfoHashesResult, TokioIpv4UdpWeakSender, TransactionRegistry,
     };
 
     #[derive(Clone)]
@@ -413,7 +417,7 @@ mod admitted {
 
     impl QueryGate {
         pub(super) fn new(
-            local_id: Id20,
+            local_id: NodeId,
             registry: &TransactionRegistry<CryptoTransactionIdIssuer>,
             query_timeout: Duration,
             way_out: QueryWayOut,
@@ -469,7 +473,7 @@ mod admitted {
         /// Send and await one typed `find_node` query.
         pub async fn find_node(
             self,
-            target: Id20,
+            target: NodeId,
         ) -> Result<FindNodeResult, DhtRuntimeControlledQueryError> {
             let (client, mut sender, remote) = self.way_out()?;
             let result = client.find_node(&mut sender, remote, target).await;
@@ -479,7 +483,7 @@ mod admitted {
         /// Send and await one typed `get_peers` query.
         pub async fn get_peers(
             self,
-            info_hash: Id20,
+            info_hash: InfoHash,
         ) -> Result<GetPeersResult, DhtRuntimeControlledQueryError> {
             let (client, mut sender, remote) = self.way_out()?;
             let result = client.get_peers(&mut sender, remote, info_hash).await;
@@ -489,7 +493,7 @@ mod admitted {
         /// Send and await one typed BEP-33 scrape query.
         pub async fn get_peers_scrape(
             self,
-            info_hash: Id20,
+            info_hash: InfoHash,
         ) -> Result<GetPeersScrapeResult, DhtRuntimeControlledQueryError> {
             let (client, mut sender, remote) = self.way_out()?;
             let result = client
@@ -501,7 +505,7 @@ mod admitted {
         /// Send and await one typed BEP-51 query.
         pub async fn sample_infohashes(
             self,
-            target: Id20,
+            target: NodeId,
         ) -> Result<SampleInfoHashesResult, DhtRuntimeControlledQueryError> {
             let (client, mut sender, remote) = self.way_out()?;
             let result = client.sample_infohashes(&mut sender, remote, target).await;
@@ -567,7 +571,7 @@ fn go_server_query_was_successful<T>(result: &Result<T, DhtRuntimeClientError>) 
 /// process at once. No outer responder timeout is applied by this runtime yet.
 pub struct DhtRuntime {
     local_addr: SocketAddrV4,
-    local_id: Id20,
+    local_id: NodeId,
     table: KTable,
     client: DhtRuntimeClient,
     registry: TransactionRegistry<CryptoTransactionIdIssuer>,
@@ -657,7 +661,7 @@ impl DhtRuntime {
 
     /// The random local node ID, including the Bitmagnet client suffix.
     #[must_use]
-    pub const fn local_id(&self) -> Id20 {
+    pub const fn local_id(&self) -> NodeId {
         self.local_id
     }
 
@@ -816,12 +820,12 @@ async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
     }
 }
 
-fn random_local_id() -> Result<Id20, getrandom::Error> {
+fn random_local_id() -> Result<NodeId, getrandom::Error> {
     let mut bytes = [0; 20];
     getrandom::fill(&mut bytes)?;
     let suffix_start = bytes.len() - CLIENT_SUFFIX.len();
     bytes[suffix_start..].copy_from_slice(CLIENT_SUFFIX);
-    Ok(Id20::from_slice(&bytes).expect("a 20-byte node ID always has valid length"))
+    Ok(NodeId::from(bytes))
 }
 
 #[cfg(test)]
@@ -972,7 +976,7 @@ mod tests {
 
         assert!(matches!(
             closed_client
-                .get_peers_with_admission(remote, id(2), None, pending())
+                .get_peers_with_admission(remote, info_hash(2), None, pending())
                 .await,
             Err(DhtRuntimeControlledQueryError::Query(
                 DhtClientError::QuerySend(QuerySendError::Register(RegisterError::RegistryClosed))
@@ -1146,7 +1150,7 @@ mod tests {
         );
         assert_eq!(
             client
-                .get_peers_with_admission(remote, id(3), None, pending())
+                .get_peers_with_admission(remote, info_hash(3), None, pending())
                 .await
                 .unwrap(),
             GetPeersResult {
@@ -1171,7 +1175,7 @@ mod tests {
 
         assert!(matches!(
             second_client
-                .get_peers_scrape_with_admission(remote, id(5), None, pending())
+                .get_peers_scrape_with_admission(remote, info_hash(5), None, pending())
                 .await,
             Err(DhtRuntimeControlledQueryError::Query(
                 DhtClientError::MissingScrapeBloomFilters {
@@ -1207,8 +1211,11 @@ mod tests {
         for error in [
             client.ping(remote).await.unwrap_err(),
             client.find_node(remote, id(1)).await.unwrap_err(),
-            client.get_peers(remote, id(1)).await.unwrap_err(),
-            client.get_peers_scrape(remote, id(1)).await.unwrap_err(),
+            client.get_peers(remote, info_hash(1)).await.unwrap_err(),
+            client
+                .get_peers_scrape(remote, info_hash(1))
+                .await
+                .unwrap_err(),
             client.sample_infohashes(remote, id(1)).await.unwrap_err(),
         ] {
             assert!(
@@ -1299,7 +1306,7 @@ mod tests {
             assert_eq!(
                 discovered.recv().await,
                 Some(RoutingNode {
-                    id: Id20::from_hex("0000000000000000000000000000000000000044").unwrap(),
+                    id: NodeId::from_hex("0000000000000000000000000000000000000044").unwrap(),
                     addr: peer_addr,
                 })
             );
@@ -1766,7 +1773,7 @@ mod tests {
     #[tokio::test]
     async fn task_panic_closes_pending_query_registry_and_socket() {
         let registry = TransactionRegistry::default();
-        let local_id = Id20::ZERO;
+        let local_id = NodeId::ZERO;
         let table = KTable::new(local_id);
         let transport = TokioIpv4UdpTransport::bind_loopback().await.unwrap();
         let local_addr = transport.local_addr();
@@ -1949,7 +1956,7 @@ mod tests {
             message_type: ByteString::new(b"q"),
             query: ByteString::new(b"ping"),
             args: Some(MessageArgs {
-                id: Id20::from_hex("0000000000000000000000000000000000000044").unwrap(),
+                id: NodeId::from_hex("0000000000000000000000000000000000000044").unwrap(),
                 info_hash: None,
                 target: None,
                 token: ByteString::default(),
@@ -2086,7 +2093,7 @@ mod tests {
     where
         F: Future<Output = DhtRuntimeExit> + Send + 'static,
     {
-        let local_id = Id20::ZERO;
+        let local_id = NodeId::ZERO;
         let table = KTable::new(local_id);
         let registry = TransactionRegistry::default();
         let transport = TokioIpv4UdpTransport::bind_loopback().await.unwrap();
@@ -2129,7 +2136,7 @@ mod tests {
     }
 
     async fn stubborn_runtime() -> (DhtRuntime, DhtRuntimeClient, SocketAddrV4) {
-        let local_id = Id20::ZERO;
+        let local_id = NodeId::ZERO;
         let table = KTable::new(local_id);
         let registry = TransactionRegistry::default();
         let transport = TokioIpv4UdpTransport::bind_loopback().await.unwrap();
@@ -2188,7 +2195,11 @@ mod tests {
         (client, registry, remote)
     }
 
-    fn id(byte: u8) -> Id20 {
-        Id20::from_slice(&[byte; 20]).unwrap()
+    fn id(byte: u8) -> NodeId {
+        NodeId::from([byte; 20])
+    }
+
+    fn info_hash(byte: u8) -> InfoHash {
+        InfoHash::from([byte; 20])
     }
 }

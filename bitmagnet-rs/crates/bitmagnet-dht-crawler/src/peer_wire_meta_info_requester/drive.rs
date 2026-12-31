@@ -13,7 +13,7 @@ use std::io::{BufRead as _, ErrorKind, Write as _};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use bitmagnet_dht::{Door, Id20, Reach};
+use bitmagnet_dht::{Door, InfoHash, Reach};
 use bitmagnet_metadata_exchange::PIECE_SIZE;
 use bitmagnet_metainfo::ParseInfoError;
 use serde_json::{json, Value};
@@ -155,7 +155,7 @@ impl DhtPeerWireMetaInfoRequester {
     /// As `request`, but the peer may be on this machine.
     pub(crate) async fn request_anybody(
         &self,
-        info_hash: Id20,
+        info_hash: InfoHash,
         address: SocketAddr,
     ) -> Result<DhtHeldInfo, DhtMetaInfoFailure> {
         self.ask_anybody(info_hash, address, None)
@@ -165,7 +165,7 @@ impl DhtPeerWireMetaInfoRequester {
 
     async fn ask_anybody(
         &self,
-        info_hash: Id20,
+        info_hash: InfoHash,
         address: SocketAddr,
         drained: Option<oneshot::Receiver<std::io::Result<()>>>,
     ) -> Result<DhtHeldInfo, Error> {
@@ -205,7 +205,7 @@ impl DhtPeerWireMetaInfoRequester {
     /// As `request`, with a peer at the other end of this stream.
     pub(crate) async fn request_through<S>(
         &self,
-        info_hash: Id20,
+        info_hash: InfoHash,
         peer: SocketAddr,
         stream: S,
     ) -> Result<DhtHeldInfo, DhtMetaInfoFailure>
@@ -228,14 +228,14 @@ pub(super) async fn request(
     request_timeout: Duration,
 ) -> &'static str {
     let requester = DhtPeerWireMetaInfoRequester::with_config(
-        Id20::from_slice(&US).unwrap(),
+        bitmagnet_dht::NodeId::from(US),
         Budget::new(HELD_LIMIT),
         DhtPeerWireMetaInfoRequesterConfig {
             connect_timeout: Duration::from_secs(60),
             request_timeout,
         },
     );
-    let hash_to_ask = Id20::from_slice(&hash).unwrap();
+    let hash_to_ask = InfoHash::from_slice(&hash).unwrap();
     let result = requester
         .ask_anybody(hash_to_ask, peer.address, peer.drained.take())
         .await;

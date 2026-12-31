@@ -193,11 +193,18 @@ fn an_ip_without_a_port_costs_nothing() {
     }
 }
 
-/// The ID that a string of 20 bytes holds.
-pub(super) fn id(bytes: &[u8]) -> Id20 {
+/// The node ID that a string of 20 bytes holds.
+pub(super) fn id(bytes: &[u8]) -> NodeId {
     let mut id = [0; 20];
     id.copy_from_slice(bytes);
-    Id20::from(id)
+    NodeId::from(id)
+}
+
+/// The info hash that a string of 20 bytes holds.
+pub(super) fn info_hash(bytes: &[u8]) -> InfoHash {
+    let mut hash = [0; 20];
+    hash.copy_from_slice(bytes);
+    InfoHash::from(hash)
 }
 
 /// A query of BEP 5 with this name, whatever `t` and the ID of who asks are. `write_rest` writes the
@@ -244,21 +251,26 @@ fn a_query_comes_out<const SIZE: usize>(
     read.is_ok()
 }
 
+/// An ID of only zeros counts as none, as in Go.
+fn unless_zero_node(id: NodeId) -> Option<NodeId> {
+    (id != NodeId::ZERO).then_some(id)
+}
+
 /// A hash of only zeros counts as none, as in Go.
-fn unless_zero(id: Id20) -> Option<Id20> {
-    (id != Id20::from([0; 20])).then_some(id)
+fn unless_zero_hash(hash: InfoHash) -> Option<InfoHash> {
+    (hash != InfoHash::ZERO).then_some(hash)
 }
 
 fn write_target<const SIZE: usize>(datagram: &mut Datagram<SIZE>, args: &mut MessageArgs) {
     datagram.write(b"6:target");
     let target = datagram.write_any(20);
-    args.target = unless_zero(id(&datagram.bytes[target]));
+    args.target = unless_zero_node(id(&datagram.bytes[target]));
 }
 
 fn write_info_hash<const SIZE: usize>(datagram: &mut Datagram<SIZE>, args: &mut MessageArgs) {
     datagram.write(b"9:info_hash");
-    let info_hash = datagram.write_any(20);
-    args.info_hash = unless_zero(id(&datagram.bytes[info_hash]));
+    let hash = datagram.write_any(20);
+    args.info_hash = unless_zero_hash(info_hash(&datagram.bytes[hash]));
 }
 
 fn write_token<const SIZE: usize>(datagram: &mut Datagram<SIZE>, args: &mut MessageArgs) {

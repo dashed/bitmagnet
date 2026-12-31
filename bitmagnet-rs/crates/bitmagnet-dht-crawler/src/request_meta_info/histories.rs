@@ -193,7 +193,7 @@ struct ThisMachine(DhtPeerWireMetaInfoRequester);
 impl DhtMetaInfoRequester for ThisMachine {
     async fn request(
         &self,
-        info_hash: Id20,
+        info_hash: InfoHash,
         peer: SocketAddr,
     ) -> Result<DhtHeldInfo, DhtMetaInfoFailure> {
         self.0.request_anybody(info_hash, peer).await
@@ -208,7 +208,7 @@ struct Blocker {
 
 #[async_trait]
 impl DhtInfoHashBlocker for Blocker {
-    async fn block(&self, info_hash: Id20) -> Result<(), RequestMetaInfoCollaboratorError> {
+    async fn block(&self, info_hash: InfoHash) -> Result<(), RequestMetaInfoCollaboratorError> {
         let hash = *info_hash.as_bytes();
         self.asked.lock().unwrap().push(hash);
         if self.refuses.contains(&hash) {
@@ -295,7 +295,7 @@ impl Lookups {
 
     async fn run(&self) -> Result<Seen, Refusal> {
         let requester = DhtPeerWireMetaInfoRequester::with_config(
-            Id20::from_slice(b"-XX0001-us0123456789").unwrap(),
+            bitmagnet_dht::NodeId::from(*b"-XX0001-us0123456789"),
             Budget::new(HELD_LIMIT),
             // No peer here lets anybody wait.
             DhtPeerWireMetaInfoRequesterConfig {
@@ -328,7 +328,7 @@ impl Lookups {
             }
             let addresses: Vec<_> = peers.iter().map(|(address, _)| *address).collect();
             let request = DhtMetaInfoRequest {
-                info_hash: Id20::from_slice(&looked.torrent.hash()).unwrap(),
+                info_hash: InfoHash::from_slice(&looked.torrent.hash()).unwrap(),
                 source_node_addr: addresses[0],
                 peers: addresses,
             };

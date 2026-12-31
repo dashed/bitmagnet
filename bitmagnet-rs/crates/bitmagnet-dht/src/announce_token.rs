@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 
 use md5::{Digest, Md5};
 
-use crate::{ByteString, Id20};
+use crate::{ByteString, InfoHash, NodeId};
 
 /// Secret-bearing deployed announce-token derivation.
 ///
@@ -20,9 +20,9 @@ impl AnnounceToken {
 
     pub(crate) fn issue(
         &self,
-        local_id: Id20,
-        info_hash: Id20,
-        requester_id: Id20,
+        local_id: NodeId,
+        info_hash: InfoHash,
+        requester_id: NodeId,
         source: SocketAddr,
     ) -> ByteString {
         let mut hasher = Md5::new();
@@ -49,8 +49,12 @@ mod tests {
 
     use super::*;
 
-    fn id(byte: u8) -> Id20 {
-        Id20::from_slice(&[byte; 20]).unwrap()
+    fn node_id(byte: u8) -> NodeId {
+        NodeId::from([byte; 20])
+    }
+
+    fn info_hash(byte: u8) -> InfoHash {
+        InfoHash::from([byte; 20])
     }
 
     #[test]
@@ -86,7 +90,7 @@ mod tests {
     fn token_is_lowercase_hex_and_depends_on_go_concatenation_order() {
         let issuer = AnnounceToken::new([0x11; 20]);
         let source = "192.0.2.1:6881".parse().unwrap();
-        let token = issuer.issue(id(0x22), id(0x33), id(0x44), source);
+        let token = issuer.issue(node_id(0x22), info_hash(0x33), node_id(0x44), source);
         assert_eq!(token.as_bytes().len(), 32);
         assert!(token.as_bytes().iter().all(u8::is_ascii_hexdigit));
         assert!(token
@@ -96,21 +100,24 @@ mod tests {
         assert_eq!(
             token,
             issuer.issue(
-                id(0x22),
-                id(0x33),
-                id(0x44),
+                node_id(0x22),
+                info_hash(0x33),
+                node_id(0x44),
                 "192.0.2.1:65535".parse().unwrap(),
             )
         );
-        assert_ne!(token, issuer.issue(id(0x33), id(0x22), id(0x44), source));
+        assert_ne!(
+            token,
+            issuer.issue(node_id(0x33), info_hash(0x22), node_id(0x44), source)
+        );
     }
 
     #[test]
     fn fixed_ipv4_token_matches_the_real_go_responder_golden() {
         let issuer = AnnounceToken::new(*b"0123456789abcdefghij");
-        let local_id = Id20::from_hex("00112233445566778899aabbccddeeff10203040").unwrap();
-        let info_hash = Id20::from_hex("11223344556677889900aabbccddeeff01020304").unwrap();
-        let requester_id = Id20::from_hex("ffeeddccbbaa0099887766554433221100abcdef").unwrap();
+        let local_id = NodeId::from_hex("00112233445566778899aabbccddeeff10203040").unwrap();
+        let info_hash: InfoHash = "11223344556677889900aabbccddeeff01020304".parse().unwrap();
+        let requester_id = NodeId::from_hex("ffeeddccbbaa0099887766554433221100abcdef").unwrap();
         let token = issuer.issue(
             local_id,
             info_hash,

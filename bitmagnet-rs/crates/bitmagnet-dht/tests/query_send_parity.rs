@@ -15,8 +15,8 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use bitmagnet_dht::{
-    register_and_send_query, ByteString, DatagramSender, DeliveryOutcome, Id20, KrpcMessage,
-    MessageArgs, MessageReturn, QuerySendError, RegisterError, TransactionId, TransactionIdIssuer,
+    register_and_send_query, ByteString, DatagramSender, DeliveryOutcome, KrpcMessage, MessageArgs,
+    MessageReturn, NodeId, QuerySendError, RegisterError, TransactionId, TransactionIdIssuer,
     TransactionIdSourceError, TransactionRegistry, TransactionWaitOutcome,
 };
 use serde::Deserialize;
@@ -38,8 +38,8 @@ struct Input {
     preexisting_tid_hex: String,
     remote: FixtureAddr,
     query_hex: String,
-    local_id: Id20,
-    target: Option<Id20>,
+    local_id: NodeId,
+    target: Option<NodeId>,
     #[serde(default)]
     deliver_during_send: bool,
     #[serde(default)]
@@ -59,7 +59,7 @@ struct Expected {
     issuer_calls: usize,
     outcome: String,
     #[serde(default)]
-    response_id: Option<Id20>,
+    response_id: Option<NodeId>,
     #[serde(default)]
     transport_error_identity: bool,
     owned_pending_after: bool,
@@ -112,7 +112,7 @@ struct OracleSender<I> {
     registry: TransactionRegistry<I>,
     observations: Arc<Mutex<Observations>>,
     deliver_during_send: bool,
-    response_id: Id20,
+    response_id: NodeId,
     error: Option<TransportSentinel>,
 }
 
@@ -176,7 +176,7 @@ fn socket_addr(value: FixtureAddr) -> SocketAddr {
     }
 }
 
-fn query_args(id: Id20, target: Option<Id20>) -> MessageArgs {
+fn query_args(id: NodeId, target: Option<NodeId>) -> MessageArgs {
     MessageArgs {
         id,
         info_hash: None,
@@ -190,7 +190,7 @@ fn query_args(id: Id20, target: Option<Id20>) -> MessageArgs {
     }
 }
 
-fn empty_return(id: Id20) -> MessageReturn {
+fn empty_return(id: NodeId) -> MessageReturn {
     MessageReturn {
         id,
         nodes: None,
@@ -254,7 +254,7 @@ async fn actual_go_server_query_matrix_matches_registered_async_send() {
                 .register(
                     "198.51.100.1:1".parse().unwrap(),
                     ByteString::new(b"occupied"),
-                    query_args(Id20::ZERO, None),
+                    query_args(NodeId::ZERO, None),
                 )
                 .unwrap();
             assert_eq!(
@@ -269,7 +269,7 @@ async fn actual_go_server_query_matrix_matches_registered_async_send() {
             registry: registry.clone(),
             observations: Arc::clone(&observations),
             deliver_during_send: fixture.input.deliver_during_send,
-            response_id: fixture.expected.response_id.unwrap_or(Id20::ZERO),
+            response_id: fixture.expected.response_id.unwrap_or(NodeId::ZERO),
             error: fixture.input.fail_send.then(|| marker.clone()),
         };
         let result = register_and_send_query(
@@ -387,7 +387,7 @@ async fn sender_backpressure_buffers_a_response_until_successful_send() {
         &mut sender,
         "192.0.2.1:1".parse().unwrap(),
         ByteString::new(b"ping"),
-        query_args(Id20::ZERO, None),
+        query_args(NodeId::ZERO, None),
     ));
     let mut context = Context::from_waker(Waker::noop());
     assert!(matches!(future.as_mut().poll(&mut context), Poll::Pending));
@@ -398,7 +398,7 @@ async fn sender_backpressure_buffers_a_response_until_successful_send() {
         message_type: ByteString::new(b"r"),
         query: ByteString::default(),
         args: None,
-        response: Some(empty_return(Id20::ZERO)),
+        response: Some(empty_return(NodeId::ZERO)),
         error: None,
         observed_addr: None,
         read_only: false,
@@ -435,7 +435,7 @@ async fn dropping_a_backpressured_send_future_cleans_the_registration() {
         &mut sender,
         "192.0.2.1:1".parse().unwrap(),
         ByteString::new(b"ping"),
-        query_args(Id20::ZERO, None),
+        query_args(NodeId::ZERO, None),
     ));
     let mut context = Context::from_waker(Waker::noop());
     assert!(matches!(future.as_mut().poll(&mut context), Poll::Pending));
@@ -482,7 +482,7 @@ async fn aborting_a_pending_send_future_cleans_the_registration() {
                 &mut sender,
                 "192.0.2.1:1".parse().unwrap(),
                 ByteString::new(b"ping"),
-                query_args(Id20::ZERO, None),
+                query_args(NodeId::ZERO, None),
             )
             .await
         }
@@ -537,7 +537,7 @@ async fn sender_panic_unwinds_the_registration_guard() {
             &mut sender,
             "192.0.2.1:1".parse().unwrap(),
             ByteString::new(b"ping"),
-            query_args(Id20::ZERO, None),
+            query_args(NodeId::ZERO, None),
         )
         .await
     });
@@ -556,7 +556,7 @@ async fn sender_panic_unwinds_the_registration_guard() {
             &mut sender,
             "192.0.2.1:1".parse().unwrap(),
             ByteString::new(b"ping"),
-            query_args(Id20::ZERO, None),
+            query_args(NodeId::ZERO, None),
         )
         .await
     });
@@ -607,7 +607,7 @@ async fn assert_register_error_sends_nothing<I>(
         &mut sender,
         "192.0.2.1:1".parse().unwrap(),
         ByteString::new(b"ping"),
-        query_args(Id20::ZERO, None),
+        query_args(NodeId::ZERO, None),
     )
     .await;
     assert!(matches!(result, Err(QuerySendError::Register(error)) if error == expected));
@@ -634,7 +634,7 @@ async fn closed_issuer_and_full_registration_fail_before_send() {
             &mut sender,
             "192.0.2.1:1".parse().unwrap(),
             ByteString::new(b"ping"),
-            query_args(Id20::ZERO, None),
+            query_args(NodeId::ZERO, None),
         )
         .await,
         Err(QuerySendError::Register(RegisterError::IdSource(_)))
@@ -648,7 +648,7 @@ async fn closed_issuer_and_full_registration_fail_before_send() {
             full.register(
                 "192.0.2.1:1".parse().unwrap(),
                 ByteString::new(b"occupied"),
-                query_args(Id20::ZERO, None),
+                query_args(NodeId::ZERO, None),
             )
             .unwrap(),
         );
@@ -682,7 +682,7 @@ where
             message_type: ByteString::new(b"r"),
             query: ByteString::default(),
             args: None,
-            response: Some(empty_return(Id20::ZERO)),
+            response: Some(empty_return(NodeId::ZERO)),
             error: None,
             observed_addr: None,
             read_only: false,
@@ -736,7 +736,7 @@ async fn outbound_address_is_exact_while_response_correlation_is_normalized() {
             &mut sender,
             remote,
             ByteString::new(b"ping"),
-            query_args(Id20::ZERO, None),
+            query_args(NodeId::ZERO, None),
         )
         .await
         .unwrap();

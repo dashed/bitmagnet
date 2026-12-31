@@ -7,7 +7,7 @@ use std::net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::Path;
 
 use bitmagnet_dht::{
-    Id20, NodeTable, RoutingNode, RoutingPutResult, NODE_TABLE_CAPACITY, NODE_TABLE_CLOSEST_LIMIT,
+    NodeId, NodeTable, RoutingNode, RoutingPutResult, NODE_TABLE_CAPACITY, NODE_TABLE_CLOSEST_LIMIT,
 };
 use serde::Deserialize;
 
@@ -21,14 +21,14 @@ struct Fixture {
 
 #[derive(Deserialize)]
 struct Input {
-    origin: Id20,
+    origin: NodeId,
     operations: Vec<Operation>,
 }
 
 #[derive(Deserialize)]
 struct Operation {
     kind: String,
-    id: Option<Id20>,
+    id: Option<NodeId>,
     addr: Option<FixtureAddr>,
 }
 
@@ -51,7 +51,7 @@ struct ExpectedResult {
     put_result: Option<String>,
     drop_result: Option<bool>,
     closest: Option<Vec<FixtureNode>>,
-    origin: Option<Id20>,
+    origin: Option<NodeId>,
     #[serde(default)]
     rust_unsupported: bool,
     count: usize,
@@ -60,7 +60,7 @@ struct ExpectedResult {
 
 #[derive(Clone, Copy, Deserialize)]
 struct FixtureNode {
-    id: Id20,
+    id: NodeId,
     addr: FixtureAddr,
 }
 

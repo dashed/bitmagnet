@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bitmagnet_dht::queue;
-use bitmagnet_dht::{DhtInfoHashTriageRequest, DhtScrapeInput, Id20};
+use bitmagnet_dht::{DhtInfoHashTriageRequest, DhtScrapeInput, InfoHash};
 use bitmagnet_save_plan::Lookup;
 
 use crate::batch_write::{self, Answer, DhtBatchWriter, Problem, Writes};
@@ -42,7 +42,7 @@ pub struct DhtExistingV2Row {
     /// Full BEP-52 identity returned for a requested lookup key.
     pub info_hash_v2: [u8; 32],
     /// Existing stored primary identity associated with that full-v2 hash.
-    pub primary_info_hash: Id20,
+    pub primary_info_hash: InfoHash,
 }
 
 /// Says which torrents with a v2 hash the database has already.
@@ -464,7 +464,7 @@ impl SaveTorrentStage {
             };
             for (full, name) in answer.names() {
                 if let Some(name) = name {
-                    existing.insert(full, Id20::from(name));
+                    existing.insert(full, InfoHash::from(name));
                 }
             }
         }
@@ -520,7 +520,7 @@ mod tests {
 
     fn request(marker: u8, hash: [u8; 20], raw: &[u8]) -> DhtPersistTorrentRequest {
         DhtPersistTorrentRequest {
-            info_hash: Id20::from_slice(&hash).unwrap(),
+            info_hash: InfoHash::from_slice(&hash).unwrap(),
             source_node_addr: SocketAddr::from((Ipv4Addr::new(192, 0, 2, marker), 10_000)),
             meta_info: Arc::new(CheckedInfo::new(hash, raw).unwrap().admit().unwrap().into()),
         }
@@ -576,13 +576,13 @@ mod tests {
     }
 
     struct Database {
-        blocked: Vec<Id20>,
+        blocked: Vec<InfoHash>,
         lookups: Answers<Vec<DhtExistingV2Row>>,
         writes: Answers<()>,
         /// Whether it can save something else. `None` never answers. An empty script answers yes.
         can_save: Mutex<VecDeque<Option<bool>>>,
         looked_up: Mutex<Vec<Vec<[u8; 32]>>>,
-        written: Mutex<Vec<Vec<Id20>>>,
+        written: Mutex<Vec<Vec<InfoHash>>>,
     }
 
     impl Database {
@@ -594,7 +594,7 @@ mod tests {
         }
 
         fn with_blocked(
-            blocked: Vec<Id20>,
+            blocked: Vec<InfoHash>,
             lookups: impl IntoIterator<Item = Answer<Vec<DhtExistingV2Row>>>,
             writes: impl IntoIterator<Item = Answer<()>>,
         ) -> Arc<Self> {
@@ -621,7 +621,7 @@ mod tests {
         }
 
         /// The torrents of each call.
-        fn written(&self) -> Vec<Vec<Id20>> {
+        fn written(&self) -> Vec<Vec<InfoHash>> {
             self.written.lock().unwrap().clone()
         }
     }
@@ -644,11 +644,14 @@ mod tests {
 
     #[async_trait]
     impl DhtBatchWriter<DhtTorrentWrite> for Database {
-        async fn write_batch(&self, torrents: &[DhtTorrentWrite]) -> Result<Vec<Id20>, SaveError> {
+        async fn write_batch(
+            &self,
+            torrents: &[DhtTorrentWrite],
+        ) -> Result<Vec<InfoHash>, SaveError> {
             let torrents: Vec<_> = torrents.iter().map(|torrent| torrent.info_hash).collect();
             self.written.lock().unwrap().push(torrents.clone());
             let source = "no".into();
-            let is_blocked = |torrent: &Id20| self.blocked.contains(torrent);
+            let is_blocked = |torrent: &InfoHash| self.blocked.contains(torrent);
             Err(match self.writes.next().await {
                 Gives(()) => return Ok(torrents.into_iter().filter(is_blocked).collect()),
                 Fails(why) => SaveError::Rejected(why.into()),
@@ -677,7 +680,7 @@ mod tests {
         stats: DhtPersistTorrentWorkerStats,
         /// For how long nothing could be saved, just before the time was up.
         not_saving_for: Option<Duration>,
-        scrapes: Vec<Id20>,
+        scrapes: Vec<InfoHash>,
         suppliers: Vec<SocketAddr>,
     }
 
@@ -755,7 +758,7 @@ mod tests {
 
     #[async_trait]
     impl DhtBatchWriter<DhtTorrentWrite> for Weighs {
-        async fn write_batch(&self, _: &[DhtTorrentWrite]) -> Result<Vec<Id20>, SaveError> {
+        async fn write_batch(&self, _: &[DhtTorrentWrite]) -> Result<Vec<InfoHash>, SaveError> {
             self.held.lock().unwrap().push(self.budget.stats().held);
             Err(SaveError::Rejected("no".into()))
         }
@@ -834,10 +837,10 @@ mod tests {
     /// stored under another hash, and one is not what it was asked for.
     fn mixed_batch() -> (Vec<DhtPersistTorrentRequest>, DhtExistingV2Row) {
         let (stored, mut unusable) = (v2_request(2), v1_request(3));
-        unusable.info_hash = Id20::ZERO;
+        unusable.info_hash = InfoHash::ZERO;
         let row = DhtExistingV2Row {
             info_hash_v2: stored.meta_info.info_hash_v2().unwrap(),
-            primary_info_hash: Id20::from_slice(&[0xff; 20]).unwrap(),
+            primary_info_hash: InfoHash::from_slice(&[0xff; 20]).unwrap(),
         };
         let requests = vec![
             v1_request(1),
@@ -930,7 +933,7 @@ mod tests {
     async fn whatever_becomes_of_a_batch_each_request_is_counted_once() {
         let (requests, row) = mixed_batch();
         let saved = [v1_request(1), v2_request(1), v1_request(4)].map(|request| request.info_hash);
-        let scraped = [saved[0], saved[1], Id20::ZERO, saved[2]];
+        let scraped = [saved[0], saved[1], InfoHash::ZERO, saved[2]];
         let planned = DhtPersistTorrentWorkerStats {
             dequeued: 6,
             planner_v2_dropped: 1,
@@ -1033,7 +1036,7 @@ mod tests {
         }
     }
 
-    fn hashes(requests: &[DhtPersistTorrentRequest]) -> Vec<Id20> {
+    fn hashes(requests: &[DhtPersistTorrentRequest]) -> Vec<InfoHash> {
         requests.iter().map(|request| request.info_hash).collect()
     }
 
@@ -1802,8 +1805,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn each_batch_releases_only_its_own_scrapes() {
         let mut requests = [1, 2, 3, 4].map(v1_request);
-        requests[0].info_hash = Id20::ZERO;
-        requests[3].info_hash = Id20::from([3; 20]);
+        requests[0].info_hash = InfoHash::ZERO;
+        requests[3].info_hash = InfoHash::from([3; 20]);
         for (answers, pair) in [
             ([Gives(()), Fails("no")], [0, 1]),
             ([Fails("no"), Gives(())], [2, 3]),
@@ -1837,7 +1840,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_scrape_without_a_row_goes_with_the_first_confirmed_part() {
         let mut requests = [1, 2, 3].map(v1_request);
-        requests[2].info_hash = Id20::ZERO;
+        requests[2].info_hash = InfoHash::ZERO;
         let [first, second, _] = requests.each_ref().map(|r| r.info_hash);
 
         // The last request goes before the second even if the first
@@ -1885,11 +1888,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_batch_without_a_usable_torrent_is_written_and_scraped() {
         let mut unusable = v1_request(1);
-        unusable.info_hash = Id20::ZERO;
+        unusable.info_hash = InfoHash::ZERO;
         let database = Database::new([], []);
         let end = run(&database, vec![unusable], 1, Some(1)).await;
         assert_eq!(database.written(), [[]]);
-        assert_eq!(end.scrapes, [Id20::ZERO]);
+        assert_eq!(end.scrapes, [InfoHash::ZERO]);
         assert_each_is_counted_once(end.stats);
     }
 
@@ -1900,7 +1903,7 @@ mod tests {
         hashes.collect::<BTreeSet<_>>().into_iter().collect()
     }
 
-    fn stored(info_hash_v2: [u8; 32], primary_info_hash: Id20) -> DhtExistingV2Row {
+    fn stored(info_hash_v2: [u8; 32], primary_info_hash: InfoHash) -> DhtExistingV2Row {
         DhtExistingV2Row {
             info_hash_v2,
             primary_info_hash,
@@ -1923,15 +1926,15 @@ mod tests {
     async fn after_a_failed_lookup_the_rest_counts_as_new() {
         let requests = [1, 2, 3, 4, 5].map(v2_request).to_vec();
         let hashes = sorted_v2_hashes(&requests);
-        let nobody_asked = stored([0xff; 32], Id20::ZERO);
+        let nobody_asked = stored([0xff; 32], InfoHash::ZERO);
         for (second, name) in [
             (Fails("no database"), "an error"),
             (
-                Gives(vec![stored(hashes[2], Id20::ZERO), nobody_asked]),
+                Gives(vec![stored(hashes[2], InfoHash::ZERO), nobody_asked]),
                 "a hash that nobody asked for",
             ),
         ] {
-            let first = Gives(vec![stored(hashes[0], Id20::ZERO)]);
+            let first = Gives(vec![stored(hashes[0], InfoHash::ZERO)]);
             let database = Database::new([first, second], []);
             let end = run(&database, requests.clone(), 5, Some(10)).await;
             assert_eq!(
@@ -1949,8 +1952,8 @@ mod tests {
     async fn of_several_torrents_with_a_v2_hash_the_smallest_counts() {
         let request = v2_request(1);
         let hash = request.meta_info.info_hash_v2().unwrap();
-        let larger = Id20::from_slice(&[0xff; 20]).unwrap();
-        for (others, is_saved) in [([larger, larger], true), ([larger, Id20::ZERO], false)] {
+        let larger = InfoHash::from_slice(&[0xff; 20]).unwrap();
+        for (others, is_saved) in [([larger, larger], true), ([larger, InfoHash::ZERO], false)] {
             let rows = [others[0], request.info_hash, others[1]];
             let rows = rows.map(|primary| stored(hash, primary)).to_vec();
             let database = Database::new([Gives(rows)], []);
@@ -1972,18 +1975,18 @@ mod tests {
         let [a, b, c, d, e] = requests.each_ref().map(|r| r.info_hash);
         let mut input: Vec<_> = requests.into_iter().rev().collect();
         input.push(input[3].clone()); // b again
-        let larger = Id20::from_slice(&[0xff; 20]).unwrap();
-        assert!(Id20::ZERO < a && b < larger);
+        let larger = InfoHash::from_slice(&[0xff; 20]).unwrap();
+        assert!(InfoHash::ZERO < a && b < larger);
         let mut first = vec![
             stored(keys[0], a),
-            stored(keys[0], Id20::ZERO),
+            stored(keys[0], InfoHash::ZERO),
             stored(keys[1], larger),
             stored(keys[1], b),
             stored(keys[1], b),
         ];
-        let before = stored(keys[1], Id20::ZERO);
-        let here = stored(keys[2], Id20::ZERO);
-        let after = stored(keys[4], Id20::ZERO);
+        let before = stored(keys[1], InfoHash::ZERO);
+        let here = stored(keys[2], InfoHash::ZERO);
+        let after = stored(keys[4], InfoHash::ZERO);
         for _ in 0..2 {
             for (second, failed, saved) in [
                 (Gives(vec![here]), false, vec![d, b]),
@@ -2057,7 +2060,7 @@ mod tests {
         //! All others wait for confirmation of their own key. The first supplier wins.
         use super::{
             assert_each_is_counted_once, run, v1_request, Answer, Breaks, Busy, Database,
-            DhtPersistTorrentWorkerExit, Fails, Gives, Id20, TooMuch, Unheard,
+            DhtPersistTorrentWorkerExit, Fails, Gives, InfoHash, TooMuch, Unheard,
         };
 
         use std::ops::ControlFlow;
@@ -2140,7 +2143,7 @@ mod tests {
                 let planned = h.projected & (1 << key) != 0;
                 if !planned {
                     // Different metadata for this name gives it no row.
-                    input.info_hash = Id20::from([key; 20]);
+                    input.info_hash = InfoHash::from([key; 20]);
                 }
                 let port = 10_000 + u16::try_from(slot).unwrap();
                 input.source_node_addr.set_port(port);
@@ -2187,7 +2190,7 @@ mod tests {
                         part.iter()
                             .copied()
                             .filter(|k| !blocked.contains(k))
-                            .collect::<Vec<Id20>>()
+                            .collect::<Vec<InfoHash>>()
                     })
                 })
                 .collect();

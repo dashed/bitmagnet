@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use bitmagnet_blocking::{delete_and_block, Doomed};
 use bitmagnet_db::{check_rights, RightsError};
-use bitmagnet_dht::{dht_scrape_channel, Id20, ScrapeBloomFilter};
+use bitmagnet_dht::{dht_scrape_channel, ScrapeBloomFilter};
 use bitmagnet_dht_crawler::{
     dht_persist_source_channel, dht_persist_torrent_channel, DhtInfoHashBlockFilter as _,
     DhtOtherNameMarker as _, DhtPersistSourceRequest, DhtPersistSourceWorker,
@@ -227,7 +227,7 @@ async fn a_second_mark_needs_no_delete_right() {
     let item = torrent("secondary");
     let requested = item.info_hash;
     let v2 = item.meta_info.info_hash_v2().expect("a hybrid");
-    let other = Id20::from_slice(&v2[..20]).expect("20 bytes");
+    let other = InfoHash::from_slice(&v2[..20]).expect("20 bytes");
     let pool = &database.crawler_pool;
     let marker = PgBlockedTorrents::new(pool.clone());
     assert!(

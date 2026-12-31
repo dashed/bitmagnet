@@ -13,7 +13,7 @@ use tokio::sync::oneshot;
 use super::*;
 use crate::{
     DhtDiscoveredNodePingInput, DhtDiscoveredNodePingWorkerConfig,
-    DhtDiscoveredNodeSchedulerConfig, Id20, KTableClock, KTableNodeOption, RoutingNode,
+    DhtDiscoveredNodeSchedulerConfig, KTableClock, KTableNodeOption, NodeId, RoutingNode,
     RoutingPutResult,
 };
 
@@ -671,7 +671,7 @@ fn routing_node(value: &FixtureNode) -> RoutingNode {
         "producer fixture addresses are IPv4-only"
     );
     RoutingNode {
-        id: Id20::from_hex(&value.id)
+        id: NodeId::from_hex(&value.id)
             .unwrap_or_else(|error| panic!("invalid fixture ID {}: {error}", value.id)),
         addr,
     }
@@ -708,7 +708,7 @@ async fn pre_cancelled_go_row_replays_as_rust_biased_ready_shutdown_zero_work() 
     let fixture = &fixtures[1];
     assert_precancelled_go_row(fixture);
 
-    let table = KTable::new(Id20::ZERO);
+    let table = KTable::new(NodeId::ZERO);
     let (input, mut receiver) = DhtDiscoveredNodePingInput::test_channel(1);
     let (producer, stats) = DhtOldestNodePingProducer::new(table, input);
     assert_eq!(
@@ -739,19 +739,19 @@ async fn ordered_prefix_row_replays_on_actual_rust_producer_with_explicit_deltas
 
     let expected_nodes = [
         RoutingNode {
-            id: Id20::from_hex("0000000000000000000000000000000000000001").unwrap(),
+            id: NodeId::from_hex("0000000000000000000000000000000000000001").unwrap(),
             addr: "192.0.2.1:7001".parse().unwrap(),
         },
         RoutingNode {
-            id: Id20::from_hex("0000000000000000000000000000000000000002").unwrap(),
+            id: NodeId::from_hex("0000000000000000000000000000000000000002").unwrap(),
             addr: "192.0.2.2:7002".parse().unwrap(),
         },
         RoutingNode {
-            id: Id20::from_hex("0000000000000000000000000000000000000003").unwrap(),
+            id: NodeId::from_hex("0000000000000000000000000000000000000003").unwrap(),
             addr: "192.0.2.3:7003".parse().unwrap(),
         },
         RoutingNode {
-            id: Id20::from_hex("0000000000000000000000000000000000000004").unwrap(),
+            id: NodeId::from_hex("0000000000000000000000000000000000000004").unwrap(),
             addr: "192.0.2.4:7004".parse().unwrap(),
         },
     ];
@@ -770,7 +770,7 @@ async fn ordered_prefix_row_replays_on_actual_rust_producer_with_explicit_deltas
         .expect("twenty minutes fit the monotonic clock");
     let cutoff = query_now - OLD_PEER_THRESHOLD;
     let table = KTable::with_clock(
-        Id20::ZERO,
+        NodeId::ZERO,
         Arc::new(ScriptedClock {
             values: Mutex::new(VecDeque::from([
                 cutoff - Duration::from_nanos(4),
@@ -788,7 +788,7 @@ async fn ordered_prefix_row_replays_on_actual_rust_producer_with_explicit_deltas
         );
     }
     let exact_cutoff_sentinel = RoutingNode {
-        id: Id20::from_hex("0000000000000000000000000000000000000005").unwrap(),
+        id: NodeId::from_hex("0000000000000000000000000000000000000005").unwrap(),
         addr: "192.0.2.5:7005".parse().unwrap(),
     };
     assert_eq!(

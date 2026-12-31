@@ -438,9 +438,9 @@ mod tests {
 
     use crate::{
         dht_discovery_channel, ByteString, CompactAddr, CompactNode, DhtDiscoveryStats,
-        DhtInboundStatsSnapshot, DhtResponder, DhtResponderLookup, DhtResponderSample, Id20,
-        KTableCommand, KrpcMessage, MessageArgs, MessageReturn, ReceivedDatagram, RoutingNode,
-        TransactionId, TransactionIdSourceError, TransactionWaitOutcome,
+        DhtInboundStatsSnapshot, DhtResponder, DhtResponderLookup, DhtResponderSample,
+        KTableCommand, KrpcMessage, MessageArgs, MessageReturn, NodeId, ReceivedDatagram,
+        RoutingNode, TransactionId, TransactionIdSourceError, TransactionWaitOutcome,
         MAX_INBOUND_DATAGRAM_BYTES,
     };
 
@@ -608,15 +608,15 @@ mod tests {
     }
 
     impl DhtResponderTable for TestTable {
-        fn origin(&self) -> Id20 {
+        fn origin(&self) -> NodeId {
             local_id()
         }
 
-        fn closest_nodes(&self, _id: Id20) -> Vec<RoutingNode> {
+        fn closest_nodes(&self, _id: NodeId) -> Vec<RoutingNode> {
             Vec::new()
         }
 
-        fn get_hash_or_closest_nodes(&self, _id: Id20) -> DhtResponderLookup {
+        fn get_hash_or_closest_nodes(&self, _id: crate::InfoHash) -> DhtResponderLookup {
             DhtResponderLookup::ClosestNodes(Vec::new())
         }
 
@@ -1079,9 +1079,9 @@ mod tests {
     async fn a_reply_that_cannot_be_encoded_is_counted_apart() {
         let mut reply = DhtReply::too_many_requests(QUERY_SOURCE, ByteString::new(b"E1"));
         reply.message.response = Some(MessageReturn {
-            id: Id20::ZERO,
+            id: NodeId::ZERO,
             nodes: Some(vec![CompactNode {
-                id: Id20::ZERO,
+                id: NodeId::ZERO,
                 addr: CompactAddr {
                     ip: "2001:db8::1".parse().unwrap(),
                     port: 6881,
@@ -1448,7 +1448,7 @@ mod tests {
 
     fn announce_query(transaction_id: &[u8]) -> KrpcMessage {
         let mut args = ping_args();
-        args.info_hash = Some(info_hash());
+        args.info_hash = Some(crate::InfoHash::from(*info_hash().as_bytes()));
         args.token = ByteString::new(b"266127f80b327ff927362ec21a79e923");
         args.port = Some(51_413);
         query(transaction_id, b"announce_peer", args)
@@ -1507,15 +1507,15 @@ mod tests {
         }
     }
 
-    fn local_id() -> Id20 {
-        Id20::from_hex("00112233445566778899aabbccddeeff10203040").unwrap()
+    fn local_id() -> NodeId {
+        NodeId::from_hex("00112233445566778899aabbccddeeff10203040").unwrap()
     }
 
-    fn requester_id() -> Id20 {
-        Id20::from_hex("ffeeddccbbaa0099887766554433221100abcdef").unwrap()
+    fn requester_id() -> NodeId {
+        NodeId::from_hex("ffeeddccbbaa0099887766554433221100abcdef").unwrap()
     }
 
-    fn info_hash() -> Id20 {
-        Id20::from_hex("11223344556677889900aabbccddeeff01020304").unwrap()
+    fn info_hash() -> NodeId {
+        NodeId::from_hex("11223344556677889900aabbccddeeff01020304").unwrap()
     }
 }

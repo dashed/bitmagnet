@@ -6,7 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bitmagnet_blocking::BlockError;
 use bitmagnet_db::{BoundedError, CommitError, Means, SaveError};
-use bitmagnet_dht::Id20;
+use bitmagnet_dht::InfoHash;
 use bitmagnet_queue::QueuePgError;
 use sqlx::PgPool;
 
@@ -77,7 +77,7 @@ impl PgDhtTorrentBatchWriter {
 
 #[async_trait]
 impl DhtBatchWriter<DhtTorrentWrite> for PgDhtTorrentBatchWriter {
-    async fn write_batch(&self, torrents: &[DhtTorrentWrite]) -> Result<Vec<Id20>, SaveError> {
+    async fn write_batch(&self, torrents: &[DhtTorrentWrite]) -> Result<Vec<InfoHash>, SaveError> {
         let mut left: Vec<_> = torrents.iter().collect();
         let mut left_out = Vec::new();
         loop {
@@ -139,7 +139,7 @@ impl PgDhtSourceBatchWriter {
 
 #[async_trait]
 impl DhtBatchWriter<DhtSourceWrite> for PgDhtSourceBatchWriter {
-    async fn write_batch(&self, sources: &[DhtSourceWrite]) -> Result<Vec<Id20>, SaveError> {
+    async fn write_batch(&self, sources: &[DhtSourceWrite]) -> Result<Vec<InfoHash>, SaveError> {
         if sources.is_empty() {
             return Ok(vec![]);
         }

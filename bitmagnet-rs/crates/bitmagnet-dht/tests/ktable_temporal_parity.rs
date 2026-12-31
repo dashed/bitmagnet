@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bitmagnet_dht::{
-    Id20, KTable, KTableBep51Support, KTableClock, KTableCommand, KTableNodeHandle,
-    KTableNodeOption, KTableSampleHashesAndNodes, RoutingNode, RoutingPutResult,
+    KTable, KTableBep51Support, KTableClock, KTableCommand, KTableNodeHandle, KTableNodeOption,
+    KTableSampleHashesAndNodes, NodeId, RoutingNode, RoutingPutResult,
 };
 use serde::Deserialize;
 
@@ -25,7 +25,7 @@ struct Fixture {
 
 #[derive(Deserialize)]
 struct Input {
-    origin: Id20,
+    origin: NodeId,
     operations: Vec<Operation>,
 }
 
@@ -33,7 +33,7 @@ struct Input {
 #[serde(rename_all = "camelCase")]
 struct Operation {
     kind: String,
-    id: Option<Id20>,
+    id: Option<NodeId>,
     addr: Option<SocketAddr>,
     #[serde(default)]
     options: Vec<NodeOption>,
@@ -72,7 +72,7 @@ struct ExpectedResult {
     put_result: Option<String>,
     bool_result: Option<bool>,
     node_present: Option<bool>,
-    query_ids: Option<Vec<Id20>>,
+    query_ids: Option<Vec<NodeId>>,
     handle: Option<ExpectedHandle>,
     node_count: usize,
     hash_count: usize,
@@ -82,7 +82,7 @@ struct ExpectedResult {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ExpectedHandle {
-    id: Id20,
+    id: NodeId,
     addr: SocketAddr,
     last_responded: bool,
     dropped: bool,
@@ -166,7 +166,7 @@ fn command(value: &Operation, now: Instant) -> KTableCommand {
             addr: value.addr.expect("command drop address"),
         },
         "putHash" => KTableCommand::PutHash {
-            id: value.id.expect("command hash ID"),
+            id: bitmagnet_dht::InfoHash::from(*value.id.expect("command hash ID").as_bytes()),
             peers: vec![],
         },
         other => panic!("unknown KTable command {other}"),
@@ -348,7 +348,10 @@ fn real_go_live_handles_options_and_temporal_queries_match_rust() {
                     "{context}"
                 ),
                 "putHash" => {
-                    let actual = table.put_hash(operation.id.expect("hash ID"), &[]);
+                    let actual = table.put_hash(
+                        bitmagnet_dht::InfoHash::from(*operation.id.expect("hash ID").as_bytes()),
+                        &[],
+                    );
                     assert_eq!(
                         Some(put_label(actual)),
                         expected.put_result.as_deref(),

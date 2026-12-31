@@ -18,10 +18,10 @@ use bitmagnet_dht::{
     ByteString, DatagramReceiver, DatagramSender, DhtConcurrentSupervisor,
     DhtConcurrentSupervisorExit, DhtDispatcher, DhtInboundAdmissionPolicy,
     DhtInboundRateLimitDenial, DhtInboundStats, DhtInboundStatsSnapshot, DhtResponder,
-    DhtResponderLookup, DhtResponderSample, DhtResponderTable, Id20, KTable, KTableCommand,
-    KTableHashPeer, KrpcError, KrpcMessage, MessageArgs, MessageReturn, ReceiveDispatchError,
-    ReceivedDatagram, RoutingNode, RoutingPutResult, TransactionId, TransactionIdIssuer,
-    TransactionIdSourceError, TransactionRegistry, TransactionWaitOutcome,
+    DhtResponderLookup, DhtResponderSample, DhtResponderTable, KTable, KTableCommand,
+    KTableHashPeer, KrpcError, KrpcMessage, MessageArgs, MessageReturn, NodeId,
+    ReceiveDispatchError, ReceivedDatagram, RoutingNode, RoutingPutResult, TransactionId,
+    TransactionIdIssuer, TransactionIdSourceError, TransactionRegistry, TransactionWaitOutcome,
     MAX_INBOUND_DATAGRAM_BYTES,
 };
 use serde::Deserialize;
@@ -81,7 +81,7 @@ struct BridgeInput {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct BridgeConfig {
-    node_id: Id20,
+    node_id: NodeId,
     token_secret_hex: String,
     sample_info_hashes_interval: i64,
 }
@@ -135,7 +135,7 @@ struct BridgeTableScript {
     lookup_hash_id: String,
     lookup_peers: Vec<BridgeAddr>,
     lookup_closest_nodes: Vec<BridgeNode>,
-    sample_hashes: Vec<Id20>,
+    sample_hashes: Vec<bitmagnet_dht::InfoHash>,
     sample_nodes: Vec<BridgeNode>,
     sample_total_hashes: i64,
 }
@@ -151,7 +151,7 @@ struct BridgeAddr {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct BridgeNode {
-    id: Id20,
+    id: NodeId,
     addr: BridgeAddr,
 }
 
@@ -166,7 +166,7 @@ struct BridgeTableCall {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct BridgePutHash {
-    id: Id20,
+    id: bitmagnet_dht::InfoHash,
     peers: Vec<BridgeAddr>,
     options_count: usize,
 }
@@ -518,10 +518,10 @@ fn no_queries() -> TransactionRegistry<Issuer> {
     TransactionRegistry::new(Issuer(VecDeque::new()))
 }
 
-fn id(last: u8) -> Id20 {
+fn id(last: u8) -> NodeId {
     let mut bytes = [0; 20];
     bytes[19] = last;
-    Id20::from_slice(&bytes).unwrap()
+    NodeId::from_slice(&bytes).unwrap()
 }
 
 fn source() -> SocketAddr {
@@ -561,7 +561,7 @@ fn message(
     }
 }
 
-fn empty_return(local_id: Id20) -> MessageReturn {
+fn empty_return(local_id: NodeId) -> MessageReturn {
     MessageReturn {
         id: local_id,
         nodes: None,
@@ -592,13 +592,13 @@ struct BridgeObserved {
 
 #[derive(Clone)]
 struct BridgeTable {
-    origin: Id20,
+    origin: NodeId,
     script: BridgeTableScript,
     observed: Arc<Mutex<BridgeObserved>>,
 }
 
 impl BridgeTable {
-    fn new(origin: Id20, script: BridgeTableScript) -> Self {
+    fn new(origin: NodeId, script: BridgeTableScript) -> Self {
         Self {
             origin,
             script,
@@ -624,11 +624,11 @@ impl BridgeTable {
 }
 
 impl DhtResponderTable for BridgeTable {
-    fn origin(&self) -> Id20 {
+    fn origin(&self) -> NodeId {
         self.origin
     }
 
-    fn closest_nodes(&self, id: Id20) -> Vec<RoutingNode> {
+    fn closest_nodes(&self, id: NodeId) -> Vec<RoutingNode> {
         self.record_call("GetClosestNodes", id.to_hex(), 0);
         self.script
             .closest_nodes
@@ -637,11 +637,14 @@ impl DhtResponderTable for BridgeTable {
             .collect()
     }
 
-    fn get_hash_or_closest_nodes(&self, id: Id20) -> DhtResponderLookup {
-        self.record_call("GetHashOrClosestNodes", id.to_hex(), 0);
+    fn get_hash_or_closest_nodes(&self, id: bitmagnet_dht::InfoHash) -> DhtResponderLookup {
+        self.record_call("GetHashOrClosestNodes", id.to_string(), 0);
         if self.script.lookup_found {
             assert_eq!(
-                Id20::from_hex(&self.script.lookup_hash_id).expect("bridge lookup hash ID"),
+                self.script
+                    .lookup_hash_id
+                    .parse::<bitmagnet_dht::InfoHash>()
+                    .expect("bridge lookup hash ID"),
                 id,
                 "bridge lookup hash identity"
             );
@@ -762,7 +765,7 @@ fn assert_bridge_addr(value: &BridgeAddr, allow_absent: bool, fixture_id: &str) 
 fn assert_bridge_node(value: &BridgeNode, fixture_id: &str) {
     let BridgeNode { id, addr } = value;
     assert_eq!(
-        Id20::from_hex(&id.to_hex()).unwrap(),
+        NodeId::from_hex(&id.to_hex()).unwrap(),
         *id,
         "{fixture_id}: node ID"
     );
@@ -777,7 +780,7 @@ fn assert_bridge_call(value: &BridgeTableCall, fixture_id: &str) {
     } = value;
     match method.as_str() {
         "GetClosestNodes" | "GetHashOrClosestNodes" => {
-            Id20::from_hex(id).expect("bridge table-call ID");
+            NodeId::from_hex(id).expect("bridge table-call ID");
             assert_eq!(*command_count, 0, "{fixture_id}: lookup command count");
         }
         "BatchCommand" => {
@@ -799,7 +802,7 @@ fn assert_bridge_put(value: &BridgePutHash, fixture_id: &str) {
         options_count,
     } = value;
     assert_eq!(
-        Id20::from_hex(&id.to_hex()).unwrap(),
+        id.to_string().parse::<bitmagnet_dht::InfoHash>().unwrap(),
         *id,
         "{fixture_id}: put ID"
     );
@@ -864,13 +867,13 @@ fn assert_bridge_fixture_contract(fixture: &BridgeFixture) {
     }
     for hash in sample_hashes {
         assert_eq!(
-            Id20::from_hex(&hash.to_hex()).unwrap(),
+            hash.to_string().parse::<bitmagnet_dht::InfoHash>().unwrap(),
             *hash,
             "{id}: sample hash"
         );
     }
     if *lookup_found {
-        Id20::from_hex(lookup_hash_id).expect("found bridge lookup hash ID");
+        NodeId::from_hex(lookup_hash_id).expect("found bridge lookup hash ID");
         assert!(lookup_closest_nodes.is_empty(), "{id}: found lookup nodes");
     } else {
         assert!(lookup_hash_id.is_empty(), "{id}: missing lookup hash ID");
@@ -1195,7 +1198,7 @@ struct PingFixture {
 struct PingInput {
     wire_hex: String,
     source: PingAddr,
-    origin: Id20,
+    origin: NodeId,
     #[serde(default)]
     nodes: Vec<PingNode>,
     #[serde(default)]
@@ -1233,7 +1236,7 @@ struct PingAddr {
 
 #[derive(Clone, Copy, Deserialize)]
 struct PingNode {
-    id: Id20,
+    id: NodeId,
     addr: PingAddr,
 }
 
@@ -1494,7 +1497,7 @@ async fn recorded_go_failures_end_the_loop_only_if_the_socket_is_gone() {
 #[tokio::test]
 async fn every_query_gets_one_answer_and_nothing_else_gets_any() {
     let table = KTable::new(id(0x90));
-    let info_hash = id(4);
+    let info_hash = bitmagnet_dht::InfoHash::from(*id(4).as_bytes());
     let mut find_args = args();
     find_args.target = Some(id(3));
     let mut peer_args = args();
@@ -1620,20 +1623,20 @@ async fn responses_and_errors_reach_the_waiting_queries_without_a_send() {
 /// A node with a native IPv6 address cannot stand in a compact IPv4 list.
 #[derive(Clone)]
 struct NativeTable {
-    origin: Id20,
+    origin: NodeId,
     node: RoutingNode,
 }
 
 impl DhtResponderTable for NativeTable {
-    fn origin(&self) -> Id20 {
+    fn origin(&self) -> NodeId {
         self.origin
     }
 
-    fn closest_nodes(&self, _id: Id20) -> Vec<RoutingNode> {
+    fn closest_nodes(&self, _id: NodeId) -> Vec<RoutingNode> {
         vec![self.node]
     }
 
-    fn get_hash_or_closest_nodes(&self, _id: Id20) -> DhtResponderLookup {
+    fn get_hash_or_closest_nodes(&self, _id: bitmagnet_dht::InfoHash) -> DhtResponderLookup {
         DhtResponderLookup::ClosestNodes(vec![self.node])
     }
 
@@ -1750,19 +1753,20 @@ async fn failed_replies_are_in_the_log_once_a_minute_with_their_number() {
 /// An announcement that the responder accepts, for a table that knows nothing.
 fn announce(table: &KTable) -> Packet {
     let responder = DhtResponder::with_token_secret(table.clone(), TOKEN_SECRET, 300);
+    let hash = bitmagnet_dht::InfoHash::from(*id(4).as_bytes());
     let mut get_args = args();
-    get_args.info_hash = Some(id(4));
+    get_args.info_hash = Some(hash);
     let get = message(b"G1", b"q", b"get_peers", Some(get_args));
     let token = responder.respond(source(), &get).unwrap().token.unwrap();
     let mut announce_args = args();
-    announce_args.info_hash = Some(id(4));
+    announce_args.info_hash = Some(hash);
     announce_args.token = token;
     packet(message(b"A1", b"q", b"announce_peer", Some(announce_args)))
 }
 
 fn announced(table: &KTable) -> Vec<SocketAddr> {
     table
-        .hash(id(4))
+        .hash(bitmagnet_dht::InfoHash::from(*id(4).as_bytes()))
         .map(|hash| hash.peers.iter().map(|peer| peer.addr).collect())
         .unwrap_or_default()
 }

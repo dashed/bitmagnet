@@ -2,7 +2,7 @@
 //! confirmed part. Only the second key was saved. Planning flags and both
 //! IPv4 suppliers are arbitrary. The database and the membership lookup
 //! itself are outside this harness.
-use super::{DhtInfoHashTriageRequest, Id20, Scrape, Scrapes};
+use super::{DhtInfoHashTriageRequest, InfoHash, Scrape, Scrapes};
 use std::net::{Ipv4Addr, SocketAddr};
 
 // Check an arbitrary byte of the key, along with the entire address.
@@ -26,11 +26,11 @@ fn only_confirmed_members_release_their_scrapes() {
     let (here, there) = (false, true);
     let (ip_a, ip_b): ([u8; 4], [u8; 4]) = kani::any();
     let left = DhtInfoHashTriageRequest {
-        info_hash: Id20::ZERO,
+        info_hash: InfoHash::ZERO,
         source_node_addr: SocketAddr::from((Ipv4Addr::from(ip_a), a)),
     };
     let right = DhtInfoHashTriageRequest {
-        info_hash: Id20::from([1; 20]),
+        info_hash: InfoHash::from([1; 20]),
         source_node_addr: SocketAddr::from((Ipv4Addr::from(ip_b), b)),
     };
     let mut pending = Scrapes(vec![

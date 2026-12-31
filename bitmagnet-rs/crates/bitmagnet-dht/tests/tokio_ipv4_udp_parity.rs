@@ -13,11 +13,11 @@ use std::time::Duration;
 
 use bitmagnet_dht::{
     DatagramReceiver, DatagramSender, DeliveryOutcome, DhtClient, DhtConcurrentSupervisor,
-    DhtConcurrentSupervisorExit, DhtDispatcher, DhtInboundRateLimiter, DhtResponder, Id20, KTable,
-    ReceiveDispatchOutcome, ReceiveDispatcher, ReceivedDatagram, RoutingNode, RoutingPutResult,
-    TokioIpv4UdpError, TokioIpv4UdpReceiver, TokioIpv4UdpSender, TokioIpv4UdpTransport,
-    TransactionId, TransactionIdIssuer, TransactionIdSourceError, TransactionRegistry,
-    MAX_INBOUND_DATAGRAM_BYTES,
+    DhtConcurrentSupervisorExit, DhtDispatcher, DhtInboundRateLimiter, DhtResponder, KTable,
+    NodeId, ReceiveDispatchOutcome, ReceiveDispatcher, ReceivedDatagram, RoutingNode,
+    RoutingPutResult, TokioIpv4UdpError, TokioIpv4UdpReceiver, TokioIpv4UdpSender,
+    TokioIpv4UdpTransport, TransactionId, TransactionIdIssuer, TransactionIdSourceError,
+    TransactionRegistry, MAX_INBOUND_DATAGRAM_BYTES,
 };
 use serde::Deserialize;
 use tokio::sync::oneshot;
@@ -283,10 +283,10 @@ async fn biased_pre_ready_send_cancellation_is_reusable_and_sends_nothing() {
     );
 }
 
-fn id(last: u8) -> Id20 {
+fn id(last: u8) -> NodeId {
     let mut bytes = [0; 20];
     bytes[19] = last;
-    Id20::from_slice(&bytes).unwrap()
+    NodeId::from_slice(&bytes).unwrap()
 }
 
 #[tokio::test]

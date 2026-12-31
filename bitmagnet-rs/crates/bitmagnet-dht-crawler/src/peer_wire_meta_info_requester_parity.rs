@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use bitmagnet_dht::Id20;
+use bitmagnet_dht::InfoHash;
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
@@ -441,8 +441,8 @@ fn hex_string(value: impl AsRef<[u8]>) -> String {
     output
 }
 
-fn id20(value: &str) -> Id20 {
-    Id20::from_slice(&hex_bytes(value)).expect("20-byte fixture identity")
+fn id20(value: &str) -> InfoHash {
+    InfoHash::from_slice(&hex_bytes(value)).expect("20-byte fixture identity")
 }
 
 fn sha256(value: &[u8]) -> String {
@@ -1025,8 +1025,8 @@ fn recursively_strict_schema_duplicate_maps_and_presence_are_enforced() {
 
 async fn replay_handshake(
     response: Vec<u8>,
-    info_hash: Id20,
-    client_id: Id20,
+    info_hash: InfoHash,
+    client_id: bitmagnet_dht::NodeId,
 ) -> (Result<[u8; 20], DhtPeerWireMetaInfoRequesterError>, Vec<u8>) {
     let (mut client, mut server) = tokio::io::duplex(256);
     let server_task = tokio::spawn(async move {
@@ -1072,8 +1072,8 @@ async fn handshake_and_extension_handshake_rows_replay_exact_wire_and_boundaries
     let rows = fixtures();
     let handshake_row = &rows[1];
     let info_hash = id20(&handshake_row.input.info_hash);
-    let client_id = id20(&handshake_row.input.client_id);
-    let peer_id = id20(&handshake_row.input.peer_id);
+    let client_id = bitmagnet_dht::NodeId::from_hex(&handshake_row.input.client_id).unwrap();
+    let peer_id = bitmagnet_dht::NodeId::from_hex(&handshake_row.input.peer_id).unwrap();
     let bits = handshake_row
         .expected
         .extension_bits
@@ -1127,7 +1127,7 @@ async fn handshake_and_extension_handshake_rows_replay_exact_wire_and_boundaries
         match row.label.as_str() {
             "valid_exact_68_bytes" => {
                 assert_eq!(actual.expect("valid handshake"), *peer_id.as_bytes());
-                assert_eq!(row.peer_id, peer_id.to_hex());
+                assert_eq!(row.peer_id, peer_id.to_string());
                 assert_eq!(row.peer_extension_bits_hex, "0000000000100081");
                 assert!(row.error.is_empty());
             }
@@ -1514,8 +1514,8 @@ async fn controlled_go_hazards_are_pinned_and_rust_hardenings_reject_corruption(
                 assert_eq!(hex_bytes(&hazard.attempted_wire_hex).len(), HANDSHAKE_SIZE);
 
                 let info_hash = id20(&row.input.info_hash);
-                let client_id = id20(&row.input.client_id);
-                let peer_id = id20(&row.input.peer_id);
+                let client_id = bitmagnet_dht::NodeId::from_hex(&row.input.client_id).unwrap();
+                let peer_id = bitmagnet_dht::NodeId::from_hex(&row.input.peer_id).unwrap();
                 let response = handshake_request(info_hash, peer_id);
                 let (mut client, mut server) = tokio::io::duplex(1);
                 let server_task = tokio::spawn(async move {

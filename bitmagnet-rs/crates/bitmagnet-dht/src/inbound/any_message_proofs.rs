@@ -447,7 +447,7 @@ fn a_yes_or_no_stays_in_the_message() {
 #[kani::stub(Cursor::parse_scalar_bytes, any_scalar_bytes)]
 fn an_id_stays_in_the_message() {
     let depth = any_level();
-    reads_on(any_cursor(), |cursor| cursor.parse_id("an ID", depth));
+    reads_on(any_cursor(), |cursor| cursor.parse_node_id("an ID", depth));
 }
 
 /// For every 64-bit magnitude so far and every byte, appending a digit agrees with exact 128-bit
@@ -535,11 +535,26 @@ where
     go_on_below(cursor, depth).map(|start| (start, kani::any()))
 }
 
-fn any_id<'a>(cursor: &mut Cursor<'a>, _: &'static str, depth: usize) -> Result<Id20, InboundError>
+fn any_node_id<'a>(
+    cursor: &mut Cursor<'a>,
+    _: &'static str,
+    depth: usize,
+) -> Result<NodeId, InboundError>
 where
     'a: 'a,
 {
-    go_on_below(cursor, depth).map(|_| Id20::from(kani::any::<[u8; 20]>()))
+    go_on_below(cursor, depth).map(|_| NodeId::from(kani::any::<[u8; 20]>()))
+}
+
+fn any_info_hash<'a>(
+    cursor: &mut Cursor<'a>,
+    _: &'static str,
+    depth: usize,
+) -> Result<InfoHash, InboundError>
+where
+    'a: 'a,
+{
+    go_on_below(cursor, depth).map(|_| InfoHash::from(kani::any::<[u8; 20]>()))
 }
 
 fn any_bool<'a>(
@@ -582,7 +597,7 @@ fn any_nodes(_: &[u8], _: bool) -> Result<Vec<CompactNode>, crate::CompactCodecE
     }
 }
 
-fn any_samples(_: &[u8]) -> Result<Vec<Id20>, crate::CompactCodecError> {
+fn any_samples(_: &[u8]) -> Result<Vec<InfoHash>, crate::CompactCodecError> {
     if kani::any() {
         Ok(Vec::new())
     } else {
@@ -603,7 +618,7 @@ where
     'a: 'a,
 {
     go_on_below(cursor, depth).map(|_| MessageArgs {
-        id: Id20::ZERO,
+        id: NodeId::ZERO,
         info_hash: None,
         target: None,
         token: ByteString::default(),
@@ -620,7 +635,7 @@ where
     'a: 'a,
 {
     go_on_below(cursor, depth).map(|_| MessageReturn {
-        id: Id20::ZERO,
+        id: NodeId::ZERO,
         nodes: None,
         nodes6: None,
         token: None,
@@ -823,7 +838,8 @@ where
 
 #[kani::proof]
 #[kani::unwind(21)]
-#[kani::stub(Cursor::parse_id, any_id)]
+#[kani::stub(Cursor::parse_node_id, any_node_id)]
+#[kani::stub(Cursor::parse_info_hash, any_info_hash)]
 #[kani::stub(Cursor::parse_scalar_bytes, any_scalar_bytes)]
 #[kani::stub(Cursor::parse_scalar_integer, any_scalar_integer)]
 #[kani::stub(Cursor::parse_bool, any_bool)]
@@ -836,7 +852,7 @@ fn an_argument_of_any_form_stays_in_the_message() {
     let bytes: [u8; 13] = kani::any();
     let key = &bytes[..kani::any_where(|&len: &usize| len <= bytes.len())];
     let mut args = MessageArgs {
-        id: Id20::ZERO,
+        id: NodeId::ZERO,
         info_hash: None,
         target: None,
         token: ByteString::default(),
@@ -862,7 +878,7 @@ fn arguments_of_any_form_stay_in_the_message() {
 
 #[kani::proof]
 #[kani::unwind(10)]
-#[kani::stub(Cursor::parse_id, any_id)]
+#[kani::stub(Cursor::parse_node_id, any_node_id)]
 #[kani::stub(Cursor::parse_scalar_bytes, any_scalar_bytes)]
 #[kani::stub(decode_nodes, any_nodes)]
 #[kani::stub(Cursor::parse_addresses, any_addresses)]
@@ -878,7 +894,7 @@ fn a_return_field_of_any_form_stays_in_the_message() {
     let bytes: [u8; 9] = kani::any();
     let key = &bytes[..kani::any_where(|&len: &usize| len <= bytes.len())];
     let mut response = MessageReturn {
-        id: Id20::ZERO,
+        id: NodeId::ZERO,
         nodes: None,
         nodes6: None,
         token: None,

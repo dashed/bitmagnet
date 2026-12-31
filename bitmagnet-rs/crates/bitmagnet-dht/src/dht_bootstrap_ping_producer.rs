@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use crate::{DhtDiscoveredNodePingInput, Id20, RoutingNode};
+use crate::{DhtDiscoveredNodePingInput, NodeId, RoutingNode};
 
 const DEFAULT_RESEED_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const DEFAULT_BOOTSTRAP_NODES: [&str; 6] = [
@@ -348,7 +348,7 @@ impl DhtBootstrapPingProducer {
 
                 after_reserve(index, configured, address);
                 permit.deliver(RoutingNode {
-                    id: Id20::ZERO,
+                    id: NodeId::ZERO,
                     addr: address,
                 });
                 increment_saturating(&self.stats.inner.queued);
@@ -511,7 +511,7 @@ mod tests {
 
     fn node(address: SocketAddr) -> RoutingNode {
         RoutingNode {
-            id: Id20::ZERO,
+            id: NodeId::ZERO,
             addr: address,
         }
     }

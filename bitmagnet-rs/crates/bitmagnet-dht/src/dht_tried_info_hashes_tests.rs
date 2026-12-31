@@ -13,10 +13,10 @@ const AS_BEFORE: u8 = 1;
 const BY_HASH: u8 = 4;
 const BY_ADDRESS: u8 = 6;
 
-fn id(last: u8) -> Id20 {
+fn id(last: u8) -> InfoHash {
     let mut bytes = [9; 20];
     bytes[19] = last;
-    Id20::from_slice(&bytes).unwrap()
+    InfoHash::from_slice(&bytes).unwrap()
 }
 
 fn node(last: u8) -> IpAddr {

@@ -9,7 +9,7 @@ use tokio::task::JoinHandle;
 
 use super::*;
 use crate::{
-    dht_discovery_channel, DhtDiscoveryOffer, Id20, KTableHashPeer, RoutingPutResult,
+    dht_discovery_channel, DhtDiscoveryOffer, KTableHashPeer, NodeId, RoutingPutResult,
     DHT_DISCOVERY_QUEUE_CAPACITY,
 };
 
@@ -503,7 +503,7 @@ async fn execute_crawler_fixture(fixture: &Fixture) {
         assert!(allowed.is_empty(), "{}", fixture.id);
     }
 
-    let table = KTable::new(Id20::ZERO);
+    let table = KTable::new(NodeId::ZERO);
     apply_table_setup(&table, fixture.input.table_setup.as_deref().unwrap_or(&[]));
     let table_before = table_shape(&table);
     validate_expected_batches(input_batches, expected, &table, &fixture.id);
@@ -629,7 +629,7 @@ async fn execute_crawler_fixture(fixture: &Fixture) {
 
 fn apply_table_setup(table: &KTable, setup: &[TableSetup]) {
     for item in setup {
-        let id = Id20::from_hex(&item.id).unwrap();
+        let id = NodeId::from_hex(&item.id).unwrap();
         let addr = socket_addr(&item.addr);
         match item.kind.as_str() {
             "put_node_once" => {
@@ -650,7 +650,10 @@ fn apply_table_setup(table: &KTable, setup: &[TableSetup]) {
             }
             "put_hash_peer" => {
                 assert_eq!(
-                    table.put_hash(id, &[KTableHashPeer { addr }]),
+                    table.put_hash(
+                        crate::InfoHash::from(*id.as_bytes()),
+                        &[KTableHashPeer { addr }],
+                    ),
                     RoutingPutResult::Accepted
                 );
             }
@@ -748,7 +751,7 @@ fn dummy_node(value: u8) -> RoutingNode {
     let mut id = [0_u8; 20];
     id[19] = value;
     RoutingNode {
-        id: Id20::from_slice(&id).unwrap(),
+        id: NodeId::from_slice(&id).unwrap(),
         addr: SocketAddr::V4(SocketAddrV4::new(
             std::net::Ipv4Addr::LOCALHOST,
             u16::from(value),
@@ -962,7 +965,7 @@ fn table_shape(table: &KTable) -> (usize, usize, usize) {
 
 fn routing_node(node: &FixtureNode) -> RoutingNode {
     RoutingNode {
-        id: Id20::from_hex(&node.id).unwrap(),
+        id: NodeId::from_hex(&node.id).unwrap(),
         addr: socket_addr(&node.addr),
     }
 }

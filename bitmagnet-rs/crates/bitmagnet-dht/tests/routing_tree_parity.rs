@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-use bitmagnet_dht::{Id20, RoutingPutResult, RoutingTree, ROUTING_ID_BITS};
+use bitmagnet_dht::{NodeId, RoutingPutResult, RoutingTree, ROUTING_ID_BITS};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -19,7 +19,7 @@ struct Fixture {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Input {
-    origin: Id20,
+    origin: NodeId,
     k: usize,
     splitting_enabled: bool,
     operations: Vec<Operation>,
@@ -28,7 +28,7 @@ struct Input {
 #[derive(Deserialize)]
 struct Operation {
     kind: String,
-    id: Option<Id20>,
+    id: Option<NodeId>,
     #[serde(default)]
     limit: usize,
 }
@@ -44,9 +44,9 @@ struct Expected {
 struct ExpectedResult {
     put_result: Option<String>,
     bool_result: Option<bool>,
-    closest: Option<Vec<Id20>>,
+    closest: Option<Vec<NodeId>>,
     count: usize,
-    members: Vec<Id20>,
+    members: Vec<NodeId>,
     target_present: Option<bool>,
 }
 
@@ -59,7 +59,7 @@ fn fixtures() -> Vec<Fixture> {
         .collect()
 }
 
-fn closest(tree: &RoutingTree<()>, id: Id20, limit: usize) -> Vec<Id20> {
+fn closest(tree: &RoutingTree<()>, id: NodeId, limit: usize) -> Vec<NodeId> {
     let found = tree.closest(id, limit);
     found.into_iter().map(|(id, ())| id).collect()
 }
@@ -149,12 +149,12 @@ fn real_go_routing_tree_trace_matches_rust_exactly() {
 
 #[test]
 fn public_tree_is_fixed_to_exact_160_bit_ids_and_zero_capacity_rejects() {
-    let mut tree = RoutingTree::new(Id20::ZERO, 0, false);
-    let candidate = Id20::from_hex("0000000000000000000000000000000000000001").unwrap();
+    let mut tree = RoutingTree::new(NodeId::ZERO, 0, false);
+    let candidate = NodeId::from_hex("0000000000000000000000000000000000000001").unwrap();
     assert_eq!(tree.bits(), 160);
     assert_eq!(tree.put(candidate, ()), RoutingPutResult::Rejected);
     assert_eq!(tree.count(), 0);
     assert!(!tree.contains(candidate));
-    assert!(tree.closest(Id20::ZERO, 0).is_empty());
-    assert!(tree.closest(Id20::ZERO, usize::MAX).is_empty());
+    assert!(tree.closest(NodeId::ZERO, 0).is_empty());
+    assert!(tree.closest(NodeId::ZERO, usize::MAX).is_empty());
 }

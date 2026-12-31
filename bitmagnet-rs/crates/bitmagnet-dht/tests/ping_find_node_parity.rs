@@ -6,9 +6,9 @@ use std::net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::Path;
 
 use bitmagnet_dht::{
-    ByteString, CompactAddr, CompactCodecError, CompactNode, DhtResponder, DhtResponderError, Id20,
-    KTable, KrpcError, KrpcMessage, MessageArgs, MessageReturn, RoutingNode, RoutingPutResult,
-    WireError,
+    ByteString, CompactAddr, CompactCodecError, CompactNode, DhtResponder, DhtResponderError,
+    KTable, KrpcError, KrpcMessage, MessageArgs, MessageReturn, NodeId, RoutingNode,
+    RoutingPutResult, WireError,
 };
 use serde::Deserialize;
 
@@ -22,7 +22,7 @@ struct Fixture {
 
 #[derive(Deserialize)]
 struct Input {
-    origin: Id20,
+    origin: NodeId,
     nodes: Option<Vec<FixtureNode>>,
     request: Request,
 }
@@ -32,10 +32,10 @@ struct Input {
 struct Request {
     method: String,
     args_present: bool,
-    sender_id: Option<Id20>,
+    sender_id: Option<NodeId>,
     #[serde(default)]
     target_present: bool,
-    target: Option<Id20>,
+    target: Option<NodeId>,
     #[serde(default)]
     want: Vec<String>,
 }
@@ -54,7 +54,7 @@ struct Expected {
 
 #[derive(Deserialize)]
 struct FixtureResponse {
-    id: Id20,
+    id: NodeId,
     nodes: Option<Vec<FixtureNode>>,
 }
 
@@ -66,7 +66,7 @@ struct FixtureError {
 
 #[derive(Clone, Copy, Deserialize)]
 struct FixtureNode {
-    id: Id20,
+    id: NodeId,
     addr: FixtureAddr,
 }
 
@@ -116,11 +116,11 @@ fn compact_node(value: FixtureNode) -> CompactNode {
 
 fn request(value: &Request) -> KrpcMessage {
     let args = value.args_present.then(|| MessageArgs {
-        id: value.sender_id.unwrap_or(Id20::ZERO),
+        id: value.sender_id.unwrap_or(NodeId::ZERO),
         info_hash: None,
         target: value
             .target_present
-            .then_some(value.target.unwrap_or(Id20::ZERO)),
+            .then_some(value.target.unwrap_or(NodeId::ZERO)),
         token: ByteString::default(),
         port: None,
         implied_port: false,
@@ -147,7 +147,7 @@ fn request(value: &Request) -> KrpcMessage {
     }
 }
 
-fn empty_return(id: Id20) -> MessageReturn {
+fn empty_return(id: NodeId) -> MessageReturn {
     MessageReturn {
         id,
         nodes: None,
@@ -193,7 +193,7 @@ fn envelope(response: Option<MessageReturn>, error: Option<KrpcError>) -> KrpcMe
     }
 }
 
-fn closest(table: &KTable, id: Id20) -> Vec<RoutingNode> {
+fn closest(table: &KTable, id: NodeId) -> Vec<RoutingNode> {
     table
         .closest_nodes(id)
         .iter()
@@ -274,7 +274,7 @@ fn real_go_ping_find_node_responder_matches_rust() {
                     if fixture.input.request.args_present {
                         fixture.input.origin
                     } else {
-                        Id20::ZERO
+                        NodeId::ZERO
                     },
                     "{} Go partial response ID",
                     fixture.id,

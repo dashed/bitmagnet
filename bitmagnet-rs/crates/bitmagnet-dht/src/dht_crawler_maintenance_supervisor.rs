@@ -1152,7 +1152,7 @@ mod tests {
         DhtDiscoveredNodeFindStats, DhtDiscoveredNodePingStats, DhtDiscoveredNodeSchedulerStats,
         DhtDiscoveryOffer, DhtDiscoveryStats, DhtInfoHashTriageReceiver,
         DhtOldestNodeFindProducerStats, DhtOldestNodePingProducerStats, DhtRuntime,
-        DhtRuntimeConfig, DhtSampleInfoHashesProducerStats, DhtSampleInfoHashesWorkerStats, Id20,
+        DhtRuntimeConfig, DhtSampleInfoHashesProducerStats, DhtSampleInfoHashesWorkerStats, NodeId,
         RoutingNode, RoutingPutResult,
     };
 
@@ -1296,7 +1296,7 @@ mod tests {
         let mut id = [0_u8; 20];
         id[19] = value;
         RoutingNode {
-            id: Id20::from_slice(&id).unwrap(),
+            id: NodeId::from_slice(&id).unwrap(),
             addr: SocketAddr::V4(SocketAddrV4::new(
                 Ipv4Addr::new(127, 0, 0, value),
                 10_000 + u16::from(value),
@@ -1332,7 +1332,7 @@ mod tests {
         let (discovery_sender, discovery) =
             dht_discovery_channel(NonZeroUsize::new(1).expect("nonzero"));
         let (scheduler, mut routes, _stats) =
-            DhtDiscoveredNodeScheduler::new(discovery, KTable::new(Id20::ZERO));
+            DhtDiscoveredNodeScheduler::new(discovery, KTable::new(NodeId::ZERO));
         let oldest_ping = scheduler.ping_input();
         let bootstrap_ping = scheduler.ping_input();
         drop(scheduler);
@@ -1357,7 +1357,7 @@ mod tests {
         let (_discovery_sender, discovery) =
             dht_discovery_channel(NonZeroUsize::new(1).expect("nonzero"));
         let (scheduler, mut routes, _stats) =
-            DhtDiscoveredNodeScheduler::new(discovery, KTable::new(Id20::ZERO));
+            DhtDiscoveredNodeScheduler::new(discovery, KTable::new(NodeId::ZERO));
         let periodic_producer = scheduler.sample_infohashes_input();
 
         if drop_scheduler_first {
@@ -1382,7 +1382,7 @@ mod tests {
         let sample_recursive = discovery.try_sender().expect("original sender is live");
         drop(original);
         let (scheduler, _routes, _stats) =
-            DhtDiscoveredNodeScheduler::new(discovery, KTable::new(Id20::ZERO));
+            DhtDiscoveredNodeScheduler::new(discovery, KTable::new(NodeId::ZERO));
         let mut scheduler_run = Box::pin(scheduler.run(pending()));
         poll_once_pending(scheduler_run.as_mut()).await;
 
@@ -1533,7 +1533,7 @@ mod tests {
         .await
         .expect("loopback runtime starts");
         let client = runtime.client();
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let oldest = node(99);
         assert_eq!(table.put_node(oldest), RoutingPutResult::Accepted);
         let (_sender, discovery) = dht_discovery_channel(NonZeroUsize::new(1).expect("nonzero"));
@@ -1609,7 +1609,7 @@ mod tests {
         .await
         .expect("loopback runtime starts");
         let client = runtime.client();
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         assert_eq!(table.put_node(node(99)), RoutingPutResult::Accepted);
         let (_sender, discovery) = dht_discovery_channel(NonZeroUsize::new(1).expect("nonzero"));
         let (triage, _triage_receiver) = triage_channel();
@@ -1680,7 +1680,7 @@ mod tests {
         .await
         .expect("loopback runtime starts");
         let client = runtime.client();
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let (_sender, discovery) = dht_discovery_channel(NonZeroUsize::new(1).expect("nonzero"));
         let (triage, _triage_receiver) = triage_channel();
         let (supervisor, stats) = new_with_bootstrap_nodes(
@@ -2506,7 +2506,7 @@ mod tests {
         let find_recursive = discovery.try_sender().expect("original sender is live");
         let sample_recursive = discovery.try_sender().expect("original sender is live");
         drop(sender);
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let (scheduler, mut routes, _stats) = DhtDiscoveredNodeScheduler::new(discovery, table);
         let oldest_ping = scheduler.ping_input();
         let bootstrap_ping = scheduler.ping_input();

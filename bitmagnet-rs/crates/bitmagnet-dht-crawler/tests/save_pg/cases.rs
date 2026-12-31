@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bitmagnet_db::SaveError;
-use bitmagnet_dht::Id20;
+use bitmagnet_dht::InfoHash;
 use bitmagnet_dht_crawler::{
     DhtBatchWriter, DhtPersistTorrentRequest, DhtPersistTorrentWorkerExit, DhtTorrentWrite,
     PgDhtTorrentBatchWriter, PgSaveLimits,
@@ -992,12 +992,12 @@ async fn deadlocks_cost_no_torrent() {
 /// The real writer gets one torrent with a version that doesn't exist. The crawler never makes such a one.
 struct SpoilsOne {
     writer: PgDhtTorrentBatchWriter,
-    info_hash: Id20,
+    info_hash: InfoHash,
 }
 
 #[async_trait]
 impl DhtBatchWriter<DhtTorrentWrite> for SpoilsOne {
-    async fn write_batch(&self, torrents: &[DhtTorrentWrite]) -> Result<Vec<Id20>, SaveError> {
+    async fn write_batch(&self, torrents: &[DhtTorrentWrite]) -> Result<Vec<InfoHash>, SaveError> {
         let mut torrents = torrents.to_vec();
         for torrent in &mut torrents {
             if torrent.info_hash == self.info_hash {
@@ -1058,7 +1058,7 @@ struct Tries {
 
 #[async_trait]
 impl DhtBatchWriter<DhtTorrentWrite> for Tries {
-    async fn write_batch(&self, torrents: &[DhtTorrentWrite]) -> Result<Vec<Id20>, SaveError> {
+    async fn write_batch(&self, torrents: &[DhtTorrentWrite]) -> Result<Vec<InfoHash>, SaveError> {
         let reply = self.writer.write_batch(torrents).await;
         let answer = match &reply {
             Ok(left) if left.is_empty() => "saved",

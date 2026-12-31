@@ -67,7 +67,7 @@ mod tests {
     use std::pin::Pin;
 
     use super::*;
-    use crate::{Id20, TransactionId, TransactionIdSourceError};
+    use crate::{NodeId, TransactionId, TransactionIdSourceError};
 
     struct OneIssuer;
 
@@ -94,7 +94,7 @@ mod tests {
 
     fn args() -> MessageArgs {
         MessageArgs {
-            id: Id20::ZERO,
+            id: NodeId::ZERO,
             info_hash: None,
             target: None,
             token: ByteString::default(),

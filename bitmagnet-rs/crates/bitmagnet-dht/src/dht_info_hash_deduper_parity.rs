@@ -439,7 +439,7 @@ fn runtime_row_replays_adjacent_duplicates_and_contention_aggregate() {
         assert_eq!(expected.token, token);
         assert_eq!(expected.already_present, already_present);
         assert_eq!(
-            deduper.test_and_add(Id20::from_hex(&operation.id).unwrap()),
+            deduper.test_and_add(operation.id.parse::<InfoHash>().unwrap()),
             already_present,
             "{}",
             operation.token
@@ -454,7 +454,7 @@ fn runtime_row_replays_adjacent_duplicates_and_contention_aggregate() {
     assert_eq!(expected.true_count, 7);
     assert!(expected.sequential_already_present);
 
-    let info_hash = Id20::from_hex(&contention.id).unwrap();
+    let info_hash = contention.id.parse::<InfoHash>().unwrap();
     let barrier = Arc::new(Barrier::new(contention.call_count));
     let handles = (0..contention.call_count)
         .map(|_| {

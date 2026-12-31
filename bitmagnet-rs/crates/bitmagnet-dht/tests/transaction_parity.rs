@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use bitmagnet_dht::{
-    ByteString, DeliveryOutcome, Id20, KrpcError, KrpcMessage, MessageArgs, MessageReturn,
+    ByteString, DeliveryOutcome, KrpcError, KrpcMessage, MessageArgs, MessageReturn, NodeId,
     RegisterSendError, TransactionId, TransactionIdIssuer, TransactionIdSourceError,
     TransactionRegistry, TransactionWaitOutcome,
 };
@@ -127,7 +127,7 @@ fn one_issuer(value: &[u8; 2]) -> ScriptedIssuer {
 
 fn args() -> MessageArgs {
     MessageArgs {
-        id: Id20::ZERO,
+        id: NodeId::ZERO,
         info_hash: None,
         target: None,
         token: ByteString::default(),
@@ -146,7 +146,7 @@ fn response(tid: &[u8], kind: &[u8], body: bool, client_id: &[u8]) -> KrpcMessag
         query: ByteString::default(),
         args: None,
         response: (kind == b"r" && body).then_some(MessageReturn {
-            id: Id20::ZERO,
+            id: NodeId::ZERO,
             nodes: None,
             nodes6: None,
             token: None,

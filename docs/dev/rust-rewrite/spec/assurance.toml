@@ -1683,14 +1683,20 @@ part = "DHT crawler"
 promise = "The ID of a node is never taken for the hash of a torrent, nor the other way round"
 owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/compact.rs"]
 programs = ["bitmagnet-dht-crawler-app"]
-bypasses = "Both are an `Id20`."
-missing = "Two types."
-change = "`NodeId` and the `InfoHash` of `bitmagnet-model`, and one place where bytes from the network become one or the other."
-technique = "The compiler, and a test that a mix-up does not compile. The target stays at level 4: that the compiler refuses to mix them is the strongest that there is, and nothing is left to prove."
+levels = [4]
+by_construction = "Node and peer IDs have type `NodeId` and torrent info hashes have type `bitmagnet_model::InfoHash` across `bitmagnet-dht` and `bitmagnet-dht-crawler`, with no shared `Id20` type left anywhere in the workspace. Raw 20-byte network slices become `NodeId` or `InfoHash` only through `compact.rs` (`parse_node_id`, `parse_info_hash`, `decode_nodes`, `decode_samples`), and `KTable`, `DhtResponder`, `AnnounceToken`, `DhtClient`, `DhtRuntimeClient`, `NodeQuery`, and `DhtPeerWireMetaInfoRequester` each require the exact type at every boundary (watched by `planted/identities.toml`)."
+controls = "Six compile-time controls in `planted/identities.toml` swap `NodeId` and `InfoHash` in both directions across `AnnounceToken::issue`, `get_peers`, `find_node`, `DhtClient::get_peers`, inbound KRPC decoding, and peer-wire metadata requests; `rustc` refuses all six."
+missing = "Nothing for level 4."
+change = "Done: replaced `Id20` with `NodeId` and `bitmagnet_model::InfoHash`, keeping raw wire decoding in `compact.rs`."
+technique = "Distinct Rust newtypes (`NodeId` and `InfoHash`) enforced by the compiler, plus `[guarantee.only_in]` rules banning `Id20` and confining raw `NodeId::from_slice` parsing to `compact.rs`, and compile-time refusal controls in `planted/identities.toml`."
 accept = "No function of the crawler takes an `Id20`."
 priority = "P2"
 target = 4
 needs = ["[#58](https://github.com/dashed/bitmagnet/issues/58)"]
+[guarantee.only_in]
+'\bId20\b' = []
+'NodeId::from_slice\(' = ["bitmagnet-dht/src/compact.rs"]
+'parse_node_id\(' = ["bitmagnet-dht/src/compact.rs", "bitmagnet-dht/src/inbound.rs"]
 
 # ---- Queue ----
 

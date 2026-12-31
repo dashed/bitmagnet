@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bitmagnet_db::PgPool;
-use bitmagnet_dht::{dht_scrape_channel, DhtInfoHashTriageRequest, DhtScrapeReceiver, Id20};
+use bitmagnet_dht::{dht_scrape_channel, DhtInfoHashTriageRequest, DhtScrapeReceiver, InfoHash};
 use bitmagnet_dht_crawler::{
     dht_persist_torrent_channel, DhtPersistTorrentInput, DhtPersistTorrentRequest,
     DhtPersistTorrentWorker, DhtPersistTorrentWorkerConfig, DhtPersistTorrentWorkerExit,
@@ -516,7 +516,7 @@ pub(super) fn request(raw_info: &[u8]) -> DhtPersistTorrentRequest {
 
 pub(super) fn request_as(hash: [u8; 20], raw_info: &[u8]) -> DhtPersistTorrentRequest {
     DhtPersistTorrentRequest {
-        info_hash: Id20::from_slice(&hash).expect("20 bytes"),
+        info_hash: InfoHash::from_slice(&hash).expect("20 bytes"),
         source_node_addr: SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 6_881)),
         meta_info: Arc::new(
             CheckedInfo::new(hash, raw_info)

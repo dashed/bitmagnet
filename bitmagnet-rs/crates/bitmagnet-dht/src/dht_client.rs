@@ -2,28 +2,28 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use crate::{
-    register_and_send_query, ByteString, CompactAddr, CompactNode, DatagramSender, Id20, KrpcError,
-    KrpcMessage, MessageArgs, MessageReturn, QuerySendError, RoutingNode, ScrapeBloomFilter,
-    TransactionIdIssuer, TransactionRegistry, TransactionWaitOutcome,
+    register_and_send_query, ByteString, CompactAddr, CompactNode, DatagramSender, InfoHash,
+    KrpcError, KrpcMessage, MessageArgs, MessageReturn, NodeId, QuerySendError, RoutingNode,
+    ScrapeBloomFilter, TransactionIdIssuer, TransactionRegistry, TransactionWaitOutcome,
 };
 
 /// The Go-compatible projection of a successful `ping` response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PingResult {
-    pub id: Id20,
+    pub id: NodeId,
 }
 
 /// The Go-compatible projection of a successful `find_node` response.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FindNodeResult {
-    pub id: Id20,
+    pub id: NodeId,
     pub nodes: Vec<RoutingNode>,
 }
 
 /// The projection of a successful `get_peers` response.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GetPeersResult {
-    pub id: Id20,
+    pub id: NodeId,
     /// 200 peers of the response at most, chosen at random and in a random order.
     pub values: Vec<SocketAddr>,
     pub nodes: Vec<RoutingNode>,
@@ -32,7 +32,7 @@ pub struct GetPeersResult {
 /// The projection of a successful BEP-33 scrape response.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GetPeersScrapeResult {
-    pub id: Id20,
+    pub id: NodeId,
     /// Chosen as in [`GetPeersResult`].
     pub values: Vec<SocketAddr>,
     pub nodes: Vec<RoutingNode>,
@@ -43,10 +43,10 @@ pub struct GetPeersScrapeResult {
 /// The projection of a successful `sample_infohashes` response.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SampleInfoHashesResult {
-    pub id: Id20,
+    pub id: NodeId,
     /// `None` is an absent `samples` field; `Some(empty)` advertises BEP-51. They are in a random
     /// order, so that whoever takes only some of them takes others each time.
-    pub samples: Option<Vec<Id20>>,
+    pub samples: Option<Vec<InfoHash>>,
     pub nodes: Vec<RoutingNode>,
     pub num: i64,
     pub interval: i64,
@@ -111,7 +111,7 @@ struct AcceptedQueryResponse {
 /// Clones share the transaction registry while retaining the same local ID and
 /// post-send query timeout.
 pub struct DhtClient<I> {
-    local_id: Id20,
+    local_id: NodeId,
     registry: TransactionRegistry<I>,
     query_timeout: Duration,
 }
@@ -131,7 +131,11 @@ where
     I: TransactionIdIssuer,
 {
     #[must_use]
-    pub fn new(local_id: Id20, registry: &TransactionRegistry<I>, query_timeout: Duration) -> Self {
+    pub fn new(
+        local_id: NodeId,
+        registry: &TransactionRegistry<I>,
+        query_timeout: Duration,
+    ) -> Self {
         Self {
             local_id,
             registry: registry.clone(),
@@ -166,7 +170,7 @@ where
         &self,
         sender: &mut S,
         remote: SocketAddr,
-        target: Id20,
+        target: NodeId,
     ) -> Result<FindNodeResult, DhtClientError<S::Error>>
     where
         S: DatagramSender,
@@ -191,7 +195,7 @@ where
         &self,
         sender: &mut S,
         remote: SocketAddr,
-        info_hash: Id20,
+        info_hash: InfoHash,
     ) -> Result<GetPeersResult, DhtClientError<S::Error>>
     where
         S: DatagramSender,
@@ -217,7 +221,7 @@ where
         &self,
         sender: &mut S,
         remote: SocketAddr,
-        info_hash: Id20,
+        info_hash: InfoHash,
     ) -> Result<GetPeersScrapeResult, DhtClientError<S::Error>>
     where
         S: DatagramSender,
@@ -259,7 +263,7 @@ where
         &self,
         sender: &mut S,
         remote: SocketAddr,
-        target: Id20,
+        target: NodeId,
     ) -> Result<SampleInfoHashesResult, DhtClientError<S::Error>>
     where
         S: DatagramSender,
@@ -286,7 +290,12 @@ where
         })
     }
 
-    fn args(&self, info_hash: Option<Id20>, target: Option<Id20>, scrape: i64) -> MessageArgs {
+    fn args(
+        &self,
+        info_hash: Option<InfoHash>,
+        target: Option<NodeId>,
+        scrape: i64,
+    ) -> MessageArgs {
         MessageArgs {
             id: self.local_id,
             info_hash,
@@ -509,13 +518,19 @@ mod tests {
         }
     }
 
-    fn id(last: u8) -> Id20 {
+    fn id(last: u8) -> NodeId {
         let mut value = [0; 20];
         value[19] = last;
-        Id20::from_slice(&value).expect("twenty bytes")
+        NodeId::from_slice(&value).expect("twenty bytes")
     }
 
-    fn response(id: Id20) -> MessageReturn {
+    fn info_hash(last: u8) -> InfoHash {
+        let mut value = [0; 20];
+        value[19] = last;
+        InfoHash::from(value)
+    }
+
+    fn response(id: NodeId) -> MessageReturn {
         MessageReturn {
             id,
             nodes: None,
@@ -580,10 +595,10 @@ mod tests {
         get_response.nodes = Some(vec![node, node]);
         get_response.nodes6 = Some(vec![node]);
         get_response.values = Some(vec![value, value]);
-        get_response.samples = Some(vec![id(9)]);
+        get_response.samples = Some(vec![info_hash(9)]);
         let (client, mut sender, remote) = harness(get_response);
         let result = client
-            .get_peers(&mut sender, remote, Id20::ZERO)
+            .get_peers(&mut sender, remote, InfoHash::ZERO)
             .await
             .expect("get_peers response");
         assert_eq!(result.nodes.len(), 2);
@@ -605,7 +620,7 @@ mod tests {
         sample_response.interval = Some(i64::MAX);
         sender.response = sample_response;
         let result = client
-            .sample_infohashes(&mut sender, remote, Id20::ZERO)
+            .sample_infohashes(&mut sender, remote, NodeId::ZERO)
             .await
             .expect("sample_infohashes response");
         assert_eq!(result.samples, Some(Vec::new()));
@@ -623,7 +638,7 @@ mod tests {
 
     #[tokio::test]
     async fn samples_come_in_a_random_order() {
-        let sent: Vec<_> = (0..100).map(id).collect();
+        let sent: Vec<_> = (0..100).map(info_hash).collect();
         let mut sample_response = response(id(200));
         sample_response.samples = Some(sent.clone());
         let (client, mut sender, remote) = harness(sample_response);
@@ -644,7 +659,7 @@ mod tests {
     async fn scrape_requires_both_filters_and_retains_the_accepted_envelope() {
         let (client, mut sender, remote) = harness(response(id(2)));
         let error = client
-            .get_peers_scrape(&mut sender, remote, id(7))
+            .get_peers_scrape(&mut sender, remote, info_hash(7))
             .await
             .expect_err("missing scrape filters");
         let DhtClientError::MissingScrapeBloomFilters {
@@ -663,7 +678,7 @@ mod tests {
         assert!(error_message_prefix(missing_peers, missing_seeders)
             .starts_with("missing bloom filter in scrape response"));
         let args = sender.queries[0].args.as_ref().expect("query args");
-        assert_eq!(args.info_hash, Some(id(7)));
+        assert_eq!(args.info_hash, Some(info_hash(7)));
         assert_eq!(args.scrape, 1);
         assert_eq!(args.want, None);
         assert_eq!(args.no_seed, 0);
@@ -673,7 +688,7 @@ mod tests {
         complete.seeders_bloom = Some(ScrapeBloomFilter::EMPTY);
         sender.response = complete;
         let result = client
-            .get_peers_scrape(&mut sender, remote, id(7))
+            .get_peers_scrape(&mut sender, remote, info_hash(7))
             .await
             .expect("all-zero scrape filters are valid");
         assert_eq!(result.peers_bloom, ScrapeBloomFilter::EMPTY);

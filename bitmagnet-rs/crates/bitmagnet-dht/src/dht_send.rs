@@ -52,7 +52,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ByteString, CompactAddr, CompactNode, Id20, KrpcMessage, MessageReturn};
+    use crate::{ByteString, CompactAddr, CompactNode, KrpcMessage, MessageReturn, NodeId};
 
     #[derive(Debug, PartialEq, Eq)]
     struct SendFailure(u8);
@@ -101,7 +101,7 @@ mod tests {
                 query: ByteString::default(),
                 args: None,
                 response: Some(MessageReturn {
-                    id: Id20::ZERO,
+                    id: NodeId::ZERO,
                     nodes: None,
                     nodes6: None,
                     token: None,
@@ -146,7 +146,7 @@ mod tests {
     async fn encode_failure_never_creates_a_sender_future() {
         let mut reply = reply();
         reply.message.response.as_mut().unwrap().nodes = Some(vec![CompactNode {
-            id: Id20::ZERO,
+            id: NodeId::ZERO,
             addr: CompactAddr {
                 ip: "2001:db8::1".parse().unwrap(),
                 port: 6881,

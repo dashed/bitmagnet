@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 use bitmagnet_db::{DbError, PgPool, Reader, Result as DbResult};
-use bitmagnet_dht::Id20;
+use bitmagnet_dht::InfoHash;
 use sqlx::FromRow as _;
 use tokio::time::{Duration, Instant};
 
@@ -115,7 +115,7 @@ fn decode_rows(rows: Vec<RawExistingV2Row>) -> DbResult<Vec<DhtExistingV2Row>> {
 }
 
 fn decode_row(row: RawExistingV2Row) -> DbResult<DhtExistingV2Row> {
-    let primary_info_hash = Id20::from_slice(&row.info_hash).map_err(|error| {
+    let primary_info_hash = InfoHash::from_slice(&row.info_hash).map_err(|error| {
         DbError::Decode(format!(
             "DHT torrent v2 lookup info_hash ({} bytes): {error}",
             row.info_hash.len()
@@ -143,8 +143,8 @@ mod tests {
 
     use super::*;
 
-    fn id(byte: u8) -> Id20 {
-        Id20::from_slice(&[byte; 20]).unwrap()
+    fn id(byte: u8) -> InfoHash {
+        InfoHash::from_slice(&[byte; 20]).unwrap()
     }
 
     fn raw(primary: &[u8], full_v2: &[u8]) -> RawExistingV2Row {

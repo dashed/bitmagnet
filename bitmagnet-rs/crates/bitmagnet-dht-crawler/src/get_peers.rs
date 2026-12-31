@@ -14,7 +14,7 @@ use bitmagnet_dht::{
     DhtRuntimeClient, GetPeersResult, KTable, KTableCommand, KTableHashPeer,
 };
 #[cfg(test)]
-use bitmagnet_dht::{Id20, RoutingNode};
+use bitmagnet_dht::{InfoHash, RoutingNode};
 use bitmagnet_node_answers::{after_get_peers, Ends, Found, NoPeer};
 
 use crate::lookup_end::{EndsLookup, LookupStage, Lookups, Reported};
@@ -381,7 +381,7 @@ impl DhtGetPeersWorkerCore {
     ) -> DhtGetPeersWorkerExit
     where
         F: Future<Output = ()> + Send + 'static,
-        Q: Fn(SocketAddr, Id20) -> QF + Clone + Send + Sync + 'static,
+        Q: Fn(SocketAddr, InfoHash) -> QF + Clone + Send + Sync + 'static,
         QF: Future<Output = Result<GetPeersResult, E>> + Send + 'static,
         E: Send + 'static,
         FD: Fn() -> tokio::time::Instant + Clone + Send + Sync + 'static,
@@ -548,7 +548,7 @@ impl LookupStage for GetPeersStage {
     type Found = DhtMetaInfoRequest;
     type Reason = Why;
 
-    fn hash_and_sender(request: &Self::Input) -> (bitmagnet_dht::Id20, IpAddr) {
+    fn hash_and_sender(request: &Self::Input) -> (bitmagnet_dht::InfoHash, IpAddr) {
         (request.info_hash, request.source_node_addr.ip())
     }
 
@@ -588,10 +588,16 @@ mod tests {
         dht_request_meta_info_channel, DhtRequestMetaInfoInput, DhtRequestMetaInfoReceiver,
     };
 
-    fn id(value: u8) -> Id20 {
+    fn id(value: u8) -> InfoHash {
         let mut bytes = [0_u8; 20];
         bytes[19] = value;
-        Id20::from_slice(&bytes).unwrap()
+        InfoHash::from(bytes)
+    }
+
+    fn node_id(value: u8) -> bitmagnet_dht::NodeId {
+        let mut bytes = [0_u8; 20];
+        bytes[19] = value;
+        bitmagnet_dht::NodeId::from(bytes)
     }
 
     fn ipv4(value: u8) -> SocketAddr {
@@ -612,7 +618,7 @@ mod tests {
 
     fn node(value: u8) -> RoutingNode {
         RoutingNode {
-            id: id(value),
+            id: node_id(value),
             addr: ipv4(value),
         }
     }
@@ -642,7 +648,7 @@ mod tests {
         let meta_info_probe = meta_info.clone();
         let (discovery, discovery_receiver) =
             dht_discovery_channel(NonZeroUsize::new(discovery_capacity).unwrap());
-        let table = KTable::new(id(250));
+        let table = KTable::new(node_id(250));
         let stats = DhtGetPeersWorkerStatsHandle::default();
         let core = DhtGetPeersWorkerCore::new(
             receiver,
@@ -704,7 +710,7 @@ mod tests {
                 move |_, _| {
                     calls.fetch_add(1, TestOrdering::Relaxed);
                     ready(Ok::<_, ()>(GetPeersResult {
-                        id: id(1),
+                        id: node_id(1),
                         values: vec![],
                         nodes: vec![],
                     }))
@@ -778,7 +784,7 @@ mod tests {
             core(1, 1);
         let source = ipv6(9, 7);
         let existing = RoutingNode {
-            id: id(90),
+            id: node_id(90),
             addr: source,
         };
         assert!(matches!(
@@ -860,7 +866,7 @@ mod tests {
             )
             .await;
         assert_eq!(exit, DhtGetPeersWorkerExit::InputClosed);
-        assert!(table.node_handle(id(9)).is_some());
+        assert!(table.node_handle(node_id(9)).is_some());
         assert_eq!(
             stats.snapshot(),
             DhtGetPeersWorkerStats {
@@ -886,7 +892,7 @@ mod tests {
         use bitmagnet_dht::{DhtTriedInfoHashes, DhtWhichHashesRest};
 
         let answer = |values| GetPeersResult {
-            id: id(9),
+            id: node_id(9),
             values,
             nodes: vec![],
         };
@@ -951,7 +957,7 @@ mod tests {
         let (input, mut core, stats, table, _, mut meta_receiver, mut discovery_receiver) =
             core(1, 4);
         let req = request(7);
-        let response_id = id(70);
+        let response_id = node_id(70);
         let nodes = vec![node(1), node(2)];
         let peers = vec![ipv4(40), ipv6(41, 12), ipv4(40)];
         let result = GetPeersResult {
@@ -1042,7 +1048,7 @@ mod tests {
         let (input, mut core, stats, _, _, mut meta_receiver, discovery_receiver) = core(1, 1);
         let req = request(8);
         let question = returning::answering(GetPeersResult {
-            id: id(80),
+            id: node_id(80),
             values: vec![ipv4(60)],
             nodes: vec![node(1), node(2), node(3), node(4)],
         });
@@ -1114,7 +1120,7 @@ mod tests {
                         calls.fetch_add(1, TestOrdering::Relaxed);
                         permits.acquire_owned().await.unwrap().forget();
                         Ok::<_, ()>(GetPeersResult {
-                            id: id(99),
+                            id: node_id(99),
                             values: vec![],
                             nodes: vec![],
                         })
@@ -1202,7 +1208,7 @@ mod tests {
                 },
                 |_, _| {
                     ready(Ok::<_, ()>(GetPeersResult {
-                        id: id(70),
+                        id: node_id(70),
                         values: vec![ipv4(50)],
                         nodes: vec![node(1), node(2), node(3)],
                     }))
@@ -1267,7 +1273,7 @@ mod tests {
                 },
                 |_, _| {
                     ready(Ok::<_, ()>(GetPeersResult {
-                        id: id(111),
+                        id: node_id(111),
                         values: vec![ipv4(112)],
                         nodes: vec![],
                     }))
@@ -1316,7 +1322,7 @@ mod tests {
                 pending(),
                 |_, _| {
                     ready(Ok::<_, ()>(GetPeersResult {
-                        id: id(80),
+                        id: node_id(80),
                         values: vec![ipv4(60)],
                         nodes: vec![node(1), node(2), node(3)],
                     }))
@@ -1358,7 +1364,7 @@ mod tests {
                 pending(),
                 |_, _| {
                     ready(Ok::<_, ()>(GetPeersResult {
-                        id: id(121),
+                        id: node_id(121),
                         values: vec![ipv4(122)],
                         nodes: vec![node(1), node(2), node(3)],
                     }))
@@ -1408,7 +1414,7 @@ mod tests {
                 pending(),
                 |_, info_hash| {
                     ready(Ok::<_, ()>(GetPeersResult {
-                        id: info_hash,
+                        id: bitmagnet_dht::NodeId::from(*info_hash.as_bytes()),
                         values: vec![ipv4(125)],
                         nodes: vec![],
                     }))
@@ -1509,7 +1515,7 @@ mod tests {
                 pending(),
                 |_, _| {
                     ready(Ok::<_, ()>(GetPeersResult {
-                        id: id(131),
+                        id: node_id(131),
                         values: vec![],
                         nodes: vec![node(1), node(2)],
                     }))

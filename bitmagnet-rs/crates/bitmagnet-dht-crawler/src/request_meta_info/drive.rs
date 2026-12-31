@@ -71,7 +71,7 @@ struct Network {
 impl DhtMetaInfoRequester for Network {
     async fn request(
         &self,
-        info_hash: Id20,
+        info_hash: InfoHash,
         peer: SocketAddr,
     ) -> Result<DhtHeldInfo, DhtMetaInfoFailure> {
         // Both sides have room for a whole conversation.
@@ -125,7 +125,7 @@ impl Blocker {
 
 #[async_trait]
 impl DhtInfoHashBlocker for Blocker {
-    async fn block(&self, info_hash: Id20) -> Result<(), RequestMetaInfoCollaboratorError> {
+    async fn block(&self, info_hash: InfoHash) -> Result<(), RequestMetaInfoCollaboratorError> {
         let (answer, works) = oneshot::channel();
         *lock(&self.waiting) = Some(answer);
         if works.await? {
@@ -363,8 +363,8 @@ impl Crawler {
         ends
     }
 
-    fn hash(&self) -> Id20 {
-        Id20::from_slice(&self.torrent.hash()).unwrap()
+    fn hash(&self) -> InfoHash {
+        InfoHash::from_slice(&self.torrent.hash()).unwrap()
     }
 
     fn is_blocked(&self) -> bool {
@@ -514,7 +514,7 @@ impl Crawler {
             .collect();
         let network = Network {
             requester: DhtPeerWireMetaInfoRequester::with_config(
-                Id20::from_slice(b"-XX0001-us0123456789").unwrap(),
+                bitmagnet_dht::NodeId::from(*b"-XX0001-us0123456789"),
                 self.budget.clone(),
                 // The time for the hash is up before a peer has taken too long.
                 DhtPeerWireMetaInfoRequesterConfig {

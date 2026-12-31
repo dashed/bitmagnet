@@ -261,7 +261,7 @@ async fn each_batch_matches_all_twenty_bytes_of_a_hash() {
         let mut bytes = *first.info_hash.as_bytes();
         bytes[byte] ^= 0x80;
         let other = DhtInfoHashTriageRequest {
-            info_hash: Id20::from(bytes),
+            info_hash: InfoHash::from(bytes),
             ..request(1, 2)
         };
         let reply = vec![other.info_hash, first.info_hash];

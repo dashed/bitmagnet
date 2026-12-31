@@ -14,14 +14,17 @@ enum End {
 }
 
 struct Lookup {
-    asked: Mutex<Option<oneshot::Sender<Vec<Id20>>>>,
+    asked: Mutex<Option<oneshot::Sender<Vec<InfoHash>>>>,
     release: Notify,
     end: End,
 }
 
 #[async_trait]
 impl DhtTorrentTriageLookup for Lookup {
-    async fn lookup(&self, hashes: &[Id20]) -> Result<Vec<DhtTorrentTriageRow>, DhtLookupError> {
+    async fn lookup(
+        &self,
+        hashes: &[InfoHash],
+    ) -> Result<Vec<DhtTorrentTriageRow>, DhtLookupError> {
         self.asked
             .lock()
             .unwrap()
@@ -45,7 +48,10 @@ impl DhtTorrentTriageLookup for Lookup {
         }
     }
 
-    async fn saved_under_other_hash(&self, _: &[Id20]) -> Result<HashSet<Id20>, DhtLookupError> {
+    async fn saved_under_other_hash(
+        &self,
+        _: &[InfoHash],
+    ) -> Result<HashSet<InfoHash>, DhtLookupError> {
         unreachable!("no successful answer is missing a row")
     }
 }

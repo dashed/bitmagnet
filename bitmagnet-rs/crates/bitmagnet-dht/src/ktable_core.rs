@@ -2,7 +2,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
-use crate::{Id20, NodeTable, RoutingNode, RoutingPutResult, RoutingTree};
+use crate::{InfoHash, NodeId, NodeTable, RoutingNode, RoutingPutResult};
 
 pub const HASH_TABLE_CAPACITY: usize = 80;
 
@@ -22,7 +22,7 @@ pub struct KTableHashPeer {
 /// the Go map exposed by `Hash.Peers` has no iteration-order contract.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KTableHash {
-    pub id: Id20,
+    pub id: InfoHash,
     pub peers: Vec<KTableHashPeer>,
 }
 
@@ -38,8 +38,8 @@ pub enum KTableHashLookup {
 pub struct KTableReverseInfo {
     /// `None` includes Go's all-zero-ID sentinel, even if a zero-ID node
     /// caused the entry to be created by a duplicate update.
-    pub peer_id: Option<Id20>,
-    pub hashes: Vec<Id20>,
+    pub peer_id: Option<NodeId>,
+    pub hashes: Vec<InfoHash>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -63,8 +63,8 @@ impl ReverseAddress {
 #[derive(Debug, Default)]
 struct ReverseInfo {
     // Go uses the all-zero ID as the absence sentinel.
-    peer_id: Id20,
-    hashes: HashSet<Id20>,
+    peer_id: NodeId,
+    hashes: HashSet<InfoHash>,
 }
 
 /// The current-state node and hash keyspaces plus Go's shared reverse-address
@@ -78,34 +78,38 @@ struct ReverseInfo {
 /// recommended general-purpose index design.
 #[derive(Debug)]
 pub struct KTableCore {
-    origin: Id20,
+    origin: NodeId,
     nodes: NodeTable,
     /// Each hash with its peers, one for an address. It begins with the one that we haven't heard of
     /// for the longest, which is the first to go. One that announces itself again moves to the end.
-    hashes: RoutingTree<Vec<KTableHashPeer>>,
+    hashes: bitmagnet_routing_tree::RoutingTree<Vec<KTableHashPeer>>,
     reverse: HashMap<ReverseAddress, ReverseInfo>,
     max_peers: usize,
 }
 
 impl KTableCore {
     #[must_use]
-    pub fn new(origin: Id20) -> Self {
+    pub fn new(origin: NodeId) -> Self {
         Self::with_max_peers(origin, MAX_HASH_PEERS)
     }
 
     /// A table for at most `max_peers` peers of each hash.
-    fn with_max_peers(origin: Id20, max_peers: usize) -> Self {
+    fn with_max_peers(origin: NodeId, max_peers: usize) -> Self {
         Self {
             origin,
             nodes: NodeTable::new(origin),
-            hashes: RoutingTree::new(origin, HASH_TABLE_CAPACITY, true),
+            hashes: bitmagnet_routing_tree::RoutingTree::new(
+                *origin.as_bytes(),
+                HASH_TABLE_CAPACITY,
+                true,
+            ),
             reverse: HashMap::new(),
             max_peers,
         }
     }
 
     #[must_use]
-    pub const fn origin(&self) -> Id20 {
+    pub const fn origin(&self) -> NodeId {
         self.origin
     }
 
@@ -132,14 +136,14 @@ impl KTableCore {
                 let mut hashes = info.hashes.iter().copied().collect::<Vec<_>>();
                 hashes.sort_unstable();
                 KTableReverseInfo {
-                    peer_id: (info.peer_id != Id20::ZERO).then_some(info.peer_id),
+                    peer_id: (info.peer_id != NodeId::ZERO).then_some(info.peer_id),
                     hashes,
                 }
             })
     }
 
     #[must_use]
-    pub fn node(&self, id: Id20) -> Option<RoutingNode> {
+    pub fn node(&self, id: NodeId) -> Option<RoutingNode> {
         self.nodes.get(id)
     }
 
@@ -166,7 +170,7 @@ impl KTableCore {
         result
     }
 
-    pub fn drop_node(&mut self, id: Id20) -> bool {
+    pub fn drop_node(&mut self, id: NodeId) -> bool {
         let Some(node) = self.node(id) else {
             return false;
         };
@@ -185,23 +189,28 @@ impl KTableCore {
         let Some(peer_id) = self.reverse.get(&key).map(|info| info.peer_id) else {
             return false;
         };
-        if peer_id == Id20::ZERO {
+        if peer_id == NodeId::ZERO {
             return false;
         }
         self.drop_node(peer_id)
     }
 
     #[must_use]
-    pub(crate) fn node_id_for_addr(&self, addr: SocketAddr) -> Option<Id20> {
+    pub(crate) fn node_id_for_addr(&self, addr: SocketAddr) -> Option<NodeId> {
         let peer_id = self
             .reverse
             .get(&ReverseAddress::from_socket_addr(addr))?
             .peer_id;
-        (peer_id != Id20::ZERO).then_some(peer_id)
+        (peer_id != NodeId::ZERO).then_some(peer_id)
     }
 
     pub(crate) fn hashes_by_id(&self) -> Vec<KTableHash> {
-        let mut hashes = self.hashes.all();
+        let mut hashes = self
+            .hashes
+            .all()
+            .into_iter()
+            .map(|(id, peers)| (InfoHash::from(id), peers))
+            .collect::<Vec<_>>();
         hashes.sort_unstable_by_key(|(id, _)| *id);
         hashes
             .into_iter()
@@ -209,9 +218,9 @@ impl KTableCore {
             .collect()
     }
 
-    pub fn put_hash(&mut self, id: Id20, peers: &[KTableHashPeer]) -> RoutingPutResult {
-        let result = self.hashes.put(id, Vec::new());
-        let Some(there) = self.hashes.get_mut(id) else {
+    pub fn put_hash(&mut self, id: InfoHash, peers: &[KTableHashPeer]) -> RoutingPutResult {
+        let result = self.hashes.put(*id.as_bytes(), Vec::new());
+        let Some(there) = self.hashes.get_mut(*id.as_bytes()) else {
             return result;
         };
         let told = peers.iter().map(|peer| KTableHashPeer {
@@ -233,7 +242,7 @@ impl KTableCore {
             let key = ReverseAddress::from_socket_addr(known.addr);
             if let Entry::Occupied(mut info) = self.reverse.entry(key) {
                 info.get_mut().hashes.remove(&id);
-                if info.get().hashes.is_empty() && info.get().peer_id == Id20::ZERO {
+                if info.get().hashes.is_empty() && info.get().peer_id == NodeId::ZERO {
                     info.remove();
                 }
             }
@@ -242,20 +251,22 @@ impl KTableCore {
     }
 
     #[must_use]
-    pub fn hash(&self, id: Id20) -> Option<KTableHash> {
-        self.hashes.get(id).map(|peers| sorted_hash(id, peers))
+    pub fn hash(&self, id: InfoHash) -> Option<KTableHash> {
+        self.hashes
+            .get(*id.as_bytes())
+            .map(|peers| sorted_hash(id, peers))
     }
 
     #[must_use]
-    pub fn closest_nodes(&self, id: Id20) -> Vec<RoutingNode> {
+    pub fn closest_nodes(&self, id: NodeId) -> Vec<RoutingNode> {
         self.nodes.closest(id)
     }
 
     #[must_use]
-    pub fn get_hash_or_closest_nodes(&self, id: Id20) -> KTableHashLookup {
+    pub fn get_hash_or_closest_nodes(&self, id: InfoHash) -> KTableHashLookup {
         match self.hash(id) {
             Some(hash) => KTableHashLookup::Found(hash),
-            None => KTableHashLookup::ClosestNodes(self.closest_nodes(id)),
+            None => KTableHashLookup::ClosestNodes(self.nodes.closest_to_hash(id)),
         }
     }
 
@@ -289,7 +300,7 @@ impl KTableCore {
     }
 }
 
-fn sorted_hash(id: Id20, peers: &[KTableHashPeer]) -> KTableHash {
+fn sorted_hash(id: InfoHash, peers: &[KTableHashPeer]) -> KTableHash {
     let mut peers = peers.to_vec();
     peers.sort_by_key(|peer| peer.addr.to_string());
     KTableHash { id, peers }
@@ -365,15 +376,21 @@ mod tests {
 
     use super::*;
 
-    fn id(last: u8) -> Id20 {
+    fn node_id(last: u8) -> NodeId {
         let mut bytes = [0; 20];
         bytes[19] = last;
-        Id20::from_slice(&bytes).unwrap()
+        NodeId::from(bytes)
+    }
+
+    fn info_hash(last: u8) -> InfoHash {
+        let mut bytes = [0; 20];
+        bytes[19] = last;
+        InfoHash::from(bytes)
     }
 
     #[test]
     fn flowinfo_is_ignored_but_mapped_and_scoped_identities_remain_distinct() {
-        let mut core = KTableCore::new(Id20::ZERO);
+        let mut core = KTableCore::new(NodeId::ZERO);
         let native = SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 1, 77, 7));
         let mapped = SocketAddr::V6(SocketAddrV6::new(
             Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped(),
@@ -383,7 +400,7 @@ mod tests {
         ));
         assert_eq!(
             core.put_hash(
-                id(1),
+                info_hash(1),
                 &[
                     KTableHashPeer { addr: native },
                     KTableHashPeer { addr: mapped },
@@ -400,7 +417,7 @@ mod tests {
         let plain_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 2);
         assert!(core.filter_known_addrs(&[native_alias]).is_empty());
         assert_eq!(core.filter_known_addrs(&[plain_v4]), vec![plain_v4]);
-        let peers = core.hash(id(1)).unwrap().peers;
+        let peers = core.hash(info_hash(1)).unwrap().peers;
         assert!(peers.contains(&KTableHashPeer {
             addr: normalize_socket_addr(native),
         }));
@@ -429,16 +446,16 @@ mod tests {
             .map(peer)
             .collect::<Vec<_>>();
         for at_once in [1, told.len()] {
-            let mut core = KTableCore::new(Id20::ZERO);
+            let mut core = KTableCore::new(NodeId::ZERO);
             for peers in told.chunks(at_once) {
-                core.put_hash(id(1), peers);
+                core.put_hash(info_hash(1), peers);
             }
             let mut want = (2 * limit + 1..3 * limit)
                 .chain([0])
                 .map(peer)
                 .collect::<Vec<_>>();
             want.sort_by_key(|peer| peer.addr.to_string());
-            assert_eq!(core.hash(id(1)).unwrap().peers, want);
+            assert_eq!(core.hash(info_hash(1)).unwrap().peers, want);
             assert_eq!(core.reverse_address_count(), MAX_HASH_PEERS);
             core.assert_invariants();
         }
@@ -513,7 +530,7 @@ mod tests {
             .no_regressions();
         let report = bitmagnet_campaign::run(&config, case, |Case { limit, puts }| {
             let mut seen = Seen::nothing();
-            let mut core = KTableCore::with_max_peers(Id20::ZERO, limit);
+            let mut core = KTableCore::with_max_peers(NodeId::ZERO, limit);
             let mut want: HashMap<u8, Vec<Told>> = HashMap::new();
             for (hash, told) in puts {
                 let peers: Vec<_> = told
@@ -524,9 +541,14 @@ mod tests {
                         peer
                     })
                     .collect();
-                core.put_hash(id(hash), &peers);
+                core.put_hash(info_hash(hash), &peers);
                 let list = want.entry(hash).or_default();
-                let kept = core.hashes.get(id(hash)).unwrap().iter().map(host_of);
+                let kept = core
+                    .hashes
+                    .get(*info_hash(hash).as_bytes())
+                    .unwrap()
+                    .iter()
+                    .map(host_of);
                 let kept: HashSet<u32> = kept.collect();
                 seen.mark(kept.len() < told.len(), "fewer kept than it was told");
                 seen.mark(
@@ -535,9 +557,13 @@ mod tests {
                 );
                 one_by_one(list, &told, limit);
 
-                let mut known: HashMap<u32, HashSet<Id20>> = HashMap::new();
+                let mut known: HashMap<u32, HashSet<InfoHash>> = HashMap::new();
                 for (hash, list) in &want {
-                    let peers = core.hashes.get(id(*hash)).unwrap().iter();
+                    let peers = core
+                        .hashes
+                        .get(*info_hash(*hash).as_bytes())
+                        .unwrap()
+                        .iter();
                     let peers = peers.map(|peer| (host_of(peer), peer.addr.port()));
                     let peers: Vec<_> = peers.collect();
                     if peers != *list {
@@ -545,7 +571,7 @@ mod tests {
                         return Err(Refusal::new("a hash has other peers", shown));
                     }
                     for (host, _) in list {
-                        known.entry(*host).or_default().insert(id(*hash));
+                        known.entry(*host).or_default().insert(info_hash(*hash));
                     }
                 }
                 assert_eq!(core.reverse_address_count(), known.len());
@@ -584,33 +610,33 @@ mod tests {
 
     #[test]
     fn a_replaced_peer_stays_known_for_what_else_it_has() {
-        let mut core = KTableCore::new(Id20::ZERO);
+        let mut core = KTableCore::new(NodeId::ZERO);
         let limit = u32::try_from(MAX_HASH_PEERS).unwrap();
         let (at_other, at_node) = (peer(limit), peer(limit + 1));
-        core.put_hash(id(2), &[at_other]);
+        core.put_hash(info_hash(2), &[at_other]);
         for _ in 0..2 {
             core.put_node(RoutingNode {
-                id: id(3),
+                id: node_id(3),
                 addr: at_node.addr,
             });
         }
-        core.put_hash(id(1), &[at_other, at_node]);
+        core.put_hash(info_hash(1), &[at_other, at_node]);
         for n in 0..limit {
-            core.put_hash(id(1), &[peer(n)]);
+            core.put_hash(info_hash(1), &[peer(n)]);
         }
         let info = |peer: KTableHashPeer| core.reverse_info(peer.addr).unwrap();
-        assert_eq!(info(at_other).hashes, [id(2)]);
+        assert_eq!(info(at_other).hashes, [info_hash(2)]);
         assert_eq!(info(at_node).hashes, []);
-        assert_eq!(info(at_node).peer_id, Some(id(3)));
+        assert_eq!(info(at_node).peer_id, Some(node_id(3)));
         core.assert_invariants();
     }
 
     #[test]
     fn rejected_hash_put_cannot_mutate_reverse_or_payload_state() {
-        let mut core = KTableCore::new(Id20::ZERO);
+        let mut core = KTableCore::new(NodeId::ZERO);
         assert_eq!(
             core.put_hash(
-                Id20::ZERO,
+                InfoHash::ZERO,
                 &[KTableHashPeer {
                     addr: "192.0.2.1:1".parse().unwrap(),
                 }],

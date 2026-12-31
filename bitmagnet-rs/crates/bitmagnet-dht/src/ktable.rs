@@ -6,8 +6,8 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use crate::{
-    Id20, KTableCore, KTableHash, KTableHashLookup, KTableHashPeer, KTableReverseInfo, RoutingNode,
-    RoutingPutResult, NODE_TABLE_CAPACITY,
+    InfoHash, KTableCore, KTableHash, KTableHashLookup, KTableHashPeer, KTableReverseInfo, NodeId,
+    RoutingNode, RoutingPutResult, NODE_TABLE_CAPACITY,
 };
 
 const SAMPLE_HASH_LIMIT: usize = 20;
@@ -64,13 +64,13 @@ pub enum KTableCommand {
         options: Vec<KTableNodeOption>,
     },
     DropNode {
-        id: Id20,
+        id: NodeId,
     },
     DropAddr {
         addr: SocketAddr,
     },
     PutHash {
-        id: Id20,
+        id: InfoHash,
         peers: Vec<KTableHashPeer>,
     },
 }
@@ -168,7 +168,7 @@ impl KTableNodeHandle {
     }
 
     #[must_use]
-    pub fn id(&self) -> Id20 {
+    pub fn id(&self) -> NodeId {
         self.read().node.id
     }
 
@@ -300,11 +300,11 @@ fn saturating_add_five_minutes(value: Instant) -> Instant {
 
 struct KTableState {
     core: KTableCore,
-    node_handles: HashMap<Id20, KTableNodeHandle>,
+    node_handles: HashMap<NodeId, KTableNodeHandle>,
 }
 
 impl KTableState {
-    fn new(origin: Id20) -> Self {
+    fn new(origin: NodeId) -> Self {
         Self {
             core: KTableCore::new(origin),
             node_handles: HashMap::with_capacity(NODE_TABLE_CAPACITY),
@@ -339,7 +339,7 @@ impl KTableState {
         result
     }
 
-    fn drop_node(&mut self, id: Id20) -> bool {
+    fn drop_node(&mut self, id: NodeId) -> bool {
         if !self.core.drop_node(id) {
             return false;
         }
@@ -358,7 +358,7 @@ impl KTableState {
         true
     }
 
-    fn remove_live_handle(&mut self, id: Id20) {
+    fn remove_live_handle(&mut self, id: NodeId) {
         if let Some(handle) = self.node_handles.remove(&id) {
             handle.mark_dropped();
         }
@@ -395,7 +395,7 @@ pub struct KTable {
 
 impl KTable {
     #[must_use]
-    pub fn new(origin: Id20) -> Self {
+    pub fn new(origin: NodeId) -> Self {
         Self::with_clock(origin, Arc::new(SystemKTableClock))
     }
 
@@ -406,7 +406,7 @@ impl KTable {
     /// non-reentrant into this table, its clones, or handles sharing the clock.
     /// Clock calls occur while internal locks are held; a panic poisons affected
     /// state and all subsequent access fails closed.
-    pub fn with_clock(origin: Id20, clock: Arc<dyn KTableClock>) -> Self {
+    pub fn with_clock(origin: NodeId, clock: Arc<dyn KTableClock>) -> Self {
         Self {
             state: Arc::new(RwLock::new(KTableState::new(origin))),
             clock,
@@ -422,7 +422,7 @@ impl KTable {
     }
 
     #[must_use]
-    pub fn origin(&self) -> Id20 {
+    pub fn origin(&self) -> NodeId {
         self.read().core.origin()
     }
 
@@ -447,7 +447,7 @@ impl KTable {
     }
 
     #[must_use]
-    pub fn node_handle(&self, id: Id20) -> Option<KTableNodeHandle> {
+    pub fn node_handle(&self, id: NodeId) -> Option<KTableNodeHandle> {
         self.read().node_handles.get(&id).cloned()
     }
 
@@ -463,7 +463,7 @@ impl KTable {
         self.write().put_node(node, options, &self.clock)
     }
 
-    pub fn drop_node(&self, id: Id20) -> bool {
+    pub fn drop_node(&self, id: NodeId) -> bool {
         self.write().drop_node(id)
     }
 
@@ -473,7 +473,7 @@ impl KTable {
         self.write().drop_addr(addr)
     }
 
-    pub fn put_hash(&self, id: Id20, peers: &[KTableHashPeer]) -> RoutingPutResult {
+    pub fn put_hash(&self, id: InfoHash, peers: &[KTableHashPeer]) -> RoutingPutResult {
         self.write().core.put_hash(id, peers)
     }
 
@@ -487,12 +487,12 @@ impl KTable {
     }
 
     #[must_use]
-    pub fn hash(&self, id: Id20) -> Option<KTableHash> {
+    pub fn hash(&self, id: InfoHash) -> Option<KTableHash> {
         self.read().core.hash(id)
     }
 
     #[must_use]
-    pub fn closest_nodes(&self, id: Id20) -> Vec<KTableNodeHandle> {
+    pub fn closest_nodes(&self, id: NodeId) -> Vec<KTableNodeHandle> {
         let state = self.read();
         state
             .core
@@ -503,7 +503,7 @@ impl KTable {
     }
 
     #[must_use]
-    pub fn get_hash_or_closest_nodes(&self, id: Id20) -> KTableLookup {
+    pub fn get_hash_or_closest_nodes(&self, id: InfoHash) -> KTableLookup {
         let state = self.read();
         match state.core.get_hash_or_closest_nodes(id) {
             KTableHashLookup::Found(hash) => KTableLookup::Found(hash),
@@ -664,10 +664,16 @@ mod tests {
         assert!(catch_unwind(AssertUnwindSafe(action)).is_err());
     }
 
-    fn id(last: u8) -> Id20 {
+    fn id(last: u8) -> NodeId {
         let mut bytes = [0; 20];
         bytes[19] = last;
-        Id20::from_slice(&bytes).unwrap()
+        NodeId::from(bytes)
+    }
+
+    fn info_hash(last: u8) -> InfoHash {
+        let mut bytes = [0; 20];
+        bytes[19] = last;
+        InfoHash::from(bytes)
     }
 
     fn node(last: u8) -> RoutingNode {
@@ -679,7 +685,7 @@ mod tests {
 
     #[test]
     fn accepted_option_clock_panic_poison_fails_closed_for_all_table_clones() {
-        let table = KTable::with_clock(Id20::ZERO, Arc::new(PanicClock));
+        let table = KTable::with_clock(NodeId::ZERO, Arc::new(PanicClock));
         let cloned = table.clone();
         assert_panics(|| {
             table.put_node_with_options(node(1), &[KTableNodeOption::Responded]);
@@ -697,7 +703,7 @@ mod tests {
 
     #[test]
     fn duplicate_option_clock_panic_poisons_table_and_captured_handle() {
-        let table = KTable::with_clock(Id20::ZERO, Arc::new(PanicClock));
+        let table = KTable::with_clock(NodeId::ZERO, Arc::new(PanicClock));
         assert_eq!(table.put_node(node(1)), RoutingPutResult::Accepted);
         let captured = table.node_handle(id(1)).unwrap();
         assert_panics(|| {
@@ -750,19 +756,19 @@ mod tests {
             table.drop_addr(addr);
         });
         assert_panics(|| {
-            table.put_hash(id(1), &[]);
+            table.put_hash(info_hash(1), &[]);
         });
         assert_panics(|| {
             table.batch_command(&[]);
         });
         assert_panics(|| {
-            let _ = table.hash(id(1));
+            let _ = table.hash(info_hash(1));
         });
         assert_panics(|| {
             let _ = table.closest_nodes(id(1));
         });
         assert_panics(|| {
-            let _ = table.get_hash_or_closest_nodes(id(1));
+            let _ = table.get_hash_or_closest_nodes(info_hash(1));
         });
         assert_panics(|| {
             let _ = table.filter_known_addrs(&[addr]);
@@ -780,7 +786,7 @@ mod tests {
 
     #[test]
     fn batch_clock_panic_after_prefix_makes_every_table_surface_unusable() {
-        let table = KTable::with_clock(Id20::ZERO, Arc::new(PanicClock));
+        let table = KTable::with_clock(NodeId::ZERO, Arc::new(PanicClock));
         assert_panics(|| {
             table.batch_command(&[
                 KTableCommand::PutNode {
@@ -788,7 +794,7 @@ mod tests {
                     options: vec![],
                 },
                 KTableCommand::PutHash {
-                    id: id(1),
+                    id: info_hash(1),
                     peers: vec![],
                 },
                 KTableCommand::PutNode {
@@ -803,7 +809,7 @@ mod tests {
 
     #[test]
     fn handles_follow_one_generation_through_shared_clones_and_readd() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let cloned_table = table.clone();
         assert_eq!(table.put_node(node(1)), RoutingPutResult::Accepted);
         let old = table.node_handle(id(1)).unwrap();
@@ -835,7 +841,7 @@ mod tests {
         let responded = anchor + Duration::from_secs(1);
         let empty_applied = anchor + Duration::from_secs(2);
         let clock = Arc::new(ScriptedClock::new([responded, empty_applied]));
-        let table = KTable::with_clock(Id20::ZERO, clock.clone());
+        let table = KTable::with_clock(NodeId::ZERO, clock.clone());
         assert_eq!(
             table.put_node_with_options(
                 node(1),
@@ -865,7 +871,7 @@ mod tests {
         assert_eq!(
             table.put_node_with_options(
                 RoutingNode {
-                    id: Id20::ZERO,
+                    id: NodeId::ZERO,
                     addr: "192.0.2.99:99".parse().unwrap(),
                 },
                 &[
@@ -886,7 +892,7 @@ mod tests {
     fn candidates_use_strict_boundaries_and_one_clock_read_per_node() {
         let now = Instant::now();
         let clock = Arc::new(ScriptedClock::new([now, now, now]));
-        let table = KTable::with_clock(Id20::ZERO, clock.clone());
+        let table = KTable::with_clock(NodeId::ZERO, clock.clone());
         assert_eq!(
             table.put_node_with_options(node(1), &[KTableNodeOption::Bep51Support(false)]),
             RoutingPutResult::Accepted
@@ -951,7 +957,7 @@ mod tests {
 
     #[test]
     fn signed_counters_wrap_like_deployed_64_bit_go_ints() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let now = Instant::now();
         assert_eq!(
             table.put_node_with_options(
@@ -1002,7 +1008,7 @@ mod tests {
         assert!(saturated.checked_add(Duration::from_nanos(1)).is_none());
 
         let clock = Arc::new(ScriptedClock::new([near_limit]));
-        let table = KTable::with_clock(Id20::ZERO, clock);
+        let table = KTable::with_clock(NodeId::ZERO, clock);
         assert_eq!(
             table.put_node_with_options(
                 node(1),
@@ -1044,7 +1050,7 @@ mod tests {
             release: Barrier::new(2),
             value: Instant::now(),
         });
-        let table = KTable::with_clock(Id20::ZERO, clock.clone());
+        let table = KTable::with_clock(NodeId::ZERO, clock.clone());
         let writer = {
             let table = table.clone();
             thread::spawn(move || {
@@ -1075,12 +1081,15 @@ mod tests {
 
     #[test]
     fn facade_and_sampling_use_live_handles_and_exact_cardinality_policy() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         for last in 1..=45 {
             assert_eq!(table.put_node(node(last)), RoutingPutResult::Accepted);
         }
         for last in 1..=25 {
-            assert_eq!(table.put_hash(id(last), &[]), RoutingPutResult::Accepted);
+            assert_eq!(
+                table.put_hash(info_hash(last), &[]),
+                RoutingPutResult::Accepted
+            );
         }
         let sample = table.sample_hashes_and_nodes();
         assert_eq!(sample.total_hashes, 25);
@@ -1095,7 +1104,7 @@ mod tests {
         assert_eq!(table.reverse_address_count(), 0);
         assert_eq!(table.closest_nodes(id(1))[0].id(), id(1));
         assert!(matches!(
-            table.get_hash_or_closest_nodes(id(1)),
+            table.get_hash_or_closest_nodes(info_hash(1)),
             KTableLookup::Found(_)
         ));
         table.assert_invariants();

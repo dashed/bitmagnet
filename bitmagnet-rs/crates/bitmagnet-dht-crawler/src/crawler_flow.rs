@@ -15,7 +15,7 @@ fn accepts(lean: &Definition, drained: bool, state: &Value) -> bool {
 
 /// A single answer per step. Its table command has no torrent hash.
 /// Associate it with the answer, then check its address and node ID.
-fn paths(events: &[SourceEvent]) -> Result<BTreeMap<Id20, Vec<&SourceEvent>>, Refusal> {
+fn paths(events: &[SourceEvent]) -> Result<BTreeMap<InfoHash, Vec<&SourceEvent>>, Refusal> {
     use SourceEvent::{
         Attempt, Direct, First, Reply, Saved, Sending, Settled, Silent, Split, Started, Told,
     };

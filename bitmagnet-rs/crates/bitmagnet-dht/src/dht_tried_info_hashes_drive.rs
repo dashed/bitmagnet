@@ -42,11 +42,11 @@ struct Driver {
     next_sample: BTreeMap<&'static str, Instant>,
 }
 
-fn id(name: &str) -> Id20 {
+fn id(name: &str) -> InfoHash {
     let (_, last) = HASHES.into_iter().find(|(hash, _)| *hash == name).unwrap();
     let mut bytes = [name.as_bytes()[0]; 20];
     bytes[19] = last;
-    Id20::from_slice(&bytes).unwrap()
+    InfoHash::from_slice(&bytes).unwrap()
 }
 
 fn addr(node: &str) -> IpAddr {
@@ -62,7 +62,7 @@ fn text(value: &Value) -> String {
 }
 
 impl Resting {
-    fn known(&self, info_hash: Id20, sender: IpAddr) -> Known {
+    fn known(&self, info_hash: InfoHash, sender: IpAddr) -> Known {
         let key = self.key(info_hash, sender);
         self.with_bucket(key, |bucket, now| known(bucket, key, now))
     }

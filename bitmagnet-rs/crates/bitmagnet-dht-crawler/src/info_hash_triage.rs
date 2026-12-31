@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use bitmagnet_dht::queue;
 use bitmagnet_dht::{
-    DhtGetPeersInput, DhtInfoHashTriageReceiver, DhtInfoHashTriageRequest, DhtScrapeInput, Id20,
+    DhtGetPeersInput, DhtInfoHashTriageReceiver, DhtInfoHashTriageRequest, DhtScrapeInput, InfoHash,
 };
 use bitmagnet_model::FilesStatus;
 use bitmagnet_stage_ledger::HandedOn;
@@ -42,13 +42,13 @@ pub trait DhtInfoHashBlockFilter: Send + Sync {
     /// duplicate behavior supplied by the concrete policy implementation.
     /// Every returned hash must occur in `info_hashes`; any foreign hash is a
     /// contract violation that fails the whole batch closed.
-    async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, DhtLookupError>;
+    async fn filter(&self, info_hashes: &[InfoHash]) -> Result<Vec<InfoHash>, DhtLookupError>;
 }
 
 /// One database row used by the triage decision matrix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DhtTorrentTriageRow {
-    pub info_hash: Id20,
+    pub info_hash: InfoHash,
     pub files_status: FilesStatus,
     pub files_count: Option<u64>,
     pub dht_seeders: Option<u64>,
@@ -63,7 +63,7 @@ pub trait DhtTorrentTriageLookup: Send + Sync {
     /// Duplicate result hashes are permitted; the final row wins.
     async fn lookup(
         &self,
-        info_hashes: &[Id20],
+        info_hashes: &[InfoHash],
     ) -> Result<Vec<DhtTorrentTriageRow>, DhtLookupError>;
 
     /// Which of these hashes belong to a torrent that the database has under its other hash. A torrent
@@ -71,8 +71,8 @@ pub trait DhtTorrentTriageLookup: Send + Sync {
     /// that a torrent is saved under.
     async fn saved_under_other_hash(
         &self,
-        info_hashes: &[Id20],
-    ) -> Result<HashSet<Id20>, DhtLookupError>;
+        info_hashes: &[InfoHash],
+    ) -> Result<HashSet<InfoHash>, DhtLookupError>;
 }
 
 /// Wall-clock seam for strict staleness decisions.
@@ -520,7 +520,7 @@ impl Stage for Triage {
 
 impl Triage {
     /// Which of the hashes without a row are the other one of a torrent that the database has.
-    async fn saved_under_other_hash(&self, unknown: Vec<Id20>) -> HashSet<Id20> {
+    async fn saved_under_other_hash(&self, unknown: Vec<InfoHash>) -> HashSet<InfoHash> {
         if unknown.is_empty() {
             return HashSet::new();
         }

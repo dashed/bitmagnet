@@ -6,8 +6,8 @@ use std::net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::Path;
 
 use bitmagnet_dht::{
-    ByteString, DhtDispatchOutcome, DhtDispatcher, DhtResponder, DhtResponderError, Id20, KTable,
-    KrpcError, KrpcMessage, MessageArgs, MessageReturn, RoutingNode, RoutingPutResult,
+    ByteString, DhtDispatchOutcome, DhtDispatcher, DhtResponder, DhtResponderError, KTable,
+    KrpcError, KrpcMessage, MessageArgs, MessageReturn, NodeId, RoutingNode, RoutingPutResult,
 };
 use serde::Deserialize;
 
@@ -41,7 +41,7 @@ struct DispatchRequest {
 #[serde(rename_all = "camelCase")]
 struct DispatchScript {
     kind: String,
-    response_id: Option<Id20>,
+    response_id: Option<NodeId>,
     node: Option<FixtureNode>,
     #[serde(default)]
     error_code: i64,
@@ -60,7 +60,7 @@ struct DispatchExpected {
 
 #[derive(Clone, Copy, Deserialize)]
 struct FixtureNode {
-    id: Id20,
+    id: NodeId,
     addr: FixtureAddr,
 }
 
@@ -81,7 +81,7 @@ struct ResponderFixture {
 
 #[derive(Deserialize)]
 struct ResponderInput {
-    origin: Id20,
+    origin: NodeId,
     nodes: Option<Vec<FixtureNode>>,
     request: ResponderRequest,
 }
@@ -91,10 +91,10 @@ struct ResponderInput {
 struct ResponderRequest {
     method: String,
     args_present: bool,
-    sender_id: Option<Id20>,
+    sender_id: Option<NodeId>,
     #[serde(default)]
     target_present: bool,
-    target: Option<Id20>,
+    target: Option<NodeId>,
     #[serde(default)]
     want: Vec<String>,
 }
@@ -134,9 +134,9 @@ fn routing_node(value: FixtureNode) -> RoutingNode {
     }
 }
 
-fn empty_args(target: Option<Id20>) -> MessageArgs {
+fn empty_args(target: Option<NodeId>) -> MessageArgs {
     MessageArgs {
-        id: Id20::ZERO,
+        id: NodeId::ZERO,
         info_hash: None,
         target,
         token: ByteString::default(),
@@ -148,7 +148,7 @@ fn empty_args(target: Option<Id20>) -> MessageArgs {
     }
 }
 
-fn empty_return(id: Id20) -> MessageReturn {
+fn empty_return(id: NodeId) -> MessageReturn {
     MessageReturn {
         id,
         nodes: None,
@@ -177,7 +177,7 @@ fn dispatch_request(input: &DispatchInput) -> KrpcMessage {
         client_id: ByteString::default(),
     };
     if input.request.mixed_fields {
-        message.response = Some(empty_return(Id20::ZERO));
+        message.response = Some(empty_return(NodeId::ZERO));
         message.error = Some(KrpcError {
             code: 999,
             message: ByteString::new(b"request-only".to_vec()),
@@ -190,10 +190,10 @@ fn dispatch_request(input: &DispatchInput) -> KrpcMessage {
 
 fn responder_request(input: &ResponderRequest) -> KrpcMessage {
     let args = input.args_present.then(|| MessageArgs {
-        id: input.sender_id.unwrap_or(Id20::ZERO),
+        id: input.sender_id.unwrap_or(NodeId::ZERO),
         target: input
             .target_present
-            .then_some(input.target.unwrap_or(Id20::ZERO)),
+            .then_some(input.target.unwrap_or(NodeId::ZERO)),
         want: (!input.want.is_empty()).then(|| {
             input
                 .want
@@ -224,7 +224,7 @@ fn dispatcher(table: &KTable) -> DhtDispatcher {
     ))
 }
 
-fn closest(table: &KTable, id: Id20) -> Vec<RoutingNode> {
+fn closest(table: &KTable, id: NodeId) -> Vec<RoutingNode> {
     table
         .closest_nodes(id)
         .iter()
@@ -318,7 +318,7 @@ fn real_go_handle_query_envelopes_match_the_dispatcher() {
             continue;
         }
 
-        let origin = fixture.input.script.response_id.unwrap_or(Id20::ZERO);
+        let origin = fixture.input.script.response_id.unwrap_or(NodeId::ZERO);
         let table = KTable::new(origin);
         if let Some(node) = fixture.input.script.node {
             assert_eq!(
@@ -458,7 +458,7 @@ fn prior_real_responder_matrix_composes_and_retains_all_native_causes() {
 
 #[test]
 fn every_other_method_gets_an_error_and_missing_arguments_come_first() {
-    let table = KTable::new(Id20::ZERO);
+    let table = KTable::new(NodeId::ZERO);
     for method in [b"".as_slice(), b"PING", b"find-node", &[0, 255]] {
         for (args, code) in [(None, 203), (Some(empty_args(None)), 204)] {
             let request = KrpcMessage {

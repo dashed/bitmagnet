@@ -9,8 +9,8 @@ use tokio::task::{JoinError, JoinSet};
 use crate::dht_runtime::DhtQuestionOutcome;
 use crate::{
     DhtAsked, DhtCrawlerTarget, DhtDiscoveredNodeRouteReceiver, DhtDiscoveryOffer,
-    DhtDiscoverySender, DhtRuntimeClient, FindNodeResult, Id20, KTable, KTableCommand,
-    KTableNodeOption, RoutingNode,
+    DhtDiscoverySender, DhtRuntimeClient, FindNodeResult, KTable, KTableCommand, KTableNodeOption,
+    NodeId, RoutingNode,
 };
 
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(100).unwrap();
@@ -268,8 +268,8 @@ impl DhtDiscoveredNodeFindWorkerCore {
     ) -> DhtDiscoveredNodeFindWorkerExit
     where
         F: Future<Output = ()>,
-        T: FnMut() -> Id20,
-        Q: FnMut(std::net::SocketAddr, Id20) -> QF,
+        T: FnMut() -> NodeId,
+        Q: FnMut(std::net::SocketAddr, NodeId) -> QF,
         QF: Future<Output: DhtQuestionOutcome<Answer = FindNodeResult> + Send> + Send + 'static,
     {
         tokio::pin!(shutdown);
@@ -541,10 +541,10 @@ mod tests {
         DhtDiscoveryStatsHandle, RoutingPutResult,
     };
 
-    fn id(value: u8) -> Id20 {
+    fn id(value: u8) -> NodeId {
         let mut bytes = [0; 20];
         bytes[19] = value;
-        Id20::from_slice(&bytes).unwrap()
+        NodeId::from_slice(&bytes).unwrap()
     }
 
     fn node(value: u8, port: u16) -> RoutingNode {

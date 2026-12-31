@@ -66,7 +66,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | DHT crawler | [A torrent that somebody deletes and blocks while a crawler saves it doesn't come back, and costs the others of its batch nothing](#deleted-while-saved) | L1, L2, L3 | L4 | P1 |
 | DHT crawler | [Metadata is taken only if it has the hash that was asked for](#crawler-metadata) | L4, L5 | L5 | P1 |
 | DHT crawler | [What all peers together have sent stays within one limit of memory until it is saved, and the requests never all wait for each other](#peer-memory) | L1, L2, L3, L5 | L5 | P1 |
-| DHT crawler | [The ID of a node is never taken for the hash of a torrent, nor the other way round](#identities) | none | L4 | P2 |
+| DHT crawler | [The ID of a node is never taken for the hash of a torrent, nor the other way round](#identities) | L4 | L4 | P2 |
 | Queue | [Each job settles once, whoever fails, disconnects or dies, with Go beside it, through the handoff and back. A job past its deadline fails for good](#queue-one-owner) | L1, L2, L3, L4 | L4 | P1 |
 | Queue | [At commit, each payload requested by `ensure_process_torrent_jobs` has a waiting job. A worker that processes it reads after the commit](#queue-covers-change) | L1, L2, L3 | L3 | P0 |
 | Queue | [Every program that changes a torrent calls `ensure_process_torrent_jobs` in the same transaction](#every-change-asks) | L3 | L4 | P0 |
@@ -961,13 +961,15 @@ The ID of a node is never taken for the hash of a torrent, nor the other way rou
 
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-dht/src/compact.rs`
 - **Programs:** `bitmagnet-dht-crawler-app`
-- **Ways around it:** Both are an `Id20`.
-- **Now:** none.
+- **Choke points:** `\bId20\b` only in tests; `NodeId::from_slice\(` only in `bitmagnet-dht/src/compact.rs`; `parse_node_id\(` only in `bitmagnet-dht/src/compact.rs`, `bitmagnet-dht/src/inbound.rs`
+- **Ways around it:** none known
+- **Now:** L4.
 - **Evidence:** none that gives a level
 - **Refused:** nothing yet
-- **Missing:** Two types.
-- **Architecture:** `NodeId` and the `InfoHash` of `bitmagnet-model`, and one place where bytes from the network become one or the other.
-- **Way to L4:** The compiler, and a test that a mix-up does not compile. The target stays at level 4: that the compiler refuses to mix them is the strongest that there is, and nothing is left to prove.
+- **About the controls:** Six compile-time controls in `planted/identities.toml` swap `NodeId` and `InfoHash` in both directions across `AnnounceToken::issue`, `get_peers`, `find_node`, `DhtClient::get_peers`, inbound KRPC decoding, and peer-wire metadata requests; `rustc` refuses all six.
+- **Missing:** Nothing for level 4.
+- **Architecture:** Done: replaced `Id20` with `NodeId` and `bitmagnet_model::InfoHash`, keeping raw wire decoding in `compact.rs`.
+- **Way to L4:** Distinct Rust newtypes (`NodeId` and `InfoHash`) enforced by the compiler, plus `[guarantee.only_in]` rules banning `Id20` and confining raw `NodeId::from_slice` parsing to `compact.rs`, and compile-time refusal controls in `planted/identities.toml`.
 - **Done when:** No function of the crawler takes an `Id20`.
 - **Depends on:** [#58](https://github.com/dashed/bitmagnet/issues/58)
 

@@ -151,7 +151,7 @@ mod tests {
     use std::pin::Pin;
     use std::task::Poll;
 
-    use bitmagnet_dht::{dht_info_hash_triage_channel, DhtInfoHashTriageRequest, Id20};
+    use bitmagnet_dht::{dht_info_hash_triage_channel, DhtInfoHashTriageRequest, InfoHash};
 
     use super::*;
 
@@ -159,7 +159,7 @@ mod tests {
         let mut bytes = [0_u8; 20];
         bytes[19] = value;
         DhtInfoHashTriageRequest {
-            info_hash: Id20::from_slice(&bytes).unwrap(),
+            info_hash: InfoHash::from_slice(&bytes).unwrap(),
             source_node_addr: SocketAddr::V4(SocketAddrV4::new(
                 Ipv4Addr::LOCALHOST,
                 10_000 + u16::from(value),

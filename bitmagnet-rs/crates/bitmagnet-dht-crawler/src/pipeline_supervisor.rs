@@ -1411,7 +1411,7 @@ mod tests {
 
     use bitmagnet_dht::{
         dht_discovery_channel, DhtCrawlerMaintenanceSupervisor, DhtDiscoveryOffer,
-        DhtDiscoveryStats, DhtInfoHashTriageRequest, Id20, RoutingNode,
+        DhtDiscoveryStats, DhtInfoHashTriageRequest, InfoHash, NodeId, RoutingNode,
     };
     use clap::{CommandFactory, FromArgMatches};
     use sqlx::postgres::PgPoolOptions;
@@ -2714,15 +2714,21 @@ mod tests {
             .expect("project complete bounded graph")
     }
 
-    fn scaled_id(value: usize) -> Id20 {
+    fn scaled_id(value: usize) -> InfoHash {
         let mut bytes = [0_u8; 20];
         bytes[12..].copy_from_slice(&u64::try_from(value).unwrap().to_be_bytes());
-        Id20::from_slice(&bytes).unwrap()
+        InfoHash::from(bytes)
+    }
+
+    fn scaled_node_id(value: usize) -> NodeId {
+        let mut bytes = [0_u8; 20];
+        bytes[12..].copy_from_slice(&u64::try_from(value).unwrap().to_be_bytes());
+        NodeId::from(bytes)
     }
 
     fn scaled_node(value: usize) -> RoutingNode {
         RoutingNode {
-            id: scaled_id(value),
+            id: scaled_node_id(value),
             addr: SocketAddr::V4(SocketAddrV4::new(
                 Ipv4Addr::LOCALHOST,
                 10_000 + u16::try_from(value).unwrap(),
@@ -3057,7 +3063,7 @@ mod tests {
                 &client,
                 &table,
                 &pool,
-                Id20::from_slice(b"-BM0001-composition0").unwrap(),
+                NodeId::from_slice(b"-BM0001-composition0").unwrap(),
                 downstream,
             )
             .unwrap();

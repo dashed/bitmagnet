@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use bitmagnet_dht::{
-    dht_discovery_channel, dht_get_peers_channel, DhtInfoHashTriageRequest, GetPeersResult, Id20,
-    KTable, KTableCommand, KTableHashPeer, KTableNodeHandle, KTableNodeOption, RoutingNode,
+    dht_discovery_channel, dht_get_peers_channel, DhtInfoHashTriageRequest, GetPeersResult,
+    InfoHash, KTable, KTableCommand, KTableHashPeer, KTableNodeHandle, KTableNodeOption,
+    RoutingNode,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -838,8 +839,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn id(value: &str) -> Id20 {
-    Id20::from_hex(value).unwrap_or_else(|error| panic!("invalid fixture ID {value}: {error}"))
+fn id(value: &str) -> InfoHash {
+    value
+        .parse::<InfoHash>()
+        .unwrap_or_else(|error| panic!("invalid fixture ID {value}: {error}"))
 }
 
 fn socket_addr(value: &Address) -> SocketAddr {
@@ -876,9 +879,13 @@ fn address(value: SocketAddr) -> Address {
     }
 }
 
+fn node_id(hex: &str) -> bitmagnet_dht::NodeId {
+    bitmagnet_dht::NodeId::from_hex(hex).expect("fixture node ID")
+}
+
 fn routing_node(value: &Node) -> RoutingNode {
     RoutingNode {
-        id: id(&value.id),
+        id: node_id(&value.id),
         addr: socket_addr(&value.addr),
     }
 }
@@ -903,7 +910,7 @@ fn query_result(value: &Outcome) -> Result<GetPeersResult, &'static str> {
     }
     assert_eq!(value.kind, "success");
     Ok(GetPeersResult {
-        id: id(&value.response_id),
+        id: node_id(&value.response_id),
         values: value.values.iter().map(socket_addr).collect(),
         nodes: value.nodes.iter().map(routing_node).collect(),
     })
@@ -911,7 +918,7 @@ fn query_result(value: &Outcome) -> Result<GetPeersResult, &'static str> {
 
 fn metadata(value: DhtMetaInfoRequest) -> Metadata {
     Metadata {
-        info_hash: value.info_hash.to_hex(),
+        info_hash: value.info_hash.to_string(),
         node: address(value.source_node_addr),
         peers: value.peers.into_iter().map(address).collect(),
     }
@@ -919,7 +926,7 @@ fn metadata(value: DhtMetaInfoRequest) -> Metadata {
 
 fn placeholder_metadata() -> DhtMetaInfoRequest {
     DhtMetaInfoRequest {
-        info_hash: Id20::ZERO,
+        info_hash: InfoHash::ZERO,
         source_node_addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1)),
         peers: Vec::new(),
     }
@@ -944,12 +951,12 @@ async fn replay(fixture: &Fixture, barrier: ReplayBarrier) -> Replay {
     input.send(worker_request(&request)).await.unwrap();
     drop(input);
 
-    let table = KTable::new(Id20::ZERO);
+    let table = KTable::new(bitmagnet_dht::NodeId::ZERO);
     let mut retained = BTreeMap::new();
     for setup in &fixture.input.table_setup {
         assert_eq!(setup.kind, "put_same_node_twice_to_populate_reverse_map");
         let stored = RoutingNode {
-            id: id(&setup.id),
+            id: node_id(&setup.id),
             addr: socket_addr(&setup.addr),
         };
         table.put_node(stored);
@@ -995,7 +1002,7 @@ async fn replay(fixture: &Fixture, barrier: ReplayBarrier) -> Replay {
     let query_events = Arc::clone(&events);
     let query_entered = Arc::clone(&entered);
     let query_outcome = outcome.clone();
-    let query = move |remote: SocketAddr, info_hash: Id20| -> QueryFuture {
+    let query = move |remote: SocketAddr, info_hash: InfoHash| -> QueryFuture {
         let calls = Arc::clone(&query_calls);
         let events = Arc::clone(&query_events);
         let entered = Arc::clone(&query_entered);
@@ -1004,7 +1011,7 @@ async fn replay(fixture: &Fixture, barrier: ReplayBarrier) -> Replay {
             lock(&events).push("lane_callback:1".to_owned());
             lock(&calls).push(ClientCall {
                 node: address(remote),
-                info_hash: info_hash.to_hex(),
+                info_hash: info_hash.to_string(),
             });
             lock(&events).push("client_get_peers:1".to_owned());
             if barrier == ReplayBarrier::PendingQuery {
@@ -1152,7 +1159,7 @@ fn expected_commands(fixture: &Fixture) -> Vec<KTableCommand> {
                 assert!(command.stored_responded);
                 KTableCommand::PutNode {
                     node: RoutingNode {
-                        id: id(command.id.as_deref().expect("PutNode ID")),
+                        id: node_id(command.id.as_deref().expect("PutNode ID")),
                         addr: socket_addr(command.addr.as_ref().expect("PutNode address")),
                     },
                     options: vec![KTableNodeOption::Responded],
@@ -1178,7 +1185,7 @@ fn expected_commands(fixture: &Fixture) -> Vec<KTableCommand> {
 
 fn assert_table_post(replay: &Replay, expected: &TablePost) {
     for expected_node in &expected.nodes {
-        let handle = replay.table.node_handle(id(&expected_node.id));
+        let handle = replay.table.node_handle(node_id(&expected_node.id));
         assert_eq!(handle.is_some(), expected_node.present, "node presence");
         if let Some(handle) = handle {
             assert_eq!(expected_node.addr.as_ref(), Some(&address(handle.addr())));
@@ -1321,7 +1328,7 @@ async fn owned_shutdown_during_pending_query_commits_none_of_the_go_post_cancel_
     assert!(replay.metadata.is_empty());
     assert!(replay
         .table
-        .node_handle(id(&fixture.input.outcomes[0].response_id))
+        .node_handle(node_id(&fixture.input.outcomes[0].response_id))
         .is_none());
     assert!(replay
         .table
@@ -1369,7 +1376,7 @@ async fn owned_shutdown_after_one_recursive_commit_accounts_for_exact_suffix() {
     assert!(replay.metadata.is_empty());
     let response = replay
         .table
-        .node_handle(id(&fixture.input.outcomes[0].response_id))
+        .node_handle(node_id(&fixture.input.outcomes[0].response_id))
         .expect("successful query put responder before recursive fanout");
     assert_eq!(address(response.addr()), fixture.input.requests[0].node);
     assert!(response.last_responded_at().is_some());

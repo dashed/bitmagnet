@@ -83,7 +83,7 @@ impl<T: DhtResponderTable> DhtDispatcher<T> {
 fn compose_outcome(
     source: SocketAddr,
     request: &KrpcMessage,
-    outcome: Result<(crate::MessageReturn, crate::Id20), DhtResponderError>,
+    outcome: Result<(crate::MessageReturn, crate::NodeId), DhtResponderError>,
     on_success: impl FnOnce(RoutingNode),
 ) -> DhtDispatchOutcome {
     match outcome {
@@ -109,7 +109,7 @@ mod proofs {
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
     use super::*;
-    use crate::{ByteString, Id20, KrpcError, MessageReturn};
+    use crate::{ByteString, KrpcError, MessageReturn, NodeId};
 
     fn any_source(is_v6: bool) -> SocketAddr {
         if !is_v6 {
@@ -136,11 +136,11 @@ mod proofs {
         }
     }
 
-    fn any_id() -> Id20 {
+    fn any_id() -> NodeId {
         let mut bytes = [0_u8; 20];
         bytes[0] = kani::any();
         bytes[19] = kani::any();
-        Id20::from(bytes)
+        NodeId::from(bytes)
     }
 
     fn base_request(tx_bytes: [u8; 2]) -> KrpcMessage {
@@ -333,8 +333,8 @@ mod tests {
     use super::*;
     use crate::{
         dht_discovery_channel, send_dht_reply, ByteString, DatagramSender, DhtDiscoveryOffer,
-        DhtDiscoveryStats, DhtResponderLookup, DhtResponderSample, DhtSendError, Id20,
-        KTableCommand, KTableHashPeer, KrpcError, MessageArgs, MessageReturn, RoutingNode,
+        DhtDiscoveryStats, DhtResponderLookup, DhtResponderSample, DhtSendError, InfoHash,
+        KTableCommand, KTableHashPeer, KrpcError, MessageArgs, MessageReturn, NodeId, RoutingNode,
     };
 
     #[derive(Clone)]
@@ -360,15 +360,15 @@ mod tests {
     }
 
     impl DhtResponderTable for Table {
-        fn origin(&self) -> Id20 {
-            Id20::ZERO
+        fn origin(&self) -> NodeId {
+            NodeId::ZERO
         }
 
-        fn closest_nodes(&self, _id: Id20) -> Vec<RoutingNode> {
+        fn closest_nodes(&self, _id: NodeId) -> Vec<RoutingNode> {
             self.node.into_iter().collect()
         }
 
-        fn get_hash_or_closest_nodes(&self, _id: Id20) -> DhtResponderLookup {
+        fn get_hash_or_closest_nodes(&self, _id: InfoHash) -> DhtResponderLookup {
             DhtResponderLookup::Found {
                 peers: Vec::<KTableHashPeer>::new(),
             }
@@ -392,7 +392,7 @@ mod tests {
             query: ByteString::new(method.to_vec()),
             args,
             response: Some(MessageReturn {
-                id: Id20::ZERO,
+                id: NodeId::ZERO,
                 nodes: None,
                 nodes6: None,
                 token: None,
@@ -413,9 +413,9 @@ mod tests {
         }
     }
 
-    fn args(target: Option<Id20>) -> MessageArgs {
+    fn args(target: Option<NodeId>) -> MessageArgs {
         MessageArgs {
-            id: Id20::ZERO,
+            id: NodeId::ZERO,
             info_hash: None,
             target,
             token: ByteString::default(),
@@ -455,7 +455,7 @@ mod tests {
     #[test]
     fn native_ipv6_becomes_generic_reply_and_retains_exact_cause() {
         let node = RoutingNode {
-            id: Id20::from_hex("0000000000000000000000000000000000000001").unwrap(),
+            id: NodeId::from_hex("0000000000000000000000000000000000000001").unwrap(),
             addr: SocketAddr::V6(SocketAddrV6::new(
                 Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
                 6881,
@@ -500,7 +500,7 @@ mod tests {
         .with_discovery(discovery.clone());
         let source = "[fe80::1%7]:6881".parse().unwrap();
         let mut first_args = args(None);
-        first_args.id = Id20::from_hex("0000000000000000000000000000000000000001").unwrap();
+        first_args.id = NodeId::from_hex("0000000000000000000000000000000000000001").unwrap();
 
         assert!(matches!(
             dispatcher.dispatch(source, &request(b"ping", Some(first_args))),
@@ -513,7 +513,7 @@ mod tests {
         assert_eq!(
             discovered.try_recv().unwrap(),
             RoutingNode {
-                id: Id20::from_hex("0000000000000000000000000000000000000001").unwrap(),
+                id: NodeId::from_hex("0000000000000000000000000000000000000001").unwrap(),
                 addr: source,
             }
         );
@@ -543,7 +543,7 @@ mod tests {
         );
         assert_eq!(
             discovery.offer(RoutingNode {
-                id: Id20::ZERO,
+                id: NodeId::ZERO,
                 addr: source,
             }),
             DhtDiscoveryOffer::ReceiverClosed
@@ -575,14 +575,14 @@ mod tests {
                     let mut request_args = args(None);
                     let mut bytes = [0_u8; 20];
                     bytes[19] = value;
-                    request_args.id = Id20::from_slice(&bytes).unwrap();
+                    request_args.id = NodeId::from_slice(&bytes).unwrap();
                     barrier.wait();
                     assert!(matches!(
                         dispatcher.dispatch(source, &request(b"ping", Some(request_args))),
                         DhtDispatchOutcome::Reply(DhtReply { .. })
                     ));
                     RoutingNode {
-                        id: Id20::from_slice(&bytes).unwrap(),
+                        id: NodeId::from_slice(&bytes).unwrap(),
                         addr: source,
                     }
                 })
@@ -652,7 +652,7 @@ mod tests {
         .with_discovery(discovery.clone());
         let source = "192.0.2.1:6881".parse().unwrap();
         let mut request_args = args(None);
-        request_args.id = Id20::from_hex("0000000000000000000000000000000000000042").unwrap();
+        request_args.id = NodeId::from_hex("0000000000000000000000000000000000000042").unwrap();
         let prepared = dispatcher.dispatch(source, &request(b"ping", Some(request_args)));
         assert!(matches!(prepared, DhtDispatchOutcome::Reply(_)));
         assert!(matches!(
@@ -662,7 +662,7 @@ mod tests {
         assert_eq!(
             discovered.try_recv().unwrap(),
             RoutingNode {
-                id: Id20::from_hex("0000000000000000000000000000000000000042").unwrap(),
+                id: NodeId::from_hex("0000000000000000000000000000000000000042").unwrap(),
                 addr: source,
             }
         );

@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use bitmagnet_dht::{DhtInfoHashTriageRequest, Id20};
+use bitmagnet_dht::{DhtInfoHashTriageRequest, InfoHash};
 use bitmagnet_metainfo::Admitted;
 use bitmagnet_model::{file_extension_from_path, serialize_files, BlobFile, FileType, FilesStatus};
 use bitmagnet_queue::{
@@ -32,7 +32,7 @@ pub(crate) const DHT_TORRENT_SOURCE: &str = "dht";
 
 /// An already-resolved full-v2-to-primary snapshot supplied by a later lookup
 /// adapter. The planner neither queries nor resolves conflicting database rows.
-pub(crate) type DhtResolvedExistingV2 = BTreeMap<[u8; 32], Id20>;
+pub(crate) type DhtResolvedExistingV2 = BTreeMap<[u8; 32], InfoHash>;
 
 /// Whether a torrent with so many files is saved with its list of files. The list is saved whole or not at
 /// all, because whoever reads a torrent over the limit takes it to have none. The triage asks for such a
@@ -104,11 +104,11 @@ impl DhtTorrentPlanner {
 
 /// All info hashes that the DHT knows a torrent under, first the one that we have asked for.
 pub(crate) fn names(
-    asked: Id20,
-    v1: Option<Id20>,
+    asked: InfoHash,
+    v1: Option<InfoHash>,
     v2: Option<[u8; 32]>,
-) -> impl Iterator<Item = Id20> {
-    let short_v2 = v2.and_then(|hash| hash.first_chunk().copied().map(Id20::from));
+) -> impl Iterator<Item = InfoHash> {
+    let short_v2 = v2.and_then(|hash| hash.first_chunk().copied().map(InfoHash::from));
     let others = [v1, short_v2].into_iter().flatten();
     std::iter::once(asked).chain(others.filter(move |hash| *hash != asked))
 }
@@ -123,8 +123,8 @@ pub(crate) fn names(
 /// also if no file has one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DhtTorrentWrite {
-    pub info_hash: Id20,
-    pub info_hash_v1: Option<Id20>,
+    pub info_hash: InfoHash,
+    pub info_hash_v1: Option<InfoHash>,
     pub info_hash_v2: Option<[u8; 32]>,
     pub meta_version: u16,
     pub name: String,
@@ -173,7 +173,7 @@ pub(crate) enum DhtTorrentPlanDiagnostic {
     /// Go keeps the relational projection when optional blob encoding fails.
     BlobEncodingFailed {
         input_index: u64,
-        info_hash: Id20,
+        info_hash: InfoHash,
         error: String,
     },
 }
@@ -182,7 +182,7 @@ pub(crate) enum DhtTorrentPlanDiagnostic {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct DhtTorrentProjectionFailure {
     pub input_index: u64,
-    pub info_hash: Id20,
+    pub info_hash: InfoHash,
 }
 
 /// Exact planner conservation counters.
@@ -214,7 +214,7 @@ impl DhtTorrentPlanCounts {
 
 impl DhtTorrentWrite {
     /// Somebody can have blocked it under any of these.
-    pub(crate) fn names(&self) -> impl Iterator<Item = Id20> {
+    pub(crate) fn names(&self) -> impl Iterator<Item = InfoHash> {
         names(self.info_hash, self.info_hash_v1, self.info_hash_v2)
     }
 }
@@ -223,7 +223,7 @@ impl OfTorrent for DhtTorrentWrite {
     /// The rows are the same, and a job that waits already is not added once more.
     const TWICE_IS_THE_SAME: bool = true;
 
-    fn torrent(&self) -> Id20 {
+    fn torrent(&self) -> InfoHash {
         self.info_hash
     }
 }
@@ -261,7 +261,7 @@ impl Scrapes {
         self.release(|key| saved.has(key))
     }
 
-    fn release(&mut self, confirmed: impl Fn(&Id20) -> bool) -> Vec<DhtInfoHashTriageRequest> {
+    fn release(&mut self, confirmed: impl Fn(&InfoHash) -> bool) -> Vec<DhtInfoHashTriageRequest> {
         self.0
             .extract_if(.., |it| !it.is_planned || confirmed(&it.request.info_hash))
             .map(|it| it.request)
@@ -378,7 +378,7 @@ fn project_request(
     let parsed: &Admitted = &request.meta_info;
     let primary = request.info_hash;
     let v1 = parsed.info_hash_v1().map(|hash| {
-        Id20::from_slice(&hash).expect("ParsedInfo v1 identity is statically twenty bytes")
+        InfoHash::from_slice(&hash).expect("ParsedInfo v1 identity is statically twenty bytes")
     });
     let v2 = parsed.info_hash_v2();
     let info = parsed.info();
@@ -551,8 +551,10 @@ mod tests {
             .collect()
     }
 
-    fn id(value: &str) -> Id20 {
-        Id20::from_hex(value).expect("fixture primary hash is valid")
+    fn id(value: &str) -> InfoHash {
+        value
+            .parse::<InfoHash>()
+            .expect("fixture primary hash is valid")
     }
 
     fn full_hash(value: &str) -> [u8; 32] {
@@ -612,7 +614,7 @@ mod tests {
         }
     }
 
-    fn optional_id(value: &str) -> Option<Id20> {
+    fn optional_id(value: &str) -> Option<InfoHash> {
         (!value.is_empty()).then(|| id(value))
     }
 
@@ -878,7 +880,7 @@ mod tests {
         raw.extend_from_slice(b"ee12:meta versioni2e4:name9:some root12:piece lengthi16384ee");
         let info_hash: [u8; 20] = Sha256::digest(&raw)[..20].try_into().unwrap();
         DhtPersistTorrentRequest {
-            info_hash: Id20::from_slice(&info_hash).unwrap(),
+            info_hash: InfoHash::from_slice(&info_hash).unwrap(),
             source_node_addr: source,
             meta_info: Arc::new(
                 CheckedInfo::new(info_hash, &raw)
@@ -895,16 +897,16 @@ mod tests {
             .and_then(CheckedInfo::admit)
             .expect("a torrent that may be saved");
         DhtPersistTorrentRequest {
-            info_hash: Id20::from_slice(&requested).unwrap(),
+            info_hash: InfoHash::from_slice(&requested).unwrap(),
             source_node_addr,
             meta_info: Arc::new(parsed.into()),
         }
     }
 
-    fn id_from_number(value: u64) -> Id20 {
+    fn id_from_number(value: u64) -> InfoHash {
         let mut bytes = [0_u8; 20];
         bytes[12..].copy_from_slice(&value.to_be_bytes());
-        Id20::from_slice(&bytes).unwrap()
+        InfoHash::from_slice(&bytes).unwrap()
     }
 
     #[test]
@@ -1013,7 +1015,7 @@ mod tests {
     fn failed_first_is_reserved_scraped_and_suppresses_later_primary() {
         let source = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 6881, 19, 7));
         let mut request = request_from_raw(raw_single(b"some name"), source);
-        request.info_hash = Id20::ZERO;
+        request.info_hash = InfoHash::ZERO;
         let plan = DhtTorrentPlanner::default()
             .plan(&[request.clone(), request], &DhtResolvedExistingV2::new());
 
@@ -1031,7 +1033,7 @@ mod tests {
         assert_eq!(plan.scrapes.0[0].request.source_node_addr, source);
         let failure = DhtTorrentProjectionFailure {
             input_index: 0,
-            info_hash: Id20::ZERO,
+            info_hash: InfoHash::ZERO,
         };
         assert_eq!(plan.projection_failures, [failure]);
         assert!(plan.torrents.is_empty());
@@ -1248,7 +1250,7 @@ mod tests {
         assert_eq!(plan.scrapes.0[1].request.source_node_addr, source);
     }
 
-    fn torrent(info_hash: Id20) -> DhtTorrentWrite {
+    fn torrent(info_hash: InfoHash) -> DhtTorrentWrite {
         DhtTorrentWrite {
             info_hash,
             info_hash_v1: Some(info_hash),

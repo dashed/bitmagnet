@@ -13,7 +13,7 @@ use bitmagnet_dht::{
     GetPeersScrapeResult, KTable, ScrapeBloomFilter,
 };
 #[cfg(test)]
-use bitmagnet_dht::{Id20, KTableCommand, RoutingNode};
+use bitmagnet_dht::{InfoHash, KTableCommand, RoutingNode};
 use bitmagnet_node_answers::{after_scrape, Ends, Found, NoCounts};
 
 use crate::node_query::{for_stage, BoxFuture, NodeQuery, NodeQueryCounts, Probes, Question};
@@ -345,7 +345,7 @@ impl DhtScrapeWorkerCore {
     ) -> DhtScrapeWorkerExit
     where
         F: Future<Output = ()> + Send + 'static,
-        Q: Fn(SocketAddr, Id20) -> QF + Clone + Send + Sync + 'static,
+        Q: Fn(SocketAddr, InfoHash) -> QF + Clone + Send + Sync + 'static,
         QF: Future<Output = Result<GetPeersScrapeResult, E>> + Send + 'static,
         E: Send + 'static,
         FD: Fn() -> tokio::time::Instant + Clone + Send + Sync + 'static,
@@ -519,10 +519,16 @@ mod tests {
         DHT_PERSIST_SOURCE_ROUTE_CAPACITY,
     };
 
-    fn id(value: u16) -> Id20 {
+    fn id(value: u16) -> InfoHash {
         let mut bytes = [0_u8; 20];
         bytes[18..].copy_from_slice(&value.to_be_bytes());
-        Id20::from_slice(&bytes).unwrap()
+        InfoHash::from(bytes)
+    }
+
+    fn node_id(value: u16) -> bitmagnet_dht::NodeId {
+        let mut bytes = [0_u8; 20];
+        bytes[18..].copy_from_slice(&value.to_be_bytes());
+        bitmagnet_dht::NodeId::from(bytes)
     }
 
     fn ipv4(value: u16) -> SocketAddr {
@@ -543,7 +549,7 @@ mod tests {
 
     fn node(value: u16) -> RoutingNode {
         RoutingNode {
-            id: id(value),
+            id: node_id(value),
             addr: ipv4(value),
         }
     }
@@ -566,7 +572,7 @@ mod tests {
 
     fn scrape_result(id_value: u16) -> GetPeersScrapeResult {
         GetPeersScrapeResult {
-            id: id(id_value),
+            id: node_id(id_value),
             values: vec![],
             nodes: vec![],
             peers_bloom: ScrapeBloomFilter::EMPTY,
@@ -592,7 +598,7 @@ mod tests {
         let persist_source_probe = persist_source.clone();
         let (discovery, discovery_receiver) =
             dht_discovery_channel(NonZeroUsize::new(discovery_capacity).unwrap());
-        let table = KTable::new(id(60_000));
+        let table = KTable::new(node_id(60_000));
         let stats = DhtScrapeWorkerStatsHandle::default();
         let core = DhtScrapeWorkerCore::new(
             receiver,
@@ -724,7 +730,7 @@ mod tests {
             core(1, 1);
         let source = ipv6(9, 7);
         let existing = RoutingNode {
-            id: id(90),
+            id: node_id(90),
             addr: source,
         };
         assert!(matches!(
@@ -806,7 +812,7 @@ mod tests {
             )
             .await;
         assert_eq!(exit, DhtScrapeWorkerExit::InputClosed);
-        assert!(table.node_handle(id(9)).is_some());
+        assert!(table.node_handle(node_id(9)).is_some());
         assert_eq!(
             stats.snapshot(),
             DhtScrapeWorkerStats {
@@ -835,7 +841,7 @@ mod tests {
             info_hash: id(7),
             source_node_addr: ipv6(7, 12),
         };
-        let response_id = id(70);
+        let response_id = node_id(70);
         let nodes = vec![node(1), node(2), node(1)];
         let values = vec![ipv4(40), ipv6(41, 13), ipv4(40)];
         let peers_pattern = std::array::from_fn(|index| index as u8);
@@ -1014,7 +1020,7 @@ mod tests {
                         calls.fetch_add(1, TestOrdering::Relaxed);
                         permits.acquire_owned().await.unwrap().forget();
                         Ok::<_, ()>(GetPeersScrapeResult {
-                            id: info_hash,
+                            id: bitmagnet_dht::NodeId::from(*info_hash.as_bytes()),
                             ..scrape_result(99)
                         })
                     }
@@ -1265,7 +1271,7 @@ mod tests {
                 pending(),
                 |_, info_hash| {
                     ready(Ok::<_, ()>(GetPeersScrapeResult {
-                        id: info_hash,
+                        id: bitmagnet_dht::NodeId::from(*info_hash.as_bytes()),
                         ..scrape_result(125)
                     }))
                 },

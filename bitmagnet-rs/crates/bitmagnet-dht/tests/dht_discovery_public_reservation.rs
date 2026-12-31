@@ -5,14 +5,14 @@ use std::task::Poll;
 
 use bitmagnet_dht::{
     dht_discovery_channel, DhtDiscoveryOffer, DhtDiscoveryPermit, DhtDiscoveryReserveError,
-    DhtDiscoveryStats, Id20, RoutingNode,
+    DhtDiscoveryStats, NodeId, RoutingNode,
 };
 
 fn node(value: u8) -> RoutingNode {
     let mut id = [0_u8; 20];
     id[19] = value;
     RoutingNode {
-        id: Id20::from_slice(&id).unwrap(),
+        id: NodeId::from_slice(&id).unwrap(),
         addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 10_000 + u16::from(value)),
     }
 }

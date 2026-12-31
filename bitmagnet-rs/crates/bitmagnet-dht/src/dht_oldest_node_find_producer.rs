@@ -258,7 +258,7 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
-    use crate::{Id20, KTableClock, KTableNodeOption, RoutingNode, RoutingPutResult};
+    use crate::{KTableClock, KTableNodeOption, NodeId, RoutingNode, RoutingPutResult};
 
     struct ScriptedClock {
         values: Mutex<VecDeque<Instant>>,
@@ -278,7 +278,7 @@ mod tests {
         let mut id = [0_u8; 20];
         id[19] = value;
         RoutingNode {
-            id: Id20::from_slice(&id).unwrap(),
+            id: NodeId::from_slice(&id).unwrap(),
             addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, value), port)),
         }
     }
@@ -335,7 +335,7 @@ mod tests {
 
     #[tokio::test]
     async fn ready_shutdown_queries_nothing_and_releases_the_sender() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         put(&table, node(1, 1001));
         let (input, mut receiver) = DhtDiscoveredNodeFindInput::test_channel(1);
         let (producer, stats) = DhtOldestNodeFindProducer::new(table, input);
@@ -352,7 +352,7 @@ mod tests {
 
     #[tokio::test]
     async fn preclosed_input_queries_nothing_and_releases_the_sender() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         put(&table, node(1, 1001));
         let (input, mut receiver) = DhtDiscoveredNodeFindInput::test_channel(1);
         receiver.close();
@@ -370,7 +370,7 @@ mod tests {
 
     #[tokio::test]
     async fn ready_shutdown_wins_preclosed_input_without_querying() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         put(&table, node(1, 1001));
         let (input, mut receiver) = DhtDiscoveredNodeFindInput::test_channel(1);
         receiver.close();
@@ -389,7 +389,7 @@ mod tests {
     #[tokio::test]
     async fn empty_table_observes_input_close_during_fresh_delay() {
         let (input, mut receiver) = DhtDiscoveredNodeFindInput::test_channel(1);
-        let (producer, stats) = DhtOldestNodeFindProducer::new(KTable::new(Id20::ZERO), input);
+        let (producer, stats) = DhtOldestNodeFindProducer::new(KTable::new(NodeId::ZERO), input);
         let run = producer.run(pending());
         tokio::pin!(run);
 
@@ -414,7 +414,7 @@ mod tests {
 
     #[tokio::test]
     async fn input_close_preserves_prefix_and_accounts_current_suffix() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let first = node(1, 1001);
         let second = node(2, 1002);
         let third = node(3, 1003);
@@ -460,7 +460,7 @@ mod tests {
 
     #[tokio::test]
     async fn tied_shutdown_preserves_prefix_and_accounts_selected_suffix() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let first = node(1, 1001);
         for selected in [first, node(2, 1002), node(3, 1003)] {
             put(&table, selected);
@@ -501,7 +501,7 @@ mod tests {
 
     #[tokio::test]
     async fn capacity_two_oracle_prefix_then_shutdown_drops_c_and_d() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let selected = [node(1, 1001), node(2, 1002), node(3, 1003), node(4, 1004)];
         for node in selected {
             put(&table, node);
@@ -549,7 +549,7 @@ mod tests {
 
     #[tokio::test]
     async fn first_query_is_immediate_and_selects_at_most_ten_in_table_order() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         for value in 1..=12 {
             put(&table, node(value, 1000 + u16::from(value)));
         }
@@ -595,7 +595,7 @@ mod tests {
                 query_now - Duration::from_secs(4),
             ])),
         });
-        let table = KTable::with_clock(Id20::ZERO, clock);
+        let table = KTable::with_clock(NodeId::ZERO, clock);
         let old = node(1, 1001);
         let at_cutoff = node(2, 1002);
         let recent = node(3, 1003);
@@ -636,7 +636,7 @@ mod tests {
 
     #[tokio::test]
     async fn snapshot_is_per_item_immediately_before_its_send_attempt() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let first_old = node(1, 1001);
         let second_old = node(2, 1002);
         let first_new = with_port(first_old, 2001);
@@ -695,7 +695,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn query_delay_waits_the_full_one_second_boundary() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let selected = node(1, 1001);
         put(&table, selected);
         let (input, mut receiver) = DhtDiscoveredNodeFindInput::test_channel(1);
@@ -729,7 +729,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn delayed_poll_starts_a_fresh_delay_without_catch_up() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let selected = node(1, 1001);
         put(&table, selected);
         let (input, mut receiver) = DhtDiscoveredNodeFindInput::test_channel(2);
@@ -763,7 +763,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_run_blocked_on_selected_send_has_no_terminal_accounting() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         put(&table, node(1, 1001));
         let (input, mut receiver) = DhtDiscoveredNodeFindInput::test_channel(1);
         let sentinel = node(9, 9009);
