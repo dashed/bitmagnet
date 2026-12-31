@@ -52,6 +52,7 @@ use crate::course::{
 };
 use crate::lookup_end::Lookups;
 use crate::search::{Search, SearchEnd};
+use crate::stage::{StageStop, SupervisorStop};
 use crate::{
     random_metainfo_peer_id, DhtBudgetStats, DhtCrawlerAppProjection, DhtCrawlerAppProjectionError,
     DhtCrawlerDownstreamComposition, DhtCrawlerDownstreamStatsHandle, DhtCrawlerDownstreamWorkers,
@@ -843,18 +844,15 @@ struct MaintenanceRun {
 }
 
 type MaintenanceFactory = Box<dyn FnOnce(watch::Receiver<bool>) -> MaintenanceRun + Send>;
-type TriageFactory =
-    Box<dyn FnOnce(watch::Receiver<bool>) -> BoxFuture<DhtInfoHashTriageWorkerExit> + Send>;
-type GetPeersFactory =
-    Box<dyn FnOnce(watch::Receiver<bool>) -> BoxFuture<DhtGetPeersWorkerExit> + Send>;
+type TriageFactory = Box<dyn FnOnce(StageStop) -> BoxFuture<DhtInfoHashTriageWorkerExit> + Send>;
+type GetPeersFactory = Box<dyn FnOnce(StageStop) -> BoxFuture<DhtGetPeersWorkerExit> + Send>;
 type RequestMetaInfoFactory =
-    Box<dyn FnOnce(watch::Receiver<bool>) -> BoxFuture<DhtRequestMetaInfoWorkerExit> + Send>;
+    Box<dyn FnOnce(StageStop) -> BoxFuture<DhtRequestMetaInfoWorkerExit> + Send>;
 type PersistTorrentFactory =
-    Box<dyn FnOnce(watch::Receiver<bool>) -> BoxFuture<DhtPersistTorrentWorkerExit> + Send>;
-type ScrapeFactory =
-    Box<dyn FnOnce(watch::Receiver<bool>) -> BoxFuture<DhtScrapeWorkerExit> + Send>;
+    Box<dyn FnOnce(StageStop) -> BoxFuture<DhtPersistTorrentWorkerExit> + Send>;
+type ScrapeFactory = Box<dyn FnOnce(StageStop) -> BoxFuture<DhtScrapeWorkerExit> + Send>;
 type PersistSourceFactory =
-    Box<dyn FnOnce(watch::Receiver<bool>) -> BoxFuture<DhtPersistSourceWorkerExit> + Send>;
+    Box<dyn FnOnce(StageStop) -> BoxFuture<DhtPersistSourceWorkerExit> + Send>;
 type StopClockFactory = Box<dyn FnOnce() -> BoxFuture<()> + Send>;
 
 struct PipelineFactories {
@@ -918,18 +916,12 @@ impl PipelineFactories {
                 root_drop: Box::new(move || drop(root_triage_input)),
                 search_end,
                 stop_clock,
-                triage: Box::new(move |stop| Box::pin(triage.run(wait_for_stop(stop)))),
-                get_peers: Box::new(move |stop| Box::pin(get_peers.run(wait_for_stop(stop)))),
-                request_meta_info: Box::new(move |stop| {
-                    Box::pin(request_meta_info.run(wait_for_stop(stop)))
-                }),
-                persist_torrent: Box::new(move |stop| {
-                    Box::pin(persist_torrent.run(wait_for_stop(stop)))
-                }),
-                scrape: Box::new(move |stop| Box::pin(scrape.run(wait_for_stop(stop)))),
-                persist_source: Box::new(move |stop| {
-                    Box::pin(persist_source.run(wait_for_stop(stop)))
-                }),
+                triage: Box::new(move |stop| Box::pin(triage.run(stop))),
+                get_peers: Box::new(move |stop| Box::pin(get_peers.run(stop))),
+                request_meta_info: Box::new(move |stop| Box::pin(request_meta_info.run(stop))),
+                persist_torrent: Box::new(move |stop| Box::pin(persist_torrent.run(stop))),
+                scrape: Box::new(move |stop| Box::pin(scrape.run(stop))),
+                persist_source: Box::new(move |stop| Box::pin(persist_source.run(stop))),
             },
             lifecycle,
         )
@@ -1160,7 +1152,7 @@ impl Tasks {
 /// Spawns stages that all hear one stop, and that say when they have begun.
 struct Stages<'a> {
     tasks: &'a mut Tasks,
-    stop: watch::Receiver<bool>,
+    stop: &'a SupervisorStop,
     started: mpsc::UnboundedSender<Part>,
 }
 
@@ -1168,10 +1160,10 @@ impl Stages<'_> {
     fn spawn<E: 'static>(
         &mut self,
         stage: Stage,
-        run: impl FnOnce(watch::Receiver<bool>) -> BoxFuture<E> + Send + 'static,
+        run: impl FnOnce(StageStop) -> BoxFuture<E> + Send + 'static,
         output: fn(E) -> TaskOutput,
     ) {
-        let (stop, started) = (self.stop.clone(), self.started.clone());
+        let (stop, started) = (self.stop.stage(), self.started.clone());
         let part = Part::Stage(stage);
         self.tasks.spawn(part, async move {
             let future = run(stop);
@@ -1191,7 +1183,7 @@ struct Controls {
     /// `None` if it never began.
     maintenance: Option<AbortHandle>,
     root_drop: Option<Box<dyn FnOnce() + Send>>,
-    stages_stop: watch::Sender<bool>,
+    stages_stop: SupervisorStop,
     runtime_stop: watch::Sender<bool>,
 }
 
@@ -1221,7 +1213,7 @@ impl Controls {
             }
         }
         if stop_stages {
-            self.stages_stop.send_replace(true);
+            self.stages_stop.time_is_up();
         }
         if stop_runtime {
             self.runtime_stop.send_replace(true);
@@ -1283,7 +1275,7 @@ where
         persist_source,
     } = factories;
     let (maintenance_stop, maintenance_stop_rx) = watch::channel(false);
-    let (stages_stop, stages_stop_rx) = watch::channel(false);
+    let stages_stop = SupervisorStop::new();
     let (runtime_stop, runtime_stop_rx) = watch::channel(false);
     let mut controls = Controls {
         stop_clock: Some(stop_clock),
@@ -1326,7 +1318,7 @@ where
         controls.maintenance = Some(tasks.spawn(Part::Maintenance, task));
         let mut stages = Stages {
             tasks: &mut tasks,
-            stop: stages_stop_rx,
+            stop: &controls.stages_stop,
             started: started_tx,
         };
         stages.spawn(Stage::Triage, triage, TaskOutput::Triage);
@@ -1583,7 +1575,7 @@ mod tests {
             // The database never says a word.
             factories.persist_torrent = Box::new(|stop| {
                 Box::pin(async move {
-                    wait_for_stop(stop).await;
+                    stop.wait().await;
                     DhtPersistTorrentWorkerExit::Shutdown {
                         queued_dropped: 0,
                         preplan_dropped: 0,
@@ -1853,7 +1845,7 @@ mod tests {
                         TriageMode::Natural => {
                             tokio::select! {
                                 biased;
-                                () = wait_for_stop(stop) => {
+                                () = stop.wait() => {
                                     triage_log.push("triage_cooperative_stop");
                                     DhtInfoHashTriageWorkerExit::Shutdown {
                                         queued_dropped: 0,
@@ -1874,7 +1866,7 @@ mod tests {
                     get_peers_gate.mark(&get_peers_log, "get_peers_started");
                     tokio::select! {
                         biased;
-                        () = wait_for_stop(stop) => {
+                        () = stop.wait() => {
                             get_peers_log.push("get_peers_cooperative_stop");
                             DhtGetPeersWorkerExit::Shutdown {
                                 queued_dropped: 0,
@@ -1895,7 +1887,7 @@ mod tests {
                     request_gate.mark(&request_log, "request_started");
                     tokio::select! {
                         biased;
-                        () = wait_for_stop(stop) => {
+                        () = stop.wait() => {
                             request_log.push("request_cooperative_stop");
                             DhtRequestMetaInfoWorkerExit::Shutdown {
                                 queued_dropped: 0,
@@ -1918,7 +1910,7 @@ mod tests {
                     torrent_gate.mark(&torrent_log, "torrent_started");
                     tokio::select! {
                         biased;
-                        () = wait_for_stop(stop) => {
+                        () = stop.wait() => {
                             torrent_log.push("torrent_cooperative_stop");
                             DhtPersistTorrentWorkerExit::Shutdown {
                                 queued_dropped: 0,
@@ -1939,7 +1931,7 @@ mod tests {
                     scrape_gate.mark(&scrape_log, "scrape_started");
                     tokio::select! {
                         biased;
-                        () = wait_for_stop(stop) => {
+                        () = stop.wait() => {
                             scrape_log.push("scrape_cooperative_stop");
                             DhtScrapeWorkerExit::Shutdown {
                                 queued_dropped: 0,
@@ -1966,7 +1958,7 @@ mod tests {
                         PersistSourceMode::Natural => {
                             tokio::select! {
                                 biased;
-                                () = wait_for_stop(stop) => {
+                                () = stop.wait() => {
                                     source_log.push("source_cooperative_stop");
                                     DhtPersistSourceWorkerExit::Shutdown {
                                         queued_dropped: 0,
@@ -2383,7 +2375,7 @@ mod tests {
         );
         factories.scrape = Box::new(|stop| {
             Box::pin(async move {
-                wait_for_stop(stop).await;
+                stop.wait().await;
                 DhtScrapeWorkerExit::Shutdown {
                     queued_dropped: 1,
                     tasks_cancelled: 0,

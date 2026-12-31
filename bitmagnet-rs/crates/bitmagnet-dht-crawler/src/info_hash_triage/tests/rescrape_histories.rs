@@ -114,7 +114,7 @@ async fn scrape(case: Case) -> Result<(Duration, bool), Refusal> {
     input.send(request(1, 1)).await.unwrap();
     drop(input);
     assert_eq!(
-        worker.run(pending()).await,
+        worker.run(crate::stage::test_stage_stop(pending())).await,
         DhtInfoHashTriageWorkerExit::InputClosed
     );
     assert!(drain_get_peers(&mut peer_rx).is_empty());

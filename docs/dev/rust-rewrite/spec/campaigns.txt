@@ -907,6 +907,8 @@ model index_follow::driven_late                                           invari
 
 model path_pages::pages                     ok in only 24 states
 model path_pages::pages_of_two              ok in only 16 states
+model path_pages::pages_through_many_changes         ok
+model path_pages::pages_of_two_through_many_changes  ok
 model path_pages::bug_by_place_repeats      invariant State::no_torrent_is_there_twice
 model path_pages::bug_by_place_skips        invariant State::every_torrent_is_there
 model path_pages::bug_by_last_update        invariant State::no_torrent_is_there_twice
@@ -1006,6 +1008,10 @@ model parquet_fold::backlog                   ok
 model parquet_fold::before_all_at_once        property State::the_backlog_shrinks
 model parquet_fold::bug_stops_at_a_large_one  property State::the_backlog_shrinks
 model parquet_fold::bug_skips_a_large_one     invariant State::tiers_never_grow
+model parquet_layers::parquet_layers                 ok
+model parquet_layers::bug_fold_drops_tombstones      invariant State::unfolded_matches_expected
+model parquet_layers::bug_older_layer_wins           invariant State::unfolded_matches_expected
+model parquet_layers::bug_delete_does_not_hide_older invariant State::unfolded_matches_expected
 model torznab_feed::feed                                             ok
 model torznab_feed::feed_with_more_changes                           ok
 model torznab_feed::known_limit_one_goes_and_another_is_not_seen     invariant State::is_seen_whatever_goes_away
@@ -1252,6 +1258,10 @@ driver dht_addresses::bug_real_dht_addresses_connects_to_anybody   works  diverg
 driver dht_addresses::bug_real_dht_addresses_keeps_who_is_refused  works  diverges at State::ask in nodes
 driver dht_addresses::bug_real_dht_addresses_refuses_everybody     works  diverges at State::connect in sent
 driver dht_addresses::bug_real_dht_addresses_answers_nobody        works  diverges at State::is_asked in replies
+
+driver dht_busy_address::real_dht_busy_address                         works  ok in 200 runs, 3 of 3 actions
+driver dht_busy_address::bug_real_dht_busy_address_waits_without_limit works  diverges at State::request_for_a_busy_address in waiting
+driver dht_busy_address::bug_real_dht_busy_address_refuses_everybody   works  diverges at State::request_for_a_busy_address in waiting
 
 driver dht_table::real_dht_table                                 works  ok in 200 runs, 4 of 4 actions
 driver dht_table::real_dht_table_more_hashes                     works  ok in 200 runs, 4 of 4 actions
@@ -2165,6 +2175,9 @@ generated parquet_versions           passed 30 tests, seed 20261224
     reached a command of the version before after one of this version
     reached a command of this version after one of the version before
     reached a way back to a compaction; a way back to segments of a higher tier
+generated parquet_layers             passed 48 tests, seed 20261231
+    reached delete_absent; delete_existing; folded; insert; merged_base; recrawl
+    reached reinsert_after_delete
 
 test follow_pg::cases::the_path_index_passes_as_many_deletions_as_its_limit_and_more  ok
 test follow_pg::cases::a_torrent_that_is_written_again_keeps_its_place_in_the_path_index  ok
@@ -2993,6 +3006,10 @@ harness bitmagnet_dht::inbound::any_message_proofs::the_text_of_any_number_stays
 harness bitmagnet_dht::outbound::proofs::every_ipv4_address_and_port_passes_if_and_only_if_public             4 covers
 harness bitmagnet_dht::outbound::proofs::every_ipv6_address_and_port_passes_only_if_ipv4_mapped_and_allowed   3 covers
 
+harness bitmagnet_dht::queue::proofs::declared_queues_are_acyclic_and_every_cycle_uses_a_way_back  3 covers
+harness bitmagnet_dht::queue::proofs::forward_graph_check_rules_out_every_cycle                    3 covers
+harness bitmagnet_dht::queue::proofs::way_back_delivery_maps_every_reachable_outcome               2 covers
+
 harness bitmagnet_dht::rate_limit::rate::proofs::a_bucket_is_as_good_as_none_exactly_if_it_is_full                       2 covers, any_time_to_fill for time_to_fill
 harness bitmagnet_dht::rate_limit::rate::proofs::a_bucket_is_full_as_long_after_its_last_token_as_it_takes_to_fill_one   1 covers, any_time_to_fill for time_to_fill
 harness bitmagnet_dht::rate_limit::rate::proofs::a_bucket_is_kept_less_than_the_longest_wait_and_twice_the_time_to_fill  3 covers, any_time_to_fill for time_to_fill
@@ -3074,6 +3091,9 @@ harness bitmagnet_queue::admission::proofs::a_worker_claims_only_what_it_can_do 
 harness bitmagnet_queue::admission::proofs::beside_go_the_bound_is_the_one_that_is_set    3 covers
 harness bitmagnet_queue::admission::proofs::the_only_consumer_leaves_no_priority_out      2 covers
 
+harness bitmagnet_queue::claim::proofs::claim_work_never_keeps_connection_and_only_says_done_after_committed_settlement  3 covers
+harness bitmagnet_queue::claim::proofs::failed_or_silent_claim_end_always_takes_back_note_and_never_says_done            3 covers
+
 harness bitmagnet_queue::pause::proofs::a_pause_takes_ten_minutes_to_a_day        2 covers
 harness bitmagnet_queue::pause::proofs::each_pause_is_twice_the_last_up_to_a_day  3 covers
 
@@ -3081,8 +3101,10 @@ harness bitmagnet_queue::settlement::proofs::a_job_runs_unless_it_is_late_or_mis
 harness bitmagnet_queue::settlement::proofs::every_retry_leaves_one_run_less                         3 covers
 harness bitmagnet_queue::settlement::proofs::the_answer_of_the_handler_settles_the_job               4 covers
 
-harness bitmagnet_queue::claim::proofs::claim_work_never_keeps_connection_and_only_says_done_after_committed_settlement  3 covers
-harness bitmagnet_queue::claim::proofs::failed_or_silent_claim_end_always_takes_back_note_and_never_says_done            3 covers
+harness bitmagnet_search::best::proofs::compact_best_retains_top_limit_and_every_tie_at_cutoff         3 covers
+harness bitmagnet_search::best::proofs::in_doubt_window_isolates_exact_tie_window_for_page             3 covers
+harness bitmagnet_search::best::proofs::turn_orders_descending_and_ascending_and_is_its_own_inverse    4 covers
+harness bitmagnet_search::best::proofs::two_segment_compaction_matches_global_cutoff                   2 covers
 
 harness bitmagnet_service::route::proofs::every_fallback_outcome_keeps_its_reason_and_never_hides_errors  3 covers
 harness bitmagnet_service::route::proofs::every_path_index_outcome_routes_without_hiding_errors           5 covers

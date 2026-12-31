@@ -9,6 +9,9 @@ pub enum DbError {
     /// An error from SQLx (connection, query, or row decoding).
     #[error("database error: {0}")]
     Sqlx(#[from] sqlx::Error),
+    /// A bounded read or transaction hit its silence/time limit.
+    #[error("database error: {0}")]
+    Bounded(#[from] crate::BoundedError),
     /// Invalid or missing configuration.
     #[error("configuration error: {0}")]
     Config(String),

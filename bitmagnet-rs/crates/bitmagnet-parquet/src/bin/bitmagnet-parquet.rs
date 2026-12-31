@@ -522,9 +522,24 @@ async fn prune_deleted_torrents_behind_base(
         .context("connecting to postgres for deleted_torrents prune")?;
     let margin = i64::try_from(prune_margin_secs).unwrap_or(i64::MAX);
     let cutoff = base_cut.saturating_sub(margin);
-    let rows_deleted = bitmagnet_db::prune_deleted_torrents(&pool, cutoff)
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+    let rows_deleted = match bitmagnet_db::Write::begin(&pool, until)
         .await
-        .context("the base is published, but deleted_torrents was not pruned")?;
+        .context("beginning deleted_torrents prune transaction")?
+        .step(bitmagnet_db::place::Deletions, async |mut tx, ()| {
+            bitmagnet_db::prune_deleted_torrents(&mut *tx, cutoff).await
+        })
+        .await
+        .context("the base is published, but deleted_torrents was not pruned")?
+        .commit()
+        .await
+    {
+        bitmagnet_db::Commit::Done(rows) => rows,
+        bitmagnet_db::Commit::RolledBack(error) | bitmagnet_db::Commit::Unknown(error) => {
+            return Err(error)
+                .context("the base is published, but deleted_torrents was not pruned");
+        }
+    };
     info!(
         rows_deleted,
         base_cut,

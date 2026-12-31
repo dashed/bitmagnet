@@ -425,10 +425,12 @@ fn unknown_type(value: &str) -> Verdict {
 /// Returns the OPTIONAL tables the role cannot read, so the caller can state the
 /// resulting coverage limit rather than failing the whole run over it.
 async fn preflight(pool: &PgPool, allow_write_capable_role: bool) -> Result<Vec<String>> {
-    let read_only: String = sqlx::query_scalar("SHOW default_transaction_read_only")
-        .fetch_one(pool)
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let read_only_row = bitmagnet_db::Reader::until(pool, until)
+        .fetch_one(sqlx::query("SHOW default_transaction_read_only"))
         .await
         .context("reading default_transaction_read_only")?;
+    let read_only: String = read_only_row.try_get(0)?;
     anyhow::ensure!(
         read_only == "on",
         "session is not read-only (default_transaction_read_only = {read_only})"
@@ -439,18 +441,21 @@ async fn preflight(pool: &PgPool, allow_write_capable_role: bool) -> Result<Vec<
         .chain(OPTIONAL_TABLES.iter())
         .map(|t| (*t).to_owned())
         .collect();
-    let rows = sqlx::query(
-        "SELECT t AS table_name, \
-                has_table_privilege(current_user, t, 'SELECT') AS may_select, \
-                has_table_privilege(current_user, t, 'INSERT') \
-                  OR has_table_privilege(current_user, t, 'UPDATE') \
-                  OR has_table_privilege(current_user, t, 'DELETE') AS may_write \
-         FROM unnest($1::text[]) AS t",
-    )
-    .bind(&tables)
-    .fetch_all(pool)
-    .await
-    .context("checking table privileges")?;
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let rows = bitmagnet_db::Reader::until(pool, until)
+        .fetch_all(
+            sqlx::query(
+                "SELECT t AS table_name, \
+                        has_table_privilege(current_user, t, 'SELECT') AS may_select, \
+                        has_table_privilege(current_user, t, 'INSERT') \
+                          OR has_table_privilege(current_user, t, 'UPDATE') \
+                          OR has_table_privilege(current_user, t, 'DELETE') AS may_write \
+                 FROM unnest($1::text[]) AS t",
+            )
+            .bind(&tables),
+        )
+        .await
+        .context("checking table privileges")?;
 
     let mut missing_required = Vec::new();
     let mut missing_optional = Vec::new();

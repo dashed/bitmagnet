@@ -1,11 +1,18 @@
 //! Keyset-paginated read of torrents together with their compressed file
 //! blob, for the Phase 3 search backfill.
 
+use std::time::Duration;
+
 use bitmagnet_model::{deserialize_files, BlobError, BlobFile, InfoHash};
 use sqlx::{postgres::PgRow, types::Json, PgPool, Row};
+use tokio::time::Instant;
 use tracing::warn;
 
 use crate::error::{DbError, Result};
+use crate::Reader;
+
+/// Bound for a single keyset-paginated read page.
+const STREAM_PAGE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// One torrent row plus its compressed `files_data` blob.
 ///
@@ -71,10 +78,8 @@ pub async fn stream_torrents_with_files(
 ) -> Result<Vec<TorrentWithBlob>> {
     let after: Option<Vec<u8>> = after_info_hash.map(|ih| ih.as_slice().to_vec());
 
-    let rows = sqlx::query(STREAM_SQL)
-        .bind(after)
-        .bind(limit)
-        .fetch_all(pool)
+    let rows = Reader::until(pool, Instant::now() + STREAM_PAGE_TIMEOUT)
+        .fetch_all(sqlx::query(STREAM_SQL).bind(after).bind(limit))
         .await?;
 
     rows.iter().map(torrent_with_blob).collect()
@@ -109,9 +114,8 @@ pub async fn read_torrents_with_files(
     info_hashes: &[InfoHash],
 ) -> Result<Vec<TorrentWithBlob>> {
     let info_hashes: Vec<&[u8]> = info_hashes.iter().map(InfoHash::as_slice).collect();
-    let rows = sqlx::query(READ_INFO_HASHES_SQL)
-        .bind(info_hashes)
-        .fetch_all(pool)
+    let rows = Reader::until(pool, Instant::now() + STREAM_PAGE_TIMEOUT)
+        .fetch_all(sqlx::query(READ_INFO_HASHES_SQL).bind(info_hashes))
         .await?;
     rows.iter().map(torrent_with_blob).collect()
 }
@@ -162,12 +166,14 @@ pub async fn stream_changed_torrents(
 ) -> Result<Vec<TorrentWithBlob>> {
     let after: Option<Vec<u8>> = after_info_hash.map(|ih| ih.as_slice().to_vec());
 
-    let rows = sqlx::query(STREAM_CHANGED_SQL)
-        .bind(since_epoch)
-        .bind(until_epoch)
-        .bind(after)
-        .bind(limit)
-        .fetch_all(pool)
+    let rows = Reader::until(pool, Instant::now() + STREAM_PAGE_TIMEOUT)
+        .fetch_all(
+            sqlx::query(STREAM_CHANGED_SQL)
+                .bind(since_epoch)
+                .bind(until_epoch)
+                .bind(after)
+                .bind(limit),
+        )
         .await?;
 
     rows.iter().map(torrent_with_blob).collect()
@@ -422,10 +428,8 @@ pub async fn stream_torrents_for_index(
 ) -> Result<TorrentForIndexPage> {
     let after = after_id.map(str::to_owned);
 
-    let rows = sqlx::query(STREAM_FOR_INDEX_SQL)
-        .bind(after)
-        .bind(limit)
-        .fetch_all(pool)
+    let rows = Reader::until(pool, Instant::now() + STREAM_PAGE_TIMEOUT)
+        .fetch_all(sqlx::query(STREAM_FOR_INDEX_SQL).bind(after).bind(limit))
         .await?;
 
     rows_to_index_page(&rows)
@@ -453,11 +457,13 @@ pub async fn stream_torrents_for_index_info_hashes(
         .collect();
     let after = after_id.map(str::to_owned);
 
-    let rows = sqlx::query(STREAM_FOR_INDEX_INFO_HASHES_SQL)
-        .bind(hashes)
-        .bind(after)
-        .bind(limit)
-        .fetch_all(pool)
+    let rows = Reader::until(pool, Instant::now() + STREAM_PAGE_TIMEOUT)
+        .fetch_all(
+            sqlx::query(STREAM_FOR_INDEX_INFO_HASHES_SQL)
+                .bind(hashes)
+                .bind(after)
+                .bind(limit),
+        )
         .await?;
 
     rows_to_index_page(&rows)

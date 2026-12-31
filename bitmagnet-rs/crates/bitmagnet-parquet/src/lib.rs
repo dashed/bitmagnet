@@ -30,6 +30,7 @@ mod duck;
 pub mod export;
 mod fact;
 pub mod generation;
+mod layers;
 mod manifest;
 pub mod publish;
 mod rollup;

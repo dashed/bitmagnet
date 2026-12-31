@@ -169,7 +169,16 @@ impl QueueStore {
         &self,
         job: &QueueJob,
     ) -> Result<ActiveJobInsertReceipt, QueuePgError> {
-        insert_job_idempotent_with_executor(self.pool(), job).await
+        let job = job.clone();
+        BoundedTransaction::begin(self.pool(), Instant::now() + STEP)
+            .await?
+            .work(move |mut tx| {
+                Box::pin(async move { insert_job_idempotent_with_executor(&mut *tx, &job).await })
+            })
+            .await?
+            .commit()
+            .await
+            .map_err(QueuePgError::from)
     }
 
     /// [`ensure_jobs_after_commit`] in a transaction of its own, for changes that
@@ -198,7 +207,19 @@ impl QueueStore {
     /// Active-fingerprint conflicts are returned unchanged (normally SQLSTATE
     /// `23505`), so any conflict rolls back the complete statement.
     pub async fn insert_jobs_strict(&self, jobs: &[PreparedQueueJob]) -> Result<(), QueuePgError> {
-        insert_jobs_strict_with_executor(self.pool(), jobs).await
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let jobs = jobs.to_vec();
+        BoundedTransaction::begin(self.pool(), Instant::now() + STEP)
+            .await?
+            .work(move |mut tx| {
+                Box::pin(async move { insert_jobs_strict_with_executor(&mut *tx, &jobs).await })
+            })
+            .await?
+            .commit()
+            .await
+            .map_err(QueuePgError::from)
     }
 }
 

@@ -22,7 +22,7 @@ pub(crate) const DHT_PERSIST_SOURCE_ROUTE_CAPACITY: usize = 1_000;
 
 /// A hash, the DHT node that named it, and the peers to ask one after the other.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DhtMetaInfoRequest {
+pub(crate) struct DhtMetaInfoRequest {
     pub info_hash: Id20,
     pub source_node_addr: SocketAddr,
     pub peers: Vec<SocketAddr>,

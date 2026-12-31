@@ -68,8 +68,9 @@ struct GooseHistoryRow {
 /// migration. A missing table is therefore returned as the underlying SQLx
 /// error, which keeps application admission fail-closed.
 pub async fn read_goose_applied_head(pool: &PgPool) -> Result<Option<GooseAppliedHead>> {
-    let rows = sqlx::query(GOOSE_VERSION_HISTORY_SQL)
-        .fetch_all(pool)
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let rows = crate::Reader::until(pool, until)
+        .fetch_all(sqlx::query(GOOSE_VERSION_HISTORY_SQL))
         .await?;
     let history = rows
         .into_iter()

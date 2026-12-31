@@ -41,9 +41,12 @@ async fn concrete_source_persistence_composition_stays_offline_on_pre_ready_shut
     input.send(queued.clone()).await.unwrap();
 
     let (worker, stats) = DhtPersistSourceWorker::new(receiver, writer_collaborator);
-    let exit = timeout(Duration::from_secs(1), worker.run(ready(())))
-        .await
-        .expect("pre-ready shutdown must not acquire a database connection");
+    let exit = timeout(
+        Duration::from_secs(1),
+        worker.run(bitmagnet_dht_crawler::test_stage_stop(ready(()))),
+    )
+    .await
+    .expect("pre-ready shutdown must not acquire a database connection");
 
     assert_eq!(
         exit,

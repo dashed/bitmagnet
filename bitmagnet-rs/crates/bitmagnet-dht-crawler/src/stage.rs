@@ -42,13 +42,14 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::panic::resume_unwind;
-use std::pin::pin;
+use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bitmagnet_dht::queue::{After, At, QueueInput, QueueReceiver};
 use bitmagnet_stage_ledger::{Ended as HowItEnded, HandedOn, Next};
+use tokio::sync::watch;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::{sleep_until, Instant};
 
@@ -272,6 +273,64 @@ pub(crate) fn as_usize(count: u64) -> usize {
     usize::try_from(count).unwrap_or(usize::MAX)
 }
 
+/// The supervisor's handle for ending every crawler stage once its stop clock runs out.
+///
+/// Only [`crate::pipeline_supervisor`] creates one in production (enforced by
+/// `.semguard/rules/crawler-stop.dl`). Each stage receives a [`StageStop`] from
+/// [`Self::stage`], so no production stage can run with an arbitrary future.
+pub(crate) struct SupervisorStop(watch::Sender<bool>);
+
+impl SupervisorStop {
+    pub(crate) fn new() -> Self {
+        let (sender, _) = watch::channel(false);
+        Self(sender)
+    }
+
+    pub(crate) fn stage(&self) -> StageStop {
+        StageStop(StageStopInner::Supervisor(self.0.subscribe()))
+    }
+
+    pub(crate) fn time_is_up(&self) {
+        self.0.send_replace(true);
+    }
+}
+
+/// The stop that the crawler's supervisor gives to a stage.
+///
+/// In production a `StageStop` comes only from [`SupervisorStop::stage`], wired to the
+/// supervisor's stop clock. External tests of a single stage construct one with
+/// [`test_stage_stop`], which `.semguard/rules/crawler-stop.dl` forbids in production code.
+pub struct StageStop(StageStopInner);
+
+enum StageStopInner {
+    Supervisor(watch::Receiver<bool>),
+    Test(Pin<Box<dyn Future<Output = ()> + Send>>),
+}
+
+impl StageStop {
+    /// Resolves once the supervisor's stop clock runs out (or the supervisor drops its handle).
+    pub(crate) async fn wait(mut self) {
+        match &mut self.0 {
+            StageStopInner::Supervisor(stop) => loop {
+                if *stop.borrow_and_update() {
+                    return;
+                }
+                if stop.changed().await.is_err() {
+                    return;
+                }
+            },
+            StageStopInner::Test(stop) => stop.as_mut().await,
+        }
+    }
+}
+
+/// Wraps a test future as a [`StageStop`] for isolated single-stage tests.
+///
+/// Production code cannot call this: `.semguard/rules/crawler-stop.dl` forbids it outside tests.
+pub fn test_stage_stop(stop: impl Future<Output = ()> + Send + 'static) -> StageStop {
+    StageStop(StageStopInner::Test(Box::pin(stop)))
+}
+
 /// Runs a stage until its queue closes or `time_is_up` resolves, as the module's
 /// documentation says. How much it works on at once, and what it does next, is up to its
 /// `books`.
@@ -280,7 +339,7 @@ pub(crate) async fn run<S, I, T>(
     queue: &mut QueueReceiver<S::At, I>,
     takes: T,
     books: &Books<S::Reason>,
-    time_is_up: impl Future<Output = ()>,
+    time_is_up: StageStop,
 ) -> Ended
 where
     S: Stage,
@@ -289,7 +348,7 @@ where
 {
     books.takes_from(queue.length());
     let stage = Arc::new(stage);
-    let mut time_is_up = pin!(time_is_up);
+    let mut time_is_up = pin!(time_is_up.wait());
     let mut intake = Intake::new(queue, takes.batches(), books);
     let mut tasks = JoinSet::new();
     let mut first_panic = None;
@@ -648,9 +707,9 @@ mod tests {
                 let books = books.clone();
                 let stage = stage(NextQueue::new(next));
                 async move {
-                    let ends = async {
+                    let ends = test_stage_stop(async move {
                         let _ = ends.await;
-                    };
+                    });
                     run(stage, &mut queue, takes, &books, ends).await
                 }
             });
@@ -900,9 +959,12 @@ mod tests {
             // The loop polls its deadline before joining. The task wakes
             // the loop even if the deadline itself never does.
             let task = Next::Wait(Wait::Task);
-            let mut waits = Vec::new();
-            let deadline = poll_fn(|_| {
-                let step = (books.next(), *books.counts());
+            let waits = Arc::new(Mutex::new(Vec::new()));
+            let deadline_waits = Arc::clone(&waits);
+            let deadline_books = books.clone();
+            let deadline = test_stage_stop(poll_fn(move |_| {
+                let step = (deadline_books.next(), *deadline_books.counts());
+                let mut waits = deadline_waits.lock().unwrap();
                 if waits.last() != Some(&step) {
                     waits.push(step);
                 }
@@ -911,7 +973,7 @@ mod tests {
                 } else {
                     Poll::Pending
                 }
-            });
+            }));
             let ended = tokio::time::timeout(
                 Duration::from_secs(5),
                 run(stage, &mut queue, batches, &books, deadline),
@@ -927,7 +989,7 @@ mod tests {
             if last == done {
                 path.push((task, done));
             }
-            assert_eq!(waits, path);
+            assert_eq!(*waits.lock().unwrap(), path);
             assert_eq!(*books.counts(), last);
         }
     }
@@ -969,16 +1031,18 @@ mod tests {
                 let books = books.clone();
                 async move {
                     let mut heard = Some(heard);
-                    let deadline = poll_fn(|_| {
-                        let counts = *books.counts();
-                        if books.next() == Next::Wait(Wait::Task) && cut == Some(counts.works_ended)
+                    let deadline_books = books.clone();
+                    let deadline = test_stage_stop(poll_fn(move |_| {
+                        let counts = *deadline_books.counts();
+                        if deadline_books.next() == Next::Wait(Wait::Task)
+                            && cut == Some(counts.works_ended)
                         {
                             heard.take().unwrap().send(counts).unwrap();
                             Poll::Ready(())
                         } else {
                             Poll::Pending
                         }
-                    });
+                    }));
                     let stage = InBatches(Scripted(NextQueue::new(room_for(1).0)));
                     let batches = Batches {
                         within: Duration::from_secs(60),
@@ -1062,9 +1126,9 @@ mod tests {
         };
         let books = Books::default();
         books.begin(NonZeroUsize::new(3).unwrap(), NonZeroUsize::MIN);
-        let time_is_up = async {
+        let time_is_up = test_stage_stop(async move {
             all_are_at_work.wait().await;
-        };
+        });
         let ended = run(stage, &mut queue, Singles, &books, time_is_up).await;
         assert_eq!(ended, Ended::TimeIsUp);
         assert_eq!(gone.load(Ordering::SeqCst), 3);
@@ -1178,14 +1242,14 @@ mod tests {
         let books = Books::default();
         books.begin(NonZeroUsize::MIN, NonZeroUsize::new(3).unwrap());
         let mut polls = 0;
-        let after_one_item = poll_fn(|_| {
+        let after_one_item = test_stage_stop(poll_fn(move |_| {
             polls += 1;
             if polls == 2 {
                 Poll::Ready(())
             } else {
                 Poll::Pending
             }
-        });
+        }));
         let ended = run(stage, &mut queue, batches, &books, after_one_item).await;
         assert_eq!(ended, Ended::TimeIsUp);
         let counts = books.counts();
@@ -1225,7 +1289,7 @@ mod tests {
             &mut queue,
             batches,
             &books,
-            sleep(Duration::from_secs(9)),
+            test_stage_stop(sleep(Duration::from_secs(9))),
         )
         .await;
         sender.abort();
