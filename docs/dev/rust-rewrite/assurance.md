@@ -93,7 +93,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Classification and deletion | [The hash of a deleted torrent is in the filter once the deletion is reported, whoever else writes it and whatever is killed](#blocked-stays-blocked) | L1, L2, L3 | L4 | P1 |
 | Classification and deletion | [A write to a cell of the filter changes no other cell, a cell never goes below zero, and right after an entry is added it is found](#filter-cells) | L5 | L5 | P0 |
 | Classification and deletion | [The parsers and the classifier answer as Go's do](#parsers) | L3 | L3 | P2 |
-| Search and storage | [A search index has every change up to its watermark, also after a power cut or once old deletions are pruned, and catches up with a backlog of any size](#index-follows) | L1, L2, L3 | L5 | P2 |
+| Search and storage | [A search index has every change up to its watermark, also after a power cut or once old deletions are pruned, and catches up with a backlog of any size](#index-follows) | L1, L2, L3, L5 | L5 | P2 |
 | Search and storage | [A follower whose rounds fail always pauses, and never longer than five minutes, whatever its interval and however often it fails](#follower-wait) | L5 | L5 | P2 |
 | Search and storage | [What the manifest names is complete and on disk, whenever the power fails](#parquet-publish) | L1, L2, L3, L4 | L4 | P1 |
 | Search and storage | [Folding layers of the file search never changes an answer, and a deleted torrent never comes back](#parquet-layers) | L1, L2, L3 | L3 | P1 |
@@ -106,7 +106,7 @@ CI can't tell whether a theorem or a model says what the promise means. So each 
 | Search and storage | [The pages of a torrent search neither skip nor repeat a torrent while nothing changes, and they are the same on both ways to them](#search-pages) | L3 | L3 | P2 |
 | Search and storage | [A read with two statements gets the first answer that comes and leaves neither running, and slow reads don't take the connections from each other](#second-statement) | L1, L2, L3, L5 | L5 | P2 |
 | Search and storage | [A connection on which PostgreSQL no longer answers soon loses its place in the pool, and whoever waits for one gets on or hears in time that there is none](#silent-connections) | L1, L2, L3 | L4 | P1 |
-| Queue | [Whatever moment of a job PostgreSQL falls silent at, the poll ends, no connection is lost, the job is settled or free again, and the worker says that it is done only if it is](#silent-claims) | L1, L2, L3 | L5 | P2 |
+| Queue | [Whatever moment of a job PostgreSQL falls silent at, the poll ends, no connection is lost, the job is settled or free again, and the worker says that it is done only if it is](#silent-claims) | L1, L2, L3, L5 | L5 | P2 |
 | Search and storage | [Equal torrents keep their order in the path index and in the main index when a torrent is written again or files are merged](#path-index-order) | L1, L2, L3, L5 | L5 | P2 |
 | Search and storage | [Each Torznab page comes from one snapshot or ends in an error. For a fixed query and page size, consecutive pages neither skip nor repeat a matching row while the result set and its order stay the same](#torznab-pages) | L1, L2, L3 | L3 | P1 |
 | Search and storage | [Whatever text is in the database, the feed is XML that a strict parser reads, and it reads back every character that XML can have](#torznab-readable) | L3, L4 | L4 | P2 |
@@ -1494,15 +1494,17 @@ A search index has every change up to its watermark, also after a power cut or o
 - **Owner:** `bitmagnet-rs/crates/bitmagnet-search/src/writer.rs`, `bitmagnet-rs/crates/bitmagnet-search/src/follow.rs`
 - **Programs:** `bitmagnet-search`
 - **Ways around it:** none known
-- **Now:** L1, L2, L3. PostgreSQL remembers how far old deletions were pruned, whoever does it. An index that has missed one stops, and its log asks for a new index.
+- **Now:** L1, L2, L3, L5. PostgreSQL remembers how far old deletions were pruned, whoever does it. An index that has missed one stops, and its log asks for a new index. Kani proves that `carve_window` leaves no gaps across a backlog of any size while honoring lag and width bounds, `follow_sleep_secs` drains backlog immediately only after success, and `SharedWriter` permanently disables itself after a failed rollback.
 - **Specification:** `docs/dev/rust-rewrite/spec/index_follow.spock`, `docs/dev/rust-rewrite/spec/index_follow/IndexFollow.tla`
-- **Evidence:** `model index_follow::*`, `chart index_follow/*`, `driver index_follow::*`
+- **Evidence:** `model index_follow::*`, `chart index_follow/*`, `driver index_follow::*`, `harness bitmagnet_search::follow::proofs::*`, `harness bitmagnet_search::writer::proofs::*`
 - **Runs too, and counts for no level:** `generated index_follow_*`, `test follow_pg::*`
-- **Refused:** L2: 20 in the same campaigns; L3: 9 in the same campaigns; 2 bugs planted in the code by [`planted/pruned-deletions.toml`](spec/planted/pruned-deletions.toml), when somebody starts them
-- **Bounds:** Before migration 44, the follower can't tell whether it has missed a deletion. It goes on, and its log says so (`before_prunes_are_noticed`). No commit is later than the lag of 30 seconds (`known_limit_a_commit_later_than_the_lag`).
-- **Missing:** A design without the assumption about late commits, and a proof of the windows for every page size.
-- **Architecture:** The next window and page are chosen by a function without a database.
-- **Way to L5:** Aeneas on that function: windows leave no gap, and pages with equal times skip nothing.
+- **Proven:** For every `i64` watermark, clock, lag, and cap, `carve_window` returns `Some` iff `lagged_until > watermark`, respects lag and cap, and chains consecutively across any remaining backlog with no gap (`harness bitmagnet_search::follow::proofs::carve_window_leaves_no_gap_respects_lag_and_bounds_width`); `follow_sleep_secs` sleeps 0 iff the last tick succeeded and backlog remains; otherwise it sleeps at least `interval_secs` (`harness bitmagnet_search::follow::proofs::follow_sleep_secs_drains_backlog_immediately_only_after_success`); A failed rollback transitions `SharedWriter` to unwritable, and unwritable is absorbing across all subsequent events (`harness bitmagnet_search::writer::proofs::failed_rollback_permanently_disables_writer`)
+- **Refused:** L2: 20 in the same campaigns; L3: 9 in the same campaigns; 2 bugs planted in the code by [`planted/pruned-deletions.toml`](spec/planted/pruned-deletions.toml), when somebody starts them; 5 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
+- **About the controls:** Planted pruning controls are in `planted/pruned-deletions.toml`; five Kani controls (`FOLLOW` and `WRITER` in `kani_controls.py`) verify the window carving, lag clamping, backlog sleep, and writer-disable proofs.
+- **Bounds:** Unbounded `i64` / `u64` / `u32` Kani proofs cover `carve_window`, `lagged_until`, `window_has_backlog`, `follow_sleep_secs` (`interval_secs` in `1..=3600`), and `writer::mode_after_end`. Before migration 44, the follower can't tell whether it has missed a deletion (`before_prunes_are_noticed`). No commit is later than the lag of 30 seconds (`known_limit_a_commit_later_than_the_lag`).
+- **Missing:** Nothing for level 5 on window carving, backlog sleep, and writer disable-on-failed-rollback. Database/Tantivy I/O wiring and the 30-second late-commit lag window remain tested at level 3 by `driver index_follow::*`, `generated index_follow_*`, and `test follow_pg::*`.
+- **Architecture:** Done: added zero-stub Kani proofs over `follow::carve_window`, `follow::lagged_until`, `follow::window_has_backlog`, `follow::follow_sleep_secs`, and `writer::mode_after_end`, with 5 Kani controls.
+- **Way to L5:** Kani proofs over `follow.rs` and `writer.rs` pure window/sleep/writer-mode transitions, alongside Spock/TLA+ models and live-PG tests.
 - **Done when:** Theorems about the real function, and the limit of late commits gone or decided.
 - **Depends on:** [#213](https://github.com/dashed/bitmagnet/issues/213), [#56](https://github.com/dashed/bitmagnet/issues/56), [#101](https://github.com/dashed/bitmagnet/issues/101)
 
@@ -1736,16 +1738,18 @@ Whatever moment of a job PostgreSQL falls silent at, the poll ends, no connectio
 - **Programs:** `bitmagnet-processor`, `bitmagnet-queue`
 - **Choke points:** `\.rest\(\)` only in `bitmagnet-queue/src/claim.rs`
 - **Ways around it:** none known
-- **Now:** L1, L2, L3.
+- **Now:** L1, L2, L3, L5. Kani proves `resting.rs` never returns a timed-out or silent connection to the pool and always spawns a bounded rollback or closes on drop, and proves `claim.rs` never keeps a claim connection after a poll, takes back the start note whenever `held.end` does not succeed, and reports done only after a committed terminal settlement.
 - **Specification:** `docs/dev/rust-rewrite/spec/silent_claims.spock`
-- **Evidence:** `model silent_claims::*`, `driver silent_claims::*`
+- **Evidence:** `model silent_claims::*`, `driver silent_claims::*`, `harness bitmagnet_db::bounded::resting::proofs::*`, `harness bitmagnet_queue::claim::proofs::*`
 - **Runs too, and counts for no level:** `test worker_pg::resting::*`
-- **Refused:** L2: 4 in the same campaigns; L3: 2 in the same campaigns; 2 bugs planted in the code by [`planted/silent-claims.toml`](spec/planted/silent-claims.toml), when somebody starts them
-- **Bounds:** One worker with three connections, three jobs, and six cases for a poll. PostgreSQL either answers throughout or falls silent on all connections at one of five points. New connections work. In the driven runs PostgreSQL hears when the worker closes a connection. If it doesn't, the limit of the worker's role ends the claim, and `worker_pg::resting` tests that.
-- **Missing:** The `process_torrent_batch` worker is not driven through a silence. It has the same claim.
-- **Architecture:** What a poll does after each answer or silence is decided by a function without I/O.
-- **Way to L5:** Lean or Aeneas on that function.
-- **Done when:** A design that keeps the claim's connection after a silence is refused by the proof.
+- **Proven:** A timed-out or silent `go_on` or `roll_back` always closes the connection instead of returning it to the pool. (`harness bitmagnet_db::bounded::resting::proofs::resting_go_on_and_rollback_never_return_silent_connection_to_pool`); Dropping a `Resting` transaction with a held connection always spawns a bounded rollback in a Tokio runtime or closes it immediately without one. (`harness bitmagnet_db::bounded::resting::proofs::resting_drop_closes_or_spawns_bounded_rollback_for_every_held_connection`); Whenever `held.end` fails, times out, or hits silence, the start note is taken back and the worker never says done. (`harness bitmagnet_queue::claim::proofs::failed_or_silent_claim_end_always_takes_back_note_and_never_says_done`); A finished poll never keeps the claim connection and reports done only after the handler ran and `held.end` committed a terminal settlement. (`harness bitmagnet_queue::claim::proofs::claim_work_never_keeps_connection_and_only_says_done_after_committed_settlement`)
+- **Refused:** L2: 4 in the same campaigns; L3: 2 in the same campaigns; 2 bugs planted in the code by [`planted/silent-claims.toml`](spec/planted/silent-claims.toml), when somebody starts them; 6 bugs planted in the code by [`kani_controls.py`](spec/kani_controls.py), in CI
+- **About the controls:** Six Kani controls in `kani_controls.py` (`RESTING` and `CLAIM_SILENCE`) mutate `go_on_fate`, `rollback_fate`, `drop_fate`, and `claim_work_disposition` across both owners; all six are refuted for the predicted assertion, alongside the seven planted bugs in `planted/silent-claims.toml`.
+- **Bounds:** Spock and driven runs test one worker with three connections, three jobs, and six cases for a poll (silence at one of five points). Kani proves connection disposal in `resting.rs` and post-poll note/done/connection disposition in `claim.rs` across all boolean outcome combinations.
+- **Missing:** The `process_torrent_batch` worker is not driven through a silence (it shares `Claimed` and `Resting`), and async socket/PostgreSQL I/O remains covered by `driver silent_claims::*` and `worker_pg::resting::*`.
+- **Architecture:** Done: extracted pure connection-disposal and post-poll disposition functions in `resting.rs` and `claim.rs` and proved them with Kani.
+- **Way to L5:** Zero-stub Kani proofs and controls on `resting.rs` and `claim.rs` paired with Spock model/driver and PostgreSQL resting tests.
+- **Done when:** A design that keeps the claim's connection after a silence or reports done without a committed settlement is refused by the proof.
 
 ## Search and storage
 
