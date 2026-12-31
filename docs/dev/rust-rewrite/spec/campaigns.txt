@@ -3078,6 +3078,10 @@ harness bitmagnet_queue::settlement::proofs::a_job_runs_unless_it_is_late_or_mis
 harness bitmagnet_queue::settlement::proofs::every_retry_leaves_one_run_less                         3 covers
 harness bitmagnet_queue::settlement::proofs::the_answer_of_the_handler_settles_the_job               4 covers
 
+harness bitmagnet_search::follow::proofs::carve_window_leaves_no_gap_respects_lag_and_bounds_width          3 covers
+harness bitmagnet_search::follow::proofs::follow_sleep_secs_drains_backlog_immediately_only_after_success    3 covers
+harness bitmagnet_search::writer::proofs::failed_rollback_permanently_disables_writer                        3 covers
+
 harness bitmagnet_service::route::proofs::every_fallback_outcome_keeps_its_reason_and_never_hides_errors  3 covers
 harness bitmagnet_service::route::proofs::every_path_index_outcome_routes_without_hiding_errors           5 covers
 

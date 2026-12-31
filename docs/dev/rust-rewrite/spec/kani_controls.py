@@ -67,6 +67,8 @@ PART_REPLY = "bitmagnet-db", "src/save_in_parts.rs", "save_in_parts::proofs"
 SAVE_ERROR = "bitmagnet-db", "src/save_error.rs", "save_error::proofs"
 RACER = "bitmagnet-db", "src/racer.rs", "racer::proofs"
 ROUTE = "bitmagnet-service", "src/route.rs", "route::proofs"
+FOLLOW = "bitmagnet-search", "src/follow.rs", "follow::proofs"
+WRITER = "bitmagnet-search", "src/writer.rs", "writer::proofs"
 
 # The bug, the harness that refuses it, what the failed check says, and the edits that plant it.
 CONTROLS = {
@@ -1234,6 +1236,35 @@ CONTROLS = {
          "too_many_requests_reply_is_total_and_exact",
          "error code is 201",
          ("code: TOO_MANY_REQUESTS,", "code: SERVER_ERROR,")),
+    ],
+    FOLLOW: [
+        ("carve_window ignores max_window_secs cap",
+         "carve_window_leaves_no_gap_respects_lag_and_bounds_width",
+         "window width must not exceed max_window_secs",
+         ("    let until = lagged_until.min(max_until);",
+          "    let until = lagged_until;")),
+        ("carve_window emits an empty window when watermark equals lagged_until",
+         "carve_window_leaves_no_gap_respects_lag_and_bounds_width",
+         "carve_window returns Some iff lagged_until exceeds watermark",
+         ("    (until > watermark).then_some(FollowWindow {",
+          "    (until >= watermark).then_some(FollowWindow {")),
+        ("lagged_until allows negative epochs",
+         "carve_window_leaves_no_gap_respects_lag_and_bounds_width",
+         "lagged_until must never be negative",
+         ("    now_epoch.saturating_sub(lag).max(0)",
+          "    now_epoch.saturating_sub(lag)")),
+        ("follow_sleep_secs skips backoff on failed backlog ticks",
+         "follow_sleep_secs_drains_backlog_immediately_only_after_success",
+         "zero sleep is permitted iff the last tick succeeded and backlog remains",
+         ("    if consecutive_failures == 0 && backlog_remaining {",
+          "    if backlog_remaining {")),
+    ],
+    WRITER: [
+        ("a failed rollback leaves the writer writable",
+         "failed_rollback_permanently_disables_writer",
+         "a failed rollback must permanently disable the writer",
+         ("        (true, RollbackOutcome::Failed) | (false, _) => false,",
+          "        (true, RollbackOutcome::Failed) => true,\n        (false, _) => false,")),
     ],
 }
 
