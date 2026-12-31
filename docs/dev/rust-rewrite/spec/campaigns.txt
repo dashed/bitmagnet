@@ -2861,6 +2861,9 @@ harness bitmagnet_db::save_error::proofs::every_sqlstate_code_is_classified_by_t
 harness bitmagnet_db::save_error::proofs::only_an_unanswered_commit_is_unknown                              4 covers
 harness bitmagnet_db::save_in_parts::proofs::only_a_confirmed_reply_ends_as_saved                           11 covers
 
+harness bitmagnet_db::bounded::resting::proofs::resting_drop_closes_or_spawns_bounded_rollback_for_every_held_connection  3 covers
+harness bitmagnet_db::bounded::resting::proofs::resting_go_on_and_rollback_never_return_silent_connection_to_pool         4 covers
+
 harness bitmagnet_dht::compact::proofs::a_list_with_a_part_of_an_entry_is_an_error              3 covers
 harness bitmagnet_dht::compact::proofs::a_node_of_ipv4_in_a_list_of_ipv6_is_an_error            2 covers
 harness bitmagnet_dht::compact::proofs::a_node_of_ipv6_in_a_list_of_ipv4_is_an_error            2 covers
@@ -3077,6 +3080,9 @@ harness bitmagnet_queue::pause::proofs::each_pause_is_twice_the_last_up_to_a_day
 harness bitmagnet_queue::settlement::proofs::a_job_runs_unless_it_is_late_or_miscounted_or_was_lost  8 covers
 harness bitmagnet_queue::settlement::proofs::every_retry_leaves_one_run_less                         3 covers
 harness bitmagnet_queue::settlement::proofs::the_answer_of_the_handler_settles_the_job               4 covers
+
+harness bitmagnet_queue::claim::proofs::claim_work_never_keeps_connection_and_only_says_done_after_committed_settlement  3 covers
+harness bitmagnet_queue::claim::proofs::failed_or_silent_claim_end_always_takes_back_note_and_never_says_done            3 covers
 
 harness bitmagnet_service::route::proofs::every_fallback_outcome_keeps_its_reason_and_never_hides_errors  3 covers
 harness bitmagnet_service::route::proofs::every_path_index_outcome_routes_without_hiding_errors           5 covers

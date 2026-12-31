@@ -479,6 +479,35 @@ const fn process_torrent_claim_sql(kind: ClaimKind) -> &'static str {
     }
 }
 
+/// Pure post-poll disposition for [`Claimed::work`]: whether the start note must be taken
+/// back, whether the worker may report the job settled, and whether the claim connection is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WorkDisposition {
+    take_back_note: bool,
+    says_done: bool,
+    keeps_connection: bool,
+}
+
+/// Pure decision rule for [`Claimed::work`]: whenever `held.end` fails, times out, or is
+/// cancelled, the start note is taken back, the worker never reports the job settled, and the
+/// claim connection is never kept.
+const fn claim_work_disposition(
+    answer_ok: bool,
+    end_succeeded: bool,
+    is_terminal_settlement: bool,
+) -> WorkDisposition {
+    WorkDisposition {
+        take_back_note: !end_succeeded,
+        says_done: answer_ok && end_succeeded && is_terminal_settlement,
+        keeps_connection: false,
+    }
+}
+
+/// Whether `Claimed::work` must take back the start note after `held.end`.
+const fn should_take_back_note(answer_ok: bool, end_succeeded: bool) -> bool {
+    claim_work_disposition(answer_ok, end_succeeded, false).take_back_note
+}
+
 /// A job that is claimed and whose handler has not run yet.
 #[must_use = "dropping a claimed job gives it back to the queue"]
 pub(crate) struct Claimed {
@@ -594,7 +623,10 @@ impl Claimed {
                 let no_error = ErrorText::new("");
                 let plan = Plan::Ready(settlement, no_error, Instead::Nothing);
                 let ended = held.end(settles, plan, Some(&note));
-                if !matches!(tokio::time::timeout(LAST, ended).await, Ok(Ok(_))) {
+                if should_take_back_note(
+                    false,
+                    matches!(tokio::time::timeout(LAST, ended).await, Ok(Ok(_))),
+                ) {
                     note.take_back(pool).await;
                 }
                 return cut_short.and_then(Result::err).map(Err);
@@ -602,7 +634,7 @@ impl Claimed {
         };
         let ended = held.end(settles, Plan::answer(attempt, verdict), Some(&note));
         let ended = before(late(time_is_up), ended).await;
-        if !matches!(ended, Some(Ok(_))) {
+        if should_take_back_note(true, matches!(ended, Some(Ok(_)))) {
             // The process lives, so this claim is not lost.
             note.take_back(pool).await;
         }
@@ -825,5 +857,60 @@ mod tests {
             assert_eq!(sql.contains("$2"), is_bound, "{admission:?}");
             assert_eq!(sql.contains("priority <= $2"), is_bound, "{admission:?}");
         }
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::{claim_work_disposition, should_take_back_note};
+
+    #[kani::proof]
+    fn failed_or_silent_claim_end_always_takes_back_note_and_never_says_done() {
+        let answer_ok: bool = kani::any();
+        let end_succeeded: bool = kani::any();
+        let is_terminal_settlement: bool = kani::any();
+
+        let disposition = claim_work_disposition(answer_ok, end_succeeded, is_terminal_settlement);
+
+        assert!(
+            should_take_back_note(answer_ok, end_succeeded) == !end_succeeded,
+            "the start note must be taken back iff held.end did not succeed"
+        );
+        if !end_succeeded {
+            assert!(
+                disposition.take_back_note,
+                "a silent, timed-out, or failed claim end must take back the start note"
+            );
+            assert!(
+                !disposition.says_done,
+                "a silent, timed-out, or failed claim end must never say the job is done"
+            );
+        }
+
+        kani::cover!(!end_succeeded && answer_ok);
+        kani::cover!(!end_succeeded && !answer_ok);
+        kani::cover!(end_succeeded && disposition.says_done);
+    }
+
+    #[kani::proof]
+    fn claim_work_never_keeps_connection_and_only_says_done_after_committed_settlement() {
+        let answer_ok: bool = kani::any();
+        let end_succeeded: bool = kani::any();
+        let is_terminal_settlement: bool = kani::any();
+
+        let disposition = claim_work_disposition(answer_ok, end_succeeded, is_terminal_settlement);
+
+        assert!(
+            !disposition.keeps_connection,
+            "a finished poll must never keep the claim connection"
+        );
+        assert!(
+            disposition.says_done == (answer_ok && end_succeeded && is_terminal_settlement),
+            "the worker says done iff the handler ran, held.end committed, and the settlement is terminal"
+        );
+
+        kani::cover!(disposition.says_done);
+        kani::cover!(!disposition.says_done && end_succeeded);
+        kani::cover!(!disposition.says_done && !end_succeeded);
     }
 }

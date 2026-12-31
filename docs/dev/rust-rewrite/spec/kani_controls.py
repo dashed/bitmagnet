@@ -58,6 +58,8 @@ CRAWLER_EXIT = "bitmagnet-dht-crawler", "src/pipeline_supervisor.rs", "pipeline_
 ERRORS = "bitmagnet-queue", "src/cleanup.rs", "cleanup::proofs"
 SWEEP = "bitmagnet-queue", "src/cleanup/sweep.rs", "cleanup::sweep::proofs"
 SETTLEMENT = "bitmagnet-queue", "src/settlement.rs", "settlement::proofs"
+CLAIM_SILENCE = "bitmagnet-queue", "src/claim.rs", "claim::proofs"
+RESTING = "bitmagnet-db", "src/bounded/resting.rs", "bounded::resting::proofs"
 PAUSE = "bitmagnet-queue", "src/pause.rs", "pause::proofs"
 GROUPS = "bitmagnet-queue", "src/cover.rs", "cover::proofs"
 ADMISSION = "bitmagnet-queue", "src/admission.rs", "admission::proofs"
@@ -1234,6 +1236,40 @@ CONTROLS = {
          "too_many_requests_reply_is_total_and_exact",
          "error code is 201",
          ("code: TOO_MANY_REQUESTS,", "code: SERVER_ERROR,")),
+    ],
+    RESTING: [
+        ("go_on returns a silent connection to the pool",
+         "resting_go_on_and_rollback_never_return_silent_connection_to_pool",
+         "go_on must never return an open transaction connection to the pool",
+         ("    if left_is_zero || !settings_ok {\n        ConnectionFate::Close\n    } else {",
+          "    if left_is_zero || !settings_ok {\n        ConnectionFate::ReturnToPool\n    } else {")),
+        ("roll_back returns a silent connection to the pool",
+         "resting_go_on_and_rollback_never_return_silent_connection_to_pool",
+         "roll_back may return the connection to the pool iff PostgreSQL answered ROLLBACK",
+         ("    if rollback_ok {\n        ConnectionFate::ReturnToPool\n    } else {\n        ConnectionFate::Close\n    }",
+          "    let _ = rollback_ok;\n    ConnectionFate::ReturnToPool")),
+        ("drop skips bounded rollback inside a runtime",
+         "resting_drop_closes_or_spawns_bounded_rollback_for_every_held_connection",
+         "dropping a held Resting inside a Tokio runtime must spawn a bounded rollback",
+         ("        (true, true) => DropFate::SpawnBoundedRollback,",
+          "        (true, true) => DropFate::NothingHeld,")),
+    ],
+    CLAIM_SILENCE: [
+        ("failed claim end skips taking back the start note",
+         "failed_or_silent_claim_end_always_takes_back_note_and_never_says_done",
+         "the start note must be taken back iff held.end did not succeed",
+         ("        take_back_note: !end_succeeded,",
+          "        take_back_note: false,")),
+        ("silent claim end still says the job is done",
+         "claim_work_never_keeps_connection_and_only_says_done_after_committed_settlement",
+         "the worker says done iff the handler ran, held.end committed, and the settlement is terminal",
+         ("        says_done: answer_ok && end_succeeded && is_terminal_settlement,",
+          "        says_done: answer_ok && is_terminal_settlement,")),
+        ("finished poll keeps the claim connection open",
+         "claim_work_never_keeps_connection_and_only_says_done_after_committed_settlement",
+         "a finished poll must never keep the claim connection",
+         ("        keeps_connection: false,",
+          "        keeps_connection: !end_succeeded,")),
     ],
 }
 
