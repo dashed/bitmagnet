@@ -2,6 +2,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
+use crate::routing_tree::HashRoutingTree;
 use crate::{InfoHash, NodeId, NodeTable, RoutingNode, RoutingPutResult};
 
 pub const HASH_TABLE_CAPACITY: usize = 80;
@@ -82,7 +83,7 @@ pub struct KTableCore {
     nodes: NodeTable,
     /// Each hash with its peers, one for an address. It begins with the one that we haven't heard of
     /// for the longest, which is the first to go. One that announces itself again moves to the end.
-    hashes: bitmagnet_routing_tree::RoutingTree<Vec<KTableHashPeer>>,
+    hashes: HashRoutingTree<Vec<KTableHashPeer>>,
     reverse: HashMap<ReverseAddress, ReverseInfo>,
     max_peers: usize,
 }
@@ -98,11 +99,7 @@ impl KTableCore {
         Self {
             origin,
             nodes: NodeTable::new(origin),
-            hashes: bitmagnet_routing_tree::RoutingTree::new(
-                *origin.as_bytes(),
-                HASH_TABLE_CAPACITY,
-                true,
-            ),
+            hashes: HashRoutingTree::new(origin, HASH_TABLE_CAPACITY, true),
             reverse: HashMap::new(),
             max_peers,
         }
@@ -205,12 +202,7 @@ impl KTableCore {
     }
 
     pub(crate) fn hashes_by_id(&self) -> Vec<KTableHash> {
-        let mut hashes = self
-            .hashes
-            .all()
-            .into_iter()
-            .map(|(id, peers)| (InfoHash::from(id), peers))
-            .collect::<Vec<_>>();
+        let mut hashes = self.hashes.all();
         hashes.sort_unstable_by_key(|(id, _)| *id);
         hashes
             .into_iter()
@@ -219,8 +211,8 @@ impl KTableCore {
     }
 
     pub fn put_hash(&mut self, id: InfoHash, peers: &[KTableHashPeer]) -> RoutingPutResult {
-        let result = self.hashes.put(*id.as_bytes(), Vec::new());
-        let Some(there) = self.hashes.get_mut(*id.as_bytes()) else {
+        let result = self.hashes.put(id, Vec::new());
+        let Some(there) = self.hashes.get_mut(id) else {
             return result;
         };
         let told = peers.iter().map(|peer| KTableHashPeer {
@@ -252,9 +244,7 @@ impl KTableCore {
 
     #[must_use]
     pub fn hash(&self, id: InfoHash) -> Option<KTableHash> {
-        self.hashes
-            .get(*id.as_bytes())
-            .map(|peers| sorted_hash(id, peers))
+        self.hashes.get(id).map(|peers| sorted_hash(id, peers))
     }
 
     #[must_use]
@@ -545,7 +535,7 @@ mod tests {
                 let list = want.entry(hash).or_default();
                 let kept = core
                     .hashes
-                    .get(*info_hash(hash).as_bytes())
+                    .get(info_hash(hash))
                     .unwrap()
                     .iter()
                     .map(host_of);
@@ -559,11 +549,7 @@ mod tests {
 
                 let mut known: HashMap<u32, HashSet<InfoHash>> = HashMap::new();
                 for (hash, list) in &want {
-                    let peers = core
-                        .hashes
-                        .get(*info_hash(*hash).as_bytes())
-                        .unwrap()
-                        .iter();
+                    let peers = core.hashes.get(info_hash(*hash)).unwrap().iter();
                     let peers = peers.map(|peer| (host_of(peer), peer.addr.port()));
                     let peers: Vec<_> = peers.collect();
                     if peers != *list {

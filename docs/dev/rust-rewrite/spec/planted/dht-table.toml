@@ -109,12 +109,12 @@ caught_by = [
 name = "a hash that is refused becomes known at the addresses of its peers"
 file = "crates/bitmagnet-dht/src/ktable_core.rs"
 edits = [
-  { old = "        let Some(there) = self.hashes.get_mut(*id.as_bytes()) else {\n", new = """
+  { old = "        let Some(there) = self.hashes.get_mut(id) else {\n", new = """
         for peer in peers.iter().filter(|_| result == RoutingPutResult::Rejected) {
             let key = ReverseAddress::from_socket_addr(peer.addr);
             self.reverse.entry(key).or_default().hashes.insert(id);
         }
-        let Some(there) = self.hashes.get_mut(*id.as_bytes()) else {
+        let Some(there) = self.hashes.get_mut(id) else {
 """ },
 ]
 caught_by = [

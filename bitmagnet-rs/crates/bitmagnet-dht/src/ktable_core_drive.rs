@@ -163,7 +163,7 @@ impl Driver {
                     peers.truncate(1);
                 }
                 if self.bug == "newest-goes" {
-                    if let Some(peers) = self.core.hashes.get_mut(*id.as_bytes()) {
+                    if let Some(peers) = self.core.hashes.get_mut(id) {
                         peers.reverse();
                     }
                 }
@@ -191,7 +191,7 @@ impl Driver {
         let hashes: Vec<_> = hash_numbers()
             .filter_map(|(number, id)| {
                 // In the order in which they go. What `hash` returns is sorted.
-                let peers = core.hashes.get(*id.as_bytes())?;
+                let peers = core.hashes.get(id)?;
                 assert_eq!(core.hash(id)?.peers.len(), peers.len());
                 let peers: Vec<_> = peers.iter().map(|peer| place(peer.addr)).collect();
                 Some(json!([number, peers]))
