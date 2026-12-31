@@ -84,7 +84,7 @@ where
     S: AsyncRead + Unpin,
 {
     let assembly = assembly(metadata_size)?;
-    let complete = super::read_pieces(stream, peer, assembly, share, until).await?;
+    let complete = super::read_pieces(stream, peer, assembly, share, 0, until).await?;
     Ok(complete.join().bytes().to_vec())
 }
 

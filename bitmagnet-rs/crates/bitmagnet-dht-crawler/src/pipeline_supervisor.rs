@@ -450,6 +450,14 @@ impl DhtCrawlerPipelineObservabilityHandle {
         self.downstream.info_checks.counters()
     }
 
+    /// Encrypted second-try counter when `encrypted_second_try` is enabled.
+    pub fn second_tries(&self) -> Option<impl prometheus::core::Collector + 'static> {
+        self.downstream
+            .second_tries
+            .as_ref()
+            .map(crate::peer_wire_meta_info_requester::SecondTries::collector)
+    }
+
     /// Local metadata decisions, counted before the block request or the save handoff.
     pub fn metadata_policy(&self) -> [impl prometheus::core::Collector + 'static; 2] {
         self.downstream.request_meta_info.metadata_policy()

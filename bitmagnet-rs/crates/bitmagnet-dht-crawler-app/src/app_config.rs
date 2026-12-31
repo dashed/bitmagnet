@@ -245,6 +245,41 @@ mod tests {
     }
 
     #[test]
+    fn go_boolean_spellings_reach_encrypted_second_try_policy() {
+        let encrypted = |value: Option<&'static str>| {
+            let mut args = required_args().to_vec();
+            if let Some(value) = value {
+                args.extend(["--metainfo-requester-encrypted-second-try", value]);
+            }
+            match try_parse_without_ambient_env(args) {
+                Ok(config) => {
+                    let downstream = config.projection().unwrap().crawler.downstream;
+                    Some(downstream.metainfo_requester.encrypted_second_try)
+                }
+                Err(error) => {
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("--metainfo-requester-encrypted-second-try"),
+                        "{error}"
+                    );
+                    None
+                }
+            }
+        };
+        assert_eq!(encrypted(None), Some(false));
+        for value in ["true", "1", "TRUE", "TrUe"] {
+            assert_eq!(encrypted(Some(value)), Some(true), "second try {value:?}");
+        }
+        for value in ["false", "0", "FALSE", "FaLsE"] {
+            assert_eq!(encrypted(Some(value)), Some(false), "second try {value:?}");
+        }
+        for value in ["", " ", "yes", "on", "2"] {
+            assert_eq!(encrypted(Some(value)), None, "second try {value:?}");
+        }
+    }
+
+    #[test]
     fn the_minimum_age_of_a_scrape_can_be_zero() {
         let flag = "--dht-crawler-rescrape-threshold";
         for (value, expected) in [

@@ -19,6 +19,7 @@ fn each_share_uses_only_the_room_left_for_it() {
     let (held, has, size): (usize, usize, usize) = kani::any();
     kani::assume(has <= held && held <= all && has <= share);
     let id: u64 = kani::any();
+    let may_wait: bool = kani::any();
     let waiting: [Option<u64>; 2] = kani::any();
     let mut state = State {
         held,
@@ -37,12 +38,12 @@ fn each_share_uses_only_the_room_left_for_it() {
         Err(BudgetError::NeverFits)
     } else if fits {
         Ok(true)
-    } else if has > 0 && busy {
+    } else if !may_wait || (has > 0 && busy) {
         Err(BudgetError::NoRoom)
     } else {
         Ok(false)
     };
-    let answer = state.take(&limits, id, has, size);
+    let answer = state.take(&limits, id, has, size, may_wait);
     assert!(
         answer == expected,
         "a share gets exactly the room available to it"
@@ -73,7 +74,7 @@ fn each_share_uses_only_the_room_left_for_it() {
         state.waiting == remaining && state.held == charged,
         "ending a wait frees only that caller's place"
     );
-    let released = state.take(&limits, id, own, 0);
+    let released = state.take(&limits, id, own, 0, false);
     assert!(
         released == Ok(true) && state.held == others && state.waiting == remaining,
         "dropping a share returns all and only its bytes"
@@ -87,11 +88,16 @@ fn each_share_uses_only_the_room_left_for_it() {
     );
     kani::cover!(small < size && size < has && charged > growing && answer == Ok(true));
     kani::cover!(size == usize::MAX && answer == Err(BudgetError::NeverFits));
-    kani::cover!(has == 0 && busy && answer == Ok(false));
-    kani::cover!(has > 0 && kind == 0 && waiting[0].is_none() && answer == Ok(false));
-    kani::cover!(has > 0 && kind == 1 && waiting[1].is_none() && answer == Ok(false));
-    kani::cover!(has > 0 && waiting[kind] == Some(id) && answer == Ok(false));
-    kani::cover!(answer == Err(BudgetError::NoRoom) && remaining[1 - kind].is_some());
+    kani::cover!(may_wait && has == 0 && busy && answer == Ok(false));
+    kani::cover!(may_wait && has > 0 && kind == 0 && waiting[0].is_none() && answer == Ok(false));
+    kani::cover!(may_wait && has > 0 && kind == 1 && waiting[1].is_none() && answer == Ok(false));
+    kani::cover!(may_wait && has > 0 && waiting[kind] == Some(id) && answer == Ok(false));
+    kani::cover!(may_wait && answer == Err(BudgetError::NoRoom) && remaining[1 - kind].is_some());
+    kani::cover!(!may_wait && has == 0 && answer == Err(BudgetError::NoRoom));
+    kani::cover!(
+        !may_wait && has > 0 && waiting[kind].is_none() && answer == Err(BudgetError::NoRoom)
+    );
+    kani::cover!(!may_wait && fits && size > has && answer == Ok(true));
 }
 
 /// Two distinct shares starting from any valid allocation and interleaving grants, waits,
@@ -126,14 +132,16 @@ fn two_shares_never_exceed_the_limit_or_deadlock_waiting() {
         let id = ids[who];
         if kani::any() {
             let size: usize = kani::any();
+            let may_wait: bool = kani::any();
             let kind = usize::from(size > small);
             let other_waiting = state.waiting[kind] == Some(ids[1 - who]);
             let had = held[who];
-            match state.take(&limits, id, had, size) {
+            match state.take(&limits, id, had, size, may_wait) {
                 Ok(true) => {
                     held[who] = size;
                 }
                 Ok(false) => {
+                    assert!(may_wait, "a non-waiting take never waits");
                     assert!(
                         !(had > 0 && other_waiting),
                         "two holders of the same kind never wait together"
@@ -141,10 +149,12 @@ fn two_shares_never_exceed_the_limit_or_deadlock_waiting() {
                 }
                 Err(BudgetError::NoRoom) => {
                     assert!(
-                        had > 0 && other_waiting,
-                        "no-room only refuses a second waiting holder"
+                        !may_wait || (had > 0 && other_waiting),
+                        "no-room only refuses non-waiting growth or a second waiting holder"
                     );
-                    saw_deadlock_refusal = true;
+                    if may_wait {
+                        saw_deadlock_refusal = true;
+                    }
                 }
                 Err(BudgetError::NeverFits) => {
                     assert!(size > share, "never-fits only refuses above share limit");
@@ -170,7 +180,7 @@ fn two_shares_never_exceed_the_limit_or_deadlock_waiting() {
     for who in 0..2 {
         state.forget(ids[who]);
         assert!(
-            state.take(&limits, ids[who], held[who], 0) == Ok(true),
+            state.take(&limits, ids[who], held[who], 0, false) == Ok(true),
             "dropping a share always succeeds"
         );
     }

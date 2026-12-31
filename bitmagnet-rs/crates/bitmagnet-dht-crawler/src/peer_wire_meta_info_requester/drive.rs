@@ -172,6 +172,17 @@ impl DhtPeerWireMetaInfoRequester {
         let SocketAddr::V4(peer) = address else {
             panic!("{address} is not an IPv4 address");
         };
+        if drained.is_none() {
+            return self
+                .request_ipv4_with_connector_factory(info_hash, peer, move || async move {
+                    let passed = Door::new(Reach::Anybody).pass(address).unwrap();
+                    passed
+                        .connect()
+                        .await
+                        .map_err(|source| Error::Connect { peer, source })
+                })
+                .await;
+        }
         let mut socket = None;
         let connection = async {
             let passed = Door::new(Reach::Anybody).pass(address).unwrap();
@@ -233,6 +244,7 @@ pub(super) async fn request(
         DhtPeerWireMetaInfoRequesterConfig {
             connect_timeout: Duration::from_secs(60),
             request_timeout,
+            ..DhtPeerWireMetaInfoRequesterConfig::default()
         },
     );
     let hash_to_ask = InfoHash::from_slice(&hash).unwrap();

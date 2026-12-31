@@ -14,11 +14,12 @@ use bitmagnet_metadata_exchange::{
 };
 use bitmagnet_metadata_rules::{Reason, Unreadable};
 use bitmagnet_metainfo::{Admitted, CheckedInfo, ParseInfoError, ShortText};
-use prometheus::IntCounter;
+use prometheus::{IntCounter, IntCounterVec, Opts};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::{timeout, timeout_at, Instant};
 
 use crate::budget::{Budget, BudgetError, DhtHeldInfo, Share};
+use crate::mse::{self, MseError};
 use crate::request_meta_info::DhtMetaInfoFailure;
 use crate::DhtMetaInfoRequester;
 
@@ -73,17 +74,62 @@ fn metainfo_peer_id_from_random_bytes(mut bytes: [u8; 20]) -> NodeId {
     NodeId::from(bytes)
 }
 
-/// Requester time limits.
+/// Memory budget reserved for an MSE/PE encrypted second try before opening the connection.
+///
+/// Covers the bounded 4 KiB RC4 write buffer, RC4 cipher state, DH keys, handshake buffers,
+/// and padding discard scratch space.
+pub(crate) const ENCRYPTION_TAKES: usize = 32 * 1024;
+
+const RESULT_SUCCEEDED: &str = "succeeded";
+const RESULT_STOPPED: &str = "stopped";
+const RESULT_NO_ROOM_TO_BEGIN: &str = "no_room_to_begin";
+
+/// All Prometheus `result` label values for `bitmagnet_meta_info_requester_second_tries_total`,
+/// matching Go's `append(failureNames(encrypted), resultSucceeded)`.
+const SECOND_TRY_RESULTS: &[&str] = &[
+    RESULT_STOPPED,
+    "address",
+    RESULT_NO_ROOM_TO_BEGIN,
+    "no_room",
+    "too_large",
+    "no_extensions",
+    "other_hash",
+    "no_metadata",
+    "rejected",
+    "wrong_info",
+    "connect_timeout",
+    "connect_refused",
+    "connect_other",
+    "encryption_timeout",
+    "encryption_closed",
+    "encryption_other",
+    "handshake_timeout",
+    "handshake_closed",
+    "handshake_other",
+    "extensions_timeout",
+    "extensions_closed",
+    "extensions_other",
+    "pieces_timeout",
+    "pieces_closed",
+    "pieces_other",
+    "bad_info",
+    RESULT_SUCCEEDED,
+];
+
+/// Requester time limits and retry policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DhtPeerWireMetaInfoRequesterConfig {
     /// Maximum time spent establishing the IPv4 TCP connection.
     pub connect_timeout: Duration,
     /// Maximum request budget enforced at asynchronous yield points, including
-    /// connection setup and every peer-wire I/O wait.
+    /// connection setup and every peer-wire I/O wait (shared across both tries).
     ///
     /// Bounded synchronous work already executing in one poll is not
     /// preemptible by Tokio's timeout.
     pub request_timeout: Duration,
+    /// Whether a peer that closes the first connection before sending any byte
+    /// is asked once more over an MSE/PE encrypted connection.
+    pub encrypted_second_try: bool,
 }
 
 impl Default for DhtPeerWireMetaInfoRequesterConfig {
@@ -91,6 +137,7 @@ impl Default for DhtPeerWireMetaInfoRequesterConfig {
         Self {
             connect_timeout: DHT_PEER_WIRE_CONNECT_TIMEOUT,
             request_timeout: DHT_PEER_WIRE_REQUEST_TIMEOUT,
+            encrypted_second_try: false,
         }
     }
 }
@@ -176,6 +223,10 @@ pub(crate) enum DhtPeerWireMetaInfoRequesterError {
     MessageTooLong { length: usize },
     #[error("peer sends an extension message of {length} bytes")]
     ExtensionMessageTooLong { length: usize },
+    #[error("no room in memory budget to begin encrypted second try")]
+    NoRoomToBegin,
+    #[error("MSE/PE encryption handshake failed: {0}")]
+    Encryption(#[source] MseError),
     #[error("no memory for the metadata: {0}")]
     Budget(#[from] BudgetError),
     #[error("ut_metadata message is missing {field}")]
@@ -203,13 +254,14 @@ impl DhtPeerWireMetaInfoRequesterError {
     pub(crate) const fn reason(&self) -> Reason {
         match self {
             Self::Parse(error) => error.reason(),
-            Self::Budget(BudgetError::NoRoom) => Reason::NoRoom,
+            Self::NoRoomToBegin | Self::Budget(BudgetError::NoRoom) => Reason::NoRoom,
             // The bytes themselves always fit, so this is about what they become.
             Self::Budget(BudgetError::NeverFits) => Reason::Unreadable(Unreadable::TooLarge),
             Self::Refused(_)
             | Self::RequestTimeout { .. }
             | Self::ConnectTimeout { .. }
             | Self::Connect { .. }
+            | Self::Encryption(_)
             | Self::Io { .. }
             | Self::InvalidHandshakeProtocol
             | Self::ExtensionProtocolUnsupported
@@ -273,12 +325,193 @@ impl InfoChecks {
     }
 }
 
+/// Counts encrypted second tries after an unanswered plain connection, by how they ended.
+#[derive(Clone, Debug)]
+pub(crate) struct SecondTries(IntCounterVec);
+
+impl SecondTries {
+    pub(crate) fn new() -> Self {
+        let opts = Opts::new(
+            "bitmagnet_meta_info_requester_second_tries_total",
+            "Total number of encrypted connections after a peer had closed the first one without an answer, by how they ended. If one fails, error_total has the reason of the first.",
+        );
+        let counter = IntCounterVec::new(opts, &["result"]).expect("fixed counter name");
+        for &result in SECOND_TRY_RESULTS {
+            let _ = counter.with_label_values(&[result]);
+        }
+        Self(counter)
+    }
+
+    fn record(&self, result: &str) {
+        self.0.with_label_values(&[result]).inc();
+    }
+
+    pub(crate) fn collector(&self) -> IntCounterVec {
+        self.0.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn counts(&self) -> std::collections::BTreeMap<&'static str, u64> {
+        SECOND_TRY_RESULTS
+            .iter()
+            .filter_map(|&name| {
+                let count = self.0.with_label_values(&[name]).get();
+                (count > 0).then_some((name, count))
+            })
+            .collect()
+    }
+}
+
+struct SecondTryGuard<'a> {
+    counter: &'a SecondTries,
+    recorded: bool,
+}
+
+impl<'a> SecondTryGuard<'a> {
+    const fn new(counter: &'a SecondTries) -> Self {
+        Self {
+            counter,
+            recorded: false,
+        }
+    }
+
+    fn record(&mut self, result: &'static str) {
+        self.counter.record(result);
+        self.recorded = true;
+    }
+}
+
+impl Drop for SecondTryGuard<'_> {
+    fn drop(&mut self) {
+        if !self.recorded {
+            self.counter.record(RESULT_STOPPED);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttemptStep {
+    Connect,
+    Encryption,
+    Handshake,
+    Extensions,
+    Pieces,
+    Info,
+}
+
+impl AttemptStep {
+    const fn names(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Connect => ("connect_timeout", "connect_refused", "connect_other"),
+            Self::Encryption => (
+                "encryption_timeout",
+                "encryption_closed",
+                "encryption_other",
+            ),
+            Self::Handshake => ("handshake_timeout", "handshake_closed", "handshake_other"),
+            Self::Extensions => (
+                "extensions_timeout",
+                "extensions_closed",
+                "extensions_other",
+            ),
+            Self::Pieces => ("pieces_timeout", "pieces_closed", "pieces_other"),
+            Self::Info => ("bad_info", "bad_info", "bad_info"),
+        }
+    }
+}
+
+fn is_closed(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionAborted
+    )
+}
+
+fn is_timeout(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::TimedOut
+}
+
+fn second_try_failure_name(
+    step: AttemptStep,
+    error: &DhtPeerWireMetaInfoRequesterError,
+) -> &'static str {
+    let (timeout, closed, other) = step.names();
+    match error {
+        DhtPeerWireMetaInfoRequesterError::Refused(_) => "address",
+        DhtPeerWireMetaInfoRequesterError::NoRoomToBegin => RESULT_NO_ROOM_TO_BEGIN,
+        DhtPeerWireMetaInfoRequesterError::Budget(BudgetError::NoRoom) => "no_room",
+        DhtPeerWireMetaInfoRequesterError::Budget(BudgetError::NeverFits) => "too_large",
+        DhtPeerWireMetaInfoRequesterError::Parse(ParseInfoError::WrongHash) => "wrong_info",
+        DhtPeerWireMetaInfoRequesterError::Parse(err)
+            if matches!(err.reason(), Reason::Unreadable(Unreadable::TooLarge)) =>
+        {
+            "too_large"
+        }
+        DhtPeerWireMetaInfoRequesterError::Parse(_) => "bad_info",
+        DhtPeerWireMetaInfoRequesterError::ExtensionProtocolUnsupported => "no_extensions",
+        DhtPeerWireMetaInfoRequesterError::InfoHashMismatch => "other_hash",
+        DhtPeerWireMetaInfoRequesterError::MissingExtensionHandshakeField { .. }
+        | DhtPeerWireMetaInfoRequesterError::InvalidMetadataSize(_)
+        | DhtPeerWireMetaInfoRequesterError::InvalidRemoteUtMetadataId(_) => "no_metadata",
+        DhtPeerWireMetaInfoRequesterError::MetadataRejected { .. } => "rejected",
+        DhtPeerWireMetaInfoRequesterError::ConnectTimeout { .. } => "connect_timeout",
+        DhtPeerWireMetaInfoRequesterError::RequestTimeout { .. } => timeout,
+        DhtPeerWireMetaInfoRequesterError::Connect { source, .. } => {
+            if is_timeout(source) {
+                "connect_timeout"
+            } else if is_closed(source) {
+                "connect_refused"
+            } else {
+                "connect_other"
+            }
+        }
+        DhtPeerWireMetaInfoRequesterError::Encryption(MseError::Io(source)) => {
+            if is_timeout(source) {
+                "encryption_timeout"
+            } else if is_closed(source) {
+                "encryption_closed"
+            } else {
+                "encryption_other"
+            }
+        }
+        DhtPeerWireMetaInfoRequesterError::Encryption(_) => "encryption_other",
+        DhtPeerWireMetaInfoRequesterError::Io { source, .. } => {
+            if is_timeout(source) {
+                timeout
+            } else if is_closed(source) {
+                closed
+            } else {
+                other
+            }
+        }
+        DhtPeerWireMetaInfoRequesterError::InvalidHandshakeProtocol
+        | DhtPeerWireMetaInfoRequesterError::FirstExtensionMessageNotHandshake { .. }
+        | DhtPeerWireMetaInfoRequesterError::Bencode(_)
+        | DhtPeerWireMetaInfoRequesterError::ProtocolBencode(_)
+        | DhtPeerWireMetaInfoRequesterError::InvalidIntegerType { .. }
+        | DhtPeerWireMetaInfoRequesterError::InvalidIntegerValue { .. }
+        | DhtPeerWireMetaInfoRequesterError::MessageTooLong { .. }
+        | DhtPeerWireMetaInfoRequesterError::ExtensionMessageTooLong { .. }
+        | DhtPeerWireMetaInfoRequesterError::MissingMetadataMessageField { .. }
+        | DhtPeerWireMetaInfoRequesterError::InvalidPieceIndex { .. }
+        | DhtPeerWireMetaInfoRequesterError::DuplicatePiece { .. }
+        | DhtPeerWireMetaInfoRequesterError::InvalidPieceLength { .. }
+        | DhtPeerWireMetaInfoRequesterError::MetadataTotalSizeMismatch { .. } => other,
+    }
+}
+
 /// Concrete IPv4 peer-wire implementation of [`DhtMetaInfoRequester`].
 ///
 /// What a peer sends counts against the budget as it arrives.
-/// The injected peer ID is stable for the lifetime of this value. Each call is
-/// attempted once, configures `TCP_NODELAY` and zero linger, and verifies the
-/// exact raw info dictionary against the requested 20-byte identity.
+/// The injected peer ID is stable for the lifetime of this value. Each call
+/// configures `TCP_NODELAY` and zero linger, and verifies the exact raw info
+/// dictionary against the requested 20-byte identity. When
+/// `encrypted_second_try` is enabled, an unanswered plain connection is retried
+/// once over MSE/PE within the same request timeout.
 #[derive(Clone, Debug)]
 pub(crate) struct DhtPeerWireMetaInfoRequester {
     peer_id: NodeId,
@@ -286,6 +519,7 @@ pub(crate) struct DhtPeerWireMetaInfoRequester {
     config: DhtPeerWireMetaInfoRequesterConfig,
     door: Door,
     pub(crate) checks: InfoChecks,
+    pub(crate) second_tries: Option<SecondTries>,
 }
 
 impl DhtPeerWireMetaInfoRequester {
@@ -295,12 +529,14 @@ impl DhtPeerWireMetaInfoRequester {
         budget: Budget,
         config: DhtPeerWireMetaInfoRequesterConfig,
     ) -> Self {
+        let second_tries = config.encrypted_second_try.then(SecondTries::new);
         Self {
             peer_id,
             budget,
             config,
             door: Door::default(),
             checks: InfoChecks::default(),
+            second_tries,
         }
     }
 
@@ -308,6 +544,7 @@ impl DhtPeerWireMetaInfoRequester {
         &self.door
     }
 
+    #[cfg(test)]
     async fn request_ipv4_with_connector<C, S>(
         &self,
         info_hash: InfoHash,
@@ -318,32 +555,195 @@ impl DhtPeerWireMetaInfoRequester {
         C: Future<Output = Result<S, DhtPeerWireMetaInfoRequesterError>>,
         S: AsyncRead + AsyncWrite + Unpin,
     {
+        let mut connector = Some(connector);
+        self.request_ipv4_with_connector_factory(info_hash, peer, move || {
+            let connector = connector.take();
+            async move {
+                match connector {
+                    Some(fut) => fut.await,
+                    None => Err(DhtPeerWireMetaInfoRequesterError::Connect {
+                        peer,
+                        source: io::Error::from(io::ErrorKind::ConnectionRefused),
+                    }),
+                }
+            }
+        })
+        .await
+    }
+
+    async fn request_ipv4_with_connector_factory<F, C, S>(
+        &self,
+        info_hash: InfoHash,
+        peer: SocketAddrV4,
+        mut make_connector: F,
+    ) -> Result<DhtHeldInfo, DhtPeerWireMetaInfoRequesterError>
+    where
+        F: FnMut() -> C,
+        C: Future<Output = Result<S, DhtPeerWireMetaInfoRequesterError>>,
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
         let until = Instant::now() + self.config.request_timeout;
-        timeout_at(until, async {
+
+        let first = timeout_at(
+            until,
+            self.try_plain(info_hash, peer, make_connector(), until),
+        )
+        .await;
+        let (first_err, unanswered) = match first {
+            Ok(Ok(info)) => return Ok(info),
+            Ok(Err((err, unanswered))) => (err, unanswered),
+            Err(_) => {
+                return Err(DhtPeerWireMetaInfoRequesterError::RequestTimeout {
+                    peer,
+                    timeout: self.config.request_timeout,
+                });
+            }
+        };
+
+        if let Some(second_tries) = &self.second_tries {
+            if unanswered && Instant::now() < until {
+                let mut guard = SecondTryGuard::new(second_tries);
+                let mut step = AttemptStep::Connect;
+                let second = timeout_at(
+                    until,
+                    self.try_encrypted(info_hash, peer, make_connector, until, &mut step),
+                )
+                .await;
+                match second {
+                    Ok(Ok(info)) => {
+                        guard.record(RESULT_SUCCEEDED);
+                        return Ok(info);
+                    }
+                    Ok(Err(err)) => {
+                        guard.record(second_try_failure_name(step, &err));
+                    }
+                    Err(_) => {
+                        guard.record(step.names().0);
+                    }
+                }
+            }
+        }
+
+        Err(first_err)
+    }
+
+    async fn try_plain<C, S>(
+        &self,
+        info_hash: InfoHash,
+        peer: SocketAddrV4,
+        connector: C,
+        until: Instant,
+    ) -> Result<DhtHeldInfo, (DhtPeerWireMetaInfoRequesterError, bool)>
+    where
+        C: Future<Output = Result<S, DhtPeerWireMetaInfoRequesterError>>,
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let mut share = self.budget.share();
+        let metadata = {
             let mut stream = timeout(self.config.connect_timeout, connector)
+                .await
+                .map_err(|_| {
+                    (
+                        DhtPeerWireMetaInfoRequesterError::ConnectTimeout {
+                            peer,
+                            timeout: self.config.connect_timeout,
+                        },
+                        false,
+                    )
+                })?
+                .map_err(|err| (err, false))?;
+
+            let asked = Asked::new(*info_hash.as_bytes());
+            let (greeted, _) = say_hello_tracked(&mut stream, peer, asked, self.peer_id).await?;
+            let (assembly, remote_ut_metadata_id) = hear_offer(&mut stream, peer, greeted)
+                .await
+                .map_err(|err| (err, false))?;
+            ask_for_pieces(&mut stream, peer, assembly.count(), remote_ut_metadata_id)
+                .await
+                .map_err(|err| (err, false))?;
+            read_pieces(&mut stream, peer, assembly, &mut share, 0, until)
+                .await
+                .map_err(|err| (err, false))?
+                .join()
+        };
+        let info = check_and_admit(metadata, &self.checks, &mut share, until)
+            .await
+            .map_err(|err| (err, false))?;
+        Ok(DhtHeldInfo::new(info, share))
+    }
+
+    async fn try_encrypted<F, C, S>(
+        &self,
+        info_hash: InfoHash,
+        peer: SocketAddrV4,
+        mut make_connector: F,
+        until: Instant,
+        step: &mut AttemptStep,
+    ) -> Result<DhtHeldInfo, DhtPeerWireMetaInfoRequesterError>
+    where
+        F: FnMut() -> C,
+        C: Future<Output = Result<S, DhtPeerWireMetaInfoRequesterError>>,
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let mut share = self.budget.share();
+        if let Err(err) = share.try_resize(ENCRYPTION_TAKES) {
+            return Err(match err {
+                BudgetError::NoRoom => DhtPeerWireMetaInfoRequesterError::NoRoomToBegin,
+                BudgetError::NeverFits => DhtPeerWireMetaInfoRequesterError::Budget(err),
+            });
+        }
+
+        *step = AttemptStep::Connect;
+        let metadata = {
+            let stream = timeout(self.config.connect_timeout, make_connector())
                 .await
                 .map_err(|_| DhtPeerWireMetaInfoRequesterError::ConnectTimeout {
                     peer,
                     timeout: self.config.connect_timeout,
                 })??;
-            let mut share = self.budget.share();
-            let info = request_over_stream(
-                &mut stream,
+
+            *step = AttemptStep::Encryption;
+            let asked = Asked::new(*info_hash.as_bytes());
+            let hello = asked.hello(self.peer_id.as_bytes());
+            let mut mse_stream = mse::initiate(stream, *info_hash.as_bytes(), &hello)
+                .await
+                .map_err(DhtPeerWireMetaInfoRequesterError::Encryption)?;
+
+            *step = AttemptStep::Handshake;
+            let response = read_handshake_bytes(&mut mse_stream, peer)
+                .await
+                .map_err(|(err, _)| err)?;
+            let greeted = asked.answered(&response)?;
+
+            *step = AttemptStep::Extensions;
+            let (assembly, remote_ut_metadata_id) =
+                hear_offer(&mut mse_stream, peer, greeted).await?;
+
+            *step = AttemptStep::Pieces;
+            ask_for_pieces(
+                &mut mse_stream,
                 peer,
-                info_hash,
-                self.peer_id,
-                &self.checks,
-                &mut share,
-                until,
+                assembly.count(),
+                remote_ut_metadata_id,
             )
             .await?;
-            Ok(DhtHeldInfo::new(info, share))
-        })
-        .await
-        .map_err(|_| DhtPeerWireMetaInfoRequesterError::RequestTimeout {
-            peer,
-            timeout: self.config.request_timeout,
-        })?
+            read_pieces(
+                &mut mse_stream,
+                peer,
+                assembly,
+                &mut share,
+                ENCRYPTION_TAKES,
+                until,
+            )
+            .await?
+            .join()
+        };
+        // The encrypted stream is closed and dropped; release the 32 KiB charge before parsing.
+        let _ = share.try_resize(2 * metadata.bytes().len());
+
+        *step = AttemptStep::Info;
+        let info = check_and_admit(metadata, &self.checks, &mut share, until).await?;
+        Ok(DhtHeldInfo::new(info, share))
     }
 }
 
@@ -360,20 +760,53 @@ impl DhtMetaInfoRequester for DhtPeerWireMetaInfoRequester {
         peer: SocketAddr,
     ) -> Result<DhtHeldInfo, DhtMetaInfoFailure> {
         let answer = async {
-            let to = self.door.pass(peer)?;
-            let peer = to.addr();
-            let opened = to.connect();
-            let connection = async {
-                let opened = opened.await;
-                opened.map_err(|source| DhtPeerWireMetaInfoRequesterError::Connect { peer, source })
-            };
-            self.request_ipv4_with_connector(info_hash, peer, connection)
-                .await
+            let first = self.door.pass(peer)?;
+            let peer_v4 = first.addr();
+            let mut first = Some(first);
+            let door = self.door.clone();
+            self.request_ipv4_with_connector_factory(info_hash, peer_v4, move || {
+                let first = first.take();
+                let door = door.clone();
+                async move {
+                    let to = match first {
+                        Some(passed) => passed,
+                        None => door.pass(peer)?,
+                    };
+                    to.connect().await.map_err(|source| {
+                        DhtPeerWireMetaInfoRequesterError::Connect {
+                            peer: peer_v4,
+                            source,
+                        }
+                    })
+                }
+            })
+            .await
         };
         answer.await.map_err(DhtMetaInfoFailure::from)
     }
 }
 
+async fn check_and_admit(
+    metadata: bitmagnet_metadata_exchange::Metadata,
+    checks: &InfoChecks,
+    share: &mut Share,
+    until: Instant,
+) -> Result<Admitted, DhtPeerWireMetaInfoRequesterError> {
+    // CheckedInfo first verifies the bytes, then checks the dictionary and estimates its cost.
+    let checked = CheckedInfo::new(metadata.hash(), metadata.bytes());
+    if matches!(checked, Err(ParseInfoError::WrongHash)) {
+        checks.mismatched.inc();
+    } else {
+        checks.matched.inc();
+    }
+    let checked = checked.map_err(DhtPeerWireMetaInfoRequesterError::Parse)?;
+    share.resize(checked.cost(), until).await?;
+    checked
+        .admit()
+        .map_err(DhtPeerWireMetaInfoRequesterError::Parse)
+}
+
+#[cfg(test)]
 async fn request_over_stream<S>(
     stream: &mut S,
     peer: SocketAddrV4,
@@ -390,21 +823,10 @@ where
     let (greeted, _) = say_hello(stream, peer, asked, peer_id).await?;
     let (assembly, remote_ut_metadata_id) = hear_offer(stream, peer, greeted).await?;
     ask_for_pieces(stream, peer, assembly.count(), remote_ut_metadata_id).await?;
-    let metadata = read_pieces(stream, peer, assembly, share, until)
+    let metadata = read_pieces(stream, peer, assembly, share, 0, until)
         .await?
         .join();
-    // CheckedInfo first verifies the bytes, then checks the dictionary and estimates its cost.
-    let checked = CheckedInfo::new(metadata.hash(), metadata.bytes());
-    if matches!(checked, Err(ParseInfoError::WrongHash)) {
-        checks.mismatched.inc();
-    } else {
-        checks.matched.inc();
-    }
-    let checked = checked.map_err(DhtPeerWireMetaInfoRequesterError::Parse)?;
-    share.resize(checked.cost(), until).await?;
-    checked
-        .admit()
-        .map_err(DhtPeerWireMetaInfoRequesterError::Parse)
+    check_and_admit(metadata, checks, share, until).await
 }
 
 impl From<Refused> for DhtPeerWireMetaInfoRequesterError {
@@ -445,6 +867,44 @@ impl From<Refused> for DhtPeerWireMetaInfoRequesterError {
 }
 
 /// Says hello, and takes the hello of the peer, which has its ID.
+///
+/// The returned `bool` in the `Err` tuple is `true` iff the connection closed/reset
+/// before a single byte of the peer's handshake was received (eligible for an
+/// encrypted second try).
+async fn say_hello_tracked<S>(
+    stream: &mut S,
+    peer: SocketAddrV4,
+    asked: Asked,
+    peer_id: NodeId,
+) -> Result<(Greeted, [u8; 20]), (DhtPeerWireMetaInfoRequesterError, bool)>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    stream
+        .write_all(&asked.hello(peer_id.as_bytes()))
+        .await
+        .map_err(|source| {
+            let unanswered = is_closed(&source);
+            (
+                DhtPeerWireMetaInfoRequesterError::Io {
+                    peer,
+                    stage: DhtPeerWireMetaInfoRequesterStage::BitTorrentHandshakeWrite,
+                    source,
+                },
+                unanswered,
+            )
+        })?;
+    let response = read_handshake_bytes(stream, peer).await?;
+    let greeted = asked
+        .answered(&response)
+        .map_err(|err| (err.into(), false))?;
+    let id = response[48..]
+        .try_into()
+        .expect("handshake peer ID slice is always 20 bytes");
+    Ok((greeted, id))
+}
+
+#[cfg(test)]
 async fn say_hello<S>(
     stream: &mut S,
     peer: SocketAddrV4,
@@ -454,27 +914,49 @@ async fn say_hello<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    stream
-        .write_all(&asked.hello(peer_id.as_bytes()))
+    say_hello_tracked(stream, peer, asked, peer_id)
         .await
-        .map_err(|source| DhtPeerWireMetaInfoRequesterError::Io {
-            peer,
-            stage: DhtPeerWireMetaInfoRequesterStage::BitTorrentHandshakeWrite,
-            source,
-        })?;
+        .map_err(|(err, _)| err)
+}
+
+async fn read_handshake_bytes<S>(
+    stream: &mut S,
+    peer: SocketAddrV4,
+) -> Result<[u8; HANDSHAKE_SIZE], (DhtPeerWireMetaInfoRequesterError, bool)>
+where
+    S: AsyncRead + Unpin,
+{
     let mut response = [0_u8; HANDSHAKE_SIZE];
-    stream.read_exact(&mut response).await.map_err(|source| {
-        DhtPeerWireMetaInfoRequesterError::Io {
-            peer,
-            stage: DhtPeerWireMetaInfoRequesterStage::BitTorrentHandshakeRead,
-            source,
+    let mut read = 0;
+    while read < HANDSHAKE_SIZE {
+        match stream.read(&mut response[read..]).await {
+            Ok(0) => {
+                let source = io::Error::from(io::ErrorKind::UnexpectedEof);
+                let unanswered = read == 0;
+                return Err((
+                    DhtPeerWireMetaInfoRequesterError::Io {
+                        peer,
+                        stage: DhtPeerWireMetaInfoRequesterStage::BitTorrentHandshakeRead,
+                        source,
+                    },
+                    unanswered,
+                ));
+            }
+            Ok(n) => read += n,
+            Err(source) => {
+                let unanswered = read == 0 && is_closed(&source);
+                return Err((
+                    DhtPeerWireMetaInfoRequesterError::Io {
+                        peer,
+                        stage: DhtPeerWireMetaInfoRequesterStage::BitTorrentHandshakeRead,
+                        source,
+                    },
+                    unanswered,
+                ));
+            }
         }
-    })?;
-    let greeted = asked.answered(&response)?;
-    let id = response[48..]
-        .try_into()
-        .expect("handshake peer ID slice is always 20 bytes");
-    Ok((greeted, id))
+    }
+    Ok(response)
 }
 
 /// Says that we want metadata, and hears how large it is and how to ask for it.
@@ -656,6 +1138,7 @@ async fn read_pieces<S>(
     peer: SocketAddrV4,
     mut assembly: Assembly,
     share: &mut Share,
+    base_charge: usize,
     until: Instant,
 ) -> Result<Complete, DhtPeerWireMetaInfoRequesterError>
 where
@@ -671,7 +1154,7 @@ where
         if header.kind == PIECE {
             received += payload.len();
             // Twice, because the pieces are put together in the end.
-            share.resize(2 * received, until).await?;
+            share.resize(base_charge + 2 * received, until).await?;
         }
         assembly = match assembly.take(header, payload)? {
             Next::More(assembly) => assembly,
@@ -1516,6 +1999,7 @@ mod tests {
             DhtPeerWireMetaInfoRequesterConfig {
                 connect_timeout: Duration::from_secs(2),
                 request_timeout: Duration::from_secs(5),
+                ..DhtPeerWireMetaInfoRequesterConfig::default()
             },
         );
         let task = tokio::spawn(async move {
@@ -1541,6 +2025,7 @@ mod tests {
             DhtPeerWireMetaInfoRequesterConfig {
                 connect_timeout: Duration::from_secs(5),
                 request_timeout: Duration::from_secs(2),
+                ..DhtPeerWireMetaInfoRequesterConfig::default()
             },
         );
         let task = tokio::spawn(async move {
@@ -1600,5 +2085,602 @@ mod tests {
         let future = requester.request(id(0), SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 1));
         fn assert_send<T: Send>(_: &T) {}
         assert_send(&future);
+    }
+
+    fn valid_single_piece_info() -> (InfoHash, Vec<u8>) {
+        let mut raw =
+            b"d6:lengthi131072e4:name9:some name12:piece lengthi16384e6:pieces20:".to_vec();
+        raw.extend_from_slice(&[0x55; 20]);
+        raw.push(b'e');
+        let hash = InfoHash::from_slice(&Sha1::digest(&raw)).expect("SHA-1 width");
+        (hash, raw)
+    }
+
+    /// Duplex peer that writes `payload`, shuts down its write half (EOF), and drains reads
+    /// so the client's handshake write succeeds before hitting EOF on read.
+    fn half_closed_peer(payload: Vec<u8>) -> DuplexStream {
+        let (client, server) = tokio::io::duplex(payload.len().max(256) + 256);
+        tokio::spawn(async move {
+            let (mut sr, mut sw) = tokio::io::split(server);
+            if !payload.is_empty() {
+                let _ = sw.write_all(&payload).await;
+            }
+            let _ = sw.shutdown().await;
+            let _ = tokio::io::copy(&mut sr, &mut tokio::io::sink()).await;
+        });
+        client
+    }
+
+    fn fill_budget_leaving(budget: &Budget, free: usize) -> Vec<Share> {
+        let mut shares = Vec::new();
+        let small = HELD_LIMIT / 128;
+        while HELD_LIMIT - free > budget.stats().held {
+            let left = HELD_LIMIT - free - budget.stats().held;
+            let mut share = budget.share();
+            share.try_resize(left.min(small)).expect("room to fill");
+            shares.push(share);
+        }
+        assert_eq!(budget.stats().held, HELD_LIMIT - free);
+        shares
+    }
+
+    fn requester_with_second_try(
+        budget: Budget,
+        request_timeout: Duration,
+    ) -> DhtPeerWireMetaInfoRequester {
+        DhtPeerWireMetaInfoRequester::with_config(
+            peer_id(0x20),
+            budget,
+            DhtPeerWireMetaInfoRequesterConfig {
+                connect_timeout: Duration::from_secs(5),
+                request_timeout,
+                encrypted_second_try: true,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn encrypted_second_try_succeeds_for_plaintext_and_rc4_and_releases_encryption_budget() {
+        let (info_hash, raw_info) = valid_single_piece_info();
+
+        for (method, pad_b, pad_d) in [
+            (mse::CRYPTO_PLAINTEXT, 73, 129),
+            (mse::CRYPTO_RC4, 211, 513),
+        ] {
+            let budget = Budget::new(HELD_LIMIT);
+            let requester = requester_with_second_try(budget.clone(), Duration::from_secs(10));
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let addr = listener.local_addr().unwrap();
+            let raw = raw_info.clone();
+
+            let first_closed = Arc::new(AtomicBool::new(false));
+            let first_closed_server = Arc::clone(&first_closed);
+
+            let server = tokio::spawn(async move {
+                // Attempt 1: accept and close without sending a single byte.
+                let (mut stream1, _) = listener.accept().await.unwrap();
+                let mut buf = [0_u8; HANDSHAKE_SIZE];
+                let _ = stream1.read_exact(&mut buf).await;
+                drop(stream1);
+                first_closed_server.store(true, Ordering::SeqCst);
+
+                // Attempt 2: accept MSE/PE handshake and deliver metadata.
+                let (stream2, _) = listener.accept().await.unwrap();
+                assert!(
+                    first_closed_server.load(Ordering::SeqCst),
+                    "first connection must be closed before second is opened"
+                );
+                let (mut mse_stream, ia) =
+                    mse::test_support::accept(stream2, *info_hash.as_bytes(), method, pad_b, pad_d)
+                        .await
+                        .expect("MSE accept");
+                assert_eq!(ia, handshake_request(info_hash, peer_id(0x20)));
+
+                mse_stream
+                    .write_all(&handshake_request(info_hash, peer_id(0x40)))
+                    .await
+                    .unwrap();
+                let mut ext_req = vec![0_u8; EXTENSION_HANDSHAKE_REQUEST.len()];
+                mse_stream.read_exact(&mut ext_req).await.unwrap();
+                assert_eq!(ext_req, EXTENSION_HANDSHAKE_REQUEST);
+
+                let ext_body = format!("d1:md11:ut_metadatai7ee13:metadata_sizei{}ee", raw.len());
+                let mut ext_msg = vec![EXTENDED_MESSAGE_ID, EXTENSION_HANDSHAKE_ID];
+                ext_msg.extend_from_slice(ext_body.as_bytes());
+                mse_stream.write_all(&frame(&ext_msg)).await.unwrap();
+
+                let mut len = [0_u8; 4];
+                mse_stream.read_exact(&mut len).await.unwrap();
+                let mut req = vec![0_u8; u32::from_be_bytes(len) as usize];
+                mse_stream.read_exact(&mut req).await.unwrap();
+                assert_eq!(req[0], EXTENDED_MESSAGE_ID);
+                assert_eq!(req[1], 7);
+
+                mse_stream
+                    .write_all(&metadata_frame(DHT_PEER_WIRE_LOCAL_UT_METADATA_ID, 0, &raw))
+                    .await
+                    .unwrap();
+                mse_stream.flush().await.unwrap();
+            });
+
+            let held = requester
+                .request_anybody(info_hash, addr)
+                .await
+                .expect("encrypted second try delivers metadata");
+            assert_eq!(held.info_hash_v1(), Some(*info_hash.as_bytes()));
+            assert_eq!(held.info().name(), b"some name");
+            assert_eq!(
+                requester.second_tries.as_ref().unwrap().counts(),
+                std::collections::BTreeMap::from([("succeeded", 1)])
+            );
+
+            // Final held memory matches a plain request (the 32 KiB charge was dropped before parsing).
+            let encrypted_held = budget.stats().held;
+            drop(held);
+            assert_eq!(budget.stats().held, 0);
+
+            let (plain_client, _plain_peer) = peer_with(info_hash, &raw_info).await;
+            let plain_held = requester
+                .request_ipv4_with_connector(info_hash, test_peer(), async { Ok(plain_client) })
+                .await
+                .expect("plain request");
+            assert_eq!(budget.stats().held, encrypted_held);
+            drop(plain_held);
+            assert_eq!(budget.stats().held, 0);
+
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn encrypted_second_try_off_by_default_and_never_retries() {
+        let requester = DhtPeerWireMetaInfoRequester::new(peer_id(0x20));
+        assert!(!requester.config().encrypted_second_try);
+        assert!(requester.second_tries.is_none());
+
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_cb = Arc::clone(&attempts);
+        let err = requester
+            .request_ipv4_with_connector_factory(id(0), test_peer(), move || {
+                attempts_cb.fetch_add(1, Ordering::SeqCst);
+                async { Ok(half_closed_peer(Vec::new())) }
+            })
+            .await
+            .expect_err("unanswered close fails when second try is off");
+        assert!(matches!(
+            err,
+            DhtPeerWireMetaInfoRequesterError::Io {
+                stage: DhtPeerWireMetaInfoRequesterStage::BitTorrentHandshakeRead,
+                ..
+            }
+        ));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn encrypted_second_try_does_not_retry_after_partial_byte_or_later_eof() {
+        let (info_hash, _) = valid_single_piece_info();
+
+        // 1 byte, 40 bytes, or full handshake followed by EOF before extension handshake.
+        let full_hello = handshake_request(info_hash, peer_id(0x40)).to_vec();
+        let cases: [(&str, Vec<u8>); 3] = [
+            ("one byte", vec![0x13]),
+            ("partial handshake", full_hello[..40].to_vec()),
+            ("after full handshake", full_hello),
+        ];
+
+        for (label, bytes) in cases {
+            let budget = Budget::new(HELD_LIMIT);
+            let requester = requester_with_second_try(budget.clone(), Duration::from_secs(5));
+            let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let attempts_cb = Arc::clone(&attempts);
+
+            let err = requester
+                .request_ipv4_with_connector_factory(info_hash, test_peer(), move || {
+                    attempts_cb.fetch_add(1, Ordering::SeqCst);
+                    let payload = bytes.clone();
+                    async move { Ok(half_closed_peer(payload)) }
+                })
+                .await
+                .expect_err(label);
+            assert!(
+                matches!(err, DhtPeerWireMetaInfoRequesterError::Io { .. }),
+                "{label}: {err}"
+            );
+            assert_eq!(attempts.load(Ordering::SeqCst), 1, "{label}");
+            assert!(
+                requester.second_tries.as_ref().unwrap().counts().is_empty(),
+                "{label}"
+            );
+            assert_eq!(budget.stats().held, 0, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn encrypted_second_try_retries_on_write_broken_pipe_and_never_opens_a_third() {
+        struct BrokenPipeWriter;
+
+        impl AsyncRead for BrokenPipeWriter {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncWrite for BrokenPipeWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let budget = Budget::new(HELD_LIMIT);
+        let requester = requester_with_second_try(budget.clone(), Duration::from_secs(5));
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_cb = Arc::clone(&attempts);
+
+        let err = requester
+            .request_ipv4_with_connector_factory(id(0), test_peer(), move || {
+                attempts_cb.fetch_add(1, Ordering::SeqCst);
+                async { Ok(BrokenPipeWriter) }
+            })
+            .await
+            .expect_err("both attempts fail");
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        // Attempt 1's error is returned.
+        assert!(matches!(
+            err,
+            DhtPeerWireMetaInfoRequesterError::Io {
+                stage: DhtPeerWireMetaInfoRequesterStage::BitTorrentHandshakeWrite,
+                ..
+            }
+        ));
+        assert_eq!(
+            requester.second_tries.as_ref().unwrap().counts(),
+            std::collections::BTreeMap::from([("encryption_closed", 1)])
+        );
+        assert_eq!(budget.stats().held, 0);
+    }
+
+    #[tokio::test]
+    async fn encrypted_second_try_failures_return_first_error_and_record_second_result() {
+        let (info_hash, _) = valid_single_piece_info();
+
+        enum PeerBehavior {
+            Closes,
+            Garbage,
+            InvalidMethod(u32),
+            MaxPadDThenClose,
+        }
+
+        for (label, behavior, want_label) in [
+            (
+                "closes immediately",
+                PeerBehavior::Closes,
+                "encryption_closed",
+            ),
+            (
+                "garbage without VC",
+                PeerBehavior::Garbage,
+                "encryption_other",
+            ),
+            (
+                "unsupported method 4",
+                PeerBehavior::InvalidMethod(4),
+                "encryption_other",
+            ),
+            (
+                "two methods 3",
+                PeerBehavior::InvalidMethod(3),
+                "encryption_other",
+            ),
+            (
+                "max PadD then closes",
+                PeerBehavior::MaxPadDThenClose,
+                "handshake_closed",
+            ),
+        ] {
+            let budget = Budget::new(HELD_LIMIT);
+            let requester = requester_with_second_try(budget.clone(), Duration::from_secs(10));
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server = tokio::spawn(async move {
+                // Attempt 1: unanswered close.
+                let (stream1, _) = listener.accept().await.unwrap();
+                drop(stream1);
+
+                // Attempt 2: execute test behavior.
+                let (stream2, _) = listener.accept().await.unwrap();
+                match behavior {
+                    PeerBehavior::Closes => {}
+                    PeerBehavior::Garbage => {
+                        let (mut sr, mut sw) = stream2.into_split();
+                        let mut ya = [0_u8; 96];
+                        let _ = sr.read_exact(&mut ya).await;
+                        let _ = sw.write_all(&vec![0_u8; 96 + 520]).await;
+                        let _ = sw.shutdown().await;
+                        let _ = tokio::io::copy(&mut sr, &mut tokio::io::sink()).await;
+                    }
+                    PeerBehavior::InvalidMethod(method) => {
+                        let _ = mse::test_support::accept(
+                            stream2,
+                            *info_hash.as_bytes(),
+                            method,
+                            13,
+                            0,
+                        )
+                        .await;
+                    }
+                    PeerBehavior::MaxPadDThenClose => {
+                        let _ = mse::test_support::accept(
+                            stream2,
+                            *info_hash.as_bytes(),
+                            mse::CRYPTO_RC4,
+                            19,
+                            u16::MAX as usize,
+                        )
+                        .await;
+                    }
+                }
+            });
+
+            let err = requester
+                .request_anybody(info_hash, addr)
+                .await
+                .expect_err(label);
+            // Attempt 1's handshake read/write closed error is preserved.
+            assert!(
+                err.cause::<DhtPeerWireMetaInfoRequesterError>()
+                    .is_some_and(|e| matches!(
+                        e,
+                        DhtPeerWireMetaInfoRequesterError::Io {
+                            stage: DhtPeerWireMetaInfoRequesterStage::BitTorrentHandshakeRead
+                                | DhtPeerWireMetaInfoRequesterStage::BitTorrentHandshakeWrite,
+                            ..
+                        }
+                    )),
+                "{label}: {err}"
+            );
+            assert_eq!(
+                requester.second_tries.as_ref().unwrap().counts(),
+                std::collections::BTreeMap::from([(want_label, 1)]),
+                "{label}"
+            );
+            assert_eq!(budget.stats().held, 0, "{label}");
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn encrypted_second_try_budget_exhaustion_fails_immediately_with_no_room_to_begin() {
+        for (free, want_attempts, want_label) in [
+            (ENCRYPTION_TAKES - 1, 1, "no_room_to_begin"),
+            (ENCRYPTION_TAKES, 2, "encryption_closed"),
+        ] {
+            let budget = Budget::new(HELD_LIMIT);
+            let others = fill_budget_leaving(&budget, free);
+            let requester = requester_with_second_try(budget.clone(), Duration::from_secs(5));
+            let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let attempts_cb = Arc::clone(&attempts);
+
+            let err = requester
+                .request_ipv4_with_connector_factory(id(0), test_peer(), move || {
+                    attempts_cb.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(half_closed_peer(Vec::new())) }
+                })
+                .await
+                .expect_err("must fail");
+
+            // Attempt 1's error is always returned (never NoRoomToBegin).
+            assert!(matches!(
+                err,
+                DhtPeerWireMetaInfoRequesterError::Io {
+                    stage: DhtPeerWireMetaInfoRequesterStage::BitTorrentHandshakeRead,
+                    ..
+                }
+            ));
+            assert_eq!(attempts.load(Ordering::SeqCst), want_attempts);
+            assert_eq!(
+                requester.second_tries.as_ref().unwrap().counts(),
+                std::collections::BTreeMap::from([(want_label, 1)])
+            );
+            assert_eq!(budget.stats().held, HELD_LIMIT - free);
+            assert_eq!(budget.stats().waits, 0);
+
+            drop(others);
+            assert_eq!(budget.stats().held, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn encrypted_second_try_charges_32kib_during_mse_and_pieces() {
+        const PIECE: usize = DHT_PEER_WIRE_METADATA_PIECE_SIZE;
+        let info_hash = id(0);
+        let budget = Budget::new(HELD_LIMIT);
+        let requester = requester_with_second_try(budget.clone(), Duration::from_secs(10));
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (mse_tx, mse_rx) = tokio::sync::oneshot::channel();
+        let (piece_tx, piece_rx) = tokio::sync::oneshot::channel();
+        let budget_server = budget.clone();
+
+        let server = tokio::spawn(async move {
+            let (stream1, _) = listener.accept().await.unwrap();
+            drop(stream1);
+
+            let (stream2, _) = listener.accept().await.unwrap();
+            // While attempt 2 is open in MSE, 32 KiB is charged.
+            let _ = mse_tx.send(budget_server.stats().held);
+
+            let (mut mse_stream, _) =
+                mse::test_support::accept(stream2, *info_hash.as_bytes(), mse::CRYPTO_RC4, 23, 41)
+                    .await
+                    .expect("MSE accept");
+            mse_stream
+                .write_all(&handshake_request(info_hash, peer_id(0x40)))
+                .await
+                .unwrap();
+            let mut ext_req = vec![0_u8; EXTENSION_HANDSHAKE_REQUEST.len()];
+            mse_stream.read_exact(&mut ext_req).await.unwrap();
+
+            let ext_body = format!("d1:md11:ut_metadatai3ee13:metadata_sizei{}ee", 2 * PIECE);
+            let mut ext_msg = vec![EXTENDED_MESSAGE_ID, EXTENSION_HANDSHAKE_ID];
+            ext_msg.extend_from_slice(ext_body.as_bytes());
+            mse_stream.write_all(&frame(&ext_msg)).await.unwrap();
+            mse_stream
+                .write_all(&metadata_frame(
+                    DHT_PEER_WIRE_LOCAL_UT_METADATA_ID,
+                    0,
+                    &[b'a'; PIECE],
+                ))
+                .await
+                .unwrap();
+            mse_stream.flush().await.unwrap();
+
+            // Wait until requester charges ENCRYPTION_TAKES + 2 * PIECE for piece 0.
+            while budget_server.stats().held == ENCRYPTION_TAKES {
+                tokio::task::yield_now().await;
+            }
+            let _ = piece_tx.send(budget_server.stats().held);
+            // Drop stream before piece 1 so requester aborts and releases everything.
+        });
+
+        let err = requester
+            .request_anybody(info_hash, addr)
+            .await
+            .expect_err("incomplete pieces fails");
+        assert!(err
+            .cause::<DhtPeerWireMetaInfoRequesterError>()
+            .is_some_and(|e| matches!(
+                e,
+                DhtPeerWireMetaInfoRequesterError::Io {
+                    stage: DhtPeerWireMetaInfoRequesterStage::BitTorrentHandshakeRead
+                        | DhtPeerWireMetaInfoRequesterStage::BitTorrentHandshakeWrite,
+                    ..
+                }
+            )));
+        assert_eq!(mse_rx.await.unwrap(), ENCRYPTION_TAKES);
+        assert_eq!(piece_rx.await.unwrap(), ENCRYPTION_TAKES + 2 * PIECE);
+        assert_eq!(
+            requester.second_tries.as_ref().unwrap().counts(),
+            std::collections::BTreeMap::from([("pieces_closed", 1)])
+        );
+        assert_eq!(budget.stats().held, 0);
+        server.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn encrypted_second_try_shares_timeout_and_records_stopped_on_cancel() {
+        // Part 1: shared timeout across attempt 1 and attempt 2.
+        let budget = Budget::new(HELD_LIMIT);
+        let limit = Duration::from_secs(4);
+        let requester = requester_with_second_try(budget.clone(), limit);
+        let attempt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempt_cb = Arc::clone(&attempt);
+
+        let began = Instant::now();
+        let err = requester
+            .request_ipv4_with_connector_factory(id(0), test_peer(), move || {
+                let n = attempt_cb.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        // Consume 3/4 of the shared timeout, then close unanswered.
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        Ok(half_closed_peer(Vec::new()))
+                    } else {
+                        // Accept and hang in MSE handshake.
+                        let (client, server) = tokio::io::duplex(2048);
+                        tokio::spawn(async move {
+                            let _hold = server;
+                            pending::<()>().await;
+                        });
+                        Ok(client)
+                    }
+                }
+            })
+            .await
+            .expect_err("shared timeout ends second try");
+
+        assert_eq!(began.elapsed(), limit);
+        assert_eq!(attempt.load(Ordering::SeqCst), 2);
+        // Attempt 1's unanswered error is returned.
+        assert!(matches!(
+            err,
+            DhtPeerWireMetaInfoRequesterError::Io {
+                stage: DhtPeerWireMetaInfoRequesterStage::BitTorrentHandshakeRead,
+                ..
+            }
+        ));
+        assert_eq!(
+            requester.second_tries.as_ref().unwrap().counts(),
+            std::collections::BTreeMap::from([("encryption_timeout", 1)])
+        );
+        assert_eq!(budget.stats().held, 0);
+
+        // Part 2: cancelling (dropping) future during attempt 2 releases budget and records "stopped".
+        let budget2 = Budget::new(HELD_LIMIT);
+        let requester2 = requester_with_second_try(budget2.clone(), Duration::from_secs(10));
+        let second_started = Arc::new(tokio::sync::Notify::new());
+        let second_started_cb = Arc::clone(&second_started);
+        let attempt2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempt2_cb = Arc::clone(&attempt2);
+
+        let requester2_for_task = requester2.clone();
+        let task = tokio::spawn(async move {
+            requester2_for_task
+                .request_ipv4_with_connector_factory(id(0), test_peer(), move || {
+                    let n = attempt2_cb.fetch_add(1, Ordering::SeqCst);
+                    let notify = Arc::clone(&second_started_cb);
+                    async move {
+                        if n == 0 {
+                            Ok(half_closed_peer(Vec::new()))
+                        } else {
+                            let (client, server) = tokio::io::duplex(2048);
+                            notify.notify_one();
+                            tokio::spawn(async move {
+                                let _hold = server;
+                                pending::<()>().await;
+                            });
+                            Ok(client)
+                        }
+                    }
+                })
+                .await
+        });
+
+        second_started.notified().await;
+        tokio::task::yield_now().await;
+        assert_eq!(budget2.stats().held, ENCRYPTION_TAKES);
+
+        task.abort();
+        assert!(task.await.expect_err("aborted").is_cancelled());
+        assert_eq!(budget2.stats().held, 0);
+        assert_eq!(
+            requester2.second_tries.as_ref().unwrap().counts(),
+            std::collections::BTreeMap::from([("stopped", 1)])
+        );
     }
 }
