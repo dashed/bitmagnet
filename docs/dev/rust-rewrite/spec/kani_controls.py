@@ -792,6 +792,10 @@ CONTROLS = {
          ("for waiting in &mut self.waiting {",
           "let owns = self.waiting.contains(&Some(id));\n        for waiting in &mut self.waiting {"),
          ("if *waiting == Some(id) {", "if owns {")),
+        ("a second holder waits instead of returning no room",
+         "two_shares_never_exceed_the_limit_or_deadlock_waiting",
+         "two holders of the same kind never wait together",
+         ("if self.waiting[kind].is_some_and(|other| other != id) {", "if false {")),
     ],
     TRIAGE: [
         ("a missing row never reaches peers", "each_row_has_the_right_route",
