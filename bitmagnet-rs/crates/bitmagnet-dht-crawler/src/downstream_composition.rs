@@ -16,9 +16,9 @@ use bitmagnet_dht::{
     dht_get_peers_channel_with_capacity, dht_info_hash_triage_channel,
     dht_scrape_channel_with_capacity, DhtDiscoverySender, DhtGetPeersInput, DhtGetPeersReceiver,
     DhtInfoHashTriageInput, DhtInfoHashTriageReceiver, DhtRuntimeClient, DhtScrapeInput,
-    DhtScrapeReceiver, DhtStagePlaces, GetPeersStage, Id20, KTable, NotAsked, RequestMetaInfoStage,
-    DHT_CHANNEL_MAX_CAPACITY, DHT_GET_PEERS_ROUTE_CAPACITY, DHT_INFO_HASH_TRIAGE_DEFAULT_CAPACITY,
-    DHT_SCRAPE_ROUTE_CAPACITY,
+    DhtScrapeReceiver, DhtStagePlaces, GetPeersStage, KTable, NodeId, NotAsked,
+    RequestMetaInfoStage, DHT_CHANNEL_MAX_CAPACITY, DHT_GET_PEERS_ROUTE_CAPACITY,
+    DHT_INFO_HASH_TRIAGE_DEFAULT_CAPACITY, DHT_SCRAPE_ROUTE_CAPACITY,
 };
 
 use crate::budget::{Budget, HELD_LIMIT};
@@ -323,7 +323,7 @@ impl DhtCrawlerDownstreamComposition {
         client: &DhtRuntimeClient,
         table: &KTable,
         pool: &PgPool,
-        metainfo_peer_id: Id20,
+        metainfo_peer_id: NodeId,
     ) -> Self {
         Self::compose(
             triage_receiver,
@@ -349,7 +349,7 @@ impl DhtCrawlerDownstreamComposition {
         client: &DhtRuntimeClient,
         table: &KTable,
         pool: &PgPool,
-        metainfo_peer_id: Id20,
+        metainfo_peer_id: NodeId,
         config: DhtCrawlerDownstreamConfig,
     ) -> Result<(DhtInfoHashTriageInput, Self), DhtCrawlerDownstreamWithConfigError> {
         if let Err(source) = config.validate() {
@@ -380,7 +380,7 @@ impl DhtCrawlerDownstreamComposition {
         client: &DhtRuntimeClient,
         table: &KTable,
         pool: &PgPool,
-        metainfo_peer_id: Id20,
+        metainfo_peer_id: NodeId,
         config: DhtCrawlerDownstreamConfig,
     ) -> Self {
         let DhtCrawlerDownstreamRoutes {
@@ -508,8 +508,8 @@ mod tests {
 
     use bitmagnet_dht::{
         dht_discovery_channel, dht_info_hash_triage_channel, DhtDiscoveryOffer,
-        DhtInfoHashTriageRequest, DhtRuntime, DhtRuntimeConfig, DhtRuntimeExit, RoutingNode,
-        DHT_INFO_HASH_TRIAGE_DEFAULT_CAPACITY,
+        DhtInfoHashTriageRequest, DhtRuntime, DhtRuntimeConfig, DhtRuntimeExit, InfoHash,
+        RoutingNode, DHT_INFO_HASH_TRIAGE_DEFAULT_CAPACITY,
     };
     use sqlx::postgres::PgPoolOptions;
     use tokio::net::UdpSocket;
@@ -525,14 +525,14 @@ mod tests {
         DHT_PERSIST_TORRENT_ROUTE_CAPACITY,
     };
 
-    fn peer_id() -> Id20 {
-        Id20::from_slice(b"-BM0001-composition0").unwrap()
+    fn peer_id() -> NodeId {
+        NodeId::from_slice(b"-BM0001-composition0").unwrap()
     }
 
-    fn id(value: u8) -> Id20 {
+    fn id(value: u8) -> InfoHash {
         let mut bytes = [0_u8; 20];
         bytes[19] = value;
-        Id20::from_slice(&bytes).unwrap()
+        InfoHash::from_slice(&bytes).unwrap()
     }
 
     fn triage_request(value: u8) -> DhtInfoHashTriageRequest {
@@ -555,7 +555,7 @@ mod tests {
 
     fn node(value: u8) -> RoutingNode {
         RoutingNode {
-            id: id(value),
+            id: NodeId::from(*id(value).as_bytes()),
             addr: triage_request(value).source_node_addr,
         }
     }

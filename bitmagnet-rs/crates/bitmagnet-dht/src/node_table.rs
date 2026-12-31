@@ -1,13 +1,13 @@
 use std::net::{SocketAddr, SocketAddrV6};
 
-use crate::{Id20, RoutingPutResult, RoutingTree};
+use crate::{InfoHash, NodeId, RoutingPutResult, RoutingTree};
 
 pub const NODE_TABLE_CAPACITY: usize = 80;
 pub const NODE_TABLE_CLOSEST_LIMIT: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RoutingNode {
-    pub id: Id20,
+    pub id: NodeId,
     pub addr: SocketAddr,
 }
 
@@ -18,14 +18,14 @@ pub struct RoutingNode {
 /// separate contracts and are not represented here.
 #[derive(Debug)]
 pub struct NodeTable {
-    origin: Id20,
+    origin: NodeId,
     /// Each ID with its address.
     nodes: RoutingTree<SocketAddr>,
 }
 
 impl NodeTable {
     #[must_use]
-    pub fn new(origin: Id20) -> Self {
+    pub fn new(origin: NodeId) -> Self {
         Self {
             origin,
             nodes: RoutingTree::new(origin, NODE_TABLE_CAPACITY, true),
@@ -33,7 +33,7 @@ impl NodeTable {
     }
 
     #[must_use]
-    pub const fn origin(&self) -> Id20 {
+    pub const fn origin(&self) -> NodeId {
         self.origin
     }
 
@@ -55,12 +55,12 @@ impl NodeTable {
         result
     }
 
-    pub fn drop(&mut self, id: Id20) -> bool {
+    pub fn drop(&mut self, id: NodeId) -> bool {
         self.nodes.drop(id).is_some()
     }
 
     #[must_use]
-    pub fn get(&self, id: Id20) -> Option<RoutingNode> {
+    pub fn get(&self, id: NodeId) -> Option<RoutingNode> {
         self.nodes
             .get(id)
             .map(|addr| RoutingNode { id, addr: *addr })
@@ -69,13 +69,28 @@ impl NodeTable {
     /// Return the exact target as a singleton when present; otherwise return
     /// at most eight nodes using the production tree's exact traversal order.
     #[must_use]
-    pub fn closest(&self, id: Id20) -> Vec<RoutingNode> {
+    pub fn closest(&self, id: NodeId) -> Vec<RoutingNode> {
         if let Some(node) = self.get(id) {
             return vec![node];
         }
 
         self.nodes
             .closest(id, NODE_TABLE_CLOSEST_LIMIT)
+            .into_iter()
+            .map(|(id, addr)| RoutingNode { id, addr: *addr })
+            .collect()
+    }
+
+    /// Closest routing nodes to a torrent info hash in the shared 160-bit XOR space.
+    #[must_use]
+    pub(crate) fn closest_to_hash(&self, info_hash: InfoHash) -> Vec<RoutingNode> {
+        let target = NodeId::from(*info_hash.as_bytes());
+        if let Some(node) = self.get(target) {
+            return vec![node];
+        }
+
+        self.nodes
+            .closest_bytes(*info_hash.as_bytes(), NODE_TABLE_CLOSEST_LIMIT)
             .into_iter()
             .map(|(id, addr)| RoutingNode { id, addr: *addr })
             .collect()
@@ -111,21 +126,21 @@ fn normalize_addr(addr: SocketAddr) -> SocketAddr {
 mod tests {
     use super::*;
 
-    fn id(value: u16) -> Id20 {
+    fn id(value: u16) -> NodeId {
         let mut bytes = [0_u8; 20];
         bytes[18..].copy_from_slice(&value.to_be_bytes());
-        Id20::from_slice(&bytes).unwrap()
+        NodeId::from_slice(&bytes).unwrap()
     }
 
     #[test]
     fn duplicate_updates_at_capacity_and_drop_reopens_the_bucket() {
-        let mut table = NodeTable::new(Id20::ZERO);
+        let mut table = NodeTable::new(NodeId::ZERO);
         for value in 1..=NODE_TABLE_CAPACITY as u16 {
             let mut bytes = *id(value).as_bytes();
             bytes[0] = 0xc0;
             assert_eq!(
                 table.put(RoutingNode {
-                    id: Id20::from_slice(&bytes).unwrap(),
+                    id: NodeId::from_slice(&bytes).unwrap(),
                     addr: format!("192.0.2.1:{value}").parse().unwrap(),
                 }),
                 RoutingPutResult::Accepted
@@ -135,7 +150,7 @@ mod tests {
 
         let mut first_bytes = *id(1).as_bytes();
         first_bytes[0] = 0xc0;
-        let first = Id20::from_slice(&first_bytes).unwrap();
+        let first = NodeId::from_slice(&first_bytes).unwrap();
         let replacement = "[fe80::1%7]:0".parse().unwrap();
         assert_eq!(
             table.put(RoutingNode {
@@ -147,7 +162,7 @@ mod tests {
         assert_eq!(table.closest(first)[0].addr, replacement);
         table.assert_invariants();
 
-        let rejected = Id20::from_hex("ffffffffffffffffffffffffffffffffffffffff").unwrap();
+        let rejected = NodeId::from_hex("ffffffffffffffffffffffffffffffffffffffff").unwrap();
         assert_eq!(
             table.put(RoutingNode {
                 id: rejected,
@@ -168,7 +183,7 @@ mod tests {
 
     #[test]
     fn identical_endpoints_remain_independent_without_a_reverse_map() {
-        let mut table = NodeTable::new(Id20::ZERO);
+        let mut table = NodeTable::new(NodeId::ZERO);
         let addr = "[::ffff:192.0.2.9]:6881".parse().unwrap();
         for node_id in [id(1), id(2)] {
             assert_eq!(
@@ -183,7 +198,7 @@ mod tests {
 
     #[test]
     fn ipv6_flowinfo_is_normalized_on_new_and_duplicate_puts() {
-        let mut table = NodeTable::new(Id20::ZERO);
+        let mut table = NodeTable::new(NodeId::ZERO);
         let node_id = id(1);
         let initial = SocketAddr::V6(SocketAddrV6::new("2001:db8::1".parse().unwrap(), 1, 7, 3));
         assert_eq!(

@@ -14,8 +14,8 @@ use crate::queue::{Maintenance, QueueInput, Triage};
 use crate::{
     DhtAsked, DhtCrawlerTarget, DhtDiscoveredNodeSampleInfoHashesReceiver, DhtDiscoveryOffer,
     DhtDiscoverySender, DhtInfoHashTriageInput, DhtInfoHashTriageRequest, DhtRuntimeClient,
-    DhtTriedInfoHashes, DhtWhichHashesRest, Id20, KTable, KTableCommand, KTableNodeOption,
-    RoutingNode, SampleInfoHashesResult,
+    DhtTriedInfoHashes, DhtWhichHashesRest, InfoHash, KTable, KTableCommand, KTableNodeOption,
+    NodeId, RoutingNode, SampleInfoHashesResult,
 };
 
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(100).unwrap();
@@ -344,10 +344,10 @@ impl DhtSampleInfoHashesWorkerCore {
     ) -> DhtSampleInfoHashesWorkerExit
     where
         F: Future<Output = ()>,
-        T: Fn() -> Id20 + Clone + Send + Sync + 'static,
-        Q: Fn(SocketAddr, Id20) -> QF + Clone + Send + Sync + 'static,
+        T: Fn() -> NodeId + Clone + Send + Sync + 'static,
+        Q: Fn(SocketAddr, NodeId) -> QF + Clone + Send + Sync + 'static,
         QF: Future<Output: DhtQuestionOutcome<Answer = SampleInfoHashesResult>> + Send + 'static,
-        G: Fn(Id20, IpAddr) -> bool + Clone + Send + Sync + 'static,
+        G: Fn(InfoHash, IpAddr) -> bool + Clone + Send + Sync + 'static,
         N: Fn() -> Instant + Clone + Send + Sync + 'static,
         FD: Fn() -> tokio::time::Instant + Clone + Send + Sync + 'static,
         BT: Fn(usize, &DhtInfoHashTriageRequest) + Clone + Send + Sync + 'static,
@@ -492,7 +492,7 @@ impl DhtDiscoveredNodeSampleInfoHashesWork {
         }
     }
 
-    fn sample_id(&self) -> Id20 {
+    fn sample_id(&self) -> NodeId {
         match self {
             Self::Discovered(node) => node.id,
             Self::Retained(handle) => handle.id(),
@@ -600,10 +600,10 @@ async fn finish_sample_work<T, Q, QF, G, N, FD, BT, BR>(
     before_triage_send: BT,
     before_recursive_reserve: BR,
 ) where
-    T: Fn() -> Id20,
-    Q: Fn(SocketAddr, Id20) -> QF,
+    T: Fn() -> NodeId,
+    Q: Fn(SocketAddr, NodeId) -> QF,
     QF: Future<Output: DhtQuestionOutcome<Answer = SampleInfoHashesResult>>,
-    G: Fn(Id20, IpAddr) -> bool,
+    G: Fn(InfoHash, IpAddr) -> bool,
     N: Fn() -> Instant,
     FD: Fn() -> tokio::time::Instant,
     BT: Fn(usize, &DhtInfoHashTriageRequest),
@@ -748,9 +748,9 @@ async fn finish_sample_work<T, Q, QF, G, N, FD, BT, BR>(
 
 /// Goes through a sample until so many of its hashes go on. The others are not even looked at.
 pub(crate) fn choose<T>(
-    samples: &mut impl Iterator<Item = Id20>,
+    samples: &mut impl Iterator<Item = InfoHash>,
     most: usize,
-    goes_on: impl FnMut(Id20) -> Option<T>,
+    goes_on: impl FnMut(InfoHash) -> Option<T>,
 ) -> Vec<T> {
     samples.filter_map(goes_on).take(most).collect()
 }
@@ -874,10 +874,16 @@ mod tests {
         }
     }
 
-    fn id(value: u8) -> Id20 {
+    fn id(value: u8) -> NodeId {
         let mut bytes = [0_u8; 20];
         bytes[19] = value;
-        Id20::from_slice(&bytes).unwrap()
+        NodeId::from(bytes)
+    }
+
+    fn info_hash(value: u8) -> InfoHash {
+        let mut bytes = [0_u8; 20];
+        bytes[19] = value;
+        InfoHash::from(bytes)
     }
 
     fn node(value: u8, port: u16) -> RoutingNode {
@@ -894,7 +900,7 @@ mod tests {
     }
 
     fn response(
-        samples: impl IntoIterator<Item = Id20>,
+        samples: impl IntoIterator<Item = InfoHash>,
         nodes: impl IntoIterator<Item = RoutingNode>,
         num: i64,
         interval: i64,
@@ -1084,7 +1090,7 @@ mod tests {
 
     #[tokio::test]
     async fn ready_shutdown_drains_without_dequeue_or_query() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let first = retained(&table, 1, 1001);
         let second = retained(&table, 2, 1002);
         let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(2);
@@ -1127,7 +1133,7 @@ mod tests {
 
     #[tokio::test]
     async fn retained_candidate_is_rechecked_after_queueing_and_skipped() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let handle = retained(&table, 3, 1003);
         let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
         input.send(handle).await.unwrap();
@@ -1164,7 +1170,7 @@ mod tests {
 
     #[tokio::test]
     async fn discovered_snapshot_is_always_eligible_and_error_drops_advertised_id() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let advertised = node(4, 1004);
         assert_eq!(table.put_node(advertised), RoutingPutResult::Accepted);
         let handle = table.node_handle(advertised.id).unwrap();
@@ -1211,7 +1217,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_node_that_was_not_asked_stays_as_it_is() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let handle = retained(&table, 3, 1_003);
         let busy = RoutingNode {
             id: id(3),
@@ -1266,8 +1272,8 @@ mod tests {
         ] {
             let case = format!("{hashes} hashes, 1 of {known} known");
             let is_known =
-                move |info_hash: Id20| usize::from(info_hash.as_bytes()[19]) % known == 0;
-            let sample: Vec<_> = (1..=hashes).map(id).collect();
+                move |info_hash: InfoHash| usize::from(info_hash.as_bytes()[19]) % known == 0;
+            let sample: Vec<_> = (1..=hashes).map(info_hash).collect();
             let new: Vec<_> = sample
                 .iter()
                 .copied()
@@ -1279,7 +1285,7 @@ mod tests {
                 _ => sample.len(),
             };
 
-            let table = KTable::new(Id20::ZERO);
+            let table = KTable::new(NodeId::ZERO);
             let handle = retained(&table, 5, 1005);
             let (triage, mut hashes_to_triage) =
                 dht_info_hash_triage_channel(NonZeroUsize::new(300).unwrap());
@@ -1331,7 +1337,7 @@ mod tests {
 
     #[tokio::test]
     async fn success_preserves_full_dedupe_dynamic_addresses_and_atomic_put() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let handle = retained(&table, 5, 1005);
         let (triage, mut triage_receiver) =
             dht_info_hash_triage_channel(NonZeroUsize::new(4).unwrap());
@@ -1367,7 +1373,7 @@ mod tests {
                 assert_eq!(remote, node(5, 1005).addr);
                 assert_eq!(actual_target, target);
                 ready(Ok::<_, ()>(response(
-                    [id(10), id(11), id(12)],
+                    [info_hash(10), info_hash(11), info_hash(12)],
                     [],
                     -17,
                     301,
@@ -1393,19 +1399,22 @@ mod tests {
         )
         .await;
 
-        assert_eq!(*dedup_order.lock().unwrap(), vec![id(10), id(11), id(12)]);
+        assert_eq!(
+            *dedup_order.lock().unwrap(),
+            vec![info_hash(10), info_hash(11), info_hash(12)]
+        );
         assert_eq!(deadline_calls.load(Ordering::SeqCst), 0);
         assert_eq!(
             triage_receiver.recv().await,
             Some(DhtInfoHashTriageRequest {
-                info_hash: id(10),
+                info_hash: info_hash(10),
                 source_node_addr: node(5, 1008).addr,
             })
         );
         assert_eq!(
             triage_receiver.recv().await,
             Some(DhtInfoHashTriageRequest {
-                info_hash: id(12),
+                info_hash: info_hash(12),
                 source_node_addr: node(5, 1010).addr,
             })
         );
@@ -1436,7 +1445,7 @@ mod tests {
 
     #[tokio::test]
     async fn absent_samples_are_empty_and_apply_existing_zero_discovery_penalty() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let handle = retained(&table, 22, 1022);
         let (triage, mut triage_receiver) = dht_info_hash_triage_channel(NonZeroUsize::MIN);
         let (discovery, _discovery_receiver) = dht_discovery_channel(NonZeroUsize::MIN);
@@ -1502,7 +1511,7 @@ mod tests {
 
     #[tokio::test]
     async fn triage_closure_drops_whole_suffix_then_puts_and_fans_out() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let handle = retained(&table, 6, 1006);
         let (triage, mut triage_receiver) = dht_info_hash_triage_channel(NonZeroUsize::MIN);
         triage_receiver.close();
@@ -1522,7 +1531,7 @@ mod tests {
             || id(9),
             |_, _| {
                 ready(Ok::<_, ()>(response(
-                    [id(20), id(21)],
+                    [info_hash(20), info_hash(21)],
                     [node(22, 2022)],
                     5,
                     10,
@@ -1546,7 +1555,7 @@ mod tests {
 
     #[tokio::test]
     async fn recursive_receiver_closure_drops_whole_suffix() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let handle = retained(&table, 7, 1007);
         let (triage, _triage_receiver) = dht_info_hash_triage_channel(NonZeroUsize::MIN);
         let (discovery, discovery_receiver) = dht_discovery_channel(NonZeroUsize::MIN);
@@ -1588,7 +1597,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn one_shared_recursive_deadline_preserves_prefix_and_times_out_suffix() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let handle = retained(&table, 8, 1008);
         let (triage, _triage_receiver) = dht_info_hash_triage_channel(NonZeroUsize::MIN);
         let (discovery, mut discovery_receiver) =
@@ -1648,7 +1657,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_during_blocked_triage_counts_exact_suffix() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let handle = retained(&table, 9, 1009);
         let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
         input.send(handle).await.unwrap();
@@ -1667,7 +1676,14 @@ mod tests {
                     let _ = shutdown_rx.await;
                 },
                 || id(99),
-                |_, _| ready(Ok::<_, ()>(response([id(50), id(51)], [], 0, 1))),
+                |_, _| {
+                    ready(Ok::<_, ()>(response(
+                        [info_hash(50), info_hash(51)],
+                        [],
+                        0,
+                        1,
+                    )))
+                },
                 |_, _| true,
                 Instant::now,
                 || tokio::time::Instant::now() + Duration::from_secs(60),
@@ -1697,7 +1713,7 @@ mod tests {
         assert_eq!(
             triage_receiver.try_recv().unwrap(),
             DhtInfoHashTriageRequest {
-                info_hash: id(50),
+                info_hash: info_hash(50),
                 source_node_addr: node(9, 1009).addr,
             }
         );
@@ -1720,7 +1736,7 @@ mod tests {
 
     #[tokio::test]
     async fn retained_old_generation_updates_current_generation_by_advertised_identity() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let old = retained(&table, 17, 1017);
         let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
         input.send(old.clone()).await.unwrap();
@@ -1762,7 +1778,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_during_blocked_recursive_fanout_counts_exact_suffix() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let handle = retained(&table, 10, 1010);
         let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
         input.send(handle).await.unwrap();
@@ -1824,7 +1840,7 @@ mod tests {
 
     #[tokio::test]
     async fn max_inflight_does_not_overdequeue_and_shutdown_drains_queue() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let first = retained(&table, 11, 1011);
         let second = retained(&table, 12, 1012);
         let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(2);
@@ -1877,7 +1893,7 @@ mod tests {
 
     #[tokio::test]
     async fn eof_waits_for_accepted_query_then_returns_input_closed() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let handle = retained(&table, 13, 1013);
         let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
         input.send(handle).await.unwrap();
@@ -1913,7 +1929,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_core_closes_input_and_recovers_exact_retained_handle() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let handle = retained(&table, 14, 1014);
         let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
         let (triage, _triage_receiver) = dht_info_hash_triage_channel(NonZeroUsize::MIN);
@@ -1927,7 +1943,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_an_active_run_aborts_query_without_terminal_accounting() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let handle = retained(&table, 18, 1018);
         let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
         input.send(handle).await.unwrap();
@@ -1976,7 +1992,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_opaque_drain_does_not_project_poisoned_retained_handle() {
-        let table = KTable::with_clock(Id20::ZERO, Arc::new(PanicClock));
+        let table = KTable::with_clock(NodeId::ZERO, Arc::new(PanicClock));
         let handle = retained(&table, 19, 1019);
         let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
         input.send(handle).await.unwrap();
@@ -2015,7 +2031,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_close_rejects_blocked_send_and_drains_committed_prefix() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let first = retained(&table, 20, 1020);
         let second = retained(&table, 21, 1021);
         let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
@@ -2054,7 +2070,7 @@ mod tests {
 
     #[tokio::test]
     async fn child_panic_aborts_sibling_and_resumes_payload() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let first = retained(&table, 15, 1015);
         let second = retained(&table, 16, 1016);
         let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(2);

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, ensure, Context as _, Result};
 use bitmagnet_blocking::{blocked_until_the_end, delete_and_block, BlockError, Doomed};
 use bitmagnet_db::{OpenTransaction, PgPool, Reader, SaveError};
-use bitmagnet_dht::{DhtInfoHashTriageRequest, Id20};
+use bitmagnet_dht::DhtInfoHashTriageRequest;
 use bitmagnet_dht_crawler::{
     DhtBatchWriter as _, DhtOtherNameMarker as _, DhtTorrentWrite, PgBlockedTorrents,
     PgDhtTorrentBatchWriter,
@@ -165,7 +165,12 @@ impl<T: Send + 'static> Program<T> {
 
 type Deletion = Program<Result<(), BlockError>>;
 
-async fn deletion(database: &Database, name: &str, of: &[Id20], rules: Rules) -> Result<Deletion> {
+async fn deletion(
+    database: &Database,
+    name: &str,
+    of: &[InfoHash],
+    rules: Rules,
+) -> Result<Deletion> {
     let of: Vec<_> = of.iter().map(|hash| model_hash(*hash)).collect();
     Program::start(database, name, rules, |pool| async move {
         delete_and_block(&pool, Doomed::AskedFor(&of)).await
@@ -173,15 +178,15 @@ async fn deletion(database: &Database, name: &str, of: &[Id20], rules: Rules) ->
     .await
 }
 
-fn model_hash(hash: Id20) -> InfoHash {
+fn model_hash(hash: InfoHash) -> InfoHash {
     InfoHash::new(*hash.as_bytes())
 }
 
-async fn blocked(database: &Database, hashes: &[Id20]) -> Result<Vec<Id20>> {
+async fn blocked(database: &Database, hashes: &[InfoHash]) -> Result<Vec<InfoHash>> {
     let asked: Vec<_> = hashes.iter().map(|hash| model_hash(*hash)).collect();
     let soon = tokio::time::Instant::now() + TIMEOUT;
     let blocked = bitmagnet_blocking::blocked(Reader::until(&database.pool, soon), &asked).await?;
-    let is_blocked = |hash: &&Id20| blocked.contains(&model_hash(**hash));
+    let is_blocked = |hash: &&InfoHash| blocked.contains(&model_hash(**hash));
     Ok(hashes.iter().filter(is_blocked).copied().collect())
 }
 
@@ -266,7 +271,7 @@ async fn what_is_blocked_while_its_batch_waits_is_left_out() -> Result<()> {
     crawler.take(&database, &batch).await;
 
     let v2 = batch[3].meta_info.info_hash_v2().context("a hybrid")?;
-    let v2 = Id20::from_slice(&v2[..20]).context("20 bytes")?;
+    let v2 = InfoHash::from_slice(&v2[..20]).context("20 bytes")?;
     let gone = [model_hash(batch[1].info_hash), model_hash(v2)];
     delete_and_block(&database.crawler_pool, Doomed::AskedFor(&gone)).await?;
 
@@ -336,7 +341,7 @@ async fn a_second_mark_waits_for_current_rows_and_filter() -> Result<()> {
     let item = torrent("two names");
     let requested = item.info_hash;
     let v2 = item.meta_info.info_hash_v2().context("a hybrid")?;
-    let other = Id20::from_slice(&v2[..20]).context("20 bytes")?;
+    let other = InfoHash::from_slice(&v2[..20]).context("20 bytes")?;
     let pair = [requested, other];
     for saved in [Some(requested), Some(other), None] {
         database.empty().await;
@@ -636,7 +641,7 @@ async fn a_deletion_that_gives_up_has_done_nothing() -> Result<()> {
 }
 
 /// One of the 24 orders of four hashes.
-fn in_order(mut order: usize, hashes: &[Id20; 4]) -> Vec<Id20> {
+fn in_order(mut order: usize, hashes: &[InfoHash; 4]) -> Vec<InfoHash> {
     let mut left = hashes.to_vec();
     let mut ordered = Vec::new();
     while !left.is_empty() {
@@ -698,10 +703,10 @@ impl Mistake {
 /// A crawler's writer, which tries its batch until it is saved.
 struct Save {
     /// It ends with what it has left out.
-    program: Program<Vec<Id20>>,
+    program: Program<Vec<InfoHash>>,
     tries: Arc<AtomicUsize>,
     /// The other torrent of its batch.
-    other: Id20,
+    other: InfoHash,
     /// A try has saved its batch, and the reply was lost.
     unheard: bool,
 }
@@ -809,7 +814,7 @@ impl Drive {
     }
 
     /// The one that the model is about.
-    fn torrent(&self) -> Id20 {
+    fn torrent(&self) -> InfoHash {
         hash_of(&format!("run {}", self.run))
     }
 
@@ -1095,12 +1100,12 @@ fn is_free(locked: Result<PgQueryResult, sqlx::Error>) -> Result<bool> {
     }
 }
 
-fn hash_of(name: &str) -> Id20 {
+fn hash_of(name: &str) -> InfoHash {
     let hash: [u8; 20] = Sha1::digest(name).into();
     hash.into()
 }
 
-fn with_one_file(info_hash: Id20) -> DhtTorrentWrite {
+fn with_one_file(info_hash: InfoHash) -> DhtTorrentWrite {
     DhtTorrentWrite {
         info_hash,
         info_hash_v1: Some(info_hash),
@@ -1210,7 +1215,7 @@ async fn omission_rounds(database: &Database) -> Result<()> {
 /// Somebody else saves it, and nothing beside its row.
 pub(super) async fn save_row(
     to: impl sqlx::PgExecutor<'_>,
-    info_hash: Id20,
+    info_hash: InfoHash,
 ) -> Result<PgQueryResult, sqlx::Error> {
     sqlx::query(
         "INSERT INTO torrents (info_hash, name, size, private, files_status, created_at, updated_at) \

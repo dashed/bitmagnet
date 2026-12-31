@@ -11,7 +11,7 @@ use tokio::sync::oneshot;
 use super::*;
 use crate::dht_discovered_node_scheduler::DhtDiscoveredNodeSampleInfoHashesWork;
 use crate::{
-    DhtDiscoveredNodeSchedulerConfig, Id20, KTableNodeHandle, RoutingNode, RoutingPutResult,
+    DhtDiscoveredNodeSchedulerConfig, KTableNodeHandle, NodeId, RoutingNode, RoutingPutResult,
 };
 
 const FIXTURE_TEXT: &str =
@@ -665,7 +665,7 @@ fn routing_node(value: &FixtureNode) -> RoutingNode {
         "producer fixture addresses are IPv4-only"
     );
     RoutingNode {
-        id: Id20::from_hex(&value.id)
+        id: NodeId::from_hex(&value.id)
             .unwrap_or_else(|error| panic!("invalid fixture ID {}: {error}", value.id)),
         addr,
     }
@@ -713,7 +713,7 @@ async fn go_pre_cancel_row_is_a_deliberate_rust_zero_work_pre_ready_shutdown_del
     assert_precancelled_go_row(fixture);
 
     let advertised = routing_node(&fixture.input.nodes[0]);
-    let table = KTable::new(Id20::ZERO);
+    let table = KTable::new(NodeId::ZERO);
     let retained = retained(&table, advertised);
     let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
     let (producer, stats) = DhtSampleInfoHashesProducer::new(table.clone(), input);
@@ -744,7 +744,7 @@ async fn ordered_prefix_replays_with_exact_retained_handles_and_attempted_third_
         .iter()
         .map(routing_node)
         .collect::<Vec<_>>();
-    let table = KTable::new(Id20::ZERO);
+    let table = KTable::new(NodeId::ZERO);
     let handles = nodes
         .iter()
         .copied()

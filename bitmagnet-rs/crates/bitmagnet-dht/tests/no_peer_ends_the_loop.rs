@@ -10,9 +10,9 @@ use std::time::Duration;
 use bitmagnet_dht::{
     ByteString, DatagramReceiver, DhtAsked, DhtConcurrentSupervisor, DhtDispatcher,
     DhtInboundAdmissionPolicy, DhtInboundRateLimitDenial, DhtInboundStats, DhtInboundStatsSnapshot,
-    DhtResponder, DhtRuntime, DhtRuntimeConfig, DhtRuntimeExit, Id20, KTable, KrpcMessage,
-    MessageArgs, Reach, ReceivedDatagram, TokioIpv4UdpError, TokioIpv4UdpTransport,
-    TransactionRegistry, MAX_INBOUND_DATAGRAM_BYTES,
+    DhtResponder, DhtRuntime, DhtRuntimeConfig, DhtRuntimeExit, KTable, KrpcMessage, MessageArgs,
+    NodeId, Reach, ReceivedDatagram, TokioIpv4UdpError, TokioIpv4UdpTransport, TransactionRegistry,
+    MAX_INBOUND_DATAGRAM_BYTES,
 };
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -115,8 +115,8 @@ impl Loop {
     }
 }
 
-fn id(byte: u8) -> Id20 {
-    Id20::from_slice(&[byte; 20]).unwrap()
+fn id(byte: u8) -> NodeId {
+    NodeId::from_slice(&[byte; 20]).unwrap()
 }
 
 fn query(method: &[u8], transaction_id: &[u8]) -> Vec<u8> {

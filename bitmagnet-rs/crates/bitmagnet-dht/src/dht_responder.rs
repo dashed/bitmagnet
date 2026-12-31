@@ -3,8 +3,8 @@ use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 
 use crate::announce_token::AnnounceToken;
 use crate::{
-    ByteString, CompactAddr, CompactNode, Id20, KTable, KTableCommand, KTableHashPeer,
-    KTableLookup, KrpcError, KrpcMessage, MessageArgs, MessageReturn, RoutingNode,
+    ByteString, CompactAddr, CompactNode, InfoHash, KTable, KTableCommand, KTableHashPeer,
+    KTableLookup, KrpcError, KrpcMessage, MessageArgs, MessageReturn, NodeId, RoutingNode,
 };
 
 const PROTOCOL_ERROR: i64 = 203;
@@ -55,7 +55,7 @@ pub enum DhtResponderLookup {
 /// return any native 64-bit `int`, independent of production KTable bounds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DhtResponderSample {
-    pub hashes: Vec<Id20>,
+    pub hashes: Vec<InfoHash>,
     pub nodes: Vec<RoutingNode>,
     pub total_hashes: i64,
 }
@@ -66,26 +66,26 @@ pub struct DhtResponderSample {
 /// rest of either implementation. Methods may be called concurrently through
 /// cloned responders and must not re-enter the responder.
 pub trait DhtResponderTable: Send + Sync {
-    fn origin(&self) -> Id20;
-    fn closest_nodes(&self, id: Id20) -> Vec<RoutingNode>;
-    fn get_hash_or_closest_nodes(&self, id: Id20) -> DhtResponderLookup;
+    fn origin(&self) -> NodeId;
+    fn closest_nodes(&self, id: NodeId) -> Vec<RoutingNode>;
+    fn get_hash_or_closest_nodes(&self, id: InfoHash) -> DhtResponderLookup;
     fn batch_command(&self, commands: &[KTableCommand]);
     fn sample_hashes_and_nodes(&self) -> DhtResponderSample;
 }
 
 impl DhtResponderTable for KTable {
-    fn origin(&self) -> Id20 {
+    fn origin(&self) -> NodeId {
         KTable::origin(self)
     }
 
-    fn closest_nodes(&self, id: Id20) -> Vec<RoutingNode> {
+    fn closest_nodes(&self, id: NodeId) -> Vec<RoutingNode> {
         KTable::closest_nodes(self, id)
             .into_iter()
             .map(|node| node.routing_node())
             .collect()
     }
 
-    fn get_hash_or_closest_nodes(&self, id: Id20) -> DhtResponderLookup {
+    fn get_hash_or_closest_nodes(&self, id: InfoHash) -> DhtResponderLookup {
         match KTable::get_hash_or_closest_nodes(self, id) {
             KTableLookup::Found(hash) => DhtResponderLookup::Found { peers: hash.peers },
             KTableLookup::ClosestNodes(nodes) => DhtResponderLookup::ClosestNodes(
@@ -120,7 +120,7 @@ impl DhtResponderTable for KTable {
 #[derive(Clone)]
 pub struct DhtResponder<T = KTable> {
     table: T,
-    local_id: Id20,
+    local_id: NodeId,
     announce_token: AnnounceToken,
     sample_infohashes_interval: i64,
 }
@@ -154,7 +154,7 @@ impl<T: DhtResponderTable> DhtResponder<T> {
 
     fn from_parts(
         table: T,
-        local_id: Id20,
+        local_id: NodeId,
         token_secret: [u8; 20],
         sample_infohashes_interval: i64,
     ) -> Self {
@@ -184,7 +184,7 @@ impl<T: DhtResponderTable> DhtResponder<T> {
         &self,
         source: SocketAddr,
         message: &KrpcMessage,
-    ) -> Result<(MessageReturn, Id20), DhtResponderError> {
+    ) -> Result<(MessageReturn, NodeId), DhtResponderError> {
         self.respond_with_token(
             source,
             message,
@@ -199,8 +199,8 @@ impl<T: DhtResponderTable> DhtResponder<T> {
         &self,
         source: SocketAddr,
         message: &KrpcMessage,
-        issue_token: impl FnOnce(Id20, Id20, Id20, SocketAddr) -> ByteString,
-    ) -> Result<(MessageReturn, Id20), DhtResponderError> {
+        issue_token: impl FnOnce(NodeId, InfoHash, NodeId, SocketAddr) -> ByteString,
+    ) -> Result<(MessageReturn, NodeId), DhtResponderError> {
         let args = message.args.as_ref().ok_or_else(missing_arguments)?;
         let response = match message.query.as_bytes() {
             b"ping" => Ok(empty_return(self.local_id)),
@@ -214,7 +214,7 @@ impl<T: DhtResponderTable> DhtResponder<T> {
     }
 
     fn respond_find_node(&self, args: &MessageArgs) -> Result<MessageReturn, DhtResponderError> {
-        let target = required_id(args.target)?;
+        let target = required_node_id(args.target)?;
         let nodes = project_nodes(self.table.closest_nodes(target))?;
         Ok(MessageReturn {
             nodes,
@@ -226,9 +226,9 @@ impl<T: DhtResponderTable> DhtResponder<T> {
         &self,
         source: SocketAddr,
         args: &MessageArgs,
-        issue_token: impl FnOnce(Id20, Id20, Id20, SocketAddr) -> ByteString,
+        issue_token: impl FnOnce(NodeId, InfoHash, NodeId, SocketAddr) -> ByteString,
     ) -> Result<MessageReturn, DhtResponderError> {
-        let info_hash = required_id(args.info_hash)?;
+        let info_hash = required_info_hash(args.info_hash)?;
         let mut response = empty_return(self.local_id);
         match self.table.get_hash_or_closest_nodes(info_hash) {
             DhtResponderLookup::Found { peers } => {
@@ -250,9 +250,9 @@ impl<T: DhtResponderTable> DhtResponder<T> {
         &self,
         source: SocketAddr,
         args: &MessageArgs,
-        issue_token: impl FnOnce(Id20, Id20, Id20, SocketAddr) -> ByteString,
+        issue_token: impl FnOnce(NodeId, InfoHash, NodeId, SocketAddr) -> ByteString,
     ) -> Result<MessageReturn, DhtResponderError> {
-        let info_hash = required_id(args.info_hash)?;
+        let info_hash = required_info_hash(args.info_hash)?;
         let expected_token = issue_token(self.local_id, info_hash, args.id, source);
         if args.token != expected_token {
             return Err(invalid_token());
@@ -285,8 +285,13 @@ impl<T: DhtResponderTable> DhtResponder<T> {
     }
 }
 
-fn required_id(id: Option<Id20>) -> Result<Id20, DhtResponderError> {
-    id.filter(|id| *id != Id20::ZERO)
+fn required_node_id(id: Option<NodeId>) -> Result<NodeId, DhtResponderError> {
+    id.filter(|id| *id != NodeId::ZERO)
+        .ok_or_else(missing_arguments)
+}
+
+fn required_info_hash(hash: Option<InfoHash>) -> Result<InfoHash, DhtResponderError> {
+    hash.filter(|hash| *hash != InfoHash::ZERO)
         .ok_or_else(missing_arguments)
 }
 
@@ -353,7 +358,7 @@ fn protocol_error(code: i64, message: &[u8]) -> DhtResponderError {
     })
 }
 
-fn empty_return(id: Id20) -> MessageReturn {
+fn empty_return(id: NodeId) -> MessageReturn {
     MessageReturn {
         id,
         nodes: None,
@@ -380,34 +385,34 @@ mod proofs {
         const HAS_PEER: bool = false,
         const HAS_SAMPLE: bool = false,
     > {
-        origin: Id20,
+        origin: NodeId,
         node: RoutingNode,
         found_peer: KTableHashPeer,
         lookup_is_found: bool,
-        sample_hash: Id20,
+        sample_hash: InfoHash,
         total_hashes: i64,
         closest_calls: Cell<usize>,
         lookup_calls: Cell<usize>,
         batch_calls: Cell<usize>,
-        last_put_hash: Cell<Option<(Id20, SocketAddr)>>,
+        last_put_hash: Cell<Option<(InfoHash, SocketAddr)>>,
     }
 
     // SAFETY: Kani proofs run single-threaded; DhtResponderTable requires Sync.
     unsafe impl<const N: bool, const P: bool, const S: bool> Sync for ProofTable<N, P, S> {}
 
     impl<const N: bool, const P: bool, const S: bool> ProofTable<N, P, S> {
-        fn new(origin: Id20) -> Self {
+        fn new(origin: NodeId) -> Self {
             Self {
                 origin,
                 node: RoutingNode {
-                    id: Id20::ZERO,
+                    id: NodeId::ZERO,
                     addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
                 },
                 found_peer: KTableHashPeer {
                     addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
                 },
                 lookup_is_found: false,
-                sample_hash: Id20::ZERO,
+                sample_hash: InfoHash::ZERO,
                 total_hashes: 0,
                 closest_calls: Cell::new(0),
                 lookup_calls: Cell::new(0),
@@ -420,11 +425,11 @@ mod proofs {
     impl<const HAS_NODE: bool, const HAS_PEER: bool, const HAS_SAMPLE: bool> DhtResponderTable
         for ProofTable<HAS_NODE, HAS_PEER, HAS_SAMPLE>
     {
-        fn origin(&self) -> Id20 {
+        fn origin(&self) -> NodeId {
             self.origin
         }
 
-        fn closest_nodes(&self, _id: Id20) -> Vec<RoutingNode> {
+        fn closest_nodes(&self, _id: NodeId) -> Vec<RoutingNode> {
             self.closest_calls.set(self.closest_calls.get() + 1);
             if HAS_NODE {
                 vec![self.node]
@@ -433,7 +438,7 @@ mod proofs {
             }
         }
 
-        fn get_hash_or_closest_nodes(&self, _id: Id20) -> DhtResponderLookup {
+        fn get_hash_or_closest_nodes(&self, _id: InfoHash) -> DhtResponderLookup {
             self.lookup_calls.set(self.lookup_calls.get() + 1);
             if self.lookup_is_found {
                 DhtResponderLookup::Found {
@@ -478,11 +483,18 @@ mod proofs {
         }
     }
 
-    fn any_id() -> Id20 {
+    fn any_id() -> NodeId {
         let mut bytes = [0_u8; 20];
         bytes[0] = kani::any();
         bytes[19] = kani::any();
-        Id20::from(bytes)
+        NodeId::from(bytes)
+    }
+
+    fn any_info_hash() -> InfoHash {
+        let mut bytes = [0_u8; 20];
+        bytes[0] = kani::any();
+        bytes[19] = kani::any();
+        InfoHash::from(bytes)
     }
 
     fn any_source_addr(is_v6: bool) -> SocketAddr {
@@ -544,14 +556,26 @@ mod proofs {
         }
     }
 
-    fn optional_id_for_kind(kind: u8) -> Option<Id20> {
+    fn optional_id_for_kind(kind: u8) -> Option<NodeId> {
         match kind {
             0 => None,
-            1 => Some(Id20::ZERO),
+            1 => Some(NodeId::ZERO),
             _ => {
                 let id = any_id();
-                kani::assume(id != Id20::ZERO);
+                kani::assume(id != NodeId::ZERO);
                 Some(id)
+            }
+        }
+    }
+
+    fn optional_hash_for_kind(kind: u8) -> Option<InfoHash> {
+        match kind {
+            0 => None,
+            1 => Some(InfoHash::ZERO),
+            _ => {
+                let hash = any_info_hash();
+                kani::assume(hash != InfoHash::ZERO);
+                Some(hash)
             }
         }
     }
@@ -564,7 +588,7 @@ mod proofs {
         )
     }
 
-    fn base_args(requester_id: Id20) -> MessageArgs {
+    fn base_args(requester_id: NodeId) -> MessageArgs {
         MessageArgs {
             id: requester_id,
             info_hash: None,
@@ -749,7 +773,7 @@ mod proofs {
         let total_hashes: i64 = kani::any();
         let node_kind: u8 = kani::any_where(|&k: &u8| k < 3);
         let node = any_present_node(node_kind);
-        let sample_hash = any_id();
+        let sample_hash = any_info_hash();
 
         let mut table = ProofTable::<true, false, true>::new(local_id);
         table.node = node;
@@ -810,7 +834,7 @@ mod proofs {
         let responder = DhtResponder::with_token_secret(table, [0; 20], 10);
 
         let mut args = base_args(requester_id);
-        let info_hash = optional_id_for_kind(hash_kind);
+        let info_hash = optional_hash_for_kind(hash_kind);
         args.info_hash = info_hash;
         let message = query_message(b"get_peers", Some(args));
         let token_bytes = [kani::any::<u8>(), kani::any::<u8>()];
@@ -881,7 +905,7 @@ mod proofs {
         let responder = DhtResponder::with_token_secret(table, [0; 20], 10);
 
         let mut args = base_args(requester_id);
-        let valid_hash = optional_id_for_kind(2).unwrap();
+        let valid_hash = optional_hash_for_kind(2).unwrap();
         args.info_hash = Some(valid_hash);
         let message = query_message(b"get_peers", Some(args));
         let token_bytes = [kani::any::<u8>(), kani::any::<u8>()];
@@ -940,7 +964,7 @@ mod proofs {
         let is_v6: bool = kani::any();
         let source = any_source_addr(is_v6);
         let hash_kind: u8 = kani::any_where(|&k: &u8| k < 3);
-        let info_hash = optional_id_for_kind(hash_kind);
+        let info_hash = optional_hash_for_kind(hash_kind);
         let expected_bytes = [kani::any::<u8>(), kani::any::<u8>()];
         let token_matches: bool = kani::any();
         let supplied_bytes = if token_matches {
@@ -1043,8 +1067,12 @@ mod tests {
 
     const SECRET: [u8; 20] = [0x11; 20];
 
-    fn id(byte: u8) -> Id20 {
-        Id20::from_slice(&[byte; 20]).unwrap()
+    fn id(byte: u8) -> NodeId {
+        NodeId::from([byte; 20])
+    }
+
+    fn info_hash(byte: u8) -> InfoHash {
+        InfoHash::from([byte; 20])
     }
 
     fn args() -> MessageArgs {
@@ -1177,7 +1205,7 @@ mod tests {
         assert_eq!(table.put_node(node), RoutingPutResult::Accepted);
         let responder = responder(&table, 10);
         let mut get_args = args();
-        get_args.info_hash = Some(id(4));
+        get_args.info_hash = Some(info_hash(4));
         get_args.scrape = 1;
         let miss = responder
             .respond(source(), &message(b"get_peers", Some(get_args.clone())))
@@ -1188,7 +1216,10 @@ mod tests {
         assert_eq!(miss.seeders_bloom, None);
         assert_eq!(miss.peers_bloom, None);
 
-        assert_eq!(table.put_hash(id(4), &[]), RoutingPutResult::Accepted);
+        assert_eq!(
+            table.put_hash(info_hash(4), &[]),
+            RoutingPutResult::Accepted
+        );
         get_args.scrape = -1;
         let found = responder
             .respond(source(), &message(b"get_peers", Some(get_args)))
@@ -1215,7 +1246,7 @@ mod tests {
         );
         assert_eq!(table.hash_count(), 0);
 
-        announce_args.info_hash = Some(id(4));
+        announce_args.info_hash = Some(info_hash(4));
         assert_eq!(
             responder.respond(
                 source(),
@@ -1226,7 +1257,7 @@ mod tests {
         assert_eq!(table.hash_count(), 0);
 
         let mut get_args = args();
-        get_args.info_hash = Some(id(4));
+        get_args.info_hash = Some(info_hash(4));
         announce_args.token = responder
             .respond(source(), &message(b"get_peers", Some(get_args)))
             .unwrap()
@@ -1242,7 +1273,10 @@ mod tests {
                 .unwrap(),
             empty_return(id(1))
         );
-        assert_eq!(table.hash(id(4)).unwrap().peers[0].addr.port(), 65535);
+        assert_eq!(
+            table.hash(info_hash(4)).unwrap().peers[0].addr.port(),
+            65535
+        );
 
         announce_args.port = Some(65_536);
         responder
@@ -1251,14 +1285,14 @@ mod tests {
                 &message(b"announce_peer", Some(announce_args.clone())),
             )
             .unwrap();
-        assert_eq!(table.hash(id(4)).unwrap().peers[0].addr.port(), 0);
+        assert_eq!(table.hash(info_hash(4)).unwrap().peers[0].addr.port(), 0);
 
         announce_args.implied_port = true;
         announce_args.port = Some(1234);
         responder
             .respond(source(), &message(b"announce_peer", Some(announce_args)))
             .unwrap();
-        assert_eq!(table.hash(id(4)).unwrap().peers[0].addr.port(), 6881);
+        assert_eq!(table.hash(info_hash(4)).unwrap().peers[0].addr.port(), 6881);
     }
 
     #[test]
@@ -1269,9 +1303,9 @@ mod tests {
                 addr: SocketAddr::new(Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, n).into(), 6881),
             })
             .collect::<Vec<_>>();
-        table.put_hash(id(4), &peers);
+        table.put_hash(info_hash(4), &peers);
         let mut get_args = args();
-        get_args.info_hash = Some(id(4));
+        get_args.info_hash = Some(info_hash(4));
         let response = responder(&table, 10)
             .respond(source(), &message(b"get_peers", Some(get_args)))
             .unwrap();
@@ -1290,7 +1324,7 @@ mod tests {
         let table = KTable::new(id(1));
         let responder = responder(&table, 10);
         // The routing tree rejects its own origin ID.
-        let rejected_hash = id(1);
+        let rejected_hash = info_hash(1);
         let mut get_args = args();
         get_args.info_hash = Some(rejected_hash);
         let token = responder
@@ -1317,19 +1351,19 @@ mod tests {
         let responder = responder(&table, 10);
         let scoped = SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 6882, 99, 7));
         let mut get_args = args();
-        get_args.info_hash = Some(id(4));
+        get_args.info_hash = Some(info_hash(4));
         let token = responder
             .respond(scoped, &message(b"get_peers", Some(get_args)))
             .unwrap()
             .token
             .unwrap();
         let mut announce_args = args();
-        announce_args.info_hash = Some(id(4));
+        announce_args.info_hash = Some(info_hash(4));
         announce_args.token = token;
         responder
             .respond(scoped, &message(b"announce_peer", Some(announce_args)))
             .unwrap();
-        let stored = table.hash(id(4)).unwrap().peers[0].addr;
+        let stored = table.hash(info_hash(4)).unwrap().peers[0].addr;
         assert_eq!(stored.port(), 6882);
         let SocketAddr::V6(stored) = stored else {
             panic!("scoped source must remain IPv6");
@@ -1355,12 +1389,15 @@ mod tests {
         assert_eq!(empty.num, Some(0));
         assert_eq!(empty.interval, Some(-7));
 
-        assert_eq!(table.put_hash(id(4), &[]), RoutingPutResult::Accepted);
-        sample_args.target = Some(Id20::ZERO);
+        assert_eq!(
+            table.put_hash(info_hash(4), &[]),
+            RoutingPutResult::Accepted
+        );
+        sample_args.target = Some(NodeId::ZERO);
         let populated = responder
             .respond(source(), &message(b"sample_infohashes", Some(sample_args)))
             .unwrap();
-        assert_eq!(populated.samples, Some(vec![id(4)]));
+        assert_eq!(populated.samples, Some(vec![info_hash(4)]));
         assert_eq!(populated.num, Some(1));
         assert_eq!(populated.interval, Some(-7));
     }
@@ -1374,7 +1411,7 @@ mod tests {
         };
         assert_eq!(table.put_node(mapped), RoutingPutResult::Accepted);
         assert_eq!(
-            table.put_hash(id(4), &[KTableHashPeer { addr: mapped.addr }],),
+            table.put_hash(info_hash(4), &[KTableHashPeer { addr: mapped.addr }],),
             RoutingPutResult::Accepted
         );
         let responder = responder(&table, 10);
@@ -1392,7 +1429,7 @@ mod tests {
         );
 
         let mut get_args = args();
-        get_args.info_hash = Some(id(4));
+        get_args.info_hash = Some(info_hash(4));
         assert_eq!(
             responder
                 .respond(source(), &message(b"get_peers", Some(get_args)))
@@ -1403,7 +1440,7 @@ mod tests {
             mapped.addr.ip()
         );
         assert!(matches!(
-            table.get_hash_or_closest_nodes(id(4)),
+            table.get_hash_or_closest_nodes(info_hash(4)),
             KTableLookup::Found(_)
         ));
     }

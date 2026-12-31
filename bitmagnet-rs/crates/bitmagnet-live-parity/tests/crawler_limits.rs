@@ -25,8 +25,8 @@ use bitmagnet_campaign::prelude::*;
 use bitmagnet_campaign::{assert_seen, run, Refusal, Seen};
 use bitmagnet_dht::{
     ByteString, CompactAddr, CryptoTransactionIdIssuer, DatagramSender, DeliveryOutcome,
-    DhtAddressBusy, DhtClient, DhtOutboundRateLimiter, Id20, KTable, KTableNodeOption, KrpcMessage,
-    MessageReturn, RoutingNode, RoutingPutResult, TransactionRegistry,
+    DhtAddressBusy, DhtClient, DhtOutboundRateLimiter, InfoHash, KTable, KTableNodeOption,
+    KrpcMessage, MessageReturn, NodeId, RoutingNode, RoutingPutResult, TransactionRegistry,
 };
 use bitmagnet_live_parity::oracle::GoProcess;
 use serde::de::DeserializeOwned;
@@ -89,7 +89,7 @@ impl DatagramSender for Node {
             query: ByteString::default(),
             args: None,
             response: Some(MessageReturn {
-                id: Id20::ZERO,
+                id: NodeId::ZERO,
                 nodes: None,
                 nodes6: None,
                 token: None,
@@ -110,10 +110,10 @@ impl DatagramSender for Node {
 
 fn peers_of_a_reply(peers: Vec<SocketAddr>) -> Vec<SocketAddr> {
     let registry = TransactionRegistry::default();
-    let client = DhtClient::new(Id20::ZERO, &registry, Duration::from_secs(4));
+    let client = DhtClient::new(NodeId::ZERO, &registry, Duration::from_secs(4));
     let mut node = Node { registry, peers };
     let somewhere = (Ipv4Addr::new(192, 0, 2, 1), 6_881).into();
-    let reply = paused().block_on(client.get_peers(&mut node, somewhere, Id20::ZERO));
+    let reply = paused().block_on(client.get_peers(&mut node, somewhere, InfoHash::ZERO));
     reply.expect("the node answers").values
 }
 
@@ -296,13 +296,13 @@ struct NodeOfTable {
 }
 
 fn table_of(nodes: &[NodeOfTable]) -> KTable {
-    let table = KTable::new(Id20::ZERO);
+    let table = KTable::new(NodeId::ZERO);
     let now = std::time::Instant::now();
     for (number, node) in (1..).zip(nodes) {
         let mut id = [0; 20];
         id[19] = number;
         let place = RoutingNode {
-            id: Id20::from_slice(&id).expect("20 bytes"),
+            id: NodeId::from_slice(&id).expect("20 bytes"),
             addr: (Ipv4Addr::new(192, 0, 2, number), 6_881).into(),
         };
         let mut options = Vec::new();
@@ -365,7 +365,7 @@ fn both_ask_nodes_that_are_due() {
                 let draw = |_| *draws.next().expect("a draw for each node");
                 let limit = NonZeroUsize::new(limit).expect("one node at least");
                 let asked = table.get_nodes_for_sample_infohashes(limit, draw);
-                let place = |id: Id20| usize::from(id.as_bytes()[19]) - 1;
+                let place = |id: NodeId| usize::from(id.as_bytes()[19]) - 1;
                 asked.iter().map(|node| place(node.id())).collect()
             };
             let (due, asked) = (ask(nodes.len().max(1)), ask(limit));

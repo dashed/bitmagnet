@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use bitmagnet_db::SaveError;
-use bitmagnet_dht::Id20;
+use bitmagnet_dht::InfoHash;
 use sqlx::postgres::PgRow;
 use sqlx::{Postgres, QueryBuilder, Row as _};
 
@@ -42,7 +42,7 @@ pub(crate) enum PgDhtSourceBatchWriterError {
         "duplicate DHT source info hash {info_hash} at indexes {first_index} and {duplicate_index}"
     )]
     DuplicateInfoHash {
-        info_hash: Id20,
+        info_hash: InfoHash,
         first_index: usize,
         duplicate_index: usize,
     },
@@ -65,7 +65,7 @@ impl Scrape {
             .map_err(|error| SaveError::Rejected(error.into()))
     }
 
-    pub(crate) fn missing(&self, saved: &[PgRow]) -> Vec<Id20> {
+    pub(crate) fn missing(&self, saved: &[PgRow]) -> Vec<InfoHash> {
         let saved: HashSet<&[u8]> = saved.iter().map(|row| row.get("info_hash")).collect();
         let torrents = self.0.iter().map(|source| source.info_hash);
         torrents
@@ -84,7 +84,7 @@ impl Scrape {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PreparedSource {
-    info_hash: Id20,
+    info_hash: InfoHash,
     seeders: i32,
     leechers: i32,
 }
@@ -154,10 +154,10 @@ mod tests {
     use crate::pg_save::PgSaveError;
     use crate::{DhtSourceBatchWriter, PgDhtSourceBatchWriter};
 
-    fn id(value: usize) -> Id20 {
+    fn id(value: usize) -> InfoHash {
         let mut bytes = [0_u8; 20];
         bytes[12..].copy_from_slice(&(value as u64).to_be_bytes());
-        Id20::from_slice(&bytes).unwrap()
+        InfoHash::from_slice(&bytes).unwrap()
     }
 
     fn source(value: usize) -> DhtSourceWrite {

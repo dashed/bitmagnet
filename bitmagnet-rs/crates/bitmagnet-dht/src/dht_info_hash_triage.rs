@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 
 use crate::queue::{queue, GetPeers, QueueInput, QueueReceiver, Scrape, Triage};
-use crate::Id20;
+use crate::InfoHash;
 
 /// How much the queue to triage takes, as in Go. The batches that triage makes of it are not
 /// in that number.
@@ -19,7 +19,7 @@ pub const DHT_SCRAPE_ROUTE_CAPACITY: usize = 100;
 /// A hash, and the DHT node that named it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DhtInfoHashTriageRequest {
-    pub info_hash: Id20,
+    pub info_hash: InfoHash,
     pub source_node_addr: SocketAddr,
 }
 

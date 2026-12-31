@@ -1,0 +1,69 @@
+# Compile-time controls for identities: NodeId and InfoHash are distinct types across
+# wire decoding, outbound DHT queries, inbound DHT responder/table lookup, and peer-wire
+# metadata exchange, so mixing them in either direction fails to compile.
+
+[programs.dht]
+cargo = "-p bitmagnet-dht --lib"
+
+[programs.crawler]
+cargo = "-p bitmagnet-dht-crawler-app --lib"
+
+[[bugs]]
+name = "announce token swaps local NodeId and torrent InfoHash"
+file = "crates/bitmagnet-dht/src/dht_responder.rs"
+edits = [
+  { old = "        response.token = Some(issue_token(self.local_id, info_hash, args.id, source));\n", new = "        response.token = Some(issue_token(info_hash, self.local_id, args.id, source));\n" },
+]
+caught_by = [
+  { program = "dht", refused = "arguments to this function are incorrect" },
+]
+
+[[bugs]]
+name = "get_peers responder looks up requester NodeId in the hash table"
+file = "crates/bitmagnet-dht/src/dht_responder.rs"
+edits = [
+  { old = "        match self.table.get_hash_or_closest_nodes(info_hash) {\n", new = "        match self.table.get_hash_or_closest_nodes(args.id) {\n" },
+]
+caught_by = [
+  { program = "dht", refused = "mismatched types" },
+]
+
+[[bugs]]
+name = "find_node responder passes an InfoHash to closest_nodes"
+file = "crates/bitmagnet-dht/src/dht_responder.rs"
+edits = [
+  { old = "        let target = required_node_id(args.target)?;\n", new = "        let target = required_info_hash(args.info_hash)?;\n" },
+]
+caught_by = [
+  { program = "dht", refused = "mismatched types" },
+]
+
+[[bugs]]
+name = "DhtClient::get_peers sends local NodeId as info_hash"
+file = "crates/bitmagnet-dht/src/dht_client.rs"
+edits = [
+  { old = "                self.args(Some(info_hash), None, 0),\n", new = "                self.args(Some(self.local_id), None, 0),\n" },
+]
+caught_by = [
+  { program = "dht", refused = "mismatched types" },
+]
+
+[[bugs]]
+name = "inbound KRPC decoder puts a parsed InfoHash into args.target"
+file = "crates/bitmagnet-dht/src/inbound.rs"
+edits = [
+  { old = "                args.target = Some(self.parse_node_id(\"a.target\", depth)?)\n", new = "                args.target = Some(self.parse_info_hash(\"a.target\", depth)?)\n" },
+]
+caught_by = [
+  { program = "dht", refused = "mismatched types" },
+]
+
+[[bugs]]
+name = "peer-wire metadata requester swaps info_hash and peer_id"
+file = "crates/bitmagnet-dht-crawler/src/peer_wire_meta_info_requester.rs"
+edits = [
+  { old = "                info_hash,\n                self.peer_id,\n", new = "                self.peer_id,\n                info_hash,\n" },
+]
+caught_by = [
+  { program = "crawler", refused = "arguments to this function are incorrect" },
+]

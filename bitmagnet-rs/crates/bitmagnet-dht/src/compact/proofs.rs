@@ -97,7 +97,7 @@ fn only_strings_of_6_or_18_bytes_are_addresses() {
 fn only_strings_of_20_bytes_are_ids() {
     let value: &[u8] = kani::arbitrary::any_slice_ref_unbounded();
 
-    let read = Id20::from_slice(value);
+    let read = NodeId::from_slice(value);
 
     assert_eq!(read.is_ok(), value.len() == 20);
     if let Ok(id) = read {
@@ -118,24 +118,24 @@ fn digit(value: u8) -> u8 {
 #[kani::proof]
 #[kani::unwind(42)]
 fn an_id_is_40_lowercase_hexadecimal_digits_and_read_back() {
-    let id = Id20(kani::any());
+    let id = NodeId(kani::any());
 
     let digits = id.digits();
 
     let place = kani::any_where(|&place: &usize| place < 40);
     let half = id.0[place / 2] >> (4 * (1 - place % 2)) & 15;
     assert_eq!(digits[place], digit(half));
-    assert_eq!(Id20::from_digits(&digits), Ok(id));
+    assert_eq!(NodeId::from_digits(&digits), Ok(id));
     kani::cover!(half == 15 && place == 39, "the last digit");
 }
 
-/// For a string of any length: it is an ID only if it is what [`Id20::digits`] writes for that ID.
+/// For a string of any length: it is an ID only if it is what [`NodeId::digits`] writes for that ID.
 #[kani::proof]
 #[kani::unwind(42)]
 fn only_40_lowercase_hexadecimal_digits_are_an_id() {
     let text: &[u8] = kani::arbitrary::any_slice_ref_unbounded();
 
-    let read = Id20::from_digits(text);
+    let read = NodeId::from_digits(text);
 
     if let Ok(id) = read {
         assert_eq!(text.len(), 40);
@@ -162,7 +162,7 @@ fn specified_for(node: CompactNode, place: usize) -> u8 {
 
 fn a_node_is_written_as_specified_and_read_back(addr: CompactAddr) {
     let node = CompactNode {
-        id: Id20(kani::any()),
+        id: NodeId(kani::any()),
         addr,
     };
 
@@ -313,7 +313,7 @@ fn ids_are_read_as_specified(bytes: &[u8], place: usize) {
 
     assert_eq!(ids.len(), count);
     for number in 0..count {
-        assert_eq!(bytes[number * 20 + place], ids[number].0[place]);
+        assert_eq!(bytes[number * 20 + place], ids[number].as_bytes()[place]);
         kani::cover!(
             number == count - 1 && place == 19,
             "the last byte of the last ID"
@@ -338,12 +338,12 @@ fn nodes_are_written_as_specified(nodes: &[CompactNode], ipv6: bool, place: usiz
     }
 }
 
-fn ids_are_written_as_specified(ids: &[Id20], place: usize) {
+fn ids_are_written_as_specified(ids: &[InfoHash], place: usize) {
     let written = encode_samples(ids);
 
     assert_eq!(written.len(), ids.len() * 20);
     for (number, id) in ids.iter().enumerate() {
-        assert_eq!(written[number * 20 + place], id.0[place]);
+        assert_eq!(written[number * 20 + place], id.as_bytes()[place]);
         kani::cover!(
             number == ids.len() - 1 && place == 19,
             "the last byte of the last ID"
@@ -353,7 +353,7 @@ fn ids_are_written_as_specified(ids: &[Id20], place: usize) {
 
 fn any_node(addr: CompactAddr) -> CompactNode {
     CompactNode {
-        id: Id20(kani::any()),
+        id: NodeId(kani::any()),
         addr,
     }
 }
@@ -414,7 +414,7 @@ fn up_to_8_ipv6_nodes_are_written_as_specified() {
 #[kani::proof]
 #[kani::unwind(10)]
 fn up_to_8_ids_are_written_as_specified() {
-    let ids = [(); 8].map(|()| Id20(kani::any()));
+    let ids = [(); 8].map(|()| InfoHash::from(kani::any::<[u8; 20]>()));
     let place = any_place(20);
     for count in 0..=8 {
         ids_are_written_as_specified(&ids[..count], place);
@@ -454,7 +454,7 @@ fn twenty_ids_are_read_as_specified() {
 #[kani::proof]
 #[kani::unwind(22)]
 fn twenty_ids_are_written_as_specified() {
-    let ids = [(); 20].map(|()| Id20(kani::any()));
+    let ids = [(); 20].map(|()| InfoHash::from(kani::any::<[u8; 20]>()));
     ids_are_written_as_specified(&ids, any_place(20));
 }
 
@@ -563,7 +563,7 @@ fn is_written_behind_the_others<const WIDTH: usize>(
 #[kani::proof]
 #[kani::unwind(4)]
 fn an_id_is_written_behind_the_others() {
-    let id = Id20(kani::any());
+    let id = NodeId(kani::any());
     is_written_behind_the_others::<20>(|output| id.write_to(output), |place| id.0[place]);
 }
 

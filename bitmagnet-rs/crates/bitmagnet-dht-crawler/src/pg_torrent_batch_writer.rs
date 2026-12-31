@@ -3,7 +3,6 @@
 use std::collections::{BTreeSet, HashMap};
 
 use bitmagnet_db::SaveError;
-use bitmagnet_dht::Id20;
 use bitmagnet_model::InfoHash;
 use bitmagnet_queue::{JobError, QueueJob};
 use sqlx::{Postgres, QueryBuilder};
@@ -32,7 +31,7 @@ pub(crate) enum PgDhtTorrentBatchWriterError {
         "duplicate torrent info hash {info_hash} at indexes {first_index} and {duplicate_index}"
     )]
     DuplicateTorrentInfoHash {
-        info_hash: Id20,
+        info_hash: InfoHash,
         first_index: usize,
         duplicate_index: usize,
     },
@@ -66,7 +65,7 @@ pub(crate) enum PgDhtTorrentBatchWriterError {
     #[error("torrent {torrent_index} ({info_hash}) has mismatched files_data ({files_data_present}) and file_extensions ({file_extensions_present}) presence")]
     BlobExtensionPresenceMismatch {
         torrent_index: usize,
-        info_hash: Id20,
+        info_hash: InfoHash,
         files_data_present: bool,
         file_extensions_present: bool,
     },
@@ -94,13 +93,13 @@ pub(crate) enum PgDhtTorrentBatchWriterError {
     #[error("torrent {torrent_index} ({info_hash}) has unsupported meta version {meta_version}")]
     InvalidMetaVersion {
         torrent_index: usize,
-        info_hash: Id20,
+        info_hash: InfoHash,
         meta_version: u16,
     },
     #[error("torrent {torrent_index} ({info_hash}) has incoherent meta-version-{meta_version} identity: {reason}")]
     InvalidTorrentIdentity {
         torrent_index: usize,
-        info_hash: Id20,
+        info_hash: InfoHash,
         meta_version: u16,
         reason: &'static str,
     },
@@ -144,10 +143,10 @@ impl<'a> Prepared<'a> {
     pub(crate) fn unblocked(
         self,
         blocked: &BTreeSet<InfoHash>,
-        left_out: &mut Vec<Id20>,
+        left_out: &mut Vec<InfoHash>,
     ) -> Vec<&'a DhtTorrentWrite> {
         let mut left = self.ordered;
-        let is_blocked = |name: Id20| blocked.contains(&InfoHash::new(*name.as_bytes()));
+        let is_blocked = |name: InfoHash| blocked.contains(&InfoHash::new(*name.as_bytes()));
         let without = left.extract_if(.., |torrent| torrent.names().any(is_blocked));
         left_out.extend(without.map(|torrent| torrent.info_hash));
         left
@@ -191,7 +190,7 @@ struct PreparedTorrent<'a> {
 
 #[derive(Clone, Copy)]
 struct PreparedFile<'a> {
-    torrent: Id20,
+    torrent: InfoHash,
     row: &'a DhtTorrentFileWrite,
     index: i32,
     size: i64,
@@ -199,7 +198,7 @@ struct PreparedFile<'a> {
 
 #[derive(Clone, Copy)]
 struct PreparedSummary<'a> {
-    torrent: Id20,
+    torrent: InfoHash,
     row: &'a DhtTorrentFileSummaryWrite,
     file_count: i32,
     compressed_bytes: Option<i64>,
@@ -207,7 +206,7 @@ struct PreparedSummary<'a> {
 
 #[derive(Clone, Copy)]
 struct PreparedPieces<'a> {
-    torrent: Id20,
+    torrent: InfoHash,
     row: &'a DhtTorrentPiecesWrite,
 }
 
@@ -262,7 +261,7 @@ fn prepare_torrents<'a>(
 fn rows_of<'t, 'a: 't, R: 'a, I: IntoIterator<Item = &'a R> + 't>(
     torrents: &'t [&'a DhtTorrentWrite],
     of: fn(&'a DhtTorrentWrite) -> I,
-) -> impl Iterator<Item = (usize, Id20, &'a R)> + 't {
+) -> impl Iterator<Item = (usize, InfoHash, &'a R)> + 't {
     let rows = torrents.iter().flat_map(move |torrent| {
         let rows = of(torrent).into_iter();
         rows.map(move |row| (torrent.info_hash, row))
@@ -619,10 +618,10 @@ mod tests {
     use crate::pg_save::PgSaveError;
     use crate::PgDhtTorrentBatchWriter;
 
-    fn id(value: usize) -> Id20 {
+    fn id(value: usize) -> InfoHash {
         let mut bytes = [0_u8; 20];
         bytes[12..].copy_from_slice(&(value as u64).to_be_bytes());
-        Id20::from_slice(&bytes).unwrap()
+        InfoHash::from_slice(&bytes).unwrap()
     }
 
     fn torrent(value: usize) -> DhtTorrentWrite {

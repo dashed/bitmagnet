@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use bitmagnet_dht::{
-    ByteString, DatagramReceiver, DeliveryOutcome, Id20, KrpcMessage, MessageArgs,
+    ByteString, DatagramReceiver, DeliveryOutcome, KrpcMessage, MessageArgs, NodeId,
     ReceiveDispatchError, ReceiveDispatchOutcome, ReceiveDispatcher, ReceivedDatagram,
     TransactionId, TransactionIdIssuer, TransactionIdSourceError, TransactionRegistry,
     TransactionWaitOutcome, MAX_INBOUND_DATAGRAM_BYTES,
@@ -120,7 +120,7 @@ fn socket_addr(value: &FixtureAddr) -> SocketAddr {
 
 fn args() -> MessageArgs {
     MessageArgs {
-        id: Id20::ZERO,
+        id: NodeId::ZERO,
         info_hash: None,
         target: None,
         token: ByteString::default(),

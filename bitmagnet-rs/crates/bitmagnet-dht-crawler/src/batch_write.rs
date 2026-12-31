@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bitmagnet_db::{CanSave, Ended, InTheWay, SaveError, SaveInParts, SavesInParts};
-use bitmagnet_dht::Id20;
+use bitmagnet_dht::InfoHash;
 use tokio::time::Instant;
 
 use crate::stage::{Held, Rest, Stage};
@@ -34,7 +34,7 @@ pub trait DhtBatchWriter<T>: Send + Sync {
     ///
     /// Every batch gets a call, also an empty one. When the time is up, the call is dropped wherever it
     /// waits.
-    async fn write_batch(&self, items: &[T]) -> Result<Vec<Id20>, SaveError>;
+    async fn write_batch(&self, items: &[T]) -> Result<Vec<InfoHash>, SaveError>;
 
     /// Has the database save something that has nothing to do with a batch, and says whether it can.
     async fn can_save(&self) -> bool;
@@ -45,21 +45,21 @@ pub(crate) trait OfTorrent: Send + Sync {
     /// Whether it makes no difference if it is saved twice.
     const TWICE_IS_THE_SAME: bool;
 
-    fn torrent(&self) -> Id20;
+    fn torrent(&self) -> InfoHash;
 }
 
 /// What the writer has said about a part that is saved: the torrents that it has confirmed, and those that
 /// it has left out.
 pub(crate) struct Saved {
     submitted: usize,
-    torrents: BTreeSet<Id20>,
-    left_out: Vec<Id20>,
+    torrents: BTreeSet<InfoHash>,
+    left_out: Vec<InfoHash>,
 }
 
 impl Saved {
     /// A reply names omissions, in no particular order. Derive both
     /// counts and membership from the same part, keeping that reply intact.
-    fn from_reply(items: &[impl OfTorrent], left_out: Vec<Id20>) -> Self {
+    fn from_reply(items: &[impl OfTorrent], left_out: Vec<InfoHash>) -> Self {
         let mut torrents: BTreeSet<_> = items.iter().map(OfTorrent::torrent).collect();
         for torrent in &left_out {
             torrents.remove(torrent);
@@ -79,11 +79,11 @@ impl Saved {
         self.submitted - self.confirmed()
     }
 
-    pub(crate) fn has(&self, torrent: &Id20) -> bool {
+    pub(crate) fn has(&self, torrent: &InfoHash) -> bool {
         self.torrents.contains(torrent)
     }
 
-    pub(crate) fn left_out(&self) -> &[Id20] {
+    pub(crate) fn left_out(&self) -> &[InfoHash] {
         &self.left_out
     }
 }
@@ -252,8 +252,8 @@ impl InDoubt {
     fn tried(
         &mut self,
         items: usize,
-        tried: Result<Vec<Id20>, SaveError>,
-        left_out: &mut Vec<Id20>,
+        tried: Result<Vec<InfoHash>, SaveError>,
+        left_out: &mut Vec<InfoHash>,
         mark: impl FnOnce(bool),
     ) -> Result<(), SaveError> {
         if matches!(&tried, Err(SaveError::Unknown(_))) {
@@ -277,7 +277,7 @@ struct Saving<'a, S: Stage, T, G> {
     writer: &'a dyn DhtBatchWriter<T>,
     on_saved: G,
     /// What the last try has left out.
-    left_out: Vec<Id20>,
+    left_out: Vec<InfoHash>,
     in_doubt: InDoubt,
     /// What became of the last part that has ended.
     answer: Answer,
@@ -338,7 +338,7 @@ pub(crate) mod proofs;
 
 #[cfg(test)]
 mod tests {
-    use super::{Id20, Saved};
+    use super::{InfoHash, Saved};
     use crate::persist_source::DhtSourceWrite;
 
     #[test]
@@ -347,7 +347,7 @@ mod tests {
             let mut key = [0; 20];
             key[19] = n;
             DhtSourceWrite {
-                info_hash: Id20::from(key),
+                info_hash: InfoHash::from(key),
                 seeders: 0,
                 leechers: 0,
             }

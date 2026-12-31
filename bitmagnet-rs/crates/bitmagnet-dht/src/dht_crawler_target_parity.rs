@@ -210,8 +210,9 @@ fn sha256(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-fn fixture_id(value: &str) -> Id20 {
-    Id20::from_hex(value).unwrap_or_else(|error| panic!("invalid fixture target {value}: {error}"))
+fn fixture_id(value: &str) -> NodeId {
+    NodeId::from_hex(value)
+        .unwrap_or_else(|error| panic!("invalid fixture target {value}: {error}"))
 }
 
 #[test]
@@ -289,8 +290,8 @@ fn fixture_schema_identity_sources_and_hardening_deltas_are_frozen() {
 
     assert_eq!(TARGET_BYTES, 20);
     assert_eq!(ROTATION_DELAY, Duration::from_secs(10));
-    assert_eq!(std::mem::size_of::<Id20>(), TARGET_BYTES);
-    let _explicit_constructor: fn(Id20) -> DhtCrawlerTarget = DhtCrawlerTarget::new;
+    assert_eq!(std::mem::size_of::<NodeId>(), TARGET_BYTES);
+    let _explicit_constructor: fn(NodeId) -> DhtCrawlerTarget = DhtCrawlerTarget::new;
     let _pair_constructor: fn() -> Result<
         (DhtCrawlerTarget, DhtCrawlerTargetRotator),
         DhtCrawlerTargetError,
@@ -457,7 +458,7 @@ fn expected_observation(fixture: &Fixture) -> Observation {
     }
 }
 
-fn current_counted(target: &DhtCrawlerTarget, get_count: &AtomicUsize) -> Id20 {
+fn current_counted(target: &DhtCrawlerTarget, get_count: &AtomicUsize) -> NodeId {
     let current = target.current();
     get_count.fetch_add(1, Ordering::SeqCst);
     current
@@ -467,7 +468,7 @@ fn observe_zero(fixture: &Fixture) -> Observation {
     assert_eq!(fixture.input.kind, "zero_get");
     assert_eq!(fixture.input.actors, ["main"]);
     assert!(fixture.input.writes.is_empty());
-    let target = DhtCrawlerTarget::new(Id20::ZERO);
+    let target = DhtCrawlerTarget::new(NodeId::ZERO);
     let get_count = AtomicUsize::new(0);
     let current = current_counted(&target, &get_count).to_string();
     Observation {
@@ -489,7 +490,7 @@ fn observe_set_get(fixture: &Fixture) -> Observation {
     let write = &fixture.input.writes[0];
     assert_eq!(write.actor, "main");
     let next = fixture_id(&write.target);
-    let target = DhtCrawlerTarget::new(Id20::ZERO);
+    let target = DhtCrawlerTarget::new(NodeId::ZERO);
     let get_count = AtomicUsize::new(0);
     target.set(next);
     let current = current_counted(&target, &get_count).to_string();
@@ -517,7 +518,7 @@ fn observe_aliases(fixture: &Fixture) -> Observation {
     assert_eq!(first.actor, "primary");
     assert_eq!(second.actor, "alias_two");
 
-    let primary = DhtCrawlerTarget::new(Id20::ZERO);
+    let primary = DhtCrawlerTarget::new(NodeId::ZERO);
     let alias_one = primary.clone();
     let alias_two = primary.clone();
     let get_count = AtomicUsize::new(0);
@@ -569,15 +570,15 @@ fn observe_cross_thread(fixture: &Fixture) -> Observation {
     let first = fixture_id(&fixture.input.writes[0].target);
     let second = fixture_id(&fixture.input.writes[1].target);
 
-    let target = DhtCrawlerTarget::new(Id20::ZERO);
+    let target = DhtCrawlerTarget::new(NodeId::ZERO);
     let writer_target = target.clone();
     let reader_target = target.clone();
     let get_count = Arc::new(AtomicUsize::new(0));
     let reader_get_count = Arc::clone(&get_count);
-    let (write_tx, write_rx) = mpsc::sync_channel::<Id20>(0);
+    let (write_tx, write_rx) = mpsc::sync_channel::<NodeId>(0);
     let (written_tx, written_rx) = mpsc::sync_channel::<()>(0);
     let (read_tx, read_rx) = mpsc::sync_channel::<()>(0);
-    let (read_value_tx, read_value_rx) = mpsc::sync_channel::<Id20>(0);
+    let (read_value_tx, read_value_rx) = mpsc::sync_channel::<NodeId>(0);
     let writer = thread::spawn(move || {
         while let Ok(value) = write_rx.recv() {
             writer_target.set(value);

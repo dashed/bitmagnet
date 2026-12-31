@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-use bitmagnet_dht::{ByteString, Id20, KrpcMessage, MessageReturn, ScrapeBloomFilter};
+use bitmagnet_dht::{ByteString, KrpcMessage, MessageReturn, NodeId, ScrapeBloomFilter};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -118,7 +118,7 @@ fn scrape_blooms_and_krpc_fields_match_go() {
             query: ByteString::default(),
             args: None,
             response: Some(MessageReturn {
-                id: Id20::from_slice(&[0x21; 20]).expect("fixed response ID"),
+                id: NodeId::from_slice(&[0x21; 20]).expect("fixed response ID"),
                 nodes: None,
                 nodes6: None,
                 token: None,

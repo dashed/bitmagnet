@@ -3,7 +3,6 @@
 use async_trait::async_trait;
 use bitmagnet_blocking::{block_other_name, blocked, delete_and_block, Doomed};
 use bitmagnet_db::{Commit, CommitError, PgPool, Reader, Write};
-use bitmagnet_dht::Id20;
 use bitmagnet_model::InfoHash;
 
 use tokio::time::{Duration, Instant};
@@ -46,7 +45,7 @@ impl PgBlockedTorrents {
 
 #[async_trait]
 impl DhtInfoHashBlockFilter for PgBlockedTorrents {
-    async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, DhtLookupError> {
+    async fn filter(&self, info_hashes: &[InfoHash]) -> Result<Vec<InfoHash>, DhtLookupError> {
         let hashes: Vec<_> = info_hashes.iter().copied().map(info_hash).collect();
         let reader = Reader::until(&self.pool, self.deadline());
         // Also while the filter is damaged, nobody can say which hashes are blocked.
@@ -63,7 +62,7 @@ impl DhtInfoHashBlockFilter for PgBlockedTorrents {
 
 #[async_trait]
 impl DhtInfoHashBlocker for PgBlockedTorrents {
-    async fn block(&self, id: Id20) -> Result<(), RequestMetaInfoCollaboratorError> {
+    async fn block(&self, id: InfoHash) -> Result<(), RequestMetaInfoCollaboratorError> {
         Ok(delete_and_block(&self.pool, Doomed::CrawlerBlock(&[info_hash(id)])).await?)
     }
 }
@@ -74,8 +73,8 @@ pub trait DhtOtherNameMarker: Send + Sync {
     /// True if this call added the requested name and committed the change.
     async fn mark_if_absent(
         &self,
-        requested: Id20,
-        other: Id20,
+        requested: InfoHash,
+        other: InfoHash,
     ) -> Result<bool, RequestMetaInfoCollaboratorError>;
 }
 
@@ -83,8 +82,8 @@ pub trait DhtOtherNameMarker: Send + Sync {
 impl DhtOtherNameMarker for PgBlockedTorrents {
     async fn mark_if_absent(
         &self,
-        requested: Id20,
-        other: Id20,
+        requested: InfoHash,
+        other: InfoHash,
     ) -> Result<bool, RequestMetaInfoCollaboratorError> {
         let write = Write::begin(&self.pool, self.deadline()).await?;
         let mark = block_other_name(write, info_hash(requested), info_hash(other)).await?;
@@ -96,6 +95,6 @@ impl DhtOtherNameMarker for PgBlockedTorrents {
     }
 }
 
-fn info_hash(id: Id20) -> InfoHash {
+fn info_hash(id: InfoHash) -> InfoHash {
     InfoHash::new(*id.as_bytes())
 }

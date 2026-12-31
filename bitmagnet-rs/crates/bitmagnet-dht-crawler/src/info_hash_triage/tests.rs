@@ -27,26 +27,26 @@ enum Step<T> {
 }
 
 struct ScriptFilter {
-    steps: Mutex<VecDeque<Step<Vec<Id20>>>>,
-    calls: Mutex<Vec<Vec<Id20>>>,
+    steps: Mutex<VecDeque<Step<Vec<InfoHash>>>>,
+    calls: Mutex<Vec<Vec<InfoHash>>>,
 }
 
 impl ScriptFilter {
-    fn new(steps: impl IntoIterator<Item = Step<Vec<Id20>>>) -> Arc<Self> {
+    fn new(steps: impl IntoIterator<Item = Step<Vec<InfoHash>>>) -> Arc<Self> {
         Arc::new(Self {
             steps: Mutex::new(steps.into_iter().collect()),
             calls: Mutex::new(Vec::new()),
         })
     }
 
-    fn calls(&self) -> Vec<Vec<Id20>> {
+    fn calls(&self) -> Vec<Vec<InfoHash>> {
         self.calls.lock().unwrap().clone()
     }
 }
 
 #[async_trait]
 impl DhtInfoHashBlockFilter for ScriptFilter {
-    async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, DhtLookupError> {
+    async fn filter(&self, info_hashes: &[InfoHash]) -> Result<Vec<InfoHash>, DhtLookupError> {
         self.calls.lock().unwrap().push(info_hashes.to_vec());
         let step = self
             .steps
@@ -64,10 +64,10 @@ impl DhtInfoHashBlockFilter for ScriptFilter {
 
 struct ScriptLookup {
     steps: Mutex<VecDeque<Step<Vec<DhtTorrentTriageRow>>>>,
-    calls: Mutex<Vec<Vec<Id20>>>,
+    calls: Mutex<Vec<Vec<InfoHash>>>,
     /// Without a step no torrent is there under its other hash.
-    other_hash_steps: Mutex<VecDeque<Step<Vec<Id20>>>>,
-    other_hash_calls: Mutex<Vec<Vec<Id20>>>,
+    other_hash_steps: Mutex<VecDeque<Step<Vec<InfoHash>>>>,
+    other_hash_calls: Mutex<Vec<Vec<InfoHash>>>,
 }
 
 impl ScriptLookup {
@@ -77,7 +77,7 @@ impl ScriptLookup {
 
     fn with_other_hashes(
         steps: impl IntoIterator<Item = Step<Vec<DhtTorrentTriageRow>>>,
-        other_hash_steps: impl IntoIterator<Item = Step<Vec<Id20>>>,
+        other_hash_steps: impl IntoIterator<Item = Step<Vec<InfoHash>>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             steps: Mutex::new(steps.into_iter().collect()),
@@ -87,7 +87,7 @@ impl ScriptLookup {
         })
     }
 
-    fn calls(&self) -> Vec<Vec<Id20>> {
+    fn calls(&self) -> Vec<Vec<InfoHash>> {
         self.calls.lock().unwrap().clone()
     }
 }
@@ -96,7 +96,7 @@ impl ScriptLookup {
 impl DhtTorrentTriageLookup for ScriptLookup {
     async fn lookup(
         &self,
-        info_hashes: &[Id20],
+        info_hashes: &[InfoHash],
     ) -> Result<Vec<DhtTorrentTriageRow>, DhtLookupError> {
         self.calls.lock().unwrap().push(info_hashes.to_vec());
         let step = self
@@ -114,8 +114,8 @@ impl DhtTorrentTriageLookup for ScriptLookup {
 
     async fn saved_under_other_hash(
         &self,
-        info_hashes: &[Id20],
-    ) -> Result<HashSet<Id20>, DhtLookupError> {
+        info_hashes: &[InfoHash],
+    ) -> Result<HashSet<InfoHash>, DhtLookupError> {
         let mut calls = self.other_hash_calls.lock().unwrap();
         calls.push(info_hashes.to_vec());
         match self.other_hash_steps.lock().unwrap().pop_front() {
@@ -143,7 +143,7 @@ struct BlockingFilter {
 
 #[async_trait]
 impl DhtInfoHashBlockFilter for BlockingFilter {
-    async fn filter(&self, _info_hashes: &[Id20]) -> Result<Vec<Id20>, DhtLookupError> {
+    async fn filter(&self, _info_hashes: &[InfoHash]) -> Result<Vec<InfoHash>, DhtLookupError> {
         self.entered.notify_one();
         pending().await
     }
@@ -157,13 +157,16 @@ struct BlockingLookup {
 impl DhtTorrentTriageLookup for BlockingLookup {
     async fn lookup(
         &self,
-        _info_hashes: &[Id20],
+        _info_hashes: &[InfoHash],
     ) -> Result<Vec<DhtTorrentTriageRow>, DhtLookupError> {
         self.entered.notify_one();
         pending().await
     }
 
-    async fn saved_under_other_hash(&self, _: &[Id20]) -> Result<HashSet<Id20>, DhtLookupError> {
+    async fn saved_under_other_hash(
+        &self,
+        _: &[InfoHash],
+    ) -> Result<HashSet<InfoHash>, DhtLookupError> {
         unreachable!("the lookup before it never ends")
     }
 }
@@ -193,10 +196,10 @@ impl DhtInfoHashTriageClock for SignalingClock {
     }
 }
 
-fn id(value: u8) -> Id20 {
+fn id(value: u8) -> InfoHash {
     let mut bytes = [0_u8; 20];
     bytes[19] = value;
-    Id20::from_slice(&bytes).unwrap()
+    InfoHash::from_slice(&bytes).unwrap()
 }
 
 fn request(hash: u8, node: u8) -> DhtInfoHashTriageRequest {

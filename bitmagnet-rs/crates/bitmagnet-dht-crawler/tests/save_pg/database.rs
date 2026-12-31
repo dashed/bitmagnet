@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bitmagnet_db::PgPool;
-use bitmagnet_dht::Id20;
+use bitmagnet_dht::InfoHash;
 use bitmagnet_dht_crawler::{DhtOtherNameBlocker, PgBlockedTorrents, PgDhtTorrentTriageLookup};
 use serde_json::Value;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -520,7 +520,7 @@ impl Database {
     }
 }
 
-pub(super) fn hex(id: Id20) -> String {
+pub(super) fn hex(id: InfoHash) -> String {
     id.as_bytes()
         .iter()
         .map(|byte| format!("{byte:02x}"))

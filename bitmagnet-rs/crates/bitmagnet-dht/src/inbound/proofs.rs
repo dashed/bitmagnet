@@ -361,7 +361,7 @@ fn a_raw_string_with_a_long_length_is_an_error_unless_it_is_there() {
     a_long_length_is_an_error_unless_the_string_is_there(true);
 }
 
-/// That 20 bytes are the only length of an ID is proven beside `Id20`. Here for strings of 19, 20 and
+/// That 20 bytes are the only length of an ID is proven beside `NodeId`. Here for strings of 19, 20 and
 /// 21 bytes, with one more byte behind them.
 #[kani::proof]
 #[kani::unwind(5)]
@@ -375,7 +375,7 @@ fn a_string_of_20_bytes_is_read_as_an_id() {
             values: 0,
         };
 
-        let read = cursor.parse_id("an ID", 1);
+        let read = cursor.parse_node_id("an ID", 1);
 
         assert_eq!(read.is_ok(), second == b'0');
         if let Ok(id) = read {

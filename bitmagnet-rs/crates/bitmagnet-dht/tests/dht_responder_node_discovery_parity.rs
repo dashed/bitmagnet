@@ -8,7 +8,7 @@ use std::num::NonZeroUsize;
 
 use bitmagnet_dht::{
     dht_discovery_channel, ByteString, DhtDiscoveryStats, DhtDispatchOutcome, DhtDispatcher,
-    DhtResponder, Id20, KTable, KrpcMessage, MessageArgs, RoutingNode,
+    DhtResponder, InfoHash, KTable, KrpcMessage, MessageArgs, NodeId, RoutingNode,
 };
 use serde::Deserialize;
 
@@ -53,9 +53,9 @@ struct Oracle {
 struct Input {
     method: String,
     args_present: bool,
-    requester_id: Id20,
-    info_hash: Option<Id20>,
-    target: Option<Id20>,
+    requester_id: NodeId,
+    info_hash: Option<InfoHash>,
+    target: Option<NodeId>,
     token: Option<String>,
     source: Address,
     read_only: bool,
@@ -66,7 +66,7 @@ struct Input {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Expected {
     outcome: String,
-    return_id: Id20,
+    return_id: NodeId,
     protocol_error: Option<ProtocolError>,
     no_event_evidence: Option<String>,
     respond_returned_before_receive: bool,
@@ -85,7 +85,7 @@ struct ProtocolError {
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Node {
-    id: Id20,
+    id: NodeId,
     addr: Address,
     #[serde(rename = "timeZero")]
     go_time_zero: bool,
@@ -150,7 +150,7 @@ fn replay_fixture(fixture: Fixture) {
     );
     assert!(input.attempts > 0, "{id}");
 
-    let origin = Id20::from_hex(ORIGIN).unwrap();
+    let origin = NodeId::from_hex(ORIGIN).unwrap();
     let table = KTable::new(origin);
     let responder = DhtResponder::with_token_secret(table.clone(), *b"0123456789abcdefghij", 10);
     let source = input.source.socket_addr();
@@ -200,7 +200,7 @@ fn replay_fixture(fixture: Fixture) {
                     if input.args_present {
                         origin
                     } else {
-                        Id20::ZERO
+                        NodeId::ZERO
                     },
                     "{id}"
                 );
@@ -210,7 +210,7 @@ fn replay_fixture(fixture: Fixture) {
 
         if expected.announce_stored_before_receive {
             let stored = table
-                .hash(Id20::from_hex(INFO_HASH).unwrap())
+                .hash(INFO_HASH.parse::<InfoHash>().unwrap())
                 .expect("announce mutation before discovery receive");
             let expected_peer = expected
                 .announce_peer_before_receive
@@ -221,7 +221,7 @@ fn replay_fixture(fixture: Fixture) {
         } else {
             assert!(expected.announce_peer_before_receive.is_none(), "{id}");
             assert!(
-                table.hash(Id20::from_hex(INFO_HASH).unwrap()).is_none(),
+                table.hash(INFO_HASH.parse::<InfoHash>().unwrap()).is_none(),
                 "{id}: non-announce or failed announce unexpectedly mutated the hash table"
             );
         }

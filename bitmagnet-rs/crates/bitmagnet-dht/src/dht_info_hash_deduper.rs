@@ -20,7 +20,7 @@ use bitmagnet_bloom::{
     StableBloomFilter, StableBloomGeometry,
 };
 
-use crate::Id20;
+use crate::InfoHash;
 
 const CELL_COUNT: usize = 10_000_000;
 const BITS_PER_CELL: usize = 2;
@@ -48,7 +48,7 @@ pub(crate) struct DhtInfoHashDeduper {
 struct DhtInfoHashDeduperState {
     filter: Filter,
     /// Info hashes that the filter knows, and that are new once more all the same.
-    again: HashSet<Id20>,
+    again: HashSet<InfoHash>,
 }
 
 enum Filter {
@@ -60,12 +60,12 @@ enum Filter {
     #[cfg(test)]
     Timed {
         time: Duration,
-        until: HashMap<Id20, tokio::time::Instant>,
+        until: HashMap<InfoHash, tokio::time::Instant>,
     },
 }
 
 impl Filter {
-    fn test(&self, info_hash: Id20) -> bool {
+    fn test(&self, info_hash: InfoHash) -> bool {
         match self {
             Self::Stable { cells, .. } => cells.test(info_hash.as_bytes()),
             #[cfg(test)]
@@ -75,7 +75,7 @@ impl Filter {
         }
     }
 
-    fn add(&mut self, info_hash: Id20) {
+    fn add(&mut self, info_hash: InfoHash) {
         match self {
             Self::Stable {
                 cells,
@@ -90,7 +90,7 @@ impl Filter {
         }
     }
 
-    fn test_and_add(&mut self, info_hash: Id20) -> bool {
+    fn test_and_add(&mut self, info_hash: InfoHash) -> bool {
         match self {
             Self::Stable {
                 cells,
@@ -125,7 +125,7 @@ impl DhtInfoHashDeduper {
     /// A hit suppresses this observation unless a retry is waiting. The next
     /// observation consumes that retry even if the filter has forgotten the hash.
     /// Both hits and misses refresh the cells.
-    pub(crate) fn test_and_add(&self, info_hash: Id20) -> bool {
+    pub(crate) fn test_and_add(&self, info_hash: InfoHash) -> bool {
         let mut state = self
             .inner
             .lock()
@@ -137,7 +137,7 @@ impl DhtInfoHashDeduper {
 
     /// A hit without a retry leaves the filter untouched. Other additions can age it
     /// out, but time alone never does. A miss or retry adds the hash.
-    pub(crate) fn test_or_add(&self, info_hash: Id20) -> bool {
+    pub(crate) fn test_or_add(&self, info_hash: InfoHash) -> bool {
         let mut state = self
             .inner
             .lock()
@@ -152,7 +152,7 @@ impl DhtInfoHashDeduper {
 
     /// Allow one retry after a lookup ran out of room. Requests for the same
     /// hash coalesce. A restart or the next clear can discard an unused retry.
-    pub(crate) fn take_again(&self, info_hash: Id20) {
+    pub(crate) fn take_again(&self, info_hash: InfoHash) {
         let mut state = self
             .inner
             .lock()
@@ -190,7 +190,7 @@ impl DhtInfoHashDeduper {
 
     /// For how long it still has this info hash, if it forgets after a time.
     #[cfg(test)]
-    pub(crate) fn time_left(&self, info_hash: Id20) -> Duration {
+    pub(crate) fn time_left(&self, info_hash: InfoHash) -> Duration {
         let state = self.inner.lock().unwrap();
         let Filter::Timed { until, .. } = &state.filter else {
             panic!("this filter forgets at random");
@@ -205,13 +205,13 @@ impl DhtInfoHashDeduper {
 
     /// Start every decrement at the same membership cell of the observed hash.
     #[cfg(test)]
-    pub(super) fn aging(hash: Id20, steps: usize) -> Self {
+    pub(super) fn aging(hash: InfoHash, steps: usize) -> Self {
         Self::with_decrement_starts(std::iter::repeat_n(hash_indices(hash)[0], steps * 2))
     }
 
     /// Read the packed cell and retry directly, without another observation.
     #[cfg(test)]
-    pub(super) fn cell_and_retry(&self, hash: Id20) -> (u8, bool) {
+    pub(super) fn cell_and_retry(&self, hash: InfoHash) -> (u8, bool) {
         let state = self.inner.lock().unwrap();
         let Filter::Stable { cells, .. } = &state.filter else {
             panic!("expected the stable filter");
@@ -260,7 +260,7 @@ fn fnv1_64(bytes: &[u8]) -> u64 {
 }
 
 #[cfg(test)]
-fn hash_indices(info_hash: Id20) -> [usize; HASH_FUNCTIONS] {
+fn hash_indices(info_hash: InfoHash) -> [usize; HASH_FUNCTIONS] {
     bitmagnet_bloom::hash_indices(info_hash.as_bytes(), deduper_geometry())
         .try_into()
         .expect("fixed hash-function count")
@@ -277,8 +277,8 @@ mod tests {
 
     use super::*;
 
-    fn id(value: &str) -> Id20 {
-        Id20::from_hex(value).unwrap()
+    fn id(value: &str) -> InfoHash {
+        value.parse::<InfoHash>().unwrap()
     }
 
     fn assert_send_sync<T: Send + Sync>() {}
@@ -392,7 +392,7 @@ mod tests {
     #[test]
     fn scripted_stable_eviction_can_make_a_prior_hash_absent() {
         let victim = id("00000000000000000000000000000000000000a1");
-        let filler = Id20::ZERO;
+        let filler = InfoHash::ZERO;
         let victim_indices = hash_indices(victim);
         let starts = std::iter::once(5_000_000)
             .chain(
@@ -445,7 +445,7 @@ mod tests {
         let hash = |number: usize| {
             let mut bytes = [0; 20];
             bytes[..8].copy_from_slice(&(number as u64).to_be_bytes());
-            Id20::from_slice(&bytes).unwrap()
+            InfoHash::from_slice(&bytes).unwrap()
         };
         let first = hash(0);
         let last = hash(MAX_AGAIN);

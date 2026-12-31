@@ -28,7 +28,7 @@ use bitmagnet_db::SaveError;
 use bitmagnet_dht::{
     dht_discovery_channel, dht_get_peers_channel_with_capacity, dht_info_hash_triage_channel,
     dht_scrape_channel_with_capacity, DhtInfoHashTriageRequest, DhtOutboundRateLimiter, Door,
-    GetPeersResult, GetPeersScrapeResult, Id20, KTableCommand, NotAsked, RoutingNode,
+    GetPeersResult, GetPeersScrapeResult, InfoHash, KTableCommand, NodeId, NotAsked, RoutingNode,
     ScrapeBloomFilter,
 };
 use bitmagnet_metadata_rules::{Reason, Unwanted};
@@ -186,7 +186,7 @@ impl<A: Send + 'static> Desk<(usize, SocketAddr), Result<A, ()>> {
     /// choose its deadline and send the result through its own queue.
     fn questions(
         self,
-        items: BTreeMap<Id20, usize>,
+        items: BTreeMap<InfoHash, usize>,
         panics: bool,
     ) -> crate::node_query::Question<A> {
         Box::new(move |node, hash| {
@@ -302,8 +302,8 @@ fn not_wanted() -> DhtMetaInfoFailure {
     DhtMetaInfoFailure::new(Reason::Unwanted(unwanted), failed("not wanted"))
 }
 
-fn hash(item: usize) -> Id20 {
-    Id20::from_slice(&info(item).info_hash_v1().unwrap()).unwrap()
+fn hash(item: usize) -> InfoHash {
+    InfoHash::from_slice(&info(item).info_hash_v1().unwrap()).unwrap()
 }
 
 fn address(port: usize) -> SocketAddr {
@@ -322,12 +322,12 @@ fn failed(what: &str) -> AnyError {
 #[derive(Clone, Debug)]
 enum SourceEvent {
     First(DhtInfoHashTriageRequest),
-    Lookup(Id20, LookupStep),
-    Direct(Id20),
-    Saved(Id20),
+    Lookup(InfoHash, LookupStep),
+    Direct(InfoHash),
+    Saved(InfoHash),
     Started(DhtInfoHashTriageRequest),
-    Silent(Id20),
-    Reply(DhtSourceWrite, Id20, Box<[ScrapeBloomFilter; 2]>),
+    Silent(InfoHash),
+    Reply(DhtSourceWrite, NodeId, Box<[ScrapeBloomFilter; 2]>),
     Told(KTableCommand),
     Sending(Box<DhtPersistSourceRequest>),
     Attempt(DhtSourceWrite),
@@ -363,7 +363,7 @@ fn record(events: &SourceEvents, event: SourceEvent) {
     }
 }
 
-fn lookup(events: &SourceEvents, key: Id20, step: impl FnOnce() -> LookupStep) {
+fn lookup(events: &SourceEvents, key: InfoHash, step: impl FnOnce() -> LookupStep) {
     if let Some(events) = events.lock().unwrap().as_mut() {
         events.push(SourceEvent::Lookup(key, step()));
     }
@@ -373,7 +373,7 @@ fn lookup(events: &SourceEvents, key: Id20, step: impl FnOnce() -> LookupStep) {
 #[derive(Clone)]
 struct Database {
     pg: Option<Writes>,
-    items: BTreeMap<Id20, usize>,
+    items: BTreeMap<InfoHash, usize>,
     blocked: BTreeSet<usize>,
     /// How many of these triage asked the filter about.
     turned_away: Arc<AtomicUsize>,
@@ -381,7 +381,7 @@ struct Database {
     torrent_writes: Writer,
     source_writes: Writer,
     source_events: SourceEvents,
-    torrent_attempts: Recorded<Vec<Id20>>,
+    torrent_attempts: Recorded<Vec<InfoHash>>,
     torrents: Arc<Mutex<BTreeSet<usize>>>,
     sources: Arc<Mutex<BTreeSet<usize>>>,
 }
@@ -451,8 +451,8 @@ impl Writer {
 
 #[async_trait::async_trait]
 impl DhtInfoHashBlockFilter for Database {
-    async fn filter(&self, info_hashes: &[Id20]) -> Result<Vec<Id20>, DhtLookupError> {
-        let is_blocked = |hash: &Id20| self.blocked.contains(&self.items[hash]);
+    async fn filter(&self, info_hashes: &[InfoHash]) -> Result<Vec<InfoHash>, DhtLookupError> {
+        let is_blocked = |hash: &InfoHash| self.blocked.contains(&self.items[hash]);
         let (blocked, others): (Vec<_>, Vec<_>) = info_hashes.iter().copied().partition(is_blocked);
         self.turned_away.fetch_add(blocked.len(), Ordering::Relaxed);
         Ok(others)
@@ -463,20 +463,23 @@ impl DhtInfoHashBlockFilter for Database {
 impl DhtTorrentTriageLookup for Database {
     async fn lookup(
         &self,
-        info_hashes: &[Id20],
+        info_hashes: &[InfoHash],
     ) -> Result<Vec<DhtTorrentTriageRow>, DhtLookupError> {
         let items = info_hashes.iter().map(|hash| self.items[hash]).collect();
         self.lookups.ask(items).await
     }
 
-    async fn saved_under_other_hash(&self, _: &[Id20]) -> Result<HashSet<Id20>, DhtLookupError> {
+    async fn saved_under_other_hash(
+        &self,
+        _: &[InfoHash],
+    ) -> Result<HashSet<InfoHash>, DhtLookupError> {
         Ok(HashSet::new())
     }
 }
 
 #[async_trait::async_trait]
 impl DhtInfoHashBlocker for Database {
-    async fn block(&self, key: Id20) -> Result<(), AnyError> {
+    async fn block(&self, key: InfoHash) -> Result<(), AnyError> {
         lookup(&self.source_events, key, || LookupStep::Blocked);
         Ok(())
     }
@@ -484,7 +487,7 @@ impl DhtInfoHashBlocker for Database {
 
 #[async_trait::async_trait]
 impl crate::DhtOtherNameMarker for Database {
-    async fn mark_if_absent(&self, _: Id20, _: Id20) -> Result<bool, AnyError> {
+    async fn mark_if_absent(&self, _: InfoHash, _: InfoHash) -> Result<bool, AnyError> {
         unreachable!("no torrent here has a v2 hash")
     }
 }
@@ -517,7 +520,7 @@ fn wait_for_pg<T: Send>(
 
 #[async_trait::async_trait]
 impl DhtBatchWriter<DhtTorrentWrite> for Database {
-    async fn write_batch(&self, torrents: &[DhtTorrentWrite]) -> Result<Vec<Id20>, SaveError> {
+    async fn write_batch(&self, torrents: &[DhtTorrentWrite]) -> Result<Vec<InfoHash>, SaveError> {
         // The desk answers once for a part, even if the worker tries it again.
         if let Some(attempts) = self.torrent_attempts.lock().unwrap().as_mut() {
             attempts.push(torrents.iter().map(|row| row.info_hash).collect());
@@ -538,7 +541,7 @@ impl DhtBatchWriter<DhtTorrentWrite> for Database {
 
 #[async_trait::async_trait]
 impl DhtBatchWriter<DhtSourceWrite> for Database {
-    async fn write_batch(&self, rows: &[DhtSourceWrite]) -> Result<Vec<Id20>, SaveError> {
+    async fn write_batch(&self, rows: &[DhtSourceWrite]) -> Result<Vec<InfoHash>, SaveError> {
         let items = rows.iter().map(|row| self.items[&row.info_hash]);
         if let Some(events) = self.source_events.lock().unwrap().as_mut() {
             events.extend(rows.iter().copied().map(SourceEvent::Attempt));
@@ -567,7 +570,7 @@ impl DhtBatchWriter<DhtSourceWrite> for Database {
 #[derive(Clone)]
 struct Peers {
     events: SourceEvents,
-    items: BTreeMap<Id20, usize>,
+    items: BTreeMap<InfoHash, usize>,
     /// The hash, and which of its peers is asked.
     requests: Desk<(usize, usize), Result<Admitted, DhtMetaInfoFailure>>,
 }
@@ -576,7 +579,7 @@ struct Peers {
 impl DhtMetaInfoRequester for Peers {
     async fn request(
         &self,
-        info_hash: Id20,
+        info_hash: InfoHash,
         peer: SocketAddr,
     ) -> Result<DhtHeldInfo, DhtMetaInfoFailure> {
         lookup(&self.events, info_hash, || LookupStep::Peer(peer));
@@ -707,7 +710,7 @@ impl Crawler {
         } else {
             search
         };
-        let table = KTable::new(hash(setup.items));
+        let table = KTable::new(NodeId::from(*hash(setup.items).as_bytes()));
 
         let (triage, triage_stats) = DhtInfoHashTriageWorker::with_config(
             triage_receiver,
@@ -1214,7 +1217,7 @@ impl Crawler {
         )
     }
 
-    fn counts(&self, item: usize, id: Id20) -> [ScrapeBloomFilter; 2] {
+    fn counts(&self, item: usize, id: NodeId) -> [ScrapeBloomFilter; 2] {
         let mut events = self.database.source_events.lock().unwrap();
         let Some(events) = events.as_mut() else {
             return [ScrapeBloomFilter::EMPTY; 2];
@@ -1244,11 +1247,11 @@ impl Crawler {
 
     fn answered(&self, stage: &str, item: usize, peers: bool, nodes: bool) -> bool {
         let node = |port| RoutingNode {
-            id: hash(self.setup.items + 1),
+            id: NodeId::from(*hash(self.setup.items + 1).as_bytes()),
             addr: address(port),
         };
         let nodes = Vec::from_iter(nodes.then(|| node(2_000 + item)));
-        let id = hash(self.setup.items + 2);
+        let id = NodeId::from(*hash(self.setup.items + 2).as_bytes());
         match stage {
             "GetPeers" => self.get_peers.answer(
                 |(i, _)| *i == item,

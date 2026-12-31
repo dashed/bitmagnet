@@ -27,8 +27,8 @@ use crate::failed_receive::GONE_AFTER;
 use crate::{
     ByteString, CryptoTransactionIdIssuer, DatagramReceiver, DatagramSender,
     DhtConcurrentSupervisor, DhtConcurrentSupervisorExit, DhtDispatcher, DhtInboundAdmissionPolicy,
-    DhtInboundRateLimitDenial, DhtInboundStats, DhtInboundStatsSnapshot, DhtResponder, Id20,
-    KTable, KrpcMessage, MessageArgs, ReceivedDatagram, TransactionRegistry,
+    DhtInboundRateLimitDenial, DhtInboundStats, DhtInboundStatsSnapshot, DhtResponder, KTable,
+    KrpcMessage, MessageArgs, NodeId, ReceivedDatagram, TransactionRegistry,
 };
 
 /// The first wait after a failed receive.
@@ -281,7 +281,7 @@ fn a_ping() -> Vec<u8> {
         message_type: ByteString::new(b"q"),
         query: ByteString::new(b"ping"),
         args: Some(MessageArgs {
-            id: Id20::from_slice(&[b'p'; 20]).unwrap(),
+            id: NodeId::from_slice(&[b'p'; 20]).unwrap(),
             info_hash: None,
             target: None,
             token: ByteString::default(),
@@ -329,7 +329,7 @@ impl Dht {
             seen: Arc::default(),
             stats: Arc::default(),
         };
-        let table = KTable::new(Id20::from_slice(&[b'l'; 20]).unwrap());
+        let table = KTable::new(NodeId::from_slice(&[b'l'; 20]).unwrap());
         let responder = DhtResponder::with_token_secret(table, *b"0123456789abcdefghij", 10);
         let registry: TransactionRegistry<CryptoTransactionIdIssuer> =
             TransactionRegistry::default();

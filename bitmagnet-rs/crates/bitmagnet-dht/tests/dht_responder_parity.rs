@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use bitmagnet_dht::{
     ByteString, CompactAddr, CompactCodecError, CompactNode, DhtResponder, DhtResponderError,
-    DhtResponderLookup, DhtResponderSample, DhtResponderTable, Id20, KTable, KTableCommand,
-    KTableHashPeer, KrpcMessage, MessageArgs, MessageReturn, RoutingNode, RoutingPutResult,
+    DhtResponderLookup, DhtResponderSample, DhtResponderTable, KTable, KTableCommand,
+    KTableHashPeer, KrpcMessage, MessageArgs, MessageReturn, NodeId, RoutingNode, RoutingPutResult,
     WireError,
 };
 use serde::Deserialize;
@@ -85,7 +85,7 @@ struct FixtureRuntime {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FixtureConfig {
-    node_id: Id20,
+    node_id: NodeId,
     token_secret_hex: String,
     sample_info_hashes_interval: i64,
 }
@@ -109,9 +109,9 @@ struct FixtureStep {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FixtureArgs {
-    id: Id20,
-    info_hash: Id20,
-    target: Id20,
+    id: NodeId,
+    info_hash: bitmagnet_dht::InfoHash,
+    target: NodeId,
     token_hex: String,
     port_presence: String,
     port: i64,
@@ -130,7 +130,7 @@ struct FixtureTableScript {
     lookup_hash_id: String,
     lookup_peers: Option<Vec<FixtureAddr>>,
     lookup_closest_nodes: Option<Vec<FixtureNode>>,
-    sample_hashes: Option<Vec<Id20>>,
+    sample_hashes: Option<Vec<bitmagnet_dht::InfoHash>>,
     sample_nodes: Option<Vec<FixtureNode>>,
     sample_total_hashes: i64,
 }
@@ -155,7 +155,7 @@ struct FixtureOutcome {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct FixtureReturn {
-    id: Id20,
+    id: NodeId,
     nodes_presence: String,
     nodes: Option<Vec<FixtureNode>>,
     nodes6_presence: String,
@@ -165,7 +165,7 @@ struct FixtureReturn {
     token_presence: String,
     token_hex: String,
     samples_presence: String,
-    samples: Option<Vec<Id20>>,
+    samples: Option<Vec<bitmagnet_dht::InfoHash>>,
     num_presence: String,
     num: i64,
     interval_presence: String,
@@ -205,14 +205,14 @@ struct FixturePutState {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct FixturePutHash {
-    id: Id20,
+    id: bitmagnet_dht::InfoHash,
     peers: Vec<FixtureAddr>,
     options_count: usize,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 struct FixtureNode {
-    id: Id20,
+    id: NodeId,
     addr: FixtureAddr,
 }
 
@@ -232,13 +232,13 @@ struct ScriptedObserved {
 
 #[derive(Clone)]
 struct ScriptedTable {
-    origin: Id20,
+    origin: NodeId,
     script: FixtureTableScript,
     observed: Arc<Mutex<ScriptedObserved>>,
 }
 
 impl ScriptedTable {
-    fn new(origin: Id20, script: FixtureTableScript) -> Self {
+    fn new(origin: NodeId, script: FixtureTableScript) -> Self {
         Self {
             origin,
             script,
@@ -266,11 +266,11 @@ impl ScriptedTable {
 }
 
 impl DhtResponderTable for ScriptedTable {
-    fn origin(&self) -> Id20 {
+    fn origin(&self) -> NodeId {
         self.origin
     }
 
-    fn closest_nodes(&self, id: Id20) -> Vec<RoutingNode> {
+    fn closest_nodes(&self, id: NodeId) -> Vec<RoutingNode> {
         self.record_call("GetClosestNodes", id.to_hex(), 0);
         self.script
             .closest_nodes
@@ -281,11 +281,14 @@ impl DhtResponderTable for ScriptedTable {
             .collect()
     }
 
-    fn get_hash_or_closest_nodes(&self, id: Id20) -> DhtResponderLookup {
-        self.record_call("GetHashOrClosestNodes", id.to_hex(), 0);
+    fn get_hash_or_closest_nodes(&self, id: bitmagnet_dht::InfoHash) -> DhtResponderLookup {
+        self.record_call("GetHashOrClosestNodes", id.to_string(), 0);
         if self.script.lookup_found {
             assert_eq!(
-                Id20::from_hex(&self.script.lookup_hash_id).expect("scripted lookup hash ID"),
+                self.script
+                    .lookup_hash_id
+                    .parse::<bitmagnet_dht::InfoHash>()
+                    .expect("scripted lookup hash ID"),
                 id,
                 "fixture hash identity differs from the queried hash"
             );
@@ -426,8 +429,8 @@ fn fixture_args(value: &FixtureArgs, token_override: Option<ByteString>) -> Mess
     };
     MessageArgs {
         id: value.id,
-        info_hash: (value.info_hash != Id20::ZERO).then_some(value.info_hash),
-        target: (value.target != Id20::ZERO).then_some(value.target),
+        info_hash: (value.info_hash != bitmagnet_dht::InfoHash::ZERO).then_some(value.info_hash),
+        target: (value.target != NodeId::ZERO).then_some(value.target),
         token: token_override.unwrap_or_else(|| {
             ByteString::new(hex::decode(&value.token_hex).expect("fixture token hex"))
         }),
@@ -633,13 +636,13 @@ fn first_native_node(script: &FixtureTableScript) -> RoutingNode {
         .expect("native IPv6 fixture node")
 }
 
-fn id(last: u8) -> Id20 {
+fn id(last: u8) -> NodeId {
     let mut bytes = [0; 20];
     bytes[19] = last;
-    Id20::from_slice(&bytes).expect("fixed-width ID")
+    NodeId::from_slice(&bytes).expect("fixed-width ID")
 }
 
-fn empty_return(local_id: Id20) -> MessageReturn {
+fn empty_return(local_id: NodeId) -> MessageReturn {
     MessageReturn {
         id: local_id,
         nodes: None,
@@ -654,7 +657,7 @@ fn empty_return(local_id: Id20) -> MessageReturn {
     }
 }
 
-fn args(sender_id: Id20) -> MessageArgs {
+fn args(sender_id: NodeId) -> MessageArgs {
     MessageArgs {
         id: sender_id,
         info_hash: None,
@@ -682,13 +685,17 @@ fn request(method: &[u8], args: Option<MessageArgs>) -> KrpcMessage {
     }
 }
 
-fn get_peers_request(sender_id: Id20, info_hash: Id20) -> KrpcMessage {
+fn get_peers_request(sender_id: NodeId, info_hash: bitmagnet_dht::InfoHash) -> KrpcMessage {
     let mut args = args(sender_id);
     args.info_hash = Some(info_hash);
     request(b"get_peers", Some(args))
 }
 
-fn announce_request(sender_id: Id20, info_hash: Id20, token: ByteString) -> KrpcMessage {
+fn announce_request(
+    sender_id: NodeId,
+    info_hash: bitmagnet_dht::InfoHash,
+    token: ByteString,
+) -> KrpcMessage {
     let mut args = args(sender_id);
     args.info_hash = Some(info_hash);
     args.token = token;
@@ -828,7 +835,7 @@ fn real_go_full_responder_fixture_matches_exact_rust_projection_and_effects() {
                     let partial_id = if step.args_presence == "present" {
                         fixture.config.node_id
                     } else {
-                        Id20::ZERO
+                        NodeId::ZERO
                     };
                     assert_eq!(
                         project_return(&empty_return(partial_id)),
@@ -892,7 +899,7 @@ fn real_go_full_responder_fixture_matches_exact_rust_projection_and_effects() {
 fn fixed_secret_token_is_repeatable_and_independent_of_source_port() {
     let local_id = id(240);
     let sender_id = id(2);
-    let info_hash = id(3);
+    let info_hash = bitmagnet_dht::InfoHash::from(*id(3).as_bytes());
     let responder = DhtResponder::with_token_secret(KTable::new(local_id), [0x5a; 20], -7);
     let query = get_peers_request(sender_id, info_hash);
     let source_a = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 9), 4100));
@@ -934,7 +941,7 @@ fn fixed_secret_token_is_repeatable_and_independent_of_source_port() {
 fn production_constructor_and_responder_clones_retain_one_shared_table_and_secret() {
     let local_id = id(241);
     let sender_id = id(4);
-    let info_hash = id(5);
+    let info_hash = bitmagnet_dht::InfoHash::from(*id(5).as_bytes());
     let table = KTable::new(local_id);
     let responder = DhtResponder::new(&table, 10).expect("random responder secret");
     let responder_clone = responder.clone();
@@ -985,7 +992,7 @@ fn cloned_ktable_concurrent_get_sample_and_announce_finish_with_consistent_state
 
     let local_id = id(250);
     let sender_id = id(1);
-    let seed_hash = id(100);
+    let seed_hash = bitmagnet_dht::InfoHash::from(*id(100).as_bytes());
     let seed_peer: SocketAddr = "203.0.113.1:6881".parse().unwrap();
     let node = RoutingNode {
         id: id(10),
@@ -1064,7 +1071,7 @@ fn cloned_ktable_concurrent_get_sample_and_announce_finish_with_consistent_state
             start.wait();
             for offset in 0..ANNOUNCES_PER_WORKER {
                 let sequence = worker_index * ANNOUNCES_PER_WORKER + offset;
-                let info_hash = id(101 + sequence);
+                let info_hash = bitmagnet_dht::InfoHash::from(*id(101 + sequence).as_bytes());
                 let source_ip = Ipv4Addr::new(198, 51, 100, 1 + sequence);
                 let token_source = SocketAddr::V4(SocketAddrV4::new(source_ip, 4000));
                 let announce_source =
@@ -1110,7 +1117,12 @@ fn cloned_ktable_concurrent_get_sample_and_announce_finish_with_consistent_state
         let source_ip = Ipv4Addr::new(198, 51, 100, 1 + sequence);
         let expected = SocketAddr::V4(SocketAddrV4::new(source_ip, 5000 + u16::from(sequence)));
         assert_eq!(
-            table.hash(id(101 + sequence)).unwrap().peers,
+            table
+                .hash(bitmagnet_dht::InfoHash::from(
+                    *id(101 + sequence).as_bytes()
+                ))
+                .unwrap()
+                .peers,
             vec![KTableHashPeer { addr: expected }]
         );
     }

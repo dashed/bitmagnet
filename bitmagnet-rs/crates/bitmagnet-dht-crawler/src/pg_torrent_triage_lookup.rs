@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use async_trait::async_trait;
 use bitmagnet_db::{DbError, PgPool, Reader, Result as DbResult};
-use bitmagnet_dht::Id20;
+use bitmagnet_dht::InfoHash;
 use bitmagnet_model::FilesStatus;
 use sqlx::{FromRow as _, Row as _};
 use tokio::time::{Duration, Instant};
@@ -108,7 +108,7 @@ impl PgDhtTorrentTriageLookup {
 
     async fn lookup_db(
         &self,
-        info_hashes: &[Id20],
+        info_hashes: &[InfoHash],
     ) -> Result<Vec<DhtTorrentTriageRow>, DhtLookupError> {
         if info_hashes.is_empty() {
             return Ok(Vec::new());
@@ -123,7 +123,10 @@ impl PgDhtTorrentTriageLookup {
             .map_err(DhtLookupError::unusable)
     }
 
-    async fn other_hash_db(&self, info_hashes: &[Id20]) -> Result<HashSet<Id20>, DhtLookupError> {
+    async fn other_hash_db(
+        &self,
+        info_hashes: &[InfoHash],
+    ) -> Result<HashSet<InfoHash>, DhtLookupError> {
         if info_hashes.is_empty() {
             return Ok(HashSet::new());
         }
@@ -141,28 +144,28 @@ impl PgDhtTorrentTriageLookup {
 impl DhtTorrentTriageLookup for PgDhtTorrentTriageLookup {
     async fn lookup(
         &self,
-        info_hashes: &[Id20],
+        info_hashes: &[InfoHash],
     ) -> Result<Vec<DhtTorrentTriageRow>, DhtLookupError> {
         self.lookup_db(info_hashes).await
     }
 
     async fn saved_under_other_hash(
         &self,
-        info_hashes: &[Id20],
-    ) -> Result<HashSet<Id20>, DhtLookupError> {
+        info_hashes: &[InfoHash],
+    ) -> Result<HashSet<InfoHash>, DhtLookupError> {
         self.other_hash_db(info_hashes).await
     }
 }
 
-fn lookup_bindings(info_hashes: &[Id20]) -> Vec<Vec<u8>> {
+fn lookup_bindings(info_hashes: &[InfoHash]) -> Vec<Vec<u8>> {
     info_hashes
         .iter()
         .map(|info_hash| info_hash.as_bytes().to_vec())
         .collect()
 }
 
-fn decode_hash(hash: &[u8]) -> DbResult<Id20> {
-    Id20::from_slice(hash).map_err(|error| {
+fn decode_hash(hash: &[u8]) -> DbResult<InfoHash> {
+    InfoHash::from_slice(hash).map_err(|error| {
         DbError::Decode(format!(
             "DHT triage info_hash ({} bytes): {error}",
             hash.len()
@@ -211,8 +214,8 @@ mod tests {
 
     use super::*;
 
-    fn id(byte: u8) -> Id20 {
-        Id20::from_slice(&[byte; 20]).unwrap()
+    fn id(byte: u8) -> InfoHash {
+        InfoHash::from_slice(&[byte; 20]).unwrap()
     }
 
     fn raw(files_status: &str) -> RawTriageRow {

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bitmagnet_dht::Id20;
+use bitmagnet_dht::InfoHash;
 use bitmagnet_metainfo::{Admitted, CheckedInfo, ParseInfoError, ParsedInfo};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -834,14 +834,14 @@ type BlockFuture =
     Pin<Box<dyn Future<Output = Result<(), RequestMetaInfoCollaboratorError>> + Send + 'static>>;
 
 struct TestRequester {
-    request: Arc<dyn Fn(Id20, SocketAddr) -> RequestFuture + Send + Sync>,
+    request: Arc<dyn Fn(InfoHash, SocketAddr) -> RequestFuture + Send + Sync>,
 }
 
 #[async_trait]
 impl DhtMetaInfoRequester for TestRequester {
     async fn request(
         &self,
-        info_hash: Id20,
+        info_hash: InfoHash,
         peer: SocketAddr,
     ) -> Result<DhtHeldInfo, DhtMetaInfoFailure> {
         Ok((self.request)(info_hash, peer).await?.into())
@@ -849,12 +849,12 @@ impl DhtMetaInfoRequester for TestRequester {
 }
 
 struct TestBlocker {
-    block: Arc<dyn Fn(Id20) -> BlockFuture + Send + Sync>,
+    block: Arc<dyn Fn(InfoHash) -> BlockFuture + Send + Sync>,
 }
 
 #[async_trait]
 impl DhtInfoHashBlocker for TestBlocker {
-    async fn block(&self, hash: Id20) -> Result<(), RequestMetaInfoCollaboratorError> {
+    async fn block(&self, hash: InfoHash) -> Result<(), RequestMetaInfoCollaboratorError> {
         (self.block)(hash).await
     }
 }
@@ -909,7 +909,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn requester<F>(request: F) -> Arc<dyn DhtMetaInfoRequester>
 where
-    F: Fn(Id20, SocketAddr) -> RequestFuture + Send + Sync + 'static,
+    F: Fn(InfoHash, SocketAddr) -> RequestFuture + Send + Sync + 'static,
 {
     Arc::new(TestRequester {
         request: Arc::new(request),
@@ -918,7 +918,7 @@ where
 
 fn blocker<F>(block: F) -> Arc<dyn DhtInfoHashBlocker>
 where
-    F: Fn(Id20) -> BlockFuture + Send + Sync + 'static,
+    F: Fn(InfoHash) -> BlockFuture + Send + Sync + 'static,
 {
     Arc::new(TestBlocker {
         block: Arc::new(block),
@@ -933,8 +933,8 @@ fn panic_blocker() -> Arc<dyn DhtInfoHashBlocker> {
     blocker(|_| panic!("blocker must not be called"))
 }
 
-fn id(value: &str) -> Id20 {
-    Id20::from_slice(&decode_hex::<20>(value)).unwrap()
+fn id(value: &str) -> InfoHash {
+    InfoHash::from_slice(&decode_hex::<20>(value)).unwrap()
 }
 
 fn decode_hex<const N: usize>(value: &str) -> [u8; N] {
@@ -1007,7 +1007,7 @@ fn outcome_projection(value: &Outcome) -> ParsedProjection {
     }
 }
 
-fn handoff(info_hash: Id20, node: SocketAddr, meta_info: &ParsedInfo) -> Handoff {
+fn handoff(info_hash: InfoHash, node: SocketAddr, meta_info: &ParsedInfo) -> Handoff {
     let parsed = projection(meta_info);
     Handoff {
         info_hash: encode_hex(info_hash.as_bytes()),

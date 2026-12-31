@@ -13,7 +13,7 @@ use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bitmagnet_db::{GooseHeadMismatch, PgPool, NEWEST_MIGRATION};
-use bitmagnet_dht::{DhtRuntimeExit, Id20};
+use bitmagnet_dht::{DhtRuntimeExit, InfoHash};
 use bitmagnet_dht_crawler::{
     DhtBatchWriter, DhtCrawlerAppConfig, DhtCrawlerAppProjection, DhtCrawlerPipelineExit,
     DhtCrawlerPipelineStartError, DhtCrawlerPipelineSupervisor, DhtTorrentFileSummaryWrite,
@@ -108,7 +108,7 @@ async fn writer_table_counts(pool: &PgPool) -> WriterTableCounts {
     }
 }
 
-fn unique_fixture_id() -> Id20 {
+fn unique_fixture_id() -> InfoHash {
     let mut bytes = [0_u8; 20];
     let unix_nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -121,10 +121,10 @@ fn unique_fixture_id() -> Id20 {
             .to_be_bytes(),
     );
     bytes[16..].copy_from_slice(&std::process::id().to_be_bytes());
-    Id20::from_slice(&bytes).expect("twenty-byte fixture ID")
+    InfoHash::from_slice(&bytes).expect("twenty-byte fixture ID")
 }
 
-fn classifier_job(info_hash: Id20) -> QueueJob {
+fn classifier_job(info_hash: InfoHash) -> QueueJob {
     process_torrent_job(
         &ProcessTorrentParams {
             info_hashes: ProtocolId::from_bytes(*info_hash.as_bytes()).into(),
@@ -135,7 +135,7 @@ fn classifier_job(info_hash: Id20) -> QueueJob {
     .expect("a fixed payload serializes")
 }
 
-fn torrent_with_all_rows(info_hash: Id20) -> DhtTorrentWrite {
+fn torrent_with_all_rows(info_hash: InfoHash) -> DhtTorrentWrite {
     DhtTorrentWrite {
         info_hash,
         info_hash_v1: Some(info_hash),
@@ -170,7 +170,7 @@ fn torrent_with_all_rows(info_hash: Id20) -> DhtTorrentWrite {
     }
 }
 
-async fn delete_writer_fixture(pool: &PgPool, info_hash: Id20, fingerprint: &str) {
+async fn delete_writer_fixture(pool: &PgPool, info_hash: InfoHash, fingerprint: &str) {
     sqlx::query("DELETE FROM queue_jobs WHERE fingerprint = $1")
         .bind(fingerprint)
         .execute(pool)
@@ -183,7 +183,7 @@ async fn delete_writer_fixture(pool: &PgPool, info_hash: Id20, fingerprint: &str
         .expect("delete keyed torrent fixture and cascading children");
 }
 
-async fn keyed_count(pool: &PgPool, table: &str, info_hash: Id20) -> i64 {
+async fn keyed_count(pool: &PgPool, table: &str, info_hash: InfoHash) -> i64 {
     let sql = match table {
         "torrents" => "SELECT count(*) FROM torrents WHERE info_hash = $1",
         "torrent_files" => "SELECT count(*) FROM torrent_files WHERE info_hash = $1",

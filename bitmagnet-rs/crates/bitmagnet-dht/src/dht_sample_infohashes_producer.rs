@@ -222,7 +222,7 @@ mod tests {
     use super::*;
     use crate::dht_discovered_node_scheduler::DhtDiscoveredNodeSampleInfoHashesWork;
     use crate::{
-        DhtDiscoveredNodeSampleInfoHashesInput, Id20, KTableNodeHandle, RoutingNode,
+        DhtDiscoveredNodeSampleInfoHashesInput, KTableNodeHandle, NodeId, RoutingNode,
         RoutingPutResult,
     };
 
@@ -250,7 +250,7 @@ mod tests {
         let mut id = [0_u8; 20];
         id[19] = value;
         RoutingNode {
-            id: Id20::from_slice(&id).unwrap(),
+            id: NodeId::from_slice(&id).unwrap(),
             addr: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, value), port)),
         }
     }
@@ -305,7 +305,7 @@ mod tests {
         assert_send_sync::<DhtSampleInfoHashesProducerExit>();
 
         let (input, _receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
-        let (producer, _stats) = DhtSampleInfoHashesProducer::new(KTable::new(Id20::ZERO), input);
+        let (producer, _stats) = DhtSampleInfoHashesProducer::new(KTable::new(NodeId::ZERO), input);
         assert_send(producer.run(pending()));
     }
 
@@ -337,7 +337,7 @@ mod tests {
 
     #[tokio::test]
     async fn ready_shutdown_wins_preclosed_input_before_query() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         retained(&table, node(1, 1001));
         let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
         receiver.close();
@@ -365,7 +365,7 @@ mod tests {
 
     #[tokio::test]
     async fn preclosed_input_exits_before_query() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         retained(&table, node(1, 1001));
         let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
         receiver.close();
@@ -393,7 +393,7 @@ mod tests {
 
     #[tokio::test]
     async fn capacity_two_preserves_exact_retained_prefix_and_shutdown_suffix() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let handles = (1..=4)
             .map(|value| retained(&table, node(value, 6000 + u16::from(value))))
             .collect::<Vec<_>>();
@@ -448,7 +448,7 @@ mod tests {
 
     #[tokio::test]
     async fn ready_shutdown_beats_ready_capacity_for_blocked_send() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let handles = (1..=2)
             .map(|value| retained(&table, node(value, 6000 + u16::from(value))))
             .collect::<Vec<_>>();
@@ -490,7 +490,7 @@ mod tests {
 
     #[tokio::test]
     async fn closing_full_route_preserves_prefix_and_classifies_exact_suffix() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let handles = (1..=4)
             .map(|value| retained(&table, node(value, 6000 + u16::from(value))))
             .collect::<Vec<_>>();
@@ -525,7 +525,7 @@ mod tests {
 
     #[tokio::test]
     async fn blocked_handle_is_not_rechecked_or_replaced_before_commit() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let first_node = node(1, 6001);
         let second_node = node(2, 6002);
         let first = retained(&table, first_node);
@@ -574,7 +574,7 @@ mod tests {
     #[tokio::test]
     async fn the_nodes_that_are_due_come_in_no_particular_order() {
         fastrand::seed(20_261_226);
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         for value in 1..=70 {
             retained(&table, node(value, 1000));
         }
@@ -601,7 +601,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn delayed_first_poll_starts_immediate_query_then_fresh_exact_delay() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
         let (producer, stats) = DhtSampleInfoHashesProducer::new(table, input);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
@@ -633,7 +633,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_round_delay_is_shutdown_cancellation_aware() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
         let (producer, stats) = DhtSampleInfoHashesProducer::new(table, input);
         let polls = Arc::new(AtomicUsize::new(0));
@@ -675,7 +675,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_round_delay_is_input_close_cancellation_aware() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
         let (producer, stats) = DhtSampleInfoHashesProducer::new(table, input);
         let polls = Arc::new(AtomicUsize::new(0));
@@ -714,7 +714,7 @@ mod tests {
 
     #[tokio::test]
     async fn constructing_without_running_spawns_nothing_and_releases_eof() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         retained(&table, node(1, 6001));
         let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
         let (producer, stats) = DhtSampleInfoHashesProducer::new(table, input);
@@ -729,7 +729,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_polled_run_releases_eof_without_terminal_classification() {
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let handles = (1..=4)
             .map(|value| retained(&table, node(value, 6000 + u16::from(value))))
             .collect::<Vec<_>>();

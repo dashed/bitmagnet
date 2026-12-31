@@ -5,26 +5,26 @@
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 
-use super::{group_in, Directory, Id20, Place, Request, Row};
+use super::{group_in, Directory, InfoHash, Place, Request, Row};
 use crate::info_hash_triage::FilesStatus;
 
 #[derive(Default)]
 struct Cells([Option<Place>; 4]);
 
 impl Directory for Cells {
-    fn slot(&mut self, key: Id20) -> &mut Option<Place> {
+    fn slot(&mut self, key: InfoHash) -> &mut Option<Place> {
         &mut self.0[usize::from(key.as_bytes()[19])]
     }
 
-    fn find(&mut self, key: &Id20) -> Option<&mut Place> {
+    fn find(&mut self, key: &InfoHash) -> Option<&mut Place> {
         self.slot(*key).as_mut()
     }
 }
 
-fn key(n: u8) -> Id20 {
+fn key(n: u8) -> InfoHash {
     let mut bytes = [0; 20];
     bytes[19] = n;
-    Id20::from(bytes)
+    InfoHash::from(bytes)
 }
 
 fn any_key() -> u8 {

@@ -17,10 +17,10 @@ use std::time::Duration;
 
 use bitmagnet_dht::{
     ByteString, CompactAddr, CompactNode, DatagramReceiver, DatagramSender, DeliveryOutcome,
-    DhtClient, DhtClientError, GetPeersResult, GetPeersScrapeResult, Id20, KrpcError, KrpcMessage,
-    MessageReturn, QuerySendError, ReceiveDispatchOutcome, ReceiveDispatcher, ReceivedDatagram,
-    RoutingNode, SampleInfoHashesResult, ScrapeBloomFilter, TransactionId, TransactionIdIssuer,
-    TransactionIdSourceError, TransactionRegistry,
+    DhtClient, DhtClientError, GetPeersResult, GetPeersScrapeResult, KrpcError, KrpcMessage,
+    MessageReturn, NodeId, QuerySendError, ReceiveDispatchOutcome, ReceiveDispatcher,
+    ReceivedDatagram, RoutingNode, SampleInfoHashesResult, ScrapeBloomFilter, TransactionId,
+    TransactionIdIssuer, TransactionIdSourceError, TransactionRegistry,
 };
 use serde::Deserialize;
 
@@ -44,10 +44,10 @@ struct FixtureRuntime {
 struct FixtureInput {
     operation: String,
     transaction_id_hex: String,
-    local_id: Id20,
+    local_id: NodeId,
     remote: FixtureAddr,
-    info_hash: Option<Id20>,
-    target: Option<Id20>,
+    info_hash: Option<bitmagnet_dht::InfoHash>,
+    target: Option<NodeId>,
     response: FixtureResponse,
     #[serde(default)]
     failure: String,
@@ -56,7 +56,7 @@ struct FixtureInput {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FixtureResponse {
-    id: Id20,
+    id: NodeId,
     nodes_presence: String,
     nodes: Option<Vec<FixtureNode>>,
     nodes6_presence: String,
@@ -66,7 +66,7 @@ struct FixtureResponse {
     token_presence: String,
     token_hex: String,
     samples_presence: String,
-    samples: Option<Vec<Id20>>,
+    samples: Option<Vec<bitmagnet_dht::InfoHash>>,
     num_presence: String,
     num: i64,
     interval_presence: String,
@@ -96,9 +96,9 @@ struct FixtureExpected {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FixtureQueryArgs {
-    id: Id20,
-    info_hash: Id20,
-    target: Id20,
+    id: NodeId,
+    info_hash: bitmagnet_dht::InfoHash,
+    target: NodeId,
     token_hex: String,
     port_presence: String,
     implied_port: bool,
@@ -112,13 +112,13 @@ struct FixtureQueryArgs {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FixtureResult {
-    id: Id20,
+    id: NodeId,
     nodes_presence: String,
     nodes: Option<Vec<FixtureNode>>,
     values_presence: String,
     values: Option<Vec<FixtureAddr>>,
     samples_presence: String,
-    samples: Option<Vec<Id20>>,
+    samples: Option<Vec<bitmagnet_dht::InfoHash>>,
     num: i64,
     interval: i64,
     peers_bloom: Option<FixtureBloom>,
@@ -144,7 +144,7 @@ struct FixtureAddr {
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 struct FixtureNode {
-    id: Id20,
+    id: NodeId,
     addr: FixtureAddr,
 }
 
@@ -287,14 +287,17 @@ fn optional_values(presence: &str, values: Option<&[FixtureAddr]>) -> Option<Vec
     }
 }
 
-fn optional_samples(presence: &str, values: Option<&[Id20]>) -> Option<Vec<Id20>> {
+fn optional_samples(
+    presence: &str,
+    values: Option<&[bitmagnet_dht::InfoHash]>,
+) -> Option<Vec<bitmagnet_dht::InfoHash>> {
     match presence {
         "nil" => {
             assert!(values.is_none());
             None
         }
         "empty" => {
-            assert!(values.is_some_and(<[Id20]>::is_empty));
+            assert!(values.is_some_and(<[bitmagnet_dht::InfoHash]>::is_empty));
             Some(Vec::new())
         }
         "present" => {
@@ -371,7 +374,7 @@ fn expected_nodes(values: Option<&[FixtureNode]>) -> Vec<RoutingNode> {
 }
 
 /// Rust gives the samples in a random order.
-fn sorted(samples: Option<&[Id20]>) -> Option<Vec<Id20>> {
+fn sorted(samples: Option<&[bitmagnet_dht::InfoHash]>) -> Option<Vec<bitmagnet_dht::InfoHash>> {
     let mut samples = samples?.to_vec();
     samples.sort_unstable();
     Some(samples)
@@ -402,12 +405,12 @@ fn assert_transport_error(
 }
 
 fn assert_go_zero_get_peers(result: &GetPeersResult, expected: bool, fixture_id: &str) {
-    let actual = result.id == Id20::ZERO && result.nodes.is_empty() && result.values.is_empty();
+    let actual = result.id == NodeId::ZERO && result.nodes.is_empty() && result.values.is_empty();
     assert_eq!(actual, expected, "{fixture_id}");
 }
 
 fn assert_go_zero_sample(result: &SampleInfoHashesResult, expected: bool, fixture_id: &str) {
-    let actual = result.id == Id20::ZERO
+    let actual = result.id == NodeId::ZERO
         && result.nodes.is_empty()
         && result.samples.is_none()
         && result.num == 0
@@ -452,7 +455,7 @@ fn assert_expected_error_metadata(
 
 fn assert_peer_result_projection(
     expected: &FixtureResult,
-    actual_id: Id20,
+    actual_id: NodeId,
     actual_nodes: &[RoutingNode],
     actual_values: &[SocketAddr],
     fixture_id: &str,
@@ -499,7 +502,7 @@ fn assert_no_expected_blooms(expected: &FixtureResult, fixture_id: &str) {
 
 fn assert_zero_peer_result(expected: &FixtureExpected, fixture_id: &str) {
     assert!(expected.result_was_zero, "{fixture_id}");
-    assert_peer_result_projection(&expected.result, Id20::ZERO, &[], &[], fixture_id);
+    assert_peer_result_projection(&expected.result, NodeId::ZERO, &[], &[], fixture_id);
     assert_no_expected_blooms(&expected.result, fixture_id);
 }
 
@@ -545,7 +548,7 @@ fn assert_zero_sample_result(expected: &FixtureExpected, fixture_id: &str) {
     assert_sample_result_projection(
         &expected.result,
         &SampleInfoHashesResult {
-            id: Id20::ZERO,
+            id: NodeId::ZERO,
             samples: None,
             nodes: Vec::new(),
             num: 0,
@@ -582,8 +585,11 @@ fn assert_query(fixture: &Fixture, sender: &FixtureSender<ScriptedIssuer>, remot
     let args = query.args.expect("fixture query has arguments");
     let expected = &fixture.expected.query_args;
     assert_eq!(args.id, expected.id, "{}", fixture.id);
-    assert_eq!(args.info_hash.unwrap_or(Id20::ZERO), expected.info_hash);
-    assert_eq!(args.target.unwrap_or(Id20::ZERO), expected.target);
+    assert_eq!(
+        args.info_hash.unwrap_or(bitmagnet_dht::InfoHash::ZERO),
+        expected.info_hash
+    );
+    assert_eq!(args.target.unwrap_or(NodeId::ZERO), expected.target);
     assert_eq!(hex::encode(args.token.as_bytes()), expected.token_hex);
     assert_eq!(args.port.is_none(), expected.port_presence == "nil");
     assert_eq!(args.implied_port, expected.implied_port);
@@ -601,10 +607,10 @@ fn assert_query(fixture: &Fixture, sender: &FixtureSender<ScriptedIssuer>, remot
     assert!(expected.bep44_fields_are_zero, "{}", fixture.id);
 }
 
-fn id(last: u8) -> Id20 {
+fn id(last: u8) -> NodeId {
     let mut value = [0; 20];
     value[19] = last;
-    Id20::from_slice(&value).expect("fixed-width ID")
+    NodeId::from_slice(&value).expect("fixed-width ID")
 }
 
 #[tokio::test]
@@ -632,13 +638,16 @@ async fn real_go_peer_scrape_and_sample_projection_matches_the_typed_client() {
         assert_eq!(fixture.expected.query_args.id, fixture.input.local_id);
         assert_eq!(
             fixture.expected.query_args.info_hash,
-            fixture.input.info_hash.unwrap_or(Id20::ZERO),
+            fixture
+                .input
+                .info_hash
+                .unwrap_or(bitmagnet_dht::InfoHash::ZERO),
             "{}",
             fixture.id
         );
         assert_eq!(
             fixture.expected.query_args.target,
-            fixture.input.target.unwrap_or(Id20::ZERO),
+            fixture.input.target.unwrap_or(NodeId::ZERO),
             "{}",
             fixture.id
         );
@@ -941,7 +950,7 @@ async fn real_go_peer_scrape_and_sample_projection_matches_the_typed_client() {
     assert!(saw_ignored_sample_fields);
 }
 
-fn empty_return(response_id: Id20) -> MessageReturn {
+fn empty_return(response_id: NodeId) -> MessageReturn {
     MessageReturn {
         id: response_id,
         nodes: None,
@@ -1054,7 +1063,11 @@ async fn response_delivered_during_send_waits_for_send_and_transport_failure_win
         calls: 0,
     };
     let client = DhtClient::new(id(1), &registry, Duration::from_secs(4));
-    let mut query = Box::pin(client.get_peers(&mut sender, remote, id(2)));
+    let mut query = Box::pin(client.get_peers(
+        &mut sender,
+        remote,
+        bitmagnet_dht::InfoHash::from(*id(2).as_bytes()),
+    ));
     assert!(poll_once(query.as_mut()).is_pending());
     assert_eq!(registry.pending_count(), 1);
     released.store(true, Ordering::SeqCst);
@@ -1097,7 +1110,11 @@ fn dropping_an_unpolled_client_future_does_nothing() {
         calls: 0,
     };
     let client = DhtClient::new(id(1), &registry, Duration::from_secs(4));
-    let future = client.get_peers(&mut sender, "192.0.2.1:1".parse().unwrap(), id(2));
+    let future = client.get_peers(
+        &mut sender,
+        "192.0.2.1:1".parse().unwrap(),
+        bitmagnet_dht::InfoHash::from(*id(2).as_bytes()),
+    );
     drop(future);
     assert_eq!(sender.calls, 0);
     assert_eq!(registry.pending_count(), 0);
@@ -1113,8 +1130,11 @@ fn dropping_a_polled_future_during_send_cleans_the_registration() {
         calls: 0,
     };
     let client = DhtClient::new(id(1), &registry, Duration::from_secs(4));
-    let mut future =
-        Box::pin(client.get_peers_scrape(&mut sender, "192.0.2.1:1".parse().unwrap(), id(2)));
+    let mut future = Box::pin(client.get_peers_scrape(
+        &mut sender,
+        "192.0.2.1:1".parse().unwrap(),
+        bitmagnet_dht::InfoHash::from(*id(2).as_bytes()),
+    ));
     assert!(poll_once(future.as_mut()).is_pending());
     assert_eq!(registry.pending_count(), 1);
     drop(future);
@@ -1166,7 +1186,11 @@ async fn timeout_starts_after_send_and_zero_timeout_is_exact() {
     };
     let client = DhtClient::new(id(1), &registry, Duration::from_secs(4));
     let remote = "192.0.2.1:1".parse().unwrap();
-    let mut query = Box::pin(client.get_peers(&mut sender, remote, id(2)));
+    let mut query = Box::pin(client.get_peers(
+        &mut sender,
+        remote,
+        bitmagnet_dht::InfoHash::from(*id(2).as_bytes()),
+    ));
     assert!(poll_once(query.as_mut()).is_pending());
     assert_eq!(registry.pending_count(), 1);
     tokio::time::advance(Duration::from_secs(400)).await;
@@ -1186,7 +1210,11 @@ async fn timeout_starts_after_send_and_zero_timeout_is_exact() {
         calls: 0,
     };
     let zero = DhtClient::new(id(1), &registry, Duration::ZERO)
-        .get_peers_scrape(&mut sender, remote, id(2))
+        .get_peers_scrape(
+            &mut sender,
+            remote,
+            bitmagnet_dht::InfoHash::from(*id(2).as_bytes()),
+        )
         .await;
     assert!(matches!(zero, Err(DhtClientError::Timeout)));
     assert_eq!(registry.pending_count(), 0);
@@ -1277,7 +1305,11 @@ async fn terminal_wait_outcomes_are_typed_and_always_cleanup() {
             mode,
         };
         let result = DhtClient::new(id(1), &registry, Duration::ZERO)
-            .get_peers(&mut sender, remote, id(2))
+            .get_peers(
+                &mut sender,
+                remote,
+                bitmagnet_dht::InfoHash::from(*id(2).as_bytes()),
+            )
             .await;
         match (mode, result) {
             (
@@ -1367,7 +1399,11 @@ async fn missing_scrape_blooms_is_post_transaction_semantic_error() {
             response,
         };
         let error = DhtClient::new(id(1), &registry, Duration::from_secs(4))
-            .get_peers_scrape(&mut sender, remote, id(2))
+            .get_peers_scrape(
+                &mut sender,
+                remote,
+                bitmagnet_dht::InfoHash::from(*id(2).as_bytes()),
+            )
             .await
             .unwrap_err();
         let DhtClientError::MissingScrapeBloomFilters {
@@ -1424,7 +1460,11 @@ async fn shared_registry_correlates_mixed_methods_out_of_order() {
         captured: Arc::clone(&captured_b),
     };
     let client = DhtClient::new(id(1), &registry, Duration::from_secs(4));
-    let mut get = Box::pin(client.get_peers(&mut sender_a, remote_a, id(2)));
+    let mut get = Box::pin(client.get_peers(
+        &mut sender_a,
+        remote_a,
+        bitmagnet_dht::InfoHash::from(*id(2).as_bytes()),
+    ));
     let mut sample = Box::pin(client.sample_infohashes(&mut sender_b, remote_b, id(3)));
     assert!(poll_once(get.as_mut()).is_pending());
     assert!(poll_once(sample.as_mut()).is_pending());
@@ -1433,7 +1473,7 @@ async fn shared_registry_correlates_mixed_methods_out_of_order() {
     let get_tid = captured_a.lock().unwrap()[0].transaction_id.clone();
     let sample_tid = captured_b.lock().unwrap()[0].transaction_id.clone();
     let mut sample_response = empty_return(id(12));
-    sample_response.samples = Some(vec![id(21)]);
+    sample_response.samples = Some(vec![bitmagnet_dht::InfoHash::from(*id(21).as_bytes())]);
     sample_response.num = Some(i64::MAX);
     sample_response.interval = Some(i64::MIN);
     let mut message = response_message(Some(sample_response), None);
@@ -1451,7 +1491,10 @@ async fn shared_registry_correlates_mixed_methods_out_of_order() {
 
     let sample_result = sample.await.expect("sample response");
     assert_eq!(sample_result.id, id(12));
-    assert_eq!(sample_result.samples, Some(vec![id(21)]));
+    assert_eq!(
+        sample_result.samples,
+        Some(vec![bitmagnet_dht::InfoHash::from(*id(21).as_bytes())])
+    );
     assert_eq!(sample_result.num, i64::MAX);
     assert_eq!(sample_result.interval, i64::MIN);
     assert_eq!(get.await.expect("get-peers response").id, id(11));
@@ -1491,7 +1534,11 @@ async fn malformed_ignored_return_field_stays_pending_until_timeout() {
         captured: Arc::clone(&captured),
     };
     let client = DhtClient::new(id(1), &registry, Duration::from_secs(4));
-    let mut query = Box::pin(client.get_peers(&mut sender, remote, id(2)));
+    let mut query = Box::pin(client.get_peers(
+        &mut sender,
+        remote,
+        bitmagnet_dht::InfoHash::from(*id(2).as_bytes()),
+    ));
     assert!(poll_once(query.as_mut()).is_pending());
     assert_eq!(registry.pending_count(), 1);
     let tid = captured.lock().unwrap()[0].transaction_id.clone();

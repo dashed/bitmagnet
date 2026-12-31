@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use bitmagnet_dht::queue::{GivesNodesBack, WayBack, WentBack};
 use bitmagnet_dht::{
-    DhtAddressBusy, DhtAsked, DhtInfoHashTriageRequest, Id20, KTable, KTableCommand,
-    KTableNodeOption, RoutingNode,
+    DhtAddressBusy, DhtAsked, DhtInfoHashTriageRequest, InfoHash, KTable, KTableCommand,
+    KTableNodeOption, NodeId, RoutingNode,
 };
 use bitmagnet_node_answers::{
     learns, Answer, Asked, Becomes, Found, Learns, Question as AnswerQuestion,
@@ -31,7 +31,7 @@ pub(crate) const WAY_BACK_TIMEOUT: Duration = Duration::from_secs(1);
 pub(crate) type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
 /// Asks a node about a hash, when it is its turn.
-pub(crate) type Question<A> = Box<dyn Fn(SocketAddr, Id20) -> Turn<A> + Send + Sync>;
+pub(crate) type Question<A> = Box<dyn Fn(SocketAddr, InfoHash) -> Turn<A> + Send + Sync>;
 
 /// Waits until the crawler may ask this address again, and gives the future that asks.
 pub(crate) type Turn<A> = BoxFuture<Result<BoxFuture<Option<A>>, DhtAddressBusy>>;
@@ -62,11 +62,11 @@ pub(crate) struct NodeQueryCounts {
 
 /// The name of a responding node is distinct from the hash it was asked about.
 #[derive(Clone, Copy)]
-pub(crate) struct Respondent(Id20);
+pub(crate) struct Respondent(NodeId);
 
 /// The stage gets the same outcome that determined the table command.
 pub(crate) struct Reply<T> {
-    pub(crate) question: AnswerQuestion<Id20, SocketAddr>,
+    pub(crate) question: AnswerQuestion<InfoHash, SocketAddr>,
     pub(crate) asked: Asked<Answer<Respondent, RoutingNode, T>>,
 }
 
@@ -107,7 +107,7 @@ impl<From: GivesNodesBack, A> NodeQuery<From, A> {
         &self,
         request: &DhtInfoHashTriageRequest,
         held: &mut Held<S>,
-        split: impl FnOnce(A) -> (Id20, Vec<RoutingNode>, T),
+        split: impl FnOnce(A) -> (NodeId, Vec<RoutingNode>, T),
     ) -> Reply<T> {
         self.counts.started.one();
         let question = AnswerQuestion {

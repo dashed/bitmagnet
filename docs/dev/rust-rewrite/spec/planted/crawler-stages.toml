@@ -537,7 +537,7 @@ edits = [
   { old = "            Route::Scraped => send.to(&self.scrape, request).await,\n", new = "            Route::Scraped => send.to(&self.get_peers, request).await,\n" },
 ]
 caught_by = [
-  { program = "crawler", test = "info_hash_triage::tests::first_duplicate_filter_lookup_and_lazy_decision_matrix_are_exact", message = 'source_node_addr: 192.0.2.2:7002 }, DhtInfoHashTriageRequest { info_hash: Id20("0000000000000000000000000000000000000003")' },
+  { program = "crawler", test = "info_hash_triage::tests::first_duplicate_filter_lookup_and_lazy_decision_matrix_are_exact", message = 'source_node_addr: 192.0.2.2:7002 }, DhtInfoHashTriageRequest { info_hash: InfoHash(0000000000000000000000000000000000000003)' },
 ]
 
 [[bugs]]
@@ -552,7 +552,7 @@ edits = [
 """ },
 ]
 caught_by = [
-  { program = "crawler", test = "info_hash_triage::tests::first_duplicate_filter_lookup_and_lazy_decision_matrix_are_exact", message = 'right: [DhtInfoHashTriageRequest { info_hash: Id20("0000000000000000000000000000000000000003")' },
+  { program = "crawler", test = "info_hash_triage::tests::first_duplicate_filter_lookup_and_lazy_decision_matrix_are_exact", message = 'right: [DhtInfoHashTriageRequest { info_hash: InfoHash(0000000000000000000000000000000000000003)' },
 ]
 
 [[bugs]]

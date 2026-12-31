@@ -1,7 +1,7 @@
 //! For one allowed hash with its final row (if any), the need determines the route.
 //! All file policy and time inputs vary independently, including missing counts.
 
-use super::{DhtInfoHashTriageConfig, DhtTorrentTriageRow, FilesStatus, Id20, Lacks, Route};
+use super::{DhtInfoHashTriageConfig, DhtTorrentTriageRow, FilesStatus, InfoHash, Lacks, Route};
 use std::time::Duration;
 
 #[kani::proof]
@@ -22,7 +22,7 @@ fn each_row_has_the_right_route() {
         (true, true) => FilesStatus::OverThreshold,
     };
     let row = DhtTorrentTriageRow {
-        info_hash: Id20::ZERO,
+        info_hash: InfoHash::ZERO,
         files_status: status,
         files_count: kani::any(),
         dht_seeders: kani::any(),

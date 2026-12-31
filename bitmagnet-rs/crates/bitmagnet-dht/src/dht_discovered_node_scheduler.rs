@@ -968,14 +968,14 @@ mod tests {
         dht_discovery_channel, DhtCrawlerTarget, DhtDiscoveredNodeFindStats,
         DhtDiscoveredNodeFindWorker, DhtDiscoveredNodeFindWorkerExit, DhtDiscoveredNodePingStats,
         DhtDiscoveredNodePingWorker, DhtDiscoveredNodePingWorkerExit, DhtDiscoveryOffer,
-        DhtRuntime, DhtRuntimeConfig, Id20,
+        DhtRuntime, DhtRuntimeConfig, NodeId,
     };
 
     fn node(value: u8, addr: SocketAddr) -> RoutingNode {
         let mut bytes = [0_u8; 20];
         bytes[19] = value;
         RoutingNode {
-            id: Id20::from_slice(&bytes).unwrap(),
+            id: NodeId::from_slice(&bytes).unwrap(),
             addr,
         }
     }
@@ -1033,8 +1033,11 @@ mod tests {
             config: DhtDiscoveredNodeSchedulerConfig,
         ) -> DhtDiscoveredNodeSchedulerConfigError {
             let (_sender, receiver) = dht_discovery_channel(NonZeroUsize::MIN);
-            match DhtDiscoveredNodeScheduler::with_config(receiver, KTable::new(Id20::ZERO), config)
-            {
+            match DhtDiscoveredNodeScheduler::with_config(
+                receiver,
+                KTable::new(NodeId::ZERO),
+                config,
+            ) {
                 Ok(_) => panic!("invalid scheduler policy must fail before construction"),
                 Err(error) => error,
             }
@@ -1057,7 +1060,7 @@ mod tests {
             ..DhtDiscoveredNodeSchedulerConfig::default()
         };
         assert!(matches!(
-            DhtDiscoveredNodeScheduler::with_config(receiver, KTable::new(Id20::ZERO), invalid),
+            DhtDiscoveredNodeScheduler::with_config(receiver, KTable::new(NodeId::ZERO), invalid),
             Err(DhtDiscoveredNodeSchedulerConfigError::ZeroBatchInterval)
         ));
 
@@ -1067,7 +1070,7 @@ mod tests {
             ..DhtDiscoveredNodeSchedulerConfig::default()
         };
         assert!(matches!(
-            DhtDiscoveredNodeScheduler::with_config(receiver, KTable::new(Id20::ZERO), invalid),
+            DhtDiscoveredNodeScheduler::with_config(receiver, KTable::new(NodeId::ZERO), invalid),
             Err(DhtDiscoveredNodeSchedulerConfigError::BatchIntervalOutOfRange)
         ));
 
@@ -1128,7 +1131,7 @@ mod tests {
         let (sender, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
         let (scheduler, mut routes, _stats) = DhtDiscoveredNodeScheduler::with_config(
             receiver,
-            KTable::new(Id20::ZERO),
+            KTable::new(NodeId::ZERO),
             config(1, 1),
         )
         .unwrap();
@@ -1146,7 +1149,7 @@ mod tests {
     #[tokio::test]
     async fn sample_input_clones_delay_only_sample_eof_until_the_last_clone_drops() {
         let (discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let queued = v4(1, 1001);
         let handle = retained(&table, queued);
         let (scheduler, mut routes, _stats) =
@@ -1182,7 +1185,7 @@ mod tests {
         assert_send_sync::<DhtDiscoveredNodeSampleInfoHashesInputClosed>();
         assert_send_sync::<DhtDiscoveredNodeSampleInfoHashesReceiver>();
 
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let handle = retained(&table, v4(1, 1001));
         let recovered = DhtDiscoveredNodeSampleInfoHashesInputClosed {
             node: handle.clone(),
@@ -1194,7 +1197,7 @@ mod tests {
     #[tokio::test]
     async fn closed_sample_receiver_returns_exact_unsent_handle_and_drains_prefix() {
         let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let queued = retained(&table, v4(1, 1001));
         let rejected = retained(&table, v4(2, 1002));
         input.send(queued.clone()).await.unwrap();
@@ -1213,7 +1216,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_sample_receiver_unblocks_pending_send_with_exact_handle() {
         let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let queued = retained(&table, v4(1, 1001));
         let rejected = retained(&table, v4(2, 1002));
         input.send(queued).await.unwrap();
@@ -1227,7 +1230,7 @@ mod tests {
     #[tokio::test]
     async fn sample_input_waiters_are_fifo_and_cancellation_commits_nothing() {
         let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let sentinel = retained(&table, v4(9, 9009));
         let cancelled = retained(&table, v4(1, 1001));
         let first = retained(&table, v4(2, 1002));
@@ -1259,7 +1262,7 @@ mod tests {
     #[tokio::test]
     async fn public_sample_projection_snapshots_a_retained_handle_at_receive_time() {
         let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let original = v4(1, 1001);
         let updated = v4(1, 2002);
         let handle = retained(&table, original);
@@ -1275,7 +1278,7 @@ mod tests {
     #[tokio::test]
     async fn private_sample_work_preserves_an_old_generation_after_drop_and_replacement() {
         let (input, mut receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let original = v4(1, 1001);
         let replacement = v4(1, 2002);
         let old = retained(&table, original);
@@ -1307,7 +1310,7 @@ mod tests {
     #[tokio::test]
     async fn scheduler_and_sample_input_share_capacity_fifo_but_not_scheduler_counters() {
         let (discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let direct = v4(1, 1001);
         let direct_handle = retained(&table, direct);
         let discovered = v4(2, 1002);
@@ -1365,7 +1368,7 @@ mod tests {
         let (discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
         let (scheduler, mut routes, _stats) = DhtDiscoveredNodeScheduler::with_config(
             receiver,
-            KTable::new(Id20::ZERO),
+            KTable::new(NodeId::ZERO),
             config(1, 1),
         )
         .unwrap();
@@ -1408,7 +1411,7 @@ mod tests {
         let (_discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
         let (scheduler, mut routes, _stats) = DhtDiscoveredNodeScheduler::with_config(
             receiver,
-            KTable::new(Id20::ZERO),
+            KTable::new(NodeId::ZERO),
             config(1, 1),
         )
         .unwrap();
@@ -1424,7 +1427,7 @@ mod tests {
         let (_discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
         let (scheduler, mut routes, _stats) = DhtDiscoveredNodeScheduler::with_config(
             receiver,
-            KTable::new(Id20::ZERO),
+            KTable::new(NodeId::ZERO),
             config(1, 1),
         )
         .unwrap();
@@ -1447,7 +1450,7 @@ mod tests {
         let (_discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
         let (scheduler, mut routes, _stats) = DhtDiscoveredNodeScheduler::with_config(
             receiver,
-            KTable::new(Id20::ZERO),
+            KTable::new(NodeId::ZERO),
             config(1, 1),
         )
         .unwrap();
@@ -1476,7 +1479,7 @@ mod tests {
         let (_discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
         let (scheduler, mut routes, _stats) = DhtDiscoveredNodeScheduler::with_config(
             receiver,
-            KTable::new(Id20::ZERO),
+            KTable::new(NodeId::ZERO),
             config(1, 1),
         )
         .unwrap();
@@ -1500,7 +1503,7 @@ mod tests {
         let (_discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
         let (scheduler, routes, _stats) = DhtDiscoveredNodeScheduler::with_config(
             receiver,
-            KTable::new(Id20::ZERO),
+            KTable::new(NodeId::ZERO),
             config(1, 1),
         )
         .unwrap();
@@ -1626,7 +1629,7 @@ mod tests {
         let (discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
         let (scheduler, mut routes, _stats) = DhtDiscoveredNodeScheduler::with_config(
             receiver,
-            KTable::new(Id20::ZERO),
+            KTable::new(NodeId::ZERO),
             config(1, 1),
         )
         .unwrap();
@@ -1669,7 +1672,7 @@ mod tests {
         let (_discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
         let (scheduler, mut routes, _stats) = DhtDiscoveredNodeScheduler::with_config(
             receiver,
-            KTable::new(Id20::ZERO),
+            KTable::new(NodeId::ZERO),
             config(1, 1),
         )
         .unwrap();
@@ -1685,7 +1688,7 @@ mod tests {
         let (_discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
         let (scheduler, mut routes, _stats) = DhtDiscoveredNodeScheduler::with_config(
             receiver,
-            KTable::new(Id20::ZERO),
+            KTable::new(NodeId::ZERO),
             config(1, 1),
         )
         .unwrap();
@@ -1708,7 +1711,7 @@ mod tests {
         let (_discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
         let (scheduler, mut routes, _stats) = DhtDiscoveredNodeScheduler::with_config(
             receiver,
-            KTable::new(Id20::ZERO),
+            KTable::new(NodeId::ZERO),
             config(1, 1),
         )
         .unwrap();
@@ -1737,7 +1740,7 @@ mod tests {
         let (_discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
         let (scheduler, mut routes, _stats) = DhtDiscoveredNodeScheduler::with_config(
             receiver,
-            KTable::new(Id20::ZERO),
+            KTable::new(NodeId::ZERO),
             config(1, 1),
         )
         .unwrap();
@@ -1762,7 +1765,7 @@ mod tests {
         let (_discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
         let (scheduler, routes, _stats) = DhtDiscoveredNodeScheduler::with_config(
             receiver,
-            KTable::new(Id20::ZERO),
+            KTable::new(NodeId::ZERO),
             config(1, 1),
         )
         .unwrap();
@@ -1784,7 +1787,7 @@ mod tests {
         let (_discovery_ingress, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
         let (scheduler, mut routes, _scheduler_stats) = DhtDiscoveredNodeScheduler::with_config(
             receiver,
-            KTable::new(Id20::ZERO),
+            KTable::new(NodeId::ZERO),
             config(1, 1),
         )
         .unwrap();
@@ -1802,7 +1805,7 @@ mod tests {
         .await
         .unwrap();
         let client = runtime.client();
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let (recursive_discovery, _recursive_receiver) =
             dht_discovery_channel(NonZeroUsize::new(1).unwrap());
         let (worker, worker_stats) = DhtDiscoveredNodeFindWorker::new(
@@ -1810,7 +1813,7 @@ mod tests {
             client,
             table,
             recursive_discovery,
-            DhtCrawlerTarget::new(Id20::ZERO),
+            DhtCrawlerTarget::new(NodeId::ZERO),
         );
 
         let queued = v4(1, 1001);
@@ -1848,7 +1851,7 @@ mod tests {
         let (_discovery_ingress, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
         let (scheduler, mut routes, _scheduler_stats) = DhtDiscoveredNodeScheduler::with_config(
             receiver,
-            KTable::new(Id20::ZERO),
+            KTable::new(NodeId::ZERO),
             config(1, 1),
         )
         .unwrap();
@@ -1868,7 +1871,7 @@ mod tests {
         let (worker, worker_stats) = DhtDiscoveredNodePingWorker::new(
             routes.ping,
             runtime.client(),
-            KTable::new(Id20::ZERO),
+            KTable::new(NodeId::ZERO),
         );
 
         let queued = v4(1, 1001);
@@ -1905,7 +1908,7 @@ mod tests {
         let (discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
         let (scheduler, mut routes, stats) = DhtDiscoveredNodeScheduler::with_config(
             receiver,
-            KTable::new(Id20::ZERO),
+            KTable::new(NodeId::ZERO),
             config(1, 1),
         )
         .unwrap();
@@ -1962,7 +1965,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let known = RoutingNode {
             id: runtime.local_id(),
             addr: SocketAddr::V4(runtime.local_addr()),
@@ -2013,7 +2016,7 @@ mod tests {
     #[tokio::test]
     async fn scheduler_and_external_input_share_capacity_but_not_scheduler_stats() {
         let (discovery, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let external = v4(1, 1001);
         assert_eq!(table.put_node(external), crate::RoutingPutResult::Accepted);
         let (scheduler, mut routes, stats) =
@@ -2062,7 +2065,7 @@ mod tests {
     #[tokio::test]
     async fn max_batch_deduplicates_first_ip_and_filters_known_without_mutation() {
         let (sender, receiver) = dht_discovery_channel(NonZeroUsize::new(8).unwrap());
-        let table = KTable::new(Id20::ZERO);
+        let table = KTable::new(NodeId::ZERO);
         let known = v4(9, 1);
         assert_eq!(table.put_node(known), crate::RoutingPutResult::Accepted);
         assert_eq!(
@@ -2124,7 +2127,7 @@ mod tests {
         let (sender, receiver) = dht_discovery_channel(NonZeroUsize::new(2).unwrap());
         let (scheduler, mut routes, stats) = DhtDiscoveredNodeScheduler::with_config(
             receiver,
-            KTable::new(Id20::ZERO),
+            KTable::new(NodeId::ZERO),
             DhtDiscoveredNodeSchedulerConfig {
                 max_batch_size: NonZeroUsize::new(10).unwrap(),
                 batch_interval: Duration::from_millis(10),
@@ -2164,7 +2167,7 @@ mod tests {
         let (sender, receiver) = dht_discovery_channel(NonZeroUsize::new(1).unwrap());
         let (scheduler, mut routes, _stats) = DhtDiscoveredNodeScheduler::with_config(
             receiver,
-            KTable::new(Id20::ZERO),
+            KTable::new(NodeId::ZERO),
             DhtDiscoveredNodeSchedulerConfig {
                 max_batch_size: NonZeroUsize::new(10).unwrap(),
                 batch_interval: Duration::from_millis(10),
@@ -2201,7 +2204,7 @@ mod tests {
         let (sender, receiver) = dht_discovery_channel(NonZeroUsize::new(3).unwrap());
         let (scheduler, mut routes, stats) = DhtDiscoveredNodeScheduler::with_config(
             receiver,
-            KTable::new(Id20::ZERO),
+            KTable::new(NodeId::ZERO),
             DhtDiscoveredNodeSchedulerConfig {
                 max_batch_size: NonZeroUsize::new(2).unwrap(),
                 batch_interval: Duration::from_millis(10),
@@ -2245,7 +2248,7 @@ mod tests {
         let (sender, receiver) = dht_discovery_channel(NonZeroUsize::new(3).unwrap());
         let (scheduler, mut routes, stats) = DhtDiscoveredNodeScheduler::with_config(
             receiver,
-            KTable::new(Id20::ZERO),
+            KTable::new(NodeId::ZERO),
             config(2, 3),
         )
         .unwrap();
@@ -2279,7 +2282,7 @@ mod tests {
         let (sender, receiver) = dht_discovery_channel(NonZeroUsize::new(4).unwrap());
         let (scheduler, mut routes, stats) = DhtDiscoveredNodeScheduler::with_config(
             receiver,
-            KTable::new(Id20::ZERO),
+            KTable::new(NodeId::ZERO),
             config(1, 1),
         )
         .unwrap();
@@ -2347,7 +2350,7 @@ mod tests {
         let (sender, receiver) = dht_discovery_channel(NonZeroUsize::new(3).unwrap());
         let (scheduler, mut routes, stats) = DhtDiscoveredNodeScheduler::with_config(
             receiver,
-            KTable::new(Id20::ZERO),
+            KTable::new(NodeId::ZERO),
             config(3, 1),
         )
         .unwrap();
@@ -2391,7 +2394,7 @@ mod tests {
         let (sender, receiver) = dht_discovery_channel(NonZeroUsize::new(2).unwrap());
         let (scheduler, routes, stats) = DhtDiscoveredNodeScheduler::with_config(
             receiver,
-            KTable::new(Id20::ZERO),
+            KTable::new(NodeId::ZERO),
             config(10, 1),
         )
         .unwrap();
@@ -2421,7 +2424,7 @@ mod tests {
         let (sender, receiver) = dht_discovery_channel(NonZeroUsize::new(2).unwrap());
         let (scheduler, routes, stats) = DhtDiscoveredNodeScheduler::with_config(
             receiver,
-            KTable::new(Id20::ZERO),
+            KTable::new(NodeId::ZERO),
             config(10, 1),
         )
         .unwrap();
@@ -2438,7 +2441,7 @@ mod tests {
         let (sender, receiver) = dht_discovery_channel(NonZeroUsize::new(2).unwrap());
         let (scheduler, _routes, stats) = DhtDiscoveredNodeScheduler::with_config(
             receiver,
-            KTable::new(Id20::ZERO),
+            KTable::new(NodeId::ZERO),
             config(10, 1),
         )
         .unwrap();

@@ -572,7 +572,7 @@ mod tests {
     use std::sync::Barrier;
 
     use super::*;
-    use crate::{ByteString, Id20, MessageReturn};
+    use crate::{ByteString, MessageReturn, NodeId};
 
     struct ScriptedIssuer(VecDeque<Result<TransactionId, TransactionIdSourceError>>);
 
@@ -616,7 +616,7 @@ mod tests {
 
     fn query_args() -> MessageArgs {
         MessageArgs {
-            id: Id20::ZERO,
+            id: NodeId::ZERO,
             info_hash: None,
             target: None,
             token: ByteString::default(),
@@ -635,7 +635,7 @@ mod tests {
             query: ByteString::default(),
             args: None,
             response: (kind == b"r" && has_body).then_some(MessageReturn {
-                id: Id20::ZERO,
+                id: NodeId::ZERO,
                 nodes: None,
                 nodes6: None,
                 token: None,

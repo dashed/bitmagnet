@@ -30,17 +30,22 @@ const fn first_byte(byte: u8) -> [u8; 20] {
     id
 }
 
-fn id(number: &Value) -> Id20 {
+fn node_id(number: &Value) -> NodeId {
     let number = usize::try_from(number.as_u64().unwrap()).unwrap();
-    Id20::from(first_byte(DISTANCES[number] ^ ORIGIN[0]))
+    NodeId::from(first_byte(DISTANCES[number] ^ ORIGIN[0]))
+}
+
+fn info_hash(number: &Value) -> InfoHash {
+    let number = usize::try_from(number.as_u64().unwrap()).unwrap();
+    InfoHash::from(first_byte(DISTANCES[number] ^ ORIGIN[0]))
 }
 
 /// The IDs that fill the bucket. All of them are closer to the origin than the model's.
-fn others(filled: usize) -> impl Iterator<Item = Id20> {
+fn others(filled: usize) -> impl Iterator<Item = [u8; 20]> {
     (1..=filled).map(|number| {
         let mut id = first_byte(0b1000_0000 ^ ORIGIN[0]);
         id[19] = u8::try_from(number).unwrap();
-        Id20::from(id)
+        id
     })
 }
 
@@ -95,14 +100,20 @@ impl Driver {
         let max_peers = setup.next().unwrap().parse().unwrap();
         let bug = setup.next().unwrap_or_default().to_owned();
         let filled = NODE_TABLE_CAPACITY - if bug == "one-more-place" { 2 } else { 1 };
-        let mut core = KTableCore::with_max_peers(Id20::from(ORIGIN), max_peers);
-        for (number, id) in (0_u8..).zip(others(filled)) {
+        let mut core = KTableCore::with_max_peers(NodeId::from(ORIGIN), max_peers);
+        for (number, bytes) in (0_u8..).zip(others(filled)) {
             let addr = (Ipv4Addr::new(198, 51, 100, number), 6881).into();
             assert_eq!(
-                core.put_node(RoutingNode { id, addr }),
+                core.put_node(RoutingNode {
+                    id: NodeId::from(bytes),
+                    addr,
+                }),
                 RoutingPutResult::Accepted
             );
-            assert_eq!(core.put_hash(id, &[]), RoutingPutResult::Accepted);
+            assert_eq!(
+                core.put_hash(InfoHash::from(bytes), &[]),
+                RoutingPutResult::Accepted
+            );
         }
         Self {
             core,
@@ -119,13 +130,13 @@ impl Driver {
             "put_node" => {
                 let addr = addr(&ip(&args[1][0]), args[1][1].as_u64().unwrap());
                 let node = RoutingNode {
-                    id: id(&args[0]),
+                    id: node_id(&args[0]),
                     addr,
                 };
                 answer(self.core.put_node(node))
             }
             "drop_node" => {
-                let id = id(&args[0]);
+                let id = node_id(&args[0]);
                 let was = self.core.node(id);
                 let there = self.core.drop_node(id);
                 if self.bug == "still-known" && there {
@@ -147,7 +158,7 @@ impl Driver {
                         addr: addr(&ip(&peer[0]), peer[1].as_u64().unwrap()),
                     })
                     .collect();
-                let id = id(&args[0]);
+                let id = info_hash(&args[0]);
                 if self.bug == "first-peer-only" {
                     peers.truncate(1);
                 }
@@ -163,16 +174,21 @@ impl Driver {
     }
 
     fn state(&self) -> Value {
-        let numbers = || (0..DISTANCES.len()).map(|number| (number, id(&json!(number))));
+        let node_numbers = || (0..DISTANCES.len()).map(|number| (number, node_id(&json!(number))));
+        let hash_numbers =
+            || (0..DISTANCES.len()).map(|number| (number, info_hash(&json!(number))));
         let (core, filled) = (&self.core, self.filled);
-        assert!(others(filled).all(|id| core.node(id).is_some() && core.hash(id).is_some()));
+        assert!(
+            others(filled).all(|bytes| core.node(NodeId::from(bytes)).is_some()
+                && core.hash(InfoHash::from(bytes)).is_some())
+        );
 
-        let nodes: Vec<_> = numbers()
+        let nodes: Vec<_> = node_numbers()
             .filter_map(|(number, id)| Some(json!([number, place(core.node(id)?.addr)])))
             .collect();
         assert_eq!(core.node_count(), filled + nodes.len());
 
-        let hashes: Vec<_> = numbers()
+        let hashes: Vec<_> = hash_numbers()
             .filter_map(|(number, id)| {
                 // In the order in which they go. What `hash` returns is sorted.
                 let peers = core.hashes.get(id)?;
@@ -183,13 +199,16 @@ impl Driver {
             .collect();
         assert_eq!(core.hash_count(), filled + hashes.len());
 
-        let number_of = |wanted: Id20| numbers().find(|(_, id)| *id == wanted).unwrap().0;
+        let node_number_of =
+            |wanted: NodeId| node_numbers().find(|(_, id)| *id == wanted).unwrap().0;
+        let hash_number_of =
+            |wanted: InfoHash| hash_numbers().find(|(_, id)| *id == wanted).unwrap().0;
         let known: Vec<_> = IPS
             .into_iter()
             .filter_map(|ip| {
                 let info = core.reverse_info(addr(ip, 9))?;
-                let hashes: Vec<_> = info.hashes.into_iter().map(number_of).collect();
-                let node = info.peer_id.map(number_of);
+                let hashes: Vec<_> = info.hashes.into_iter().map(hash_number_of).collect();
+                let node = info.peer_id.map(node_number_of);
                 Some(json!([ip, { "node": node, "hashes": hashes }]))
             })
             .collect();

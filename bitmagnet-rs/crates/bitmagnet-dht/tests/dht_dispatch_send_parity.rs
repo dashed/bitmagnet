@@ -17,9 +17,9 @@ use std::time::Duration;
 use bitmagnet_dht::{
     send_dht_reply, ByteString, CompactAddr, CompactNode, DatagramSender, DhtDispatchOutcome,
     DhtDispatcher, DhtReply, DhtResponder, DhtResponderError, DhtResponderLookup,
-    DhtResponderSample, DhtResponderTable, DhtSendError, Id20, KTable, KTableCommand,
-    KTableHashPeer, KrpcError, KrpcMessage, MessageArgs, MessageReturn, RoutingNode,
-    RoutingPutResult, MAX_INBOUND_DATAGRAM_BYTES,
+    DhtResponderSample, DhtResponderTable, DhtSendError, KTable, KTableCommand, KTableHashPeer,
+    KrpcError, KrpcMessage, MessageArgs, MessageReturn, NodeId, RoutingNode, RoutingPutResult,
+    MAX_INBOUND_DATAGRAM_BYTES,
 };
 use serde::Deserialize;
 use tokio::sync::oneshot;
@@ -129,7 +129,7 @@ struct FixtureRuntime {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FixtureConfig {
-    node_id: Id20,
+    node_id: NodeId,
     token_secret_hex: String,
     sample_info_hashes_interval: i64,
 }
@@ -153,9 +153,9 @@ struct FixtureStep {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct FixtureArgs {
-    id: Id20,
-    info_hash: Id20,
-    target: Id20,
+    id: NodeId,
+    info_hash: bitmagnet_dht::InfoHash,
+    target: NodeId,
     token_hex: String,
     port_presence: String,
     port: i64,
@@ -174,7 +174,7 @@ struct FixtureTableScript {
     lookup_hash_id: String,
     lookup_peers: Option<Vec<FixtureAddr>>,
     lookup_closest_nodes: Option<Vec<FixtureNode>>,
-    sample_hashes: Option<Vec<Id20>>,
+    sample_hashes: Option<Vec<bitmagnet_dht::InfoHash>>,
     sample_nodes: Option<Vec<FixtureNode>>,
     sample_total_hashes: i64,
 }
@@ -199,7 +199,7 @@ struct FixtureOutcome {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct FixtureReturn {
-    id: Id20,
+    id: NodeId,
     nodes_presence: String,
     nodes: Option<Vec<FixtureNode>>,
     nodes6_presence: String,
@@ -209,7 +209,7 @@ struct FixtureReturn {
     token_presence: String,
     token_hex: String,
     samples_presence: String,
-    samples: Option<Vec<Id20>>,
+    samples: Option<Vec<bitmagnet_dht::InfoHash>>,
     num_presence: String,
     num: i64,
     interval_presence: String,
@@ -249,14 +249,14 @@ struct FixturePutState {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct FixturePutHash {
-    id: Id20,
+    id: bitmagnet_dht::InfoHash,
     peers: Vec<FixtureAddr>,
     options_count: usize,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 struct FixtureNode {
-    id: Id20,
+    id: NodeId,
     addr: FixtureAddr,
 }
 
@@ -276,13 +276,13 @@ struct ScriptedObserved {
 
 #[derive(Clone)]
 struct ScriptedTable {
-    origin: Id20,
+    origin: NodeId,
     script: FixtureTableScript,
     observed: Arc<Mutex<ScriptedObserved>>,
 }
 
 impl ScriptedTable {
-    fn new(origin: Id20, script: FixtureTableScript) -> Self {
+    fn new(origin: NodeId, script: FixtureTableScript) -> Self {
         Self {
             origin,
             script,
@@ -310,11 +310,11 @@ impl ScriptedTable {
 }
 
 impl DhtResponderTable for ScriptedTable {
-    fn origin(&self) -> Id20 {
+    fn origin(&self) -> NodeId {
         self.origin
     }
 
-    fn closest_nodes(&self, id: Id20) -> Vec<RoutingNode> {
+    fn closest_nodes(&self, id: NodeId) -> Vec<RoutingNode> {
         self.record_call("GetClosestNodes", id.to_hex(), 0);
         self.script
             .closest_nodes
@@ -325,11 +325,14 @@ impl DhtResponderTable for ScriptedTable {
             .collect()
     }
 
-    fn get_hash_or_closest_nodes(&self, id: Id20) -> DhtResponderLookup {
-        self.record_call("GetHashOrClosestNodes", id.to_hex(), 0);
+    fn get_hash_or_closest_nodes(&self, id: bitmagnet_dht::InfoHash) -> DhtResponderLookup {
+        self.record_call("GetHashOrClosestNodes", id.to_string(), 0);
         if self.script.lookup_found {
             assert_eq!(
-                Id20::from_hex(&self.script.lookup_hash_id).expect("scripted lookup hash ID"),
+                self.script
+                    .lookup_hash_id
+                    .parse::<bitmagnet_dht::InfoHash>()
+                    .expect("scripted lookup hash ID"),
                 id
             );
             DhtResponderLookup::Found {
@@ -469,8 +472,8 @@ fn fixture_args(value: &FixtureArgs, token_override: Option<ByteString>) -> Mess
     };
     MessageArgs {
         id: value.id,
-        info_hash: (value.info_hash != Id20::ZERO).then_some(value.info_hash),
-        target: (value.target != Id20::ZERO).then_some(value.target),
+        info_hash: (value.info_hash != bitmagnet_dht::InfoHash::ZERO).then_some(value.info_hash),
+        target: (value.target != NodeId::ZERO).then_some(value.target),
         token: token_override.unwrap_or_else(|| {
             ByteString::new(hex::decode(&value.token_hex).expect("fixture token hex"))
         }),
@@ -497,7 +500,7 @@ fn fixture_request(
         message_type: ByteString::new(b"already-routed-response"),
         query: ByteString::new(value.method.as_bytes()),
         args,
-        response: Some(empty_return(Id20::ZERO)),
+        response: Some(empty_return(NodeId::ZERO)),
         error: Some(KrpcError {
             code: 999,
             message: ByteString::new(b"request-only"),
@@ -772,7 +775,7 @@ fn all_real_go_responder_rows_compose_clean_exact_dispatch_replies_and_effects()
                     );
                     assert_eq!(reply.wire().unwrap(), expected_message.encode().unwrap());
                     assert!(reply.message.response.is_none());
-                    if expected.returned.id != Id20::ZERO {
+                    if expected.returned.id != NodeId::ZERO {
                         protocol_partial_returns_discarded += 1;
                     }
                     step_tokens.push(None);
@@ -952,7 +955,7 @@ struct DispatchWirePresence {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DispatchReturn {
-    id: Id20,
+    id: NodeId,
     nodes_present: bool,
     nodes: Vec<DispatchNode>,
     nodes6_present: bool,
@@ -962,7 +965,7 @@ struct DispatchReturn {
     token_present: bool,
     token_hex: String,
     samples_present: bool,
-    samples: Vec<Id20>,
+    samples: Vec<bitmagnet_dht::InfoHash>,
     num_present: bool,
     num: i64,
     interval_present: bool,
@@ -972,7 +975,7 @@ struct DispatchReturn {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct DispatchNode {
-    id: Id20,
+    id: NodeId,
     addr: DispatchPeerAddr,
 }
 
@@ -1087,7 +1090,7 @@ fn oracle_request(value: &DispatchRequest) -> KrpcMessage {
     let method = hex::decode(&value.method_hex).unwrap();
     let mut request_args = args(id(2));
     request_args.target = Some(id(3));
-    request_args.info_hash = Some(id(4));
+    request_args.info_hash = Some(bitmagnet_dht::InfoHash::from(*id(4).as_bytes()));
     let mut message = KrpcMessage {
         transaction_id: ByteString::new(hex::decode(&value.tid_hex).unwrap()),
         message_type: ByteString::new(hex::decode(&value.type_hex).unwrap()),
@@ -2082,13 +2085,13 @@ async fn actual_go_handle_query_rows_replay_supported_wires_and_bound_outer_evid
     );
 }
 
-fn id(last: u8) -> Id20 {
+fn id(last: u8) -> NodeId {
     let mut bytes = [0; 20];
     bytes[19] = last;
-    Id20::from_slice(&bytes).unwrap()
+    NodeId::from_slice(&bytes).unwrap()
 }
 
-fn empty_return(local_id: Id20) -> MessageReturn {
+fn empty_return(local_id: NodeId) -> MessageReturn {
     MessageReturn {
         id: local_id,
         nodes: None,
@@ -2103,7 +2106,7 @@ fn empty_return(local_id: Id20) -> MessageReturn {
     }
 }
 
-fn args(sender_id: Id20) -> MessageArgs {
+fn args(sender_id: NodeId) -> MessageArgs {
     MessageArgs {
         id: sender_id,
         info_hash: None,
@@ -2133,7 +2136,7 @@ fn request(method: &[u8], transaction_id: &[u8], args: Option<MessageArgs>) -> K
 
 struct PreparedAnnounce {
     table: KTable,
-    info_hash: Id20,
+    info_hash: bitmagnet_dht::InfoHash,
     peer: SocketAddr,
     outcome: DhtDispatchOutcome,
 }
@@ -2141,7 +2144,7 @@ struct PreparedAnnounce {
 fn prepare_announce(sequence: u8) -> PreparedAnnounce {
     let local_id = id(240);
     let sender_id = id(2);
-    let info_hash = id(sequence);
+    let info_hash = bitmagnet_dht::InfoHash::from(*id(sequence).as_bytes());
     let table = KTable::new(local_id);
     let dispatcher = DhtDispatcher::from_responder(DhtResponder::with_token_secret(
         table.clone(),
@@ -2398,7 +2401,7 @@ async fn announce_mutation_is_never_rolled_back_by_send_lifecycle() {
         .as_mut()
         .unwrap()
         .nodes = Some(vec![CompactNode {
-        id: Id20::ZERO,
+        id: NodeId::ZERO,
         addr: CompactAddr {
             ip: "2001:db8::1".parse().unwrap(),
             port: 6881,

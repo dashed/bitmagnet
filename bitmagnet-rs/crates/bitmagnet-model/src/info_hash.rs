@@ -19,6 +19,9 @@ pub const INFO_HASH_LEN: usize = 20;
 pub struct InfoHash([u8; INFO_HASH_LEN]);
 
 impl InfoHash {
+    /// The all-zero 20-byte info hash.
+    pub const ZERO: Self = Self([0; INFO_HASH_LEN]);
+
     /// Wraps a fixed 20-byte array.
     pub const fn new(bytes: [u8; INFO_HASH_LEN]) -> Self {
         Self(bytes)
@@ -41,6 +44,18 @@ impl InfoHash {
     /// The raw bytes as a slice (convenient for binding to SQL parameters).
     pub const fn as_slice(&self) -> &[u8] {
         &self.0
+    }
+}
+
+impl Default for InfoHash {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl From<[u8; INFO_HASH_LEN]> for InfoHash {
+    fn from(bytes: [u8; INFO_HASH_LEN]) -> Self {
+        Self(bytes)
     }
 }
 

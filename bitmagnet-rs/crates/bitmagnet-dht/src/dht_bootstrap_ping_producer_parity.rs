@@ -279,7 +279,7 @@ fn delivery(configured: &str, addr: &str) -> Delivery {
 
 fn routing_node(addr: &str) -> RoutingNode {
     RoutingNode {
-        id: Id20::ZERO,
+        id: NodeId::ZERO,
         addr: addr
             .parse()
             .unwrap_or_else(|error| panic!("invalid hardcoded Rust address {addr}: {error}")),

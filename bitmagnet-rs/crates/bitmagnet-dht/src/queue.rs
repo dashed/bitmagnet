@@ -582,7 +582,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::{dht_discovery_channel, Id20};
+    use crate::{dht_discovery_channel, NodeId};
 
     type Ends = (QueueInput<GetPeers, u16>, QueueReceiver<GetPeers, u16>);
 
@@ -713,7 +713,7 @@ mod tests {
 
     fn node() -> RoutingNode {
         RoutingNode {
-            id: Id20::from_slice(&[7; 20]).unwrap(),
+            id: NodeId::from_slice(&[7; 20]).unwrap(),
             addr: "192.0.2.1:6881".parse().unwrap(),
         }
     }

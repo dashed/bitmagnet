@@ -330,8 +330,8 @@ fn sha256(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-fn fixture_id(value: &str) -> Id20 {
-    Id20::from_hex(value).unwrap_or_else(|error| panic!("invalid fixture ID {value}: {error}"))
+fn fixture_id(value: &str) -> NodeId {
+    NodeId::from_hex(value).unwrap_or_else(|error| panic!("invalid fixture ID {value}: {error}"))
 }
 
 fn socket_addr(value: &FixtureAddress) -> SocketAddr {
@@ -630,7 +630,7 @@ fn assert_runtime_metadata(fixture: &Fixture) {
     }
     for outcome in outcomes {
         assert!(matches!(outcome.kind.as_str(), "success" | "error"));
-        assert_ne!(fixture_id(&outcome.response_id), Id20::ZERO);
+        assert_ne!(fixture_id(&outcome.response_id), NodeId::ZERO);
         for node in &outcome.nodes {
             let _ = routing_outcome_node(node);
         }
@@ -845,7 +845,7 @@ fn scripted_results(outcomes: &[Outcome]) -> VecDeque<Result<FindNodeResult, &'s
         .collect()
 }
 
-fn assert_query_calls(actual: &[(SocketAddr, Id20)], fixture: &Fixture) {
+fn assert_query_calls(actual: &[(SocketAddr, NodeId)], fixture: &Fixture) {
     assert_eq!(actual.len(), fixture.expected.find_calls.len());
     for ((addr, target), expected) in actual.iter().zip(&fixture.expected.find_calls) {
         assert_eq!(*addr, socket_addr(&expected.addr));
@@ -1009,7 +1009,7 @@ async fn replay_input_closed_row(fixture: &Fixture) {
             assert_eq!(retained_handles[index].addr(), socket_addr(&node.addr));
             assert!(retained_handles[index].last_responded_at().is_none());
             assert!(!outcome.nodes.is_empty());
-            assert_ne!(fixture_id(&outcome.response_id), Id20::ZERO);
+            assert_ne!(fixture_id(&outcome.response_id), NodeId::ZERO);
             assert!(table
                 .node_handle(fixture_id(&outcome.response_id))
                 .is_none());
@@ -1334,7 +1334,7 @@ async fn assert_typed_eof_hardening() {
     let exit = core
         .run_with_query(
             pending(),
-            || -> Id20 { panic!("typed EOF must not read the crawler target") },
+            || -> NodeId { panic!("typed EOF must not read the crawler target") },
             |_, _| -> std::future::Ready<Result<FindNodeResult, ()>> {
                 panic!("typed EOF must not construct a query")
             },

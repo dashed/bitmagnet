@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bendy::decoding::{Decoder, Object};
-use bitmagnet_dht::{Door, Id20, NotPublic};
+use bitmagnet_dht::{Door, InfoHash, NodeId, NotPublic};
 use bitmagnet_metadata_exchange::{
     Asked, Assembly, Complete, Greeted, Header, Next, Refused, HELLO_SIZE, TOO_LARGE,
 };
@@ -62,15 +62,15 @@ pub(super) const EXTENSION_HANDSHAKE_REQUEST: &[u8] =
 /// unlike the suffix used by Bitmagnet's distinct DHT node identity.
 /// Application composition should call this once and reuse the result for the
 /// requester's full lifetime; each call intentionally creates a new identity.
-pub(crate) fn random_metainfo_peer_id() -> Result<Id20, getrandom::Error> {
+pub(crate) fn random_metainfo_peer_id() -> Result<NodeId, getrandom::Error> {
     let mut bytes = [0; 20];
     getrandom::fill(&mut bytes)?;
     Ok(metainfo_peer_id_from_random_bytes(bytes))
 }
 
-fn metainfo_peer_id_from_random_bytes(mut bytes: [u8; 20]) -> Id20 {
+fn metainfo_peer_id_from_random_bytes(mut bytes: [u8; 20]) -> NodeId {
     bytes[..METAINFO_PEER_ID_CLIENT_PREFIX.len()].copy_from_slice(METAINFO_PEER_ID_CLIENT_PREFIX);
-    Id20::from_slice(&bytes).expect("a 20-byte peer ID always has valid length")
+    NodeId::from(bytes)
 }
 
 /// Requester time limits.
@@ -281,7 +281,7 @@ impl InfoChecks {
 /// exact raw info dictionary against the requested 20-byte identity.
 #[derive(Clone, Debug)]
 pub(crate) struct DhtPeerWireMetaInfoRequester {
-    peer_id: Id20,
+    peer_id: NodeId,
     budget: Budget,
     config: DhtPeerWireMetaInfoRequesterConfig,
     door: Door,
@@ -291,7 +291,7 @@ pub(crate) struct DhtPeerWireMetaInfoRequester {
 impl DhtPeerWireMetaInfoRequester {
     #[must_use]
     pub(crate) fn with_config(
-        peer_id: Id20,
+        peer_id: NodeId,
         budget: Budget,
         config: DhtPeerWireMetaInfoRequesterConfig,
     ) -> Self {
@@ -310,7 +310,7 @@ impl DhtPeerWireMetaInfoRequester {
 
     async fn request_ipv4_with_connector<C, S>(
         &self,
-        info_hash: Id20,
+        info_hash: InfoHash,
         peer: SocketAddrV4,
         connector: C,
     ) -> Result<DhtHeldInfo, DhtPeerWireMetaInfoRequesterError>
@@ -356,7 +356,7 @@ impl DhtMetaInfoRequester for DhtPeerWireMetaInfoRequester {
 
     async fn request(
         &self,
-        info_hash: Id20,
+        info_hash: InfoHash,
         peer: SocketAddr,
     ) -> Result<DhtHeldInfo, DhtMetaInfoFailure> {
         let answer = async {
@@ -377,8 +377,8 @@ impl DhtMetaInfoRequester for DhtPeerWireMetaInfoRequester {
 async fn request_over_stream<S>(
     stream: &mut S,
     peer: SocketAddrV4,
-    info_hash: Id20,
-    peer_id: Id20,
+    info_hash: InfoHash,
+    peer_id: NodeId,
     checks: &InfoChecks,
     share: &mut Share,
     until: Instant,
@@ -449,7 +449,7 @@ async fn say_hello<S>(
     stream: &mut S,
     peer: SocketAddrV4,
     asked: Asked,
-    peer_id: Id20,
+    peer_id: NodeId,
 ) -> Result<(Greeted, [u8; 20]), DhtPeerWireMetaInfoRequesterError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -764,13 +764,13 @@ mod tests {
 
     #[async_trait]
     impl DhtInfoHashBlocker for NoBlocker {
-        async fn block(&self, info_hash: Id20) -> Result<(), RequestMetaInfoCollaboratorError> {
+        async fn block(&self, info_hash: InfoHash) -> Result<(), RequestMetaInfoCollaboratorError> {
             panic!("{info_hash:?} must not be blocked");
         }
     }
 
     impl DhtPeerWireMetaInfoRequester {
-        pub(crate) fn new(peer_id: Id20) -> Self {
+        pub(crate) fn new(peer_id: NodeId) -> Self {
             let budget = Budget::new(HELD_LIMIT);
             Self::with_config(
                 peer_id,
@@ -779,7 +779,7 @@ mod tests {
             )
         }
 
-        pub(crate) const fn peer_id(&self) -> Id20 {
+        pub(crate) const fn peer_id(&self) -> NodeId {
             self.peer_id
         }
 
@@ -788,12 +788,12 @@ mod tests {
         }
     }
 
-    fn id(start: u8) -> Id20 {
-        Id20::from_slice(&(start..start + 20).collect::<Vec<_>>()).expect("fixture ID")
+    fn id(start: u8) -> InfoHash {
+        InfoHash::from_slice(&(start..start + 20).collect::<Vec<_>>()).expect("fixture ID")
     }
 
-    fn peer_id(start: u8) -> Id20 {
-        id(start)
+    fn peer_id(start: u8) -> NodeId {
+        NodeId::from_slice(&(start..start + 20).collect::<Vec<_>>()).expect("fixture peer ID")
     }
 
     fn duplex_with_input(input: &[u8]) -> DuplexStream {
@@ -852,7 +852,7 @@ mod tests {
             &generated.as_bytes()[..METAINFO_PEER_ID_CLIENT_PREFIX.len()],
             METAINFO_PEER_ID_CLIENT_PREFIX
         );
-        let generator: fn() -> Result<Id20, getrandom::Error> = random_metainfo_peer_id;
+        let generator: fn() -> Result<NodeId, getrandom::Error> = random_metainfo_peer_id;
         fn assert_send_sync<T: Send + Sync>(_: T) {}
         assert_send_sync(generator);
     }
@@ -900,7 +900,7 @@ mod tests {
     impl DhtMetaInfoRequester for SameBytes {
         async fn request(
             &self,
-            info_hash: Id20,
+            info_hash: InfoHash,
             _: SocketAddr,
         ) -> Result<DhtHeldInfo, DhtMetaInfoFailure> {
             self.held.lock().unwrap().push(held());
@@ -927,12 +927,12 @@ mod tests {
         let with_info = |info: String| {
             let pieces = info.as_bytes().chunks(16 * 1024).enumerate();
             let pieces = pieces.flat_map(|(at, piece)| metadata_frame(1, at, piece));
-            let hash = Id20::from_slice(&Sha1::digest(info.as_bytes())).unwrap();
+            let hash = InfoHash::from_slice(&Sha1::digest(info.as_bytes())).unwrap();
             let offer = offer(&info.len().to_string());
             (hash, offer.into_iter().chain(pieces).collect())
         };
         // How many peers are asked: once it has the metadata, nobody else.
-        let cases: [(Id20, Vec<u8>, &str, usize); 3] = {
+        let cases: [(InfoHash, Vec<u8>, &str, usize); 3] = {
             let (tree, tree_bytes) = with_info(format!(
                 "d9:file treed{long}:{}d0:d6:length1:xeee12:meta versioni2ee",
                 "x".repeat(long)
@@ -1101,7 +1101,7 @@ mod tests {
             b"d6:lengthi1024e4:name8:a series12:piece lengthi16384e6:pieces20:".to_vec();
         raw_info.extend_from_slice(&[0x70; 20]);
         raw_info.push(b'e');
-        let requested = Id20::from_slice(&Sha1::digest(&raw_info)).expect("SHA-1 width");
+        let requested = InfoHash::from_slice(&Sha1::digest(&raw_info)).expect("SHA-1 width");
         let local_peer_id = peer_id(0x20);
         let remote_peer_id = peer_id(0x40);
         let (mut client, mut server) = tokio::io::duplex(2048);
@@ -1352,11 +1352,11 @@ mod tests {
     }
 
     /// The connection to a peer that has answered already, with this metadata in one piece.
-    async fn peer_with(info_hash: Id20, metadata: &[u8]) -> (DuplexStream, DuplexStream) {
+    async fn peer_with(info_hash: InfoHash, metadata: &[u8]) -> (DuplexStream, DuplexStream) {
         let size = metadata.len();
         let handshake = format!("d1:md11:ut_metadatai2ee13:metadata_sizei{size}ee");
         let answers = [
-            &handshake_request(info_hash, id(1))[..],
+            &handshake_request(info_hash, peer_id(1))[..],
             &frame(&[&[20, 0], handshake.as_bytes()].concat()),
             &metadata_frame(1, 0, metadata),
         ]
@@ -1368,10 +1368,10 @@ mod tests {
 
     #[tokio::test]
     async fn info_checks_precede_decoding_and_local_policy() {
-        let requester = DhtPeerWireMetaInfoRequester::new(id(1));
+        let requester = DhtPeerWireMetaInfoRequester::new(peer_id(1));
         let raw: &[u8] = b"d6:lengthi131072e4:name8:a series12:piece lengthi16384e6:pieces0:e";
         let small: &[u8] = b"d6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces0:e";
-        let hash = |bytes: &[u8]| Id20::from_slice(&Sha1::digest(bytes)).unwrap();
+        let hash = |bytes: &[u8]| InfoHash::from_slice(&Sha1::digest(bytes)).unwrap();
         for (requested, bytes, succeeds, counts) in [
             (hash(raw), &b"x"[..], false, [0, 1]),
             (hash(b"x"), &b"x"[..], false, [1, 1]),
@@ -1392,7 +1392,7 @@ mod tests {
         let files = "d6:lengthi9e4:pathl5:a.txtee".repeat(400);
         let raw = format!("d5:filesl{files}e4:name8:a series12:piece lengthi16384e6:pieces0:e");
         let raw = raw.as_bytes();
-        let hash = Id20::from_slice(&Sha1::digest(raw)).expect("SHA-1 width");
+        let hash = InfoHash::from_slice(&Sha1::digest(raw)).expect("SHA-1 width");
         let cost = CheckedInfo::new(*hash.as_bytes(), raw).unwrap().cost();
         assert!(cost > 4 * raw.len(), "{cost}");
 

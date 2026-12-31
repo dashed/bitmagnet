@@ -8,8 +8,8 @@ use tokio::task::{JoinError, JoinSet};
 
 use crate::dht_runtime::DhtQuestionOutcome;
 use crate::{
-    DhtAsked, DhtDiscoveredNodeRouteReceiver, DhtRuntimeClient, Id20, KTable, KTableCommand,
-    KTableNodeOption, PingResult, RoutingNode,
+    DhtAsked, DhtDiscoveredNodeRouteReceiver, DhtRuntimeClient, KTable, KTableCommand,
+    KTableNodeOption, NodeId, PingResult, RoutingNode,
 };
 
 const DEFAULT_MAX_INFLIGHT: NonZeroUsize = NonZeroUsize::new(10).unwrap();
@@ -331,13 +331,13 @@ impl Drop for DhtDiscoveredNodePingWorkerCore {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PingDecision {
-    Put { id: Id20 },
-    Drop { id: Id20, mismatch: bool },
+    Put { id: NodeId },
+    Drop { id: NodeId, mismatch: bool },
 }
 
-fn ping_decision(input_id: Id20, response: Result<Id20, ()>) -> PingDecision {
+fn ping_decision(input_id: NodeId, response: Result<NodeId, ()>) -> PingDecision {
     match response {
-        Ok(response_id) if input_id != Id20::ZERO && input_id != response_id => {
+        Ok(response_id) if input_id != NodeId::ZERO && input_id != response_id => {
             PingDecision::Drop {
                 id: input_id,
                 mismatch: true,
@@ -345,7 +345,7 @@ fn ping_decision(input_id: Id20, response: Result<Id20, ()>) -> PingDecision {
         }
         Ok(response_id) => PingDecision::Put { id: response_id },
         Err(()) => PingDecision::Drop {
-            id: Id20::ZERO,
+            id: NodeId::ZERO,
             mismatch: false,
         },
     }
@@ -417,10 +417,10 @@ mod tests {
 
     use super::*;
 
-    fn id(value: u8) -> Id20 {
+    fn id(value: u8) -> NodeId {
         let mut bytes = [0; 20];
         bytes[19] = value;
-        Id20::from_slice(&bytes).unwrap()
+        NodeId::from_slice(&bytes).unwrap()
     }
 
     fn node(value: u8, port: u16) -> RoutingNode {
@@ -502,7 +502,7 @@ mod tests {
             NonZeroUsize::new(10).unwrap()
         );
         assert_eq!(
-            ping_decision(Id20::ZERO, Ok(id(1))),
+            ping_decision(NodeId::ZERO, Ok(id(1))),
             PingDecision::Put { id: id(1) }
         );
         assert_eq!(
@@ -519,7 +519,7 @@ mod tests {
         assert_eq!(
             ping_decision(id(2), Err(())),
             PingDecision::Drop {
-                id: Id20::ZERO,
+                id: NodeId::ZERO,
                 mismatch: false,
             }
         );
@@ -559,7 +559,7 @@ mod tests {
         assert!(table.node_handle(id(5)).is_none());
         assert!(table.node_handle(id(55)).is_none());
         assert!(table.node_handle(id(6)).is_some());
-        assert!(table.node_handle(Id20::ZERO).is_none());
+        assert!(table.node_handle(NodeId::ZERO).is_none());
 
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.queries_succeeded, 3);

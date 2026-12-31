@@ -1,9 +1,9 @@
 use std::cmp::Ordering;
 
-use crate::compact::{decode_nodes, decode_samples};
+use crate::compact::{decode_nodes, decode_samples, parse_info_hash, parse_node_id};
 use crate::{
-    ByteString, CompactAddr, CompactCodecError, Id20, KrpcError, KrpcMessage, MessageArgs,
-    MessageReturn, ScrapeBloomError, ScrapeBloomFilter,
+    ByteString, CompactAddr, CompactCodecError, InfoHash, KrpcError, KrpcMessage, MessageArgs,
+    MessageReturn, NodeId, ScrapeBloomError, ScrapeBloomFilter,
 };
 
 /// The exact maximum payload accepted by the production Go UDP receive loop.
@@ -159,7 +159,7 @@ impl<'a> Cursor<'a> {
 
     fn parse_args(&mut self, depth: usize) -> Result<MessageArgs, InboundError> {
         let mut args = MessageArgs {
-            id: Id20::ZERO,
+            id: NodeId::ZERO,
             info_hash: None,
             target: None,
             token: ByteString::default(),
@@ -182,14 +182,14 @@ impl<'a> Cursor<'a> {
         args: &mut MessageArgs,
     ) -> Result<(), InboundError> {
         match key {
-            b"id" => args.id = self.parse_id("a.id", depth)?,
+            b"id" => args.id = self.parse_node_id("a.id", depth)?,
             b"info_hash" => {
-                args.info_hash =
-                    Some(self.parse_id("a.info_hash", depth)?).filter(|value| *value != Id20::ZERO);
+                args.info_hash = Some(self.parse_info_hash("a.info_hash", depth)?)
+                    .filter(|value| *value != InfoHash::ZERO);
             }
             b"target" => {
-                args.target =
-                    Some(self.parse_id("a.target", depth)?).filter(|value| *value != Id20::ZERO);
+                args.target = Some(self.parse_node_id("a.target", depth)?)
+                    .filter(|value| *value != NodeId::ZERO);
             }
             b"token" => args.token = ByteString::new(self.parse_scalar_bytes("a.token", depth)?.1),
             b"port" => args.port = Some(self.parse_scalar_integer("a.port", depth)?.1),
@@ -212,7 +212,7 @@ impl<'a> Cursor<'a> {
 
     fn parse_return(&mut self, depth: usize) -> Result<MessageReturn, InboundError> {
         let mut response = MessageReturn {
-            id: Id20::ZERO,
+            id: NodeId::ZERO,
             nodes: None,
             nodes6: None,
             token: None,
@@ -236,7 +236,7 @@ impl<'a> Cursor<'a> {
         response: &mut MessageReturn,
     ) -> Result<(), InboundError> {
         match key {
-            b"id" => response.id = self.parse_id("r.id", depth)?,
+            b"id" => response.id = self.parse_node_id("r.id", depth)?,
             b"nodes" => {
                 let (offset, value) = self.parse_scalar_bytes("r.nodes", depth)?;
                 response.nodes = if value.is_empty() {
@@ -325,9 +325,18 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn parse_id(&mut self, field: &'static str, depth: usize) -> Result<Id20, InboundError> {
+    fn parse_node_id(&mut self, field: &'static str, depth: usize) -> Result<NodeId, InboundError> {
         let (offset, value) = self.parse_scalar_bytes(field, depth)?;
-        Id20::from_slice(value).map_err(|source| InboundError::Compact { offset, source })
+        parse_node_id(value).map_err(|source| InboundError::Compact { offset, source })
+    }
+
+    fn parse_info_hash(
+        &mut self,
+        field: &'static str,
+        depth: usize,
+    ) -> Result<InfoHash, InboundError> {
+        let (offset, value) = self.parse_scalar_bytes(field, depth)?;
+        parse_info_hash(value).map_err(|source| InboundError::Compact { offset, source })
     }
 
     fn parse_scalar_bytes(

@@ -1024,6 +1024,7 @@ dependencies = [
  "bitmagnet-campaign",
  "bitmagnet-common",
  "bitmagnet-hash-rest",
+ "bitmagnet-model",
  "bitmagnet-query-ids",
  "bitmagnet-routing-tree",
  "fastrand",

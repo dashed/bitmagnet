@@ -7,7 +7,7 @@ use std::future::ready;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bitmagnet_dht::{DhtOutboundRateLimiter, DhtRateLimitWaitError, Id20, NotAsked};
+use bitmagnet_dht::{DhtOutboundRateLimiter, DhtRateLimitWaitError, InfoHash, NotAsked};
 use bitmagnet_metadata_rules::Reason;
 use tokio::time::Instant;
 
@@ -63,7 +63,7 @@ where
 
     async fn its_turn<'a>(
         &'a self,
-        info_hash: Id20,
+        info_hash: InfoHash,
         peer: std::net::SocketAddr,
         until: Instant,
     ) -> DhtMetaInfoAnswer<'a> {
@@ -83,7 +83,7 @@ where
 
     async fn request(
         &self,
-        info_hash: Id20,
+        info_hash: InfoHash,
         peer: std::net::SocketAddr,
     ) -> Result<DhtHeldInfo, DhtMetaInfoFailure> {
         let until = Instant::now() + TIME_FOR_ONE_HASH;
@@ -117,7 +117,7 @@ mod tests {
     impl DhtMetaInfoRequester for RecordingRequester {
         async fn request(
             &self,
-            _info_hash: Id20,
+            _info_hash: InfoHash,
             peer: SocketAddr,
         ) -> Result<DhtHeldInfo, DhtMetaInfoFailure> {
             self.calls.lock().unwrap().push(peer);
@@ -127,8 +127,8 @@ mod tests {
         }
     }
 
-    fn id(byte: u8) -> Id20 {
-        Id20::from_slice(&[byte; 20]).unwrap()
+    fn id(byte: u8) -> InfoHash {
+        InfoHash::from_slice(&[byte; 20]).unwrap()
     }
 
     fn peer(ip: Ipv4Addr, port: u16) -> SocketAddr {
@@ -301,7 +301,7 @@ mod tests {
         impl DhtMetaInfoRequester for BudgetedRequester {
             async fn request(
                 &self,
-                _info_hash: Id20,
+                _info_hash: InfoHash,
                 peer: SocketAddr,
             ) -> Result<DhtHeldInfo, DhtMetaInfoFailure> {
                 self.calls.lock().unwrap().push(peer);
@@ -357,8 +357,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_limiter_comes_before_the_door_and_both_count() {
-        let requester =
-            DhtRateLimitedMetaInfoRequester::new(DhtPeerWireMetaInfoRequester::new(id(0x20)));
+        let requester = DhtRateLimitedMetaInfoRequester::new(DhtPeerWireMetaInfoRequester::new(
+            bitmagnet_dht::NodeId::from(*id(0x20).as_bytes()),
+        ));
         let peer = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 6_881);
         for _ in 0..4 {
             let error = requester.request(id(6), peer).await.unwrap_err();

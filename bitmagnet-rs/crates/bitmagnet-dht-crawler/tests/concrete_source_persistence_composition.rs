@@ -3,7 +3,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bitmagnet_dht::{Id20, ScrapeBloomFilter};
+use bitmagnet_dht::{InfoHash, ScrapeBloomFilter};
 use bitmagnet_dht_crawler::{
     dht_persist_source_channel, DhtPersistSourceRequest, DhtPersistSourceWorker,
     DhtPersistSourceWorkerExit, DhtPersistSourceWorkerStats, DhtSourceBatchWriter,
@@ -16,7 +16,7 @@ fn request(value: u8) -> DhtPersistSourceRequest {
     let mut bytes = [0_u8; 20];
     bytes[19] = value;
     DhtPersistSourceRequest {
-        info_hash: Id20::from_slice(&bytes).unwrap(),
+        info_hash: InfoHash::from_slice(&bytes).unwrap(),
         source_node_addr: SocketAddr::V4(SocketAddrV4::new(
             Ipv4Addr::LOCALHOST,
             10_000 + u16::from(value),

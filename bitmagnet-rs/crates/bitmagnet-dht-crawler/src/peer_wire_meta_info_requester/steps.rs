@@ -3,7 +3,7 @@
 
 use std::net::SocketAddrV4;
 
-use bitmagnet_dht::Id20;
+use bitmagnet_dht::{InfoHash, NodeId};
 pub(super) use bitmagnet_metadata_exchange::PIECE_SIZE as DHT_PEER_WIRE_METADATA_PIECE_SIZE;
 use bitmagnet_metadata_exchange::{Asked, Assembly, Greeted};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -21,8 +21,8 @@ pub(in super::super) struct ExtensionHandshake {
 }
 
 pub(in super::super) fn handshake_request(
-    info_hash: Id20,
-    peer_id: Id20,
+    info_hash: InfoHash,
+    peer_id: NodeId,
 ) -> [u8; super::HANDSHAKE_SIZE] {
     Asked::new(*info_hash.as_bytes()).hello(peer_id.as_bytes())
 }
@@ -30,8 +30,8 @@ pub(in super::super) fn handshake_request(
 pub(in super::super) async fn perform_bit_torrent_handshake<S>(
     stream: &mut S,
     peer: SocketAddrV4,
-    info_hash: Id20,
-    peer_id: Id20,
+    info_hash: InfoHash,
+    peer_id: NodeId,
 ) -> Result<[u8; 20], Error>
 where
     S: AsyncRead + AsyncWrite + Unpin,

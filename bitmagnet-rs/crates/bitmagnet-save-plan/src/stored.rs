@@ -44,7 +44,7 @@ impl Lookup {
     }
 }
 
-// As for the crawler's Id20. The first byte that differs decides.
+// As for the crawler's InfoHash. The first byte that differs decides.
 fn smaller(one: &Hash, other: &Hash) -> bool {
     let mut i = 0;
     while i < 20 {

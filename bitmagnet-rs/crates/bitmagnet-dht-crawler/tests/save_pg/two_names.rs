@@ -18,7 +18,7 @@ use bitmagnet_blocking::{delete_and_block, Doomed};
 use bitmagnet_db::{PgPool, Reader, SaveError};
 use bitmagnet_dht::{
     dht_get_peers_channel, dht_info_hash_triage_channel, dht_scrape_channel,
-    DhtInfoHashTriageRequest, Id20,
+    DhtInfoHashTriageRequest,
 };
 use bitmagnet_dht_crawler::{
     dht_persist_torrent_channel, DhtBatchWriter, DhtInfoHashTriageWorker, DhtLookupError,
@@ -77,7 +77,7 @@ struct AsksAboutOneName {
 
 #[async_trait]
 impl DhtBatchWriter<DhtTorrentWrite> for AsksAboutOneName {
-    async fn write_batch(&self, torrents: &[DhtTorrentWrite]) -> Result<Vec<Id20>, SaveError> {
+    async fn write_batch(&self, torrents: &[DhtTorrentWrite]) -> Result<Vec<InfoHash>, SaveError> {
         // Use the valid single-version identity of the primary hash. Without one the writer
         // would refuse the torrent before it asked the filter, a different failure.
         let with_one_name = |torrent: &DhtTorrentWrite| {
@@ -129,17 +129,20 @@ struct KnowsOneName(PgDhtTorrentTriageLookup);
 impl DhtTorrentTriageLookup for KnowsOneName {
     async fn lookup(
         &self,
-        info_hashes: &[Id20],
+        info_hashes: &[InfoHash],
     ) -> Result<Vec<DhtTorrentTriageRow>, DhtLookupError> {
         self.0.lookup(info_hashes).await
     }
 
-    async fn saved_under_other_hash(&self, _: &[Id20]) -> Result<HashSet<Id20>, DhtLookupError> {
+    async fn saved_under_other_hash(
+        &self,
+        _: &[InfoHash],
+    ) -> Result<HashSet<InfoHash>, DhtLookupError> {
         Ok(HashSet::new())
     }
 }
 
-fn model_hash(hash: Id20) -> InfoHash {
+fn model_hash(hash: InfoHash) -> InfoHash {
     InfoHash::from_slice(hash.as_bytes()).expect("20 bytes")
 }
 
@@ -151,8 +154,8 @@ struct DeletesInstead(PgPool);
 impl DhtOtherNameMarker for DeletesInstead {
     async fn mark_if_absent(
         &self,
-        requested: Id20,
-        _: Id20,
+        requested: InfoHash,
+        _: InfoHash,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         delete_and_block(&self.0, Doomed::CrawlerBlock(&[model_hash(requested)])).await?;
         Ok(true)
@@ -163,14 +166,14 @@ impl DhtOtherNameMarker for DeletesInstead {
 struct SavedMeanwhile {
     lookup: PgDhtTorrentTriageLookup,
     writer: PgPool,
-    under: Id20,
+    under: InfoHash,
 }
 
 #[async_trait]
 impl DhtTorrentTriageLookup for SavedMeanwhile {
     async fn lookup(
         &self,
-        info_hashes: &[Id20],
+        info_hashes: &[InfoHash],
     ) -> Result<Vec<DhtTorrentTriageRow>, DhtLookupError> {
         assert!(info_hashes.contains(&self.under));
         let rows = self.lookup.lookup(info_hashes).await?;
@@ -181,7 +184,10 @@ impl DhtTorrentTriageLookup for SavedMeanwhile {
         Ok(rows)
     }
 
-    async fn saved_under_other_hash(&self, _: &[Id20]) -> Result<HashSet<Id20>, DhtLookupError> {
+    async fn saved_under_other_hash(
+        &self,
+        _: &[InfoHash],
+    ) -> Result<HashSet<InfoHash>, DhtLookupError> {
         unreachable!("only the earlier lookup uses this adapter")
     }
 }
@@ -303,8 +309,9 @@ async fn the_triage_finds_the_other_hash_with_the_indexes() {
         let row = sqlx::query_as::<_, (i64, Vec<i64>)>(sql);
         row.fetch_one(&pool).await.expect("what was read")
     };
-    let v1 = |i: i32| Id20::from_slice(&Sha256::digest(i.to_string())[..20]).expect("20 bytes");
-    let v2 = |i: i32| Id20::from_slice(&Sha256::digest(format!("v2{i}"))[..20]).expect("20 bytes");
+    let v1 = |i: i32| InfoHash::from_slice(&Sha256::digest(i.to_string())[..20]).expect("20 bytes");
+    let v2 =
+        |i: i32| InfoHash::from_slice(&Sha256::digest(format!("v2{i}"))[..20]).expect("20 bytes");
     // Nobody has the last ones.
     let mut hashes: Vec<_> = (saved + 1..=saved + 998).map(v1).collect();
     hashes.extend([v1(7), v2(with_v2)]);
@@ -458,7 +465,7 @@ impl Drive {
 
     /// The filter gets the hash as if it were blocked, but a torrent that has it stays: while it is
     /// blocked, another table is in the place of the torrents.
-    async fn filter_takes_for_blocked(&self, hash: Id20) -> Result<()> {
+    async fn filter_takes_for_blocked(&self, hash: InfoHash) -> Result<()> {
         let pool = &self.database.pool;
         sqlx::raw_sql(
             "BEGIN; ALTER TABLE public.torrents RENAME TO torrents_hidden; \
@@ -679,14 +686,14 @@ impl Drive {
             .collect())
     }
 
-    fn id(&self, hash: &Hash) -> Id20 {
+    fn id(&self, hash: &Hash) -> InfoHash {
         let raw = self.info(&hash.torrent);
         match hash.name {
             Name::One => {
                 let v1: [u8; 20] = Sha1::digest(raw).into();
                 v1.into()
             }
-            Name::Other => Id20::from_slice(&Sha256::digest(raw)[..20]).expect("20 bytes"),
+            Name::Other => InfoHash::from_slice(&Sha256::digest(raw)[..20]).expect("20 bytes"),
         }
     }
 

@@ -24,7 +24,7 @@ caught_by = [
 name = "a node that has moved is still known where it was"
 file = "crates/bitmagnet-dht/src/ktable_core.rs"
 edits = [
-  { old = "        if previous.addr != node.addr {\n", new = "        if previous.addr != node.addr && node.id == Id20::ZERO {\n" },
+  { old = "        if previous.addr != node.addr {\n", new = "        if previous.addr != node.addr && node.id == NodeId::ZERO {\n" },
 ]
 caught_by = [
   { program = "table", driver = "real_dht_table", ends = "diverges", at = "put_node" },
@@ -89,7 +89,7 @@ caught_by = [
 name = "an address where nothing is known any more stays"
 file = "crates/bitmagnet-dht/src/ktable_core.rs"
 edits = [
-  { old = "if info.get().hashes.is_empty() && info.get().peer_id == Id20::ZERO {", new = "if info.get().hashes.len() > id.as_bytes().len() {" },
+  { old = "if info.get().hashes.is_empty() && info.get().peer_id == NodeId::ZERO {", new = "if info.get().hashes.len() > id.as_bytes().len() {" },
 ]
 caught_by = [
   { program = "table", driver = "real_dht_table_more_peers", ends = "diverges", at = "put_hash" },
@@ -99,7 +99,7 @@ caught_by = [
 name = "an address with a node leaves the map with its last hash"
 file = "crates/bitmagnet-dht/src/ktable_core.rs"
 edits = [
-  { old = "if info.get().hashes.is_empty() && info.get().peer_id == Id20::ZERO {", new = "if info.get().hashes.is_empty() {" },
+  { old = "if info.get().hashes.is_empty() && info.get().peer_id == NodeId::ZERO {", new = "if info.get().hashes.is_empty() {" },
 ]
 caught_by = [
   { program = "table", driver = "real_dht_table_more_peers", ends = "diverges", at = "put_hash" },

@@ -412,8 +412,8 @@ fn sha256(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-fn id(hex: &str) -> Id20 {
-    Id20::from_hex(hex).unwrap_or_else(|error| panic!("invalid fixture ID {hex}: {error}"))
+fn id(hex: &str) -> NodeId {
+    NodeId::from_hex(hex).unwrap_or_else(|error| panic!("invalid fixture ID {hex}: {error}"))
 }
 
 fn addr(value: &str) -> SocketAddr {
@@ -435,10 +435,14 @@ fn retained(table: &KTable, value: &Node) -> KTableNodeHandle {
     table.node_handle(node.id).expect("fixture node retained")
 }
 
+fn info_hash(hex: &str) -> crate::InfoHash {
+    hex.parse().expect("fixture info hash")
+}
+
 fn response(value: &Response) -> SampleInfoHashesResult {
     SampleInfoHashesResult {
         id: id(&value.response_id),
-        samples: Some(value.samples.iter().map(|value| id(value)).collect()),
+        samples: Some(value.samples.iter().map(|value| info_hash(value)).collect()),
         nodes: value.nodes.iter().map(routing_node).collect(),
         num: value.num,
         interval: value.interval,
@@ -1477,7 +1481,7 @@ async fn mutated_interface_row_replays_retained_candidate_recheck_without_query(
     let fixtures = fixtures();
     let row = &fixtures[1];
     let fixture_node = row.input.node.as_ref().expect("candidate row node");
-    let table = KTable::new(Id20::ZERO);
+    let table = KTable::new(NodeId::ZERO);
     let handle = retained(&table, fixture_node);
     let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
     input.send(handle).await.unwrap();
@@ -1534,7 +1538,7 @@ async fn error_row_replays_typed_drop_without_downstream_work() {
     let fixtures = fixtures();
     let row = &fixtures[2];
     let fixture_node = row.input.node.as_ref().expect("error row node");
-    let table = KTable::new(Id20::ZERO);
+    let table = KTable::new(NodeId::ZERO);
     let handle = retained(&table, fixture_node);
     let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
     input.send(handle.clone()).await.unwrap();
@@ -1614,7 +1618,7 @@ async fn ordered_dedupe_row_replays_triage_prefix_and_shutdown_suffix() {
         .collect::<Vec<_>>();
     let advertised_id = id("000000000000000000000000000000000000003d");
     let target = id("00000000000000000000000000000000000000d4");
-    let table = KTable::new(Id20::ZERO);
+    let table = KTable::new(NodeId::ZERO);
     let handle = retained(&table, fixture_node);
     let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
     input.send(handle).await.unwrap();
@@ -1708,24 +1712,24 @@ async fn ordered_dedupe_row_replays_triage_prefix_and_shutdown_suffix() {
     assert_eq!(
         *dedup_order.lock().unwrap(),
         vec![
-            id("00000000000000000000000000000000000000a1"),
-            id("00000000000000000000000000000000000000b2"),
-            id("00000000000000000000000000000000000000c3"),
-            id("00000000000000000000000000000000000000d4"),
+            info_hash("00000000000000000000000000000000000000a1"),
+            info_hash("00000000000000000000000000000000000000b2"),
+            info_hash("00000000000000000000000000000000000000c3"),
+            info_hash("00000000000000000000000000000000000000d4"),
         ]
     );
     assert_eq!(*attempts.lock().unwrap(), vec![0, 1, 2]);
     assert_eq!(
         triage_receiver.recv().await,
         Some(DhtInfoHashTriageRequest {
-            info_hash: id("00000000000000000000000000000000000000a1"),
+            info_hash: info_hash("00000000000000000000000000000000000000a1"),
             source_node_addr: addr("198.51.100.62:6962"),
         })
     );
     assert_eq!(
         triage_receiver.recv().await,
         Some(DhtInfoHashTriageRequest {
-            info_hash: id("00000000000000000000000000000000000000c3"),
+            info_hash: info_hash("00000000000000000000000000000000000000c3"),
             source_node_addr: addr("198.51.100.63:6963"),
         })
     );
@@ -1772,7 +1776,7 @@ async fn clamp_put_and_recursive_row_replays_owned_prefix_and_shutdown_suffix() 
         .collect::<Vec<_>>();
     let advertised_id = id("0000000000000000000000000000000000000047");
     let target = id("00000000000000000000000000000000000000d5");
-    let table = KTable::new(Id20::ZERO);
+    let table = KTable::new(NodeId::ZERO);
     let handle = retained(&table, fixture_node);
     let (input, receiver) = DhtDiscoveredNodeSampleInfoHashesInput::test_channel(1);
     input.send(handle.clone()).await.unwrap();
@@ -1857,14 +1861,14 @@ async fn clamp_put_and_recursive_row_replays_owned_prefix_and_shutdown_suffix() 
     );
     assert_eq!(
         *dedup_order.lock().unwrap(),
-        vec![id("00000000000000000000000000000000000000e5")]
+        vec![info_hash("00000000000000000000000000000000000000e5")]
     );
     assert_eq!(*recursive_attempts.lock().unwrap(), vec![0, 1, 2]);
     assert_eq!(deadline_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         triage_receiver.recv().await,
         Some(DhtInfoHashTriageRequest {
-            info_hash: id("00000000000000000000000000000000000000e5"),
+            info_hash: info_hash("00000000000000000000000000000000000000e5"),
             source_node_addr: addr("198.51.100.72:6972"),
         })
     );

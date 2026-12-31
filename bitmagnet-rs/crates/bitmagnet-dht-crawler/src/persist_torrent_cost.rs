@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
-use bitmagnet_dht::Id20;
+use bitmagnet_dht::InfoHash;
 use bitmagnet_metainfo::CheckedInfo;
 use sha1::{Digest as _, Sha1};
 use sha2::Sha256;
@@ -164,7 +164,7 @@ fn the_cost_is_above_the_memory() {
             let admitted = checked.admit().expect(name);
             drop(arrived);
             let request = DhtPersistTorrentRequest {
-                info_hash: Id20::from_slice(&hash).unwrap(),
+                info_hash: InfoHash::from_slice(&hash).unwrap(),
                 source_node_addr: SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 6_881)),
                 meta_info: Arc::new(admitted.into()),
             };

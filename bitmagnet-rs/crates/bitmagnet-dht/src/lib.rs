@@ -59,7 +59,7 @@ fn assert_dht_channel_capacity(capacity: std::num::NonZeroUsize) {
     );
 }
 
-pub use compact::{CompactAddr, CompactCodecError, CompactNode, Id20};
+pub use compact::{CompactAddr, CompactCodecError, CompactNode, InfoHash, NodeId};
 pub use dht_bootstrap_ping_producer::{
     DhtBootstrapPingProducer, DhtBootstrapPingProducerConfig, DhtBootstrapPingProducerConfigError,
     DhtBootstrapPingProducerExit, DhtBootstrapPingProducerStartError,

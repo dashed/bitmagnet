@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bitmagnet_db::SaveError;
-use bitmagnet_dht::{Id20, ScrapeBloomFilter};
+use bitmagnet_dht::{InfoHash, ScrapeBloomFilter};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -521,7 +521,7 @@ impl ScriptWriter {
 
 #[async_trait]
 impl DhtBatchWriter<DhtSourceWrite> for ScriptWriter {
-    async fn write_batch(&self, sources: &[DhtSourceWrite]) -> Result<Vec<Id20>, SaveError> {
+    async fn write_batch(&self, sources: &[DhtSourceWrite]) -> Result<Vec<InfoHash>, SaveError> {
         self.calls.lock().unwrap().push(sources.to_vec());
         Ok(vec![])
     }
@@ -1111,9 +1111,9 @@ fn build_filter(input: &FilterInput) -> ScrapeBloomFilter {
     filter
 }
 
-fn parse_info_hash(value: &str) -> Id20 {
+fn parse_info_hash(value: &str) -> InfoHash {
     assert_eq!(value.len(), 40, "fixture info hash is not 40 hex digits");
-    Id20::from_slice(&decode_lower_hex(value))
+    InfoHash::from_slice(&decode_lower_hex(value))
         .unwrap_or_else(|error| panic!("invalid fixture info hash {value}: {error}"))
 }
 

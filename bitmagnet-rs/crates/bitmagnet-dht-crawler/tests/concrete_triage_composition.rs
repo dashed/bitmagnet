@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use bitmagnet_dht::{
     dht_get_peers_channel, dht_info_hash_triage_channel, dht_scrape_channel,
-    DhtInfoHashTriageRequest, Id20, DHT_INFO_HASH_TRIAGE_DEFAULT_CAPACITY,
+    DhtInfoHashTriageRequest, InfoHash, DHT_INFO_HASH_TRIAGE_DEFAULT_CAPACITY,
 };
 use bitmagnet_dht_crawler::{
     DhtInfoHashBlockFilter, DhtInfoHashTriageStats, DhtInfoHashTriageWorker,
@@ -21,7 +21,7 @@ fn request(value: u8) -> DhtInfoHashTriageRequest {
     let mut bytes = [0_u8; 20];
     bytes[19] = value;
     DhtInfoHashTriageRequest {
-        info_hash: Id20::from_slice(&bytes).unwrap(),
+        info_hash: InfoHash::from_slice(&bytes).unwrap(),
         source_node_addr: SocketAddr::V4(SocketAddrV4::new(
             Ipv4Addr::LOCALHOST,
             10_000 + u16::from(value),

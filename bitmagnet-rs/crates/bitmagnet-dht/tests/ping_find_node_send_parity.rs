@@ -15,8 +15,8 @@ use std::task::{Context, Poll, Waker};
 
 use bitmagnet_dht::{
     send_dht_reply, ByteString, CompactAddr, CompactNode, DatagramSender, DhtDispatchOutcome,
-    DhtDispatcher, DhtReply, DhtResponder, DhtResponderError, DhtSendError, Id20, KTable,
-    KrpcError, KrpcMessage, MessageArgs, MessageReturn, RoutingNode, RoutingPutResult,
+    DhtDispatcher, DhtReply, DhtResponder, DhtResponderError, DhtSendError, KTable, KrpcError,
+    KrpcMessage, MessageArgs, MessageReturn, NodeId, RoutingNode, RoutingPutResult,
 };
 use serde::Deserialize;
 use tokio::sync::oneshot;
@@ -89,14 +89,14 @@ struct ResponderFixture {
 
 #[derive(Deserialize)]
 struct ResponderInput {
-    origin: Id20,
+    origin: NodeId,
     nodes: Option<Vec<FixtureNode>>,
     request: ResponderRequest,
 }
 
 #[derive(Clone, Copy, Deserialize)]
 struct FixtureNode {
-    id: Id20,
+    id: NodeId,
     addr: FixtureAddr,
 }
 
@@ -105,10 +105,10 @@ struct FixtureNode {
 struct ResponderRequest {
     method: String,
     args_present: bool,
-    sender_id: Option<Id20>,
+    sender_id: Option<NodeId>,
     #[serde(default)]
     target_present: bool,
-    target: Option<Id20>,
+    target: Option<NodeId>,
     #[serde(default)]
     want: Vec<String>,
 }
@@ -193,13 +193,13 @@ fn socket_addr(value: FixtureAddr) -> SocketAddr {
     }
 }
 
-fn id(last: u8) -> Id20 {
+fn id(last: u8) -> NodeId {
     let mut bytes = [0; 20];
     bytes[19] = last;
-    Id20::from_slice(&bytes).unwrap()
+    NodeId::from_slice(&bytes).unwrap()
 }
 
-fn empty_return(id: Id20) -> MessageReturn {
+fn empty_return(id: NodeId) -> MessageReturn {
     MessageReturn {
         id,
         nodes: None,
@@ -377,9 +377,9 @@ fn routing_node(value: FixtureNode) -> RoutingNode {
     }
 }
 
-fn empty_args(target: Option<Id20>) -> MessageArgs {
+fn empty_args(target: Option<NodeId>) -> MessageArgs {
     MessageArgs {
-        id: Id20::ZERO,
+        id: NodeId::ZERO,
         info_hash: None,
         target,
         token: ByteString::default(),
@@ -393,10 +393,10 @@ fn empty_args(target: Option<Id20>) -> MessageArgs {
 
 fn responder_request(input: &ResponderRequest) -> KrpcMessage {
     let args = input.args_present.then(|| MessageArgs {
-        id: input.sender_id.unwrap_or(Id20::ZERO),
+        id: input.sender_id.unwrap_or(NodeId::ZERO),
         target: input
             .target_present
-            .then_some(input.target.unwrap_or(Id20::ZERO)),
+            .then_some(input.target.unwrap_or(NodeId::ZERO)),
         want: (!input.want.is_empty()).then(|| {
             input
                 .want

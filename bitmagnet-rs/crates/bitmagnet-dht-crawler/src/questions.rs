@@ -114,7 +114,7 @@ impl Questions {
 #[cfg(test)]
 mod tests {
     use bitmagnet_db::PgPool;
-    use bitmagnet_dht::Id20;
+    use bitmagnet_dht::InfoHash;
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
     use tokio::net::TcpListener;
 
@@ -151,7 +151,7 @@ mod tests {
         let filter = PgBlockedTorrents::new(pool.clone()).with_answer_within(within);
         let triage = PgDhtTorrentTriageLookup::new(pool.clone()).with_answer_within(within);
         let v2 = PgDhtTorrentV2Lookup::new(pool).with_answer_within(within);
-        let hashes = [Id20::from([1; 20])];
+        let hashes = [InfoHash::from([1; 20])];
 
         let answers = async {
             [

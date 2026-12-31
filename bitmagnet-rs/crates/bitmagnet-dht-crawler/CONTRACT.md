@@ -1057,7 +1057,7 @@ or other live service.
 
 ### Concrete peer-wire metainfo requester
 
-`DhtPeerWireMetaInfoRequester::new` accepts one stable `Id20` peer ID and
+`DhtPeerWireMetaInfoRequester::new` accepts one stable `NodeId` peer ID and
 implements the existing boxed `DhtMetaInfoRequester` boundary. `with_config`
 accepts `DhtPeerWireMetaInfoRequesterConfig`; the exact defaults are a
 three-second `DHT_PEER_WIRE_CONNECT_TIMEOUT` and a six-second

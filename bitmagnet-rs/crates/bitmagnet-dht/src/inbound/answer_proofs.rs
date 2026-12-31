@@ -4,7 +4,7 @@
 //! The keys come from BEP 5, BEP 32 (`nodes6`), BEP 33 (`BFsd` and `BFpe`) and BEP 51 (`samples`,
 //! `interval` and `num`).
 
-use super::message_proofs::{address, id, Datagram};
+use super::message_proofs::{address, id, info_hash, Datagram};
 use super::*;
 use crate::CompactNode;
 
@@ -149,7 +149,7 @@ fn an_answer_with_samples_comes_out() {
         response.num = Some(num);
         let place = datagram.write_any(40);
         let samples = &datagram.bytes[place];
-        response.samples = Some(vec![id(&samples[..20]), id(&samples[20..])]);
+        response.samples = Some(vec![info_hash(&samples[..20]), info_hash(&samples[20..])]);
     });
     kani::cover!(accepted && interval == 300 && num == 1234, "it is accepted");
 }

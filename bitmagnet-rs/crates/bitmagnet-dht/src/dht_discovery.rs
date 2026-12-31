@@ -296,13 +296,13 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::Id20;
+    use crate::NodeId;
 
     fn node(value: u8) -> RoutingNode {
         let mut bytes = [0_u8; 20];
         bytes[19] = value;
         RoutingNode {
-            id: Id20::from_slice(&bytes).unwrap(),
+            id: NodeId::from_slice(&bytes).unwrap(),
             addr: SocketAddr::V6(SocketAddrV6::new(
                 Ipv6Addr::LOCALHOST,
                 u16::from(value),

@@ -3,13 +3,14 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::slice::ChunksExact;
 use std::str::FromStr;
 
+pub use bitmagnet_model::InfoHash;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// A BitTorrent node ID or v1 info hash.
+/// A 20-byte BitTorrent DHT node ID (distinct from a torrent [`InfoHash`]).
 #[derive(Clone, Copy, Default, Hash, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Id20([u8; 20]);
+pub struct NodeId([u8; 20]);
 
-impl Id20 {
+impl NodeId {
     pub const ZERO: Self = Self([0; 20]);
 
     #[must_use]
@@ -54,25 +55,28 @@ impl Id20 {
     }
 }
 
-impl From<[u8; 20]> for Id20 {
+impl From<[u8; 20]> for NodeId {
     fn from(bytes: [u8; 20]) -> Self {
         Self(bytes)
     }
 }
 
-impl fmt::Debug for Id20 {
+impl fmt::Debug for NodeId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_tuple("Id20").field(&self.to_hex()).finish()
+        formatter
+            .debug_tuple("NodeId")
+            .field(&self.to_hex())
+            .finish()
     }
 }
 
-impl fmt::Display for Id20 {
+impl fmt::Display for NodeId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.to_hex())
     }
 }
 
-impl FromStr for Id20 {
+impl FromStr for NodeId {
     type Err = CompactCodecError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
@@ -80,7 +84,7 @@ impl FromStr for Id20 {
     }
 }
 
-impl Serialize for Id20 {
+impl Serialize for NodeId {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -89,7 +93,7 @@ impl Serialize for Id20 {
     }
 }
 
-impl<'de> Deserialize<'de> for Id20 {
+impl<'de> Deserialize<'de> for NodeId {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
@@ -97,6 +101,16 @@ impl<'de> Deserialize<'de> for Id20 {
         let value = String::deserialize(deserializer)?;
         Self::from_hex(&value).map_err(serde::de::Error::custom)
     }
+}
+
+/// Parses 20 raw network bytes into a DHT [`NodeId`].
+pub(crate) fn parse_node_id(value: &[u8]) -> Result<NodeId, CompactCodecError> {
+    NodeId::from_slice(value)
+}
+
+/// Parses 20 raw network bytes into a torrent [`InfoHash`].
+pub(crate) fn parse_info_hash(value: &[u8]) -> Result<InfoHash, CompactCodecError> {
+    InfoHash::from_slice(value).map_err(|_| CompactCodecError::InvalidIdLength(value.len()))
 }
 
 /// An IP address and big-endian port in BEP compact form.
@@ -153,7 +167,7 @@ impl CompactAddr {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompactNode {
-    pub id: Id20,
+    pub id: NodeId,
     pub addr: CompactAddr,
 }
 
@@ -175,7 +189,7 @@ impl CompactNode {
             return Err(CompactCodecError::InvalidNodeLength(value.len()));
         }
         Ok(Self {
-            id: Id20::from_slice(&value[..20])?,
+            id: parse_node_id(&value[..20])?,
             addr: CompactAddr::decode(&value[20..])?,
         })
     }
@@ -250,17 +264,17 @@ pub(crate) fn decode_nodes(
     read_each(entries, CompactNode::decode)
 }
 
-pub(crate) fn encode_samples(samples: &[Id20]) -> Vec<u8> {
+pub(crate) fn encode_samples(samples: &[InfoHash]) -> Vec<u8> {
     let mut output = Vec::with_capacity(samples.len() * 20);
     for sample in samples {
-        sample.write_to(&mut output);
+        output.extend_from_slice(sample.as_bytes());
     }
     output
 }
 
-pub(crate) fn decode_samples(value: &[u8]) -> Result<Vec<Id20>, CompactCodecError> {
+pub(crate) fn decode_samples(value: &[u8]) -> Result<Vec<InfoHash>, CompactCodecError> {
     let entries = entries(value, 20).ok_or(CompactCodecError::MisalignedInfoHashes(value.len()))?;
-    read_each(entries, Id20::from_slice)
+    read_each(entries, parse_info_hash)
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -302,7 +316,7 @@ mod tests {
         ] {
             assert_eq!(CompactAddr::decode(&addr.encode()).unwrap(), addr);
             let node = CompactNode {
-                id: Id20::from_hex("0123456789abcdef0123456789abcdef01234567").unwrap(),
+                id: NodeId::from_hex("0123456789abcdef0123456789abcdef01234567").unwrap(),
                 addr,
             };
             assert_eq!(CompactNode::decode(&node.encode()).unwrap(), node);
@@ -311,10 +325,11 @@ mod tests {
 
     #[test]
     fn malformed_compact_values_fail_closed() {
-        assert!(Id20::from_hex("0123456789ABCDEF0123456789ABCDEF01234567").is_err());
-        assert!(Id20::from_hex("00").is_err());
+        assert!(NodeId::from_hex("0123456789ABCDEF0123456789ABCDEF01234567").is_err());
+        assert!(NodeId::from_hex("00").is_err());
         for length in [0, 19, 21] {
-            assert!(Id20::from_slice(&vec![0; length]).is_err());
+            assert!(NodeId::from_slice(&vec![0; length]).is_err());
+            assert!(parse_info_hash(&vec![0; length]).is_err());
         }
         for length in [0, 1, 2, 5, 7, 17, 19] {
             assert!(CompactAddr::decode(&vec![0; length]).is_err());
@@ -358,9 +373,10 @@ mod tests {
 
     #[test]
     fn each_entry_of_a_long_list_has_its_own_place() {
-        let ids = (0..40).map(|number| Id20([number; 20]));
+        let node_ids = (0..40).map(|number| NodeId([number; 20]));
+        let info_hashes = (0..40).map(|number| InfoHash::new([number; 20]));
         let nodes = |ip: fn(u8) -> IpAddr| {
-            let nodes = ids.clone().zip(0..40).map(|(id, number)| CompactNode {
+            let nodes = node_ids.clone().zip(0..40).map(|(id, number)| CompactNode {
                 id,
                 addr: CompactAddr {
                     ip: ip(number),
@@ -372,7 +388,7 @@ mod tests {
         let ipv4 = nodes(|number| Ipv4Addr::new(192, 0, 2, number).into());
         let ipv6 =
             nodes(|number| Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, number.into()).into());
-        let ids = ids.collect::<Vec<_>>();
+        let hashes = info_hashes.collect::<Vec<_>>();
 
         for count in [9, 20, 40] {
             let mut bytes = [Vec::new(), Vec::new(), Vec::new()];
@@ -389,15 +405,15 @@ mod tests {
                 assert_eq!(encode_nodes(&nodes[..count], ipv6).as_ref(), Ok(list));
                 assert_eq!(decode_nodes(list, ipv6).unwrap(), nodes[..count]);
             }
-            assert_eq!(encode_samples(&ids[..count]), bytes[2]);
-            assert_eq!(decode_samples(&bytes[2]).unwrap(), ids[..count]);
+            assert_eq!(encode_samples(&hashes[..count]), bytes[2]);
+            assert_eq!(decode_samples(&bytes[2]).unwrap(), hashes[..count]);
         }
     }
 
     #[test]
     fn node_lists_reject_mixed_address_families() {
         let node = CompactNode {
-            id: Id20::ZERO,
+            id: NodeId::ZERO,
             addr: CompactAddr {
                 ip: "::1".parse().unwrap(),
                 port: 1,

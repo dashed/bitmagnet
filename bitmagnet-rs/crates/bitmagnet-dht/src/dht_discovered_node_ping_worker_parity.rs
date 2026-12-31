@@ -209,8 +209,8 @@ fn sha256(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-fn fixture_id(value: &str) -> Id20 {
-    Id20::from_hex(value).unwrap_or_else(|error| panic!("invalid fixture ID {value}: {error}"))
+fn fixture_id(value: &str) -> NodeId {
+    NodeId::from_hex(value).unwrap_or_else(|error| panic!("invalid fixture ID {value}: {error}"))
 }
 
 fn socket_addr(value: &FixtureAddress) -> SocketAddr {
@@ -227,7 +227,7 @@ fn socket_addr(value: &FixtureAddress) -> SocketAddr {
     }
 }
 
-fn table_contains(table: &KTable, id: Id20) -> bool {
+fn table_contains(table: &KTable, id: NodeId) -> bool {
     table.node_handle(id).is_some()
 }
 
@@ -408,7 +408,7 @@ fn assert_guard_fixture(fixture: &Fixture, state: &str, node_calls: NodeCalls) {
     assert!(input.ping_outcome.is_none());
     assert_eq!(
         input.response_id.as_deref(),
-        Some(Id20::ZERO.to_hex().as_str())
+        Some(NodeId::ZERO.to_hex().as_str())
     );
     assert!(input.cancel_before_return.is_none());
     assert!(input.lane_return_error.is_none());
@@ -532,7 +532,7 @@ fn assert_go_command_metadata(fixture: &Fixture, command: &Command) {
         }
         "ping_error_drops_zero_not_advertised_id" => {
             assert_eq!(command.kind, "drop_node");
-            assert_eq!(fixture_id(&command.id), Id20::ZERO);
+            assert_eq!(fixture_id(&command.id), NodeId::ZERO);
             assert!(command.addr.is_none());
             assert_eq!(command.option_count, 0);
             assert_eq!(
@@ -554,7 +554,7 @@ fn assert_lane_error_fixture(fixture: &Fixture) {
     assert!(input.ping_outcome.is_none());
     assert_eq!(
         input.response_id.as_deref(),
-        Some(Id20::ZERO.to_hex().as_str())
+        Some(NodeId::ZERO.to_hex().as_str())
     );
     assert!(input.cancel_before_return.is_none());
     assert_eq!(input.lane_return_error, Some(true));

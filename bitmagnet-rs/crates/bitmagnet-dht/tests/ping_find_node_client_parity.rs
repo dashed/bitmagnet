@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use bitmagnet_dht::{
     ByteString, CompactAddr, CompactNode, DatagramSender, DeliveryOutcome, DhtClient,
-    DhtClientError, FindNodeResult, Id20, KrpcError, KrpcMessage, MessageReturn, QuerySendError,
+    DhtClientError, FindNodeResult, KrpcError, KrpcMessage, MessageReturn, NodeId, QuerySendError,
     RegisterError, RoutingNode, TransactionId, TransactionIdIssuer, TransactionIdSourceError,
     TransactionRegistry,
 };
@@ -35,10 +35,10 @@ struct Fixture {
 struct FixtureInput {
     method: String,
     transaction_id_hex: String,
-    local_id: Id20,
+    local_id: NodeId,
     remote: FixtureAddr,
-    target: Option<Id20>,
-    response_id: Id20,
+    target: Option<NodeId>,
+    response_id: NodeId,
     response_nodes_presence: String,
     response_nodes: Option<Vec<FixtureNode>>,
     response_nodes6_presence: String,
@@ -58,12 +58,12 @@ struct FixtureInput {
 struct FixtureExpected {
     query_calls: usize,
     query_method: String,
-    query_local_id: Id20,
-    query_target: Id20,
+    query_local_id: NodeId,
+    query_target: NodeId,
     query_remote: FixtureAddr,
     query_wire_hex: String,
     outcome: String,
-    result_id: Id20,
+    result_id: NodeId,
     result_nodes: Option<Vec<FixtureNode>>,
     error_identity_preserved: bool,
     #[serde(default)]
@@ -81,7 +81,7 @@ struct FixtureAddr {
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 struct FixtureNode {
-    id: Id20,
+    id: NodeId,
     addr: FixtureAddr,
 }
 
@@ -220,7 +220,9 @@ fn response_for(input: &FixtureInput) -> MessageReturn {
         }),
         interval: input.include_ignored_fields.then_some(17),
         num: input.include_ignored_fields.then_some(19),
-        samples: input.include_ignored_fields.then(|| vec![id(0x55)]),
+        samples: input
+            .include_ignored_fields
+            .then(|| vec![bitmagnet_dht::InfoHash::from(*id(0x55).as_bytes())]),
         seeders_bloom: None,
         peers_bloom: None,
     }
@@ -240,10 +242,10 @@ fn response_message(response: Option<MessageReturn>, error: Option<KrpcError>) -
     }
 }
 
-fn id(last: u8) -> Id20 {
+fn id(last: u8) -> NodeId {
     let mut value = [0; 20];
     value[19] = last;
-    Id20::from_slice(&value).unwrap()
+    NodeId::from_slice(&value).unwrap()
 }
 
 fn routing_nodes(values: Option<&[FixtureNode]>) -> Vec<RoutingNode> {
@@ -350,10 +352,10 @@ async fn actual_go_server_adapter_projection_matches_the_typed_client() {
             fixture.expected.query_local_id
         );
         assert_eq!(
-            sent.args.as_ref().unwrap().target.unwrap_or(Id20::ZERO),
+            sent.args.as_ref().unwrap().target.unwrap_or(NodeId::ZERO),
             fixture.expected.query_target
         );
-        if fixture.input.method == "find_node" && fixture.input.target == Some(Id20::ZERO) {
+        if fixture.input.method == "find_node" && fixture.input.target == Some(NodeId::ZERO) {
             assert!(sent.args.unwrap().target.is_none());
             assert!(!sender.wires[0]
                 .windows(b"target".len())
@@ -533,7 +535,7 @@ where
     }
 }
 
-fn empty_return(response_id: Id20) -> MessageReturn {
+fn empty_return(response_id: NodeId) -> MessageReturn {
     MessageReturn {
         id: response_id,
         nodes: None,
