@@ -25,8 +25,11 @@ impl QueueStore {
     pub async fn process_torrent_batch_status_counts(
         &self,
     ) -> Result<Vec<ProcessTorrentBatchStatusCount>, QueuePgError> {
-        sqlx::query("SELECT queue, status, count FROM public.process_torrent_batch_status_counts()")
-            .fetch_all(self.pool())
+        let until = tokio::time::Instant::now() + crate::pg::STEP;
+        bitmagnet_db::Reader::until(self.pool(), until)
+            .fetch_all(sqlx::query(
+                "SELECT queue, status, count FROM public.process_torrent_batch_status_counts()",
+            ))
             .await?
             .into_iter()
             .map(|row| {
