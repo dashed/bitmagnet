@@ -460,11 +460,9 @@ impl<'a> Claim<'a> {
                     ClaimSql::OfAnyPriority(kind) => {
                         sqlx::query(process_torrent_claim_sql(kind)).bind(excluded_ids)
                     }
-                    ClaimSql::UpTo(kind, last) => {
-                        sqlx::query(process_torrent_claim_sql(kind))
-                            .bind(excluded_ids)
-                            .bind(last)
-                    }
+                    ClaimSql::UpTo(kind, last) => sqlx::query(process_torrent_claim_sql(kind))
+                        .bind(excluded_ids)
+                        .bind(last),
                 };
                 (claim, &SETTLE_PROCESS_TORRENT)
             }
