@@ -36,6 +36,7 @@ RESPONDER = "bitmagnet-dht", "src/dht_responder.rs", "dht_responder::proofs"
 DISPATCH = "bitmagnet-dht", "src/dht_dispatch.rs", "dht_dispatch::proofs"
 REPLY = "bitmagnet-dht", "src/reply.rs", "reply::proofs"
 OUTBOUND = "bitmagnet-dht", "src/outbound.rs", "outbound::proofs"
+QUEUE = "bitmagnet-dht", "src/queue.rs", "queue::proofs"
 ACQUISITION = "bitmagnet-program", "src/acquisition.rs", "acquisition::proofs"
 ORDER = "bitmagnet-program", "src/order.rs", "order::proofs"
 ENDS = "bitmagnet-dht", "src/dht_crawler_maintenance_supervisor/ends.rs", "dht_crawler_maintenance_supervisor::ends::proofs"
@@ -1195,6 +1196,28 @@ CONTROLS = {
          "fallback reason is preserved",
          ("source: Source::Other { fallback },",
           "source: Source::Other { fallback: None },")),
+    ],
+    QUEUE: [
+        ("all_forward allows equal-rank self loops",
+         "forward_graph_check_rules_out_every_cycle",
+         "a valid forward walk must strictly raise rank",
+         ("if from.rank() >= to.rank() {",
+          "if from.rank() > to.rank() {")),
+        ("all_forward skips checking the last declared edge",
+         "forward_graph_check_rules_out_every_cycle",
+         "a valid forward walk must strictly raise rank",
+         ("    while i < queues.len() {\n        let (from, to) = queues[i];",
+          "    while i + 1 < queues.len() {\n        let (from, to) = queues[i];")),
+        ("a closed maintenance channel is reported as queued",
+         "way_back_delivery_maps_every_reachable_outcome",
+         "closed channel returns Closed",
+         ("Ok(DhtDiscoveryOffer::ReceiverClosed) | Err(()) => WentBack::Closed,",
+          "Ok(DhtDiscoveryOffer::ReceiverClosed) | Err(()) => WentBack::Queued,")),
+        ("a queued way-back delivery is reported as too late",
+         "way_back_delivery_maps_every_reachable_outcome",
+         "queued delivery returns Queued",
+         ("Ok(DhtDiscoveryOffer::Queued) => WentBack::Queued,",
+          "Ok(DhtDiscoveryOffer::Queued) => WentBack::TooLate,")),
     ],
     BEST: [
         ("a limit is applied before IDs are compared",
