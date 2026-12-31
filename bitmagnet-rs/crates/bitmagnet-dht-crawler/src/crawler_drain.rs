@@ -76,7 +76,12 @@ fn observe(c: &Crawler) -> Value {
         "returned": peers.recursive_nodes_queued + scrape.recursive_nodes_queued,
         "expired": scrape.recursive_nodes_timed_out_dropped,
         "closed": scrape.recursive_nodes_closed_dropped,
-        "held": last.places.scrape.handing_on,
+        "held": scrape.recursive_nodes
+            - scrape.recursive_nodes_queued
+            - scrape.recursive_nodes_timed_out_dropped
+            - scrape.recursive_nodes_closed_dropped
+            - scrape.recursive_nodes_full_dropped
+            - scrape.shutdown_recursive_nodes_dropped,
         "split": t.writer_halvings == 1, "trigger": trigger,
         "saved": t.projected_persisted, "unheard": t.writer_outcome_unknown_projected,
         "sources": s.sources_persisted, "cut": c.is_cut_off,
@@ -238,7 +243,7 @@ fn each_writer_accounts_for_its_batch_and_queue_at_a_stop() {
 
     let mut waiting = trace[..=3].to_vec();
     waiting[3]["state"]["held"] = json!(0);
-    let why = chart(&waiting).expect_err("the scrape still owns its result");
+    let why = chart(&waiting).expect_err("the handover still holds the waiting node");
     assert_eq!(why.reason(), "the model refuses Pair", "{why}");
     assert!(why.shown().contains("line 4 (observation"), "{why}");
 }

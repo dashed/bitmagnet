@@ -1,0 +1,500 @@
+// Bounded, non-blocking handover of discovered DHT nodes back to maintenance.
+//
+// Code: bitmagnet-rs/crates/bitmagnet-dht/src/node_handover.rs.
+// Callers:
+//   - DhtSampleInfoHashesWorker (dht_sample_infohashes_worker.rs)
+//   - NodeQuery::send_collected (node_query.rs -> get_peers.rs, scrape.rs)
+//
+// Replies to get_peers, scrape, and sample_infohashes carry routing nodes that go back to
+// maintenance. Waiting synchronously for room on the discovery channel froze worker slots.
+// NodeHandover bounds concurrent waiting handovers to MAX_HANDOVERS (1,000 in production)
+// with a shared HANDOVER_TIMEOUT (1 s), drops excess offers immediately into dropped_full,
+// and drains all waiting handovers cleanly on stop or receiver close while conserving every
+// offered node across exactly one bucket.
+
+const MAX_HANDOVERS: Nat;
+const QUEUE_CAP: Nat;
+const MAX_BATCH: Nat;
+const MAX_OFFERED: Nat;
+const AT_ONCE: Bool;
+
+type Flaw =
+// Baseline (pre-NodeHandover): worker slot blocks waiting for discovery room.
+    | BlocksWorker
+    // Ignores MAX_HANDOVERS and spawns an unbounded number of tasks.
+    | UnboundedTasks
+    // Task completes or drops without releasing its handover permit.
+    | LeaksPermit
+    // Drops nodes when full or timed out without accounting for them.
+    | DropsSilently
+    // Shutdown fails to cancel active handover tasks, hanging drain.
+    | HangsOnStop
+
+const FLAWS: Set<Flaw>;
+
+struct State {
+    // Nodes currently buffered in the discovery channel.
+    queue: Nat,
+    receiver_closed: Bool,
+    stopped: Bool,
+    // Remaining unqueued nodes per active handover task (internal to the model).
+    active: Seq<Nat>,
+    // Observable counts matching NodeHandoverStats.
+    active_handovers: Nat,
+    permits_held: Nat,
+    in_flight: Nat,
+    worker_blocked: Bool,
+    offered: Nat,
+    queued: Nat,
+    dropped_full: Nat,
+    dropped_timed_out: Nat,
+    dropped_closed: Nat,
+    dropped_stopped: Nat,
+}
+
+fn sum_seq(s: Seq<Nat>) -> Nat {
+    s.fold(0, fn(acc, x) { acc + x })
+}
+
+fn remove_at(s: Seq<Nat>, idx: Nat) -> Seq<Nat> {
+    s.slice(0, idx) ++ s.slice(idx + 1, s.len())
+}
+
+fn set_at(s: Seq<Nat>, idx: Nat, val: Nat) -> Seq<Nat> {
+    s.slice(0, idx) ++ [val] ++ s.slice(idx + 1, s.len())
+}
+
+impl State {
+    action init() -> State {
+        State {
+            queue: 0,
+            receiver_closed: false,
+            stopped: false,
+            active: [],
+            active_handovers: 0,
+            permits_held: 0,
+            in_flight: 0,
+            worker_blocked: false,
+            offered: 0,
+            queued: 0,
+            dropped_full: 0,
+            dropped_timed_out: 0,
+            dropped_closed: 0,
+            dropped_stopped: 0,
+        }
+    }
+
+    // Settle any immediately-deliverable nodes when AT_ONCE is enabled (matches the
+    // settled driver after each step).
+    fn settle_deliveries(self) -> State {
+        if !AT_ONCE
+        || self.stopped
+        || self.receiver_closed
+        || self.active.len() == 0
+        || self.queue >= QUEUE_CAP {
+            self
+        } else {
+            self.deliver_one(0).settle_deliveries()
+        }
+    }
+
+    fn deliver_one(self, idx: Nat) -> State {
+        let rem = self.active[idx];
+        let finished = rem == 1;
+        let next_active = if finished {
+            remove_at(self.active, idx)
+        } else {
+            set_at(self.active, idx, (rem - 1).to_nat())
+        };
+        let next_permits = if finished && !(LeaksPermit in FLAWS) {
+            (self.permits_held - 1).to_nat()
+        } else {
+            self.permits_held
+        };
+        Self {
+            ..self,
+            queue: self.queue + 1,
+            queued: self.queued + 1,
+            active: next_active,
+            active_handovers: next_active.len(),
+            permits_held: next_permits,
+            in_flight: (self.in_flight - 1).to_nat(),
+            worker_blocked: if next_active.len() == 0 { false } else { self.worker_blocked },
+        }
+    }
+
+    // Synchronous non-blocking offer of `n` discovered nodes from a reply.
+    action offer(self, n: Nat) -> State {
+        require n <= MAX_BATCH && self.offered + n <= MAX_OFFERED;
+        if n == 0 {
+            self
+        } else if self.stopped {
+            Self {
+                ..self,
+                offered: self.offered + n,
+                dropped_stopped: self.dropped_stopped + n,
+            }
+        } else if BlocksWorker in FLAWS && self.queue >= QUEUE_CAP && !self.receiver_closed {
+            // Baseline (pre-NodeHandover): worker slot blocks waiting for discovery room.
+            let next_active = self.active.push(n);
+            Self {
+                ..self,
+                offered: self.offered + n,
+                active: next_active,
+                active_handovers: next_active.len(),
+                permits_held: self.permits_held + 1,
+                in_flight: self.in_flight + n,
+                worker_blocked: true,
+            }
+        } else if self.permits_held >= MAX_HANDOVERS && !(UnboundedTasks in FLAWS) {
+            Self {
+                ..self,
+                offered: self.offered + n,
+                dropped_full: self.dropped_full + if DropsSilently in FLAWS { 0 } else { n },
+            }
+        } else if self.receiver_closed {
+            Self {
+                ..self,
+                offered: self.offered + n,
+                dropped_closed: self.dropped_closed + n,
+            }
+        } else {
+            let next_active = self.active.push(n);
+            Self {
+                ..self,
+                offered: self.offered + n,
+                active: next_active,
+                active_handovers: next_active.len(),
+                permits_held: self.permits_held + 1,
+                in_flight: self.in_flight + n,
+            }.settle_deliveries()
+        }
+    }
+
+    // An active handover task delivers one node into an available discovery slot
+    // (only taken explicitly when AT_ONCE is false).
+    action deliver(self) -> State {
+        require !AT_ONCE && !self.stopped && !self.receiver_closed;
+        require self.queue < QUEUE_CAP && self.active.len() > 0;
+        let idx = one_of(0..self.active.len());
+        self.deliver_one(idx)
+    }
+
+    // Maintenance consumes one node from the discovery channel.
+    action drain(self) -> State {
+        require self.queue > 0;
+        let after_pop = Self {
+            ..self,
+            queue: (self.queue - 1).to_nat(),
+        };
+        if AT_ONCE && !self.stopped && !self.receiver_closed && self.active.len() > 0 {
+            let idx = one_of(0..self.active.len());
+            after_pop.deliver_one(idx)
+        } else {
+            after_pop
+        }
+    }
+
+    // One active handover reaches its 1 s deadline and drops its remaining nodes.
+    action timeout(self) -> State {
+        require !AT_ONCE && !self.stopped && self.active.len() > 0;
+        let idx = one_of(0..self.active.len());
+        let rem = self.active[idx];
+        let next_active = remove_at(self.active, idx);
+        let next_permits = if LeaksPermit in FLAWS {
+            self.permits_held
+        } else {
+            (self.permits_held - 1).to_nat()
+        };
+        Self {
+            ..self,
+            active: next_active,
+            active_handovers: next_active.len(),
+            permits_held: next_permits,
+            in_flight: (self.in_flight - rem).to_nat(),
+            dropped_timed_out:
+                self.dropped_timed_out + if DropsSilently in FLAWS { 0 } else { rem },
+            worker_blocked: if next_active.len() == 0 { false } else { self.worker_blocked },
+        }
+    }
+
+    // Advance the paused clock past HANDOVER_TIMEOUT (1 s), expiring all currently
+    // active handovers (matches the settled driver).
+    action advance_timeout(self) -> State {
+        require AT_ONCE && !self.stopped && self.active.len() > 0;
+        let rem = sum_seq(self.active);
+        let next_permits = if LeaksPermit in FLAWS { self.permits_held } else { 0 };
+        Self {
+            ..self,
+            active: [],
+            active_handovers: 0,
+            permits_held: next_permits,
+            in_flight: 0,
+            dropped_timed_out:
+                self.dropped_timed_out + if DropsSilently in FLAWS { 0 } else { rem },
+            worker_blocked: false,
+        }
+    }
+
+    // Maintenance closes the discovery receiver; waiting handovers drop into dropped_closed.
+    action close_receiver(self) -> State {
+        require !self.receiver_closed;
+        let rem = sum_seq(self.active);
+        let next_permits = if LeaksPermit in FLAWS { self.permits_held } else { 0 };
+        Self {
+            ..self,
+            receiver_closed: true,
+            active: [],
+            active_handovers: 0,
+            permits_held: next_permits,
+            in_flight: 0,
+            dropped_closed: self.dropped_closed + rem,
+            worker_blocked: false,
+        }
+    }
+
+    // Shutdown stops NodeHandover and cancels/drains all active handover tasks.
+    action stop(self) -> State {
+        require !self.stopped;
+        if HangsOnStop in FLAWS {
+            Self {
+                ..self,
+                stopped: true,
+            }
+        } else {
+            let rem = sum_seq(self.active);
+            let next_permits = if LeaksPermit in FLAWS { self.permits_held } else { 0 };
+            Self {
+                ..self,
+                stopped: true,
+                active: [],
+                active_handovers: 0,
+                permits_held: next_permits,
+                in_flight: 0,
+                dropped_stopped: self.dropped_stopped + rem,
+                worker_blocked: false,
+            }
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any n in 0..=MAX_BATCH {
+                self.offer(n)
+            },
+            self.deliver(),
+            self.drain(),
+            self.timeout(),
+            self.advance_timeout(),
+            self.close_receiver(),
+            self.stop(),
+        }
+    }
+
+    // Saturation schedule for busy/bug drivers: offers non-empty batches without
+    // early stop/close so concurrency bounds and drops are exercised immediately.
+    action next_busy(self) -> State {
+        any {
+            any n in 1..=MAX_BATCH {
+                self.offer(n)
+            },
+            self.drain(),
+            self.advance_timeout(),
+        }
+    }
+
+    // For models driven against real Rust code only.
+    fn is_only_for_tests(self) -> Bool {
+        true
+    }
+
+    // ---- Safety invariants ----
+
+    fn bounded_handovers(self) -> Bool {
+        self.active_handovers <= MAX_HANDOVERS && self.permits_held <= MAX_HANDOVERS
+    }
+
+    fn exact_conservation(self) -> Bool {
+        self.offered == self.queued + self.dropped_full + self.dropped_timed_out + self.dropped_closed + self.dropped_stopped + self.in_flight
+    }
+
+    fn permits_match_active(self) -> Bool {
+        self.permits_held == self.active_handovers
+        && self.active_handovers == self.active.len()
+        && self.in_flight == sum_seq(self.active)
+    }
+
+    fn worker_never_blocked(self) -> Bool {
+        !self.worker_blocked
+    }
+
+    fn queue_bounded(self) -> Bool {
+        self.queue <= QUEUE_CAP
+    }
+
+    fn monotonic_counts(self, next: State) -> Bool {
+        self.offered <= next.offered
+        && self.queued <= next.queued
+        && self.dropped_full <= next.dropped_full
+        && self.dropped_timed_out <= next.dropped_timed_out
+        && self.dropped_closed <= next.dropped_closed
+        && self.dropped_stopped <= next.dropped_stopped
+    }
+
+    // ---- Liveness properties ----
+
+    // Even when maintenance never drains, every active handover finishes and releases its permit.
+    fn handovers_finish() -> Temporal {
+        leads_to(
+            fn(s: State) {
+                s.active_handovers > 0
+            },
+            fn(s: State) {
+                s.active_handovers == 0 && s.permits_held == 0
+            },
+        )
+    }
+
+    // Shutdown always drains all active handovers and releases all permits.
+    fn stop_drains() -> Temporal {
+        leads_to(
+            fn(s: State) {
+                s.stopped
+            },
+            fn(s: State) {
+                s.active_handovers == 0 && s.in_flight == 0 && s.permits_held == 0
+            },
+        )
+    }
+}
+
+model handover {
+    const MAX_HANDOVERS = 2;
+    const QUEUE_CAP = 1;
+    const MAX_BATCH = 2;
+    const MAX_OFFERED = 4;
+    const AT_ONCE = false;
+    const FLAWS = {};
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::bounded_handovers,
+        State::exact_conservation,
+        State::permits_match_active,
+        State::worker_never_blocked,
+        State::queue_bounded,
+    ];
+    step_properties = [State::monotonic_counts];
+    deadlock = false;
+}
+
+model handover_settled {
+    ..handover;
+    const AT_ONCE = true;
+}
+
+model handover_liveness {
+    ..handover;
+    invariants = [];
+    step_properties = [];
+    properties = [
+        State::handovers_finish,
+        State::stop_drains,
+    ];
+    fairness = [weakly_fair(fn(s: State) { s.timeout() })];
+}
+
+// Baseline (pre-NodeHandover): offering nodes when discovery is full blocks the worker slot.
+model baseline_blocks_worker {
+    ..handover_settled;
+    const FLAWS = {BlocksWorker};
+    invariants = [State::worker_never_blocked];
+    step_properties = [];
+    expect = invariant(State::worker_never_blocked);
+}
+
+model bug_unbounded_tasks {
+    ..handover_settled;
+    const FLAWS = {UnboundedTasks};
+    invariants = [State::bounded_handovers];
+    step_properties = [];
+    expect = invariant(State::bounded_handovers);
+}
+
+model bug_leaks_permit {
+    ..handover_settled;
+    const FLAWS = {LeaksPermit};
+    invariants = [State::permits_match_active];
+    step_properties = [];
+    expect = invariant(State::permits_match_active);
+}
+
+model bug_drops_silently {
+    ..handover_settled;
+    const FLAWS = {DropsSilently};
+    invariants = [State::exact_conservation];
+    step_properties = [];
+    expect = invariant(State::exact_conservation);
+}
+
+model bug_hangs_on_stop {
+    ..handover_liveness;
+    const FLAWS = {HangsOnStop};
+    properties = [State::stop_drains];
+    expect = property(State::stop_drains);
+}
+
+model driven {
+    ..handover_settled;
+    const MAX_HANDOVERS = 2;
+    const QUEUE_CAP = 1;
+    const MAX_BATCH = 3;
+    const MAX_OFFERED = 64;
+    view = State::is_only_for_tests;
+}
+
+model driven_busy {
+    ..handover_settled;
+    const MAX_HANDOVERS = 1;
+    const QUEUE_CAP = 1;
+    const MAX_BATCH = 3;
+    const MAX_OFFERED = 32;
+    next = State::next_busy;
+    view = State::is_only_for_tests;
+}
+
+test real_handover {
+    model = driven;
+    mode = drive;
+    runtime = exec;
+    entry = "docs/dev/rust-rewrite/spec/drive-node-handover.sh";
+    args = ["max_handovers=2", "queue_cap=1", "max_batch=3", "max_offered=64"];
+    coverage = partial;
+    seeds = 60;
+    steps = 40;
+    disabled_every = 10;
+}
+
+test bug_real_unbounded {
+    ..real_handover;
+    model = driven_busy;
+    args = ["max_handovers=1", "queue_cap=1", "max_batch=3", "max_offered=32", "bug=unbounded"];
+    disabled_every = 0;
+    expect = diverges;
+}
+
+test bug_real_drops_silently {
+    ..real_handover;
+    model = driven_busy;
+    args = ["max_handovers=1", "queue_cap=1", "max_batch=3", "max_offered=32", "bug=drop-silently"];
+    disabled_every = 0;
+    expect = diverges;
+}
+
+test bug_real_leaks_permit {
+    ..real_handover;
+    model = driven_busy;
+    args = ["max_handovers=1", "queue_cap=1", "max_batch=3", "max_offered=32", "bug=leak-permit"];
+    disabled_every = 0;
+    expect = diverges;
+}

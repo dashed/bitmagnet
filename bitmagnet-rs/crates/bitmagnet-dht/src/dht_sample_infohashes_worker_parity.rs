@@ -1850,7 +1850,7 @@ async fn clamp_put_and_recursive_row_replays_owned_prefix_and_shutdown_suffix() 
         exit,
         DhtSampleInfoHashesWorkerExit::Shutdown {
             queued_dropped: 0,
-            tasks_cancelled: 1,
+            tasks_cancelled: 0,
             triage_hashes_dropped: 0,
             recursive_nodes_dropped: 2,
         }
@@ -1912,6 +1912,7 @@ async fn clamp_put_and_recursive_row_replays_owned_prefix_and_shutdown_suffix() 
         DhtSampleInfoHashesWorkerStats {
             dequeued: 1,
             queries_started: 1,
+            tasks_completed: 1,
             queries_succeeded: 1,
             sample_hashes_returned: 1,
             sample_hashes_novel: 1,
@@ -1919,7 +1920,7 @@ async fn clamp_put_and_recursive_row_replays_owned_prefix_and_shutdown_suffix() 
             put_commands: 1,
             recursive_nodes: 4,
             recursive_nodes_queued: 2,
-            shutdown_tasks_cancelled: 1,
+            shutdown_tasks_cancelled: 0,
             shutdown_recursive_nodes_dropped: 2,
             ..Default::default()
         }

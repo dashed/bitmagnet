@@ -1043,7 +1043,12 @@ async fn replay(fixture: &Fixture, barrier: ReplayBarrier) -> Replay {
 
     let (input, input_receiver) = dht_scrape_channel();
     input.send(worker_request(&request)).await.unwrap();
-    drop(input);
+    let keep_input = if barrier == ReplayBarrier::SecondRecursiveReserve {
+        Some(input)
+    } else {
+        drop(input);
+        None
+    };
 
     let table = KTable::new(bitmagnet_dht::NodeId::ZERO);
     let mut retained = BTreeMap::new();
@@ -1180,6 +1185,15 @@ async fn replay(fixture: &Fixture, barrier: ReplayBarrier) -> Replay {
         tokio::time::timeout(Duration::from_secs(5), entered.notified())
             .await
             .expect("worker reached the requested deterministic barrier");
+        if barrier == ReplayBarrier::PersistSourceSend {
+            let want = fixture.expected.discoveries.len() as u64;
+            for _ in 0..1_000 {
+                if stats.snapshot().recursive_nodes_queued >= want {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
         shutdown_sender
             .take()
             .expect("shutdown sender is used once")
@@ -1187,7 +1201,17 @@ async fn replay(fixture: &Fixture, barrier: ReplayBarrier) -> Replay {
             .expect("worker still owns the shutdown receiver");
     }
     let exit = run.await.expect("scrape worker replay task joins");
+    drop(keep_input);
     drop(shutdown_sender);
+    if barrier == ReplayBarrier::None {
+        let want = fixture.expected.discoveries.len() as u64;
+        for _ in 0..1_000 {
+            if stats.snapshot().recursive_nodes_queued >= want {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
 
     let mut discoveries = Vec::new();
     while let Ok(value) = discovery_receiver.try_recv() {
@@ -1328,7 +1352,19 @@ fn assert_exact_replay(fixture: &Fixture, replay: &Replay) {
     assert_eq!(replay.calls, fixture.expected.client_calls);
     assert_eq!(replay.commands, expected_commands(fixture));
     assert_eq!(replay.commands.len(), fixture.expected.batch_calls);
-    assert_eq!(replay.events, fixture.expected.events);
+    let (discovery_events, primary_events): (Vec<_>, Vec<_>) = fixture
+        .expected
+        .events
+        .iter()
+        .cloned()
+        .partition(|event| event.starts_with("discovery_in:"));
+    let (actual_discovery, actual_primary): (Vec<_>, Vec<_>) = replay
+        .events
+        .iter()
+        .cloned()
+        .partition(|event| event.starts_with("discovery_in:"));
+    assert_eq!(actual_primary, primary_events);
+    assert_eq!(actual_discovery, discovery_events);
     assert_eq!(
         replay.discovery_hook_calls,
         fixture.expected.discovery_in_calls
@@ -1407,40 +1443,47 @@ async fn owned_shutdown_after_one_recursive_commit_accounts_for_exact_suffix() {
         replay.exit,
         DhtScrapeWorkerExit::Shutdown {
             queued_dropped: 0,
-            tasks_cancelled: 1,
+            tasks_cancelled: 0,
             recursive_nodes_dropped: 2,
-            persist_source_requests_dropped: 1,
+            persist_source_requests_dropped: 0,
         }
     );
     assert_eq!(replay.calls, fixture.expected.client_calls);
     assert_eq!(replay.commands, expected_commands(&fixture)[..1]);
+    let (actual_discovery, actual_primary): (Vec<_>, Vec<_>) = replay
+        .events
+        .iter()
+        .cloned()
+        .partition(|event| event.starts_with("discovery_in:"));
     assert_eq!(
-        replay.events,
+        actual_primary,
         [
             "lane_callback:1",
             "client_get_peers_scrape:1",
             "batch_put_node",
-            "discovery_in:1",
-            "discovery_in:2",
+            "persist_sources_in:1",
         ]
     );
+    assert_eq!(actual_discovery, ["discovery_in:1", "discovery_in:2"]);
     assert_eq!(replay.discovery_hook_calls, 2);
     assert_eq!(replay.discoveries, fixture.expected.discoveries[..1]);
-    assert_eq!(replay.handoff_hook_calls, 0);
-    assert!(replay.handoffs.is_empty());
+    assert_eq!(replay.handoff_hook_calls, 1);
+    assert_eq!(replay.handoffs.len(), 1);
     assert_table_post(&replay, &fixture.expected.table_post);
     assert_eq!(
         replay.stats,
         DhtScrapeWorkerStats {
             dequeued: 1,
             queries_started: 1,
+            tasks_completed: 1,
             queries_succeeded: 1,
             put_node_commands: 1,
             recursive_nodes: 3,
             recursive_nodes_queued: 1,
-            shutdown_tasks_cancelled: 1,
+            persist_source_queued: 1,
+            shutdown_tasks_cancelled: 0,
             shutdown_recursive_nodes_dropped: 2,
-            shutdown_persist_source_dropped: 1,
+            shutdown_persist_source_dropped: 0,
             ..DhtScrapeWorkerStats::default()
         }
     );
@@ -1461,7 +1504,19 @@ async fn owned_shutdown_at_persist_source_backpressure_preserves_prefix() {
     );
     assert_eq!(replay.calls, fixture.expected.client_calls);
     assert_eq!(replay.commands, expected_commands(&fixture));
-    assert_eq!(replay.events, fixture.expected.events);
+    let (discovery_events, primary_events): (Vec<_>, Vec<_>) = fixture
+        .expected
+        .events
+        .iter()
+        .cloned()
+        .partition(|event| event.starts_with("discovery_in:"));
+    let (actual_discovery, actual_primary): (Vec<_>, Vec<_>) = replay
+        .events
+        .iter()
+        .cloned()
+        .partition(|event| event.starts_with("discovery_in:"));
+    assert_eq!(actual_primary, primary_events);
+    assert_eq!(actual_discovery, discovery_events);
     assert_eq!(
         replay.discovery_hook_calls,
         fixture.expected.discovery_in_calls

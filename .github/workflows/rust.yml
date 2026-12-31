@@ -279,9 +279,9 @@ jobs:
       - name: Classify 119,991 real names as Go did
         run: cargo test --release -p bitmagnet-diff --test classifier_replay -- --ignored --nocapture
       - uses: ./.github/actions/lean
-      - name: Build the crawler accounting and scrape references
+      - name: Build the crawler accounting, handover, and scrape references
         working-directory: bitmagnet-lean
-        run: lake build --wfail rescrape crawler-flow one-each
+        run: lake build --wfail rescrape crawler-flow one-each node-handover
       - name: Install Everystate for the two writers at a stop
         run: npm install --global --ignore-scripts everystate@0.4.6
       - name: Compare generated crawler histories with Spock, Everystate and Lean
@@ -289,9 +289,11 @@ jobs:
           BITMAGNET_LEAN_FLOW: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/crawler-flow
           BITMAGNET_LEAN_RESCRAPE: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/rescrape
           BITMAGNET_LEAN_ONE_EACH: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/one-each
+          BITMAGNET_LEAN_NODE_HANDOVER: ${{ github.workspace }}/bitmagnet-lean/.lake/build/bin/node-handover
         run: |
           cargo test --release -p bitmagnet-dht-crawler --lib histories -- --include-ignored --show-output
           cargo test --release -p bitmagnet-dht --lib node_lanes::conformance::one_each_conformance -- --ignored --show-output
+          cargo test --release -p bitmagnet-dht --lib node_handover::campaign::handover_histories_conform_to_everystate_and_lean -- --ignored --show-output
       - name: Compare what ran with campaigns.txt
         if: ${{ !cancelled() }}
         working-directory: ${{ github.workspace }}

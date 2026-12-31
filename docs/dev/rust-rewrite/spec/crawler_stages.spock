@@ -306,7 +306,11 @@ impl State {
 
     // How many hashes a stage that asks peers works on.
     fn running(self, s: Stage) -> Int {
-        self.asks[s].len() + self.returning.count(fn(w) { w.0 == s }) + {
+        self.asks[s].len() + if WaitsForTheWayBack in FLAWS {
+            self.returning.count(fn(w) { w.0 == s })
+        } else {
+            0
+        } + {
             (to, n) for to in stages(),
             n in 0..self.line[to].len() if self.line[to][n].0 == s
         }.len()
@@ -598,11 +602,18 @@ impl State {
                 back: t.back + 1,
                 returned: t.returned + 1,
             }.go_on(w).settle()
-        } else {
+        } else if WaitsForTheWayBack in FLAWS {
             Self {
                 ..t,
                 returning: t.returning.push(w),
             }.settle()
+        } else {
+            // Bounded non-blocking handover: the worker hands off the node and
+            // immediately forwards its result without holding its stage place.
+            Self {
+                ..t,
+                returning: t.returning.push((s, i, false)),
+            }.go_on(w).settle()
         }
     }
 
@@ -824,8 +835,10 @@ impl State {
     fn held(self, s: Stage) -> Int {
         if works_in_batches(s) {
             self.batch[s].len()
-        } else {
+        } else if WaitsForTheWayBack in FLAWS {
             self.running(s) - self.returning.count(fn(w) { w.0 == s && !w.2 })
+        } else {
+            self.running(s)
         }
     }
 

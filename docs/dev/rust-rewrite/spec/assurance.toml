@@ -882,6 +882,33 @@ watched = ["planted/crawler-stages.toml: the results are handed on after the tas
 '\bHandedOn::Refused\b' = ["bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-stage-ledger/src/lib.rs"]
 
 [[guarantee]]
+id = "node-handover"
+part = "DHT crawler"
+promise = "Discovered nodes from `get_peers`, `scrape`, and `sample_infohashes` replies never block worker slots, stay within a bounded concurrency limit, account for every offered node once, and drain on shutdown"
+owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/node_handover.rs"]
+spec = ["docs/dev/rust-rewrite/spec/node_handover.spock", "docs/dev/rust-rewrite/spec/node_handover/NodeHandover.tla", "bitmagnet-lean/Bitmagnet/Crawler/NodeHandover.lean"]
+programs = ["bitmagnet-dht-crawler-app"]
+levels = [1, 2, 3]
+evidence = [
+  "model node_handover::*",
+  "chart node_handover/*",
+  "driver node_handover::*",
+  "generated node_handover_histories",
+  "theorem Bitmagnet.Crawler.NodeHandover.*",
+]
+runs = { "generated node_handover_histories" = "NodeHandover" }
+state = "Spock and Everystate check bounded concurrency, exact conservation, non-blocking worker handover, permit parity, and shutdown drain against five fault models. Lean proves unbounded conservation, bounded concurrency, monotonicity, and stop/close drain across arbitrary bounds and operation lists. Spock drives the real Rust `NodeHandover` (plus three injected-fault controls), and Ephyra generates randomized concurrent histories cross-checked against both Everystate and Lean `Conformance.NodeHandover`."
+controls = "Five Spock fault models, five Everystate fault configs, three `spock test` broken drivers, negative controls in `node_handover_histories` (Everystate and Lean both reject silent drops and exceeded concurrency), and a planted bug in `planted/crawler-stages.toml`."
+bounds = "Spock and Everystate check finite bounds (`MaxHandovers = 2`, `QueueCap = 1`, `MaxBatch = 2..3`). Lean proofs hold for arbitrary `Nat` bounds and arbitrary operation sequences. Real-code drivers and Ephyra histories run on a single-threaded Tokio runtime with paused time."
+missing = "Aeneas/Kani proof directly on the Rust implementation (`node_handover.rs` uses Tokio semaphore/watch/spawn). Multi-threaded runtime scheduling is not exhaustively explored."
+change = "Done: `NodeHandover` in `bitmagnet-dht` owns bounded non-blocking node fanout across `sample_infohashes`, `get_peers`, and `scrape`, exposing `bitmagnet_dht_crawler_nodes_dropped_total`."
+technique = "Four-layer verification: Spock (`check` + `test` drivers), TLA+ / Everystate (`conform` + statechart), Lean 4 unbounded theorems + `Conformance.NodeHandover`, and Ephyra randomized history generation."
+accept = "All models, charts, drivers, Lean theorems, and randomized Ephyra histories pass, and every fault model and planted bug fails for its intended reason."
+priority = "P1"
+target = 3
+needs = ["crawler-queues", "crawler-stages"]
+
+[[guarantee]]
 id = "stage-split"
 part = "DHT crawler"
 promise = "Whatever budget and stages it is given, the split stays within the budget, each stage has at least one place and none more than its rate limit, and no other such split is faster"

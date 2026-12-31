@@ -489,6 +489,17 @@ model crawler_stages::busy                                       ok in only 1 st
 model crawler_stages::busy_with_room_for_two                     ok in only 1 states
 model crawler_stages::busy_in_doubt                              ok in only 1 states
 
+model node_handover::handover                ok
+model node_handover::handover_settled        ok
+model node_handover::handover_liveness       ok
+model node_handover::baseline_blocks_worker  invariant State::worker_never_blocked
+model node_handover::bug_unbounded_tasks     invariant State::bounded_handovers
+model node_handover::bug_leaks_permit        invariant State::permits_match_active
+model node_handover::bug_drops_silently      invariant State::exact_conservation
+model node_handover::bug_hangs_on_stop       property State::stop_drains
+model node_handover::driven                  ok in only 1 states
+model node_handover::driven_busy             ok in only 1 states
+
 model dht_closer_nodes::lookup                           ok
 model dht_closer_nodes::one_more                         ok
 model dht_closer_nodes::nobody_more                      ok
@@ -1117,6 +1128,13 @@ chart crawler_drain/bug_misses_route     invariant Accounted
 chart crawler_drain/bug_waits            liveness Progress
 chart crawler_drain/bug_waits_for_room   liveness Progress
 
+chart node_handover/handover             ok
+chart node_handover/bug_blocks_worker    invariant WorkerNeverBlocked
+chart node_handover/bug_unbounded_tasks  invariant BoundedHandovers
+chart node_handover/bug_leaks_permit     invariant PermitsMatchActive
+chart node_handover/bug_drops_silently   invariant ExactConservation
+chart node_handover/bug_hangs_on_stop    liveness StopDrains
+
 chart crawler_lifecycle/startup             ok
 chart crawler_lifecycle/bug_closes_first    invariant Ordered
 chart crawler_lifecycle/bug_second_clock    invariant Ordered
@@ -1418,6 +1436,12 @@ driver crawler_stages::before_the_real_crawler_asked_on_after_a_stop    works  d
 driver crawler_stages::bug_the_real_maintenance_waits_for_the_way_back  works  diverges at State::stop in asks
 driver crawler_stages::before_the_real_crawler_was_dropped              works  diverges at State::cut in over
 driver crawler_stages::before_the_real_crawler_waited_for_a_signal      works  diverges at State::stop in clock_runs
+
+driver node_handover::real_handover            works  ok in 60 runs, 5 of 7 actions
+    never State::deliver, State::timeout: the driver settles immediate deliveries and advances the paused clock past the 1 s timeout in one step
+driver node_handover::bug_real_unbounded       works  diverges at State::offer in active_handovers
+driver node_handover::bug_real_drops_silently  works  diverges at State::advance_timeout in dropped_timed_out
+driver node_handover::bug_real_leaks_permit    works  diverges at State::offer in permits_held
 
 driver dht_closer_nodes::rust_crawler                               works  ok in 1000 runs, 6 of 6 actions
 driver dht_closer_nodes::rust_crawler_asks_one_more                 works  ok in 1000 runs, 6 of 6 actions
@@ -2151,6 +2175,11 @@ generated crawler_sightings  passed 32 tests, seed 20261224
     reached both nodes returned; both sources saved; one source in doubt
     reached the return expired; the stop released the return
 
+generated node_handover_histories  passed 96 tests, seed 20261224
+    reached drained a node; drained to zero; dropped on receiver close; dropped on stop
+    reached dropped on timeout; dropped when full; empty offer; offer after close
+    reached offer after stop; queued nodes
+
 # The broken crawlers have to be found: the number of histories before that is always the same.
 generated crawler_histories                                  passed 1000 tests, seed 20261224
     reached a stop from inside; a stop while a node or a peer is asked
@@ -2229,6 +2258,7 @@ test bitmagnet_dht_crawler::stage::tests::forward_queue_histories_have_no_circle
 test bitmagnet_dht_crawler::stage::tests::last_task_histories_keep_the_return_and_wait_for_the_join  ok
 test bitmagnet_dht_crawler::stage::tests::last_join_histories_distinguish_a_panic_from_cancellation  ok
 test bitmagnet_dht_crawler::request_meta_info::histories::each_hash_gets_what_its_metadata_deserves                              ok
+test bitmagnet_dht::node_handover::campaign::handover_histories_conform_to_everystate_and_lean                                   ok
 
 [stores-pg]
 
@@ -2558,6 +2588,16 @@ theorem Bitmagnet.Crawler.Flow.exit_mono                                        
 theorem Bitmagnet.Crawler.Queues.no_circle                                       Quot.sound, propext
 theorem Bitmagnet.Crawler.Queues.rises                                           Quot.sound, propext
 theorem Bitmagnet.Crawler.Queues.uses_return                                     Quot.sound, propext
+theorem Bitmagnet.Crawler.NodeHandover.Snapshot.fits_implies_conserved           propext
+theorem Bitmagnet.Crawler.NodeHandover.checkHistory_sound                        propext
+theorem Bitmagnet.Crawler.NodeHandover.close_drains_all                          Quot.sound, propext
+theorem Bitmagnet.Crawler.NodeHandover.init_inv                                  Quot.sound, propext
+theorem Bitmagnet.Crawler.NodeHandover.run_bounded_concurrency                   Quot.sound, propext
+theorem Bitmagnet.Crawler.NodeHandover.run_conservation                          Quot.sound, propext
+theorem Bitmagnet.Crawler.NodeHandover.run_preserves_inv                         Quot.sound, propext
+theorem Bitmagnet.Crawler.NodeHandover.step_monotone                             no axioms
+theorem Bitmagnet.Crawler.NodeHandover.step_preserves_inv                        Quot.sound, propext
+theorem Bitmagnet.Crawler.NodeHandover.stop_drains_all                           Quot.sound, propext
 theorem Bitmagnet.Crawler.Rescrape.at_or_after_cutoff                            Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Crawler.Rescrape.before_cutoff                                 Classical.choice, Quot.sound, propext
 theorem Bitmagnet.Crawler.Rescrape.duration_parts                                Quot.sound, propext

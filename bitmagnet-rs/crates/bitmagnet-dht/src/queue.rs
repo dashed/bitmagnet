@@ -27,9 +27,18 @@ use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TryRecvError;
+#[cfg(not(test))]
+use tokio::time::Instant;
+#[cfg(test)]
 use tokio::time::{sleep_until, Instant};
 
-use crate::{assert_dht_channel_capacity, DhtDiscoveryOffer, DhtDiscoverySender, RoutingNode};
+pub use crate::node_handover::WentBack;
+#[cfg(any(test, kani))]
+use crate::DhtDiscoveryOffer;
+use crate::{
+    assert_dht_channel_capacity, BeforeHandoverReserve, DhtDiscoverySender, NodeHandover,
+    NodeHandoverObserver, RoutingNode,
+};
 
 mod sealed {
     pub trait Sealed {}
@@ -372,23 +381,15 @@ impl fmt::Debug for QueueLength {
 /// }
 /// ```
 pub struct WayBack<From> {
+    #[cfg(test)]
     sender: DhtDiscoverySender,
+    handover: NodeHandover,
     from: PhantomData<fn() -> From>,
-}
-
-/// What became of a node that was to go back.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[must_use = "a node that did not go back is dropped, and has to be counted"]
-pub enum WentBack {
-    Queued,
-    /// There was no room for it in time.
-    TooLate,
-    /// The maintenance takes nothing any more.
-    Closed,
 }
 
 /// Maps the result of delivering a node into a reserved maintenance slot (or
 /// failing to reserve because maintenance is closed) to [`WentBack`].
+#[cfg(any(test, kani))]
 fn classify_way_back_delivery(delivery: Result<DhtDiscoveryOffer, ()>) -> WentBack {
     match delivery {
         Ok(DhtDiscoveryOffer::Queued) => WentBack::Queued,
@@ -399,16 +400,44 @@ fn classify_way_back_delivery(delivery: Result<DhtDiscoveryOffer, ()>) -> WentBa
 
 impl<From: GivesNodesBack> WayBack<From> {
     #[must_use]
-    pub const fn new(sender: DhtDiscoverySender) -> Self {
+    pub fn new(sender: DhtDiscoverySender) -> Self {
+        let handover = NodeHandover::new(sender.clone());
         Self {
+            #[cfg(test)]
             sender,
+            handover,
             from: PhantomData,
         }
     }
 
+    /// Construct a way back backed by a shared bounded [`NodeHandover`].
+    #[must_use]
+    pub fn with_handover(handover: NodeHandover) -> Self {
+        Self {
+            #[cfg(test)]
+            sender: handover.sender().clone(),
+            handover,
+            from: PhantomData,
+        }
+    }
+
+    /// Hands a batch of discovered nodes to the bounded non-blocking handover
+    /// without blocking the caller's stage place.
+    pub fn offer_nodes(
+        &self,
+        nodes: Vec<RoutingNode>,
+        observer: Option<Arc<dyn NodeHandoverObserver>>,
+        deadline: Option<Instant>,
+        before_reserve: Option<BeforeHandoverReserve>,
+    ) {
+        self.handover
+            .offer_observed(nodes, observer, deadline, before_reserve);
+    }
+
     /// Waits for room until this moment, and no longer. If it has passed already, the node
     /// does not go back, even if there is room.
-    pub async fn offer(&self, node: RoutingNode, until: Instant) -> WentBack {
+    #[cfg(test)]
+    pub(crate) async fn offer(&self, node: RoutingNode, until: Instant) -> WentBack {
         #[expect(clippy::disallowed_methods, reason = "a time limit")]
         let time_is_up = sleep_until(until);
         let room = tokio::select! {

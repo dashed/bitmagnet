@@ -1383,8 +1383,10 @@ impl Crawler {
             "returned": get_peers.recursive_nodes_queued + scrape.recursive_nodes_queued,
             "not_returned": get_peers.recursive_nodes_closed_dropped
                 + get_peers.recursive_nodes_timed_out_dropped
+                + get_peers.recursive_nodes_full_dropped
                 + scrape.recursive_nodes_closed_dropped
-                + scrape.recursive_nodes_timed_out_dropped,
+                + scrape.recursive_nodes_timed_out_dropped
+                + scrape.recursive_nodes_full_dropped,
             "offered": self.offered,
             "sent": by_stage([
                 json!(self.offered.len()),
@@ -1712,8 +1714,10 @@ fn a_cut_does_not_count_a_saved_torrent_as_dropped() {
     assert_eq!((unsaved.torrents, unsaved.torrents_unsure), (0, 0));
 }
 
-/// GetPeers fills the way back. Scrape has its result, but waits to send
-/// another node. Stopping the maintenance should free the result to go on.
+/// GetPeers fills the way back. Scrape hands its result on to SaveSource at
+/// once while its bounded handover waits to return the node. Stopping the
+/// maintenance closes the way back and drops that waiting node without losing
+/// the source write.
 fn stop_with_a_source_waiting(keep_sender: bool) -> (Crawler, Option<DhtInfoHashTriageInput>) {
     let mut crawler = Crawler::start(Setup::parse(
         "items=6 rescrape=5 queue=1 back=1 inflight=1 batch=1 peers=1",
@@ -1725,8 +1729,8 @@ fn stop_with_a_source_waiting(keep_sender: bool) -> (Crawler, Option<DhtInfoHash
     }
     let state = crawler.state();
     assert_eq!(state["back"], 1);
-    assert_eq!(by_name(&state["handing_on"], "Scrape"), 1);
-    assert_eq!(crawler.asks("SaveSource"), json!([]));
+    assert_eq!(by_name(&state["handing_on"], "Scrape"), 0);
+    assert_eq!(crawler.asks("SaveSource"), json!([5]));
 
     let spare = {
         let ends = crawler.maintenance.lock().unwrap();

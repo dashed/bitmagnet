@@ -10,7 +10,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use bitmagnet_common::metrics::{
-    register_computed_counters, register_computed_gauge, register_computed_gauges, GaugeOf,
+    register_computed_counter, register_computed_counters, register_computed_gauge,
+    register_computed_gauges, GaugeOf,
 };
 use bitmagnet_dht::{
     register_inbound_metrics, register_not_asked_metrics, DhtRuntimeHealthFailure,
@@ -395,6 +396,18 @@ fn register_writer_metrics_from_source(source: WriterSnapshotSource) {
     );
     register_tried_info_hashes_metrics(&source);
     register_already_asked_metrics(&source);
+    let nodes_dropped = source.clone();
+    register_computed_counter(
+        "bitmagnet_dht_crawler_nodes_dropped_total",
+        "A counter of nodes from replies that were dropped, because enough others wait to be asked.",
+        move || {
+            nodes_dropped
+                .snapshot()
+                .maintenance
+                .node_handover
+                .dropped_total()
+        },
+    );
     register_places_metrics(&source);
     let nodes = source.clone();
     register_not_asked_metrics(WhoAsks::DhtServer, move || {
@@ -607,7 +620,7 @@ mod tests {
     use bitmagnet_common::metrics::gather_text;
     use bitmagnet_dht::{
         DhtInboundStatsSnapshot, DhtRuntimeHealthSnapshot, DhtTriedInfoHashesCounts,
-        NotAskedSnapshot,
+        NodeHandoverStats, NotAskedSnapshot,
     };
     use bitmagnet_dht_crawler::{
         DhtBudgetStats, DhtCrawlerPipelineDownstreamObservabilitySnapshot,
@@ -628,6 +641,16 @@ mod tests {
         downstream.request_meta_info.request_attempts_no_memory = 67;
         downstream.request_meta_info.refusals.0 = [73, 0, 0, 0, 71, 0, 0, 0, 0, 0, 0, 79];
         let mut maintenance = DhtCrawlerPipelineMaintenanceObservabilitySnapshot {
+            node_handover: NodeHandoverStats {
+                offered: 100,
+                queued: 57,
+                dropped_full: 19,
+                dropped_timed_out: 13,
+                dropped_closed: 7,
+                dropped_stopped: 4,
+                in_flight: 0,
+                active_handovers: 0,
+            },
             tried_info_hashes: DhtTriedInfoHashesCounts {
                 sampled: vec![(["by_hash", "rests"], 73)],
                 lookups: vec![(["by_address", "4+", "failed"], 79)],
@@ -907,6 +930,7 @@ mod tests {
             "bitmagnet_dht_crawler_nodes_already_asked_total{from=\"find_node\"} 107",
             "bitmagnet_dht_crawler_nodes_already_asked_total{from=\"ping\"} 111",
             "bitmagnet_dht_crawler_nodes_already_asked_total{from=\"sample_infohashes\"} 113",
+            "bitmagnet_dht_crawler_nodes_dropped_total 43",
         ] {
             assert!(metrics.lines().any(|line| line == expected), "{expected}");
         }
