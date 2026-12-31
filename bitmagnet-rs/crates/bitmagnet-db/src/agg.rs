@@ -45,9 +45,9 @@ pub async fn batch_torrent_files_ext_agg(
     }
     let keys: Vec<Vec<u8>> = keys.iter().map(|ih| ih.as_slice().to_vec()).collect();
 
-    let rows = sqlx::query(BATCH_TORRENT_FILES_AGG_SQL)
-        .bind(keys)
-        .fetch_all(pool)
+    let until = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+    let rows = crate::Reader::until(pool, until)
+        .fetch_all(sqlx::query(BATCH_TORRENT_FILES_AGG_SQL).bind(keys))
         .await?;
 
     let mut out = Vec::with_capacity(rows.len());

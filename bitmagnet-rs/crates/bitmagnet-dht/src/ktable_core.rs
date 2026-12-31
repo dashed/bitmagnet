@@ -300,24 +300,44 @@ fn is_same_host(one: &KTableHashPeer, other: &KTableHashPeer) -> bool {
     ReverseAddress::from_socket_addr(one.addr) == ReverseAddress::from_socket_addr(other.addr)
 }
 
+/// Writes the last `limit` of `items` in their order, each of them once, at its last place,
+/// into `out` and returns how many were kept. They are read from the end, so each is only
+/// compared with those that stay.
+fn last_of_each_into<T>(
+    items: impl DoubleEndedIterator<Item = T>,
+    limit: usize,
+    mut is_same: impl FnMut(&T, &T) -> bool,
+    out: &mut [Option<T>],
+) -> usize {
+    let limit = limit.min(out.len());
+    let mut len = 0;
+    for item in items.rev() {
+        if len == limit {
+            break;
+        }
+        if !out[..len]
+            .iter()
+            .any(|later| later.as_ref().is_some_and(|later| is_same(later, &item)))
+        {
+            out[len] = Some(item);
+            len += 1;
+        }
+    }
+    let kept = &mut out[..len];
+    kept.reverse();
+    len
+}
+
 /// The last `limit` of the items in their order, each of them once, at its last place. They are
 /// read from the end, so each is only compared with those that stay.
 fn last_of_each<T>(
     items: impl DoubleEndedIterator<Item = T>,
     limit: usize,
-    mut is_same: impl FnMut(&T, &T) -> bool,
+    is_same: impl FnMut(&T, &T) -> bool,
 ) -> Vec<T> {
-    let mut kept = Vec::new();
-    for item in items.rev() {
-        if kept.len() == limit {
-            break;
-        }
-        if !kept.iter().any(|later| is_same(later, &item)) {
-            kept.push(item);
-        }
-    }
-    kept.reverse();
-    kept
+    let mut out: Vec<Option<T>> = std::iter::repeat_with(|| None).take(limit).collect();
+    let len = last_of_each_into(items, limit, is_same, &mut out);
+    out.into_iter().take(len).flatten().collect()
 }
 
 fn normalize_socket_addr(addr: SocketAddr) -> SocketAddr {
@@ -600,5 +620,293 @@ mod tests {
         assert_eq!(core.hash_count(), 0);
         assert_eq!(core.reverse_address_count(), 0);
         core.assert_invariants();
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use std::net::SocketAddrV4;
+
+    use super::*;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Peer {
+        host: u8,
+        port: u8,
+    }
+
+    fn any_peer(hosts: u8, ports: u8) -> Peer {
+        let host: u8 = kani::any();
+        let port: u8 = kani::any();
+        kani::assume(host < hosts && port < ports);
+        Peer { host, port }
+    }
+
+    fn any_socket_addr() -> SocketAddr {
+        if kani::any() {
+            let octets: [u8; 4] = kani::any();
+            let port: u16 = kani::any();
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(octets), port))
+        } else {
+            let segments: [u16; 8] = kani::any();
+            let port: u16 = kani::any();
+            let flowinfo: u32 = kani::any();
+            let scope_id: u32 = kani::any();
+            SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::from(segments),
+                port,
+                flowinfo,
+                scope_id,
+            ))
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn last_of_each_keeps_bounded_distinct_latest_peers_in_order() {
+        let n: usize = kani::any();
+        let limit: usize = kani::any();
+        kani::assume(n <= 4 && limit <= 4);
+        let items = [
+            any_peer(4, 4),
+            any_peer(4, 4),
+            any_peer(4, 4),
+            any_peer(4, 4),
+        ];
+        let slice = match n {
+            0 => &items[..0],
+            1 => &items[..1],
+            2 => &items[..2],
+            3 => &items[..3],
+            _ => &items[..4],
+        };
+        let mut out = [None; 4];
+        let kept_len = last_of_each_into(
+            slice.iter().copied(),
+            limit,
+            |a, b| a.host == b.host,
+            &mut out,
+        );
+
+        assert!(kept_len <= limit, "kept peers must never exceed limit");
+        assert!(kept_len <= n, "kept peers cannot exceed input length");
+
+        let mut prev_last_idx: Option<usize> = None;
+        for i in 0..kept_len {
+            let kept_i = out[i].expect("written slot must be Some");
+            for j in (i + 1)..kept_len {
+                let kept_j = out[j].expect("written slot must be Some");
+                assert!(kept_i.host != kept_j.host, "kept hosts must be distinct");
+            }
+            let mut last_idx = None;
+            for k in 0..n {
+                if slice[k].host == kept_i.host {
+                    last_idx = Some(k);
+                }
+            }
+            let idx = last_idx.expect("every kept peer must come from the input");
+            assert!(
+                slice[idx].port == kept_i.port,
+                "each kept host must retain its latest port"
+            );
+            if let Some(prev) = prev_last_idx {
+                assert!(
+                    prev < idx,
+                    "kept peers must remain in chronological order of last occurrence"
+                );
+            }
+            prev_last_idx = Some(idx);
+        }
+
+        if kept_len < limit {
+            for k in 0..n {
+                let mut found = false;
+                for i in 0..kept_len {
+                    if out[i].unwrap().host == slice[k].host {
+                        found = true;
+                    }
+                }
+                assert!(
+                    found,
+                    "no distinct host may be dropped while below the peer limit"
+                );
+            }
+        }
+
+        kani::cover!(kept_len == limit && limit > 0);
+        kani::cover!(n >= 3 && kept_len < n && kept_len < limit);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn last_of_each_batching_matches_combined_history() {
+        let there_len: usize = kani::any();
+        let told_len: usize = kani::any();
+        let limit: usize = kani::any();
+        kani::assume(there_len <= 3 && told_len <= 3 && limit <= 3);
+
+        let there_buf = [any_peer(3, 3), any_peer(3, 3), any_peer(3, 3)];
+        let told_buf = [any_peer(3, 3), any_peer(3, 3), any_peer(3, 3)];
+        let there = match there_len {
+            0 => &there_buf[..0],
+            1 => &there_buf[..1],
+            2 => &there_buf[..2],
+            _ => &there_buf[..3],
+        };
+        let told = match told_len {
+            0 => &told_buf[..0],
+            1 => &told_buf[..1],
+            2 => &told_buf[..2],
+            _ => &told_buf[..3],
+        };
+
+        let same = |a: &Peer, b: &Peer| a.host == b.host;
+        let mut told_out = [None; 3];
+        let told_kept_len = last_of_each_into(told.iter().copied(), limit, same, &mut told_out);
+        let mut told_kept_arr = [Peer { host: 0, port: 0 }; 3];
+        for i in 0..told_kept_len {
+            told_kept_arr[i] = told_out[i].unwrap();
+        }
+        let told_kept = match told_kept_len {
+            0 => &told_kept_arr[..0],
+            1 => &told_kept_arr[..1],
+            2 => &told_kept_arr[..2],
+            _ => &told_kept_arr[..3],
+        };
+
+        let mut batched_out = [None; 3];
+        let batched_len = last_of_each_into(
+            there.iter().copied().chain(told_kept.iter().copied()),
+            limit,
+            same,
+            &mut batched_out,
+        );
+        let mut combined_out = [None; 3];
+        let combined_len = last_of_each_into(
+            there.iter().copied().chain(told.iter().copied()),
+            limit,
+            same,
+            &mut combined_out,
+        );
+
+        assert!(
+            batched_len == combined_len,
+            "batched deduplication must keep the exact same count as combined history"
+        );
+        for i in 0..batched_len {
+            let b = batched_out[i].unwrap();
+            let c = combined_out[i].unwrap();
+            assert!(
+                b.host == c.host && b.port == c.port,
+                "batched deduplication must keep the exact same peers in the same order"
+            );
+        }
+
+        kani::cover!(there_len >= 2 && told_len >= 2 && limit == 2);
+        kani::cover!(batched_len == limit && limit > 0);
+    }
+
+    #[kani::proof]
+    fn reverse_address_and_normalization_ignore_port_and_flowinfo() {
+        let addr = any_socket_addr();
+        let norm = normalize_socket_addr(addr);
+        let norm2 = normalize_socket_addr(norm);
+
+        assert!(norm == norm2, "normalize_socket_addr must be idempotent");
+        assert!(
+            ReverseAddress::from_socket_addr(addr) == ReverseAddress::from_socket_addr(norm),
+            "normalization must preserve reverse-address identity"
+        );
+
+        match (addr, norm) {
+            (SocketAddr::V4(a), SocketAddr::V4(n)) => {
+                assert!(a == n, "IPv4 addresses are unchanged by normalization");
+                let other_port: u16 = kani::any();
+                let same_ip = SocketAddr::V4(SocketAddrV4::new(*a.ip(), other_port));
+                assert!(
+                    ReverseAddress::from_socket_addr(addr)
+                        == ReverseAddress::from_socket_addr(same_ip),
+                    "IPv4 reverse identity must ignore port"
+                );
+                let mapped =
+                    SocketAddr::V6(SocketAddrV6::new(a.ip().to_ipv6_mapped(), a.port(), 0, 0));
+                assert!(
+                    ReverseAddress::from_socket_addr(addr)
+                        != ReverseAddress::from_socket_addr(mapped),
+                    "IPv4 and IPv4-mapped IPv6 must remain distinct"
+                );
+            }
+            (SocketAddr::V6(a), SocketAddr::V6(n)) => {
+                assert!(n.flowinfo() == 0, "normalization must clear IPv6 flowinfo");
+                assert!(
+                    *a.ip() == *n.ip() && a.port() == n.port() && a.scope_id() == n.scope_id(),
+                    "normalization must preserve IPv6 ip, port, and scope_id"
+                );
+                let other_port: u16 = kani::any();
+                let other_flow: u32 = kani::any();
+                let same_host = SocketAddr::V6(SocketAddrV6::new(
+                    *a.ip(),
+                    other_port,
+                    other_flow,
+                    a.scope_id(),
+                ));
+                assert!(
+                    ReverseAddress::from_socket_addr(addr)
+                        == ReverseAddress::from_socket_addr(same_host),
+                    "IPv6 reverse identity must ignore port and flowinfo"
+                );
+                let other_scope: u32 = kani::any();
+                if other_scope != a.scope_id() {
+                    let diff_scope = SocketAddr::V6(SocketAddrV6::new(
+                        *a.ip(),
+                        a.port(),
+                        a.flowinfo(),
+                        other_scope,
+                    ));
+                    assert!(
+                        ReverseAddress::from_socket_addr(addr)
+                            != ReverseAddress::from_socket_addr(diff_scope),
+                        "distinct IPv6 scope_ids must remain distinct"
+                    );
+                }
+            }
+            _ => unreachable!("normalization must preserve address family"),
+        }
+
+        kani::cover!(matches!(addr, SocketAddr::V4(_)));
+        kani::cover!(
+            matches!(addr, SocketAddr::V6(v6) if v6.flowinfo() != 0 && v6.scope_id() != 0)
+        );
+    }
+
+    #[kani::proof]
+    fn is_same_host_matches_reverse_address_equivalence() {
+        let a = KTableHashPeer {
+            addr: any_socket_addr(),
+        };
+        let b = KTableHashPeer {
+            addr: any_socket_addr(),
+        };
+        let c = KTableHashPeer {
+            addr: any_socket_addr(),
+        };
+
+        assert!(is_same_host(&a, &a), "is_same_host must be reflexive");
+        assert!(
+            is_same_host(&a, &b) == is_same_host(&b, &a),
+            "is_same_host must be symmetric"
+        );
+        if is_same_host(&a, &b) && is_same_host(&b, &c) {
+            assert!(is_same_host(&a, &c), "is_same_host must be transitive");
+        }
+        assert!(
+            is_same_host(&a, &b)
+                == (ReverseAddress::from_socket_addr(a.addr)
+                    == ReverseAddress::from_socket_addr(b.addr)),
+            "is_same_host must match ReverseAddress equality"
+        );
+
+        kani::cover!(is_same_host(&a, &b) && a.addr != b.addr);
+        kani::cover!(!is_same_host(&a, &b));
     }
 }

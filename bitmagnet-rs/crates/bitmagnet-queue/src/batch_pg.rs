@@ -34,21 +34,24 @@ impl QueueStore {
             .filter_map(Clone::clone)
             .collect::<Vec<_>>();
 
-        let rows = sqlx::query(
-            "SELECT info_hash \
-             FROM public.process_torrent_batch_select_page(\
-               $1::bytea, $2::timestamptz, $3::text[], \
-               $4::boolean, $5::boolean, $6::bigint\
-             )",
-        )
-        .bind(selection.after_exclusive.as_bytes().as_slice())
-        .bind(updated_before)
-        .bind(content_types)
-        .bind(include_null)
-        .bind(selection.orphans)
-        .bind(limit)
-        .fetch_all(self.pool())
-        .await?;
+        let until = tokio::time::Instant::now() + crate::pg::STEP;
+        let rows = bitmagnet_db::Reader::until(self.pool(), until)
+            .fetch_all(
+                sqlx::query(
+                    "SELECT info_hash \
+                     FROM public.process_torrent_batch_select_page(\
+                       $1::bytea, $2::timestamptz, $3::text[], \
+                       $4::boolean, $5::boolean, $6::bigint\
+                     )",
+                )
+                .bind(selection.after_exclusive.as_bytes().as_slice())
+                .bind(updated_before)
+                .bind(content_types)
+                .bind(include_null)
+                .bind(selection.orphans)
+                .bind(limit),
+            )
+            .await?;
 
         rows.into_iter()
             .map(|row| {
