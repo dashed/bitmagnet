@@ -63,7 +63,7 @@ caught_by = [
 name = "a method takes the sender without an address that has passed"
 file = "crates/bitmagnet-dht/src/dht_runtime.rs"
 edits = [
-  { old = "let (sender, remote) = self.client.way_out.to(self.remote)?;", new = "let (sender, remote) = (self.client.way_out.sender.clone(), self.remote);" },
+  { old = "let (sender, remote) = self.gate.way_out.to(self.turn.addr())?;", new = "let (sender, remote) = (self.gate.way_out.sender.clone(), self.turn.addr());" },
 ]
 caught_by = [
   { program = "dht", refused = "field `sender` of struct `outbound::QueryWayOut` is private" },

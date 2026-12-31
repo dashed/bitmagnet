@@ -1035,25 +1035,29 @@ target = 5
 
 [[guarantee]]
 id = "crawler-limits"
+rules = ["crawler-limits"]
 part = "DHT crawler"
 promise = "One reply gives no more than 200 peers, and a sample no more than 20 new hashes, both chosen at random. A query waits for its turn no longer than 20 seconds, and a node that was not asked stays in the table. The peers of one hash have five minutes together. A node is only asked for hashes if it is due, and chance decides which 60 of them are next"
 owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/dht_client.rs", "bitmagnet-rs/crates/bitmagnet-dht/src/rate_limit.rs", "bitmagnet-rs/crates/bitmagnet-dht/src/dht_sample_infohashes_worker.rs", "bitmagnet-rs/crates/bitmagnet-dht/src/ktable.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/request_meta_info.rs"]
 spec = ["docs/dev/rust-rewrite/spec/crawler_stages.spock"]
 programs = ["bitmagnet-dht-crawler-app"]
-levels = [3]
-state = "The limits are Go's. Each belongs to what it limits: the client cuts the reply, a limiter can't be built without its longest wait, and the time of a hash starts where its first peer is asked. A refused turn is an answer of its own, and the workers of the crawler don't accept one that lacks it."
+levels = [3, 4]
+state = "The limits are Go's. Each belongs to what it limits: the client cuts the reply, a limiter can't be built without its longest wait, and the time of a hash starts where its first peer is asked. A refused turn is an answer of its own, and the workers of the crawler don't accept one that lacks it. Outbound DHT queries are structurally gated behind a one-shot turn from `DhtOutboundRateLimiter`."
+by_construction = "Semguard rule `crawler-limits` confines `DhtClient` to `dht_runtime.rs` and `register_and_send_query` to `dht_client.rs`. Inside `dht_runtime.rs`, `DhtClient` is sealed in a private `admitted` submodule whose only way to construct a one-shot `DhtAdmittedQuery` takes a linear `DhtOutboundTurn` issued exclusively by `DhtOutboundRateLimiter::wait_turn` or `wait_turn_with` after a turn is granted. Each query consumes its turn and sends only to the address bound inside that turn."
 evidence = ["generated peers_of_a_reply", "generated turns_to_ask", "generated nodes_that_are_due", "driver crawler_stages::real_crawler*"]
 runs = { "generated nodes_that_are_due" = "KTable" }
 planted = ["planted/crawler-limits.toml", "planted/nodes-that-are-due.toml"]
 bounds = "1,000 replies of up to 8,000 peers and 1,000 rows of up to 60 queries to one address within a minute, and 1,000 tables of up to 75 nodes, each compared with Go. The five minutes run on Go's real clock, so they are only in the drivers and in tests of their own."
-missing = "For level 2, a model of the line for an address. For level 4, a query that can't be sent without a turn: inside of `bitmagnet-dht` the client can still be called directly."
-change = "The client gives its queries out only through `admit`, so that no other code can send one."
-technique = "None beyond this."
+missing = "For level 2, a model of the line for an address. Level 4 is reached: no worker or module in `bitmagnet-dht` can send a query without a turn from `DhtRuntimeClient::admit`."
+change = "Done: `DhtClient` is sealed behind `DhtAdmittedQuery` and `DhtOutboundTurn`, so queries can only be sent through `DhtRuntimeClient::admit` / `admit_with`."
+technique = "Linear turn witness (`DhtOutboundTurn`), private `admitted` module boundary, and Semguard rule `crawler-limits`."
 accept = "No worker of the crawler can ask a node without `DhtRuntimeClient::admit`."
 priority = "P1"
 target = 4
 [guarantee.only_in]
 'Ok\(GetPeersResult \{' = ["bitmagnet-dht/src/dht_client.rs"]
+'\bDhtOutboundTurn\s*\{' = ["bitmagnet-dht/src/rate_limit.rs"]
+'\bDhtClient::new\(' = ["bitmagnet-dht/src/dht_runtime.rs"]
 
 [[guarantee]]
 id = "crawler-exit"
