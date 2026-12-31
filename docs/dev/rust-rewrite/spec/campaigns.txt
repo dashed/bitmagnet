@@ -907,6 +907,8 @@ model index_follow::driven_late                                           invari
 
 model path_pages::pages                     ok in only 24 states
 model path_pages::pages_of_two              ok in only 16 states
+model path_pages::pages_through_many_changes         ok
+model path_pages::pages_of_two_through_many_changes  ok
 model path_pages::bug_by_place_repeats      invariant State::no_torrent_is_there_twice
 model path_pages::bug_by_place_skips        invariant State::every_torrent_is_there
 model path_pages::bug_by_last_update        invariant State::no_torrent_is_there_twice
@@ -3077,6 +3079,11 @@ harness bitmagnet_queue::pause::proofs::each_pause_is_twice_the_last_up_to_a_day
 harness bitmagnet_queue::settlement::proofs::a_job_runs_unless_it_is_late_or_miscounted_or_was_lost  8 covers
 harness bitmagnet_queue::settlement::proofs::every_retry_leaves_one_run_less                         3 covers
 harness bitmagnet_queue::settlement::proofs::the_answer_of_the_handler_settles_the_job               4 covers
+
+harness bitmagnet_search::best::proofs::compact_best_retains_top_limit_and_every_tie_at_cutoff         3 covers
+harness bitmagnet_search::best::proofs::in_doubt_window_isolates_exact_tie_window_for_page             3 covers
+harness bitmagnet_search::best::proofs::turn_orders_descending_and_ascending_and_is_its_own_inverse    4 covers
+harness bitmagnet_search::best::proofs::two_segment_compaction_matches_global_cutoff                   2 covers
 
 harness bitmagnet_service::route::proofs::every_fallback_outcome_keeps_its_reason_and_never_hides_errors  3 covers
 harness bitmagnet_service::route::proofs::every_path_index_outcome_routes_without_hiding_errors           5 covers

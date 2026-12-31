@@ -2753,19 +2753,32 @@ promise = "Equal torrents keep their order in the path index and in the main ind
 owner = ["bitmagnet-rs/crates/bitmagnet-search/src/best.rs"]
 spec = ["docs/dev/rust-rewrite/spec/path_pages.spock"]
 programs = ["bitmagnet-search"]
-levels = [1, 3]
-state = "The drivers run both real indexes in memory. No level 2: each case of the model has a few dozen states at most, so that it holds in all of them says little."
-evidence = ["model path_pages::*", "driver path_pages::*", "generated path_scores", "test follow_pg::cases::a_torrent_that_is_written_again_keeps_its_place_in_the_path_index"]
-planted = ["planted/path-order.toml"]
-bounds = "The drivers have four torrents with one text. 300 generated indexes have the same text in up to eight files, in which other parts of it are frequent. Scores are rounded to about a thousandth, and two of the same text can still lie on both sides of a step. Relevance changes as the index grows. See [the README](spec/README.md#pages-of-the-path-index)."
-missing = "The order for every set of documents, sizes and limits. For level 2, a model with more torrents, pages and changes."
-change = "Which documents are kept is decided by a function that knows no Tantivy."
-technique = "Kani or Aeneas on that function."
+levels = [1, 2, 3, 5]
+state = "The drivers run both real indexes in memory, and the model checks up to 30 rewrites/merges across 126 distinct states. Kani proves the Tantivy-free core (`turn`, `compact_best`, `in_doubt_window`) directly over `best.rs` with 5 mutation controls in `kani_controls.py`."
+evidence = ["model path_pages::*", "driver path_pages::*", "generated path_scores", "test follow_pg::cases::a_torrent_that_is_written_again_keeps_its_place_in_the_path_index", "harness bitmagnet_search::best::proofs::*"]
+planted = ["planted/path-order.toml", "kani_controls.py"]
+bounds = "The drivers have four torrents with one text. The model explores 126 distinct states across 20–30 rewrites and merges. Kani checks all order-types of 4 documents across all three rank fields (`[primary, published_at, size]`), arbitrary page ranges, and all 64-bit values for `turn`. 300 generated indexes have the same text in up to eight files, in which other parts of it are frequent. Scores are rounded to about a thousandth, and two of the same text can still lie on both sides of a step. Relevance changes as the index grows. See [the README](spec/README.md#pages-of-the-path-index)."
+missing = "An unbounded proof of `select_nth_unstable_by_key` for slices larger than 8 elements and Tantivy's segment collector wiring stay at level 3."
+change = "Done: `compact_best`, `in_doubt_window`, and `turn` are pure Tantivy-free functions proven with Kani."
+technique = "Kani on `compact_best`, `in_doubt_window`, and `turn`; Spock model and drivers on both real Tantivy indexes."
 accept = "A limit that is applied before the IDs are compared is refused by the proof."
 priority = "P2"
 target = 5
 [guarantee.elsewhere]
 "generated path_scores" = "It searches as the server does, and this owner sorts what is found. The same text comes in the order of the info hashes, although its scores differ in their last bits"
+[guarantee.states]
+"harness bitmagnet_search::best::proofs::turn_orders_descending_and_ascending_and_is_its_own_inverse" = "`turn` reverses ascending values, preserves descending values, and is an involution for every `u64`"
+"harness bitmagnet_search::best::proofs::compact_best_retains_top_limit_and_every_tie_at_cutoff" = "`compact_best` keeps every document at or above the `limit`-th rank including every tie at the cutoff so IDs decide later"
+"harness bitmagnet_search::best::proofs::two_segment_compaction_matches_global_cutoff" = "Per-segment `compact_best` followed by merging survivors and compacting again preserves the exact global qualifying set across segments"
+"harness bitmagnet_search::best::proofs::in_doubt_window_isolates_exact_tie_window_for_page" = "`in_doubt_window` returns the exact tie window `[before..end]` covering the requested page and the exact count of strictly better documents ahead of it"
+[[guarantee.assumes]]
+what = "`page` reads stored IDs for the `in_doubt` window, sorts by `(Reverse(rank), id)`, and skips `page.start - before` taking `page.len()`"
+where = "bitmagnet-rs/crates/bitmagnet-search/src/best.rs::page"
+watched = ["planted/path-order.toml: a later page is read from the first place that is in doubt", "planted/path-order.toml: a search finds nothing"]
+[[guarantee.assumes]]
+what = "`Best::merge_fruits` flattens every segment before running `keep`, and `BestOfSegment` builds `[first, published_at, size]` ranks"
+where = "bitmagnet-rs/crates/bitmagnet-search/src/best.rs::Best"
+watched = ["planted/path-order.toml: only the first file is searched", "planted/path-order.toml: the newest of the equal ones does not come first"]
 [guarantee.only_in]
 '\bTopDocs\b' = []
 
