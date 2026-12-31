@@ -1,8 +1,6 @@
 % Every outbound DHT query goes through DhtRuntimeClient::admit and its rate limiter.
 %
-% DhtClient is sealed inside dht_runtime.rs, where DhtAdmittedQuery requires a one-shot
-% DhtOutboundTurn issued exclusively by rate_limit.rs after waiting for a turn.
-door("bitmagnet_dht::dht_client::DhtClient", "crates/bitmagnet-dht/src/dht_runtime.rs").
-door("bitmagnet_dht::query_send::register_and_send_query", "crates/bitmagnet-dht/src/dht_client.rs").
+% DhtOutboundTurn is issued exclusively by rate_limit.rs and consumed only inside dht_runtime.rs
+% (while dht-addresses.dl confines DhtClient to dht_runtime.rs and register_and_send_query to dht_client.rs).
 door("bitmagnet_dht::rate_limit::DhtOutboundTurn", "crates/bitmagnet-dht/src/dht_runtime.rs").
 names(From, To, File, Line), door(To, _), !door(To, File), !at_home(To, File)
