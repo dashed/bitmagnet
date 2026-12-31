@@ -9,14 +9,15 @@ use tokio::task::{JoinError, JoinHandle};
 use crate::outbound::QueryWayOut;
 use crate::{
     assert_dht_channel_capacity, dht_discovery_channel, CryptoTransactionIdIssuer, DhtAddressBusy,
-    DhtClient, DhtClientError, DhtConcurrentSupervisor, DhtConcurrentSupervisorExit,
-    DhtDiscoveryReceiver, DhtDiscoveryStatsHandle, DhtDispatcher, DhtInboundRateLimiter,
-    DhtInboundStats, DhtOutboundRateLimiter, DhtRateLimitWaitError, DhtResponder,
-    DhtRuntimeHealthHandle, FindNodeResult, GetPeersResult, GetPeersScrapeResult, Id20, KTable,
-    NotAsked, NotPublic, PingResult, Reach, ReceiveDispatchError, SampleInfoHashesResult,
-    TokioIpv4UdpError, TokioIpv4UdpTransport, TokioIpv4UdpWeakSendError, TokioIpv4UdpWeakSender,
-    TransactionRegistry,
+    DhtClientError, DhtConcurrentSupervisor, DhtConcurrentSupervisorExit, DhtDiscoveryReceiver,
+    DhtDiscoveryStatsHandle, DhtDispatcher, DhtInboundRateLimiter, DhtInboundStats,
+    DhtOutboundRateLimiter, DhtRateLimitWaitError, DhtResponder, DhtRuntimeHealthHandle,
+    FindNodeResult, GetPeersResult, GetPeersScrapeResult, Id20, KTable, NotAsked, NotPublic,
+    PingResult, Reach, ReceiveDispatchError, SampleInfoHashesResult, TokioIpv4UdpError,
+    TokioIpv4UdpTransport, TokioIpv4UdpWeakSendError, TransactionRegistry,
 };
+
+pub use admitted::DhtAdmittedQuery;
 
 const CLIENT_SUFFIX: &[u8; 8] = b"-BM0001-";
 const MAX_INFLIGHT_QUERIES: NonZeroUsize = NonZeroUsize::new(64).unwrap();
@@ -199,10 +200,8 @@ impl<T, E> DhtQuestionOutcome for Result<T, E> {
 /// cancels whichever admission reservation or query registration it then owns.
 #[derive(Clone)]
 pub struct DhtRuntimeClient {
-    client: DhtClient<CryptoTransactionIdIssuer>,
-    way_out: QueryWayOut,
+    gate: admitted::QueryGate,
     outbound_rate_limiter: DhtOutboundRateLimiter,
-    health: DhtRuntimeHealthHandle,
 }
 
 impl DhtRuntimeClient {
@@ -213,10 +212,8 @@ impl DhtRuntimeClient {
         way_out: QueryWayOut,
     ) -> Self {
         Self {
-            client: DhtClient::new(local_id, registry, query_timeout),
-            way_out,
+            gate: admitted::QueryGate::new(local_id, registry, query_timeout, way_out),
             outbound_rate_limiter: DhtOutboundRateLimiter::new(),
-            health: DhtRuntimeHealthHandle::new(),
         }
     }
 
@@ -224,19 +221,19 @@ impl DhtRuntimeClient {
     /// remains live. The value itself is not a liveness check.
     #[must_use]
     pub const fn local_addr(&self) -> SocketAddrV4 {
-        self.way_out.local_addr()
+        self.gate.local_addr()
     }
 
     /// Clone sender-free outbound query health observations.
     #[must_use]
     pub fn health(&self) -> DhtRuntimeHealthHandle {
-        self.health.clone()
+        self.gate.health()
     }
 
     /// Whom this client and its clones did not ask. It does not keep the socket open.
     #[must_use]
     pub fn not_asked(&self) -> NotAsked {
-        NotAsked::new(&self.outbound_rate_limiter, self.way_out.door())
+        NotAsked::new(&self.outbound_rate_limiter, self.gate.door())
     }
 
     /// Wait until one more query to `remote` may go out. This is for a caller that has to
@@ -244,8 +241,8 @@ impl DhtRuntimeClient {
     ///
     /// Dropping the wait cancels its reservation.
     pub async fn admit(&self, remote: SocketAddr) -> Result<DhtAdmittedQuery, DhtAddressBusy> {
-        self.outbound_rate_limiter.wait(remote).await?;
-        Ok(self.admitted(remote))
+        let turn = self.outbound_rate_limiter.wait_turn(remote).await?;
+        Ok(self.gate.admit(turn))
     }
 
     async fn admit_with<F>(
@@ -258,15 +255,10 @@ impl DhtRuntimeClient {
         F: Future<Output = ()>,
     {
         let limiter = &self.outbound_rate_limiter;
-        limiter.wait_with(remote, deadline, cancellation).await?;
-        Ok(self.admitted(remote))
-    }
-
-    fn admitted(&self, remote: SocketAddr) -> DhtAdmittedQuery {
-        DhtAdmittedQuery {
-            client: self.clone(),
-            remote,
-        }
+        let turn = limiter
+            .wait_turn_with(remote, deadline, cancellation)
+            .await?;
+        Ok(self.gate.admit(turn))
     }
 
     async fn ask<T, F>(
@@ -395,86 +387,151 @@ impl DhtRuntimeClient {
     }
 }
 
-/// One query that may go out now. Whichever it is, it uses this up.
-#[must_use = "the rate limiter has counted this query"]
-pub struct DhtAdmittedQuery {
-    client: DhtRuntimeClient,
-    remote: SocketAddr,
-}
+/// Sealed access to the underlying `DhtClient`: a query can leave only with a
+/// one-shot `DhtOutboundTurn` issued by `DhtOutboundRateLimiter`.
+mod admitted {
+    use std::net::{SocketAddr, SocketAddrV4};
+    use std::time::Duration;
 
-impl DhtAdmittedQuery {
-    /// Send and await one typed `ping` query.
-    pub async fn ping(self) -> Result<PingResult, DhtRuntimeControlledQueryError> {
-        let (client, mut sender, remote) = self.way_out()?;
-        let result = client.ping(&mut sender, remote).await;
-        self.done(result)
+    use super::{
+        go_server_query_was_successful, DhtRuntimeClientError, DhtRuntimeControlledQueryError,
+    };
+    use crate::outbound::QueryWayOut;
+    use crate::rate_limit::DhtOutboundTurn;
+    use crate::{
+        CryptoTransactionIdIssuer, DhtClient, DhtRuntimeHealthHandle, Door, FindNodeResult,
+        GetPeersResult, GetPeersScrapeResult, Id20, NotPublic, PingResult, SampleInfoHashesResult,
+        TokioIpv4UdpWeakSender, TransactionRegistry,
+    };
+
+    #[derive(Clone)]
+    pub(super) struct QueryGate {
+        client: DhtClient<CryptoTransactionIdIssuer>,
+        way_out: QueryWayOut,
+        health: DhtRuntimeHealthHandle,
     }
 
-    /// Send and await one typed `find_node` query.
-    pub async fn find_node(
-        self,
-        target: Id20,
-    ) -> Result<FindNodeResult, DhtRuntimeControlledQueryError> {
-        let (client, mut sender, remote) = self.way_out()?;
-        let result = client.find_node(&mut sender, remote, target).await;
-        self.done(result)
+    impl QueryGate {
+        pub(super) fn new(
+            local_id: Id20,
+            registry: &TransactionRegistry<CryptoTransactionIdIssuer>,
+            query_timeout: Duration,
+            way_out: QueryWayOut,
+        ) -> Self {
+            Self {
+                client: DhtClient::new(local_id, registry, query_timeout),
+                way_out,
+                health: DhtRuntimeHealthHandle::new(),
+            }
+        }
+
+        pub(super) const fn local_addr(&self) -> SocketAddrV4 {
+            self.way_out.local_addr()
+        }
+
+        pub(super) fn health(&self) -> DhtRuntimeHealthHandle {
+            self.health.clone()
+        }
+
+        pub(super) fn door(&self) -> &Door {
+            self.way_out.door()
+        }
+
+        #[cfg(test)]
+        pub(super) fn clone_way_out(&self) -> QueryWayOut {
+            self.way_out.clone()
+        }
+
+        /// Pair one granted rate-limiter turn with this client's sealed sender.
+        pub(super) fn admit(&self, turn: DhtOutboundTurn) -> DhtAdmittedQuery {
+            DhtAdmittedQuery {
+                gate: self.clone(),
+                turn,
+            }
+        }
     }
 
-    /// Send and await one typed `get_peers` query.
-    pub async fn get_peers(
-        self,
-        info_hash: Id20,
-    ) -> Result<GetPeersResult, DhtRuntimeControlledQueryError> {
-        let (client, mut sender, remote) = self.way_out()?;
-        let result = client.get_peers(&mut sender, remote, info_hash).await;
-        self.done(result)
+    /// One query that may go out now. Whichever it is, it uses this up.
+    #[must_use = "the rate limiter has counted this query"]
+    pub struct DhtAdmittedQuery {
+        gate: QueryGate,
+        turn: DhtOutboundTurn,
     }
 
-    /// Send and await one typed BEP-33 scrape query.
-    pub async fn get_peers_scrape(
-        self,
-        info_hash: Id20,
-    ) -> Result<GetPeersScrapeResult, DhtRuntimeControlledQueryError> {
-        let (client, mut sender, remote) = self.way_out()?;
-        let result = client
-            .get_peers_scrape(&mut sender, remote, info_hash)
-            .await;
-        self.done(result)
-    }
+    impl DhtAdmittedQuery {
+        /// Send and await one typed `ping` query.
+        pub async fn ping(self) -> Result<PingResult, DhtRuntimeControlledQueryError> {
+            let (client, mut sender, remote) = self.way_out()?;
+            let result = client.ping(&mut sender, remote).await;
+            self.done(result)
+        }
 
-    /// Send and await one typed BEP-51 query.
-    pub async fn sample_infohashes(
-        self,
-        target: Id20,
-    ) -> Result<SampleInfoHashesResult, DhtRuntimeControlledQueryError> {
-        let (client, mut sender, remote) = self.way_out()?;
-        let result = client.sample_infohashes(&mut sender, remote, target).await;
-        self.done(result)
-    }
+        /// Send and await one typed `find_node` query.
+        pub async fn find_node(
+            self,
+            target: Id20,
+        ) -> Result<FindNodeResult, DhtRuntimeControlledQueryError> {
+            let (client, mut sender, remote) = self.way_out()?;
+            let result = client.find_node(&mut sender, remote, target).await;
+            self.done(result)
+        }
 
-    /// Every query leaves through here, so none goes to an address that isn't public.
-    fn way_out(
-        &self,
-    ) -> Result<
-        (
-            &DhtClient<CryptoTransactionIdIssuer>,
-            TokioIpv4UdpWeakSender,
-            SocketAddr,
-        ),
-        NotPublic,
-    > {
-        let (sender, remote) = self.client.way_out.to(self.remote)?;
-        Ok((&self.client.client, sender, remote))
-    }
+        /// Send and await one typed `get_peers` query.
+        pub async fn get_peers(
+            self,
+            info_hash: Id20,
+        ) -> Result<GetPeersResult, DhtRuntimeControlledQueryError> {
+            let (client, mut sender, remote) = self.way_out()?;
+            let result = client.get_peers(&mut sender, remote, info_hash).await;
+            self.done(result)
+        }
 
-    fn done<T>(
-        &self,
-        result: Result<T, DhtRuntimeClientError>,
-    ) -> Result<T, DhtRuntimeControlledQueryError> {
-        self.client
-            .health
-            .record_query_completion(go_server_query_was_successful(&result));
-        result.map_err(DhtRuntimeControlledQueryError::Query)
+        /// Send and await one typed BEP-33 scrape query.
+        pub async fn get_peers_scrape(
+            self,
+            info_hash: Id20,
+        ) -> Result<GetPeersScrapeResult, DhtRuntimeControlledQueryError> {
+            let (client, mut sender, remote) = self.way_out()?;
+            let result = client
+                .get_peers_scrape(&mut sender, remote, info_hash)
+                .await;
+            self.done(result)
+        }
+
+        /// Send and await one typed BEP-51 query.
+        pub async fn sample_infohashes(
+            self,
+            target: Id20,
+        ) -> Result<SampleInfoHashesResult, DhtRuntimeControlledQueryError> {
+            let (client, mut sender, remote) = self.way_out()?;
+            let result = client.sample_infohashes(&mut sender, remote, target).await;
+            self.done(result)
+        }
+
+        /// Every query leaves through here, so none goes to an address that isn't public.
+        fn way_out(
+            &self,
+        ) -> Result<
+            (
+                &DhtClient<CryptoTransactionIdIssuer>,
+                TokioIpv4UdpWeakSender,
+                SocketAddr,
+            ),
+            NotPublic,
+        > {
+            let (sender, remote) = self.gate.way_out.to(self.turn.addr())?;
+            Ok((&self.gate.client, sender, remote))
+        }
+
+        fn done<T>(
+            &self,
+            result: Result<T, DhtRuntimeClientError>,
+        ) -> Result<T, DhtRuntimeControlledQueryError> {
+            self.gate
+                .health
+                .record_query_completion(go_server_query_was_successful(&result));
+            result.map_err(DhtRuntimeControlledQueryError::Query)
+        }
     }
 }
 
@@ -723,7 +780,7 @@ impl DhtRuntime {
 
 impl Drop for DhtRuntime {
     fn drop(&mut self) {
-        self.client.health.mark_stopped();
+        self.client.health().mark_stopped();
         self.registry.close();
         let _ = self.shutdown_tx.send(true);
         if let Some(task) = self.task.take() {
@@ -885,7 +942,7 @@ mod tests {
     async fn controlled_admission_precedes_closed_registry_and_query_errors_remain_nested() {
         let (closed_client, closed_registry, remote) = stopped_runtime_client().await;
         closed_registry.close();
-        closed_client.health.mark_started();
+        closed_client.health().mark_started();
         let health = closed_client.health();
 
         assert!(matches!(
@@ -942,7 +999,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_query_to_a_busy_address_is_not_sent() {
         let (client, registry, remote) = stopped_runtime_client().await;
-        client.health.mark_started();
+        client.health().mark_started();
         let mut waits = tokio::task::JoinSet::new();
         for _ in 0..24 {
             let client = client.clone();
@@ -1019,7 +1076,7 @@ mod tests {
             Duration::from_secs(60),
             QueryWayOut::new(sender.downgrade(), Reach::Anybody),
         );
-        client.health.mark_started();
+        client.health().mark_started();
         let health = client.health();
         let blackhole = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let remote = blackhole.local_addr().unwrap();
@@ -1065,9 +1122,9 @@ mod tests {
             local_id,
             &runtime.registry,
             Duration::from_secs(1),
-            client.way_out.clone(),
+            client.gate.clone_way_out(),
         );
-        second_client.health.mark_started();
+        second_client.health().mark_started();
         let second_health = second_client.health();
 
         assert_eq!(

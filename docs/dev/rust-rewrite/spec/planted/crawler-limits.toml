@@ -128,10 +128,20 @@ caught_by = [
 name = "a query whose turn is refused is sent"
 file = "crates/bitmagnet-dht/src/dht_runtime.rs"
 edits = [
-  { old = "self.outbound_rate_limiter.wait(remote).await?;", new = "let _ = self.outbound_rate_limiter.wait(remote).await;" },
+  { old = "let turn = self.outbound_rate_limiter.wait_turn(remote).await?;", new = "let _ = self.outbound_rate_limiter.wait_turn(remote).await;" },
 ]
 caught_by = [
-  { program = "dht", test = "dht_runtime::tests::a_query_to_a_busy_address_is_not_sent", message = "assertion failed: matches!(client.ping(remote).await, DhtAsked::NotSent)" },
+  { program = "dht", refused = "cannot find value `turn` in this scope" },
+]
+
+[[bugs]]
+name = "a turn is forged without asking the limiter"
+file = "crates/bitmagnet-dht/src/dht_runtime.rs"
+edits = [
+  { old = "let turn = self.outbound_rate_limiter.wait_turn(remote).await?;", new = "let turn = crate::rate_limit::DhtOutboundTurn { addr: remote };" },
+]
+caught_by = [
+  { program = "dht", refused = "cannot construct `DhtOutboundTurn` with struct literal syntax due to private fields" },
 ]
 
 [[bugs]]
