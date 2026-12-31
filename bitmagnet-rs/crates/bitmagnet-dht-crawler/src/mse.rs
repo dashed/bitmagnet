@@ -266,10 +266,7 @@ where
     let req1 = sha1_parts(&[b"req1", &shared_secret]);
     let req2 = sha1_parts(&[b"req2", &info_hash]);
     let req3 = sha1_parts(&[b"req3", &shared_secret]);
-    let mut req2_xor_req3 = [0_u8; 20];
-    for i in 0..20 {
-        req2_xor_req3[i] = req2[i] ^ req3[i];
-    }
+    let req2_xor_req3: [u8; 20] = std::array::from_fn(|i| req2[i] ^ req3[i]);
 
     let pad_c_len = random_pad_len()?;
     let encrypted_len = VC_LEN + 4 + 2 + pad_c_len + 2 + initial_payload.len();
@@ -496,8 +493,8 @@ const R2_MOD_P: U768 = U768([
 
 impl Ord for U768 {
     fn cmp(&self, other: &Self) -> Ordering {
-        for i in (0..12).rev() {
-            match self.0[i].cmp(&other.0[i]) {
+        for (&lhs, &rhs) in self.0.iter().zip(&other.0).rev() {
+            match lhs.cmp(&rhs) {
                 Ordering::Equal => continue,
                 ord => return ord,
             }
@@ -536,10 +533,10 @@ impl U768 {
 
     fn sub_assign_wrapping(&mut self, rhs: &Self) {
         let mut borrow = false;
-        for i in 0..12 {
-            let (diff, b1) = self.0[i].overflowing_sub(rhs.0[i]);
+        for (lhs, &rhs_limb) in self.0.iter_mut().zip(&rhs.0) {
+            let (diff, b1) = lhs.overflowing_sub(rhs_limb);
             let (diff, b2) = diff.overflowing_sub(u64::from(borrow));
-            self.0[i] = diff;
+            *lhs = diff;
             borrow = b1 || b2;
         }
     }
@@ -549,9 +546,9 @@ impl U768 {
         let mut t = [0_u64; 14];
         for &bi in &b.0 {
             let mut carry: u128 = 0;
-            for j in 0..12 {
-                let prod = u128::from(a.0[j]) * u128::from(bi) + u128::from(t[j]) + carry;
-                t[j] = prod as u64;
+            for (slot, &aj) in t.iter_mut().zip(&a.0) {
+                let prod = u128::from(aj) * u128::from(bi) + u128::from(*slot) + carry;
+                *slot = prod as u64;
                 carry = prod >> 64;
             }
             let sum = u128::from(t[12]) + carry;
@@ -641,12 +638,8 @@ pub(crate) mod test_support {
         stream.read_exact(&mut xored).await.map_err(MseError::Io)?;
         let req2 = sha1_parts(&[b"req2", &info_hash]);
         let req3 = sha1_parts(&[b"req3", &shared_secret]);
-        for i in 0..20 {
-            assert_eq!(
-                xored[i],
-                req2[i] ^ req3[i],
-                "info_hash mismatch in MSE step 3"
-            );
+        for (&got, (&r2, &r3)) in xored.iter().zip(req2.iter().zip(&req3)) {
+            assert_eq!(got, r2 ^ r3, "info_hash mismatch in MSE step 3");
         }
 
         let mut dec = Rc4::new(&sha1_parts(&[b"keyA", &shared_secret, &info_hash]));
@@ -753,8 +746,8 @@ mod tests {
         assert_eq!(P.0[0].wrapping_mul(P_INV), u64::MAX);
         // R_MOD_P = 2^768 - P, so P + R_MOD_P == 0 mod 2^768.
         let mut carry = false;
-        for i in 0..12 {
-            let (s1, c1) = P.0[i].overflowing_add(R_MOD_P.0[i]);
+        for (&p_limb, &r_limb) in P.0.iter().zip(&R_MOD_P.0) {
+            let (s1, c1) = p_limb.overflowing_add(r_limb);
             let (s2, c2) = s1.overflowing_add(u64::from(carry));
             assert_eq!(s2, 0);
             carry = c1 || c2;
