@@ -614,13 +614,15 @@ promise = "Requests that wait for a busy address leave the places of the workers
 owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/rate_limit.rs"]
 spec = ["docs/dev/rust-rewrite/spec/dht_busy_address.spock"]
 programs = ["bitmagnet-dht-crawler-app"]
-levels = [1, 2]
-evidence = ["model dht_busy_address::*"]
-bounds = "7 places, 2 busy addresses, and one tick for each request. The limit is for each address."
-state = "The longest wait belongs to the limiter, so no caller can leave it out."
-missing = "The model doesn't drive the Rust requester."
-change = "None yet."
-technique = "Drive the requester with the model."
+levels = [1, 2, 3]
+evidence = ["model dht_busy_address::*", "driver dht_busy_address::*"]
+planted = ["planted/dht-busy-address.toml"]
+controls = "Planted bugs in `DhtOutboundRateLimiter::reserve` (ignoring `longest_wait`, refusing too early) are in `planted/dht-busy-address.toml`, plus intentional driver controls `bug_real_dht_busy_address_waits_without_limit` and `bug_real_dht_busy_address_refuses_everybody` in `dht_busy_address.spock`."
+bounds = "7 places, 2 busy addresses, `LONGEST = 2` (1 turn/s under a paused Tokio clock), driven for 200 seeds of 40 steps against `DhtOutboundRateLimiter`."
+state = "The longest wait belongs to the limiter, so no caller can leave it out, and `dht_busy_address.spock` drives the real `DhtOutboundRateLimiter` under a paused Tokio clock."
+missing = "Nothing for level 3. Full crawler concurrency integration with peer-wire workers stays tested separately in `crawler-limits`."
+change = "Done: added Spock stdio driver (`rate_limit/drive.rs`, `drive-dht-busy-address.sh`) driving `DhtOutboundRateLimiter` against `dht_busy_address.spock`, with positive runs and negative controls."
+technique = "Drive the real `DhtOutboundRateLimiter` with `spock test`."
 accept = "It runs in CI, and a limiter without a longest wait is refused."
 priority = "P2"
 target = 3
@@ -798,18 +800,34 @@ promise = "The stages never wait for each other in a circle, and a node on its w
 owner = ["bitmagnet-rs/crates/bitmagnet-dht/src/queue.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage/books.rs"]
 spec = ["docs/dev/rust-rewrite/spec/crawler_stages.spock", "bitmagnet-lean/Bitmagnet/Crawler/Queues.lean"]
 programs = ["bitmagnet-dht-crawler-app"]
-levels = [1, 2, 3, 4]
-state = "Lean proves that forward paths rise and a cycle of active declared edges needs a tested return. The test passes the compiled lists and the positions of the workers that returned an ordered prefix, charged the suffix at the deadline and sent one result forward. The model and the driver exercise forwarding and timed returns with room for one or two hashes."
-evidence = ["model crawler_stages::*", "driver crawler_stages::*", "generated crawler_histories", "generated crawler_histories::*", "theorem Bitmagnet.Crawler.Queues.*", "test bitmagnet_dht_crawler::stage::tests::forward_queue_histories_have_no_circle"]
+levels = [1, 2, 3, 4, 5]
+state = "Lean proves for arbitrary finite paths that forward paths rise and any cycle of active declared edges needs a tested return. Kani proves directly over `queue.rs` that `all_forward` rules out cycles for arbitrary edge tables, that the compiled `QUEUES` and `WAYS_BACK` tables are acyclic in forward edges, reach `PersistSource` in bounded hops, and require a `WAYS_BACK` edge on any closed walk, and that `classify_way_back_delivery` maps every reachable channel outcome (`Queued` / `Closed`). The stage loop and timed returns are exercised by Spock drivers, generated histories, and paused-clock tests."
+evidence = ["model crawler_stages::*", "driver crawler_stages::*", "generated crawler_histories", "generated crawler_histories::*", "theorem Bitmagnet.Crawler.Queues.*", "test bitmagnet_dht_crawler::stage::tests::forward_queue_histories_have_no_circle", "harness bitmagnet_dht::queue::proofs::*"]
+planted = ["kani_controls.py"]
 by_construction = "The compiler checks that every declared queue leads to a higher rank. The sampler uses the route into Triage. A stage holds a `NextQueue` for each forward route. After the work returns, the stage loop lends one `Handoff` per result. Sending consumes it and produces a `Handed` outcome. Returning nodes have their own deadline."
-bounds = "Any finite path in a subset of the declared edges. The paused-clock checks use one four-node answer per worker with room for one node, then one slot freed at 750 ms. Lean does not prove the worker, timing, scheduling, other waits such as locks or the channels inside maintenance."
+bounds = "Lean covers any finite path in a subset of the declared edges. Kani covers arbitrary 4-edge tables up to 7 hops, all compiled `QUEUES`/`WAYS_BACK` walks up to 7 hops, and all reachable way-back delivery outcomes. The paused-clock checks use one four-node answer per worker with room for one node, then one slot freed at 750 ms. Neither Lean nor Kani proves Tokio's timer, scheduling, locks, or maintenance channels."
 missing = "Clippy flags sends outside the sampler and the stage handoff. A sender kept alive without sending can still delay closure. Expiry needs a running clock and a poll of the waiting task."
-change = "Done: one type for all queues between the stages."
-technique = "Lean induction on paths, instantiated from QUEUES, WAYS_BACK, Position::rank and observations from get-peers and scrape."
+change = "Done: one type for all queues between the stages, with Lean path theorems and Kani proofs over `queue.rs`."
+technique = "Lean induction on paths plus Kani over `queue.rs`'s `all_forward`, `QUEUES`/`WAYS_BACK` graph checks, and way-back delivery classification."
 accept = "A queue that leads backwards does not compile, and no stage has a channel of its own."
 priority = "P1"
 target = 5
 needs = ["crawler-stages", "[#239](https://github.com/dashed/bitmagnet/issues/239)"]
+[guarantee.states]
+"harness bitmagnet_dht::queue::proofs::forward_graph_check_rules_out_every_cycle" = "Any edge table passing `all_forward` strictly raises `Position::rank` on every walk and cannot form a forward cycle"
+"harness bitmagnet_dht::queue::proofs::declared_queues_are_acyclic_and_every_cycle_uses_a_way_back" = "The compiled `QUEUES` and `WAYS_BACK` tables have distinct ranks, reach `PersistSource` from every position, and force any closed walk through a timed `WAYS_BACK` edge"
+"harness bitmagnet_dht::queue::proofs::way_back_delivery_maps_every_reachable_outcome" = "`classify_way_back_delivery` maps every reachable reserved-slot delivery to `Queued` or `Closed` without confusing channel closure with queuing or timeout"
+[guarantee.unproven]
+"bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs" = "Tokio async stage loop that lends `Handoff` values and drives `NextQueue` sends; covered at L3 by `driver crawler_stages::*`, `generated crawler_histories`, `test bitmagnet_dht_crawler::stage::tests::forward_queue_histories_have_no_circle`, `rule crawler-queues`, and `planted/crawler-stages.toml`"
+"bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage/books.rs" = "Mutex/clock wrapper around the Lean-proven `bitmagnet-stage-ledger`; covered at L3 by `driver crawler_stages::*`, `crawler-stages` L5 proofs, and `planted/crawler-stages.toml`"
+[[guarantee.assumes]]
+what = "`WayBack::offer` enforces the caller's deadline with biased `tokio::select!` before delegating to `classify_way_back_delivery`"
+where = "bitmagnet-rs/crates/bitmagnet-dht/src/queue.rs::WayBack"
+watched = ["planted/crawler-stages.toml: a way back waits longer than it may", "planted/crawler-stages.toml: a node goes back although its time is over"]
+[[guarantee.assumes]]
+what = "Stages forward results only along declared `NextQueue` routes and never treat a refused handoff as handed on"
+where = "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs::Handoff"
+watched = ["planted/crawler-stages.toml: the results are handed on after the task has ended", "planted/crawler-stages.toml: what the next stage refuses counts as handed on"]
 [guarantee.only_in]
 '\bmpsc::channel\(' = ["bitmagnet-dht/src/queue.rs", "bitmagnet-dht/src/dht_discovery.rs", "bitmagnet-dht/src/dht_discovered_node_scheduler.rs", "bitmagnet-dht/src/dht_concurrent_supervisor.rs", "bitmagnet-filesearch/src/engine/duck.rs", "bitmagnet-importer/src/main.rs", "bitmagnet-api/src/import.rs"]
 '\bHandedOn::Refused\b' = ["bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-stage-ledger/src/lib.rs"]
@@ -1061,28 +1079,50 @@ watched = ["planted/crawler-stages.toml: the loop hears again that its time is u
 
 [[guarantee]]
 id = "crawler-stop"
+rules = ["crawler-stop", "crawler-stages", "stage-books"]
 part = "DHT crawler"
 promise = "A stop ends the crawler in time, from outside or inside, also with a silent database, and says what it cut off"
 owner = ["bitmagnet-rs/crates/bitmagnet-dht-crawler/src/pipeline_supervisor.rs", "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs", "bitmagnet-rs/crates/bitmagnet-stage-ledger/src/lib.rs"]
 spec = ["docs/dev/rust-rewrite/spec/crawler_stages.spock", "docs/dev/rust-rewrite/spec/stage_ledger.spock", "docs/dev/rust-rewrite/spec/crawler_drain/Drain.tla", "docs/dev/rust-rewrite/spec/crawler_lifecycle/Lifecycle.tla"]
 programs = ["bitmagnet-dht-crawler-app"]
-levels = [1, 2, 3]
-state = "The supervisor starts one clock whether the first trigger comes from outside, the runtime, maintenance or a downstream child. It is the clock of the program, which also hears the second signal. A stage on the module ends in one place, and the books refuse a hash or a batch after that, whatever its loop does."
-evidence = ["model crawler_stages::*", "driver crawler_stages::*", "generated crawler_histories", "generated crawler_histories::*", "inductive stage_ledger::*", "driver stage_ledger::*", "chart crawler_drain/*", "chart crawler_lifecycle/*", "generated crawler_drain", "generated crawler_lifecycle"]
+levels = [1, 2, 3, 4, 5]
+state = "The supervisor starts one clock whether the first trigger comes from outside, the runtime, maintenance or a downstream child. It is the clock of the program, which also hears the second signal (`stop-times` proves that the parts of a stop add up to the limit, and `crawler-order` proves the supervisor starts the clock once and stops stages when time is up). A stage on `stage.rs` accepts only a `StageStop` minted by the supervisor's `SupervisorStop`, ends in one place, and `bitmagnet-stage-ledger` proves that nothing starts after close and the loop terminates once senders and tasks finish."
+evidence = ["model crawler_stages::*", "driver crawler_stages::*", "generated crawler_histories", "generated crawler_histories::*", "inductive stage_ledger::*", "driver stage_ledger::*", "chart crawler_drain/*", "chart crawler_lifecycle/*", "generated crawler_drain", "generated crawler_lifecycle", "proof bitmagnet_stage_ledger.*", "harness bitmagnet_dht_crawler::pipeline_supervisor::exit_proofs::*"]
+planted = ["planted/stage-ledger.toml", "kani_controls.py"]
 runs = { "generated crawler_drain" = "DhtCrawlerUnsaved", "generated crawler_lifecycle" = "DhtCrawlerUnsaved" }
-bypasses = "A stage takes any future for its stop, also one that never ends."
-bounds = "One stop for each run, with a paused clock. In 96 serial histories a stop can arrive before readiness or at any step among four hashes. Another 96 offer eight hashes in pairs and stop with two items at each writer. One more torrent queues and a scrape waits to return a node before it can queue its result. A free slot, the return deadline or shutdown lets it proceed. The drivers deliver a deadline if replies stop. Both use external, runtime and maintenance triggers and read `check_exit` with in-memory answers. That nothing starts once a stage is closed holds for every size. That a closed stage ends is checked for two batches."
-missing = "For level 4, a value for the stop that only the supervisor's clock makes. The proof of `Ledger::next` in `stage-loop` assumes the loop follows its decisions. How each stage hears this clock and reports its last items is checked on bounded runs."
-change = "All stages ask `Ledger::next` through the same module. Restrict the stop value that module accepts."
-technique = "Types, as in crawler-stages. Aeneas and Lean for `Ledger::next`. Kani for how the time of a stop is shared out, see [#205](https://github.com/dashed/bitmagnet/pull/205). That a task ends when it is dropped, and that the clock is heard, is up to Tokio and stays at level 3."
+by_construction = "`stage::run` and all six stage workers take `StageStop`, a private-field type that in production only `pipeline_supervisor::SupervisorStop::stage` creates from the supervisor's single stop clock (enforced by `.semguard/rules/crawler-stop.dl`). `test_stage_stop` is forbidden in every production file."
+controls = "Aeneas + Lean controls for `bitmagnet-stage-ledger` are in `planted/stage-ledger.toml`; Kani controls for `pipeline_supervisor::exit_proofs` are in `kani_controls.py`; compile-time refusal controls for `StageStop` are in `planted/crawler-stop.toml`; `.semguard/rules/crawler-stop.dl` plants bypasses for `SupervisorStop` and `test_stage_stop`; runtime loop assumptions are watched by `planted/crawler-stages.toml`."
+bounds = "None for `bitmagnet-stage-ledger` (up to `u64::MAX` calls) or `check_exit` (all `u64` counts). One stop for each run, with a paused clock, in the Tokio drivers: 96 serial histories and 96 paired histories with two items at each writer, using external, runtime and maintenance triggers and in-memory answers."
+missing = "Nothing for level 4 (`StageStop` / `SupervisorStop` + `crawler-stop.dl`) or level 5 on `bitmagnet-stage-ledger` and `check_exit`. Outside the proofs: the async Tokio select/join wiring in `stage.rs` and `pipeline_supervisor.rs` (checked at level 3 by `driver crawler_stages::*`, `generated crawler_drain`, `generated crawler_lifecycle`, and `planted/crawler-stages.toml`, with `stage.rs` listed under `unproven` and `assumes`)."
+change = "Done: `stage::run` and all six stage workers now take `StageStop`, constructed in production only by `pipeline_supervisor::SupervisorStop` (gated by `.semguard/rules/crawler-stop.dl`), and the Lean stage-ledger theorems plus Kani exit proof cover termination and cutoff reporting."
+technique = "Types (`StageStop` / `SupervisorStop`) + Semguard (`crawler-stop.dl`) for L4. Aeneas and Lean for `Ledger::next` (`stage-loop`). Kani for `check_exit` (`crawler-exit`), `Course` (`crawler-order`), and stop time budgets (`stop-times`, [#205](https://github.com/dashed/bitmagnet/pull/205)). That a task ends when dropped and that Tokio wakes on the clock stay at level 3."
 accept = "A stage can't be started without the stop and its clock. A theorem for every history: once a stage is closed nothing starts, and its loop ends when nobody can send any more and each batch at work has ended or was dropped. A proof for every limit that the parts of a stop add up to it."
 priority = "P1"
-needs = ["crawler-stages", "crawler-order"]
+needs = ["crawler-stages", "crawler-order", "stop-times"]
 target = 5
 [guarantee.only_in]
 # A sender that keeps its place in a queue holds up a stage that ends. No input of a stage gives one out: these
 # are the routes of the maintenance, and the way back to it.
 'OwnedPermit|mpsc::Permit' = ["bitmagnet-dht/src/dht_discovered_node_scheduler.rs", "bitmagnet-dht/src/dht_discovery.rs"]
+[guarantee.unproven]
+"bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs" = "Awaits `StageStop` and Tokio task/queue events and relays each step to `Ledger::next`; covered at level 3 by `driver crawler_stages::*`, `generated crawler_histories*`, and `planted/crawler-stages.toml`, with explicit assumptions below."
+[[guarantee.assumes]]
+where = "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs::run"
+what = "The loop polls `StageStop` only while the ledger's deadline guard is enabled, reports `time_is_up` when ready, and carries out the action returned by `Ledger::next`"
+watched = ["driver crawler_stages::real_crawler", "rule crawler-stop", "rule crawler-stages", "planted/crawler-stages.toml: the loop hears again that its time is up", "planted/crawler-stages.toml: a stage ends as soon as its queue is empty"]
+[[guarantee.assumes]]
+where = "bitmagnet-rs/crates/bitmagnet-dht-crawler/src/stage.rs::see_through"
+what = "A task reports completion only after its batch is returned to `Books`, and Tokio drops aborted tasks before reporting them finished"
+watched = ["planted/crawler-stages.toml: the loop hears of the end of a task that is still going away"]
+[guarantee.states]
+"proof bitmagnet_stage_ledger.nothing_starts_after_the_end" = "After its end the stage takes nothing and starts nothing"
+"proof bitmagnet_stage_ledger.it_ends" = "For the hashes that it took, the stage loop needs a bounded number of turns, whatever the tasks do"
+"proof bitmagnet_stage_ledger.it_stops_soon" = "After the loop hears of a timeout or a task panic, no batch starts, and termination takes at most one turn per outstanding task and remaining queued item plus three"
+"proof bitmagnet_stage_ledger.it_hears_its_deadline_at_most_once" = "The deadline is enabled until first heard, and no allowed history contains two notifications"
+"proof bitmagnet_stage_ledger.it_says_how_it_ended" = "It says truly whether it is done, its time was up or a task has panicked"
+"proof bitmagnet_stage_ledger.nothing_is_left_at_the_end" = "At the end no batch is at work, all places are free, and each hash and each result is in one counter"
+"proof bitmagnet_stage_ledger.there_is_a_way_to_the_end" = "There is a way to the end from everywhere, without a new hash"
+"harness bitmagnet_dht_crawler::pipeline_supervisor::exit_proofs::a_clean_exit_requires_a_complete_drain" = "A clean external stop succeeds exactly when the four shutdown counts are zero; failure retains both abandoned write counts and both dropped totals capped at u64::MAX"
 
 [[guarantee]]
 id = "crawler-limits"
@@ -2191,20 +2231,34 @@ promise = "Transactions that are written with `Write` never wait for each other 
 owner = ["bitmagnet-rs/crates/bitmagnet-db/src/write.rs", "bitmagnet-rs/crates/bitmagnet-lock-order/src/lib.rs"]
 spec = ["docs/dev/rust-rewrite/spec/lock_order.spock", "docs/dev/rust-rewrite/spec/deletion_locks.spock", "bitmagnet-proofs/LockOrder/Spec.lean"]
 programs = ["bitmagnet-api", "bitmagnet-importer", "bitmagnet-processor"]
-levels = [1, 2, 3]
-evidence = ["model lock_order::*", "driver lock_order::*", "model deletion_locks::*"]
-controls = "In the same campaigns: five models and two drivers without one of the rules. And six bugs of [`lock-order`](spec/planted/lock-order.toml), started by hand: four in the order and in the types, which the compiler has to refuse, and two in how a deletion takes the sources, which deadlock with a scrape. `api-changes` has two more, in the deletion by a user: one waits for a source, and one locks the hints before the torrents."
-state = "The driver takes the steps of the model with real transactions, and reads from PostgreSQL who has what and who waits for whom. Lean proves that any number of programs following the model with the order translated from `bitmagnet-lock-order` cannot wait in a circle. CI requires `all_is_the_order` to fail when the ranks of torrents and sources are swapped and `Lock.may_wait_for_spec` to fail when a kind may follow itself. The proof assumes that each statement waits only for the declared locks and takes them in key order."
+levels = [1, 2, 3, 5]
+evidence = ["model lock_order::*", "driver lock_order::*", "model deletion_locks::*", "proof bitmagnet_lock_order.*"]
+planted = ["planted/lock-order.toml"]
+controls = "In the same campaigns: five models and two drivers without one of the rules. And `planted/lock-order.toml`: CI plants bugs in `bitmagnet-lock-order`, translates it again, and Lean refuses the proofs (`all_is_the_order`, `no_circle`, `one_comes_first`, `somebody_waits_for_nobody`), while `rustc` refuses four bugs in the order and types of `write.rs`, and PostgreSQL tests catch two source-lock ordering deadlocks; `api-changes` has two more in user deletion."
+state = "The driver takes the steps of the model with real transactions, and reads from PostgreSQL who has what and who waits for whom. Lean proves directly over the Aeneas-translated `bitmagnet-lock-order` crate that any number of programs following the model cannot wait in a circle (`no_circle`) and at least one can always proceed (`somebody_waits_for_nobody`). CI requires `all_is_the_order` to fail when the ranks of torrents and sources are swapped and `Lock.may_wait_for_spec` to fail when a kind may follow itself. The proof assumes that each statement waits only for the declared locks and takes them in key order."
 by_construction = "Each step names the kind of lock that it may wait for, and the types have no step to an earlier kind or to the same one again. The compiler compares them with the order of `bitmagnet-lock-order`, for every pair of kinds. What a job writes begins after its claim."
 bypasses = "Everybody who begins a transaction in another way: the files under `only_in` here, but for `write.rs` itself, and those of `commit-outcome`. Go's transactions have orders of their own: it writes the sources of a batch of scrapes in the order in which they arrived, without a lock on the torrents. A deletion by the worker or by a user waits for none of those rows. But the first source of a torrent waits for its deletion, by the foreign key, and then the batch fails. Go's importer has no lock on the torrents whose hints it writes, so a user's deletion can still wait for it in a circle (`known_limit_an_importer_of_go`). Against that importer, torrents first is no better than hints first, only different. PostgreSQL ends one of the two after a second, and either of them starts again, Go's importer at most twice."
-bounds = "Up to three programs with one lock of each of four kinds, and two with two locks of each, in the model."
+bounds = "Lean covers any number of programs, steps, locks, and strict key orders. The Spock model checks up to three programs with one lock of each of four kinds, and two with two locks of each."
 missing = "Other writers still use different transactions. The worker's save and deletion of versions, the importer and the JSON API use `Write`. Foreign keys, triggers and unique indexes may lock rows outside the declared step. Nothing checks that a caller holding another transaction or a claim declares it with `Write::beside`."
 change = "The list of files that begin a transaction in another way gets shorter with each writer that moves."
-technique = "Types for the order, Spock for what goes wrong without each rule, and Lean for any number of transactions."
+technique = "Types for the order, Spock for what goes wrong without each rule, and Aeneas + Lean for any number of transactions."
 accept = "Only `bitmagnet-db` begins a transaction that writes, and CI plants bugs in the order that the proof refuses."
 priority = "P1"
 target = 5
 needs = ["[#239](https://github.com/dashed/bitmagnet/issues/239)", "[#52](https://github.com/dashed/bitmagnet/issues/52)"]
+[guarantee.states]
+"proof bitmagnet_lock_order.may_wait_for_answers" = "`Lock::may_wait_for` terminates and returns a boolean answer for every pair of lock kinds"
+"proof bitmagnet_lock_order.one_comes_first" = "`Lock::may_wait_for` induces a strict total order on lock kinds with no self-waiting"
+"proof bitmagnet_lock_order.all_is_the_order" = "`Lock::ALL` contains every lock kind in strict `may_wait_for` order"
+"proof bitmagnet_lock_order.no_circle" = "No reachable state of any number of programs following `Lock::may_wait_for` and strict key order can form a wait cycle"
+"proof bitmagnet_lock_order.somebody_waits_for_nobody" = "Among any finite nonempty set of programs in any reachable state, at least one waits for nobody"
+"proof bitmagnet_lock_order.somebody_can_wait" = "Positive witness that waiting between reachable programs is non-vacuous"
+[guarantee.unproven]
+"bitmagnet-rs/crates/bitmagnet-db/src/write.rs" = "Async PostgreSQL `Write` typestate enforcing `After<At>` against `Lock::may_wait_for` at compile time via `const` assertions for every pair; covered at L3 by `driver lock_order::*`, `rule lock-order`, and `planted/lock-order.toml`"
+[[guarantee.assumes]]
+what = "Every `Write` step's `After<At>` trait implementation matches `Lock::may_wait_for` in both directions via compile-time assertions"
+where = "bitmagnet-rs/crates/bitmagnet-db/src/write.rs::After"
+watched = ["planted/lock-order.toml: the types let a transaction wait for one kind twice", "planted/lock-order.toml: the types let a transaction go back"]
 [guarantee.only_in]
 '\bBoundedTransaction::begin\(' = [
   "bitmagnet-db/src/write.rs",
@@ -2512,12 +2566,19 @@ needs = ["[#82](https://github.com/dashed/bitmagnet/issues/82)", "[#91](https://
 id = "parquet-layers"
 part = "Search and storage"
 promise = "Folding layers of the file search never changes an answer, and a deleted torrent never comes back"
-owner = ["bitmagnet-rs/crates/bitmagnet-parquet/src/lib.rs"]
+owner = ["bitmagnet-rs/crates/bitmagnet-parquet/src/layers.rs", "bitmagnet-rs/crates/bitmagnet-parquet/src/small_fold.rs"]
+spec = ["docs/dev/rust-rewrite/spec/parquet_layers.spock"]
 programs = ["bitmagnet-parquet"]
-state = "Fixed cases. The histories of `parquet-publish` compare folded files with PostgreSQL too, but a small merge does the work of DuckDB there."
-missing = "The algebra of layers, and generated histories against it."
-change = "The rule for which layer wins stands in one place, for the tool and for the search."
-technique = "Lean: laying layers over each other is associative, and folding any run of them changes nothing. The definition also runs, beside the real SQL."
+levels = [1, 2, 3]
+evidence = ["model parquet_layers::*", "generated parquet_layers"]
+runs = { "generated parquet_layers" = "eval_layers" }
+planted = ["planted/parquet-layers.toml"]
+controls = "Three broken models in `parquet_layers.spock` (`bug_fold_drops_tombstones`, `bug_older_layer_wins`, `bug_delete_does_not_hide_older`) fail the expected-view invariant, and three planted bugs in `layers.rs` / `small_fold.rs` (`planted/parquet-layers.toml`) are caught by `generated parquet_layers`."
+bounds = "The Spock model explores all combinations of 2 torrents, 2 versions, and up to 4 layers (base + deltas, with adjacent folds). The Ephyra campaign runs 48 generated histories of 4–10 operations (inserts, recrawls, deletes, reinserts after delete, segment folds, and base merges) over 4 torrents and 3 file-set versions on real Parquet files."
+state = "`parquet_layers.spock` specifies and model-checks the base/delta/tombstone layer algebra and fold invariance, `layers::eval_layers` owns the canonical evaluation shared by `small_fold::merge`, and `generated parquet_layers` verifies that unfolded, folded, and base-merged Parquet files all agree with the algebra."
+missing = "Nothing for level 3 on in-memory layer folding. External DuckDB SQL merge parity stays covered by the ignored Docker `merge_memory` integration test."
+change = "Done: extracted canonical `layers::eval_layers`, specified `parquet_layers.spock`, and added Ephyra generated histories against real Parquet files (`generated parquet_layers`) with 3 planted controls."
+technique = "Spock model checking of layer algebra + Ephyra generated histories comparing the pure algebra against real unfolded, folded, and merged Parquet files."
 accept = "Generated layers give the same answer from the definition, the unfolded and the folded files."
 priority = "P1"
 target = 3
@@ -2746,19 +2807,32 @@ promise = "Equal torrents keep their order in the path index and in the main ind
 owner = ["bitmagnet-rs/crates/bitmagnet-search/src/best.rs"]
 spec = ["docs/dev/rust-rewrite/spec/path_pages.spock"]
 programs = ["bitmagnet-search"]
-levels = [1, 3]
-state = "The drivers run both real indexes in memory. No level 2: each case of the model has a few dozen states at most, so that it holds in all of them says little."
-evidence = ["model path_pages::*", "driver path_pages::*", "generated path_scores", "test follow_pg::cases::a_torrent_that_is_written_again_keeps_its_place_in_the_path_index"]
-planted = ["planted/path-order.toml"]
-bounds = "The drivers have four torrents with one text. 300 generated indexes have the same text in up to eight files, in which other parts of it are frequent. Scores are rounded to about a thousandth, and two of the same text can still lie on both sides of a step. Relevance changes as the index grows. See [the README](spec/README.md#pages-of-the-path-index)."
-missing = "The order for every set of documents, sizes and limits. For level 2, a model with more torrents, pages and changes."
-change = "Which documents are kept is decided by a function that knows no Tantivy."
-technique = "Kani or Aeneas on that function."
+levels = [1, 2, 3, 5]
+state = "The drivers run both real indexes in memory, and the model checks up to 30 rewrites/merges across 126 distinct states. Kani proves the Tantivy-free core (`turn`, `compact_best`, `in_doubt_window`) directly over `best.rs` with 5 mutation controls in `kani_controls.py`."
+evidence = ["model path_pages::*", "driver path_pages::*", "generated path_scores", "test follow_pg::cases::a_torrent_that_is_written_again_keeps_its_place_in_the_path_index", "harness bitmagnet_search::best::proofs::*"]
+planted = ["planted/path-order.toml", "kani_controls.py"]
+bounds = "The drivers have four torrents with one text. The model explores 126 distinct states across 20–30 rewrites and merges. Kani checks all order-types of 4 documents across all three rank fields (`[primary, published_at, size]`), arbitrary page ranges, and all 64-bit values for `turn`. 300 generated indexes have the same text in up to eight files, in which other parts of it are frequent. Scores are rounded to about a thousandth, and two of the same text can still lie on both sides of a step. Relevance changes as the index grows. See [the README](spec/README.md#pages-of-the-path-index)."
+missing = "An unbounded proof of `select_nth_unstable_by_key` for slices larger than 8 elements and Tantivy's segment collector wiring stay at level 3."
+change = "Done: `compact_best`, `in_doubt_window`, and `turn` are pure Tantivy-free functions proven with Kani."
+technique = "Kani on `compact_best`, `in_doubt_window`, and `turn`; Spock model and drivers on both real Tantivy indexes."
 accept = "A limit that is applied before the IDs are compared is refused by the proof."
 priority = "P2"
 target = 5
 [guarantee.elsewhere]
 "generated path_scores" = "It searches as the server does, and this owner sorts what is found. The same text comes in the order of the info hashes, although its scores differ in their last bits"
+[guarantee.states]
+"harness bitmagnet_search::best::proofs::turn_orders_descending_and_ascending_and_is_its_own_inverse" = "`turn` reverses ascending values, preserves descending values, and is an involution for every `u64`"
+"harness bitmagnet_search::best::proofs::compact_best_retains_top_limit_and_every_tie_at_cutoff" = "`compact_best` keeps every document at or above the `limit`-th rank including every tie at the cutoff so IDs decide later"
+"harness bitmagnet_search::best::proofs::two_segment_compaction_matches_global_cutoff" = "Per-segment `compact_best` followed by merging survivors and compacting again preserves the exact global qualifying set across segments"
+"harness bitmagnet_search::best::proofs::in_doubt_window_isolates_exact_tie_window_for_page" = "`in_doubt_window` returns the exact tie window `[before..end]` covering the requested page and the exact count of strictly better documents ahead of it"
+[[guarantee.assumes]]
+what = "`page` reads stored IDs for the `in_doubt` window, sorts by `(Reverse(rank), id)`, and skips `page.start - before` taking `page.len()`"
+where = "bitmagnet-rs/crates/bitmagnet-search/src/best.rs::page"
+watched = ["planted/path-order.toml: a later page is read from the first place that is in doubt", "planted/path-order.toml: a search finds nothing"]
+[[guarantee.assumes]]
+what = "`Best::merge_fruits` flattens every segment before running `keep`, and `BestOfSegment` builds `[first, published_at, size]` ranks"
+where = "bitmagnet-rs/crates/bitmagnet-search/src/best.rs::Best"
+watched = ["planted/path-order.toml: only the first file is searched", "planted/path-order.toml: the newest of the equal ones does not come first"]
 [guarantee.only_in]
 '\bTopDocs\b' = []
 

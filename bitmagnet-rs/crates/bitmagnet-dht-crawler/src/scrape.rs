@@ -1,5 +1,6 @@
 //! Owned execution of the crawler's DHT BEP-33 scrape stage.
 
+#[cfg(test)]
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -19,7 +20,7 @@ use crate::node_query::{for_stage, BoxFuture, NodeQuery, NodeQueryCounts, Probes
 use crate::search::Search;
 use crate::stage::{
     self, as_usize, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed, Handoff, Held,
-    NextQueue, Rest, Singles, Stage,
+    NextQueue, Rest, Singles, Stage, StageStop,
 };
 use crate::{DhtPersistSourceInput, DhtPersistSourceRequest};
 
@@ -276,10 +277,7 @@ impl DhtScrapeWorker {
     /// transaction registration, but cannot retract a UDP datagram that may
     /// already have been sent. Downstream receiver closure is counted by the
     /// child and does not stop later input work.
-    pub async fn run<F>(mut self, shutdown: F) -> DhtScrapeWorkerExit
-    where
-        F: Future<Output = ()>,
-    {
+    pub async fn run(mut self, shutdown: StageStop) -> DhtScrapeWorkerExit {
         let client = self.client.clone();
         let question: Question<GetPeersScrapeResult> = Box::new(move |node, info_hash| {
             let client = client.clone();
@@ -346,7 +344,7 @@ impl DhtScrapeWorkerCore {
         observe_command: OC,
     ) -> DhtScrapeWorkerExit
     where
-        F: Future<Output = ()>,
+        F: Future<Output = ()> + Send + 'static,
         Q: Fn(SocketAddr, Id20) -> QF + Clone + Send + Sync + 'static,
         QF: Future<Output = Result<GetPeersScrapeResult, E>> + Send + 'static,
         E: Send + 'static,
@@ -371,14 +369,19 @@ impl DhtScrapeWorkerCore {
         };
         let before_hand_on: BeforeHandOn =
             Box::new(move |request| Box::pin(before_persist_source_send(request)));
-        self.run(shutdown, question, probes, Some(before_hand_on))
-            .await
+        self.run(
+            stage::test_stage_stop(shutdown),
+            question,
+            probes,
+            Some(before_hand_on),
+        )
+        .await
     }
 
     #[cfg(test)]
     pub(super) async fn run_asking(
         &mut self,
-        time_is_up: impl Future<Output = ()>,
+        time_is_up: StageStop,
         question: Question<GetPeersScrapeResult>,
         probes: Probes,
         before: BeforeHandOn,
@@ -388,7 +391,7 @@ impl DhtScrapeWorkerCore {
 
     async fn run(
         &mut self,
-        time_is_up: impl Future<Output = ()>,
+        time_is_up: StageStop,
         question: Question<GetPeersScrapeResult>,
         probes: Probes,
         before_hand_on: Option<BeforeHandOn>,
@@ -698,7 +701,12 @@ mod tests {
             Box::new(|_, _| Box::pin(async { panic!("the search has ended") }));
         let exit = core
             .searching(search)
-            .run(pending(), ask, Probes::default(), None)
+            .run(
+                crate::stage::test_stage_stop(pending()),
+                ask,
+                Probes::default(),
+                None,
+            )
             .await;
         assert_eq!(exit, DhtScrapeWorkerExit::InputClosed);
         let counted = stats.items.counts();
@@ -789,7 +797,14 @@ mod tests {
 
         let busy: Question<GetPeersScrapeResult> =
             Box::new(|_, _| Box::pin(ready(Err(DhtAddressBusy))));
-        let exit = core.run(pending(), busy, Probes::default(), None).await;
+        let exit = core
+            .run(
+                crate::stage::test_stage_stop(pending()),
+                busy,
+                Probes::default(),
+                None,
+            )
+            .await;
         assert_eq!(exit, DhtScrapeWorkerExit::InputClosed);
         assert!(table.node_handle(id(9)).is_some());
         assert_eq!(
@@ -936,10 +951,15 @@ mod tests {
         });
         input.send(req).await.unwrap();
         drop(input);
-        let run =
-            tokio::spawn(
-                async move { core.run(pending(), question, Probes::default(), None).await },
-            );
+        let run = tokio::spawn(async move {
+            core.run(
+                crate::stage::test_stage_stop(pending()),
+                question,
+                Probes::default(),
+                None,
+            )
+            .await
+        });
         yield_until(|| stats.snapshot().recursive_nodes_queued == 1).await;
         assert_eq!(
             persist_receiver.try_recv(),

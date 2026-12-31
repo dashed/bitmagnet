@@ -57,9 +57,12 @@ async fn concrete_triage_composition_honors_pre_ready_shutdown_without_polling_c
         filter,
         lookup_collaborator,
     );
-    let exit = timeout(Duration::from_secs(1), worker.run(ready(())))
-        .await
-        .expect("pre-ready shutdown must not wait for collaborators or route consumers");
+    let exit = timeout(
+        Duration::from_secs(1),
+        worker.run(bitmagnet_dht_crawler::test_stage_stop(ready(()))),
+    )
+    .await
+    .expect("pre-ready shutdown must not wait for collaborators or route consumers");
 
     assert_eq!(
         exit,

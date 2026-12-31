@@ -535,9 +535,11 @@ impl Crawler {
         );
         let stage = stage.telling(Lookups::heard_by(self.tried.clone()));
         let (stop, stops) = oneshot::channel::<()>();
-        let stage = self.runtime.spawn(stage.run(async {
-            let _ = stops.await;
-        }));
+        let stage = self
+            .runtime
+            .spawn(stage.run(crate::stage::test_stage_stop(async move {
+                let _ = stops.await;
+            })));
         let request = DhtMetaInfoRequest {
             info_hash: self.hash(),
             source_node_addr: peers[0],

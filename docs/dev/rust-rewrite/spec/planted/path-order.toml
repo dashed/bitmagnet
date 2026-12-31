@@ -35,7 +35,7 @@ caught_by = [
 name = "the limit counts before the info hashes are compared"
 file = "crates/bitmagnet-search/src/best.rs"
 edits = [
-  { old = "found.retain(|it| it.rank >= last);", new = "found.truncate(self.limit);" },
+  { old = "found.truncate(kept);", new = "found.truncate(self.limit);" },
 ]
 caught_by = [
   { program = "pathsearch_order", test = "equal_candidates_are_on_one_page_each", message = "torrents are on no page, and" },
@@ -176,7 +176,7 @@ caught_by = [
 name = "only the page itself is compared by its IDs"
 file = "crates/bitmagnet-search/src/best.rs"
 edits = [
-  { old = "    let before = found.partition_point(|it| it.rank > first);\n    found.truncate(found.partition_point(|it| it.rank >= last));", new = "    let before = page.start;\n    found.truncate(page.end);" },
+  { old = "    let before = items.partition_point(|it| rank_of(it) > first);\n    let end = items.partition_point(|it| rank_of(it) >= last);", new = "    let before = page.start;\n    let end = items.len().min(page.end);" },
 ]
 caught_by = [
   { program = "best", test = "best::tests::a_later_page_reads_only_the_ids_that_can_be_on_it", message = "15..25" },

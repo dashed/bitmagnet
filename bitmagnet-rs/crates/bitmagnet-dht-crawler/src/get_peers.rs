@@ -1,5 +1,6 @@
 //! Owned execution of the crawler's DHT `get_peers` stage.
 
+#[cfg(test)]
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -20,7 +21,7 @@ use crate::node_query::{for_stage, BoxFuture, NodeQuery, NodeQueryCounts, Probes
 use crate::search::Search;
 use crate::stage::{
     self, as_usize, reasons, Books, Counter, DhtCrawlerStagePlaces, Ended, Handed, Handoff, Held,
-    NextQueue, Rest, Singles, Stage,
+    NextQueue, Rest, Singles, Stage, StageStop,
 };
 use crate::{DhtMetaInfoRequest, DhtRequestMetaInfoInput};
 
@@ -305,10 +306,7 @@ impl DhtGetPeersWorker {
     /// already-started runtime query stops awaiting it, but cannot retract a
     /// UDP datagram that may already have been sent. Downstream receiver
     /// closure is counted by the child and does not stop later input work.
-    pub async fn run<F>(mut self, shutdown: F) -> DhtGetPeersWorkerExit
-    where
-        F: Future<Output = ()>,
-    {
+    pub async fn run(mut self, shutdown: StageStop) -> DhtGetPeersWorkerExit {
         let client = self.client.clone();
         let question: Question<GetPeersResult> = Box::new(move |node, info_hash| {
             let client = client.clone();
@@ -377,7 +375,7 @@ impl DhtGetPeersWorkerCore {
         observe_command: OC,
     ) -> DhtGetPeersWorkerExit
     where
-        F: Future<Output = ()>,
+        F: Future<Output = ()> + Send + 'static,
         Q: Fn(SocketAddr, Id20) -> QF + Clone + Send + Sync + 'static,
         QF: Future<Output = Result<GetPeersResult, E>> + Send + 'static,
         E: Send + 'static,
@@ -402,14 +400,19 @@ impl DhtGetPeersWorkerCore {
         };
         let before_hand_on: BeforeHandOn =
             Box::new(move |request| Box::pin(before_meta_info_send(request)));
-        self.run(shutdown, question, probes, Some(before_hand_on))
-            .await
+        self.run(
+            stage::test_stage_stop(shutdown),
+            question,
+            probes,
+            Some(before_hand_on),
+        )
+        .await
     }
 
     #[cfg(test)]
     pub(super) async fn run_asking(
         &mut self,
-        time_is_up: impl Future<Output = ()>,
+        time_is_up: StageStop,
         question: Question<GetPeersResult>,
         before: BeforeHandOn,
     ) -> DhtGetPeersWorkerExit {
@@ -419,7 +422,7 @@ impl DhtGetPeersWorkerCore {
 
     async fn run(
         &mut self,
-        time_is_up: impl Future<Output = ()>,
+        time_is_up: StageStop,
         question: Question<GetPeersResult>,
         probes: Probes,
         before_hand_on: Option<BeforeHandOn>,
@@ -730,7 +733,12 @@ mod tests {
             Box::new(|_, _| Box::pin(async { panic!("the search has ended") }));
         let exit = core
             .searching(search)
-            .run(pending(), ask, Probes::default(), None)
+            .run(
+                crate::stage::test_stage_stop(pending()),
+                ask,
+                Probes::default(),
+                None,
+            )
             .await;
         assert_eq!(exit, DhtGetPeersWorkerExit::InputClosed);
         let counted = stats.items.counts();
@@ -820,7 +828,14 @@ mod tests {
         drop(input);
 
         let busy: Question<GetPeersResult> = Box::new(|_, _| Box::pin(ready(Err(DhtAddressBusy))));
-        let exit = core.run(pending(), busy, Probes::default(), None).await;
+        let exit = core
+            .run(
+                crate::stage::test_stage_stop(pending()),
+                busy,
+                Probes::default(),
+                None,
+            )
+            .await;
         assert_eq!(exit, DhtGetPeersWorkerExit::InputClosed);
         assert!(table.node_handle(id(9)).is_some());
         assert_eq!(
@@ -882,7 +897,13 @@ mod tests {
             } else {
                 let busy: Question<GetPeersResult> =
                     Box::new(|_, _| Box::pin(ready(Err(DhtAddressBusy))));
-                core.run(pending(), busy, Probes::default(), None).await;
+                core.run(
+                    crate::stage::test_stage_stop(pending()),
+                    busy,
+                    Probes::default(),
+                    None,
+                )
+                .await;
             }
 
             let ends = tried.counts().lookups.into_iter();
@@ -1003,10 +1024,15 @@ mod tests {
         });
         input.send(req).await.unwrap();
         drop(input);
-        let run =
-            tokio::spawn(
-                async move { core.run(pending(), question, Probes::default(), None).await },
-            );
+        let run = tokio::spawn(async move {
+            core.run(
+                crate::stage::test_stage_stop(pending()),
+                question,
+                Probes::default(),
+                None,
+            )
+            .await
+        });
         yield_until(|| stats.snapshot().recursive_nodes_queued == 1).await;
         let places = stats.places();
         assert_eq!(places.handing_on, 1, "it waits for the maintenance");
